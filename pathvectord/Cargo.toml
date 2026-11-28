@@ -12,6 +12,7 @@ categories.workspace = true
 keywords.workspace = true
 
 [dependencies]
+pathvector-credentials = { workspace = true, features = ["serde"] }
 pathvector-policy  = { workspace = true }
 pathvector-rib     = { workspace = true }
 pathvector-rpki    = { workspace = true }

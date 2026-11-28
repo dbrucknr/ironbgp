@@ -2143,13 +2143,15 @@ mod tests {
             .add_peer(Request::new(AddPeerRequest {
                 address: "10.0.0.2".into(),
                 remote_as: 65002,
-                md5_password: "x".repeat(81),
+                md5_password: format!("hunter2-secret{}", "x".repeat(67)),
                 ..Default::default()
             }))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert!(err.message().contains("md5_password"), "{}", err.message());
+        // The rejected key must not come back to the caller or its logs.
+        assert!(!format!("{err:?}").contains("hunter2"), "{err:?}");
         assert!(cmd_rx.try_recv().is_err(), "no peer may be added");
     }
 
