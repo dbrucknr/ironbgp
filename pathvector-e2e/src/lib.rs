@@ -3531,8 +3531,7 @@ impl Harness {
     ///
     /// Use this for tests that simulate a plain TCP reset / network
     /// partition and need to observe re-establishment within a reasonable
-    /// test timeout — unlike [`Self::new_gr_peer_fast_retry`], no GR is
-    /// configured on either side.
+    /// test timeout. No GR is configured on either side.
     ///
     /// # Panics
     ///
@@ -3643,25 +3642,6 @@ impl Harness {
         .await
     }
 
-    /// Like [`Self::new_gr_peer`] but pathvectord is also configured with a
-    /// short `connect_retry_time` so it reconnects quickly after the peer
-    /// disappears, rather than waiting the RFC-default 120 s.
-    ///
-    /// Use this for EOR-prune tests that simulate a peer restart: disconnect
-    /// the peer from the network, mutate its RIB, reconnect, and wait for
-    /// pathvectord to re-establish and process the EOR.
-    ///
-    /// # Panics
-    ///
-    /// See the struct-level documentation.
-    pub async fn new_gr_peer_fast_retry(peer_restart_secs: u16) -> Self {
-        Self::new_inner_with_gobgp_config(
-            move || write_gobgp_config_with_restart_time(peer_restart_secs),
-            move |peers| write_daemon_config_fast_retry(peers, 2),
-        )
-        .await
-    }
-
     /// Stand up a harness for RFC 8538 notification-mode GR testing.
     ///
     /// Both sides are configured with the N-bit:
@@ -3686,10 +3666,12 @@ impl Harness {
 
     /// Disconnect the GoBGP container from the test network without stopping it.
     ///
-    /// The TCP connection drops immediately, triggering an unclean termination
-    /// in pathvectord.  The GoBGP process keeps running; its in-memory RIB is
-    /// intact.  Call [`Self::reconnect_gobgp`] to restore network access with
-    /// the same IP so pathvectord can reconnect.
+    /// This sends nothing on the TCP connection, so both speakers still hold
+    /// an established session until a hold timer expires; a test that needs
+    /// the session lost must wait for that.  For an immediate TCP drop use
+    /// [`GrReconnectHarness`].  The GoBGP process keeps running; its in-memory
+    /// RIB is intact.  Call [`Self::reconnect_gobgp`] to restore network
+    /// access with the same IP.
     ///
     /// # Panics
     ///
@@ -7699,6 +7681,514 @@ pub async fn wait_for_peer_absent(
         }
         // gRPC call failed — daemon may be restarting; keep polling.
     }
+}
+
+// ── GrReconnectHarness (RFC 4724 §4.2: session loss and re-establishment) ───
+
+/// The two routes a [`GrReconnectHarness`] speaker holds before its session is
+/// lost: `GR_KEPT_PREFIX` is announced again afterwards, `GR_DROPPED_PREFIX`
+/// is not. Match `TEST_PREFIX` and `UNREFRESHED_PREFIX` in
+/// `mock_bgp_gr_peer.rs`.
+pub const GR_KEPT_PREFIX: &str = "10.150.0.0/24";
+/// See [`GR_KEPT_PREFIX`].
+pub const GR_DROPPED_PREFIX: &str = "10.150.1.0/24";
+
+/// Logged by pathvectord when a lost session leaves stale routes behind.
+const GR_HELPER_LOG: &str = "session terminated uncleanly — entering GR helper mode";
+/// Logged by pathvectord when it settles those routes at re-establishment.
+const GR_VERDICT_LOG: &str = "peer re-established within GR window (RFC 4724 §4.2)";
+
+/// A container's combined output with ANSI colour codes removed, so that
+/// `key=value` log fields can be matched.
+///
+/// # Panics
+///
+/// Panics if `docker logs` cannot be run.
+#[must_use]
+pub fn container_logs_plain(container_id: &str) -> String {
+    let output = Command::new("docker")
+        .args(["logs", container_id])
+        .output()
+        .expect("docker logs");
+    let raw = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut plain = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // CSI sequence: skip up to and including its final letter.
+            chars.by_ref().find(char::is_ascii_alphabetic);
+        } else {
+            plain.push(c);
+        }
+    }
+    plain
+}
+
+/// Polls until at least `count` lines of `container_id`'s output contain
+/// `needle`, and returns the matching lines.
+///
+/// # Errors
+///
+/// Returns `Err(String)` with the whole log if `timeout` expires first.
+pub async fn wait_for_log_lines(
+    container_id: &str,
+    needle: &str,
+    count: usize,
+    timeout: Duration,
+) -> Result<Vec<String>, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let logs = container_logs_plain(container_id);
+        let lines: Vec<String> = logs
+            .lines()
+            .filter(|line| line.contains(needle))
+            .map(str::to_owned)
+            .collect();
+        if lines.len() >= count {
+            return Ok(lines);
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Err(format!(
+                "timed out after {timeout:?} waiting for {count} line(s) containing \
+                 {needle:?}, saw {}\n--- docker logs {container_id} ---\n{logs}",
+                lines.len()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn write_daemon_config_gr_reconnect(peer: Ipv4Addr) -> NamedTempFile {
+    // A short connect-retry so the session comes back within the test. No
+    // `graceful_restart_time`: pathvectord is only the Receiving Speaker.
+    write_daemon_config_fast_retry(&[(peer, 65001)], 2)
+}
+
+fn start_logged_pathvectord(
+    name: &str,
+    network: &str,
+    ip: Option<&str>,
+    config_path: &str,
+    grpc_port: u16,
+) -> ContainerGuard {
+    let mut args = vec![
+        "run".to_owned(),
+        "--detach".to_owned(),
+        format!("--name={name}"),
+        format!("--network={network}"),
+        "--env=RUST_LOG=info".to_owned(),
+        format!("--volume={config_path}:/etc/pathvectord.toml"),
+        format!("--publish={grpc_port}:{PATHVECTORD_GRPC_PORT}"),
+    ];
+    if let Some(ip) = ip {
+        args.push(format!("--ip={ip}"));
+    }
+    args.push(format!("{PATHVECTORD_IMAGE}:latest"));
+    args.push("/etc/pathvectord.toml".to_owned());
+    let output = Command::new("docker")
+        .args(&args)
+        .output()
+        .expect("docker run pathvectord");
+    assert!(
+        output.status.success(),
+        "docker run pathvectord failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    ContainerGuard(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn docker_exec(container_id: &str, command: &[&str]) {
+    let status = Command::new("docker")
+        .arg("exec")
+        .arg(container_id)
+        .args(command)
+        .status()
+        .expect("docker exec");
+    assert!(status.success(), "docker exec {command:?} failed: {status}");
+}
+
+/// pathvectord and one peer whose TCP session a test can take down and bring
+/// back, observed through pathvectord's `info` log as well as its gRPC API.
+///
+/// - [`Self::scripted`]: `mock_bgp_gr_peer`, which chooses the second OPEN's
+///   Graceful Restart Capability.
+/// - [`Self::relayed_gobgp`]: a real GoBGP behind `mock_bgp_gr_peer relay`,
+///   which drops the connection while both speakers keep running and logs the
+///   capability GoBGP actually sends.
+/// - [`Self::restartable_frr`]: a real FRR whose `bgpd` is killed and
+///   restarted by `watchfrr`.
+pub struct GrReconnectHarness {
+    // Containers must drop before the network (declaration order = drop order).
+    _containers: Vec<ContainerGuard>,
+    _configs: Vec<NamedTempFile>,
+    pub client: PathvectorClient,
+    /// The address pathvectord peers with.
+    pub peer: Ipv4Addr,
+    /// The container that address belongs to: the mock, the relay, or FRR.
+    pub peer_id: String,
+    /// The BGP speaker; the same as `peer_id` except behind a relay.
+    pub speaker_id: String,
+    pub pathvectord_id: String,
+    _network: DockerNetwork,
+}
+
+impl GrReconnectHarness {
+    /// A scripted mock peer running `scenario` (`reconnect-*`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if a container fails to start or the session is not established
+    /// within 30 s.
+    pub async fn scripted(scenario: &str) -> Self {
+        let (network, test_id) = Self::network();
+        let mock = docker_start_mock_gr_peer(
+            &format!("gr-reconnect-mock-{test_id}"),
+            network.name(),
+            &[scenario],
+        );
+        wait_container_healthy(&mock.0, Duration::from_secs(30));
+        let peer = container_network_ip(&mock.0, network.name());
+        let peer_id = mock.0.clone();
+        let speaker_id = peer_id.clone();
+        Self::start(
+            network,
+            test_id,
+            None,
+            vec![mock],
+            vec![],
+            peer,
+            peer_id,
+            speaker_id,
+        )
+        .await
+    }
+
+    /// A real GoBGP reached through a relay.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::scripted`].
+    pub async fn relayed_gobgp() -> Self {
+        let (network, test_id) = Self::network();
+        let config = write_gobgp_config_with_restart_time(120);
+        let gobgpd = docker_start(
+            &format!("gr-reconnect-gobgpd-{test_id}"),
+            GOBGPD_IMAGE,
+            network.name(),
+            None,
+            false,
+            config.path().to_str().expect("UTF-8 path"),
+            "/etc/gobgp/gobgpd.conf",
+            None,
+            None,
+        );
+        wait_container_healthy(&gobgpd.0, Duration::from_secs(30));
+        let upstream = format!(
+            "{}:{GOBGPD_BGP_PORT}",
+            container_network_ip(&gobgpd.0, network.name())
+        );
+        let relay = docker_start_mock_gr_peer(
+            &format!("gr-reconnect-relay-{test_id}"),
+            network.name(),
+            &["relay", &upstream],
+        );
+        wait_container_healthy(&relay.0, Duration::from_secs(30));
+        let peer = container_network_ip(&relay.0, network.name());
+        let peer_id = relay.0.clone();
+        let speaker_id = gobgpd.0.clone();
+        Self::start(
+            network,
+            test_id,
+            None,
+            vec![relay, gobgpd],
+            vec![config],
+            peer,
+            peer_id,
+            speaker_id,
+        )
+        .await
+    }
+
+    /// A real FRR announcing [`GR_KEPT_PREFIX`] and [`GR_DROPPED_PREFIX`], with
+    /// Graceful Restart enabled. `preserve_forwarding` is FRR's
+    /// `bgp graceful-restart preserve-fw-state`.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::scripted`].
+    pub async fn restartable_frr(preserve_forwarding: bool) -> Self {
+        let test_id = alloc_test_id();
+        let network = DockerNetwork::create_with_subnet(
+            format!("pathvector-gr-reconnect-frr-{test_id}"),
+            &frr_test_subnet(test_id),
+        );
+        let frr_ip = frr_peer_ip(test_id);
+        let pathvectord_ip = frr_pathvectord_ip(test_id);
+        let config = write_frr_config_gr_restart(&pathvectord_ip, preserve_forwarding);
+        let frr = docker_start_with_caps(
+            &format!("gr-reconnect-frr-{test_id}"),
+            FRR_IMAGE,
+            network.name(),
+            Some(&frr_ip),
+            true,
+            true,
+            config.path().to_str().expect("UTF-8 path"),
+            "/etc/frr/frr.conf",
+            None,
+            None,
+        );
+        wait_container_healthy(&frr.0, Duration::from_secs(60));
+        let peer = frr_ip.parse().expect("FRR test address");
+        let peer_id = frr.0.clone();
+        let speaker_id = peer_id.clone();
+        Self::start(
+            network,
+            test_id,
+            Some(pathvectord_ip),
+            vec![frr],
+            vec![config],
+            peer,
+            peer_id,
+            speaker_id,
+        )
+        .await
+    }
+
+    fn network() -> (DockerNetwork, u32) {
+        let test_id = alloc_test_id();
+        let subnet = format!("10.{}.{}.0/24", (test_id >> 8) & 0xff, test_id & 0xff);
+        let network = DockerNetwork::create_with_subnet(
+            format!("pathvector-gr-reconnect-test-{test_id}"),
+            &subnet,
+        );
+        (network, test_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start(
+        network: DockerNetwork,
+        test_id: u32,
+        pathvectord_ip: Option<String>,
+        mut containers: Vec<ContainerGuard>,
+        mut configs: Vec<NamedTempFile>,
+        peer: Ipv4Addr,
+        peer_id: String,
+        speaker_id: String,
+    ) -> Self {
+        let grpc_port = alloc_grpc_port();
+        let config = write_daemon_config_gr_reconnect(peer);
+        let pathvectord = start_logged_pathvectord(
+            &format!("pathvectord-gr-reconnect-{test_id}"),
+            network.name(),
+            pathvectord_ip.as_deref(),
+            config.path().to_str().expect("UTF-8 path"),
+            grpc_port,
+        );
+        let pathvectord_id = pathvectord.0.clone();
+        containers.push(pathvectord);
+        configs.push(config);
+
+        let mut client = PathvectorClient::connect(format!("http://127.0.0.1:{grpc_port}"))
+            .expect("PathvectorClient::connect for GrReconnectHarness");
+        wait_for_established(&mut client, peer, Duration::from_secs(30))
+            .await
+            .expect("BGP session did not reach Established within 30 s");
+
+        Self {
+            _containers: containers,
+            _configs: configs,
+            client,
+            peer,
+            peer_id,
+            speaker_id,
+            pathvectord_id,
+            _network: network,
+        }
+    }
+
+    /// Sends one command (`drop`, `resume`, `eor`) to the mock or relay.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `docker exec` fails.
+    pub fn control(&self, command: &str) {
+        docker_exec(
+            &self.peer_id,
+            &[
+                "sh",
+                "-c",
+                &format!("echo {command} | nc -N 127.0.0.1 1790"),
+            ],
+        );
+    }
+
+    /// Adds a prefix to a relayed GoBGP's RIB.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `docker exec` fails.
+    pub fn gobgp_announce(&self, prefix: &str) {
+        docker_exec(
+            &self.speaker_id,
+            &[
+                "gobgp", "global", "rib", "add", prefix, "nexthop", "10.0.0.1",
+            ],
+        );
+    }
+
+    /// Removes a prefix from a relayed GoBGP's RIB.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `docker exec` fails.
+    pub fn gobgp_withdraw(&self, prefix: &str) {
+        docker_exec(&self.speaker_id, &["gobgp", "global", "rib", "del", prefix]);
+    }
+
+    /// Removes a `network` statement from FRR's startup configuration without
+    /// touching the running one, so nothing is withdrawn on the live session
+    /// and a restarted `bgpd` never announces the prefix.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `docker exec` fails or the statement is still there.
+    pub fn frr_forget_network(&self, prefix: &str) {
+        // Written through the existing file: it is a bind mount, which
+        // `sed -i` cannot replace.
+        docker_exec(
+            &self.speaker_id,
+            &[
+                "sh",
+                "-c",
+                &format!(
+                    "grep -v 'network {prefix}$' /etc/frr/frr.conf > /tmp/frr.conf && \
+                     cat /tmp/frr.conf > /etc/frr/frr.conf && \
+                     ! grep -q 'network {prefix}$' /etc/frr/frr.conf"
+                ),
+            ],
+        );
+    }
+
+    /// Kills FRR's `bgpd` with SIGKILL: no NOTIFICATION, the kernel closes the
+    /// connection, and `watchfrr` starts a new `bgpd`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `docker exec` fails.
+    pub fn frr_kill_bgpd(&self) {
+        docker_exec(&self.speaker_id, &["sh", "-c", "kill -9 $(pidof bgpd)"]);
+    }
+
+    /// Waits until pathvectord has seen the session lost and kept the routes as
+    /// stale.
+    ///
+    /// # Panics
+    ///
+    /// Panics if that is not logged within 30 s.
+    pub async fn wait_for_session_loss(&self) {
+        wait_for_log_lines(
+            &self.pathvectord_id,
+            GR_HELPER_LOG,
+            1,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("pathvectord did not lose the session into GR helper mode");
+    }
+
+    /// Waits until the session has been established a second time, and returns
+    /// pathvectord's account of what it did with the stale routes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session is not re-established within 60 s.
+    pub async fn wait_for_reestablishment(&mut self) -> String {
+        let verdict = wait_for_log_lines(
+            &self.pathvectord_id,
+            GR_VERDICT_LOG,
+            1,
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("the session was not re-established within the GR window")
+        .remove(0);
+        wait_for_log_lines(
+            &self.pathvectord_id,
+            "session established",
+            2,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("pathvectord did not establish a second session");
+        wait_for_established(&mut self.client, self.peer, Duration::from_secs(10))
+            .await
+            .expect("the second session did not reach Established");
+        verdict
+    }
+
+    /// How many IPv4 End-of-RIB markers pathvectord has received.
+    #[must_use]
+    pub fn end_of_rib_count(&self) -> usize {
+        container_logs_plain(&self.pathvectord_id)
+            .matches("received IPv4 End-of-RIB marker")
+            .count()
+    }
+}
+
+fn docker_start_mock_gr_peer(name: &str, network: &str, args: &[&str]) -> ContainerGuard {
+    let output = Command::new("docker")
+        .args(["run", "--detach", "--name", name, "--network", network])
+        .arg(format!("{MOCK_BGP_GR_PEER_IMAGE}:latest"))
+        .args(args)
+        .output()
+        .expect("docker run mock_bgp_gr_peer");
+    assert!(
+        output.status.success(),
+        "docker run {MOCK_BGP_GR_PEER_IMAGE} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    ContainerGuard(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// FRR announcing [`GR_KEPT_PREFIX`] and [`GR_DROPPED_PREFIX`] with Graceful
+/// Restart enabled and a Restart Time too long to expire during a test.
+fn write_frr_config_gr_restart(pathvectord_ip: &str, preserve_forwarding: bool) -> NamedTempFile {
+    let preserve = if preserve_forwarding {
+        " bgp graceful-restart preserve-fw-state\n"
+    } else {
+        ""
+    };
+    let mut f = NamedTempFile::new().expect("create temp frr GR restart config");
+    write!(
+        f,
+        "
+frr defaults traditional
+
+router bgp 65001
+ bgp router-id 1.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ bgp graceful-restart restart-time 120
+{preserve} neighbor {pathvectord_ip} remote-as 65002
+ neighbor {pathvectord_ip} passive
+ neighbor {pathvectord_ip} graceful-restart
+ neighbor {pathvectord_ip} timers 3 9
+ !
+ address-family ipv4 unicast
+  neighbor {pathvectord_ip} activate
+  neighbor {pathvectord_ip} next-hop-self
+  network {GR_KEPT_PREFIX}
+  network {GR_DROPPED_PREFIX}
+ exit-address-family
+exit
+"
+    )
+    .expect("write frr GR restart config");
+    f
 }
 
 #[cfg(test)]
