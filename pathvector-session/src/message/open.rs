@@ -4,6 +4,7 @@ use pathvector_types::{Afi, AfiSafi, Role, Safi};
 
 use super::error::CodecError;
 use super::header::{MessageType, encode_header};
+use super::size::EncodeError;
 use super::{Cursor, Writer};
 
 /// The BGP version advertised in OPEN messages. Must be 4.
@@ -54,6 +55,32 @@ impl OpenMessage {
             bgp_id,
             capabilities,
         })
+    }
+
+    /// Whether every one-octet length in the encoding can state what it
+    /// covers. [`Self::encode`] truncates them otherwise.
+    pub(super) fn check_lengths(&self) -> Result<(), EncodeError> {
+        let mut capabilities = 0;
+        for cap in &self.capabilities {
+            let length = encode_capability_value(cap).len();
+            if length > usize::from(u8::MAX) {
+                return Err(EncodeError::CapabilityTooLong {
+                    code: cap.code(),
+                    length,
+                });
+            }
+            capabilities += 2 + length;
+        }
+        // One Capabilities parameter holds them all: type, length, then these.
+        let length = if capabilities == 0 {
+            0
+        } else {
+            2 + capabilities
+        };
+        if length > usize::from(u8::MAX) {
+            return Err(EncodeError::OptionalParametersTooLong { length });
+        }
+        Ok(())
     }
 
     pub(super) fn encode(&self) -> Vec<u8> {
@@ -285,8 +312,9 @@ pub enum Capability {
 
     /// Extended Message support (RFC 8654, code 6).
     ///
-    /// When both peers advertise this, UPDATE (and other) messages may be up
-    /// to 65535 bytes instead of the default 4096-byte limit.
+    /// States that the sender can receive messages of up to 65535 bytes, other
+    /// than OPEN and KEEPALIVE. Each direction follows its receiver's
+    /// advertisement ([`MessageSizeLimit`](super::MessageSizeLimit)).
     ExtendedMessage,
 
     /// Any capability code not recognised above. The raw value bytes are

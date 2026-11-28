@@ -9,8 +9,11 @@ mod header;
 mod notification;
 mod open;
 #[cfg(test)]
+mod outbound_bounds_tests;
+#[cfg(test)]
 mod prop_tests;
 mod route_refresh;
+mod size;
 mod update;
 
 pub use asn_width::AsnWidth;
@@ -23,6 +26,7 @@ pub use notification::{
 pub(crate) use open::encode_capability_value;
 pub use open::{Capability, GracefulRestartFamily, OpenMessage};
 pub use route_refresh::{RouteRefreshMessage, RouteRefreshSubtype};
+pub use size::{EncodeError, MessageSizeLimit};
 pub use update::{
     AttributeDecodeError, AttributeErrorPolicy, MpReachNlri, MpUnreachNlri, PathAttribute, Prefix,
     UpdateMessage, encode_attributes, nlri_encoded_len, nlri_v6_encoded_len,
@@ -324,6 +328,10 @@ impl BgpMessage {
     /// State Machine Error NOTIFICATION identifying the unexpected message.
     #[must_use]
     pub fn type_code(&self) -> u8 {
+        self.message_type().as_u8()
+    }
+
+    fn message_type(&self) -> MsgType {
         match self {
             Self::Open(_) => MsgType::Open,
             Self::Update(_) | Self::MalformedUpdate(_) => MsgType::Update,
@@ -331,7 +339,6 @@ impl BgpMessage {
             Self::Keepalive => MsgType::Keepalive,
             Self::RouteRefresh(_) => MsgType::RouteRefresh,
         }
-        .as_u8()
     }
 
     /// Encode this message to wire format, including the 19-byte header,
@@ -355,6 +362,13 @@ impl BgpMessage {
     /// caller has not already attached them). For [`AsnWidth::Four`],
     /// `AS4_PATH` / `AS4_AGGREGATOR` are omitted (§4.1: "MUST NOT be
     /// carried in an UPDATE message between NEW BGP speakers").
+    ///
+    /// No length is checked: a message too large to represent comes out
+    /// corrupt. Use [`Self::encode_within`] for bytes that go on the wire.
+    ///
+    /// # Panics
+    ///
+    /// On [`Self::MalformedUpdate`], which only the decoder produces.
     #[must_use]
     pub fn encode_with(&self, asn_width: AsnWidth) -> Vec<u8> {
         match self {
@@ -371,6 +385,45 @@ impl BgpMessage {
                 unreachable!("MalformedUpdate is a decode-only variant and is never sent")
             }
         }
+    }
+
+    /// Encode as [`Self::encode_with`] does, for a peer that accepts messages
+    /// up to `limit`, never producing one that it may not be sent.
+    ///
+    /// A NOTIFICATION that is too long has its data cut to fit instead of
+    /// being refused: it must still be sent (RFC 8654 §5).
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError`] if the message cannot be represented within `limit`.
+    pub fn encode_within(
+        &self,
+        asn_width: AsnWidth,
+        limit: MessageSizeLimit,
+    ) -> Result<Vec<u8>, EncodeError> {
+        match self {
+            Self::MalformedUpdate(_) => return Err(EncodeError::NotSendable),
+            Self::Open(open) => open.check_lengths()?,
+            Self::Update(_) | Self::Notification(_) | Self::Keepalive | Self::RouteRefresh(_) => {}
+        }
+        // Every two-octet length field is covered by the check on the whole
+        // message: a section that would overflow one makes the message longer
+        // than any limit.
+        let mut bytes = self.encode_with(asn_width);
+        let message_type = self.message_type();
+        let max = limit.for_message(message_type);
+        if bytes.len() > max {
+            if message_type != MsgType::Notification {
+                return Err(EncodeError::MessageTooLong {
+                    message_type,
+                    length: bytes.len(),
+                    limit: max,
+                });
+            }
+            bytes.truncate(max);
+            header::set_length(&mut bytes);
+        }
+        Ok(bytes)
     }
 }
 
