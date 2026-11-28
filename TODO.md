@@ -2508,16 +2508,7 @@ generation-counter or stale-epoch approach — routes are considered stale if th
 current GR epoch for that peer, computed lazily at best-path selection time rather than eagerly
 on disconnect — and chunk the re-import so the lock is released between batches.
 
-**2. EOR-prune e2e test timing margin**
-
-`gr_phase2_eor_prunes_stale_routes_not_refreshed_by_peer` uses a 15 s
-`wait_for_established` timeout with a 2 s `connect_retry_time`. On a fast machine
-this is comfortable (first retry fires ≤2 s after reconnect, BGP exchange adds
-~1 s), but on a loaded CI runner the margin is tighter than ideal. If this test
-shows intermittent failures in CI, increase `connect_retry_time` to 3 s and the
-timeout to 20 s.
-
-**3. `PeerConfig` struct literal proliferation**
+**2. `PeerConfig` struct literal proliferation**
 
 Adding `connect_retry_time: Option<u16>` required inserting `connect_retry_time: None`
 into 30+ test struct literals via sed. Every future optional field on `PeerConfig`
@@ -2526,7 +2517,7 @@ helper (in `daemon.rs` test module) that fills sensible defaults, so call sites
 only specify the fields under test. `Ipv4Addr` not implementing `Default` blocks
 a derive — the helper is the right answer.
 
-**4. GR deadline timer re-polls on every event loop iteration**
+**3. GR deadline timer re-polls on every event loop iteration**
 
 The `tokio::select!` branch for deadline expiry calls
 `state.gr_deadlines.values().copied().min()` on every poll. When the map is empty
@@ -2535,7 +2526,7 @@ number of simultaneous GR windows (unlikely in production) this becomes a tighte
 loop than necessary. If needed, cache the next deadline as `Option<Instant>` on
 `DaemonState` and invalidate it only on GR window insert/remove.
 
-**5. RFC 4724 §3 SHOULD: suppress GR capability when peer restart_time = 0**
+**4. RFC 4724 §3 SHOULD: suppress GR capability when peer restart_time = 0**
 
 When the peer's OPEN carries a GracefulRestart capability with `restart_time = 0`,
 pathvectord currently logs a warning but still advertises its own GR capability.

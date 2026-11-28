@@ -592,6 +592,16 @@ section prohibits. They now set the bit.
 Found alongside, open (see `TODO.md`): the F bit this speaker sends is set after a restart unless
 `restarting = true` is configured (RFC 4724 §4.1).
 
+**e2e, added 2026-11-28.** The one e2e test of the End-of-RIB sweep,
+`gr_phase2_eor_prunes_stale_routes_not_refreshed_by_peer`, never lost its session: a Docker
+network disconnect sends nothing on TCP, and the test finished before the Hold Timer. The daemon
+logged one "session established", the withdrawn route left by an ordinary UPDATE, and the test
+still passed with the sweep removed from the daemon. It had been cited above as evidence. It now
+restarts a real FRR, and `graceful_restart_reconnect.rs` covers each removal condition. Both
+require the loss and the second establishment to be seen, and were checked against daemons with
+no removal on a clear F bit, no End-of-RIB sweep, and removal despite a set F bit. The F bit
+GoBGP, FRR and BIRD send is tabulated in `pathvectord/RFC.md`.
+
 ---
 
 ## RFC 7999 — BLACKHOLE Community (audited 2026-11-24, issues #81/#82)
