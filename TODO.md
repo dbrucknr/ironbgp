@@ -2460,14 +2460,14 @@ If we do coerce: the fix is a small fallback in `parse_nlri` / `parse_nlri_v6` i
 `pathvectord/src/grpc.rs` — try CIDR parse first, fall back to bare `IpAddr` + `/32` or
 `/128`. The proto field comment and client docs would need to reflect the relaxed rule.
 
-### Maximum-prefix limit: withdrawals in the exceeding UPDATE are lost (2026-11-28)
+### FIB writer: an unwritten null route can leave the unicast route behind (2026-11-28)
 
-`DaemonState::apply_update` (`pathvectord/src/daemon/route.rs`) returns the Cease before
-`program_fib_*` and `propagate_to_all_peers*`. Teardown withdraws only what is still in the
-Loc-RIB, so a prefix that the exceeding UPDATE also *withdrew* stays in the FIB and in other
-peers' Adj-RIB-Out (and, read from code, a withdrawn blackhole's null route stays in the
-kernel). Reproduced for IPv4 with a temporary test: limit 2, one route advertised, then one
-UPDATE withdrawing it and announcing three more. Found while fixing issue #171.
+`FibManager` (`pathvectord/src/fib.rs`) keeps one pending call per prefix. A prefix with a
+unicast route in the kernel that is turned into a blackhole and released again before the writer
+runs leaves only `WithdrawBlackhole` pending. That delete matches `RTN_BLACKHOLE` only, so the
+unicast route stays although the Loc-RIB no longer has it. Read from code, not reproduced. Within
+a single batch the maximum-prefix teardown avoids it (`daemon/connection_routes.rs`,
+`net_effects`); across separate UPDATEs or a session loss it remains.
 
 ### Graceful Restart — session loss and re-establishment (2026-11-27, issues #203/#181)
 

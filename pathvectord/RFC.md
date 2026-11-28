@@ -616,7 +616,8 @@ to the `pathvector-session` transport layer via `SessionHandle`.
 ## RFC 4486 §4 — Maximum Number of Prefixes (Daemon Integration)
 
 **Owns:** Per-AFI Adj-RIB-In size checking after each UPDATE; sending
-`CEASE/MaximumNumberOfPrefixesReached`; keeping the session down afterwards, or starting it
+`CEASE/MaximumNumberOfPrefixesReached`; deleting the connection's routes with it; keeping the
+session down afterwards, or starting it
 again after `max_prefixes_restart` seconds. RFC 4271 §6.7 and RFC 4486 §4 require only the
 Cease: whether and when to start again is local policy (RFC 4271 §8.1.1
 `AllowAutomaticStart`, `IdleHoldTimer`).  
@@ -643,7 +644,9 @@ wire encoding live in `pathvector-session`.
 | Ignore UPDATEs from a session refused during idle-hold, or otherwise unregistered (RFC 4271 §9) | `src/daemon/route.rs` | ✅ | `update_behind_rejected_established_is_ignored`, `coalesced_update_behind_rejected_established_is_ignored`, `update_from_rejected_session_does_not_rearm_idle_hold`, `update_from_unregistered_session_is_ignored` |
 | After the CEASE is decided, later UPDATEs from that session change no table or timer and draw no second NOTIFICATION (RFC 4271 §6.7, §8.2.2), until its `Terminated` (issue #171) | `src/daemon/closing.rs`, `src/daemon/route.rs` | ✅ | `updates_queued_behind_the_cease_change_nothing`, `a_second_over_limit_update_keeps_the_deadline_and_sends_no_cease`, `event_loop_refuses_updates_queued_behind_the_cease`, `a_new_session_is_unaffected`; `prop_nothing_changes_after_the_cease` (property) |
 | The same for the daemon's other teardowns: an UPDATE-error reset (§8.2.2 Event 28), a stalled peer's `AutomaticStop` once issued (Event 8) and `RemovePeer` (Event 2) | `src/daemon/closing.rs`, `src/daemon/route.rs` | ✅ | `updates_queued_behind_an_update_error_reset_change_nothing`, `updates_queued_behind_a_stalled_peers_reset_change_nothing`, `event_loop_refuses_updates_queued_behind_a_stalled_peers_reset`, `updates_from_a_peer_being_removed_change_nothing` |
-| Withdrawals carried by the UPDATE that exceeds the limit reach the FIB and other peers (RFC 4271 §8.2.2 "deletes all routes associated with this connection") | `src/daemon/route.rs` | ❌ | Open, `TODO.md` |
+| With the CEASE, every route of the connection is deleted, both families whichever limit tripped (RFC 4271 §8.2.2 `AutomaticStop`, "deletes all routes associated with this connection"), without waiting for `Terminated` | `src/daemon/connection_routes.rs`, `src/daemon/route.rs` | ✅ | `the_exceeding_update_is_never_put_into_service`, `exceeding_one_family_deletes_the_other_too`, `an_unclean_loss_after_the_cease_retains_nothing` |
+| Withdrawals and replacements carried by the UPDATE that exceeds the limit reach the FIB, the null routes and other peers | `src/daemon/connection_routes.rs` | ✅ | `a_withdrawal_in_the_exceeding_update_reaches_the_fib_and_peers`, `a_blackhole_withdrawn_by_the_exceeding_update_loses_its_null_route`, `a_route_turned_into_a_blackhole_by_the_exceeding_update_leaves_the_fib`, `another_peers_route_takes_over_from_what_the_exceeding_update_removes`; `prop_the_exceeding_update_leaves_nothing_behind` (property) |
+| What the exceeding UPDATE announces is never installed in the FIB or advertised (it is deleted with the connection's other routes) | `src/daemon/connection_routes.rs` | ✅ | `the_exceeding_update_is_never_put_into_service`, `a_blackhole_turned_into_a_route_by_the_exceeding_update_is_not_installed`, `best_changes_collapse_to_what_the_loc_rib_ended_with`, `only_a_null_route_that_ends_up_changed_is_reported` |
 | Clear idle-hold deadline when timer expires (event loop) | `src/daemon/event_loop/timers.rs` | ✅ | `event_loop_idle_hold_timer_clears_expired_deadline` |
 | `add_peer` populates `peer_max_prefixes_v4/v6` + `peer_max_prefixes_restart` | `src/daemon/peer.rs` | ✅ | `add_peer_populates_max_prefix_maps` |
 | `remove_peer` clears all max-prefix maps | `src/daemon/peer.rs` | ✅ | `remove_peer_clears_max_prefix_maps` |

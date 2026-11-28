@@ -1133,5 +1133,28 @@ has acted on it. Then wrote tests and ran them against the old code.
 |---|---|---|
 | UPDATEs queued behind the one that exceeded the limit still changed Adj-RIB-In, Loc-RIB, FIB, null routes and other peers' Adj-RIB-Out, drew a second Cease and moved the restart deadline | Confirmed gap (reproduced) | Fixed: `daemon/closing.rs` |
 | The same after an UPDATE-error reset, an outbound-overflow `AutomaticStop` and `RemovePeer` | Confirmed gap (reproduced) | Fixed, same mechanism |
-| The UPDATE that exceeds the limit returns before the FIB is programmed or anything is propagated. Routes it also withdraws have left the Loc-RIB by teardown, so the FIB, the kernel null routes and other peers keep them | Confirmed gap (IPv4 FIB and Adj-RIB-Out reproduced with a temporary test; null routes read from code) | Open, `TODO.md` |
+| The UPDATE that exceeds the limit returns before the FIB is programmed or anything is propagated. Routes it also withdraws have left the Loc-RIB by teardown, so the FIB, the kernel null routes and other peers keep them | Confirmed gap (IPv4 FIB and Adj-RIB-Out reproduced with a temporary test; null routes read from code) | Fixed, below |
+
+---
+
+## The UPDATE that exceeds the prefix limit (RFC 4271 §6.7/§8.2.2, RFC 4486 §4) (2026-11-28)
+
+**Method:** re-read RFC 4271 §6.7, §8.2.2 (Established state) and §9, and RFC
+4486 §4. Then wrote tests for both families and ran them against the old code,
+with a test FIB that models the kernel's delete-by-route-type and the FIB
+writer's one pending call per prefix.
+
+§6.7 and RFC 4486 §4 require the Cease and say nothing about routes. §8.2.2
+does: the section names the prefix limit as a reason for `AutomaticStop`, whose
+steps include "deletes all routes associated with this connection". An UPDATE
+is "processed" only on Event 27, which keeps the connection Established. So the
+over-limit UPDATE's announcements are deleted with everything else; they are
+not advertised first and withdrawn afterwards.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| A prefix the exceeding UPDATE withdraws stayed in the FIB and in other peers' Adj-RIB-Out; a withdrawn blackhole's null route stayed programmed (IPv4 and IPv6) | Confirmed gap (reproduced) | Fixed: `daemon/connection_routes.rs` |
+| The same for a route it replaces: turned into a blackhole request, turned from one into unicast, or worsened so that another peer's route takes over | Confirmed gap (reproduced) | Fixed, same mechanism |
+| The connection's routes stayed in the tables until `Terminated`. A `Terminated` for an unclean loss, arriving after the Cease was decided, entered Graceful Restart helper mode and retained them | Confirmed gap (reproduced at the daemon, by passing `Unclean` after the Cease; the transport race itself was not) | Fixed: they are deleted with the Cease |
+| The FIB writer keeps one pending call per prefix, so a null-route withdrawal replaces a null-route install the writer has not yet made, and the unicast route that install was to replace stays in the kernel | Needs investigation (read from code, not tested) | Open, `TODO.md` |
 
