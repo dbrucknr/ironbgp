@@ -274,6 +274,9 @@ pub struct Fsm {
     negotiated_hold_time: u16,
     /// Whether the `SendHoldTimer` was started and not yet stopped.
     send_hold_running: bool,
+    /// The capabilities in the latest OPEN. `config.capabilities` may already
+    /// hold the set for the next one.
+    advertised: Vec<Capability>,
 }
 
 impl Fsm {
@@ -286,6 +289,7 @@ impl Fsm {
             peer_open: None,
             negotiated_hold_time: 0,
             send_hold_running: false,
+            advertised: Vec::new(),
         }
     }
 
@@ -303,6 +307,12 @@ impl Fsm {
     /// Replace the local capability set for the next OPEN.
     pub(crate) fn set_capabilities(&mut self, caps: Vec<crate::message::Capability>) {
         self.config.capabilities = caps;
+    }
+
+    /// The capabilities in the latest OPEN, which are what this connection
+    /// has negotiated with. Empty before an OPEN has been built.
+    pub(crate) fn advertised_capabilities(&self) -> &[Capability] {
+        &self.advertised
     }
 
     /// Current local capability set (for tests and diagnostics).
@@ -757,7 +767,7 @@ impl Fsm {
                     .peer_open
                     .as_ref()
                     .is_some_and(|o| o.capabilities.contains(&Capability::RouteRefresh))
-                    && self.config.capabilities.contains(&Capability::RouteRefresh);
+                    && self.advertised.contains(&Capability::RouteRefresh);
                 if negotiated {
                     vec![]
                 } else {
@@ -870,6 +880,7 @@ impl Fsm {
             }
         };
         let open = self.make_open(public_as);
+        self.advertised.clone_from(&open.capabilities);
         self.state = State::OpenSent;
         vec![
             FsmOutput::StopConnectRetryTimer,
@@ -1074,9 +1085,13 @@ fn encode_unsupported_capabilities(caps: &[&Capability]) -> Vec<u8> {
     let mut data = Vec::new();
     for cap in caps {
         let value = encode_capability_value(cap);
+        // A value its length octet cannot state is left out: a wrapped length
+        // would garble every capability after it.
+        let Ok(length) = u8::try_from(value.len()) else {
+            continue;
+        };
         data.push(cap.code());
-        #[allow(clippy::cast_possible_truncation)]
-        data.push(value.len() as u8);
+        data.push(length);
         data.extend(value);
     }
     data
@@ -3139,5 +3154,15 @@ mod tests {
             out.contains(&FsmOutput::InitiateTcpConnect),
             "must re-initiate TCP connect on timer expiry"
         );
+    }
+
+    #[test]
+    fn unencodable_capability_is_left_out_of_notification_data() {
+        let oversized = Capability::Unknown {
+            code: 200,
+            value: vec![0; 256],
+        };
+        let data = encode_unsupported_capabilities(&[&oversized, &Capability::RouteRefresh]);
+        assert_eq!(data, [2, 0]);
     }
 }

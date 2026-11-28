@@ -41,8 +41,8 @@ use crate::framing::FramingError;
 use crate::fsm::{Fsm, FsmConfig, FsmInput, FsmOutput, SessionInfo, UpdateRecovery};
 pub use crate::fsm::{InvalidSendHoldTime, SendHoldTime};
 use crate::message::{
-    AsnWidth, BgpMessage, Capability, CeaseError, CodecError, MsgHeaderError, NotificationError,
-    NotificationMessage, OpenMessage, OpenMsgError, UpdateMessage,
+    AsnWidth, BgpMessage, Capability, CeaseError, CodecError, MessageSizeLimit, MsgHeaderError,
+    NotificationError, NotificationMessage, OpenMessage, OpenMsgError, UpdateMessage,
 };
 
 pub use link::{BgpReader, BgpTransport, BgpWriter, MessagesWritten};
@@ -924,7 +924,11 @@ impl<T: BgpTransport> Session<T> {
         let Some(link) = &mut self.link else {
             return true;
         };
-        if link.out.queue(msg).is_err() || matches!(link.out.try_flush(), Some(Err(_))) {
+        let queued = link.out.queue(msg);
+        if let Err(e) = &queued {
+            tracing::error!(peer = %self.config.peer_addr, error = %e, "could not queue a message");
+        }
+        if queued.is_err() || matches!(link.out.try_flush(), Some(Err(_))) {
             self.drop_connection();
             return false;
         }
@@ -950,9 +954,19 @@ impl<T: BgpTransport> Session<T> {
         let mut queued = 0;
         let mut next = first.or_else(|| self.update_rx.try_recv().ok());
         while let Some(update) = next {
-            let Ok(bytes) = link.out.queue(BgpMessage::Update(update)) else {
-                self.drop_connection();
-                return Some(FsmInput::TcpFailed);
+            let bytes = match link.out.queue(BgpMessage::Update(update)) {
+                Ok(bytes) => bytes,
+                // Dropping only this UPDATE would leave the peer's view wrong
+                // for as long as the session lasted.
+                Err(e) => {
+                    tracing::error!(
+                        peer = %self.config.peer_addr,
+                        error = %e,
+                        "could not queue an UPDATE"
+                    );
+                    self.drop_connection();
+                    return Some(FsmInput::TcpFailed);
+                }
             };
             queued += bytes;
             next = if self.write_batch.has_room(queued) {
@@ -1612,23 +1626,23 @@ impl<T: BgpTransport> Session<T> {
                     self.deadlines.cancel(Timer::ConnectRetry);
                 }
                 FsmOutput::SessionEstablished(mut info) => {
-                    // RFC 8654: raise the codec limit if both sides negotiated
-                    // Extended Message capability.
-                    let extended = info
-                        .peer_capabilities
-                        .contains(&Capability::ExtendedMessage)
-                        && self
-                            .config
-                            .capabilities
-                            .contains(&Capability::ExtendedMessage);
+                    // What the OPEN on this connection said, which is not
+                    // what the session was configured with if it has been
+                    // replaced since (`SetCapabilities`).
+                    let advertised = self.fsm.advertised_capabilities();
+                    // RFC 8654 §3, §4: advertising Extended Message states
+                    // what the advertiser can receive, so each direction
+                    // follows the receiver's advertisement alone.
+                    let receive_limit = MessageSizeLimit::advertised_by(advertised);
+                    let send_limit = MessageSizeLimit::advertised_by(&info.peer_capabilities);
                     // RFC 6793 §4: the AS-number width of AS_PATH / AGGREGATOR
                     // is a bilateral decision — advertised to *and* received
                     // from the peer. Decided here, once; the codec only
                     // ever receives the result.
-                    let asn_width =
-                        AsnWidth::negotiate(&self.config.capabilities, &info.peer_capabilities);
+                    let asn_width = AsnWidth::negotiate(advertised, &info.peer_capabilities);
                     if let Some(link) = &mut self.link {
-                        link.reader.set_extended_message(extended);
+                        link.reader.set_receive_limit(receive_limit);
+                        link.out.set_send_limit(send_limit);
                         link.reader.set_asn_width(asn_width);
                         link.out.set_asn_width(asn_width);
                     }
@@ -3218,53 +3232,6 @@ mod tests {
         assert!(
             result.is_err(),
             "session should not emit events while retrying without a transport"
-        );
-    }
-
-    /// When the peer OPEN advertises `ExtendedMessage` but the local config does
-    /// not include it, `extended` evaluates to `false` via short-circuit on the
-    /// second operand (lines 496-499), and `set_extended_message(false)` is
-    /// called on the transport.
-    #[tokio::test]
-    async fn test_extended_message_not_negotiated_when_local_lacks_capability() {
-        let (mock, mut peer) = MockTransport::pair();
-
-        // Local config has only FourByteAsn — no ExtendedMessage.
-        let config = test_config(); // capabilities: [FourByteAsn(65001)]
-        let mut handle = spawn_with(config, mock);
-        handle.start().await;
-
-        // Peer OPEN includes ExtendedMessage; local does not → extended = false.
-        let open_with_ext = BgpMessage::Open(OpenMessage {
-            version: 4,
-            my_as: 65002,
-            hold_time: 90,
-            bgp_id: Ipv4Addr::new(10, 0, 0, 2),
-            capabilities: vec![Capability::FourByteAsn(65002), Capability::ExtendedMessage],
-        });
-
-        // Drain the outbound OPEN.
-        let _ = tokio::time::timeout(Duration::from_secs(1), peer.send_rx.recv())
-            .await
-            .expect("timed out waiting for OPEN");
-
-        peer.recv_tx.send(Ok(open_with_ext)).unwrap();
-
-        // Drain the KEEPALIVE.
-        let _ = tokio::time::timeout(Duration::from_secs(1), peer.send_rx.recv())
-            .await
-            .expect("timed out waiting for KEEPALIVE");
-
-        peer.recv_tx.send(Ok(BgpMessage::Keepalive)).unwrap();
-
-        // Session reaches Established with extended_message = false.
-        let event = tokio::time::timeout(Duration::from_secs(1), handle.next_event())
-            .await
-            .expect("timed out waiting for Established")
-            .expect("no event");
-        assert!(
-            matches!(event, SessionEvent::Established(_)),
-            "expected Established, got {event:?}"
         );
     }
 

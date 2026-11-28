@@ -14,7 +14,7 @@ use tokio_util::codec::Encoder;
 
 use super::link::MessagesWritten;
 use crate::framing::BgpCodec;
-use crate::message::{AsnWidth, BgpMessage};
+use crate::message::{AsnWidth, BgpMessage, MessageSizeLimit};
 
 /// The write buffer of one byte stream.
 pub(super) struct MessageSink<W> {
@@ -49,6 +49,10 @@ impl<W: AsyncWrite + Unpin + Send> MessageSink<W> {
 
     pub(super) fn set_asn_width(&mut self, width: AsnWidth) {
         self.codec.set_asn_width(width);
+    }
+
+    pub(super) fn set_send_limit(&mut self, limit: MessageSizeLimit) {
+        self.codec.set_send_limit(limit);
     }
 
     /// See [`super::BgpWriter::queue`].
