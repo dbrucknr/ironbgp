@@ -2460,15 +2460,6 @@ If we do coerce: the fix is a small fallback in `parse_nlri` / `parse_nlri_v6` i
 `pathvectord/src/grpc.rs` — try CIDR parse first, fall back to bare `IpAddr` + `/32` or
 `/128`. The proto field comment and client docs would need to reflect the relaxed rule.
 
-### FIB writer: an unwritten null route can leave the unicast route behind (2026-11-28)
-
-`FibManager` (`pathvectord/src/fib.rs`) keeps one pending call per prefix. A prefix with a
-unicast route in the kernel that is turned into a blackhole and released again before the writer
-runs leaves only `WithdrawBlackhole` pending. That delete matches `RTN_BLACKHOLE` only, so the
-unicast route stays although the Loc-RIB no longer has it. Read from code, not reproduced. Within
-a single batch the maximum-prefix teardown avoids it (`daemon/connection_routes.rs`,
-`net_effects`); across separate UPDATEs or a session loss it remains.
-
 ### Graceful Restart — session loss and re-establishment (2026-11-27, issues #203/#181)
 
 - *Send Hard Reset (RFC 8538 §3.1, §5.1).* Operator stop, peer removal and the maximum-prefix
