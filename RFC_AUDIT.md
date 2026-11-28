@@ -1158,7 +1158,7 @@ whether they are ever delivered while the session is busy.
 
 ---
 
-## RFC 4724 §4.1 — the Forwarding State bit we send (2026-11-28, found during issue #215)
+## RFC 4724 §4.1 — the Forwarding State bit we send (2026-11-28, issue #221)
 
 **Method:** fetched RFC 4724 and RFC 8538 and read RFC 4724 §3–§4.2 and RFC 8538 §4. RFC 4724 is
 updated by RFC 8538 only, which changes neither §3 nor §4.1. Tests read our OPEN off a real session
@@ -1185,7 +1185,7 @@ The clauses:
 | No configuration forces F | Permitted ("Unless allowed via configuration" is an allowance) | — |
 | No kernel route writer (non-Linux, no privilege): a reconnect still sets F | **Interpretation.** Nothing in the forwarding plane changed between the sessions, and the first OPEN claims nothing | — |
 | §4.1 "MUST retain, if possible, the forwarding state" | Confirmed gap (read from code) | Open, `TODO.md` |
-| R bit is judged when a session is spawned, so a peer first reached after the restart window still gets it | Confirmed gap (read from code) | Open, `TODO.md` |
+| R bit is judged when a session is spawned, so a peer first reached after the restart window still gets it | **Not an RFC gap.** RFC 4724 states no expiry, and §4.1 says the Restarting Speaker MUST set the bit to re-establish the session. Expiring it for sessions spawned later is local policy | Issue #174 covers the comments and rows that attribute the expiry to §3 |
 
 The tests `test_build_local_capabilities_f_bit_true_when_stable` and the earlier audit row it
 supported treated "not configured as restarting" as proof that forwarding state was intact: the

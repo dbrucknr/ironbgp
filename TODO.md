@@ -2482,10 +2482,6 @@ If we do coerce: the fix is a small fallback in `parse_nlri` / `parse_nlri_v6` i
   each peer and peers drop our routes as soon as the new session establishes. Retaining would mean
   keeping those routes, marked stale, until route selection after the restart (§4.1), and only then
   allowing the F bit. `selection_deferral_time` lengthens the peers' gap until this exists.
-- *The R bit outlives the restart window for a peer not yet reached (found while fixing the F bit,
-  read from code).* It is decided when the session is spawned, at startup for static peers. With
-  `restarting = true`, a peer whose first session comes after `graceful_restart_time` still gets
-  R=1 and does not wait for our End-of-RIB.
 - *A family can be kept without being negotiated.* A new OPEN that lists IPv6 in Graceful Restart
   with the F bit set but omits the IPv6 Multiprotocol capability keeps the stale IPv6 routes, and
   no IPv6 End-of-RIB can be expected (read from code). RFC 4724 §4.2 names no such case; the
