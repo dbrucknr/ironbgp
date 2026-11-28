@@ -1118,3 +1118,20 @@ whether they are ever delivered while the session is busy.
 | RFC 9687 §4.3 "Each time the local system sends a BGP message, it restarts the SendHoldTimer": the first implementation restarted it only when the whole write buffer had drained, so a peer taking one message per 100 s from a batch was closed at 480 s. The test then named for the clause used a mock that wrote its whole queue at once. The same rule left a sent KEEPALIVE or ROUTE-REFRESH suppressing the next | Confirmed gap (found in review of PR #161, reproduced) | Fixed before merge: the writer reports each message as its last byte is written |
 | §10 jitter SHOULD on KeepaliveTimer / ConnectRetryTimer | Confirmed gap (read from code) | Open, `TODO.md` |
 | Hold Timer expiry is reported as `Unclean`, so the daemon retains a GR peer's routes without the N bit, although this side sent a NOTIFICATION and RFC 8538 §4 describes retention after Hold Timer expiry for N-bit speakers | Needs investigation (read from code, not tested) | Confirmed and fixed 2026-11-27 (issue #203), below |
+
+---
+
+## A session the daemon is ending (RFC 4271 §6.7/§8.2.2, RFC 4486 §4) (2026-11-28, issue #171)
+
+**Method:** read RFC 4271 §6.7 and §8.2.2 (Established state) and RFC 4486 §4;
+checked RFC 7606, 8538 and 9003 for amendments (none changes the maximum-prefix
+requirement; RFC 8538 §5.1 only suggests a Hard Reset for it). The §6.7 pass
+above checked that the Cease is sent, not what happens before the session task
+has acted on it. Then wrote tests and ran them against the old code.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| UPDATEs queued behind the one that exceeded the limit still changed Adj-RIB-In, Loc-RIB, FIB, null routes and other peers' Adj-RIB-Out, drew a second Cease and moved the restart deadline | Confirmed gap (reproduced) | Fixed: `daemon/closing.rs` |
+| The same after an UPDATE-error reset, an outbound-overflow `AutomaticStop` and `RemovePeer` | Confirmed gap (reproduced) | Fixed, same mechanism |
+| The UPDATE that exceeds the limit returns before the FIB is programmed or anything is propagated. Routes it also withdraws have left the Loc-RIB by teardown, so the FIB, the kernel null routes and other peers keep them | Confirmed gap (IPv4 FIB and Adj-RIB-Out reproduced with a temporary test; null routes read from code) | Open, `TODO.md` |
+
