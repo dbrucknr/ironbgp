@@ -6,9 +6,9 @@ use crate::{
     error::ConvertError,
     proto,
     types::{
-        Aggregator, AsSegment, AsSegmentType, LargeCommunity, Origin, OriginateRouteParams,
-        PeerEvent, PeerEventType, PeerState, PeerType, RoaValidity, Route, RouteEvent,
-        RouteEventType, RpkiStatus, SessionState,
+        AddPeerParams, Aggregator, AsSegment, AsSegmentType, LargeCommunity, Md5Password, Origin,
+        OriginateRouteParams, PeerEvent, PeerEventType, PeerState, PeerType, RoaValidity, Route,
+        RouteEvent, RouteEventType, RpkiStatus, SessionState,
     },
 };
 
@@ -229,6 +229,30 @@ impl TryFrom<proto::PeerState> for PeerState {
 }
 
 // ── OriginateRouteParams → proto ──────────────────────────────────────────────
+
+impl From<AddPeerParams> for proto::AddPeerRequest {
+    fn from(p: AddPeerParams) -> Self {
+        // `None` leaves the field `Unspecified`: the daemon applies RFC 8212.
+        let action = |default: Option<bool>| match default {
+            None => proto::PolicyAction::Unspecified as i32,
+            Some(true) => proto::PolicyAction::Accept as i32,
+            Some(false) => proto::PolicyAction::Reject as i32,
+        };
+        Self {
+            address: p.address.to_string(),
+            remote_as: p.remote_as,
+            port: u32::from(p.port.unwrap_or(0)),
+            import_default: action(p.import_default),
+            export_default: action(p.export_default),
+            // proto3 spells "unset" as "". An `Md5Password` is never empty,
+            // so `Some` can never be read by the daemon as "no MD5".
+            md5_password: p
+                .md5_password
+                .map(Md5Password::into_secret)
+                .unwrap_or_default(),
+        }
+    }
+}
 
 impl From<OriginateRouteParams> for proto::OriginateRouteRequest {
     fn from(p: OriginateRouteParams) -> Self {
@@ -1168,6 +1192,49 @@ mod tests {
             } else {
                 prop_assert!(matches!(result, Err(ConvertError::BadExtendedCommunityLen(_))));
             }
+        }
+    }
+
+    // ── AddPeerParams → proto::AddPeerRequest ─────────────────────────────────
+
+    fn add_peer_request(md5_password: Option<Md5Password>) -> proto::AddPeerRequest {
+        proto::AddPeerRequest::from(AddPeerParams {
+            address: "10.0.0.1".parse().unwrap(),
+            remote_as: 65001,
+            port: Some(1179),
+            import_default: Some(true),
+            export_default: None,
+            md5_password,
+        })
+    }
+
+    #[test]
+    fn add_peer_request_carries_every_field() {
+        let req = add_peer_request(None);
+        assert_eq!(req.address, "10.0.0.1");
+        assert_eq!(req.remote_as, 65001);
+        assert_eq!(req.port, 1179);
+        assert_eq!(req.import_default, proto::PolicyAction::Accept as i32);
+        assert_eq!(req.export_default, proto::PolicyAction::Unspecified as i32);
+        assert_eq!(req.md5_password, "");
+        assert!(format!("{req:?}").contains("md5_password: <unset>"));
+    }
+
+    proptest! {
+        /// The generated request holds the password byte for byte, and its
+        /// `Debug` output is the same for every password.
+        #[test]
+        fn prop_add_peer_request_sends_but_never_prints_the_password(
+            text in "\\PC{1,20}"
+        ) {
+            let req = add_peer_request(Some(Md5Password::new(text.as_str()).unwrap()));
+            prop_assert_eq!(&req.md5_password, &text);
+
+            let reference = add_peer_request(Some("reference".parse().unwrap()));
+            prop_assert_eq!(format!("{req:?}"), format!("{reference:?}"));
+            prop_assert_eq!(format!("{req:#?}"), format!("{reference:#?}"));
+            let shown = format!("{req:?}");
+            prop_assert!(shown.contains("md5_password: <redacted>"));
         }
     }
 
