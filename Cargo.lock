@@ -2301,6 +2301,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures",
+ "pathvector-client",
  "pathvector-credentials",
  "proptest",
  "prost",

@@ -38,6 +38,10 @@ tonic-prost-build = "0.14"
 [dev-dependencies]
 proptest = "1"
 serde_json = "1"
+# Turns on the optional `serde` feature for this crate's own tests. No other
+# workspace member enables it, so without this the serde tests (the TCP MD5
+# password policy among them) would not run in `cargo test --workspace`.
+pathvector-client = { path = ".", features = ["serde"] }
 
 [features]
 serde = ["dep:serde", "pathvector-credentials/serde"]
