@@ -28,9 +28,7 @@
 // "Restart Time" that the peer advertised previously, the Receiving Speaker
 // MUST delete all the stale routes from the peer that it is retaining."
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::Mutex;
 
 use pathvector_session::message::{Capability, GracefulRestartFamily};
 use pathvector_session::message::{
@@ -237,14 +235,12 @@ fn remove_peer_withdraws_v6() {
     let mut events = state.route_tx.subscribe();
     state.pending_removal.insert(IpAddr::V4(PEER_A));
 
-    let refresh = handle_session_terminated(
+    handle_session_terminated(
         &mut state,
         IpAddr::V4(PEER_A),
         TerminationReason::OperatorStop,
-        &Mutex::new(HashMap::new()),
     );
 
-    assert!(refresh.is_none(), "a removed peer gets no new capabilities");
     assert!(withdraws_v6(&sent_to(&mut state, &mut rx, PEER_B)));
     assert_eq!(route_events(&mut events, n6()), withdrawn_event());
 }

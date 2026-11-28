@@ -1,4 +1,5 @@
 // daemon/capabilities.rs — SpawnConfig and BGP capability advertisement.
+use super::gr_local::{ForwardingState, LocalRestartBits, RestartState, SessionHistory};
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
@@ -8,9 +9,9 @@ pub(super) struct SpawnConfig {
     pub(super) hold_time: u16,
     /// RFC 4724: parameters for computing per-session capabilities.
     ///
-    /// Capabilities are rebuilt at each session spawn (rather than once at
-    /// startup) so that the R-bit correctly reflects the elapsed restart window:
-    /// R=1 only while `startup_instant.elapsed() < graceful_restart_time`.
+    /// Capabilities are built at each session spawn (rather than once at
+    /// startup) so that a peer added later gets R=1 only while
+    /// `startup_instant.elapsed() < graceful_restart_time`.
     pub(super) graceful_restart_time: u16,
     /// Whether the operator configured `restarting = true` in `[daemon]`.
     /// The actual R-bit in each OPEN is gated on this AND elapsed time.
@@ -94,12 +95,12 @@ pub(super) fn warn_if_md5_best_effort(enforcement: Md5Enforcement, peers: &[conf
 }
 
 impl SpawnConfig {
-    /// Build the capability list for a session being spawned right now.
+    /// Build the capabilities for a session being spawned right now with a
+    /// peer of the given `history`.
     ///
-    /// The R-bit is set only if the operator configured `restarting = true`
-    /// AND the restart window (`graceful_restart_time` seconds) has not yet
-    /// elapsed since daemon startup.  Once the window expires, R=0 — RFC 4724
-    /// §3 requires the restarting speaker to clear the R-bit after completion.
+    /// Until that peer has had a session with this process, the R bit is set if
+    /// the operator configured `restarting = true` and the restart window
+    /// (`graceful_restart_time` seconds) has not elapsed since daemon startup.
     ///
     /// `role` is per-peer (not part of `SpawnConfig` itself, which is shared
     /// across every session) — pass `peer.role.map(Into::into)` from the
@@ -110,25 +111,61 @@ impl SpawnConfig {
     /// capability for this specific peer — see
     /// [`super::effective_session_as`] (RFC 5065 §4: Confederation
     /// Identifier for `External` peers, Member-AS Number otherwise).
-    pub(super) fn capabilities(&self, role: Option<Role>, advertised_as: u32) -> Vec<Capability> {
+    pub(super) fn capabilities(
+        &self,
+        role: Option<Role>,
+        advertised_as: u32,
+        history: SessionHistory,
+    ) -> SessionCapabilities {
         let in_window = self.configured_restarting
             && self.graceful_restart_time > 0
             && self.startup_instant.elapsed()
                 < std::time::Duration::from_secs(u64::from(self.graceful_restart_time));
-        build_local_capabilities(advertised_as, self.graceful_restart_time, in_window, role)
+        let restart = if in_window {
+            RestartState::Restarted
+        } else {
+            RestartState::NotRestarted
+        };
+        SessionCapabilities::new(
+            advertised_as,
+            self.graceful_restart_time,
+            LocalRestartBits::for_open(history, restart),
+            role,
+        )
     }
 }
 
-/// Returns the capability set advertised in every OPEN message pathvectord sends.
+/// The two capability sets a session is spawned with.
+pub(super) struct SessionCapabilities {
+    /// For [`SessionConfig::capabilities`].
+    pub(super) open: Vec<Capability>,
+    /// For [`SessionHandle::set_reconnect_capabilities`], once the session has
+    /// been Established.
+    pub(super) reconnect: Vec<Capability>,
+}
+
+impl SessionCapabilities {
+    fn new(
+        local_as: u32,
+        graceful_restart_time: u16,
+        bits: LocalRestartBits,
+        role: Option<Role>,
+    ) -> Self {
+        let build = |bits| build_local_capabilities(local_as, graceful_restart_time, bits, role);
+        Self {
+            open: build(bits),
+            reconnect: build(LocalRestartBits::RE_ESTABLISHING),
+        }
+    }
+}
+
+/// Build the capability list advertised in an OPEN message.
 ///
-/// Called from both peer registration paths (static config and runtime AddPeer)
-/// so they always advertise identical capabilities.
-/// Build the capability list advertised in every OPEN message.
+/// Called from both peer registration paths (static config and runtime
+/// `AddPeer`) so they always advertise identical capabilities.
 ///
-/// `restarting` controls the RFC 4724 §3 Restart State (R) bit.  Set it to
-/// `true` during the post-restart window so peers know to preserve their
-/// stale-route timers for us.  After the window elapses (or on normal startup)
-/// pass `false`.
+/// `bits` are the RFC 4724 §3 Restart State and Forwarding State bits; see
+/// [`LocalRestartBits`].
 ///
 /// `role` is this peer's configured RFC 9234 BGP Role, if any. `None` omits
 /// the Role capability — matching the RFC's own non-strict default of not
@@ -136,29 +173,26 @@ impl SpawnConfig {
 pub(super) fn build_local_capabilities(
     local_as: u32,
     graceful_restart_time: u16,
-    restarting: bool,
+    bits: LocalRestartBits,
     role: Option<Role>,
 ) -> Vec<Capability> {
-    // RFC 4724 §3: when restart_time > 0, advertise forwarding-preserved families
-    // so peers hold our routes during our restart window.  When 0, advertise an
-    // empty family list — peers still send EOR markers but withdraw our routes
-    // immediately on session loss.
-    // RFC 4724 §3: Restart State (R) bit (0x08) — set when we are the
-    // restarting speaker within the restart window.
+    // RFC 4724 §3: with restart_time > 0, list the families so peers hold our
+    // routes across a session loss.  With 0, send an empty family list — peers
+    // still send EOR markers but withdraw our routes immediately.
+    // RFC 4724 §3: Restart State (R) bit (0x08).
     // RFC 8538 §2: Notification (N) bit (0x04) — set whenever we advertise
     // a non-zero restart_time, signalling that we support the RFC 8538
     // notification mode (non-HardReset NOTIFICATIONs preserve GR windows).
     let restart_flags: u8 = if graceful_restart_time > 0 {
-        let r_bit: u8 = if restarting { 0x08 } else { 0x00 };
+        let r_bit: u8 = match bits.restart() {
+            RestartState::Restarted => 0x08,
+            RestartState::NotRestarted => 0x00,
+        };
         r_bit | 0x04 // N-bit always set when we participate in GR
     } else {
         0x00
     };
-    // RFC 4724 §3: F-bit (forwarding_preserved) indicates our FIB is intact.
-    // When we are restarting (R=1), run_with() has just deleted stale RTPROT_BGP
-    // routes, so our FIB is NOT intact — F must be false.
-    // When we are stable (R=0), kernel routes survive session loss, so F=true.
-    let forwarding_preserved = !restarting || graceful_restart_time == 0;
+    let forwarding_preserved = bits.forwarding() == ForwardingState::Preserved;
     let gr_families = if graceful_restart_time > 0 {
         vec![
             GracefulRestartFamily {

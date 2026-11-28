@@ -25,6 +25,7 @@ use super::{
     deferral::SelectionDeferral,
     event_loop::{forward_events, run_event_loop},
     fib::withdraw_stale_bgp_routes,
+    gr_local::{LocalRestartBits, SessionHistory},
     peer::{run_bgp_listener, run_command_processor},
     peering::{
         config_peer_type, effective_confederation_member, effective_role, effective_session_as,
@@ -364,30 +365,33 @@ where
     let md5_enforcement = Md5Enforcement::from(cfg.daemon.tcp_md5_enforcement);
     warn_if_md5_best_effort(md5_enforcement, &cfg.peers);
 
-    // Capture startup instant here; used to expire the R-bit window per-session.
-    let startup_instant = std::time::Instant::now();
+    let spawn_config = SpawnConfig {
+        local_as,
+        local_bgp_id,
+        hold_time: cfg.daemon.hold_time,
+        graceful_restart_time: cfg.daemon.graceful_restart_time,
+        configured_restarting: cfg.daemon.restarting,
+        confederation_id: cfg.daemon.confederation_id,
+        startup_instant: std::time::Instant::now(),
+        md5_enforcement,
+    };
 
     for peer in &cfg.peers {
         let confed_member = effective_confederation_member(peer, cfg.daemon.confederation_id);
         let peer_type = config_peer_type(local_as, peer.remote_as, confed_member);
         let public_as = effective_session_as(local_as, cfg.daemon.confederation_id, peer_type);
-        // Recompute capabilities for each session so the R-bit correctly reflects
-        // elapsed time since startup (RFC 4724 §3: R-bit must be cleared after restart).
-        let capabilities = build_local_capabilities(
-            public_as,
-            cfg.daemon.graceful_restart_time,
-            cfg.daemon.restarting
-                && cfg.daemon.graceful_restart_time > 0
-                && startup_instant.elapsed()
-                    < std::time::Duration::from_secs(u64::from(cfg.daemon.graceful_restart_time)),
+        // No peer has had a session with a process that is only now starting.
+        let capabilities = spawn_config.capabilities(
             effective_role(peer, local_as),
+            public_as,
+            SessionHistory::NeverEstablished,
         );
         let session_cfg = SessionConfig {
             local_as,
             public_as,
             local_bgp_id,
             hold_time: peer.hold_time.unwrap_or(cfg.daemon.hold_time),
-            capabilities,
+            capabilities: capabilities.open,
             required_capabilities: vec![],
             peer_as: Some(peer.remote_as),
             confederation_member: confed_member,
@@ -409,6 +413,9 @@ where
         }
 
         let handle = spawn_fn(session_cfg);
+        handle
+            .set_reconnect_capabilities(capabilities.reconnect)
+            .await;
         handle.start().await;
 
         update_senders.insert(peer.address, handle.update_sender());
@@ -429,9 +436,13 @@ where
     // Build a reference capability set for DaemonState.config_capabilities.
     // This is used to check whether we advertise GR (for the "peer doesn't
     // support GR" warning in on_established) — not for per-session OPENs.
-    // The R-bit is not relevant here; we use restarting=false.
-    let config_capabilities =
-        build_local_capabilities(local_as, cfg.daemon.graceful_restart_time, false, None);
+    // The R and F bits are not read from it.
+    let config_capabilities = build_local_capabilities(
+        local_as,
+        cfg.daemon.graceful_restart_time,
+        LocalRestartBits::RE_ESTABLISHING,
+        None,
+    );
     let state = Arc::new(RwLock::new(DaemonState::new(
         local_as,
         local_bgp_id,
