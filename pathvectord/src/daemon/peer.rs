@@ -734,29 +734,14 @@ impl DaemonState {
             return;
         }
 
-        if let Some(ari) = self.adj_ribs_in.get_mut(&peer_ip) {
-            ari.clear();
-        }
-        if let Some(ari) = self.adj_ribs_in_v6.get_mut(&peer_ip) {
-            ari.clear();
-        }
-
         // Snapshot affected IPv4 prefixes before withdrawal so we can propagate
         // the changes to other established peers below.
         let prev_prefixes: Vec<Nlri<Ipv4Addr>> =
             self.rib.loc_rib.best_routes().map(|(n, _)| n).collect();
 
         // The Loc-RIB withdrawals and the peer's blackhole claims leave the
-        // FIB as one batch (RFC 7999 null routes bypass the Loc-RIB, so
-        // `rib_withdraw_peer_*` never reports them).
-        let fx_v4 = RibEffects {
-            best: self.rib_withdraw_peer_v4(&peer_id),
-            blackhole: self.blackholes.v4.release_peer(peer_id),
-        };
-        let fx_v6 = RibEffects {
-            best: self.rib_withdraw_peer_v6(&peer_id),
-            blackhole: self.blackholes.v6.release_peer(peer_id),
-        };
+        // FIB as one batch.
+        let (fx_v4, fx_v6) = self.delete_connection_routes(peer_ip);
         // IPv6 prefixes whose best path this teardown removed or replaced.
         let mut changed_v6 = changed_nlris(&fx_v6.best);
         changed_v6.sort_unstable();

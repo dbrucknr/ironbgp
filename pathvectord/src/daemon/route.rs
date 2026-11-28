@@ -325,9 +325,10 @@ impl DaemonState {
         // Per-AFI max-prefix enforcement (RFC 4486 §4).
         //
         // Checked after handle_update so AdjRibIn reflects the routes just
-        // accepted. Either limit firing causes an immediate CEASE; on_terminated
-        // cleans up RIB state. Checks are independent — IPv4 and IPv6 each have
-        // their own configured limit.
+        // accepted. Either limit firing causes an immediate CEASE and the
+        // deletion of the connection's routes, before any of this UPDATE reaches
+        // the FIB or another peer. Checks are independent — IPv4 and IPv6 each
+        // have their own configured limit.
         let exceed_v4 = self
             .peer_max_prefixes_v4
             .get(&peer_ip)
@@ -376,6 +377,7 @@ impl DaemonState {
                      daemon restarts"
                 );
             }
+            self.delete_over_limit_connection(peer_ip, result.v4, result.v6);
             return Some(NotificationMessage {
                 error: NotificationError::Cease(CeaseError::MaximumNumberOfPrefixesReached),
                 data: vec![],

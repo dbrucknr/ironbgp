@@ -65,6 +65,7 @@ mod bootstrap;
 mod capabilities;
 mod closing;
 mod command;
+mod connection_routes;
 mod deferral;
 mod event_loop;
 mod fib;
@@ -135,6 +136,9 @@ mod gr_consecutive_restart_tests;
 // Issue #171: nothing from a session the daemon is ending changes state.
 #[cfg(test)]
 mod closing_session_tests;
+// A session over its prefix limit leaves nothing behind.
+#[cfg(test)]
+mod max_prefix_teardown_tests;
 // Sessions the daemon resets on its own authority must reconnect.
 #[cfg(test)]
 mod session_restart_tests;
