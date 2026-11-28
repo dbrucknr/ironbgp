@@ -1118,3 +1118,20 @@ whether they are ever delivered while the session is busy.
 | RFC 9687 §4.3 "Each time the local system sends a BGP message, it restarts the SendHoldTimer": the first implementation restarted it only when the whole write buffer had drained, so a peer taking one message per 100 s from a batch was closed at 480 s. The test then named for the clause used a mock that wrote its whole queue at once. The same rule left a sent KEEPALIVE or ROUTE-REFRESH suppressing the next | Confirmed gap (found in review of PR #161, reproduced) | Fixed before merge: the writer reports each message as its last byte is written |
 | §10 jitter SHOULD on KeepaliveTimer / ConnectRetryTimer | Confirmed gap (read from code) | Open, `TODO.md` |
 | Hold Timer expiry is reported as `Unclean`, so the daemon retains a GR peer's routes without the N bit, although this side sent a NOTIFICATION and RFC 8538 §4 describes retention after Hold Timer expiry for N-bit speakers | Needs investigation (read from code, not tested) | Confirmed and fixed 2026-11-27 (issue #203), below |
+
+---
+
+## Outbound message bounds (2026-11-28, issues #96, #97, #222)
+
+**Method:** read RFC 8654 in full, RFC 9072 §2–3 and RFC 7606 §2, §7.6, §7.7,
+then wrote tests for each clause and ran them against the old code.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| RFC 8654 §3/§4: the limit was bilateral. A peer was refused an extended message we had advertised we could receive | Confirmed gap (reproduced) | Fixed: each direction follows its receiver's advertisement |
+| The receive limit and AS number width were derived from the configured capabilities, not the ones in the OPEN | Confirmed gap (reproduced) | Fixed: the FSM keeps what the OPEN said |
+| Nothing bounded what was sent: oversized messages were written, and OPEN lengths wrapped | Confirmed gap (reproduced) | Fixed: `BgpCodec` encodes only what can be sent |
+| RFC 8654 §5: a NOTIFICATION could exceed 4096 octets toward a peer without the capability | Confirmed gap (reproduced) | Fixed: data cut to fit |
+| RFC 8654 §4/§6: OPEN and KEEPALIVE were accepted up to 65535 octets in extended mode. `test_decode_header_length_valid_in_extended_mode` asserted this for a KEEPALIVE header | Confirmed gap (read from code) | Fixed; the test now uses an UPDATE header |
+| RFC 8654 §4: an oversized IPv4 route was sent; for IPv6 it was withheld but stayed in Adj-RIB-Out; neither reached an extended peer unless we had advertised too | Confirmed gap (reproduced) | Fixed |
+| RFC 8654 §4 SHOULD (attribute discard) | Deviation | Not done; see `pathvectord/RFC.md` |

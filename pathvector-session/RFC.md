@@ -397,15 +397,19 @@ The FSM restart behavior is deferred.
 
 ## RFC 8654 — Extended Message Support for BGP
 
-**Owns:** ExtendedMessage capability (code 6); raising the message size limit from 4096 to
-65535 bytes when both peers negotiate the capability.  
+**Owns:** ExtendedMessage capability (code 6); the message size limit of each direction,
+4096 or 65535 bytes.  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc8654
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
 | ExtendedMessage capability (code 6) decoded from OPEN | `src/message/` | ✅ | `test_capability_extended_message_parsed` |
-| Message size limit raised to 65535 when both peers advertise capability | `src/message/` | ✅ | `test_extended_message_limit_applies_when_negotiated`, interop:gobgp |
-| Message size limit stays at 4096 when capability not negotiated | `src/message/` | ✅ | `test_message_limit_4096_without_extended_message_cap` |
+| §3, §4: what is accepted follows this side's own advertisement on this connection, whatever the peer advertised | `src/transport/mod.rs`, `src/fsm/mod.rs` `advertised_capabilities` | ✅ | Fixed 2026-11-28 (issue #96): `what_is_accepted_follows_only_our_own_advertisement`, `capabilities_replaced_after_the_open_do_not_apply_to_this_connection`, `capabilities_replaced_between_connections_apply_to_the_next_one` |
+| §4: "A BGP speaker MAY send BGP Extended Messages to a peer only if the BGP Extended Message Capability was received from that peer" | `src/framing/mod.rs`, `src/message/size.rs` | ✅ | Fixed 2026-11-28 (issues #96, #97): `what_is_sent_follows_only_the_peer_advertisement` |
+| §4, §6: OPEN and KEEPALIVE never exceed 4096 octets, sent or received | `src/message/size.rs`, `src/message/header.rs` | ✅ | `open_and_keepalive_never_use_the_extended_limit`, `an_extended_open_is_refused_on_receipt` |
+| §5: a NOTIFICATION to a speaker that did not advertise the capability "MUST NOT exceed 4,096 octets" (its data is cut) | `src/message/mod.rs` `encode_within` | ✅ | `notification_data_is_cut_to_the_limit`, `an_oversized_notification_is_cut_to_what_the_peer_accepts` |
+| RFC 4271 §4.2, RFC 5492 §4: one-octet OPEN lengths are never wrapped; an unrepresentable OPEN is not sent | `src/message/open.rs` `check_lengths` | ✅ | `open_optional_parameters_must_fit_one_octet`, `capability_value_must_fit_one_octet` |
+| RFC 9072 extended optional parameters length | — | ❌ | Not implemented: sending more than 255 octets is refused, and a received type-255 parameter is Unsupported Optional Parameters (RFC 9072 §3, an "old speaker") |
 
 ---
 

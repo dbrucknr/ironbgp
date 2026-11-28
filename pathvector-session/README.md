@@ -67,7 +67,7 @@ All BGP messages share a **19-byte header**:
 └────────────────┘ └──────────┘
 ```
 
-Total length covers the header and body combined. The minimum valid message is 19 bytes (a KEEPALIVE). The maximum is 4096 bytes, except for UPDATE messages with the Extended Message capability ([RFC 8654](https://www.rfc-editor.org/rfc/rfc8654)) where up to 65535 bytes are allowed.
+Total length covers the header and body combined. The minimum valid message is 19 bytes (a KEEPALIVE). The maximum is 4096 bytes. [RFC 8654](https://www.rfc-editor.org/rfc/rfc8654) raises it to 65535 bytes for every message except OPEN and KEEPALIVE, in the direction of a speaker that advertised the Extended Message capability (see [Message size limits](#message-size-limits)).
 
 ### OPEN (type 1)
 
@@ -159,7 +159,7 @@ Requests the peer to re-advertise all routes for a given AFI/SAFI without tearin
 
 ## Capabilities
 
-Capabilities are advertised in the OPEN message as optional parameters. They allow BGP speakers to negotiate support for protocol extensions before exchanging any routes. A feature is only used if both peers include the corresponding capability in their OPEN.
+Capabilities are advertised in the OPEN message as optional parameters. They allow BGP speakers to negotiate support for protocol extensions before exchanging any routes. Most features are used only if both peers include the corresponding capability in their OPEN; Extended Message is directional (below).
 
 | Capability | Code | RFC | Purpose |
 |---|---|---|---|
@@ -167,7 +167,18 @@ Capabilities are advertised in the OPEN message as optional parameters. They all
 | Route Refresh | 2 | [RFC 2918](https://www.rfc-editor.org/rfc/rfc2918) | On-demand route resynchronisation without session reset |
 | 4-byte ASN | 65 | [RFC 6793](https://www.rfc-editor.org/rfc/rfc6793) | Exchange ASNs greater than 65535 |
 | Graceful Restart | 64 | [RFC 4724](https://www.rfc-editor.org/rfc/rfc4724) | Maintain forwarding state while the control plane restarts |
-| Extended Message | 6 | [RFC 8654](https://www.rfc-editor.org/rfc/rfc8654) | Allow UPDATE messages up to 65535 bytes |
+| Extended Message | 6 | [RFC 8654](https://www.rfc-editor.org/rfc/rfc8654) | The advertiser can receive messages up to 65535 bytes (not OPEN or KEEPALIVE) |
+
+### Message size limits
+
+Advertising Extended Message states what a speaker can *receive*, so the two directions of a session have separate limits (`MessageSizeLimit`), fixed when it establishes:
+
+- **Receive:** from the capabilities in the OPEN this side sent on this connection. A set replaced afterwards (`SetCapabilities`) applies to the next connection.
+- **Send:** from the peer's OPEN, whether or not this side advertised the capability.
+
+`BgpCodec` and `BgpMessage::encode_within` refuse, with an `EncodeError`, to produce anything the limit or the wire format cannot carry: a message over the limit, a capability value over 255 octets, or OPEN optional parameters over 255 octets in total. The extended OPEN encoding of [RFC 9072](https://www.rfc-editor.org/rfc/rfc9072) is not implemented. The one exception is a NOTIFICATION that is too long: its data is cut to fit, because it must still be sent. `encode` and `encode_with` check nothing.
+
+In the session, an UPDATE that cannot be encoded ends the connection, since dropping it alone would leave the peer's view wrong.
 
 ### 4-byte ASN negotiation
 
