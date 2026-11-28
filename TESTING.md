@@ -743,9 +743,13 @@ UAPI exactly.
 
 | Layer | What it checks | Test |
 |---|---|---|
-| Key type | Empty key rejected — Linux reads zero `tcpm_keylen` as delete (`tcp_v4_parse_md5_keys` → `tcp_md5_do_del`) | `empty_key_is_rejected`, `test_md5_password_empty_is_rejected`, `add_peer_rejects_empty_md5_password`, `peer_add_rejects_empty_md5_password` |
+| Key type | Empty key rejected — Linux reads zero `tcpm_keylen` as delete (`tcp_v4_parse_md5_keys` → `tcp_md5_do_del`) | `empty_key_is_rejected`, `test_md5_password_empty_is_rejected`, `boundaries_are_0_1_80_and_81_bytes`, `peer_add_rejects_empty_md5_password` |
 | Key type | Over 80 bytes rejected (`TCP_MD5SIG_MAXKEYLEN`) | `key_longer_than_80_bytes_is_rejected`, `prop_over_80_bytes_is_rejected`, `test_md5_password_over_80_bytes_is_rejected`, `test_add_peer_rejects_md5_password_over_80_bytes` |
 | Key type | 1–80 arbitrary bytes accepted; `Debug` redacts the key | `prop_any_1_to_80_bytes_is_a_key`, `debug_output_redacts_the_key` |
+| Password type | 0, 1, 80 and 81 bytes; multi-byte characters count as bytes; every valid password converts to the same key bytes | `boundaries_are_0_1_80_and_81_bytes`, `multi_byte_characters_count_as_their_utf8_bytes`, `prop_every_md5_password_is_a_key` |
+| Password secrecy | No `Debug` form depends on the password: the type, `AddPeerParams`, and `AddPeerRequest` on both sides (issue #118) | `prop_debug_never_depends_on_the_password`, `prop_debug_output_does_not_depend_on_the_key`, `prop_add_peer_request_sends_but_never_prints_the_password`, `prop_add_peer_request_debug_never_depends_on_the_password` |
+| Password secrecy | No error quotes the password: constructor, serde (TOML and JSON), CLI, gRPC | `error_messages_never_contain_the_rejected_value`, `errors_never_quote_the_input`, `invalid_passwords_are_rejected_without_being_echoed`, `peer_add_over_long_md5_password_is_not_echoed`, `test_add_peer_rejects_md5_password_over_80_bytes` |
+| Password round trip | The server receives it byte for byte; TOML and JSON round trips keep it | `the_server_receives_the_password_unchanged`, `prop_round_trips_through_toml_and_json`, `parameters_round_trip_with_the_password_in_clear_text` |
 | Adapter | `ENOPROTOOPT`/`EOPNOTSUPP` → `Unsupported(Kernel)`, other errnos → `Os` | `enoprotoopt_and_eopnotsupp_mean_unsupported`, `other_errnos_are_os_errors` |
 | Adapter | Non-Linux → `Unsupported(Platform)`; IPv6 → `Unsupported(Ipv6Peer)` | `non_linux_reports_platform_unsupported`, `ipv6_peer_reports_unsupported` |
 | Live kernel (any Linux) | Install/remove either succeed or both report `Unsupported(Kernel)` | `unsupported_kernel_is_never_reported_as_enforced` |
