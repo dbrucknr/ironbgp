@@ -2301,15 +2301,27 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures",
+ "pathvector-credentials",
  "proptest",
  "prost",
  "prost-types",
  "serde",
+ "serde_json",
  "tokio",
  "tokio-stream",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+]
+
+[[package]]
+name = "pathvector-credentials"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]
@@ -2433,6 +2445,7 @@ dependencies = [
  "libc",
  "netlink-packet-core",
  "netlink-packet-route",
+ "pathvector-credentials",
  "proptest",
  "rtnetlink",
  "smallvec",
@@ -2457,6 +2470,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "metrics-util",
  "pathvector-client",
+ "pathvector-credentials",
  "pathvector-policy",
  "pathvector-rib",
  "pathvector-rpki",

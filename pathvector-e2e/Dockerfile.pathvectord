@@ -46,6 +46,7 @@ ARG CARGO_PROFILE=debug
 COPY Cargo.toml Cargo.lock ./
 
 # Copy every workspace member.
+COPY pathvector-credentials/ pathvector-credentials/
 COPY pathvector-types/    pathvector-types/
 COPY pathvector-policy/   pathvector-policy/
 COPY pathvector-rib/      pathvector-rib/
