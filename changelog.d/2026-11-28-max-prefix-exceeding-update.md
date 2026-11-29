@@ -18,5 +18,14 @@ associated with this connection". The daemon now does that as it decides on the 
 The peer's received-prefix count and gauge read 0 from the Cease rather than from the end of the
 session.
 
-Tests: `max_prefix_teardown_tests` (IPv4, IPv6, blackholes, other peers, and
+Because the routes are deleted, the Cease is now sent as an RFC 8538 Hard Reset (Cease subcode 9,
+carrying 6/1) to a peer with which the "N" bit was exchanged. As a plain Cease it would have had
+both speakers retain routes (RFC 8538 §4). The peer's bit now counts even when its Restart Time is
+0. Without the bit the NOTIFICATION is unchanged, and either form keeps the session down in the same
+way. Operator stop and peer removal still send a plain Cease (issue #217).
+
+`pathvector-session` adds `NotificationMessage::into_hard_reset`.
+
+Tests: `max_prefix_hard_reset_tests`, the Hard Reset cases in `session_restart_tests`,
+`max_prefix_teardown_tests` (IPv4, IPv6, blackholes, other peers, and
 `prop_the_exceeding_update_leaves_nothing_behind`), and unit tests in `daemon/connection_routes.rs`.

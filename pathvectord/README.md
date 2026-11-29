@@ -1052,6 +1052,11 @@ the session ended and on the RFC 8538 "N" bit, which pathvectord advertises when
 | Hard Reset sent or received | flushed | flushed |
 | Operator stop, peer removal, maximum prefixes | flushed | flushed |
 
+When both sides set N, only a Hard Reset tells the peer to drop what it learned from us. The
+maximum-prefix Cease is sent as one. An operator stop and a peer removal still send a plain
+Cease, so the peer retains our routes
+([#217](https://github.com/dbrucknr/pathvector/issues/217)).
+
 Without N, a peer lost again before its End-of-RIB also loses the routes it had not
 re-announced since the previous loss.
 
