@@ -1,4 +1,5 @@
 // daemon/gr.rs — Graceful Restart: stale-route marking, repropagation, pruning, deadline handling.
+use super::gr_rules::{GrFamilies, StaleRouteVerdict, StaleRoutes};
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
@@ -20,11 +21,11 @@ pub(crate) struct GracefulRestartState {
     pub(crate) stale_nlri: HashMap<IpAddr, HashSet<Nlri<Ipv4Addr>>>,
     /// IPv6 counterpart of `stale_nlri` — same lifecycle, v6 NLRIs only.
     pub(crate) stale_nlri_v6: HashMap<IpAddr, HashSet<Nlri<Ipv6Addr>>>,
-    /// Per-family GR info from the most-recent peer OPEN.
+    /// The families the most-recent peer OPEN listed for Graceful Restart.
     ///
     /// Retained across termination so `on_terminated` knows which AFI/SAFIs the
     /// peer declared GR support for.  Cleared only on `remove_peer`.
-    pub(crate) peer_families: HashMap<IpAddr, Vec<GracefulRestartFamily>>,
+    pub(crate) peer_families: HashMap<IpAddr, GrFamilies>,
     /// Peers that advertised the RFC 8538 N-bit in their GracefulRestart capability.
     ///
     /// When a peer is in this set AND we advertise a non-zero `graceful_restart_time`
@@ -165,6 +166,56 @@ impl DaemonState {
                 self.emit_route_events_v6(&affected);
             }
         }
+    }
+
+    /// Applies [`stale_routes_on_reestablishment`]'s verdict to the routes
+    /// retained from `peer_ip`: a kept family's routes are recorded to await
+    /// its End-of-RIB, a removed family's leave every table at once.
+    ///
+    /// Everything in the Adj-RIB-In is stale here: no UPDATE has been accepted
+    /// since the session loss marked it. Only the peer's own prefixes are
+    /// visited.
+    ///
+    /// [`stale_routes_on_reestablishment`]: super::gr_rules::stale_routes_on_reestablishment
+    pub(super) fn apply_stale_route_verdict(
+        &mut self,
+        peer_ip: IpAddr,
+        verdict: StaleRouteVerdict,
+    ) {
+        let held_v4 = self.adj_ribs_in.get(&peer_ip).map_or(0, AdjRibIn::len);
+        let held_v6 = self.adj_ribs_in_v6.get(&peer_ip).map_or(0, AdjRibIn::len);
+        match verdict.ipv4_unicast {
+            StaleRoutes::KeepUntilEndOfRib => {
+                if held_v4 > 0 {
+                    let awaited = self.adj_ribs_in[&peer_ip]
+                        .routes()
+                        .map(|(n, _)| *n)
+                        .collect();
+                    self.gr.stale_nlri.insert(peer_ip, awaited);
+                }
+            }
+            StaleRoutes::Remove => self.flush_family_v4(peer_ip),
+        }
+        match verdict.ipv6_unicast {
+            StaleRoutes::KeepUntilEndOfRib => {
+                if held_v6 > 0 {
+                    let awaited = self.adj_ribs_in_v6[&peer_ip]
+                        .routes()
+                        .map(|(n, _)| *n)
+                        .collect();
+                    self.gr.stale_nlri_v6.insert(peer_ip, awaited);
+                }
+            }
+            StaleRoutes::Remove => self.flush_family_v6(peer_ip),
+        }
+        tracing::info!(
+            peer = %peer_ip,
+            held_v4,
+            held_v6,
+            ipv4 = ?verdict.ipv4_unicast,
+            ipv6 = ?verdict.ipv6_unicast,
+            "peer re-established within GR window (RFC 4724 §4.2)"
+        );
     }
 
     /// Propagates the IPv4 best-path changes a peer's own prefixes caused
