@@ -351,11 +351,13 @@ impl DaemonState {
                     *self.peer_max_prefixes_v6.get(&peer_ip).unwrap(),
                 )
             };
+            let hard_reset = self.n_bit_exchanged(peer_ip);
             tracing::warn!(
                 peer = %peer_ip,
                 afi,
                 adj_rib_size = size,
                 limit,
+                hard_reset,
                 "max-prefix limit exceeded ({size} > {limit} {afi}) — \
                  sending CEASE/MaximumNumberOfPrefixesReached (RFC 4486 §4)"
             );
@@ -378,10 +380,7 @@ impl DaemonState {
                 );
             }
             self.delete_over_limit_connection(peer_ip, result.v4, result.v6);
-            return Some(NotificationMessage {
-                error: NotificationError::Cease(CeaseError::MaximumNumberOfPrefixesReached),
-                data: vec![],
-            });
+            return Some(max_prefix_cease(hard_reset));
         }
 
         let notification = result.notification;

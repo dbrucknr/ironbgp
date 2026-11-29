@@ -12,7 +12,8 @@ use tokio::sync::mpsc;
 
 use super::StopSenders;
 use crate::daemon::{
-    DaemonState, capabilities::build_local_capabilities, peering::effective_session_as,
+    DaemonState, capabilities::build_local_capabilities, max_prefix_cease::is_max_prefix_cease,
+    peering::effective_session_as,
 };
 use crate::proto;
 
@@ -178,7 +179,7 @@ pub(super) fn hold_down(subcode: CeaseError) -> SessionCommand {
 /// again itself if `max_prefixes_restart` is set, and otherwise only an
 /// operator does. Any other (an UPDATE error) reconnects by itself.
 pub(super) fn route_reset(notification: NotificationMessage) -> SessionCommand {
-    if notification.error == NotificationError::Cease(CeaseError::MaximumNumberOfPrefixesReached) {
+    if is_max_prefix_cease(&notification) {
         SessionCommand::Notification(notification)
     } else {
         SessionCommand::AutomaticStop(notification)

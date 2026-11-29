@@ -368,13 +368,14 @@ impl DaemonState {
         }
         if let Some(gr) = peer_gr.filter(|gr| gr.restart_time().is_some()) {
             self.gr.peer_families.insert(peer_ip, gr.families());
-            if gr.notification() {
-                self.gr.notification_capable_peers.insert(peer_ip);
-            } else {
-                self.gr.notification_capable_peers.remove(&peer_ip);
-            }
         } else {
             self.gr.peer_families.remove(&peer_ip);
+        }
+        // Whatever the peer's Restart Time: that one is for retaining its
+        // routes. It retains ours by the "N" bit alone (RFC 8538 §4).
+        if peer_gr.is_some_and(PeerGracefulRestart::notification) {
+            self.gr.notification_capable_peers.insert(peer_ip);
+        } else {
             self.gr.notification_capable_peers.remove(&peer_ip);
         }
 
@@ -521,17 +522,7 @@ impl DaemonState {
             .copied()
             .unwrap_or(0);
         let pending = self.pending_removal.contains(&peer_ip);
-        // RFC 8538 §4: both sides must have the N-bit set for notification mode.
-        // We advertise N-bit iff our own GracefulRestart capability has
-        // restart_flags & 0x04 != 0 (set by build_local_capabilities whenever
-        // graceful_restart_time > 0).  This is independent of the peer's time.
-        let we_have_n_bit = self.config_capabilities.iter().any(|c| {
-            matches!(c,
-                Capability::GracefulRestart { restart_flags, restart_time, .. }
-                if *restart_time > 0 && restart_flags & 0x04 != 0)
-        });
-        let n_bit_exchanged =
-            we_have_n_bit && self.gr.notification_capable_peers.contains(&peer_ip);
+        let n_bit_exchanged = self.n_bit_exchanged(peer_ip);
         let notification_gr_eligible = match &reason {
             TerminationReason::Notification(n) | TerminationReason::NotificationSent(n) => {
                 use pathvector_session::message::{CeaseError, NotificationError};

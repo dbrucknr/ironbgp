@@ -26,7 +26,8 @@ pub(crate) struct GracefulRestartState {
     /// Retained across termination so `on_terminated` knows which AFI/SAFIs the
     /// peer declared GR support for.  Cleared only on `remove_peer`.
     pub(crate) peer_families: HashMap<IpAddr, GrFamilies>,
-    /// Peers that advertised the RFC 8538 N-bit in their GracefulRestart capability.
+    /// Peers whose latest OPEN set the RFC 8538 N-bit in its GracefulRestart
+    /// capability, whatever Restart Time it gave.
     ///
     /// When a peer is in this set AND we advertise a non-zero `graceful_restart_time`
     /// (meaning we also have the N-bit set), a received NOTIFICATION other than
@@ -110,6 +111,19 @@ fn still_stale<A: pathvector_types::IpAddress>(adj_rib_in: &AdjRibIn<A>) -> Hash
 }
 
 impl DaemonState {
+    /// RFC 8538 §2: both speakers set the "N" bit for `peer_ip`'s session.
+    ///
+    /// We set it whenever our Graceful Restart time is not zero
+    /// (`build_local_capabilities`).
+    pub(super) fn n_bit_exchanged(&self, peer_ip: IpAddr) -> bool {
+        let we_set_it = self.config_capabilities.iter().any(|c| {
+            matches!(c,
+                Capability::GracefulRestart { restart_flags, restart_time, .. }
+                if *restart_time > 0 && restart_flags & 0x04 != 0)
+        });
+        we_set_it && self.gr.notification_capable_peers.contains(&peer_ip)
+    }
+
     /// Marks `peer_ip`'s retained routes stale and re-imports them through the
     /// same pipeline an arriving UPDATE uses (RFC 4724 §4.2).
     ///
