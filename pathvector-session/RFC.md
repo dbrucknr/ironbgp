@@ -378,6 +378,7 @@ The FSM restart behavior is deferred.
 | Subcode 8: Out of Resources | `src/message/notification.rs` | ✅ | `test_cease_subcodes_all_defined` |
 | Subcode 9: Hard Reset | `src/message/notification.rs` | ✅ | `test_cease_subcodes_all_defined` |
 | Subcode 10: BFD Down | `src/message/notification.rs` | ✅ | `test_cease_subcodes_all_defined` |
+| RFC 8538 §3.1: a Hard Reset's data is the encapsulated ErrCode, Subcode and Data (`NotificationMessage::into_hard_reset`) | `src/message/notification.rs` | ✅ | `hard_reset_encapsulates_the_notification_it_replaces` |
 
 ---
 

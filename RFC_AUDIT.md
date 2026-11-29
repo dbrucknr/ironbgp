@@ -552,7 +552,7 @@ The clauses:
 | Hold Timer expiry, message header errors and FSM errors in Established were reported as `Unclean`, so routes were retained without the N bit | Confirmed gap (reproduced) | Fixed: `TerminationReason::NotificationSent` |
 | The converse: UPDATE-error resets (RFC 7606 session reset) and `AutomaticStop` were reported as `OperatorStop`, so routes were flushed with the N bit. An earlier fix and its tests had chosen this deliberately, from RFC 4271 alone | Confirmed gap (reproduced) | Fixed: same variant |
 | Still-stale routes were never deleted on a consecutive restart | Confirmed gap (reproduced) | Fixed: `delete_still_stale_routes` |
-| Operator stop, peer removal and the maximum-prefix Cease flush but do not send a Hard Reset, although §4 then applies the Receiving Speaker rules to us | Confirmed gap (read from code) | Open, `TODO.md` |
+| Operator stop, peer removal and the maximum-prefix Cease flush but do not send a Hard Reset, although §4 then applies the Receiving Speaker rules to us | Confirmed gap (read from code) | Maximum prefixes fixed 2026-11-28 (pass below); operator stop and peer removal open, [#217](https://github.com/dbrucknr/pathvector/issues/217) |
 | §4.2 re-establishment removal (F bit, family or capability absent) and the §4.1 stale timer | Confirmed gaps | Removal fixed 2026-11-28 (issue #215, pass below); stale timer open, `TODO.md` |
 
 ---
@@ -1205,5 +1205,42 @@ has acted on it. Then wrote tests and ran them against the old code.
 |---|---|---|
 | UPDATEs queued behind the one that exceeded the limit still changed Adj-RIB-In, Loc-RIB, FIB, null routes and other peers' Adj-RIB-Out, drew a second Cease and moved the restart deadline | Confirmed gap (reproduced) | Fixed: `daemon/closing.rs` |
 | The same after an UPDATE-error reset, an outbound-overflow `AutomaticStop` and `RemovePeer` | Confirmed gap (reproduced) | Fixed, same mechanism |
-| The UPDATE that exceeds the limit returns before the FIB is programmed or anything is propagated. Routes it also withdraws have left the Loc-RIB by teardown, so the FIB, the kernel null routes and other peers keep them | Confirmed gap (IPv4 FIB and Adj-RIB-Out reproduced with a temporary test; null routes read from code) | Open, `TODO.md` |
+| The UPDATE that exceeds the limit returns before the FIB is programmed or anything is propagated. Routes it also withdraws have left the Loc-RIB by teardown, so the FIB, the kernel null routes and other peers keep them | Confirmed gap (IPv4 FIB and Adj-RIB-Out reproduced with a temporary test; null routes read from code) | Fixed, below |
 
+---
+
+## The UPDATE that exceeds the prefix limit (RFC 4271 §6.7/§8.2.2, RFC 4486 §4) (2026-11-28)
+
+**Method:** re-read RFC 4271 §6.7, §8.2.2 (Established state) and §9, and RFC
+4486 §4. Then wrote tests for both families and ran them against the old code,
+with a test FIB that models the kernel's delete-by-route-type and the FIB
+writer's one pending call per prefix.
+
+§6.7 and RFC 4486 §4 require the Cease and say nothing about routes. §8.2.2
+does: the section names the prefix limit as a reason for `AutomaticStop`, whose
+steps include "deletes all routes associated with this connection". An UPDATE
+is "processed" only on Event 27, which keeps the connection Established. So the
+over-limit UPDATE's announcements are deleted with everything else; they are
+not advertised first and withdrawn afterwards.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| A prefix the exceeding UPDATE withdraws stayed in the FIB and in other peers' Adj-RIB-Out; a withdrawn blackhole's null route stayed programmed (IPv4 and IPv6) | Confirmed gap (reproduced) | Fixed: `daemon/connection_routes.rs` |
+| The same for a route it replaces: turned into a blackhole request, turned from one into unicast, or worsened so that another peer's route takes over | Confirmed gap (reproduced) | Fixed, same mechanism |
+| The connection's routes stayed in the tables until `Terminated`. A `Terminated` for an unclean loss, arriving after the Cease was decided, entered Graceful Restart helper mode and retained them | Confirmed gap (reproduced at the daemon, by passing `Unclean` after the Cease; the transport race itself was not) | Fixed: they are deleted with the Cease |
+| The FIB writer keeps one pending call per prefix, so a null-route withdrawal replaces a null-route install the writer has not yet made, and the unicast route that install was to replace stays in the kernel | Needs investigation (read from code, not tested) | Open, [#266](https://github.com/dbrucknr/pathvector/issues/266) |
+
+### The Cease itself, with the RFC 8538 "N" bit (2026-11-28, review of pull 264)
+
+**Method:** fetched RFC 8538 and read §2–§5.1. A review found that the pass
+above made the deletion immediate while the NOTIFICATION stayed a plain Cease.
+§4: with the "N" bit, "The BGP speaker generating the BGP NOTIFICATION message
+MUST also follow the rules for the Receiving Speaker", for anything but a Hard
+Reset. §5.1 suggests a Hard Reset for this subcode; §3.1 gives its encoding; §4
+says it SHOULD NOT go to a peer that did not send the bit.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| With the N bit exchanged, the connection's routes were deleted but the Cease was not a Hard Reset, so both speakers owed Graceful Restart retention | Confirmed gap (reproduced) | Fixed: `daemon/max_prefix_cease.rs`; the gap predates pull 264, which flushed at `Terminated` |
+| The stay-down rule recognised the Cease by its subcode alone, so wrapping it would have reconnected the session | Found while fixing (mutation-checked) | `route_reset` recognises both forms |
+| A peer's N bit was forgotten when its Restart Time was 0, although that peer still retains our routes | Confirmed gap (read from code, covered by test) | Fixed: `on_established` records the bit by itself |

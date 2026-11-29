@@ -2460,19 +2460,11 @@ If we do coerce: the fix is a small fallback in `parse_nlri` / `parse_nlri_v6` i
 `pathvectord/src/grpc.rs` — try CIDR parse first, fall back to bare `IpAddr` + `/32` or
 `/128`. The proto field comment and client docs would need to reflect the relaxed rule.
 
-### Maximum-prefix limit: withdrawals in the exceeding UPDATE are lost (2026-11-28)
-
-`DaemonState::apply_update` (`pathvectord/src/daemon/route.rs`) returns the Cease before
-`program_fib_*` and `propagate_to_all_peers*`. Teardown withdraws only what is still in the
-Loc-RIB, so a prefix that the exceeding UPDATE also *withdrew* stays in the FIB and in other
-peers' Adj-RIB-Out (and, read from code, a withdrawn blackhole's null route stays in the
-kernel). Reproduced for IPv4 with a temporary test: limit 2, one route advertised, then one
-UPDATE withdrawing it and announcing three more. Found while fixing issue #171.
-
 ### Graceful Restart — session loss and re-establishment (2026-11-27, issues #203/#181)
 
-- *Send Hard Reset (RFC 8538 §3.1, §5.1).* Operator stop, peer removal and the maximum-prefix
-  Cease flush the peer's routes but send a plain Cease. With the N bit exchanged that NOTIFICATION
+- *Send Hard Reset (RFC 8538 §3.1, §5.1),
+  [#217](https://github.com/dbrucknr/pathvector/issues/217).* Operator stop and peer removal
+  flush the peer's routes but send a plain Cease. With the N bit exchanged that NOTIFICATION
   is "Graceful": the peer retains our routes, and §4 requires us to follow the Receiving Speaker
   rules too. Send Cease / Hard Reset encapsulating the original code (§5.1 suggests it for
   subcodes 1–4; "Administrative Reset" is the operator's choice) when N was exchanged.

@@ -370,13 +370,14 @@ impl DaemonState {
         }
         if let Some(gr) = peer_gr.filter(|gr| gr.restart_time().is_some()) {
             self.gr.peer_families.insert(peer_ip, gr.families());
-            if gr.notification() {
-                self.gr.notification_capable_peers.insert(peer_ip);
-            } else {
-                self.gr.notification_capable_peers.remove(&peer_ip);
-            }
         } else {
             self.gr.peer_families.remove(&peer_ip);
+        }
+        // Whatever the peer's Restart Time: that one is for retaining its
+        // routes. It retains ours by the "N" bit alone (RFC 8538 §4).
+        if peer_gr.is_some_and(PeerGracefulRestart::notification) {
+            self.gr.notification_capable_peers.insert(peer_ip);
+        } else {
             self.gr.notification_capable_peers.remove(&peer_ip);
         }
 
@@ -523,17 +524,7 @@ impl DaemonState {
             .copied()
             .unwrap_or(0);
         let pending = self.pending_removal.contains(&peer_ip);
-        // RFC 8538 §4: both sides must have the N-bit set for notification mode.
-        // We advertise N-bit iff our own GracefulRestart capability has
-        // restart_flags & 0x04 != 0 (set by build_local_capabilities whenever
-        // graceful_restart_time > 0).  This is independent of the peer's time.
-        let we_have_n_bit = self.config_capabilities.iter().any(|c| {
-            matches!(c,
-                Capability::GracefulRestart { restart_flags, restart_time, .. }
-                if *restart_time > 0 && restart_flags & 0x04 != 0)
-        });
-        let n_bit_exchanged =
-            we_have_n_bit && self.gr.notification_capable_peers.contains(&peer_ip);
+        let n_bit_exchanged = self.n_bit_exchanged(peer_ip);
         let notification_gr_eligible = match &reason {
             TerminationReason::Notification(n) | TerminationReason::NotificationSent(n) => {
                 use pathvector_session::message::{CeaseError, NotificationError};
@@ -643,29 +634,14 @@ impl DaemonState {
             return;
         }
 
-        if let Some(ari) = self.adj_ribs_in.get_mut(&peer_ip) {
-            ari.clear();
-        }
-        if let Some(ari) = self.adj_ribs_in_v6.get_mut(&peer_ip) {
-            ari.clear();
-        }
-
         // Snapshot affected IPv4 prefixes before withdrawal so we can propagate
         // the changes to other established peers below.
         let prev_prefixes: Vec<Nlri<Ipv4Addr>> =
             self.rib.loc_rib.best_routes().map(|(n, _)| n).collect();
 
         // The Loc-RIB withdrawals and the peer's blackhole claims leave the
-        // FIB as one batch (RFC 7999 null routes bypass the Loc-RIB, so
-        // `rib_withdraw_peer_*` never reports them).
-        let fx_v4 = RibEffects {
-            best: self.rib_withdraw_peer_v4(&peer_id),
-            blackhole: self.blackholes.v4.release_peer(peer_id),
-        };
-        let fx_v6 = RibEffects {
-            best: self.rib_withdraw_peer_v6(&peer_id),
-            blackhole: self.blackholes.v6.release_peer(peer_id),
-        };
+        // FIB as one batch.
+        let (fx_v4, fx_v6) = self.delete_connection_routes(peer_ip);
         // IPv6 prefixes whose best path this teardown removed or replaced.
         let mut changed_v6 = changed_nlris(&fx_v6.best);
         changed_v6.sort_unstable();
