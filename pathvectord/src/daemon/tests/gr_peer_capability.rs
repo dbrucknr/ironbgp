@@ -4,6 +4,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use pathvector_session::message::{Capability, GracefulRestartFamily};
 use pathvector_types::AfiSafi;
 
+use crate::daemon::gr_rules::PeerGracefulRestart;
+
 fn peer() -> Ipv4Addr {
     Ipv4Addr::new(10, 0, 0, 2)
 }
@@ -25,7 +27,7 @@ fn gr_cap(restart_time: u16) -> Capability {
 /// silently drift from what actually runs. Returns None if absent or
 /// restart_time == 0.
 fn extract_gr_time(caps: &[Capability]) -> Option<u16> {
-    crate::daemon::peer::extract_gr_capability(caps).1
+    PeerGracefulRestart::from_capabilities(caps).and_then(PeerGracefulRestart::restart_time)
 }
 
 /// A peer advertising GracefulRestart with restart_time > 0 must be recorded
