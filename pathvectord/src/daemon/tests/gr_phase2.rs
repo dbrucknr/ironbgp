@@ -102,13 +102,15 @@ fn ipv4_eor() -> UpdateMessage {
     }
 }
 
+/// RFC 4724 §4.2 retains stale routes past re-establishment only for a family
+/// whose F bit is set in the new capability, so these fixtures set it.
 fn gr_cap(restart_time: u16) -> Capability {
     Capability::GracefulRestart {
         restart_flags: 0,
         restart_time,
         families: vec![GracefulRestartFamily {
             afi_safi: AfiSafi::IPV4_UNICAST,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
         }],
     }
 }
@@ -573,7 +575,7 @@ fn gr_caps_v6(restart_time: u16) -> Vec<Capability> {
             restart_time,
             families: vec![GracefulRestartFamily {
                 afi_safi: AfiSafi::IPV6_UNICAST,
-                forwarding_preserved: false,
+                forwarding_preserved: true,
             }],
         },
     ]

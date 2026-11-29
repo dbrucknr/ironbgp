@@ -67,6 +67,11 @@ pub(super) struct PeerConn {
 impl PeerConn {
     /// Completes the OPEN/KEEPALIVE exchange on a connection the session dialled.
     pub(super) async fn handshake(stream: TcpStream) -> Self {
+        Self::handshake_with(stream, vec![Capability::FourByteAsn(PEER_AS)]).await
+    }
+
+    /// As [`handshake`](Self::handshake), advertising `capabilities`.
+    pub(super) async fn handshake_with(stream: TcpStream, capabilities: Vec<Capability>) -> Self {
         let (r, w) = stream.into_split();
         let mut conn = Self {
             reader: FramedRead::new(r, BgpCodec::new()),
@@ -78,7 +83,7 @@ impl PeerConn {
             my_as: u16::try_from(PEER_AS).unwrap(),
             hold_time: 90,
             bgp_id: PEER_ID,
-            capabilities: vec![Capability::FourByteAsn(PEER_AS)],
+            capabilities,
         }))
         .await;
         assert!(matches!(conn.recv().await, BgpMessage::Keepalive));
@@ -94,7 +99,7 @@ impl PeerConn {
             .expect("decode error")
     }
 
-    async fn send(&mut self, msg: BgpMessage) {
+    pub(super) async fn send(&mut self, msg: BgpMessage) {
         self.writer.send(msg).await.expect("send to session");
     }
 
@@ -108,17 +113,20 @@ impl PeerConn {
     }
 }
 
-struct Daemon {
-    listener: TcpListener,
+pub(super) struct Daemon {
+    pub(super) listener: TcpListener,
     peer_cfg: config::PeerConfig,
-    state: Arc<RwLock<DaemonState>>,
+    pub(super) state: Arc<RwLock<DaemonState>>,
     event_tx: mpsc::Sender<(IpAddr, SessionEvent)>,
     incoming: Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
     commands: mpsc::Sender<DaemonCommand>,
 }
 
 impl Daemon {
-    async fn start(max_prefixes_v4: Option<u32>, max_prefixes_restart: Option<u16>) -> Self {
+    pub(super) async fn start(
+        max_prefixes_v4: Option<u32>,
+        max_prefixes_restart: Option<u16>,
+    ) -> Self {
         Self::start_with_retry(max_prefixes_v4, max_prefixes_restart, CONNECT_RETRY).await
     }
 
@@ -267,14 +275,14 @@ impl Daemon {
             .contains_key(&PEER_IP)
     }
 
-    async fn wait_until_registered(&self) {
+    pub(super) async fn wait_until_registered(&self) {
         wait_for("the peer to be registered", async || {
             self.is_registered().await
         })
         .await;
     }
 
-    async fn wait_until_unregistered(&self) {
+    pub(super) async fn wait_until_unregistered(&self) {
         wait_for("the teardown to be processed", async || {
             !self.is_registered().await
         })
@@ -312,7 +320,7 @@ impl Daemon {
     }
 }
 
-async fn wait_for(what: &str, mut done: impl AsyncFnMut() -> bool) {
+pub(super) async fn wait_for(what: &str, mut done: impl AsyncFnMut() -> bool) {
     tokio::time::timeout(TIMEOUT, async {
         while !done().await {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -322,7 +330,7 @@ async fn wait_for(what: &str, mut done: impl AsyncFnMut() -> bool) {
     .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
-fn announce(prefixes: &[[u8; 4]]) -> BgpMessage {
+pub(super) fn announce(prefixes: &[[u8; 4]]) -> BgpMessage {
     BgpMessage::Update(UpdateMessage {
         withdrawn: vec![],
         attributes: vec![

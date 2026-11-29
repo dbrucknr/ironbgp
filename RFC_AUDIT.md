@@ -492,7 +492,7 @@ handling) genuinely matches the RFC text on a fresh read.
 | On detected TCP termination for a GR-capable peer: retain routes for all previously-negotiated families, mark stale; delete any *already*-stale routes from a prior restart (handles consecutive restarts; RFC 8538 §4.1: only without the N bit) | ~~Confirmed correct~~ **Confirmed gap, fixed 2026-11-27 (issue #181)** | Retention and marking were implemented; deletion never was. The cited test refreshed nothing and asserted the route survived a second loss without the N bit, which the clause prohibits | `daemon::gr_consecutive_restart_tests` |
 | Our own R-bit MUST NOT be set unless we ourselves have restarted | Confirmed correct | Covered by the R-bit lifetime logic already verified under §3/§4.1 | — |
 | If session doesn't re-establish within peer's advertised Restart Time, MUST delete all stale routes from that peer | Confirmed correct | `gr_deadline_expiry_flushes_stale_routes`, e2e `gr_phase2_routes_held_during_restart_window_then_flushed_on_expiry` | Existing test suite |
-| On re-establishment: if F-bit not set for a family, or family absent from the new capability, or GR capability absent entirely ⇒ MUST immediately remove all stale routes for that family | ~~Confirmed correct (cross-referenced)~~ **Confirmed gap, open** (2026-11-27) | `on_established` decides from the families of the *previous* session's capability and never reads the F bit or the new capability. Reproduced with a temporary test: re-establishing without GR left the stale route installed | See `TODO.md` |
+| On re-establishment: if F-bit not set for a family, or family absent from the new capability, or GR capability absent entirely ⇒ MUST immediately remove all stale routes for that family | ~~Confirmed correct (cross-referenced)~~ **Confirmed gap, fixed 2026-11-28 (issue #215)** | `on_established` decided from the families of the *previous* session's capability and never read the F bit or the new capability. See the 2026-11-28 pass below | `daemon::gr_forwarding_state_tests`, `daemon::gr_rules::tests` |
 | MUST send EOR after completing initial update (including the no-routes case) | Confirmed correct | Already covered under §2 | — |
 | MUST replace stale routes with new updates as they arrive; MUST immediately remove any still-stale routes once peer's EOR is received | Confirmed correct | `eor_prunes_stale_routes_not_refreshed_by_peer`, `gr_phase2_eor_prunes_stale_routes_not_refreshed_by_peer` (e2e) | Existing test suite |
 | MAY support a configurable upper-bound timer on stale-route retention (independent of Restart Time) — **RFC 8538 §4.1 makes this MUST** | ~~Confirmed correct~~ **Confirmed gap, open** (2026-11-27) | The Restart Time deadline is removed at re-establishment, so a peer that comes back and never sends End-of-RIB keeps its stale routes. The Restart Time is not the "stale timer" | See `TODO.md` |
@@ -553,7 +553,44 @@ The clauses:
 | The converse: UPDATE-error resets (RFC 7606 session reset) and `AutomaticStop` were reported as `OperatorStop`, so routes were flushed with the N bit. An earlier fix and its tests had chosen this deliberately, from RFC 4271 alone | Confirmed gap (reproduced) | Fixed: same variant |
 | Still-stale routes were never deleted on a consecutive restart | Confirmed gap (reproduced) | Fixed: `delete_still_stale_routes` |
 | Operator stop, peer removal and the maximum-prefix Cease flush but do not send a Hard Reset, although §4 then applies the Receiving Speaker rules to us | Confirmed gap (read from code) | Open, `TODO.md` |
-| §4.2 re-establishment removal (F bit, family or capability absent) and the §4.1 stale timer | Confirmed gaps | Open, `TODO.md`; see the §4.2 table above |
+| §4.2 re-establishment removal (F bit, family or capability absent) and the §4.1 stale timer | Confirmed gaps | Removal fixed 2026-11-28 (issue #215, pass below); stale timer open, `TODO.md` |
+
+---
+
+## RFC 4724 §4.2 — stale routes at re-establishment (2026-11-28, issue #215)
+
+**Method:** fetched RFC 4724, 8538, 9494 and 5492 and read RFC 4724 §3–§4.2, RFC 8538 §2–§4.1,
+RFC 9494 §3.1 and §4–§4.2 and RFC 5492 §4. RFC 4724 is updated by RFC 8538 only. RFC 8538 §4.1
+changes other sentences of §4.2, not this one. RFC 4724's errata concern its "Updates" metadata
+and a section cross-reference. Tests were written first and failed on the unfixed code.
+
+The clauses:
+
+* RFC 4724 §4.2: "Once the session is re-established, if the "Forwarding State" bit for a specific
+  address family is not set in the newly received Graceful Restart Capability, or if a specific
+  address family is not included in the newly received Graceful Restart Capability, or if the
+  Graceful Restart Capability is not received in the re-established session at all, then the
+  Receiving Speaker MUST immediately remove all the stale routes from the peer that it is retaining
+  for that address family."
+* RFC 8538 §4: "If the Forwarding State bit is not set, then, according to the procedures in
+  Section 4.2 of [RFC4724], the relevant routes will be flushed".
+* RFC 4724 §3: with several instances of the capability, "the receiver of the advertisement MUST
+  ignore all but the last instance".
+
+| Case | Result | Evidence |
+|---|---|---|
+| Capability not received / family not included / F bit clear ⇒ remove at once | **Confirmed gap, fixed** | `daemon::gr_forwarding_state_tests` |
+| F bit set ⇒ keep until End-of-RIB | Confirmed correct | same |
+| Only the last capability instance counts | Confirmed correct | `only_the_last_capability_instance_decides` |
+| One `<AFI, SAFI>` twice in one capability | **No RFC rule.** RFC 4724 §3 and RFC 5492 §4 speak of repeated capabilities, not repeated tuples. Local choice: preserved only if every entry sets the F bit | `conflicting_entries_for_one_family_remove_its_routes` |
+| RFC 9494 Long-Lived Graceful Restart (its own F bit, for the LLGR period) | Not implemented; no effect on this rule | — |
+
+The `gr_phase2` fixtures re-established with the F bit clear and asserted that the routes were still
+there to be swept by End-of-RIB: the CLAUDE.md failure mode, a test describing behaviour the cited
+section prohibits. They now set the bit.
+
+Found alongside, open (see `TODO.md`): the F bit this speaker sends is set after a restart unless
+`restarting = true` is configured (RFC 4724 §4.1).
 
 ---
 

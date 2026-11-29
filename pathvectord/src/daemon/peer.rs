@@ -1,63 +1,8 @@
 // daemon/peer.rs — Peer lifecycle: add, remove, establish, terminate; session listener and command processor.
+use super::gr_rules::{PeerGracefulRestart, StaleRoutes, stale_routes_on_reestablishment};
 use super::peering::import_policy_pair;
 #[allow(clippy::wildcard_imports)]
 use super::*;
-
-/// Extracts the peer's effective GracefulRestart capability from its
-/// advertised capability list.
-///
-/// RFC 4724 §3: "A BGP speaker MUST NOT include more than one instance of
-/// the Graceful Restart Capability in the capability advertisement... If
-/// more than one instance... is carried..., the receiver of the
-/// advertisement MUST ignore all but the last instance of the Graceful
-/// Restart Capability." This finds the *last* `GracefulRestart` instance in
-/// the list — regardless of its own `restart_time` value — before
-/// interpreting it, so a last instance with `restart_time == 0` correctly
-/// overrides an earlier non-zero one (not just "the first non-zero value in
-/// the list", which would silently defer to an out-of-date earlier instance
-/// in that case).
-///
-/// Returns `(advertised, restart_time, families, n_bit, r_bit)`.
-/// `advertised` is `true` whenever a GracefulRestart instance was present
-/// at all — including `restart_time == 0` — since RFC 4724 §3 explicitly
-/// recommends advertising the capability with no forwarding-state
-/// preservation "to indicate its intention of generating the End-of-RIB
-/// marker", and §4.1's Restarting-Speaker wait-set excludes only peers
-/// that "do not advertise the graceful restart capability" at all, not
-/// peers that advertise it with `restart_time == 0`. `restart_time` stays
-/// `None` for the zero case, matching the existing forwarding-state /
-/// stale-route-retention semantics that value is otherwise used for
-/// (`gr_capable_peers`, `on_terminated`'s GR-window entry). `n_bit`/`r_bit`
-/// are extracted from the authoritative last instance whenever `advertised`
-/// is true, regardless of `restart_time` — the Restart State (R) bit in
-/// particular is meaningful even for an EOR-only (`restart_time == 0`)
-/// peer, and RFC 4724 §4.1's wait-set needs it to exclude a peer that is
-/// itself restarting.
-pub(super) fn extract_gr_capability(
-    caps: &[Capability],
-) -> (bool, Option<u16>, Vec<GracefulRestartFamily>, bool, bool) {
-    let last = caps.iter().rev().find_map(|c| {
-        if let Capability::GracefulRestart {
-            restart_flags,
-            restart_time,
-            families,
-        } = c
-        {
-            Some((*restart_flags, *restart_time, families))
-        } else {
-            None
-        }
-    });
-    match last {
-        Some((restart_flags, restart_time, families)) => {
-            let n_bit = restart_flags & 0x04 != 0;
-            let r_bit = restart_flags & 0x08 != 0;
-            let effective_restart_time = (restart_time > 0).then_some(restart_time);
-            (true, effective_restart_time, families.clone(), n_bit, r_bit)
-        }
-        None => (false, None, vec![], false, false),
-    }
-}
 
 impl DaemonState {
     pub(crate) fn add_peer(
@@ -258,53 +203,18 @@ impl DaemonState {
         let peer_id = PeerId::from(peer_ip);
         self.closing.forget(peer_ip);
 
+        // RFC 4724 §3: the capability this session's OPEN carried, if any.
+        let peer_gr = PeerGracefulRestart::from_capabilities(peer_capabilities);
+
         // RFC 4724 §4.2 — GR re-establishment: if we were holding stale routes
-        // from this peer, cancel the deadline.  The peer will re-advertise its
-        // full table; EOR receipt triggers `prune_stale_nlri` below.
-        let was_in_gr = self.gr.deadlines.remove(&peer_ip).is_some();
-        // Determine which families the peer supports GR for (from prior session).
-        let gr_v4 = was_in_gr
-            && self
-                .gr
-                .peer_families
-                .get(&peer_ip)
-                .is_some_and(|fs| fs.iter().any(|f| f.afi_safi == AfiSafi::IPV4_UNICAST));
-        let gr_v6 = was_in_gr
-            && self
-                .gr
-                .peer_families
-                .get(&peer_ip)
-                .is_some_and(|fs| fs.iter().any(|f| f.afi_safi == AfiSafi::IPV6_UNICAST));
-        if was_in_gr {
-            // Snapshot which NLRIs were held stale.  Any that aren't refreshed
-            // by the peer before its EOR will be withdrawn in on_route_update.
-            if gr_v4 {
-                let stale_now: HashSet<Nlri<Ipv4Addr>> = self
-                    .adj_ribs_in
-                    .get(&peer_ip)
-                    .map(|ari| ari.routes().map(|(nlri, _)| *nlri).collect())
-                    .unwrap_or_default();
-                if !stale_now.is_empty() {
-                    self.gr.stale_nlri.insert(peer_ip, stale_now);
-                }
-            }
-            if gr_v6 {
-                let stale_now_v6: HashSet<Nlri<Ipv6Addr>> = self
-                    .adj_ribs_in_v6
-                    .get(&peer_ip)
-                    .map(|ari| ari.routes().map(|(nlri, _)| *nlri).collect())
-                    .unwrap_or_default();
-                if !stale_now_v6.is_empty() {
-                    self.gr.stale_nlri_v6.insert(peer_ip, stale_now_v6);
-                }
-            }
-            tracing::info!(
-                peer = %peer_ip,
-                stale_v4 = self.gr.stale_nlri.get(&peer_ip).map_or(0, HashSet::len),
-                stale_v6 = self.gr.stale_nlri_v6.get(&peer_ip).map_or(0, HashSet::len),
-                "peer re-established within GR window — stale routes kept until EOR"
-            );
-        }
+        // from this peer, cancel the deadline and settle them by the newly
+        // received capability. Ahead of the initial table dump below, so that
+        // no peer is sent a best path that is about to be removed.
+        let gr_verdict = self.gr.deadlines.remove(&peer_ip).map(|_| {
+            let verdict = stale_routes_on_reestablishment(peer_gr);
+            self.apply_stale_route_verdict(peer_ip, verdict);
+            verdict
+        });
 
         // Update snapshot fields.
         {
@@ -344,7 +254,7 @@ impl DaemonState {
         }
         // Reset v6 AdjRibIn only when NOT holding stale v6 routes for this peer.
         // In GR re-establishment with v6, the stale routes stay until EOR prune.
-        if !gr_v6 {
+        if gr_verdict.is_none_or(|v| v.ipv6_unicast == StaleRoutes::Remove) {
             self.adj_ribs_in_v6.insert(peer_ip, AdjRibIn::new(peer_id));
         }
         self.adj_ribs_out_v6.insert(peer_ip, new_aro_v6);
@@ -396,18 +306,11 @@ impl DaemonState {
             self.route_refresh_peers.remove(&peer_ip);
         }
 
-        // RFC 4724 §3: record whether the peer advertised GracefulRestart at
-        // all, and separately whether it did so with a non-zero restart_time
-        // (see `extract_gr_capability`'s doc comment for the "last instance
-        // wins" rule this applies). A zero restart_time means the peer does
-        // not participate in the GR stale-route retention window (capability
-        // present for EOR only) — but it did still advertise the capability,
-        // which matters for RFC 4724 §4.1's Restarting-Speaker wait-set
-        // below. RFC 8538 §2's N-bit (0x04 in restart_flags) and RFC 4724
-        // §3's Restart State (R) bit (0x08) are extracted from the same
-        // authoritative instance.
-        let (peer_gr_advertised, peer_gr_time, peer_gr_families, peer_has_n_bit, peer_r_bit) =
-            extract_gr_capability(peer_capabilities);
+        // RFC 4724 §3: a zero Restart Time means the peer does not take part
+        // in stale-route retention (capability present for End-of-RIB only),
+        // but it did still advertise the capability, which matters for the
+        // §4.1 Restarting-Speaker wait-set below.
+        let peer_gr_time = peer_gr.and_then(PeerGracefulRestart::restart_time);
 
         // Full-table dump for IPv6 — only for peers that negotiated IPv6 unicast
         // (RFC 4760): sending MP_REACH_NLRI to a peer that did not advertise the
@@ -447,12 +350,12 @@ impl DaemonState {
             } else {
                 rib.gr_capable_peers.remove(&peer_ip);
             }
-            if peer_gr_advertised {
+            if peer_gr.is_some() {
                 rib.gr_advertised_peers.insert(peer_ip);
             } else {
                 rib.gr_advertised_peers.remove(&peer_ip);
             }
-            if peer_gr_advertised && peer_r_bit {
+            if peer_gr.is_some_and(PeerGracefulRestart::restarting) {
                 rib.gr_peer_restarting.insert(peer_ip);
             } else {
                 rib.gr_peer_restarting.remove(&peer_ip);
@@ -463,9 +366,9 @@ impl DaemonState {
                 rib.negotiated_roles.remove(&peer_ip);
             }
         }
-        if peer_gr_time.is_some() {
-            self.gr.peer_families.insert(peer_ip, peer_gr_families);
-            if peer_has_n_bit {
+        if let Some(gr) = peer_gr.filter(|gr| gr.restart_time().is_some()) {
+            self.gr.peer_families.insert(peer_ip, gr.families());
+            if gr.notification() {
                 self.gr.notification_capable_peers.insert(peer_ip);
             } else {
                 self.gr.notification_capable_peers.remove(&peer_ip);
@@ -524,7 +427,8 @@ impl DaemonState {
     /// Removes everything `peer_ip` contributed to the IPv4 tables — the
     /// Adj-RIB-In, its Loc-RIB candidates and its blackhole claims — programs
     /// the FIB, and propagates the changes to the other peers. Used for an
-    /// address family a Graceful Restart peer did not advertise.
+    /// address family a Graceful Restart peer did not advertise, or did not
+    /// preserve across its restart.
     pub(super) fn flush_family_v4(&mut self, peer_ip: IpAddr) {
         let nlris: Vec<Nlri<Ipv4Addr>> = self
             .adj_ribs_in
@@ -679,11 +583,14 @@ impl DaemonState {
         if enter_gr {
             // RFC 4724 §4.2 — only retain routes for families the peer
             // included in its GracefulRestart capability.
-            let families = self.gr.peer_families.get(&peer_ip);
-            let gr_v4 =
-                families.is_some_and(|fs| fs.iter().any(|f| f.afi_safi == AfiSafi::IPV4_UNICAST));
-            let gr_v6 =
-                families.is_some_and(|fs| fs.iter().any(|f| f.afi_safi == AfiSafi::IPV6_UNICAST));
+            let families = self
+                .gr
+                .peer_families
+                .get(&peer_ip)
+                .copied()
+                .unwrap_or_default();
+            let gr_v4 = families.includes_ipv4_unicast();
+            let gr_v6 = families.includes_ipv6_unicast();
 
             // Flush routes for families NOT covered by the peer's GR capability
             // (RFC 4724 §4.2 retains routes only "for all the address families

@@ -2476,9 +2476,6 @@ UPDATE withdrawing it and announcing three more. Found while fixing issue #171.
   is "Graceful": the peer retains our routes, and §4 requires us to follow the Receiving Speaker
   rules too. Send Cease / Hard Reset encapsulating the original code (§5.1 suggests it for
   subcodes 1–4; "Administrative Reset" is the operator's choice) when N was exchanged.
-- *Stale routes survive re-establishment (RFC 4724 §4.2 MUST).* `on_established` does not remove
-  them when the new OPEN has no GR capability, omits the family or clears its F bit. Reproduced
-  with a temporary test (no GR capability).
 - *No stale timer (RFC 8538 §4.1 MUST).* Nothing bounds retention after re-establishment if
   End-of-RIB never comes, or across repeated restarts with the N bit.
 - *A handshake that fails during the restart window flushes the retained routes.* The FSM emits
@@ -2489,6 +2486,15 @@ UPDATE withdrawing it and announcing three more. Found while fixing issue #171.
   reason is `Unclean` (read from the `select!` order in `transport/mod.rs`, not reproduced).
   Likewise a NOTIFICATION too short to decode.
 - *e2e.* The sent-NOTIFICATION paths and the consecutive restart have no GoBGP / FRR / BIRD test.
+- *The F bit we send can be wrong (RFC 4724 §4.1), found during issue #215.* `restarting` is
+  false by default, and then the F bit is set even on a process that has just removed its kernel
+  routes at startup (read from `capabilities.rs` and `bootstrap.rs`, not reproduced). A peer then
+  keeps routes towards a table that is empty. `pathvectord/README.md` also says `restarting = true`
+  sets the F bit; the code clears it.
+- *A family can be kept without being negotiated.* A new OPEN that lists IPv6 in Graceful Restart
+  with the F bit set but omits the IPv6 Multiprotocol capability keeps the stale IPv6 routes, and
+  no IPv6 End-of-RIB can be expected (read from code). RFC 4724 §4.2 names no such case; the
+  stale timer would bound it.
 
 ### Graceful Restart — known gaps (2026-06-22)
 

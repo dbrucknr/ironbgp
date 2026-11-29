@@ -1055,6 +1055,21 @@ the session ended and on the RFC 8538 "N" bit, which pathvectord advertises when
 Without N, a peer lost again before its End-of-RIB also loses the routes it had not
 re-announced since the previous loss.
 
+When the session comes back, the new OPEN decides, per address family, what happens to the
+retained routes (RFC 4724 §4.2):
+
+| The new Graceful Restart capability | Retained routes of that family |
+|---|---|
+| includes the family with the Forwarding State (F) bit set | kept until End-of-RIB, which removes those not re-announced |
+| includes the family with the F bit clear | removed at once |
+| does not include the family | removed at once |
+| is absent altogether | removed at once, both families |
+
+"Removed" means from the RIBs, the kernel FIB (null routes included) and other peers. The
+routes return as the peer re-announces them, so a peer that reconnects without setting the F
+bit causes a brief withdrawal. If one capability lists a family twice, the F bit counts as set
+only if every entry sets it.
+
 ---
 
 ## Troubleshooting
