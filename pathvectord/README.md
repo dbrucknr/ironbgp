@@ -512,11 +512,11 @@ daemon. Other sessions are never interrupted.
 `AddPeer` returns `FAILED_PRECONDITION` if a `RemovePeer` for the same address is still
 in progress; poll `ListPeers` until the peer disappears before retrying.
 
-> **Persistence warning:** peers added via `AddPeer` are held in memory only. A daemon
-> restart (crash, deploy, `systemctl restart`) loses all dynamically-added peers — the
-> daemon starts with only the peers listed in `pathvectord.toml`. Operators running in
-> production should either add dynamic peers to the config file after verifying them, or
-> use the planned config-file watch feature (tracked in TODO.md) once it ships.
+**Persistence:** peers added via `AddPeer` are saved to `dynamic_peers.toml`, next to the
+config file, and loaded again at startup; `RemovePeer` takes them out of it. A peer that is
+also in the config file uses the config file's entry. The file holds any `md5_password` in
+clear text; see the sidecar notes under
+[TCP MD5 authentication](#tcp-md5-authentication-rfc-2385).
 
 **Side effects of `RemovePeer`:** the daemon clears the peer's Adj-RIB-In, re-runs
 best-path selection for every affected prefix, updates the kernel FIB (`RTPROT_BGP`
@@ -937,10 +937,25 @@ file is not valid TOML at all, no dynamic peers load and pathvectord will not ov
 until it is fixed or removed. Config errors report the line number without quoting it, so
 passwords never reach the logs.
 
-The sidecar and the config file hold passwords **in clear text**, so restrict who can
-read them. pathvectord does not set the sidecar's file mode: it is created with the
-process's umask, and rewritten files take that mode again, so run the daemon with a
-umask such as `077`.
+**Sidecar file permissions:** `dynamic_peers.toml` and the config file hold passwords
+**in clear text**. On Unix, pathvectord keeps the sidecar readable and writable by its owner only:
+
+- **Writes** (`AddPeer`, `RemovePeer`) create a new file with mode `0600`, whatever the
+  umask, and rename it over the old one. A `dynamic_peers.tmp` left by an interrupted write
+  is deleted first, never reused. If the new file cannot be created with that mode, the
+  failure is logged and the old sidecar stays.
+- **Your own mode or ownership is not kept** across a write. The new file belongs to the
+  user the daemon runs as, so a `chmod 640`, a `chown` or an ACL set on the file to let
+  another account read it is undone by the next `AddPeer` or `RemovePeer`.
+- **Startup** removes group and other access from an existing sidecar (older versions
+  created it with the umask, typically `0644`) and logs a warning with the old and new
+  mode. Content, ownership and the owner's own bits are left alone. If the mode cannot be
+  changed (for example the daemon does not own the file), that is logged and the peers
+  still load. If untrusted users could have read the file, change the passwords in it.
+
+Only mode bits are managed: ACLs are not inspected, and on other platforms the file gets
+the platform's default permissions. Anyone who can write to the directory can replace the
+file. pathvectord never changes the **config file's** mode, so restrict that one yourself.
 
 `Debug` output of a password, and of the gRPC `AddPeerRequest`, is redacted.
 
