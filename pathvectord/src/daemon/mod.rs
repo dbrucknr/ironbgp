@@ -4,7 +4,7 @@
 //!
 //! | Layer | Modules |
 //! |---|---|
-//! | Domain rules (no I/O) | `peering`, `ingress`, `blackhole`, `gr_rules` |
+//! | Domain rules (no I/O) | `peering`, `ingress`, `blackhole`, `closing`, `gr_rules` |
 //! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `origination`, `gr`, `deferral` |
 //! | Driving adapters | `event_loop` (sessions and timers), `command` (management port), `rpki_feed` |
 //! | Composition root | `bootstrap` |
@@ -63,6 +63,7 @@ use crate::{config, grpc, proto};
 mod blackhole;
 mod bootstrap;
 mod capabilities;
+mod closing;
 mod command;
 mod deferral;
 mod event_loop;
@@ -132,6 +133,9 @@ mod gr_notification_tests;
 // Issue #181: still-stale routes on a consecutive restart.
 #[cfg(test)]
 mod gr_consecutive_restart_tests;
+// Issue #171: nothing from a session the daemon is ending changes state.
+#[cfg(test)]
+mod closing_session_tests;
 // Issue #215: stale routes the new session does not preserve.
 #[cfg(test)]
 mod gr_forwarding_state_tests;

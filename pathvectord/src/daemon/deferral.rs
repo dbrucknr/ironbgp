@@ -355,7 +355,7 @@ impl DaemonState {
 
         let mut stalled = !self.send_decisions(peer_ip, decisions);
         if !stalled && !send_eor_ipv4(&update_tx) {
-            self.stalled_peers.push(peer_ip);
+            self.closing.stall(peer_ip);
             stalled = true;
         }
         self.sync_advertised(peer_ip);
@@ -385,7 +385,7 @@ impl DaemonState {
         if all_nlris_v6.is_empty() {
             let stalled = !send_eor_ipv6(&update_tx);
             if stalled {
-                self.stalled_peers.push(peer_ip);
+                self.closing.stall(peer_ip);
             }
             return stalled;
         }
@@ -425,7 +425,7 @@ impl DaemonState {
 
         let mut stalled = !self.send_decisions_v6(peer_ip, decisions_v6);
         if !stalled && !send_eor_ipv6(&update_tx) {
-            self.stalled_peers.push(peer_ip);
+            self.closing.stall(peer_ip);
             stalled = true;
         }
         self.sync_advertised(peer_ip);
