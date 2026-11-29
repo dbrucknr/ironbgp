@@ -505,7 +505,7 @@ daemon. Other sessions are never interrupted.
 | `port` | — | TCP port; defaults to 179 |
 | `import_default` | — | `POLICY_ACTION_ACCEPT` or `POLICY_ACTION_REJECT`; defaults to RFC 8212 (reject for eBGP, accept for iBGP) |
 | `export_default` | — | Same semantics as `import_default` |
-| `md5_password` | — | RFC 2385 TCP MD5 authentication key, 1–80 bytes (longer → `INVALID_ARGUMENT`). Empty or omitted means no MD5, because proto3 cannot tell an empty string from an unset one; `pathvector-client` and the CLI reject `Some("")` / `--md5-password ""` for that reason |
+| `md5_password` | — | RFC 2385 TCP MD5 authentication key, 1–80 bytes (longer → `INVALID_ARGUMENT`). Empty or omitted means no MD5, because proto3 cannot tell an empty string from an unset one; `pathvector-client` takes an `Md5Password`, which cannot be empty, and the CLI rejects `--md5-password ""` |
 
 `AddPeer` is idempotent — calling it for an already-configured peer is a no-op.
 `RemovePeer` returns `NOT_FOUND` if the address is not a configured peer.
@@ -936,6 +936,13 @@ skipped at startup but kept in the file so you can fix it; other peers still loa
 file is not valid TOML at all, no dynamic peers load and pathvectord will not overwrite it
 until it is fixed or removed. Config errors report the line number without quoting it, so
 passwords never reach the logs.
+
+The sidecar and the config file hold passwords **in clear text**, so restrict who can
+read them. pathvectord does not set the sidecar's file mode: it is created with the
+process's umask, and rewritten files take that mode again, so run the daemon with a
+umask such as `077`.
+
+`Debug` output of a password, and of the gRPC `AddPeerRequest`, is redacted.
 
 **Inbound connections.** Each peer's key is also installed on the BGP listening socket
 for its address family, so a connection the peer initiates is protected too. A key on the

@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "pathvector-credentials",
     "pathvector-types",
     "pathvector-policy",
     "pathvector-rib",
@@ -28,6 +29,7 @@ keywords = ["bgp", "routing", "networking"]
 
 [workspace.dependencies]
 # Internal crates
+pathvector-credentials = { path = "pathvector-credentials", version = "0.1.0" }
 pathvector-sys     = { path = "pathvector-sys",     version = "0.1.0" }
 pathvector-types   = { path = "pathvector-types",   version = "0.1.0" }
 pathvector-policy  = { path = "pathvector-policy",  version = "0.1.0" }

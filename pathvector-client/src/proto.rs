@@ -3,3 +3,32 @@
 #![allow(clippy::all, clippy::pedantic, clippy::nursery)]
 
 tonic::include_proto!("pathvector.v1");
+
+/// Hand-written because `build.rs` turns off the derived `Debug`, which would
+/// print `md5_password`. The destructuring makes a new proto field a compile
+/// error here until it is listed.
+impl std::fmt::Debug for AddPeerRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            address,
+            remote_as,
+            port,
+            import_default,
+            export_default,
+            md5_password,
+        } = self;
+        let md5_password = if md5_password.is_empty() {
+            "<unset>"
+        } else {
+            "<redacted>"
+        };
+        f.debug_struct("AddPeerRequest")
+            .field("address", address)
+            .field("remote_as", remote_as)
+            .field("port", port)
+            .field("import_default", import_default)
+            .field("export_default", export_default)
+            .field("md5_password", &format_args!("{md5_password}"))
+            .finish()
+    }
+}

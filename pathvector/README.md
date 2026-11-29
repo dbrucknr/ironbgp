@@ -125,7 +125,13 @@ pathvector peer add --address 10.0.0.3 --remote-as 65003 \
 | `--port` | — | TCP port (default: 179) |
 | `--import-default` | — | `accept` or `reject`. Omit for RFC 8212 default. |
 | `--export-default` | — | `accept` or `reject`. Omit for RFC 8212 default. |
-| `--md5-password` | — | RFC 2385 TCP MD5 authentication key |
+| `--md5-password` | — | RFC 2385 TCP MD5 authentication password, 1–80 bytes |
+
+An invalid `--md5-password` is reported without quoting it. A value passed on
+the command line is still visible in shell history and the process list, and
+one that starts with `-` must be written `--md5-password=-…`. Quote a value
+that contains spaces: otherwise the shell splits it, and the error names the
+leftover part.
 
 ---
 

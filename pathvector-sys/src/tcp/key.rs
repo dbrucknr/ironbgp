@@ -3,6 +3,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use pathvector_credentials::Md5Password;
+
 /// Longest key the Linux kernel accepts: `TCP_MD5SIG_MAXKEYLEN` in
 /// `include/uapi/linux/tcp.h`.
 ///
@@ -10,6 +12,9 @@ use std::str::FromStr;
 /// of a string of printable ASCII of 80 bytes or less", so this limit is also
 /// the smallest one a conforming speaker may impose.
 pub const TCP_MD5SIG_MAXKEYLEN: usize = 80;
+
+// Every `Md5Password` must be a key the kernel accepts.
+const _: () = assert!(Md5Password::MAX_LEN == TCP_MD5SIG_MAXKEYLEN);
 
 /// A TCP MD5 signature key (RFC 2385): 1 to [`TCP_MD5SIG_MAXKEYLEN`] bytes.
 ///
@@ -28,7 +33,8 @@ pub const TCP_MD5SIG_MAXKEYLEN: usize = 80;
 /// RFC 2385 §2.0 leaves the key's form open ("The nature of the key is
 /// deliberately left unspecified"), and the kernel stores it as binary, so
 /// any bytes are accepted. Text keys come in through [`FromStr`] or
-/// `TryFrom<&str>` and use their UTF-8 bytes.
+/// `TryFrom<&str>` and use their UTF-8 bytes. A configured
+/// [`Md5Password`] converts without a failure case.
 ///
 /// `Debug` never prints the key. There is no `Display`.
 ///
@@ -99,6 +105,14 @@ impl TryFrom<&str> for TcpMd5Key {
 
     fn try_from(s: &str) -> Result<Self, Self::Error> {
         Self::new(s.as_bytes())
+    }
+}
+
+impl From<&Md5Password> for TcpMd5Key {
+    /// The key is the password's UTF-8 bytes, unchanged.
+    fn from(password: &Md5Password) -> Self {
+        Self::new(password.expose_secret().as_bytes())
+            .expect("an Md5Password is 1..=80 bytes, the lengths a TcpMd5Key accepts")
     }
 }
 

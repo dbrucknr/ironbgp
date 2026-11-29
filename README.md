@@ -209,6 +209,7 @@ None of them is on crates.io yet.
 
 | Crate | Description | Start here if you want to… |
 |---|---|---|
+| [`pathvector-credentials`](pathvector-credentials) | Validated, redacting secret types (TCP MD5 password) | Handle BGP session secrets safely |
 | [`pathvector-types`](pathvector-types) | AS numbers, AS paths, communities, NLRI, path attributes | Understand BGP data structures |
 | [`pathvector-policy`](pathvector-policy) | Route policy engine: conditions, actions, term evaluation | Write or test BGP route policies |
 | [`pathvector-rib`](pathvector-rib) | Adj-RIB-In, Loc-RIB, Adj-RIB-Out, best-path selection | Understand route decision logic |
@@ -229,6 +230,11 @@ pathvector-types
 └── pathvector-session
     └── pathvectord
 pathvector-sys
+└── pathvectord
+
+pathvector-credentials
+├── pathvector-sys
+├── pathvector-client
 └── pathvectord
 ```
 

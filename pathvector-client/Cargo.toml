@@ -29,15 +29,22 @@ tonic-prost  = "0.14"
 tokio        = { version = "1", features = ["net", "time", "sync", "rt-multi-thread", "macros"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 serde        = { version = "1", features = ["derive"], optional = true }
+# A leaf crate with no required dependencies; shared with the daemon.
+pathvector-credentials = { path = "../pathvector-credentials", version = "0.1.0" }
 
 [build-dependencies]
 tonic-prost-build = "0.14"
 
 [dev-dependencies]
 proptest = "1"
+serde_json = "1"
+# Turns on the optional `serde` feature for this crate's own tests. No other
+# workspace member enables it, so without this the serde tests (the TCP MD5
+# password policy among them) would not run in `cargo test --workspace`.
+pathvector-client = { path = ".", features = ["serde"] }
 
 [features]
-serde = ["dep:serde"]
+serde = ["dep:serde", "pathvector-credentials/serde"]
 
 [lints.rust]
 unsafe_code = "forbid"
