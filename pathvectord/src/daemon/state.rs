@@ -25,6 +25,7 @@ use super::{
     blackhole::{BlackholeBooks, PeerBlackhole},
     deferral::SelectionDeferral,
     gr::GracefulRestartState,
+    gr_local::EstablishedPeers,
     peering::{
         base_export_policy, config_peer_type, effective_role, import_policy_pair,
         install_rov_import_term, make_adj_ribs_out_pair, peer_blackhole,
@@ -116,6 +117,9 @@ pub(crate) struct DaemonState {
     /// Peers in `pending_removal` that `Terminated` has already torn down, so
     /// that `Retired` does not do it again.
     pub(super) removal_torn_down: HashSet<IpAddr>,
+    /// Peers a session has been Established with since the process started,
+    /// for the Graceful Restart bits of later OPENs to them.
+    pub(super) established_peers: EstablishedPeers,
     /// RFC 4724 §4.2 GR state: active windows, stale-NLRI snapshots, peer families.
     ///
     /// See [`GracefulRestartState`] for field-level documentation.
@@ -405,6 +409,7 @@ impl DaemonState {
             pending_removal: HashSet::new(),
             removal_torn_down: HashSet::new(),
             gr: GracefulRestartState::new(),
+            established_peers: EstablishedPeers::default(),
             selection_deferral: SelectionDeferral::disabled(),
             shutdown_messages,
             peer_max_prefixes_v4,

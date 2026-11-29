@@ -23,6 +23,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
+use crate::daemon::gr_local::LocalRestartBits;
 use futures::StreamExt;
 use pathvector_session::framing::BgpCodec;
 use pathvector_session::message::{
@@ -152,7 +153,7 @@ fn make_state() -> DaemonState {
         None,
         &[peer],
         [(PEER_IP, tx)].into(),
-        build_local_capabilities(LOCAL_AS, 120, false, None),
+        build_local_capabilities(LOCAL_AS, 120, LocalRestartBits::RE_ESTABLISHING, None),
     )
 }
 
@@ -242,7 +243,12 @@ async fn lose(loss: Loss, n_bit: bool) -> Routes {
         hold_time: if loss == Loss::HoldTimerExpiry { 3 } else { 90 },
         connect_retry_time: Duration::from_secs(60),
         send_hold_time: pathvector_session::fsm::SendHoldTime::RECOMMENDED,
-        capabilities: build_local_capabilities(LOCAL_AS, 120, false, None),
+        capabilities: build_local_capabilities(
+            LOCAL_AS,
+            120,
+            LocalRestartBits::RE_ESTABLISHING,
+            None,
+        ),
         required_capabilities: vec![],
         peer_as: Some(PEER_AS),
         confederation_member: false,

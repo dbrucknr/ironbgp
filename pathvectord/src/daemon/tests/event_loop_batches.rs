@@ -494,12 +494,11 @@ async fn idle_hold_reconnect_is_stopped_when_batch_ends_in_notification() {
             a_commands.as_slice(),
             [
                 SessionCommand::Notification(_),
-                SessionCommand::SetCapabilities(_),
                 SessionCommand::Notification(_)
             ]
         ),
-        "expected the Cease, the post-teardown refresh, then a stop for \
-         the rejected reconnect, got {a_commands:?}"
+        "expected the Cease, then a stop for the rejected reconnect, \
+         got {a_commands:?}"
     );
 }
 
@@ -514,7 +513,7 @@ async fn early_exit_idle_hold_stop_is_sent_without_the_state_lock() {
     // Fill A's channel with a command that cannot be mistaken for a stop.
     let a_sender = stop_senders.lock().unwrap()[&DRAIN_PEER_A].clone();
     while a_sender
-        .try_send(SessionCommand::SetCapabilities(vec![]))
+        .try_send(SessionCommand::SetReconnectCapabilities(vec![]))
         .is_ok()
     {}
     state.write().await.max_prefix_idle.insert(
@@ -1388,7 +1387,11 @@ async fn remove_peer_synthesizes_retired_when_no_stop_sender() {
             mpsc::channel(1).0
         }
         async fn send_route_refresh(&self, _rr: pathvector_session::message::RouteRefreshMessage) {}
-        async fn set_capabilities(&self, _caps: Vec<pathvector_session::message::Capability>) {}
+        async fn set_reconnect_capabilities(
+            &self,
+            _caps: Vec<pathvector_session::message::Capability>,
+        ) {
+        }
     }
 
     let peer_ip: IpAddr = "10.0.0.5".parse().unwrap();
@@ -1527,7 +1530,11 @@ async fn add_peer_while_pending_removal_is_dropped() {
             mpsc::channel(1).0
         }
         async fn send_route_refresh(&self, _rr: pathvector_session::message::RouteRefreshMessage) {}
-        async fn set_capabilities(&self, _caps: Vec<pathvector_session::message::Capability>) {}
+        async fn set_reconnect_capabilities(
+            &self,
+            _caps: Vec<pathvector_session::message::Capability>,
+        ) {
+        }
     }
 
     let peer_ip: IpAddr = "10.0.0.5".parse().unwrap();
@@ -1607,7 +1614,11 @@ async fn remove_peer_without_shutdown_message_sends_stop() {
             mpsc::channel(1).0
         }
         async fn send_route_refresh(&self, _rr: pathvector_session::message::RouteRefreshMessage) {}
-        async fn set_capabilities(&self, _caps: Vec<pathvector_session::message::Capability>) {}
+        async fn set_reconnect_capabilities(
+            &self,
+            _caps: Vec<pathvector_session::message::Capability>,
+        ) {
+        }
     }
 
     let peer_ip: IpAddr = "10.0.1.1".parse().unwrap();
@@ -1682,7 +1693,11 @@ async fn remove_peer_with_shutdown_message_sends_rfc9003_notification() {
             mpsc::channel(1).0
         }
         async fn send_route_refresh(&self, _rr: pathvector_session::message::RouteRefreshMessage) {}
-        async fn set_capabilities(&self, _caps: Vec<pathvector_session::message::Capability>) {}
+        async fn set_reconnect_capabilities(
+            &self,
+            _caps: Vec<pathvector_session::message::Capability>,
+        ) {
+        }
     }
 
     let peer_ip: IpAddr = "10.0.1.2".parse().unwrap();
@@ -1979,7 +1994,11 @@ async fn add_peer_wires_per_peer_hold_time_into_session_config() {
             mpsc::channel(1).0
         }
         async fn send_route_refresh(&self, _rr: pathvector_session::message::RouteRefreshMessage) {}
-        async fn set_capabilities(&self, _caps: Vec<pathvector_session::message::Capability>) {}
+        async fn set_reconnect_capabilities(
+            &self,
+            _caps: Vec<pathvector_session::message::Capability>,
+        ) {
+        }
     }
 
     let global_hold_time: u16 = 180;
@@ -2445,7 +2464,11 @@ async fn remove_peer_clears_incoming_senders() {
             mpsc::channel(1).0
         }
         async fn send_route_refresh(&self, _rr: pathvector_session::message::RouteRefreshMessage) {}
-        async fn set_capabilities(&self, _caps: Vec<pathvector_session::message::Capability>) {}
+        async fn set_reconnect_capabilities(
+            &self,
+            _caps: Vec<pathvector_session::message::Capability>,
+        ) {
+        }
     }
 
     let peer_ip: IpAddr = "10.0.0.5".parse().unwrap();

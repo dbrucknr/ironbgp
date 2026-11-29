@@ -585,10 +585,9 @@ async fn event_loop_idle_hold_blocks_reconnect() {
         "first command must be CEASE/MaximumNumberOfPrefixesReached"
     );
 
-    // Next, apart from the post-teardown capability refresh: stop the
-    // blocked reconnect.
-    let second = std::iter::from_fn(|| stop_rx.try_recv().ok())
-        .find(|c| !matches!(c, SessionCommand::SetCapabilities(_)))
+    // Next: stop the blocked reconnect.
+    let second = stop_rx
+        .try_recv()
         .expect("second command must stop the blocked reconnect");
     assert!(
         matches!(

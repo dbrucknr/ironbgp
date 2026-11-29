@@ -12,8 +12,8 @@ use tokio::sync::{RwLock, mpsc};
 use super::{
     StopSenders,
     session_control::{
-        CapabilityRefresh, automatic_stop, handle_session_retired, handle_session_terminated,
-        hold_down, route_reset, send_to_session,
+        automatic_stop, handle_session_retired, handle_session_terminated, hold_down, route_reset,
+        send_to_session,
     },
 };
 use crate::daemon::DaemonState;
@@ -71,8 +71,7 @@ pub(super) async fn on_session_events(
             );
         }
         SessionEvent::Terminated(termination_reason) => {
-            let refresh =
-                handle_session_terminated(&mut s, peer_ip, termination_reason, stop_senders);
+            handle_session_terminated(&mut s, peer_ip, termination_reason);
             // This arm skips the end-of-batch gauge refresh below, so
             // refresh the RIB-size gauges here: the peer's routes have
             // just been flushed (GH #105).
@@ -81,13 +80,8 @@ pub(super) async fn on_session_events(
                 s.rib.loc_rib_v6.len(),
                 &s.rib.prefixes_advertised,
             );
-            // Drop the write guard before awaiting so we don't hold the
-            // lock while the channel send blocks, then skip the coalescing
-            // loop (no pending_decisions were touched in Terminated path).
-            drop(s);
-            if let Some(refresh) = refresh {
-                refresh.send().await;
-            }
+            // Skip the coalescing loop (no pending_decisions were touched
+            // in Terminated path).
             return;
         }
         SessionEvent::Retired => {
@@ -162,8 +156,6 @@ async fn drain_and_flush(
     // stalled peers' resets
     // to avoid dropping and re-acquiring the write lock mid-iteration.
     let mut idle_hold_rejected: Vec<IpAddr> = Vec::new();
-    // Owed by coalesced `Terminated` events.
-    let mut capability_refreshes: Vec<CapabilityRefresh> = Vec::new();
     // Set when a coalesced UPDATE ends the batch early.
     let mut notification: Option<(IpAddr, NotificationMessage)> = None;
 
@@ -200,12 +192,7 @@ async fn drain_and_flush(
                 crate::metrics::on_session_established(extra_ip);
             }
             SessionEvent::Terminated(termination_reason) => {
-                capability_refreshes.extend(handle_session_terminated(
-                    &mut s,
-                    extra_ip,
-                    termination_reason,
-                    stop_senders,
-                ));
+                handle_session_terminated(&mut s, extra_ip, termination_reason);
             }
             SessionEvent::Retired => {
                 handle_session_retired(&mut s, extra_ip, stop_senders);
@@ -246,12 +233,6 @@ async fn drain_and_flush(
     // outside the write-lock so we don't hold it across async sends.
     let stalled = s.take_stalled_peers();
     drop(s);
-
-    // Before any reset below: a session being reset still needs
-    // the new set for its next OPEN.
-    for refresh in capability_refreshes {
-        refresh.send().await;
-    }
 
     // Before the other resets, so a session that is also stalled
     // still reports why it is being reset.

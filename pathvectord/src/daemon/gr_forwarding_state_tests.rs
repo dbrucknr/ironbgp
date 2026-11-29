@@ -32,6 +32,7 @@ use pathvector_session::message::{
 use pathvector_session::transport::TerminationReason;
 use pathvector_types::{AfiSafi, AsPath, Asn, Community, NextHop, Origin, PeerType};
 
+use super::gr_local::LocalRestartBits;
 use super::issue_81_82_tests::support::{
     a, b, bh4, bh6, drop_a, eor_v4, eor_v6, established_gr, p4, p6, v4_update, v6_update,
 };
@@ -355,7 +356,8 @@ fn zero_restart_time_does_not_by_itself_remove_preserved_routes() {
 #[test]
 fn f_bit_clear_removes_routes_retained_after_a_notification() {
     let (mut state, mut receivers, fib) = announced();
-    state.config_capabilities = build_local_capabilities(LOCAL_AS, 120, false, None);
+    state.config_capabilities =
+        build_local_capabilities(LOCAL_AS, 120, LocalRestartBits::RE_ESTABLISHING, None);
     state.on_terminated(a(), TerminationReason::OperatorStop, false);
     let n_bit = |preserved| Capability::GracefulRestart {
         restart_flags: 0x04,
