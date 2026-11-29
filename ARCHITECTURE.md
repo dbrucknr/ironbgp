@@ -19,12 +19,18 @@ pathvector-session        (wire codec, BGP FSM, TCP transport)
     ↑
 pathvectord               (daemon — wires everything together)
 
-pathvector-client         (gRPC client library — no internal deps)
+pathvector-credentials    (secret newtypes, no required deps — leaf)
+    ↑                ↑            ↑
+pathvector-client  pathvector-sys  pathvectord
+
+pathvector-client         (gRPC client library — only the leaf above)
 pathvector-bmp            (future BMP receiver — not yet started)
 ```
 
-**`pathvector-client` has no dependencies on any internal crate.** All domain types
-are defined independently in `src/types.rs`. This is intentional: the client is a
+**`pathvector-client` depends on no BGP implementation crate.** Its one internal
+dependency is `pathvector-credentials`, which has no required dependencies and holds
+the secret types both ends of the management API must agree on (`Md5Password`).
+All other domain types are defined independently in `src/types.rs`. This is intentional: the client is a
 trust boundary — it communicates with the daemon over the network and must treat
 daemon responses as untrusted input. Keeping it isolated also lets external consumers
 depend on the client without pulling in the full BGP implementation.

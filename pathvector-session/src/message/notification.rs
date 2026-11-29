@@ -16,6 +16,22 @@ pub struct NotificationMessage {
 }
 
 impl NotificationMessage {
+    /// A Cease / Hard Reset carrying this NOTIFICATION (RFC 8538 §3.1).
+    ///
+    /// The data field is this message's error code, subcode and data. Between
+    /// speakers that exchanged the "N" bit, a Hard Reset ends the session
+    /// without Graceful Restart; any other NOTIFICATION does not (§4).
+    #[must_use]
+    pub fn into_hard_reset(self) -> Self {
+        let (code, subcode) = self.error.as_codes();
+        let mut data = vec![code, subcode];
+        data.extend(self.data);
+        Self {
+            error: NotificationError::Cease(CeaseError::HardReset),
+            data,
+        }
+    }
+
     pub(super) fn decode(cur: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let code = cur.read_u8()?;
         let subcode = cur.read_u8()?;
@@ -595,5 +611,21 @@ mod tests {
         };
         let decoded = roundtrip(&msg);
         assert_eq!(decode_shutdown_message(&decoded.data).unwrap(), reason);
+    }
+
+    /// RFC 8538 §3.1: "the data portion of the NOTIFICATION message is encoded
+    /// as follows: | `ErrCode` | Subcode | Data", under Cease (6) / Hard Reset (9).
+    #[test]
+    fn hard_reset_encapsulates_the_notification_it_replaces() {
+        let reset = NotificationMessage {
+            error: NotificationError::Cease(CeaseError::AdministrativeShutdown),
+            data: encode_shutdown_message("bye"),
+        }
+        .into_hard_reset();
+
+        let wire = reset.encode();
+        // After the 19-octet header: 6, 9, then 6, 2 and the original data.
+        assert_eq!(wire[19..], [6, 9, 6, 2, 3, b'b', b'y', b'e']);
+        assert_eq!(roundtrip(&reset), reset);
     }
 }

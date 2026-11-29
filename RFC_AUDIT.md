@@ -492,7 +492,7 @@ handling) genuinely matches the RFC text on a fresh read.
 | On detected TCP termination for a GR-capable peer: retain routes for all previously-negotiated families, mark stale; delete any *already*-stale routes from a prior restart (handles consecutive restarts; RFC 8538 §4.1: only without the N bit) | ~~Confirmed correct~~ **Confirmed gap, fixed 2026-11-27 (issue #181)** | Retention and marking were implemented; deletion never was. The cited test refreshed nothing and asserted the route survived a second loss without the N bit, which the clause prohibits | `daemon::gr_consecutive_restart_tests` |
 | Our own R-bit MUST NOT be set unless we ourselves have restarted | Confirmed correct | Covered by the R-bit lifetime logic already verified under §3/§4.1 | — |
 | If session doesn't re-establish within peer's advertised Restart Time, MUST delete all stale routes from that peer | Confirmed correct | `gr_deadline_expiry_flushes_stale_routes`, e2e `gr_phase2_routes_held_during_restart_window_then_flushed_on_expiry` | Existing test suite |
-| On re-establishment: if F-bit not set for a family, or family absent from the new capability, or GR capability absent entirely ⇒ MUST immediately remove all stale routes for that family | ~~Confirmed correct (cross-referenced)~~ **Confirmed gap, open** (2026-11-27) | `on_established` decides from the families of the *previous* session's capability and never reads the F bit or the new capability. Reproduced with a temporary test: re-establishing without GR left the stale route installed | See `TODO.md` |
+| On re-establishment: if F-bit not set for a family, or family absent from the new capability, or GR capability absent entirely ⇒ MUST immediately remove all stale routes for that family | ~~Confirmed correct (cross-referenced)~~ **Confirmed gap, fixed 2026-11-28 (issue #215)** | `on_established` decided from the families of the *previous* session's capability and never read the F bit or the new capability. See the 2026-11-28 pass below | `daemon::gr_forwarding_state_tests`, `daemon::gr_rules::tests` |
 | MUST send EOR after completing initial update (including the no-routes case) | Confirmed correct | Already covered under §2 | — |
 | MUST replace stale routes with new updates as they arrive; MUST immediately remove any still-stale routes once peer's EOR is received | Confirmed correct | `eor_prunes_stale_routes_not_refreshed_by_peer`, `gr_phase2_eor_prunes_stale_routes_not_refreshed_by_peer` (e2e) | Existing test suite |
 | MAY support a configurable upper-bound timer on stale-route retention (independent of Restart Time) — **RFC 8538 §4.1 makes this MUST** | ~~Confirmed correct~~ **Confirmed gap, open** (2026-11-27) | The Restart Time deadline is removed at re-establishment, so a peer that comes back and never sends End-of-RIB keeps its stale routes. The Restart Time is not the "stale timer" | See `TODO.md` |
@@ -552,8 +552,45 @@ The clauses:
 | Hold Timer expiry, message header errors and FSM errors in Established were reported as `Unclean`, so routes were retained without the N bit | Confirmed gap (reproduced) | Fixed: `TerminationReason::NotificationSent` |
 | The converse: UPDATE-error resets (RFC 7606 session reset) and `AutomaticStop` were reported as `OperatorStop`, so routes were flushed with the N bit. An earlier fix and its tests had chosen this deliberately, from RFC 4271 alone | Confirmed gap (reproduced) | Fixed: same variant |
 | Still-stale routes were never deleted on a consecutive restart | Confirmed gap (reproduced) | Fixed: `delete_still_stale_routes` |
-| Operator stop, peer removal and the maximum-prefix Cease flush but do not send a Hard Reset, although §4 then applies the Receiving Speaker rules to us | Confirmed gap (read from code) | Open, `TODO.md` |
-| §4.2 re-establishment removal (F bit, family or capability absent) and the §4.1 stale timer | Confirmed gaps | Open, `TODO.md`; see the §4.2 table above |
+| Operator stop, peer removal and the maximum-prefix Cease flush but do not send a Hard Reset, although §4 then applies the Receiving Speaker rules to us | Confirmed gap (read from code) | Maximum prefixes fixed 2026-11-28 (pass below); operator stop and peer removal open, [#217](https://github.com/dbrucknr/pathvector/issues/217) |
+| §4.2 re-establishment removal (F bit, family or capability absent) and the §4.1 stale timer | Confirmed gaps | Removal fixed 2026-11-28 (issue #215, pass below); stale timer open, `TODO.md` |
+
+---
+
+## RFC 4724 §4.2 — stale routes at re-establishment (2026-11-28, issue #215)
+
+**Method:** fetched RFC 4724, 8538, 9494 and 5492 and read RFC 4724 §3–§4.2, RFC 8538 §2–§4.1,
+RFC 9494 §3.1 and §4–§4.2 and RFC 5492 §4. RFC 4724 is updated by RFC 8538 only. RFC 8538 §4.1
+changes other sentences of §4.2, not this one. RFC 4724's errata concern its "Updates" metadata
+and a section cross-reference. Tests were written first and failed on the unfixed code.
+
+The clauses:
+
+* RFC 4724 §4.2: "Once the session is re-established, if the "Forwarding State" bit for a specific
+  address family is not set in the newly received Graceful Restart Capability, or if a specific
+  address family is not included in the newly received Graceful Restart Capability, or if the
+  Graceful Restart Capability is not received in the re-established session at all, then the
+  Receiving Speaker MUST immediately remove all the stale routes from the peer that it is retaining
+  for that address family."
+* RFC 8538 §4: "If the Forwarding State bit is not set, then, according to the procedures in
+  Section 4.2 of [RFC4724], the relevant routes will be flushed".
+* RFC 4724 §3: with several instances of the capability, "the receiver of the advertisement MUST
+  ignore all but the last instance".
+
+| Case | Result | Evidence |
+|---|---|---|
+| Capability not received / family not included / F bit clear ⇒ remove at once | **Confirmed gap, fixed** | `daemon::gr_forwarding_state_tests` |
+| F bit set ⇒ keep until End-of-RIB | Confirmed correct | same |
+| Only the last capability instance counts | Confirmed correct | `only_the_last_capability_instance_decides` |
+| One `<AFI, SAFI>` twice in one capability | **No RFC rule.** RFC 4724 §3 and RFC 5492 §4 speak of repeated capabilities, not repeated tuples. Local choice: preserved only if every entry sets the F bit | `conflicting_entries_for_one_family_remove_its_routes` |
+| RFC 9494 Long-Lived Graceful Restart (its own F bit, for the LLGR period) | Not implemented; no effect on this rule | — |
+
+The `gr_phase2` fixtures re-established with the F bit clear and asserted that the routes were still
+there to be swept by End-of-RIB: the CLAUDE.md failure mode, a test describing behaviour the cited
+section prohibits. They now set the bit.
+
+Found alongside, open (see `TODO.md`): the F bit this speaker sends is set after a restart unless
+`restarting = true` is configured (RFC 4724 §4.1).
 
 ---
 
@@ -1118,3 +1155,57 @@ whether they are ever delivered while the session is busy.
 | RFC 9687 §4.3 "Each time the local system sends a BGP message, it restarts the SendHoldTimer": the first implementation restarted it only when the whole write buffer had drained, so a peer taking one message per 100 s from a batch was closed at 480 s. The test then named for the clause used a mock that wrote its whole queue at once. The same rule left a sent KEEPALIVE or ROUTE-REFRESH suppressing the next | Confirmed gap (found in review of PR #161, reproduced) | Fixed before merge: the writer reports each message as its last byte is written |
 | §10 jitter SHOULD on KeepaliveTimer / ConnectRetryTimer | Confirmed gap (read from code) | Open, `TODO.md` |
 | Hold Timer expiry is reported as `Unclean`, so the daemon retains a GR peer's routes without the N bit, although this side sent a NOTIFICATION and RFC 8538 §4 describes retention after Hold Timer expiry for N-bit speakers | Needs investigation (read from code, not tested) | Confirmed and fixed 2026-11-27 (issue #203), below |
+
+---
+
+## A session the daemon is ending (RFC 4271 §6.7/§8.2.2, RFC 4486 §4) (2026-11-28, issue #171)
+
+**Method:** read RFC 4271 §6.7 and §8.2.2 (Established state) and RFC 4486 §4;
+checked RFC 7606, 8538 and 9003 for amendments (none changes the maximum-prefix
+requirement; RFC 8538 §5.1 only suggests a Hard Reset for it). The §6.7 pass
+above checked that the Cease is sent, not what happens before the session task
+has acted on it. Then wrote tests and ran them against the old code.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| UPDATEs queued behind the one that exceeded the limit still changed Adj-RIB-In, Loc-RIB, FIB, null routes and other peers' Adj-RIB-Out, drew a second Cease and moved the restart deadline | Confirmed gap (reproduced) | Fixed: `daemon/closing.rs` |
+| The same after an UPDATE-error reset, an outbound-overflow `AutomaticStop` and `RemovePeer` | Confirmed gap (reproduced) | Fixed, same mechanism |
+| The UPDATE that exceeds the limit returns before the FIB is programmed or anything is propagated. Routes it also withdraws have left the Loc-RIB by teardown, so the FIB, the kernel null routes and other peers keep them | Confirmed gap (IPv4 FIB and Adj-RIB-Out reproduced with a temporary test; null routes read from code) | Fixed, below |
+
+---
+
+## The UPDATE that exceeds the prefix limit (RFC 4271 §6.7/§8.2.2, RFC 4486 §4) (2026-11-28)
+
+**Method:** re-read RFC 4271 §6.7, §8.2.2 (Established state) and §9, and RFC
+4486 §4. Then wrote tests for both families and ran them against the old code,
+with a test FIB that models the kernel's delete-by-route-type and the FIB
+writer's one pending call per prefix.
+
+§6.7 and RFC 4486 §4 require the Cease and say nothing about routes. §8.2.2
+does: the section names the prefix limit as a reason for `AutomaticStop`, whose
+steps include "deletes all routes associated with this connection". An UPDATE
+is "processed" only on Event 27, which keeps the connection Established. So the
+over-limit UPDATE's announcements are deleted with everything else; they are
+not advertised first and withdrawn afterwards.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| A prefix the exceeding UPDATE withdraws stayed in the FIB and in other peers' Adj-RIB-Out; a withdrawn blackhole's null route stayed programmed (IPv4 and IPv6) | Confirmed gap (reproduced) | Fixed: `daemon/connection_routes.rs` |
+| The same for a route it replaces: turned into a blackhole request, turned from one into unicast, or worsened so that another peer's route takes over | Confirmed gap (reproduced) | Fixed, same mechanism |
+| The connection's routes stayed in the tables until `Terminated`. A `Terminated` for an unclean loss, arriving after the Cease was decided, entered Graceful Restart helper mode and retained them | Confirmed gap (reproduced at the daemon, by passing `Unclean` after the Cease; the transport race itself was not) | Fixed: they are deleted with the Cease |
+| The FIB writer keeps one pending call per prefix, so a null-route withdrawal replaces a null-route install the writer has not yet made, and the unicast route that install was to replace stays in the kernel | Needs investigation (read from code, not tested) | Open, [#266](https://github.com/dbrucknr/pathvector/issues/266) |
+
+### The Cease itself, with the RFC 8538 "N" bit (2026-11-28, review of pull 264)
+
+**Method:** fetched RFC 8538 and read §2–§5.1. A review found that the pass
+above made the deletion immediate while the NOTIFICATION stayed a plain Cease.
+§4: with the "N" bit, "The BGP speaker generating the BGP NOTIFICATION message
+MUST also follow the rules for the Receiving Speaker", for anything but a Hard
+Reset. §5.1 suggests a Hard Reset for this subcode; §3.1 gives its encoding; §4
+says it SHOULD NOT go to a peer that did not send the bit.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| With the N bit exchanged, the connection's routes were deleted but the Cease was not a Hard Reset, so both speakers owed Graceful Restart retention | Confirmed gap (reproduced) | Fixed: `daemon/max_prefix_cease.rs`; the gap predates pull 264, which flushed at `Terminated` |
+| The stay-down rule recognised the Cease by its subcode alone, so wrapping it would have reconnected the session | Found while fixing (mutation-checked) | `route_reset` recognises both forms |
+| A peer's N bit was forgotten when its Restart Time was 0, although that peer still retains our routes | Confirmed gap (read from code, covered by test) | Fixed: `on_established` records the bit by itself |

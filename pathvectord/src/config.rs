@@ -4,7 +4,7 @@ use std::{
 };
 
 use pathvector_policy::DefaultAction;
-use pathvector_session::transport::tcp_md5::{Md5Enforcement, TcpMd5Key, TcpMd5KeyError};
+use pathvector_session::transport::tcp_md5::Md5Enforcement;
 use pathvector_types::SpeakerAsn;
 use serde::{Deserialize, Serialize};
 
@@ -726,97 +726,10 @@ fn default_bgp_port() -> u16 {
 
 // ── TCP MD5 ───────────────────────────────────────────────────────────────────
 
-/// A peer's TCP MD5 password, validated when it is parsed.
-///
-/// Holds the text as written (so the dynamic-peer sidecar can store it again)
-/// and the [`TcpMd5Key`] built from it. Construction fails for an empty value
-/// or one longer than 80 bytes; see [`TcpMd5Key`]. `Debug` hides the value.
-#[derive(Clone, PartialEq, Eq, Serialize)]
-#[serde(into = "String")]
-pub struct Md5Password {
-    text: String,
-    key: TcpMd5Key,
-}
-
-impl Md5Password {
-    /// The validated key.
-    pub fn key(&self) -> &TcpMd5Key {
-        &self.key
-    }
-}
-
-impl TryFrom<String> for Md5Password {
-    type Error = TcpMd5KeyError;
-
-    fn try_from(text: String) -> Result<Self, Self::Error> {
-        let key = TcpMd5Key::try_from(text.as_str())?;
-        Ok(Self { text, key })
-    }
-}
-
-impl std::str::FromStr for Md5Password {
-    type Err = TcpMd5KeyError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::try_from(s.to_owned())
-    }
-}
-
-impl From<Md5Password> for String {
-    fn from(p: Md5Password) -> Self {
-        p.text
-    }
-}
-
-/// Hand-written so that no error ever contains the value: serde's default
-/// "invalid type" errors quote non-string input (an unquoted numeric
-/// password, say), and those errors end up in logs.
-impl<'de> Deserialize<'de> for Md5Password {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Visitor;
-
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = Md5Password;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a TCP MD5 password string")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Md5Password, E> {
-                Md5Password::try_from(v.to_owned()).map_err(E::custom)
-            }
-
-            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Md5Password, E> {
-                Md5Password::try_from(v).map_err(E::custom)
-            }
-
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Md5Password, E> {
-                Err(E::custom(NOT_A_STRING))
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Md5Password, E> {
-                Err(E::custom(NOT_A_STRING))
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Md5Password, E> {
-                Err(E::custom(NOT_A_STRING))
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Md5Password, E> {
-                Err(E::custom(NOT_A_STRING))
-            }
-        }
-
-        const NOT_A_STRING: &str = "md5_password must be a quoted string";
-        d.deserialize_str(Visitor)
-    }
-}
-
-impl std::fmt::Debug for Md5Password {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Md5Password(<redacted>)")
-    }
-}
+/// A peer's TCP MD5 password, shared with `pathvector-client`. Validated when
+/// it is parsed (1 to 80 bytes), redacted by `Debug`, and written to the
+/// dynamic-peer sidecar in clear text so that it survives a restart.
+pub use pathvector_credentials::Md5Password;
 
 /// `[daemon] tcp_md5_enforcement`: `"required"` (default) or `"best-effort"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]

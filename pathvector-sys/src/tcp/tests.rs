@@ -5,6 +5,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::AsFd;
 
+use pathvector_credentials::Md5Password;
 use proptest::prelude::*;
 
 use super::*;
@@ -74,6 +75,29 @@ proptest! {
         prop_assert_eq!(
             TcpMd5Key::new(&vec![b'a'; len]),
             Err(TcpMd5KeyError::TooLong { len })
+        );
+    }
+}
+
+/// A configured password signs with exactly its UTF-8 bytes, at both ends of
+/// the length range and with multi-byte characters.
+#[test]
+fn md5_password_converts_to_the_same_bytes() {
+    for text in ["k".to_owned(), "é".repeat(40), "x".repeat(80)] {
+        let password = Md5Password::new(text.as_str()).unwrap();
+        assert_eq!(TcpMd5Key::from(&password).as_bytes(), text.as_bytes());
+    }
+}
+
+proptest! {
+    /// The conversion has no failure case: no valid password panics, and the
+    /// key equals one built from the raw bytes.
+    #[test]
+    fn prop_every_md5_password_is_a_key(text in "\\PC{1,20}") {
+        let password = Md5Password::new(text.as_str()).unwrap();
+        prop_assert_eq!(
+            Ok(TcpMd5Key::from(&password)),
+            TcpMd5Key::new(text.as_bytes())
         );
     }
 }

@@ -58,6 +58,40 @@ const CONNECT_RETRY: Duration = Duration::from_millis(100);
 const QUIET: Duration = Duration::from_millis(1500);
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How a pair that exchanged the RFC 8538 "N" bit hears of an exceeded limit
+/// (§3.1): Cease / Hard Reset (6/9) carrying Cease (6) / Maximum Number of
+/// Prefixes Reached (1).
+fn max_prefix_hard_reset() -> NotificationMessage {
+    NotificationMessage {
+        error: NotificationError::Cease(CeaseError::HardReset),
+        data: vec![6, 1],
+    }
+}
+
+fn max_prefix_cease(n_bit: bool) -> NotificationMessage {
+    if n_bit {
+        max_prefix_hard_reset()
+    } else {
+        NotificationMessage {
+            error: NotificationError::Cease(CeaseError::MaximumNumberOfPrefixesReached),
+            data: vec![],
+        }
+    }
+}
+
+/// The peer's capabilities, with the "N" bit if `n_bit`.
+fn peer_capabilities(n_bit: bool) -> Vec<Capability> {
+    let mut capabilities = vec![Capability::FourByteAsn(PEER_AS)];
+    if n_bit {
+        capabilities.push(Capability::GracefulRestart {
+            restart_flags: 0x04,
+            restart_time: 120,
+            families: vec![],
+        });
+    }
+    capabilities
+}
+
 /// The remote end of one TCP connection from the session under test.
 pub(super) struct PeerConn {
     reader: FramedRead<OwnedReadHalf, BgpCodec>,
@@ -67,6 +101,11 @@ pub(super) struct PeerConn {
 impl PeerConn {
     /// Completes the OPEN/KEEPALIVE exchange on a connection the session dialled.
     pub(super) async fn handshake(stream: TcpStream) -> Self {
+        Self::handshake_with(stream, vec![Capability::FourByteAsn(PEER_AS)]).await
+    }
+
+    /// As [`handshake`](Self::handshake), advertising `capabilities`.
+    pub(super) async fn handshake_with(stream: TcpStream, capabilities: Vec<Capability>) -> Self {
         let (r, w) = stream.into_split();
         let mut conn = Self {
             reader: FramedRead::new(r, BgpCodec::new()),
@@ -78,7 +117,7 @@ impl PeerConn {
             my_as: u16::try_from(PEER_AS).unwrap(),
             hold_time: 90,
             bgp_id: PEER_ID,
-            capabilities: vec![Capability::FourByteAsn(PEER_AS)],
+            capabilities,
         }))
         .await;
         assert!(matches!(conn.recv().await, BgpMessage::Keepalive));
@@ -94,7 +133,7 @@ impl PeerConn {
             .expect("decode error")
     }
 
-    async fn send(&mut self, msg: BgpMessage) {
+    pub(super) async fn send(&mut self, msg: BgpMessage) {
         self.writer.send(msg).await.expect("send to session");
     }
 
@@ -108,27 +147,35 @@ impl PeerConn {
     }
 }
 
-struct Daemon {
-    listener: TcpListener,
+pub(super) struct Daemon {
+    pub(super) listener: TcpListener,
     peer_cfg: config::PeerConfig,
-    state: Arc<RwLock<DaemonState>>,
+    pub(super) state: Arc<RwLock<DaemonState>>,
     event_tx: mpsc::Sender<(IpAddr, SessionEvent)>,
     incoming: Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
     commands: mpsc::Sender<DaemonCommand>,
+    /// Whether both ends advertise the RFC 8538 "N" bit.
+    n_bit: bool,
 }
 
 impl Daemon {
-    async fn start(max_prefixes_v4: Option<u32>, max_prefixes_restart: Option<u16>) -> Self {
-        Self::start_with_retry(max_prefixes_v4, max_prefixes_restart, CONNECT_RETRY).await
+    pub(super) async fn start(
+        max_prefixes_v4: Option<u32>,
+        max_prefixes_restart: Option<u16>,
+    ) -> Self {
+        Self::start_with(max_prefixes_v4, max_prefixes_restart, CONNECT_RETRY, false).await
     }
 
     /// The daemon as `run_with` assembles it, with one configured peer that
-    /// dials this test's listener every `connect_retry`.
-    async fn start_with_retry(
+    /// dials this test's listener every `connect_retry`. With `n_bit`, Graceful
+    /// Restart is on and the peer advertises the "N" bit too.
+    async fn start_with(
         max_prefixes_v4: Option<u32>,
         max_prefixes_restart: Option<u16>,
         connect_retry: Duration,
+        n_bit: bool,
     ) -> Self {
+        let graceful_restart_time = if n_bit { 120 } else { 0 };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer_cfg = config::PeerConfig {
             address: PEER_IP,
@@ -163,7 +210,7 @@ impl Daemon {
                 confederation_id: None,
                 fib_table: 254,
                 fib_metric: 20,
-                graceful_restart_time: 0,
+                graceful_restart_time,
                 restarting: false,
                 selection_deferral_time: 0,
                 rpki: None,
@@ -198,7 +245,7 @@ impl Daemon {
                 local_as: LOCAL_AS,
                 local_bgp_id: LOCAL_ID,
                 hold_time: 90,
-                graceful_restart_time: 0,
+                graceful_restart_time,
                 configured_restarting: false,
                 confederation_id: None,
                 startup_instant: Instant::now(),
@@ -214,6 +261,7 @@ impl Daemon {
             event_tx,
             incoming,
             commands,
+            n_bit,
         }
     }
 
@@ -223,7 +271,7 @@ impl Daemon {
             .await
             .expect("the session never dialled the peer again")
             .unwrap();
-        PeerConn::handshake(stream).await
+        PeerConn::handshake_with(stream, peer_capabilities(self.n_bit)).await
     }
 
     async fn assert_no_dial(&self, within: Duration) {
@@ -267,14 +315,14 @@ impl Daemon {
             .contains_key(&PEER_IP)
     }
 
-    async fn wait_until_registered(&self) {
+    pub(super) async fn wait_until_registered(&self) {
         wait_for("the peer to be registered", async || {
             self.is_registered().await
         })
         .await;
     }
 
-    async fn wait_until_unregistered(&self) {
+    pub(super) async fn wait_until_unregistered(&self) {
         wait_for("the teardown to be processed", async || {
             !self.is_registered().await
         })
@@ -286,10 +334,7 @@ impl Daemon {
     async fn exceed_limit(&self, mut conn: PeerConn) {
         self.wait_until_registered().await;
         conn.send(two_prefixes()).await;
-        assert_eq!(
-            conn.notification().await.error,
-            NotificationError::Cease(CeaseError::MaximumNumberOfPrefixesReached),
-        );
+        assert_eq!(conn.notification().await, max_prefix_cease(self.n_bit));
         self.wait_until_unregistered().await;
     }
 
@@ -312,7 +357,7 @@ impl Daemon {
     }
 }
 
-async fn wait_for(what: &str, mut done: impl AsyncFnMut() -> bool) {
+pub(super) async fn wait_for(what: &str, mut done: impl AsyncFnMut() -> bool) {
     tokio::time::timeout(TIMEOUT, async {
         while !done().await {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -322,7 +367,7 @@ async fn wait_for(what: &str, mut done: impl AsyncFnMut() -> bool) {
     .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
-fn announce(prefixes: &[[u8; 4]]) -> BgpMessage {
+pub(super) fn announce(prefixes: &[[u8; 4]]) -> BgpMessage {
     BgpMessage::Update(UpdateMessage {
         withdrawn: vec![],
         attributes: vec![
@@ -343,8 +388,8 @@ fn two_prefixes() -> BgpMessage {
 
 /// Absent or zero `max_prefixes_restart`: no dial, no inbound connection and no
 /// repeated `AddPeer` brings the session back.
-async fn assert_latched_down(max_prefixes_restart: Option<u16>) {
-    let daemon = Daemon::start(Some(1), max_prefixes_restart).await;
+async fn assert_latched_down(max_prefixes_restart: Option<u16>, n_bit: bool) {
+    let daemon = Daemon::start_with(Some(1), max_prefixes_restart, CONNECT_RETRY, n_bit).await;
     let conn = daemon.accept().await;
     daemon.exceed_limit(conn).await;
 
@@ -357,12 +402,18 @@ async fn assert_latched_down(max_prefixes_restart: Option<u16>) {
 
 #[tokio::test]
 async fn max_prefix_without_restart_time_stays_down() {
-    assert_latched_down(None).await;
+    assert_latched_down(None, false).await;
 }
 
 #[tokio::test]
 async fn max_prefix_with_zero_restart_time_stays_down() {
-    assert_latched_down(Some(0)).await;
+    assert_latched_down(Some(0), false).await;
+}
+
+/// The Hard Reset form keeps the session down just the same.
+#[tokio::test]
+async fn max_prefix_hard_reset_stays_down() {
+    assert_latched_down(None, true).await;
 }
 
 #[tokio::test]
@@ -381,7 +432,7 @@ async fn removing_and_adding_the_peer_clears_the_latch() {
 /// The restart follows `max_prefixes_restart`, not a longer ConnectRetry time.
 #[tokio::test]
 async fn max_prefix_restart_shorter_than_connect_retry() {
-    let daemon = Daemon::start_with_retry(Some(1), Some(1), Duration::from_secs(60)).await;
+    let daemon = Daemon::start_with(Some(1), Some(1), Duration::from_secs(60), false).await;
     let conn = daemon.accept().await;
     daemon.wait_until_registered().await;
     let before_cease = Instant::now();
@@ -394,6 +445,23 @@ async fn max_prefix_restart_shorter_than_connect_retry() {
         "restarted after {waited:?}, expected 1 s"
     );
     daemon.wait_until_registered().await;
+}
+
+/// Nor does a Hard Reset leave the restart to ConnectRetry.
+#[tokio::test]
+async fn max_prefix_hard_reset_restarts_after_the_restart_time() {
+    let daemon = Daemon::start_with(Some(1), Some(2), CONNECT_RETRY, true).await;
+    let conn = daemon.accept().await;
+    daemon.wait_until_registered().await;
+    let before_cease = Instant::now();
+    daemon.exceed_limit(conn).await;
+
+    let _conn = daemon.accept().await;
+    let waited = before_cease.elapsed();
+    assert!(
+        (Duration::from_secs(2)..Duration::from_secs(4)).contains(&waited),
+        "restarted after {waited:?}, expected 2 s"
+    );
 }
 
 /// Nor is it brought forward by a shorter one: nothing happens before it.
@@ -439,15 +507,15 @@ fn over_limit_event() -> (IpAddr, SessionEvent) {
 /// the daemon queues a reconnecting reset behind the Cease. It must not undo
 /// the latch. `earlier` is handled first, which puts the over-limit UPDATE on
 /// the drain-loop path.
-async fn assert_stays_down_with_stalled_reset(earlier: Option<BgpMessage>) {
-    let daemon = Daemon::start(Some(1), None).await;
+async fn assert_stays_down_with_stalled_reset(earlier: Option<BgpMessage>, n_bit: bool) {
+    let daemon = Daemon::start_with(Some(1), None, CONNECT_RETRY, n_bit).await;
     let mut conn = daemon.accept().await;
     daemon.wait_until_registered().await;
 
     {
         // Held so that both events are queued before the loop handles either.
         let mut state = daemon.state.write().await;
-        state.stalled_peers.push(PEER_IP);
+        state.closing.stall(PEER_IP);
         if let Some(BgpMessage::Update(update)) = earlier {
             daemon
                 .event_tx
@@ -458,21 +526,22 @@ async fn assert_stays_down_with_stalled_reset(earlier: Option<BgpMessage>) {
         daemon.event_tx.send(over_limit_event()).await.unwrap();
     }
 
-    assert_eq!(
-        conn.notification().await.error,
-        NotificationError::Cease(CeaseError::MaximumNumberOfPrefixesReached),
-    );
+    assert_eq!(conn.notification().await, max_prefix_cease(n_bit));
     daemon.assert_no_dial(QUIET).await;
 }
 
 #[tokio::test]
 async fn stalled_reset_does_not_undo_the_latch_first_event_path() {
-    assert_stays_down_with_stalled_reset(None).await;
+    for n_bit in [false, true] {
+        assert_stays_down_with_stalled_reset(None, n_bit).await;
+    }
 }
 
 #[tokio::test]
 async fn stalled_reset_does_not_undo_the_latch_drain_loop_path() {
-    assert_stays_down_with_stalled_reset(Some(announce(&[[192, 0, 2, 0]]))).await;
+    for n_bit in [false, true] {
+        assert_stays_down_with_stalled_reset(Some(announce(&[[192, 0, 2, 0]])), n_bit).await;
+    }
 }
 
 #[tokio::test]
@@ -483,7 +552,7 @@ async fn session_reconnects_after_stalled_outbound_reset() {
 
     // Mark the peer as stalled, as a full outbound channel would, then send an
     // UPDATE so the event loop runs and drains the list.
-    daemon.state.write().await.stalled_peers.push(PEER_IP);
+    daemon.state.write().await.closing.stall(PEER_IP);
     conn.send(announce(&[[192, 0, 2, 0]])).await;
 
     // RFC 4486 §4: a speaker that "runs out of resources ... and decides to

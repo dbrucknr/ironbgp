@@ -76,7 +76,7 @@ pub(super) fn session_tcp_md5(
 ) -> Option<TcpMd5Auth> {
     peer.md5_password
         .as_ref()
-        .map(|p| TcpMd5Auth::new(p.key().clone(), enforcement))
+        .map(|p| TcpMd5Auth::new(p.into(), enforcement))
 }
 
 /// Logs one warning at startup per peer whose MD5 key may go unenforced.

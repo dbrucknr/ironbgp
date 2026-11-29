@@ -66,6 +66,10 @@ install_tcp_md5_key(socket.as_fd(), peer_ip, &key)?; // before connect() / befor
 remove_tcp_md5_key(socket.as_fd(), peer_ip)?;        // explicit, separately named delete
 ```
 
+A configured password, `pathvector_credentials::Md5Password`, converts with
+`TcpMd5Key::from(&password)`. The conversion cannot fail: both accept 1 to 80
+bytes, which a compile-time assertion keeps true.
+
 `TcpMd5Port` is the port (trait) over these two calls and `KernelTcpMd5` is the real
 adapter, so callers can test their policy with a fake.
 

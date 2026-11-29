@@ -168,7 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         port:           None,           // defaults to 179
         import_default: Some(true),     // accept all routes from this peer
         export_default: Some(true),     // advertise all best routes to this peer
-        md5_password:   None,           // no TCP MD5
+        md5_password:   None,           // no TCP MD5 (see below)
     }).await?;
 
     println!("Peer added.");
@@ -188,6 +188,40 @@ returns an error with `NOT_FOUND` if the address is not a configured peer.
 - `None` — RFC 8212 default (reject for eBGP, accept for iBGP)
 - `Some(true)` — accept all routes / advertise all best routes by default
 - `Some(false)` — reject all routes / advertise nothing by default
+
+### TCP MD5 passwords
+
+`md5_password` is an `Option<Md5Password>` (RFC 2385). An `Md5Password` is 1 to
+80 bytes of text, checked when it is built, so an empty or over-long password
+cannot reach the daemon:
+
+```rust
+use pathvector_client::types::{Md5Password, Md5PasswordError};
+
+let password: Md5Password = "shared-bgp-secret".parse()?;
+let params_field = Some(password.clone());
+
+// `Debug` never prints it, so `AddPeerParams` can be logged.
+assert_eq!(format!("{params_field:?}"), "Some(Md5Password(<redacted>))");
+
+// Reading it back is explicit.
+assert_eq!(password.expose_secret(), "shared-bgp-secret");
+
+assert_eq!(Md5Password::new(""), Err(Md5PasswordError::Empty));
+# Ok::<(), Md5PasswordError>(())
+```
+
+**Upgrading:** this field was an `Option<String>`. Replace
+`Some("secret".to_owned())` with `Some("secret".parse()?)`.
+
+**Serde:** with the `serde` feature, serializing `AddPeerParams` writes the
+password **in clear text** so that saved parameters load again. Treat the
+output as secret. Deserializing rejects an empty or over-long password without
+quoting it.
+
+**What redaction does not cover:** the password still travels to the daemon in
+the gRPC request, so use an encrypted or local-only path to the management
+API; and it is not zeroed from memory.
 
 ### Side effects of `remove_peer`
 

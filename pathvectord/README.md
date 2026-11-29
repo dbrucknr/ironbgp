@@ -505,7 +505,7 @@ daemon. Other sessions are never interrupted.
 | `port` | — | TCP port; defaults to 179 |
 | `import_default` | — | `POLICY_ACTION_ACCEPT` or `POLICY_ACTION_REJECT`; defaults to RFC 8212 (reject for eBGP, accept for iBGP) |
 | `export_default` | — | Same semantics as `import_default` |
-| `md5_password` | — | RFC 2385 TCP MD5 authentication key, 1–80 bytes (longer → `INVALID_ARGUMENT`). Empty or omitted means no MD5, because proto3 cannot tell an empty string from an unset one; `pathvector-client` and the CLI reject `Some("")` / `--md5-password ""` for that reason |
+| `md5_password` | — | RFC 2385 TCP MD5 authentication key, 1–80 bytes (longer → `INVALID_ARGUMENT`). Empty or omitted means no MD5, because proto3 cannot tell an empty string from an unset one; `pathvector-client` takes an `Md5Password`, which cannot be empty, and the CLI rejects `--md5-password ""` |
 
 `AddPeer` is idempotent — calling it for an already-configured peer is a no-op.
 `RemovePeer` returns `NOT_FOUND` if the address is not a configured peer.
@@ -957,6 +957,8 @@ Only mode bits are managed: ACLs are not inspected, and on other platforms the f
 the platform's default permissions. Anyone who can write to the directory can replace the
 file. pathvectord never changes the **config file's** mode, so restrict that one yourself.
 
+`Debug` output of a password, and of the gRPC `AddPeerRequest`, is redacted.
+
 **Inbound connections.** Each peer's key is also installed on the BGP listening socket
 for its address family, so a connection the peer initiates is protected too. A key on the
 socket used to dial the peer does not protect the listener; the two are configured
@@ -1072,8 +1074,28 @@ the session ended and on the RFC 8538 "N" bit, which pathvectord advertises when
 | Hard Reset sent or received | flushed | flushed |
 | Operator stop, peer removal, maximum prefixes | flushed | flushed |
 
+When both sides set N, only a Hard Reset tells the peer to drop what it learned from us. The
+maximum-prefix Cease is sent as one. An operator stop and a peer removal still send a plain
+Cease, so the peer retains our routes
+([#217](https://github.com/dbrucknr/pathvector/issues/217)).
+
 Without N, a peer lost again before its End-of-RIB also loses the routes it had not
 re-announced since the previous loss.
+
+When the session comes back, the new OPEN decides, per address family, what happens to the
+retained routes (RFC 4724 §4.2):
+
+| The new Graceful Restart capability | Retained routes of that family |
+|---|---|
+| includes the family with the Forwarding State (F) bit set | kept until End-of-RIB, which removes those not re-announced |
+| includes the family with the F bit clear | removed at once |
+| does not include the family | removed at once |
+| is absent altogether | removed at once, both families |
+
+"Removed" means from the RIBs, the kernel FIB (null routes included) and other peers. The
+routes return as the peer re-announces them, so a peer that reconnects without setting the F
+bit causes a brief withdrawal. If one capability lists a family twice, the F bit counts as set
+only if every entry sets it.
 
 ---
 
