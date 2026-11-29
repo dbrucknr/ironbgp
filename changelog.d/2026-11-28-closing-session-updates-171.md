@@ -24,5 +24,3 @@ when the daemon decided, without changes queued behind that decision.
 Tests: `closing_session_tests` (IPv4 and IPv6, latched and timed restart, both event-loop paths,
 and `prop_nothing_changes_after_the_cease` over interleavings of UPDATE, `Terminated` and
 `Established`).
-
-Not covered: withdrawals carried by the exceeding UPDATE itself are still lost (`TODO.md`).

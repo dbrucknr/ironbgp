@@ -65,6 +65,7 @@ mod bootstrap;
 mod capabilities;
 mod closing;
 mod command;
+mod connection_routes;
 mod deferral;
 mod event_loop;
 mod fib;
@@ -72,6 +73,7 @@ mod gr;
 mod gr_rules;
 mod import;
 mod ingress;
+mod max_prefix_cease;
 mod origination;
 mod peer;
 mod peer_stats;
@@ -136,6 +138,12 @@ mod gr_consecutive_restart_tests;
 // Issue #171: nothing from a session the daemon is ending changes state.
 #[cfg(test)]
 mod closing_session_tests;
+// A session over its prefix limit leaves nothing behind.
+#[cfg(test)]
+mod max_prefix_teardown_tests;
+// And with the RFC 8538 "N" bit, says so with a Hard Reset.
+#[cfg(test)]
+mod max_prefix_hard_reset_tests;
 // Issue #215: stale routes the new session does not preserve.
 #[cfg(test)]
 mod gr_forwarding_state_tests;
@@ -162,6 +170,7 @@ use import::{
     reapply_import_policy, retire_routes, withdraw_route,
 };
 use ingress::{Disposition, IngressDrop, IngressGate};
+use max_prefix_cease::max_prefix_cease;
 use peering::{
     config_peer_type, effective_confederation_member, effective_role, effective_session_as,
     install_otc_export_term, make_adj_ribs_out_pair, peer_blackhole, resolve_export_default,

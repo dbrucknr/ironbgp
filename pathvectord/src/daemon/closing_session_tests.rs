@@ -119,9 +119,9 @@ fn over_limit(family: Family) -> UpdateMessage {
     }
 }
 
-/// Everything A could queue behind the UPDATE that drew the Cease. The
-/// withdrawals come first, while A is at its largest, and between them bring
-/// it back under the limit.
+/// Everything A could queue behind the UPDATE that ends its session. The
+/// withdrawals come first, for the resets that leave A's routes in place until
+/// `Terminated`.
 fn late_updates() -> Vec<(&'static str, UpdateMessage)> {
     let bh = [Community::BLACKHOLE];
     vec![
@@ -604,6 +604,10 @@ async fn check_interleaving(restart: Option<u16>, steps: Vec<Step>) -> Result<()
                 if model.open {
                     model.received.extend(ids.into_iter().map(prefix));
                     if model.received.len() > LIMIT as usize {
+                        // RFC 4271 §8.2.2: the connection's routes are deleted
+                        // with the Cease.
+                        model.received.clear();
+                        model.exported.clear();
                         model.open = false;
                         model.held = true;
                         model.ceases += 1;
