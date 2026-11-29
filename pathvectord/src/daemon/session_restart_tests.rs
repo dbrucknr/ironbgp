@@ -492,7 +492,7 @@ async fn assert_stays_down_with_stalled_reset(earlier: Option<BgpMessage>) {
     {
         // Held so that both events are queued before the loop handles either.
         let mut state = daemon.state.write().await;
-        state.stalled_peers.push(PEER_IP);
+        state.closing.stall(PEER_IP);
         if let Some(BgpMessage::Update(update)) = earlier {
             daemon
                 .event_tx
@@ -528,7 +528,7 @@ async fn session_reconnects_after_stalled_outbound_reset() {
 
     // Mark the peer as stalled, as a full outbound channel would, then send an
     // UPDATE so the event loop runs and drains the list.
-    daemon.state.write().await.stalled_peers.push(PEER_IP);
+    daemon.state.write().await.closing.stall(PEER_IP);
     conn.send(announce(&[[192, 0, 2, 0]])).await;
 
     // RFC 4486 §4: a speaker that "runs out of resources ... and decides to

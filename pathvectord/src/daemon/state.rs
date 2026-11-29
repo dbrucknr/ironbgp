@@ -23,6 +23,7 @@ use tokio::sync::{broadcast, mpsc};
 use super::{
     RibSnapshot,
     blackhole::{BlackholeBooks, PeerBlackhole},
+    closing::ClosingSessions,
     deferral::SelectionDeferral,
     gr::GracefulRestartState,
     gr_local::EstablishedPeers,
@@ -87,14 +88,16 @@ pub(crate) struct DaemonState {
     pub(crate) mrai: MraiTracker<Ipv4Addr>,
     /// RFC 4271 §9.2.1.1 MRAI state for IPv6 unicast toward eBGP peers.
     pub(crate) mrai_v6: MraiTracker<Ipv6Addr>,
-    /// Peers whose outbound UPDATE channel overflowed during the current event.
+    /// Sessions the daemon has decided to end, whose UPDATEs are ignored until
+    /// they are over.
     ///
-    /// The event loop drains this list after each event via [`take_stalled_peers`]
-    /// and resets each affected session ([`SessionCommand::AutomaticStop`](pathvector_session::transport::SessionCommand::AutomaticStop)) so it
-    /// re-establishes and performs a clean full-table dump.
+    /// Also notes the peers whose outbound UPDATE channel overflowed. The event
+    /// loop takes them via [`take_stalled_peers`], which closes them, and resets
+    /// each ([`SessionCommand::AutomaticStop`](pathvector_session::transport::SessionCommand::AutomaticStop))
+    /// so it re-establishes and performs a clean full-table dump.
     ///
     /// [`take_stalled_peers`]: DaemonState::take_stalled_peers
-    pub(super) stalled_peers: Vec<IpAddr>,
+    pub(super) closing: ClosingSessions,
     /// Per-peer coalescing buffers for outbound IPv4 prefix decisions, in the
     /// order the decisions were made.
     ///
@@ -403,7 +406,7 @@ impl DaemonState {
             route_refresh_peers: HashSet::new(),
             mrai: MraiTracker::new(),
             mrai_v6: MraiTracker::new(),
-            stalled_peers: Vec::new(),
+            closing: ClosingSessions::default(),
             pending_decisions: HashMap::new(),
             pending_decisions_v6: HashMap::new(),
             pending_removal: HashSet::new(),

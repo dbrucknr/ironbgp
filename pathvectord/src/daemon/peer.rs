@@ -115,6 +115,7 @@ impl DaemonState {
         self.peer_max_prefixes_restart.remove(&peer_ip);
         self.max_prefix_idle.remove(&peer_ip);
         self.max_prefix_latched.remove(&peer_ip);
+        self.closing.forget(peer_ip);
         let rib = Arc::make_mut(&mut self.rib);
         rib.peer_remote_as.remove(&peer_ip);
         rib.peer_types.remove(&peer_ip);
@@ -173,13 +174,13 @@ impl DaemonState {
     }
 
     /// Drains and returns the list of peers whose outbound UPDATE channel
-    /// overflowed during the most recent event.
+    /// overflowed during the most recent event, closing their sessions.
     ///
     /// The event loop calls this after each event and resets each returned
     /// peer's session ([`SessionCommand::AutomaticStop`]) so it re-establishes
     /// and performs a fresh full-table dump.
     pub(super) fn take_stalled_peers(&mut self) -> Vec<IpAddr> {
-        std::mem::take(&mut self.stalled_peers)
+        self.closing.take_stalled()
     }
 
     /// Called when a BGP session reaches Established.
@@ -200,6 +201,7 @@ impl DaemonState {
         local_addr: Option<IpAddr>,
     ) {
         let peer_id = PeerId::from(peer_ip);
+        self.closing.forget(peer_ip);
         // From here on our OPENs to this peer may claim preserved forwarding.
         self.established_peers.record(peer_ip);
 
@@ -493,6 +495,7 @@ impl DaemonState {
         notify: bool,
     ) {
         let peer_id = PeerId::from(peer_ip);
+        self.closing.forget(peer_ip);
 
         // RFC 4724 §4.2 + RFC 8538 §4 — decide whether to enter GR helper mode.
         //

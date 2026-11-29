@@ -1191,3 +1191,19 @@ The tests `test_build_local_capabilities_f_bit_true_when_stable` and the earlier
 supported treated "not configured as restarting" as proof that forwarding state was intact: the
 CLAUDE.md failure mode again.
 
+---
+
+## A session the daemon is ending (RFC 4271 §6.7/§8.2.2, RFC 4486 §4) (2026-11-28, issue #171)
+
+**Method:** read RFC 4271 §6.7 and §8.2.2 (Established state) and RFC 4486 §4;
+checked RFC 7606, 8538 and 9003 for amendments (none changes the maximum-prefix
+requirement; RFC 8538 §5.1 only suggests a Hard Reset for it). The §6.7 pass
+above checked that the Cease is sent, not what happens before the session task
+has acted on it. Then wrote tests and ran them against the old code.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| UPDATEs queued behind the one that exceeded the limit still changed Adj-RIB-In, Loc-RIB, FIB, null routes and other peers' Adj-RIB-Out, drew a second Cease and moved the restart deadline | Confirmed gap (reproduced) | Fixed: `daemon/closing.rs` |
+| The same after an UPDATE-error reset, an outbound-overflow `AutomaticStop` and `RemovePeer` | Confirmed gap (reproduced) | Fixed, same mechanism |
+| The UPDATE that exceeds the limit returns before the FIB is programmed or anything is propagated. Routes it also withdraws have left the Loc-RIB by teardown, so the FIB, the kernel null routes and other peers keep them | Confirmed gap (IPv4 FIB and Adj-RIB-Out reproduced with a temporary test; null routes read from code) | Open, `TODO.md` |
+
