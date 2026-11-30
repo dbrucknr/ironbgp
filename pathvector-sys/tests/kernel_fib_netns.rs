@@ -36,6 +36,7 @@
 #![cfg(target_os = "linux")]
 
 use std::{
+    collections::HashSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
     sync::{Arc, RwLock},
@@ -55,7 +56,7 @@ use netlink_packet_route::{
     },
 };
 use pathvector_sys::{
-    FibSnapshot, FibWrite, FibWriter, KernelFib, RT_TABLE_MAIN,
+    FibSnapshot, FibWrite, FibWriter, KernelFib, OwnedRoute, RT_TABLE_MAIN, RouteLedger,
     fib::{
         FibLookup, FibStatus, ImmediateNextHop, InterfaceIndex, KernelFibBuilder, RejectKind,
         Resolution, ResyncBackoff,
@@ -1515,28 +1516,104 @@ async fn add_v6_static(handle: &Handle, dst: Ipv6Addr, len: u8) {
         .expect("add static route");
 }
 
-/// pathvectord's startup removes what a previous run left, taking each prefix
-/// from `stale_bgp_routes` to `withdraw_v4` / `withdraw_v6`. A null route left
-/// behind must go too.
+/// Issue #61: a later writer removes exactly what an earlier one recorded as
+/// its own, at the table and metric it used, null routes included, and leaves
+/// another instance's routes alone.
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
-async fn a_null_route_left_by_a_previous_run_is_listed_and_removed() {
+async fn routes_an_earlier_writer_recorded_are_removed_exactly() {
     let handle = connect();
-    let writer = FibWriter::new(RT_TABLE_MAIN, 20).expect("netlink socket");
-    let dst4: Ipv4Addr = "198.19.67.0".parse().unwrap();
-    let dst6: Ipv6Addr = "2001:db8:267::".parse().unwrap();
-    writer.install_blackhole_v4(dst4, 24).await.unwrap();
-    writer.install_blackhole_v6(dst6, 48).await.unwrap();
+    let record = Arc::new(Record::default());
+    let earlier = writer_with_gateway(
+        &handle,
+        "pvtest61a",
+        "10.66.61.1".parse().unwrap(),
+        "fd66:61::1".parse().unwrap(),
+    )
+    .await
+    .with_ledger(Arc::clone(&record) as Arc<dyn RouteLedger>);
+    // Another instance, sharing the table at another metric.
+    let other = FibWriter::new(RT_TABLE_MAIN, 30).expect("netlink socket");
+    let dst4: Ipv4Addr = "198.19.61.0".parse().unwrap();
+    let null4: Ipv4Addr = "198.19.62.0".parse().unwrap();
+    let null6: Ipv6Addr = "2001:db8:61::".parse().unwrap();
+    let hop = |a: &str| ImmediateNextHop::direct(a.parse().unwrap());
+    earlier
+        .install_v4(dst4, 24, hop("10.66.61.2"))
+        .await
+        .unwrap();
+    earlier.install_blackhole_v4(null4, 24).await.unwrap();
+    earlier.install_blackhole_v6(null6, 48).await.unwrap();
+    other.install_v4(dst4, 24, hop("10.66.61.3")).await.unwrap();
 
-    let (fib, _) = KernelFib::new(RT_TABLE_MAIN);
-    let (stale_v4, stale_v6) = fib.stale_bgp_routes().await.unwrap();
-    assert!(stale_v4.contains(&(dst4, 24)), "{stale_v4:?}");
-    assert!(stale_v6.contains(&(dst6, 48)), "{stale_v6:?}");
-    writer.withdraw_v4(dst4, 24).await.unwrap();
-    writer.withdraw_v6(dst6, 48).await.unwrap();
+    // The later writer has another metric configured; the record has the one
+    // used.
+    let later = FibWriter::new(RT_TABLE_MAIN, 99).expect("netlink socket");
+    let left: Vec<OwnedRoute> = record.0.lock().unwrap().iter().copied().collect();
+    assert_eq!(left.len(), 3);
+    for route in &left {
+        assert!(later.remove_left_behind(route).await.unwrap(), "{route:?}");
+        assert!(!later.remove_left_behind(route).await.unwrap(), "once");
+    }
 
-    assert_eq!(routes_for(&handle, IpAddr::V4(dst4), 24).await, []);
-    assert_eq!(routes_for(&handle, IpAddr::V6(dst6), 48).await, []);
+    assert_eq!(
+        holders(&handle, IpAddr::V4(dst4), 24).await,
+        [(RouteProtocol::Bgp, Some("10.66.61.3".parse().unwrap()))]
+    );
+    assert_eq!(holders(&handle, IpAddr::V4(null4), 24).await, []);
+    assert_eq!(holders(&handle, IpAddr::V6(null6), 48).await, []);
+}
+
+/// What a [`RouteLedger`] has been told is held.
+#[derive(Default)]
+struct Record(std::sync::Mutex<HashSet<OwnedRoute>>);
+
+impl RouteLedger for Record {
+    fn adding(&self, route: &OwnedRoute) {
+        self.0.lock().unwrap().insert(*route);
+    }
+    fn removed(&self, route: &OwnedRoute) {
+        self.0.lock().unwrap().remove(route);
+    }
+}
+
+/// The writer's own route moves between next hops and a null route, always
+/// leaving exactly one route; an IPv6 update passes through an ECMP set.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+async fn the_writers_own_route_is_changed_in_place() {
+    let handle = connect();
+    let writer = writer_with_gateway(
+        &handle,
+        "pvtestownC",
+        "10.67.42.1".parse().unwrap(),
+        "fd67:42::1".parse().unwrap(),
+    )
+    .await;
+    for (dst, len, hops) in [
+        ("198.19.42.0", 24, ["10.67.42.2", "10.67.42.3"]),
+        ("2001:db8:6742::", 48, ["fd67:42::2", "fd67:42::3"]),
+    ] {
+        let dst: IpAddr = dst.parse().unwrap();
+        let [first, second] = hops.map(|a| a.parse::<IpAddr>().unwrap());
+        for to in [
+            Some(first),
+            Some(second),
+            Some(second),
+            None,
+            None,
+            Some(first),
+        ] {
+            set(&writer, dst, len, to).await;
+            assert_eq!(
+                holders(&handle, dst, len).await,
+                [(RouteProtocol::Bgp, to)],
+                "{dst} to {to:?}"
+            );
+        }
+        withdraw(&writer, dst, len).await;
+        assert_eq!(holders(&handle, dst, len).await, []);
+    }
 }
 
 // ── Issue #299: the immediate next hop (RFC 4271 §5.1.3) ────────────────────
@@ -1777,4 +1854,201 @@ async fn a_resolved_next_hop_can_be_installed() {
         .await
         .expect("delete blackhole");
     handle.link().del(oif).execute().await.expect("delete link");
+}
+
+// ── Routes the writer did not install ───────────────────────────────────────
+//
+// RFC 4271 §3.2 leaves it to local policy "whether a BGP route should override
+// a route to the same destination installed by another source". The writer's
+// policy is that it does not: a static route, and another BGP speaker's, with
+// the writer's own prefix, table and metric, survive everything it does.
+
+/// `(protocol, gateway)` of every route in the main table for exactly this
+/// prefix, in kernel order.
+async fn holders(handle: &Handle, dst: IpAddr, len: u8) -> Vec<(RouteProtocol, Option<IpAddr>)> {
+    let request = match dst {
+        IpAddr::V4(_) => RouteMessageBuilder::<Ipv4Addr>::new().build(),
+        IpAddr::V6(_) => RouteMessageBuilder::<Ipv6Addr>::new().build(),
+    };
+    let routes: Vec<RouteMessage> = handle
+        .route()
+        .get(request)
+        .execute()
+        .try_collect()
+        .await
+        .expect("route dump");
+    let address = |a: &RouteAddress| match a {
+        RouteAddress::Inet(v4) => Some(IpAddr::V4(*v4)),
+        RouteAddress::Inet6(v6) => Some(IpAddr::V6(*v6)),
+        _ => None,
+    };
+    routes
+        .into_iter()
+        .filter(|r| {
+            r.header.destination_prefix_length == len
+                && r.attributes.iter().any(|a| match a {
+                    RouteAttribute::Destination(d) => address(d) == Some(dst),
+                    _ => false,
+                })
+        })
+        .map(|r| {
+            let gateway = r.attributes.iter().find_map(|a| match a {
+                RouteAttribute::Gateway(g) => address(g),
+                _ => None,
+            });
+            (r.header.protocol, gateway)
+        })
+        .collect()
+}
+
+async fn remove_other(handle: &Handle, dst: IpAddr, len: u8, gw: IpAddr, protocol: RouteProtocol) {
+    let message = match (dst, gw) {
+        (IpAddr::V4(dst), IpAddr::V4(gw)) => RouteMessageBuilder::<Ipv4Addr>::new()
+            .destination_prefix(dst, len)
+            .gateway(gw)
+            .priority(20)
+            .protocol(protocol)
+            .build(),
+        (IpAddr::V6(dst), IpAddr::V6(gw)) => RouteMessageBuilder::<Ipv6Addr>::new()
+            .destination_prefix(dst, len)
+            .gateway(gw)
+            .priority(20)
+            .protocol(protocol)
+            .build(),
+        _ => panic!("one family"),
+    };
+    handle
+        .route()
+        .del(message)
+        .execute()
+        .await
+        .expect("remove another source's route");
+}
+
+/// Another source's route at the writer's metric.
+async fn add_other(handle: &Handle, dst: IpAddr, len: u8, gw: IpAddr, protocol: RouteProtocol) {
+    let message = match (dst, gw) {
+        (IpAddr::V4(dst), IpAddr::V4(gw)) => RouteMessageBuilder::<Ipv4Addr>::new()
+            .destination_prefix(dst, len)
+            .gateway(gw)
+            .priority(20)
+            .protocol(protocol)
+            .build(),
+        (IpAddr::V6(dst), IpAddr::V6(gw)) => RouteMessageBuilder::<Ipv6Addr>::new()
+            .destination_prefix(dst, len)
+            .gateway(gw)
+            .priority(20)
+            .protocol(protocol)
+            .build(),
+        _ => panic!("one family"),
+    };
+    handle
+        .route()
+        .add(message)
+        .execute()
+        .await
+        .expect("add another source's route");
+}
+
+async fn set(writer: &FibWriter, dst: IpAddr, len: u8, gw: Option<IpAddr>) {
+    // The result is not the point here: what is left in the kernel is.
+    let _ = match (dst, gw) {
+        (IpAddr::V4(dst), Some(gw)) => {
+            writer
+                .install_v4(dst, len, ImmediateNextHop::direct(gw))
+                .await
+        }
+        (IpAddr::V6(dst), Some(gw)) => {
+            writer
+                .install_v6(dst, len, ImmediateNextHop::direct(gw))
+                .await
+        }
+        (IpAddr::V4(dst), None) => writer.install_blackhole_v4(dst, len).await,
+        (IpAddr::V6(dst), None) => writer.install_blackhole_v6(dst, len).await,
+    };
+}
+
+async fn withdraw(writer: &FibWriter, dst: IpAddr, len: u8) {
+    match dst {
+        IpAddr::V4(dst) => writer.withdraw_v4(dst, len).await.unwrap(),
+        IpAddr::V6(dst) => writer.withdraw_v6(dst, len).await.unwrap(),
+    }
+}
+
+/// Announce, update, null route and withdraw over a route of `protocol`.
+async fn another_sources_route_survives(link: &str, protocol: RouteProtocol, net: u8) {
+    let handle = connect();
+    let writer = writer_with_gateway(
+        &handle,
+        link,
+        format!("10.67.{net}.1").parse().unwrap(),
+        format!("fd67:{net}::1").parse().unwrap(),
+    )
+    .await;
+    for (dst, len, theirs, ours) in [
+        (
+            format!("198.19.{net}.0"),
+            24,
+            format!("10.67.{net}.9"),
+            [format!("10.67.{net}.2"), format!("10.67.{net}.3")],
+        ),
+        (
+            format!("2001:db8:67{net:02}::"),
+            48,
+            format!("fd67:{net}::9"),
+            [format!("fd67:{net}::2"), format!("fd67:{net}::3")],
+        ),
+    ] {
+        let dst: IpAddr = dst.parse().unwrap();
+        let theirs: IpAddr = theirs.parse().unwrap();
+        let [first, second] = ours.map(|a| a.parse::<IpAddr>().unwrap());
+        add_other(&handle, dst, len, theirs, protocol).await;
+        let untouched = [(protocol, Some(theirs))];
+
+        set(&writer, dst, len, Some(first)).await;
+        assert_eq!(holders(&handle, dst, len).await, untouched, "announce");
+        set(&writer, dst, len, Some(second)).await;
+        assert_eq!(holders(&handle, dst, len).await, untouched, "update");
+        set(&writer, dst, len, None).await;
+        assert_eq!(holders(&handle, dst, len).await, untouched, "null route");
+        withdraw(&writer, dst, len).await;
+        assert_eq!(holders(&handle, dst, len).await, untouched, "withdraw");
+
+        // The conflict is reported, and the install works once it has gone.
+        let refused = match (dst, first) {
+            (IpAddr::V4(dst), gw) => {
+                writer
+                    .install_v4(dst, len, ImmediateNextHop::direct(gw))
+                    .await
+            }
+            (IpAddr::V6(dst), gw) => {
+                writer
+                    .install_v6(dst, len, ImmediateNextHop::direct(gw))
+                    .await
+            }
+        };
+        assert_eq!(
+            refused.unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        remove_other(&handle, dst, len, theirs, protocol).await;
+        set(&writer, dst, len, Some(first)).await;
+        assert_eq!(
+            holders(&handle, dst, len).await,
+            [(RouteProtocol::Bgp, Some(first))]
+        );
+        withdraw(&writer, dst, len).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+async fn a_static_route_survives_the_writer() {
+    another_sources_route_survives("pvtestownA", RouteProtocol::Static, 40).await;
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+async fn another_bgp_speakers_route_survives_the_writer() {
+    another_sources_route_survives("pvtestownB", RouteProtocol::Bgp, 41).await;
 }

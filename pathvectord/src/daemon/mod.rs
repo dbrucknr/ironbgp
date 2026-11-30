@@ -203,8 +203,6 @@ use capabilities::build_local_capabilities;
 #[cfg(test)]
 use event_loop::{handle_session_terminated, run_event_loop};
 #[cfg(test)]
-use fib::withdraw_stale_bgp_routes;
-#[cfg(test)]
 use gr::GracefulRestartState;
 #[cfg(test)]
 use import::reapply_without_blackholes;

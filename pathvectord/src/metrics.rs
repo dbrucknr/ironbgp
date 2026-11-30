@@ -11,6 +11,7 @@
 //     pathvectord_bgp_originated_routes{afi}                        — self-originated routes present in Loc-RIB
 //     pathvectord_bgp_fib_routes_installed{afi}                     — routes currently installed in the kernel FIB
 //     pathvectord_bgp_fib_routes_uninstalled{afi}                   — selected routes the kernel does not hold
+//     pathvectord_bgp_fib_routes_blocked{afi}                       — of those, ones another source's route stands in the way of
 //
 //   Histograms (control-plane stall instrumentation — PRODUCTION_READINESS.md PR-1)
 //     pathvectord_state_lock_wait_seconds{kind}                     — time queued for the DaemonState write lock
@@ -243,6 +244,15 @@ pub fn init_fib_routes_installed() {
     metrics::gauge!("pathvectord_bgp_fib_routes_installed", "afi" => "ipv6").set(0.0);
     set_fib_routes_uninstalled("ipv4", 0);
     set_fib_routes_uninstalled("ipv6", 0);
+    set_fib_routes_blocked("ipv4", 0);
+    set_fib_routes_blocked("ipv6", 0);
+}
+
+/// Set `pathvectord_bgp_fib_routes_blocked{afi}`: routes not installed because
+/// another route holds their prefix at `fib_metric`.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_fib_routes_blocked(afi: &'static str, count: usize) {
+    metrics::gauge!("pathvectord_bgp_fib_routes_blocked", "afi" => afi).set(count as f64);
 }
 
 /// Set `pathvectord_bgp_fib_routes_uninstalled{afi}`: unicast routes the

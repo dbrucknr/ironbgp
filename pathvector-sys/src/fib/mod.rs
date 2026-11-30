@@ -41,6 +41,16 @@
 //! Recursive next-hop resolution (tracked in TODO.md) is explicitly not
 //! implemented — see TODO.md § "Recursive next-hop resolution".
 //!
+//! # Routes the writer did not add
+//!
+//! [`FibWriter`] never replaces or deletes a route it did not add: a static,
+//! IGP or connected route, or another BGP speaker's, survives even at the
+//! writer's own prefix, table and metric. An install over one fails with
+//! [`io::ErrorKind::AlreadyExists`]. `RTPROT_BGP` does not identify the
+//! writer; its own record of what it added does, which a [`RouteLedger`] can
+//! keep beyond the process. The rules and their limits are in the `owned`
+//! module.
+//!
 //! # Platform behaviour
 //!
 //! On Linux the implementation uses one `rtnetlink` connection per
@@ -122,6 +132,15 @@ mod stub;
 #[cfg(not(target_os = "linux"))]
 pub use stub::FibWriter;
 
+// Used by the Linux adapter and the tests.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+mod owned;
+pub use owned::{Forwarding, OwnedRoute, RouteLedger};
+
+/// `(network, prefix_len)` pairs of `RTPROT_BGP` routes, by family. See
+/// `FibWriter::bgp_routes`.
+pub type BgpRoutes = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>);
+
 // ── FibWrite trait ────────────────────────────────────────────────────────────
 
 /// Capability to write routes into the kernel FIB.
@@ -136,9 +155,11 @@ pub use stub::FibWriter;
 /// for implementations (like the Linux backend) that borrow internal handles
 /// across the await point.
 ///
-/// Every method sets the state of one prefix: after a successful call the
-/// kernel holds the writer's unicast route, its null route, or neither,
-/// whatever it held before. A caller may therefore skip operations that a later
+/// Every method sets the state of the writer's route for one prefix: after a
+/// successful call the kernel holds the writer's unicast route, its null route,
+/// or neither, whatever the writer held before. Routes the writer did not add
+/// are not touched; an install that one of them stands in the way of fails
+/// with [`io::ErrorKind::AlreadyExists`]. A caller may therefore skip operations that a later
 /// one for the same prefix supersedes. A withdrawal removes the route of
 /// either type; the two pairs of withdraw methods differ only in what the caller
 /// meant.
@@ -682,34 +703,6 @@ impl KernelFib {
                 self.receive_buffer,
             );
             Ok(())
-        }
-    }
-
-    /// Returns all `RTPROT_BGP` routes currently in the kernel table as
-    /// `(network, prefix_len)` pairs.
-    ///
-    /// These are routes installed by a previous daemon run that are now stale.
-    /// The caller is responsible for issuing the corresponding withdrawals via
-    /// `FibWriter` before the BGP event loop starts.
-    ///
-    /// On non-Linux platforms always returns `([], [])`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error if the netlink dump fails (Linux only).
-    #[allow(clippy::unused_async)]
-    pub async fn stale_bgp_routes(&self) -> io::Result<(Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>)> {
-        #[cfg(target_os = "linux")]
-        {
-            let (conn, handle, _) = rtnetlink::new_connection()?;
-            tokio::spawn(conn);
-            let v4 = linux::dump_stale_bgp_v4(&handle, self.table).await?;
-            let v6 = linux::dump_stale_bgp_v6(&handle, self.table).await?;
-            Ok((v4, v6))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Ok((vec![], vec![]))
         }
     }
 }
@@ -1459,25 +1452,6 @@ mod tests {
             Some(7)
         );
         assert_eq!(oracle.igp_metric_v6("2001:db9::1".parse().unwrap()), None);
-    }
-
-    // ── KernelFib::stale_bgp_routes (non-Linux stub) ─────────────────────────
-
-    #[tokio::test]
-    async fn stale_bgp_routes_returns_empty_on_non_linux() {
-        let (fib, _rx) = KernelFib::new(RT_TABLE_MAIN);
-        let (v4, v6) = fib.stale_bgp_routes().await.expect("stub must not fail");
-        // On non-Linux platforms (including macOS CI), the stub always returns [].
-        // On Linux this test still compiles but would require a real netlink handle —
-        // the assertion holds: an empty kernel produces empty stale lists.
-        assert!(
-            v4.is_empty() || cfg!(target_os = "linux"),
-            "non-Linux stub must return empty v4"
-        );
-        assert!(
-            v6.is_empty() || cfg!(target_os = "linux"),
-            "non-Linux stub must return empty v6"
-        );
     }
 
     // ── KernelFib construction and spawn ─────────────────────────────────────

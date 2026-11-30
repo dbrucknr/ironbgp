@@ -58,6 +58,12 @@ async fn main() {
         std::process::exit(1);
     });
 
+    cfg.daemon.fib_journal.get_or_insert_with(|| {
+        let mut journal = std::ffi::OsString::from(&path);
+        journal.push(".fib-journal");
+        journal.into()
+    });
+
     // Derive the sidecar path from the config file's directory.  Peers added
     // via `add_peer` are persisted there and re-loaded on every startup.
     let sidecar_path = config_dir.join("dynamic_peers.toml");

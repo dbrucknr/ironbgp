@@ -527,6 +527,49 @@ async fn a_refused_replacement_removes_the_superseded_route(case: usize) {
     assert_eq!(kernel("-6", &prefix), Kernel::Absent);
 }
 
+/// Another source holds the prefix at the writer's metric: nothing happens to
+/// its route, and the BGP route installs once it has gone.
+async fn another_sources_route_is_waited_out<F: Family>(case: usize) {
+    setup();
+    let prefix = F::prefix(case);
+    let metric = METRIC.to_string();
+    ip(&[
+        F::FLAG,
+        "route",
+        "replace",
+        &prefix,
+        "via",
+        &F::gateway(9),
+        "metric",
+        &metric,
+        "proto",
+        "static",
+    ]);
+    let theirs = ip(&[F::FLAG, "route", "show", "exact", &prefix]);
+    let fib = manager().await;
+    for op in [
+        Op::Announce(1),
+        Op::Announce(2),
+        Op::Blackhole,
+        Op::Withdraw,
+        Op::Announce(1),
+    ] {
+        F::apply(&fib, &prefix, op);
+        settle(&fib).await;
+        assert_eq!(
+            ip(&[F::FLAG, "route", "show", "exact", &prefix]),
+            theirs,
+            "{op:?}"
+        );
+    }
+    ip(&[F::FLAG, "route", "del", &prefix, "proto", "static"]);
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while kernel(F::FLAG, &prefix) != Kernel::Via(F::gateway(1)) {
+        assert!(Instant::now() < deadline, "{prefix} was not installed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 macro_rules! kernel_test {
     ($name:ident, $body:expr) => {
         #[tokio::test(flavor = "current_thread")]
@@ -576,6 +619,14 @@ kernel_test!(
 kernel_test!(
     ipv6_refused_replacement_removes_the_old_route,
     a_refused_replacement_removes_the_superseded_route(8)
+);
+kernel_test!(
+    ipv4_another_sources_route_is_waited_out,
+    another_sources_route_is_waited_out::<V4>(9)
+);
+kernel_test!(
+    ipv6_another_sources_route_is_waited_out,
+    another_sources_route_is_waited_out::<V6>(9)
 );
 kernel_test!(
     ipv4_released_blackhole_leaves_no_unicast_route,

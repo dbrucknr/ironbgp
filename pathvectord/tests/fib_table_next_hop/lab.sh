@@ -245,6 +245,7 @@ protocol bgp dut {
   local 10.$link.0.2 as $asn;
   neighbor 10.$link.0.1 as 65001;
   passive on;
+  error wait time 1, 2;
   ipv4 { import none; export filter nh_v4; };
   ipv6 { import none; export filter nh_v6; };
 }
@@ -255,6 +256,7 @@ protocol bgp dut6 {
   local fd00:$link::2 as $asn;
   neighbor fd00:$link::1 as 65001;
   passive on;
+  error wait time 1, 2;
   ipv6 { import none; export where net = $(prefix ebgp v6 linklocal); };
 }
 EOF
@@ -270,6 +272,7 @@ protocol bgp dut {
   local 10.$3.0.2 as $2;
   neighbor 10.$3.0.1 as 65001;
   passive on;
+  error wait time 1, 2;
   ipv4 { import all; export none; };
   ipv6 { import all; export none; };
 }
@@ -454,6 +457,68 @@ check_gateways() {
     expect_via 6 "$p6" "fd00:1::2 link1" restored
 }
 
+start_daemon() {
+    RUST_LOG=info ip netns exec "$DUT" "$PATHVECTORD" "$WORK/pathvectord.toml" \
+        >>"$WORK/pathvectord.log" 2>&1 &
+    DAEMON=$!
+}
+
+# The routes for exactly this prefix, one line each: "protocol gateway".
+holders() { # family prefix
+    dut ip "-$1" route show table main exact "$2" |
+        awk '{ p = "-"; v = "-"
+               for (i = 1; i < NF; i++) { if ($i == "proto") p = $(i + 1); if ($i == "via") v = $(i + 1) }
+               print p, v }'
+}
+
+expect_holders() { # family prefix expected step seconds
+    local got tries
+    for ((tries = 0; tries < $5 * 4; tries++)); do
+        got=$(holders "$1" "$2")
+        [[ $got == "$3" ]] && return 0
+        sleep 0.25
+    done
+    fail "$4: $2 is held by '${got:-nothing}', expected '$3'"
+}
+
+# The daemon changes only routes it added (RFC 4271 §3.2 leaves overriding
+# another source to local policy), across a kill and restart too (issue #61).
+check_ownership() {
+    local ours4 ours6 taken4 taken6 other=198.18.77.0/24
+    ours4=$(prefix ebgp v4 static)
+    ours6=$(prefix ebgp v6 static)
+    taken4=$(prefix ebgp v4 conn)
+    taken6=$(prefix ebgp v6 conn)
+    expect_holders 4 "$ours4" "bgp 10.1.0.2" before 5
+
+    kill -9 "$DAEMON"
+    wait "$DAEMON" 2>/dev/null || true
+    # While it is away, static routes take two of its prefixes and another BGP
+    # speaker adds a route of its own, all at the daemon's metric.
+    ip -n "$DUT" route replace "$taken4" via 10.2.0.2 metric 20 proto static
+    ip -n "$DUT" -6 route replace "$taken6" via fd00:2::2 metric 20 proto static
+    ip -n "$DUT" route add "$other" via 10.2.0.2 metric 20 proto bgp
+    start_daemon
+    wait_established || return
+    sleep 5
+
+    grep -q 'removed the routes a previous run left behind' "$WORK/pathvectord.log" ||
+        fail "restart: nothing recorded was removed"
+    expect_holders 4 "$other" "bgp 10.2.0.2" "another speaker's route" 2
+    expect_holders 4 "$taken4" "static 10.2.0.2" "static route" 2
+    expect_holders 6 "$taken6" "static fd00:2::2" "static route" 2
+    expect_holders 4 "$ours4" "bgp 10.1.0.2" reinstalled 5
+    expect_holders 6 "$ours6" "bgp fd00:1::2" reinstalled 5
+    grep -q -- "^$taken4 " <<<"$(birdctl "$OBS_E" show route)" ||
+        fail "$taken4 is not advertised while another route holds it"
+
+    # The other routes go away: the daemon installs on its own.
+    ip -n "$DUT" route del "$taken4" proto static
+    ip -n "$DUT" -6 route del "$taken6" proto static
+    expect_holders 4 "$taken4" "bgp 10.1.0.2" "after the static went" 40
+    expect_holders 6 "$taken6" "bgp fd00:1::2" "after the static went" 40
+}
+
 # Changes made while the daemon runs. Prints "step<TAB>observation" rows.
 dynamic_checks() { # scenario
     local scenario=$1 via4=10.1.0.2 p=100.64.7.0/24
@@ -504,8 +569,7 @@ run_scenario() { # name
     for ns in "$SRC_E" "$SRC_I" "$OBS_E" "$OBS_I"; do
         ip netns exec "$ns" bird -c "$WORK/$ns.conf" -s "$WORK/$ns.ctl"
     done
-    RUST_LOG=info ip netns exec "$DUT" "$PATHVECTORD" "$WORK/pathvectord.toml" \
-        >"$WORK/pathvectord.log" 2>&1 &
+    start_daemon
     wait_established || return
 
     for family in v4 v6; do
@@ -524,6 +588,9 @@ run_scenario() { # name
     fi
     if [[ $scenario == default || $scenario == empty ]]; then
         dynamic_checks "$scenario" >>"$RESULTS"
+    fi
+    if [[ $scenario == default ]]; then
+        check_ownership
     fi
     cp "$WORK"/*.log "$WORK"/*.toml "$WORK"/*.conf "$OUT/$scenario/"
 }

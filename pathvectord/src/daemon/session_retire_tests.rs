@@ -154,6 +154,7 @@ fn config_with(static_peers: Vec<config::PeerConfig>) -> config::Config {
             confederation_id: None,
             fib_table: 254,
             fib_metric: 20,
+            fib_journal: None,
             graceful_restart_time: 0,
             restarting: false,
             selection_deferral_time: 0,

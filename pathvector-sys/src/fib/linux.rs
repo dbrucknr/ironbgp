@@ -8,6 +8,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
+    sync::Arc,
 };
 
 use futures::{
@@ -15,8 +16,8 @@ use futures::{
     channel::mpsc::{TryRecvError, UnboundedReceiver},
 };
 use netlink_packet_core::{
-    NLM_F_APPEND, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REPLACE, NLM_F_REQUEST, NetlinkMessage,
-    NetlinkPayload, Nla,
+    NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_REPLACE,
+    NLM_F_REQUEST, NetlinkMessage, NetlinkPayload, Nla,
 };
 use netlink_packet_route::{
     AddressFamily, RouteNetlinkMessage,
@@ -32,9 +33,10 @@ use rtnetlink::{
 use tokio::task::JoinHandle;
 
 use super::{
-    FibSnapshot, FibWrite, ImmediateNextHop, Ipv4Prefix, Ipv6Prefix, KernelRouteV4, KernelRouteV6,
-    MultipathLeg, NextHopPath, NextHopV4, NextHopV6, Position, RoutePreference, RouteSlotV4,
-    RouteSlotV6, TableId,
+    BgpRoutes, FibSnapshot, FibWrite, Forwarding, ImmediateNextHop, Ipv4Prefix, Ipv6Prefix,
+    KernelRouteV4, KernelRouteV6, MultipathLeg, NextHopPath, NextHopV4, NextHopV6, Position,
+    RoutePreference, RouteSlotV4, RouteSlotV6, TableId,
+    owned::{OwnedRoute, Ownership, RouteLedger, RouteOps},
     supervisor::{
         DumpError, DumpReport, Family, Notification, Received, RereadFilter, RouteFeed,
         RouteSource, RouteUpdate,
@@ -45,13 +47,14 @@ use super::{
 
 /// Writes BGP-learned routes into the kernel FIB via rtnetlink.
 ///
-/// A `RTM_NEWROUTE` (with `NLM_F_REPLACE`) installs or replaces a route;
-/// `RTM_DELROUTE` removes it. All routes are tagged with `RTPROT_BGP` so they
-/// are distinguishable from static or IGP routes.
+/// All routes are tagged `RTPROT_BGP`, and the writer changes only routes it
+/// added itself: see [Ownership](crate::fib#routes-the-writer-did-not-add).
+/// Where another route holds a prefix at the writer's metric, an install fails
+/// with [`io::ErrorKind::AlreadyExists`] and a withdrawal does nothing.
 pub struct FibWriter {
-    handle: rtnetlink::Handle,
+    kernel: NetlinkRoutes,
+    own: Ownership,
     table: u32,
-    metric: u32,
 }
 
 impl FibWriter {
@@ -64,65 +67,102 @@ impl FibWriter {
         let (conn, handle, _) = rtnetlink::new_connection()?;
         tokio::spawn(conn);
         Ok(Self {
-            handle,
+            kernel: NetlinkRoutes { handle },
+            own: Ownership::new(table, metric),
             table,
-            metric,
         })
     }
 
-    /// Install (or replace) an IPv4 prefix route via `next_hop`.
-    ///
-    /// Uses `NLM_F_REPLACE` so duplicate announcements from BGP are idempotent.
+    /// Reports every route added and given up to `ledger`.
+    #[must_use]
+    pub fn with_ledger(mut self, ledger: Arc<dyn RouteLedger>) -> Self {
+        self.own.set_ledger(ledger);
+        self
+    }
+
+    /// Removes a route an earlier writer recorded as its own, if the kernel
+    /// still holds exactly that route. Returns whether it did.
     ///
     /// # Errors
     ///
     /// Returns an I/O error if the netlink call fails.
+    pub async fn remove_left_behind(&self, route: &OwnedRoute) -> io::Result<bool> {
+        self.kernel.delete(route).await
+    }
+
+    /// Returns every `RTPROT_BGP` route in this writer's table as
+    /// `(network, prefix_len)` pairs, whoever added it.
+    ///
+    /// For reporting: the tag does not show that a route is this writer's.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the netlink dump fails.
+    pub async fn bgp_routes(&self) -> io::Result<BgpRoutes> {
+        let v4 = dump_bgp_v4(&self.kernel.handle, self.table).await?;
+        let v6 = dump_bgp_v6(&self.kernel.handle, self.table).await?;
+        Ok((v4, v6))
+    }
+
+    /// Makes the writer's route for an IPv4 prefix go to `next_hop`.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::AlreadyExists`] if another route holds the prefix at
+    /// the writer's metric; otherwise any netlink error.
     pub async fn install_v4(
         &self,
         dst: Ipv4Addr,
         prefix_len: u8,
         next_hop: ImmediateNextHop,
     ) -> std::io::Result<()> {
-        let msg = unicast_message_v4(dst, prefix_len, next_hop, self.table, self.metric);
-        replace_route(&self.handle, msg).await
+        let forwarding = Forwarding::Via(next_hop);
+        self.own
+            .set(&self.kernel, dst.into(), prefix_len, forwarding)
+            .await
     }
 
-    /// Remove the BGP route for an IPv4 prefix from the kernel FIB, whether it
-    /// is a unicast route or a null route.
+    /// Removes the writer's route for an IPv4 prefix, unicast or null, if it
+    /// has one.
     ///
     /// # Errors
     ///
     /// Returns an I/O error if the netlink call fails.
     pub async fn withdraw_v4(&self, dst: Ipv4Addr, prefix_len: u8) -> std::io::Result<()> {
-        let msg = delete_message_v4(dst, prefix_len, self.table, self.metric);
-        delete_route(&self.handle, msg).await
+        self.own.remove(&self.kernel, dst.into(), prefix_len).await
     }
 
-    /// Install (or replace) an IPv6 prefix route via `next_hop`.
+    /// IPv6 counterpart of [`install_v4`](Self::install_v4).
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if the netlink call fails, and `InvalidInput` for
-    /// an IPv4 gateway, which Linux does not accept on an IPv6 route.
+    /// As [`install_v4`](Self::install_v4), and `InvalidInput` for an IPv4
+    /// gateway, which Linux does not accept on an IPv6 route.
     pub async fn install_v6(
         &self,
         dst: Ipv6Addr,
         prefix_len: u8,
         next_hop: ImmediateNextHop,
     ) -> std::io::Result<()> {
-        let msg = unicast_message_v6(dst, prefix_len, next_hop, self.table, self.metric)?;
-        replace_route(&self.handle, msg).await
+        if next_hop.gateway.is_ipv4() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an IPv6 route cannot have an IPv4 gateway",
+            ));
+        }
+        let forwarding = Forwarding::Via(next_hop);
+        self.own
+            .set(&self.kernel, dst.into(), prefix_len, forwarding)
+            .await
     }
 
-    /// Remove the BGP route for an IPv6 prefix from the kernel FIB, whether it
-    /// is a unicast route or a null route.
+    /// IPv6 counterpart of [`withdraw_v4`](Self::withdraw_v4).
     ///
     /// # Errors
     ///
     /// Returns an I/O error if the netlink call fails.
     pub async fn withdraw_v6(&self, dst: Ipv6Addr, prefix_len: u8) -> std::io::Result<()> {
-        let msg = delete_message_v6(dst, prefix_len, self.table, self.metric);
-        delete_route(&self.handle, msg).await
+        self.own.remove(&self.kernel, dst.into(), prefix_len).await
     }
 }
 
@@ -154,7 +194,9 @@ impl FibWrite for FibWriter {
     }
 
     async fn install_blackhole_v4(&self, dst: Ipv4Addr, prefix_len: u8) -> io::Result<()> {
-        install_blackhole_v4(&self.handle, dst, prefix_len, self.table, self.metric).await
+        self.own
+            .set(&self.kernel, dst.into(), prefix_len, Forwarding::Blackhole)
+            .await
     }
 
     async fn withdraw_blackhole_v4(&self, dst: Ipv4Addr, prefix_len: u8) -> io::Result<()> {
@@ -162,7 +204,9 @@ impl FibWrite for FibWriter {
     }
 
     async fn install_blackhole_v6(&self, dst: Ipv6Addr, prefix_len: u8) -> io::Result<()> {
-        install_blackhole_v6(&self.handle, dst, prefix_len, self.table, self.metric).await
+        self.own
+            .set(&self.kernel, dst.into(), prefix_len, Forwarding::Blackhole)
+            .await
     }
 
     async fn withdraw_blackhole_v6(&self, dst: Ipv6Addr, prefix_len: u8) -> io::Result<()> {
@@ -493,16 +537,13 @@ impl RouteUpdate for NetlinkRouteUpdate {
     }
 }
 
-// ── Stale BGP route dump ──────────────────────────────────────────────────────
+// ── BGP route dump ────────────────────────────────────────────────────────────
 
 /// Returns `(network, prefix_len)` for every `RTPROT_BGP` IPv4 route in `table`.
 ///
 /// This is the inverse of the snapshot's tracking rule: it selects *only* BGP-protocol routes,
 /// which were installed by a previous daemon run and are now stale.
-pub(super) async fn dump_stale_bgp_v4(
-    handle: &rtnetlink::Handle,
-    table: u32,
-) -> io::Result<Vec<(Ipv4Addr, u8)>> {
+async fn dump_bgp_v4(handle: &rtnetlink::Handle, table: u32) -> io::Result<Vec<(Ipv4Addr, u8)>> {
     let mut out = Vec::new();
     let mut stream = handle
         .route()
@@ -530,10 +571,7 @@ pub(super) async fn dump_stale_bgp_v4(
 }
 
 /// Returns `(network, prefix_len)` for every `RTPROT_BGP` IPv6 route in `table`.
-pub(super) async fn dump_stale_bgp_v6(
-    handle: &rtnetlink::Handle,
-    table: u32,
-) -> io::Result<Vec<(Ipv6Addr, u8)>> {
+async fn dump_bgp_v6(handle: &rtnetlink::Handle, table: u32) -> io::Result<Vec<(Ipv6Addr, u8)>> {
     let mut out = Vec::new();
     let mut stream = handle
         .route()
@@ -947,181 +985,129 @@ fn apply_del(snap: &mut FibSnapshot, msg: &RouteMessage, table: u32) -> bool {
 
 // ── Route write helpers ───────────────────────────────────────────────────────
 
-/// The `RTM_NEWROUTE` message for an IPv4 unicast route tagged `RTPROT_BGP`.
-fn unicast_message_v4(
-    dst: Ipv4Addr,
-    prefix_len: u8,
-    next_hop: ImmediateNextHop,
-    table: u32,
-    metric: u32,
-) -> RouteMessage {
-    let mut builder = RouteMessageBuilder::<Ipv4Addr>::new()
-        .destination_prefix(dst, prefix_len)
-        .table_id(table)
-        .priority(metric)
-        .protocol(RouteProtocol::Bgp);
-    builder = match next_hop.gateway {
-        IpAddr::V4(gateway) => builder.gateway(gateway),
-        IpAddr::V6(gateway) => builder.via(gateway),
-    };
-    if let Some(interface) = next_hop.interface {
-        builder = builder.output_interface(interface.get());
+/// The three operations ownership uses, over one netlink connection.
+struct NetlinkRoutes {
+    handle: rtnetlink::Handle,
+}
+
+impl RouteOps for NetlinkRoutes {
+    async fn add(&self, route: &OwnedRoute) -> io::Result<()> {
+        self.new_route(route, NLM_F_EXCL).await
     }
-    if next_hop.onlink {
-        builder = builder.onlink();
+
+    async fn append(&self, route: &OwnedRoute) -> io::Result<()> {
+        self.new_route(route, NLM_F_APPEND).await
     }
-    builder.build()
-}
 
-/// IPv6 counterpart of [`unicast_message_v4`].
-fn unicast_message_v6(
-    dst: Ipv6Addr,
-    prefix_len: u8,
-    next_hop: ImmediateNextHop,
-    table: u32,
-    metric: u32,
-) -> io::Result<RouteMessage> {
-    let IpAddr::V6(gateway) = next_hop.gateway else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "an IPv6 route cannot have an IPv4 gateway",
-        ));
-    };
-    let mut builder = RouteMessageBuilder::<Ipv6Addr>::new()
-        .destination_prefix(dst, prefix_len)
-        .gateway(gateway)
-        .table_id(table)
-        .priority(metric)
-        .protocol(RouteProtocol::Bgp);
-    if let Some(interface) = next_hop.interface {
-        builder = builder.output_interface(interface.get());
-    }
-    if next_hop.onlink {
-        builder = builder.onlink();
-    }
-    Ok(builder.build())
-}
-
-/// Adds a route, replacing the one in its place.
-async fn replace_route(handle: &rtnetlink::Handle, msg: RouteMessage) -> io::Result<()> {
-    handle
-        .route()
-        .add(msg)
-        .replace()
-        .execute()
-        .await
-        .map_err(io::Error::other)
-}
-
-/// Install (or replace) an IPv4 blackhole route tagged `RTPROT_BGP`.
-///
-/// Uses `RTN_BLACKHOLE` — the kernel silently drops all matching packets.
-/// No gateway attribute is set; the route type alone governs forwarding.
-async fn install_blackhole_v4(
-    handle: &rtnetlink::Handle,
-    dst: Ipv4Addr,
-    prefix_len: u8,
-    table: u32,
-    metric: u32,
-) -> io::Result<()> {
-    let mut msg = RouteMessageBuilder::<Ipv4Addr>::new()
-        .destination_prefix(dst, prefix_len)
-        .table_id(table)
-        .priority(metric)
-        .protocol(RouteProtocol::Bgp)
-        .build();
-    msg.header.kind = RouteType::BlackHole;
-    handle
-        .route()
-        .add(msg)
-        .replace()
-        .execute()
-        .await
-        .map_err(io::Error::other)
-}
-
-/// Install (or replace) an IPv6 blackhole route tagged `RTPROT_BGP`.
-async fn install_blackhole_v6(
-    handle: &rtnetlink::Handle,
-    dst: Ipv6Addr,
-    prefix_len: u8,
-    table: u32,
-    metric: u32,
-) -> io::Result<()> {
-    let mut msg = RouteMessageBuilder::<Ipv6Addr>::new()
-        .destination_prefix(dst, prefix_len)
-        .table_id(table)
-        .priority(metric)
-        .protocol(RouteProtocol::Bgp)
-        .build();
-    msg.header.kind = RouteType::BlackHole;
-    handle
-        .route()
-        .add(msg)
-        .replace()
-        .execute()
-        .await
-        .map_err(io::Error::other)
-}
-
-/// The `RTM_DELROUTE` message that removes the `RTPROT_BGP` route for one IPv4
-/// prefix and metric, whatever its type.
-///
-/// The type is `RTN_UNSPEC`: `fib_table_delete` matches a named type
-/// (`!cfg->fc_type || fa->fa_type == cfg->fc_type`), so naming unicast leaves a
-/// null route in place and naming blackhole leaves a unicast one. A caller that
-/// keeps only the last operation per prefix cannot know which of the two is
-/// there (issue #266). The protocol still has to match.
-fn delete_message_v4(dst: Ipv4Addr, prefix_len: u8, table: u32, metric: u32) -> RouteMessage {
-    let mut msg = RouteMessageBuilder::<Ipv4Addr>::new()
-        .destination_prefix(dst, prefix_len)
-        .table_id(table)
-        .priority(metric)
-        .protocol(RouteProtocol::Bgp)
-        .build();
-    msg.header.kind = RouteType::Unspec;
-    msg
-}
-
-/// IPv6 counterpart of [`delete_message_v4`]. `ip6_route_del` does not compare
-/// the type.
-fn delete_message_v6(dst: Ipv6Addr, prefix_len: u8, table: u32, metric: u32) -> RouteMessage {
-    let mut msg = RouteMessageBuilder::<Ipv6Addr>::new()
-        .destination_prefix(dst, prefix_len)
-        .table_id(table)
-        .priority(metric)
-        .protocol(RouteProtocol::Bgp)
-        .build();
-    msg.header.kind = RouteType::Unspec;
-    msg
-}
-
-/// Sends a delete built by [`delete_message_v4`] or [`delete_message_v6`].
-///
-/// Returns `Ok(())` if the route was deleted **or was already absent**
-/// (errno `ESRCH`/3). The kernel returns `ESRCH` when the route does not
-/// exist, which is the expected outcome on a clean daemon shutdown (routes
-/// are withdrawn from Loc-RIB before the kernel is updated) and on restart
-/// when a previous run has already cleaned up.
-async fn delete_route(handle: &rtnetlink::Handle, msg: RouteMessage) -> io::Result<()> {
-    match handle.route().del(msg).execute().await {
-        Ok(()) => Ok(()),
-        // ESRCH (3): route already absent — treat as success.
-        Err(rtnetlink::Error::NetlinkError(ref e)) if e.code.is_some_and(|c| c.get() == -3) => {
-            Ok(())
+    async fn delete(&self, route: &OwnedRoute) -> io::Result<bool> {
+        match self
+            .handle
+            .route()
+            .del(route_message(route)?)
+            .execute()
+            .await
+        {
+            Ok(()) => Ok(true),
+            // ESRCH: nothing matches every attribute.
+            Err(e) if errno(&e) == Some(ESRCH) => Ok(false),
+            Err(e) => Err(io::Error::other(e)),
         }
-        Err(e) => Err(io::Error::other(e)),
     }
+}
+
+impl NetlinkRoutes {
+    /// `RTM_NEWROUTE` with `NLM_F_CREATE` and `mode`. `rtnetlink`'s builder
+    /// offers only exclusive creation and replacement.
+    async fn new_route(&self, route: &OwnedRoute, mode: u16) -> io::Result<()> {
+        let mut request =
+            NetlinkMessage::from(RouteNetlinkMessage::NewRoute(route_message(route)?));
+        request.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | mode;
+        let mut handle = self.handle.clone();
+        let mut replies = handle.request(request).map_err(io::Error::other)?;
+        while let Some(reply) = replies.next().await {
+            if let NetlinkPayload::Error(e) = reply.payload {
+                return Err(match e.code.map(std::num::NonZeroI32::get) {
+                    Some(code) if code == -EEXIST => io::ErrorKind::AlreadyExists.into(),
+                    _ => io::Error::other(rtnetlink::Error::NetlinkError(e)),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+const ESRCH: i32 = 3;
+const EEXIST: i32 = 17;
+
+/// The positive errno of a netlink error reply.
+fn errno(e: &rtnetlink::Error) -> Option<i32> {
+    match e {
+        rtnetlink::Error::NetlinkError(e) => e.code.map(|c| -c.get()),
+        _ => None,
+    }
+}
+
+/// The message naming `route` in full, for adding it or removing exactly it.
+///
+/// A delete matches the protocol, type, gateway and interface named here, so it
+/// leaves any route that differs in one of them.
+fn route_message(route: &OwnedRoute) -> io::Result<RouteMessage> {
+    let mut message = match route.destination {
+        IpAddr::V4(dst) => {
+            let mut builder = RouteMessageBuilder::<Ipv4Addr>::new()
+                .destination_prefix(dst, route.prefix_len)
+                .table_id(route.table)
+                .priority(route.metric)
+                .protocol(RouteProtocol::Bgp);
+            if let Forwarding::Via(next_hop) = route.forwarding {
+                builder = match next_hop.gateway {
+                    IpAddr::V4(gateway) => builder.gateway(gateway),
+                    IpAddr::V6(gateway) => builder.via(gateway),
+                };
+                if let Some(interface) = next_hop.interface {
+                    builder = builder.output_interface(interface.get());
+                }
+                if next_hop.onlink {
+                    builder = builder.onlink();
+                }
+            }
+            builder.build()
+        }
+        IpAddr::V6(dst) => {
+            let mut builder = RouteMessageBuilder::<Ipv6Addr>::new()
+                .destination_prefix(dst, route.prefix_len)
+                .table_id(route.table)
+                .priority(route.metric)
+                .protocol(RouteProtocol::Bgp);
+            if let Forwarding::Via(next_hop) = route.forwarding {
+                let IpAddr::V6(gateway) = next_hop.gateway else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "an IPv6 route cannot have an IPv4 gateway",
+                    ));
+                };
+                builder = builder.gateway(gateway);
+                if let Some(interface) = next_hop.interface {
+                    builder = builder.output_interface(interface.get());
+                }
+                if next_hop.onlink {
+                    builder = builder.onlink();
+                }
+            }
+            builder.build()
+        }
+    };
+    if route.forwarding == Forwarding::Blackhole {
+        message.header.kind = RouteType::BlackHole;
+    }
+    Ok(message)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap,
-        net::{Ipv4Addr, Ipv6Addr},
-    };
+    use std::collections::HashMap;
 
     use netlink_packet_route::{
         AddressFamily,
@@ -1189,173 +1175,48 @@ mod tests {
         assert!(!is_bgp_route(&igp_v4_msg("10.0.0.0", 8, 100, 254)));
     }
 
-    // ── withdraw message shape ────────────────────────────────────────────────
-    //
-    // RTM_DELROUTE matches on (dst, prefix_len, tos, priority, table).
-    // Omitting priority means the kernel cannot find the installed route and
-    // silently returns an error. These tests assert that the RouteMessageBuilder
-    // output for withdrawals carries a Priority attribute matching the installed
-    // metric, so a future edit cannot accidentally drop it.
+    // ── route_message ────────────────────────────────────────────────────────
 
-    #[test]
-    fn withdraw_v4_message_carries_priority_and_bgp_protocol() {
-        let metric: u32 = 20;
-        let msg = RouteMessageBuilder::<Ipv4Addr>::new()
-            .destination_prefix("10.0.0.0".parse().unwrap(), 24)
-            .table_id(254)
-            .priority(metric)
-            .protocol(RouteProtocol::Bgp)
-            .build();
-        assert!(
-            msg.attributes
-                .iter()
-                .any(|a| matches!(a, RouteAttribute::Priority(m) if *m == metric)),
-            "RTM_DELROUTE must include priority({metric}) to match the installed route"
-        );
-        assert_eq!(
-            msg.header.protocol,
-            RouteProtocol::Bgp,
-            "RTM_DELROUTE must use RTPROT_BGP — the kernel rejects if protocol mismatches the installed route"
-        );
-    }
-
-    #[test]
-    fn withdraw_v6_message_carries_priority_and_bgp_protocol() {
-        let metric: u32 = 20;
-        let msg = RouteMessageBuilder::<Ipv6Addr>::new()
-            .destination_prefix("2001:db8::".parse().unwrap(), 32)
-            .table_id(254)
-            .priority(metric)
-            .protocol(RouteProtocol::Bgp)
-            .build();
-        assert!(
-            msg.attributes
-                .iter()
-                .any(|a| matches!(a, RouteAttribute::Priority(m) if *m == metric)),
-            "RTM_DELROUTE (v6) must include priority({metric}) to match the installed route"
-        );
-        assert_eq!(
-            msg.header.protocol,
-            RouteProtocol::Bgp,
-            "RTM_DELROUTE (v6) must use RTPROT_BGP — the kernel rejects if protocol mismatches the installed route"
-        );
-    }
-
-    // ── install_blackhole_v4/v6 — message shape ───────────────────────────────
-
-    /// A delete names the protocol and no route type, so that it removes a
-    /// unicast route and a null route alike (issue #266).
-    #[test]
-    fn delete_messages_name_no_route_type() {
-        let v4 = super::delete_message_v4(Ipv4Addr::new(192, 0, 2, 0), 24, 254, 20);
-        let v6 = super::delete_message_v6("2001:db8::".parse().unwrap(), 32, 254, 20);
-        for msg in [v4, v6] {
-            assert_eq!(msg.header.kind, RouteType::Unspec);
-            assert_eq!(msg.header.protocol, RouteProtocol::Bgp);
+    fn owned(destination: &str, forwarding: Forwarding) -> OwnedRoute {
+        let destination: IpAddr = destination.parse().unwrap();
+        OwnedRoute {
+            destination,
+            prefix_len: 24,
+            table: 254,
+            metric: 20,
+            forwarding,
         }
     }
 
+    /// A delete matches only what it names, so everything that tells the
+    /// writer's route apart is named: protocol, metric, type, gateway and
+    /// interface.
     #[test]
-    fn install_blackhole_v4_message_has_blackhole_type_and_bgp_protocol() {
-        let mut msg = RouteMessageBuilder::<Ipv4Addr>::new()
-            .destination_prefix("192.0.2.0".parse().unwrap(), 24)
-            .table_id(254)
-            .priority(20)
-            .protocol(RouteProtocol::Bgp)
-            .build();
-        msg.header.kind = RouteType::BlackHole;
-        assert_eq!(
-            msg.header.kind,
-            RouteType::BlackHole,
-            "blackhole route must use RTN_BLACKHOLE"
-        );
-        assert_eq!(
-            msg.header.protocol,
-            RouteProtocol::Bgp,
-            "blackhole route must be tagged RTPROT_BGP for correct withdrawal"
-        );
-        // No gateway attribute.
-        assert!(
-            !msg.attributes
-                .iter()
-                .any(|a| matches!(a, RouteAttribute::Gateway(_))),
-            "blackhole route must have no gateway"
-        );
-    }
+    fn a_route_message_names_everything_that_identifies_the_route() {
+        for (destination, gateway) in [("192.0.2.0", "10.0.0.1"), ("2001:db8::", "fd00::1")] {
+            let via = Forwarding::Via(ImmediateNextHop {
+                gateway: gateway.parse().unwrap(),
+                interface: crate::fib::InterfaceIndex::new(3),
+                onlink: false,
+            });
+            let message = route_message(&owned(destination, via)).unwrap();
+            assert_eq!(message.header.protocol, RouteProtocol::Bgp);
+            assert_eq!(message.header.kind, RouteType::Unicast);
+            let has = |wanted: fn(&RouteAttribute) -> bool| message.attributes.iter().any(wanted);
+            assert!(has(|a| matches!(a, RouteAttribute::Priority(20))));
+            assert!(has(|a| matches!(a, RouteAttribute::Gateway(_))));
+            assert!(has(|a| matches!(a, RouteAttribute::Oif(3))));
 
-    #[test]
-    fn install_blackhole_v6_message_has_blackhole_type_and_bgp_protocol() {
-        let mut msg = RouteMessageBuilder::<Ipv6Addr>::new()
-            .destination_prefix("2001:db8::".parse().unwrap(), 32)
-            .table_id(254)
-            .priority(20)
-            .protocol(RouteProtocol::Bgp)
-            .build();
-        msg.header.kind = RouteType::BlackHole;
-        assert_eq!(
-            msg.header.kind,
-            RouteType::BlackHole,
-            "IPv6 blackhole route must use RTN_BLACKHOLE"
-        );
-        assert_eq!(
-            msg.header.protocol,
-            RouteProtocol::Bgp,
-            "IPv6 blackhole route must be tagged RTPROT_BGP"
-        );
-        assert!(
-            !msg.attributes
-                .iter()
-                .any(|a| matches!(a, RouteAttribute::Gateway(_))),
-            "IPv6 blackhole route must have no gateway"
-        );
-    }
-
-    // ── withdraw_blackhole_route_v4/v6 — message shape ───────────────────────
-
-    #[test]
-    fn withdraw_blackhole_v4_message_has_blackhole_type_and_bgp_protocol() {
-        // RTM_DELROUTE for a blackhole route must carry RTN_BLACKHOLE. The
-        // kernel matches on route type for deletion — sending RTN_UNSPEC (the
-        // builder default) returns ESRCH, which we treat as success, causing
-        // the kernel null route to persist silently.
-        let mut msg = RouteMessageBuilder::<Ipv4Addr>::new()
-            .destination_prefix("192.0.2.0".parse().unwrap(), 24)
-            .table_id(254)
-            .priority(20)
-            .protocol(RouteProtocol::Bgp)
-            .build();
-        msg.header.kind = RouteType::BlackHole;
-        assert_eq!(
-            msg.header.kind,
-            RouteType::BlackHole,
-            "RTM_DELROUTE for a blackhole route must use RTN_BLACKHOLE, not RTN_UNSPEC"
-        );
-        assert_eq!(
-            msg.header.protocol,
-            RouteProtocol::Bgp,
-            "RTM_DELROUTE must carry RTPROT_BGP to match the installed route"
-        );
-    }
-
-    #[test]
-    fn withdraw_blackhole_v6_message_has_blackhole_type_and_bgp_protocol() {
-        let mut msg = RouteMessageBuilder::<Ipv6Addr>::new()
-            .destination_prefix("2001:db8::".parse().unwrap(), 32)
-            .table_id(254)
-            .priority(20)
-            .protocol(RouteProtocol::Bgp)
-            .build();
-        msg.header.kind = RouteType::BlackHole;
-        assert_eq!(
-            msg.header.kind,
-            RouteType::BlackHole,
-            "IPv6 RTM_DELROUTE for a blackhole route must use RTN_BLACKHOLE"
-        );
-        assert_eq!(
-            msg.header.protocol,
-            RouteProtocol::Bgp,
-            "IPv6 RTM_DELROUTE must carry RTPROT_BGP"
-        );
+            let null = route_message(&owned(destination, Forwarding::Blackhole)).unwrap();
+            assert_eq!(null.header.protocol, RouteProtocol::Bgp);
+            assert_eq!(null.header.kind, RouteType::BlackHole);
+            assert!(
+                !null
+                    .attributes
+                    .iter()
+                    .any(|a| matches!(a, RouteAttribute::Gateway(_) | RouteAttribute::Oif(_)))
+            );
+        }
     }
 
     // ── Fixtures for the identity tests ──────────────────────────────────────

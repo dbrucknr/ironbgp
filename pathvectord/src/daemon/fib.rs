@@ -208,20 +208,3 @@ impl DaemonState {
         }
     }
 }
-
-pub(crate) async fn withdraw_stale_bgp_routes<W: pathvector_sys::FibWrite>(
-    stale_v4: Vec<(std::net::Ipv4Addr, u8)>,
-    stale_v6: Vec<(std::net::Ipv6Addr, u8)>,
-    writer: &W,
-) {
-    for (dst, prefix_len) in stale_v4 {
-        if let Err(e) = writer.withdraw_v4(dst, prefix_len).await {
-            tracing::warn!(%dst, prefix_len, "stale BGP route removal failed: {e}");
-        }
-    }
-    for (dst, prefix_len) in stale_v6 {
-        if let Err(e) = writer.withdraw_v6(dst, prefix_len).await {
-            tracing::warn!(%dst, prefix_len, "stale BGP v6 route removal failed: {e}");
-        }
-    }
-}

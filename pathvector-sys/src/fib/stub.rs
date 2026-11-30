@@ -7,9 +7,12 @@
 
 #![allow(clippy::unused_async)]
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    sync::Arc,
+};
 
-use super::{FibWrite, ImmediateNextHop};
+use super::{BgpRoutes, FibWrite, ImmediateNextHop, OwnedRoute, RouteLedger};
 
 /// No-op FIB writer for non-Linux platforms.
 ///
@@ -39,6 +42,30 @@ impl FibWriter {
         _next_hop: ImmediateNextHop,
     ) -> std::io::Result<()> {
         Ok(())
+    }
+
+    /// Nothing to record without a kernel table.
+    #[must_use]
+    pub fn with_ledger(self, _ledger: Arc<dyn RouteLedger>) -> Self {
+        self
+    }
+
+    /// There is nothing to remove.
+    ///
+    /// # Errors
+    ///
+    /// Never errors on non-Linux platforms.
+    pub async fn remove_left_behind(&self, _route: &OwnedRoute) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Always empty: there is no kernel table to look in.
+    ///
+    /// # Errors
+    ///
+    /// Never errors on non-Linux platforms.
+    pub async fn bgp_routes(&self) -> std::io::Result<BgpRoutes> {
+        Ok((Vec::new(), Vec::new()))
     }
 
     /// No-op.
