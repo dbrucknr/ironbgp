@@ -417,7 +417,9 @@ impl Processor {
                 .await
                 .expect("the session was never told to end")
                 .expect("the command channel closed first");
-            assert_eq!(format!("{command:?}"), *expected);
+            let command = format!("{command:?}");
+            let name = command.split('(').next().unwrap_or_default();
+            assert_eq!(name, *expected);
         }
     }
 }
@@ -445,7 +447,7 @@ async fn address_stays_taken_until_the_removed_session_is_retired() {
     establish(&mut *state.write().await, &[]);
     let mut p = Processor::start(Arc::clone(&state));
     p.send(DaemonCommand::RemovePeer(PEER_IP)).await;
-    p.expect_commands(&["Stop", "Retire"]).await;
+    p.expect_commands(&["HardStop", "Retire"]).await;
 
     let (event_tx, event_rx) = mpsc::channel(8);
     tokio::spawn(run_event_loop(
@@ -490,7 +492,7 @@ async fn address_stays_taken_until_the_removed_session_is_retired() {
 async fn repeated_remove_peer_leaves_the_first_removal_to_finish() {
     let mut p = Processor::start(state_with_peer());
     p.send(DaemonCommand::RemovePeer(PEER_IP)).await;
-    p.expect_commands(&["Stop", "Retire"]).await;
+    p.expect_commands(&["HardStop", "Retire"]).await;
     p.session_rx.close();
 
     p.send(DaemonCommand::RemovePeer(PEER_IP)).await;

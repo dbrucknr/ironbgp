@@ -552,7 +552,7 @@ The clauses:
 | Hold Timer expiry, message header errors and FSM errors in Established were reported as `Unclean`, so routes were retained without the N bit | Confirmed gap (reproduced) | Fixed: `TerminationReason::NotificationSent` |
 | The converse: UPDATE-error resets (RFC 7606 session reset) and `AutomaticStop` were reported as `OperatorStop`, so routes were flushed with the N bit. An earlier fix and its tests had chosen this deliberately, from RFC 4271 alone | Confirmed gap (reproduced) | Fixed: same variant |
 | Still-stale routes were never deleted on a consecutive restart | Confirmed gap (reproduced) | Fixed: `delete_still_stale_routes` |
-| Operator stop, peer removal and the maximum-prefix Cease flush but do not send a Hard Reset, although §4 then applies the Receiving Speaker rules to us | Confirmed gap (read from code) | Maximum prefixes fixed 2026-11-28 (pass below); operator stop and peer removal open, [#217](https://github.com/dbrucknr/pathvector/issues/217) |
+| Operator stop, peer removal and the maximum-prefix Cease flush but do not send a Hard Reset, although §4 then applies the Receiving Speaker rules to us | Confirmed gap (read from code) | Maximum prefixes fixed 2026-11-28 (pass below); peer removal, pathvectord's only operator stop, fixed 2026-11-30 (issue #217, pass below) |
 | §4.2 re-establishment removal (F bit, family or capability absent) and the §4.1 stale timer | Confirmed gaps | Removal fixed 2026-11-28 (issue #215, pass below); stale timer fixed 2026-11-30 (issue #216, pass below) |
 
 ---
@@ -1305,3 +1305,36 @@ updated nor obsoleted; RFC 9494 does not update it.
 |---|---|---|
 | No stale timer: nothing bounded retention after re-establishment without End-of-RIB, or across repeated restarts with the N bit | Confirmed gap (reproduced) | Fixed: `daemon/stale_timer.rs` |
 | When End-of-RIB removed a stale route and another peer's route became best, the returned peer was not advertised it: the removal propagated to every peer but that one, from which split horizon had until then withheld the prefix (RFC 4271 §9.1.3) | Found while fixing (reproduced) | Fixed: `prune_stale_nlri` includes the established peer |
+
+---
+
+## RFC 8538 — Hard Reset on peer removal (2026-11-30, issue #217)
+
+**Method:** fetched RFC 8538 (§2–§6), RFC 4486 §4 and RFC 9003 §2. The RFC index
+lists no update to RFC 8538; RFC 4486 is updated by RFC 9003 (which obsoletes
+RFC 8203, the reference RFC 8538 §5.2 names).
+
+* RFC 8538 §4: "The BGP speaker generating the BGP NOTIFICATION message MUST
+  also follow the rules for the Receiving Speaker." (Requirement.)
+* §3.1: "When the "N" bit has been exchanged, a Hard Reset message is used to
+  indicate to the peer that the session is to be fully terminated."
+* §4: "A BGP speaker SHOULD NOT send a Hard Reset to a peer from which it has
+  not received the "N" bit."
+* §2: new Graceful Restart parameters "apply once the session has transitioned
+  into ESTABLISHED state."
+* §5.1: Hard Reset is *suggested* for Cease subcodes 2 and 3. "These
+  suggestions are only that -- suggestions, not requirements."
+* §5.2: with a shutdown communication, "the subcode of the outermost Cease MUST
+  be Hard Reset, with the Administrative Shutdown or Administrative Reset
+  subcodes encapsulated within."
+
+**Choices:** removal keeps the subcode it already sent (2) rather than RFC 4486's
+"Peer De-configured" ([#226](https://github.com/dbrucknr/pathvector/issues/226));
+the session task decides, so no daemon bookkeeping can lag the wire; no
+Administrative Reset setting, there being nothing that sends it.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| `RemovePeer` deleted the peer's routes and sent a plain Cease, so an N-bit peer retained ours | Confirmed gap (reproduced) | Fixed: `SessionCommand::HardStop` |
+| `encode_shutdown_message` cut at 128 octets without regard to character boundaries, so a long non-ASCII message could be sent as invalid UTF-8 (RFC 9003 §2) | ~~Found while reading~~ **Confirmed gap, fixed 2026-11-30** (pull 274) | Cut to the whole characters that fit in 128 octets |
+| A received shutdown communication, plain or inside a Hard Reset (§5.2), is not decoded or reported as text | Found while reading | Open, `TODO.md` |
