@@ -16,7 +16,7 @@
 //     pathvectord_state_lock_wait_seconds{kind}                     — time queued for the DaemonState write lock
 //     pathvectord_state_lock_hold_seconds{kind}                     — time the write guard was held; kind names the call site
 //                                                                      (event_batch|rpki_reeval|rpki_install|fib_change|gr_deadline|
-//                                                                       selection_deferral|max_prefix_idle|mrai|grpc_*)
+//                                                                       selection_deferral|max_prefix_idle|mrai|reset_owed|grpc_*)
 //     pathvectord_event_loop_batch_events                           — events coalesced under one `event_batch` lock hold
 //     pathvector_session_event_send_blocked_seconds{peer}           — time a session task was parked on a full event channel
 //                                                                      (count = times blocked; absent while never blocked)
