@@ -22,7 +22,7 @@ Sessions are either **iBGP** (internal — both routers are in the same AS) or *
 
 | State | Meaning |
 |---|---|
-| **Idle** | No connection is being attempted. The session enters this state on startup and after any error. A `ConnectRetryTimer` controls re-entry into Connect. |
+| **Idle** | No connection is being attempted. The session enters this state on startup and after any error. After an error the `ConnectRetryTimer` brings it back to Connect (see [Retry policy](#retry-policy)). Incoming connections are refused. |
 | **Connect** | A TCP connection is being dialled. If it succeeds, an OPEN is sent and the state advances to `OpenSent`. If it fails, the state moves to Active. |
 | **Active** | The TCP dial failed; the router is actively retrying. When the `ConnectRetryTimer` expires the state returns to Connect for another attempt. |
 | **`OpenSent`** | TCP is established and an OPEN message has been sent. The router is waiting for the peer's OPEN. |
@@ -50,7 +50,25 @@ Sessions are either **iBGP** (internal — both routers are in the same AS) or *
                   └──► Connect
 ```
 
-Every transition out of **`OpenSent`**, **`OpenConfirm`**, and **`Established`** caused by an error sends a NOTIFICATION message before closing the TCP connection, giving the peer a machine-readable reason for the teardown.
+An error this speaker detects in **`OpenSent`**, **`OpenConfirm`** or **`Established`** is sent to the peer in a NOTIFICATION before the TCP connection closes, giving it a machine-readable reason for the teardown. Some OPENs that do not decode, such as one with the wrong version, are still dropped without one (see `TODO.md`).
+
+### Retry policy
+
+RFC 4271 §8.2.2 leaves a failed session in Idle and §8.1.1 leaves restarting it to local policy. Here the session restarts itself: **every teardown the caller did not ask for is retried** after `SessionConfig::connect_retry_time` (default 120 s). Nothing above the session needs to send `Start` to recover from one.
+
+| Why the session ended | What happens next |
+|---|---|
+| Rejected OPEN (§6.2), Finite State Machine Error (RFC 6608), message that does not decode (§6.1) | Retried |
+| UPDATE error that resets the session (§6.3, RFC 7606), NOTIFICATION received, connection lost, hold or send-hold timer expiry | Retried |
+| `SessionCommand::AutomaticStop` (Established only) | Retried |
+| `SessionCommand::Stop` | Stays down until `Start` |
+| `SessionCommand::Notification` (maximum-prefix hold-down) or `HardStop` (peer removal) | Stays down until `Start`; cancels a retry already pending |
+| We rejected the peer for lacking a required capability | Stays down until `Start`: RFC 5492 §3, "such peering SHOULD NOT be re-established automatically" |
+| Local AS configured as 0 | Not started (RFC 7607 §2) |
+
+A connection lost in `OpenSent`, including one the session closes for a message that does not decode, leaves it waiting in Active rather than Idle, so it also accepts a connection from the peer.
+
+The interval is fixed. There is no backoff, retry limit or peer oscillation damping (RFC 4271 §8.1.1 `DampPeerOscillations`), so a peer that keeps refusing the session is dialled once per interval indefinitely. The interval has a floor of `MIN_CONNECT_RETRY_TIME` (1 s): `connect_retry_time = 0` retries after one second.
 
 ---
 
