@@ -223,7 +223,8 @@ pub enum RouteCommands {
         /// Prefix in CIDR notation, e.g. 192.0.2.0/24 or 198.51.100.1/32.
         prefix: String,
 
-        /// Next-hop IP address.
+        /// Next-hop IP address, of the prefix's family. For an IPv6 prefix,
+        /// `::` means the daemon itself (its `local_ipv6`).
         #[arg(long, value_name = "IP")]
         next_hop: String,
 

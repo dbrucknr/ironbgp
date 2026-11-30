@@ -78,13 +78,25 @@ impl DaemonState {
     }
 
     /// IPv6 counterpart of [`program_fib_v4`](Self::program_fib_v4).
+    ///
+    /// A locally originated route is never installed: it says what to
+    /// advertise, and its next hop is not an instruction to this host's
+    /// forwarding table. Its other changes still reach the port, so a kernel
+    /// route that no best path backs any more is removed.
     pub(super) fn program_fib_v6(&self, effects: RibEffects<Ipv6Addr>) {
         if let Some(fm) = &self.fib_manager {
             program_effects(
                 effects,
                 &self.blackholes.v6,
                 &self.rib.loc_rib_v6,
-                |c| fm.apply_v6(c),
+                |c| {
+                    if !matches!(
+                        &c,
+                        BestPathChange::Announced(_, route) if route.peer_type == PeerType::Local
+                    ) {
+                        fm.apply_v6(c);
+                    }
+                },
                 |n| fm.apply_blackhole_v6(n),
                 |n| fm.withdraw_blackhole_v6(n),
             );

@@ -85,6 +85,9 @@ pub struct DaemonConfig {
     /// but are only propagated to iBGP peers (where NEXT_HOP is passed through
     /// unchanged). Set this to enable full dual-stack eBGP.
     ///
+    /// It is also the next hop of an IPv6 route originated with `next_hop`
+    /// `""` or `::`; while it is absent, such a route is sent to no peer.
+    ///
     /// ```toml
     /// [daemon]
     /// local_as   = 65001

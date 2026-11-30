@@ -100,10 +100,13 @@ pub fn prepare_outbound(
 /// resetting [`Route::staleness`]) — this is the same logic against
 /// `Ipv6Addr` `NEXT_HOP`s (RFC 4760 §4.3).
 ///
-/// When `local_ipv6` is `None`, `NEXT_HOP` rewrites are skipped entirely
-/// (both the `External` and `next_hop_self` cases); callers are
-/// responsible for suppressing the route outbound if the peer cannot reach
-/// the original next-hop.
+/// A route with no `NEXT_HOP` is one this speaker originated with itself as
+/// the next hop, so every peer type is given `local_ipv6` (RFC 4271 §5.1.3).
+///
+/// When `local_ipv6` is `None`, `NEXT_HOP` rewrites are skipped entirely;
+/// callers are responsible for suppressing the route outbound if the peer
+/// cannot reach the original next-hop, or if there is still no next-hop at
+/// all (`MP_REACH_NLRI` must not carry `::` in its place).
 #[must_use]
 pub fn prepare_outbound_v6(
     mut route: Route<Ipv6Addr>,
@@ -125,12 +128,16 @@ pub fn prepare_outbound_v6(
         }
         PeerType::ConfedMember => {
             Arc::make_mut(&mut route.as_path).prepend_confed(Asn::new(local_as));
-            if next_hop_self && let Some(addr) = local_ipv6 {
+            if (next_hop_self || route.next_hop.is_none())
+                && let Some(addr) = local_ipv6
+            {
                 route.next_hop = Some(NextHop::V6(addr));
             }
         }
         PeerType::Internal | PeerType::Local => {
-            if next_hop_self && let Some(addr) = local_ipv6 {
+            if (next_hop_self || route.next_hop.is_none())
+                && let Some(addr) = local_ipv6
+            {
                 route.next_hop = Some(NextHop::V6(addr));
             }
         }
@@ -235,6 +242,44 @@ mod tests {
         assert_eq!(out.as_path.path_length(), 0);
         assert_eq!(out.next_hop, Some(NextHop::V6(orig_nh)));
         assert_eq!(out.local_pref, Some(lp));
+    }
+
+    /// RFC 4271 §5.1.3: a locally originated route with no other next hop is
+    /// announced with the speaker's "own IP address", to every kind of peer.
+    #[test]
+    fn test_prepare_outbound_v6_no_next_hop_takes_local_ipv6() {
+        let local: Ipv6Addr = "2001:db8::ff".parse().unwrap();
+        for peer_type in [
+            PeerType::External,
+            PeerType::Internal,
+            PeerType::ConfedMember,
+        ] {
+            let route = RouteBuilder::new(nlri6("2001:db8::/32"), Origin::Igp, AsPath::new())
+                .peer_type(PeerType::Local)
+                .build();
+
+            let out = prepare_outbound_v6(route, peer_type, 65000, 65000, Some(local), false);
+
+            assert_eq!(out.next_hop, Some(NextHop::V6(local)), "{peer_type:?}");
+        }
+    }
+
+    /// With no `local_ipv6` there is nothing to fill in, and no `::` is made up.
+    #[test]
+    fn test_prepare_outbound_v6_no_next_hop_and_no_local_ipv6_stays_empty() {
+        for peer_type in [
+            PeerType::External,
+            PeerType::Internal,
+            PeerType::ConfedMember,
+        ] {
+            let route = RouteBuilder::new(nlri6("2001:db8::/32"), Origin::Igp, AsPath::new())
+                .peer_type(PeerType::Local)
+                .build();
+
+            let out = prepare_outbound_v6(route, peer_type, 65000, 65000, None, false);
+
+            assert_eq!(out.next_hop, None, "{peer_type:?}");
+        }
     }
 
     #[test]

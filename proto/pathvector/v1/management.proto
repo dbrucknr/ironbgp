@@ -428,7 +428,18 @@ message SetExportDefaultResponse {}
 message OriginateRouteRequest {
   /// Prefix in CIDR notation, e.g. "1.2.3.4/32".
   string prefix   = 1;
-  /// Forwarding next-hop in dotted-decimal notation.
+  /// Forwarding next-hop, an address of the prefix's family.
+  ///
+  /// IPv4 prefix: required, in dotted-decimal notation, not "0.0.0.0".
+  ///
+  /// IPv6 prefix: "" or "::" means this speaker. Every peer is then sent the
+  /// daemon's `local_ipv6`, and no peer is sent the route while that is unset.
+  /// Any other value must be an IPv6 address that is not link-local, loopback,
+  /// multicast or IPv4-mapped. It must resolve for the route to be advertised.
+  /// iBGP and confederation peers are sent it (`local_ipv6` where
+  /// next_hop_self applies); eBGP peers are sent `local_ipv6`, and nothing
+  /// while that is unset. An originated IPv6 route is not installed in the
+  /// kernel.
   string next_hop = 2;
   /// ORIGIN attribute.
   Origin origin   = 3;
@@ -486,7 +497,8 @@ service OriginationService {
   /// prefix replaces the previous route.
   ///
   /// Status codes:
-  ///   INVALID_ARGUMENT — prefix or next_hop is malformed, or an
+  ///   INVALID_ARGUMENT — prefix or next_hop is malformed, next_hop cannot be a
+  ///                      next hop (see OriginateRouteRequest), or an
   ///                      extended_community entry is not exactly 8 bytes
   rpc OriginateRoute(OriginateRouteRequest) returns (OriginateRouteResponse);
 

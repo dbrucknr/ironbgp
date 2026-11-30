@@ -6,6 +6,7 @@ mod fib;
 mod grpc;
 mod lock_timing;
 mod metrics;
+mod originated_next_hop;
 mod outbound;
 mod owner_only_file;
 mod proto;

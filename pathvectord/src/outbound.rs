@@ -683,6 +683,11 @@ impl OutboundDecision for PrefixDecisionV6 {
 /// generated; if `None`, eBGP routes are silently suppressed (no next-hop to
 /// rewrite) but any previously advertised route is withdrawn.
 ///
+/// A route originated with this speaker as its next hop needs `local_ipv6` for
+/// every peer type: with none there is no next hop to send, so it is not
+/// advertised (RFC 4760 §3 gives the `MP_REACH_NLRI` next hop the rules of
+/// `NEXT_HOP`, which RFC 4271 §6.3 requires to be "a valid IP host address").
+///
 /// `deferred` — see [`propagate_prefix`]'s doc comment; same semantics.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn propagate_prefix_v6(
@@ -733,6 +738,7 @@ pub(crate) fn propagate_prefix_v6(
                 // regardless of what the export policy decided.
                 Decision::Accept
                     if !is_export_suppressed(&route.rare_or_default().communities, peer_type)
+                        && route.next_hop.is_some()
                         && permitted_on_wire(&route, adj_rib_out.peer())
                         && add_reflection_attributes(&mut route, adj_rib_out) =>
                 {

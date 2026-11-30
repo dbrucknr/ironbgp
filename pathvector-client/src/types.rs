@@ -202,7 +202,9 @@ pub struct Route {
 pub struct OriginateRouteParams {
     /// Prefix in CIDR notation, e.g. `"1.2.3.4/32"`.
     pub prefix: String,
-    /// Forwarding next-hop in dotted-decimal notation.
+    /// Forwarding next-hop, an address of the prefix's family. For an IPv6
+    /// prefix, `""` or `"::"` means the daemon itself: peers are sent its
+    /// `local_ipv6`, and none is sent the route while that is unset.
     pub next_hop: String,
     /// ORIGIN attribute.
     pub origin: Origin,

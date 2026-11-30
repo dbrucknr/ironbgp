@@ -428,6 +428,16 @@ Address bits beyond the prefix length are ignored in every request (RFC 4271
 §4.3): originating `10.1.2.3/8` originates `10.0.0.0/8`, any spelling withdraws
 or looks it up, and responses always name the canonical prefix.
 
+**Next hop of an originated IPv6 route.** `""` or `::` means this speaker: every
+peer is sent `[daemon] local_ipv6` (RFC 4271 §5.1.3), and while that is unset the
+route is sent to no peer, because `::` is not a valid next hop. Any other value
+must be an IPv6 address that is not link-local on its own (RFC 2545 §3),
+loopback, multicast or IPv4-mapped, and must resolve for the route to be
+advertised. iBGP and confederation peers are sent it unless `next_hop_self`
+applies. eBGP peers are sent `local_ipv6` whatever was asked for
+([#280](https://github.com/dbrucknr/pathvector/issues/280)). Originated IPv6
+routes are not installed in the kernel.
+
 Full schema: [`proto/pathvector/v1/management.proto`](../proto/pathvector/v1/management.proto)
 
 The `pathvector` CLI wraps all services with a human-friendly interface. `grpcurl` works
@@ -997,7 +1007,6 @@ warning on each.
 
 | Feature | Status |
 |---|---|
-| IPv6 route origination via CLI | `route originate` only accepts IPv4; IPv6 origination works via gRPC directly |
 | RFC 7606 revised error handling | Malformed path attributes reset the session instead of being treated as withdrawals |
 | BGP port binding | Binding port 179 requires root or `CAP_NET_BIND_SERVICE`; use port 1179 in development |
 
