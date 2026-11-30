@@ -246,6 +246,17 @@ for the ongoing BGP traffic of a live network, because today the daemon acts on
 an overflow only while processing BGP events or some timers, not on the
 management call that caused it (see the hooks).
 
+**Timing of verdicts.** Latency, lateness and the re-advertisement deadline are
+judged by when each UPDATE arrived, never by when the harness looked at the
+table. A change that never arrived fails latency however short the wait; a
+session is judged for silence and unexpected loss before the harness itself
+closes or pauses it; and nothing is left unjudged when a run ends. Peak
+resource figures are the highest of one-second samples.
+
+**Results from harness commits before this rule** (source tree `3976877`, pushed
+head `fc447a8` and earlier) cannot be relied on for the re-advertisement check:
+a held-back advertisement passed if it was there at the next look, however late.
+
 `soak`'s assertions have their own tests: injected missing, stale, wrong and
 late routes are caught, including end to end over TCP against a scripted
 stand-in for the daemon (`src/soak/converge.rs`, `table.rs`, `checks.rs`).
@@ -281,8 +292,9 @@ supported envelope is PR-1's.
 it gets promoted to a required check. `SIGINT`/`SIGTERM` still write the
 evidence, marked aborted.
 
-No CI workflow runs the harness yet. A manual-only one is proposed, not active,
-in [`ci/`](ci/README.md).
+No CI workflow runs the harness yet. One is proposed in [`ci/`](ci/README.md),
+not active: a bounded smoke run on pull requests and runs started by hand, with
+no schedule.
 
 ### Evidence
 
@@ -297,7 +309,15 @@ Written to `--out` (default `target/soak/<mode>-<seed>-<time>`):
 
 ### (a) Runs against today's daemon
 
-All the required checks above. Measured results:
+All the required checks above.
+
+> **The table and latencies below are not valid evidence for
+> `readvertisement-within-mrai-bound`, nor for any "25 of 25" verdict that
+> includes it.** They are from the harness before verdicts were judged by arrival
+> time ("Timing of verdicts" above). The corrected harness has not yet been
+> validated.
+
+Superseded results:
 
 Harness source tree `3976877` (`git rev-parse HEAD:pathvector-loadtest/src`),
 daemon as on `main` at `2c7709a`, 2026-11-30.

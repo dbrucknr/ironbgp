@@ -200,16 +200,22 @@ check only proves that the gRPC TCP port accepts connections.
 
 ### PR-6: Produce sustained-churn and soak evidence
 
-**Status:** Open. *Harness implemented*; *readiness evidence not obtained*: that
-needs an uninterrupted soak of the combined candidate with retained results.
-A first-stage harness exists
+**Status:** Open. A first-stage harness exists
 ([`pathvector-loadtest`, `soak`](pathvector-loadtest/README.md#churn-and-soak-harness-soak),
 issue #236): a seeded multi-peer workload judged by what the peers receive.
-Still outstanding: a CI workflow for it, the 24-hour and pre-release soaks (a
-hosted CI job ends after 6 hours), RIB/FIB divergence (#240), task and
-readiness assertions (#235), and that run of the combined candidate. The
-harness reports outbound-overflow behaviour that fails on today's daemon as
-expected failures.
+Its passing runs are not readiness evidence.
+
+| State | Status |
+|---|---|
+| Harness implemented | yes |
+| Smoke and bounded runs | being repeated: earlier passes are invalid for the re-advertisement check. Known failures are reported as expected failures and preserved as fixtures |
+| Combined candidate verified, expected failures required | outstanding |
+| **Release gate:** uninterrupted soak of at least 24 hours, and a longer one, run by hand on a dedicated machine, results retained | **outstanding** |
+
+No CI workflow runs the harness yet (one with a pull-request smoke run and
+manual runs, no schedule, is proposed in `pathvector-loadtest/ci/`).
+RIB/FIB divergence (#240) and task and readiness assertions (#235) are not yet
+covered.
 
 Short correctness and replay benchmarks do not expose leaks, timer starvation,
 counter drift, reconnect storms, allocator fragmentation, or rare races that
