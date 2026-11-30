@@ -163,6 +163,8 @@ struct Summary<'a> {
     announce_latency: LatencyRecord,
     withdraw_latency: LatencyRecord,
     readvertise_latency: LatencyRecord,
+    /// How many of those had their deadline moved by a released old value.
+    deadlines_from_release: u64,
     reconnect: LatencyRecord,
     peak_rss_mib: u64,
     peak_threads: Option<u64>,
@@ -249,6 +251,7 @@ fn summary<'a>(
         announce_latency: latency_record(outcome.timings.announce.summary()),
         withdraw_latency: latency_record(outcome.timings.withdraw.summary()),
         readvertise_latency: latency_record(outcome.timings.readvertise.summary()),
+        deadlines_from_release: outcome.timings.from_release,
         reconnect: latency_record(latencies(&reconnects)),
         peak_rss_mib: outcome.peak.map_or(0, |p| p.rss_kb / 1024),
         peak_threads: outcome.peak.and_then(|p| p.threads),
@@ -345,8 +348,10 @@ fn markdown(s: &Summary<'_>) -> String {
     let show = |v: Option<u64>| v.map_or_else(|| "unknown".to_string(), |v| v.to_string());
     let _ = writeln!(
         m,
-        "\n- peak RSS {} MiB; peak threads {}; peak open descriptors {}\n- settled RSS by cycle \
+        "\n- re-advertisement deadlines counted from a released old value: {}\n\
+         - peak RSS {} MiB; peak threads {}; peak open descriptors {}\n- settled RSS by cycle \
          (MiB): {:?}\n- daemon log: {} warnings, {} errors",
+        s.deadlines_from_release,
         s.peak_rss_mib,
         show(s.peak_threads),
         show(s.peak_open_descriptors),

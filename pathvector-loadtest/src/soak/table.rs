@@ -162,6 +162,17 @@ pub struct ObservedTable {
 struct Owed {
     want: Expected,
     arrived: Option<Instant>,
+    replaced: Option<Replaced>,
+    released: Option<Instant>,
+}
+
+/// What a change replaces, and the span in which the daemon may still send it
+/// because the change has not reached it yet.
+#[derive(Debug, Clone)]
+pub struct Replaced {
+    pub old: Expected,
+    pub from: Instant,
+    pub until: Instant,
 }
 
 /// How a table differs from what it should be.
@@ -231,9 +242,14 @@ impl ObservedTable {
         for p in &update.nlri {
             if let Some(owed) = self.owed.get_mut(p)
                 && owed.arrived.is_none()
-                && owed.want.mismatch(&update.attrs).is_none()
             {
-                owed.arrived = Some(at);
+                if owed.want.mismatch(&update.attrs).is_none() {
+                    owed.arrived = Some(at);
+                } else if owed.replaced.as_ref().is_some_and(|r| {
+                    (r.from..=r.until).contains(&at) && r.old.mismatch(&update.attrs).is_none()
+                }) {
+                    owed.released = Some(at);
+                }
             }
             self.announced_total += 1;
             let times = self.announced_at.entry(*p).or_default();
@@ -266,8 +282,10 @@ impl ObservedTable {
     }
 
     /// Starts watching for `prefix` to be advertised as `want`. What is
-    /// already held counts from when it was received.
-    pub fn owe(&mut self, prefix: Prefix, want: &Expected) {
+    /// already held counts from when it was received. With `replaced`, also
+    /// watches for the old value being sent once more.
+    pub fn owe(&mut self, prefix: Prefix, want: &Expected, replaced: Option<Replaced>) {
+        let released = replaced.as_ref().and_then(|r| self.released(prefix, r));
         let arrived = self
             .routes
             .get(&prefix)
@@ -278,6 +296,8 @@ impl ObservedTable {
             Owed {
                 want: want.clone(),
                 arrived,
+                replaced,
+                released,
             },
         );
     }
@@ -292,6 +312,24 @@ impl ObservedTable {
     /// Stops watching for `prefix`.
     pub fn settle_debt(&mut self, prefix: Prefix) {
         self.owed.remove(&prefix);
+    }
+
+    /// When the old value of a replacement was sent again within its span, if
+    /// it is still what is held.
+    #[must_use]
+    pub fn released(&self, prefix: Prefix, replaced: &Replaced) -> Option<Instant> {
+        let held = self.routes.get(&prefix)?;
+        if replaced.old.mismatch(&held.attrs).is_some() {
+            return None;
+        }
+        self.announced_before(prefix, replaced.until)
+            .filter(|&at| at >= replaced.from)
+    }
+
+    /// When the owed advertisement's old value was released, if it was.
+    #[must_use]
+    pub fn owed_release(&self, prefix: Prefix) -> Option<Instant> {
+        self.owed.get(&prefix).and_then(|o| o.released)
     }
 
     /// When `prefix` was last announced on this session before `time`.
@@ -555,7 +593,7 @@ pub(crate) mod tests {
     fn an_owed_arrival_keeps_its_time_whatever_happens_after() {
         let t0 = Instant::now();
         let mut t = ObservedTable::default();
-        t.owe(p(1), &want());
+        t.owe(p(1), &want(), None);
         assert_eq!(t.arrived(p(1)), None);
         let at = t0 + Duration::from_secs(3);
         t.apply(&announce(good(), &[p(1)]), at);

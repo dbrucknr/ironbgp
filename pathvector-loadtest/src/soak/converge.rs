@@ -8,6 +8,10 @@
 //! It becomes a [`Deferred`] obligation with its own deadline, and fails then
 //! if it has not arrived. Withdrawals, first advertisements and everything
 //! toward internal peers are held to the ordinary bounds.
+//!
+//! The daemon may also release a held-back *older* value just before a change
+//! reaches it. That restarts the interval, so a replacement then counts from
+//! the release.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,12 +23,16 @@ use tokio::time::sleep;
 use super::{
     checks::{Check, CheckBook, Samples},
     speaker::Peer,
-    table::{ChangeKind, Diff, Expected, ExpectedTable, changes},
+    table::{ChangeKind, Diff, Expected, ExpectedTable, Replaced, changes},
     wire::Prefix,
 };
 
 /// RFC 4271 §10: the suggested interval for external peers, and the daemon's.
 pub const MRAI: Duration = Duration::from_secs(30);
+
+/// How long after the harness starts waiting the daemon may still be acting on
+/// what preceded the change: a source's UPDATE is sent but not yet processed.
+const APPLY_GRACE: Duration = Duration::from_millis(500);
 
 /// One observer and what its table was and should now be.
 pub struct Watch<'a> {
@@ -44,6 +52,9 @@ pub struct Timings {
     pub withdraw: Samples,
     /// Advertisements the daemon was allowed to hold back.
     pub readvertise: Samples,
+    /// Verdicts whose deadline counted from a released old value: waits the
+    /// harness allowed that it otherwise would not have.
+    pub from_release: u64,
     /// `(step, time from the first reconnect attempt to an established session)`.
     pub reconnect: Vec<(&'static str, Duration)>,
 }
@@ -62,7 +73,11 @@ impl Limits {
     /// When a held-back advertisement is overdue: the interval from the last
     /// one, half again for the daemon's flush tick, plus the usual allowance.
     fn due(&self, last_sent: Instant) -> Instant {
-        last_sent + self.mrai + self.mrai / 2 + self.late
+        last_sent + self.allowance()
+    }
+
+    fn allowance(&self) -> Duration {
+        self.mrai + self.mrai / 2 + self.late
     }
 }
 
@@ -71,6 +86,50 @@ struct Obligation {
     issued: Instant,
     due: Instant,
     want: Expected,
+    /// For a replacement: if the old value is released after all, `due` moves
+    /// to `allow` after that.
+    replaced: Option<Replaced>,
+    allow: Duration,
+}
+
+/// When one step's changes were made.
+#[derive(Clone, Copy)]
+struct Step {
+    issued: Instant,
+    /// By when the daemon has them.
+    applied: Instant,
+    limits: Limits,
+}
+
+impl Step {
+    /// What `p` replaces and with what, if this step modifies it.
+    fn replaced(self, w: &Watch<'_>, p: Prefix) -> Option<(Replaced, Expected)> {
+        let (old, want) = (w.before.get(&p)?, w.after.get(&p)?);
+        (old != want).then(|| {
+            let replaced = Replaced {
+                old: old.clone(),
+                from: self.issued,
+                until: self.applied,
+            };
+            (replaced, want.clone())
+        })
+    }
+
+    /// An obligation counted from the peer's last advertisement of the prefix.
+    fn obligation(
+        self,
+        last_sent: Instant,
+        want: Expected,
+        replaced: Option<Replaced>,
+    ) -> Obligation {
+        Obligation {
+            issued: self.issued,
+            due: self.limits.due(last_sent),
+            want,
+            replaced,
+            allow: self.limits.allowance(),
+        }
+    }
 }
 
 /// Where verdicts and samples go.
@@ -86,27 +145,29 @@ impl Record<'_> {
     fn judge(&mut self, peer: &Peer, p: Prefix, owed: &Obligation, now: Instant) -> bool {
         let name = peer.spec.name;
         let after = |t: Instant| t.saturating_duration_since(owed.issued);
+        let released = peer.table(|t| t.owed_release(p));
+        let due = released.map_or(owed.due, |at| owed.due.max(at + owed.allow));
         let verdict = match peer.table(|t| t.arrived(p)) {
             Some(at) => {
                 self.timings.readvertise.push(after(at));
-                if at <= owed.due {
+                if at <= due {
                     Ok(())
                 } else {
                     Err(format!(
                         "{name}: {p} advertised {:?} after the change, {:?} past due",
                         after(at),
-                        at - owed.due
+                        at - due
                     ))
                 }
             }
-            None if now > owed.due => {
+            None if now > due => {
                 // What did come, for whoever reads the failure.
                 let last = peer.table(|t| t.announced_before(p, now));
                 Err(format!(
                     "{name}: {p} still not advertised {:?} after the change; due {:?} after it; \
                      last announcement of it {}",
                     after(now),
-                    after(owed.due),
+                    after(due),
                     last.map_or_else(
                         || "never".to_string(),
                         |t| if t >= owed.issued {
@@ -119,6 +180,7 @@ impl Record<'_> {
             }
             None => return false,
         };
+        self.timings.from_release += u64::from(released.is_some());
         self.book.record(Check::ReadvertisementLatency, verdict);
         true
     }
@@ -186,13 +248,35 @@ impl Deferred {
         if let Some(old) = self.0.remove(&(id, p)) {
             record.retire(peer, p, &old, owed.issued);
         }
-        peer.table(|t| t.owe(p, &owed.want));
+        peer.table(|t| t.owe(p, &owed.want, owed.replaced.clone()));
         self.0.insert((id, p), owed);
+    }
+
+    /// A change not expected to be held back is after all, if the daemon
+    /// releases the old value before it has the new one. Returns whether `p`
+    /// is now owed for that reason.
+    fn adopt_release(
+        &mut self,
+        w: &Watch<'_>,
+        p: Prefix,
+        step: Step,
+        record: &mut Record<'_>,
+    ) -> bool {
+        let Some((replaced, want)) = step.replaced(w, p) else {
+            return false;
+        };
+        let Some(released) = w.peer.table(|t| t.released(p, &replaced)) else {
+            return false;
+        };
+        let owed = step.obligation(released, want, Some(replaced));
+        self.owe(w.id, w.peer, p, owed, record);
+        true
     }
 
     /// Notes which of this step's changes the daemon may hold back, and ends
     /// obligations the step has made moot.
-    fn adopt(&mut self, w: &Watch<'_>, issued: Instant, limits: Limits, record: &mut Record<'_>) {
+    fn adopt(&mut self, w: &Watch<'_>, step: Step, record: &mut Record<'_>) {
+        let Step { issued, limits, .. } = step;
         // Whatever replaces a route ends the wait for it, whether or not the
         // replacement may be held back in turn: the old value is never coming.
         for p in self.keys_of(w.id) {
@@ -216,11 +300,8 @@ impl Deferred {
                 last.filter(|&last| issued < last + limits.mrai),
                 w.after.get(&p),
             ) {
-                let owed = Obligation {
-                    issued,
-                    due: limits.due(last),
-                    want: want.clone(),
-                };
+                let replaced = step.replaced(w, p).map(|(replaced, _)| replaced);
+                let owed = step.obligation(last, want.clone(), replaced);
                 self.owe(w.id, w.peer, p, owed, record);
             }
         }
@@ -278,13 +359,35 @@ pub async fn converge(
         book: &mut *book,
         timings: &mut *timings,
     };
+    let started = Instant::now();
+    let step_made = Step {
+        issued,
+        applied: started + APPLY_GRACE,
+        limits,
+    };
     for w in watches {
-        deferred.adopt(w, issued, limits, &mut record);
+        deferred.adopt(w, step_made, &mut record);
     }
     // Judged against their own deadline, however soon they arrive.
-    let held: BTreeSet<(usize, Prefix)> = deferred.0.keys().copied().collect();
-    let started = Instant::now();
+    let mut held: BTreeSet<(usize, Prefix)> = deferred.0.keys().copied().collect();
+    let replaced: Vec<(usize, Prefix)> = watches
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.rate_limited)
+        .flat_map(|(i, w)| {
+            changes(w.before, w.after)
+                .into_iter()
+                .filter(|&(_, kind)| kind == ChangeKind::Modify)
+                .map(move |(p, _)| (i, p))
+        })
+        .collect();
     let converged = loop {
+        for &(i, p) in &replaced {
+            let w = &watches[i];
+            if !held.contains(&(w.id, p)) && deferred.adopt_release(w, p, step_made, &mut record) {
+                held.insert((w.id, p));
+            }
+        }
         deferred.settle(watches, &mut record);
         if watches.iter().all(|w| deferred.outstanding(w).is_empty()) {
             break true;
@@ -722,6 +825,8 @@ mod tests {
             issued,
             due,
             want: table(&[p(1)])[&p(1)].clone(),
+            replaced: None,
+            allow: LIMITS.allowance(),
         }
     }
 
@@ -875,6 +980,145 @@ mod tests {
         assert!(step(&value(1), &value(2)).await);
         assert!(deferred.is_empty());
         assert_ne!(book.status(Check::ReadvertisementLatency), Status::Fail);
+    }
+
+    /// A peer holding `origin` 0, with what a replacement test needs.
+    struct Replacement {
+        peer: Peer,
+        daemon: mpsc::UnboundedSender<Vec<Vec<u8>>>,
+        book: CheckBook,
+        timings: Timings,
+        deferred: Deferred,
+    }
+
+    fn value(origin: u8) -> ExpectedTable {
+        let mut t = table(&[p(1)]);
+        t.get_mut(&p(1)).unwrap().origin = origin;
+        t
+    }
+
+    impl Replacement {
+        async fn new() -> Self {
+            let (peer, daemon) = observer().await;
+            let this = Self {
+                peer,
+                daemon,
+                book: CheckBook::default(),
+                timings: Timings::default(),
+                deferred: Deferred::default(),
+            };
+            this.send_after(Duration::ZERO, 0);
+            while this.peer.table(|t| t.is_empty()) {
+                sleep(Duration::from_millis(5)).await;
+            }
+            this
+        }
+
+        fn send_after(&self, delay: Duration, origin: u8) {
+            let daemon = self.daemon.clone();
+            let mut a = attrs();
+            a.origin = origin;
+            tokio::spawn(async move {
+                sleep(delay).await;
+                daemon.send(wire::announce(&a, &[p(1)])).unwrap();
+            });
+        }
+
+        /// Changes `origin` 1 to 2, then waits out what is held back.
+        async fn change(&mut self, issued: Instant) {
+            let (before, after) = (value(1), value(2));
+            let watches = [watch(&self.peer, &before, &after, true)];
+            converge(
+                &watches,
+                "step",
+                issued,
+                LIMITS,
+                &mut self.book,
+                &mut self.timings,
+                &mut self.deferred,
+            )
+            .await;
+            drain(
+                &watches,
+                &mut self.book,
+                &mut self.timings,
+                &mut self.deferred,
+            )
+            .await;
+        }
+
+        fn failed(&self) -> bool {
+            [Check::AnnounceLatency, Check::ReadvertisementLatency]
+                .into_iter()
+                .any(|c| self.book.status(c) == Status::Fail)
+        }
+    }
+
+    /// The peer was last sent the prefix long ago, so nothing should hold the
+    /// change back; but the value it replaces is released just before the
+    /// daemon has it, which restarts the interval.
+    #[tokio::test]
+    async fn an_older_value_released_before_the_change_restarts_the_interval() {
+        let mut r = Replacement::new().await;
+        sleep(LIMITS.mrai + Duration::from_millis(200)).await;
+        let issued = Instant::now();
+        r.send_after(Duration::from_millis(100), 1);
+        r.send_after(LIMITS.late + Duration::from_millis(800), 2);
+        r.change(issued).await;
+        assert!(!r.failed());
+        assert_eq!(r.book.status(Check::ReadvertisementLatency), Status::Pass);
+        assert_eq!(r.timings.from_release, 1);
+    }
+
+    /// The same when the change was already expected to be held back: its
+    /// deadline moves to count from the release.
+    #[tokio::test]
+    async fn a_release_after_the_change_moves_a_held_back_deadline() {
+        let mut r = Replacement::new().await;
+        sleep(Duration::from_secs(1)).await;
+        let issued = Instant::now();
+        r.send_after(Duration::ZERO, 1);
+        sleep(Duration::from_millis(100)).await;
+        // Past the deadline counted from the first advertisement (about 3 s
+        // from now), within the one counted from the release.
+        r.send_after(Duration::from_millis(3500), 2);
+        r.change(issued).await;
+        assert!(!r.failed());
+        assert_eq!(r.book.status(Check::ReadvertisementLatency), Status::Pass);
+    }
+
+    /// Only the value being replaced excuses a wait.
+    #[tokio::test]
+    async fn some_other_value_does_not_restart_the_interval() {
+        let mut r = Replacement::new().await;
+        sleep(LIMITS.mrai + Duration::from_millis(200)).await;
+        let issued = Instant::now();
+        r.send_after(Duration::from_millis(100), 0);
+        r.send_after(LIMITS.late + Duration::from_millis(800), 2);
+        r.change(issued).await;
+        assert_eq!(r.book.status(Check::AnnounceLatency), Status::Fail);
+    }
+
+    /// Nor does a release the daemon made long after it had the change.
+    #[tokio::test]
+    async fn a_release_long_after_the_change_does_not_restart_the_interval() {
+        let mut r = Replacement::new().await;
+        sleep(LIMITS.mrai + Duration::from_millis(200)).await;
+        let issued = Instant::now();
+        r.send_after(APPLY_GRACE + Duration::from_millis(300), 1);
+        r.send_after(LIMITS.late + Duration::from_millis(800), 2);
+        r.change(issued).await;
+        assert_eq!(r.book.status(Check::AnnounceLatency), Status::Fail);
+    }
+
+    #[tokio::test]
+    async fn a_released_old_value_never_followed_by_the_new_one_fails() {
+        let mut r = Replacement::new().await;
+        sleep(LIMITS.mrai + Duration::from_millis(200)).await;
+        let issued = Instant::now();
+        r.send_after(Duration::from_millis(100), 1);
+        r.change(issued).await;
+        assert_eq!(r.book.status(Check::ReadvertisementLatency), Status::Fail);
     }
 
     #[tokio::test]

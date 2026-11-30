@@ -240,6 +240,13 @@ therefore not waited for: it becomes an obligation with its own deadline.
 Withdrawals, first advertisements and everything toward internal peers are held
 to the ordinary bounds.
 
+**An old value released late.** The daemon may send a held-back older value
+just before a change reaches it, which restarts the interval. When a peer is
+sent exactly what the change replaces, between the change and 500 ms after the
+harness starts waiting, the new value is due 55 s after that instead. The
+evidence counts how often this happened. The cost: a daemon that wrongly
+repeated the old value in that span would be allowed the same wait.
+
 **Slow peer.** Each round replaces 100 large originated routes while the slow
 peer does not read. A source also sends one no-op UPDATE per round, standing in
 for the ongoing BGP traffic of a live network, because today the daemon acts on
