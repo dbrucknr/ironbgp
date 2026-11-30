@@ -37,6 +37,7 @@
 //     pathvectord_bgp_updates_sent_total{peer}
 //     pathvectord_bgp_fib_write_failures_total{afi, op}             — op: install|blackhole|withdraw|withdraw_blackhole
 //     pathvectord_bgp_import_policy_rejected_total{peer}            — routes rejected by import policy (excludes RFC 7999 BLACKHOLE)
+//     pathvectord_sidecar_write_failures_total                      — AddPeer/RemovePeer changes that were not saved
 //
 // Cardinality note: series are keyed by peer IP and are never removed, only
 // zeroed, when a peer is deconfigured (RemovePeer). For a static peer set
@@ -154,6 +155,11 @@ pub fn register_peer(peer: IpAddr) {
     metrics::gauge!("pathvectord_bgp_session_up", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("pathvectord_bgp_adj_rib_in_prefixes", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("pathvectord_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
+}
+
+/// A dynamic-peer change is in effect but could not be saved.
+pub fn on_sidecar_write_failure() {
+    metrics::counter!("pathvectord_sidecar_write_failures_total").increment(1);
 }
 
 pub fn on_update_sent(peer: IpAddr) {

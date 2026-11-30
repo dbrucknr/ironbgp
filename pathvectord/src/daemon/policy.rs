@@ -1,9 +1,16 @@
 // daemon/policy.rs — Import/export default policy management.
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::persistence::PerFamily;
 
 impl DaemonState {
+    /// Both families to the same action.
+    #[cfg(test)]
     pub(crate) fn set_import_default(&mut self, peer_ip: IpAddr, action: DefaultAction) {
+        self.set_import_defaults(peer_ip, PerFamily::both(action.into()));
+    }
+
+    pub(crate) fn set_import_defaults(&mut self, peer_ip: IpAddr, actions: PerFamily) {
         if !self.import_policies.contains_key(&peer_ip) {
             tracing::warn!(peer = %peer_ip, "set_import_default: unknown peer — ignoring");
             return;
@@ -14,11 +21,11 @@ impl DaemonState {
         self.import_policies
             .get_mut(&peer_ip)
             .unwrap()
-            .set_default(action);
+            .set_default(actions.ipv4.into());
         self.import_policies_v6
             .get_mut(&peer_ip)
             .unwrap()
-            .set_default(action);
+            .set_default(actions.ipv6.into());
 
         self.reevaluate_import_for_peer(peer_ip);
         self.flush_pending();
@@ -206,7 +213,13 @@ impl DaemonState {
     ///
     /// Has no effect on the wire if the peer is not currently established — the
     /// new policy will be applied on the next session's opening table dump.
+    /// Both families to the same action.
+    #[cfg(test)]
     pub(crate) fn set_export_default(&mut self, peer_ip: IpAddr, action: DefaultAction) {
+        self.set_export_defaults(peer_ip, PerFamily::both(action.into()));
+    }
+
+    pub(crate) fn set_export_defaults(&mut self, peer_ip: IpAddr, actions: PerFamily) {
         if !self.export_policies.contains_key(&peer_ip) {
             tracing::warn!(peer = %peer_ip, "set_export_default: unknown peer — ignoring");
             return;
@@ -214,11 +227,11 @@ impl DaemonState {
         self.export_policies
             .get_mut(&peer_ip)
             .unwrap()
-            .set_default(action);
+            .set_default(actions.ipv4.into());
         self.export_policies_v6
             .get_mut(&peer_ip)
             .unwrap()
-            .set_default(action);
+            .set_default(actions.ipv6.into());
 
         if !self.rib.peer_types.contains_key(&peer_ip) {
             tracing::debug!(
