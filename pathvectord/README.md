@@ -75,7 +75,7 @@ parsing detail.
 On startup you should see:
 
 ```
-INFO pathvectord: gRPC management API listening addr=0.0.0.0:50051
+INFO pathvectord: gRPC management API listening addr=127.0.0.1:50051 mutual_tls=false reflection=false
 INFO pathvectord: session established peer=10.0.0.1 remote_as=65001 hold_time=90 peer_type=External rib_prefixes=0
 ```
 
@@ -104,7 +104,8 @@ remote_as = 65001
 | `local_as` | `u32` | **required** | This router's AS number |
 | `bgp_id` | `IPv4` | **required** | Router-ID in dotted-decimal. Must not be a loopback address (`127.0.0.0/8`) — real BGP implementations reject loopback BGP IDs (RFC 6286 §2.1) |
 | `hold_time` | `u16` | `90` | Proposed hold timer in seconds. Negotiated down to the peer's value if lower |
-| `grpc_port` | `u16` | `50051` | TCP port for the gRPC management API, bound on all interfaces |
+| `grpc_port` | `u16` | `50051` | TCP port for the gRPC management API |
+| `management` | table | loopback, plaintext | Where the management API listens and who may use it. See [Securing the management API](#securing-the-management-api) |
 | `metrics_port` | `u16` | — | TCP port for the Prometheus `/metrics` scrape endpoint. Omit to disable. Conventional value: `9179` |
 | `graceful_restart_time` | `u16` | `0` | Seconds peers should hold our routes after an unclean session loss (RFC 4724 §3). `0` lists no address family, so peers withdraw our routes immediately. See [Graceful Restart](#graceful-restart-rfc-4724) |
 | `restarting` | `bool` | `false` | Set to `true` when restarting pathvectord to set the RFC 4724 Restart State (R) bit, so peers do not wait for our End-of-RIB before advertising to us. It does not affect the Forwarding State bit. Remove after restart. Ignored when `graceful_restart_time = 0` |
@@ -410,9 +411,203 @@ explanation of what problem this solves)? See "Local RPKI interop with Routinato
 
 ## gRPC management API
 
-The API starts alongside the BGP event loop. It is unauthenticated — in production
-restrict access with a firewall or bind to a loopback/management interface by running
-a reverse proxy in front.
+The API starts alongside the BGP event loop. It can add and remove peers,
+change policy and originate or withdraw routes, so by default it listens on
+`127.0.0.1` only.
+
+### Securing the management API
+
+| Listener | Authentication | Who may change state |
+|---|---|---|
+| Loopback (default) | none | every local user and process that can connect |
+| Any address, `[daemon.management.tls]` | mutual TLS | certificates listed in `write_clients` |
+| Non-loopback, `allow_insecure = true` | none | **anyone who can reach the port** |
+| Non-loopback, neither | — | the daemon refuses to start |
+
+Loopback plaintext trusts the host: on a machine with untrusted local users or
+workloads that share its network namespace, configure mutual TLS on loopback
+too.
+
+```toml
+[daemon]
+grpc_port = 50051
+
+[daemon.management]
+address        = "192.0.2.10"   # default "127.0.0.1"
+reflection     = false          # default
+allow_insecure = false          # default
+
+[daemon.management.tls]
+certificate   = "tls/server.pem"      # server certificate, then any intermediates
+private_key   = "tls/server.key"
+client_ca     = "tls/client-ca.pem"   # CA bundle that client certificates chain to
+read_clients  = ["dns:monitor.example"]
+write_clients = ["uri:spiffe://example/controller", "dns:operator.example"]
+```
+
+Relative paths are taken from the configuration file's directory. Everything is
+read and checked once, before the daemon touches the kernel or opens a socket;
+a mistake stops startup with a message. Unknown keys in these two tables are
+errors.
+
+**Client identity.** A client is identified by a Subject Alternative Name of its
+certificate: `dns:<name>` (case-insensitive) or `uri:<uri>` (exact). The Common
+Name is ignored, and there are no wildcards or patterns. A name is listed once:
+`write_clients` may also read; `read_clients` may only read. A certificate that
+chains to `client_ca` but carries no listed name is denied every call, reads
+included. If a certificate carries several names, it gets the most any of them
+grants. Use a CA dedicated to the management API: whoever can issue a
+certificate from it can issue any listed name.
+
+**Read and write.** Writes are `AddPeer`, `RemovePeer`, `SoftReset`,
+`SetImportDefault`, `SetExportDefault`, `OriginateRoute`, `OriginateRoutes`,
+`WithdrawOriginatedRoute` and `WithdrawOriginatedRoutes`. Every other RPC,
+streams included, is a read. Reads are not harmless: they show peers and the
+routing table.
+
+A refused call returns `PERMISSION_DENIED` and is logged at `warn` with the
+method and the certificate's names. A client with no certificate or one from
+another CA fails during the TLS handshake instead; the daemon logs that only at
+debug level (`RUST_LOG=info,tonic=debug`).
+
+#### Creating certificates
+
+Any PKI that can issue a server certificate (`serverAuth`) naming the address
+clients dial, and client certificates (`clientAuth`) with a DNS or URI name,
+will do. With OpenSSL:
+
+```bash
+# The management CA. Keep ca.key off the router.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+  -subj "/CN=pathvector management CA" -keyout ca.key -out ca.pem
+
+# issue <file name> <serverAuth|clientAuth> <subjectAltName>
+issue() {
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -subj "/CN=$1" -keyout "$1.key" -out "$1.csr"
+  printf 'basicConstraints=CA:FALSE\nextendedKeyUsage=%s\nsubjectAltName=%s\n' "$2" "$3" > "$1.ext"
+  openssl x509 -req -in "$1.csr" -CA ca.pem -CAkey ca.key -CAcreateserial \
+    -days 90 -extfile "$1.ext" -out "$1.pem"
+}
+issue server   serverAuth IP:192.0.2.10,DNS:router1.example
+issue operator clientAuth DNS:operator.example
+```
+
+Make private keys readable by their owner only (`chmod 600`).
+
+#### Connecting
+
+```bash
+pathvector --address https://192.0.2.10:50051 \
+  --tls-ca ca.pem --tls-cert operator.pem --tls-key operator.key peer list
+```
+
+The same settings can come from `PATHVECTOR_ADDRESS`, `PATHVECTOR_TLS_CA`,
+`PATHVECTOR_TLS_CERT` and `PATHVECTOR_TLS_KEY`. Rust clients use
+`PathvectorClient::connect_tls`.
+
+#### Rotating certificates
+
+**The daemon reads certificates, keys, the CA bundle and the client lists only
+at startup.** Renewing a client certificate under the same name and CA needs no
+daemon change. Every other change takes a restart.
+
+| Change | Daemon restart? | Procedure |
+|---|---|---|
+| Renew a client certificate (same name, same CA) | No | Install the new certificate and key on the client. The old certificate stays accepted until it expires |
+| Retire a client certificate before it expires (lost key) | Yes | Issue the replacement under a **new** name, list it, remove the old name, restart |
+| Renew the server certificate | Yes | Replace `certificate` and `private_key`, check them, restart. Until then the old one is still served |
+| Add or remove a client name | Yes | Edit the lists, restart |
+| Replace the CA | Three times | See below |
+
+To replace the CA without locking anyone out:
+
+1. Give every client a `--tls-ca` bundle holding the old and new CA.
+2. Put both in the daemon's `client_ca` bundle and restart.
+3. Reissue client certificates from the new CA, and the server certificate
+   too; restart with the new server certificate.
+4. Once no client uses an old certificate, remove the old CA from `client_ca`
+   and restart. Old certificates are refused from here on. Then drop the old CA
+   from the clients' bundles.
+
+These procedures are tested against the daemon binary in
+[`tests/certificate_rotation.rs`](tests/certificate_rotation.rs).
+
+There is no dry-run command yet, and a bad file keeps the daemon from starting,
+so check new files **before** stopping it:
+
+```bash
+openssl verify -CAfile ca.pem -purpose sslserver server.pem
+diff <(openssl x509 -in server.pem -noout -pubkey) <(openssl pkey -in server.key -pubout)
+```
+
+**Revocation.** CRLs and OCSP are not supported; removing the name (or the CA)
+is how a certificate is refused. A certificate that carries other listed names
+stays accepted for those.
+
+The daemon does not check its own certificate's expiry and does not warn about
+it, so monitor expiry separately. A connection already open is not re-checked
+when a client certificate expires.
+
+##### What a restart interrupts
+
+Plan a rotation like any other restart of the daemon. There is no coordinated
+shutdown yet:
+
+- **Every BGP session drops**, without a NOTIFICATION, and has to re-establish.
+- **Peers.** With `graceful_restart_time = 0` they withdraw our routes at once.
+  Otherwise they may keep them while we are down, then remove them when the
+  session re-establishes and learn them again (see
+  [Restarting pathvectord](#restarting-pathvectord)).
+- **Routes learned from peers** are forgotten and learned again.
+- **Kernel routes** (Linux) stay while the daemon is down; startup removes them
+  and they return as routes are learned again.
+- **Runtime changes are lost:** originated routes and
+  `SetImportDefault` / `SetExportDefault` changes. A controller must originate
+  its routes again. Peers added with `AddPeer` return from
+  `dynamic_peers.toml`; a configured peer removed with `RemovePeer` comes back.
+- **Management clients:** open streams end and calls fail until the daemon is
+  listening again.
+
+#### Firewall
+
+Mutual TLS is not a reason to leave the port open to every host. Allow
+`grpc_port` from management hosts only; with nftables:
+
+```bash
+nft add table inet pathvector
+nft add chain inet pathvector input '{ type filter hook input priority 0; policy accept; }'
+nft add rule inet pathvector input iif lo accept
+nft add rule inet pathvector input tcp dport 50051 ip saddr 192.0.2.0/28 accept
+nft add rule inet pathvector input tcp dport 50051 drop
+```
+
+or with ufw (whose default incoming policy already denies other sources):
+
+```bash
+ufw allow from 192.0.2.0/28 to any port 50051 proto tcp
+```
+
+BGP (`bgp_port`, default 179) should likewise accept only your peers, and the
+unauthenticated [metrics endpoint](#security-note) only your Prometheus server.
+
+**Containers.** The loopback default is loopback *inside the container*, so a
+published port reaches nothing. Set `address = "0.0.0.0"` with mutual TLS. For
+a throwaway lab, `allow_insecure = true` with the port published on the host's
+loopback only (`127.0.0.1:50051:50051`) keeps it off the network, though other
+containers on the same network can still reach it. Docker's published ports
+bypass ufw rules.
+
+#### Upgrading from an earlier version
+
+The management API used to listen on `0.0.0.0` with reflection on. Now:
+
+- It listens on `127.0.0.1`. Remote clients and published container ports stop
+  working until you set `[daemon.management] address` and add mutual TLS, or
+  `allow_insecure = true` to keep the old unauthenticated exposure.
+- Reflection is off. Tools that relied on it need `reflection = true` or the
+  `.proto` file.
+- Clients on the same host need no change.
 
 ### Services
 
@@ -438,58 +633,64 @@ brew install grpcurl  # macOS
 # or: go install github.com/fullstorydev/grpcurl/cmd/grpcurl@latest
 ```
 
-pathvectord registers gRPC reflection so `grpcurl` works without `--proto` flags:
+Reflection is off by default, so give `grpcurl` the schema. From the repository
+root:
 
 ```bash
-grpcurl -plaintext localhost:50051 list
-grpcurl -plaintext localhost:50051 describe pathvector.v1.PeerService
+pvgrpc() { grpcurl -plaintext -import-path proto -proto pathvector/v1/management.proto "$@"; }
+pvgrpc 127.0.0.1:50051 list
+pvgrpc 127.0.0.1:50051 describe pathvector.v1.PeerService
 ```
+
+For a daemon with mutual TLS, replace `-plaintext` with
+`-cacert ca.pem -cert operator.pem -key operator.key` and use its address. With
+`reflection = true` the `-import-path` and `-proto` flags can be dropped.
 
 ### Examples
 
 ```bash
 # List all configured peers
-grpcurl -plaintext localhost:50051 pathvector.v1.PeerService/ListPeers
+pvgrpc 127.0.0.1:50051 pathvector.v1.PeerService/ListPeers
 
 # Get a single peer
-grpcurl -plaintext -d '{"address": "10.0.0.1"}' \
-  localhost:50051 pathvector.v1.PeerService/GetPeer
+pvgrpc -d '{"address": "10.0.0.1"}' \
+  127.0.0.1:50051 pathvector.v1.PeerService/GetPeer
 
 # Get the best route for a prefix
-grpcurl -plaintext -d '{"prefix": "192.168.100.0/24"}' \
-  localhost:50051 pathvector.v1.RibService/GetBestRoute
+pvgrpc -d '{"prefix": "192.168.100.0/24"}' \
+  127.0.0.1:50051 pathvector.v1.RibService/GetBestRoute
 
 # List all best routes in Loc-RIB
-grpcurl -plaintext localhost:50051 pathvector.v1.RibService/ListRoutes
+pvgrpc 127.0.0.1:50051 pathvector.v1.RibService/ListRoutes
 
 # List best routes from a specific peer
-grpcurl -plaintext -d '{"peer_address": "10.0.0.1"}' \
-  localhost:50051 pathvector.v1.RibService/ListRoutes
+pvgrpc -d '{"peer_address": "10.0.0.1"}' \
+  127.0.0.1:50051 pathvector.v1.RibService/ListRoutes
 
 # All candidates for a prefix (every peer, not just the best)
-grpcurl -plaintext -d '{"prefix": "192.168.100.0/24"}' \
-  localhost:50051 pathvector.v1.RibService/ListCandidates
+pvgrpc -d '{"prefix": "192.168.100.0/24"}' \
+  127.0.0.1:50051 pathvector.v1.RibService/ListCandidates
 
 # Change import policy at runtime (no session teardown)
-grpcurl -plaintext -d '{"peer": "10.0.0.1", "accept": true}' \
-  localhost:50051 pathvector.v1.PolicyService/SetImportDefault
+pvgrpc -d '{"peer_address": "10.0.0.1", "action": "POLICY_ACTION_ACCEPT"}' \
+  127.0.0.1:50051 pathvector.v1.PolicyService/SetImportDefault
 
 # Originate a route from pathvectord
-grpcurl -plaintext -d '{"prefix": "203.0.113.0/24", "next_hop": "10.0.0.2"}' \
-  localhost:50051 pathvector.v1.OriginationService/OriginateRoute
+pvgrpc -d '{"prefix": "203.0.113.0/24", "next_hop": "10.0.0.2"}' \
+  127.0.0.1:50051 pathvector.v1.OriginationService/OriginateRoute
 
 # Add a peer at runtime (no daemon restart)
-grpcurl -plaintext -d '{
+pvgrpc -d '{
   "address": "10.0.0.3",
   "remote_as": 65003,
   "port": 179,
   "import_default": "POLICY_ACTION_ACCEPT",
   "export_default": "POLICY_ACTION_ACCEPT"
-}' localhost:50051 pathvector.v1.PeerService/AddPeer
+}' 127.0.0.1:50051 pathvector.v1.PeerService/AddPeer
 
 # Remove a peer at runtime — withdraws all its routes from the Loc-RIB
-grpcurl -plaintext -d '{"address": "10.0.0.3"}' \
-  localhost:50051 pathvector.v1.PeerService/RemovePeer
+pvgrpc -d '{"address": "10.0.0.3"}' \
+  127.0.0.1:50051 pathvector.v1.PeerService/RemovePeer
 ```
 
 #### Dynamic peer management
@@ -1141,6 +1342,10 @@ Peers added over gRPC (`AddPeer`) have the default; `AddPeer` does not carry the
 | GoBGP floods NOTIFICATIONs on startup | GoBGP without `passive-mode = true` dials itself | Add `passive-mode = true` to the GoBGP neighbor transport config |
 | Peer stuck in Idle/Active after start | pathvectord started before the peer was listening | Wait for the 120s `ConnectRetry` timer, or restart pathvectord after the peer is up |
 | `unknown service pathvector.v1.PeerService` | CLI is hitting GoBGP's gRPC (port 50051) | Pass `--address http://127.0.0.1:50052` |
+| `tcp connect error` from a remote host | The management API listens on loopback by default | See [Securing the management API](#securing-the-management-api) |
+| `invalid [daemon.management]` at startup | A non-loopback address without mutual TLS, or an unusable certificate, key or list | Follow the message |
+| `PERMISSION_DENIED` | The client certificate's name is not listed, or only in `read_clients` | Check the daemon's `management request denied` log line |
+| `h2 protocol error`, `operation was canceled` or `transport error` against a TLS daemon | Plaintext client, or a certificate one side does not trust | Use `https://` with `--tls-*`; `RUST_LOG=info,tonic=debug` on the daemon shows the handshake error |
 | MD5 session stuck in Active (Linux) | Key mismatch — kernel drops SYN | Verify both sides use the same `md5_password` / `auth-password` |
 | MD5 peer never connects; log says `TCP MD5 is required but cannot be enforced` | Kernel without `CONFIG_TCP_MD5SIG` (e.g. Docker Desktop), macOS, or IPv6 peer | Run on native Linux, or set `[daemon] tcp_md5_enforcement = "best-effort"` for development |
 | Log says `refusing inbound connections from <peer>` | The peer's key could not be installed on the BGP listener (same causes, or a `setsockopt` error); its inbound connections are closed | Fix the cause in the message; outbound connections are governed separately |
