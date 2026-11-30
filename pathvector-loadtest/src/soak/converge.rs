@@ -1,0 +1,569 @@
+//! Waits for observers to hold what they should, and judges the outcome.
+//!
+//! RFC 4271 §9.2.1.1 lets a speaker hold back another advertisement of a
+//! destination until `MinRouteAdvertisementIntervalTimer` has passed since the
+//! last one, and `pathvectord` does so toward external peers (fixed 30 s, with
+//! a flush every 15 s; teardown withdrawals bypass it, #180). So a prefix an
+//! external observer was sent less than that long ago is not waited for.
+//! It becomes a [`Deferred`] obligation with its own deadline, and fails then
+//! if it has not arrived. Withdrawals, first advertisements and everything
+//! toward internal peers are held to the ordinary bounds.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
+
+use tokio::time::sleep;
+
+use super::{
+    checks::{Check, CheckBook, Samples},
+    speaker::Peer,
+    table::{ChangeKind, Diff, ExpectedTable, changes},
+    wire::Prefix,
+};
+
+/// RFC 4271 §10: the suggested interval for external peers, and the daemon's.
+pub const MRAI: Duration = Duration::from_secs(30);
+
+/// One observer and what its table was and should now be.
+pub struct Watch<'a> {
+    /// Identifies the observer across steps.
+    pub id: usize,
+    pub peer: &'a Peer,
+    pub before: &'a ExpectedTable,
+    pub after: &'a ExpectedTable,
+    /// Whether the daemon may rate-limit advertisements to it.
+    pub rate_limited: bool,
+}
+
+/// Latency samples over a run.
+#[derive(Debug, Default)]
+pub struct Timings {
+    pub announce: Samples,
+    pub withdraw: Samples,
+    /// Advertisements the daemon was allowed to hold back.
+    pub readvertise: Samples,
+    /// `(step, time from the first reconnect attempt to an established session)`.
+    pub reconnect: Vec<(&'static str, Duration)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// How long every observer has to match.
+    pub deadline: Duration,
+    /// A change that takes longer than this is late even though it arrived.
+    pub late: Duration,
+    /// [`MRAI`], shortened by tests.
+    pub mrai: Duration,
+}
+
+impl Limits {
+    /// When a held-back advertisement is overdue: the interval from the last
+    /// one, half again for the daemon's flush tick, plus the usual allowance.
+    fn due(&self, last_sent: Instant) -> Instant {
+        last_sent + self.mrai + self.mrai / 2 + self.late
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Obligation {
+    issued: Instant,
+    due: Instant,
+}
+
+/// Advertisements still owed under the rate limit.
+#[derive(Debug, Default)]
+pub struct Deferred(BTreeMap<(usize, Prefix), Obligation>);
+
+impl Deferred {
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Forgets observers whose sessions are gone: a new session gets a table
+    /// dump, which no rate limit applies to.
+    pub fn retain_observers(&mut self, ids: &BTreeSet<usize>) {
+        self.0.retain(|(id, _), _| ids.contains(id));
+    }
+
+    /// Notes which of this step's changes the daemon may hold back, and drops
+    /// obligations the step has made moot.
+    fn adopt(&mut self, w: &Watch<'_>, issued: Instant, limits: Limits) {
+        self.0
+            .retain(|&(id, p), _| id != w.id || w.after.contains_key(&p));
+        if !w.rate_limited {
+            return;
+        }
+        for (p, kind) in changes(w.before, w.after) {
+            if kind == ChangeKind::Withdraw {
+                continue;
+            }
+            let last = w.peer.table(|t| t.announced_before(p, issued));
+            if let Some(last) = last.filter(|&last| issued < last + limits.mrai) {
+                self.0.insert(
+                    (w.id, p),
+                    Obligation {
+                        issued,
+                        due: limits.due(last),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Records the obligations now met or now overdue.
+    fn settle(&mut self, watches: &[Watch<'_>], book: &mut CheckBook, timings: &mut Timings) {
+        let now = Instant::now();
+        self.0.retain(|&(id, p), owed| {
+            let Some(w) = watches.iter().find(|w| w.id == id) else {
+                return true;
+            };
+            let Some(want) = w.after.get(&p) else {
+                return false;
+            };
+            if let Some(latency) = w.peer.table(|t| t.latency(p, Some(want), owed.issued)) {
+                timings.readvertise.push(latency);
+                book.pass(Check::ReadvertisementLatency);
+                false
+            } else if now > owed.due {
+                book.fail(
+                    Check::ReadvertisementLatency,
+                    format!(
+                        "{}: {p} still not advertised {:?} after the change",
+                        w.peer.spec.name,
+                        owed.issued.elapsed()
+                    ),
+                );
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// The table's difference, leaving out what is not owed yet.
+    #[must_use]
+    pub fn outstanding(&self, w: &Watch<'_>) -> Diff {
+        let mut diff = w.peer.table(|t| t.diff(w.after));
+        let waiting = |p: &Prefix| self.0.contains_key(&(w.id, *p));
+        diff.missing.retain(|p| !waiting(p));
+        diff.wrong.retain(|(p, _)| !waiting(p));
+        diff
+    }
+}
+
+/// Waits until every watched table matches apart from held-back
+/// advertisements, or the deadline passes, or a watched session ends. Then
+/// records, per observer, what is missing, stale or wrong, and whether the
+/// step's slowest announcement and withdrawal since `issued` were within
+/// bounds. Returns whether all matched.
+pub async fn converge(
+    watches: &[Watch<'_>],
+    step: &str,
+    issued: Instant,
+    limits: Limits,
+    book: &mut CheckBook,
+    timings: &mut Timings,
+    deferred: &mut Deferred,
+) -> bool {
+    for w in watches {
+        deferred.adopt(w, issued, limits);
+    }
+    // Judged against their own deadline, however soon they arrive.
+    let held: BTreeSet<(usize, Prefix)> = deferred.0.keys().copied().collect();
+    let started = Instant::now();
+    let converged = loop {
+        deferred.settle(watches, book, timings);
+        if watches.iter().all(|w| deferred.outstanding(w).is_empty()) {
+            break true;
+        }
+        // A session that has ended will not converge by waiting.
+        if watches.iter().any(|w| !w.peer.is_up()) || started.elapsed() >= limits.deadline {
+            break false;
+        }
+        sleep(Duration::from_millis(20)).await;
+    };
+
+    let mut worst_announce = None;
+    let mut worst_withdraw = None;
+    for w in watches {
+        book.judge_table(w.peer.spec.name, step, &deferred.outstanding(w));
+        for (p, kind) in changes(w.before, w.after) {
+            if held.contains(&(w.id, p)) {
+                continue;
+            }
+            let latency = w
+                .peer
+                .table(|t| t.latency(p, w.after.get(&p), issued))
+                // Not there: at least as late as we have waited.
+                .unwrap_or_else(|| issued.elapsed());
+            let (worst, samples) = if kind == ChangeKind::Withdraw {
+                (&mut worst_withdraw, &mut timings.withdraw)
+            } else {
+                (&mut worst_announce, &mut timings.announce)
+            };
+            samples.push(latency);
+            *worst = (*worst).max(Some(latency));
+        }
+    }
+    for (check, worst) in [
+        (Check::AnnounceLatency, worst_announce),
+        (Check::WithdrawLatency, worst_withdraw),
+    ] {
+        if let Some(worst) = worst {
+            book.judge_latency(check, step, worst, limits.late);
+        }
+    }
+    converged
+}
+
+/// Waits out every held-back advertisement, failing those that never come.
+pub async fn drain(
+    watches: &[Watch<'_>],
+    book: &mut CheckBook,
+    timings: &mut Timings,
+    deferred: &mut Deferred,
+) {
+    while !deferred.is_empty() {
+        deferred.settle(watches, book, timings);
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The judgement end to end: a scripted stand-in for the daemon speaks BGP
+/// over real TCP to a real [`Peer`], and each injected fault must be caught.
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::mpsc,
+    };
+
+    use super::*;
+    use crate::soak::{
+        checks::Status,
+        speaker::Spec,
+        table::{Expected, LocalPrefRule, Rule},
+        wire::{self, Announce, Prefix},
+    };
+
+    fn p(n: u8) -> Prefix {
+        Prefix::new(Ipv4Addr::new(10, 0, n, 0), 24)
+    }
+
+    fn attrs() -> Announce {
+        Announce {
+            origin: 0,
+            as_path: vec![64500],
+            next_hop: Ipv4Addr::LOCALHOST,
+            med: None,
+            communities: Vec::new(),
+            large_communities: Vec::new(),
+        }
+    }
+
+    fn table(prefixes: &[Prefix]) -> ExpectedTable {
+        prefixes
+            .iter()
+            .map(|p| {
+                (
+                    *p,
+                    Expected {
+                        origin: 0,
+                        as_path: vec![64500],
+                        next_hop: Ipv4Addr::LOCALHOST,
+                        med: Rule::Absent,
+                        local_pref: LocalPrefRule::Absent,
+                        communities: Vec::new(),
+                        large_communities: Vec::new(),
+                        extended_communities: Vec::new(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Completes the handshake, then writes whatever the test sends it.
+    async fn stand_in() -> (SocketAddr, mpsc::UnboundedSender<Vec<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<Vec<u8>>>();
+        tokio::spawn(async move {
+            let (mut stream, _): (TcpStream, _) = listener.accept().await.unwrap();
+            let mut sink = [0u8; 4096];
+            let _ = stream.read(&mut sink).await.unwrap();
+            let mut hello = wire::open(64500, 90, Ipv4Addr::LOCALHOST);
+            hello.extend(wire::keepalive());
+            stream.write_all(&hello).await.unwrap();
+            while let Some(msgs) = rx.recv().await {
+                for m in msgs {
+                    stream.write_all(&m).await.unwrap();
+                }
+            }
+        });
+        (addr, tx)
+    }
+
+    async fn observer() -> (Peer, mpsc::UnboundedSender<Vec<Vec<u8>>>) {
+        let (addr, tx) = stand_in().await;
+        let mut peer = Peer::new(Spec {
+            name: "observer",
+            addr: Ipv4Addr::LOCALHOST,
+            asn: 64510,
+            hold: 90,
+            recv_buffer: None,
+        });
+        peer.connect_as(addr, 64510, Duration::from_secs(10))
+            .await
+            .unwrap();
+        (peer, tx)
+    }
+
+    /// Generous, so that a loaded CI runner cannot make a prompt delivery look
+    /// late. The injected delays are past these bounds by a margin.
+    const LIMITS: Limits = Limits {
+        deadline: Duration::from_secs(4),
+        late: Duration::from_secs(1),
+        mrai: Duration::from_secs(2),
+    };
+
+    fn watch<'a>(
+        peer: &'a Peer,
+        before: &'a ExpectedTable,
+        after: &'a ExpectedTable,
+        rate_limited: bool,
+    ) -> Watch<'a> {
+        Watch {
+            id: 0,
+            peer,
+            before,
+            after,
+            rate_limited,
+        }
+    }
+
+    async fn judge(
+        peer: &Peer,
+        before: &ExpectedTable,
+        after: &ExpectedTable,
+        issued: Instant,
+    ) -> (bool, CheckBook) {
+        let mut book = CheckBook::default();
+        let converged = converge(
+            &[watch(peer, before, after, false)],
+            "step",
+            issued,
+            LIMITS,
+            &mut book,
+            &mut Timings::default(),
+            &mut Deferred::default(),
+        )
+        .await;
+        (converged, book)
+    }
+
+    #[tokio::test]
+    async fn delivery_on_time_passes_every_check() {
+        let (peer, daemon) = observer().await;
+        let after = table(&[p(1), p(2)]);
+        let issued = Instant::now();
+        daemon
+            .send(wire::announce(&attrs(), &[p(1), p(2)]))
+            .unwrap();
+        let (converged, book) = judge(&peer, &ExpectedTable::new(), &after, issued).await;
+        assert!(converged);
+        for c in [
+            Check::DownstreamMissing,
+            Check::DownstreamStale,
+            Check::DownstreamAttributes,
+            Check::AnnounceLatency,
+        ] {
+            assert_eq!(book.status(c), Status::Pass, "{c:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_advertisement_the_daemon_never_sends_is_caught_as_missing() {
+        let (peer, daemon) = observer().await;
+        let issued = Instant::now();
+        daemon.send(wire::announce(&attrs(), &[p(1)])).unwrap();
+        let (converged, book) =
+            judge(&peer, &ExpectedTable::new(), &table(&[p(1), p(2)]), issued).await;
+        assert!(!converged);
+        assert_eq!(book.status(Check::DownstreamMissing), Status::Fail);
+        assert_eq!(book.status(Check::DownstreamStale), Status::Pass);
+        assert_eq!(book.status(Check::AnnounceLatency), Status::Fail);
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_the_daemon_never_sends_is_caught_as_stale() {
+        let (peer, daemon) = observer().await;
+        let before = table(&[p(1), p(2)]);
+        daemon
+            .send(wire::announce(&attrs(), &[p(1), p(2)]))
+            .unwrap();
+        assert!(
+            judge(&peer, &ExpectedTable::new(), &before, Instant::now())
+                .await
+                .0
+        );
+        let (converged, book) = judge(&peer, &before, &table(&[p(1)]), Instant::now()).await;
+        assert!(!converged);
+        assert_eq!(book.status(Check::DownstreamStale), Status::Fail);
+        assert_eq!(book.status(Check::DownstreamMissing), Status::Pass);
+        assert_eq!(book.status(Check::WithdrawLatency), Status::Fail);
+    }
+
+    /// The tables end up right, so only the latency checks can see it.
+    #[tokio::test]
+    async fn late_advertisements_and_withdrawals_are_caught() {
+        let (peer, daemon) = observer().await;
+        let late = LIMITS.late + Duration::from_millis(200);
+        let one = table(&[p(1)]);
+
+        let issued = Instant::now();
+        let sender = daemon.clone();
+        tokio::spawn(async move {
+            sleep(late).await;
+            sender.send(wire::announce(&attrs(), &[p(1)])).unwrap();
+        });
+        let (converged, book) = judge(&peer, &ExpectedTable::new(), &one, issued).await;
+        assert!(converged);
+        assert_eq!(book.status(Check::DownstreamMissing), Status::Pass);
+        assert_eq!(book.status(Check::AnnounceLatency), Status::Fail);
+
+        let issued = Instant::now();
+        tokio::spawn(async move {
+            sleep(late).await;
+            daemon.send(wire::withdraw(&[p(1)])).unwrap();
+        });
+        let (converged, book) = judge(&peer, &one, &ExpectedTable::new(), issued).await;
+        assert!(converged);
+        assert_eq!(book.status(Check::DownstreamStale), Status::Pass);
+        assert_eq!(book.status(Check::WithdrawLatency), Status::Fail);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_attribute_is_caught() {
+        let (peer, daemon) = observer().await;
+        let mut wrong = attrs();
+        wrong.med = Some(5);
+        daemon.send(wire::announce(&wrong, &[p(1)])).unwrap();
+        let (converged, book) = judge(
+            &peer,
+            &ExpectedTable::new(),
+            &table(&[p(1)]),
+            Instant::now(),
+        )
+        .await;
+        assert!(!converged);
+        assert_eq!(book.status(Check::DownstreamAttributes), Status::Fail);
+    }
+
+    /// A prefix sent less than the interval ago may be held back, but only
+    /// until it is due.
+    #[tokio::test]
+    async fn a_rate_limited_readvertisement_is_deferred_and_then_enforced() {
+        let (peer, daemon) = observer().await;
+        let one = table(&[p(1)]);
+        let none = ExpectedTable::new();
+        daemon.send(wire::announce(&attrs(), &[p(1)])).unwrap();
+        assert!(judge(&peer, &none, &one, Instant::now()).await.0);
+        daemon.send(wire::withdraw(&[p(1)])).unwrap();
+        assert!(judge(&peer, &one, &none, Instant::now()).await.0);
+
+        for arrives in [true, false] {
+            let mut book = CheckBook::default();
+            let mut timings = Timings::default();
+            let mut deferred = Deferred::default();
+            let watches = [watch(&peer, &none, &one, true)];
+            let issued = Instant::now();
+            let converged = converge(
+                &watches,
+                "return",
+                issued,
+                LIMITS,
+                &mut book,
+                &mut timings,
+                &mut deferred,
+            )
+            .await;
+            assert!(converged, "not waited for yet");
+            assert_eq!(deferred.len(), 1);
+            assert_eq!(book.status(Check::ReadvertisementLatency), Status::NotRun);
+
+            if arrives {
+                daemon.send(wire::announce(&attrs(), &[p(1)])).unwrap();
+            }
+            drain(&watches, &mut book, &mut timings, &mut deferred).await;
+            let want = if arrives { Status::Pass } else { Status::Fail };
+            assert_eq!(book.status(Check::ReadvertisementLatency), want);
+            if arrives {
+                assert_eq!(timings.readvertise.len(), 1);
+                daemon.send(wire::withdraw(&[p(1)])).unwrap();
+                assert!(judge(&peer, &one, &none, Instant::now()).await.0);
+            }
+        }
+    }
+
+    /// The allowance is only for what the observer was recently sent.
+    #[tokio::test]
+    async fn a_first_advertisement_to_a_rate_limited_peer_is_not_excused() {
+        let (peer, _daemon) = observer().await;
+        let one = table(&[p(1)]);
+        let none = ExpectedTable::new();
+        let mut book = CheckBook::default();
+        let mut deferred = Deferred::default();
+        let converged = converge(
+            &[watch(&peer, &none, &one, true)],
+            "first",
+            Instant::now(),
+            LIMITS,
+            &mut book,
+            &mut Timings::default(),
+            &mut deferred,
+        )
+        .await;
+        assert!(!converged && deferred.is_empty());
+        assert_eq!(book.status(Check::DownstreamMissing), Status::Fail);
+    }
+
+    /// Nor is a late one: rate limiting does not delay what was never sent.
+    #[tokio::test]
+    async fn a_late_first_advertisement_to_a_rate_limited_peer_fails() {
+        let (peer, daemon) = observer().await;
+        let one = table(&[p(1)]);
+        let none = ExpectedTable::new();
+        let issued = Instant::now();
+        // Kept: dropping the last sender closes the stand-in's session.
+        let sender = daemon.clone();
+        tokio::spawn(async move {
+            sleep(LIMITS.late + Duration::from_millis(200)).await;
+            sender.send(wire::announce(&attrs(), &[p(1)])).unwrap();
+        });
+        let mut book = CheckBook::default();
+        let converged = converge(
+            &[watch(&peer, &none, &one, true)],
+            "first",
+            issued,
+            LIMITS,
+            &mut book,
+            &mut Timings::default(),
+            &mut Deferred::default(),
+        )
+        .await;
+        assert!(converged);
+        assert_eq!(book.status(Check::AnnounceLatency), Status::Fail);
+        assert_eq!(book.status(Check::ReadvertisementLatency), Status::NotRun);
+    }
+}
