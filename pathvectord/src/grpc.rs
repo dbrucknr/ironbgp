@@ -1399,6 +1399,10 @@ pub(crate) async fn serve(
 // ── Unit tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[path = "grpc_persistence_tests.rs"]
+mod persistence_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -2399,7 +2403,8 @@ mod tests {
             address: peer_ip.to_string(),
             afi_safi: "ipv4".to_string(),
         });
-        svc.soft_reset(req).await.expect("soft_reset must succeed");
+        let resp = svc.soft_reset(req).await.expect("soft_reset must succeed");
+        assert_eq!(resp.into_inner().persistence(), proto::Persistence::None);
 
         let cmd = stop_rx
             .try_recv()
