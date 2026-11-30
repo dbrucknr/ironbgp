@@ -76,8 +76,29 @@ async fn peer_changes_are_durable_unless_the_config_file_names_the_peer() {
 }
 
 #[tokio::test]
-async fn policy_changes_are_ephemeral() {
-    let policy = PolicyServiceImpl { state: state() };
+async fn policy_changes_are_saved_listed_and_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state();
+    state.write().await.sidecar = Some(crate::persistence::DynamicPeerStore::new(
+        dir.path().join("dynamic_peers.toml"),
+    ));
+    let policy = PolicyServiceImpl { state };
+    let durable = proto::Persistence::Durable;
+    let list = || async {
+        policy
+            .list_stored_policies(Request::new(ListStoredPoliciesRequest {}))
+            .await
+            .unwrap()
+            .into_inner()
+            .policies
+    };
+    let clear = |address: &str, direction: i32| {
+        policy.clear_stored_policy(Request::new(ClearStoredPolicyRequest {
+            peer_address: address.into(),
+            direction,
+        }))
+    };
+
     let import = policy
         .set_import_default(Request::new(SetImportDefaultRequest {
             peer_address: DYNAMIC.into(),
@@ -85,21 +106,43 @@ async fn policy_changes_are_ephemeral() {
         }))
         .await
         .unwrap();
-    assert_eq!(
-        import.into_inner().persistence(),
-        proto::Persistence::Ephemeral
-    );
+    assert_eq!(import.into_inner().persistence(), durable);
     let export = policy
         .set_export_default(Request::new(SetExportDefaultRequest {
-            peer_address: DYNAMIC.into(),
-            action: PolicyAction::Accept as i32,
+            peer_address: STATIC.into(),
+            action: PolicyAction::Reject as i32,
         }))
         .await
         .unwrap();
+    assert_eq!(export.into_inner().persistence(), durable);
+
+    let listed = list().await;
+    let summary: Vec<_> = listed
+        .iter()
+        .map(|p| (p.peer_address.as_str(), p.direction(), p.action()))
+        .collect();
     assert_eq!(
-        export.into_inner().persistence(),
-        proto::Persistence::Ephemeral
+        summary,
+        [
+            (STATIC, proto::PolicyDirection::Export, PolicyAction::Reject),
+            (
+                DYNAMIC,
+                proto::PolicyDirection::Import,
+                PolicyAction::Accept
+            ),
+        ]
     );
+    assert_eq!(listed[0].effective_ipv4(), PolicyAction::Reject);
+    assert!(!listed[0].definition_changed);
+
+    let export = proto::PolicyDirection::Export as i32;
+    let cleared = clear(STATIC, export).await.unwrap().into_inner();
+    assert_eq!(cleared.persistence(), durable);
+    assert_eq!(list().await.len(), 1);
+    let again = clear(STATIC, export).await.unwrap_err();
+    assert_eq!(again.code(), tonic::Code::NotFound);
+    let unspecified = clear(STATIC, 0).await.unwrap_err();
+    assert_eq!(unspecified.code(), tonic::Code::InvalidArgument);
 }
 
 #[tokio::test]

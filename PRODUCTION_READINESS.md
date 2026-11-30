@@ -228,16 +228,17 @@ advertising the daemon as a general replacement for mature routing suites.
 
 ### PR-7: Define persistence and restart semantics for operator mutations
 
-**Status:** the exit criteria are implemented; the gate stays open on the items
-below. [`pathvectord/PERSISTENCE.md`](pathvectord/PERSISTENCE.md) holds the
-matrix for every mutating RPC, the tradeoffs, the controller replay procedure and
-the backup and restore commands.
+**Status:** open. The persistence contract is implemented; restart preservation of
+originated routes is not, and is not claimed.
+[`pathvectord/PERSISTENCE.md`](pathvectord/PERSISTENCE.md) holds the matrix for
+every mutating RPC, the stored-policy rules, the controller reconcile loop and the
+backup and restore commands.
 
-Only dynamic peers are saved, in a versioned sidecar that is written atomically
-and flushed, and that stops the start when it is corrupt or newer than the
-daemon. Every mutating response reports its persistence class, and
-`daemon_instance_id` lets a controller notice a restart. Restart tests run the
-real binary (`pathvectord/tests/restart.rs`).
+Dynamic peers and policy changes are saved in a versioned sidecar that is written
+atomically and flushed, and that stops the start when it is corrupt or newer than
+the daemon. A policy change is saved before the call succeeds. Originated routes
+are not saved; `ListOriginatedRoutes` returns them for both families so that a
+controller can reconcile them.
 
 **Exit criteria:** document a persistence matrix for every mutating RPC; make
 durable mutations atomic and versioned; detect corrupt/incompatible state; and
@@ -246,16 +247,18 @@ named and reported as such.
 
 **Still open:**
 
-- `AddPeer` and `RemovePeer` answer before the sidecar is written, so a failed
-  write reaches only the log and `pathvectord_sidecar_write_failures_total`
+- Graceful Restart design: after a restart a peer following RFC 4724 removes
+  originated routes as the session returns. A
+  [design is proposed](pathvectord/PERSISTENCE.md#graceful-restart-does-not-preserve-originated-routes)
+  and awaits agreement. No preservation is claimed until it is resolved and
+  tested.
+- Removing a peer the config file names does not survive a restart (reported as
+  `EPHEMERAL`); whether it should is undecided.
+- `AddPeer` and `RemovePeer` answer before the sidecar is written
   ([#182](https://github.com/dbrucknr/pathvector/issues/182)).
-- Product decision: Graceful Restart peers drop originated routes when the
-  session re-establishes after a restart, before a controller can replay them
-  ([options](pathvectord/PERSISTENCE.md#graceful-restart-does-not-cover-originated-routes)).
-- `ListOriginatedRoutes` omits IPv6 routes
-  ([#120](https://github.com/dbrucknr/pathvector/issues/120)).
-- Production-shaped evidence: no restart drill under load, no power-loss test,
-  and no interoperability run of the restart sequence.
+- Rolling back to an earlier release drops stored policy (see PR-8).
+- Production-shaped evidence: no restart drill under load, no power-loss test, no
+  supported originated table size, and FRR and hardware peers not observed.
 
 ### PR-8: Define compatibility, upgrade, and rollback contracts
 

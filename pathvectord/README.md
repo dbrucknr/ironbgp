@@ -421,7 +421,7 @@ a reverse proxy in front.
 |---|---|
 | `pathvector.v1.PeerService` | `ListPeers`, `GetPeer`, `AddPeer`, `RemovePeer` |
 | `pathvector.v1.RibService` | `GetBestRoute`, `ListRoutes`, `ListCandidates` |
-| `pathvector.v1.PolicyService` | `SetImportDefault`, `SetExportDefault` |
+| `pathvector.v1.PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
 | `pathvector.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `ListOriginatedRoutes` |
 | `pathvector.v1.WatchService` | `WatchRoutes`, `WatchPeers` |
 
@@ -431,10 +431,13 @@ or looks it up, and responses always name the canonical prefix.
 
 Full schema: [`proto/pathvector/v1/management.proto`](../proto/pathvector/v1/management.proto)
 
-**Restarts:** only dynamic peers are saved. Originated routes and runtime policy changes are
-lost, and every mutating response says so in its `persistence` field.
-[PERSISTENCE.md](PERSISTENCE.md) has the matrix, how a controller notices a restart
-(`daemon_instance_id`) and replays its routes, and backup and restore.
+**Restarts:** dynamic peers and policy changes are saved; originated routes are not. Every
+mutating response says which in its `persistence` field. A policy change is saved before the call
+succeeds and overrides the config file; see
+[stored policy changes](PERSISTENCE.md#stored-policy-changes) for what happens when the file
+changes later. [PERSISTENCE.md](PERSISTENCE.md) also has the full matrix, how a controller
+[reconciles its originated routes](PERSISTENCE.md#reconciling-originated-routes), and backup and
+restore.
 
 The `pathvector` CLI wraps all services with a human-friendly interface. `grpcurl` works
 for ad-hoc queries or scripting:
@@ -524,7 +527,7 @@ config file, and loaded again at startup; `RemovePeer` takes them out of it. A p
 also in the config file uses the config file's entry, so removing such a peer lasts only until
 the next restart. The response is sent before the file is written
 ([#182](https://github.com/dbrucknr/pathvector/issues/182)). See
-[PERSISTENCE.md](PERSISTENCE.md#the-dynamic-peer-sidecar) for the format and when startup
+[PERSISTENCE.md](PERSISTENCE.md#the-sidecar) for the format and when startup
 refuses the file. The file holds any `md5_password` in clear text; see the sidecar notes under
 [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385).
 
@@ -942,7 +945,7 @@ With `"best-effort"`, pathvectord logs a warning at startup for every peer with
 
 **Dynamic-peer sidecar:** an entry in `dynamic_peers.toml` with an invalid
 `md5_password` (empty or over 80 bytes, which older versions accepted) stops pathvectord at
-startup, as does any other [damaged sidecar](PERSISTENCE.md#the-dynamic-peer-sidecar). The
+startup, as does any other [damaged sidecar](PERSISTENCE.md#the-sidecar). The
 error names the entry and the file is left for you to fix. Config and sidecar errors never
 quote the file, so passwords never reach the logs.
 
@@ -1038,7 +1041,7 @@ already had an Established session with the peer:
 
 | OPEN sent to a peer | R bit | F bit | The peer, on re-establishment |
 |---|---|---|---|
-| before any session with it since pathvectord started | set if `restarting`, within `graceful_restart_time` of startup | clear | removes at once whatever it retained for us |
+| before any session with it since pathvectord started | set if `restarting`, within `graceful_restart_time` of startup | clear | removes at once whatever it retained for us (RFC 4724 §4.2; GoBGP 4.5.0 waits for our End-of-RIB) |
 | after one (a reconnect, or `RemovePeer` then `AddPeer`) | clear | set | keeps the retained routes until our End-of-RIB |
 
 An attempt that fails before reaching Established changes nothing.
@@ -1050,7 +1053,7 @@ routes immediately on session loss.
 
 ### Restarting pathvectord
 
-Graceful restart does **not** currently carry your routes across a restart of pathvectord:
+Do **not** rely on graceful restart to carry your routes across a restart of pathvectord:
 
 - On Linux, pathvectord installs kernel routes with protocol tag `RTPROT_BGP`. They survive a
   crash or a stop and keep forwarding while the daemon is down.
@@ -1062,14 +1065,15 @@ Graceful restart does **not** currently carry your routes across a restart of pa
   ```
 
 - Its first OPEN to each peer therefore has the F bit clear. A peer keeps your routes while
-  pathvectord is down (up to the restart time), removes them when the session re-establishes,
-  and learns them again as pathvectord advertises them.
+  pathvectord is down (up to the restart time). When the session re-establishes, a peer that
+  follows RFC 4724 removes them at once, and learns them again as pathvectord advertises them.
 
 With `selection_deferral_time` set, that last gap lasts until pathvectord's deferred
 advertisement. For **BGP blackhole advertisement** (RFC 7999), expect upstream peers to stop
 discarding the attacked prefix from re-establishment until the blackhole is advertised again;
 routes originated over gRPC must also be re-added after a restart. See
-[PERSISTENCE.md](PERSISTENCE.md#graceful-restart-does-not-cover-originated-routes).
+[PERSISTENCE.md](PERSISTENCE.md#graceful-restart-does-not-preserve-originated-routes) for what
+two implementations were seen to do, and a proposed design.
 
 Keeping the kernel routes across a restart, which would allow the F bit, is not implemented
 (see `TODO.md`).

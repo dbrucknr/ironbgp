@@ -289,6 +289,7 @@ pub enum PolicyCommands {
     ///
     /// Re-evaluates the peer's Adj-RIB-In against the new policy and propagates
     /// any Loc-RIB changes to all established peers — no session reset required.
+    /// The daemon saves the change: it applies across restarts.
     SetImport {
         /// Peer IPv4 or IPv6 address.
         #[arg(value_name = "ADDRESS")]
@@ -302,6 +303,7 @@ pub enum PolicyCommands {
     /// Re-evaluates the Loc-RIB for this peer against the new policy; the peer
     /// receives UPDATEs for newly accepted prefixes and WITHDRAWs for rejected
     /// ones — no session reset required.
+    /// The daemon saves the change: it applies across restarts.
     SetExport {
         /// Peer IPv4 or IPv6 address.
         #[arg(value_name = "ADDRESS")]

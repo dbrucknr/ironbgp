@@ -1,139 +1,223 @@
 # What survives a pathvectord restart
 
-The config file is the source of truth at startup. Of the changes made over the management API,
-only the set of **dynamic peers** is saved. Everything else is lost when the process ends,
-however it ends.
+The config file is the source of truth at startup, except for what a sidecar next to it records:
+
+- **dynamic peers** (`AddPeer`, `RemovePeer`), and
+- **policy changes** (`SetImportDefault`, `SetExportDefault`).
+
+Everything else is lost when the process ends, however it ends. **Originated routes are not
+preserved across a restart**, neither by pathvectord nor, as far as pathvectord can promise, by
+its peers.
 
 - [Persistence matrix](#persistence-matrix)
+- [Stored policy changes](#stored-policy-changes)
 - [Why it is this way](#why-it-is-this-way)
-- [Replaying state from a controller](#replaying-state-from-a-controller)
-- [Graceful Restart does not cover originated routes](#graceful-restart-does-not-cover-originated-routes)
-- [The dynamic-peer sidecar](#the-dynamic-peer-sidecar)
+- [Reconciling originated routes](#reconciling-originated-routes)
+- [Graceful Restart does not preserve originated routes](#graceful-restart-does-not-preserve-originated-routes)
+- [The sidecar](#the-sidecar)
 - [Back up and restore](#back-up-and-restore)
 
 ## Persistence matrix
 
 Every mutating RPC, what its response reports in `persistence`, and what the next start does.
-Each row is checked against the real binary, killed with SIGKILL and started again, in
-[`tests/restart.rs`](tests/restart.rs).
+"Restart tests" run the real binary, kill it with SIGKILL and start it again
+([`tests/restart.rs`](tests/restart.rs)).
 
-| RPC | Reports | After a restart | Test |
+| RPC | Reports | After a restart | Restart test |
 |---|---|---|---|
-| `AddPeer`, address not in the config file | `DURABLE` | the peer is back, with the settings `AddPeer` gave | `dynamic_peer_changes_survive_a_restart` |
+| `AddPeer`, address not in the config file | `DURABLE` (not confirmed) | the peer is back, with the settings `AddPeer` gave | `dynamic_peer_changes_survive_a_restart` |
 | `AddPeer`, address in the config file | `EPHEMERAL` | the config file's settings apply | same |
-| `RemovePeer`, dynamic peer | `DURABLE` | stays removed | same |
-| `RemovePeer`, peer in the config file | `EPHEMERAL` | **the peer returns** | same |
-| `SoftReset` | `NONE` | nothing to keep | `policy_defaults_revert_to_the_config_file` |
-| `SetImportDefault` | `EPHEMERAL` | the config file's value, or `AddPeer`'s for a dynamic peer | same |
-| `SetExportDefault` | `EPHEMERAL` | the same | same |
+| `RemovePeer`, dynamic peer | `DURABLE` (not confirmed) | stays removed, and its stored policy changes are gone | same |
+| `RemovePeer`, peer in the config file | `EPHEMERAL` | **the peer returns**, with its stored policy changes | same, and `removing_a_static_peer_keeps_its_stored_restriction` |
+| `SetImportDefault` | `DURABLE` (saved before the reply) | the change is in force from the start | `an_acknowledged_restriction_survives_a_restart` |
+| `SetExportDefault` | `DURABLE` (saved before the reply) | the same | same, and `a_config_file_restriction_added_later_wins_over_a_stored_permission` |
+| `ClearStoredPolicy` | `DURABLE` (saved before the reply) | stays cleared | `an_acknowledged_restriction_survives_a_restart` |
+| `SoftReset` | `NONE` | nothing to keep | |
 | `OriginateRoute` | `EPHEMERAL` | **not originated** | `originated_routes_are_lost_and_the_instance_id_changes` |
 | `OriginateRoutes` | `EPHEMERAL` | **not originated** | same |
 | `WithdrawOriginatedRoute` | `EPHEMERAL` | nothing is originated either way | same |
 | `WithdrawOriginatedRoutes` | `EPHEMERAL` | nothing is originated either way | same |
 
-Not an RPC, but runtime state an operator may rely on: a peer held down by a
-maximum-prefix limit is **not** held after a restart
-(`a_max_prefix_latch_is_cleared_by_a_restart`). Received routes, counters and sessions are
-rebuilt from the peers.
+Not RPCs, but runtime state an operator may rely on: a peer held down by a maximum-prefix limit is
+**not** held after a restart (`a_max_prefix_latch_is_cleared_by_a_restart`). Received routes,
+counters and sessions are rebuilt from the peers.
 
-`persistence` names the class of the change. It is **not** a confirmation that anything was
-written: `AddPeer` and `RemovePeer` answer before the daemon has applied them
+**`AddPeer` and `RemovePeer` are not confirmed.** They answer before the daemon has applied them
 ([#182](https://github.com/dbrucknr/pathvector/issues/182)). If the sidecar then cannot be
-written, the change is in effect but will be undone by a restart. The only signs are an
-`ERROR` log line naming the peer and the counter `pathvectord_sidecar_write_failures_total`.
-Alert on that counter. `pathvectord sidecar check <config.toml>` lists what is saved.
+written, the change is in effect but will be undone by a restart. The only signs are an `ERROR`
+log line naming the peer and the counter `pathvectord_sidecar_write_failures_total`. Alert on that
+counter. Policy changes are different: the call fails if they cannot be saved.
+
+**Open decision: removing a peer the config file names does not last.** The response says
+`EPHEMERAL` and the daemon logs a warning. To remove such a peer for good, take it out of the
+config file.
+
+## Stored policy changes
+
+`SetImportDefault` and `SetExportDefault` are written to the sidecar **before the call succeeds**,
+and are in force before any session starts.
+
+- **A write that fails, fails the call** with `INTERNAL`, and neither the running policy nor the
+  file changes. If the directory is read-only, policy cannot be changed at runtime at all, not
+  even to tighten it.
+- **A stored change overrides the peer's definition**: its entry in the config file or, for a peer
+  the file does not name, what `AddPeer` gave.
+- **If the definition has changed since the change was stored, reject wins** over accept. The
+  daemon warns at startup, and `ListStoredPolicies` marks it. The comparison is with the value at
+  the time of storing, after RFC 8212's rule for an unset value, so a config edit that is later
+  taken back leaves the stored change in force again. Call the RPC again to record a new
+  baseline, or clear it.
+- **Per address family.** `SetImportDefault` sets IPv4 and IPv6 together, while the config file
+  can set them apart (`import_default_v6`). The rule above is applied to each family, so one
+  stored change can be in force as accept for IPv4 and reject for IPv6. `export_default` is one
+  setting for both.
+- **Inspect and clear** with `ListStoredPolicies` and `ClearStoredPolicy`
+  (`pathvector policy list`, `pathvector policy clear <ADDRESS> import|export`). Clearing returns
+  the peer to its definition.
+- **Removing a dynamic peer removes its stored policy**, in the same write. A peer the config
+  file names **keeps** it when removed at runtime, because that removal does not last and the
+  peer must not come back without its restriction. `AddPeer` for an address with a stored change
+  applies it, by the same rule, and logs it.
+- A stored change for a peer that nothing defines any more (deleted from the config file) is kept,
+  warned about at startup, and applies if the peer is defined again.
+
+Only the default action is stored. RFC 9234 role terms and RPKI rejection come before it, and an
+authorized RFC 7999 blackhole is honored instead of import policy, as before.
 
 ## Why it is this way
 
+- **Policy changes are saved** because a restart must not silently undo a restriction an operator
+  was told had been made. The cost: runtime policy can now differ from the config file. The
+  startup warnings and `policy list` show where.
 - **Originated routes are not saved.** A saved route would be advertised again at startup even if
   whoever asked for it has since stopped wanting it, and a stale originated route can do harm
   (a blackhole for traffic that should now flow, for example). The cost is that after a restart
   nothing is originated until a controller sends it again.
-- **Policy defaults are not saved**, so the config file shows the policy a fresh daemon runs.
-  The cost: a runtime change to export policy is undone by a restart. If the config file is the
-  more permissive of the two, put the stricter setting in the config file.
 - **Dynamic peers are saved**, because a session that silently disappears at restart is hard to
   notice.
-- **The config file wins** over a saved peer with the same address. Such an entry stays in the
+- **The config file wins** over a saved *peer* with the same address. Such an entry stays in the
   sidecar, is logged at startup, and takes effect again if the peer is later deleted from the
   config file.
-- **A sidecar that cannot be used stops the start.** Running without peers an operator added
-  would silently change routing. The cost is availability: a damaged file needs an operator.
+- **A sidecar that cannot be used stops the start.** Running without it would silently drop peers
+  and restrictions. The cost is availability: a damaged file needs an operator.
 
-## Replaying state from a controller
+## Reconciling originated routes
 
-For a controller that reconciles a desired set of originated routes.
+For a controller that keeps a desired set of originated routes. The loop is level-triggered: it
+compares what the daemon holds with what is wanted, so it recovers from a restart, from changes it
+did not see and from calls whose outcome it never learned. It assumes **it is the only writer** of
+originated routes: another writer's routes are withdrawn as extras.
 
-`ListOriginatedRoutesResponse.daemon_instance_id` identifies the daemon process. It is constant
-while the process lives and different after every restart. Compare it for equality only.
-`pathvector-client` returns it from `originated_routes()`.
+Run a pass periodically and after any error:
 
-One reconcile pass:
+1. Read the whole inventory with `ListOriginatedRoutes`, and note `daemon_instance_id`.
+2. Compare it with the desired set (below). Originate what is missing or different, withdraw what
+   is extra. If there is nothing to do, the pass is complete.
+3. Read the inventory again. The pass is complete only if it matches the desired set **and**
+   `daemon_instance_id` is the one from step 1. Otherwise start again.
 
-1. Call `ListOriginatedRoutes` and note the instance ID. If the call fails, try again later.
-2. If the ID differs from the one recorded at the last completed pass, the daemon has nothing:
-   send the **whole** desired set with `OriginateRoutes`, split into several calls if it would
-   exceed the 4 MiB gRPC message limit. Otherwise send only the differences, withdrawals
-   included. Replay any runtime policy defaults first, so that routes are not advertised under
-   the config file's policy.
-3. After the last response, call `ListOriginatedRoutes` again.
-4. Record the pass as complete only if every call succeeded **and** the ID is the one from
-   step 1. Otherwise start again at step 1.
+After a timeout or a lost connection, **assume nothing**: the change may or may not have been made,
+and a late request may still be applied. Read again; convergence comes from repeating the loop.
 
-Then keep calling step 1 on a timer: a restart after a completed pass is found only that way.
+**What to compare.** The prefix in the daemon's spelling, with host bits cleared
+(`10.1.2.3/8` is `10.0.0.0/8`), and every attribute a request can set:
 
-**A restart in the middle of a pass.** Routes sent to the old process are gone, routes sent to
-the new one are kept, and some calls may have failed. Step 4 catches every case: a process lives
-for one unbroken stretch, so if the same ID is read before and after, one process handled every
-call in between. A request that a client library retries into the new process does no harm,
-because originate and withdraw are idempotent.
+| Attribute | Note |
+|---|---|
+| `next_hop` | IPv4 only. For IPv6 the request's value is not used and the inventory returns none |
+| `origin` | |
+| `communities`, `large_communities`, `extended_communities` | returned in the order given |
+| `local_pref`, `med` | absent and 0 are different |
 
-Things the procedure does not give you:
+**The inventory** holds both address families and returns each route as originated, whether or not
+it is the best path for its prefix. Read it a page at a time (`page_size`, `next_page_token`) for
+large tables; `pathvector-client`'s `originated_routes()` does, and starts again if the daemon
+restarts between pages. Tested with 30,000 routes carrying 40 communities each (over 4 MiB, the
+gRPC message limit). No supported maximum has been established.
 
-- **Proof that peers have the routes.** A successful RPC and `ListOriginatedRoutes` show what
-  the daemon holds, not what any peer was sent. Check at the peers.
-- **A complete listing.** `ListOriginatedRoutes` does not include IPv6 originated routes
-  ([#120](https://github.com/dbrucknr/pathvector/issues/120)). Track the IPv6 routes you asked
-  for yourself, and withdraw the ones you no longer want: they cannot be discovered from the
-  daemon.
-- **Confirmation of dynamic peers.** After a restart, check `ListPeers` for the peers you added,
-  since a failed sidecar write is not reported to the caller (see above).
+**`daemon_instance_id`** is constant while a daemon process lives and different after every
+restart. Compare it for equality only. It detects a restart; it is not enough on its own, which is
+why the loop compares the inventory.
 
-## Graceful Restart does not cover originated routes
+**The inventory and a successful call are not evidence that a peer has the routes.** Check at the
+peers, and allow for the daemon's pacing: a *replacement* of a route already advertised to an
+external peer can wait up to 30 seconds (MinRouteAdvertisementInterval, RFC 4271 §9.2.1.1).
+Withdrawals are not delayed. pathvectord also sends no `MULTI_EXIT_DISC` to external peers,
+whatever was set.
 
-With `graceful_restart_time > 0`, a peer keeps your routes while the daemon is down, for at most
-that long. It does **not** keep them until the controller has replayed:
+**Also replay what else is not saved**, and check `ListPeers` for dynamic peers you added, since a
+failed write for those is not reported to the caller.
 
-1. The new process's first OPEN to each peer has the Forwarding State (F) bit clear, because
+[`tests/reconcile.rs`](tests/reconcile.rs) runs this loop against the real daemon and checks a
+peer's received routes: replacement, withdrawal, changes made behind its back, a lost response,
+and a restart in the middle of a pass.
+
+## Graceful Restart does not preserve originated routes
+
+**Do not rely on Graceful Restart to carry originated routes across a daemon restart.** With
+`graceful_restart_time > 0` a peer holds them as stale while the daemon is down, for at most that
+long, and what happens when the session returns depends on the peer:
+
+1. The new process's first OPEN to each peer has the Forwarding State (F) bit **clear**, because
    startup removes the kernel routes of the previous run.
-2. [RFC 4724 §4.2](https://www.rfc-editor.org/rfc/rfc4724#section-4.2) then has the peer remove
-   every route it retained **as soon as the session is re-established**.
+2. [RFC 4724 §4.2](https://www.rfc-editor.org/rfc/rfc4724#section-4.2) then has the peer
+   "immediately remove all the stale routes" as soon as the session is re-established. RFC 8538 §4
+   relies on the same rule: with the bit clear "the relevant routes will be flushed".
 3. pathvectord sends its initial update, which holds no originated routes yet, and End-of-RIB
-   (§4: required even when there is nothing to send).
+   (required even when there is nothing to send).
 4. The controller replays, and the peers learn the routes again.
 
-So there is a gap from session re-establishment until the replay reaches each peer.
-`originated_routes_are_lost_and_the_instance_id_changes` shows the cleared F bits and the empty
-update ending in End-of-RIB on the wire. The removal in step 2 is what the RFC requires of a
-peer; it has not been measured here against other implementations.
+Observed:
 
-**Holding End-of-RIB alone would not help:** the routes are gone at step 2, before End-of-RIB
-matters. `selection_deferral_time` does not help either: it delays the initial update, not the
-F bit, and ends as soon as the peers' own End-of-RIB markers arrive, so it is not a way to wait
-for a controller.
-
-Closing the gap needs a product decision. **None of these is implemented.**
-
-| Option | Effect | Cost and risk |
+| Peer | Session re-established, End-of-RIB held back | How |
 |---|---|---|
-| Leave it, and replay quickly | gap = session re-establishment to replay | none; the gap is real |
-| Do not open or accept BGP sessions until a controller says it has replayed, with a timeout | peers keep retained routes while there is no session; when it comes up the first update already holds the routes, so removal and re-learning are back to back | needs a new RPC and a timeout shorter than the restart time less the downtime; delays all routing, including received routes; brief churn remains |
-| Set the F bit by configuration (§4.1 permits it: "Unless allowed via configuration") **and** hold End-of-RIB until the controller has replayed, with a timeout | peers keep the retained routes and replace them as they are replayed; no gap | asserts that forwarding was preserved, which is only safe for a speaker that does not forward the traffic; stale routes live until End-of-RIB or the peer's own timers |
+| BIRD 2.0.12 | routes removed **at once** | by hand, one run, `selection_deferral_time = 15` |
+| GoBGP 4.5.0 | routes **kept** until End-of-RIB; it does not read the F bit | `gobgp_keeps_retained_routes_until_end_of_rib` |
 
-## The dynamic-peer sidecar
+FRR and hardware routers were not observed. In both runs the peer retained the routes while the
+daemon was down.
 
-`dynamic_peers.toml`, beside the config file. It holds TCP MD5 passwords in clear text; see
-[the permission notes](README.md#tcp-md5-authentication-rfc-2385).
+So **holding End-of-RIB back does not preserve routes** with a peer that follows RFC 4724, though
+it happens to with GoBGP 4.5.0. `selection_deferral_time` is not a way to wait for a controller: it
+delays the initial update, not the F bit, and ends as soon as the peers' own End-of-RIB markers
+arrive.
+
+At a GoBGP peer, [`tests/gr_restart_gobgp.rs`](tests/gr_restart_gobgp.rs) shows: with no
+controller the routes are gone after reconnection; a partial replay leaves exactly the replayed
+routes; a full replay restores them; and if the daemon is away longer than the restart time the
+routes go without waiting for it. There is no replay timeout in pathvectord to test.
+
+### Proposed design (not implemented; needs agreement)
+
+**Hold BGP sessions until the controller has replayed.**
+
+- New RPC `CompleteReplay(daemon_instance_id)`: the controller says its whole set is in. The ID
+  stops a late call meant for an earlier process.
+- New setting `[daemon] replay_timeout` in seconds, `0` (off) by default. While it is running and
+  `CompleteReplay` has not been called, pathvectord neither dials nor accepts BGP sessions.
+- On timeout it starts the sessions anyway, with a log line and a counter. Routes not replayed
+  are simply absent.
+- The timeout plus the restart's downtime must be less than `graceful_restart_time`, or peers drop
+  the routes before the sessions open.
+
+Effect: peers keep the retained routes while there is no session; when it opens, the first update
+already holds the replayed routes, so removal and re-learning happen back to back. It works the
+same for either kind of peer and **claims nothing about forwarding state**. Cost: nothing is
+routed, and no routes are received, until the replay or the timeout; and there is still a brief
+removal. Readiness should not wait on it, or a deployment that gates the controller on readiness
+deadlocks.
+
+**Not recommended: set the F bit by configuration and hold End-of-RIB until `CompleteReplay`.**
+§4.1 permits setting the bit "Unless allowed via configuration", and this would leave no gap with
+either kind of peer. But it asserts that forwarding was preserved, which is only defensible for a
+speaker that does not forward the traffic, and a controller that never returns leaves stale routes
+in place until the timeout or the peer's own timers.
+
+## The sidecar
+
+`dynamic_peers.toml`, beside the config file. It holds dynamic peers (with any TCP MD5 password
+in clear text; see [the permission notes](README.md#tcp-md5-authentication-rfc-2385)) and stored
+policy changes.
 
 ```toml
 version = 1
@@ -142,22 +226,31 @@ version = 1
 address = "192.0.2.1"
 port = 179
 remote_as = 65001
+
+[[policy]]
+address = "192.0.2.1"
+direction = "export"
+action = "reject"
+base_ipv4 = "accept"
+base_ipv6 = "accept"
 ```
 
 - **Atomic and flushed writes.** A new file is written and flushed, renamed over the old one,
-  and the directory is flushed. After a crash or power loss the file holds the old peers or the
-  new ones. A leftover `dynamic_peers.tmp` from an interrupted write is ignored and replaced.
+  and the directory is flushed. After a crash or power loss the file holds the old state or the
+  new. A write reported as failed is undone. A leftover `dynamic_peers.tmp` from an interrupted
+  write is ignored and replaced.
 - **Format versions.** `version = 1` is current. The unversioned format of earlier releases is
-  still read and becomes version 1 at the next write. Earlier releases ignore the `version` key,
-  so going back to one still finds the peers; it drops any setting it does not know the next
-  time it writes.
+  still read and becomes version 1 at the next write.
+- **Going back to an earlier release loses stored policy.** Earlier releases ignore the `version`
+  key and `[[policy]]`, so they run **without the stored restrictions**, and their next write
+  deletes them. Put restrictions you cannot lose into the config file before a rollback.
 - **Startup fails** if the file exists but cannot be read, is not TOML, is empty or has no
   `peers` list, has a version newer than the daemon reads, has an unknown key, has an entry that
-  is not a valid peer, or has two entries for one address. The file is left as it was, and the
-  error never quotes it. Earlier releases started without the affected peers instead, so a file
-  they tolerated can stop this one: fix the entry it names, restore a backup, or move the file
-  aside to start with no dynamic peers.
-- **No file** means no dynamic peers.
+  is not a valid peer or policy, or has two entries for one thing. The file is left as it was, and
+  the error never quotes it. Earlier releases started without the affected peers instead, so a
+  file they tolerated can stop this one: fix the entry it names, restore a backup, or move the
+  file aside to start with nothing saved.
+- **No file** means nothing saved.
 - Do not edit it while the daemon runs.
 
 ## Back up and restore
@@ -176,12 +269,13 @@ pathvectord sidecar export /etc/pathvector/config.toml /var/backups/dynamic_peer
 pathvectord sidecar restore /etc/pathvector/config.toml /var/backups/dynamic_peers.toml
 ```
 
-- `check` reports the format and the saved peers, or why startup would refuse the file. It
-  changes nothing.
+- `check` reports the format, the saved peers and the stored policy changes, or why startup would
+  refuse the file. It changes nothing.
 - `export` writes a mode-0600 copy in the current format. It refuses to overwrite a file and is
   safe while the daemon runs. The copy holds the passwords.
 - `restore` checks the backup, then replaces the sidecar, even a damaged one. **Stop the daemon
-  first:** a running one does not load the restored peers.
+  first:** a running one does not load what was restored. Restoring an old backup also restores
+  its policy, which may be looser than what is saved now.
 
 The commands read and write files only; there is no RPC for them, because the file holds
 passwords. Run them as the daemon's user, or `restore` leaves a sidecar the daemon cannot read.

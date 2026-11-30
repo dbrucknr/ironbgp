@@ -58,8 +58,8 @@ const SAVED: &str = "note: saved; it applies across pathvectord restarts (see `p
 
 /// Printed after a peer change, which the daemon saves unless its config file
 /// names the peer.
-const SAVED_UNLESS_STATIC: &str =
-    "note: saved across pathvectord restarts, unless the peer is in its config file";
+const SAVED_UNLESS_STATIC: &str = "note: saved across pathvectord restarts. NOT saved if the peer is in its config file: \
+     the config file's entry applies again at the next start";
 
 #[tokio::main]
 async fn main() {

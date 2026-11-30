@@ -80,7 +80,9 @@ async fn list_peers(client: &mut impl DaemonClient) -> Result<Vec<PeerState>, Cl
 | `withdraw_originated_route(prefix)` | Withdraw a previously originated route |
 | `withdraw_originated_routes(vec)` | Batch withdrawal |
 | `list_originated_routes()` | All currently originated routes |
-| `originated_routes()` | The same, plus `daemon_instance_id` |
+| `originated_routes()` | The same, plus `daemon_instance_id`; reads every page |
+| `list_stored_policies()` | Saved policy changes and what is in force |
+| `clear_stored_policy(peer, direction)` | Delete a saved change |
 | `watch_routes(peer)` | Stream live RIB changes (snapshot + deltas) |
 | `watch_peers()` | Stream live peer state changes |
 | `add_peer(params)` | Add a peer at runtime without restarting the daemon |
@@ -147,11 +149,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-**Originated routes do not survive a daemon restart.** `originated_routes()` returns a
-`daemon_instance_id` that is different after every restart; a controller that sees it change
-must send its whole desired set again. The
-[replay procedure](../pathvectord/PERSISTENCE.md#replaying-state-from-a-controller) covers a
-restart in the middle of a pass.
+**Originated routes do not survive a daemon restart**, and a call that times out may or may not
+have taken effect. Keep them right with a loop that compares `originated_routes()` with what you
+want, as in
+[reconciling originated routes](../pathvectord/PERSISTENCE.md#reconciling-originated-routes).
+`daemon_instance_id` is different after every restart.
+
+Policy changes (`set_import_default`, `set_export_default`) are saved by the daemon before they
+succeed.
 
 ---
 
