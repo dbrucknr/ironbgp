@@ -165,6 +165,7 @@ pub(super) fn make_state(
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         })
         .collect();
@@ -349,6 +350,7 @@ pub(super) fn make_rr_state(
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         })
         .chain(non_clients.iter().map(|&address| config::PeerConfig {
@@ -369,6 +371,7 @@ pub(super) fn make_rr_state(
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         }))
         .collect();

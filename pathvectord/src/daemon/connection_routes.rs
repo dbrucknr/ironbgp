@@ -66,6 +66,7 @@ impl DaemonState {
     /// that changed.
     ///
     /// Programming the FIB and telling other peers are the caller's job.
+    #[allow(clippy::similar_names)]
     pub(super) fn delete_connection_routes(
         &mut self,
         peer_ip: IpAddr,
@@ -87,6 +88,9 @@ impl DaemonState {
             best: self.rib_withdraw_peer_v6(&peer_id),
             blackhole: self.blackholes.v6.release_peer(peer_id),
         };
+        // Nothing is left to be stale.
+        self.gr.stop_stale_timer_v4(peer_ip);
+        self.gr.stop_stale_timer_v6(peer_ip);
         (v4, v6)
     }
 

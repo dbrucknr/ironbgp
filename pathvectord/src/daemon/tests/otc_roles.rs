@@ -33,6 +33,7 @@ fn make_state_with_roles(
             max_prefixes_restart: None,
             role: Some(role),
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         })
         .collect();
@@ -627,6 +628,7 @@ fn test_peer_role_egress_blocks_leaked_route_and_attaches_clean_one() {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         },
         mpsc::channel(64).0,
@@ -840,6 +842,7 @@ fn test_ipv6_egress_otc_block_and_attach() {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         },
         mpsc::channel(64).0,

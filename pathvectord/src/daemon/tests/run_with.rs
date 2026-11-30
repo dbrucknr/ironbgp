@@ -136,6 +136,7 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
                 max_prefixes_restart: None,
                 role: None,
                 confederation_member: false,
+                stale_route_time: Default::default(),
                 blackhole_authorized_prefixes: None,
             })
             .collect(),
@@ -867,6 +868,7 @@ async fn dynamic_peer_from_sidecar_is_loaded_on_restart() {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         })
         .await;
@@ -924,6 +926,7 @@ async fn sidecar_peer_already_in_static_config_not_duplicated() {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         })
         .await;

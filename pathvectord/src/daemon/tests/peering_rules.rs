@@ -151,6 +151,7 @@ fn peer_with_role(remote_as: u32, role: Option<config::PeerRole>) -> config::Pee
         max_prefixes_restart: None,
         role,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     }
 }

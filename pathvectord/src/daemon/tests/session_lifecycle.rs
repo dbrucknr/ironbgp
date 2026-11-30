@@ -41,6 +41,7 @@ fn test_daemon_state_new_ebgp_gets_reject_default_when_omitted() {
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     }];
     let state = DaemonState::new(
@@ -379,6 +380,7 @@ fn test_propagate_to_all_peers_next_hop_self_rewrites_ibgp_next_hop() {
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     }];
     let mut senders = HashMap::new();
@@ -463,6 +465,7 @@ fn test_on_established_export_reject_sends_nothing() {
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     }];
     let mut state = DaemonState::new(

@@ -198,6 +198,7 @@ impl Daemon {
             connect_retry,
             (graceful_restart_time, false),
             n_bit,
+            config::StaleRouteTime::default(),
         )
         .await
     }
@@ -205,7 +206,13 @@ impl Daemon {
     /// With Graceful Restart enabled (`graceful_restart_time = 120`) and the
     /// given `[daemon] restarting`.
     pub(super) async fn start_graceful(restarting: bool) -> Self {
-        Self::assemble(None, None, CONNECT_RETRY, (120, restarting), false).await
+        let stale = config::StaleRouteTime::default();
+        Self::assemble(None, None, CONNECT_RETRY, (120, restarting), false, stale).await
+    }
+
+    /// With Graceful Restart enabled and the peer's `stale_route_time`.
+    pub(super) async fn start_with_stale_route_time(stale: config::StaleRouteTime) -> Self {
+        Self::assemble(None, None, CONNECT_RETRY, (120, false), false, stale).await
     }
 
     async fn assemble(
@@ -214,6 +221,7 @@ impl Daemon {
         connect_retry: Duration,
         (graceful_restart_time, restarting): (u16, bool),
         n_bit: bool,
+        stale_route_time: config::StaleRouteTime,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer_cfg = config::PeerConfig {
@@ -234,6 +242,7 @@ impl Daemon {
             max_prefixes_restart,
             role: None,
             confederation_member: false,
+            stale_route_time,
             blackhole_authorized_prefixes: None,
         };
         let cfg = config::Config {

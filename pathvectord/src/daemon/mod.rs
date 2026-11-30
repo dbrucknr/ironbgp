@@ -4,7 +4,7 @@
 //!
 //! | Layer | Modules |
 //! |---|---|
-//! | Domain rules (no I/O) | `peering`, `ingress`, `blackhole`, `closing`, `gr_rules` |
+//! | Domain rules (no I/O) | `peering`, `ingress`, `blackhole`, `closing`, `gr_rules`, `stale_timer` |
 //! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `origination`, `gr`, `deferral` |
 //! | Driving adapters | `event_loop` (sessions and timers), `command` (management port), `rpki_feed` |
 //! | Composition root | `bootstrap` |
@@ -83,6 +83,7 @@ mod policy;
 mod rib_snapshot;
 mod route;
 mod rpki_feed;
+mod stale_timer;
 mod state;
 
 // Test modules. `tests` groups the topic suites and holds shared fixtures; the
@@ -148,6 +149,9 @@ mod max_prefix_teardown_tests;
 // And with the RFC 8538 "N" bit, says so with a Hard Reset.
 #[cfg(test)]
 mod max_prefix_hard_reset_tests;
+// Issue #216: the RFC 8538 stale timer.
+#[cfg(test)]
+mod gr_stale_timer_tests;
 // Issue #215: stale routes the new session does not preserve.
 #[cfg(test)]
 mod gr_forwarding_state_tests;

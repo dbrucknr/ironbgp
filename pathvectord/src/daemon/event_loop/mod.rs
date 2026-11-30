@@ -71,6 +71,16 @@ pub(crate) async fn run_event_loop(
                 }
             } => timers::on_gr_deadline(&state, &stop_senders).await,
 
+            // RFC 8538 §4.1 stale timer. Separate from the Restart Time above:
+            // it keeps running after the session is back.
+            () = async {
+                let earliest = state.read().await.gr.next_stale_deadline();
+                match earliest {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None    => std::future::pending::<()>().await,
+                }
+            } => timers::on_stale_timer(&state, &stop_senders).await,
+
             // RFC 4724 §4.1 — Selection_Deferral_Timer.  Fires once, at
             // whichever family still hasn't released by the deadline (path
             // (b) — the wait-set-satisfied path (a) is driven reactively by
