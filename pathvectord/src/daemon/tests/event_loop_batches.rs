@@ -1594,10 +1594,11 @@ async fn add_peer_while_pending_removal_is_dropped() {
 
 // ── RFC 9003 — shutdown message dispatch ─────────────────────────────────
 
-/// `RemovePeer` must send `SessionCommand::Stop` (no payload) when the peer
-/// has no configured `shutdown_message`.
+/// `RemovePeer` must send `SessionCommand::HardStop` with a bare
+/// Cease/AdministrativeShutdown when the peer has no configured
+/// `shutdown_message`.
 #[tokio::test]
-async fn remove_peer_without_shutdown_message_sends_stop() {
+async fn remove_peer_without_shutdown_message_sends_a_bare_cease() {
     struct NeverSpawned;
     impl SessionHandle for NeverSpawned {
         async fn start(&self) {}
@@ -1666,17 +1667,22 @@ async fn remove_peer_without_shutdown_message_sends_stop() {
         .expect("channel closed");
 
     assert!(
-        matches!(cmd, SessionCommand::Stop),
-        "expected Stop when no shutdown_message configured, got {cmd:?}"
+        matches!(
+            &cmd,
+            SessionCommand::HardStop(msg)
+                if msg.error == NotificationError::Cease(CeaseError::AdministrativeShutdown)
+                    && msg.data.is_empty()
+        ),
+        "expected a bare HardStop when no shutdown_message configured, got {cmd:?}"
     );
 }
 
-/// `RemovePeer` must send `SessionCommand::Notification` with a
+/// `RemovePeer` must send `SessionCommand::HardStop` with a
 /// `Cease/AdministrativeShutdown` payload when `shutdown_message` is set.
 /// The payload must be a valid RFC 9003 encoded string.
 #[tokio::test]
 async fn remove_peer_with_shutdown_message_sends_rfc9003_notification() {
-    use pathvector_session::message::{CeaseError, NotificationError, decode_shutdown_message};
+    use pathvector_session::message::decode_shutdown_message;
     struct NeverSpawned;
     impl SessionHandle for NeverSpawned {
         async fn start(&self) {}
@@ -1777,7 +1783,7 @@ async fn remove_peer_with_shutdown_message_sends_rfc9003_notification() {
         .expect("channel closed");
 
     match cmd {
-        SessionCommand::Notification(msg) => {
+        SessionCommand::HardStop(msg) => {
             assert!(
                 matches!(
                     msg.error,
@@ -1793,7 +1799,7 @@ async fn remove_peer_with_shutdown_message_sends_rfc9003_notification() {
                 "decoded shutdown reason must match configured message"
             );
         }
-        other => panic!("expected Notification, got {other:?}"),
+        other => panic!("expected HardStop, got {other:?}"),
     }
 }
 

@@ -379,6 +379,7 @@ The FSM restart behavior is deferred.
 | Subcode 9: Hard Reset | `src/message/notification.rs` | ✅ | `test_cease_subcodes_all_defined` |
 | Subcode 10: BFD Down | `src/message/notification.rs` | ✅ | `test_cease_subcodes_all_defined` |
 | RFC 8538 §3.1: a Hard Reset's data is the encapsulated ErrCode, Subcode and Data (`NotificationMessage::into_hard_reset`) | `src/message/notification.rs` | ✅ | `hard_reset_encapsulates_the_notification_it_replaces` |
+| RFC 8538 §2/§4: `SessionCommand::HardStop` encapsulates its NOTIFICATION only if both OPENs of the last Established session set the N bit (the last Graceful Restart instance, RFC 4724 §3) | `src/fsm/mod.rs`, `src/transport/mod.rs` | ✅ | `fsm::hard_reset_tests`, `hard_stop_without_the_n_bit_sends_the_notification_as_given_and_stays_down` |
 
 ---
 

@@ -158,6 +158,29 @@ async fn administrative_notification_stays_down() {
     assert_no_redial(&listener).await;
 }
 
+/// `SessionCommand::HardStop` without the RFC 8538 "N" bit on both OPENs: the
+/// NOTIFICATION goes as given (RFC 8538 §4: no Hard Reset to a peer that did not
+/// send the bit), and the session stays down like any other stop.
+#[tokio::test]
+async fn hard_stop_without_the_n_bit_sends_the_notification_as_given_and_stays_down() {
+    let (mut handle, listener, mut reader, _writer) = established().await;
+    let cease = NotificationMessage {
+        error: NotificationError::Cease(CeaseError::AdministrativeShutdown),
+        data: vec![],
+    };
+    handle
+        .stop_sender()
+        .send(SessionCommand::HardStop(cease.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        recv(&mut reader).await,
+        Some(BgpMessage::Notification(cease))
+    );
+    assert_terminated(&mut handle).await;
+    assert_no_redial(&listener).await;
+}
+
 /// A second reset sent while the first one's restart is pending is ignored.
 #[tokio::test]
 async fn automatic_stop_reconnects() {
