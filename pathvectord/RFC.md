@@ -463,12 +463,16 @@ place. RFC 9234 §5 leak detection is the one ordinary import rule that still ap
 | Not implemented: §3.2 "SHOULD add NO_ADVERTISE or NO_EXPORT" — moot, a blackhole is never exported at all | — | n/a | — |
 | Not implemented: §3.3 "store all updates carrying BLACKHOLE for audit" beyond the Adj-RIB-In (BMP covers the long-term case) | — | ⚠️ | — |
 
-**Known limitation — BLACKHOLE-to-unicast failover coalescing:** when the last blackhole for a
-prefix is withdrawn and the Loc-RIB has a best path for it, `FibManager`'s coalescing map
-receives `WithdrawBlackhole` immediately followed by `Install { gateway }`; the `Install`
-overwrites the pending delete, and the kernel receives `RTM_NEWROUTE` with `NLM_F_REPLACE`
-(`pathvector-sys` install path), which replaces the existing entry regardless of route type.
-Unit-tested against `RecordingFib`; not yet exercised by a Linux e2e with a competing unicast.
+**FIB writer coalescing (issue #266, fixed 2026-11-30):** `FibManager` keeps only the latest
+operation per prefix. Each operation therefore has to set the kernel's state whatever route is
+there: an install replaces a route of either type (`NLM_F_REPLACE`), and a withdrawal deletes
+the BGP route without naming its type (`RTN_UNSPEC`). Until then a withdrawal named the type,
+and `fib_table_delete` matches it for IPv4: a null route released before the writer ran left the
+unicast route it was to replace in the kernel, and the reverse left a null route. Verified on a
+real kernel for both families by `fib::kernel_tests` (the writer task, every pair of
+operations, written one at a time and coalesced) and `kernel_fib_netns` (the adapter); the
+coalescing itself by `fib::tests::coalescing`. A kernel write that fails is logged and counted,
+not retried.
 
 **Not runnable on macOS:** the e2e tests above need Docker and a Linux kernel
 (`CAP_NET_ADMIN` for `RTM_NEWROUTE`); they compile on macOS (`cargo check -p pathvector-e2e
