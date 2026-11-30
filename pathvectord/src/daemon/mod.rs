@@ -9,6 +9,9 @@
 //! | Driving adapters | `event_loop` (sessions and timers), `command` (management port), `rpki_feed` |
 //! | Composition root | `bootstrap` |
 //!
+//! The composition root hands every long-lived task to [`crate::supervision`],
+//! which owns the failure policy and the health report.
+//!
 //! The driven ports are the traits `SessionHandle`, `ApplyFibChange` and
 //! `NextHopOracle`. [`DaemonState`] is declared in `state`; each use-case module
 //! adds its own `impl DaemonState` block.
@@ -92,6 +95,9 @@ mod state;
 // rest are per-issue regression suites.
 #[cfg(test)]
 mod import_reject_tests;
+// Issue #235: failure classes, task supervision and readiness.
+#[cfg(test)]
+mod supervision_tests;
 #[cfg(test)]
 mod tests;
 // Issue #138: announcements dropped before import policy still withdraw the

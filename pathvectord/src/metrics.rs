@@ -21,6 +21,12 @@
 //                                                                      (count = times blocked; absent while never blocked)
 //     pathvector_session_keepalive_lateness_seconds{peer}           — how long past due the keepalive timer was serviced
 //
+//   Health (see `supervision`)
+//     pathvectord_health_ready                       — gauge, 1 while `/readyz` would pass
+//     pathvectord_health_degraded{reason}            — gauge, 1 while that optional impairment holds
+//     pathvectord_health_unmet_requirement{reason}   — gauge, 1 while that requirement is unmet (not ready)
+//     pathvectord_task_failures_total{task}          — counter, long-lived tasks lost (nothing is restarted)
+//
 //   Counters
 //     pathvectord_bgp_sessions_established_total{peer}
 //     pathvectord_bgp_sessions_terminated_total{peer, reason}       — reason: clean|notification|operator_stop|unclean
@@ -47,8 +53,15 @@
 
 use std::{collections::HashMap, net::IpAddr};
 
-use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+use metrics_exporter_prometheus::{
+    BuildError, ExporterFuture, Matcher, PrometheusBuilder, PrometheusRecorder,
+};
 use pathvector_session::transport::TerminationReason;
+
+use crate::supervision::{
+    Task,
+    health::{Condition, Reason, Report},
+};
 
 /// Bucket upper bounds (seconds) for every `*_seconds` histogram.
 const LATENCY_BUCKETS: &[f64] = &[
@@ -61,20 +74,30 @@ const BATCH_BUCKETS: &[f64] = &[
     1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0,
 ];
 
-/// Install the Prometheus recorder and start the HTTP scrape listener.
+/// Install the Prometheus recorder and bind the HTTP scrape listener, which
+/// serves once the returned future is polled. The caller spawns it and watches
+/// it: `PrometheusBuilder::install` would spawn it with no handle.
 ///
-/// Must be called from within a Tokio runtime (the exporter spawns an internal
-/// HTTP server task).  Like the kernel FIB integration, a failure here degrades
-/// the daemon rather than crashing it: BGP session management and route
-/// propagation do not depend on metrics being available. The caller is
-/// expected to log the error and continue.
+/// Must be called from within a Tokio runtime. A failure here degrades the
+/// daemon rather than crashing it: BGP session management and route
+/// propagation do not depend on metrics being available.
 ///
 /// # Errors
 ///
 /// Returns an error if the recorder has already been installed (only one
 /// recorder may be installed per process) or if binding to `port` fails
 /// (e.g. already in use, or insufficient privilege for a low port number).
-pub fn install(port: u16) -> Result<(), metrics_exporter_prometheus::BuildError> {
+pub fn install(port: u16) -> Result<ExporterFuture, BuildError> {
+    let (recorder, exporter) = build(port)?;
+    metrics::set_global_recorder(recorder)?;
+    tracing::info!(
+        port,
+        "Prometheus metrics listening on http://0.0.0.0:{port}/metrics"
+    );
+    Ok(exporter)
+}
+
+fn build(port: u16) -> Result<(PrometheusRecorder, ExporterFuture), BuildError> {
     PrometheusBuilder::new()
         .with_http_listener(([0, 0, 0, 0], port))
         // Without explicit buckets the exporter renders histograms as
@@ -87,12 +110,34 @@ pub fn install(port: u16) -> Result<(), metrics_exporter_prometheus::BuildError>
             Matcher::Full("pathvectord_event_loop_batch_events".to_string()),
             BATCH_BUCKETS,
         )?
-        .install()?;
-    tracing::info!(
-        port,
-        "Prometheus metrics listening on http://0.0.0.0:{port}/metrics"
-    );
-    Ok(())
+        .build()
+}
+
+/// Creates the task-failure counters at zero, so an alert on an increase sees
+/// the first failure.
+pub fn init_task_failures() {
+    for task in Task::ALL {
+        metrics::counter!("pathvectord_task_failures_total", "task" => task.label()).increment(0);
+    }
+}
+
+/// Counts the loss of a long-lived task.
+pub fn on_task_failure(task: Task) {
+    metrics::counter!("pathvectord_task_failures_total", "task" => task.label()).increment(1);
+}
+
+/// Sets the health gauges from `report`.
+pub fn publish_health(report: &Report) {
+    metrics::gauge!("pathvectord_health_ready").set(f64::from(u8::from(report.ready)));
+    for condition in Condition::ALL {
+        let reason = condition.code();
+        let holds =
+            |reasons: &[Reason]| f64::from(u8::from(reasons.iter().any(|r| r.reason == reason)));
+        metrics::gauge!("pathvectord_health_degraded", "reason" => reason)
+            .set(holds(&report.degraded));
+        metrics::gauge!("pathvectord_health_unmet_requirement", "reason" => reason)
+            .set(holds(&report.not_ready));
+    }
 }
 
 /// Pre-creates the peer-state gauges at zero so a configured peer that never

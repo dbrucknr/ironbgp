@@ -11,6 +11,7 @@ mod outbound;
 mod owner_only_file;
 mod persistence;
 mod proto;
+mod supervision;
 
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -95,7 +96,10 @@ async fn main() {
     log_restore(&persistence::restore(&mut cfg, saved));
     cfg.sidecar_path = Some(store.path().to_path_buf());
 
-    daemon::run(cfg, management).await;
+    // Returns only if startup fails or something required is lost.
+    let failure = daemon::run(cfg, management).await;
+    tracing::error!(%failure, "pathvectord exiting");
+    std::process::exit(1);
 }
 
 /// Says where the sidecar and the config file disagree.
