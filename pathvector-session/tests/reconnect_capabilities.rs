@@ -15,7 +15,7 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 
 use pathvector_session::framing::BgpCodec;
 use pathvector_session::message::{
-    BgpMessage, Capability, MAX_LEN, OpenMessage, PathAttribute, UpdateMessage,
+    BgpMessage, Capability, MAX_LEN, MessageSizeLimit, OpenMessage, PathAttribute, UpdateMessage,
 };
 use pathvector_session::transport::{
     SessionConfig, SessionEvent, SessionHandle, SpawnedSessionHandle, spawn,
@@ -129,7 +129,7 @@ async fn reconnect_set_is_what_the_new_connection_negotiates() {
     tokio_util::codec::Encoder::encode(
         &mut {
             let mut codec = BgpCodec::new();
-            codec.set_extended_message(true);
+            codec.set_send_limit(MessageSizeLimit::Extended);
             codec
         },
         BgpMessage::Update(update.clone()),

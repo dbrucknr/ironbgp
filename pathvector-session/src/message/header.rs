@@ -64,6 +64,10 @@ pub(super) fn decode_header(
         return Err(CodecError::InvalidLength(length));
     }
     let msg_type = MessageType::from_u8(cur.read_u8()?)?;
+    // RFC 8654 §4: OPEN and KEEPALIVE never use the extended limit.
+    if matches!(msg_type, MessageType::Open | MessageType::Keepalive) && length as usize > MAX_LEN {
+        return Err(CodecError::InvalidLength(length));
+    }
     Ok((msg_type, length))
 }
 
@@ -74,10 +78,19 @@ pub(super) fn decode_header(
 /// `HEADER_LEN + body_len`.
 pub(super) fn encode_header(w: &mut Writer, msg_type: MessageType, body_len: usize) {
     w.put_slice(&MARKER);
-    // body_len is bounded by MAX_LEN - HEADER_LEN = 4077 which fits in u16.
+    // Not checked here: `BgpMessage::encode_within` refuses a message whose
+    // length does not fit.
     #[allow(clippy::cast_possible_truncation)]
     w.put_u16((HEADER_LEN + body_len) as u16);
     w.put_u8(msg_type.as_u8());
+}
+
+/// Make the length field of an encoded message agree with its size, after its
+/// body has been cut to a size the field can state.
+pub(super) fn set_length(message: &mut [u8]) {
+    // A cut message is within a limit, and every limit fits the field.
+    let length = u16::try_from(message.len()).unwrap_or(u16::MAX);
+    message[MARKER.len()..MARKER.len() + 2].copy_from_slice(&length.to_be_bytes());
 }
 
 #[cfg(test)]
@@ -137,7 +150,7 @@ mod tests {
         // 4097 is valid when RFC 8654 Extended Message is negotiated.
         let mut header = vec![0xFF; 16];
         header.extend_from_slice(&4097_u16.to_be_bytes());
-        header.push(4); // Keepalive type
+        header.push(2); // UPDATE: KEEPALIVE and OPEN stay at 4096 (RFC 8654 §4)
         let mut cur = Cursor::new(&header);
         assert!(decode_header(&mut cur, MAX_LEN_EXTENDED).is_ok());
     }

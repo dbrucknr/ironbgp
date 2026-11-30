@@ -16,7 +16,7 @@ use tokio_util::codec::FramedRead;
 
 use super::sink::MessageSink;
 use crate::framing::{BgpCodec, FramingError};
-use crate::message::{AsnWidth, BgpMessage, RouteRefreshMessage};
+use crate::message::{AsnWidth, BgpMessage, MessageSizeLimit, RouteRefreshMessage};
 
 // ── Port traits ──────────────────────────────────────────────────────────────
 
@@ -43,9 +43,9 @@ pub trait BgpReader: Send + 'static {
         &mut self,
     ) -> impl Future<Output = Option<Result<BgpMessage, FramingError>>> + Send + '_;
 
-    /// Raise (or lower) the message size limit after Extended Message capability
-    /// (RFC 8654) is negotiated. Default implementation is a no-op.
-    fn set_extended_message(&mut self, _enabled: bool) {}
+    /// Set how long a received message may be, from the capabilities this side
+    /// advertised (RFC 8654 §3). Default implementation is a no-op.
+    fn set_receive_limit(&mut self, _limit: MessageSizeLimit) {}
 
     /// Set the width of AS numbers on this session (RFC 6793 §4) for decoding
     /// received UPDATEs. Default implementation is a no-op.
@@ -87,6 +87,11 @@ pub trait BgpWriter: Send + 'static {
     /// Set the width of AS numbers for encoding queued UPDATEs (RFC 6793 §4).
     /// Default implementation is a no-op.
     fn set_asn_width(&mut self, _width: AsnWidth) {}
+
+    /// Set how long an encoded message may be, from the capabilities the peer
+    /// advertised (RFC 8654 §4). [`Self::queue`] refuses a longer one.
+    /// Default implementation is a no-op.
+    fn set_send_limit(&mut self, _limit: MessageSizeLimit) {}
 
     /// The connection is about to be dropped with data still unwritten:
     /// discard it rather than leave the kernel trying to deliver it to a peer
@@ -146,8 +151,8 @@ impl BgpReader for SocketReader {
         self.0.next().await
     }
 
-    fn set_extended_message(&mut self, enabled: bool) {
-        self.0.decoder_mut().set_extended_message(enabled);
+    fn set_receive_limit(&mut self, limit: MessageSizeLimit) {
+        self.0.decoder_mut().set_receive_limit(limit);
     }
 
     fn set_asn_width(&mut self, width: AsnWidth) {
@@ -168,6 +173,10 @@ impl BgpWriter for SocketWriter {
 
     fn set_asn_width(&mut self, width: AsnWidth) {
         self.0.set_asn_width(width);
+    }
+
+    fn set_send_limit(&mut self, limit: MessageSizeLimit) {
+        self.0.set_send_limit(limit);
     }
 
     fn abort(&mut self) {
@@ -271,6 +280,10 @@ impl<W: BgpWriter> Outbound<W> {
 
     pub(super) fn set_asn_width(&mut self, width: AsnWidth) {
         self.writer.set_asn_width(width);
+    }
+
+    pub(super) fn set_send_limit(&mut self, limit: MessageSizeLimit) {
+        self.writer.set_send_limit(limit);
     }
 
     pub(super) fn abort(&mut self) {

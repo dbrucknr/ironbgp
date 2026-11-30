@@ -10,9 +10,9 @@ use tokio_util::codec::{Decoder, Encoder};
 
 use super::BgpCodec;
 use crate::message::{
-    BgpMessage, Capability, CeaseError, GracefulRestartFamily, MpReachNlri, MsgHeaderError,
-    NotificationError, NotificationMessage, OpenMessage, OpenMsgError, PathAttribute, Prefix,
-    RouteRefreshMessage, UpdateMessage, UpdateMsgError,
+    BgpMessage, Capability, CeaseError, GracefulRestartFamily, MessageSizeLimit, MpReachNlri,
+    MsgHeaderError, NotificationError, NotificationMessage, OpenMessage, OpenMsgError,
+    PathAttribute, Prefix, RouteRefreshMessage, UpdateMessage, UpdateMsgError,
 };
 
 fn arb_ipv4() -> impl Strategy<Value = Ipv4Addr> {
@@ -347,7 +347,7 @@ proptest! {
         prop_assume!(encoded.len() <= 65535);
 
         let mut codec = BgpCodec::new();
-        codec.set_extended_message(true);
+        codec.set_receive_limit(MessageSizeLimit::Extended);
         let mut buf = BytesMut::from(encoded.as_slice());
         let decoded = codec.decode(&mut buf).unwrap().unwrap();
 
@@ -358,7 +358,7 @@ proptest! {
         }
     }
 
-    /// Large UPDATE rejected by default codec but accepted after set_extended_message.
+    /// Large UPDATE rejected by default codec but accepted once the receive limit is raised.
     #[test]
     fn prop_large_update_rejected_without_extended_message(
         nlri_count in 200usize..=2000usize,
@@ -388,7 +388,7 @@ proptest! {
 
         // Extended codec accepts.
         let mut ext_codec = BgpCodec::new();
-        ext_codec.set_extended_message(true);
+        ext_codec.set_receive_limit(MessageSizeLimit::Extended);
         let mut buf2 = BytesMut::from(encoded.as_slice());
         prop_assert!(ext_codec.decode(&mut buf2).unwrap().is_some(), "extended codec should accept large message");
     }

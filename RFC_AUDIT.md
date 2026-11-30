@@ -1244,3 +1244,20 @@ says it SHOULD NOT go to a peer that did not send the bit.
 | With the N bit exchanged, the connection's routes were deleted but the Cease was not a Hard Reset, so both speakers owed Graceful Restart retention | Confirmed gap (reproduced) | Fixed: `daemon/max_prefix_cease.rs`; the gap predates pull 264, which flushed at `Terminated` |
 | The stay-down rule recognised the Cease by its subcode alone, so wrapping it would have reconnected the session | Found while fixing (mutation-checked) | `route_reset` recognises both forms |
 | A peer's N bit was forgotten when its Restart Time was 0, although that peer still retains our routes | Confirmed gap (read from code, covered by test) | Fixed: `on_established` records the bit by itself |
+
+---
+
+## Outbound message bounds (2026-11-28, issues #96, #97, #222)
+
+**Method:** read RFC 8654 in full, RFC 9072 §2–3 and RFC 7606 §2, §7.6, §7.7,
+then wrote tests for each clause and ran them against the old code.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| RFC 8654 §3/§4: the limit was bilateral. A peer was refused an extended message we had advertised we could receive | Confirmed gap (reproduced) | Fixed: each direction follows its receiver's advertisement |
+| The receive limit and AS number width were derived from the configured capabilities, not the ones in the OPEN | Confirmed gap (reproduced) | Fixed by the issue #221 change, which reached `main` first: `Fsm::local_capabilities` is what the OPEN said |
+| Nothing bounded what was sent: oversized messages were written, and OPEN lengths wrapped | Confirmed gap (reproduced) | Fixed: `BgpCodec` encodes only what can be sent |
+| RFC 8654 §5: a NOTIFICATION could exceed 4096 octets toward a peer without the capability | Confirmed gap (reproduced) | Fixed: data cut to fit |
+| RFC 8654 §4/§6: OPEN and KEEPALIVE were accepted up to 65535 octets in extended mode. `test_decode_header_length_valid_in_extended_mode` asserted this for a KEEPALIVE header | Confirmed gap (read from code) | Fixed; the test now uses an UPDATE header |
+| RFC 8654 §4: an oversized IPv4 route was sent; for IPv6 it was withheld but stayed in Adj-RIB-Out; neither reached an extended peer unless we had advertised too | Confirmed gap (reproduced) | Fixed |
+| RFC 8654 §4 SHOULD (attribute discard) | Deviation | Not done; see `pathvectord/RFC.md` |

@@ -238,15 +238,8 @@ impl DaemonState {
         }
 
         // Record negotiated message size limit for NLRI batching.
-        let max_len = if peer_capabilities.contains(&Capability::ExtendedMessage)
-            && self
-                .config_capabilities
-                .contains(&Capability::ExtendedMessage)
-        {
-            MAX_LEN_EXTENDED
-        } else {
-            MAX_LEN
-        };
+        // RFC 8654 §4: what may be sent follows the peer's advertisement.
+        let max_len = MessageSizeLimit::advertised_by(peer_capabilities).octets();
         self.negotiated_max_len.insert(peer_ip, max_len);
 
         let (new_aro, new_aro_v6) =

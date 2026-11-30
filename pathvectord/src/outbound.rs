@@ -372,6 +372,54 @@ pub(crate) fn propagate_prefix(
     }
 }
 
+/// The peer's outbound channel had no room (or is gone). What the peer has been
+/// told is then unknown, and only a session reset restores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeerStalled;
+
+/// The prefixes a flush could not advertise because the route does not fit one
+/// UPDATE toward the peer. They were sent as withdrawals; the caller must take
+/// them out of the peer's Adj-RIB-Out.
+#[must_use = "withheld routes must be removed from the Adj-RIB-Out"]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Withheld<A: IpAddress>(pub(crate) Vec<Nlri<A>>);
+
+/// The longest IPv4 NLRI on the wire: a length octet and four of prefix.
+const MAX_NLRI_V4_LEN: usize = 5;
+
+/// Length of an UPDATE carrying `attributes` and no NLRI, as encoded for a
+/// session whose AS numbers are `asn_width` wide.
+fn update_len_with_attributes(attributes: &[PathAttribute], asn_width: AsnWidth) -> usize {
+    BgpMessage::Update(UpdateMessage {
+        withdrawn: vec![],
+        attributes: attributes.to_vec(),
+        announced: vec![],
+    })
+    .encode_with(asn_width)
+    .len()
+}
+
+fn session_asn_width(peer_four_byte: bool) -> AsnWidth {
+    if peer_four_byte {
+        AsnWidth::Four
+    } else {
+        AsnWidth::Two
+    }
+}
+
+/// RFC 4271 §9.2: a route that does not fit is not advertised, and the speaker
+/// "MAY choose to log an error locally"; RFC 8654 §4 asks operators to watch
+/// for routes dropped this way.
+fn warn_withheld(peer: IpAddr, family: &str, prefixes: usize, max_len: usize) {
+    tracing::warn!(
+        %peer,
+        family,
+        prefixes,
+        max_len,
+        "routes too large for one UPDATE: withdrawn instead of advertised (RFC 4271 §9.2)"
+    );
+}
+
 /// Sends batched BGP UPDATE messages for a collected set of prefix decisions.
 ///
 /// `decisions` is in the order the decisions were made; only the last one for
@@ -382,8 +430,17 @@ pub(crate) fn propagate_prefix(
 /// similarly batched into withdraw-only UPDATEs. Withdrawals are sent before
 /// announcements (conventional BGP practice).
 ///
-/// Returns `true` if all sends succeeded. Returns `false` on the first channel-full
-/// error — the caller must schedule a session reset to restore a consistent peer view.
+/// A route too large for `max_len` even on its own is not advertised
+/// (RFC 4271 §9.2) and its prefix joins the withdrawals, so the peer does not
+/// keep an earlier version of it (RFC 8654 §4). Removing attributes to make it
+/// fit (RFC 8654 §4, "attribute discard") is not done; see `RFC.md`.
+///
+/// Returns the withheld prefixes.
+///
+/// # Errors
+///
+/// [`PeerStalled`] on the first channel-full error — the caller must schedule a
+/// session reset to restore a consistent peer view.
 // (encoded-attribute-bytes, attribute-list, nlris-to-announce)
 type AnnounceGroup = (Vec<u8>, Vec<PathAttribute>, Vec<Nlri<Ipv4Addr>>);
 
@@ -395,7 +452,7 @@ pub(crate) fn flush_updates(
     update_tx: &mpsc::Sender<UpdateMessage>,
     peer_type: PeerType,
     peer_four_byte: bool,
-) -> bool {
+) -> Result<Withheld<Ipv4Addr>, PeerStalled> {
     let mut withdrawals: Vec<Nlri<Ipv4Addr>> = Vec::new();
     let mut announce_groups: Vec<AnnounceGroup> = Vec::new();
 
@@ -420,6 +477,35 @@ pub(crate) fn flush_updates(
         }
     }
 
+    // ── Set aside routes that cannot be sent at all ───────────────────────────
+    // Done before the withdrawals go out, because these become withdrawals.
+    let asn_width = session_asn_width(peer_four_byte);
+    let mut withheld = Vec::new();
+    let announce_groups: Vec<_> = announce_groups
+        .into_iter()
+        .map(|(attr_bytes, attrs, mut nlris)| {
+            // `attr_bytes` is the four-octet encoding, which is never shorter
+            // than what goes on the wire. Only when it leaves no room is the
+            // group worth encoding again to measure it exactly.
+            let mut base = UPDATE_FIXED_OVERHEAD + attr_bytes.len();
+            if base + MAX_NLRI_V4_LEN > max_len {
+                base = update_len_with_attributes(&attrs, asn_width);
+                nlris.retain(|nlri| {
+                    let fits = base + nlri_encoded_len(nlri) <= max_len;
+                    if !fits {
+                        withheld.push(*nlri);
+                    }
+                    fits
+                });
+            }
+            (base, attrs, nlris)
+        })
+        .collect();
+    if !withheld.is_empty() {
+        warn_withheld(peer_ip, "IPv4", withheld.len(), max_len);
+        withdrawals.extend_from_slice(&withheld);
+    }
+
     // ── Send withdrawals ──────────────────────────────────────────────────────
     // Wire: header(19) + withdrawn_len(2) + nlris + attr_len(2)
     let withdraw_overhead = UPDATE_FIXED_OVERHEAD; // attr block is empty (0 bytes)
@@ -435,7 +521,7 @@ pub(crate) fn flush_updates(
                 announced: vec![],
             }) {
                 Ok(()) => crate::metrics::on_update_sent(peer_ip),
-                Err(_) => return false,
+                Err(_) => return Err(PeerStalled),
             }
             batch_bytes = withdraw_overhead;
         }
@@ -449,14 +535,12 @@ pub(crate) fn flush_updates(
             announced: vec![],
         }) {
             Ok(()) => crate::metrics::on_update_sent(peer_ip),
-            Err(_) => return false,
+            Err(_) => return Err(PeerStalled),
         }
     }
 
     // ── Send announcements ────────────────────────────────────────────────────
-    for (attr_bytes, attrs, nlris) in announce_groups {
-        // base cost for this attribute group: fixed overhead + attribute block
-        let base = UPDATE_FIXED_OVERHEAD + attr_bytes.len();
+    for (base, attrs, nlris) in announce_groups {
         let mut batch: Vec<Nlri<Ipv4Addr>> = Vec::new();
         let mut batch_bytes = base;
 
@@ -469,7 +553,7 @@ pub(crate) fn flush_updates(
                     announced: std::mem::take(&mut batch),
                 }) {
                     Ok(()) => crate::metrics::on_update_sent(peer_ip),
-                    Err(_) => return false,
+                    Err(_) => return Err(PeerStalled),
                 }
                 batch_bytes = base;
             }
@@ -483,12 +567,12 @@ pub(crate) fn flush_updates(
                 announced: batch,
             }) {
                 Ok(()) => crate::metrics::on_update_sent(peer_ip),
-                Err(_) => return false,
+                Err(_) => return Err(PeerStalled),
             }
         }
     }
 
-    true
+    Ok(Withheld(withheld))
 }
 
 /// Outbound decision for a single IPv6 prefix after AdjRibOut processing.
@@ -693,13 +777,14 @@ pub(crate) fn propagate_prefix_v6(
 /// group is packed into the fewest UPDATE messages that fit within `max_len`.
 /// Withdrawals are sent first as MP_UNREACH_NLRI UPDATE messages.
 ///
-/// A route too large for `max_len` even on its own is not advertised
-/// (RFC 4271 §9.2) and its prefix joins the withdrawals, so the peer does not
-/// keep an earlier version of it (RFC 8654 §4). The caller's Adj-RIB-Out
-/// still records it as advertised.
+/// A route too large for `max_len` even on its own is treated as in
+/// [`flush_updates`].
 ///
-/// Returns `true` if all sends succeeded; `false` on the first channel-full
-/// error.
+/// Returns the withheld prefixes.
+///
+/// # Errors
+///
+/// [`PeerStalled`] on the first channel-full error.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn flush_updates_v6(
     peer_ip: IpAddr,
@@ -708,7 +793,7 @@ pub(crate) fn flush_updates_v6(
     update_tx: &mpsc::Sender<UpdateMessage>,
     peer_type: PeerType,
     peer_four_byte: bool,
-) -> bool {
+) -> Result<Withheld<Ipv6Addr>, PeerStalled> {
     // ((encoded-attr-bytes, next-hop), attributes without MP_REACH_NLRI, nlri-list)
     type AnnounceGroupV6 = ((Vec<u8>, NextHop), Vec<PathAttribute>, Vec<Nlri<Ipv6Addr>>);
 
@@ -737,35 +822,26 @@ pub(crate) fn flush_updates_v6(
 
     // ── Set aside routes that cannot be sent at all ───────────────────────────
     // Done before the withdrawals go out, because these become withdrawals.
-    let asn_width = if peer_four_byte {
-        AsnWidth::Four
-    } else {
-        AsnWidth::Two
-    };
+    let asn_width = session_asn_width(peer_four_byte);
+    let mut withheld = Vec::new();
     let announce_groups: Vec<_> = announce_groups
         .into_iter()
         .map(|((_, next_hop), attrs, mut nlris)| {
             let framing = MpReachFraming::new(&attrs, next_hop, asn_width);
-            let before = nlris.len();
             nlris.retain(|nlri| {
                 let fits = framing.message_len(nlri_v6_encoded_len(nlri)) <= max_len;
                 if !fits {
-                    withdrawals.push(*nlri);
+                    withheld.push(*nlri);
                 }
                 fits
             });
-            if nlris.len() < before {
-                tracing::warn!(
-                    peer = %peer_ip,
-                    prefixes = before - nlris.len(),
-                    max_len,
-                    "IPv6 routes too large for one UPDATE: withdrawn instead of advertised \
-                     (RFC 4271 §9.2)"
-                );
-            }
             (framing, next_hop, attrs, nlris)
         })
         .collect();
+    if !withheld.is_empty() {
+        warn_withheld(peer_ip, "IPv6", withheld.len(), max_len);
+        withdrawals.extend_from_slice(&withheld);
+    }
 
     // ── Send MP_UNREACH_NLRI withdrawals ──────────────────────────────────────
     // Each MP_UNREACH_NLRI carries a batch of IPv6 NLRIs in a single UPDATE.
@@ -781,7 +857,7 @@ pub(crate) fn flush_updates_v6(
         let mp_hdr = if batch.is_empty() { 4 + 3 } else { 0 };
         if !batch.is_empty() && batch_bytes + mp_hdr + nlen > max_len {
             if !send_mp_unreach_v6(peer_ip, std::mem::take(&mut batch), update_tx) {
-                return false;
+                return Err(PeerStalled);
             }
             batch_bytes = base_withdraw;
         }
@@ -792,7 +868,7 @@ pub(crate) fn flush_updates_v6(
         batch_bytes += nlen;
     }
     if !batch.is_empty() && !send_mp_unreach_v6(peer_ip, batch, update_tx) {
-        return false;
+        return Err(PeerStalled);
     }
 
     // ── Send MP_REACH_NLRI announcements ──────────────────────────────────────
@@ -812,7 +888,7 @@ pub(crate) fn flush_updates_v6(
                     std::mem::take(&mut batch),
                     update_tx,
                 ) {
-                    return false;
+                    return Err(PeerStalled);
                 }
                 nlri_bytes = 0;
             }
@@ -820,11 +896,11 @@ pub(crate) fn flush_updates_v6(
             nlri_bytes += nlen;
         }
         if !batch.is_empty() && !send_mp_reach_v6(peer_ip, attrs, next_hop, batch, update_tx) {
-            return false;
+            return Err(PeerStalled);
         }
     }
 
-    true
+    Ok(Withheld(withheld))
 }
 
 /// The part of an IPv6 announcement's wire length that does not depend on how
@@ -842,13 +918,7 @@ impl MpReachFraming {
     /// two-octet peer, and a route must not be withheld for a size it would
     /// not have on that wire.
     fn new(attrs: &[PathAttribute], next_hop: NextHop, asn_width: AsnWidth) -> Self {
-        let outside = BgpMessage::Update(UpdateMessage {
-            withdrawn: vec![],
-            attributes: attrs.to_vec(),
-            announced: vec![],
-        })
-        .encode_with(asn_width)
-        .len();
+        let outside = update_len_with_attributes(attrs, asn_width);
         let empty = encode_attributes(&[PathAttribute::MpReachNlri(MpReachNlri {
             afi_safi: AfiSafi::IPV6_UNICAST,
             next_hop,
@@ -1069,14 +1139,9 @@ mod flush_updates_tests {
         let route = base_route("10.0.0.0/8");
         let decisions = vec![PrefixDecision::Announce(route)];
         let (tx, mut rx) = mpsc::channel(16);
-        assert!(flush_updates(
-            TEST_PEER,
-            decisions,
-            MAX_LEN,
-            &tx,
-            PeerType::External,
-            true
-        ));
+        assert!(
+            flush_updates(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_ok()
+        );
         let msg = rx.try_recv().expect("one UPDATE expected");
         assert_eq!(msg.announced, vec![nlri("10.0.0.0/8")]);
         assert!(msg.withdrawn.is_empty());
@@ -1092,14 +1157,9 @@ mod flush_updates_tests {
             .map(|p| PrefixDecision::Announce(base_route(p)))
             .collect();
         let (tx, mut rx) = mpsc::channel(16);
-        assert!(flush_updates(
-            TEST_PEER,
-            decisions,
-            MAX_LEN,
-            &tx,
-            PeerType::External,
-            true
-        ));
+        assert!(
+            flush_updates(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_ok()
+        );
         let msg = rx.try_recv().expect("one batched UPDATE expected");
         assert_eq!(msg.announced.len(), 3);
         assert!(rx.try_recv().is_err(), "all NLRIs in a single UPDATE");
@@ -1117,14 +1177,9 @@ mod flush_updates_tests {
             .build();
         let decisions = vec![PrefixDecision::Announce(r1), PrefixDecision::Announce(r2)];
         let (tx, mut rx) = mpsc::channel(16);
-        assert!(flush_updates(
-            TEST_PEER,
-            decisions,
-            MAX_LEN,
-            &tx,
-            PeerType::External,
-            true
-        ));
+        assert!(
+            flush_updates(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_ok()
+        );
         let first = rx.try_recv().expect("first UPDATE");
         let second = rx.try_recv().expect("second UPDATE");
         assert_eq!(first.announced.len(), 1);
@@ -1154,14 +1209,9 @@ mod flush_updates_tests {
             .collect();
 
         let (tx, mut rx) = mpsc::channel(128);
-        assert!(flush_updates(
-            TEST_PEER,
-            decisions,
-            MAX_LEN,
-            &tx,
-            PeerType::External,
-            true
-        ));
+        assert!(
+            flush_updates(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_ok()
+        );
 
         let mut total = 0usize;
         while let Ok(msg) = rx.try_recv() {
@@ -1184,14 +1234,9 @@ mod flush_updates_tests {
             .map(|p| PrefixDecision::Withdraw(nlri(p)))
             .collect();
         let (tx, mut rx) = mpsc::channel(16);
-        assert!(flush_updates(
-            TEST_PEER,
-            decisions,
-            MAX_LEN,
-            &tx,
-            PeerType::External,
-            true
-        ));
+        assert!(
+            flush_updates(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_ok()
+        );
         let msg = rx.try_recv().expect("one withdraw UPDATE expected");
         assert_eq!(msg.withdrawn.len(), 3);
         assert!(msg.announced.is_empty());
@@ -1206,14 +1251,9 @@ mod flush_updates_tests {
             PrefixDecision::Withdraw(nlri("192.168.0.0/16")),
         ];
         let (tx, mut rx) = mpsc::channel(16);
-        assert!(flush_updates(
-            TEST_PEER,
-            decisions,
-            MAX_LEN,
-            &tx,
-            PeerType::External,
-            true
-        ));
+        assert!(
+            flush_updates(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_ok()
+        );
         let first = rx.try_recv().expect("first message");
         assert!(!first.withdrawn.is_empty(), "withdraw must come first");
         let second = rx.try_recv().expect("second message");
@@ -1225,20 +1265,15 @@ mod flush_updates_tests {
     fn test_flush_no_change_produces_nothing() {
         let decisions = vec![PrefixDecision::NoChange, PrefixDecision::NoChange];
         let (tx, mut rx) = mpsc::channel(16);
-        assert!(flush_updates(
-            TEST_PEER,
-            decisions,
-            MAX_LEN,
-            &tx,
-            PeerType::External,
-            true
-        ));
+        assert!(
+            flush_updates(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_ok()
+        );
         assert!(rx.try_recv().is_err(), "no messages for NoChange");
     }
 
-    /// Returns false when the channel is full.
+    /// Reports a stalled peer when the channel is full.
     #[test]
-    fn test_flush_returns_false_on_full_channel() {
+    fn test_flush_reports_stall_on_full_channel() {
         let (tx, _rx) = mpsc::channel(1);
         // Pre-fill the channel.
         tx.try_send(UpdateMessage {
@@ -1249,30 +1284,20 @@ mod flush_updates_tests {
         .unwrap();
 
         let decisions = vec![PrefixDecision::Withdraw(nlri("10.0.0.0/8"))];
-        assert!(!flush_updates(
-            TEST_PEER,
-            decisions,
-            MAX_LEN,
-            &tx,
-            PeerType::External,
-            true
-        ));
+        assert!(
+            flush_updates(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_err()
+        );
     }
 
-    /// Returns false when the channel is closed (announcement path).
+    /// Reports a stalled peer when the channel is closed (announcement path).
     #[test]
-    fn test_flush_announce_returns_false_on_closed_channel() {
+    fn test_flush_announce_reports_stall_on_closed_channel() {
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
         let decisions = vec![PrefixDecision::Announce(base_route("10.0.0.0/8"))];
-        assert!(!flush_updates(
-            TEST_PEER,
-            decisions,
-            MAX_LEN,
-            &tx,
-            PeerType::External,
-            true
-        ));
+        assert!(
+            flush_updates(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_err()
+        );
     }
 
     /// 1 500 withdrawals are all delivered even when they span multiple UPDATEs.
@@ -1292,14 +1317,9 @@ mod flush_updates_tests {
             .collect();
 
         let (tx, mut rx) = mpsc::channel(128);
-        assert!(flush_updates(
-            TEST_PEER,
-            decisions,
-            MAX_LEN,
-            &tx,
-            PeerType::External,
-            true
-        ));
+        assert!(
+            flush_updates(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_ok()
+        );
 
         let mut total = 0usize;
         while let Ok(msg) = rx.try_recv() {
@@ -1315,13 +1335,13 @@ mod flush_updates_tests {
         assert_eq!(total, 1500, "all withdrawals must be delivered");
     }
 
-    /// Returns false when channel is pre-filled and a mid-batch overflow flush fails.
+    /// Reports a stalled peer when channel is pre-filled and a mid-batch overflow flush fails.
     ///
     /// max_len = 26: fits exactly one /8 NLRI (23-byte overhead + 2 bytes = 25 ≤ 26).
     /// The second /8 NLRI triggers overflow (25 + 2 = 27 > 26) and try_send fails
-    /// because the channel was pre-filled — covering the `return false` at line 229.
+    /// because the channel was pre-filled — covering the mid-batch stall exit.
     #[test]
-    fn test_flush_withdrawal_mid_batch_overflow_full_channel_returns_false() {
+    fn test_flush_withdrawal_mid_batch_overflow_full_channel_reports_stall() {
         let (tx, _rx) = mpsc::channel(1);
         tx.try_send(UpdateMessage {
             withdrawn: vec![],
@@ -1333,22 +1353,15 @@ mod flush_updates_tests {
             PrefixDecision::Withdraw(nlri("10.0.0.0/8")),
             PrefixDecision::Withdraw(nlri("11.0.0.0/8")),
         ];
-        assert!(!flush_updates(
-            TEST_PEER,
-            decisions,
-            26,
-            &tx,
-            PeerType::External,
-            true
-        ));
+        assert!(flush_updates(TEST_PEER, decisions, 26, &tx, PeerType::External, true).is_err());
     }
 
-    /// Returns false when channel fills during a mid-batch announce overflow.
+    /// Reports a stalled peer when channel fills during a mid-batch announce overflow.
     ///
     /// max_len = 50: smaller than 23-byte overhead + minimal attr block + two /8 NLRIs,
     /// forcing the announcement batch to split mid-loop with a pre-filled channel.
     #[test]
-    fn test_flush_announce_mid_batch_overflow_full_channel_returns_false() {
+    fn test_flush_announce_mid_batch_overflow_full_channel_reports_stall() {
         let (tx, _rx) = mpsc::channel(1);
         tx.try_send(UpdateMessage {
             withdrawn: vec![],
@@ -1362,14 +1375,7 @@ mod flush_updates_tests {
             PrefixDecision::Announce(base_route("10.0.0.0/8")),
             PrefixDecision::Announce(base_route("11.0.0.0/8")),
         ];
-        assert!(!flush_updates(
-            TEST_PEER,
-            decisions,
-            50,
-            &tx,
-            PeerType::External,
-            true
-        ));
+        assert!(flush_updates(TEST_PEER, decisions, 50, &tx, PeerType::External, true).is_err());
     }
 
     /// `on_update_sent` fires once per real UPDATE message on the wire, not
@@ -1401,14 +1407,9 @@ mod flush_updates_tests {
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
         metrics::with_local_recorder(&recorder, || {
-            assert!(flush_updates(
-                TEST_PEER,
-                decisions,
-                MAX_LEN,
-                &tx,
-                PeerType::External,
-                true
-            ));
+            assert!(
+                flush_updates(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_ok()
+            );
         });
 
         let mut message_count = 0usize;
@@ -1637,45 +1638,35 @@ mod v6_tests {
         );
     }
 
-    /// flush_updates_v6 returns false when the channel is closed.
+    /// flush_updates_v6 reports a stalled peer when the channel is closed.
     #[test]
-    fn test_flush_v6_returns_false_on_closed_channel() {
+    fn test_flush_v6_reports_stall_on_closed_channel() {
         let (tx, rx) = mpsc::channel::<UpdateMessage>(1);
         drop(rx);
         let decisions = vec![PrefixDecisionV6::Announce(base_route_v6("2001:db8::/32"))];
-        assert!(!flush_updates_v6(
-            TEST_PEER,
-            decisions,
-            MAX_LEN,
-            &tx,
-            PeerType::External,
-            true
-        ));
+        assert!(
+            flush_updates_v6(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_err()
+        );
     }
 
-    /// flush_updates_v6 returns false for withdrawals when channel is closed.
+    /// flush_updates_v6 reports a stalled peer for withdrawals when channel is closed.
     #[test]
-    fn test_flush_v6_withdrawal_returns_false_on_closed_channel() {
+    fn test_flush_v6_withdrawal_reports_stall_on_closed_channel() {
         let (tx, rx) = mpsc::channel::<UpdateMessage>(1);
         drop(rx);
         let decisions = vec![PrefixDecisionV6::Withdraw(nlri6("2001:db8::/32"))];
-        assert!(!flush_updates_v6(
-            TEST_PEER,
-            decisions,
-            MAX_LEN,
-            &tx,
-            PeerType::External,
-            true
-        ));
+        assert!(
+            flush_updates_v6(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_err()
+        );
     }
 
-    /// Returns false when channel fills during a mid-batch v6 withdrawal overflow.
+    /// Reports a stalled peer when channel fills during a mid-batch v6 withdrawal overflow.
     ///
     /// max_len = 35 fits exactly one /32 v6 NLRI (23-byte overhead + 7-byte
     /// MP_UNREACH_NLRI header + 5-byte /32 NLRI = 35).  The second NLRI triggers
     /// an overflow try_send which fails because the channel is pre-filled.
     #[test]
-    fn test_flush_v6_withdrawal_mid_batch_overflow_full_channel_returns_false() {
+    fn test_flush_v6_withdrawal_mid_batch_overflow_full_channel_reports_stall() {
         let (tx, _rx) = mpsc::channel(1);
         tx.try_send(UpdateMessage {
             withdrawn: vec![],
@@ -1687,14 +1678,7 @@ mod v6_tests {
             PrefixDecisionV6::Withdraw(nlri6("2001:db8::/32")),
             PrefixDecisionV6::Withdraw(nlri6("2001:db8:1::/32")),
         ];
-        assert!(!flush_updates_v6(
-            TEST_PEER,
-            decisions,
-            35,
-            &tx,
-            PeerType::External,
-            true
-        ));
+        assert!(flush_updates_v6(TEST_PEER, decisions, 35, &tx, PeerType::External, true).is_err());
     }
 
     /// 1 500 IPv6 withdrawals span multiple MP_UNREACH_NLRI UPDATEs.
@@ -1715,14 +1699,9 @@ mod v6_tests {
             .collect();
 
         let (tx, mut rx) = mpsc::channel(128);
-        assert!(flush_updates_v6(
-            TEST_PEER,
-            decisions,
-            MAX_LEN,
-            &tx,
-            PeerType::External,
-            true
-        ));
+        assert!(
+            flush_updates_v6(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_ok()
+        );
 
         let mut total = 0usize;
         while let Ok(msg) = rx.try_recv() {
@@ -2181,14 +2160,17 @@ mod v6_size_tests {
         four_byte: bool,
     ) -> Vec<UpdateMessage> {
         let (tx, mut rx) = mpsc::channel(4096);
-        assert!(flush_updates_v6(
-            TEST_PEER,
-            decisions,
-            max_len,
-            &tx,
-            PeerType::External,
-            four_byte
-        ));
+        assert!(
+            flush_updates_v6(
+                TEST_PEER,
+                decisions,
+                max_len,
+                &tx,
+                PeerType::External,
+                four_byte
+            )
+            .is_ok()
+        );
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
@@ -3858,6 +3840,143 @@ mod egress_rules_tests {
                     "{attrs:?}"
                 );
             }
+        }
+    }
+}
+
+// ── IPv4 routes too large for one UPDATE (issue #222) ────────────────────────
+#[cfg(test)]
+mod v4_size_tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use pathvector_rib::{Route, RouteBuilder};
+    use pathvector_session::message::{
+        AsnWidth, BgpMessage, MAX_LEN, MAX_LEN_EXTENDED, UpdateMessage, encode_attributes,
+    };
+    use pathvector_types::{Aggregator, AsPath, Asn, Community, Nlri, Origin, PeerType};
+    use proptest::prelude::*;
+    use tokio::sync::mpsc;
+
+    use super::{
+        PrefixDecision, UPDATE_FIXED_OVERHEAD, Withheld, flush_updates, route_to_attributes,
+    };
+
+    const TEST_PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+
+    fn nlri(s: &str) -> Nlri<Ipv4Addr> {
+        s.parse().unwrap()
+    }
+
+    fn route(prefix: &str, asns: u32, communities: u32) -> Route<Ipv4Addr> {
+        let path = AsPath::from_sequence((0..asns).map(|a| Asn::new(64_512 + a)).collect());
+        let mut builder = RouteBuilder::new(nlri(prefix), Origin::Igp, path);
+        for c in 0..communities {
+            builder = builder.community(Community::new(0xFDE8_0000 + c));
+        }
+        builder.build()
+    }
+
+    fn flush(
+        routes: Vec<Route<Ipv4Addr>>,
+        max_len: usize,
+        four_byte: bool,
+    ) -> (Vec<UpdateMessage>, Withheld<Ipv4Addr>) {
+        let decisions = routes.into_iter().map(PrefixDecision::Announce).collect();
+        let (tx, mut rx) = mpsc::channel(64);
+        let withheld = flush_updates(
+            TEST_PEER,
+            decisions,
+            max_len,
+            &tx,
+            PeerType::External,
+            four_byte,
+        )
+        .unwrap();
+        (
+            std::iter::from_fn(|| rx.try_recv().ok()).collect(),
+            withheld,
+        )
+    }
+
+    fn wire_len(msg: &UpdateMessage, width: AsnWidth) -> usize {
+        BgpMessage::Update(msg.clone()).encode_with(width).len()
+    }
+
+    /// 23 fixed + ORIGIN 4 + empty AS_PATH 3 + COMMUNITIES 4 + 4 × 1015 + a /8
+    /// of 2 = 4096.
+    #[test]
+    fn a_route_may_fill_the_message_exactly_and_no_more() {
+        let (msgs, withheld) = flush(vec![route("10.0.0.0/8", 0, 1015)], MAX_LEN, true);
+        assert_eq!(wire_len(&msgs[0], AsnWidth::Four), MAX_LEN);
+        assert!(withheld.0.is_empty());
+
+        // The same attributes with a /16, one octet more.
+        let (msgs, withheld) = flush(vec![route("10.1.0.0/16", 0, 1015)], MAX_LEN, true);
+        assert_eq!(withheld.0, [nlri("10.1.0.0/16")]);
+        assert_eq!(msgs.len(), 1, "only the withdrawal");
+        assert_eq!(msgs[0].withdrawn, [nlri("10.1.0.0/16")]);
+        assert!(msgs[0].announced.is_empty());
+    }
+
+    /// Prefixes sharing attributes are judged one by one, and the rest of the
+    /// batch is unaffected.
+    #[test]
+    fn only_the_prefixes_that_do_not_fit_are_withheld() {
+        let routes = vec![
+            route("10.0.0.0/8", 0, 1015),
+            route("10.1.0.0/16", 0, 1015),
+            route("192.0.2.0/24", 0, 0),
+        ];
+        let (msgs, withheld) = flush(routes, MAX_LEN, true);
+        assert_eq!(withheld.0, [nlri("10.1.0.0/16")]);
+        let announced: Vec<_> = msgs.iter().flat_map(|m| m.announced.clone()).collect();
+        assert_eq!(announced.len(), 2, "{announced:?}");
+        assert!(msgs.iter().all(|m| wire_len(m, AsnWidth::Four) <= MAX_LEN));
+        assert_eq!(msgs[0].withdrawn, [nlri("10.1.0.0/16")]);
+    }
+
+    #[test]
+    fn the_same_route_fits_an_extended_message_peer() {
+        let (msgs, withheld) = flush(vec![route("10.1.0.0/16", 0, 1100)], MAX_LEN_EXTENDED, true);
+        assert!(withheld.0.is_empty());
+        assert_eq!(msgs[0].announced.len(), 1);
+    }
+
+    /// RFC 6793: 200 ASNs and 850 communities fit a two-octet session and not a
+    /// four-octet one.
+    #[test]
+    fn size_is_measured_at_the_peers_as_number_width() {
+        let (msgs, withheld) = flush(vec![route("10.0.0.0/8", 200, 850)], MAX_LEN, false);
+        assert!(withheld.0.is_empty());
+        assert!(wire_len(&msgs[0], AsnWidth::Two) <= MAX_LEN);
+
+        let (_, withheld) = flush(vec![route("10.0.0.0/8", 200, 850)], MAX_LEN, true);
+        assert_eq!(withheld.0, [nlri("10.0.0.0/8")]);
+    }
+
+    proptest! {
+        /// `flush_updates` measures a group exactly only when the four-octet
+        /// encoding leaves no room, which is sound only if that encoding is
+        /// never the shorter one, whatever the session's AS number width.
+        #[test]
+        fn prop_four_octet_encoding_bounds_the_wire_length(
+            asns in proptest::collection::vec(any::<u32>(), 0..300),
+            aggregator in proptest::option::of(any::<u32>()),
+            four_byte in any::<bool>(),
+        ) {
+            let path = AsPath::from_sequence(asns.into_iter().map(Asn::new).collect());
+            let mut builder = RouteBuilder::new(nlri("10.0.0.0/8"), Origin::Igp, path);
+            if let Some(asn) = aggregator {
+                builder = builder.aggregator(Aggregator {
+                    asn: Asn::new(asn),
+                    ip: Ipv4Addr::new(192, 0, 2, 9),
+                });
+            }
+            let attributes = route_to_attributes(&builder.build(), PeerType::External, four_byte);
+            let estimate = UPDATE_FIXED_OVERHEAD + encode_attributes(&attributes).len();
+            let msg = UpdateMessage { withdrawn: vec![], attributes, announced: vec![] };
+            let width = if four_byte { AsnWidth::Four } else { AsnWidth::Two };
+            prop_assert!(wire_len(&msg, width) <= estimate);
         }
     }
 }

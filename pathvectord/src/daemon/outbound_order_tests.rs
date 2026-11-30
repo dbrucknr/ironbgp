@@ -213,25 +213,19 @@ fn adj_rib_out_view(state: &DaemonState) -> BTreeMap<String, String> {
     let (tx, mut rx) = mpsc::channel(256);
     for (_, route) in state.adj_ribs_out[&peer].routes() {
         let decision = PrefixDecision::Announce(route.clone());
-        assert!(flush_updates(
-            peer,
-            vec![decision],
-            4096,
-            &tx,
-            peer_type,
-            four_byte
-        ));
+        assert!(
+            flush_updates(peer, vec![decision], 4096, &tx, peer_type, four_byte)
+                // Whatever the Adj-RIB-Out lists can be sent.
+                .is_ok_and(|withheld| withheld.0.is_empty())
+        );
     }
     for (_, route) in state.adj_ribs_out_v6[&peer].routes() {
         let decision = PrefixDecisionV6::Announce(route.clone());
-        assert!(flush_updates_v6(
-            peer,
-            vec![decision],
-            4096,
-            &tx,
-            peer_type,
-            four_byte
-        ));
+        assert!(
+            flush_updates_v6(peer, vec![decision], 4096, &tx, peer_type, four_byte)
+                // Whatever the Adj-RIB-Out lists can be sent.
+                .is_ok_and(|withheld| withheld.0.is_empty())
+        );
     }
     let msgs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
     view(&msgs)

@@ -59,13 +59,11 @@ pub(crate) struct DaemonState {
     /// Static peer type derived from config; used to reset `AdjRibOut` on reconnect.
     pub(crate) peer_config_types: HashMap<IpAddr, PeerType>,
     pub(crate) update_senders: HashMap<IpAddr, mpsc::Sender<UpdateMessage>>,
-    /// Local capabilities advertised in OPEN messages; used to determine the
-    /// negotiated message size limit after `Established`.
+    /// Local capabilities advertised in OPEN messages.
     pub(crate) config_capabilities: Vec<Capability>,
-    /// Negotiated maximum BGP message size per established peer.
-    ///
-    /// Set to [`MAX_LEN_EXTENDED`](pathvector_session::message::MAX_LEN_EXTENDED) (65535) when both sides negotiated
-    /// `Capability::ExtendedMessage`; otherwise [`MAX_LEN`](pathvector_session::message::MAX_LEN) (4096).
+    /// Largest BGP message that may be sent to each established peer, from the
+    /// peer's capabilities (RFC 8654 §4); see
+    /// [`MessageSizeLimit`](pathvector_session::message::MessageSizeLimit).
     /// Removed when the peer transitions out of Established.
     pub(crate) negotiated_max_len: HashMap<IpAddr, usize>,
     /// Peers that negotiated the IPv6 unicast Multi-Protocol capability (RFC 4760).

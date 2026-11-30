@@ -463,7 +463,7 @@ fn propagate_and_flush(
         false,
         false,
     );
-    flush_updates(peer_ip, vec![decision], MAX_LEN, tx, peer_type, true)
+    flush_updates(peer_ip, vec![decision], MAX_LEN, tx, peer_type, true).is_ok()
 }
 
 /// Extracts the IPv4 address from a test fixture's `IpAddr`. Every peer

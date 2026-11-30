@@ -1090,9 +1090,13 @@ fn encode_unsupported_capabilities(caps: &[&Capability]) -> Vec<u8> {
     let mut data = Vec::new();
     for cap in caps {
         let value = encode_capability_value(cap);
+        // A value its length octet cannot state is left out: a wrapped length
+        // would garble every capability after it.
+        let Ok(length) = u8::try_from(value.len()) else {
+            continue;
+        };
         data.push(cap.code());
-        #[allow(clippy::cast_possible_truncation)]
-        data.push(value.len() as u8);
+        data.push(length);
         data.extend(value);
     }
     data
@@ -3158,5 +3162,15 @@ mod tests {
             out.contains(&FsmOutput::InitiateTcpConnect),
             "must re-initiate TCP connect on timer expiry"
         );
+    }
+
+    #[test]
+    fn unencodable_capability_is_left_out_of_notification_data() {
+        let oversized = Capability::Unknown {
+            code: 200,
+            value: vec![0; 256],
+        };
+        let data = encode_unsupported_capabilities(&[&oversized, &Capability::RouteRefresh]);
+        assert_eq!(data, [2, 0]);
     }
 }

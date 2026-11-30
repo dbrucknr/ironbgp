@@ -9,7 +9,7 @@ use std::io;
 use bytes::{BufMut, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 
-use crate::message::{AsnWidth, BgpMessage, CodecError, MAX_LEN, MAX_LEN_EXTENDED};
+use crate::message::{AsnWidth, BgpMessage, CodecError, MessageSizeLimit};
 
 /// Total size of the BGP message header in bytes (marker + length + type).
 const HEADER_LEN: usize = 19;
@@ -66,9 +66,10 @@ impl From<CodecError> for FramingError {
 /// accumulates bytes until that many are available, then calls
 /// [`BgpMessage::decode`] on the complete frame.
 ///
-/// By default the codec enforces the RFC 4271 4096-byte maximum. Call
-/// [`BgpCodec::set_extended_message`] after Extended Message capability
-/// (RFC 8654) is negotiated to raise the limit to 65535 bytes.
+/// By default the codec enforces the RFC 4271 4096-byte maximum in both
+/// directions. RFC 8654 raises it for each direction separately: call
+/// [`BgpCodec::set_receive_limit`] with what this side advertised and
+/// [`BgpCodec::set_send_limit`] with what the peer advertised.
 ///
 /// Wrap a [`tokio::net::TcpStream`] to get an async stream of decoded messages:
 ///
@@ -87,7 +88,8 @@ impl From<CodecError> for FramingError {
 /// }
 /// ```
 pub struct BgpCodec {
-    max_msg_len: usize,
+    receive_limit: MessageSizeLimit,
+    send_limit: MessageSizeLimit,
     asn_width: AsnWidth,
 }
 
@@ -101,15 +103,22 @@ impl BgpCodec {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            max_msg_len: MAX_LEN,
+            receive_limit: MessageSizeLimit::Standard,
+            send_limit: MessageSizeLimit::Standard,
             asn_width: AsnWidth::Four,
         }
     }
 
-    /// Raise the message size limit to 65535 bytes (RFC 8654 Extended Message).
-    /// Call this after Extended Message capability is negotiated by both peers.
-    pub fn set_extended_message(&mut self, enabled: bool) {
-        self.max_msg_len = if enabled { MAX_LEN_EXTENDED } else { MAX_LEN };
+    /// Set how long a received message may be: the limit this side
+    /// advertised (RFC 8654 §3).
+    pub fn set_receive_limit(&mut self, limit: MessageSizeLimit) {
+        self.receive_limit = limit;
+    }
+
+    /// Set how long an encoded message may be: the limit the peer advertised
+    /// (RFC 8654 §4).
+    pub fn set_send_limit(&mut self, limit: MessageSizeLimit) {
+        self.send_limit = limit;
     }
 
     /// Set the width of AS numbers on this session (RFC 6793 §4), derived
@@ -150,7 +159,8 @@ impl Decoder for BgpCodec {
 
         // Validate before waiting for the rest of the body — a bad length
         // means the framing is broken and the connection must be closed.
-        if !(HEADER_LEN..=self.max_msg_len).contains(&msg_len) {
+        let max_msg_len = self.receive_limit.octets();
+        if !(HEADER_LEN..=max_msg_len).contains(&msg_len) {
             return Err(FramingError::Codec(CodecError::InvalidLength(raw_len)));
         }
 
@@ -162,19 +172,22 @@ impl Decoder for BgpCodec {
         let frame = src.split_to(msg_len);
         Ok(Some(BgpMessage::decode_with_limit_and_caps(
             &frame,
-            self.max_msg_len,
+            max_msg_len,
             self.asn_width,
         )?))
     }
 }
 
 impl Encoder<BgpMessage> for BgpCodec {
-    // Encoding is infallible — we only return io::Error so that FramedWrite's
-    // Sink impl doesn't require a FramingError::Codec arm that can never fire.
+    // `io::Error` is what `FramedWrite` needs. A message that cannot be sent
+    // is `InvalidInput` wrapping the `EncodeError`, and leaves `dst` untouched.
     type Error = io::Error;
 
     fn encode(&mut self, msg: BgpMessage, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        dst.put_slice(&msg.encode_with(self.asn_width));
+        let bytes = msg
+            .encode_within(self.asn_width, self.send_limit)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        dst.put_slice(&bytes);
         Ok(())
     }
 }

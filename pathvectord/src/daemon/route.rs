@@ -748,28 +748,55 @@ impl DaemonState {
             .unwrap_or(MAX_LEN);
         let peer_four_byte = self.four_byte_peers.contains(&peer_ip);
 
-        let sent = (decisions.is_empty()
-            || flush_updates(
+        let flushed = flush_updates(
+            peer_ip,
+            decisions,
+            max_len,
+            update_tx,
+            peer_type,
+            peer_four_byte,
+        )
+        .and_then(|v4| {
+            flush_updates_v6(
                 peer_ip,
-                decisions,
+                decisions_v6,
                 max_len,
                 update_tx,
                 peer_type,
                 peer_four_byte,
-            ))
-            && (decisions_v6.is_empty()
-                || flush_updates_v6(
-                    peer_ip,
-                    decisions_v6,
-                    max_len,
-                    update_tx,
-                    peer_type,
-                    peer_four_byte,
-                ));
-        if !sent {
+            )
+            .map(|v6| (v4, v6))
+        });
+        let Ok((withheld, withheld_v6)) = flushed else {
             self.closing.stall(peer_ip);
+            return false;
+        };
+        self.forget_withheld(peer_ip, &withheld, &withheld_v6);
+        true
+    }
+
+    /// Removes from `peer_ip`'s Adj-RIB-Out the routes that did not fit one
+    /// UPDATE, so that it lists only what the peer was sent.
+    fn forget_withheld(
+        &mut self,
+        peer_ip: IpAddr,
+        v4: &Withheld<Ipv4Addr>,
+        v6: &Withheld<Ipv6Addr>,
+    ) {
+        if v4.0.is_empty() && v6.0.is_empty() {
+            return;
         }
-        sent
+        if let Some(adj_rib_out) = self.adj_ribs_out.get_mut(&peer_ip) {
+            for nlri in &v4.0 {
+                adj_rib_out.withdraw(nlri);
+            }
+        }
+        if let Some(adj_rib_out) = self.adj_ribs_out_v6.get_mut(&peer_ip) {
+            for nlri in &v6.0 {
+                adj_rib_out.withdraw(nlri);
+            }
+        }
+        self.sync_advertised(peer_ip);
     }
 }
 

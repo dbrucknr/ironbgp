@@ -37,7 +37,7 @@ use pathvector_rib::{
 };
 use pathvector_session::{
     message::{
-        Capability, CeaseError, GracefulRestartFamily, MAX_LEN, MAX_LEN_EXTENDED, MpReachNlri,
+        Capability, CeaseError, GracefulRestartFamily, MAX_LEN, MessageSizeLimit, MpReachNlri,
         MpUnreachNlri, NotificationError, NotificationMessage, PathAttribute, Prefix,
         UpdateMessage, UpdateMsgError, encode_shutdown_message,
     },
@@ -54,7 +54,7 @@ use pathvector_types::{
 use tokio::sync::{RwLock, mpsc};
 
 use crate::outbound::{
-    PrefixDecision, PrefixDecisionV6, flush_updates, flush_updates_v6, propagate_prefix,
+    PrefixDecision, PrefixDecisionV6, Withheld, flush_updates, flush_updates_v6, propagate_prefix,
     propagate_prefix_v6, send_eor_ipv4, send_eor_ipv6,
 };
 use crate::{config, grpc, proto};
@@ -109,6 +109,9 @@ mod session_loss_tests;
 // Issue #178: UPDATEs stay within the negotiated maximum message size.
 #[cfg(test)]
 mod update_size_tests;
+// Issue #222: a route too large for one UPDATE.
+#[cfg(test)]
+mod oversized_route_tests;
 // Issues #81 and #82: BLACKHOLE authorization and import eligibility through
 // Graceful Restart.
 #[cfg(test)]
