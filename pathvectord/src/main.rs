@@ -63,7 +63,7 @@ async fn main() {
     }
     cfg.sidecar_path = Some(sidecar_path);
 
-    // Returns only when something the daemon cannot run without is lost.
+    // Returns only if startup fails or something required is lost.
     let failure = daemon::run(cfg).await;
     tracing::error!(%failure, "pathvectord exiting");
     std::process::exit(1);

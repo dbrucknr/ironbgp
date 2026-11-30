@@ -23,6 +23,7 @@ use crate::owner_only_file::OwnerOnlyFile;
 /// bgp_port     = 179         # optional, default 179 (use 1179+ without CAP_NET_BIND_SERVICE)
 /// metrics_port = 9179        # optional; omit to disable Prometheus scrape endpoint
 /// health_port  = 9180        # optional; omit to disable /livez and /readyz
+/// fib_required = false       # optional; true if forwarding depends on kernel routes
 ///
 /// [[peers]]
 /// address   = "127.0.0.1"
@@ -72,6 +73,20 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub metrics_port: Option<u16>,
+    /// Whether this deployment forwards traffic through the kernel routes the
+    /// daemon installs. When `true`, startup fails if the route writer cannot
+    /// be opened, and the daemon is not ready while kernel integration is
+    /// failing. Defaults to `false`, which suits a speaker that only
+    /// originates or reflects routes: failures are then reported as degraded.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as     = 65001
+    /// bgp_id       = "10.0.0.1"
+    /// fib_required = true
+    /// ```
+    #[serde(default)]
+    pub fib_required: bool,
     /// TCP port for the HTTP health endpoints, `/livez` and `/readyz`. Omit
     /// to disable them. A port that cannot be bound fails startup.
     ///
@@ -1618,6 +1633,7 @@ bgp_id = "10.0.0.1"
         let cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.daemon.health_port, None);
         assert!(cfg.daemon.health_address.is_loopback());
+        assert!(!cfg.daemon.fib_required);
 
         let cfg: Config = toml::from_str(&format!(
             "{toml}health_port = 9180\nhealth_address = \"0.0.0.0\"\n"

@@ -93,7 +93,7 @@ mod state;
 // rest are per-issue regression suites.
 #[cfg(test)]
 mod import_reject_tests;
-// Issue #235: task supervision, liveness and readiness.
+// Issue #235: failure classes, task supervision and readiness.
 #[cfg(test)]
 mod supervision_tests;
 #[cfg(test)]

@@ -23,7 +23,8 @@
 //
 //   Health (see `supervision`)
 //     pathvectord_health_ready                       — gauge, 1 while `/readyz` would pass
-//     pathvectord_health_degraded{reason}            — gauge, 1 while that degradation holds
+//     pathvectord_health_degraded{reason}            — gauge, 1 while that optional impairment holds
+//     pathvectord_health_unmet_requirement{reason}   — gauge, 1 while that requirement is unmet (not ready)
 //     pathvectord_task_failures_total{task}          — counter, long-lived tasks lost (nothing is restarted)
 //
 //   Counters
@@ -58,7 +59,7 @@ use pathvector_session::transport::TerminationReason;
 
 use crate::supervision::{
     Task,
-    health::{Degradation, Report},
+    health::{Condition, Reason, Report},
 };
 
 /// Bucket upper bounds (seconds) for every `*_seconds` histogram.
@@ -127,11 +128,14 @@ pub fn on_task_failure(task: Task) {
 /// Sets the health gauges from `report`.
 pub fn publish_health(report: &Report) {
     metrics::gauge!("pathvectord_health_ready").set(f64::from(u8::from(report.ready)));
-    for degradation in Degradation::ALL {
-        let reason = degradation.code();
-        let holds = report.degraded.iter().any(|r| r.reason == reason);
+    for condition in Condition::ALL {
+        let reason = condition.code();
+        let holds =
+            |reasons: &[Reason]| f64::from(u8::from(reasons.iter().any(|r| r.reason == reason)));
         metrics::gauge!("pathvectord_health_degraded", "reason" => reason)
-            .set(f64::from(u8::from(holds)));
+            .set(holds(&report.degraded));
+        metrics::gauge!("pathvectord_health_unmet_requirement", "reason" => reason)
+            .set(holds(&report.not_ready));
     }
 }
 

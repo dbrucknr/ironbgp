@@ -11,7 +11,6 @@ use pathvector_session::{
 use super::StopSenders;
 use crate::daemon::{DaemonState, max_prefix_cease::is_max_prefix_cease};
 use crate::proto;
-use crate::supervision::Task;
 
 /// Handles one [`SessionEvent::Retired`](pathvector_session::transport::SessionEvent::Retired):
 /// purges a peer that `RemovePeer` marked — its routes, then every piece of
@@ -32,10 +31,7 @@ pub(super) fn handle_session_retired(
         stop_senders.lock().unwrap().remove(&peer_ip);
         // Reported, not restarted (GH #223).
         tracing::error!(peer = %peer_ip, "session task died; the peer needs RemovePeer");
-        crate::metrics::on_task_failure(Task::PeerSession);
-        s.dead_sessions.send_modify(|dead| {
-            dead.insert(peer_ip);
-        });
+        s.record_dead_session(peer_ip);
         return;
     }
     // Capture identity fields while they are still in the RIB.  on_terminated

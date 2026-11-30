@@ -108,7 +108,7 @@ mod tests {
     use std::net::SocketAddr;
 
     use super::*;
-    use crate::supervision::health::{Degradation, ListenerFamily};
+    use crate::supervision::health::{Condition, ListenerFamily};
 
     async fn start(health: Health) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -153,7 +153,7 @@ mod tests {
     #[tokio::test]
     async fn a_degraded_daemon_is_ready_and_says_why() {
         let health = ready();
-        health.degrade(Degradation::MetricsExporterDown, "bind failed");
+        health.degrade(Condition::MetricsExporterDown, "bind failed");
         let addr = start(health).await;
         let readyz = get(addr, "/readyz?verbose").await;
         assert!(readyz.starts_with("HTTP/1.1 200 "), "{readyz}");

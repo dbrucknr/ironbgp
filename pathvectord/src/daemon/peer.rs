@@ -75,6 +75,26 @@ impl DaemonState {
         true
     }
 
+    /// Records that `peer_ip`'s session task has died while the peer stays
+    /// configured. Health reports it as degraded until
+    /// [`clear_dead_session`](Self::clear_dead_session).
+    ///
+    /// Detection only. Recovering the session (GH #223) hooks in here, and
+    /// clears the record once the replacement session is running.
+    pub(crate) fn record_dead_session(&mut self, peer_ip: IpAddr) {
+        crate::metrics::on_task_failure(crate::supervision::Task::PeerSession);
+        self.dead_sessions.send_modify(|dead| {
+            dead.insert(peer_ip);
+        });
+    }
+
+    /// The peer no longer has a dead session task: it was removed, or its
+    /// session was replaced.
+    pub(crate) fn clear_dead_session(&mut self, peer_ip: IpAddr) {
+        self.dead_sessions
+            .send_if_modified(|dead| dead.remove(&peer_ip));
+    }
+
     /// Removes all per-peer state for a dynamically removed peer.
     ///
     /// Returns `true` if the peer existed and was removed, `false` if it was
@@ -84,8 +104,7 @@ impl DaemonState {
         if !self.adj_ribs_in.contains_key(&peer_ip) {
             return false;
         }
-        self.dead_sessions
-            .send_if_modified(|dead| dead.remove(&peer_ip));
+        self.clear_dead_session(peer_ip);
         self.adj_ribs_in.remove(&peer_ip);
         self.adj_ribs_in_v6.remove(&peer_ip);
         self.adj_ribs_out.remove(&peer_ip);

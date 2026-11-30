@@ -5,12 +5,14 @@
 //!
 //! | State | Meaning |
 //! |---|---|
-//! | failed | a task the daemon cannot run without has ended; the process exits |
-//! | not ready | alive, but startup is incomplete, no BGP listener is bound, or the event loop is not making progress |
-//! | degraded | ready, with a subsystem impaired; each has a stable reason code |
+//! | failed | startup could not complete, or a required task has ended; the process exits |
+//! | not ready | alive, but startup is incomplete, the event loop is not making progress, or a required subsystem's backend is failing |
+//! | degraded | ready, with something optional impaired |
 //!
-//! Readiness says nothing about peers being Established, or about any
-//! management client having replayed the routes it originates.
+//! Every reason has a stable code. What is required follows from the
+//! configuration ([`Requirements`]). Readiness says nothing about peers being
+//! Established, or about any management client having replayed the routes it
+//! originates.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -21,6 +23,8 @@ use std::{
 
 use serde::Serialize;
 use tokio::time::Instant;
+
+use super::{FailurePolicy, Task};
 
 /// How often an idle event loop records that it is still running.
 pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
@@ -39,29 +43,55 @@ pub(crate) enum ListenerFamily {
     Ipv6,
 }
 
-/// A way the daemon can be ready but impaired.
+/// Whether the deployment needs a subsystem in order to be ready.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Need {
+    /// Its failure is reported as degraded; the daemon stays ready.
+    #[default]
+    Optional,
+    /// While it fails the daemon is not ready, and losing its task is fatal.
+    Required,
+}
+
+/// The subsystems whose need follows from the configuration. The event loop,
+/// command processor, management server, health listener and at least one BGP
+/// listener are always required; the metrics exporter never is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Requirements {
+    /// Required with `[daemon] fib_required = true`.
+    pub(crate) fib: Need,
+    /// Required with `[daemon.rpki] reject_invalid = true`.
+    pub(crate) rpki: Need,
+}
+
+/// Something wrong that does not by itself end the process. Reported under
+/// `not_ready` when it is an unmet requirement and `degraded` otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Degradation {
+pub(crate) enum Condition {
     BgpListenerDown(ListenerFamily),
     RpkiCacheDisconnected,
+    RpkiDataUnavailable,
     RpkiClientStopped,
     RpkiReevaluationStopped,
     KernelFibUnavailable,
     KernelFibTrackingUnavailable,
+    KernelFibRoutesNotApplied,
     MetricsExporterDown,
     PeerSessionTaskDead,
 }
 
-impl Degradation {
-    /// Every degradation, so that each has a metric series from the start.
-    pub(crate) const ALL: [Self; 9] = [
+impl Condition {
+    /// Every condition, so that each has a metric series from the start.
+    pub(crate) const ALL: [Self; 11] = [
         Self::BgpListenerDown(ListenerFamily::Ipv4),
         Self::BgpListenerDown(ListenerFamily::Ipv6),
         Self::RpkiCacheDisconnected,
+        Self::RpkiDataUnavailable,
         Self::RpkiClientStopped,
         Self::RpkiReevaluationStopped,
         Self::KernelFibUnavailable,
         Self::KernelFibTrackingUnavailable,
+        Self::KernelFibRoutesNotApplied,
         Self::MetricsExporterDown,
         Self::PeerSessionTaskDead,
     ];
@@ -72,10 +102,12 @@ impl Degradation {
             Self::BgpListenerDown(ListenerFamily::Ipv4) => "bgp_listener_ipv4_down",
             Self::BgpListenerDown(ListenerFamily::Ipv6) => "bgp_listener_ipv6_down",
             Self::RpkiCacheDisconnected => "rpki_cache_disconnected",
+            Self::RpkiDataUnavailable => "rpki_data_unavailable",
             Self::RpkiClientStopped => "rpki_client_stopped",
             Self::RpkiReevaluationStopped => "rpki_reevaluation_stopped",
             Self::KernelFibUnavailable => "kernel_fib_unavailable",
             Self::KernelFibTrackingUnavailable => "kernel_fib_tracking_unavailable",
+            Self::KernelFibRoutesNotApplied => "kernel_fib_routes_not_applied",
             Self::MetricsExporterDown => "metrics_exporter_down",
             Self::PeerSessionTaskDead => "peer_session_task_dead",
         }
@@ -103,10 +135,14 @@ type Probe = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 #[derive(Default)]
 struct Inner {
     started: bool,
+    requirements: Requirements,
     listeners: BTreeSet<ListenerFamily>,
     failed: BTreeMap<&'static str, String>,
-    degraded: BTreeMap<Degradation, String>,
-    probes: Vec<(Degradation, Probe)>,
+    degraded: BTreeMap<Condition, String>,
+    probes: Vec<(Condition, Need, Probe)>,
+    /// Lets tests end any watched task of a running daemon.
+    #[cfg(test)]
+    watched: Vec<(Task, tokio::task::AbortHandle)>,
 }
 
 /// The shared health record.
@@ -124,6 +160,11 @@ impl Health {
         Self::default()
     }
 
+    /// Sets what the configuration requires. Before any task is watched.
+    pub(crate) fn require(&self, requirements: Requirements) {
+        lock(&self.inner).requirements = requirements;
+    }
+
     /// The event loop's end of the responsiveness check.
     pub(crate) fn heartbeat(&self) -> Heartbeat {
         self.heartbeat.clone()
@@ -139,60 +180,100 @@ impl Health {
     }
 
     /// Records a lasting degradation. The first detail recorded is kept.
-    pub(crate) fn degrade(&self, degradation: Degradation, detail: impl Into<String>) {
-        let mut inner = lock(&self.inner);
-        if let Degradation::BgpListenerDown(family) = degradation {
-            inner.listeners.remove(&family);
-        }
-        inner
+    pub(crate) fn degrade(&self, condition: Condition, detail: impl Into<String>) {
+        lock(&self.inner)
             .degraded
-            .entry(degradation)
+            .entry(condition)
             .or_insert_with(|| detail.into());
     }
 
-    /// Records the loss of something the daemon cannot run without.
+    /// Records why the process is about to exit.
     pub(super) fn fail(&self, code: &'static str, detail: impl Into<String>) {
         lock(&self.inner).failed.insert(code, detail.into());
+    }
+
+    /// Applies `task`'s failure policy, as one step so that two listeners
+    /// lost at once cannot each count on the other.
+    pub(super) fn lose(&self, task: Task, detail: &str) -> FailurePolicy {
+        let mut inner = lock(&self.inner);
+        if let Task::BgpListener(family) = task {
+            inner.listeners.remove(&family);
+        }
+        let policy = task.policy(inner.requirements, !inner.listeners.is_empty());
+        match policy {
+            FailurePolicy::Exit(code) => {
+                inner.failed.insert(code, detail.to_string());
+            }
+            FailurePolicy::Degrade(condition) => {
+                inner
+                    .degraded
+                    .entry(condition)
+                    .or_insert_with(|| detail.to_string());
+            }
+        }
+        policy
     }
 
     /// Adds a condition that is checked each time a report is made. It must
     /// not block.
     pub(crate) fn probe(
         &self,
-        degradation: Degradation,
+        condition: Condition,
+        need: Need,
         probe: impl Fn() -> Option<String> + Send + Sync + 'static,
     ) {
         lock(&self.inner)
             .probes
-            .push((degradation, Arc::new(probe)));
+            .push((condition, need, Arc::new(probe)));
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_watched(&self, task: Task, abort: tokio::task::AbortHandle) {
+        lock(&self.inner).watched.push((task, abort));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watched(&self) -> Vec<Task> {
+        lock(&self.inner).watched.iter().map(|(t, _)| *t).collect()
+    }
+
+    /// Ends the watched task, as an unexpected cancellation would.
+    #[cfg(test)]
+    pub(crate) fn abort(&self, task: Task) {
+        let inner = lock(&self.inner);
+        let (_, abort) = inner
+            .watched
+            .iter()
+            .find(|(t, _)| *t == task)
+            .unwrap_or_else(|| panic!("{task:?} is not watched"));
+        abort.abort();
     }
 
     pub(crate) fn report(&self) -> Report {
-        let (started, listening, failed, mut degraded, probes) = {
+        let (started, failed, mut degraded, probes) = {
             let inner = lock(&self.inner);
             (
                 inner.started,
-                !inner.listeners.is_empty(),
                 inner.failed.clone(),
                 inner.degraded.clone(),
                 inner.probes.clone(),
             )
         };
-        for (degradation, probe) in probes {
+        let mut unmet = BTreeMap::new();
+        for (condition, need, probe) in probes {
             // A probe that panics reads state its owner left broken.
             let answer = catch_unwind(AssertUnwindSafe(|| probe()))
                 .unwrap_or_else(|_| Some("status check panicked".to_string()));
-            if let Some(detail) = answer {
-                degraded.entry(degradation).or_insert(detail);
-            }
+            let Some(detail) = answer else { continue };
+            match need {
+                Need::Required => unmet.entry(condition).or_insert(detail),
+                Need::Optional => degraded.entry(condition).or_insert(detail),
+            };
         }
 
         let mut not_ready = Vec::new();
         match self.heartbeat.age() {
             Some(age) if started => {
-                if !listening {
-                    not_ready.push(Reason::new("no_bgp_listener", None));
-                }
                 if age > EVENT_LOOP_STALL_AFTER {
                     not_ready.push(Reason::new(
                         "event_loop_unresponsive",
@@ -202,15 +283,13 @@ impl Health {
             }
             _ => not_ready.push(Reason::new("starting", None)),
         }
+        not_ready.extend(reasons(unmet));
 
         let failed: Vec<Reason> = failed
             .into_iter()
             .map(|(code, detail)| Reason::new(code, Some(detail)))
             .collect();
-        let degraded: Vec<Reason> = degraded
-            .into_iter()
-            .map(|(degradation, detail)| Reason::new(degradation.code(), Some(detail)))
-            .collect();
+        let degraded: Vec<Reason> = reasons(degraded).collect();
 
         let live = failed.is_empty();
         let ready = live && not_ready.is_empty();
@@ -232,6 +311,12 @@ impl Health {
             degraded,
         }
     }
+}
+
+fn reasons(conditions: BTreeMap<Condition, String>) -> impl Iterator<Item = Reason> {
+    conditions
+        .into_iter()
+        .map(|(condition, detail)| Reason::new(condition.code(), Some(detail)))
 }
 
 /// A poisoned lock still holds valid data here: every update is one
@@ -320,27 +405,6 @@ mod tests {
     }
 
     #[test]
-    fn one_listener_down_is_degraded_and_ready() {
-        let health = ready();
-        health.listener_bound(ListenerFamily::Ipv6);
-        health.degrade(Degradation::BgpListenerDown(ListenerFamily::Ipv4), "in use");
-        let report = health.report();
-        assert!(report.ready);
-        assert_eq!(report.status, Status::Degraded);
-        assert_eq!(report.degraded_codes(), ["bgp_listener_ipv4_down"]);
-    }
-
-    #[test]
-    fn no_listener_is_alive_and_not_ready() {
-        let health = ready();
-        health.degrade(Degradation::BgpListenerDown(ListenerFamily::Ipv4), "gone");
-        let report = health.report();
-        assert!(report.live);
-        assert!(!report.ready);
-        assert_eq!(report.not_ready_codes(), ["no_bgp_listener"]);
-    }
-
-    #[test]
     fn failure_is_neither_live_nor_ready() {
         let health = ready();
         health.fail("fib_writer_stopped", "panicked");
@@ -366,27 +430,44 @@ mod tests {
     }
 
     #[test]
-    fn a_probe_degrades_only_while_its_condition_holds() {
+    fn an_optional_condition_degrades_only_while_it_holds() {
         let health = ready();
         let down = Arc::new(AtomicBool::new(false));
         let seen = Arc::clone(&down);
-        health.probe(Degradation::RpkiCacheDisconnected, move || {
-            seen.load(Ordering::SeqCst).then(|| "lost".to_string())
-        });
+        health.probe(
+            Condition::RpkiCacheDisconnected,
+            Need::Optional,
+            move || seen.load(Ordering::SeqCst).then(|| "lost".to_string()),
+        );
         assert_eq!(health.report().status, Status::Ok);
         down.store(true, Ordering::SeqCst);
-        assert_eq!(
-            health.report().degraded_codes(),
-            ["rpki_cache_disconnected"]
-        );
+        let report = health.report();
+        assert!(report.ready);
+        assert_eq!(report.status, Status::Degraded);
+        assert_eq!(report.degraded_codes(), ["rpki_cache_disconnected"]);
         down.store(false, Ordering::SeqCst);
         assert_eq!(health.report().status, Status::Ok);
     }
 
     #[test]
-    fn a_panicking_probe_is_reported_as_degraded() {
+    fn an_unmet_requirement_is_not_ready_rather_than_degraded() {
         let health = ready();
-        health.probe(Degradation::RpkiCacheDisconnected, || panic!("poisoned"));
+        health.probe(Condition::RpkiDataUnavailable, Need::Required, || {
+            Some("never synchronized".to_string())
+        });
+        let report = health.report();
+        assert!(report.live);
+        assert_eq!(report.status, Status::NotReady);
+        assert_eq!(report.not_ready_codes(), ["rpki_data_unavailable"]);
+        assert!(report.degraded.is_empty(), "the two states are distinct");
+    }
+
+    #[test]
+    fn a_panicking_probe_is_reported() {
+        let health = ready();
+        health.probe(Condition::RpkiCacheDisconnected, Need::Optional, || {
+            panic!("poisoned")
+        });
         assert_eq!(
             health.report().degraded_codes(),
             ["rpki_cache_disconnected"]
@@ -394,15 +475,15 @@ mod tests {
     }
 
     #[test]
-    fn every_degradation_has_its_own_code() {
-        let codes: BTreeSet<_> = Degradation::ALL.iter().map(|d| d.code()).collect();
-        assert_eq!(codes.len(), Degradation::ALL.len());
+    fn every_condition_has_its_own_code() {
+        let codes: BTreeSet<_> = Condition::ALL.iter().map(|c| c.code()).collect();
+        assert_eq!(codes.len(), Condition::ALL.len());
     }
 
     #[test]
     fn the_report_serializes_with_stable_field_names() {
         let health = ready();
-        health.degrade(Degradation::MetricsExporterDown, "bind failed");
+        health.degrade(Condition::MetricsExporterDown, "bind failed");
         assert_eq!(
             serde_json::to_string(&health.report()).unwrap(),
             r#"{"status":"degraded","live":true,"ready":true,"failed":[],"not_ready":[],"degraded":[{"reason":"metrics_exporter_down","detail":"bind failed"}]}"#
