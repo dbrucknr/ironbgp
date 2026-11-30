@@ -286,6 +286,16 @@ pub enum SessionCommand {
     /// session stays down until [`Self::Start`], whatever state it was in. See
     /// [`FsmInput::NotificationToSend`].
     Notification(crate::message::NotificationMessage),
+    /// Like [`Self::Notification`], for a caller that is discarding what it
+    /// learned from the peer and wants the peer to do the same, such as on
+    /// removing it.
+    ///
+    /// If both speakers set the RFC 8538 "N" bit on the last established
+    /// session, the NOTIFICATION is sent inside a Cease / Hard Reset (§3.1),
+    /// since any other would have the peer retain our routes (§4). Otherwise it
+    /// is sent as given. The session decides, from the OPENs it exchanged, so a
+    /// caller need not know whether the session is up.
+    HardStop(crate::message::NotificationMessage),
     /// Reset an Established session on the caller's own authority: send the
     /// NOTIFICATION, drop the connection, and reconnect after
     /// [`SessionConfig::connect_retry_time`]. Ignored in other states.
@@ -894,6 +904,9 @@ impl<T: BgpTransport> Session<T> {
                 Some(FsmInput::ManualStop)
             }
             Some(SessionCommand::Notification(msg)) => Some(FsmInput::NotificationToSend(msg)),
+            Some(SessionCommand::HardStop(msg)) => Some(FsmInput::NotificationToSend(
+                self.fsm.hard_reset_if_negotiated(msg),
+            )),
             Some(SessionCommand::AutomaticStop(msg)) => Some(FsmInput::AutomaticStop(msg)),
             // `None` when the incoming connection is rejected or staged.
             Some(SessionCommand::IncomingConnection(stream)) => {

@@ -2462,12 +2462,13 @@ If we do coerce: the fix is a small fallback in `parse_nlri` / `parse_nlri_v6` i
 
 ### Graceful Restart — session loss and re-establishment (2026-11-27, issues #203/#181)
 
-- *Send Hard Reset (RFC 8538 §3.1, §5.1),
-  [#217](https://github.com/dbrucknr/pathvector/issues/217).* Operator stop and peer removal
-  flush the peer's routes but send a plain Cease. With the N bit exchanged that NOTIFICATION
-  is "Graceful": the peer retains our routes, and §4 requires us to follow the Receiving Speaker
-  rules too. Send Cease / Hard Reset encapsulating the original code (§5.1 suggests it for
-  subcodes 1–4; "Administrative Reset" is the operator's choice) when N was exchanged.
+- *Administrative Reset (RFC 8538 §5.1: "Provide user control"),
+  [#217](https://github.com/dbrucknr/pathvector/issues/217).* pathvectord has no administrative
+  reset operation. If one is added, the operator should choose whether it is a Hard Reset.
+- *Received shutdown communications.* One is not decoded for the log, including one
+  inside a Hard Reset (RFC 8538 §5.2). `decode_shutdown_message` also accepts a declared
+  length longer than the data
+  ([#104](https://github.com/dbrucknr/pathvector/issues/104)).
 - *The stale timer cannot be set over gRPC.* `AddPeer` does not carry `stale_route_time`, so a
   dynamic peer has the 180 s default. The setting is not shown by `ListPeers` either.
 - *A handshake that fails during the restart window flushes the retained routes.* The FSM emits
