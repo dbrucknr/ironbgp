@@ -122,6 +122,10 @@ mod stub;
 #[cfg(not(target_os = "linux"))]
 pub use stub::FibWriter;
 
+/// The `(network, prefix_len)` pairs of the BGP routes a previous run left, by
+/// family. See `FibWriter::stale_bgp_routes`.
+pub type StaleRoutes = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>);
+
 // ── FibWrite trait ────────────────────────────────────────────────────────────
 
 /// Capability to write routes into the kernel FIB.
@@ -538,11 +542,12 @@ impl KernelOracle {
 
 // ── KernelFib ────────────────────────────────────────────────────────────────
 
-/// Routing table to track.
+/// The main routing table, populated by connected routes, static routes and,
+/// by default, installed BGP routes.
 ///
-/// `254` is `RT_TABLE_MAIN` — the default kernel routing table populated by
-/// connected routes, static routes, and BGP-installed routes. `0` means all
-/// tables (useful for debugging; not recommended for production).
+/// [`KernelFib`] takes the table next hops are resolved against and
+/// [`FibWriter`] the table routes are installed into; they need not be the same.
+/// To either, `0` means all tables.
 pub const RT_TABLE_MAIN: u32 = 254;
 
 /// Background subscriber that keeps a [`FibSnapshot`] current via netlink.
@@ -661,34 +666,6 @@ impl KernelFib {
                 self.receive_buffer,
             );
             Ok(())
-        }
-    }
-
-    /// Returns all `RTPROT_BGP` routes currently in the kernel table as
-    /// `(network, prefix_len)` pairs.
-    ///
-    /// These are routes installed by a previous daemon run that are now stale.
-    /// The caller is responsible for issuing the corresponding withdrawals via
-    /// `FibWriter` before the BGP event loop starts.
-    ///
-    /// On non-Linux platforms always returns `([], [])`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error if the netlink dump fails (Linux only).
-    #[allow(clippy::unused_async)]
-    pub async fn stale_bgp_routes(&self) -> io::Result<(Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>)> {
-        #[cfg(target_os = "linux")]
-        {
-            let (conn, handle, _) = rtnetlink::new_connection()?;
-            tokio::spawn(conn);
-            let v4 = linux::dump_stale_bgp_v4(&handle, self.table).await?;
-            let v6 = linux::dump_stale_bgp_v6(&handle, self.table).await?;
-            Ok((v4, v6))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Ok((vec![], vec![]))
         }
     }
 }
@@ -1407,25 +1384,6 @@ mod tests {
             Some(7)
         );
         assert_eq!(oracle.igp_metric_v6("2001:db9::1".parse().unwrap()), None);
-    }
-
-    // ── KernelFib::stale_bgp_routes (non-Linux stub) ─────────────────────────
-
-    #[tokio::test]
-    async fn stale_bgp_routes_returns_empty_on_non_linux() {
-        let (fib, _rx) = KernelFib::new(RT_TABLE_MAIN);
-        let (v4, v6) = fib.stale_bgp_routes().await.expect("stub must not fail");
-        // On non-Linux platforms (including macOS CI), the stub always returns [].
-        // On Linux this test still compiles but would require a real netlink handle —
-        // the assertion holds: an empty kernel produces empty stale lists.
-        assert!(
-            v4.is_empty() || cfg!(target_os = "linux"),
-            "non-Linux stub must return empty v4"
-        );
-        assert!(
-            v6.is_empty() || cfg!(target_os = "linux"),
-            "non-Linux stub must return empty v6"
-        );
     }
 
     // ── KernelFib construction and spawn ─────────────────────────────────────

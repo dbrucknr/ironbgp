@@ -34,7 +34,7 @@ use tokio::task::JoinHandle;
 use super::{
     FibSnapshot, FibWrite, ImmediateNextHop, Ipv4Prefix, Ipv6Prefix, KernelRouteV4, KernelRouteV6,
     MultipathLeg, NextHopPath, NextHopV4, NextHopV6, Position, RoutePreference, RouteSlotV4,
-    RouteSlotV6, TableId,
+    RouteSlotV6, StaleRoutes, TableId,
     supervisor::{
         DumpError, DumpReport, Family, Notification, Received, RereadFilter, RouteFeed,
         RouteSource, RouteUpdate,
@@ -85,6 +85,22 @@ impl FibWriter {
     ) -> std::io::Result<()> {
         let msg = unicast_message_v4(dst, prefix_len, next_hop, self.table, self.metric);
         replace_route(&self.handle, msg).await
+    }
+
+    /// Returns all `RTPROT_BGP` routes in this writer's table as
+    /// `(network, prefix_len)` pairs.
+    ///
+    /// These are routes installed by a previous daemon run that are now stale.
+    /// The caller issues the withdrawals before the BGP event loop starts.
+    /// Only the table this writer installs into is looked at.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the netlink dump fails.
+    pub async fn stale_bgp_routes(&self) -> io::Result<StaleRoutes> {
+        let v4 = dump_stale_bgp_v4(&self.handle, self.table).await?;
+        let v6 = dump_stale_bgp_v6(&self.handle, self.table).await?;
+        Ok((v4, v6))
     }
 
     /// Remove the BGP route for an IPv4 prefix from the kernel FIB, whether it
@@ -499,7 +515,7 @@ impl RouteUpdate for NetlinkRouteUpdate {
 ///
 /// This is the inverse of the snapshot's tracking rule: it selects *only* BGP-protocol routes,
 /// which were installed by a previous daemon run and are now stale.
-pub(super) async fn dump_stale_bgp_v4(
+async fn dump_stale_bgp_v4(
     handle: &rtnetlink::Handle,
     table: u32,
 ) -> io::Result<Vec<(Ipv4Addr, u8)>> {
@@ -530,7 +546,7 @@ pub(super) async fn dump_stale_bgp_v4(
 }
 
 /// Returns `(network, prefix_len)` for every `RTPROT_BGP` IPv6 route in `table`.
-pub(super) async fn dump_stale_bgp_v6(
+async fn dump_stale_bgp_v6(
     handle: &rtnetlink::Handle,
     table: u32,
 ) -> io::Result<Vec<(Ipv6Addr, u8)>> {

@@ -41,6 +41,13 @@ async fn main() {
         std::process::exit(1);
     });
 
+    // Refused before anything is touched: guessing a table would change which
+    // routes are advertised.
+    if let Err(e) = cfg.daemon.fib_tables() {
+        eprintln!("invalid config {path}: {e}");
+        std::process::exit(1);
+    }
+
     // Derive the sidecar path from the config file's directory.  Peers added
     // via `add_peer` are persisted there and re-loaded on every startup.
     let sidecar_path = std::path::PathBuf::from(&path)

@@ -257,6 +257,7 @@ impl Daemon {
                 cluster_id: None,
                 confederation_id: None,
                 fib_table: 254,
+                next_hop_table: None,
                 fib_metric: 20,
                 graceful_restart_time,
                 restarting,

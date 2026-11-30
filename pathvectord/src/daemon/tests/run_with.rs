@@ -109,6 +109,7 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
             cluster_id: None,
             confederation_id: None,
             fib_table: 254,
+            next_hop_table: None,
             fib_metric: 20,
             graceful_restart_time: 0,
             restarting: false,
@@ -818,15 +819,9 @@ async fn withdraw_stale_bgp_routes_empty_lists_is_noop() {
     // `stale_bgp_routes` → empty path.  On Linux it exercises the real
     // writer with no routes to delete (ESRCH suppressed by withdraw_v4/v6).
     // Either way the function must complete without error or panic.
-    let (kernel_fib, _rx) = pathvector_sys::KernelFib::new(254);
-    let (stale_v4, stale_v6) = kernel_fib
-        .stale_bgp_routes()
-        .await
-        .unwrap_or((vec![], vec![]));
-
-    // If a writer is available, run the cleanup; otherwise just verify the
-    // stale list query itself didn't panic.
+    // Without a writer there is nothing to clean up.
     if let Ok(writer) = pathvector_sys::FibWriter::new(254, 20) {
+        let (stale_v4, stale_v6) = writer.stale_bgp_routes().await.unwrap_or((vec![], vec![]));
         withdraw_stale_bgp_routes(stale_v4, stale_v6, &writer).await;
     }
 }

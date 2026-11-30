@@ -40,6 +40,55 @@ pub struct Config {
     pub sidecar_path: Option<PathBuf>,
 }
 
+/// The two routing tables of the kernel integration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FibTables {
+    /// BGP routes are installed into, and cleaned up from, this table.
+    pub install: u32,
+    /// Next hops are resolved against this one; 0 is all tables.
+    pub next_hop: u32,
+}
+
+/// `fib_table` names a table of its own and `next_hop_table` is not set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingNextHopTable {
+    pub fib_table: u32,
+}
+
+impl std::fmt::Display for MissingNextHopTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let table = self.fib_table;
+        write!(
+            f,
+            "[daemon] fib_table = {table} also needs next_hop_table, the table next hops \
+             are resolved against (until now it was fib_table itself). Add one of: \
+             next_hop_table = 254 to resolve them with the main table and keep \
+             installing into table {table}; next_hop_table = {table} to keep resolving \
+             them with table {table} alone; next_hop_table = 0 to compare all tables."
+        )
+    }
+}
+
+impl std::error::Error for MissingNextHopTable {}
+
+impl DaemonConfig {
+    /// The tables to install into and to resolve next hops against.
+    ///
+    /// # Errors
+    ///
+    /// [`MissingNextHopTable`] when `fib_table` is neither 254 nor 0 and
+    /// `next_hop_table` is unset: neither table is a safe guess.
+    pub fn fib_tables(&self) -> Result<FibTables, MissingNextHopTable> {
+        let install = self.fib_table;
+        let next_hop = match self.next_hop_table {
+            Some(table) => table,
+            None if install == default_fib_table() || install == 0 => install,
+            None => return Err(MissingNextHopTable { fib_table: install }),
+        };
+        Ok(FibTables { install, next_hop })
+    }
+}
+
 #[derive(Deserialize)]
 pub struct DaemonConfig {
     /// This speaker's AS number. AS 0 is refused (RFC 7607).
@@ -138,18 +187,36 @@ pub struct DaemonConfig {
     #[serde(default, deserialize_with = "optional_speaker_as")]
     pub confederation_id: Option<u32>,
     /// Linux routing table into which BGP routes are installed (default: 254 = main).
+    /// It does not say what next hops are resolved against; see
+    /// `next_hop_table`, which is required when this is neither 254 nor 0.
     ///
     /// Set to a non-default value (e.g. 100) to keep BGP routes in a separate
     /// table and use policy routing (`ip rule`) to select them.
     ///
     /// ```toml
     /// [daemon]
-    /// local_as  = 65001
-    /// bgp_id    = "10.0.0.1"
-    /// fib_table = 100
+    /// local_as       = 65001
+    /// bgp_id         = "10.0.0.1"
+    /// fib_table      = 100
+    /// next_hop_table = 254
     /// ```
     #[serde(default = "default_fib_table")]
     pub fib_table: u32,
+    /// Linux routing table `NEXT_HOP` is resolved against (RFC 4271 §3.2,
+    /// §5.1.3): it decides which routes are selected, their IGP metric and the
+    /// immediate next hop installed. `0` compares all tables as one; policy
+    /// routing rules are not followed.
+    ///
+    /// Unset, it is 254 when `fib_table` is 254 and 0 when `fib_table` is 0.
+    /// With any other `fib_table` it must be set: the daemon does not start
+    /// without it.
+    ///
+    /// Routes installed by BGP, this daemon's or another's, never resolve a
+    /// next hop. A `blackhole`, `unreachable`, `prohibit` or `throw` route
+    /// makes what it covers unresolvable. Any other matching route resolves it,
+    /// a default route included.
+    #[serde(default)]
+    pub next_hop_table: Option<u32>,
     /// Metric assigned to installed BGP routes (default: 20).
     ///
     /// Lower values are preferred. Choose a value higher than connected and
@@ -1575,6 +1642,53 @@ mod sidecar_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tables(settings: &str) -> Result<FibTables, MissingNextHopTable> {
+        let toml = format!("[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n{settings}");
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        cfg.daemon.fib_tables()
+    }
+
+    /// Issue #300. RFC 4271 §3.2 resolves next hops with the Routing Table;
+    /// which kernel table BGP routes go into is local policy, so a table of
+    /// their own says nothing about where to resolve.
+    #[test]
+    fn next_hop_table_defaults_only_where_the_install_table_settles_it() {
+        let both = |install, next_hop| Ok(FibTables { install, next_hop });
+        assert_eq!(tables(""), both(254, 254));
+        assert_eq!(tables("fib_table = 254"), both(254, 254));
+        assert_eq!(tables("fib_table = 0"), both(0, 0));
+        for table in [1, 100, 253, 255, 4242] {
+            assert_eq!(
+                tables(&format!("fib_table = {table}")),
+                Err(MissingNextHopTable { fib_table: table })
+            );
+        }
+        assert_eq!(
+            tables("fib_table = 100\nnext_hop_table = 254"),
+            both(100, 254)
+        );
+        assert_eq!(
+            tables("fib_table = 100\nnext_hop_table = 100"),
+            both(100, 100)
+        );
+        assert_eq!(tables("fib_table = 100\nnext_hop_table = 0"), both(100, 0));
+        // It can be set apart from a default install table too.
+        assert_eq!(tables("next_hop_table = 10"), both(254, 10));
+    }
+
+    #[test]
+    fn a_missing_next_hop_table_names_the_choices() {
+        let message = tables("fib_table = 100").unwrap_err().to_string();
+        for expected in [
+            "fib_table = 100",
+            "next_hop_table = 254",
+            "next_hop_table = 100",
+            "next_hop_table = 0",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+    }
 
     #[test]
     fn test_config_grpc_port_defaults_to_50051() {

@@ -47,7 +47,10 @@ where
     let grpc_port = cfg.daemon.grpc_port;
     let bgp_port = cfg.daemon.bgp_port;
     let metrics_port = cfg.daemon.metrics_port;
-    let fib_table = cfg.daemon.fib_table;
+    let fib_tables = cfg
+        .daemon
+        .fib_tables()
+        .expect("main refuses a config without usable tables");
     let fib_metric = cfg.daemon.fib_metric;
     let local_as = cfg.daemon.local_as;
     let local_bgp_id = cfg.daemon.bgp_id;
@@ -55,7 +58,7 @@ where
     let (state, event_rx, event_tx, stop_senders, incoming_senders, md5_passwords) =
         build_daemon(&cfg, spawn_fn.clone()).await;
 
-    let kernel = start_kernel_fib(fib_table, fib_metric).await;
+    let kernel = start_kernel_fib(fib_tables, fib_metric).await;
     let fib_change_rx = kernel.changes;
 
     // Wire the live oracle and FIB writer into the daemon state now that
@@ -151,14 +154,22 @@ struct KernelFibParts {
 
 /// Starts kernel FIB tracking and opens the route writer, after removing any
 /// BGP routes a previous run left behind.
-async fn start_kernel_fib(fib_table: u32, fib_metric: u32) -> KernelFibParts {
+async fn start_kernel_fib(tables: config::FibTables, fib_metric: u32) -> KernelFibParts {
     // Spawn the kernel FIB tracker and install the FibManager.
     //
     // KernelFib dumps the initial routing table and then tracks RTM_NEWROUTE /
     // RTM_DELROUTE events; KernelOracle exposes the snapshot for next-hop
     // reachability queries.  FibWriter handles the write side (route install /
     // remove).  On non-Linux platforms both are no-ops.
-    let (kernel_fib, fib_change_rx) = pathvector_sys::KernelFib::new(fib_table);
+    //
+    // The tracker follows the table next hops are resolved against; the writer
+    // owns the one routes are installed into (issue #300).
+    tracing::info!(
+        fib_table = tables.install,
+        next_hop_table = tables.next_hop,
+        "kernel routing tables"
+    );
+    let (kernel_fib, fib_change_rx) = pathvector_sys::KernelFib::new(tables.next_hop);
     // oracle() takes &self; build oracles before spawn() moves kernel_fib into
     // the background task.  Only constructed on Linux where spawn() actually
     // populates the FIB snapshot via rtnetlink — on non-Linux the snapshot stays
@@ -172,11 +183,11 @@ async fn start_kernel_fib(fib_table: u32, fib_metric: u32) -> KernelFibParts {
     #[cfg(target_os = "linux")]
     let resolver = kernel_fib.oracle();
 
-    let fib_writer = match pathvector_sys::FibWriter::new(fib_table, fib_metric) {
+    let fib_writer = match pathvector_sys::FibWriter::new(tables.install, fib_metric) {
         Ok(w) => {
             // Gap 4: delete any RTPROT_BGP routes left by a previous daemon run
             // before the event loop starts. See `withdraw_stale_bgp_routes`.
-            match kernel_fib.stale_bgp_routes().await {
+            match w.stale_bgp_routes().await {
                 Ok((stale_v4, stale_v6)) => {
                     if !stale_v4.is_empty() || !stale_v6.is_empty() {
                         tracing::info!(

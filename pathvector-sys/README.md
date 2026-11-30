@@ -122,7 +122,8 @@ The FIB layer uses the [`rtnetlink`](https://docs.rs/rtnetlink) crate for async
 netlink communication. Routes are installed with:
 
 - Protocol: `RTPROT_BGP`
-- Table: `RT_TABLE_MAIN` (or a configured alternate table)
+- Table: `RT_TABLE_MAIN` (or a configured alternate table), given to `FibWriter`.
+  `KernelFib` may track a different one: the table next hops are resolved against
 - Metric: `0` (pathvectord does not set a kernel metric by default)
 
 `RTPROT_BGP` is the IANA-assigned protocol ID for BGP routes. It lets operators
@@ -376,7 +377,7 @@ Known limits:
   if their preferred source address was removed.
 - There is no periodic verification dump, so a divergence that is never signalled lasts
   until the next detected loss.
-- `KernelFib::stale_bgp_routes` still uses `rtnetlink`'s dump, which cannot tell a
+- `FibWriter::stale_bgp_routes` still uses `rtnetlink`'s dump, which cannot tell a
   complete dump from one cut short by a closed connection.
 
 ---

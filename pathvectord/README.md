@@ -107,6 +107,9 @@ remote_as = 65001
 | `grpc_port` | `u16` | `50051` | TCP port for the gRPC management API, bound on all interfaces |
 | `metrics_port` | `u16` | — | TCP port for the Prometheus `/metrics` scrape endpoint. Omit to disable. Conventional value: `9179` |
 | `graceful_restart_time` | `u16` | `0` | Seconds peers should hold our routes after an unclean session loss (RFC 4724 §3). `0` lists no address family, so peers withdraw our routes immediately. See [Graceful Restart](#graceful-restart-rfc-4724) |
+| `fib_table` | `u32` | `254` | Linux routing table BGP routes are installed into. See [Kernel routing tables](#kernel-routing-tables) |
+| `next_hop_table` | `u32` | `254` or `0`, as `fib_table` | Routing table `NEXT_HOP` is resolved against. **Required** when `fib_table` is neither `254` nor `0` |
+| `fib_metric` | `u32` | `20` | Metric of installed BGP routes |
 | `restarting` | `bool` | `false` | Set to `true` when restarting pathvectord to set the RFC 4724 Restart State (R) bit, so peers do not wait for our End-of-RIB before advertising to us. It does not affect the Forwarding State bit. Remove after restart. Ignored when `graceful_restart_time = 0` |
 | `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux, IPv6 peer). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
 
@@ -122,6 +125,66 @@ remote_as = 65001
 | `stale_route_time` | `u16` | `180` | RFC 8538 stale timer: the longest, in seconds, that a route kept by Graceful Restart may stay stale. `0` disables it. Dynamic peers use the default. See [The stale timer](#the-stale-timer-rfc-8538-41) |
 | `md5_password` | `string` | — | TCP MD5SIG authentication password (RFC 2385), 1–80 bytes; an empty or longer value is a config error. Both sides must use the same password. Linux only; see note below |
 | `blackhole_authorized_prefixes` | list of IPv4/IPv6 prefixes | — (**denied**) | RFC 7999 BLACKHOLE: setting this **is** the agreement to honor the BLACKHOLE community (65535:666) on this session, and the list is the scope the peer may blackhole (a `/32` or `/128` inside an authorized `/24` or `/48` is covered). Omitted: BLACKHOLE-tagged announcements are ignored — no null route, no Loc-RIB entry, nothing exported. See [BLACKHOLE](#blackhole-routes-rfc-7999) |
+
+### Kernel routing tables
+
+Two settings, on Linux only:
+
+- `fib_table` is where BGP routes are **installed**, and where routes left by a previous
+  run are removed at startup.
+- `next_hop_table` is what `NEXT_HOP` is **resolved** against (RFC 4271 §3.2, §5.1.3). It
+  decides whether a route can be selected, its IGP metric, and the gateway and interface
+  the installed route gets.
+
+| `fib_table` | `next_hop_table` unset | Set |
+|---|---|---|
+| `254` (default) | `254` | as set |
+| `0` | `0` (all tables compared as one) | as set |
+| anything else | **the daemon does not start** | as set |
+
+To keep BGP routes in a table of their own and reach next hops through the host's usual
+routes:
+
+```toml
+[daemon]
+fib_table      = 100
+next_hop_table = 254
+```
+
+The daemon adds no `ip rule`; add the rule that makes the kernel consult table 100.
+
+What resolves a next hop, in `next_hop_table`:
+
+- Connected, static and IGP routes do; policy routing rules are not followed, and only
+  that one table is looked at.
+- A route installed by BGP, this daemon's or another speaker's, never does.
+- A `blackhole`, `unreachable`, `prohibit` or `throw` route makes what it covers
+  unresolvable, even beneath a covering unicast route.
+- **A default route does** (RFC 4271 §9.1.2.1: unresolvable is when "no route" matches).
+  With one in the table, nearly every next hop resolves, and the check rejects little.
+  Where that is not wanted, resolve against a table without one.
+- A route that would resolve its own next hop is not selected.
+
+A route whose `NEXT_HOP` does not resolve is not selected, installed or advertised. One
+that resolves but cannot be installed stays advertised and is counted in
+`pathvectord_bgp_fib_routes_uninstalled`.
+
+#### Upgrading a configuration with its own `fib_table`
+
+Earlier versions resolved next hops against `fib_table` itself. A configuration with
+`fib_table` other than `254` or `0` now stops at startup, before touching anything:
+
+```text
+invalid config /etc/pathvectord.toml: [daemon] fib_table = 100 also needs next_hop_table, the table next hops are resolved against (until now it was fib_table itself). Add one of: next_hop_table = 254 to resolve them with the main table and keep installing into table 100; next_hop_table = 100 to keep resolving them with table 100 alone; next_hop_table = 0 to compare all tables.
+```
+
+1. Before upgrading, find configurations that set `fib_table`.
+2. Add `next_hop_table`. `100` (the same value) keeps selection as it was. `254` selects
+   and advertises routes that were held back because table 100 had no route to their next
+   hop, and withdraws any whose next hop only table 100 can reach. Review export policy
+   first.
+3. Then upgrade and restart. Older versions ignore `next_hop_table`, so it is safe to add
+   beforehand.
 
 ### BLACKHOLE routes (RFC 7999)
 

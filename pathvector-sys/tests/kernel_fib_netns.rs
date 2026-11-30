@@ -1516,7 +1516,7 @@ async fn add_v6_static(handle: &Handle, dst: Ipv6Addr, len: u8) {
 }
 
 /// pathvectord's startup removes what a previous run left, taking each prefix
-/// from `stale_bgp_routes` to `withdraw_v4` / `withdraw_v6`. A null route left
+/// from `FibWriter::stale_bgp_routes` to `withdraw_v4` / `withdraw_v6`. A null route left
 /// behind must go too.
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
@@ -1528,8 +1528,7 @@ async fn a_null_route_left_by_a_previous_run_is_listed_and_removed() {
     writer.install_blackhole_v4(dst4, 24).await.unwrap();
     writer.install_blackhole_v6(dst6, 48).await.unwrap();
 
-    let (fib, _) = KernelFib::new(RT_TABLE_MAIN);
-    let (stale_v4, stale_v6) = fib.stale_bgp_routes().await.unwrap();
+    let (stale_v4, stale_v6) = writer.stale_bgp_routes().await.unwrap();
     assert!(stale_v4.contains(&(dst4, 24)), "{stale_v4:?}");
     assert!(stale_v6.contains(&(dst6, 48)), "{stale_v6:?}");
     writer.withdraw_v4(dst4, 24).await.unwrap();
@@ -1777,4 +1776,34 @@ async fn a_resolved_next_hop_can_be_installed() {
         .await
         .expect("delete blackhole");
     handle.link().del(oif).execute().await.expect("delete link");
+}
+
+// ── Issue #300: a table of one's own to install into ────────────────────────
+
+/// Next hops may be resolved against `main` while routes go elsewhere. Startup
+/// cleanup follows the table installed into: a BGP route in `main` is then
+/// someone else's and must be left alone.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+async fn stale_routes_are_those_of_the_installed_table_alone() {
+    assert_disposable_namespace(&connect()).await;
+    let main = FibWriter::new(RT_TABLE_MAIN, 20).expect("netlink socket");
+    let own = FibWriter::new(4300, 20).expect("netlink socket");
+    let others4: Ipv4Addr = "198.19.30.0".parse().unwrap();
+    let ours4: Ipv4Addr = "198.19.31.0".parse().unwrap();
+    let others6: Ipv6Addr = "2001:db8:30::".parse().unwrap();
+    let ours6: Ipv6Addr = "2001:db8:31::".parse().unwrap();
+    main.install_blackhole_v4(others4, 24).await.unwrap();
+    main.install_blackhole_v6(others6, 48).await.unwrap();
+    own.install_blackhole_v4(ours4, 24).await.unwrap();
+    own.install_blackhole_v6(ours6, 48).await.unwrap();
+
+    let (stale_v4, stale_v6) = own.stale_bgp_routes().await.unwrap();
+    assert_eq!(stale_v4, [(ours4, 24)]);
+    assert_eq!(stale_v6, [(ours6, 48)]);
+
+    main.withdraw_v4(others4, 24).await.unwrap();
+    main.withdraw_v6(others6, 48).await.unwrap();
+    own.withdraw_v4(ours4, 24).await.unwrap();
+    own.withdraw_v6(ours6, 48).await.unwrap();
 }

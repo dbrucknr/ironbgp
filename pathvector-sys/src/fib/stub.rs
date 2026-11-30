@@ -9,7 +9,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use super::{FibWrite, ImmediateNextHop};
+use super::{FibWrite, ImmediateNextHop, StaleRoutes};
 
 /// No-op FIB writer for non-Linux platforms.
 ///
@@ -39,6 +39,15 @@ impl FibWriter {
         _next_hop: ImmediateNextHop,
     ) -> std::io::Result<()> {
         Ok(())
+    }
+
+    /// Always empty: there is no kernel table to look in.
+    ///
+    /// # Errors
+    ///
+    /// Never errors on non-Linux platforms.
+    pub async fn stale_bgp_routes(&self) -> std::io::Result<StaleRoutes> {
+        Ok((Vec::new(), Vec::new()))
     }
 
     /// No-op.
@@ -127,6 +136,12 @@ mod tests {
     #[test]
     fn new_returns_ok() {
         assert!(FibWriter::new(254, 20).is_ok());
+    }
+
+    #[tokio::test]
+    async fn there_are_no_stale_routes_without_a_kernel_table() {
+        let fw = FibWriter::new(254, 20).unwrap();
+        assert_eq!(fw.stale_bgp_routes().await.unwrap(), (vec![], vec![]));
     }
 
     #[tokio::test]
