@@ -29,6 +29,7 @@
 // its slots, so the overflow does not depend on how fast anything runs.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -52,6 +53,8 @@ use super::session_restart_tests::PeerConn;
 use super::{DaemonCommand, DaemonState, SpawnConfig, build_daemon, run_event_loop};
 use crate::{config, grpc};
 
+/// The AS in originated routes' communities. The daemon's own AS differs per
+/// test, see [`Harness::start`].
 const LOCAL_AS: u32 = 65001;
 const LOCAL_ID: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 const CONSTRAINED: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -186,6 +189,8 @@ fn with_reflected(routes: &[Originated]) -> Table {
 struct Peer {
     listener: TcpListener,
     id: Ipv4Addr,
+    /// The AS it shares with the daemon.
+    asn: u32,
     conn: Option<PeerConn>,
     table: Table,
 }
@@ -195,6 +200,7 @@ impl Peer {
         Self {
             listener: TcpListener::bind((address, 0)).await.unwrap(),
             id,
+            asn: 0,
             conn: None,
             table: Table::new(),
         }
@@ -213,10 +219,10 @@ impl Peer {
         let mut conn = PeerConn::receive_open(stream).await;
         conn.send(BgpMessage::Open(OpenMessage {
             version: 4,
-            my_as: u16::try_from(LOCAL_AS).unwrap(),
+            my_as: u16::try_from(self.asn).unwrap(),
             hold_time: 90,
             bgp_id: self.id,
-            capabilities: vec![Capability::FourByteAsn(LOCAL_AS)],
+            capabilities: vec![Capability::FourByteAsn(self.asn)],
         }))
         .await;
         assert!(matches!(conn.recv().await, BgpMessage::Keepalive));
@@ -272,32 +278,26 @@ struct Harness {
     _recorder: metrics::LocalRecorderGuard<'static>,
 }
 
-fn peer_config(address: IpAddr, port: u16, is_rr_client: bool) -> config::PeerConfig {
-    config::PeerConfig {
-        address,
-        port,
-        remote_as: LOCAL_AS,
-        import_default: Some(config::ImportDefault::Accept),
-        export_default: Some(config::ExportDefault::Accept),
-        import_default_v6: None,
-        md5_password: None,
-        is_rr_client,
-        next_hop_self: false,
-        hold_time: None,
-        shutdown_message: None,
-        connect_retry_time: None,
-        max_prefixes_v4: None,
-        max_prefixes_v6: None,
-        max_prefixes_restart: None,
-        role: None,
-        confederation_member: false,
-        stale_route_time: config::StaleRouteTime::default(),
-        blackhole_authorized_prefixes: None,
+/// A configuration with the given peers, as `(address, port, remote AS, route
+/// reflector client)`. Parsed, so that new settings take their defaults.
+fn configuration(local_as: u32, peers: &[(IpAddr, u16, u32, bool)]) -> config::Config {
+    let mut text =
+        format!("[daemon]\nlocal_as = {local_as}\nbgp_id = \"{LOCAL_ID}\"\nbgp_port = 0\n");
+    for (address, port, remote_as, is_rr_client) in peers {
+        write!(
+            text,
+            "[[peers]]\naddress = \"{address}\"\nport = {port}\nremote_as = {remote_as}\n\
+             import_default = \"accept\"\nexport_default = \"accept\"\n\
+             is_rr_client = {is_rr_client}\n"
+        )
+        .unwrap();
     }
+    toml::from_str(&text).unwrap()
 }
 
 /// Serves the management API as `run_with` does and returns a client for it.
 async fn serve_management(
+    local_as: u32,
     state: &Arc<RwLock<DaemonState>>,
     commands: mpsc::Sender<DaemonCommand>,
     stop_senders: &Arc<Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
@@ -305,7 +305,8 @@ async fn serve_management(
     let started = Instant::now();
     loop {
         // `serve` binds the port itself, so one is found first. If something
-        // else takes it in between, `serve` returns and another is tried.
+        // else takes it in between, `serve` returns and another is tried;
+        // `local_as` tells this daemon from another test's on that port.
         let port = std::net::TcpListener::bind("0.0.0.0:0")
             .unwrap()
             .local_addr()
@@ -320,7 +321,10 @@ async fn serve_management(
         while !server.is_finished() {
             assert!(started.elapsed() < TIMEOUT, "the API never answered");
             let mut client = PathvectorClient::connect(format!("http://127.0.0.1:{port}")).unwrap();
-            if client.list_peers().await.is_ok_and(|p| p.len() == 2) {
+            let ours = |p: Vec<pathvector_client::types::PeerState>| {
+                p.len() == 2 && p.iter().all(|p| p.local_as == local_as)
+            };
+            if client.list_peers().await.is_ok_and(ours) {
                 return client;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -337,34 +341,20 @@ impl Harness {
         let metrics = recorder.snapshotter();
         let guard = metrics::set_default_local_recorder(recorder);
 
-        let constrained = Peer::bind(CONSTRAINED, CONSTRAINED_ID).await;
-        let healthy = Peer::bind(HEALTHY, HEALTHY_ID).await;
+        let mut constrained = Peer::bind(CONSTRAINED, CONSTRAINED_ID).await;
+        let mut healthy = Peer::bind(HEALTHY, HEALTHY_ID).await;
         let port = |p: &Peer| p.listener.local_addr().unwrap().port();
-        let cfg = config::Config {
-            daemon: config::DaemonConfig {
-                local_as: LOCAL_AS,
-                bgp_id: LOCAL_ID,
-                hold_time: 90,
-                grpc_port: 0,
-                bgp_port: 0,
-                metrics_port: None,
-                local_ipv6: None,
-                cluster_id: None,
-                confederation_id: None,
-                fib_table: 254,
-                fib_metric: 20,
-                graceful_restart_time: 0,
-                restarting: false,
-                selection_deferral_time: 0,
-                rpki: None,
-                tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
-            },
-            peers: vec![
-                peer_config(CONSTRAINED, port(&constrained), false),
-                peer_config(HEALTHY, port(&healthy), true),
+        // Held for the whole test, so no other test has this number.
+        let local_as = u32::from(port(&constrained));
+        constrained.asn = local_as;
+        healthy.asn = local_as;
+        let cfg = configuration(
+            local_as,
+            &[
+                (CONSTRAINED, port(&constrained), local_as, false),
+                (HEALTHY, port(&healthy), local_as, true),
             ],
-            sidecar_path: None,
-        };
+        );
         let spawn = |mut session: SessionConfig| -> SpawnedSessionHandle {
             session.connect_retry_time = CONNECT_RETRY;
             transport::spawn(session)
@@ -387,7 +377,7 @@ impl Harness {
             event_tx,
             spawn,
             SpawnConfig {
-                local_as: LOCAL_AS,
+                local_as,
                 local_bgp_id: LOCAL_ID,
                 hold_time: 90,
                 graceful_restart_time: 0,
@@ -398,7 +388,7 @@ impl Harness {
             },
             None,
         ));
-        let api = serve_management(&state, commands, &stop_senders).await;
+        let api = serve_management(local_as, &state, commands, &stop_senders).await;
 
         let mut this = Self {
             api,
@@ -725,10 +715,6 @@ async fn remove_peer_overflow_leaves_nothing_stale() {
 async fn overflow_from_a_lost_session_resets_the_other_peer() {
     let source = Ipv4Addr::new(10, 0, 0, 2);
     let slow = Ipv4Addr::new(10, 0, 0, 3);
-    let peer = |address: Ipv4Addr, remote_as| config::PeerConfig {
-        remote_as,
-        ..peer_config(IpAddr::V4(address), 179, false)
-    };
     let (source_tx, _source_rx) = mpsc::channel(64);
     let (slow_tx, mut slow_rx) = mpsc::channel(64);
     let mut state = DaemonState::new(
@@ -737,7 +723,14 @@ async fn overflow_from_a_lost_session_resets_the_other_peer() {
         None,
         None,
         None,
-        &[peer(source, 65002), peer(slow, 65003)],
+        &configuration(
+            LOCAL_AS,
+            &[
+                (IpAddr::V4(source), 179, 65002, false),
+                (IpAddr::V4(slow), 179, 65003, false),
+            ],
+        )
+        .peers,
         HashMap::from([
             (IpAddr::V4(source), source_tx),
             (IpAddr::V4(slow), slow_tx.clone()),

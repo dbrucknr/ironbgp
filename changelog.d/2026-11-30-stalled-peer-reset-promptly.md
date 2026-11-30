@@ -19,7 +19,12 @@ channel holds now resets the peer straight away instead of leaving it with part
 of the table. Issue #281 covers that overflow, including a table too large to be
 dumped again; this change does not fix it.
 
-Tests: `daemon::stalled_peer_tests` (real session over loopback: origination,
-withdrawal and export-policy change, comparing the table the peer holds after
-reconnecting; session teardown through the event loop) and
-`daemon::event_loop::timers::tests::a_reset_waits_for_queued_events`.
+The recovery deadline and what to watch are in `pathvectord/README.md`,
+"Outbound queue overflow and recovery".
+
+Tests: `daemon::stalled_peer_tests` drives the gRPC API with two real sessions,
+one with its queue full: both origination calls, both withdrawal calls, import
+and export policy changes and `RemovePeer`, comparing prefixes and attributes
+after the reconnect; plus a lost session. All fail without the fix.
+`daemon::event_loop::timers::tests::a_reset_waits_for_queued_events` covers the
+ordering.

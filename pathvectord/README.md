@@ -1144,6 +1144,55 @@ Peers added over gRPC (`AddPeer`) have the default; `AddPeer` does not carry the
 
 ---
 
+## Outbound queue overflow and recovery
+
+Each peer has a bounded queue of 256 outgoing UPDATE messages. An UPDATE that does
+not fit is dropped, so pathvectord resets that peer's session with Cease / Out of
+Resources (RFC 4486 §4) and sends the whole table again on the next session. Other
+peers are not affected.
+
+**A successful management request is not evidence of delivery.** `OriginateRoute`
+and the other mutating calls return success when the daemon's own tables have
+changed, whether or not the peers have been sent the change.
+
+### How long recovery takes
+
+| Step | What bounds it |
+|---|---|
+| The overflow is noticed | At once, as part of making the change. |
+| The reset is issued | When the event loop is next free: after the session events already queued have been handled. It does not depend on further traffic or timers. There is no wall-clock limit for a loop that is busy. |
+| The old connection closes | The Cease is queued behind data already being written. After 5 s the connection is dropped whether or not it was sent. This does not delay the next step. |
+| pathvectord reconnects | After the peer's `connect_retry_time`, **120 s by default**. Connections from the peer are refused until then, so the peer cannot shorten the wait. |
+| The table is correct again | When the new session's table dump has arrived. |
+
+So a peer that is reading again is correct after about `connect_retry_time` plus
+the time to open the session and send the table.
+
+There is **no bound** if the table itself cannot be sent without filling the
+queue, which routes with many differing attributes can cause: the new session is
+reset as well, and so on
+([#281](https://github.com/dbrucknr/pathvector/issues/281)).
+
+A peer that negotiated Graceful Restart with the RFC 8538 "N" bit may keep the old
+routes, withdrawn ones included, until the new session. End-of-RIB removes any
+that were not sent again.
+
+### What to watch
+
+| Signal | What it shows |
+|---|---|
+| Log, `ERROR`: `closing session: outbound UPDATE channel overflowed` | An overflow reset, with the `peer`. This is the only signal specific to overflow. |
+| `pathvectord_bgp_sessions_terminated_total{reason="notification_sent"}` | The session was ended by pathvectord. Other errors it detects count here too. |
+| `pathvectord_bgp_session_up` | `0` while the peer is down. |
+| `pathvectord_bgp_sessions_established_total` | Rises when the peer is back. Rising repeatedly with the above means the table cannot be sent. |
+| `GetPeer` / `ListPeers`: `session_state`, `uptime_seconds`, `prefixes_advertised` | Idle while down; afterwards Established with a new, small uptime. A poller can miss a short outage, so compare uptime or the counter rather than the state alone. |
+| `WatchPeers` | An event for each change of session state. |
+
+`prefixes_advertised` counts what pathvectord has put in the peer's Adj-RIB-Out. Between
+an overflow and the reset it includes changes that were dropped.
+
+---
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
