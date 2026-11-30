@@ -303,18 +303,26 @@ impl CeaseError {
     }
 }
 
+/// The longest Shutdown Communication to send. RFC 9003 §3 allows 255 octets
+/// toward a peer known to support RFC 9003; nothing tells us that a peer does,
+/// and otherwise it "SHOULD NOT be longer than 128 octets".
+const MAX_SHUTDOWN_COMMUNICATION_LEN: u8 = 128;
+
 /// Encode a UTF-8 reason string into a CEASE NOTIFICATION `data` field per RFC 9003 §2.
 ///
 /// Wire format: one length byte followed by the UTF-8 string bytes.
-/// The string is silently truncated to 128 bytes if longer.
+/// A longer string is silently cut to the whole characters that fit in 128
+/// bytes, so the field is always the valid UTF-8 that §2 requires.
 #[must_use]
 pub fn encode_shutdown_message(msg: &str) -> Vec<u8> {
-    let bytes = msg.as_bytes();
-    let len = bytes.len().min(128);
-    let mut out = Vec::with_capacity(1 + len);
+    let mut end = msg.len().min(usize::from(MAX_SHUTDOWN_COMMUNICATION_LEN));
+    while !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = Vec::with_capacity(1 + end);
     #[allow(clippy::cast_possible_truncation)]
-    out.push(len as u8);
-    out.extend_from_slice(&bytes[..len]);
+    out.push(end as u8);
+    out.extend_from_slice(&msg.as_bytes()[..end]);
     out
 }
 
@@ -332,6 +340,7 @@ pub fn decode_shutdown_message(data: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn roundtrip(msg: &NotificationMessage) -> NotificationMessage {
         let encoded = msg.encode();
@@ -577,6 +586,44 @@ mod tests {
         assert_eq!(decoded.len(), 128);
     }
 
+    /// RFC 9003 §2: "the Shutdown Communication field MUST be encoded using
+    /// UTF-8", and Length is its size "in octets". The input is 129 octets, so
+    /// the 128th octet falls inside the last two-octet character, which has to
+    /// be left out whole.
+    #[test]
+    fn test_rfc9003_truncation_does_not_split_a_character() {
+        let reason = format!("a{}", "é".repeat(64));
+        assert_eq!(reason.len(), 129);
+
+        let data = encode_shutdown_message(&reason);
+
+        let expected = format!("a{}", "é".repeat(63));
+        assert_eq!(data[0], 127);
+        assert_eq!(&data[1..], expected.as_bytes());
+        assert_eq!(decode_shutdown_message(&data), Some(expected));
+    }
+
+    /// RFC 9003 §2 (UTF-8) and §3 (at most 128 octets to a peer not known to
+    /// support RFC 9003): for each multi-octet width, and each number of that
+    /// character's octets that would still fit below the limit.
+    #[test]
+    fn test_rfc9003_truncation_at_every_offset_into_a_character() {
+        for ch in ['é', '€', '🦀'] {
+            for fits in 0..=ch.len_utf8() {
+                let head = "a".repeat(128 - fits);
+                let data = encode_shutdown_message(&format!("{head}{ch}tail"));
+
+                let expected = if fits == ch.len_utf8() {
+                    format!("{head}{ch}")
+                } else {
+                    head
+                };
+                assert_eq!(usize::from(data[0]), expected.len(), "{ch} {fits}");
+                assert_eq!(&data[1..], expected.as_bytes(), "{ch} {fits}");
+            }
+        }
+    }
+
     #[test]
     fn test_rfc9003_empty_data_returns_none() {
         assert!(decode_shutdown_message(&[]).is_none());
@@ -627,5 +674,29 @@ mod tests {
         // After the 19-octet header: 6, 9, then 6, 2 and the original data.
         assert_eq!(wire[19..], [6, 9, 6, 2, 3, b'b', b'y', b'e']);
         assert_eq!(roundtrip(&reset), reset);
+    }
+
+    proptest! {
+        /// Any string: the result is a Length octet followed by that many
+        /// octets (RFC 9003 §2) of valid UTF-8, at most 128 (§3), holding the
+        /// longest run of whole leading characters that fits.
+        #[test]
+        fn prop_rfc9003_encode_keeps_longest_whole_character_prefix(
+            chars in proptest::collection::vec(any::<char>(), 0..200),
+        ) {
+            let reason: String = chars.into_iter().collect();
+
+            let data = encode_shutdown_message(&reason);
+
+            prop_assert_eq!(usize::from(data[0]), data.len() - 1);
+            prop_assert!(data.len() - 1 <= 128);
+            let sent = std::str::from_utf8(&data[1..]);
+            prop_assert!(sent.is_ok(), "invalid UTF-8: {:?}", &data[1..]);
+            let sent = sent.unwrap();
+            prop_assert!(reason.starts_with(sent));
+            if let Some(next) = reason[sent.len()..].chars().next() {
+                prop_assert!(sent.len() + next.len_utf8() > 128);
+            }
+        }
     }
 }

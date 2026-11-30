@@ -572,7 +572,8 @@ pub struct PeerConfig {
     /// UTF-8 reason string sent in the CEASE/AdministrativeShutdown NOTIFICATION
     /// when this peer is administratively removed (RFC 9003).
     ///
-    /// Truncated to 128 bytes at the wire layer per RFC 9003 §2.
+    /// At the wire layer, a longer string is cut to the whole characters that
+    /// fit in 128 bytes (RFC 9003 §2, §3).
     /// When omitted the CEASE carries no diagnostic payload.
     ///
     /// ```toml
