@@ -31,8 +31,9 @@ use pathvector_types::AfiSafi;
 
 use crate::{
     DaemonState, RibSnapshot,
-    daemon::DaemonCommand,
+    daemon::{DaemonCommand, PolicyChange, PolicyChangeError, change_policy, list_stored_policies},
     management::{AccessGate, ManagementListener},
+    persistence::{Action, Direction, Persistence},
 };
 
 // ── Generated protobuf/gRPC code ─────────────────────────────────────────────
@@ -48,17 +49,18 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::proto;
 
 use proto::{
-    AddPeerRequest, AddPeerResponse, Aggregator, AsSegment, GetBestRouteRequest, GetPeerRequest,
-    GetRpkiStatusRequest, GetRpkiStatusResponse, LargeCommunity, ListCandidatesRequest,
-    ListOriginatedRoutesRequest, ListOriginatedRoutesResponse, ListPeersRequest, ListPeersResponse,
-    ListRoutesRequest, ListRoutesResponse, OriginateRouteRequest, OriginateRouteResponse,
-    OriginateRoutesRequest, OriginateRoutesResponse, PeerEvent, PeerEventType, PeerState,
-    PolicyAction, RemovePeerRequest, RemovePeerResponse, Route, RouteEvent, RouteEventType,
-    RouteResponse, SetExportDefaultRequest, SetExportDefaultResponse, SetImportDefaultRequest,
-    SetImportDefaultResponse, SoftResetRequest, SoftResetResponse, ValidateRoaRequest,
-    ValidateRoaResponse, WatchPeersRequest, WatchRoutesRequest, WithdrawOriginatedRouteRequest,
-    WithdrawOriginatedRouteResponse, WithdrawOriginatedRoutesRequest,
-    WithdrawOriginatedRoutesResponse,
+    AddPeerRequest, AddPeerResponse, Aggregator, AsSegment, ClearStoredPolicyRequest,
+    ClearStoredPolicyResponse, GetBestRouteRequest, GetPeerRequest, GetRpkiStatusRequest,
+    GetRpkiStatusResponse, LargeCommunity, ListCandidatesRequest, ListOriginatedRoutesRequest,
+    ListOriginatedRoutesResponse, ListPeersRequest, ListPeersResponse, ListRoutesRequest,
+    ListRoutesResponse, ListStoredPoliciesRequest, ListStoredPoliciesResponse,
+    OriginateRouteRequest, OriginateRouteResponse, OriginateRoutesRequest, OriginateRoutesResponse,
+    PeerEvent, PeerEventType, PeerState, PolicyAction, RemovePeerRequest, RemovePeerResponse,
+    Route, RouteEvent, RouteEventType, RouteResponse, SetExportDefaultRequest,
+    SetExportDefaultResponse, SetImportDefaultRequest, SetImportDefaultResponse, SoftResetRequest,
+    SoftResetResponse, ValidateRoaRequest, ValidateRoaResponse, WatchPeersRequest,
+    WatchRoutesRequest, WithdrawOriginatedRouteRequest, WithdrawOriginatedRouteResponse,
+    WithdrawOriginatedRoutesRequest, WithdrawOriginatedRoutesResponse,
     origination_service_server::{OriginationService, OriginationServiceServer},
     peer_service_server::{PeerService, PeerServiceServer},
     policy_service_server::{PolicyService, PolicyServiceServer},
@@ -182,7 +184,11 @@ pub(crate) fn route_v6_to_proto(
     nlri: pathvector_types::Nlri<std::net::Ipv6Addr>,
     route: &pathvector_rib::Route<std::net::Ipv6Addr>,
 ) -> Route {
-    let peer_address = peer_id.ip().to_string();
+    let peer_address = if route.peer_type == PeerType::Local {
+        "local".to_string()
+    } else {
+        peer_id.ip().to_string()
+    };
 
     let next_hop = match route.next_hop {
         Some(NextHop::V4(ip)) => ip.to_string(),
@@ -351,6 +357,15 @@ fn proto_policy_to_config_export(action: i32) -> Option<crate::config::ExportDef
         PolicyAction::Accept => Some(crate::config::ExportDefault::Accept),
         PolicyAction::Reject => Some(crate::config::ExportDefault::Reject),
         PolicyAction::Unspecified => None,
+    }
+}
+
+/// The wire form of a persistence class.
+fn proto_persistence(class: Persistence) -> i32 {
+    match class {
+        Persistence::Ephemeral => proto::Persistence::Ephemeral as i32,
+        Persistence::Durable => proto::Persistence::Durable as i32,
+        Persistence::NoState => proto::Persistence::None as i32,
     }
 }
 
@@ -540,7 +555,7 @@ impl PeerService for PeerServiceImpl {
         // races after this point will still cause the add to be dropped with a
         // warn! in the command processor.  Callers should poll list_peers until
         // the peer is absent before retrying add_peer after a remove.
-        {
+        let persistence = {
             let s = self.state.read().await;
             if s.pending_removal.contains(&addr) {
                 return Err(Status::failed_precondition(format!(
@@ -548,14 +563,17 @@ impl PeerService for PeerServiceImpl {
                      retry add_peer after the peer disappears from list_peers"
                 )));
             }
-        }
+            s.peer_persistence.of_peer_change(addr)
+        };
 
         self.cmd_tx
             .send(DaemonCommand::AddPeer(peer))
             .await
             .map_err(|_| Status::internal("daemon command channel closed"))?;
 
-        Ok(Response::new(AddPeerResponse {}))
+        Ok(Response::new(AddPeerResponse {
+            persistence: proto_persistence(persistence),
+        }))
     }
 
     async fn remove_peer(
@@ -570,18 +588,22 @@ impl PeerService for PeerServiceImpl {
 
         // Verify the peer exists before sending the command so the caller gets a
         // NOT_FOUND immediately rather than silently doing nothing.
-        let snap = self.state.read().await.snapshot();
-        if !snap.peer_remote_as.contains_key(&addr) {
-            return Err(Status::not_found(format!("peer {addr} is not configured")));
-        }
-        drop(snap);
+        let persistence = {
+            let s = self.state.read().await;
+            if !s.rib.peer_remote_as.contains_key(&addr) {
+                return Err(Status::not_found(format!("peer {addr} is not configured")));
+            }
+            s.peer_persistence.of_peer_change(addr)
+        };
 
         self.cmd_tx
             .send(DaemonCommand::RemovePeer(addr))
             .await
             .map_err(|_| Status::internal("daemon command channel closed"))?;
 
-        Ok(Response::new(RemovePeerResponse {}))
+        Ok(Response::new(RemovePeerResponse {
+            persistence: proto_persistence(persistence),
+        }))
     }
 
     async fn soft_reset(
@@ -641,7 +663,9 @@ impl PeerService for PeerServiceImpl {
         .await
         .map_err(|_| Status::internal("session command channel closed"))?;
 
-        Ok(Response::new(SoftResetResponse {}))
+        Ok(Response::new(SoftResetResponse {
+            persistence: proto_persistence(Persistence::NoState),
+        }))
     }
 }
 
@@ -915,6 +939,51 @@ fn parse_policy_action(action: i32) -> Result<DefaultAction, Status> {
     }
 }
 
+fn parse_policy_direction(direction: i32) -> Result<Direction, Status> {
+    match proto::PolicyDirection::try_from(direction) {
+        Ok(proto::PolicyDirection::Import) => Ok(Direction::Import),
+        Ok(proto::PolicyDirection::Export) => Ok(Direction::Export),
+        _ => Err(Status::invalid_argument(
+            "direction must be POLICY_DIRECTION_IMPORT or POLICY_DIRECTION_EXPORT",
+        )),
+    }
+}
+
+fn proto_policy_action(action: Action) -> i32 {
+    match action {
+        Action::Accept => PolicyAction::Accept as i32,
+        Action::Reject => PolicyAction::Reject as i32,
+    }
+}
+
+impl PolicyServiceImpl {
+    async fn change(
+        &self,
+        peer_address: &str,
+        direction: Direction,
+        change: PolicyChange,
+    ) -> Result<i32, Status> {
+        let peer = parse_peer_address(peer_address)?;
+        change_policy(&self.state, peer, direction, change)
+            .await
+            .map(proto_persistence)
+            .map_err(|e| match e {
+                PolicyChangeError::UnknownPeer => {
+                    Status::not_found(format!("peer {peer} is not configured"))
+                }
+                PolicyChangeError::NothingStored => Status::not_found(format!(
+                    "no {direction} policy change is stored for peer {peer}"
+                )),
+                PolicyChangeError::NotSaved(e) => Status::internal(format!(
+                    "the change was not saved, so it was not applied: {e}"
+                )),
+                PolicyChangeError::Interrupted(e) => Status::internal(format!(
+                    "the change did not finish; see ListStoredPolicies for what was saved: {e}"
+                )),
+            })
+    }
+}
+
 #[tonic::async_trait]
 impl PolicyService for PolicyServiceImpl {
     async fn set_import_default(
@@ -922,18 +991,16 @@ impl PolicyService for PolicyServiceImpl {
         request: Request<SetImportDefaultRequest>,
     ) -> Result<Response<SetImportDefaultResponse>, Status> {
         let req = request.into_inner();
-        let peer_ip = parse_peer_address(&req.peer_address)?;
-        let action = parse_policy_action(req.action)?;
-
-        let mut s = crate::lock_timing::write_timed(&self.state, "grpc_set_import_default").await;
-        if !s.import_policies.contains_key(&peer_ip) {
-            return Err(Status::not_found(format!(
-                "peer {peer_ip} is not configured"
-            )));
-        }
-
-        s.set_import_default(peer_ip, action);
-        Ok(Response::new(SetImportDefaultResponse {}))
+        parse_peer_address(&req.peer_address)?;
+        let action = parse_policy_action(req.action)?.into();
+        let persistence = self
+            .change(
+                &req.peer_address,
+                Direction::Import,
+                PolicyChange::Set(action),
+            )
+            .await?;
+        Ok(Response::new(SetImportDefaultResponse { persistence }))
     }
 
     async fn set_export_default(
@@ -941,23 +1008,55 @@ impl PolicyService for PolicyServiceImpl {
         request: Request<SetExportDefaultRequest>,
     ) -> Result<Response<SetExportDefaultResponse>, Status> {
         let req = request.into_inner();
-        let peer_ip = parse_peer_address(&req.peer_address)?;
-        let action = parse_policy_action(req.action)?;
+        parse_peer_address(&req.peer_address)?;
+        let action = parse_policy_action(req.action)?.into();
+        let persistence = self
+            .change(
+                &req.peer_address,
+                Direction::Export,
+                PolicyChange::Set(action),
+            )
+            .await?;
+        Ok(Response::new(SetExportDefaultResponse { persistence }))
+    }
 
-        let mut s = crate::lock_timing::write_timed(&self.state, "grpc_set_export_default").await;
-        if !s.export_policies.contains_key(&peer_ip) {
-            return Err(Status::not_found(format!(
-                "peer {peer_ip} is not configured"
-            )));
-        }
+    async fn list_stored_policies(
+        &self,
+        _request: Request<ListStoredPoliciesRequest>,
+    ) -> Result<Response<ListStoredPoliciesResponse>, Status> {
+        let unspecified = PolicyAction::Unspecified as i32;
+        let policies = list_stored_policies(&self.state)
+            .await
+            .into_iter()
+            .map(|view| proto::StoredPolicy {
+                peer_address: view.stored.address.to_string(),
+                direction: match view.stored.direction {
+                    Direction::Import => proto::PolicyDirection::Import as i32,
+                    Direction::Export => proto::PolicyDirection::Export as i32,
+                },
+                action: proto_policy_action(view.stored.action),
+                effective_ipv4: view
+                    .in_force
+                    .map_or(unspecified, |f| proto_policy_action(f.ipv4)),
+                effective_ipv6: view
+                    .in_force
+                    .map_or(unspecified, |f| proto_policy_action(f.ipv6)),
+                definition_changed: view.definition_changed,
+            })
+            .collect();
+        Ok(Response::new(ListStoredPoliciesResponse { policies }))
+    }
 
-        tracing::info!(
-            peer = %peer_ip,
-            ?action,
-            "SetExportDefault: replacing export policy and re-evaluating Loc-RIB for peer"
-        );
-        s.set_export_default(peer_ip, action);
-        Ok(Response::new(SetExportDefaultResponse {}))
+    async fn clear_stored_policy(
+        &self,
+        request: Request<ClearStoredPolicyRequest>,
+    ) -> Result<Response<ClearStoredPolicyResponse>, Status> {
+        let req = request.into_inner();
+        let direction = parse_policy_direction(req.direction)?;
+        let persistence = self
+            .change(&req.peer_address, direction, PolicyChange::Clear)
+            .await?;
+        Ok(Response::new(ClearStoredPolicyResponse { persistence }))
     }
 }
 
@@ -1126,7 +1225,9 @@ impl OriginationService for OriginationServiceImpl {
                 .await
                 .originate_route(route);
         }
-        Ok(Response::new(OriginateRouteResponse {}))
+        Ok(Response::new(OriginateRouteResponse {
+            persistence: proto_persistence(Persistence::Ephemeral),
+        }))
     }
 
     async fn originate_routes(
@@ -1153,7 +1254,10 @@ impl OriginationService for OriginationServiceImpl {
         if !v6.is_empty() {
             state.originate_routes_v6(v6);
         }
-        Ok(Response::new(OriginateRoutesResponse { count }))
+        Ok(Response::new(OriginateRoutesResponse {
+            count,
+            persistence: proto_persistence(Persistence::Ephemeral),
+        }))
     }
 
     async fn withdraw_originated_route(
@@ -1170,7 +1274,9 @@ impl OriginationService for OriginationServiceImpl {
             let nlri: pathvector_types::Nlri<Ipv4Addr> = parse_nlri(&prefix)?;
             state.withdraw_originated_route(nlri);
         }
-        Ok(Response::new(WithdrawOriginatedRouteResponse {}))
+        Ok(Response::new(WithdrawOriginatedRouteResponse {
+            persistence: proto_persistence(Persistence::Ephemeral),
+        }))
     }
 
     async fn withdraw_originated_routes(
@@ -1196,25 +1302,134 @@ impl OriginationService for OriginationServiceImpl {
         if !v6.is_empty() {
             state.withdraw_originated_routes_v6(&v6);
         }
-        Ok(Response::new(WithdrawOriginatedRoutesResponse { count }))
+        Ok(Response::new(WithdrawOriginatedRoutesResponse {
+            count,
+            persistence: proto_persistence(Persistence::Ephemeral),
+        }))
     }
 
     async fn list_originated_routes(
         &self,
-        _request: Request<ListOriginatedRoutesRequest>,
+        request: Request<ListOriginatedRoutesRequest>,
     ) -> Result<Response<ListOriginatedRoutesResponse>, Status> {
-        let snap = self.state.read().await.snapshot();
-        let local_peer = PeerId::from(crate::LOCAL_ORIGIN_PEER);
-        let routes: Vec<Route> = snap
-            .originated_routes
-            .iter()
-            .filter_map(|&nlri| {
-                let route = snap.loc_rib.best(&nlri)?;
-                Some(route_to_proto(local_peer, nlri, route))
-            })
-            .collect();
-        Ok(Response::new(ListOriginatedRoutesResponse { routes }))
+        let req = request.into_inner();
+        let page_size = req.page_size as usize;
+        let after = OriginCursor::parse(&req.page_token)?;
+
+        if page_size == 0 {
+            // Everything at once, converted without holding the lock.
+            let (snap, daemon_instance_id) = {
+                let s = self.state.read().await;
+                (s.snapshot(), s.instance_id.to_string())
+            };
+            let (routes, _) = originated_page(&snap, after, usize::MAX, usize::MAX);
+            return Ok(Response::new(ListOriginatedRoutesResponse {
+                routes,
+                daemon_instance_id,
+                next_page_token: String::new(),
+            }));
+        }
+        // A page costs O(log n + its size), so it is built under the lock
+        // rather than holding a snapshot, which would make a concurrent write
+        // copy the tables.
+        let s = self.state.read().await;
+        let (routes, more) = originated_page(&s.rib, after, page_size, ORIGINATED_PAGE_BYTES);
+        let next_page_token = routes
+            .last()
+            .filter(|_| more)
+            .map(|r| r.prefix.clone())
+            .unwrap_or_default();
+        Ok(Response::new(ListOriginatedRoutesResponse {
+            routes,
+            daemon_instance_id: s.instance_id.to_string(),
+            next_page_token,
+        }))
     }
+}
+
+/// Where a page of originated routes starts: after this prefix. IPv4 prefixes
+/// come first, then IPv6.
+#[derive(Debug, Clone, Copy)]
+enum OriginCursor {
+    Start,
+    V4(pathvector_types::Nlri<Ipv4Addr>),
+    V6(pathvector_types::Nlri<Ipv6Addr>),
+}
+
+impl OriginCursor {
+    fn parse(token: &str) -> Result<Self, Status> {
+        Ok(if token.is_empty() {
+            Self::Start
+        } else if is_ipv6_prefix(token) {
+            Self::V6(parse_nlri_v6(token)?)
+        } else {
+            Self::V4(parse_nlri(token)?)
+        })
+    }
+}
+
+/// What a page of originated routes holds at most, in encoded bytes, unless its
+/// one route is larger. Under the 4 MiB a gRPC client takes by default, with
+/// room for the rest of the response.
+const ORIGINATED_PAGE_BYTES: usize = 3 << 20;
+
+/// Up to `limit` originated routes after `after`, and whether more follow. The
+/// page also ends before `byte_budget` is passed, but is never empty while
+/// routes remain.
+///
+/// Each is the route that was originated, with the attributes it was given,
+/// whether or not it is the best path for its prefix.
+fn originated_page(
+    rib: &RibSnapshot,
+    after: OriginCursor,
+    limit: usize,
+    byte_budget: usize,
+) -> (Vec<Route>, bool) {
+    use prost::Message as _;
+    use std::ops::Bound::{Excluded, Unbounded};
+
+    let local = PeerId::from(crate::LOCAL_ORIGIN_PEER);
+    let v4_from = match after {
+        OriginCursor::Start => Some(Unbounded),
+        OriginCursor::V4(nlri) => Some(Excluded(nlri)),
+        OriginCursor::V6(_) => None,
+    };
+    let v6_from = match after {
+        OriginCursor::V6(nlri) => Excluded(nlri),
+        _ => Unbounded,
+    };
+    let v4 = v4_from
+        .into_iter()
+        .flat_map(|from| rib.originated_routes.range((from, Unbounded)))
+        .filter_map(|&nlri| {
+            let route = *rib.loc_rib.candidates(&nlri)?.get(&local)?;
+            Some(route_to_proto(local, nlri, route))
+        });
+    let v6 = rib
+        .originated_routes_v6
+        .range((v6_from, Unbounded))
+        .filter_map(|&nlri| {
+            let route = *rib.loc_rib_v6.candidates(&nlri)?.get(&local)?;
+            Some(route_v6_to_proto(local, nlri, route))
+        });
+
+    let mut routes = v4.chain(v6).peekable();
+    let mut page = Vec::new();
+    let mut bytes = 0_usize;
+    while page.len() < limit {
+        let fits = |route: &Route| {
+            // As one element of the repeated field: tag, length, message.
+            let size = route.encoded_len();
+            bytes = bytes.saturating_add(1 + prost::length_delimiter_len(size) + size);
+            page.is_empty() || bytes <= byte_budget
+        };
+        let Some(route) = routes.next_if(fits) else {
+            break;
+        };
+        page.push(route);
+    }
+    let more = routes.peek().is_some();
+    (page, more)
 }
 
 // ── RpkiService ────────────────────────────────────────────────────────────────
@@ -1417,6 +1632,10 @@ pub(crate) async fn serve_on(
 // ── Unit tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[path = "grpc_persistence_tests.rs"]
+mod persistence_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -1458,9 +1677,9 @@ mod tests {
         daemon::DaemonCommand,
     };
     use proto::{
-        AddPeerRequest, AddPeerResponse, GetBestRouteRequest, GetPeerRequest,
-        ListCandidatesRequest, ListOriginatedRoutesRequest, ListPeersRequest, ListRoutesRequest,
-        OriginateRouteRequest, OriginateRoutesRequest, RemovePeerRequest, SetExportDefaultRequest,
+        AddPeerRequest, GetBestRouteRequest, GetPeerRequest, ListCandidatesRequest,
+        ListOriginatedRoutesRequest, ListPeersRequest, ListRoutesRequest, OriginateRouteRequest,
+        OriginateRoutesRequest, RemovePeerRequest, SetExportDefaultRequest,
         SetImportDefaultRequest, WatchPeersRequest, WatchRoutesRequest,
         WithdrawOriginatedRouteRequest, WithdrawOriginatedRoutesRequest,
         origination_service_server::OriginationService, peer_service_server::PeerService,
@@ -2171,7 +2390,11 @@ mod tests {
             }))
             .await
             .expect("add_peer must succeed for valid args");
-        assert_eq!(resp.into_inner(), AddPeerResponse {});
+        // This daemon has no sidecar, so nothing it is told is saved.
+        assert_eq!(
+            resp.into_inner().persistence(),
+            proto::Persistence::Ephemeral
+        );
 
         let cmd = cmd_rx.try_recv().expect("command must have been sent");
         let DaemonCommand::AddPeer(cfg) = cmd else {
@@ -2413,7 +2636,8 @@ mod tests {
             address: peer_ip.to_string(),
             afi_safi: "ipv4".to_string(),
         });
-        svc.soft_reset(req).await.expect("soft_reset must succeed");
+        let resp = svc.soft_reset(req).await.expect("soft_reset must succeed");
+        assert_eq!(resp.into_inner().persistence(), proto::Persistence::None);
 
         let cmd = stop_rx
             .try_recv()
@@ -2870,7 +3094,7 @@ mod tests {
         }
 
         let listed = origination
-            .list_originated_routes(Request::new(ListOriginatedRoutesRequest {}))
+            .list_originated_routes(Request::new(ListOriginatedRoutesRequest::default()))
             .await
             .unwrap()
             .into_inner()
@@ -4021,7 +4245,7 @@ mod tests {
         let state = arc_state(65001, &[]);
         let svc = OriginationServiceImpl { state };
         let resp = svc
-            .list_originated_routes(Request::new(ListOriginatedRoutesRequest {}))
+            .list_originated_routes(Request::new(ListOriginatedRoutesRequest::default()))
             .await
             .expect("list_originated_routes")
             .into_inner();
@@ -4038,7 +4262,7 @@ mod tests {
             .unwrap();
 
         let resp = svc
-            .list_originated_routes(Request::new(ListOriginatedRoutesRequest {}))
+            .list_originated_routes(Request::new(ListOriginatedRoutesRequest::default()))
             .await
             .expect("list_originated_routes")
             .into_inner();

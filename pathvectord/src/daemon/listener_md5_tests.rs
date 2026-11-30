@@ -161,6 +161,7 @@ fn daemon_config(peers: Vec<config::PeerConfig>) -> config::Config {
         },
         peers,
         sidecar_path: None,
+        restored: Default::default(),
     }
 }
 

@@ -32,6 +32,9 @@ pub(crate) const RPC_ACCESS: &[(&str, RpcAccess)] = {
         ("/pathvector.v1.RibService/WatchRoutes", Read),
         ("/pathvector.v1.PolicyService/SetImportDefault", Write),
         ("/pathvector.v1.PolicyService/SetExportDefault", Write),
+        ("/pathvector.v1.PolicyService/ListStoredPolicies", Read),
+        // Forgets a restriction an operator set, so it changes policy.
+        ("/pathvector.v1.PolicyService/ClearStoredPolicy", Write),
         ("/pathvector.v1.OriginationService/OriginateRoute", Write),
         ("/pathvector.v1.OriginationService/OriginateRoutes", Write),
         (
@@ -309,6 +312,7 @@ mod tests {
                 "SoftReset",
                 "SetImportDefault",
                 "SetExportDefault",
+                "ClearStoredPolicy",
                 "OriginateRoute",
                 "OriginateRoutes",
                 "WithdrawOriginatedRoute",

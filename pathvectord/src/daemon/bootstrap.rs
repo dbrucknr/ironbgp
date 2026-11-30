@@ -35,9 +35,11 @@ use super::{
     peer::{bind_bgp_listener, run_command_processor, serve_bgp_listener},
     peering::{
         config_peer_type, effective_confederation_member, effective_role, effective_session_as,
+        policy_defaults,
     },
     rpki_feed::install_rpki,
 };
+use crate::persistence::{DynamicPeerStore, PeerPersistence};
 use crate::{
     config, fib as crate_fib, grpc,
     management::ManagementListener,
@@ -207,10 +209,8 @@ where
         let stop_cmd = Arc::clone(&stop_senders);
         let incoming_cmd = Arc::clone(&incoming_senders);
         let keys_cmd = Arc::clone(&md5_passwords);
-        let peer_store = cfg
-            .sidecar_path
-            .as_ref()
-            .map(|p| Arc::new(config::DynamicPeerStore::new(p.clone())));
+        // The same store as the policy RPCs use: one write lock.
+        let peer_store = state.read().await.sidecar.clone().map(Arc::new);
         let processor = tokio::spawn(run_command_processor(
             cmd_rx,
             state_cmd,
@@ -735,7 +735,7 @@ where
         LocalRestartBits::RE_ESTABLISHING,
         None,
     );
-    let state = Arc::new(RwLock::new(DaemonState::new(
+    let mut state = DaemonState::new(
         local_as,
         local_bgp_id,
         cfg.daemon.local_ipv6,
@@ -744,7 +744,22 @@ where
         &cfg.peers,
         update_senders,
         config_capabilities,
-    )));
+    );
+    if let Some(path) = &cfg.sidecar_path {
+        state.sidecar = Some(DynamicPeerStore::new(path.clone()));
+        state.peer_persistence =
+            PeerPersistence::with_sidecar(&cfg.peers, &cfg.restored.dynamic_peers);
+        // `cfg.peers` holds the policy in force; the restored ledger holds the
+        // definitions it came from.
+        let mut ledger = cfg.restored.policies.clone();
+        for peer in &cfg.peers {
+            if ledger.definition(peer.address).is_none() {
+                ledger.define_from_file(peer.address, policy_defaults(peer, local_as));
+            }
+        }
+        state.policy_ledger = ledger;
+    }
+    let state = Arc::new(RwLock::new(state));
 
     (
         state,

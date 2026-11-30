@@ -218,6 +218,63 @@ pub struct OriginateRouteParams {
     pub med: Option<u32>,
 }
 
+/// Identifies one `pathvectord` process.
+///
+/// A daemon makes a new value each time it starts. The value has no meaning
+/// beyond equality.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct DaemonInstanceId(pub String);
+
+impl std::fmt::Display for DaemonInstanceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The locally originated routes, and which daemon process holds them.
+///
+/// Originated routes are not saved across a daemon restart. A controller that
+/// reads a `daemon_instance_id` different from the one it read before must send
+/// its whole desired set again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct OriginatedRoutes {
+    /// The process that answered. `None` from a daemon too old to say.
+    pub daemon_instance_id: Option<DaemonInstanceId>,
+    /// Every originated route of both families, as originated. IPv6 routes
+    /// have no next hop: the daemon does not use the one in a request.
+    pub routes: Vec<Route>,
+}
+
+// ── Stored policy changes ─────────────────────────────────────────────────────
+
+/// Which default policy a stored change is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum PolicyDirection {
+    Import,
+    Export,
+}
+
+/// A policy change the daemon saved. It overrides the peer's definition (the
+/// config file's entry, or what `add_peer` gave) across restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct StoredPolicy {
+    pub peer: IpAddr,
+    pub direction: PolicyDirection,
+    /// What was set, for both address families.
+    pub accept: bool,
+    /// What is in force for IPv4. `None` when nothing defines the peer.
+    pub in_force_ipv4: Option<bool>,
+    /// What is in force for IPv6. `None` when nothing defines the peer.
+    pub in_force_ipv6: Option<bool>,
+    /// The definition has changed since the change was stored, so where the
+    /// two disagree reject wins.
+    pub definition_changed: bool,
+}
+
 // ── Dynamic peer management ───────────────────────────────────────────────────
 
 /// Parameters for adding a new BGP peer at runtime.
