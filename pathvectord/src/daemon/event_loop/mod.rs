@@ -60,6 +60,14 @@ pub(crate) async fn run_event_loop(
 
             Ok(()) = fib_changed => timers::on_fib_change(&state, &stop_senders).await,
 
+            // A peer's outbound channel overflowed. Changes to the state from
+            // outside this loop (the management API, RPKI) can cause that, and
+            // nothing else would wake the loop to reset the peer.
+            () = async {
+                let reset_owed = state.read().await.closing.reset_owed();
+                reset_owed.notified().await;
+            } => timers::on_reset_owed(&state, &event_rx, &stop_senders).await,
+
             // RFC 4724 §4.2 — GR deadline timer.  Fire whenever the earliest
             // active deadline is reached.  If there are no active GR windows the
             // future is `pending()` so this branch never wakes the select.
