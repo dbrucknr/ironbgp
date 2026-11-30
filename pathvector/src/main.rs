@@ -30,6 +30,7 @@
 
 mod cli;
 mod client_trait;
+mod connection;
 mod dashboard;
 mod error;
 mod output;
@@ -48,6 +49,7 @@ use cli::{
     WatchCommands,
 };
 use client_trait::DaemonClient;
+use connection::Transport;
 use error::CliError;
 
 #[tokio::main]
@@ -62,17 +64,23 @@ async fn main() {
 async fn run() -> Result<(), CliError> {
     let args = Cli::parse();
 
+    let transport = Transport::from_args(&args)?;
+
     // Watch commands require PathvectorClient directly (streaming RPCs are not
     // on the DaemonClient trait), so they bypass run_with.
     if let Commands::Watch { command } = args.command {
-        let mut client = PathvectorClient::connect(&args.address).map_err(CliError::from)?;
+        let mut client = transport.connect(&args.address)?;
         return run_watch(&mut client, command).await;
     }
 
+    let dashboard_transport = transport.clone();
     run_with(
         args,
-        |addr| PathvectorClient::connect(addr).map_err(CliError::from),
-        dashboard::run_dashboard,
+        |addr| transport.connect(addr),
+        |addr| async move {
+            let client = dashboard_transport.connect(&addr)?;
+            dashboard::run_dashboard(client, addr).await
+        },
     )
     .await
 }

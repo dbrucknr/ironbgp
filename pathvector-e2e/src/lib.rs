@@ -120,6 +120,14 @@ pub const PATHVECTORD_GRPC_PORT: u16 = 51_200;
 /// published to the host simultaneously.
 pub const PATHVECTORD_METRICS_PORT: u16 = 51_300;
 
+/// The `[daemon]` line every fixture here needs to be reachable from the test
+/// process: the management API listens on loopback by default, and a mapped
+/// port arrives on the container's network interface. Plaintext and
+/// unauthenticated, which only suits a throwaway container;
+/// [`ManagementTlsHarness`] covers the secured listener.
+const MANAGEMENT_OVER_MAPPED_PORT: &str =
+    r#"management = { address = "0.0.0.0", allow_insecure = true }"#;
+
 // ── Port / ID allocation ──────────────────────────────────────────────────────
 
 /// Per-test unique ID — used to name Docker networks and containers, and to
@@ -679,6 +687,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
     .expect("write pathvectord config header");
@@ -721,6 +730,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 0
 grpc_port = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
     .expect("write pathvectord config header");
@@ -754,6 +764,7 @@ local_as     = 65002
 bgp_id       = "10.0.0.2"
 hold_time    = 9
 grpc_port    = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 metrics_port = {PATHVECTORD_METRICS_PORT}
 "#
     )
@@ -790,6 +801,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 
 [daemon.rpki]
 host = "{rpki_host}"
@@ -829,6 +841,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 
 [[peers]]
 address        = "{peer_ip}"
@@ -860,6 +873,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 
 [[peers]]
 address        = "{control_ip}"
@@ -900,6 +914,7 @@ local_as         = 65002
 bgp_id           = "10.0.0.2"
 hold_time        = 9
 grpc_port        = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 confederation_id = {CONFEDERATION_ID}
 
 [[peers]]
@@ -939,6 +954,7 @@ local_as         = 65002
 bgp_id           = "10.0.0.2"
 hold_time        = 9
 grpc_port        = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 confederation_id = {CONFEDERATION_ID}
 
 [[peers]]
@@ -1022,6 +1038,7 @@ bgp_id     = "10.0.0.2"
 local_ipv6 = "2001:db8::2"
 hold_time  = 9
 grpc_port  = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
     .expect("write pathvectord config header");
@@ -1058,6 +1075,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 
 [[peers]]
 address        = "{peer}"
@@ -1086,6 +1104,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
     .expect("write pathvectord config header");
@@ -1120,6 +1139,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
     .expect("write pathvectord config header");
@@ -1161,6 +1181,7 @@ bgp_id     = "10.0.0.2"
 local_ipv6 = "2001:db8::2"
 hold_time  = 9
 grpc_port  = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
     .expect("write pathvectord config header");
@@ -1207,6 +1228,7 @@ bgp_id     = "10.0.0.2"
 local_ipv6 = "2001:db8::2"
 hold_time  = 9
 grpc_port  = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
     .expect("write pathvectord config header");
@@ -1291,6 +1313,7 @@ local_as              = 65002
 bgp_id                = "10.0.0.2"
 hold_time             = 9
 grpc_port             = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 graceful_restart_time = {restart_time}
 "#
     )
@@ -1343,6 +1366,7 @@ bgp_id                = "10.0.0.2"
 local_ipv6            = "2001:db8::2"
 hold_time             = 9
 grpc_port             = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 graceful_restart_time = {restart_time}
 
 [[peers]]
@@ -1388,6 +1412,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
     .expect("write pathvectord fast-retry config header");
@@ -1433,6 +1458,7 @@ local_as              = 65002
 bgp_id                = "10.0.0.2"
 hold_time             = 9
 grpc_port             = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 graceful_restart_time = {restart_time}
 restarting            = true
 "#
@@ -1476,6 +1502,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
     .expect("write pathvectord md5 config header");
@@ -1929,6 +1956,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 
 [[peers]]
 address            = "{peer}"
@@ -4407,6 +4435,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {grpc_port}
+{MANAGEMENT_OVER_MAPPED_PORT}
 
 [[peers]]
 address        = "{client_ip}"
@@ -4933,6 +4962,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 
 [[peers]]
 address        = "{peer}"
@@ -5104,6 +5134,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {grpc_port}
+{MANAGEMENT_OVER_MAPPED_PORT}
 
 [[peers]]
 address        = "{client_ip}"
@@ -5274,6 +5305,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
     .expect("write pathvectord bird config header");
@@ -5832,6 +5864,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
     .expect("write pathvectord frr config header");
@@ -5916,6 +5949,7 @@ local_as              = 65002
 bgp_id                = "10.0.0.2"
 hold_time             = 9
 grpc_port             = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 graceful_restart_time = {restart_time}
 "#
     )
@@ -5951,6 +5985,7 @@ local_as              = 65002
 bgp_id                = "10.0.0.2"
 hold_time             = 9
 grpc_port             = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 graceful_restart_time = {restart_time}
 restarting            = true
 "#
@@ -6411,6 +6446,7 @@ local_as         = {CONFEDERATION_PATHVECTORD_MEMBER_AS}
 bgp_id           = "10.0.0.2"
 hold_time        = 9
 grpc_port        = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 confederation_id = {CONFEDERATION_ID}
 
 [[peers]]
@@ -6776,6 +6812,7 @@ local_as                = 65002
 bgp_id                  = "10.0.0.2"
 hold_time               = 9
 grpc_port               = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 selection_deferral_time = {deferral_secs}
 
 [[peers]]
@@ -7004,6 +7041,7 @@ local_as                = 65002
 bgp_id                  = "10.0.0.2"
 hold_time               = 9
 grpc_port               = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 selection_deferral_time = {deferral_secs}
 
 [[peers]]
@@ -7215,6 +7253,7 @@ local_as   = 65002
 bgp_id     = "10.0.0.2"
 hold_time  = 9
 grpc_port  = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 
 [[peers]]
 address        = "{source_ip}"
@@ -7376,6 +7415,7 @@ local_as         = 65002
 bgp_id           = "10.0.0.2"
 hold_time        = 9
 grpc_port        = {PATHVECTORD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
 confederation_id = {CONFEDERATION_ID}
 
 [[peers]]

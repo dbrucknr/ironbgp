@@ -14,19 +14,39 @@
 //!     Ok(())
 //! }
 //! ```
+//!
+//! # Mutual TLS
+//!
+//! A daemon with `[daemon.management.tls]` needs a client certificate:
+//!
+//! ```rust,no_run
+//! use pathvector_client::{ClientTls, PathvectorClient};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let _runtime = tokio::runtime::Runtime::new()?;
+//! # let _guard = _runtime.enter();
+//! let tls = ClientTls::from_files("ca.pem", "client.pem", "client.key")?;
+//! let client = PathvectorClient::connect_tls("https://192.0.2.10:50051", &tls)?;
+//! # Ok(())
+//! # }
+//! ```
 
 mod client_trait;
 mod convert;
 pub mod error;
 mod proto;
+#[cfg(feature = "test-util")]
+pub mod test_pki;
+mod tls;
 pub mod types;
 
 pub use client_trait::DaemonClient;
+pub use tls::ClientTls;
 
 use std::pin::Pin;
 
 use futures::Stream;
-use tonic::transport::Channel;
+use tonic::transport::{Channel, Endpoint};
 
 use error::{ClientError, ConnectError};
 use proto::{
@@ -43,9 +63,23 @@ use types::OriginateRouteParams;
 /// stream in a variable binding, struct field, or `dyn` context.
 pub type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, ClientError>> + Send>>;
 
+fn endpoint(addr: String) -> Result<Endpoint, ConnectError> {
+    Channel::from_shared(addr).map_err(|e| ConnectError::InvalidEndpoint(e.to_string()))
+}
+
+/// `tonic`'s transport error says only "transport error"; the reason is in its
+/// sources.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    std::iter::successors(Some(error), |e| e.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
 /// A connected client to a running `pathvectord` daemon.
 ///
-/// Construct one via [`PathvectorClient::connect`], then call methods from the
+/// Construct one via [`PathvectorClient::connect`] or
+/// [`PathvectorClient::connect_tls`], then call methods from the
 /// [`DaemonClient`] trait to query and control the daemon.  The client is cheap
 /// to clone — it shares the underlying gRPC channel.
 #[derive(Clone)]
@@ -58,7 +92,7 @@ pub struct PathvectorClient {
 }
 
 impl PathvectorClient {
-    /// Connect to a `pathvectord` daemon.
+    /// Connect to a `pathvectord` daemon in plaintext.
     ///
     /// `addr` should be a URI such as `"http://127.0.0.1:50051"`.  The
     /// underlying TCP connection is lazy — it is not established until the
@@ -69,18 +103,46 @@ impl PathvectorClient {
     /// Returns [`ConnectError::InvalidEndpoint`] if the endpoint URI cannot be
     /// parsed.
     pub fn connect(addr: impl Into<String>) -> Result<Self, ConnectError> {
-        let addr = addr.into();
-        let channel = Channel::from_shared(addr)
-            .map_err(|e| ConnectError::InvalidEndpoint(e.to_string()))?
-            .connect_lazy();
+        Ok(Self::over(endpoint(addr.into())?.connect_lazy()))
+    }
 
-        Ok(Self {
+    /// Connect to a `pathvectord` daemon with mutual TLS.
+    ///
+    /// `addr` must be an `https://` URI.  The daemon's certificate must name
+    /// its host, unless [`ClientTls::with_server_name`] says otherwise.  As
+    /// with [`connect`](Self::connect), nothing is sent until the first RPC,
+    /// so a certificate either side rejects shows up there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectError::InvalidEndpoint`] if the URI cannot be parsed
+    /// or is not `https`, and [`ConnectError::Tls`] if the certificates or key
+    /// cannot be used.
+    pub fn connect_tls(addr: impl Into<String>, tls: &ClientTls) -> Result<Self, ConnectError> {
+        let endpoint = endpoint(addr.into())?;
+        // With any other scheme the channel would ignore the TLS configuration
+        // and send plaintext.
+        if endpoint.uri().scheme_str() != Some("https") {
+            return Err(ConnectError::InvalidEndpoint(format!(
+                "{} is not an https:// URI",
+                endpoint.uri()
+            )));
+        }
+        let channel = endpoint
+            .tls_config(tls.config())
+            .map_err(|e| ConnectError::Tls(error_chain(&e)))?
+            .connect_lazy();
+        Ok(Self::over(channel))
+    }
+
+    fn over(channel: Channel) -> Self {
+        Self {
             peers: PeerServiceClient::new(channel.clone()),
             rib: RibServiceClient::new(channel.clone()),
             policy: PolicyServiceClient::new(channel.clone()),
             origination: OriginationServiceClient::new(channel.clone()),
             rpki: RpkiServiceClient::new(channel),
-        })
+        }
     }
 
     /// Inject a single locally originated route into the daemon's Loc-RIB.

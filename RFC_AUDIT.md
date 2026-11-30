@@ -1341,3 +1341,29 @@ Administrative Reset setting, there being nothing that sends it.
 | `RemovePeer` deleted the peer's routes and sent a plain Cease, so an N-bit peer retained ours | Confirmed gap (reproduced) | Fixed: `SessionCommand::HardStop` |
 | `encode_shutdown_message` cut at 128 octets without regard to character boundaries, so a long non-ASCII message could be sent as invalid UTF-8 (RFC 9003 §2) | ~~Found while reading~~ **Confirmed gap, fixed 2026-11-30** (pull 274) | Cut to the whole characters that fit in 128 octets |
 | A received shutdown communication, plain or inside a Hard Reset (§5.2), is not decoded or reported as text | Found while reading | Open, `TODO.md` |
+
+---
+
+## Restart after a protocol error (RFC 4271 §8.1.1/§8.2.2) (2026-11-30, issue #164)
+
+**Method:** fetched and read RFC 4271 §6, §8.1.1 and §8.2.2, RFC 6608 §3–§4,
+RFC 5492 §3 and RFC 4486 §4. Behaviour was reproduced with a real session over
+loopback TCP (`pathvector-session/tests/error_recovery.rs`).
+
+* RFC 4271 §8.2.2 (OpenSent, OpenConfirm, Established) ends each error with
+  Idle and the ConnectRetryTimer at zero. §8.1.1: "The term "automatic" refers
+  to a start being issued to the BGP peer connection FSM when such logic determines that the
+  BGP peer connection should be restarted." So whether to restart is ours.
+* RFC 5492 §3, on terminating for a missing capability: "If terminated, such
+  peering SHOULD NOT be re-established automatically."
+* RFC 4486 §4 RECOMMENDS damping and a retry bound after some received Cease
+  subcodes. Neither is done (issue #225).
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| A rejected OPEN, an unexpected message in OpenSent or OpenConfirm, and an unexpected message or unnegotiated ROUTE-REFRESH in Established left Idle with no restart | Confirmed gap (reproduced) | Fixed |
+| UPDATE in Connect or Active, and a KEEPALIVE in OpenConfirm with no stored OPEN, left Idle with no restart. Neither is reachable through the transport | Confirmed gap (read from code) | Fixed |
+| `connect_retry_time = 0` redialled thousands of times a second after a header error or a NOTIFICATION | Confirmed gap (reproduced) | Fixed: one-second floor |
+| Header errors and undecodable OPENs | Confirmed correct (retried, via `TcpFailed`) | Regression tests added |
+| A version-3 OPEN gets no NOTIFICATION (§6.2 MUST) | Confirmed gap (reproduced) | Open, see `TODO.md` |
+| A staged collision candidate is installed on a session that has gone to Idle | Confirmed gap (read from code) | Open, see `TODO.md`; it does not block the redial |
