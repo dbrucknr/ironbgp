@@ -328,7 +328,9 @@ per-family retention decision, deadline timer, and EOR-triggered prune.
 | §4.2: only families in the peer's GR capability are retained; the rest are flushed at once (Adj-RIB-In, Loc-RIB, FIB, other peers) — **fixed 2026-11-24**: previously only the Adj-RIB-In was cleared, so the family's Loc-RIB entries, FIB routes and advertisements lingered until the Restart Time | `src/daemon/peer.rs` (`flush_family_v4/v6`) | ✅ | `graceful_restart_flushes_families_the_peer_did_not_advertise` |
 | e2e: unclean disconnect holds routes; window expiry flushes them | `pathvector-e2e/tests/graceful_restart_phase2.rs` | ✅ | `gr_phase2_routes_held_during_restart_window_then_flushed_on_expiry` |
 | e2e: clean disconnect (NOTIFICATION) flushes routes immediately, no GR window | `pathvector-e2e/tests/graceful_restart_phase2.rs` | ✅ | `gr_phase2_clean_disconnect_flushes_routes_immediately` |
-| e2e: peer restart with partial RIB — un-refreshed routes pruned on EOR | `pathvector-e2e/tests/graceful_restart_phase2.rs` | ✅ | `gr_phase2_eor_prunes_stale_routes_not_refreshed_by_peer` |
+| e2e: peer restart with partial RIB — F bit set keeps both routes through re-establishment, End-of-RIB removes the one not re-announced. Real FRR 8.4.4 with `preserve-fw-state`, `bgpd` killed and restarted. **Corrected 2026-11-28:** until now this test disconnected GoBGP from the network, which sends nothing on TCP, so the session was never lost; the route left by an ordinary UPDATE and the test passed with the End-of-RIB sweep deleted | `pathvector-e2e/tests/graceful_restart_phase2.rs` | ✅ | `gr_phase2_eor_prunes_stale_routes_not_refreshed_by_peer` |
+| e2e: §4.2 removal at re-establishment — F bit clear, family not listed, capability not received; and F bit set keeps the routes while End-of-RIB is held back. Scripted peer; every case drops the TCP connection and requires a second establishment | `pathvector-e2e/tests/graceful_restart_reconnect.rs`, `pathvector-e2e/src/bin/mock_bgp_gr_peer.rs` (`reconnect-*`) | ✅ | `forwarding_state_clear_removes_stale_routes_at_reestablishment`, `family_not_listed_removes_stale_routes_at_reestablishment`, `capability_not_received_removes_stale_routes_at_reestablishment`, `forwarding_state_set_keeps_stale_routes_until_end_of_rib` |
+| e2e: §4.2 removal at re-establishment against real peers that clear the F bit — GoBGP 4.6.0 (behind a TCP relay that records the OPEN it sends) and a restarted FRR 8.4.4 | `pathvector-e2e/tests/graceful_restart_reconnect.rs`, `mock_bgp_gr_peer.rs` (`relay`) | ✅ | `gobgp_reconnects_with_forwarding_state_clear_and_stale_routes_are_removed`, `frr_restart_without_preserved_forwarding_removes_stale_routes_at_reestablishment` |
 | §8.1 `connect_retry_time` configurable per-peer (TOML: `connect_retry_time`); defaults to 120 s | `src/config.rs`, `src/daemon.rs` | ✅ | `sidecar_round_trips_all_fields`; exercised by fast-retry harness in GR e2e tests |
 | §4.1 MUST: Restarting Speaker defers its own route selection until EOR received from all GR-capable peers or a Selection_Deferral_Timer expires | `src/daemon/deferral.rs`, `src/config.rs` (`selection_deferral_time`), `src/outbound.rs` (`propagate_prefix`/`propagate_prefix_v6`'s `deferred` parameter) | ✅ | `daemon::deferral::tests::*`, `outbound::propagate_tests::test_propagate_prefix{,_v6}_deferred_*`, `daemon::selection_deferral_tests::*`. Scoped to **outbound-advertisement-only** deferral (Loc-RIB/FIB computation stays immediate), matching BIRD's real implementation rather than the RFC's literal "defer route selection" text — see `RFC_AUDIT.md`'s RFC 4724 §4.1 entry for the BIRD-source citation and the wait-set-membership design correction found during review. |
 | e2e (2026-08-05, review of PR #50): the complete config → OPEN negotiation → real wire-encoded EOR → timer/wait-set → catch-up-dump path, not just `DaemonState`-direct unit tests | `pathvector-e2e/src/bin/mock_bgp_gr_peer.rs`, `pathvector-e2e/tests/selection_deferral.rs` | ✅ | `route_withheld_from_observer_until_deferral_timer_expires` (a GR-capable peer that never sends EOR: route reaches Loc-RIB immediately but is withheld from a separate observer peer until the Selection_Deferral_Timer force-releases and flushes it), `restart_time_zero_peer_blocks_release_until_its_own_eor_arrives` (a `restart_time == 0` EOR-only peer still blocks the wait-set until its real, delayed EOR arrives — release happens well before the deliberately much longer timer deadline, distinguishing the wait-set-satisfied path from the timer-expiry path) |
@@ -338,6 +340,23 @@ per-family retention decision, deadline timer, and EOR-triggered prune.
 as warning only). §4.2 (Receiving Speaker role) and §4.1 (Restarting Speaker's own deferred
 route selection) requirements are both implemented and tested. The §5 FSM collision-override
 for GR peers is also implemented — see `RFC_AUDIT.md`'s RFC 4724 section.
+
+**Forwarding State bit real peers send** (observed 2026-11-28, from the OPEN pathvectord
+received on an eBGP IPv4 unicast session with Graceful Restart enabled on the peer). It decides
+whether pathvectord keeps that peer's stale routes after re-establishment.
+
+| Peer and configuration | First OPEN | OPEN after a lost session | How the session was lost | Asserted by e2e |
+|---|---|---|---|---|
+| GoBGP 4.6.0 | clear | clear (IPv6 unicast too) | Hold Timer expiry (network disconnect), with and without `notification-enabled`; TCP drop by relay | ✅ relay |
+| GoBGP 4.6.0, `gobgpd -r`, static neighbor | **set** | clear | Hold Timer expiry; the process was not restarted again | — |
+| FRR 8.4.4 | clear | clear | network disconnect; `bgpd` SIGKILL and restart | ✅ restart |
+| FRR 8.4.4, `bgp graceful-restart preserve-fw-state` | set | set | network disconnect; `bgpd` SIGKILL and restart | ✅ restart |
+| BIRD 2.0.12, `graceful restart on` | clear | clear | network disconnect | — |
+| BIRD 2.0.12, `graceful restart aware` (default) | no family listed | no family listed | network disconnect | — |
+
+BIRD's restart-recovery mode (`bird -R`) was not tried. With GoBGP or BIRD, a session lost
+without a process restart therefore keeps routes only while it is down: they are removed at
+re-establishment and learned again. RFC 8538 §4 says both speakers SHOULD set the F bit then.
 
 ---
 

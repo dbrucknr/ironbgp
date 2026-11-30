@@ -7,7 +7,11 @@
 //! RFC 4724 §4.2 requirements tested:
 //!   - Unclean TCP drop → routes held for peer's restart_time
 //!   - Window expiry → stale routes flushed from Loc-RIB
+//!   - End-of-RIB after a restart → routes not re-announced are removed
 //!   - Clean disconnect (NOTIFICATION) → routes flushed immediately
+//!
+//! The Forwarding State bit rules at re-establishment are in
+//! `graceful_restart_reconnect.rs`.
 //!
 //! RFC 8538 requirements tested:
 //!   - N-bit negotiated on both sides + GoBGP HardReset → GR window bypassed (immediate flush)
@@ -16,7 +20,8 @@
 use std::{process::Command, time::Duration};
 
 use pathvector_e2e::{
-    FrrHarness, Harness, wait_for_established, wait_for_route, wait_for_route_withdrawn,
+    FrrHarness, GR_DROPPED_PREFIX, GR_KEPT_PREFIX, GrReconnectHarness, Harness, wait_for_log_lines,
+    wait_for_route, wait_for_route_withdrawn,
 };
 
 /// RFC 4724 §4.2 — when a GR-capable peer disconnects via unclean TCP
@@ -70,70 +75,61 @@ async fn gr_phase2_routes_held_during_restart_window_then_flushed_on_expiry() {
 }
 
 /// RFC 4724 §4.2 — after a peer restarts and re-announces only a subset of its
-/// routes, pathvectord must prune the stale routes that were never refreshed
-/// once it receives the peer's End-of-RIB marker.
+/// routes: "Once the End-of-RIB marker for an address family is received from
+/// the peer, it MUST immediately remove any routes from the peer that are still
+/// marked as stale for that address family."
+///
+/// The peer is a real FRR with `preserve-fw-state`, so its new OPEN sets the
+/// Forwarding State bit and the stale routes outlive re-establishment. (GoBGP
+/// does not set it when it reconnects; see `graceful_restart_reconnect.rs`.)
 ///
 /// Sequence:
-/// 1. GoBGP announces R1 (203.0.113.0/24) and R2 (203.0.113.1/32).
-/// 2. GoBGP is disconnected from the Docker network — TCP drops, GR window opens.
-/// 3. R2 is withdrawn from GoBGP's in-memory RIB via `docker exec gobgp global rib del`.
-/// 4. GoBGP is reconnected with the same IP; pathvectord re-dials and re-establishes.
-/// 5. GoBGP re-announces only R1 and sends End-of-RIB.
-/// 6. pathvectord must retain R1 and prune R2 (never refreshed).
-///
-/// This test requires pathvectord to use a short `connect_retry_time` (2 s) so it
-/// reconnects quickly after the network is restored.  The GoBGP container keeps
-/// running throughout; only its network attachment is temporarily removed.
+/// 1. FRR announces R1 and R2.
+/// 2. R2 is removed from FRR's startup configuration only, then `bgpd` is
+///    killed with SIGKILL. The session is lost; both routes are held as stale.
+/// 3. `watchfrr` starts a new `bgpd`, which announces R1 and End-of-RIB.
+/// 4. pathvectord must have kept both at re-establishment, then removed R2 by
+///    the End-of-RIB sweep. FRR never withdraws it: the new `bgpd` has never
+///    heard of it.
 #[tokio::test]
 async fn gr_phase2_eor_prunes_stale_routes_not_refreshed_by_peer() {
-    let mut h = Harness::new_gr_peer_fast_retry(10).await;
+    let mut h = GrReconnectHarness::restartable_frr(true).await;
+    for prefix in [GR_KEPT_PREFIX, GR_DROPPED_PREFIX] {
+        wait_for_route(&mut h.client, prefix, Duration::from_secs(10))
+            .await
+            .expect("route did not appear in Loc-RIB before the restart");
+    }
 
-    h.gobgp_announce("203.0.113.0/24", "10.0.0.1"); // R1
-    h.gobgp_announce("203.0.113.1/32", "10.0.0.1"); // R2
-    wait_for_route(&mut h.client, "203.0.113.0/24", Duration::from_secs(10))
+    h.frr_forget_network(GR_DROPPED_PREFIX);
+    h.frr_kill_bgpd();
+
+    h.wait_for_session_loss().await;
+    for prefix in [GR_KEPT_PREFIX, GR_DROPPED_PREFIX] {
+        wait_for_route(&mut h.client, prefix, Duration::from_secs(2))
+            .await
+            .expect("stale route was not held while the session was down");
+    }
+
+    let verdict = h.wait_for_reestablishment().await;
+    assert!(
+        verdict.contains("held_v4=2") && verdict.contains("ipv4=KeepUntilEndOfRib"),
+        "FRR preserved forwarding, so both stale routes must outlive re-establishment: {verdict}"
+    );
+
+    wait_for_log_lines(
+        &h.pathvectord_id,
+        "withdrawing 1 stale NLRI(s) not refreshed by peer",
+        1,
+        Duration::from_secs(20),
+    )
+    .await
+    .expect("End-of-RIB did not sweep exactly the one route FRR did not re-announce");
+    wait_for_route_withdrawn(&mut h.client, GR_DROPPED_PREFIX, Duration::from_secs(5))
         .await
-        .expect("R1 (203.0.113.0/24) did not appear in Loc-RIB within 10 s");
-    wait_for_route(&mut h.client, "203.0.113.1/32", Duration::from_secs(10))
+        .expect("the route FRR did not re-announce is still in the Loc-RIB");
+    wait_for_route(&mut h.client, GR_KEPT_PREFIX, Duration::from_secs(5))
         .await
-        .expect("R2 (203.0.113.1/32) did not appear in Loc-RIB within 10 s");
-
-    // Disconnect GoBGP from the Docker network — TCP drops, GR window opens.
-    // The GoBGP process keeps running; its in-memory RIB is intact.
-    h.disconnect_gobgp();
-
-    // Confirm both routes are still held (GR window is open).
-    wait_for_route(&mut h.client, "203.0.113.0/24", Duration::from_secs(5))
-        .await
-        .expect("R1 was flushed immediately after network disconnect; expected GR window");
-    wait_for_route(&mut h.client, "203.0.113.1/32", Duration::from_secs(5))
-        .await
-        .expect("R2 was flushed immediately after network disconnect; expected GR window");
-
-    // Remove R2 from GoBGP's RIB while it has no network — docker exec still works.
-    // When GoBGP re-establishes it will re-announce only R1, then send EOR.
-    h.gobgp_withdraw("203.0.113.1/32");
-
-    // Reconnect GoBGP with the same IP so pathvectord can re-dial it.
-    h.reconnect_gobgp();
-
-    // Wait for the session to re-establish.  pathvectord retries every 2 s
-    // (connect_retry_time), so this should complete within 10 s.
-    wait_for_established(&mut h.client, h.peer, Duration::from_secs(15))
-        .await
-        .expect("BGP session did not re-establish within 15 s after network reconnect");
-
-    // R1 was re-announced by GoBGP — it must still be present.
-    wait_for_route(&mut h.client, "203.0.113.0/24", Duration::from_secs(10))
-        .await
-        .expect("R1 (203.0.113.0/24) was not present after session re-established");
-
-    // R2 was never re-announced — EOR must have triggered its removal.
-    wait_for_route_withdrawn(&mut h.client, "203.0.113.1/32", Duration::from_secs(15))
-        .await
-        .expect(
-            "R2 (203.0.113.1/32) was not pruned after EOR; \
-             pathvectord should have removed all stale routes not refreshed before EOR",
-        );
+        .expect("the re-announced route did not survive End-of-RIB");
 }
 
 /// RFC 4724 §4.2 — a clean peer termination (BGP NOTIFICATION) must flush

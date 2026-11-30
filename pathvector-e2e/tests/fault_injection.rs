@@ -707,9 +707,9 @@ async fn rfc5065_confed_member_wrong_first_segment_no_nlri_resets_session() {
     assert_control_peer_established(&mut h).await;
 }
 
-/// A mid-session TCP reset (simulated via a hard Docker-network disconnect,
-/// already exercised by the GR test suite) must be followed by a clean
-/// re-establishment once connectivity returns — reuses the existing
+/// A mid-session network partition (a Docker-network disconnect, which sends
+/// nothing on TCP, so the session is lost when the Hold Timer expires) must be
+/// followed by a clean re-establishment once connectivity returns — uses the
 /// `Harness::disconnect_gobgp`/`reconnect_gobgp` helpers with no new
 /// low-level socket code, as a dedicated non-GR-specific resilience check.
 ///
