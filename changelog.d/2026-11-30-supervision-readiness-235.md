@@ -29,7 +29,9 @@ Established peers. New metrics: `pathvectord_health_ready`,
 `PrometheusBuilder::build()` so that its task can be watched.
 
 The container `HEALTHCHECK` asks `/readyz` when a health listener is on port 9180
-(`PATHVECTOR_HEALTH_PORT`), and otherwise probes gRPC as before.
+(`PATHVECTOR_HEALTH_PORT`), and otherwise asks whether something listens on gRPC port
+51200. The latter no longer connects to 127.0.0.1, so a container whose
+`[daemon.management] address` does not include it is not reported unhealthy.
 
 Tests: `daemon/supervision_tests.rs` (the real composition root, including ending each
 watched task of a running daemon), `supervision/` unit tests (a return and a panic of

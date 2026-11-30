@@ -243,8 +243,8 @@ like.
 **Container image.** Its `HEALTHCHECK` asks `/readyz` on port `9180`
 (`PATHVECTOR_HEALTH_PORT`) on loopback, so set `health_port = 9180` and leave
 `health_address` at loopback or `0.0.0.0`. With no health listener on that port, the
-check falls back to a TCP probe of gRPC port `51200`, which shows only that the port is
-open.
+check only asks whether something listens on gRPC port `51200`, on any
+`[daemon.management]` address, which shows only that the port is open.
 
 ---
 

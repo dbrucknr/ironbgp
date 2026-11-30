@@ -211,7 +211,7 @@ and no session is started. Detection is not self-recovery.
 - Failure injection is in-process or by occupying ports. No drill has been run
   on a deployed daemon, and none against a real netlink failure.
 - Health endpoints are off unless `[daemon] health_port` is set; without it the
-  container health check still only probes the gRPC port.
+  container health check only shows that the gRPC port is listening.
 - A failed kernel write is not retried (PR-10), so it holds a deployment that
   requires the FIB not ready until the prefix is written again.
 - A BGP listener that cannot be rebound after a TCP MD5 key change retries and
