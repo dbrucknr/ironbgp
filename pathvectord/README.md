@@ -563,10 +563,11 @@ shutdown yet:
 - **Routes learned from peers** are forgotten and learned again.
 - **Kernel routes** (Linux) stay while the daemon is down; startup removes them
   and they return as routes are learned again.
-- **Runtime changes are lost:** originated routes and
-  `SetImportDefault` / `SetExportDefault` changes. A controller must originate
-  its routes again. Peers added with `AddPeer` return from
-  `dynamic_peers.toml`; a configured peer removed with `RemovePeer` comes back.
+- **Originated routes are lost;** a controller must originate them again.
+  Peers added with `AddPeer` and `SetImportDefault` / `SetExportDefault`
+  changes return from `dynamic_peers.toml` (see
+  [PERSISTENCE.md](PERSISTENCE.md)); a configured peer removed with
+  `RemovePeer` comes back.
 - **Management clients:** open streams end and calls fail until the daemon is
   listening again.
 
