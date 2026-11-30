@@ -55,30 +55,55 @@ async fn main() {
         std::process::exit(1);
     });
 
-    // Peers added with AddPeer are saved beside the config file. A file that
-    // exists but cannot be used stops the start: running without them would
-    // silently undo an operator's change.
+    // Dynamic peers and policy changes are saved beside the config file. A
+    // file that exists but cannot be used stops the start: running without it
+    // would silently undo an operator's change, a restriction included.
     let store = persistence::DynamicPeerStore::beside_config(std::path::Path::new(&path));
     let saved = store.load().unwrap_or_else(|e| {
         let sidecar = store.path().display();
         eprintln!(
-            "failed to load dynamic peers from {sidecar}: {e}\n\
+            "failed to load saved state from {sidecar}: {e}\n\
              Fix the file, replace it with a backup (pathvectord sidecar restore), or move it \
-             aside to start without dynamic peers."
+             aside to start without dynamic peers and stored policy changes."
         );
         std::process::exit(1);
     });
-    if !saved.is_empty() {
-        tracing::info!(count = saved.len(), "loaded dynamic peers from sidecar");
+    if !saved.peers.is_empty() || !saved.policies.is_empty() {
+        tracing::info!(
+            dynamic_peers = saved.peers.len(),
+            stored_policies = saved.policies.len(),
+            "loaded saved state from sidecar"
+        );
     }
-    for peer in persistence::merge_dynamic_peers(&mut cfg, saved) {
+    log_restore(&persistence::restore(&mut cfg, saved));
+    cfg.sidecar_path = Some(store.path().to_path_buf());
+
+    daemon::run(cfg).await;
+}
+
+/// Says where the sidecar and the config file disagree.
+fn log_restore(report: &persistence::RestoreReport) {
+    for peer in &report.shadowed {
         tracing::warn!(
             %peer,
             "the sidecar's entry for this peer has no effect: the config file names the \
              peer too and its settings are used"
         );
     }
-    cfg.sidecar_path = Some(store.path().to_path_buf());
-
-    daemon::run(cfg).await;
+    for (peer, direction, in_force) in &report.redefined {
+        tracing::warn!(
+            %peer,
+            %direction,
+            "the config file's value changed since a policy change was stored; where \
+             the two disagree reject wins. In force: {in_force}"
+        );
+    }
+    for (peer, direction) in &report.orphaned {
+        tracing::warn!(
+            %peer,
+            %direction,
+            "a stored policy change is for a peer that nothing defines; it is kept and \
+             applies if the peer is defined again (ClearStoredPolicy removes it)"
+        );
+    }
 }

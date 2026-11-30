@@ -4,10 +4,13 @@
 //! These are offline file operations rather than management RPCs because the
 //! sidecar holds TCP MD5 passwords.
 
-use std::path::Path;
+use std::{fmt::Write as _, path::Path};
 
-use super::{format, store::DynamicPeerStore};
-use crate::{config::PeerConfig, owner_only_file::OwnerOnlyFile};
+use super::{
+    format::{self, Contents},
+    store::DynamicPeerStore,
+};
+use crate::owner_only_file::OwnerOnlyFile;
 
 const USAGE: &str = "usage: pathvectord sidecar check   <config.toml>
        pathvectord sidecar export  <config.toml> <backup-file>
@@ -35,60 +38,81 @@ fn sidecar_of(config: &str) -> Result<DynamicPeerStore, String> {
     Ok(DynamicPeerStore::beside_config(config))
 }
 
-fn describe(peers: &[PeerConfig]) -> String {
-    let addresses: Vec<String> = peers.iter().map(|p| p.address.to_string()).collect();
-    match addresses.len() {
+fn describe(contents: &Contents) -> String {
+    let addresses: Vec<String> = contents
+        .peers
+        .iter()
+        .map(|p| p.address.to_string())
+        .collect();
+    let mut said = match addresses.len() {
         0 => "no dynamic peers".to_owned(),
         n => format!("{n} dynamic peer(s): {}", addresses.join(", ")),
+    };
+    let policies: Vec<String> = contents
+        .policies
+        .iter()
+        .map(|p| format!("{} {} {}", p.address, p.direction, p.action))
+        .collect();
+    if policies.is_empty() {
+        said.push_str("; no stored policy changes");
+    } else {
+        // Writing to a `String` cannot fail.
+        let _ = write!(
+            said,
+            "; {} stored policy change(s): {}",
+            policies.len(),
+            policies.join(", ")
+        );
     }
+    said
 }
 
 fn check(store: &DynamicPeerStore) -> Result<String, String> {
     let path = store.path().display();
     match store.read().map_err(|e| format!("{path}: {e}"))? {
-        None => Ok(format!("{path}: not present, no dynamic peers")),
+        None => Ok(format!("{path}: not present, nothing saved")),
         Some(sidecar) => Ok(format!(
             "{path}: ok, {}, {}",
             sidecar.version,
-            describe(&sidecar.peers)
+            describe(&sidecar.contents)
         )),
     }
 }
 
-/// Writes the saved peers to `backup`, which must not exist, in the current
+/// Writes the saved state to `backup`, which must not exist, in the current
 /// format. Safe while the daemon runs, since the sidecar is replaced
 /// atomically.
 fn export(store: &DynamicPeerStore, backup: &Path) -> Result<String, String> {
-    let peers = store
+    let contents = store
         .read()
         .map_err(|e| format!("{}: {e}", store.path().display()))?
-        .map_or_else(Vec::new, |sidecar| sidecar.peers);
-    let text = format::encode(&peers).map_err(|e| e.to_string())?;
+        .map_or_else(Contents::default, |sidecar| sidecar.contents);
+    let text = format::encode(&contents).map_err(|e| e.to_string())?;
     OwnerOnlyFile::new(backup.to_path_buf())
         .create(text.as_bytes())
         .map_err(|e| format!("{}: cannot create it: {e}", backup.display()))?;
     Ok(format!(
         "{}: exported {}. It holds any TCP MD5 passwords in clear text.",
         backup.display(),
-        describe(&peers)
+        describe(&contents)
     ))
 }
 
-/// Replaces the sidecar with the peers in `backup`, whatever is there now, so
+/// Replaces the sidecar with what `backup` holds, whatever is there now, so
 /// that it also recovers from a corrupt file. `backup` is checked first.
 fn restore(store: &DynamicPeerStore, backup: &Path) -> Result<String, String> {
-    let peers = DynamicPeerStore::new(backup.to_path_buf())
+    let contents = DynamicPeerStore::new(backup.to_path_buf())
         .read()
         .map_err(|e| format!("{}: {e}", backup.display()))?
         .ok_or_else(|| format!("{}: no such file", backup.display()))?
-        .peers;
+        .contents;
     store
-        .replace_all(&peers)
+        .replace_all(&contents)
         .map_err(|e| format!("{}: {e}", store.path().display()))?;
     Ok(format!(
         "{}: restored {}. pathvectord loads it at its next start.",
         store.path().display(),
-        describe(&peers)
+        describe(&contents)
     ))
 }
 
@@ -143,6 +167,24 @@ mod tests {
                 .unwrap()
                 .contains("ok, version 1, 1 dynamic peer(s)")
         );
+    }
+
+    #[test]
+    fn a_backup_carries_stored_policy_changes() {
+        let dir = Dir::new();
+        dir.write(
+            "dynamic_peers.toml",
+            "version = 1\npeers = []\n[[policy]]\naddress = \"192.0.2.1\"\n\
+             direction = \"export\"\naction = \"reject\"\nbase_ipv4 = \"accept\"\n\
+             base_ipv6 = \"accept\"\n",
+        );
+        let said = dir.run("export", Some("backup.toml")).unwrap();
+        assert!(said.contains("192.0.2.1 export reject"), "{said}");
+
+        dir.write("dynamic_peers.toml", "version = 1\npeers = []\n");
+        dir.run("restore", Some("backup.toml")).unwrap();
+        let said = dir.run("check", None).unwrap();
+        assert!(said.contains("192.0.2.1 export reject"), "{said}");
     }
 
     #[cfg(unix)]

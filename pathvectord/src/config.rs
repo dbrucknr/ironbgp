@@ -36,10 +36,9 @@ pub struct Config {
     /// added via `add_peer` across restarts.
     #[serde(skip)]
     pub sidecar_path: Option<PathBuf>,
-    /// The `peers` that came from the sidecar rather than the config file. Set
-    /// by `persistence::merge_dynamic_peers`.
+    /// What the sidecar added. Set by `persistence::restore`.
     #[serde(skip)]
-    pub dynamic_peer_addresses: std::collections::HashSet<IpAddr>,
+    pub(crate) restored: crate::persistence::Restored,
 }
 
 #[derive(Deserialize)]
@@ -379,6 +378,15 @@ pub enum ImportDefault {
     Reject,
 }
 
+impl From<crate::persistence::Action> for ImportDefault {
+    fn from(action: crate::persistence::Action) -> Self {
+        match action {
+            crate::persistence::Action::Accept => Self::Accept,
+            crate::persistence::Action::Reject => Self::Reject,
+        }
+    }
+}
+
 impl From<ImportDefault> for DefaultAction {
     fn from(d: ImportDefault) -> Self {
         match d {
@@ -407,6 +415,15 @@ pub enum ExportDefault {
     Accept,
     /// Suppress routes that matched no term.
     Reject,
+}
+
+impl From<crate::persistence::Action> for ExportDefault {
+    fn from(action: crate::persistence::Action) -> Self {
+        match action {
+            crate::persistence::Action::Accept => Self::Accept,
+            crate::persistence::Action::Reject => Self::Reject,
+        }
+    }
 }
 
 impl From<ExportDefault> for DefaultAction {

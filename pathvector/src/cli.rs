@@ -309,6 +309,26 @@ pub enum PolicyCommands {
         /// New default action.
         decision: Decision,
     },
+
+    /// List the saved policy changes. `set-import` and `set-export` are saved
+    /// by the daemon and override its config file across restarts.
+    List,
+
+    /// Delete a saved policy change and return the peer to its definition.
+    Clear {
+        /// Peer IPv4 or IPv6 address.
+        #[arg(value_name = "ADDRESS")]
+        peer: String,
+        /// Which saved change to delete.
+        direction: DirectionArg,
+    },
+}
+
+/// Which default policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DirectionArg {
+    Import,
+    Export,
 }
 
 /// Policy default action.

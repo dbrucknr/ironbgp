@@ -3,7 +3,11 @@
 
 use std::{collections::HashSet, net::IpAddr};
 
-use crate::config::{Config, PeerConfig};
+use super::{
+    format::Contents,
+    policy::{Action, Direction, PerFamily, PolicyLedger},
+};
+use crate::config::{Config, ExportDefault, ImportDefault, PeerConfig};
 
 /// What a pathvectord restart does to a change made over the management API.
 ///
@@ -53,22 +57,92 @@ impl PeerPersistence {
     }
 }
 
-/// Adds the sidecar's peers to the configured ones and records which they are.
+/// What [`restore`] took from the sidecar, for the daemon to run with.
+#[derive(Debug, Default)]
+pub(crate) struct Restored {
+    /// The `peers` that came from the sidecar rather than the config file.
+    pub(crate) dynamic_peers: HashSet<IpAddr>,
+    /// Every peer's definition, and the stored policy changes.
+    pub(crate) policies: PolicyLedger,
+}
+
+/// What an operator should be told about a restore.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RestoreReport {
+    /// Saved peers the config file also names: their saved entries have no
+    /// effect while it does.
+    pub(crate) shadowed: Vec<IpAddr>,
+    /// Stored changes whose definition has changed since, with what is now in
+    /// force.
+    pub(crate) redefined: Vec<(IpAddr, Direction, PerFamily)>,
+    /// Stored changes for peers nothing defines. They are kept.
+    pub(crate) orphaned: Vec<(IpAddr, Direction)>,
+}
+
+/// Applies the sidecar to a configuration, before anything is started from it.
 ///
-/// A peer the config file names keeps the config file's settings. Returns
-/// those addresses: their sidecar entries have no effect while the config file
-/// names them.
-pub(crate) fn merge_dynamic_peers(cfg: &mut Config, saved: Vec<PeerConfig>) -> Vec<IpAddr> {
-    let mut shadowed = Vec::new();
-    for peer in saved {
+/// Saved peers are added; a peer the config file names keeps the config file's
+/// settings. Each peer with a stored policy change has its defaults set to what
+/// is in force, so that its policies are right from the start.
+pub(crate) fn restore(cfg: &mut Config, saved: Contents) -> RestoreReport {
+    let local_as = cfg.daemon.local_as;
+    let defaults = |peer: &PeerConfig| crate::daemon::policy_defaults(peer, local_as);
+    let mut report = RestoreReport::default();
+    let mut ledger = PolicyLedger::new(saved.policies);
+    for peer in &cfg.peers {
+        ledger.define_from_file(peer.address, defaults(peer));
+    }
+    for peer in saved.peers {
         if cfg.peers.iter().any(|p| p.address == peer.address) {
-            shadowed.push(peer.address);
+            report.shadowed.push(peer.address);
         } else {
-            cfg.dynamic_peer_addresses.insert(peer.address);
+            ledger.define_dynamic(peer.address, defaults(&peer));
+            cfg.restored.dynamic_peers.insert(peer.address);
             cfg.peers.push(peer);
         }
     }
-    shadowed
+
+    for stored in ledger.all_stored() {
+        let (address, direction) = stored.key();
+        let Some(definition) = ledger.definition(address) else {
+            report.orphaned.push((address, direction));
+            continue;
+        };
+        let base = definition.of(direction);
+        if stored.definition_changed(base) {
+            report
+                .redefined
+                .push((address, direction, stored.effective(base)));
+        }
+    }
+    for peer in &mut cfg.peers {
+        apply_stored(peer, &ledger);
+    }
+    cfg.restored.policies = ledger;
+    report
+}
+
+/// Writes the actions in force into `peer`'s defaults, for the directions that
+/// have a stored change.
+pub(crate) fn apply_stored(peer: &mut PeerConfig, ledger: &PolicyLedger) {
+    let in_force = |direction| {
+        ledger
+            .stored(peer.address, direction)
+            .and_then(|_| ledger.effective(peer.address, direction))
+    };
+    if let Some(import) = in_force(Direction::Import) {
+        peer.import_default = Some(ImportDefault::from(import.ipv4));
+        peer.import_default_v6 = Some(ImportDefault::from(import.ipv6));
+    }
+    if let Some(export) = in_force(Direction::Export) {
+        // One knob for both families; reject if either says so.
+        let action = if export.ipv4 == export.ipv6 {
+            export.ipv4
+        } else {
+            Action::Reject
+        };
+        peer.export_default = Some(ExportDefault::from(action));
+    }
 }
 
 #[cfg(test)]
@@ -76,6 +150,7 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
+    use crate::persistence::StoredPolicy;
 
     fn config(peers: &[&str]) -> Config {
         let mut text = String::from("[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n");
@@ -96,22 +171,71 @@ mod tests {
     #[test]
     fn the_config_file_wins_and_only_other_changes_are_durable() {
         let mut cfg = config(&["192.0.2.1"]);
-        let mut saved = config(&["192.0.2.1", "192.0.2.2"]).peers;
-        saved[0].remote_as = 64999;
+        let mut peers = config(&["192.0.2.1", "192.0.2.2"]).peers;
+        peers[0].remote_as = 64999;
 
-        let shadowed = merge_dynamic_peers(&mut cfg, saved);
+        let report = restore(
+            &mut cfg,
+            Contents {
+                peers,
+                policies: vec![],
+            },
+        );
 
-        assert_eq!(shadowed, [ip("192.0.2.1")]);
+        assert_eq!(report.shadowed, [ip("192.0.2.1")]);
         let merged: Vec<_> = cfg.peers.iter().map(|p| (p.address, p.remote_as)).collect();
         assert_eq!(merged, [(ip("192.0.2.1"), 65002), (ip("192.0.2.2"), 65002)]);
 
-        let scope = PeerPersistence::with_sidecar(&cfg.peers, &cfg.dynamic_peer_addresses);
+        let scope = PeerPersistence::with_sidecar(&cfg.peers, &cfg.restored.dynamic_peers);
         assert_eq!(
             scope.of_peer_change(ip("192.0.2.1")),
             Persistence::Ephemeral
         );
         assert_eq!(scope.of_peer_change(ip("192.0.2.2")), Persistence::Durable);
         assert_eq!(scope.of_peer_change(ip("192.0.2.3")), Persistence::Durable);
+    }
+
+    #[test]
+    fn stored_policies_are_in_the_peers_before_anything_starts() {
+        // eBGP peers: RFC 8212 makes both directions reject unless set.
+        let mut cfg = config(&["192.0.2.1", "192.0.2.2"]);
+        cfg.peers[1].export_default = Some(ExportDefault::Accept);
+        let reject = PerFamily::both(Action::Reject);
+        let policies = vec![
+            // Unchanged definition: the stored accept applies.
+            StoredPolicy::new(ip("192.0.2.1"), Direction::Import, Action::Accept, reject),
+            // Stored reject, file now says accept: reject wins.
+            StoredPolicy::new(ip("192.0.2.2"), Direction::Export, Action::Reject, reject),
+            // Nothing defines this one.
+            StoredPolicy::new(ip("192.0.2.9"), Direction::Export, Action::Reject, reject),
+        ];
+
+        let report = restore(
+            &mut cfg,
+            Contents {
+                peers: vec![],
+                policies,
+            },
+        );
+
+        assert!(matches!(
+            cfg.peers[0].import_default,
+            Some(ImportDefault::Accept)
+        ));
+        assert!(matches!(
+            cfg.peers[0].import_default_v6,
+            Some(ImportDefault::Accept)
+        ));
+        assert!(cfg.peers[0].export_default.is_none());
+        assert!(matches!(
+            cfg.peers[1].export_default,
+            Some(ExportDefault::Reject)
+        ));
+        assert_eq!(
+            report.redefined,
+            [(ip("192.0.2.2"), Direction::Export, reject)]
+        );
+        assert_eq!(report.orphaned, [(ip("192.0.2.9"), Direction::Export)]);
     }
 
     #[test]

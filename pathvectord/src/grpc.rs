@@ -29,7 +29,11 @@ use tokio::sync::mpsc;
 use pathvector_session::{message::RouteRefreshMessage, transport::SessionCommand};
 use pathvector_types::AfiSafi;
 
-use crate::{DaemonState, RibSnapshot, daemon::DaemonCommand, persistence::Persistence};
+use crate::{
+    DaemonState, RibSnapshot,
+    daemon::{DaemonCommand, PolicyChange, PolicyChangeError, change_policy},
+    persistence::{Action, Direction, Persistence},
+};
 
 // ── Generated protobuf/gRPC code ─────────────────────────────────────────────
 //
@@ -44,17 +48,18 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::proto;
 
 use proto::{
-    AddPeerRequest, AddPeerResponse, Aggregator, AsSegment, GetBestRouteRequest, GetPeerRequest,
-    GetRpkiStatusRequest, GetRpkiStatusResponse, LargeCommunity, ListCandidatesRequest,
-    ListOriginatedRoutesRequest, ListOriginatedRoutesResponse, ListPeersRequest, ListPeersResponse,
-    ListRoutesRequest, ListRoutesResponse, OriginateRouteRequest, OriginateRouteResponse,
-    OriginateRoutesRequest, OriginateRoutesResponse, PeerEvent, PeerEventType, PeerState,
-    PolicyAction, RemovePeerRequest, RemovePeerResponse, Route, RouteEvent, RouteEventType,
-    RouteResponse, SetExportDefaultRequest, SetExportDefaultResponse, SetImportDefaultRequest,
-    SetImportDefaultResponse, SoftResetRequest, SoftResetResponse, ValidateRoaRequest,
-    ValidateRoaResponse, WatchPeersRequest, WatchRoutesRequest, WithdrawOriginatedRouteRequest,
-    WithdrawOriginatedRouteResponse, WithdrawOriginatedRoutesRequest,
-    WithdrawOriginatedRoutesResponse,
+    AddPeerRequest, AddPeerResponse, Aggregator, AsSegment, ClearStoredPolicyRequest,
+    ClearStoredPolicyResponse, GetBestRouteRequest, GetPeerRequest, GetRpkiStatusRequest,
+    GetRpkiStatusResponse, LargeCommunity, ListCandidatesRequest, ListOriginatedRoutesRequest,
+    ListOriginatedRoutesResponse, ListPeersRequest, ListPeersResponse, ListRoutesRequest,
+    ListRoutesResponse, ListStoredPoliciesRequest, ListStoredPoliciesResponse,
+    OriginateRouteRequest, OriginateRouteResponse, OriginateRoutesRequest, OriginateRoutesResponse,
+    PeerEvent, PeerEventType, PeerState, PolicyAction, RemovePeerRequest, RemovePeerResponse,
+    Route, RouteEvent, RouteEventType, RouteResponse, SetExportDefaultRequest,
+    SetExportDefaultResponse, SetImportDefaultRequest, SetImportDefaultResponse, SoftResetRequest,
+    SoftResetResponse, ValidateRoaRequest, ValidateRoaResponse, WatchPeersRequest,
+    WatchRoutesRequest, WithdrawOriginatedRouteRequest, WithdrawOriginatedRouteResponse,
+    WithdrawOriginatedRoutesRequest, WithdrawOriginatedRoutesResponse,
     origination_service_server::{OriginationService, OriginationServiceServer},
     peer_service_server::{PeerService, PeerServiceServer},
     policy_service_server::{PolicyService, PolicyServiceServer},
@@ -929,6 +934,48 @@ fn parse_policy_action(action: i32) -> Result<DefaultAction, Status> {
     }
 }
 
+fn parse_policy_direction(direction: i32) -> Result<Direction, Status> {
+    match proto::PolicyDirection::try_from(direction) {
+        Ok(proto::PolicyDirection::Import) => Ok(Direction::Import),
+        Ok(proto::PolicyDirection::Export) => Ok(Direction::Export),
+        _ => Err(Status::invalid_argument(
+            "direction must be POLICY_DIRECTION_IMPORT or POLICY_DIRECTION_EXPORT",
+        )),
+    }
+}
+
+fn proto_policy_action(action: Action) -> i32 {
+    match action {
+        Action::Accept => PolicyAction::Accept as i32,
+        Action::Reject => PolicyAction::Reject as i32,
+    }
+}
+
+impl PolicyServiceImpl {
+    async fn change(
+        &self,
+        peer_address: &str,
+        direction: Direction,
+        change: PolicyChange,
+    ) -> Result<i32, Status> {
+        let peer = parse_peer_address(peer_address)?;
+        change_policy(&self.state, peer, direction, change)
+            .await
+            .map(proto_persistence)
+            .map_err(|e| match e {
+                PolicyChangeError::UnknownPeer => {
+                    Status::not_found(format!("peer {peer} is not configured"))
+                }
+                PolicyChangeError::NothingStored => Status::not_found(format!(
+                    "no {direction} policy change is stored for peer {peer}"
+                )),
+                PolicyChangeError::NotSaved(e) => Status::internal(format!(
+                    "the change was not saved, so it was not applied: {e}"
+                )),
+            })
+    }
+}
+
 #[tonic::async_trait]
 impl PolicyService for PolicyServiceImpl {
     async fn set_import_default(
@@ -936,20 +983,16 @@ impl PolicyService for PolicyServiceImpl {
         request: Request<SetImportDefaultRequest>,
     ) -> Result<Response<SetImportDefaultResponse>, Status> {
         let req = request.into_inner();
-        let peer_ip = parse_peer_address(&req.peer_address)?;
-        let action = parse_policy_action(req.action)?;
-
-        let mut s = crate::lock_timing::write_timed(&self.state, "grpc_set_import_default").await;
-        if !s.import_policies.contains_key(&peer_ip) {
-            return Err(Status::not_found(format!(
-                "peer {peer_ip} is not configured"
-            )));
-        }
-
-        s.set_import_default(peer_ip, action);
-        Ok(Response::new(SetImportDefaultResponse {
-            persistence: proto_persistence(Persistence::Ephemeral),
-        }))
+        parse_peer_address(&req.peer_address)?;
+        let action = parse_policy_action(req.action)?.into();
+        let persistence = self
+            .change(
+                &req.peer_address,
+                Direction::Import,
+                PolicyChange::Set(action),
+            )
+            .await?;
+        Ok(Response::new(SetImportDefaultResponse { persistence }))
     }
 
     async fn set_export_default(
@@ -957,25 +1000,58 @@ impl PolicyService for PolicyServiceImpl {
         request: Request<SetExportDefaultRequest>,
     ) -> Result<Response<SetExportDefaultResponse>, Status> {
         let req = request.into_inner();
-        let peer_ip = parse_peer_address(&req.peer_address)?;
-        let action = parse_policy_action(req.action)?;
+        parse_peer_address(&req.peer_address)?;
+        let action = parse_policy_action(req.action)?.into();
+        let persistence = self
+            .change(
+                &req.peer_address,
+                Direction::Export,
+                PolicyChange::Set(action),
+            )
+            .await?;
+        Ok(Response::new(SetExportDefaultResponse { persistence }))
+    }
 
-        let mut s = crate::lock_timing::write_timed(&self.state, "grpc_set_export_default").await;
-        if !s.export_policies.contains_key(&peer_ip) {
-            return Err(Status::not_found(format!(
-                "peer {peer_ip} is not configured"
-            )));
-        }
+    async fn list_stored_policies(
+        &self,
+        _request: Request<ListStoredPoliciesRequest>,
+    ) -> Result<Response<ListStoredPoliciesResponse>, Status> {
+        let unspecified = PolicyAction::Unspecified as i32;
+        let policies = self
+            .state
+            .read()
+            .await
+            .stored_policies()
+            .into_iter()
+            .map(|view| proto::StoredPolicy {
+                peer_address: view.stored.address.to_string(),
+                direction: match view.stored.direction {
+                    Direction::Import => proto::PolicyDirection::Import as i32,
+                    Direction::Export => proto::PolicyDirection::Export as i32,
+                },
+                action: proto_policy_action(view.stored.action),
+                effective_ipv4: view
+                    .in_force
+                    .map_or(unspecified, |f| proto_policy_action(f.ipv4)),
+                effective_ipv6: view
+                    .in_force
+                    .map_or(unspecified, |f| proto_policy_action(f.ipv6)),
+                definition_changed: view.definition_changed,
+            })
+            .collect();
+        Ok(Response::new(ListStoredPoliciesResponse { policies }))
+    }
 
-        tracing::info!(
-            peer = %peer_ip,
-            ?action,
-            "SetExportDefault: replacing export policy and re-evaluating Loc-RIB for peer"
-        );
-        s.set_export_default(peer_ip, action);
-        Ok(Response::new(SetExportDefaultResponse {
-            persistence: proto_persistence(Persistence::Ephemeral),
-        }))
+    async fn clear_stored_policy(
+        &self,
+        request: Request<ClearStoredPolicyRequest>,
+    ) -> Result<Response<ClearStoredPolicyResponse>, Status> {
+        let req = request.into_inner();
+        let direction = parse_policy_direction(req.direction)?;
+        let persistence = self
+            .change(&req.peer_address, direction, PolicyChange::Clear)
+            .await?;
+        Ok(Response::new(ClearStoredPolicyResponse { persistence }))
     }
 }
 

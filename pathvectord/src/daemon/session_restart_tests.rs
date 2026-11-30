@@ -266,7 +266,7 @@ impl Daemon {
             },
             peers: vec![peer_cfg.clone()],
             sidecar_path: None,
-            dynamic_peer_addresses: Default::default(),
+            restored: Default::default(),
         };
         let spawn = move |mut session: SessionConfig| -> SpawnedSessionHandle {
             session.connect_retry_time = connect_retry;

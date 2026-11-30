@@ -839,6 +839,13 @@ pub(super) async fn run_command_processor<H, F, P>(
                     s.established_peers.history(peer.address)
                 };
 
+                // Held until the peer is registered and saved, so a policy
+                // change sees both or neither.
+                let mut writer = match &peer_store {
+                    Some(store) => Some(store.writer().await),
+                    None => None,
+                };
+
                 let confed_member = effective_confederation_member(&peer, cfg.confederation_id);
                 let peer_type = config_peer_type(cfg.local_as, peer.remote_as, confed_member);
                 let public_as = effective_session_as(cfg.local_as, cfg.confederation_id, peer_type);
@@ -886,7 +893,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                     .insert(peer.address, handle.incoming_sender());
 
                 // Register all per-peer RIB / policy state.
-                state.write().await.add_peer(&peer, update_sender);
+                state.write().await.add_defined_peer(&peer, update_sender);
                 // Pre-register metrics gauges before the session-event forwarding
                 // task (spawned below) can possibly deliver an Established event —
                 // see metrics.rs's `register_peer` doc comment for why this matters.
@@ -895,8 +902,8 @@ pub(super) async fn run_command_processor<H, F, P>(
                 // Forward session events to the main event channel.
                 tokio::spawn(forward_events(handle, peer.address, event_tx.clone()));
 
-                if let Some(store) = &peer_store {
-                    report_unsaved_change(peer.address, store.upsert(peer.clone()).await);
+                if let Some(writer) = &mut writer {
+                    report_unsaved_change(peer.address, writer.upsert(peer.clone()).await);
                 }
                 tracing::info!(peer = %peer.address, remote_as = peer.remote_as, "AddPeer: session started");
             }
@@ -967,7 +974,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                 // stop_senders entry is cleaned up when the event loop completes
                 // the removal.
                 if let Some(store) = &peer_store {
-                    report_unsaved_change(peer_ip, store.remove(peer_ip).await);
+                    forget_removed_peer(&state, store, peer_ip).await;
                 }
                 tracing::info!(peer = %peer_ip, "RemovePeer: session teardown initiated");
             }

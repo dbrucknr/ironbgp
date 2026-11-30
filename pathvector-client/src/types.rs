@@ -247,6 +247,34 @@ pub struct OriginatedRoutes {
     pub routes: Vec<Route>,
 }
 
+// ── Stored policy changes ─────────────────────────────────────────────────────
+
+/// Which default policy a stored change is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum PolicyDirection {
+    Import,
+    Export,
+}
+
+/// A policy change the daemon saved. It overrides the peer's definition (the
+/// config file's entry, or what `add_peer` gave) across restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct StoredPolicy {
+    pub peer: IpAddr,
+    pub direction: PolicyDirection,
+    /// What was set, for both address families.
+    pub accept: bool,
+    /// What is in force for IPv4. `None` when nothing defines the peer.
+    pub in_force_ipv4: Option<bool>,
+    /// What is in force for IPv6. `None` when nothing defines the peer.
+    pub in_force_ipv6: Option<bool>,
+    /// The definition has changed since the change was stored, so where the
+    /// two disagree reject wins.
+    pub definition_changed: bool,
+}
+
 // ── Dynamic peer management ───────────────────────────────────────────────────
 
 /// Parameters for adding a new BGP peer at runtime.

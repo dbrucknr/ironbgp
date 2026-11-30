@@ -14,7 +14,10 @@ use pathvector_rpki::{RoaValidity, RtrHandle};
 use pathvector_types::{Asn, IpAddress, PeerType, Role};
 
 use super::blackhole::PeerBlackhole;
-use crate::config;
+use crate::{
+    config,
+    persistence::{PerFamily, PolicyDefaults},
+};
 
 /// Resolves the effective import default action for a peer (RFC 8212).
 ///
@@ -44,6 +47,22 @@ pub(super) fn resolve_export_default(
         Some(d) => DefaultAction::from(d),
         None if is_ebgp => DefaultAction::Reject,
         None => DefaultAction::Accept,
+    }
+}
+
+/// The default actions `peer`'s definition gives it, with RFC 8212's rule for
+/// an unset value: what [`import_policy_pair`] and [`base_export_policy`] build
+/// their policies from.
+pub(crate) fn policy_defaults(peer: &config::PeerConfig, local_as: u32) -> PolicyDefaults {
+    let is_ebgp = peer.remote_as != local_as;
+    let import = |default| resolve_import_default(default, is_ebgp).into();
+    PolicyDefaults {
+        import: PerFamily {
+            ipv4: import(peer.import_default),
+            // As `import_policy_pair`: unset follows IPv4's setting.
+            ipv6: import(peer.import_default_v6.or(peer.import_default)),
+        },
+        export: PerFamily::both(resolve_export_default(peer.export_default, is_ebgp).into()),
     }
 }
 

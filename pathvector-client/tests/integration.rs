@@ -328,6 +328,20 @@ impl PolicyService for MockPolicy {
     ) -> Result<Response<SetExportDefaultResponse>, Status> {
         Ok(Response::new(SetExportDefaultResponse::default()))
     }
+
+    async fn list_stored_policies(
+        &self,
+        _req: Request<proto::ListStoredPoliciesRequest>,
+    ) -> Result<Response<proto::ListStoredPoliciesResponse>, Status> {
+        Ok(Response::new(proto::ListStoredPoliciesResponse::default()))
+    }
+
+    async fn clear_stored_policy(
+        &self,
+        _req: Request<proto::ClearStoredPolicyRequest>,
+    ) -> Result<Response<proto::ClearStoredPolicyResponse>, Status> {
+        Ok(Response::new(proto::ClearStoredPolicyResponse::default()))
+    }
 }
 
 struct MockOrigination;

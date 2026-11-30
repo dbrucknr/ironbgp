@@ -7,6 +7,7 @@ use std::{
     fs, io,
     io::Write as _,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// The permission bits of a file, shown in the octal form `chmod` takes.
@@ -40,7 +41,7 @@ pub struct Restricted {
 
 /// The filesystem steps that make a write durable, as a port so that tests can
 /// observe their order and make them fail.
-trait Disk {
+pub(crate) trait Disk: Send + Sync {
     /// Flushes a file's contents to stable storage.
     fn sync_file(&self, file: &fs::File) -> io::Result<()>;
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
@@ -48,7 +49,7 @@ trait Disk {
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
 }
 
-struct OsDisk;
+pub(crate) struct OsDisk;
 
 impl Disk for OsDisk {
     fn sync_file(&self, file: &fs::File) -> io::Result<()> {
@@ -80,16 +81,23 @@ fn parent_dir(path: &Path) -> &Path {
 }
 
 /// A file at a fixed path that other users must not be able to read.
-#[derive(Clone, Debug)]
-pub struct OwnerOnlyFile(PathBuf);
+#[derive(Clone)]
+pub struct OwnerOnlyFile {
+    path: PathBuf,
+    disk: Arc<dyn Disk>,
+}
 
 impl OwnerOnlyFile {
     pub fn new(path: PathBuf) -> Self {
-        Self(path)
+        Self::on(path, Arc::new(OsDisk))
+    }
+
+    pub(crate) fn on(path: PathBuf, disk: Arc<dyn Disk>) -> Self {
+        Self { path, disk }
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 
     /// Atomically and durably replaces the file with `contents`: they are
@@ -105,43 +113,43 @@ impl OwnerOnlyFile {
     /// directory flush fails, the new contents are in place but may not
     /// survive a power loss.
     pub fn replace(&self, contents: &[u8]) -> io::Result<()> {
-        self.replace_on(&OsDisk, contents)
+        self.replace_on(&*self.disk, contents)
     }
 
-    fn replace_on(&self, disk: &impl Disk, contents: &[u8]) -> io::Result<()> {
-        let tmp = self.0.with_extension("tmp");
+    fn replace_on(&self, disk: &dyn Disk, contents: &[u8]) -> io::Result<()> {
+        let tmp = self.path.with_extension("tmp");
         // A `.tmp` left by an interrupted write keeps its own mode and owner
         // if it is reused, and may be a symlink. Always start from a new file.
         match fs::remove_file(&tmp) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        let renamed = write_new(disk, &tmp, contents).and_then(|()| disk.rename(&tmp, &self.0));
+        let renamed = write_new(disk, &tmp, contents).and_then(|()| disk.rename(&tmp, &self.path));
         if renamed.is_err() {
             // It holds secrets and is of no use. The first error is the one
             // to report.
             let _ = fs::remove_file(&tmp);
         }
         renamed?;
-        disk.sync_dir(parent_dir(&self.0))
+        disk.sync_dir(parent_dir(&self.path))
     }
 
     /// Durably writes `contents` to the file, which must not exist, with mode
     /// 0600. Nothing existing is overwritten.
     pub fn create(&self, contents: &[u8]) -> io::Result<()> {
         // Checked first, so that a failure below only ever removes our file.
-        if fs::symlink_metadata(&self.0).is_ok() {
+        if fs::symlink_metadata(&self.path).is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "the file already exists",
             ));
         }
-        write_new(&OsDisk, &self.0, contents).inspect_err(|e| {
+        write_new(&*self.disk, &self.path, contents).inspect_err(|e| {
             if e.kind() != io::ErrorKind::AlreadyExists {
-                let _ = fs::remove_file(&self.0);
+                let _ = fs::remove_file(&self.path);
             }
         })?;
-        OsDisk.sync_dir(parent_dir(&self.0))
+        self.disk.sync_dir(parent_dir(&self.path))
     }
 
     /// Removes group and other access from the file as it is now, leaving its
@@ -154,7 +162,7 @@ impl OwnerOnlyFile {
     pub fn restrict(&self) -> io::Result<Option<Restricted>> {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let metadata = match fs::metadata(&self.0) {
+        let metadata = match fs::metadata(&self.path) {
             Ok(metadata) => metadata,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -169,7 +177,7 @@ impl OwnerOnlyFile {
         if from == to {
             return Ok(None);
         }
-        fs::set_permissions(&self.0, fs::Permissions::from_mode(to.0))?;
+        fs::set_permissions(&self.path, fs::Permissions::from_mode(to.0))?;
         Ok(Some(Restricted { from, to }))
     }
 
@@ -181,7 +189,7 @@ impl OwnerOnlyFile {
 }
 
 /// Creates `path` owner-only, writes `contents` and flushes them.
-fn write_new(disk: &impl Disk, path: &Path, contents: &[u8]) -> io::Result<()> {
+fn write_new(disk: &dyn Disk, path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut file = create_owner_only(path)?;
     file.write_all(contents)?;
     disk.sync_file(&file)
@@ -260,7 +268,7 @@ mod tests {
     struct Recording<'a> {
         target: &'a Path,
         fail: Option<&'static str>,
-        steps: std::cell::RefCell<Vec<(&'static str, String, bool)>>,
+        steps: std::sync::Mutex<Vec<(&'static str, String, bool)>>,
     }
 
     impl<'a> Recording<'a> {
@@ -268,12 +276,12 @@ mod tests {
             Self {
                 target,
                 fail,
-                steps: std::cell::RefCell::default(),
+                steps: std::sync::Mutex::default(),
             }
         }
 
         fn step(&self, name: &'static str) -> io::Result<()> {
-            self.steps.borrow_mut().push((
+            self.steps.lock().unwrap().push((
                 name,
                 fs::read_to_string(self.target).unwrap(),
                 self.target.with_extension("tmp").exists(),
@@ -320,7 +328,7 @@ mod tests {
         file.replace_on(&disk, b"new").unwrap();
 
         assert_eq!(
-            disk.steps.into_inner(),
+            disk.steps.into_inner().unwrap(),
             [
                 ("sync_file", "old".to_owned(), true),
                 ("rename", "old".to_owned(), true),

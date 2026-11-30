@@ -103,9 +103,12 @@ enum Persistence {
   PERSISTENCE_UNSPECIFIED = 0;
   /// Lost when pathvectord restarts. The caller must make the change again.
   PERSISTENCE_EPHEMERAL = 1;
-  /// Saved in the dynamic-peer sidecar and applied again at startup. The
-  /// response is sent before the sidecar is written, and a write that fails is
-  /// only logged and counted (pathvectord_sidecar_write_failures_total).
+  /// Saved in the sidecar and applied again at startup.
+  ///
+  /// For a policy change the response is sent after the sidecar is written, so
+  /// this confirms it. For AddPeer and RemovePeer it is not a confirmation:
+  /// the response is sent before the sidecar is written, and a write that fails
+  /// is only logged and counted (pathvectord_sidecar_write_failures_total).
   PERSISTENCE_DURABLE = 2;
   /// The RPC changes no state, so there is nothing to keep.
   PERSISTENCE_NONE = 3;
@@ -414,9 +417,13 @@ service PolicyService {
   /// Any routes that change accepted/rejected status are reflected in Loc-RIB,
   /// and the resulting best-path changes are propagated to all established peers.
   ///
+  /// The change is saved before the call succeeds and survives restarts. If it
+  /// cannot be saved the call fails and the policy is unchanged.
+  ///
   /// Status codes:
   ///   INVALID_ARGUMENT — address is not a valid IP address
   ///   NOT_FOUND        — address is not a configured peer
+  ///   INTERNAL         — the change could not be saved, and was not applied
   rpc SetImportDefault(SetImportDefaultRequest) returns (SetImportDefaultResponse);
 
   /// Replaces the export-policy default action for a single eBGP peer and
@@ -425,10 +432,24 @@ service PolicyService {
   /// WITHDRAWs for newly-rejected ones.  Has no effect if the peer is not
   /// currently established (changes apply on the next session).
   ///
+  /// Saved like SetImportDefault.
+  ///
   /// Status codes:
   ///   INVALID_ARGUMENT — address is not a valid IP address
   ///   NOT_FOUND        — address is not a configured peer
+  ///   INTERNAL         — the change could not be saved, and was not applied
   rpc SetExportDefault(SetExportDefaultRequest) returns (SetExportDefaultResponse);
+
+  /// Returns every stored policy change.
+  rpc ListStoredPolicies(ListStoredPoliciesRequest) returns (ListStoredPoliciesResponse);
+
+  /// Deletes a stored policy change and returns the peer to its definition.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — bad address or direction
+  ///   NOT_FOUND        — nothing is stored for that peer and direction
+  ///   INTERNAL         — the deletion could not be saved, and was not applied
+  rpc ClearStoredPolicy(ClearStoredPolicyRequest) returns (ClearStoredPolicyResponse);
 }
 
 message SetImportDefaultRequest {
@@ -439,7 +460,7 @@ message SetImportDefaultRequest {
 }
 
 message SetImportDefaultResponse {
-  /// Always EPHEMERAL.
+  /// DURABLE: the change is saved and in force.
   Persistence persistence = 1;
 }
 
@@ -451,7 +472,45 @@ message SetExportDefaultRequest {
 }
 
 message SetExportDefaultResponse {
-  /// Always EPHEMERAL.
+  /// DURABLE: the change is saved and in force.
+  Persistence persistence = 1;
+}
+
+enum PolicyDirection {
+  POLICY_DIRECTION_UNSPECIFIED = 0;
+  POLICY_DIRECTION_IMPORT      = 1;
+  POLICY_DIRECTION_EXPORT      = 2;
+}
+
+/// A policy change that is saved and overrides the peer's definition: the
+/// config file's entry, or what AddPeer gave a peer the file does not name.
+message StoredPolicy {
+  string peer_address = 1;
+  PolicyDirection direction = 2;
+  /// The action that was set, for both address families.
+  PolicyAction action = 3;
+  /// What is in force per family. It differs from `action` only when the
+  /// definition has changed since the change was stored and one of the two
+  /// says reject. UNSPECIFIED when nothing defines the peer.
+  PolicyAction effective_ipv4 = 4;
+  PolicyAction effective_ipv6 = 5;
+  /// The definition says something else than when the change was stored.
+  bool definition_changed = 6;
+}
+
+message ListStoredPoliciesRequest {}
+
+message ListStoredPoliciesResponse {
+  repeated StoredPolicy policies = 1;
+}
+
+message ClearStoredPolicyRequest {
+  string peer_address = 1;
+  PolicyDirection direction = 2;
+}
+
+message ClearStoredPolicyResponse {
+  /// DURABLE: the stored change is deleted and the definition is in force.
   Persistence persistence = 1;
 }
 

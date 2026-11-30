@@ -161,7 +161,7 @@ fn config_with(static_peers: Vec<config::PeerConfig>) -> config::Config {
         },
         peers: static_peers,
         sidecar_path: None,
-        dynamic_peer_addresses: Default::default(),
+        restored: Default::default(),
     }
 }
 

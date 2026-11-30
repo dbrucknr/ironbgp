@@ -1,7 +1,11 @@
 use std::net::Ipv4Addr;
 
 use super::*;
-use crate::config::{ExportDefault, ImportDefault, PeerRole, StaleRouteTime};
+use crate::{
+    config::{ExportDefault, ImportDefault, PeerRole, StaleRouteTime},
+    owner_only_file::{Disk, OsDisk},
+    persistence::{Action, PerFamily},
+};
 
 fn peer(octet: u8, remote_as: u32) -> PeerConfig {
     PeerConfig {
@@ -183,14 +187,14 @@ async fn the_next_write_migrates_an_unversioned_sidecar() {
     std::fs::write(&path, old).unwrap();
     let store = DynamicPeerStore::new(path.clone());
 
-    assert_eq!(store.load().unwrap().len(), 1);
+    assert_eq!(store.load().unwrap().peers.len(), 1);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
 
     store.upsert(peer(2, 65002)).await.unwrap();
 
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.starts_with("version = 1\n"), "{text}");
-    assert_eq!(store.load().unwrap().len(), 2);
+    assert_eq!(store.load().unwrap().peers.len(), 2);
 }
 
 /// A write cut off before its rename leaves a partial `.tmp`. The sidecar
@@ -204,12 +208,12 @@ async fn an_interrupted_write_keeps_the_previous_peers() {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, "version = 1\n\n[[peers]]\naddress = \"10.0.").unwrap();
 
-    let loaded = store.load().unwrap();
+    let loaded = store.load().unwrap().peers;
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].remote_as, 65001);
 
     store.upsert(peer(2, 65002)).await.unwrap();
-    assert_eq!(store.load().unwrap().len(), 2);
+    assert_eq!(store.load().unwrap().peers.len(), 2);
     assert!(!tmp.exists());
 }
 
@@ -225,7 +229,7 @@ async fn a_failed_write_is_an_error() {
 
     let error = store.upsert(peer(2, 65002)).await.unwrap_err();
     assert!(matches!(error, StoreError::Write(_)), "{error}");
-    assert_eq!(store.load().unwrap().len(), 1);
+    assert_eq!(store.load().unwrap().peers.len(), 1);
 }
 
 #[test]
@@ -246,7 +250,7 @@ fn the_sidecar_is_beside_the_config_file() {
 async fn load_returns_empty_when_file_absent() {
     let dir = tempfile::tempdir().unwrap();
     let store = DynamicPeerStore::new(dir.path().join("dynamic_peers.toml"));
-    assert!(store.load().unwrap().is_empty());
+    assert!(store.load().unwrap().peers.is_empty());
 }
 
 #[tokio::test]
@@ -256,7 +260,7 @@ async fn upsert_persists_peer() {
 
     store.upsert(peer(1, 65001)).await.unwrap();
 
-    let loaded = store.load().unwrap();
+    let loaded = store.load().unwrap().peers;
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].address, Ipv4Addr::new(10, 0, 0, 1));
     assert_eq!(loaded[0].remote_as, 65001);
@@ -270,7 +274,7 @@ async fn upsert_is_idempotent_by_address() {
     store.upsert(peer(1, 65001)).await.unwrap();
     store.upsert(peer(1, 65002)).await.unwrap(); // same address, different AS
 
-    let loaded = store.load().unwrap();
+    let loaded = store.load().unwrap().peers;
     assert_eq!(loaded.len(), 1, "upsert must replace, not append");
     assert_eq!(loaded[0].remote_as, 65002, "latest value must win");
 }
@@ -287,7 +291,7 @@ async fn remove_deletes_peer() {
         .await
         .unwrap();
 
-    let loaded = store.load().unwrap();
+    let loaded = store.load().unwrap().peers;
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].address, Ipv4Addr::new(10, 0, 0, 2));
 }
@@ -303,7 +307,7 @@ async fn remove_unknown_address_is_noop() {
         .await
         .unwrap(); // not in sidecar
 
-    assert_eq!(store.load().unwrap().len(), 1);
+    assert_eq!(store.load().unwrap().peers.len(), 1);
 }
 
 #[tokio::test]
@@ -336,7 +340,7 @@ async fn sidecar_round_trips_all_fields() {
     };
     store.upsert(full_peer.clone()).await.unwrap();
 
-    let loaded = store.load().unwrap();
+    let loaded = store.load().unwrap().peers;
     let got = &loaded[0];
     assert_eq!(got.port, 1179);
     assert!(matches!(got.import_default, Some(ImportDefault::Accept)));
@@ -445,7 +449,7 @@ async fn stale_tmp_with_looser_mode_does_not_loosen_sidecar() {
 
     assert_eq!(mode_of(&path), 0o600);
     assert!(!tmp.exists());
-    assert_eq!(store.load().unwrap().len(), 1);
+    assert_eq!(store.load().unwrap().peers.len(), 1);
 }
 
 /// A symlink at the `.tmp` path must be replaced, not written through.
@@ -503,7 +507,7 @@ fn load_removes_group_and_other_access() {
         std::fs::write(&path, text).unwrap();
         set_mode(&path, before);
 
-        let peers = DynamicPeerStore::new(path.clone()).load().unwrap();
+        let peers = DynamicPeerStore::new(path.clone()).load().unwrap().peers;
 
         assert_eq!(peers.len(), 1);
         assert_eq!(mode_of(&path), after, "loading a {before:o} sidecar");
@@ -572,4 +576,145 @@ fn load_logs_the_mode_change_without_passwords() {
         let (_, logs) = capture_logs(|| DynamicPeerStore::new(path).load().unwrap());
         assert!(logs.is_empty(), "nothing to report the second time: {logs}");
     });
+}
+
+// ── Stored policy changes ───────────────────────────────────────────────
+
+fn stored(octet: u8, direction: Direction) -> StoredPolicy {
+    StoredPolicy::new(
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, octet)),
+        direction,
+        Action::Reject,
+        PerFamily::both(Action::Accept),
+    )
+}
+
+fn saved_policies(store: &DynamicPeerStore) -> Vec<StoredPolicy> {
+    store.load().unwrap().policies
+}
+
+#[tokio::test]
+async fn a_policy_change_is_stored_replaced_and_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DynamicPeerStore::new(dir.path().join("dynamic_peers.toml"));
+    let mut writer = store.writer().await;
+
+    writer
+        .store_policy(stored(1, Direction::Export))
+        .await
+        .unwrap();
+    writer
+        .store_policy(stored(1, Direction::Import))
+        .await
+        .unwrap();
+    writer
+        .store_policy(stored(1, Direction::Export))
+        .await
+        .unwrap();
+    assert_eq!(
+        saved_policies(&store),
+        [stored(1, Direction::Import), stored(1, Direction::Export)]
+    );
+
+    writer
+        .clear_policy(stored(1, Direction::Import).address, Direction::Import)
+        .await
+        .unwrap();
+    assert_eq!(saved_policies(&store), [stored(1, Direction::Export)]);
+}
+
+/// A removed dynamic peer takes its stored policy with it, in one write; a
+/// peer the config file names keeps it.
+#[tokio::test]
+async fn removing_a_peer_takes_its_policy_only_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DynamicPeerStore::new(dir.path().join("dynamic_peers.toml"));
+    let mut writer = store.writer().await;
+    for octet in [1, 2] {
+        writer.upsert(peer(octet, 65000)).await.unwrap();
+        writer
+            .store_policy(stored(octet, Direction::Export))
+            .await
+            .unwrap();
+    }
+    let address = |octet| stored(octet, Direction::Export).address;
+
+    writer
+        .remove(address(1), Removal::PeerAndPolicies)
+        .await
+        .unwrap();
+    writer.remove(address(2), Removal::PeerOnly).await.unwrap();
+
+    let contents = store.load().unwrap();
+    assert!(contents.peers.is_empty());
+    assert_eq!(contents.policies, [stored(2, Direction::Export)]);
+}
+
+/// Fails the named step, as a full or failing disk would.
+struct FailingDisk(&'static str);
+
+impl Disk for FailingDisk {
+    fn sync_file(&self, file: &std::fs::File) -> io::Result<()> {
+        if self.0 == "sync_file" {
+            return Err(io::Error::other(self.0));
+        }
+        OsDisk.sync_file(file)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        OsDisk.rename(from, to)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        if self.0 == "sync_dir" {
+            return Err(io::Error::other(self.0));
+        }
+        OsDisk.sync_dir(dir)
+    }
+}
+
+/// A write reported as failed must not be applied by the next start, also when
+/// the failure comes after the rename.
+#[tokio::test]
+async fn a_failed_write_leaves_what_was_saved() {
+    for step in ["sync_file", "sync_dir"] {
+        for existing in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dynamic_peers.toml");
+            if existing {
+                DynamicPeerStore::new(path.clone())
+                    .upsert(peer(1, 65001))
+                    .await
+                    .unwrap();
+            }
+            let before = std::fs::read(&path).ok();
+            let failing = DynamicPeerStore::on(OwnerOnlyFile::on(
+                path.clone(),
+                std::sync::Arc::new(FailingDisk(step)),
+            ));
+
+            let result = failing
+                .writer()
+                .await
+                .store_policy(stored(1, Direction::Export))
+                .await;
+
+            assert!(matches!(result, Err(StoreError::Write(_))), "{step}");
+            assert_eq!(std::fs::read(&path).ok(), before, "{step}, {existing}");
+        }
+    }
+}
+
+/// Clones are one store: two writers cannot hold it at once.
+#[tokio::test]
+async fn there_is_one_writer_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DynamicPeerStore::new(dir.path().join("dynamic_peers.toml"));
+    let other = store.clone();
+
+    let held = store.writer().await;
+    let waiting = tokio::time::timeout(std::time::Duration::from_millis(50), other.writer()).await;
+    assert!(waiting.is_err());
+    drop(held);
+    other.writer().await;
 }

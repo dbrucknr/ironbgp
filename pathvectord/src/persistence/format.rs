@@ -9,6 +9,13 @@
 //! address = "192.0.2.1"
 //! port = 179
 //! remote_as = 65001
+//!
+//! [[policy]]          # only when there are stored policy changes
+//! address = "192.0.2.1"
+//! direction = "export"
+//! action = "reject"
+//! base_ipv4 = "accept"
+//! base_ipv6 = "accept"
 //! ```
 //!
 //! The format written before it had no `version` key. It is still read, and
@@ -25,6 +32,7 @@ use std::{collections::HashSet, fmt, net::IpAddr};
 
 use serde::Serialize;
 
+use super::policy::StoredPolicy;
 use crate::config::{PeerConfig, describe_toml_error};
 
 /// The version [`encode`] writes.
@@ -73,7 +81,16 @@ impl fmt::Display for FormatVersion {
 /// A sidecar's contents.
 pub(crate) struct Sidecar {
     pub(crate) version: FormatVersion,
+    pub(crate) contents: Contents,
+}
+
+/// What a sidecar holds, whatever format it was read in.
+#[derive(Default, Clone)]
+pub(crate) struct Contents {
+    /// The dynamic peers.
     pub(crate) peers: Vec<PeerConfig>,
+    /// Policy changes, for dynamic peers and config-file peers alike.
+    pub(crate) policies: Vec<StoredPolicy>,
 }
 
 /// Why a sidecar's text cannot be used. Holds descriptions that never quote it.
@@ -123,6 +140,12 @@ pub(crate) fn decode(text: &str) -> Result<Sidecar, FormatError> {
     let Some(toml::Value::Array(entries)) = document.remove("peers") else {
         return Err(corrupt("no `peers` list (an empty or truncated file?)"));
     };
+    let policies = match document.remove("policy") {
+        None => vec![],
+        // The unversioned format never had it.
+        Some(value) if version == FormatVersion::V1 => decode_policies(value)?,
+        Some(_) => return Err(corrupt("unknown key `policy`")),
+    };
     if let Some(key) = document.keys().next() {
         return Err(FormatError::Corrupt(format!("unknown key `{key}`")));
     }
@@ -142,7 +165,35 @@ pub(crate) fn decode(text: &str) -> Result<Sidecar, FormatError> {
         }
         peers.push(peer);
     }
-    Ok(Sidecar { version, peers })
+    Ok(Sidecar {
+        version,
+        contents: Contents { peers, policies },
+    })
+}
+
+fn decode_policies(value: toml::Value) -> Result<Vec<StoredPolicy>, FormatError> {
+    let toml::Value::Array(entries) = value else {
+        return Err(FormatError::Corrupt("`policy` is not a list".to_owned()));
+    };
+    let mut keys = HashSet::new();
+    let mut policies = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.into_iter().enumerate() {
+        let policy: StoredPolicy = entry.try_into().map_err(|e| {
+            FormatError::Corrupt(format!(
+                "policy entry {}: {}",
+                index + 1,
+                describe_toml_error(&e, None)
+            ))
+        })?;
+        if !keys.insert(policy.key()) {
+            return Err(FormatError::Corrupt(format!(
+                "two stored {} policies for peer {}",
+                policy.direction, policy.address
+            )));
+        }
+        policies.push(policy);
+    }
+    Ok(policies)
 }
 
 /// One `[[peers]]` entry, or its address (if it has a readable one) and what
@@ -164,18 +215,21 @@ fn decode_peer(entry: toml::Value) -> Result<PeerConfig, (Option<IpAddr>, String
         .map_err(|e| (address, describe_toml_error(&e, None)))
 }
 
-/// The current format's text for `peers`.
-pub(crate) fn encode(peers: &[PeerConfig]) -> Result<String, FormatError> {
+/// The current format's text for `contents`.
+pub(crate) fn encode(contents: &Contents) -> Result<String, FormatError> {
     #[derive(Serialize)]
     struct Document<'a> {
         version: i64,
         peers: &'a [PeerConfig],
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        policy: &'a [StoredPolicy],
     }
     toml::to_string(&Document {
         version: CURRENT_VERSION,
-        peers,
+        peers: &contents.peers,
+        policy: &contents.policies,
     })
-    .map_err(|e| FormatError::Corrupt(format!("cannot serialise the peers: {e}")))
+    .map_err(|e| FormatError::Corrupt(format!("cannot serialise the sidecar: {e}")))
 }
 
 #[cfg(test)]

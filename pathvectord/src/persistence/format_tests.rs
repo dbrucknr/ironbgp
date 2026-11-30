@@ -1,5 +1,24 @@
 use super::*;
-use crate::config::{ExportDefault, ImportDefault, PeerRole, StaleRouteTime};
+use crate::{
+    config::{ExportDefault, ImportDefault, PeerRole, StaleRouteTime},
+    persistence::{Action, Direction, PerFamily},
+};
+
+fn peers_only(peers: Vec<PeerConfig>) -> Contents {
+    Contents {
+        peers,
+        policies: vec![],
+    }
+}
+
+fn stored(direction: Direction) -> StoredPolicy {
+    StoredPolicy::new(
+        "192.0.2.1".parse().unwrap(),
+        direction,
+        Action::Reject,
+        PerFamily::both(Action::Accept),
+    )
+}
 
 /// A peer with every field set to something that is written out. Listing all
 /// fields makes adding one a compile error here: see the module docs on what
@@ -53,18 +72,18 @@ fn a_new_peer_field_needs_a_new_format_version() {
 
 #[test]
 fn what_is_written_is_version_1_and_reads_back() {
-    let text = encode(&[full_peer()]).unwrap();
+    let text = encode(&peers_only(vec![full_peer()])).unwrap();
     assert!(text.starts_with("version = 1\n"), "{text}");
 
     let sidecar = decode(&text).unwrap();
     assert_eq!(sidecar.version, FormatVersion::V1);
-    assert_eq!(encode(&sidecar.peers).unwrap(), text);
+    assert_eq!(encode(&sidecar.contents).unwrap(), text);
 }
 
 #[test]
 fn an_empty_list_reads_back() {
-    let text = encode(&[]).unwrap();
-    assert!(decode(&text).unwrap().peers.is_empty());
+    let text = encode(&Contents::default()).unwrap();
+    assert!(decode(&text).unwrap().contents.peers.is_empty());
 }
 
 /// The text the v0.1.0 release wrote.
@@ -76,10 +95,10 @@ fn the_unversioned_format_is_read() {
     )
     .unwrap();
     assert_eq!(sidecar.version, FormatVersion::Unversioned);
-    assert_eq!(sidecar.peers.len(), 1);
-    assert_eq!(sidecar.peers[0].remote_as, 65099);
+    assert_eq!(sidecar.contents.peers.len(), 1);
+    assert_eq!(sidecar.contents.peers[0].remote_as, 65099);
 
-    assert!(decode("peers = []\n").unwrap().peers.is_empty());
+    assert!(decode("peers = []\n").unwrap().contents.peers.is_empty());
 }
 
 /// Releases that predate the version key ignore it, so going back to one does
@@ -91,7 +110,7 @@ fn a_reader_that_predates_versions_still_finds_the_peers() {
         #[serde(default)]
         peers: Vec<toml::Table>,
     }
-    let text = encode(&[full_peer()]).unwrap();
+    let text = encode(&peers_only(vec![full_peer()])).unwrap();
     let old: OldSidecarFile = toml::from_str(&text).unwrap();
     assert_eq!(old.peers.len(), 1);
 }
@@ -168,5 +187,44 @@ fn a_refused_entry_does_not_reveal_its_password() {
         let error = refused(&format!("{ENTRY}md5_password = {password}\n")).to_string();
         assert!(!error.contains(&long), "{error}");
         assert!(!error.contains("987654321"), "{error}");
+    }
+}
+
+#[test]
+fn stored_policies_read_back() {
+    let contents = Contents {
+        peers: vec![],
+        policies: vec![stored(Direction::Import), stored(Direction::Export)],
+    };
+    let text = encode(&contents).unwrap();
+    assert_eq!(decode(&text).unwrap().contents.policies, contents.policies);
+}
+
+#[test]
+fn damaged_policy_entries_are_refused() {
+    let entry = "[[policy]]\naddress = \"192.0.2.1\"\ndirection = \"import\"\n\
+                 action = \"reject\"\nbase_ipv4 = \"accept\"\nbase_ipv6 = \"accept\"\n";
+    let versioned = format!("version = 1\npeers = []\n{entry}");
+    assert_eq!(decode(&versioned).unwrap().contents.policies.len(), 1);
+
+    for (text, expected) in [
+        (format!("peers = []\n{entry}"), "unknown key `policy`"),
+        (format!("{versioned}{entry}"), "two stored import policies"),
+        (format!("{versioned}extra = 1\n"), "policy entry 1"),
+        (
+            versioned.replace("action = \"reject\"\n", ""),
+            "policy entry 1",
+        ),
+        (
+            versioned.replace("\"reject\"", "\"allow\""),
+            "policy entry 1",
+        ),
+        (
+            "version = 1\npeers = []\npolicy = 3\n".to_owned(),
+            "not a list",
+        ),
+    ] {
+        let error = refused(&text).to_string();
+        assert!(error.contains(expected), "{text:?}: {error}");
     }
 }

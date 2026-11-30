@@ -36,6 +36,12 @@
 //!     fn set_export_default(&mut self, _: &str, _: bool) -> impl Future<Output = Result<(), ClientError>> + Send {
 //!         async { Ok(()) }
 //!     }
+//!     fn list_stored_policies(&mut self) -> impl Future<Output = Result<Vec<pathvector_client::types::StoredPolicy>, ClientError>> + Send {
+//!         async { Ok(vec![]) }
+//!     }
+//!     fn clear_stored_policy(&mut self, _: IpAddr, _: pathvector_client::types::PolicyDirection) -> impl Future<Output = Result<(), ClientError>> + Send {
+//!         async { Ok(()) }
+//!     }
 //!     fn originate_route(&mut self, _: OriginateRouteParams) -> impl Future<Output = Result<(), ClientError>> + Send {
 //!         async { Ok(()) }
 //!     }
@@ -89,15 +95,16 @@ use crate::{
     BoxStream, PathvectorClient,
     error::ClientError,
     proto::{
-        AddPeerRequest, GetBestRouteRequest, GetPeerRequest, GetRpkiStatusRequest,
-        ListCandidatesRequest, ListPeersRequest, ListRoutesRequest, OriginateRouteRequest,
-        OriginateRoutesRequest, PolicyAction, RemovePeerRequest, SetExportDefaultRequest,
+        AddPeerRequest, ClearStoredPolicyRequest, GetBestRouteRequest, GetPeerRequest,
+        GetRpkiStatusRequest, ListCandidatesRequest, ListPeersRequest, ListRoutesRequest,
+        ListStoredPoliciesRequest, OriginateRouteRequest, OriginateRoutesRequest, PolicyAction,
+        PolicyDirection as ProtoPolicyDirection, RemovePeerRequest, SetExportDefaultRequest,
         SetImportDefaultRequest, SoftResetRequest, ValidateRoaRequest, WatchPeersRequest,
         WatchRoutesRequest, WithdrawOriginatedRouteRequest, WithdrawOriginatedRoutesRequest,
     },
     types::{
-        AddPeerParams, OriginateRouteParams, OriginatedRoutes, PeerEvent, PeerState, RoaValidity,
-        Route, RouteEvent, RpkiStatus,
+        AddPeerParams, OriginateRouteParams, OriginatedRoutes, PeerEvent, PeerState,
+        PolicyDirection, RoaValidity, Route, RouteEvent, RpkiStatus, StoredPolicy,
     },
 };
 
@@ -175,6 +182,23 @@ pub trait DaemonClient {
         &mut self,
         peer: &str,
         accept: bool,
+    ) -> impl Future<Output = Result<(), ClientError>> + Send;
+
+    /// Return every saved policy change. `set_import_default` and
+    /// `set_export_default` are saved before they succeed.
+    fn list_stored_policies(
+        &mut self,
+    ) -> impl Future<Output = Result<Vec<StoredPolicy>, ClientError>> + Send;
+
+    /// Delete a saved policy change and return the peer to its definition.
+    ///
+    /// # Errors
+    ///
+    /// `NOT_FOUND` if nothing is saved for that peer and direction.
+    fn clear_stored_policy(
+        &mut self,
+        peer: IpAddr,
+        direction: PolicyDirection,
     ) -> impl Future<Output = Result<(), ClientError>> + Send;
 
     /// Inject a single locally originated route into the daemon's Loc-RIB.
@@ -535,6 +559,37 @@ impl DaemonClient for PathvectorClient {
         Ok(())
     }
 
+    async fn list_stored_policies(&mut self) -> Result<Vec<StoredPolicy>, ClientError> {
+        let response = self
+            .policy
+            .list_stored_policies(ListStoredPoliciesRequest {})
+            .await?
+            .into_inner();
+        response
+            .policies
+            .into_iter()
+            .map(|p| StoredPolicy::try_from(p).map_err(ClientError::from))
+            .collect()
+    }
+
+    async fn clear_stored_policy(
+        &mut self,
+        peer: IpAddr,
+        direction: PolicyDirection,
+    ) -> Result<(), ClientError> {
+        let direction = match direction {
+            PolicyDirection::Import => ProtoPolicyDirection::Import,
+            PolicyDirection::Export => ProtoPolicyDirection::Export,
+        };
+        self.policy
+            .clear_stored_policy(ClearStoredPolicyRequest {
+                peer_address: peer.to_string(),
+                direction: direction as i32,
+            })
+            .await?;
+        Ok(())
+    }
+
     async fn originate_route(&mut self, params: OriginateRouteParams) -> Result<(), ClientError> {
         self.origination
             .originate_route(OriginateRouteRequest::from(params))
@@ -726,6 +781,18 @@ mod tests {
             &mut self,
             _peer: &str,
             _accept: bool,
+        ) -> Result<(), ClientError> {
+            Ok(())
+        }
+
+        async fn list_stored_policies(&mut self) -> Result<Vec<StoredPolicy>, ClientError> {
+            Ok(vec![])
+        }
+
+        async fn clear_stored_policy(
+            &mut self,
+            _: IpAddr,
+            _: PolicyDirection,
         ) -> Result<(), ClientError> {
             Ok(())
         }
@@ -1052,6 +1119,18 @@ mod tests {
             async fn set_import_default(&mut self, _: &str, _: bool) -> Result<(), ClientError> {
                 Ok(())
             }
+            async fn list_stored_policies(&mut self) -> Result<Vec<StoredPolicy>, ClientError> {
+                Ok(vec![])
+            }
+
+            async fn clear_stored_policy(
+                &mut self,
+                _: IpAddr,
+                _: PolicyDirection,
+            ) -> Result<(), ClientError> {
+                Ok(())
+            }
+
             async fn set_export_default(&mut self, _: &str, _: bool) -> Result<(), ClientError> {
                 Ok(())
             }

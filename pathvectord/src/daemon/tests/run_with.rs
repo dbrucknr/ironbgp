@@ -141,7 +141,7 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
             })
             .collect(),
         sidecar_path: None,
-        dynamic_peer_addresses: Default::default(),
+        restored: Default::default(),
     }
 }
 
@@ -851,6 +851,8 @@ async fn dynamic_peer_from_sidecar_is_loaded_on_restart() {
     // during a previous run.
     let peer_ip = Ipv4Addr::new(10, 0, 0, 5);
     store
+        .writer()
+        .await
         .upsert(config::PeerConfig {
             address: IpAddr::V4(peer_ip),
             port: 179,
@@ -877,7 +879,7 @@ async fn dynamic_peer_from_sidecar_is_loaded_on_restart() {
 
     // What main.rs does on startup: load the sidecar, merge into cfg.
     let mut cfg = make_config(&[]);
-    crate::persistence::merge_dynamic_peers(&mut cfg, store.load().unwrap());
+    crate::persistence::restore(&mut cfg, store.load().unwrap());
     cfg.sidecar_path = Some(sidecar_path);
 
     // Build daemon — the sidecar peer must be treated as a static peer.
@@ -897,7 +899,7 @@ async fn dynamic_peer_from_sidecar_is_loaded_on_restart() {
 }
 
 /// A peer in the sidecar must not be duplicated if it also appears in the
-/// static config — `merge_dynamic_peers` must prevent a double-add.
+/// static config — `persistence::restore` must prevent a double-add.
 #[tokio::test]
 async fn sidecar_peer_already_in_static_config_not_duplicated() {
     let dir = tempfile::tempdir().unwrap();
@@ -906,6 +908,8 @@ async fn sidecar_peer_already_in_static_config_not_duplicated() {
 
     let peer_ip = Ipv4Addr::new(10, 0, 0, 5);
     store
+        .writer()
+        .await
         .upsert(config::PeerConfig {
             address: IpAddr::V4(peer_ip),
             port: 179,
@@ -932,7 +936,7 @@ async fn sidecar_peer_already_in_static_config_not_duplicated() {
 
     // Same peer already in the static config — dedup must skip the sidecar entry.
     let mut cfg = make_config(&[(IpAddr::V4(peer_ip), 65099)]);
-    crate::persistence::merge_dynamic_peers(&mut cfg, store.load().unwrap());
+    crate::persistence::restore(&mut cfg, store.load().unwrap());
     cfg.sidecar_path = Some(sidecar_path);
 
     let (spawn_fn, spawned_peers) = make_mock_spawn();

@@ -20,7 +20,7 @@ use pathvector_session::message::{Capability, UpdateMessage};
 use pathvector_types::{Asn, PeerType, Role};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::persistence::{DaemonInstanceId, PeerPersistence};
+use crate::persistence::{DaemonInstanceId, DynamicPeerStore, PeerPersistence, PolicyLedger};
 
 use super::{
     RibSnapshot,
@@ -31,7 +31,7 @@ use super::{
     gr_local::EstablishedPeers,
     peering::{
         base_export_policy, config_peer_type, effective_role, import_policy_pair,
-        install_rov_import_term, make_adj_ribs_out_pair, peer_blackhole,
+        install_rov_import_term, make_adj_ribs_out_pair, peer_blackhole, policy_defaults,
     },
     route::MraiTracker,
 };
@@ -185,6 +185,10 @@ pub(crate) struct DaemonState {
     pub(crate) peer_tx: broadcast::Sender<proto::PeerEvent>,
     /// Which peer changes are saved across a restart.
     pub(crate) peer_persistence: PeerPersistence,
+    /// Where they are saved, with policy changes; `None` saves nothing.
+    pub(crate) sidecar: Option<DynamicPeerStore>,
+    /// Peers' definitions and the stored policy changes.
+    pub(crate) policy_ledger: PolicyLedger,
     /// This process, for clients that must notice a restart.
     pub(crate) instance_id: DaemonInstanceId,
     /// FIB manager: installs / removes kernel routes on best-path changes.
@@ -400,6 +404,11 @@ impl DaemonState {
             negotiated_roles: HashMap::new(),
         });
 
+        let mut policy_ledger = PolicyLedger::default();
+        for p in peers {
+            policy_ledger.define_from_file(p.address, policy_defaults(p, local_as));
+        }
+
         Self {
             rib,
             import_policies,
@@ -437,6 +446,8 @@ impl DaemonState {
             route_tx,
             peer_tx,
             peer_persistence: PeerPersistence::default(),
+            sidecar: None,
+            policy_ledger,
             instance_id: DaemonInstanceId::generate(),
             fib_manager: None,
             rpki: None,
