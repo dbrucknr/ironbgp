@@ -159,7 +159,8 @@ pub type BgpRoutes = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>);
 /// successful call the kernel holds the writer's unicast route, its null route,
 /// or neither, whatever the writer held before. Routes the writer did not add
 /// are not touched; an install that one of them stands in the way of fails
-/// with [`io::ErrorKind::AlreadyExists`]. A caller may therefore skip operations that a later
+/// with [`io::ErrorKind::AlreadyExists`]. After a failed install the writer
+/// holds no route for the prefix, so the caller has nothing to undo. A caller may therefore skip operations that a later
 /// one for the same prefix supersedes. A withdrawal removes the route of
 /// either type; the two pairs of withdraw methods differ only in what the caller
 /// meant.

@@ -10,6 +10,7 @@ mod metrics;
 mod outbound;
 mod owner_only_file;
 mod proto;
+mod supervision;
 
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -89,5 +90,8 @@ async fn main() {
     }
     cfg.sidecar_path = Some(sidecar_path);
 
-    daemon::run(cfg, management).await;
+    // Returns only if startup fails or something required is lost.
+    let failure = daemon::run(cfg, management).await;
+    tracing::error!(%failure, "pathvectord exiting");
+    std::process::exit(1);
 }

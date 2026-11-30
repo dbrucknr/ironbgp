@@ -1,0 +1,930 @@
+//! Issue #235: the three failure classes (startup failure, a task ending while
+//! the daemon runs, and a failing backend) and what each does to readiness.
+//!
+//! The tests drive the real composition root (`run_with`) with mock sessions,
+//! a scripted kernel and real sockets. That a supervisor notices both a return
+//! and a panic of each task is proved in `supervision/mod.rs`; here, ending
+//! each task of a running daemon proves that it is watched.
+
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use pathvector_client::{DaemonClient, PathvectorClient, types::AddPeerParams};
+use pathvector_session::{
+    fsm::SessionInfo,
+    message::{Capability, PathAttribute, RouteRefreshMessage, UpdateMessage},
+    transport::{SessionCommand, SessionConfig, SessionEvent, SessionHandle},
+};
+use pathvector_sys::FibWrite;
+use pathvector_sys::fib::ImmediateNextHop;
+use pathvector_types::{AsPath, Asn, Nlri, Origin, PeerType};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
+};
+
+use super::{
+    bootstrap::{KernelFibParts, SnapshotState, build_daemon, run_with},
+    event_loop::run_event_loop_with_heartbeat,
+};
+use crate::{
+    config,
+    management::ManagementListener,
+    supervision::{
+        Cause, FatalFailure, Startup, Task,
+        health::{Health, ListenerFamily, Report, Status},
+    },
+};
+
+const PEER: &str = "192.0.2.1";
+const DOOMED_PEER: &str = "192.0.2.99";
+const V4: Task = Task::BgpListener(ListenerFamily::Ipv4);
+const V6: Task = Task::BgpListener(ListenerFamily::Ipv6);
+
+// ── Sessions ─────────────────────────────────────────────────────────────
+
+/// What a mock session task is told to do.
+enum Script {
+    Emit(SessionEvent),
+    Panic,
+}
+
+/// One real task per session. Dropping its script sender makes it return.
+type Sessions = Arc<Mutex<Vec<mpsc::Sender<Script>>>>;
+
+struct MockSession {
+    events: mpsc::Receiver<SessionEvent>,
+    updates: mpsc::Sender<UpdateMessage>,
+    commands: mpsc::Sender<SessionCommand>,
+}
+
+impl SessionHandle for MockSession {
+    async fn start(&self) {}
+    async fn next_event(&mut self) -> Option<SessionEvent> {
+        self.events.recv().await
+    }
+    fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
+        self.updates.clone()
+    }
+    fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
+        self.commands.clone()
+    }
+    fn incoming_sender(&self) -> mpsc::Sender<SessionCommand> {
+        self.commands.clone()
+    }
+    async fn send_route_refresh(&self, _: RouteRefreshMessage) {}
+    async fn set_reconnect_capabilities(&self, _: Vec<Capability>) {}
+}
+
+fn mock_sessions() -> (
+    impl Fn(SessionConfig) -> MockSession + Clone + Send + Sync + 'static,
+    Sessions,
+) {
+    let sessions = Sessions::default();
+    let scripts = Arc::clone(&sessions);
+    let spawn = move |cfg: SessionConfig| {
+        assert_ne!(
+            cfg.peer_addr.ip().to_string(),
+            DOOMED_PEER,
+            "injected session spawn failure"
+        );
+        let (event_tx, events) = mpsc::channel(8);
+        let (updates, mut update_rx) = mpsc::channel(8);
+        let (commands, _) = mpsc::channel(8);
+        let (script_tx, mut script_rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Some(step) = script_rx.recv().await {
+                match step {
+                    Script::Emit(event) => event_tx.send(event).await.unwrap(),
+                    Script::Panic => panic!("injected session task panic"),
+                }
+            }
+        });
+        tokio::spawn(async move { while update_rx.recv().await.is_some() {} });
+        scripts.lock().unwrap().push(script_tx);
+        MockSession {
+            events,
+            updates,
+            commands,
+        }
+    };
+    (spawn, sessions)
+}
+
+fn established() -> SessionEvent {
+    SessionEvent::Established(SessionInfo {
+        peer_as: 65002,
+        peer_bgp_id: Ipv4Addr::new(10, 0, 0, 2),
+        hold_time: 90,
+        peer_capabilities: vec![Capability::FourByteAsn(65002)],
+        peer_type: PeerType::External,
+        local_addr: None,
+    })
+}
+
+fn route() -> Nlri<Ipv4Addr> {
+    "203.0.113.0/24".parse().unwrap()
+}
+
+fn announce() -> SessionEvent {
+    SessionEvent::RouteUpdate(UpdateMessage {
+        withdrawn: vec![],
+        attributes: vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath::from_sequence(vec![Asn::new(65002)])),
+            PathAttribute::NextHop(PEER.parse().unwrap()),
+        ],
+        announced: vec![route()],
+    })
+}
+
+fn withdraw() -> SessionEvent {
+    SessionEvent::RouteUpdate(UpdateMessage {
+        withdrawn: vec![route()],
+        attributes: vec![],
+        announced: vec![],
+    })
+}
+
+// ── Kernel ───────────────────────────────────────────────────────────────
+
+/// The kernel as the daemon sees it, under the test's control.
+#[derive(Clone)]
+struct Kernel {
+    writer_missing: bool,
+    writes_fail: Arc<AtomicBool>,
+    writer_panics: Arc<AtomicBool>,
+    snapshot: Arc<Mutex<SnapshotState>>,
+}
+
+impl Kernel {
+    fn healthy() -> Self {
+        Self {
+            writer_missing: false,
+            writes_fail: Arc::default(),
+            writer_panics: Arc::default(),
+            snapshot: Arc::new(Mutex::new(SnapshotState::Current)),
+        }
+    }
+
+    fn without_writer() -> Self {
+        Self {
+            writer_missing: true,
+            ..Self::healthy()
+        }
+    }
+
+    fn set_snapshot(&self, state: SnapshotState) {
+        *self.snapshot.lock().unwrap() = state;
+    }
+
+    fn write(&self) -> io::Result<()> {
+        assert!(
+            !self.writer_panics.load(Ordering::SeqCst),
+            "injected FIB writer failure"
+        );
+        if self.writes_fail.load(Ordering::SeqCst) {
+            Err(io::Error::other("injected netlink error"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn parts(self) -> KernelFibParts<Kernel> {
+        let snapshot = Arc::clone(&self.snapshot);
+        KernelFibParts {
+            resolver: None,
+            oracles: None,
+            writer: if self.writer_missing {
+                Err(io::Error::other("injected: no netlink socket"))
+            } else {
+                Ok(self.clone())
+            },
+            changes: watch::channel(()).1,
+            tracker: (!self.writer_missing).then(|| tokio::spawn(std::future::pending())),
+            snapshot: Some(Box::new(move || snapshot.lock().unwrap().clone())),
+        }
+    }
+}
+
+impl FibWrite for Kernel {
+    async fn install_v4(&self, _: Ipv4Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
+        self.write()
+    }
+    async fn withdraw_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+        self.write()
+    }
+    async fn install_v6(&self, _: Ipv6Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
+        self.write()
+    }
+    async fn withdraw_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+        self.write()
+    }
+    async fn install_blackhole_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+        self.write()
+    }
+    async fn withdraw_blackhole_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+        self.write()
+    }
+    async fn install_blackhole_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+        self.write()
+    }
+    async fn withdraw_blackhole_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+        self.write()
+    }
+}
+
+// ── A daemon ─────────────────────────────────────────────────────────────
+
+struct Ports {
+    grpc: u16,
+    bgp: u16,
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("0.0.0.0:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn ports() -> Ports {
+    Ports {
+        grpc: free_port(),
+        bgp: free_port(),
+    }
+}
+
+/// `daemon` is extra lines for the `[daemon]` table.
+fn config_with(ports: &Ports, daemon: &str) -> config::Config {
+    toml::from_str(&format!(
+        r#"
+[daemon]
+local_as  = 65001
+bgp_id    = "10.0.0.1"
+grpc_port = {}
+bgp_port  = {}
+{daemon}
+
+[[peers]]
+address        = "{PEER}"
+remote_as      = 65002
+import_default = "accept"
+"#,
+        ports.grpc, ports.bgp
+    ))
+    .unwrap()
+}
+
+fn rpki(port: u16, reject_invalid: bool) -> String {
+    format!("[daemon.rpki]\nhost = \"127.0.0.1\"\nport = {port}\nreject_invalid = {reject_invalid}")
+}
+
+struct Daemon {
+    health: Health,
+    run: JoinHandle<FatalFailure>,
+    sessions: Sessions,
+}
+
+fn start_with(cfg: config::Config, kernel: Kernel) -> Daemon {
+    let (spawn, sessions) = mock_sessions();
+    let health = Health::new();
+    let kernel = std::future::ready(kernel.parts());
+    let management =
+        ManagementListener::load(&cfg.daemon.management, cfg.daemon.grpc_port, Path::new("."))
+            .unwrap();
+    let run = tokio::spawn(run_with(cfg, management, spawn, health.clone(), kernel));
+    Daemon {
+        health,
+        run,
+        sessions,
+    }
+}
+
+fn start(cfg: config::Config) -> Daemon {
+    start_with(cfg, Kernel::healthy())
+}
+
+impl Daemon {
+    async fn wait_for(&self, what: &str, holds: impl Fn(&Report) -> bool) -> Report {
+        let wait = async {
+            loop {
+                let report = self.health.report();
+                if holds(&report) {
+                    return report;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .unwrap_or_else(|_| panic!("never {what}: {:?}", self.health.report()))
+    }
+
+    async fn ready(&self) -> Report {
+        self.wait_for("ready", |r| r.ready).await
+    }
+
+    /// Startup is over, whether or not the daemon is ready.
+    async fn started(&self) -> Report {
+        self.wait_for("started", |r| !r.not_ready_codes().contains(&"starting"))
+            .await
+    }
+
+    async fn fatal(self) -> (FatalFailure, Report) {
+        let failure = tokio::time::timeout(Duration::from_secs(10), self.run)
+            .await
+            .expect("the daemon kept running")
+            .expect("run_with panicked");
+        (failure, self.health.report())
+    }
+
+    async fn emit(&self, event: SessionEvent) {
+        let session = self.sessions.lock().unwrap()[0].clone();
+        session.send(Script::Emit(event)).await.unwrap();
+    }
+
+    /// Establishes the peer and has it announce a route.
+    async fn learn_a_route(&self) {
+        self.emit(established()).await;
+        self.emit(announce()).await;
+    }
+}
+
+/// A port that stays taken while the listener lives.
+fn taken_port() -> (TcpListener, u16) {
+    let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
+}
+
+fn hold_v6(port: u16) -> socket2::Socket {
+    let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
+    socket.set_only_v6(true).unwrap();
+    socket
+        .bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port).into())
+        .unwrap();
+    socket.listen(1).unwrap();
+    socket
+}
+
+fn degraded(report: &Report, reason: &str) -> bool {
+    report.degraded_codes().contains(&reason)
+}
+
+fn unmet(report: &Report, reason: &str) -> bool {
+    report.not_ready_codes().contains(&reason)
+}
+
+async fn http_get(port: u16, path: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    stream
+        .write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response
+}
+
+fn client(ports: &Ports) -> PathvectorClient {
+    PathvectorClient::connect(format!("http://127.0.0.1:{}", ports.grpc)).unwrap()
+}
+
+// ── Startup ──────────────────────────────────────────────────────────────
+
+/// Its one peer never establishes: that alone does not make it unready.
+#[tokio::test]
+async fn a_started_daemon_is_ready_with_no_established_peer() {
+    let health_port = free_port();
+    let daemon = start(config_with(
+        &ports(),
+        &format!("health_port = {health_port}"),
+    ));
+    let report = daemon.ready().await;
+    for reason in [
+        "bgp_listener_ipv4_down",
+        "bgp_listener_ipv6_down",
+        "peer_session_task_dead",
+    ] {
+        assert!(!degraded(&report, reason), "{report:?}");
+    }
+    let readyz = http_get(health_port, "/readyz").await;
+    assert!(readyz.starts_with("HTTP/1.1 200 "), "{readyz}");
+    assert!(!daemon.run.is_finished());
+}
+
+/// Exits, with the reason, having never been ready.
+async fn assert_startup_failure(daemon: Daemon, what: Startup) {
+    let (failure, report) = daemon.fatal().await;
+    assert_eq!(failure.cause, Cause::Startup(what), "{failure}");
+    assert!(!report.live, "{report:?}");
+    assert!(!report.ready, "{report:?}");
+    assert!(unmet(&report, "starting"), "{report:?}");
+    assert_eq!(report.failed[0].reason, what.code());
+}
+
+#[tokio::test]
+async fn a_health_port_that_cannot_be_bound_fails_startup() {
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let daemon = start(config_with(&ports(), &format!("health_port = {port}")));
+    assert_startup_failure(daemon, Startup::HealthListener).await;
+}
+
+#[tokio::test]
+async fn a_management_port_that_cannot_be_bound_fails_startup() {
+    // The management API's default address. A wildcard holder would not do:
+    // macOS lets a loopback bind succeed beside it.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let grpc = taken.local_addr().unwrap().port();
+    let ports = Ports { grpc, ..ports() };
+    let daemon = start(config_with(&ports, ""));
+    assert_startup_failure(daemon, Startup::ManagementServer).await;
+}
+
+/// The bind check follows the configured address, not only the port.
+#[tokio::test]
+async fn a_management_address_that_cannot_be_bound_fails_startup() {
+    // TEST-NET-2 (RFC 5737) is assigned to no interface.
+    let daemon = start(config_with(
+        &ports(),
+        r#"management = { address = "198.51.100.1", allow_insecure = true }"#,
+    ));
+    assert_startup_failure(daemon, Startup::ManagementServer).await;
+}
+
+#[tokio::test]
+async fn no_bindable_bgp_listener_fails_startup() {
+    let (_v4, bgp) = taken_port();
+    let _v6 = hold_v6(bgp);
+    let ports = Ports { bgp, ..ports() };
+    let daemon = start(config_with(&ports, ""));
+    assert_startup_failure(daemon, Startup::NoBgpListener).await;
+}
+
+#[tokio::test]
+async fn a_required_fib_without_a_writer_fails_startup() {
+    let daemon = start_with(
+        config_with(&ports(), "fib_required = true"),
+        Kernel::without_writer(),
+    );
+    assert_startup_failure(daemon, Startup::FibWriter).await;
+}
+
+#[tokio::test]
+async fn an_optional_fib_without_a_writer_is_degraded() {
+    let daemon = start_with(config_with(&ports(), ""), Kernel::without_writer());
+    let report = daemon.ready().await;
+    assert!(degraded(&report, "kernel_fib_unavailable"), "{report:?}");
+}
+
+#[tokio::test]
+async fn one_listener_down_is_degraded() {
+    let (_taken, bgp) = taken_port();
+    let ports = Ports { bgp, ..ports() };
+    let daemon = start(config_with(&ports, ""));
+    let report = daemon.ready().await;
+    assert!(degraded(&report, "bgp_listener_ipv4_down"), "{report:?}");
+    assert!(!degraded(&report, "bgp_listener_ipv6_down"), "{report:?}");
+    assert_eq!(report.status, Status::Degraded);
+}
+
+#[tokio::test]
+async fn a_metrics_listener_that_cannot_be_bound_is_degraded() {
+    let (_taken, port) = taken_port();
+    let daemon = start(config_with(&ports(), &format!("metrics_port = {port}")));
+    let report = daemon.ready().await;
+    assert!(degraded(&report, "metrics_exporter_down"), "{report:?}");
+    assert!(report.live);
+}
+
+// ── A task ends while running ────────────────────────────────────────────
+
+/// What ending a task of a running daemon must do.
+#[derive(Debug, Clone, Copy)]
+enum Ends {
+    Process,
+    Degraded(&'static str),
+}
+
+/// A daemon with every task it can have, bar the metrics exporter.
+async fn fully_configured(fib_required: bool, reject_invalid: bool) -> Daemon {
+    let daemon = start(config_with(
+        &ports(),
+        &format!(
+            "health_port = {}\nfib_required = {fib_required}\n{}",
+            free_port(),
+            rpki(free_port(), reject_invalid)
+        ),
+    ));
+    daemon.started().await;
+    daemon
+}
+
+async fn end_each_task(fib_required: bool, reject_invalid: bool, expected: &[(Task, Ends)]) {
+    let daemon = fully_configured(fib_required, reject_invalid).await;
+    let watched = daemon.health.watched();
+    assert_eq!(watched.len(), expected.len(), "{watched:?}");
+    for (task, _) in expected {
+        assert!(watched.contains(task), "{task:?} is not watched");
+    }
+    drop(daemon);
+
+    for &(task, ends) in expected {
+        let daemon = fully_configured(fib_required, reject_invalid).await;
+        daemon.health.abort(task);
+        match ends {
+            Ends::Process => {
+                let (failure, report) = daemon.fatal().await;
+                assert_eq!(failure.cause, Cause::TaskLost(task), "{failure}");
+                assert!(!report.live, "{task:?}: {report:?}");
+            }
+            Ends::Degraded(reason) => {
+                let report = daemon.wait_for("degraded", |r| degraded(r, reason)).await;
+                assert!(report.live, "{task:?}: {report:?}");
+                assert!(!daemon.run.is_finished(), "{task:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_task_is_watched_with_everything_required() {
+    use Ends::{Degraded, Process};
+    end_each_task(
+        true,
+        true,
+        &[
+            (Task::HealthListener, Process),
+            (Task::KernelFibTracking, Process),
+            (Task::FibWriter, Process),
+            (Task::ManagementApi, Process),
+            (Task::RpkiClient, Process),
+            (Task::RpkiReevaluation, Process),
+            (V4, Degraded("bgp_listener_ipv4_down")),
+            (V6, Degraded("bgp_listener_ipv6_down")),
+            (Task::CommandProcessor, Process),
+            (Task::EventLoop, Process),
+        ],
+    )
+    .await;
+}
+
+/// Without rejection there is no re-evaluation task.
+#[tokio::test]
+async fn every_task_is_watched_with_nothing_optional_required() {
+    use Ends::{Degraded, Process};
+    end_each_task(
+        false,
+        false,
+        &[
+            (Task::HealthListener, Process),
+            (
+                Task::KernelFibTracking,
+                Degraded("kernel_fib_tracking_unavailable"),
+            ),
+            (Task::FibWriter, Process),
+            (Task::ManagementApi, Process),
+            (Task::RpkiClient, Degraded("rpki_client_stopped")),
+            (V4, Degraded("bgp_listener_ipv4_down")),
+            (V6, Degraded("bgp_listener_ipv6_down")),
+            (Task::CommandProcessor, Process),
+            (Task::EventLoop, Process),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn losing_both_listeners_at_run_time_is_fatal() {
+    let daemon = start(config_with(&ports(), ""));
+    daemon.ready().await;
+    daemon.health.abort(V4);
+    daemon
+        .wait_for("degraded", |r| degraded(r, "bgp_listener_ipv4_down"))
+        .await;
+    daemon.health.abort(V6);
+    let (failure, report) = daemon.fatal().await;
+    assert_eq!(failure.cause, Cause::TaskLost(V6));
+    assert_eq!(report.failed[0].reason, "bgp_listeners_stopped");
+}
+
+/// The only test that installs the process-wide metrics recorder.
+#[tokio::test]
+async fn losing_a_running_metrics_exporter_is_degraded() {
+    let daemon = start(config_with(
+        &ports(),
+        &format!("metrics_port = {}", free_port()),
+    ));
+    daemon.ready().await;
+    daemon.health.abort(Task::MetricsExporter);
+    let report = daemon
+        .wait_for("degraded", |r| degraded(r, "metrics_exporter_down"))
+        .await;
+    assert!(report.ready);
+}
+
+#[tokio::test]
+async fn a_command_processor_panic_is_fatal_and_named() {
+    let ports = ports();
+    let daemon = start(config_with(&ports, ""));
+    daemon.ready().await;
+    let mut client = client(&ports);
+    // The session factory panics for this peer, inside the processor.
+    let doomed = AddPeerParams {
+        address: DOOMED_PEER.parse().unwrap(),
+        remote_as: 65099,
+        port: None,
+        import_default: None,
+        export_default: None,
+        md5_password: None,
+    };
+    // Retried while the server is still starting to accept.
+    while client.add_peer(doomed.clone()).await.is_err() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (failure, _) = daemon.fatal().await;
+    assert_eq!(failure.cause, Cause::TaskLost(Task::CommandProcessor));
+    assert!(failure.detail.contains("injected"), "{}", failure.detail);
+}
+
+/// In either mode: installed routes could no longer be withdrawn.
+#[tokio::test]
+async fn a_fib_writer_panic_is_fatal_whether_or_not_the_fib_is_required() {
+    for fib_required in [false, true] {
+        let kernel = Kernel::healthy();
+        let daemon = start_with(
+            config_with(&ports(), &format!("fib_required = {fib_required}")),
+            kernel.clone(),
+        );
+        daemon.ready().await;
+        kernel.writer_panics.store(true, Ordering::SeqCst);
+        daemon.learn_a_route().await;
+
+        let (failure, report) = daemon.fatal().await;
+        assert_eq!(failure.cause, Cause::TaskLost(Task::FibWriter));
+        assert_eq!(report.failed[0].reason, "fib_writer_stopped");
+    }
+}
+
+/// Detected and reported, not recovered: that is GH #223.
+#[tokio::test]
+async fn a_dead_session_task_is_reported_until_the_peer_is_removed() {
+    for panics in [false, true] {
+        let ports = ports();
+        let daemon = start(config_with(&ports, ""));
+        daemon.ready().await;
+
+        let session = daemon.sessions.lock().unwrap().pop().unwrap();
+        if panics {
+            session.send(Script::Panic).await.unwrap();
+        }
+        drop(session); // Otherwise the task returns.
+
+        let report = daemon
+            .wait_for("degraded", |r| degraded(r, "peer_session_task_dead"))
+            .await;
+        assert!(report.ready, "panics={panics}: {report:?}");
+        let dead = report
+            .degraded
+            .iter()
+            .find(|r| r.reason == "peer_session_task_dead")
+            .unwrap();
+        assert_eq!(dead.detail.as_deref(), Some(PEER));
+
+        let mut client = client(&ports);
+        let peer: IpAddr = PEER.parse().unwrap();
+        while client.remove_peer(peer).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        daemon
+            .wait_for("cleared", |r| !degraded(r, "peer_session_task_dead"))
+            .await;
+    }
+}
+
+// ── A backend fails ──────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_stale_kernel_snapshot_holds_back_readiness_only_when_required() {
+    const REASON: &str = "kernel_fib_tracking_unavailable";
+    for fib_required in [true, false] {
+        let kernel = Kernel::healthy();
+        let daemon = start_with(
+            config_with(&ports(), &format!("fib_required = {fib_required}")),
+            kernel.clone(),
+        );
+        daemon.ready().await;
+
+        kernel.set_snapshot(SnapshotState::Stale("resynchronizing".into()));
+        let report = daemon.health.report();
+        assert_eq!(unmet(&report, REASON), fib_required, "{report:?}");
+        assert_eq!(degraded(&report, REASON), !fib_required, "{report:?}");
+        assert_eq!(report.ready, !fib_required);
+        assert!(report.live);
+
+        kernel.set_snapshot(SnapshotState::Current);
+        assert_eq!(daemon.health.report().status, Status::Ok);
+        assert!(!daemon.run.is_finished(), "a backend failure never exits");
+    }
+}
+
+#[tokio::test]
+async fn a_first_route_dump_is_waited_for_only_when_the_fib_is_required() {
+    for fib_required in [true, false] {
+        let kernel = Kernel::healthy();
+        kernel.set_snapshot(SnapshotState::Loading);
+        let daemon = start_with(
+            config_with(&ports(), &format!("fib_required = {fib_required}")),
+            kernel.clone(),
+        );
+        let report = daemon.started().await;
+        assert_eq!(report.ready, !fib_required, "{report:?}");
+        assert!(report.degraded.is_empty(), "{report:?}");
+    }
+}
+
+#[tokio::test]
+async fn failed_kernel_writes_are_reported_until_a_later_write_succeeds() {
+    const REASON: &str = "kernel_fib_routes_not_applied";
+    for fib_required in [true, false] {
+        let kernel = Kernel::healthy();
+        let daemon = start_with(
+            config_with(&ports(), &format!("fib_required = {fib_required}")),
+            kernel.clone(),
+        );
+        daemon.ready().await;
+
+        kernel.writes_fail.store(true, Ordering::SeqCst);
+        daemon.learn_a_route().await;
+        let report = daemon
+            .wait_for("reported", |r| {
+                if fib_required {
+                    unmet(r, REASON)
+                } else {
+                    degraded(r, REASON)
+                }
+            })
+            .await;
+        assert_eq!(report.ready, !fib_required, "{report:?}");
+
+        kernel.writes_fail.store(false, Ordering::SeqCst);
+        daemon.emit(withdraw()).await;
+        daemon
+            .wait_for("recovered", |r| r.status == Status::Ok)
+            .await;
+        assert!(!daemon.run.is_finished());
+    }
+}
+
+// ── RPKI ─────────────────────────────────────────────────────────────────
+
+enum CacheAction {
+    /// Close the connection and stop listening.
+    Close,
+    /// Send a Serial Notify for another session, which obliges the router to
+    /// flush everything learned from this cache (RFC 8210 §5.1).
+    ChangeSession,
+}
+
+/// An RTR cache that completes one empty synchronization (RFC 8210 §5.5,
+/// §5.8) and then does as it is told.
+async fn rtr_cache() -> (u16, oneshot::Sender<CacheAction>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tell, told) = oneshot::channel();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut reset_query = [0; 8];
+        stream.read_exact(&mut reset_query).await.unwrap();
+        // Version 1, Cache Response (3), Session ID 7, length 8.
+        let mut reply = vec![1, 3, 0, 7, 0, 0, 0, 8];
+        // Version 1, End of Data (7), Session ID 7, length 24, then serial
+        // number and the refresh, retry and expire intervals.
+        reply.extend([1, 7, 0, 7, 0, 0, 0, 24]);
+        for word in [1_u32, 3600, 600, 7200] {
+            reply.extend(word.to_be_bytes());
+        }
+        stream.write_all(&reply).await.unwrap();
+        match told.await {
+            Ok(CacheAction::ChangeSession) => {
+                // Version 1, Serial Notify (0), Session ID 8, length 12,
+                // serial number (§5.2).
+                stream
+                    .write_all(&[1, 0, 0, 8, 0, 0, 0, 12, 0, 0, 0, 2])
+                    .await
+                    .unwrap();
+                let _ = stream.read_to_end(&mut Vec::new()).await;
+            }
+            Ok(CacheAction::Close) | Err(_) => {}
+        }
+    });
+    (port, tell)
+}
+
+async fn synchronized(daemon: &Daemon) {
+    daemon
+        .wait_for("synchronized", |r| r.status == Status::Ok)
+        .await;
+}
+
+#[tokio::test]
+async fn rejecting_invalid_routes_waits_for_validation_data() {
+    let daemon = start(config_with(&ports(), &rpki(free_port(), true)));
+    let report = daemon
+        .wait_for("refused", |r| degraded(r, "rpki_cache_disconnected"))
+        .await;
+    assert!(unmet(&report, "rpki_data_unavailable"), "{report:?}");
+    assert!(!report.ready);
+    assert!(report.live);
+    assert!(!daemon.run.is_finished(), "a backend failure never exits");
+}
+
+#[tokio::test]
+async fn without_rejection_an_unreachable_cache_is_only_degraded() {
+    let daemon = start(config_with(&ports(), &rpki(free_port(), false)));
+    let report = daemon
+        .wait_for("ready and refused", |r| {
+            r.ready && degraded(r, "rpki_cache_disconnected")
+        })
+        .await;
+    assert!(degraded(&report, "rpki_data_unavailable"), "{report:?}");
+    assert!(report.not_ready.is_empty());
+}
+
+#[tokio::test]
+async fn a_disconnect_with_data_still_usable_is_only_degraded() {
+    let (port, tell) = rtr_cache().await;
+    let daemon = start(config_with(&ports(), &rpki(port, true)));
+    synchronized(&daemon).await;
+
+    assert!(tell.send(CacheAction::Close).is_ok());
+    let report = daemon
+        .wait_for("disconnected", |r| degraded(r, "rpki_cache_disconnected"))
+        .await;
+    assert!(report.ready, "{report:?}");
+    assert!(!unmet(&report, "rpki_data_unavailable"));
+}
+
+#[tokio::test]
+async fn flushed_validation_data_makes_the_daemon_unready_again() {
+    let (port, tell) = rtr_cache().await;
+    let daemon = start(config_with(&ports(), &rpki(port, true)));
+    synchronized(&daemon).await;
+
+    assert!(tell.send(CacheAction::ChangeSession).is_ok());
+    let report = daemon
+        .wait_for("flushed", |r| unmet(r, "rpki_data_unavailable"))
+        .await;
+    assert!(!report.ready);
+    assert!(report.live);
+    assert!(!daemon.run.is_finished());
+}
+
+// ── Event loop ───────────────────────────────────────────────────────────
+
+/// A loop that cannot take the state lock can process nothing, though its
+/// task and every socket are still there.
+#[tokio::test(start_paused = true)]
+async fn an_event_loop_that_cannot_progress_is_not_ready() {
+    let (spawn, _sessions) = mock_sessions();
+    let cfg = config_with(&ports(), "");
+    let (state, event_rx, _event_tx, stop_senders, _, _) = build_daemon(&cfg, spawn).await;
+    let health = Health::new();
+    health.startup_complete();
+    tokio::spawn(run_event_loop_with_heartbeat(
+        event_rx,
+        Arc::clone(&state),
+        stop_senders,
+        None,
+        health.heartbeat(),
+    ));
+    // Just after the MRAI tick at 60 s. The next is at 75 s, so for the
+    // window below no timer handler wants the lock: only the loop's own check
+    // can notice that it cannot be had.
+    tokio::time::sleep(Duration::from_millis(60_500)).await;
+    assert!(health.report().ready, "an idle loop is responsive");
+
+    let stuck = state.write().await;
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let report = health.report();
+    assert_eq!(report.not_ready_codes(), ["event_loop_unresponsive"]);
+    assert!(report.live);
+
+    drop(stuck);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(health.report().ready);
+}

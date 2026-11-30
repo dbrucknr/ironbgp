@@ -32,6 +32,8 @@ struct Kernel {
     /// Whether the prefix ever lacked a route between two states of the
     /// writer's, which a replacement must not cause.
     emptied: Mutex<bool>,
+    /// A next hop the kernel will not take.
+    refuse: Mutex<Option<Forwarding>>,
 }
 
 impl Kernel {
@@ -78,6 +80,9 @@ impl RouteOps for Kernel {
     }
 
     async fn append(&self, route: &OwnedRoute) -> io::Result<()> {
+        if *self.refuse.lock().unwrap() == Some(route.forwarding) {
+            return Err(io::ErrorKind::Other.into());
+        }
         let mut slots = self.slots.lock().unwrap();
         let slot = slots
             .entry((route.destination, route.prefix_len))
@@ -219,6 +224,22 @@ async fn a_route_replaced_by_a_stranger_stays_theirs() {
         assert_eq!(kernel.slot(dst(1)), theirs(via(9)), "{to:?}");
         assert!(record.0.lock().unwrap().is_empty(), "{to:?}");
     }
+}
+
+/// A refused change leaves no route of the writer's behind to forward to a
+/// next hop that is no longer wanted.
+#[tokio::test]
+async fn a_refused_change_removes_the_superseded_route() {
+    let kernel = Kernel::default();
+    let (writer, record) = writer();
+    assert_eq!(set(&writer, &kernel, via(1)).await, None);
+    *kernel.refuse.lock().unwrap() = Some(via(2));
+    assert_eq!(
+        set(&writer, &kernel, via(2)).await,
+        Some(io::ErrorKind::Other)
+    );
+    assert_eq!(kernel.slot(dst(1)), []);
+    assert!(record.0.lock().unwrap().is_empty());
 }
 
 /// The kernel dropped the route (a link went down): writing it again restores
