@@ -22,6 +22,7 @@ use crate::owner_only_file::OwnerOnlyFile;
 /// grpc_port    = 50051       # optional, default 50051
 /// bgp_port     = 179         # optional, default 179 (use 1179+ without CAP_NET_BIND_SERVICE)
 /// metrics_port = 9179        # optional; omit to disable Prometheus scrape endpoint
+/// health_port  = 9180        # optional; omit to disable /livez and /readyz
 ///
 /// [[peers]]
 /// address   = "127.0.0.1"
@@ -71,6 +72,22 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub metrics_port: Option<u16>,
+    /// TCP port for the HTTP health endpoints, `/livez` and `/readyz`. Omit
+    /// to disable them. A port that cannot be bound fails startup.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as    = 65001
+    /// bgp_id      = "10.0.0.1"
+    /// health_port = 9180
+    /// ```
+    #[serde(default)]
+    pub health_port: Option<u16>,
+    /// Address the health endpoints bind. Defaults to `127.0.0.1`; they are
+    /// unauthenticated, so widen this only for probes that cannot use
+    /// loopback.
+    #[serde(default = "default_health_address")]
+    pub health_address: IpAddr,
     /// TCP port on which pathvectord listens for inbound BGP connections.
     ///
     /// Peers that also dial out will trigger RFC 4271 §6.8 collision detection.
@@ -346,6 +363,10 @@ fn default_fib_metric() -> u32 {
 
 fn default_hold_time() -> u16 {
     90
+}
+
+fn default_health_address() -> IpAddr {
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
 }
 
 fn default_grpc_port() -> u16 {
@@ -1585,6 +1606,25 @@ bgp_id = "10.0.0.1"
 "#;
         let cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.daemon.grpc_port, 50051);
+    }
+
+    #[test]
+    fn test_config_health_endpoint_is_off_and_loopback_by_default() {
+        let toml = r#"
+[daemon]
+local_as = 65001
+bgp_id = "10.0.0.1"
+"#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.daemon.health_port, None);
+        assert!(cfg.daemon.health_address.is_loopback());
+
+        let cfg: Config = toml::from_str(&format!(
+            "{toml}health_port = 9180\nhealth_address = \"0.0.0.0\"\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.daemon.health_port, Some(9180));
+        assert!(cfg.daemon.health_address.is_unspecified());
     }
 
     #[test]

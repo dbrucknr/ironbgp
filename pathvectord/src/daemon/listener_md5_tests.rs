@@ -144,6 +144,8 @@ fn daemon_config(peers: Vec<config::PeerConfig>) -> config::Config {
             grpc_port: 0,
             bgp_port: 0,
             metrics_port: None,
+            health_port: None,
+            health_address: std::net::Ipv4Addr::LOCALHOST.into(),
             local_ipv6: None,
             cluster_id: None,
             confederation_id: None,

@@ -105,6 +105,8 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
             grpc_port: 0,
             bgp_port: 0, // 0 = OS assigns; listener will fail to bind but tests don't need it
             metrics_port: None,
+            health_port: None,
+            health_address: std::net::Ipv4Addr::LOCALHOST.into(),
             local_ipv6: None,
             cluster_id: None,
             confederation_id: None,
