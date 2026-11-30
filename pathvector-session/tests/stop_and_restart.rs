@@ -24,8 +24,9 @@ use pathvector_session::transport::{
 };
 
 const CONNECT_RETRY: Duration = Duration::from_millis(100);
-/// Many `ConnectRetry` intervals: long enough that "no redial" means none is due.
-const QUIET: Duration = Duration::from_millis(800);
+/// Well past the session's one-second floor on the `ConnectRetry` interval:
+/// long enough that "no redial" means none is due.
+const QUIET: Duration = Duration::from_millis(2500);
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 type Reader = FramedRead<OwnedReadHalf, BgpCodec>;
