@@ -1,0 +1,85 @@
+# NOT ACTIVE. GitHub runs only the files in .github/workflows/; this one is kept
+# here for review. README.md beside this file says how to activate it.
+#
+# Manual runs only: no schedule and no pull-request trigger. It runs a smoke or
+# a bounded long soak. It is not the 24-hour release soak, which is run by hand
+# on a dedicated machine, and a pass here is not readiness evidence.
+
+name: Soak (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: smoke (minutes) or long (bounded)
+        type: choice
+        options: [smoke, long]
+        default: smoke
+      duration_secs:
+        description: Workload seconds of a long run, 1 to 18000
+        default: "3600"
+      seed:
+        description: Workload seed (default is the run ID)
+        default: ""
+      require:
+        description: Hooks that must work, as names or issues separated by spaces
+        default: ""
+      strict_xfail:
+        description: Also fail when a hook not yet required starts working
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  soak:
+    name: Soak (${{ inputs.mode }})
+    runs-on: ubuntu-latest
+    # Inside the 6-hour limit of a hosted job. run-bounded.sh stops the harness
+    # earlier, so that it writes its evidence before the job is cancelled.
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: soak
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Build
+        run: cargo build --release --locked -p pathvectord -p pathvector-loadtest
+      # Runs unprivileged: the daemon must not be able to install the synthetic
+      # routes in the runner's kernel table, and the harness refuses if it can.
+      # Inputs reach the script as environment variables, never as shell text.
+      - name: Run
+        env:
+          MODE: ${{ inputs.mode }}
+          DURATION_SECS: ${{ inputs.duration_secs }}
+          SEED: ${{ inputs.seed || github.run_id }}
+          SOAK_REQUIRE: ${{ inputs.require }}
+          SOAK_STRICT_XFAIL: ${{ inputs.strict_xfail }}
+          SOAK_NOTE: GitHub-hosted runner, workflow run ${{ github.run_id }}
+        run: pathvector-loadtest/ci/run-bounded.sh "$MODE" "$DURATION_SECS" "$SEED"
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f target/soak/evidence/summary.md ]; then
+            cat target/soak/evidence/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      # Artifacts expire: copy evidence that matters somewhere durable.
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-${{ inputs.mode }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/soak/evidence/
+          retention-days: 90
+          if-no-files-found: warn
