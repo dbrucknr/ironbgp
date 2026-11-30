@@ -107,6 +107,7 @@ remote_as = 65001
 | `grpc_port` | `u16` | `50051` | TCP port for the gRPC management API, bound on all interfaces |
 | `metrics_port` | `u16` | — | TCP port for the Prometheus `/metrics` scrape endpoint. Omit to disable. Conventional value: `9179` |
 | `graceful_restart_time` | `u16` | `0` | Seconds peers should hold our routes after an unclean session loss (RFC 4724 §3). `0` lists no address family, so peers withdraw our routes immediately. See [Graceful Restart](#graceful-restart-rfc-4724) |
+| `replay_timeout` | `u16` | `0` | Hold every BGP session at startup until a controller calls `CompleteReplay`, or this many seconds pass. `0` starts sessions at once. See [Holding sessions until a replay](PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed) |
 | `restarting` | `bool` | `false` | Set to `true` when restarting pathvectord to set the RFC 4724 Restart State (R) bit, so peers do not wait for our End-of-RIB before advertising to us. It does not affect the Forwarding State bit. Remove after restart. Ignored when `graceful_restart_time = 0` |
 | `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux, IPv6 peer). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
 
@@ -232,6 +233,8 @@ INFO pathvectord: Prometheus metrics listening on http://0.0.0.0:9179/metrics
 | `pathvectord_bgp_fib_routes_installed` | Gauge | `afi` | Routes currently installed in the kernel FIB, per successful install/withdraw outcome |
 | `pathvectord_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |
 | `pathvectord_bgp_import_policy_rejected_total` | Counter | `peer` | Routes rejected by import policy (`Decision::Reject`/`Next`); excludes RFC 7999 BLACKHOLE routes and transport-level drops |
+| `pathvectord_sessions_held` | Gauge | — | `1` while BGP sessions are held for a controller's replay (`replay_timeout`). No series when that is off |
+| `pathvectord_replay_timeouts_total` | Counter | — | Held sessions were started because no `CompleteReplay` came in time |
 | `pathvectord_sidecar_write_failures_total` | Counter | — | `AddPeer` / `RemovePeer` changes that are in effect but could not be saved, so a restart undoes them. See [PERSISTENCE.md](PERSISTENCE.md) |
 
 ### Quick check
@@ -419,7 +422,7 @@ a reverse proxy in front.
 
 | Service | Methods |
 |---|---|
-| `pathvector.v1.PeerService` | `ListPeers`, `GetPeer`, `AddPeer`, `RemovePeer` |
+| `pathvector.v1.PeerService` | `ListPeers`, `GetPeer`, `AddPeer`, `RemovePeer`, `CompleteReplay` |
 | `pathvector.v1.RibService` | `GetBestRoute`, `ListRoutes`, `ListCandidates` |
 | `pathvector.v1.PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
 | `pathvector.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `ListOriginatedRoutes` |
@@ -1069,7 +1072,9 @@ Do **not** rely on graceful restart to carry your routes across a restart of pat
   follows RFC 4724 removes them at once, and learns them again as pathvectord advertises them.
 
 With `selection_deferral_time` set, that last gap lasts until pathvectord's deferred
-advertisement. For **BGP blackhole advertisement** (RFC 7999), expect upstream peers to stop
+advertisement. [`replay_timeout`](PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)
+(off by default) holds sessions until a controller has replayed its routes, which shortens the
+gap but preserves no forwarding state. For **BGP blackhole advertisement** (RFC 7999), expect upstream peers to stop
 discarding the attacked prefix from re-establishment until the blackhole is advertised again;
 routes originated over gRPC must also be re-added after a restart. See
 [PERSISTENCE.md](PERSISTENCE.md#graceful-restart-does-not-preserve-originated-routes) for what

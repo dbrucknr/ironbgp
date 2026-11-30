@@ -14,6 +14,7 @@ its peers.
 - [Why it is this way](#why-it-is-this-way)
 - [Reconciling originated routes](#reconciling-originated-routes)
 - [Graceful Restart does not preserve originated routes](#graceful-restart-does-not-preserve-originated-routes)
+- [Holding sessions until the controller has replayed](#holding-sessions-until-the-controller-has-replayed)
 - [The sidecar](#the-sidecar)
 - [Back up and restore](#back-up-and-restore)
 
@@ -33,6 +34,7 @@ Every mutating RPC, what its response reports in `persistence`, and what the nex
 | `SetExportDefault` | `DURABLE` (saved before the reply) | the same | same, and `a_config_file_restriction_added_later_wins_over_a_stored_permission` |
 | `ClearStoredPolicy` | `DURABLE` (saved before the reply) | stays cleared | `an_acknowledged_restriction_survives_a_restart` |
 | `SoftReset` | `NONE` | nothing to keep | |
+| `CompleteReplay` | `EPHEMERAL` | sessions are held again (with `replay_timeout`) | `a_replay_completed_for_an_earlier_process_releases_nothing` ([`tests/replay_gate.rs`](tests/replay_gate.rs)) |
 | `OriginateRoute` | `EPHEMERAL` | **not originated** | `originated_routes_are_lost_and_the_instance_id_changes` |
 | `OriginateRoutes` | `EPHEMERAL` | **not originated** | same |
 | `WithdrawOriginatedRoute` | `EPHEMERAL` | nothing is originated either way | same |
@@ -48,9 +50,9 @@ written, the change is in effect but will be undone by a restart. The only signs
 log line naming the peer and the counter `pathvectord_sidecar_write_failures_total`. Alert on that
 counter. Policy changes are different: the call fails if they cannot be saved.
 
-**Open decision: removing a peer the config file names does not last.** The response says
-`EPHEMERAL` and the daemon logs a warning. To remove such a peer for good, take it out of the
-config file.
+**Removing a peer the config file names does not last, by design.** The config file remains the
+record of those peers. The response says `EPHEMERAL` and the daemon logs a warning. To remove such
+a peer for good, take it out of the config file.
 
 ## Stored policy changes
 
@@ -119,6 +121,9 @@ Run a pass periodically and after any error:
    is extra. If there is nothing to do, the pass is complete.
 3. Read the inventory again. The pass is complete only if it matches the desired set **and**
    `daemon_instance_id` is the one from step 1. Otherwise start again.
+4. If the daemon may be [holding its sessions](#holding-sessions-until-the-controller-has-replayed),
+   call `CompleteReplay` with that `daemon_instance_id`. It is safe after every completed pass.
+   `FAILED_PRECONDITION` means the daemon has restarted since: start again.
 
 After a timeout or a lost connection, **assume nothing**: the change may or may not have been made,
 and a late request may still be applied. Read again; convergence comes from repeating the loop.
@@ -195,33 +200,115 @@ arrive.
 At a GoBGP peer, [`tests/gr_restart_gobgp.rs`](tests/gr_restart_gobgp.rs) shows: with no
 controller the routes are gone after reconnection; a partial replay leaves exactly the replayed
 routes; a full replay restores them; and if the daemon is away longer than the restart time the
-routes go without waiting for it. There is no replay timeout in pathvectord to test.
+routes go without waiting for it.
 
-### Proposed design (not implemented; needs agreement)
+## Holding sessions until the controller has replayed
 
-**Hold BGP sessions until the controller has replayed.**
+Optional, and **off by default**. Without it, everything above is unchanged.
 
-- New RPC `CompleteReplay(daemon_instance_id)`: the controller says its whole set is in. The ID
-  stops a late call meant for an earlier process.
-- New setting `[daemon] replay_timeout` in seconds, `0` (off) by default. While it is running and
-  `CompleteReplay` has not been called, pathvectord neither dials nor accepts BGP sessions.
-- On timeout it starts the sessions anyway, with a log line and a counter. Routes not replayed
-  are simply absent.
-- The timeout plus the restart's downtime must be less than `graceful_restart_time`, or peers drop
-  the routes before the sessions open.
+```toml
+[daemon]
+graceful_restart_time = 300
+replay_timeout        = 60
+```
 
-Effect: peers keep the retained routes while there is no session; when it opens, the first update
-already holds the replayed routes, so removal and re-learning happen back to back. It works the
-same for either kind of peer and **claims nothing about forwarding state**. Cost: nothing is
-routed, and no routes are received, until the replay or the timeout; and there is still a brief
-removal. Readiness should not wait on it, or a deployment that gates the controller on readiness
-deadlocks.
+With `replay_timeout` above zero, pathvectord starts as usual (management API, BGP listeners,
+metrics) but **dials no peer and accepts no BGP session** until a controller calls
+`CompleteReplay`, or the timeout passes:
 
-**Not recommended: set the F bit by configuration and hold End-of-RIB until `CompleteReplay`.**
-§4.1 permits setting the bit "Unless allowed via configuration", and this would leave no gap with
-either kind of peer. But it asserts that forwarding was preserved, which is only defensible for a
-speaker that does not forward the traffic, and a controller that never returns leaves stale routes
-in place until the timeout or the peer's own timers.
+1. The daemon logs `holding BGP sessions` with its `daemon_instance_id`. Peers show as idle. A
+   connection from a peer is closed without an OPEN (RFC 4271 §8.2.2: in Idle the state machine
+   "refuses all incoming BGP connections for this peer").
+2. The controller reads the instance ID, originates its whole set and checks it, as in the
+   [reconcile loop](#reconciling-originated-routes).
+3. It calls `CompleteReplay(daemon_instance_id)`. The sessions start, and each first update
+   already holds what was replayed.
+
+| `CompleteReplay` outcome | Meaning |
+|---|---|
+| `RELEASED` | this call started the sessions |
+| `ALREADY_RELEASED` | an earlier call had |
+| `TIMED_OUT` | the timeout had: a first update may have gone out before the replay was complete, so check at the peers |
+| `NOT_ENABLED` | `replay_timeout` is 0 |
+
+An ID from another process is refused with `FAILED_PRECONDITION`, and an empty one with
+`INVALID_ARGUMENT`; neither releases anything. It changes state: treat it like any other mutating call.
+
+**On timeout** the sessions start with whatever has been originated by then, possibly nothing. The
+daemon logs a warning and counts `pathvectord_replay_timeouts_total`. The gauge
+`pathvectord_sessions_held` is 1 while holding. The timeout does not depend on the management
+server.
+
+Details:
+
+- The timeout starts when the daemon is ready to take `CompleteReplay`, and happens once per
+  process. Nothing holds sessions again until the next start.
+- Peers added while holding are held too. Peer changes made before `CompleteReplay` are applied
+  before it. A peer removed while holding is not started.
+- Do not make readiness or health wait for the release: a controller that waits for a ready
+  daemon would then never replay.
+- `selection_deferral_time`, if set, starts counting when the sessions start, not when the daemon
+  does. It delays the first update after the session is up, and so lengthens the gap in step 2 of
+  the next list.
+- A release before this setting existed ignores it and starts sessions at once.
+
+### What it does for a Graceful Restart peer
+
+It **preserves no forwarding state and claims none**: the Graceful Restart capability is the same
+as without it, with the F bit clear on the first OPEN. What changes is the order of events at a
+peer that retained the routes:
+
+1. While the daemon is down **and while it holds**, there is no session, so the peer keeps what it
+   retained.
+2. The session returns. A peer following RFC 4724 §4.2 removes the stale routes, and the first
+   update, which follows at once, brings back what was replayed. **There is still a removal**; it
+   is as short as the first update takes, not as long as the replay.
+
+**The Restart Time still runs while the daemon holds.** RFC 4724 §4.2: "If the session does not get
+re-established within the "Restart Time" that the peer advertised previously, the Receiving Speaker
+MUST delete all the stale routes from the peer that it is retaining." That value is the
+`graceful_restart_time` of the process that stopped. So the routes are retained only if
+
+> time down + time held + time to establish < `graceful_restart_time`
+
+where time held is at most `replay_timeout`. Choose `replay_timeout` well below
+`graceful_restart_time` less the longest downtime you expect. pathvectord warns at startup if
+`replay_timeout` is not even less than `graceful_restart_time`; it cannot know the downtime.
+`graceful_restart_time` is at most 4095. A peer may bound retention further with its own timers.
+With `graceful_restart_time = 0` nothing is retained, and holding only avoids advertising a
+partial set.
+
+### What it costs
+
+- Until the release, **nothing is routed through this daemon's sessions**: no routes are sent or
+  received, and none are installed in the kernel.
+- If a peer did **not** see the old session close (power loss, a partition), RFC 4724 §4.2 has it
+  learn of the restart from the new connection, which holding delays. Its Hold Timer may expire
+  first. It then keeps the routes only if both sides set the RFC 8538 "N" bit, which pathvectord
+  does when `graceful_restart_time > 0` (RFC 8538 §4).
+- A peer removed while holding gets no NOTIFICATION, there being no session: anything it retained
+  stays until its Restart Time runs out.
+
+### What was observed
+
+| Peer | While held | After `CompleteReplay` | How |
+|---|---|---|---|
+| GoBGP 4.5.0, called by pathvectord | routes retained, still marked stale, also after a partial replay | holds exactly what was replayed | `held_sessions_leave_retained_routes_until_the_replay` |
+| GoBGP 4.5.0, also dialling in | the same; its connections closed without an OPEN | the same | `held_sessions_refuse_a_dialling_peer_which_keeps_its_routes` |
+| BIRD 2.0.12, both ways | routes retained, its graceful restart still active, while its own connections were refused | removed at once and the two replayed routes added 41 ms later; the third stayed gone | by hand on Linux, one run, three routes on loopback |
+
+At GoBGP, [`tests/gr_restart_gobgp.rs`](tests/gr_restart_gobgp.rs) also shows the timeout with no
+controller (routes gone once the session is back) and a hold outlasting the Restart Time (routes
+gone while still held). [`tests/replay_gate.rs`](tests/replay_gate.rs) checks what a peer is sent.
+FRR and hardware routers were not observed.
+
+### Not done: setting the F bit
+
+Setting the F bit by configuration and holding End-of-RIB until `CompleteReplay` would leave no
+removal at all. §4.1 permits setting the bit "Unless allowed via configuration", but it asserts that
+forwarding was preserved, which is only defensible for a speaker that does not forward the
+traffic, and a controller that never returned would leave stale routes in place. It is not
+implemented.
 
 ## The sidecar
 
