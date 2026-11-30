@@ -26,18 +26,29 @@ cargo run -p pathvector -- <SUBCOMMAND>
 | Flag | Env var | Default | Description |
 |---|---|---|---|
 | `--address <URL>` | `PATHVECTOR_ADDRESS` | `http://127.0.0.1:50051` | Daemon gRPC endpoint |
+| `--tls-ca <FILE>` | `PATHVECTOR_TLS_CA` | — | CA that signed the daemon's certificate |
+| `--tls-cert <FILE>` | `PATHVECTOR_TLS_CERT` | — | Client certificate |
+| `--tls-key <FILE>` | `PATHVECTOR_TLS_KEY` | — | Private key for `--tls-cert` |
+| `--tls-server-name <NAME>` | `PATHVECTOR_TLS_SERVER_NAME` | host in `--address` | Name expected in the daemon's certificate |
 
 ```bash
-# Override per-command
-pathvector --address http://10.0.0.2:50051 peer list
+# A remote daemon needs mutual TLS
+pathvector --address https://10.0.0.2:50051 \
+  --tls-ca ca.pem --tls-cert operator.pem --tls-key operator.key peer list
 
 # Or set once in the environment
-export PATHVECTOR_ADDRESS=http://10.0.0.2:50051
+export PATHVECTOR_ADDRESS=https://10.0.0.2:50051
+export PATHVECTOR_TLS_CA=ca.pem
+export PATHVECTOR_TLS_CERT=operator.pem
+export PATHVECTOR_TLS_KEY=operator.key
 pathvector peer list
 pathvector route list
 ```
 
-The daemon's gRPC port is configured via `grpc_port` in `pathvectord.toml` (default `50051`).
+The `--tls-ca`, `--tls-cert` and `--tls-key` flags go together and need an `https://`
+address. The daemon's gRPC port is configured via `grpc_port` in `pathvectord.toml`
+(default `50051`), and by default it listens on `127.0.0.1` only — see
+[Securing the management API](../pathvectord/README.md#securing-the-management-api).
 See [pathvectord/README.md](../pathvectord/README.md) for the full daemon configuration reference.
 
 ---

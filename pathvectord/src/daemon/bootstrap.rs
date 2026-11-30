@@ -34,19 +34,18 @@ use super::{
     rpki_feed::install_rpki,
 };
 use crate::persistence::{DynamicPeerStore, PeerPersistence};
-use crate::{config, fib as crate_fib, grpc};
+use crate::{config, fib as crate_fib, grpc, management::ManagementListener};
 
-pub(crate) async fn run(cfg: config::Config) {
-    run_with(cfg, transport::spawn).await;
+pub(crate) async fn run(cfg: config::Config, management: ManagementListener) {
+    run_with(cfg, management, transport::spawn).await;
 }
 
-pub(crate) async fn run_with<H, F>(cfg: config::Config, spawn_fn: F)
+pub(crate) async fn run_with<H, F>(cfg: config::Config, management: ManagementListener, spawn_fn: F)
 where
     H: SessionHandle + 'static,
     F: Fn(SessionConfig) -> H + Clone + Send + Sync + 'static,
 {
     let daemon_start = std::time::Instant::now();
-    let grpc_port = cfg.daemon.grpc_port;
     let bgp_port = cfg.daemon.bgp_port;
     let metrics_port = cfg.daemon.metrics_port;
     let fib_table = cfg.daemon.fib_table;
@@ -81,7 +80,7 @@ where
     let grpc_state = Arc::clone(&state);
     let grpc_stop_senders = Arc::clone(&stop_senders);
     tokio::spawn(async move {
-        grpc::serve(grpc_state, grpc_port, cmd_tx, grpc_stop_senders).await;
+        grpc::serve(grpc_state, management, cmd_tx, grpc_stop_senders).await;
     });
 
     start_metrics(metrics_port, &cfg.peers);

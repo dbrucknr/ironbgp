@@ -628,8 +628,10 @@ mod real_session {
     /// its route a stale time after the first loss.
     #[tokio::test]
     async fn repeated_restarts_do_not_keep_a_stale_route() {
-        let limit = Duration::from_secs(2);
-        let daemon = Daemon::start_with_stale_route_time(StaleRouteTime::from(2)).await;
+        // Each reconnection takes the session's one-second floor on the
+        // `ConnectRetry` interval, so the limit has to span several of them.
+        let limit = Duration::from_secs(4);
+        let daemon = Daemon::start_with_stale_route_time(StaleRouteTime::from(4)).await;
         let prefix: Nlri<Ipv4Addr> = "192.0.2.0/24".parse().unwrap();
         let held = async || {
             daemon.state.read().await.adj_ribs_in[&PEER]
@@ -645,10 +647,10 @@ mod real_session {
         let lost = Instant::now();
         drop(conn);
         daemon.wait_until_unregistered().await;
-        // Reconnect and drop until the limit is nearly up. Were the time
-        // restarted by any of these losses, the route would outlast the check
-        // below.
-        while lost.elapsed() < limit.mul_f32(0.8) {
+        // Reconnect and drop until the limit is nearly up, leaving room for the
+        // reconnection below. Were the time restarted by any of these losses,
+        // the route would outlast the check at the end.
+        while lost.elapsed() < limit.mul_f32(0.6) {
             let conn = connect(&daemon).await;
             daemon.wait_until_registered().await;
             assert!(held().await, "retained after {:?}", lost.elapsed());

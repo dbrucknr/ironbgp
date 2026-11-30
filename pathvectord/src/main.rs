@@ -5,6 +5,7 @@ mod egress;
 mod fib;
 mod grpc;
 mod lock_timing;
+mod management;
 mod metrics;
 mod outbound;
 mod owner_only_file;
@@ -55,6 +56,22 @@ async fn main() {
         std::process::exit(1);
     });
 
+    // Checked before anything with a side effect runs, so a configuration that
+    // would expose the management API stops the daemon here.
+    let config_dir = std::path::PathBuf::from(&path)
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .to_owned();
+    let management = management::ManagementListener::load(
+        &cfg.daemon.management,
+        cfg.daemon.grpc_port,
+        &config_dir,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("invalid [daemon.management] in {path}: {e}");
+        std::process::exit(1);
+    });
+
     // Dynamic peers and policy changes are saved beside the config file. A
     // file that exists but cannot be used stops the start: running without it
     // would silently undo an operator's change, a restriction included.
@@ -78,7 +95,7 @@ async fn main() {
     log_restore(&persistence::restore(&mut cfg, saved));
     cfg.sidecar_path = Some(store.path().to_path_buf());
 
-    daemon::run(cfg).await;
+    daemon::run(cfg, management).await;
 }
 
 /// Says where the sidecar and the config file disagree.

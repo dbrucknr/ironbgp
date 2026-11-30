@@ -14,16 +14,16 @@ unsafe to expose because its management API is unauthenticated, a background
 task can die silently, or a full-table operation can delay KEEPALIVEs for every
 peer.
 
-> **⚠️ Known security exposure — read before deploying.** By default,
-> `pathvectord`'s gRPC management API binds to `0.0.0.0`, speaks plaintext
-> HTTP/2, has gRPC reflection enabled, and requires no authentication or
-> authorization. Any host that can reach the configured `grpc_port` can add or
-> remove peers, change import/export policy, and originate or withdraw routes
-> — full control of the daemon's routing behavior. There is currently no
-> daemon-level mitigation; a network-level firewall restricting access to
-> trusted operator hosts is **required**, not optional, for any deployment
-> reachable from an untrusted network. See [PR-2](#pr-2-secure-the-management-plane)
-> below for the tracked fix and exit criteria.
+> **⚠️ Known security exposure — read before deploying.** `pathvectord`'s gRPC
+> management API listens on `127.0.0.1` by default, in plaintext and without
+> authentication: any local user or process that can connect has full control of
+> routing. A non-loopback address needs mutual TLS, with writes limited to listed
+> client certificates, or an explicit `allow_insecure = true` that restores
+> unauthenticated remote access — do not use it on a reachable network. The
+> Prometheus `/metrics` endpoint, when enabled, still listens on `0.0.0.0`
+> without authentication. See
+> [Securing the management API](pathvectord/README.md#securing-the-management-api)
+> and [PR-2](#pr-2-secure-the-management-plane) below.
 
 ---
 
@@ -105,13 +105,30 @@ shorten any lock hold, and the two-full-table-peer run is still outstanding.
 
 ### PR-2: Secure the management plane
 
-**Status:** Open; not previously represented as a production gate in
-[`TODO.md`](TODO.md).
+**Status:** Implemented (issue #232). The exit criteria below are met by:
 
-The gRPC server binds to `0.0.0.0`, uses plaintext HTTP/2, enables reflection,
-and has no authentication or authorization. Its services can add/remove peers,
-change policy, and originate/withdraw routes. A firewall is a necessary current
-mitigation, but it should not be the only boundary offered by the daemon.
+- `[daemon.management] address`, loopback by default; a non-loopback address
+  needs mutual TLS or `allow_insecure = true`, checked before startup does
+  anything else;
+- mutual TLS with read and write access granted separately by client
+  certificate name, anything unlisted denied;
+- reflection off unless `reflection = true`;
+- negative tests over real sockets (`pathvectord/src/management/tests.rs`) and
+  against a container (`pathvector-e2e/tests/management_security.rs`);
+- the certificate-rotation procedures followed against the daemon binary
+  (`pathvectord/tests/certificate_rotation.rs`);
+- firewall, certificate-rotation and upgrade procedures in
+  [pathvectord/README.md](pathvectord/README.md#securing-the-management-api).
+
+**Accepted limits**, which a deployment must plan around:
+
+- certificates and client lists are read only at startup, so rotating the server
+  certificate or CA, or revoking a client, takes a daemon restart;
+- no CRL or OCSP checking, and a renewed client certificate does not retire the
+  old one, which stays accepted until it expires;
+- the daemon does not warn before its certificate expires;
+- loopback plaintext trusts every local process;
+- no record of permitted mutations by client identity (refusals are logged).
 
 **Exit criteria:**
 
