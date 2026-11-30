@@ -178,14 +178,26 @@ state while more than one session is spawned.
 
 ### PR-5: Supervise required background tasks and expose meaningful readiness
 
-**Status:** Partially tracked for the metrics exporter; broader daemon-level
-supervision and readiness are not.
+**Status:** Implemented 2026-11-30 (issue #235); open for production-shaped
+evidence. Every long-lived task is watched, the loss of a required one ends the
+process with status 1, and `/livez`, `/readyz`, health gauges and a task-failure
+counter report the rest. The policy table is in
+[`ARCHITECTURE.md`](ARCHITECTURE.md#supervision-and-health).
 
-The daemon spawns the gRPC server, BGP listeners, FIB tracker/writer, RPKI
-client, command processor, metrics exporter, and per-peer work in separate
-tasks. Some failures are logged, but there is no single supervisor defining
-which task deaths are fatal, restartable, or degraded. The container health
-check only proves that the gRPC TCP port accepts connections.
+Failure injection so far is in-process or by occupying ports. No drill has been
+run on a deployed daemon.
+
+**Known limits:**
+
+- Nothing is restarted. A dead peer session task is only reported
+  (issue #223).
+- Health endpoints are off unless `[daemon] health_port` is set; without it the
+  container health check still only probes the gRPC port.
+- Readiness does not confirm that the gRPC socket is bound; failing to bind it
+  ends the process just after startup instead.
+- A BGP listener that cannot be rebound after a TCP MD5 key change retries and
+  logs, but is not reported as down.
+- Exiting is abrupt until coordinated shutdown exists (PR-3).
 
 **Exit criteria:**
 

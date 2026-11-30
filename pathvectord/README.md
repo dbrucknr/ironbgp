@@ -106,6 +106,8 @@ remote_as = 65001
 | `hold_time` | `u16` | `90` | Proposed hold timer in seconds. Negotiated down to the peer's value if lower |
 | `grpc_port` | `u16` | `50051` | TCP port for the gRPC management API, bound on all interfaces |
 | `metrics_port` | `u16` | — | TCP port for the Prometheus `/metrics` scrape endpoint. Omit to disable. Conventional value: `9179` |
+| `health_port` | `u16` | — | TCP port for the HTTP `/livez` and `/readyz` endpoints. Omit to disable. The container image expects `9180`. A port that cannot be bound fails startup. See [Health and supervision](#health-and-supervision) |
+| `health_address` | IP address | `127.0.0.1` | Address the health endpoints bind. They are unauthenticated |
 | `graceful_restart_time` | `u16` | `0` | Seconds peers should hold our routes after an unclean session loss (RFC 4724 §3). `0` lists no address family, so peers withdraw our routes immediately. See [Graceful Restart](#graceful-restart-rfc-4724) |
 | `restarting` | `bool` | `false` | Set to `true` when restarting pathvectord to set the RFC 4724 Restart State (R) bit, so peers do not wait for our End-of-RIB before advertising to us. It does not affect the Forwarding State bit. Remove after restart. Ignored when `graceful_restart_time = 0` |
 | `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux, IPv6 peer). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
@@ -197,6 +199,42 @@ remote_as = 65002
 
 ---
 
+## Health and supervision
+
+```toml
+[daemon]
+local_as    = 65001
+bgp_id      = "10.0.0.1"
+health_port = 9180
+```
+
+```bash
+curl -s http://127.0.0.1:9180/readyz
+```
+
+- `/livez` answers 200 until the daemon loses something it cannot run without, at which
+  point it exits with status 1: the event loop, the command processor, the management
+  gRPC server, the FIB writer or the health listener.
+- `/readyz` answers 200 once startup is complete, while at least one BGP listener is
+  bound and the event loop is making progress. It says nothing about peers being
+  Established or originated routes having been replayed.
+- A daemon that is ready but impaired (one listener family down, RPKI cache
+  disconnected, kernel integration unavailable, metrics exporter down, a dead session
+  task) still answers 200, with `"status":"degraded"` and the reasons in the body.
+
+The full list of reason codes and the failure policy are in
+[`ARCHITECTURE.md`](../ARCHITECTURE.md#supervision-and-health). The daemon restarts
+nothing: run it under systemd (`Restart=on-failure`), a container restart policy or the
+like.
+
+**Container image.** Its `HEALTHCHECK` asks `/readyz` on port `9180`
+(`PATHVECTOR_HEALTH_PORT`) on loopback, so set `health_port = 9180` and leave
+`health_address` at loopback or `0.0.0.0`. With no health listener on that port, the
+check falls back to a TCP probe of gRPC port `51200`, which shows only that the port is
+open.
+
+---
+
 ## Observability
 
 pathvectord exposes a Prometheus-compatible `/metrics` endpoint for monitoring session
@@ -232,6 +270,9 @@ INFO pathvectord: Prometheus metrics listening on http://0.0.0.0:9179/metrics
 | `pathvectord_bgp_fib_routes_installed` | Gauge | `afi` | Routes currently installed in the kernel FIB, per successful install/withdraw outcome |
 | `pathvectord_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |
 | `pathvectord_bgp_import_policy_rejected_total` | Counter | `peer` | Routes rejected by import policy (`Decision::Reject`/`Next`); excludes RFC 7999 BLACKHOLE routes and transport-level drops |
+| `pathvectord_health_ready` | Gauge | — | `1` while `/readyz` would answer 200 |
+| `pathvectord_health_degraded` | Gauge | `reason` | `1` while that degradation holds |
+| `pathvectord_task_failures_total` | Counter | `task` | Long-lived tasks lost, including failures to bind. Nothing is restarted, so there is no restart counter. A required task's loss ends the process, so alert on the exit status as well |
 
 ### Quick check
 
@@ -299,6 +340,9 @@ scrape_configs:
 ### Useful PromQL queries
 
 ```promql
+# Is the daemon impaired, and how?
+pathvectord_health_degraded == 1
+
 # Is any BGP session down?
 pathvectord_bgp_session_up == 0
 

@@ -204,6 +204,63 @@ blocks waiting on slow gRPC clients.
 
 ---
 
+## Supervision and health
+
+`pathvectord/src/supervision/` watches every long-lived task. None of them is meant to
+end, so a return and a panic are the same thing: a failure. Nothing is restarted here
+(each session task retries its own protocol failures). `Task::policy` is the table below.
+
+| Lost | Result | Reason code |
+|---|---|---|
+| Event loop | process exits 1 | `event_loop_stopped` |
+| Command processor (`AddPeer` / `RemovePeer`) | process exits 1 | `command_processor_stopped` |
+| Management gRPC server, including failure to bind | process exits 1 | `management_api_stopped` |
+| FIB writer | process exits 1 | `fib_writer_stopped` |
+| Health listener, including failure to bind | process exits 1 | `health_listener_stopped` |
+| One BGP listener, including failure to bind | degraded | `bgp_listener_ipv4_down`, `bgp_listener_ipv6_down` |
+| RPKI cache connection | degraded while disconnected | `rpki_cache_disconnected` |
+| RPKI client task | degraded | `rpki_client_stopped` |
+| RPKI import re-evaluation task | degraded | `rpki_reevaluation_stopped` |
+| Kernel route writer cannot be opened | degraded | `kernel_fib_unavailable` |
+| Kernel route tracking, or a snapshot being resynchronized | degraded | `kernel_fib_tracking_unavailable` |
+| Metrics exporter, including failure to bind | degraded | `metrics_exporter_down` |
+| A configured peer's session task | degraded until `RemovePeer` | `peer_session_task_dead` |
+
+Three states are reported:
+
+- **Live**: no required task has been lost. `/livez` answers 200.
+- **Ready**: live, startup complete, at least one BGP listener bound, and the event loop
+  has made progress in the last 10 seconds. `/readyz` answers 200. Not-ready reasons:
+  `starting`, `no_bgp_listener`, `event_loop_unresponsive`.
+- **Degraded**: ready, with any of the reasons above.
+
+Ready does **not** mean that any peer is Established, that a management client has
+replayed the routes it originates (they are not persisted), or that the RPKI cache or
+kernel snapshot has loaded.
+
+The event loop beats once per iteration, and once a second while idle after taking the
+state read lock, so a loop stuck in a handler or behind a held lock goes quiet. A stall
+makes the daemon not ready but leaves it live: restarting a daemon that is only busy
+would drop every session.
+
+The endpoints are served on their own listener (`[daemon] health_port`, off unless set,
+bound to `health_address`, loopback by default), take no lock on the routing state and
+need no management API credentials. Both return the same JSON:
+
+```json
+{"status":"degraded","live":true,"ready":true,"failed":[],"not_ready":[],
+ "degraded":[{"reason":"rpki_cache_disconnected","detail":"Connection refused (os error 111)"}]}
+```
+
+`status` is `ok`, `degraded`, `not_ready` or `failed`. `reason` values are stable;
+`detail` is for people.
+
+Exiting on a lost task is abrupt: no NOTIFICATION is sent (peers see the TCP connection
+close, and apply Graceful Restart if negotiated), and installed kernel routes stay until
+the next start removes them. Run the daemon under something that restarts it on failure.
+
+---
+
 ## The `BgpTransport` trait seam
 
 `Session<T: BgpTransport>` is generic over its I/O layer, which splits into the
