@@ -15,6 +15,22 @@
 //!   degraded the oracle keeps answering from it; see
 //!   [`pathvector_sys::SnapshotHealth`].
 //!
+//! # Immediate next hop
+//!
+//! `NEXT_HOP` may be several hops away. RFC 4271 §5.1.3: "The immediate
+//! next-hop address is determined by performing a recursive route lookup
+//! operation for the IP address in the `NEXT_HOP` attribute". The writer task
+//! does that lookup ([`ResolveImmediate`]) as it writes each route, and again
+//! for every route it holds when the resolving table changes
+//! ([`ApplyFibChange::on_routing_change`]; §9.1.2 requires it of a changed
+//! immediate next hop).
+//!
+//! A route that cannot be installed — `NEXT_HOP` does not resolve, or the
+//! kernel refuses the route — leaves no BGP route for its prefix. It stays in
+//! the Loc-RIB and stays advertised: selection has no feedback from the
+//! writer. The count is `pathvectord_bgp_fib_routes_uninstalled`, each one is
+//! logged, and it is tried again on the next change of the resolving table.
+//!
 //! # Deduplication
 //!
 //! Rather than a bounded channel (which silently drops updates when full),
@@ -36,16 +52,24 @@
 
 use std::{
     collections::HashMap,
+    fmt,
+    future::Future,
+    hash::Hash,
+    io,
     net::{Ipv4Addr, Ipv6Addr},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use pathvector_rib::{BestPathChange, oracle::NextHopOracle};
 use pathvector_sys::{
-    FibStatus, FibWrite, KernelOracle as SysOracle, SnapshotHealth, fib::DegradedCause,
+    FibStatus, FibWrite, KernelOracle as SysOracle, SnapshotHealth,
+    fib::{DegradedCause, ImmediateNextHop},
 };
-use pathvector_types::{NextHop, Nlri};
+use pathvector_types::{IpAddress, NextHop, Nlri};
 use tokio::sync::{Notify, watch};
 
 // ── DaemonOracle ─────────────────────────────────────────────────────────────
@@ -95,12 +119,34 @@ impl NextHopOracle for DaemonOracle {
 
 // ── FibManager ───────────────────────────────────────────────────────────────
 
+/// An IPv6 `NEXT_HOP`: the address the kernel route is resolved from, and the
+/// link-local address sent beside it (RFC 2545 §3), if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Ipv6NextHop {
+    pub(crate) address: Ipv6Addr,
+    pub(crate) link_local: Option<Ipv6Addr>,
+}
+
+impl From<Ipv6Addr> for Ipv6NextHop {
+    fn from(address: Ipv6Addr) -> Self {
+        Self {
+            address,
+            link_local: None,
+        }
+    }
+}
+
+impl fmt::Display for Ipv6NextHop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.address.fmt(f)
+    }
+}
+
 /// The desired kernel state for an IPv4 prefix.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PendingV4 {
-    Install {
-        gateway: Ipv4Addr,
-    },
+    /// A unicast route towards this `NEXT_HOP`.
+    Install { next_hop: Ipv4Addr },
     /// RFC 7999: program a kernel null route (`RTN_BLACKHOLE`) for this prefix.
     Blackhole,
     /// Leave no BGP route for this prefix: a best path was withdrawn.
@@ -115,7 +161,7 @@ pub(crate) enum PendingV4 {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PendingV6 {
     Install {
-        gateway: Ipv6Addr,
+        next_hop: Ipv6NextHop,
     },
     /// RFC 7999: program a kernel null route (`RTN_BLACKHOLE`) for this prefix.
     Blackhole,
@@ -141,6 +187,52 @@ pub(crate) trait ApplyFibChange: Send + Sync {
     fn apply_blackhole_v6(&self, nlri: Nlri<Ipv6Addr>);
     /// Remove the kernel null route for an IPv6 BLACKHOLE prefix.
     fn withdraw_blackhole_v6(&self, nlri: Nlri<Ipv6Addr>);
+    /// The table next hops are resolved against has changed: resolve every
+    /// route's immediate next hop again.
+    fn on_routing_change(&self) {}
+}
+
+// ── Resolving the immediate next hop ─────────────────────────────────────────
+
+/// Finds the immediate next hop towards a `NEXT_HOP` (RFC 4271 §5.1.3).
+pub(crate) trait ResolveImmediate: Send + Sync + 'static {
+    /// `None` when `next_hop` does not resolve.
+    fn immediate_v4(&self, next_hop: Ipv4Addr) -> Option<ImmediateNextHop>;
+    /// IPv6 counterpart of [`immediate_v4`](Self::immediate_v4).
+    fn immediate_v6(&self, next_hop: Ipv6NextHop) -> Option<ImmediateNextHop>;
+}
+
+/// Hands `NEXT_HOP` to the writer as the gateway. For platforms without a
+/// kernel table to resolve it against, where the writer does nothing.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) struct NextHopAsGateway;
+
+impl ResolveImmediate for NextHopAsGateway {
+    fn immediate_v4(&self, next_hop: Ipv4Addr) -> Option<ImmediateNextHop> {
+        Some(ImmediateNextHop::direct(next_hop.into()))
+    }
+
+    fn immediate_v6(&self, next_hop: Ipv6NextHop) -> Option<ImmediateNextHop> {
+        Some(ImmediateNextHop::direct(next_hop.address.into()))
+    }
+}
+
+impl ResolveImmediate for SysOracle {
+    fn immediate_v4(&self, next_hop: Ipv4Addr) -> Option<ImmediateNextHop> {
+        self.resolve_v4(next_hop).map(|r| r.next_hop)
+    }
+
+    fn immediate_v6(&self, next_hop: Ipv6NextHop) -> Option<ImmediateNextHop> {
+        if let Some(resolution) = self.resolve_v6(next_hop.address) {
+            return Some(resolution.next_hop);
+        }
+        // Selected on the strength of the link-local address, whose interface
+        // is not known here: leave the kernel to judge the global one.
+        next_hop
+            .link_local
+            .filter(|link_local| self.resolve_v6(*link_local).is_some())
+            .map(|_| ImmediateNextHop::direct(next_hop.address.into()))
+    }
 }
 
 /// Serialises FIB mutations from the BGP event loop to a background writer task.
@@ -155,23 +247,32 @@ pub(crate) trait ApplyFibChange: Send + Sync {
 pub(crate) struct FibManager {
     pending_v4: Arc<Mutex<HashMap<Nlri<Ipv4Addr>, PendingV4>>>,
     pending_v6: Arc<Mutex<HashMap<Nlri<Ipv6Addr>, PendingV6>>>,
+    reresolve: Arc<AtomicBool>,
     notify: Arc<Notify>,
 }
 
 impl FibManager {
-    pub(crate) fn new<W: FibWrite + Send + Sync + 'static>(writer: W) -> Self {
+    pub(crate) fn new<W, R>(writer: W, resolver: R) -> Self
+    where
+        W: FibWrite + Send + Sync + 'static,
+        R: ResolveImmediate,
+    {
         let pending_v4 = Arc::new(Mutex::new(HashMap::new()));
         let pending_v6 = Arc::new(Mutex::new(HashMap::new()));
+        let reresolve = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
         spawn_writer(
             writer,
+            resolver,
             Arc::clone(&pending_v4),
             Arc::clone(&pending_v6),
+            Arc::clone(&reresolve),
             Arc::clone(&notify),
         );
         Self {
             pending_v4,
             pending_v6,
+            reresolve,
             notify,
         }
     }
@@ -192,7 +293,7 @@ impl FibManager {
 impl ApplyFibChange for FibManager {
     /// Record the desired FIB state for the prefix in `change`.
     ///
-    /// For `Announced`: records `Install { gateway }`. For `Withdrawn`: records
+    /// For `Announced`: records `Install { next_hop }`. For `Withdrawn`: records
     /// `Withdraw`. For `Unchanged`: no-op. Routes with no usable IPv4 next-hop
     /// are silently skipped.
     ///
@@ -201,10 +302,10 @@ impl ApplyFibChange for FibManager {
     fn apply_v4(&self, change: BestPathChange<Ipv4Addr>) {
         let (nlri, op) = match change {
             BestPathChange::Announced(nlri, route) => {
-                let Some(NextHop::V4(gateway)) = route.next_hop else {
+                let Some(NextHop::V4(next_hop)) = route.next_hop else {
                     return;
                 };
-                (nlri, PendingV4::Install { gateway })
+                (nlri, PendingV4::Install { next_hop })
             }
             BestPathChange::Withdrawn(nlri) => (nlri, PendingV4::Withdraw),
             BestPathChange::Unchanged => return,
@@ -219,12 +320,21 @@ impl ApplyFibChange for FibManager {
     fn apply_v6(&self, change: BestPathChange<Ipv6Addr>) {
         let (nlri, op) = match change {
             BestPathChange::Announced(nlri, route) => {
-                let gateway = match route.next_hop {
-                    Some(NextHop::V6(gw)) => gw,
-                    Some(NextHop::V6WithLinkLocal { global, .. }) => global,
+                let next_hop = match route.next_hop {
+                    Some(NextHop::V6(address)) => Ipv6NextHop::from(address),
+                    Some(NextHop::V6WithLinkLocal { global, link_local }) => {
+                        if global.is_unspecified() {
+                            Ipv6NextHop::from(link_local)
+                        } else {
+                            Ipv6NextHop {
+                                address: global,
+                                link_local: Some(link_local),
+                            }
+                        }
+                    }
                     _ => return,
                 };
-                (nlri, PendingV6::Install { gateway })
+                (nlri, PendingV6::Install { next_hop })
             }
             BestPathChange::Withdrawn(nlri) => (nlri, PendingV6::Withdraw),
             BestPathChange::Unchanged => return,
@@ -264,6 +374,260 @@ impl ApplyFibChange for FibManager {
             .insert(nlri, PendingV6::WithdrawBlackhole);
         self.notify.notify_one();
     }
+
+    fn on_routing_change(&self) {
+        self.reresolve.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+}
+
+// ── Installed unicast routes ─────────────────────────────────────────────────
+
+/// What happened to the last attempt to install a unicast route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Written {
+    /// The kernel has the route, through this immediate next hop.
+    Via(ImmediateNextHop),
+    /// `NEXT_HOP` did not resolve.
+    Unresolved,
+    /// The kernel refused the route.
+    Refused,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Unicast<N> {
+    next_hop: N,
+    written: Written,
+}
+
+/// The unicast routes of one family the writer has been asked for, with the
+/// `NEXT_HOP` each is resolved from.
+struct Unicasts<A: Family> {
+    routes: HashMap<Nlri<A>, Unicast<A::NextHop>>,
+    /// How many of them are not in the kernel.
+    uninstalled: usize,
+}
+
+impl<A: Family> Default for Unicasts<A> {
+    fn default() -> Self {
+        Self {
+            routes: HashMap::new(),
+            uninstalled: 0,
+        }
+    }
+}
+
+impl<A: Family> Unicasts<A> {
+    fn written(&self, nlri: &Nlri<A>) -> Option<Written> {
+        self.routes.get(nlri).map(|route| route.written)
+    }
+
+    fn insert(&mut self, nlri: Nlri<A>, route: Unicast<A::NextHop>) {
+        let previous = self.routes.insert(nlri, route);
+        self.count(previous, Some(route));
+    }
+
+    fn remove(&mut self, nlri: &Nlri<A>) {
+        let previous = self.routes.remove(nlri);
+        self.count(previous, None);
+    }
+
+    fn count(&mut self, before: Option<Unicast<A::NextHop>>, after: Option<Unicast<A::NextHop>>) {
+        let missing = |route: Option<Unicast<A::NextHop>>| {
+            usize::from(route.is_some_and(|r| !matches!(r.written, Written::Via(_))))
+        };
+        self.uninstalled = self.uninstalled + missing(after) - missing(before);
+        crate::metrics::set_fib_routes_uninstalled(A::AFI, self.uninstalled);
+    }
+}
+
+/// What the writer task remembers between batches.
+#[derive(Default)]
+pub(crate) struct RouteBook {
+    v4: Unicasts<Ipv4Addr>,
+    v6: Unicasts<Ipv6Addr>,
+}
+
+/// The parts of installing a unicast route that differ by address family.
+trait Family: IpAddress + Hash + fmt::Display {
+    type NextHop: Copy + Eq + Hash + fmt::Display + Send + Sync;
+    const AFI: &'static str;
+
+    fn resolve<R: ResolveImmediate>(
+        resolver: &R,
+        next_hop: Self::NextHop,
+    ) -> Option<ImmediateNextHop>;
+
+    fn install<W: FibWrite + Sync>(
+        writer: &W,
+        nlri: Nlri<Self>,
+        via: ImmediateNextHop,
+    ) -> impl Future<Output = io::Result<()>> + Send;
+
+    fn withdraw<W: FibWrite + Sync>(
+        writer: &W,
+        nlri: Nlri<Self>,
+    ) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+impl Family for Ipv4Addr {
+    type NextHop = Ipv4Addr;
+    const AFI: &'static str = "ipv4";
+
+    fn resolve<R: ResolveImmediate>(resolver: &R, next_hop: Ipv4Addr) -> Option<ImmediateNextHop> {
+        resolver.immediate_v4(next_hop)
+    }
+
+    fn install<W: FibWrite + Sync>(
+        writer: &W,
+        nlri: Nlri<Self>,
+        via: ImmediateNextHop,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        writer.install_v4(nlri.prefix().ip(), nlri.prefix_len(), via)
+    }
+
+    fn withdraw<W: FibWrite + Sync>(
+        writer: &W,
+        nlri: Nlri<Self>,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        writer.withdraw_v4(nlri.prefix().ip(), nlri.prefix_len())
+    }
+}
+
+impl Family for Ipv6Addr {
+    type NextHop = Ipv6NextHop;
+    const AFI: &'static str = "ipv6";
+
+    fn resolve<R: ResolveImmediate>(
+        resolver: &R,
+        next_hop: Ipv6NextHop,
+    ) -> Option<ImmediateNextHop> {
+        resolver.immediate_v6(next_hop)
+    }
+
+    fn install<W: FibWrite + Sync>(
+        writer: &W,
+        nlri: Nlri<Self>,
+        via: ImmediateNextHop,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        writer.install_v6(nlri.prefix().ip(), nlri.prefix_len(), via)
+    }
+
+    fn withdraw<W: FibWrite + Sync>(
+        writer: &W,
+        nlri: Nlri<Self>,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        writer.withdraw_v6(nlri.prefix().ip(), nlri.prefix_len())
+    }
+}
+
+/// Resolves `next_hop` and writes the unicast route for `nlri`, or removes the
+/// prefix's BGP route when that cannot be done.
+async fn install<A, W, R>(
+    writer: &W,
+    resolver: &R,
+    book: &mut Unicasts<A>,
+    nlri: Nlri<A>,
+    next_hop: A::NextHop,
+) where
+    A: Family,
+    W: FibWrite + Sync,
+    R: ResolveImmediate,
+{
+    use crate::metrics::FibOp;
+
+    let previous = book.written(&nlri);
+    let was_installed = matches!(previous, Some(Written::Via(_)));
+    let prefix = format_args!("{}/{}", nlri.prefix().ip(), nlri.prefix_len()).to_string();
+    let written = if let Some(via) = A::resolve(resolver, next_hop) {
+        match A::install(writer, nlri, via).await {
+            Ok(()) => {
+                // A replacement leaves the number of kernel routes as it was.
+                let op = if was_installed {
+                    FibOp::Replace
+                } else {
+                    FibOp::Install
+                };
+                crate::metrics::on_fib_write(A::AFI, op, true);
+                Written::Via(via)
+            }
+            Err(e) => {
+                // Said once; retries after a routing change are quieter.
+                if previous == Some(Written::Refused) {
+                    tracing::debug!(%prefix, %next_hop, gateway = %via.gateway, "FIB install still failing: {e}");
+                } else {
+                    tracing::warn!(
+                        %prefix,
+                        %next_hop,
+                        gateway = %via.gateway,
+                        "FIB install failed; the route is selected and advertised but not installed: {e}"
+                    );
+                }
+                crate::metrics::on_fib_write(A::AFI, FibOp::Install, false);
+                Written::Refused
+            }
+        }
+    } else {
+        if previous != Some(Written::Unresolved) {
+            tracing::warn!(%prefix, %next_hop, "next hop does not resolve; route not installed");
+        }
+        Written::Unresolved
+    };
+    if !matches!(written, Written::Via(_)) {
+        // The route this one supersedes (a unicast or a null route) must not
+        // stay behind.
+        let result = A::withdraw(writer, nlri).await;
+        if let Err(e) = &result {
+            tracing::warn!(%prefix, "FIB withdraw failed: {e}");
+        }
+        let op = if was_installed {
+            FibOp::Withdraw
+        } else {
+            FibOp::Clear
+        };
+        crate::metrics::on_fib_write(A::AFI, op, result.is_ok());
+    }
+    book.insert(nlri, Unicast { next_hop, written });
+}
+
+/// Rewrites every unicast route whose immediate next hop is no longer what was
+/// written, and retries those that are not installed. Each distinct
+/// `NEXT_HOP` is looked up once.
+async fn reresolve<A, W, R>(writer: &W, resolver: &R, book: &mut Unicasts<A>)
+where
+    A: Family,
+    W: FibWrite + Sync,
+    R: ResolveImmediate,
+{
+    let mut now: HashMap<A::NextHop, Option<ImmediateNextHop>> = HashMap::new();
+    let stale: Vec<(Nlri<A>, A::NextHop)> = book
+        .routes
+        .iter()
+        .filter(|(_, route)| {
+            let resolved = *now
+                .entry(route.next_hop)
+                .or_insert_with(|| A::resolve(resolver, route.next_hop));
+            match route.written {
+                Written::Via(via) => resolved != Some(via),
+                Written::Unresolved => resolved.is_some(),
+                Written::Refused => true,
+            }
+        })
+        .map(|(nlri, route)| (*nlri, route.next_hop))
+        .collect();
+    for (nlri, next_hop) in stale {
+        install(writer, resolver, book, nlri, next_hop).await;
+    }
+}
+
+/// Resolves again after a change of the resolving table.
+pub(crate) async fn reresolve_all<W, R>(writer: &W, resolver: &R, book: &mut RouteBook)
+where
+    W: FibWrite + Sync,
+    R: ResolveImmediate,
+{
+    reresolve(writer, resolver, &mut book.v4).await;
+    reresolve(writer, resolver, &mut book.v6).await;
 }
 
 /// Apply one drained batch to the kernel FIB.
@@ -271,30 +635,24 @@ impl ApplyFibChange for FibManager {
 /// Extracted from the `spawn_writer` loop so it can be called directly in
 /// tests without going through the tokio scheduler. Static dispatch via
 /// `W: FibWrite` — no vtable.
-pub(crate) async fn process_batch<W: FibWrite>(
+pub(crate) async fn process_batch<W, R>(
     writer: &W,
+    resolver: &R,
+    book: &mut RouteBook,
     v4_batch: HashMap<Nlri<Ipv4Addr>, PendingV4>,
     v6_batch: HashMap<Nlri<Ipv6Addr>, PendingV6>,
-) {
+) where
+    W: FibWrite + Sync,
+    R: ResolveImmediate,
+{
     for (nlri, op) in v4_batch {
         let (dst, prefix_len) = (nlri.prefix().ip(), nlri.prefix_len());
         match op {
-            PendingV4::Install { gateway } => {
-                let result = writer.install_v4(dst, prefix_len, gateway).await;
-                if let Err(e) = &result {
-                    tracing::warn!(
-                        prefix = %format!("{dst}/{prefix_len}"),
-                        %gateway,
-                        "FIB install failed: {e}"
-                    );
-                }
-                crate::metrics::on_fib_write(
-                    "ipv4",
-                    crate::metrics::FibOp::Install,
-                    result.is_ok(),
-                );
+            PendingV4::Install { next_hop } => {
+                install(writer, resolver, &mut book.v4, nlri, next_hop).await;
             }
             PendingV4::Blackhole => {
+                book.v4.remove(&nlri);
                 let result = writer.install_blackhole_v4(dst, prefix_len).await;
                 if let Err(e) = &result {
                     tracing::warn!(
@@ -309,6 +667,7 @@ pub(crate) async fn process_batch<W: FibWrite>(
                 );
             }
             PendingV4::Withdraw => {
+                book.v4.remove(&nlri);
                 let result = writer.withdraw_v4(dst, prefix_len).await;
                 if let Err(e) = &result {
                     tracing::warn!(
@@ -323,6 +682,7 @@ pub(crate) async fn process_batch<W: FibWrite>(
                 );
             }
             PendingV4::WithdrawBlackhole => {
+                book.v4.remove(&nlri);
                 let result = writer.withdraw_blackhole_v4(dst, prefix_len).await;
                 if let Err(e) = &result {
                     tracing::warn!(
@@ -342,22 +702,11 @@ pub(crate) async fn process_batch<W: FibWrite>(
     for (nlri, op) in v6_batch {
         let (dst, prefix_len) = (nlri.prefix().ip(), nlri.prefix_len());
         match op {
-            PendingV6::Install { gateway } => {
-                let result = writer.install_v6(dst, prefix_len, gateway).await;
-                if let Err(e) = &result {
-                    tracing::warn!(
-                        prefix = %format!("{dst}/{prefix_len}"),
-                        %gateway,
-                        "FIB install (v6) failed: {e}"
-                    );
-                }
-                crate::metrics::on_fib_write(
-                    "ipv6",
-                    crate::metrics::FibOp::Install,
-                    result.is_ok(),
-                );
+            PendingV6::Install { next_hop } => {
+                install(writer, resolver, &mut book.v6, nlri, next_hop).await;
             }
             PendingV6::Blackhole => {
+                book.v6.remove(&nlri);
                 let result = writer.install_blackhole_v6(dst, prefix_len).await;
                 if let Err(e) = &result {
                     tracing::warn!(
@@ -372,6 +721,7 @@ pub(crate) async fn process_batch<W: FibWrite>(
                 );
             }
             PendingV6::Withdraw => {
+                book.v6.remove(&nlri);
                 let result = writer.withdraw_v6(dst, prefix_len).await;
                 if let Err(e) = &result {
                     tracing::warn!(
@@ -386,6 +736,7 @@ pub(crate) async fn process_batch<W: FibWrite>(
                 );
             }
             PendingV6::WithdrawBlackhole => {
+                book.v6.remove(&nlri);
                 let result = writer.withdraw_blackhole_v6(dst, prefix_len).await;
                 if let Err(e) = &result {
                     tracing::warn!(
@@ -403,20 +754,32 @@ pub(crate) async fn process_batch<W: FibWrite>(
     }
 }
 
-fn spawn_writer<W: FibWrite + Send + Sync + 'static>(
+fn spawn_writer<W, R>(
     writer: W,
+    resolver: R,
     pending_v4: Arc<Mutex<HashMap<Nlri<Ipv4Addr>, PendingV4>>>,
     pending_v6: Arc<Mutex<HashMap<Nlri<Ipv6Addr>, PendingV6>>>,
+    routing_changed: Arc<AtomicBool>,
     notify: Arc<Notify>,
-) {
+) where
+    W: FibWrite + Send + Sync + 'static,
+    R: ResolveImmediate,
+{
     tokio::spawn(async move {
+        let mut book = RouteBook::default();
         loop {
             notify.notified().await;
+            // Read before draining: a change flagged after this wakes the task
+            // again.
+            let changed = routing_changed.swap(false, Ordering::Acquire);
             // Drain both maps atomically so the event loop can keep writing
             // new entries while we process this batch.
             let v4_batch = std::mem::take(&mut *pending_v4.lock().unwrap());
             let v6_batch = std::mem::take(&mut *pending_v6.lock().unwrap());
-            process_batch(&writer, v4_batch, v6_batch).await;
+            process_batch(&writer, &resolver, &mut book, v4_batch, v6_batch).await;
+            if changed {
+                reresolve_all(&writer, &resolver, &mut book).await;
+            }
         }
     });
 }
@@ -587,7 +950,21 @@ mod tests {
     use pathvector_sys::FibWrite;
     use pathvector_types::{AsPath, NextHop, Nlri, Origin};
 
-    use super::{ApplyFibChange, FibManager, PendingV4, PendingV6};
+    use pathvector_sys::fib::ImmediateNextHop;
+
+    use super::{
+        ApplyFibChange, FibManager, Ipv6NextHop, NextHopAsGateway, PendingV4, PendingV6, RouteBook,
+    };
+
+    /// One batch against a writer that has installed nothing yet.
+    async fn process_batch<W: FibWrite + Sync>(
+        writer: &W,
+        v4: HashMap<Nlri<Ipv4Addr>, PendingV4>,
+        v6: HashMap<Nlri<Ipv6Addr>, PendingV6>,
+    ) {
+        let mut book = RouteBook::default();
+        super::process_batch(writer, &NextHopAsGateway, &mut book, v4, v6).await;
+    }
 
     /// `(metric_name, sorted_labels) -> DebugValue`, as returned by `capture`.
     type MetricsSnapshot = HashMap<(String, Vec<(String, String)>), DebugValue>;
@@ -680,8 +1057,11 @@ mod tests {
             &self,
             dst: Ipv4Addr,
             prefix_len: u8,
-            gateway: Ipv4Addr,
+            next_hop: ImmediateNextHop,
         ) -> std::io::Result<()> {
+            let std::net::IpAddr::V4(gateway) = next_hop.gateway else {
+                panic!("an IPv4 gateway");
+            };
             if self.fail_all || self.fail_v4 {
                 return Err(std::io::Error::other("mock install_v4 failure"));
             }
@@ -709,8 +1089,11 @@ mod tests {
             &self,
             dst: Ipv6Addr,
             prefix_len: u8,
-            gateway: Ipv6Addr,
+            next_hop: ImmediateNextHop,
         ) -> std::io::Result<()> {
+            let std::net::IpAddr::V6(gateway) = next_hop.gateway else {
+                panic!("an IPv6 gateway");
+            };
             if self.fail_all || self.fail_v6 {
                 return Err(std::io::Error::other("mock install_v6 failure"));
             }
@@ -811,7 +1194,10 @@ mod tests {
         use pathvector_sys::FibWrite;
         use proptest::prelude::*;
 
-        use super::{ApplyFibChange, FibManager, nlri4, nlri6, route4, route6};
+        use super::{
+            ApplyFibChange, FibManager, ImmediateNextHop, NextHopAsGateway, nlri4, nlri6, route4,
+            route6,
+        };
 
         /// What the model holds for a prefix. No entry is no route.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -836,16 +1222,26 @@ mod tests {
         }
 
         impl FibWrite for ModelKernel {
-            async fn install_v4(&self, dst: Ipv4Addr, _: u8, gw: Ipv4Addr) -> io::Result<()> {
-                self.set(dst, Some(Held::Via(gw.into())));
+            async fn install_v4(
+                &self,
+                dst: Ipv4Addr,
+                _: u8,
+                next_hop: ImmediateNextHop,
+            ) -> io::Result<()> {
+                self.set(dst, Some(Held::Via(next_hop.gateway)));
                 Ok(())
             }
             async fn withdraw_v4(&self, dst: Ipv4Addr, _: u8) -> io::Result<()> {
                 self.set(dst, None);
                 Ok(())
             }
-            async fn install_v6(&self, dst: Ipv6Addr, _: u8, gw: Ipv6Addr) -> io::Result<()> {
-                self.set(dst, Some(Held::Via(gw.into())));
+            async fn install_v6(
+                &self,
+                dst: Ipv6Addr,
+                _: u8,
+                next_hop: ImmediateNextHop,
+            ) -> io::Result<()> {
+                self.set(dst, Some(Held::Via(next_hop.gateway)));
                 Ok(())
             }
             async fn withdraw_v6(&self, dst: Ipv6Addr, _: u8) -> io::Result<()> {
@@ -973,7 +1369,7 @@ mod tests {
                 let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
                 runtime.block_on(async {
                     let kernel = ModelKernel::default();
-                    let fib = FibManager::new(kernel.clone());
+                    let fib = FibManager::new(kernel.clone(), NextHopAsGateway);
                     let mut intended = Table::new();
                     for step in steps {
                         apply(&fib, &mut intended, step);
@@ -989,6 +1385,230 @@ mod tests {
         }
     }
 
+    // ── The immediate next hop (RFC 4271 §5.1.3, §9.1.2; issue #299) ─────────
+
+    mod immediate_next_hop {
+        use std::{
+            collections::HashMap,
+            net::{IpAddr, Ipv4Addr, Ipv6Addr},
+            sync::{Arc, Mutex},
+        };
+
+        use pathvector_sys::fib::InterfaceIndex;
+        use pathvector_types::Nlri;
+
+        use super::super::{ResolveImmediate, reresolve_all};
+        use super::{
+            ImmediateNextHop, Ipv6NextHop, MockFibWriter, PendingV4, PendingV6, RouteBook, nlri4,
+            nlri6,
+        };
+
+        /// A routing table a test edits: `NEXT_HOP` to immediate next hop.
+        #[derive(Clone, Default)]
+        struct Table(Arc<Mutex<HashMap<IpAddr, ImmediateNextHop>>>);
+
+        impl Table {
+            fn route(&self, next_hop: &str, gateway: &str) {
+                let via = ImmediateNextHop {
+                    gateway: gateway.parse().unwrap(),
+                    interface: InterfaceIndex::new(7),
+                    onlink: false,
+                };
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(next_hop.parse().unwrap(), via);
+            }
+
+            fn lose(&self, next_hop: &str) {
+                self.0.lock().unwrap().remove(&next_hop.parse().unwrap());
+            }
+        }
+
+        impl ResolveImmediate for Table {
+            fn immediate_v4(&self, next_hop: Ipv4Addr) -> Option<ImmediateNextHop> {
+                self.0.lock().unwrap().get(&next_hop.into()).copied()
+            }
+
+            fn immediate_v6(&self, next_hop: Ipv6NextHop) -> Option<ImmediateNextHop> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .get(&next_hop.address.into())
+                    .copied()
+            }
+        }
+
+        const NEXT_HOP: &str = "192.0.2.10";
+
+        fn install_v4(prefix: &str) -> HashMap<Nlri<Ipv4Addr>, PendingV4> {
+            HashMap::from([(
+                nlri4(prefix),
+                PendingV4::Install {
+                    next_hop: NEXT_HOP.parse().unwrap(),
+                },
+            )])
+        }
+
+        fn address(a: &str) -> Ipv4Addr {
+            a.parse().unwrap()
+        }
+
+        async fn batch(
+            writer: &MockFibWriter,
+            table: &Table,
+            book: &mut RouteBook,
+            v4: HashMap<Nlri<Ipv4Addr>, PendingV4>,
+        ) {
+            super::super::process_batch(writer, table, book, v4, HashMap::new()).await;
+        }
+
+        #[tokio::test]
+        async fn the_kernel_is_given_the_immediate_next_hop_of_both_families() {
+            let (writer, calls) = MockFibWriter::new();
+            let table = Table::default();
+            table.route(NEXT_HOP, "10.0.0.9");
+            table.route("2001:db8:c2::10", "fd00::9");
+            let v6 = HashMap::from([(
+                nlri6("2001:db8:1::/48"),
+                PendingV6::Install {
+                    next_hop: "2001:db8:c2::10".parse::<Ipv6Addr>().unwrap().into(),
+                },
+            )]);
+            let mut book = RouteBook::default();
+            super::super::process_batch(
+                &writer,
+                &table,
+                &mut book,
+                install_v4("100.64.1.0/24"),
+                v6,
+            )
+            .await;
+            let calls = calls.lock().unwrap();
+            assert_eq!(
+                calls.installed_v4,
+                [(address("100.64.1.0"), 24, address("10.0.0.9"))]
+            );
+            assert_eq!(
+                calls.installed_v6[0].2,
+                "fd00::9".parse::<Ipv6Addr>().unwrap()
+            );
+        }
+
+        /// §9.1.2: a changed immediate next hop is acted on although the best
+        /// path, and so `NEXT_HOP`, stand.
+        #[tokio::test]
+        async fn a_routing_change_rewrites_exactly_what_it_moved() {
+            let (writer, calls) = MockFibWriter::new();
+            let table = Table::default();
+            table.route(NEXT_HOP, "10.0.0.9");
+            let mut book = RouteBook::default();
+            batch(&writer, &table, &mut book, install_v4("100.64.1.0/24")).await;
+
+            // An unrelated change writes nothing.
+            reresolve_all(&writer, &table, &mut book).await;
+            assert_eq!(calls.lock().unwrap().installed_v4.len(), 1);
+
+            table.route(NEXT_HOP, "10.0.0.8");
+            reresolve_all(&writer, &table, &mut book).await;
+            assert_eq!(
+                calls.lock().unwrap().installed_v4[1],
+                (address("100.64.1.0"), 24, address("10.0.0.8"))
+            );
+
+            // Unresolvable: the route leaves the kernel, and returns with it.
+            table.lose(NEXT_HOP);
+            reresolve_all(&writer, &table, &mut book).await;
+            assert_eq!(calls.lock().unwrap().withdrawn_v4.len(), 1);
+            assert_eq!(book.v4.uninstalled, 1);
+            reresolve_all(&writer, &table, &mut book).await;
+            assert_eq!(calls.lock().unwrap().withdrawn_v4.len(), 1, "once");
+
+            table.route(NEXT_HOP, "10.0.0.9");
+            reresolve_all(&writer, &table, &mut book).await;
+            assert_eq!(calls.lock().unwrap().installed_v4.len(), 3);
+            assert_eq!(book.v4.uninstalled, 0);
+        }
+
+        #[tokio::test]
+        async fn a_route_that_never_resolved_is_installed_when_it_does() {
+            let (writer, calls) = MockFibWriter::new();
+            let table = Table::default();
+            let mut book = RouteBook::default();
+            batch(&writer, &table, &mut book, install_v4("100.64.1.0/24")).await;
+            assert!(calls.lock().unwrap().installed_v4.is_empty());
+            // Whatever the prefix held before must not stay.
+            assert_eq!(calls.lock().unwrap().withdrawn_v4.len(), 1);
+            assert_eq!(book.v4.uninstalled, 1);
+
+            table.route(NEXT_HOP, "10.0.0.9");
+            reresolve_all(&writer, &table, &mut book).await;
+            assert_eq!(calls.lock().unwrap().installed_v4.len(), 1);
+            assert_eq!(book.v4.uninstalled, 0);
+        }
+
+        #[tokio::test]
+        async fn a_refused_route_is_counted_and_tried_again() {
+            let (refusing, _) = MockFibWriter::failing();
+            let table = Table::default();
+            table.route(NEXT_HOP, "10.0.0.9");
+            let mut book = RouteBook::default();
+            batch(&refusing, &table, &mut book, install_v4("100.64.1.0/24")).await;
+            assert_eq!(book.v4.uninstalled, 1);
+
+            let (writer, calls) = MockFibWriter::new();
+            reresolve_all(&writer, &table, &mut book).await;
+            assert_eq!(calls.lock().unwrap().installed_v4.len(), 1);
+            assert_eq!(book.v4.uninstalled, 0);
+        }
+
+        /// A prefix whose route was withdrawn or replaced by an RFC 7999 null
+        /// route is no longer the writer's to rewrite.
+        #[tokio::test]
+        async fn a_routing_change_leaves_withdrawn_and_null_routed_prefixes_alone() {
+            for op in [PendingV4::Withdraw, PendingV4::Blackhole] {
+                let (writer, calls) = MockFibWriter::new();
+                let table = Table::default();
+                table.route(NEXT_HOP, "10.0.0.9");
+                let mut book = RouteBook::default();
+                batch(&writer, &table, &mut book, install_v4("100.64.1.0/24")).await;
+                let then = HashMap::from([(nlri4("100.64.1.0/24"), op.clone())]);
+                batch(&writer, &table, &mut book, then).await;
+
+                table.route(NEXT_HOP, "10.0.0.8");
+                reresolve_all(&writer, &table, &mut book).await;
+                assert_eq!(calls.lock().unwrap().installed_v4.len(), 1, "{op:?}");
+                assert_eq!(book.v4.uninstalled, 0, "{op:?}");
+            }
+        }
+
+        /// The writer task acts on `on_routing_change`.
+        #[tokio::test]
+        async fn the_writer_task_resolves_again_when_told() {
+            use pathvector_rib::BestPathChange;
+
+            use super::super::{ApplyFibChange, FibManager};
+
+            let (writer, calls) = MockFibWriter::new();
+            let table = Table::default();
+            table.route(NEXT_HOP, "10.0.0.9");
+            let fib = FibManager::new(writer, table.clone());
+            fib.apply_v4(BestPathChange::Announced(
+                nlri4("100.64.1.0/24"),
+                super::route4("100.64.1.0/24", NEXT_HOP),
+            ));
+            while calls.lock().unwrap().installed_v4.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            table.route(NEXT_HOP, "10.0.0.8");
+            fib.on_routing_change();
+            while calls.lock().unwrap().installed_v4.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(calls.lock().unwrap().installed_v4[1].2, address("10.0.0.8"));
+        }
+    }
+
     // ── process_batch unit tests ──────────────────────────────────────────────
     //
     // These call `process_batch` directly, bypassing the tokio scheduler
@@ -998,7 +1618,7 @@ mod tests {
 
     fn v4_install(gw: &str) -> PendingV4 {
         PendingV4::Install {
-            gateway: gw.parse().unwrap(),
+            next_hop: gw.parse().unwrap(),
         }
     }
 
@@ -1009,7 +1629,7 @@ mod tests {
         let nlri: Nlri<Ipv4Addr> = "10.0.0.0/8".parse().unwrap();
         let mut v4 = HashMap::new();
         v4.insert(nlri, v4_install("192.0.2.1"));
-        super::process_batch(&mock, v4, HashMap::new()).await;
+        process_batch(&mock, v4, HashMap::new()).await;
         let c = calls.lock().unwrap();
         assert_eq!(c.installed_v4, vec![(Ipv4Addr::new(10, 0, 0, 0), 8, gw)]);
         assert!(c.withdrawn_v4.is_empty());
@@ -1021,7 +1641,7 @@ mod tests {
         let nlri: Nlri<Ipv4Addr> = "10.0.0.0/8".parse().unwrap();
         let mut v4 = HashMap::new();
         v4.insert(nlri, PendingV4::Withdraw);
-        super::process_batch(&mock, v4, HashMap::new()).await;
+        process_batch(&mock, v4, HashMap::new()).await;
         let c = calls.lock().unwrap();
         assert_eq!(c.withdrawn_v4, vec![(Ipv4Addr::new(10, 0, 0, 0), 8)]);
         assert!(c.installed_v4.is_empty());
@@ -1033,8 +1653,13 @@ mod tests {
         let gw: Ipv6Addr = "2001:db8::1".parse().unwrap();
         let nlri: Nlri<Ipv6Addr> = "2001:db8::/32".parse().unwrap();
         let mut v6 = HashMap::new();
-        v6.insert(nlri, PendingV6::Install { gateway: gw });
-        super::process_batch(&mock, HashMap::new(), v6).await;
+        v6.insert(
+            nlri,
+            PendingV6::Install {
+                next_hop: gw.into(),
+            },
+        );
+        process_batch(&mock, HashMap::new(), v6).await;
         let c = calls.lock().unwrap();
         assert_eq!(
             c.installed_v6,
@@ -1049,7 +1674,7 @@ mod tests {
         let nlri: Nlri<Ipv6Addr> = "2001:db8::/32".parse().unwrap();
         let mut v6 = HashMap::new();
         v6.insert(nlri, PendingV6::Withdraw);
-        super::process_batch(&mock, HashMap::new(), v6).await;
+        process_batch(&mock, HashMap::new(), v6).await;
         let c = calls.lock().unwrap();
         assert_eq!(c.withdrawn_v6, vec![("2001:db8::".parse().unwrap(), 32)]);
         assert!(c.installed_v6.is_empty());
@@ -1061,7 +1686,7 @@ mod tests {
         let nlri: Nlri<Ipv4Addr> = "192.0.2.0/24".parse().unwrap();
         let mut v4 = HashMap::new();
         v4.insert(nlri, PendingV4::Blackhole);
-        super::process_batch(&mock, v4, HashMap::new()).await;
+        process_batch(&mock, v4, HashMap::new()).await;
         let c = calls.lock().unwrap();
         assert_eq!(
             c.blackhole_v4,
@@ -1077,7 +1702,7 @@ mod tests {
         let nlri: Nlri<Ipv6Addr> = "2001:db8::/32".parse().unwrap();
         let mut v6 = HashMap::new();
         v6.insert(nlri, PendingV6::Blackhole);
-        super::process_batch(&mock, HashMap::new(), v6).await;
+        process_batch(&mock, HashMap::new(), v6).await;
         let c = calls.lock().unwrap();
         assert_eq!(
             c.blackhole_v6,
@@ -1093,7 +1718,7 @@ mod tests {
         let nlri: Nlri<Ipv4Addr> = "192.0.2.0/24".parse().unwrap();
         let mut v4 = HashMap::new();
         v4.insert(nlri, PendingV4::WithdrawBlackhole);
-        super::process_batch(&mock, v4, HashMap::new()).await;
+        process_batch(&mock, v4, HashMap::new()).await;
         let c = calls.lock().unwrap();
         assert_eq!(
             c.withdrawn_v4,
@@ -1109,7 +1734,7 @@ mod tests {
         let nlri: Nlri<Ipv6Addr> = "2001:db8::/32".parse().unwrap();
         let mut v6 = HashMap::new();
         v6.insert(nlri, PendingV6::WithdrawBlackhole);
-        super::process_batch(&mock, HashMap::new(), v6).await;
+        process_batch(&mock, HashMap::new(), v6).await;
         let c = calls.lock().unwrap();
         assert_eq!(
             c.withdrawn_v6,
@@ -1122,7 +1747,7 @@ mod tests {
     #[tokio::test]
     async fn test_fib_manager_withdraw_blackhole_v4_queues_withdraw_blackhole_variant() {
         let (mock, _calls) = MockFibWriter::new();
-        let mgr = FibManager::new(mock);
+        let mgr = FibManager::new(mock, NextHopAsGateway);
         let nlri: Nlri<Ipv4Addr> = "192.0.3.0/24".parse().unwrap();
         mgr.withdraw_blackhole_v4(nlri);
         let snap = mgr.pending_v4_snapshot();
@@ -1143,14 +1768,21 @@ mod tests {
         // The withdraw on a different prefix must still succeed after the install fails.
         let nlri2: Nlri<Ipv4Addr> = "172.16.0.0/12".parse().unwrap();
         v4.insert(nlri2, PendingV4::Withdraw);
-        super::process_batch(&mock, v4, HashMap::new()).await;
+        process_batch(&mock, v4, HashMap::new()).await;
         let c = calls.lock().unwrap();
         // install_v4 errored (fail_v4=true), withdraw_v4 succeeded.
         assert!(
             c.installed_v4.is_empty(),
             "failed install must not be recorded"
         );
-        assert_eq!(c.withdrawn_v4.len(), 1);
+        // The Withdraw, and the removal of whatever the failed install was to
+        // replace: the `FibWrite` caller sets a prefix's state.
+        let mut withdrawn = c.withdrawn_v4.clone();
+        withdrawn.sort_unstable();
+        assert_eq!(
+            withdrawn,
+            [(nlri.prefix().ip(), 8), (nlri2.prefix().ip(), 12)]
+        );
     }
 
     #[tokio::test]
@@ -1162,8 +1794,13 @@ mod tests {
         let mut v4 = HashMap::new();
         v4.insert(nlri4, PendingV4::Withdraw);
         let mut v6 = HashMap::new();
-        v6.insert(nlri6, PendingV6::Install { gateway: gw6 });
-        super::process_batch(&mock, v4, v6).await;
+        v6.insert(
+            nlri6,
+            PendingV6::Install {
+                next_hop: gw6.into(),
+            },
+        );
+        process_batch(&mock, v4, v6).await;
         let c = calls.lock().unwrap();
         assert_eq!(c.withdrawn_v4.len(), 1);
         assert_eq!(c.installed_v6.len(), 1);
@@ -1209,7 +1846,7 @@ mod tests {
             .build()
             .unwrap();
         capture(|| {
-            rt.block_on(super::process_batch(mock, v4, v6));
+            rt.block_on(process_batch(mock, v4, v6));
         })
     }
 
@@ -1279,7 +1916,12 @@ mod tests {
         let nlri: Nlri<Ipv6Addr> = "2001:db8::/32".parse().unwrap();
         let gw: Ipv6Addr = "2001:db8::1".parse().unwrap();
         let mut v6 = HashMap::new();
-        v6.insert(nlri, PendingV6::Install { gateway: gw });
+        v6.insert(
+            nlri,
+            PendingV6::Install {
+                next_hop: gw.into(),
+            },
+        );
         let snap = capture_batch(&mock, HashMap::new(), v6);
         assert_eq!(
             fib_gauge(&snap, "ipv6"),
@@ -1381,6 +2023,7 @@ mod tests {
         FibManager {
             pending_v4: Default::default(),
             pending_v6: Default::default(),
+            reresolve: Default::default(),
             notify: Default::default(),
         }
     }
@@ -1399,7 +2042,7 @@ mod tests {
         assert_eq!(
             snap[&nlri4("10.0.0.0/8")],
             PendingV4::Install {
-                gateway: "192.0.2.1".parse().unwrap()
+                next_hop: "192.0.2.1".parse().unwrap()
             }
         );
     }
@@ -1447,7 +2090,7 @@ mod tests {
         assert_eq!(
             snap[&nlri4("10.0.0.0/8")],
             PendingV4::Install {
-                gateway: "192.0.2.1".parse().unwrap()
+                next_hop: "192.0.2.1".parse().unwrap()
             },
             "last write wins — Install must overwrite the earlier Withdraw"
         );
@@ -1470,7 +2113,7 @@ mod tests {
         assert_eq!(
             snap[&nlri4("10.0.0.0/8")],
             PendingV4::Install {
-                gateway: "192.0.2.2".parse().unwrap()
+                next_hop: "192.0.2.2".parse().unwrap()
             },
             "last gateway wins"
         );
@@ -1489,7 +2132,7 @@ mod tests {
         assert_eq!(
             snap[&nlri4("10.0.0.0/8")],
             PendingV4::Install {
-                gateway: "192.0.2.1".parse().unwrap()
+                next_hop: "192.0.2.1".parse().unwrap()
             }
         );
         assert_eq!(snap[&nlri4("172.16.0.0/12")], PendingV4::Withdraw);
@@ -1509,7 +2152,7 @@ mod tests {
         assert_eq!(
             snap[&nlri6("2001:db8::/32")],
             PendingV6::Install {
-                gateway: "2001:db8::1".parse().unwrap()
+                next_hop: "2001:db8::1".parse::<Ipv6Addr>().unwrap().into()
             }
         );
     }
@@ -1543,7 +2186,7 @@ mod tests {
         assert_eq!(
             snap[&nlri6("2001:db8::/32")],
             PendingV6::Install {
-                gateway: "2001:db8::1".parse().unwrap()
+                next_hop: "2001:db8::1".parse::<Ipv6Addr>().unwrap().into()
             },
             "Install must overwrite the earlier Withdraw"
         );
@@ -1562,8 +2205,13 @@ mod tests {
         assert_eq!(snap.len(), 1);
         assert_eq!(
             snap[&nlri6("2001:db8::/32")],
-            PendingV6::Install { gateway: global },
-            "V6WithLinkLocal must use the global address as the kernel gateway"
+            PendingV6::Install {
+                next_hop: Ipv6NextHop {
+                    address: global,
+                    link_local: Some(link_local),
+                }
+            },
+            "V6WithLinkLocal is resolved from the global address"
         );
     }
 
@@ -1877,7 +2525,7 @@ mod tests {
         // to bypass the tokio::spawn). This test exercises the real constructor and
         // the spawned writer loop by applying a change and waiting for it to drain.
         let (mock, calls) = MockFibWriter::new();
-        let fm = FibManager::new(mock);
+        let fm = FibManager::new(mock, NextHopAsGateway);
         let nlri: Nlri<Ipv4Addr> = "10.0.0.0/8".parse().unwrap();
         fm.apply_v4(BestPathChange::Withdrawn(nlri));
         // Give the spawned writer task one scheduler tick to wake and drain.
@@ -1897,9 +2545,14 @@ mod tests {
         let nlri6: Nlri<Ipv6Addr> = "2001:db8::/32".parse().unwrap();
         let nlri6b: Nlri<Ipv6Addr> = "2001:db8:1::/48".parse().unwrap();
         let mut v6 = HashMap::new();
-        v6.insert(nlri6, PendingV6::Install { gateway: gw });
+        v6.insert(
+            nlri6,
+            PendingV6::Install {
+                next_hop: gw.into(),
+            },
+        );
         v6.insert(nlri6b, PendingV6::Withdraw);
-        super::process_batch(&mock, HashMap::new(), v6).await;
+        process_batch(&mock, HashMap::new(), v6).await;
         let c = calls.lock().unwrap();
         assert!(
             c.installed_v6.is_empty(),

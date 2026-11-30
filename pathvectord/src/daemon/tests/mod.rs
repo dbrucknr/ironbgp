@@ -193,6 +193,7 @@ pub(super) struct RecordingFib {
     pub(super) v6: Mutex<Vec<BestPathChange<Ipv6Addr>>>,
     pub(super) blackhole_v4: Mutex<Vec<(Nlri<Ipv4Addr>, bool)>>, // (nlri, announced)
     pub(super) blackhole_v6: Mutex<Vec<(Nlri<Ipv6Addr>, bool)>>,
+    pub(super) routing_changes: std::sync::atomic::AtomicUsize,
 }
 impl RecordingFib {
     pub(super) fn new() -> Self {
@@ -201,6 +202,7 @@ impl RecordingFib {
             v6: Mutex::new(Vec::new()),
             blackhole_v4: Mutex::new(Vec::new()),
             blackhole_v6: Mutex::new(Vec::new()),
+            routing_changes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
     pub(super) fn v4_changes(&self) -> Vec<BestPathChange<Ipv4Addr>> {
@@ -225,6 +227,10 @@ impl crate_fib::ApplyFibChange for RecordingFib {
     }
     fn withdraw_blackhole_v6(&self, nlri: Nlri<Ipv6Addr>) {
         self.blackhole_v6.lock().unwrap().push((nlri, false));
+    }
+    fn on_routing_change(&self) {
+        self.routing_changes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 pub(super) fn with_recording_fib(state: &mut DaemonState) -> Arc<RecordingFib> {

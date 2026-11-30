@@ -21,8 +21,8 @@ use netlink_packet_core::{
 use netlink_packet_route::{
     AddressFamily, RouteNetlinkMessage,
     route::{
-        RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteNextHop, RouteProtocol,
-        RouteScope, RouteType, RouteVia,
+        RouteAddress, RouteAttribute, RouteFlags, RouteHeader, RouteMessage, RouteNextHop,
+        RouteNextHopFlags, RouteProtocol, RouteScope, RouteType, RouteVia,
     },
 };
 use rtnetlink::{
@@ -32,9 +32,9 @@ use rtnetlink::{
 use tokio::task::JoinHandle;
 
 use super::{
-    FibSnapshot, FibWrite, Ipv4Prefix, Ipv6Prefix, KernelRouteV4, KernelRouteV6, MultipathLeg,
-    NextHopPath, NextHopV4, NextHopV6, Position, RoutePreference, RouteSlotV4, RouteSlotV6,
-    TableId,
+    FibSnapshot, FibWrite, ImmediateNextHop, Ipv4Prefix, Ipv6Prefix, KernelRouteV4, KernelRouteV6,
+    MultipathLeg, NextHopPath, NextHopV4, NextHopV6, Position, RoutePreference, RouteSlotV4,
+    RouteSlotV6, TableId,
     supervisor::{
         DumpError, DumpReport, Family, Notification, Received, RereadFilter, RouteFeed,
         RouteSource, RouteUpdate,
@@ -70,7 +70,7 @@ impl FibWriter {
         })
     }
 
-    /// Install (or replace) an IPv4 prefix route via `gateway`.
+    /// Install (or replace) an IPv4 prefix route via `next_hop`.
     ///
     /// Uses `NLM_F_REPLACE` so duplicate announcements from BGP are idempotent.
     ///
@@ -81,17 +81,10 @@ impl FibWriter {
         &self,
         dst: Ipv4Addr,
         prefix_len: u8,
-        gateway: Ipv4Addr,
+        next_hop: ImmediateNextHop,
     ) -> std::io::Result<()> {
-        install_route_v4(
-            &self.handle,
-            dst,
-            prefix_len,
-            gateway,
-            self.table,
-            self.metric,
-        )
-        .await
+        let msg = unicast_message_v4(dst, prefix_len, next_hop, self.table, self.metric);
+        replace_route(&self.handle, msg).await
     }
 
     /// Remove the BGP route for an IPv4 prefix from the kernel FIB, whether it
@@ -105,26 +98,20 @@ impl FibWriter {
         delete_route(&self.handle, msg).await
     }
 
-    /// Install (or replace) an IPv6 prefix route via `gateway`.
+    /// Install (or replace) an IPv6 prefix route via `next_hop`.
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if the netlink call fails.
+    /// Returns an I/O error if the netlink call fails, and `InvalidInput` for
+    /// an IPv4 gateway, which Linux does not accept on an IPv6 route.
     pub async fn install_v6(
         &self,
         dst: Ipv6Addr,
         prefix_len: u8,
-        gateway: Ipv6Addr,
+        next_hop: ImmediateNextHop,
     ) -> std::io::Result<()> {
-        install_route_v6(
-            &self.handle,
-            dst,
-            prefix_len,
-            gateway,
-            self.table,
-            self.metric,
-        )
-        .await
+        let msg = unicast_message_v6(dst, prefix_len, next_hop, self.table, self.metric)?;
+        replace_route(&self.handle, msg).await
     }
 
     /// Remove the BGP route for an IPv6 prefix from the kernel FIB, whether it
@@ -140,16 +127,26 @@ impl FibWriter {
 }
 
 impl FibWrite for FibWriter {
-    async fn install_v4(&self, dst: Ipv4Addr, prefix_len: u8, gateway: Ipv4Addr) -> io::Result<()> {
-        self.install_v4(dst, prefix_len, gateway).await
+    async fn install_v4(
+        &self,
+        dst: Ipv4Addr,
+        prefix_len: u8,
+        next_hop: ImmediateNextHop,
+    ) -> io::Result<()> {
+        self.install_v4(dst, prefix_len, next_hop).await
     }
 
     async fn withdraw_v4(&self, dst: Ipv4Addr, prefix_len: u8) -> io::Result<()> {
         self.withdraw_v4(dst, prefix_len).await
     }
 
-    async fn install_v6(&self, dst: Ipv6Addr, prefix_len: u8, gateway: Ipv6Addr) -> io::Result<()> {
-        self.install_v6(dst, prefix_len, gateway).await
+    async fn install_v6(
+        &self,
+        dst: Ipv6Addr,
+        prefix_len: u8,
+        next_hop: ImmediateNextHop,
+    ) -> io::Result<()> {
+        self.install_v6(dst, prefix_len, next_hop).await
     }
 
     async fn withdraw_v6(&self, dst: Ipv6Addr, prefix_len: u8) -> io::Result<()> {
@@ -670,7 +667,7 @@ fn multipath(msg: &RouteMessage) -> Option<&[RouteNextHop]> {
 
 /// A gateway (`RTA_GATEWAY`, or `RTA_VIA` for a cross-family gateway) and an
 /// output interface, taken from a route's or a multipath leg's attributes.
-fn path(attributes: &[RouteAttribute], oif: Option<u32>) -> NextHopPath {
+fn path(attributes: &[RouteAttribute], oif: Option<u32>, onlink: bool) -> NextHopPath {
     let gateway = attributes.iter().find_map(|a| match a {
         RouteAttribute::Gateway(RouteAddress::Inet(v4))
         | RouteAttribute::Via(RouteVia::Inet(v4)) => Some(IpAddr::V4(*v4)),
@@ -687,7 +684,13 @@ fn path(attributes: &[RouteAttribute], oif: Option<u32>) -> NextHopPath {
     NextHopPath {
         gateway,
         oif: oif.and_then(NonZeroU32::new),
+        onlink,
     }
+}
+
+/// `RTNH_F_ONLINK` of a route with a single next hop.
+fn onlink(msg: &RouteMessage) -> bool {
+    msg.header.flags.contains(RouteFlags::Onlink)
 }
 
 /// Decodes an IPv4 route into its kernel identity.
@@ -708,13 +711,17 @@ fn decode_v4(msg: &RouteMessage) -> Option<KernelRouteV4> {
         NextHopV4::Multipath(
             legs.iter()
                 .map(|leg| MultipathLeg {
-                    path: path(&leg.attributes, Some(leg.interface_index)),
+                    path: path(
+                        &leg.attributes,
+                        Some(leg.interface_index),
+                        leg.flags.contains(RouteNextHopFlags::Onlink),
+                    ),
                     hops: leg.hops,
                 })
                 .collect(),
         )
     } else {
-        NextHopV4::Path(path(&msg.attributes, None))
+        NextHopV4::Path(path(&msg.attributes, None, onlink(msg)))
     };
     Some(KernelRouteV4 {
         slot,
@@ -781,11 +788,16 @@ fn decode_v6(msg: &RouteMessage) -> Vec<KernelRouteV6> {
                 route(NextHopV6::Path(path(
                     &leg.attributes,
                     Some(leg.interface_index),
+                    leg.flags.contains(RouteNextHopFlags::Onlink),
                 )))
             })
             .collect()
     } else {
-        vec![route(NextHopV6::Path(path(&msg.attributes, None)))]
+        vec![route(NextHopV6::Path(path(
+            &msg.attributes,
+            None,
+            onlink(msg),
+        )))]
     }
 }
 
@@ -935,47 +947,63 @@ fn apply_del(snap: &mut FibSnapshot, msg: &RouteMessage, table: u32) -> bool {
 
 // ── Route write helpers ───────────────────────────────────────────────────────
 
-/// Install (or replace) an IPv4 route tagged `RTPROT_BGP`.
-async fn install_route_v4(
-    handle: &rtnetlink::Handle,
+/// The `RTM_NEWROUTE` message for an IPv4 unicast route tagged `RTPROT_BGP`.
+fn unicast_message_v4(
     dst: Ipv4Addr,
     prefix_len: u8,
-    gateway: Ipv4Addr,
+    next_hop: ImmediateNextHop,
     table: u32,
     metric: u32,
-) -> io::Result<()> {
-    let msg = RouteMessageBuilder::<Ipv4Addr>::new()
+) -> RouteMessage {
+    let mut builder = RouteMessageBuilder::<Ipv4Addr>::new()
         .destination_prefix(dst, prefix_len)
-        .gateway(gateway)
         .table_id(table)
         .priority(metric)
-        .protocol(RouteProtocol::Bgp)
-        .build();
-    handle
-        .route()
-        .add(msg)
-        .replace()
-        .execute()
-        .await
-        .map_err(io::Error::other)
+        .protocol(RouteProtocol::Bgp);
+    builder = match next_hop.gateway {
+        IpAddr::V4(gateway) => builder.gateway(gateway),
+        IpAddr::V6(gateway) => builder.via(gateway),
+    };
+    if let Some(interface) = next_hop.interface {
+        builder = builder.output_interface(interface.get());
+    }
+    if next_hop.onlink {
+        builder = builder.onlink();
+    }
+    builder.build()
 }
 
-/// Install (or replace) an IPv6 route tagged `RTPROT_BGP`.
-async fn install_route_v6(
-    handle: &rtnetlink::Handle,
+/// IPv6 counterpart of [`unicast_message_v4`].
+fn unicast_message_v6(
     dst: Ipv6Addr,
     prefix_len: u8,
-    gateway: Ipv6Addr,
+    next_hop: ImmediateNextHop,
     table: u32,
     metric: u32,
-) -> io::Result<()> {
-    let msg = RouteMessageBuilder::<Ipv6Addr>::new()
+) -> io::Result<RouteMessage> {
+    let IpAddr::V6(gateway) = next_hop.gateway else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "an IPv6 route cannot have an IPv4 gateway",
+        ));
+    };
+    let mut builder = RouteMessageBuilder::<Ipv6Addr>::new()
         .destination_prefix(dst, prefix_len)
         .gateway(gateway)
         .table_id(table)
         .priority(metric)
-        .protocol(RouteProtocol::Bgp)
-        .build();
+        .protocol(RouteProtocol::Bgp);
+    if let Some(interface) = next_hop.interface {
+        builder = builder.output_interface(interface.get());
+    }
+    if next_hop.onlink {
+        builder = builder.onlink();
+    }
+    Ok(builder.build())
+}
+
+/// Adds a route, replacing the one in its place.
+async fn replace_route(handle: &rtnetlink::Handle, msg: RouteMessage) -> io::Result<()> {
     handle
         .route()
         .add(msg)
@@ -1545,6 +1573,7 @@ mod tests {
             NextHopV4::Path(NextHopPath {
                 gateway: Some("192.0.2.1".parse().unwrap()),
                 oif: NonZeroU32::new(7),
+                onlink: false
             })
         );
     }
@@ -2556,7 +2585,8 @@ mod tests {
                 v4.next_hop,
                 NextHopV4::Path(NextHopPath {
                     gateway: None,
-                    oif: None
+                    oif: None,
+                    onlink: false
                 })
             );
             let v6 = decode_v6(&negative_v6_msg("2001:db8::", 32, 5, rtm_type));

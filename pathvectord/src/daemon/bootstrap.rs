@@ -66,7 +66,11 @@ where
         #[cfg(target_os = "linux")]
         guard.set_oracles(kernel.oracle_v4, kernel.oracle_v6);
         if let Some(writer) = kernel.writer {
-            guard.fib_manager = Some(Arc::new(crate_fib::FibManager::new(writer)));
+            #[cfg(target_os = "linux")]
+            let resolver = kernel.resolver;
+            #[cfg(not(target_os = "linux"))]
+            let resolver = crate_fib::NextHopAsGateway;
+            guard.fib_manager = Some(Arc::new(crate_fib::FibManager::new(writer, resolver)));
         }
         guard.selection_deferral =
             SelectionDeferral::new(daemon_start, cfg.daemon.selection_deferral_time);
@@ -137,6 +141,9 @@ struct KernelFibParts {
     oracle_v4: crate_fib::DaemonOracle,
     #[cfg(target_os = "linux")]
     oracle_v6: crate_fib::DaemonOracle,
+    /// Finds the immediate next hop of each route the writer installs.
+    #[cfg(target_os = "linux")]
+    resolver: pathvector_sys::KernelOracle,
     /// `None` when the kernel route table cannot be written.
     writer: Option<pathvector_sys::FibWriter>,
     changes: watch::Receiver<()>,
@@ -162,6 +169,8 @@ async fn start_kernel_fib(fib_table: u32, fib_metric: u32) -> KernelFibParts {
     let oracle_v4 = crate_fib::DaemonOracle(kernel_fib.oracle());
     #[cfg(target_os = "linux")]
     let oracle_v6 = crate_fib::DaemonOracle(kernel_fib.oracle());
+    #[cfg(target_os = "linux")]
+    let resolver = kernel_fib.oracle();
 
     let fib_writer = match pathvector_sys::FibWriter::new(fib_table, fib_metric) {
         Ok(w) => {
@@ -209,6 +218,8 @@ async fn start_kernel_fib(fib_table: u32, fib_metric: u32) -> KernelFibParts {
         oracle_v4,
         #[cfg(target_os = "linux")]
         oracle_v6,
+        #[cfg(target_os = "linux")]
+        resolver,
         writer: fib_writer,
         changes: fib_change_rx,
     }

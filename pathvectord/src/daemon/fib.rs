@@ -193,6 +193,11 @@ impl DaemonState {
         // must not replace a null route the book still holds for the prefix.
         self.program_fib_v4(RibEffects::from_best(fib_changes_v4));
         self.program_fib_v6(RibEffects::from_best(fib_changes_v6));
+        // A route whose best path stands may still forward elsewhere now
+        // (RFC 4271 §9.1.2: a changed immediate next hop).
+        if let Some(fm) = &self.fib_manager {
+            fm.on_routing_change();
+        }
 
         if !changed_nlris_v4.is_empty() {
             self.propagate_to_all_peers(&changed_nlris_v4);

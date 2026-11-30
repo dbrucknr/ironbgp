@@ -92,7 +92,7 @@
 use std::{
     future::Future,
     io,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
     sync::{Arc, RwLock},
 };
@@ -143,12 +143,12 @@ pub use stub::FibWriter;
 /// either type; the two pairs of withdraw methods differ only in what the caller
 /// meant.
 pub trait FibWrite {
-    /// Install or replace an IPv4 prefix route via `gateway`.
+    /// Install or replace an IPv4 prefix route via `next_hop`.
     fn install_v4(
         &self,
         dst: Ipv4Addr,
         prefix_len: u8,
-        gateway: Ipv4Addr,
+        next_hop: ImmediateNextHop,
     ) -> impl Future<Output = io::Result<()>> + Send + '_;
 
     /// Remove the route for an IPv4 prefix, unicast or null.
@@ -158,12 +158,13 @@ pub trait FibWrite {
         prefix_len: u8,
     ) -> impl Future<Output = io::Result<()>> + Send + '_;
 
-    /// Install or replace an IPv6 prefix route via `gateway`.
+    /// Install or replace an IPv6 prefix route via `next_hop`, whose gateway
+    /// must be IPv6.
     fn install_v6(
         &self,
         dst: Ipv6Addr,
         prefix_len: u8,
-        gateway: Ipv6Addr,
+        next_hop: ImmediateNextHop,
     ) -> impl Future<Output = io::Result<()>> + Send + '_;
 
     /// Remove the route for an IPv6 prefix, unicast or null.
@@ -211,9 +212,10 @@ pub trait FibWrite {
 
 mod route;
 pub use route::{
-    FibLookup, Ipv4Prefix, Ipv6Prefix, KernelRouteV4, KernelRouteV6, MultipathLeg, NextHopPath,
-    NextHopV4, NextHopV6, PrefixError, RTN_UNICAST, RTPROT_BGP, RejectKind, RouteKind,
-    RoutePreference, RouteSlotV4, RouteSlotV6, TableId,
+    FibLookup, ImmediateNextHop, InterfaceIndex, Ipv4Prefix, Ipv6Prefix, KernelRouteV4,
+    KernelRouteV6, MultipathLeg, NextHopPath, NextHopV4, NextHopV6, PrefixError, RTN_UNICAST,
+    RTPROT_BGP, RejectKind, Resolution, RouteKind, RoutePreference, RouteSlotV4, RouteSlotV6,
+    TableId,
 };
 // `Position` is used only by the Linux adapter and the tests.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(unused_imports))]
@@ -364,6 +366,63 @@ impl FibSnapshot {
     pub fn igp_metric_v6(&self, addr: Ipv6Addr) -> Option<u32> {
         self.route_to_v6(addr).map(|r| r.slot.priority)
     }
+
+    /// The immediate next hop towards `addr` (RFC 4271 §5.1.3), or `None` when
+    /// `addr` is not reachable.
+    ///
+    /// One lookup is enough for the recursion the RFC describes: the kernel
+    /// accepts a route only with a gateway that is on its interface (or marked
+    /// `onlink`), so the resolving route's gateway is already immediate. Of an
+    /// IPv4 multipath route the first leg is used ("selecting one entry if
+    /// multiple entries of equal cost exist"). A route through a nexthop object
+    /// does not say where it forwards, so `addr` itself is returned, which the
+    /// kernel refuses unless it is on a link.
+    #[must_use]
+    pub fn resolve_v4(&self, addr: Ipv4Addr) -> Option<Resolution> {
+        let route = self.route_to_v4(addr)?;
+        let matched_len = route.slot.dst.prefix_len();
+        let target = IpAddr::V4(addr);
+        let path = match &route.next_hop {
+            NextHopV4::Path(path) => Some(*path),
+            NextHopV4::Multipath(legs) => legs.first().map(|leg| leg.path),
+            NextHopV4::Object(_) => None,
+        };
+        Some(match path {
+            Some(path) => Resolution::through(target, path, matched_len),
+            None => Resolution {
+                next_hop: ImmediateNextHop::direct(target),
+                matched_len,
+                attached: false,
+            },
+        })
+    }
+
+    /// IPv6 counterpart of [`resolve_v4`](Self::resolve_v4).
+    ///
+    /// A link-local address is its own immediate next hop. No interface is
+    /// named for it: every interface has an `fe80::/64` route, so the table
+    /// cannot say which one the address is on.
+    #[must_use]
+    pub fn resolve_v6(&self, addr: Ipv6Addr) -> Option<Resolution> {
+        if !self.is_v6_reachable(addr) {
+            return None;
+        }
+        let route = self.route_to_v6(addr);
+        let matched_len = route.map_or(0, |r| r.slot.dst.prefix_len());
+        let target = IpAddr::V6(addr);
+        let as_is = |attached| Resolution {
+            next_hop: ImmediateNextHop::direct(target),
+            matched_len,
+            attached,
+        };
+        if is_link_local_v6(addr) {
+            return Some(as_is(true));
+        }
+        Some(match route?.next_hop {
+            NextHopV6::Path(path) => Resolution::through(target, path, matched_len),
+            NextHopV6::Object(_) => as_is(false),
+        })
+    }
 }
 
 // ── KernelOracle ─────────────────────────────────────────────────────────────
@@ -448,6 +507,32 @@ impl KernelOracle {
             .read()
             .expect("FibSnapshot RwLock poisoned")
             .igp_metric_v6(addr)
+    }
+
+    /// [`FibSnapshot::resolve_v4`] on the live snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `FibSnapshot` `RwLock` is poisoned.
+    #[must_use]
+    pub fn resolve_v4(&self, addr: Ipv4Addr) -> Option<Resolution> {
+        self.snapshot
+            .read()
+            .expect("FibSnapshot RwLock poisoned")
+            .resolve_v4(addr)
+    }
+
+    /// [`FibSnapshot::resolve_v6`] on the live snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `FibSnapshot` `RwLock` is poisoned.
+    #[must_use]
+    pub fn resolve_v6(&self, addr: Ipv6Addr) -> Option<Resolution> {
+        self.snapshot
+            .read()
+            .expect("FibSnapshot RwLock poisoned")
+            .resolve_v6(addr)
     }
 }
 
@@ -686,6 +771,7 @@ mod tests {
             next_hop: NextHopV4::Path(NextHopPath {
                 gateway: None,
                 oif: None,
+                onlink: false,
             }),
         }
     }
@@ -706,6 +792,7 @@ mod tests {
             next_hop: NextHopV6::Path(NextHopPath {
                 gateway: None,
                 oif: None,
+                onlink: false,
             }),
         }
     }
@@ -750,6 +837,147 @@ mod tests {
         assert!(snap.is_v4_reachable("10.1.2.3".parse().unwrap()));
         assert!(snap.is_v4_reachable("10.255.255.255".parse().unwrap()));
         assert!(!snap.is_v4_reachable("11.0.0.1".parse().unwrap()));
+    }
+
+    // ── Immediate next hop (RFC 4271 §5.1.3) ─────────────────────────────────
+
+    fn through(gateway: Option<&str>, oif: u32) -> NextHopPath {
+        NextHopPath {
+            gateway: gateway.map(|g| g.parse().unwrap()),
+            oif: std::num::NonZeroU32::new(oif),
+            onlink: false,
+        }
+    }
+
+    fn immediate(gateway: &str, oif: u32) -> ImmediateNextHop {
+        ImmediateNextHop {
+            gateway: gateway.parse().unwrap(),
+            interface: InterfaceIndex::new(oif),
+            onlink: false,
+        }
+    }
+
+    fn snapshot_with_paths(routes: &[(&str, u8, NextHopPath)]) -> FibSnapshot {
+        let mut snap = FibSnapshot::new();
+        for &(network, len, path) in routes {
+            let mut route = r4(network, len, 0);
+            route.next_hop = NextHopV4::Path(path);
+            snap.v4.insert(route, Position::Back);
+        }
+        snap
+    }
+
+    #[test]
+    fn an_attached_subnet_makes_next_hop_its_own_immediate_next_hop() {
+        // §5.1.3: "If the entry specifies an attached subnet, but does not
+        // specify a next-hop address, then the address in the NEXT_HOP
+        // attribute SHOULD be used as the immediate next-hop address."
+        let snap = snapshot_with_paths(&[("10.0.0.0", 24, through(None, 3))]);
+        assert_eq!(
+            snap.resolve_v4("10.0.0.2".parse().unwrap()),
+            Some(Resolution {
+                next_hop: immediate("10.0.0.2", 3),
+                matched_len: 24,
+                attached: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_gateway_route_supplies_the_immediate_next_hop() {
+        // §5.1.3: "If the entry also specifies the next-hop address, this
+        // address SHOULD be used as the immediate next-hop address". §9.1.2.1:
+        // "only the longest matching route SHOULD be considered".
+        let snap = snapshot_with_paths(&[
+            ("0.0.0.0", 0, through(Some("10.0.0.1"), 2)),
+            ("192.0.2.0", 24, through(Some("10.0.0.9"), 3)),
+        ]);
+        assert_eq!(
+            snap.resolve_v4("192.0.2.10".parse().unwrap()),
+            Some(Resolution {
+                next_hop: immediate("10.0.0.9", 3),
+                matched_len: 24,
+                attached: false,
+            })
+        );
+        // §9.1.2.1: unresolvable only when "the Routing Table contains no route
+        // matching" the NEXT_HOP, so a default route resolves any other.
+        assert_eq!(
+            snap.resolve_v4("203.0.113.1".parse().unwrap()),
+            Some(Resolution {
+                next_hop: immediate("10.0.0.1", 2),
+                matched_len: 0,
+                attached: false,
+            })
+        );
+    }
+
+    #[test]
+    fn a_multipath_route_supplies_its_first_leg() {
+        // §5.1.3: "selecting one entry if multiple entries of equal cost exist".
+        let mut route = r4("192.0.2.0", 24, 0);
+        route.next_hop = NextHopV4::Multipath(
+            [("10.0.0.8", 4), ("10.0.0.9", 5)]
+                .map(|(gateway, oif)| MultipathLeg {
+                    path: through(Some(gateway), oif),
+                    hops: 0,
+                })
+                .into(),
+        );
+        let mut snap = FibSnapshot::new();
+        snap.v4.insert(route, Position::Back);
+        assert_eq!(
+            snap.resolve_v4("192.0.2.10".parse().unwrap())
+                .map(|r| r.next_hop),
+            Some(immediate("10.0.0.8", 4))
+        );
+    }
+
+    #[test]
+    fn a_nexthop_object_leaves_next_hop_as_it_is() {
+        let mut route = r4("192.0.2.0", 24, 0);
+        route.next_hop = NextHopV4::Object(7);
+        let mut snap = FibSnapshot::new();
+        snap.v4.insert(route, Position::Back);
+        let resolution = snap.resolve_v4("192.0.2.10".parse().unwrap()).unwrap();
+        assert_eq!(
+            resolution.next_hop,
+            ImmediateNextHop::direct("192.0.2.10".parse().unwrap())
+        );
+        assert!(!resolution.attached);
+    }
+
+    #[test]
+    fn an_unreachable_address_has_no_immediate_next_hop() {
+        // §9.1.2.1: no matching route, and a route that discards the traffic.
+        let mut snap = snapshot_with_paths(&[("10.0.0.0", 8, through(None, 3))]);
+        let mut blackhole = r4("10.9.9.9", 32, 0);
+        blackhole.kind = 6; // RTN_BLACKHOLE
+        blackhole.next_hop = NextHopV4::Path(through(None, 0));
+        snap.v4.insert(blackhole, Position::Back);
+        assert_eq!(snap.resolve_v4("10.9.9.9".parse().unwrap()), None);
+        assert_eq!(snap.resolve_v4("192.0.2.1".parse().unwrap()), None);
+        assert_eq!(snap.resolve_v6("2001:db8::1".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn a_link_local_address_is_resolved_without_naming_an_interface() {
+        let target: Ipv6Addr = "fe80::1".parse().unwrap();
+        let empty = FibSnapshot::new();
+        let mut covered = FibSnapshot::new();
+        let mut route = r6("fe80::", 64, 256);
+        route.next_hop = NextHopV6::Path(through(None, 3));
+        covered.v6.insert(route, Position::Back);
+        for (snap, matched_len) in [(empty, 0), (covered, 64)] {
+            assert_eq!(
+                snap.resolve_v6(target),
+                Some(Resolution {
+                    next_hop: ImmediateNextHop::direct(target.into()),
+                    matched_len,
+                    attached: true,
+                })
+            );
+        }
     }
 
     #[test]
@@ -893,6 +1121,7 @@ mod tests {
             next_hop: NextHopV6::Path(NextHopPath {
                 gateway: None,
                 oif: std::num::NonZeroU32::new(1),
+                onlink: false,
             }),
             ..r6(network, prefix_len, metric)
         }

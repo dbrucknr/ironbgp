@@ -20,7 +20,7 @@ use std::{
 };
 
 use pathvector_rib::{BestPathChange, RouteBuilder};
-use pathvector_sys::FibWriter;
+use pathvector_sys::{FibWriter, KernelFib};
 use pathvector_types::{AsPath, NextHop, Nlri, Origin};
 
 use super::{ApplyFibChange, FibManager};
@@ -113,6 +113,11 @@ trait Family {
     /// A prefix of its own for each case.
     fn prefix(case: usize) -> String;
     fn gateway(n: u8) -> String;
+    /// A subnet that is not on the link, and a host inside it.
+    const BEHIND: &'static str;
+    const BEHIND_HOST: &'static str;
+    /// Announces `prefix` with `next_hop` as NEXT_HOP.
+    fn apply_via(fib: &FibManager, prefix: &str, next_hop: &str);
     fn apply(fib: &FibManager, prefix: &str, op: Op);
 }
 
@@ -121,6 +126,16 @@ struct V6;
 
 impl Family for V4 {
     const FLAG: &'static str = "-4";
+    const BEHIND: &'static str = "192.0.2.0/24";
+    const BEHIND_HOST: &'static str = "192.0.2.10";
+
+    fn apply_via(fib: &FibManager, prefix: &str, next_hop: &str) {
+        let nlri: Nlri<Ipv4Addr> = prefix.parse().unwrap();
+        let route = RouteBuilder::new(nlri, Origin::Igp, AsPath::from_sequence(vec![]))
+            .next_hop(NextHop::V4(next_hop.parse().unwrap()))
+            .build();
+        fib.apply_v4(BestPathChange::Announced(nlri, route));
+    }
 
     fn prefix(case: usize) -> String {
         format!("198.{}.{}.0/24", 18 + case / 256, case % 256)
@@ -148,6 +163,16 @@ impl Family for V4 {
 
 impl Family for V6 {
     const FLAG: &'static str = "-6";
+    const BEHIND: &'static str = "fd00:c2::/64";
+    const BEHIND_HOST: &'static str = "fd00:c2::10";
+
+    fn apply_via(fib: &FibManager, prefix: &str, next_hop: &str) {
+        let nlri: Nlri<Ipv6Addr> = prefix.parse().unwrap();
+        let route = RouteBuilder::new(nlri, Origin::Igp, AsPath::from_sequence(vec![]))
+            .next_hop(NextHop::V6(next_hop.parse().unwrap()))
+            .build();
+        fib.apply_v6(BestPathChange::Announced(nlri, route));
+    }
 
     fn prefix(case: usize) -> String {
         format!("2001:db8:{case:x}::/48")
@@ -198,15 +223,28 @@ async fn settle(fib: &FibManager) {
     }
 }
 
-fn manager() -> FibManager {
+/// A manager that resolves against the main table, as the daemon does with the
+/// default `next_hop_table`. Returns once the table has been read.
+async fn manager() -> FibManager {
     setup();
-    FibManager::new(FibWriter::new(TABLE, METRIC).expect("netlink socket"))
+    let (kernel, _changes) = KernelFib::new(TABLE);
+    let resolver = kernel.oracle();
+    let mut status = kernel.status();
+    tokio::spawn(kernel.spawn());
+    status
+        .wait_for(|s| s.health().is_ready())
+        .await
+        .expect("the table is read");
+    FibManager::new(
+        FibWriter::new(TABLE, METRIC).expect("netlink socket"),
+        resolver,
+    )
 }
 
 /// Issue #266 as reported: a unicast route, then a null route that is released
 /// before the writer runs.
 async fn released_before_written<F: Family>(case: usize) {
-    let fib = manager();
+    let fib = manager().await;
     let prefix = F::prefix(case);
     F::apply(&fib, &prefix, Op::Announce(1));
     settle(&fib).await;
@@ -221,7 +259,7 @@ async fn released_before_written<F: Family>(case: usize) {
 /// The reverse: a null route, replaced by a unicast route that is withdrawn
 /// before the writer runs.
 async fn unicast_withdrawn_before_written<F: Family>(case: usize) {
-    let fib = manager();
+    let fib = manager().await;
     let prefix = F::prefix(case);
     F::apply(&fib, &prefix, Op::Blackhole);
     settle(&fib).await;
@@ -237,7 +275,7 @@ async fn unicast_withdrawn_before_written<F: Family>(case: usize) {
 /// Every starting state, then every pair of operations: written one at a time,
 /// and coalesced. Both must leave what the second operation intends.
 async fn every_pair_of_operations<F: Family>(first_case: usize) {
-    let fib = manager();
+    let fib = manager().await;
     let starts = [None, Some(Op::Announce(1)), Some(Op::Blackhole)];
     let mut case = first_case;
     let mut wrong = Vec::new();
@@ -276,6 +314,90 @@ async fn every_pair_of_operations<F: Family>(first_case: usize) {
     );
 }
 
+/// Issue #299: a NEXT_HOP reached through a gateway. RFC 4271 §5.1.3 takes the
+/// immediate next hop from the route that resolves NEXT_HOP, so the kernel
+/// route carries that route's gateway, not NEXT_HOP.
+async fn next_hop_behind_a_gateway_is_installed<F: Family>(case: usize) {
+    setup();
+    // A static route to NEXT_HOP through a neighbour on the link.
+    ip(&[
+        F::FLAG,
+        "route",
+        "replace",
+        F::BEHIND,
+        "via",
+        &F::gateway(8),
+    ]);
+    let fib = manager().await;
+    let prefix = F::prefix(case);
+    F::apply_via(&fib, &prefix, F::BEHIND_HOST);
+    settle(&fib).await;
+    assert_eq!(kernel(F::FLAG, &prefix), Kernel::Via(F::gateway(8)));
+}
+
+/// The resolving route moves to another gateway while `NEXT_HOP`, and so the
+/// best path, stand (RFC 4271 §9.1.2); then it goes and comes back.
+async fn a_moved_gateway_is_followed<F: Family>(case: usize) {
+    setup();
+    ip(&[
+        F::FLAG,
+        "route",
+        "replace",
+        F::BEHIND,
+        "via",
+        &F::gateway(8),
+    ]);
+    let (kernel_fib, mut changes) = KernelFib::new(TABLE);
+    let resolver = kernel_fib.oracle();
+    let mut status = kernel_fib.status();
+    tokio::spawn(kernel_fib.spawn());
+    status
+        .wait_for(|s| s.health().is_ready())
+        .await
+        .expect("the table is read");
+    let fib = std::sync::Arc::new(FibManager::new(
+        FibWriter::new(TABLE, METRIC).expect("netlink socket"),
+        resolver,
+    ));
+    let told = std::sync::Arc::clone(&fib);
+    tokio::spawn(async move {
+        while changes.changed().await.is_ok() {
+            told.on_routing_change();
+        }
+    });
+    let prefix = F::prefix(case);
+    F::apply_via(&fib, &prefix, F::BEHIND_HOST);
+
+    let becomes = |expected: Kernel| {
+        let prefix = prefix.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while kernel(F::FLAG, &prefix) != expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "{prefix}: {:?}, expected {expected:?}",
+                    kernel(F::FLAG, &prefix)
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    becomes(Kernel::Via(F::gateway(8))).await;
+    ip(&[
+        F::FLAG,
+        "route",
+        "replace",
+        F::BEHIND,
+        "via",
+        &F::gateway(9),
+    ]);
+    becomes(Kernel::Via(F::gateway(9))).await;
+    ip(&[F::FLAG, "route", "del", F::BEHIND]);
+    becomes(Kernel::Absent).await;
+    ip(&[F::FLAG, "route", "add", F::BEHIND, "via", &F::gateway(8)]);
+    becomes(Kernel::Via(F::gateway(8))).await;
+}
+
 macro_rules! kernel_test {
     ($name:ident, $body:expr) => {
         #[tokio::test(flavor = "current_thread")]
@@ -286,6 +408,22 @@ macro_rules! kernel_test {
     };
 }
 
+kernel_test!(
+    ipv4_next_hop_behind_a_gateway_is_installed,
+    next_hop_behind_a_gateway_is_installed::<V4>(3)
+);
+kernel_test!(
+    ipv6_next_hop_behind_a_gateway_is_installed,
+    next_hop_behind_a_gateway_is_installed::<V6>(3)
+);
+kernel_test!(
+    ipv4_moved_gateway_is_followed,
+    a_moved_gateway_is_followed::<V4>(4)
+);
+kernel_test!(
+    ipv6_moved_gateway_is_followed,
+    a_moved_gateway_is_followed::<V6>(4)
+);
 kernel_test!(
     ipv4_released_blackhole_leaves_no_unicast_route,
     released_before_written::<V4>(1)

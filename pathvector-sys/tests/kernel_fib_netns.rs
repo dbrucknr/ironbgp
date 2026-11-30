@@ -51,12 +51,15 @@ use netlink_packet_route::{
     link::{LinkAttribute, LinkFlags},
     route::{
         RouteAddress, RouteAttribute, RouteMessage, RoutePreference, RouteProtocol, RouteScope,
-        RouteType,
+        RouteType, RouteVia,
     },
 };
 use pathvector_sys::{
     FibSnapshot, FibWrite, FibWriter, KernelFib, RT_TABLE_MAIN,
-    fib::{FibLookup, FibStatus, KernelFibBuilder, RejectKind, ResyncBackoff},
+    fib::{
+        FibLookup, FibStatus, ImmediateNextHop, InterfaceIndex, KernelFibBuilder, RejectKind,
+        Resolution, ResyncBackoff,
+    },
 };
 use rtnetlink::{Handle, LinkDummy, RouteMessageBuilder};
 
@@ -1410,11 +1413,17 @@ async fn ipv4_writes_do_not_depend_on_the_route_type_present() {
     let held = || routes_for(&handle, IpAddr::V4(dst), 24);
 
     // Each install replaces a route of the other type, leaving one route.
-    writer.install_v4(dst, 24, gw).await.unwrap();
+    writer
+        .install_v4(dst, 24, ImmediateNextHop::direct(gw.into()))
+        .await
+        .unwrap();
     assert_eq!(held().await, [BGP_UNICAST]);
     writer.install_blackhole_v4(dst, 24).await.unwrap();
     assert_eq!(held().await, [BGP_BLACKHOLE]);
-    writer.install_v4(dst, 24, gw).await.unwrap();
+    writer
+        .install_v4(dst, 24, ImmediateNextHop::direct(gw.into()))
+        .await
+        .unwrap();
     assert_eq!(held().await, [BGP_UNICAST]);
 
     // Each withdrawal removes the BGP route of either type.
@@ -1449,11 +1458,17 @@ async fn ipv6_writes_do_not_depend_on_the_route_type_present() {
     let gw: Ipv6Addr = "fd66:2::2".parse().unwrap();
     let held = || routes_for(&handle, IpAddr::V6(dst), 48);
 
-    writer.install_v6(dst, 48, gw).await.unwrap();
+    writer
+        .install_v6(dst, 48, ImmediateNextHop::direct(gw.into()))
+        .await
+        .unwrap();
     assert_eq!(held().await, [BGP_UNICAST]);
     writer.install_blackhole_v6(dst, 48).await.unwrap();
     assert_eq!(held().await, [BGP_BLACKHOLE]);
-    writer.install_v6(dst, 48, gw).await.unwrap();
+    writer
+        .install_v6(dst, 48, ImmediateNextHop::direct(gw.into()))
+        .await
+        .unwrap();
     assert_eq!(held().await, [BGP_UNICAST]);
 
     writer.withdraw_blackhole_v6(dst, 48).await.unwrap();
@@ -1522,4 +1537,214 @@ async fn a_null_route_left_by_a_previous_run_is_listed_and_removed() {
 
     assert_eq!(routes_for(&handle, IpAddr::V4(dst4), 24).await, []);
     assert_eq!(routes_for(&handle, IpAddr::V6(dst6), 48).await, []);
+}
+
+// ── Issue #299: the immediate next hop (RFC 4271 §5.1.3) ────────────────────
+//
+// The resolving route is read from the main table; the route that uses it is
+// installed into another one, as with `next_hop_table` apart from `fib_table`.
+
+const INSTALL_TABLE: u32 = 4299;
+
+/// `(gateway, interface)` of the BGP route for exactly this prefix in
+/// [`INSTALL_TABLE`].
+async fn installed_via(
+    handle: &Handle,
+    dst: IpAddr,
+    len: u8,
+) -> Option<(Option<IpAddr>, Option<u32>)> {
+    let request = match dst {
+        IpAddr::V4(_) => RouteMessageBuilder::<Ipv4Addr>::new().build(),
+        IpAddr::V6(_) => RouteMessageBuilder::<Ipv6Addr>::new().build(),
+    };
+    let routes: Vec<RouteMessage> = handle
+        .route()
+        .get(request)
+        .execute()
+        .try_collect()
+        .await
+        .expect("route dump");
+    let address = |a: &RouteAddress| match a {
+        RouteAddress::Inet(v4) => Some(IpAddr::V4(*v4)),
+        RouteAddress::Inet6(v6) => Some(IpAddr::V6(*v6)),
+        _ => None,
+    };
+    let found = routes.into_iter().find(|r| {
+        r.header.protocol == RouteProtocol::Bgp
+            && r.header.destination_prefix_length == len
+            && r.attributes
+                .iter()
+                .any(|a| matches!(a, RouteAttribute::Table(INSTALL_TABLE)))
+            && r.attributes.iter().any(|a| match a {
+                RouteAttribute::Destination(d) => address(d) == Some(dst),
+                _ => false,
+            })
+    })?;
+    let gateway = found.attributes.iter().find_map(|a| match a {
+        RouteAttribute::Gateway(g) => address(g),
+        RouteAttribute::Via(RouteVia::Inet6(v6)) => Some(IpAddr::V6(*v6)),
+        RouteAttribute::Via(RouteVia::Inet(v4)) => Some(IpAddr::V4(*v4)),
+        _ => None,
+    });
+    let interface = found.attributes.iter().find_map(|a| match a {
+        RouteAttribute::Oif(i) => Some(*i),
+        _ => None,
+    });
+    Some((gateway, interface))
+}
+
+/// Runs `ip(8)`; these tests need route forms (`onlink`, `via inet6`) that are
+/// plainer there than as netlink messages.
+fn ip(args: &str) {
+    let out = std::process::Command::new("ip")
+        .args(args.split_whitespace())
+        .output()
+        .expect("run ip (iproute2)");
+    assert!(
+        out.status.success(),
+        "ip {args}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A resolution is installable as it stands: the kernel accepts it and the
+/// route carries the resolving route's gateway and interface.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+async fn a_resolved_next_hop_can_be_installed() {
+    let handle = connect();
+    let link = "pvtest299a";
+    let writer_link = writer_with_gateway(
+        &handle,
+        link,
+        "10.66.3.1".parse().unwrap(),
+        "fd66:3::1".parse().unwrap(),
+    )
+    .await;
+    drop(writer_link);
+    let writer = FibWriter::new(INSTALL_TABLE, 20).expect("netlink socket");
+    let index = InterfaceIndex::new(
+        handle
+            .link()
+            .get()
+            .match_name(link.to_string())
+            .execute()
+            .try_next()
+            .await
+            .expect("link lookup")
+            .expect("link exists")
+            .header
+            .index,
+    )
+    .expect("a non-zero index");
+    let (snap, task) = start_fib().await;
+
+    // A static route, an onlink one, an IPv4 route through an IPv6 gateway,
+    // and a negative route beneath a covering one.
+    ip(&format!("route add 10.99.2.0/24 via 10.66.3.9 dev {link}"));
+    ip(&format!(
+        "route add 10.99.51.0/24 via 169.254.9.9 dev {link} onlink"
+    ));
+    ip(&format!(
+        "route add 10.99.113.0/24 via inet6 fd66:3::9 dev {link}"
+    ));
+    ip("route add blackhole 10.99.2.66/32");
+    ip(&format!(
+        "-6 route add 2001:db8:299::/64 via fd66:3::9 dev {link}"
+    ));
+    eventually(&snap, "routes mirrored", |s| {
+        count_v4(s, "10.99.2.0".parse().unwrap()) == 1
+            && count_v4(s, "10.99.51.0".parse().unwrap()) == 1
+            && count_v4(s, "10.99.113.0".parse().unwrap()) == 1
+            && count_v4(s, "10.99.2.66".parse().unwrap()) == 1
+            && count_v6(s, "2001:db8:299::".parse().unwrap()) == 1
+    })
+    .await;
+
+    let via = |gateway: &str, onlink| ImmediateNextHop {
+        gateway: gateway.parse().unwrap(),
+        interface: Some(index),
+        onlink,
+    };
+    // (NEXT_HOP, immediate next hop, attached)
+    let cases_v4 = [
+        ("10.66.3.7", via("10.66.3.7", false), true),
+        ("10.99.2.10", via("10.66.3.9", false), false),
+        ("10.99.51.10", via("169.254.9.9", true), false),
+        ("10.99.113.10", via("fd66:3::9", false), false),
+    ];
+    for (n, (next_hop, expected, attached)) in cases_v4.into_iter().enumerate() {
+        let resolution: Resolution = snap
+            .read()
+            .unwrap()
+            .resolve_v4(next_hop.parse().unwrap())
+            .unwrap_or_else(|| panic!("{next_hop} resolves"));
+        assert_eq!(
+            (resolution.next_hop, resolution.attached),
+            (expected, attached),
+            "{next_hop}"
+        );
+        let dst = Ipv4Addr::new(100, 99, u8::try_from(n).unwrap(), 0);
+        writer
+            .install_v4(dst, 24, resolution.next_hop)
+            .await
+            .unwrap();
+        assert_eq!(
+            installed_via(&handle, IpAddr::V4(dst), 24).await,
+            Some((Some(expected.gateway), Some(index.get()))),
+            "{next_hop}"
+        );
+        // What RFC 4271 §5.1.3 rules out: NEXT_HOP itself as the gateway.
+        if !attached {
+            let as_is = ImmediateNextHop::direct(next_hop.parse().unwrap());
+            assert!(
+                writer.install_v4(dst, 24, as_is).await.is_err(),
+                "the kernel refuses {next_hop} as a gateway"
+            );
+        }
+    }
+    assert_eq!(
+        snap.read()
+            .unwrap()
+            .resolve_v4("10.99.2.66".parse().unwrap()),
+        None,
+        "a blackholed next hop does not resolve"
+    );
+
+    for (next_hop, gateway, dst) in [
+        ("fd66:3::7", "fd66:3::7", "2001:db8:a::"),
+        ("2001:db8:299::10", "fd66:3::9", "2001:db8:b::"),
+    ] {
+        let resolution = snap
+            .read()
+            .unwrap()
+            .resolve_v6(next_hop.parse().unwrap())
+            .unwrap_or_else(|| panic!("{next_hop} resolves"));
+        assert_eq!(resolution.next_hop, via(gateway, false), "{next_hop}");
+        let dst: Ipv6Addr = dst.parse().unwrap();
+        writer
+            .install_v6(dst, 48, resolution.next_hop)
+            .await
+            .unwrap();
+        assert_eq!(
+            installed_via(&handle, IpAddr::V6(dst), 48).await,
+            Some((Some(gateway.parse().unwrap()), Some(index.get()))),
+            "{next_hop}"
+        );
+    }
+
+    // The resolving route moves: the resolution follows it.
+    ip(&format!(
+        "route replace 10.99.2.0/24 via 10.66.3.8 dev {link}"
+    ));
+    eventually(&snap, "the new gateway", |s| {
+        s.resolve_v4("10.99.2.10".parse().unwrap())
+            .is_some_and(|r| r.next_hop == via("10.66.3.8", false))
+    })
+    .await;
+    task.abort();
+    // The other tests share the namespace: removing the link takes the routes
+    // through it, and the null route has none.
+    ip("route del blackhole 10.99.2.66/32");
+    ip(&format!("link del {link}"));
 }
