@@ -94,6 +94,8 @@ fn peer_capabilities(n_bit: bool) -> Vec<Capability> {
 
 /// The remote end of one TCP connection from the session under test.
 pub(super) struct PeerConn {
+    /// The OPEN the session sent on this connection.
+    pub(super) open: OpenMessage,
     reader: FramedRead<OwnedReadHalf, BgpCodec>,
     writer: FramedWrite<OwnedWriteHalf, BgpCodec>,
 }
@@ -106,12 +108,7 @@ impl PeerConn {
 
     /// As [`handshake`](Self::handshake), advertising `capabilities`.
     pub(super) async fn handshake_with(stream: TcpStream, capabilities: Vec<Capability>) -> Self {
-        let (r, w) = stream.into_split();
-        let mut conn = Self {
-            reader: FramedRead::new(r, BgpCodec::new()),
-            writer: FramedWrite::new(w, BgpCodec::new()),
-        };
-        assert!(matches!(conn.recv().await, BgpMessage::Open(_)));
+        let mut conn = Self::receive_open(stream).await;
         conn.send(BgpMessage::Open(OpenMessage {
             version: 4,
             my_as: u16::try_from(PEER_AS).unwrap(),
@@ -123,6 +120,25 @@ impl PeerConn {
         assert!(matches!(conn.recv().await, BgpMessage::Keepalive));
         conn.send(BgpMessage::Keepalive).await;
         conn
+    }
+
+    /// Reads the session's OPEN and sends nothing back.
+    pub(super) async fn receive_open(stream: TcpStream) -> Self {
+        let (r, w) = stream.into_split();
+        let mut reader = FramedRead::new(r, BgpCodec::new());
+        let first = tokio::time::timeout(TIMEOUT, reader.next())
+            .await
+            .expect("timed out waiting for the session's OPEN")
+            .expect("session closed the connection")
+            .expect("decode error");
+        let BgpMessage::Open(open) = first else {
+            panic!("expected an OPEN, got {first:?}");
+        };
+        Self {
+            open,
+            reader,
+            writer: FramedWrite::new(w, BgpCodec::new()),
+        }
     }
 
     pub(super) async fn recv(&mut self) -> BgpMessage {
@@ -152,7 +168,7 @@ pub(super) struct Daemon {
     peer_cfg: config::PeerConfig,
     pub(super) state: Arc<RwLock<DaemonState>>,
     event_tx: mpsc::Sender<(IpAddr, SessionEvent)>,
-    incoming: Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
+    pub(super) incoming: Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
     commands: mpsc::Sender<DaemonCommand>,
     /// Whether both ends advertise the RFC 8538 "N" bit.
     n_bit: bool,
@@ -176,6 +192,29 @@ impl Daemon {
         n_bit: bool,
     ) -> Self {
         let graceful_restart_time = if n_bit { 120 } else { 0 };
+        Self::assemble(
+            max_prefixes_v4,
+            max_prefixes_restart,
+            connect_retry,
+            (graceful_restart_time, false),
+            n_bit,
+        )
+        .await
+    }
+
+    /// With Graceful Restart enabled (`graceful_restart_time = 120`) and the
+    /// given `[daemon] restarting`.
+    pub(super) async fn start_graceful(restarting: bool) -> Self {
+        Self::assemble(None, None, CONNECT_RETRY, (120, restarting), false).await
+    }
+
+    async fn assemble(
+        max_prefixes_v4: Option<u32>,
+        max_prefixes_restart: Option<u16>,
+        connect_retry: Duration,
+        (graceful_restart_time, restarting): (u16, bool),
+        n_bit: bool,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer_cfg = config::PeerConfig {
             address: PEER_IP,
@@ -211,7 +250,7 @@ impl Daemon {
                 fib_table: 254,
                 fib_metric: 20,
                 graceful_restart_time,
-                restarting: false,
+                restarting,
                 selection_deferral_time: 0,
                 rpki: None,
                 tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
@@ -246,7 +285,7 @@ impl Daemon {
                 local_bgp_id: LOCAL_ID,
                 hold_time: 90,
                 graceful_restart_time,
-                configured_restarting: false,
+                configured_restarting: restarting,
                 confederation_id: None,
                 startup_instant: Instant::now(),
                 md5_enforcement: cfg.daemon.tcp_md5_enforcement.into(),
@@ -338,7 +377,7 @@ impl Daemon {
         self.wait_until_unregistered().await;
     }
 
-    async fn remove_peer(&self) {
+    pub(super) async fn remove_peer(&self) {
         self.commands
             .send(DaemonCommand::RemovePeer(PEER_IP))
             .await
@@ -349,7 +388,7 @@ impl Daemon {
         .await;
     }
 
-    async fn add_peer(&self) {
+    pub(super) async fn add_peer(&self) {
         self.commands
             .send(DaemonCommand::AddPeer(self.peer_cfg.clone()))
             .await

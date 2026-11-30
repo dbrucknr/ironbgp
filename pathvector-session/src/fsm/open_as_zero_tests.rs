@@ -170,17 +170,18 @@ fn no_connection_is_initiated_while_claiming_as_zero() {
     }
 }
 
-/// The capability set can be replaced between connection attempts, so the
-/// check also guards the moment the OPEN would be written.
+/// The reconnect capability set can claim a different AS from the first, so
+/// the check also guards the moment the OPEN would be written.
 #[test]
-fn no_open_is_sent_if_the_claim_turns_to_as_zero_after_start() {
+fn no_open_is_sent_if_the_reconnect_capabilities_claim_as_zero() {
     for via_active in [false, true] {
         let mut fsm = Fsm::new(config());
-        fsm.process(FsmInput::ManualStart);
+        fsm.set_reconnect_capabilities(vec![Capability::FourByteAsn(0)]);
+        super::reconnect_capabilities_tests::establish_and_lose(&mut fsm);
+        fsm.process(FsmInput::ConnectRetryTimerExpired);
         if via_active {
             fsm.process(FsmInput::TcpFailed);
         }
-        fsm.set_capabilities(vec![Capability::FourByteAsn(0)]);
         let out = fsm.process(FsmInput::TcpConnected);
         assert_eq!(
             out,

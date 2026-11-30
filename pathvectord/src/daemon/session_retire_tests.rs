@@ -85,8 +85,8 @@ impl SessionHandle for Tracked {
     async fn send_route_refresh(&self, rr: RouteRefreshMessage) {
         self.inner.send_route_refresh(rr).await;
     }
-    async fn set_capabilities(&self, caps: Vec<Capability>) {
-        self.inner.set_capabilities(caps).await;
+    async fn set_reconnect_capabilities(&self, caps: Vec<Capability>) {
+        self.inner.set_reconnect_capabilities(caps).await;
     }
 }
 
@@ -548,7 +548,7 @@ impl SessionHandle for Scripted {
         self.commands.clone()
     }
     async fn send_route_refresh(&self, _rr: RouteRefreshMessage) {}
-    async fn set_capabilities(&self, _caps: Vec<Capability>) {}
+    async fn set_reconnect_capabilities(&self, _caps: Vec<Capability>) {}
 }
 
 async fn next(events: &mut mpsc::Receiver<(IpAddr, SessionEvent)>) -> SessionEvent {

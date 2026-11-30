@@ -2478,11 +2478,11 @@ If we do coerce: the fix is a small fallback in `parse_nlri` / `parse_nlri_v6` i
   reason is `Unclean` (read from the `select!` order in `transport/mod.rs`, not reproduced).
   Likewise a NOTIFICATION too short to decode.
 - *e2e.* The sent-NOTIFICATION paths and the consecutive restart have no GoBGP / FRR / BIRD test.
-- *The F bit we send can be wrong (RFC 4724 §4.1), found during issue #215.* `restarting` is
-  false by default, and then the F bit is set even on a process that has just removed its kernel
-  routes at startup (read from `capabilities.rs` and `bootstrap.rs`, not reproduced). A peer then
-  keeps routes towards a table that is empty. `pathvectord/README.md` also says `restarting = true`
-  sets the F bit; the code clears it.
+- *Forwarding state is not retained across our own restart (RFC 4724 §4.1 "MUST retain, if
+  possible").* Startup removes the `RTPROT_BGP` routes, so the F bit is clear in the first OPEN to
+  each peer and peers drop our routes as soon as the new session establishes. Retaining would mean
+  keeping those routes, marked stale, until route selection after the restart (§4.1), and only then
+  allowing the F bit. `selection_deferral_time` lengthens the peers' gap until this exists.
 - *A family can be kept without being negotiated.* A new OPEN that lists IPv6 in Graceful Restart
   with the F bit set but omits the IPv6 Multiprotocol capability keeps the stale IPv6 routes, and
   no IPv6 End-of-RIB can be expected (read from code). RFC 4724 §4.2 names no such case; the

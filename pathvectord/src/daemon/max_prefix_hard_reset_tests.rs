@@ -24,6 +24,7 @@ use pathvector_session::{
 };
 use pathvector_types::{AfiSafi, PeerType};
 
+use super::gr_local::LocalRestartBits;
 use super::issue_81_82_tests::support::{a, established_gr, p4, p6, v4_update, v6_update};
 use super::last_feasible_tests::{AS_A, LOCAL_AS, PEER_A};
 use super::{DaemonState, build_local_capabilities};
@@ -98,7 +99,13 @@ fn establish_a(state: &mut DaemonState, peer: PeerGr) {
 /// limited to one prefix per family.
 fn established(local_restart_time: u16, peer: PeerGr) -> DaemonState {
     let (mut state, _receivers, _fib) = established_gr();
-    state.config_capabilities = build_local_capabilities(LOCAL_AS, local_restart_time, false, None);
+    // As at bootstrap: the R and F bits are not read from this set.
+    state.config_capabilities = build_local_capabilities(
+        LOCAL_AS,
+        local_restart_time,
+        LocalRestartBits::RE_ESTABLISHING,
+        None,
+    );
     state.on_terminated(a(), TerminationReason::OperatorStop, false);
     establish_a(&mut state, peer);
     state.peer_max_prefixes_v4.insert(a(), 1);

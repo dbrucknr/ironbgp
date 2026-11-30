@@ -4,17 +4,12 @@
 use std::net::IpAddr;
 
 use pathvector_session::{
-    message::{Capability, CeaseError, NotificationError, NotificationMessage},
+    message::{CeaseError, NotificationError, NotificationMessage},
     transport::{SessionCommand, TerminationReason},
 };
-use pathvector_types::PeerType;
-use tokio::sync::mpsc;
 
 use super::StopSenders;
-use crate::daemon::{
-    DaemonState, capabilities::build_local_capabilities, max_prefix_cease::is_max_prefix_cease,
-    peering::effective_session_as,
-};
+use crate::daemon::{DaemonState, max_prefix_cease::is_max_prefix_cease};
 use crate::proto;
 
 /// Handles one [`SessionEvent::Retired`](pathvector_session::transport::SessionEvent::Retired):
@@ -78,40 +73,19 @@ pub(super) fn handle_session_retired(
     }
 }
 
-/// A [`SessionCommand::SetCapabilities`] owed to a session whose teardown has
-/// just been processed.
-///
-/// Built under the state write lock and sent after it is released, so the lock
-/// is never held across the channel send.
-#[must_use = "send the capability refresh once the state lock is released"]
-pub(in crate::daemon) struct CapabilityRefresh {
-    session: mpsc::Sender<SessionCommand>,
-    capabilities: Vec<Capability>,
-}
-
-impl CapabilityRefresh {
-    pub(super) async fn send(self) {
-        let _ = self
-            .session
-            .send(SessionCommand::SetCapabilities(self.capabilities))
-            .await;
-    }
-}
-
 /// Handles one [`SessionEvent::Terminated`](pathvector_session::transport::SessionEvent::Terminated).
 ///
 /// This is the only handler for that event: `run_event_loop` calls it both for
 /// the event that starts a batch and for events coalesced behind it, which used
 /// to be two copies that drifted apart (GH #105, GH #148).
 ///
-/// Returns the capability refresh the session needs before its next OPEN, or
-/// `None` if the peer was being removed (or has no command channel).
+/// Nothing is owed to the session: it holds the capabilities for its next OPEN
+/// already (see [`SessionCapabilities`](crate::daemon::capabilities::SessionCapabilities)).
 pub(in crate::daemon) fn handle_session_terminated(
     s: &mut DaemonState,
     peer_ip: IpAddr,
     termination_reason: TerminationReason,
-    stop_senders: &StopSenders,
-) -> Option<CapabilityRefresh> {
+) {
     // Recorded before `on_terminated` consumes the reason.
     crate::metrics::on_session_terminated(peer_ip, &termination_reason);
     // A peer being removed stays marked until its session's `Retired`: no
@@ -121,47 +95,7 @@ pub(in crate::daemon) fn handle_session_terminated(
     s.on_terminated(peer_ip, termination_reason, !removing);
     if removing {
         s.removal_torn_down.insert(peer_ip);
-        return None;
     }
-
-    // RFC 4724 §4.2: when re-establishing a session, the Restart State (R) bit
-    // "MUST NOT be set unless the Receiving Speaker has restarted". The session
-    // may still hold the R=1/F=0 set it was spawned with after our restart, so
-    // replace it: this teardown was not a restart of ours, and F=0 would make
-    // the peer delete the routes it retained for us.
-    let gr_time = s
-        .config_capabilities
-        .iter()
-        .find_map(|c| {
-            if let Capability::GracefulRestart { restart_time, .. } = c {
-                Some(*restart_time)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0);
-    // RFC 5065 §4: the FourByteAsn capability must carry the same AS number as
-    // `my_as` — the Confederation Identifier for `External` peers, the
-    // Member-AS Number otherwise.  `peer_config_types` survives disconnects
-    // (only cleared on permanent removal), so it reflects this peer's static
-    // classification here.
-    let peer_type = s
-        .peer_config_types
-        .get(&peer_ip)
-        .copied()
-        .unwrap_or(PeerType::External);
-    let public_as = effective_session_as(s.rib.local_as, s.rib.confederation_id, peer_type);
-    let capabilities = build_local_capabilities(
-        public_as,
-        gr_time,
-        false,
-        s.rib.peer_roles.get(&peer_ip).copied(),
-    );
-    let session = stop_senders.lock().unwrap().get(&peer_ip).cloned()?;
-    Some(CapabilityRefresh {
-        session,
-        capabilities,
-    })
 }
 
 /// Stops a session that must not come back by itself

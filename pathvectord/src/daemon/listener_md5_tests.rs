@@ -61,7 +61,7 @@ impl SessionHandle for ProbeHandle {
         self.incoming.clone()
     }
     async fn send_route_refresh(&self, _rr: pathvector_session::message::RouteRefreshMessage) {}
-    async fn set_capabilities(&self, _caps: Vec<Capability>) {}
+    async fn set_reconnect_capabilities(&self, _caps: Vec<Capability>) {}
 }
 
 /// A [`TcpMd5Port`] that records calls and either "installs" every key or

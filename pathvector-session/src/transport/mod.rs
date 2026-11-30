@@ -216,12 +216,9 @@ pub trait SessionHandle: Send + 'static {
         rr: crate::message::RouteRefreshMessage,
     ) -> impl Future<Output = ()> + Send + '_;
 
-    /// Push a fresh capability set to be used in the next OPEN message.
-    ///
-    /// Should be called immediately after a session terminates so the next
-    /// reconnect attempt sends the updated capabilities. Has no effect if the
-    /// session is currently established (the OPEN has already been sent).
-    fn set_capabilities(
+    /// Set the capabilities to advertise once the session has been
+    /// Established; see [`SessionCommand::SetReconnectCapabilities`].
+    fn set_reconnect_capabilities(
         &self,
         caps: Vec<crate::message::Capability>,
     ) -> impl Future<Output = ()> + Send + '_;
@@ -308,16 +305,18 @@ pub enum SessionCommand {
     /// without resetting the session. Silently dropped if the session is not in
     /// `Established` state or if no transport is available.
     RouteRefresh(crate::message::RouteRefreshMessage),
-    /// Replace the local capability set used in the next OPEN message.
+    /// Set the capabilities advertised in every OPEN sent after the session
+    /// has first reached Established. Until then, including after attempts
+    /// that fail, [`SessionConfig::capabilities`] is sent. The current
+    /// session's OPEN and negotiation are not affected.
     ///
-    /// This must be sent before the session reconnects (i.e. before the
-    /// `ConnectRetry` timer fires). The primary use-case is expiring the RFC 4724
-    /// Restart State (R) bit after the graceful-restart window closes: the
-    /// daemon sends `SetCapabilities` when it handles `SessionEvent::Terminated`
-    /// so the next OPEN reflects the current restart state.
-    ///
-    /// Has no effect if the session is already in `Established` state.
-    SetCapabilities(Vec<crate::message::Capability>),
+    /// For what differs between a speaker's first session and a later one,
+    /// such as the RFC 4724 §3 Restart State and Forwarding State bits. The
+    /// session switches sets itself, so the first OPEN after an Established
+    /// session carries the new one even when no consumer has yet seen that
+    /// session end, as when RFC 4724 §4.2 replaces it with an incoming
+    /// connection. Send it before [`Self::Start`].
+    SetReconnectCapabilities(Vec<crate::message::Capability>),
     /// Stop as [`Self::Stop`] does, then end the session task for good, however
     /// many command senders are still alive. For a caller that is discarding
     /// the session, such as on removing the peer.
@@ -452,10 +451,10 @@ impl SessionHandle for SpawnedSessionHandle {
         let _ = self.cmd_tx.send(SessionCommand::RouteRefresh(rr)).await;
     }
 
-    async fn set_capabilities(&self, caps: Vec<crate::message::Capability>) {
+    async fn set_reconnect_capabilities(&self, caps: Vec<crate::message::Capability>) {
         let _ = self
             .cmd_tx
-            .send(SessionCommand::SetCapabilities(caps))
+            .send(SessionCommand::SetReconnectCapabilities(caps))
             .await;
     }
 }
@@ -906,13 +905,8 @@ impl<T: BgpTransport> Session<T> {
                 }
                 None
             }
-            Some(SessionCommand::SetCapabilities(caps)) => {
-                // Update the capability set used in the next OPEN message.
-                // Has no effect if we are already Established — the OPEN
-                // for the current session has already been sent.
-                if !self.fsm.is_established() {
-                    self.fsm.set_capabilities(caps);
-                }
+            Some(SessionCommand::SetReconnectCapabilities(caps)) => {
+                self.fsm.set_reconnect_capabilities(caps);
                 None
             }
         }
@@ -1614,19 +1608,16 @@ impl<T: BgpTransport> Session<T> {
                 FsmOutput::SessionEstablished(mut info) => {
                     // RFC 8654: raise the codec limit if both sides negotiated
                     // Extended Message capability.
+                    let local = self.fsm.local_capabilities();
                     let extended = info
                         .peer_capabilities
                         .contains(&Capability::ExtendedMessage)
-                        && self
-                            .config
-                            .capabilities
-                            .contains(&Capability::ExtendedMessage);
+                        && local.contains(&Capability::ExtendedMessage);
                     // RFC 6793 §4: the AS-number width of AS_PATH / AGGREGATOR
                     // is a bilateral decision — advertised to *and* received
                     // from the peer. Decided here, once; the codec only
                     // ever receives the result.
-                    let asn_width =
-                        AsnWidth::negotiate(&self.config.capabilities, &info.peer_capabilities);
+                    let asn_width = AsnWidth::negotiate(local, &info.peer_capabilities);
                     if let Some(link) = &mut self.link {
                         link.reader.set_extended_message(extended);
                         link.reader.set_asn_width(asn_width);
@@ -4592,44 +4583,6 @@ mod tests {
         );
     }
 
-    /// `SetCapabilities` while not Established updates the FSM's capability set.
-    /// We test through `Fsm::set_capabilities` / `Fsm::capabilities_for_test`
-    /// since `make_open` is private and the mock transport cannot reconnect.
-    #[test]
-    fn test_set_capabilities_updates_fsm_config() {
-        use crate::fsm::{Fsm, FsmConfig};
-        use crate::message::Capability;
-
-        let initial = vec![Capability::FourByteAsn(65001)];
-        let mut fsm = Fsm::new(FsmConfig {
-            local_as: 65001,
-            local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
-            hold_time: 90,
-            capabilities: initial.clone(),
-            required_capabilities: vec![],
-            peer_as: Some(65002),
-            confederation_member: false,
-            public_as: 65001,
-            send_hold_time: crate::fsm::SendHoldTime::default(),
-        });
-
-        assert!(!fsm.is_established(), "FSM must start non-Established");
-        assert_eq!(
-            fsm.local_capabilities(),
-            &initial,
-            "initial caps must match config"
-        );
-
-        let updated = vec![Capability::FourByteAsn(65001), Capability::ExtendedMessage];
-        fsm.set_capabilities(updated.clone());
-
-        assert_eq!(
-            fsm.local_capabilities(),
-            &updated,
-            "set_capabilities must update the FSM's local capability set"
-        );
-    }
-
     /// `SpawnedSessionHandle::stop` sends `SessionCommand::Stop` and the session
     /// terminates, emitting `Terminated`.
     #[tokio::test]
@@ -4821,7 +4774,7 @@ mod command_flood_tests {
         session.deadlines.arm(Timer::ConnectRetry, Instant::now());
         for _ in 0..10_000 {
             cmd_tx
-                .try_send(SessionCommand::SetCapabilities(vec![]))
+                .try_send(SessionCommand::SetReconnectCapabilities(vec![]))
                 .unwrap();
         }
         tokio::time::advance(Duration::from_millis(1)).await;

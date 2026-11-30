@@ -445,7 +445,7 @@ test coverage).
 | Clause | Confidence | Notes | What would close this out |
 |---|---|---|---|
 | R-bit: set when the speaker has restarted; peer MUST NOT wait for EOR from a speaker with R=1 before advertising | Confirmed correct (cross-referenced) | R-bit lifetime already implemented and tested (`spawn_config_r_bit_set_within_restart_window`, etc.); the "peer must not wait for EOR from an R=1 speaker" half is a *receiving*-side behavior this project implements when *we* are the receiver — not independently re-verified this pass, but consistent with the existing `gr_capable_peers`/EOR-wait logic described in `pathvectord/RFC.md` | — |
-| F-bit: only set if forwarding state was genuinely preserved during restart | Confirmed correct (cross-referenced) | `test_build_local_capabilities_f_bit_false_when_restarting` / `f_bit_true_when_stable` — this project's architecture always wipes/rebuilds its FIB view on process restart, so F-bit is honestly always false for its own restarts, which is the conservative/correct choice given it doesn't attempt real forwarding-state persistence across a process restart | Existing test suite |
+| F-bit: only set if forwarding state was genuinely preserved during restart | ~~Confirmed correct (cross-referenced)~~ **Confirmed gap, fixed 2026-11-28** | The F bit was clear only with `restarting = true`; by default a restarted daemon claimed forwarding state it had just removed. The cited tests asserted that behaviour. See the §4.1 pass below | `daemon::gr_f_bit_tests` |
 | A BGP speaker MUST NOT include more than one instance of the Graceful Restart Capability; if the peer does anyway, the receiver **MUST ignore all but the *last* instance** | **Confirmed gap. Fixed 2026-07-18 — see TODO.md #17** (`fix/rfc4724-rfc9234-capability-duplicates`). | `peer.rs:383-402`'s `.find_map(\|c\| ...)` iterates the peer's advertised capabilities in wire order and returns the **first** `GracefulRestart` capability with `restart_time > 0` — the opposite of "ignore all but the last." The existing tests (`duplicate_gr_capabilities_do_not_panic_and_first_wins`, `zero_gr_then_nonzero_gr_uses_first_nonzero`) directly name and assert the current (non-compliant) "first wins" behavior. Real-world likelihood is low — a peer sending 2+ GR capability instances is itself an RFC violation on the sender's part — but the receiver-side handling is backwards when it happens. Corrected the misleading `pathvectord/RFC.md` row (which had claimed this as ✅) to ⚠️. | Reverse the `find_map` to take the last match instead of the first (e.g. iterate and overwrite rather than short-circuit on first `Some`), then rename the tests to describe correct ("last wins") behavior |
 | Zero <AFI,SAFI> tuples in the capability ⇒ sender can't preserve forwarding state for any family, but still supports Receiving-Speaker procedures; Restart Time is irrelevant in this case | Confirmed correct | `families: Vec<GracefulRestartFamily>` naturally supports an empty vec with no special-casing needed elsewhere in the pipeline; proptest fuzzing already covers arbitrary family lists including empty ones (`gr_capability_roundtrips`) | Existing proptest suite |
 
@@ -455,7 +455,7 @@ test coverage).
 
 | Clause | Confidence | Notes | What would close this out |
 |---|---|---|---|
-| MUST retain forwarding state (if possible) and mark stale; MUST NOT differentiate stale vs. other info during forwarding | Confirmed correct — by architecture, not by a preservation feature | This project doesn't attempt to preserve forwarding state across its own process restart at all (FIB is rebuilt from scratch on startup, confirmed via the F-bit-always-false-on-restart behavior above) — so there's no stale/non-stale distinction to make in the forwarding plane for *our own* restart, satisfying "MUST NOT differentiate" vacuously. This is an honest, defensible architecture choice (don't claim preservation you don't do), not a violation. | — |
+| MUST retain forwarding state (if possible) and mark stale; MUST NOT differentiate stale vs. other info during forwarding | ~~Confirmed correct — by architecture~~ **Confirmed gap, open** (re-assessed 2026-11-28) | Retaining is possible: the `RTPROT_BGP` routes survive the process, and startup deletes them. The F bit being honest about that does not satisfy the MUST. See `TODO.md` | Retain and mark stale across a restart |
 | MUST set R-bit in OPEN after restart | Confirmed correct (already established, prior work) | `spawn_config_r_bit_set_within_restart_window` | Existing test suite |
 | F-bit set only if forwarding state was genuinely preserved | Confirmed correct (already covered under §3 above) | — | — |
 | **MUST defer route selection for an address family until (a) EOR received from all GR-capable peers (excluding restarting ones) or (b) the Selection_Deferral_Timer expires; an implementation MUST support a configurable timer for this** | **Fixed — see `daemon/deferral.rs`, `selection_deferral_time` config.** Scoped to **outbound-advertisement-only** deferral (Loc-RIB/FIB computation stays immediate) rather than the RFC's literal "defer route selection" — this matches BIRD's real implementation, confirmed by reading `nest/proto.c`'s doc comment directly: BIRD "implements graceful restart recovery by deferring export of routes to protocols until routing tables are refilled," not by deferring Loc-RIB computation itself. Applies on **every** startup when configured nonzero, independent of the `restarting` flag (which only controls the R-bit) — a startup with incomplete peer state is a risk regardless of whether the restart was planned. | `SelectionDeferral` struct (`daemon/deferral.rs`): per-family (`v4_released`/`v6_released`) one-way latch, `recompute()` implements the wait-set over the **full configured peer set** (not just currently-established peers — an early design draft got this wrong and was caught in review: at daemon startup zero peers are established yet, so an established-only wait-set would let one fast peer's EOR falsely satisfy the wait-set before a slow peer even attempts its TCP connection), `force_release()` implements timer-expiry path (b). `propagate_prefix`/`propagate_prefix_v6` (`outbound.rs`) gained a `deferred: bool` parameter — when deferred, returns `NoChange` before touching `loc_rib`/`adj_rib_out`/`export_policy` at all, so there's nothing to reconcile once the gate opens. `on_established`'s initial dump is independently gated per family; `recompute_selection_deferral` (triggered on EOR receipt, peer establishment, and permanent peer removal) runs a gate-open catch-up (full dump + EOR) for every currently-established peer once a family releases. **Wait-set membership correction (Codex PR review, 2026-08-04):** §3 explicitly recommends advertising GracefulRestart with `restart_time == 0` (no `<AFI,SAFI>` families) purely to signal EOR intent, and §4.1's exclusion is for peers that "do not advertise the graceful restart capability" at all — not for `restart_time == 0` peers. The first cut of `extract_gr_capability()` collapsed `restart_time == 0` to the same "no capability" bucket used for `gr_capable_peers` (the stale-route-retention set, correctly `restart_time > 0`-gated), so an EOR-only peer was wrongly excluded from the wait-set and released the gate before its EOR arrived — exactly the incomplete-RIB startup churn this feature exists to prevent. Fixed by tracking "advertised GR capability at all" (`RibSnapshot::gr_advertised_peers`, new field) separately from `gr_capable_peers`; `extract_gr_capability()` now returns a `bool` advertised flag alongside `restart_time`, and extracts the R-bit regardless of `restart_time` (previously lost for the zero-time case, `gr_peer_restarting` was wrongly never set for an EOR-only-but-restarting peer either). | `daemon/deferral.rs` unit tests (wait-set membership rules, one-way latch, force-release), `outbound.rs` deferred-gate tests (NoChange + AdjRibOut untouched for both Announce- and Withdraw-shaped decisions), `daemon/mod.rs::selection_deferral_tests` (gate blocks propagation until EOR then catches up; unestablished configured peer keeps the gate closed; **an EOR-only (`restart_time == 0`) GR peer keeps the gate closed until its own EOR**; forced release overrides an unsatisfied wait-set; `selection_deferral_time == 0` is a true no-op). |
@@ -589,8 +589,8 @@ The `gr_phase2` fixtures re-established with the F bit clear and asserted that t
 there to be swept by End-of-RIB: the CLAUDE.md failure mode, a test describing behaviour the cited
 section prohibits. They now set the bit.
 
-Found alongside, open (see `TODO.md`): the F bit this speaker sends is set after a restart unless
-`restarting = true` is configured (RFC 4724 §4.1).
+Found alongside: the F bit this speaker sends is set after a restart unless `restarting = true` is
+configured (RFC 4724 §4.1). Fixed in the pass below.
 
 ---
 
@@ -1155,6 +1155,41 @@ whether they are ever delivered while the session is busy.
 | RFC 9687 §4.3 "Each time the local system sends a BGP message, it restarts the SendHoldTimer": the first implementation restarted it only when the whole write buffer had drained, so a peer taking one message per 100 s from a batch was closed at 480 s. The test then named for the clause used a mock that wrote its whole queue at once. The same rule left a sent KEEPALIVE or ROUTE-REFRESH suppressing the next | Confirmed gap (found in review of PR #161, reproduced) | Fixed before merge: the writer reports each message as its last byte is written |
 | §10 jitter SHOULD on KeepaliveTimer / ConnectRetryTimer | Confirmed gap (read from code) | Open, `TODO.md` |
 | Hold Timer expiry is reported as `Unclean`, so the daemon retains a GR peer's routes without the N bit, although this side sent a NOTIFICATION and RFC 8538 §4 describes retention after Hold Timer expiry for N-bit speakers | Needs investigation (read from code, not tested) | Confirmed and fixed 2026-11-27 (issue #203), below |
+
+---
+
+## RFC 4724 §4.1 — the Forwarding State bit we send (2026-11-28, issue #221)
+
+**Method:** fetched RFC 4724 and RFC 8538 and read RFC 4724 §3–§4.2 and RFC 8538 §4. RFC 4724 is
+updated by RFC 8538 only, which changes neither §3 nor §4.1. Tests read our OPEN off a real session
+over loopback and were run against the unfixed code first: five of six failed.
+
+The clauses:
+
+* RFC 4724 §3: the F bit indicates "whether the forwarding state for routes that were advertised
+  with the given AFI and SAFI has indeed been preserved during the previous BGP restart".
+* RFC 4724 §4.1: "Unless allowed via configuration, the "Forwarding State" bit for an address
+  family in the capability can be set only if the forwarding state has indeed been preserved for
+  that address family during the restart."
+* RFC 4724 §4.2: "The presence and the setting of the "Forwarding State" bit for an address family
+  depend upon the actual forwarding state and configuration."
+* RFC 8538 §4: "Once the session is re-established, both BGP speakers SHOULD set their Forwarding
+  State bit to 1."
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| With `restarting = false` (default), the first OPEN after a restart set F, after startup had removed the kernel routes | Confirmed gap (reproduced) | Fixed: F is clear until this process has had an Established session with the peer |
+| A `Terminated` from OpenConfirm (never Established) replaced the capabilities with R=0, F=1 | Confirmed gap (reproduced) | Fixed: only an Established session switches the sets |
+| With `restarting = true`, a connection replacing an Established one (§4.2) was answered with R=1, F=0: the daemon's capability refresh could not arrive before that OPEN | Confirmed gap (reproduced) | Fixed: the session switches sets itself |
+| With `restarting = true`, `RemovePeer` then `AddPeer` inside the restart window sent R=1, F=0 to a peer already re-established | Confirmed gap (reproduced) | Fixed: the daemon remembers which peers it has been Established with |
+| No configuration forces F | Permitted ("Unless allowed via configuration" is an allowance) | — |
+| No kernel route writer (non-Linux, no privilege): a reconnect still sets F | **Interpretation.** Nothing in the forwarding plane changed between the sessions, and the first OPEN claims nothing | — |
+| §4.1 "MUST retain, if possible, the forwarding state" | Confirmed gap (read from code) | Open, `TODO.md` |
+| R bit is judged when a session is spawned, so a peer first reached after the restart window still gets it | **Not an RFC gap.** RFC 4724 states no expiry, and §4.1 says the Restarting Speaker MUST set the bit to re-establish the session. Expiring it for sessions spawned later is local policy | Issue #174 covers the comments and rows that attribute the expiry to §3 |
+
+The tests `test_build_local_capabilities_f_bit_true_when_stable` and the earlier audit row it
+supported treated "not configured as restarting" as proof that forwarding state was intact: the
+CLAUDE.md failure mode again.
 
 ---
 

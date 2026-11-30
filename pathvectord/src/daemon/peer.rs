@@ -202,6 +202,8 @@ impl DaemonState {
     ) {
         let peer_id = PeerId::from(peer_ip);
         self.closing.forget(peer_ip);
+        // From here on our OPENs to this peer may claim preserved forwarding.
+        self.established_peers.record(peer_ip);
 
         // RFC 4724 §3: the capability this session's OPEN carried, if any.
         let peer_gr = PeerGracefulRestart::from_capabilities(peer_capabilities);
@@ -815,7 +817,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                 // still skip the add — the operator must wait for the Retired
                 // event to clear all per-peer state before re-adding.  A warning
                 // is logged so operators can diagnose a "silent drop" scenario.
-                {
+                let history = {
                     let s = state.read().await;
                     if s.adj_ribs_in.contains_key(&peer.address) {
                         if s.pending_removal.contains(&peer.address) {
@@ -832,17 +834,20 @@ pub(super) async fn run_command_processor<H, F, P>(
                         }
                         continue;
                     }
-                }
+                    s.established_peers.history(peer.address)
+                };
 
                 let confed_member = effective_confederation_member(&peer, cfg.confederation_id);
                 let peer_type = config_peer_type(cfg.local_as, peer.remote_as, confed_member);
                 let public_as = effective_session_as(cfg.local_as, cfg.confederation_id, peer_type);
+                let capabilities =
+                    cfg.capabilities(effective_role(&peer, cfg.local_as), public_as, history);
                 let session_cfg = SessionConfig {
                     local_as: cfg.local_as,
                     public_as,
                     local_bgp_id: cfg.local_bgp_id,
                     hold_time: peer.hold_time.unwrap_or(cfg.hold_time),
-                    capabilities: cfg.capabilities(effective_role(&peer, cfg.local_as), public_as),
+                    capabilities: capabilities.open,
                     required_capabilities: vec![],
                     peer_as: Some(peer.remote_as),
                     confederation_member: confed_member,
@@ -863,6 +868,9 @@ pub(super) async fn run_command_processor<H, F, P>(
                 }
 
                 let handle = spawn_fn(session_cfg);
+                handle
+                    .set_reconnect_capabilities(capabilities.reconnect)
+                    .await;
                 handle.start().await;
 
                 let update_sender = handle.update_sender();

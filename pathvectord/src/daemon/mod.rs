@@ -70,6 +70,7 @@ mod deferral;
 mod event_loop;
 mod fib;
 mod gr;
+mod gr_local;
 mod gr_rules;
 mod import;
 mod ingress;
@@ -147,6 +148,9 @@ mod max_prefix_hard_reset_tests;
 // Issue #215: stale routes the new session does not preserve.
 #[cfg(test)]
 mod gr_forwarding_state_tests;
+// RFC 4724 §4.1: the Forwarding State bit pathvectord sends.
+#[cfg(test)]
+mod gr_f_bit_tests;
 // Sessions the daemon resets on its own authority must reconnect.
 #[cfg(test)]
 mod session_restart_tests;

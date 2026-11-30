@@ -165,12 +165,18 @@ pub struct DaemonConfig {
     /// BGP session drops unexpectedly.
     ///
     /// When non-zero, pathvectord advertises the GracefulRestart capability with
-    /// this restart time and marks IPv4/IPv6 unicast families as
-    /// `forwarding_preserved`. The upstream peer will retain our routes for up to
-    /// this many seconds after an unclean session loss, giving pathvectord time to
-    /// reconnect and re-announce without causing a route flap.
+    /// this restart time and the IPv4/IPv6 unicast families. The peer retains
+    /// our routes for up to this many seconds after an unclean session loss,
+    /// giving pathvectord time to reconnect and re-announce.
     ///
-    /// Set to `0` (the default) to disable forwarding-state advertisement.  Peers
+    /// Each family's Forwarding State bit (`forwarding_preserved`) is clear
+    /// until this process has had an Established session with the peer, because
+    /// startup removes the kernel routes of a previous run (RFC 4724 §4.1), and
+    /// set afterwards. So a lost session does not flap our routes at the peer,
+    /// but a restart of pathvectord does: the peer removes them when the new
+    /// session establishes and learns them again.
+    ///
+    /// Set to `0` (the default) to list no address family.  Peers
     /// will still receive the GracefulRestart capability (required for EOR
     /// signalling) but will withdraw our routes immediately on session loss.
     ///
@@ -189,9 +195,11 @@ pub struct DaemonConfig {
     /// that this daemon is the restarting speaker.
     ///
     /// Set this to `true` when restarting pathvectord during an active BGP
-    /// session (e.g., during a planned upgrade or after a crash) so that peers
-    /// stop their stale-route timers immediately when the session re-establishes.
-    /// Leave `false` (the default) on normal first-time startup.
+    /// session (e.g., during a planned upgrade or after a crash): peers then do
+    /// not wait for our End-of-RIB before advertising to us. The bit is sent for
+    /// `graceful_restart_time` seconds from startup, and not to a peer this
+    /// process has already had a session with. It does not affect the Forwarding
+    /// State bit. Leave `false` (the default) on normal first-time startup.
     ///
     /// Ignored when `graceful_restart_time = 0`.
     ///

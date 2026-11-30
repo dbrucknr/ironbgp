@@ -22,6 +22,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
+use crate::daemon::gr_local::LocalRestartBits;
 use pathvector_rib::{BestPathChange, Staleness};
 use pathvector_session::message::{
     Capability, GracefulRestartFamily, PathAttribute, Prefix, UpdateMessage,
@@ -71,7 +72,8 @@ fn establish_a(state: &mut DaemonState, n_bit: bool) {
 /// routes per family announced. `n_bit` is whether A advertises it too.
 fn announced(n_bit: bool) -> (DaemonState, Receivers, Arc<RecordingFib>) {
     let (mut state, receivers, fib) = established_gr();
-    state.config_capabilities = build_local_capabilities(LOCAL_AS, 120, false, None);
+    state.config_capabilities =
+        build_local_capabilities(LOCAL_AS, 120, LocalRestartBits::RE_ESTABLISHING, None);
     state.on_terminated(a(), TerminationReason::OperatorStop, false);
     establish_a(&mut state, n_bit);
     let scope = BlackholeScope::new(["192.0.2.0/24", "2001:db8:ffff::/48"]).unwrap();
