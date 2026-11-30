@@ -85,7 +85,10 @@ use pathvector_sys::{
     fib::{DegradedCause, ImmediateNextHop, Resolution},
 };
 use pathvector_types::{IpAddress, NextHop, Nlri};
-use tokio::sync::{Notify, watch};
+use tokio::{
+    sync::{Notify, watch},
+    task::JoinHandle,
+};
 
 pub(crate) mod journal;
 
@@ -410,7 +413,6 @@ fn unrouted(next_hop: IpAddr) -> Resolution {
 
 /// Hands `NEXT_HOP` to the writer as the gateway. For platforms without a
 /// kernel table to resolve it against, where the writer does nothing.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) struct NextHopAsGateway;
 
 impl ResolveImmediate for NextHopAsGateway {
@@ -432,6 +434,27 @@ impl ResolveImmediate for NextHopAsGateway {
 pub(crate) struct KernelResolver {
     pub(crate) oracle: SysOracle,
     pub(crate) slot: InstallSlot,
+}
+
+/// `None` where there is no kernel table to resolve against.
+impl ResolveImmediate for Option<KernelResolver> {
+    fn resolve_v4(&self, next_hop: Ipv4Addr) -> Option<Resolution> {
+        match self {
+            Some(kernel) => kernel.resolve_v4(next_hop),
+            None => NextHopAsGateway.resolve_v4(next_hop),
+        }
+    }
+
+    fn resolve_v6(&self, next_hop: Ipv6NextHop) -> Option<Resolution> {
+        match self {
+            Some(kernel) => kernel.resolve_v6(next_hop),
+            None => NextHopAsGateway.resolve_v6(next_hop),
+        }
+    }
+
+    fn install_slot(&self) -> Option<InstallSlot> {
+        self.as_ref().and_then(ResolveImmediate::install_slot)
+    }
 }
 
 impl ResolveImmediate for KernelResolver {
@@ -473,7 +496,19 @@ pub(crate) struct FibManager {
 }
 
 impl FibManager {
+    /// [`spawn`](Self::spawn) without the writer task's handle.
+    #[cfg(test)]
     pub(crate) fn new<W, R>(writer: W, resolver: R) -> Self
+    where
+        W: FibWrite + Send + Sync + 'static,
+        R: ResolveImmediate,
+    {
+        Self::spawn(writer, resolver).0
+    }
+
+    /// Starts the writer task. It never ends by itself: if the returned handle
+    /// completes, nothing applies later changes to the kernel.
+    pub(crate) fn spawn<W, R>(writer: W, resolver: R) -> (Self, JoinHandle<()>)
     where
         W: FibWrite + Send + Sync + 'static,
         R: ResolveImmediate,
@@ -482,7 +517,7 @@ impl FibManager {
         let pending_v6 = Arc::new(Mutex::new(HashMap::new()));
         let reresolve = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
-        spawn_writer(
+        let task = spawn_writer(
             writer,
             resolver,
             Arc::clone(&pending_v4),
@@ -490,12 +525,13 @@ impl FibManager {
             Arc::clone(&reresolve),
             Arc::clone(&notify),
         );
-        Self {
+        let manager = Self {
             pending_v4,
             pending_v6,
             reresolve,
             notify,
-        }
+        };
+        (manager, task)
     }
 
     /// Snapshot the pending IPv4 map — used only in tests.
@@ -916,19 +952,26 @@ async fn install<A, W, R>(
         }
         Written::Unresolved
     };
-    if !matches!(written, Written::Via(_)) {
-        // The route this one supersedes (a unicast or a null route) must not
-        // stay behind.
-        let result = A::withdraw(writer, nlri).await;
-        if let Err(e) = &result {
-            tracing::warn!(%prefix, "FIB withdraw failed: {e}");
+    match written {
+        Written::Unresolved => {
+            // Nothing was asked of the kernel, so what this route supersedes
+            // (a unicast or a null route) has to be removed here.
+            let result = A::withdraw(writer, nlri).await;
+            if let Err(e) = &result {
+                tracing::warn!(%prefix, "FIB withdraw failed: {e}");
+            }
+            let op = if was_installed {
+                FibOp::Withdraw
+            } else {
+                FibOp::Clear
+            };
+            crate::metrics::on_fib_write(A::AFI, op, result.is_ok());
         }
-        let op = if was_installed {
-            FibOp::Withdraw
-        } else {
-            FibOp::Clear
-        };
-        crate::metrics::on_fib_write(A::AFI, op, result.is_ok());
+        // A failed install leaves the writer holding nothing (`FibWrite`).
+        Written::Refused if was_installed => {
+            crate::metrics::on_fib_write(A::AFI, FibOp::Withdraw, true);
+        }
+        _ => {}
     }
     book.insert(nlri, Unicast { next_hop, written });
 }
@@ -1149,7 +1192,8 @@ fn spawn_writer<W, R>(
     pending_v6: Arc<Mutex<HashMap<Nlri<Ipv6Addr>, PendingV6>>>,
     routing_changed: Arc<AtomicBool>,
     notify: Arc<Notify>,
-) where
+) -> JoinHandle<()>
+where
     W: FibWrite + Send + Sync + 'static,
     R: ResolveImmediate,
 {
@@ -1187,7 +1231,7 @@ fn spawn_writer<W, R>(
                 retry_at = tokio::time::Instant::now() + wait;
             }
         }
-    });
+    })
 }
 
 // ── Kernel FIB status logging ────────────────────────────────────────────────
@@ -2190,6 +2234,27 @@ mod tests {
         }
     }
 
+    /// Readiness (`ObservedFibWriter`) counts a prefix until a later call for
+    /// it succeeds, so nothing may follow a refused or blocked install.
+    #[tokio::test]
+    async fn a_failed_install_stays_outstanding() {
+        use crate::supervision::fib::{FibFailures, ObservedFibWriter};
+
+        let (mock, _) = MockFibWriter::failing();
+        let failures = FibFailures::default();
+        let writer = ObservedFibWriter {
+            writer: mock,
+            failures: failures.clone(),
+        };
+        let mut v4 = HashMap::new();
+        v4.insert("10.0.0.0/8".parse().unwrap(), v4_install("192.0.2.1"));
+        process_batch(&writer, v4, HashMap::new()).await;
+        assert_eq!(
+            failures.describe().as_deref(),
+            Some("1 prefixes not applied to the kernel")
+        );
+    }
+
     // ── process_batch unit tests ──────────────────────────────────────────────
     //
     // These call `process_batch` directly, bypassing the tokio scheduler
@@ -2356,14 +2421,10 @@ mod tests {
             c.installed_v4.is_empty(),
             "failed install must not be recorded"
         );
-        // The Withdraw, and the removal of whatever the failed install was to
-        // replace: the `FibWrite` caller sets a prefix's state.
-        let mut withdrawn = c.withdrawn_v4.clone();
-        withdrawn.sort_unstable();
-        assert_eq!(
-            withdrawn,
-            [(nlri.prefix().ip(), 8), (nlri2.prefix().ip(), 12)]
-        );
+        // Only the Withdraw: a failed install leaves the writer holding nothing
+        // (`FibWrite`), so there is nothing to undo, and a withdrawal after it
+        // would read as the failure having been settled.
+        assert_eq!(c.withdrawn_v4, [(nlri2.prefix().ip(), 12)]);
     }
 
     #[tokio::test]

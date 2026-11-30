@@ -98,15 +98,6 @@ follow-ups from that work:
   release adds this).
 - **GR window active/expired events** — not yet emitted as metrics.
 - **NOTIFICATION send/receive events with subcode** — not yet emitted as metrics.
-- **Post-install task supervision.** `metrics_exporter_prometheus::install()` spawns
-  the HTTP listener as a detached Tokio task; we hold no `JoinHandle` to it (the
-  crate's `install()` API doesn't expose one). A bind failure at startup is caught
-  and logged (see 2026-07-01 CHANGELOG entry), but if the listener task panics or
-  errors *after* startup, it fails silently — no log, no restart, metrics just stop.
-  The rest of the daemon is unaffected (Tokio isolates per-task panics; BGP sessions
-  and gRPC run in separate tasks). Fix: switch from `PrometheusBuilder::install()` to
-  `.build()`, which returns the exporter future directly — spawn it ourselves and log
-  if the `JoinHandle` ever resolves.
 - **BMP (RFC 7854)** — complementary to, not a replacement for, Prometheus metrics:
   BMP streams every raw UPDATE/RIB-in/RIB-out event to a monitoring station for
   route-level introspection and incident forensics, while Prometheus exposes
@@ -2345,11 +2336,11 @@ immediate next hop comes from the resolving route (#299).
 - *No periodic verification.* A divergence that is never signalled lasts until the next
   detected loss. An optional low-rate verification dump that compares and, on mismatch,
   degrades and resyncs would bound it.
-- *Metrics.* `FibStatus` (health, losses, resyncs) is logged by `pathvectord` but not
-  exported to Prometheus.
-- *Readiness gate.* `pathvectord` does not wait for the first `Ready` before starting
+- *Metrics.* A degraded snapshot shows as the `kernel_fib_tracking_unavailable` health
+  reason, but `FibStatus`'s loss and resync counts are only logged.
+- *Session gate.* `pathvectord` does not wait for the first `Ready` before starting
   sessions; it relies on the change notification to re-evaluate next hops when the
-  first dump lands.
+  first dump lands. (With `fib_required`, `/readyz` does wait for it.)
 - *Route listing.* `FibWriter::bgp_routes` uses `rtnetlink`'s dump, which
   cannot tell a complete dump from one cut short by a closed connection; it should use
   the supervisor's `read_dump`.

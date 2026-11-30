@@ -195,14 +195,30 @@ state while more than one session is spawned.
 
 ### PR-5: Supervise required background tasks and expose meaningful readiness
 
-**Status:** Partially tracked for the metrics exporter; broader daemon-level
-supervision and readiness are not.
+**Status:** Detection and reporting implemented 2026-11-30 (issue #235); the
+gate stays open. Failures are classified as startup failure, task termination or
+backend failure, readiness follows what the configuration requires, and every
+long-lived task is watched. The policy is in
+[`ARCHITECTURE.md`](ARCHITECTURE.md#supervision-and-health).
 
-The daemon spawns the gRPC server, BGP listeners, FIB tracker/writer, RPKI
-client, command processor, metrics exporter, and per-peer work in separate
-tasks. Some failures are logged, but there is no single supervisor defining
-which task deaths are fatal, restartable, or degraded. The container health
-check only proves that the gRPC TCP port accepts connections.
+**Remaining readiness gap:**
+[#223](https://github.com/dbrucknr/pathvector/issues/223). A dead peer session
+task is detected and reported as degraded, but not recovered: its routes stay
+and no session is started. Detection is not self-recovery.
+
+**Also open:**
+
+- Failure injection is in-process or by occupying ports. No drill has been run
+  on a deployed daemon, and none against a real netlink failure.
+- Health endpoints are off unless `[daemon] health_port` is set; without it the
+  container health check only shows that the gRPC port is listening.
+- A failed kernel write is not retried (PR-10), so it holds a deployment that
+  requires the FIB not ready until the prefix is written again.
+- A BGP listener that cannot be rebound after a TCP MD5 key change retries and
+  logs, but is not reported as down.
+- Only configuration that does not parse is rejected before startup (PR-4).
+  Corrupt durable state is issue #237.
+- Exiting is abrupt until coordinated shutdown exists (PR-3).
 
 **Exit criteria:**
 
@@ -214,6 +230,7 @@ check only proves that the gRPC TCP port accepts connections.
 - Export task restart/failure metrics and a machine-readable degraded reason.
 - Test task panic, listener failure, RPKI loss, FIB writer failure, and metrics
   failure independently.
+- Recover a dead peer session task (#223).
 
 ### PR-6: Produce sustained-churn and soak evidence
 

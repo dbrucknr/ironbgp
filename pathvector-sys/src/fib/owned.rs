@@ -168,9 +168,10 @@ impl Ownership {
 
     /// Makes the writer's route for the destination `forwarding`.
     ///
-    /// Fails with [`io::ErrorKind::AlreadyExists`] when another route holds
-    /// the destination; the writer then holds none for it. On any other error
-    /// the route it held before is still held.
+    /// On any error the writer holds no route for the destination: the one it
+    /// held before is removed, since what it stood for has been superseded.
+    /// [`io::ErrorKind::AlreadyExists`] means another route holds the
+    /// destination.
     pub(crate) async fn set<K: RouteOps>(
         &self,
         kernel: &K,
@@ -191,11 +192,17 @@ impl Ownership {
             .get(&key)
             .copied()
             .map(|forwarding| OwnedRoute { forwarding, ..new });
-        match old {
+        let result = match old {
             None => self.add_alone(kernel, key, new).await,
             Some(old) if old == new => self.keep(kernel, key, new).await,
             Some(old) => self.change(kernel, key, old, new).await,
+        };
+        if result.is_err() {
+            // If this fails too, the route stays held and the next withdrawal
+            // tries again.
+            let _ = self.remove(kernel, destination, prefix_len).await;
         }
+        result
     }
 
     /// Adds `new` where the writer holds nothing.

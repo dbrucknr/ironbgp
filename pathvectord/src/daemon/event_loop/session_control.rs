@@ -29,6 +29,9 @@ pub(super) fn handle_session_retired(
         // The session task died by itself, and this was the last event from it.
         // Without a sender, `RemovePeer` knows to complete the removal itself.
         stop_senders.lock().unwrap().remove(&peer_ip);
+        // Reported, not restarted (GH #223).
+        tracing::error!(peer = %peer_ip, "session task died; the peer needs RemovePeer");
+        s.record_dead_session(peer_ip);
         return;
     }
     // Capture identity fields while they are still in the RIB.  on_terminated

@@ -314,8 +314,9 @@ ENTRYPOINT ["mock_bgp_collision_peer"]
 
 FROM debian:bookworm-slim AS pathvectord
 
-# netcat-openbsd: nc for HEALTHCHECK TCP probe.
-# iproute2: ip-route(8) for FIB e2e tests (verify RTPROT_BGP routes installed).
+# netcat-openbsd: nc for the HEALTHCHECK's /readyz request.
+# iproute2: ss(8) for the HEALTHCHECK, and ip-route(8) for FIB e2e tests
+# (verify RTPROT_BGP routes installed).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends netcat-openbsd iproute2 \
     && rm -rf /var/lib/apt/lists/*
@@ -326,8 +327,34 @@ COPY --from=builder /workspace/target/${CARGO_PROFILE}/pathvectord /usr/local/bi
 # 51200 — gRPC management API (mapped to a dynamic host port by testcontainers)
 EXPOSE 51200
 
-# Verify the gRPC port is accepting TCP connections.
+# The port the HEALTHCHECK asks for /readyz on. Set `[daemon] health_port` to
+# it, or override it to match, e.g. `docker run -e PATHVECTOR_HEALTH_PORT=...`.
+ENV PATHVECTOR_HEALTH_PORT=9180
+
+# With a health listener on that port, healthy means ready: /readyz answers
+# 200. Without one (health_port not configured), only that something listens on
+# the gRPC port 51200, which says little. `ss` tells the two apart without
+# connecting, so a daemon too stuck to answer is not mistaken for one with no
+# health listener. The listener is bound before anything else at startup, and
+# the daemon exits if it cannot be bound or is lost. The fallback uses `ss` too
+# because `[daemon.management] address` need not include 127.0.0.1.
+#
+# /readyz is asked at the address `ss` shows, because `[daemon] health_address`
+# may be any address of the container. A wildcard is asked over loopback of its
+# family: `0.0.0.0` and the dual-stack `*` at 127.0.0.1, an IPv6-only `::` at ::1.
 HEALTHCHECK --interval=1s --timeout=3s --retries=30 \
-    CMD nc -z 127.0.0.1 51200 || exit 1
+    CMD listen=$(ss -Hltn "sport = :$PATHVECTOR_HEALTH_PORT" | awk 'NR == 1 { print $4 }'); \
+        if [ -n "$listen" ]; then \
+            host=$(printf '%s' "${listen%:*}" | tr -d '[]'); \
+            case $host in \
+                '*' | 0.0.0.0) host=127.0.0.1 ;; \
+                ::) host=::1 ;; \
+            esac; \
+            printf 'GET /readyz HTTP/1.0\r\n\r\n' \
+                | nc -w 2 "$host" "$PATHVECTOR_HEALTH_PORT" \
+                | head -n 1 | grep -q ' 200 ' || exit 1; \
+        else \
+            ss -Hltn "sport = :51200" | grep -q . || exit 1; \
+        fi
 
 ENTRYPOINT ["pathvectord"]
