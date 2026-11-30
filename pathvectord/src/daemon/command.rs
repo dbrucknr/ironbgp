@@ -2,9 +2,13 @@
 
 use std::net::IpAddr;
 
+use tokio::sync::oneshot;
+
+use super::startup_gate::ReplayOutcome;
 use crate::config;
 
-/// Commands sent from the gRPC layer to the event loop for dynamic peer management.
+/// Commands sent from the gRPC layer to the command processor: dynamic peer
+/// management and the release of held sessions.
 ///
 /// The event loop owns all session handles and routing state; gRPC handlers send
 /// commands rather than mutating state directly, which keeps the generics out of
@@ -16,4 +20,8 @@ pub(crate) enum DaemonCommand {
     /// Remove an existing peer at runtime.  The event loop sends a Cease
     /// NOTIFICATION, withdraws all received routes, and cleans up all state.
     RemovePeer(IpAddr),
+    /// The controller has replayed: start the sessions `replay_timeout` is
+    /// holding. Queued behind earlier peer changes, so those are applied
+    /// first.
+    CompleteReplay(oneshot::Sender<ReplayOutcome>),
 }

@@ -24,14 +24,14 @@ use pathvector_policy::DefaultAction;
 use pathvector_rib::PeerId;
 use pathvector_types::{AsPathSegment, LocalPref, Med, NextHop, Origin, PeerType};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use pathvector_session::{message::RouteRefreshMessage, transport::SessionCommand};
 use pathvector_types::AfiSafi;
 
 use crate::{
     DaemonState, RibSnapshot,
-    daemon::{DaemonCommand, PolicyChange, PolicyChangeError, change_policy},
+    daemon::{DaemonCommand, PolicyChange, PolicyChangeError, ReplayOutcome, change_policy},
     persistence::{Action, Direction, Persistence},
 };
 
@@ -49,16 +49,17 @@ use crate::proto;
 
 use proto::{
     AddPeerRequest, AddPeerResponse, Aggregator, AsSegment, ClearStoredPolicyRequest,
-    ClearStoredPolicyResponse, GetBestRouteRequest, GetPeerRequest, GetRpkiStatusRequest,
-    GetRpkiStatusResponse, LargeCommunity, ListCandidatesRequest, ListOriginatedRoutesRequest,
-    ListOriginatedRoutesResponse, ListPeersRequest, ListPeersResponse, ListRoutesRequest,
-    ListRoutesResponse, ListStoredPoliciesRequest, ListStoredPoliciesResponse,
-    OriginateRouteRequest, OriginateRouteResponse, OriginateRoutesRequest, OriginateRoutesResponse,
-    PeerEvent, PeerEventType, PeerState, PolicyAction, RemovePeerRequest, RemovePeerResponse,
-    Route, RouteEvent, RouteEventType, RouteResponse, SetExportDefaultRequest,
-    SetExportDefaultResponse, SetImportDefaultRequest, SetImportDefaultResponse, SoftResetRequest,
-    SoftResetResponse, ValidateRoaRequest, ValidateRoaResponse, WatchPeersRequest,
-    WatchRoutesRequest, WithdrawOriginatedRouteRequest, WithdrawOriginatedRouteResponse,
+    ClearStoredPolicyResponse, CompleteReplayRequest, CompleteReplayResponse, GetBestRouteRequest,
+    GetPeerRequest, GetRpkiStatusRequest, GetRpkiStatusResponse, LargeCommunity,
+    ListCandidatesRequest, ListOriginatedRoutesRequest, ListOriginatedRoutesResponse,
+    ListPeersRequest, ListPeersResponse, ListRoutesRequest, ListRoutesResponse,
+    ListStoredPoliciesRequest, ListStoredPoliciesResponse, OriginateRouteRequest,
+    OriginateRouteResponse, OriginateRoutesRequest, OriginateRoutesResponse, PeerEvent,
+    PeerEventType, PeerState, PolicyAction, RemovePeerRequest, RemovePeerResponse, Route,
+    RouteEvent, RouteEventType, RouteResponse, SetExportDefaultRequest, SetExportDefaultResponse,
+    SetImportDefaultRequest, SetImportDefaultResponse, SoftResetRequest, SoftResetResponse,
+    ValidateRoaRequest, ValidateRoaResponse, WatchPeersRequest, WatchRoutesRequest,
+    WithdrawOriginatedRouteRequest, WithdrawOriginatedRouteResponse,
     WithdrawOriginatedRoutesRequest, WithdrawOriginatedRoutesResponse,
     origination_service_server::{OriginationService, OriginationServiceServer},
     peer_service_server::{PeerService, PeerServiceServer},
@@ -664,6 +665,43 @@ impl PeerService for PeerServiceImpl {
 
         Ok(Response::new(SoftResetResponse {
             persistence: proto_persistence(Persistence::NoState),
+        }))
+    }
+
+    async fn complete_replay(
+        &self,
+        request: Request<CompleteReplayRequest>,
+    ) -> Result<Response<CompleteReplayResponse>, Status> {
+        let claimed = request.into_inner().daemon_instance_id;
+        if claimed.is_empty() {
+            return Err(Status::invalid_argument(
+                "daemon_instance_id is required: read it from ListOriginatedRoutes",
+            ));
+        }
+        // The ID is fixed for the life of the process, so this check cannot
+        // go stale between here and the command processor.
+        if claimed != self.state.read().await.instance_id.to_string() {
+            return Err(Status::failed_precondition(
+                "daemon_instance_id is not this process's: the daemon restarted, so replay again",
+            ));
+        }
+
+        let (reply, outcome) = oneshot::channel();
+        let closed = || Status::internal("daemon command channel closed");
+        self.cmd_tx
+            .send(DaemonCommand::CompleteReplay(reply))
+            .await
+            .map_err(|_| closed())?;
+        let outcome = match outcome.await.map_err(|_| closed())? {
+            ReplayOutcome::Released => proto::ReplayOutcome::Released,
+            ReplayOutcome::AlreadyReleased => proto::ReplayOutcome::AlreadyReleased,
+            ReplayOutcome::TimedOut => proto::ReplayOutcome::TimedOut,
+            ReplayOutcome::NotEnabled => proto::ReplayOutcome::NotEnabled,
+        };
+
+        Ok(Response::new(CompleteReplayResponse {
+            outcome: outcome as i32,
+            persistence: proto_persistence(Persistence::Ephemeral),
         }))
     }
 }

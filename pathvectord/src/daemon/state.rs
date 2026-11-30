@@ -34,6 +34,7 @@ use super::{
         install_rov_import_term, make_adj_ribs_out_pair, peer_blackhole, policy_defaults,
     },
     route::MraiTracker,
+    startup_gate::StartupGate,
 };
 use crate::config::StaleRouteTime;
 use crate::outbound::{PrefixDecision, PrefixDecisionV6};
@@ -138,6 +139,9 @@ pub(crate) struct DaemonState {
     /// `install_rpki_import_terms`'s pattern to avoid touching this
     /// struct's ~30 existing `DaemonState::new()` test call sites.
     pub(crate) selection_deferral: SelectionDeferral,
+    /// Whether BGP sessions are held until the controller has replayed.
+    /// `NotEnabled` until `build_daemon` reads `replay_timeout`.
+    pub(crate) startup_gate: StartupGate,
     /// RFC 9003 shutdown reason strings, keyed by peer address.
     ///
     /// Populated when a peer is added (static or dynamic) and has a
@@ -437,6 +441,7 @@ impl DaemonState {
             gr: GracefulRestartState::new(),
             established_peers: EstablishedPeers::default(),
             selection_deferral: SelectionDeferral::disabled(),
+            startup_gate: StartupGate::NotEnabled,
             shutdown_messages,
             peer_max_prefixes_v4,
             peer_max_prefixes_v6,

@@ -57,6 +57,9 @@
 //!     fn list_originated_routes(&mut self) -> impl Future<Output = Result<Vec<Route>, ClientError>> + Send {
 //!         async { Ok(vec![]) }
 //!     }
+//!     fn complete_replay(&mut self, _: &pathvector_client::types::DaemonInstanceId) -> impl Future<Output = Result<pathvector_client::types::ReplayOutcome, ClientError>> + Send {
+//!         async { Ok(pathvector_client::types::ReplayOutcome::NotEnabled) }
+//!     }
 //!     fn originated_routes(&mut self) -> impl Future<Output = Result<pathvector_client::types::OriginatedRoutes, ClientError>> + Send {
 //!         async { Ok(pathvector_client::types::OriginatedRoutes { daemon_instance_id: None, routes: vec![] }) }
 //!     }
@@ -95,16 +98,18 @@ use crate::{
     BoxStream, PathvectorClient,
     error::ClientError,
     proto::{
-        AddPeerRequest, ClearStoredPolicyRequest, GetBestRouteRequest, GetPeerRequest,
-        GetRpkiStatusRequest, ListCandidatesRequest, ListPeersRequest, ListRoutesRequest,
-        ListStoredPoliciesRequest, OriginateRouteRequest, OriginateRoutesRequest, PolicyAction,
-        PolicyDirection as ProtoPolicyDirection, RemovePeerRequest, SetExportDefaultRequest,
-        SetImportDefaultRequest, SoftResetRequest, ValidateRoaRequest, WatchPeersRequest,
-        WatchRoutesRequest, WithdrawOriginatedRouteRequest, WithdrawOriginatedRoutesRequest,
+        AddPeerRequest, ClearStoredPolicyRequest, CompleteReplayRequest, GetBestRouteRequest,
+        GetPeerRequest, GetRpkiStatusRequest, ListCandidatesRequest, ListPeersRequest,
+        ListRoutesRequest, ListStoredPoliciesRequest, OriginateRouteRequest,
+        OriginateRoutesRequest, PolicyAction, PolicyDirection as ProtoPolicyDirection,
+        RemovePeerRequest, SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest,
+        ValidateRoaRequest, WatchPeersRequest, WatchRoutesRequest, WithdrawOriginatedRouteRequest,
+        WithdrawOriginatedRoutesRequest,
     },
     types::{
-        AddPeerParams, OriginateRouteParams, OriginatedRoutes, PeerEvent, PeerState,
-        PolicyDirection, RoaValidity, Route, RouteEvent, RpkiStatus, StoredPolicy,
+        AddPeerParams, DaemonInstanceId, OriginateRouteParams, OriginatedRoutes, PeerEvent,
+        PeerState, PolicyDirection, ReplayOutcome, RoaValidity, Route, RouteEvent, RpkiStatus,
+        StoredPolicy,
     },
 };
 
@@ -239,6 +244,22 @@ pub trait DaemonClient {
     fn originated_routes(
         &mut self,
     ) -> impl Future<Output = Result<OriginatedRoutes, ClientError>> + Send;
+
+    /// Tell a daemon started with `replay_timeout` that every originated route
+    /// is in, so that it starts the BGP sessions it is holding. `instance` is
+    /// the process that was replayed to, from
+    /// [`originated_routes`](Self::originated_routes).
+    ///
+    /// Safe to repeat; the outcome says what the call did.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Rpc`] with `FAILED_PRECONDITION` if the daemon restarted
+    /// since `instance` was read.
+    fn complete_replay(
+        &mut self,
+        instance: &DaemonInstanceId,
+    ) -> impl Future<Output = Result<ReplayOutcome, ClientError>> + Send;
 
     /// Subscribe to live Loc-RIB changes.
     ///
@@ -643,6 +664,20 @@ impl DaemonClient for PathvectorClient {
         PathvectorClient::originated_routes(self).await
     }
 
+    async fn complete_replay(
+        &mut self,
+        instance: &DaemonInstanceId,
+    ) -> Result<ReplayOutcome, ClientError> {
+        let response = self
+            .peers
+            .complete_replay(CompleteReplayRequest {
+                daemon_instance_id: instance.0.clone(),
+            })
+            .await?
+            .into_inner();
+        Ok(ReplayOutcome::try_from(response.outcome)?)
+    }
+
     async fn watch_routes(
         &mut self,
         peer: Option<&str>,
@@ -825,6 +860,13 @@ mod tests {
             prefixes: Vec<String>,
         ) -> Result<u32, ClientError> {
             Ok(u32::try_from(prefixes.len()).unwrap_or(u32::MAX))
+        }
+
+        async fn complete_replay(
+            &mut self,
+            _: &DaemonInstanceId,
+        ) -> Result<ReplayOutcome, ClientError> {
+            Ok(ReplayOutcome::NotEnabled)
         }
 
         async fn originated_routes(&mut self) -> Result<OriginatedRoutes, ClientError> {
@@ -1155,6 +1197,13 @@ mod tests {
             ) -> Result<u32, ClientError> {
                 Ok(u32::try_from(p.len()).unwrap_or(u32::MAX))
             }
+            async fn complete_replay(
+                &mut self,
+                _: &DaemonInstanceId,
+            ) -> Result<ReplayOutcome, ClientError> {
+                Ok(ReplayOutcome::NotEnabled)
+            }
+
             async fn originated_routes(&mut self) -> Result<OriginatedRoutes, ClientError> {
                 Ok(OriginatedRoutes {
                     daemon_instance_id: None,

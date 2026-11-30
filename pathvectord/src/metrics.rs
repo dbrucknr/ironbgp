@@ -109,6 +109,22 @@ pub fn register_peer(peer: IpAddr) {
     metrics::gauge!("pathvectord_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
 }
 
+/// Whether BGP sessions are being held until the controller has replayed
+/// (`[daemon] replay_timeout`). No series when that is off.
+pub fn set_sessions_held(held: bool) {
+    metrics::gauge!("pathvectord_sessions_held").set(if held { 1.0_f64 } else { 0.0 });
+}
+
+/// Publishes the replay-timeout counter before it has anything to count.
+pub fn register_replay_timeouts() {
+    metrics::counter!("pathvectord_replay_timeouts_total").increment(0);
+}
+
+/// Held sessions were started because no `CompleteReplay` came in time.
+pub fn on_replay_timeout() {
+    metrics::counter!("pathvectord_replay_timeouts_total").increment(1);
+}
+
 /// A dynamic-peer change is in effect but could not be saved.
 pub fn on_sidecar_write_failure() {
     metrics::counter!("pathvectord_sidecar_write_failures_total").increment(1);

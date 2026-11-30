@@ -1,6 +1,8 @@
 // daemon/peer.rs — Peer lifecycle: add, remove, establish, terminate; session listener and command processor.
 use super::gr_rules::{PeerGracefulRestart, StaleRoutes, stale_routes_on_reestablishment};
 use super::peering::import_policy_pair;
+use super::replay;
+use super::startup_gate::ReplayOutcome;
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
@@ -777,7 +779,10 @@ impl DaemonState {
     }
 }
 
-/// Applies `AddPeer` / `RemovePeer` commands at runtime.
+/// Applies `AddPeer` / `RemovePeer` commands at runtime, and starts the
+/// sessions `replay_timeout` holds: on `CompleteReplay` or at the timeout.
+/// Being the one task that does both, it never starts a session of a peer it is
+/// in the middle of adding or removing.
 ///
 /// TCP MD5 keys for inbound connections follow the peer set through
 /// `listener_keys`, on the live listening sockets:
@@ -809,8 +814,42 @@ pub(super) async fn run_command_processor<H, F, P>(
     F: Fn(SessionConfig) -> H,
     P: TcpMd5Port,
 {
-    while let Some(cmd) = cmd_rx.recv().await {
+    // `Some` while sessions are held for the controller's replay.
+    let mut replay_deadline_at = replay::begin_holding(&state).await;
+    let mut closed = false;
+
+    loop {
+        let cmd = tokio::select! {
+            // The timeout first, so that a stream of commands cannot put it
+            // off.
+            biased;
+            () = replay::replay_deadline(replay_deadline_at), if replay_deadline_at.is_some() => {
+                replay_deadline_at = None;
+                replay::expire_replay_timeout(&state, &stop_senders).await;
+                continue;
+            }
+            cmd = cmd_rx.recv(), if !closed => {
+                if let Some(cmd) = cmd {
+                    cmd
+                } else {
+                    // The management server is gone. Held sessions still
+                    // start at the timeout.
+                    closed = true;
+                    continue;
+                }
+            }
+            else => break,
+        };
         match cmd {
+            DaemonCommand::CompleteReplay(reply) => {
+                let outcome = replay::complete_replay(&state, &stop_senders).await;
+                if outcome == ReplayOutcome::Released {
+                    replay_deadline_at = None;
+                }
+                // The caller may have given up; the sessions are started.
+                let _ = reply.send(outcome);
+            }
+
             DaemonCommand::AddPeer(peer) => {
                 // Idempotency: skip if the peer is already configured.
                 //
@@ -819,7 +858,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                 // still skip the add — the operator must wait for the Retired
                 // event to clear all per-peer state before re-adding.  A warning
                 // is logged so operators can diagnose a "silent drop" scenario.
-                let history = {
+                let (history, held) = {
                     let s = state.read().await;
                     if s.adj_ribs_in.contains_key(&peer.address) {
                         if s.pending_removal.contains(&peer.address) {
@@ -836,7 +875,12 @@ pub(super) async fn run_command_processor<H, F, P>(
                         }
                         continue;
                     }
-                    s.established_peers.history(peer.address)
+                    // Only this task opens the gate, so `held` stays true
+                    // for the whole of this command if it is true now.
+                    (
+                        s.established_peers.history(peer.address),
+                        s.startup_gate.is_holding(),
+                    )
                 };
 
                 // Held until the peer is registered and saved, so a policy
@@ -880,7 +924,10 @@ pub(super) async fn run_command_processor<H, F, P>(
                 handle
                     .set_reconnect_capabilities(capabilities.reconnect)
                     .await;
-                handle.start().await;
+                // A held session is started with the rest.
+                if !held {
+                    handle.start().await;
+                }
 
                 let update_sender = handle.update_sender();
                 stop_senders
@@ -905,7 +952,11 @@ pub(super) async fn run_command_processor<H, F, P>(
                 if let Some(writer) = &mut writer {
                     report_unsaved_change(peer.address, writer.upsert(peer.clone()).await);
                 }
-                tracing::info!(peer = %peer.address, remote_as = peer.remote_as, "AddPeer: session started");
+                if held {
+                    tracing::info!(peer = %peer.address, remote_as = peer.remote_as, "AddPeer: session held until the replay is complete");
+                } else {
+                    tracing::info!(peer = %peer.address, remote_as = peer.remote_as, "AddPeer: session started");
+                }
             }
 
             DaemonCommand::RemovePeer(peer_ip) => {
