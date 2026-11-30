@@ -33,7 +33,7 @@ use rtnetlink::{
 use tokio::task::JoinHandle;
 
 use super::{
-    BgpRoutes, FibSnapshot, FibWrite, Forwarding, ImmediateNextHop, Ipv4Prefix, Ipv6Prefix,
+    BgpRoutes, Change, FibSnapshot, FibWrite, Forwarding, ImmediateNextHop, Ipv4Prefix, Ipv6Prefix,
     KernelRouteV4, KernelRouteV6, MultipathLeg, NextHopPath, NextHopV4, NextHopV6, Position,
     RoutePreference, RouteSlotV4, RouteSlotV6, TableId,
     owned::{OwnedRoute, Ownership, RouteLedger, RouteOps},
@@ -87,7 +87,7 @@ impl FibWriter {
     ///
     /// Returns an I/O error if the netlink call fails.
     pub async fn remove_left_behind(&self, route: &OwnedRoute) -> io::Result<bool> {
-        self.kernel.delete(route).await
+        self.own.remove_left_behind(&self.kernel, route).await
     }
 
     /// Returns every `RTPROT_BGP` route in this writer's table as
@@ -167,6 +167,14 @@ impl FibWriter {
 }
 
 impl FibWrite for FibWriter {
+    fn prepare(&self, changes: &[Change]) -> io::Result<()> {
+        self.own.prepare(changes)
+    }
+
+    fn recover(&self) -> io::Result<()> {
+        self.own.recover()
+    }
+
     async fn install_v4(
         &self,
         dst: Ipv4Addr,

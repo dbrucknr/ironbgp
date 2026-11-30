@@ -441,7 +441,7 @@ async fn a_route_that_would_replace_its_resolver_is_not_written<F: Family>(case:
     ]);
     let next_hop = F::inside(case);
     let (kernel_fib, _changes) = KernelFib::new(TABLE);
-    let oracle = DaemonOracle(kernel_fib.oracle(), SLOT);
+    let oracle = DaemonOracle(kernel_fib.oracle(), Some(SLOT));
     let mut status = kernel_fib.status();
     let resolver = KernelResolver {
         oracle: kernel_fib.oracle(),

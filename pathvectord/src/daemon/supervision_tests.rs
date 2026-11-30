@@ -203,6 +203,9 @@ impl Kernel {
         let snapshot = Arc::clone(&self.snapshot);
         KernelFibParts {
             resolver: None,
+            disabled: false,
+            journal_unusable: None,
+            journal_failure: None,
             oracles: None,
             writer: if self.writer_missing {
                 Err(io::Error::other("injected: no netlink socket"))

@@ -211,6 +211,19 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub fib_journal: Option<PathBuf>,
+    /// Whether routes are installed into the kernel (Linux only). `false` runs
+    /// the control plane alone: next hops are still resolved against the
+    /// kernel table, nothing is written to it, and no journal is needed.
+    /// Cannot be `false` with `fib_required = true`.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as    = 65001
+    /// bgp_id      = "10.0.0.1"
+    /// fib_install = false
+    /// ```
+    #[serde(default = "default_true")]
+    pub fib_install: bool,
     /// RFC 4724 §3: how long (in seconds) peers should hold our routes if our
     /// BGP session drops unexpectedly.
     ///

@@ -201,6 +201,8 @@ pub(crate) enum Startup {
     NoBgpListener,
     /// `fib_required` is set and the kernel route writer cannot be opened.
     FibWriter,
+    /// Routes are to be installed and the kernel route journal cannot be used.
+    FibJournal,
 }
 
 impl Startup {
@@ -210,6 +212,7 @@ impl Startup {
             Self::HealthListener => "health_listener_bind_failed",
             Self::NoBgpListener => "no_bgp_listener",
             Self::FibWriter => "fib_writer_unavailable",
+            Self::FibJournal => "fib_journal_unusable",
         }
     }
 }

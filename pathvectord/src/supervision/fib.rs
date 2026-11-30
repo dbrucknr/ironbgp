@@ -13,7 +13,10 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use pathvector_sys::{FibWrite, fib::ImmediateNextHop};
+use pathvector_sys::{
+    FibWrite,
+    fib::{Change, ImmediateNextHop},
+};
 
 /// The prefixes whose latest kernel write failed.
 #[derive(Clone, Default)]
@@ -54,6 +57,14 @@ macro_rules! observed {
 }
 
 impl<W: FibWrite + Send + Sync> FibWrite for ObservedFibWriter<W> {
+    fn prepare(&self, changes: &[Change]) -> io::Result<()> {
+        self.writer.prepare(changes)
+    }
+
+    fn recover(&self) -> io::Result<()> {
+        self.writer.recover()
+    }
+
     observed!(install_v4(Ipv4Addr, next_hop: ImmediateNextHop));
     observed!(withdraw_v4(Ipv4Addr));
     observed!(install_v6(Ipv6Addr, next_hop: ImmediateNextHop));

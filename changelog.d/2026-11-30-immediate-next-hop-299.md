@@ -34,6 +34,25 @@ none of these. A blocked route is not installed, stays advertised, is counted in
 daemon's own is recorded in `[daemon] fib_journal` (default `<config file>.fib-journal`),
 which should be writable (issue #61).
 
+### The route journal is required to install routes
+
+**Upgrade action may be needed:** on Linux the daemon now exits at startup, before dialling
+any peer, if it cannot use `[daemon] fib_journal` — for example when the configuration
+file's directory is read-only. Set `fib_journal` to a writable path, or the new
+`fib_install = false` to run without installing routes.
+
+No kernel route is changed unless the change is first synced to the journal. If it stops
+being writable while running, the kernel table is left as it is (withdrawals included),
+`/readyz` fails with `kernel_fib_journal_unwritable`,
+`pathvectord_bgp_fib_journal_failing` is 1, and the daemon rewrites the journal on a backoff
+and then applies what waited.
+
+A route covering its own next hop that only a default route resolves is not selected; the
+end-to-end tests that announced one now use a next hop outside the prefix.
+
+API: `RouteLedger` records changes before they are made and can fail; `FibWrite` gains
+`prepare` and `recover`.
+
 API: `KernelFib::stale_bgp_routes` is replaced by `FibWriter::bgp_routes` (listing only) and
 `FibWriter::remove_left_behind`; `FibWriter::with_ledger` takes a `RouteLedger`.
 

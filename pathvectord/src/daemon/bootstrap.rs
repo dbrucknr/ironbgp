@@ -54,7 +54,7 @@ pub(crate) async fn run(cfg: config::Config, management: ManagementListener) -> 
     let kernel = open_kernel_fib(
         cfg.daemon.fib_table,
         cfg.daemon.fib_metric,
-        cfg.daemon.fib_journal.clone(),
+        RouteInstall::configured(&cfg.daemon),
         requirements(&cfg).fib,
     );
     run_with(cfg, management, transport::spawn, Health::new(), kernel).await
@@ -112,7 +112,23 @@ where
     // Also before any session exists: a required FIB that cannot be had stops
     // startup with nothing dialled.
     let kernel = kernel.await;
+    // Routes that cannot be recorded are not installed, and a daemon asked to
+    // install them does not run without.
+    if let Some(why) = kernel.journal_unusable {
+        return startup_failed(&health, Startup::FibJournal, why);
+    }
+    if let Some(failure) = kernel.journal_failure {
+        health.probe(
+            Condition::KernelFibJournalUnwritable,
+            Need::Required,
+            failure,
+        );
+    }
     let fib_writer = match kernel.writer {
+        _ if kernel.disabled => {
+            tracing::info!("fib_install = false: no route is installed into the kernel");
+            None
+        }
         Ok(writer) => Some(writer),
         Err(e) if needs.fib == Need::Required => {
             return startup_failed(&health, Startup::FibWriter, e.to_string());
@@ -323,6 +339,12 @@ pub(super) struct KernelFibParts<W> {
     pub(super) resolver: Option<crate_fib::KernelResolver>,
     /// The route writer, or why it cannot be opened.
     pub(super) writer: std::io::Result<W>,
+    /// `fib_install = false`: `writer` is not to be used.
+    pub(super) disabled: bool,
+    /// Why routes cannot be recorded, where they were to be installed.
+    pub(super) journal_unusable: Option<String>,
+    /// Reports a journal that has stopped being writable.
+    pub(super) journal_failure: Option<Box<dyn Fn() -> Option<String> + Send + Sync>>,
     pub(super) changes: watch::Receiver<()>,
     /// The tracking task, where there is one to watch.
     pub(super) tracker: Option<JoinHandle<Result<(), String>>>,
@@ -349,12 +371,29 @@ fn probe_snapshot(
     );
 }
 
+/// Whether routes are to be installed, and where their record is kept.
+pub(super) enum RouteInstall {
+    /// `fib_install = false`.
+    Disabled,
+    Recorded(Option<std::path::PathBuf>),
+}
+
+impl RouteInstall {
+    fn configured(daemon: &config::DaemonConfig) -> Self {
+        if daemon.fib_install {
+            Self::Recorded(daemon.fib_journal.clone())
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
 /// Starts kernel FIB tracking and opens the route writer, after removing the
 /// routes a previous run recorded as its own and left behind.
 async fn open_kernel_fib(
     fib_table: u32,
     fib_metric: u32,
-    journal: Option<std::path::PathBuf>,
+    install: RouteInstall,
     need: Need,
 ) -> KernelFibParts<pathvector_sys::FibWriter> {
     // Spawn the kernel FIB tracker and install the FibManager.
@@ -370,23 +409,28 @@ async fn open_kernel_fib(
     // spawn is a no-op), so wiring DaemonOracle would mark every next-hop
     // unreachable and silently drop all peer routes from best-path selection.
     // AlwaysReachable (the DaemonState default) is correct there.
-    let slot = crate_fib::InstallSlot {
+    let disabled = matches!(install, RouteInstall::Disabled);
+    let slot = (!disabled).then_some(crate_fib::InstallSlot {
         table: fib_table,
         metric: fib_metric,
-    };
+    });
     let oracles = cfg!(target_os = "linux").then(|| {
         (
             crate_fib::DaemonOracle(kernel_fib.oracle(), slot),
             crate_fib::DaemonOracle(kernel_fib.oracle(), slot),
         )
     });
-    let resolver = cfg!(target_os = "linux").then(|| crate_fib::KernelResolver {
-        oracle: kernel_fib.oracle(),
-        slot,
-    });
+    let resolver =
+        slot.filter(|_| cfg!(target_os = "linux"))
+            .map(|slot| crate_fib::KernelResolver {
+                oracle: kernel_fib.oracle(),
+                slot,
+            });
 
     // Elsewhere the writer does nothing, which is no forwarding to require.
-    let writer = if need == Need::Required && !cfg!(target_os = "linux") {
+    let mut writer = if disabled {
+        Err(std::io::Error::other("fib_install = false"))
+    } else if need == Need::Required && !cfg!(target_os = "linux") {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "kernel FIB integration is only available on Linux",
@@ -396,15 +440,31 @@ async fn open_kernel_fib(
     };
 
     // Gap 4: remove what a previous run left behind, before the event loop
-    // starts.
-    let writer = match writer {
-        Ok(writer) => Ok(crate_fib::adopt_record(writer, journal.as_deref()).await),
-        Err(e) => Err(e),
-    };
+    // starts. Only on Linux is there anything to record or remove.
+    let mut journal_unusable = None;
+    let mut journal_failure: Option<Box<dyn Fn() -> Option<String> + Send + Sync>> = None;
+    if cfg!(target_os = "linux")
+        && let RouteInstall::Recorded(path) = &install
+        && let Ok(unrecorded) = writer
+    {
+        match crate_fib::adopt_record(unrecorded, path.as_deref()).await {
+            Ok((recorded, journal)) => {
+                writer = Ok(recorded);
+                journal_failure = Some(Box::new(move || {
+                    pathvector_sys::RouteLedger::failure(&*journal)
+                }));
+            }
+            Err(why) => {
+                writer = Err(std::io::Error::other(why.clone()));
+                journal_unusable = Some(why);
+            }
+        }
+    }
 
     let mut tracker = None;
     let mut snapshot: Option<Box<dyn Fn() -> SnapshotState + Send + Sync>> = None;
-    if writer.is_ok() {
+    // The table is tracked wherever next hops are resolved, installing or not.
+    if writer.is_ok() || disabled {
         // The supervisor recovers from netlink loss on its own and reports
         // through the status channel; it returns only if no netlink socket
         // can be opened at all.
@@ -428,6 +488,9 @@ async fn open_kernel_fib(
     }
 
     KernelFibParts {
+        disabled,
+        journal_unusable,
+        journal_failure,
         oracles,
         resolver,
         writer,
