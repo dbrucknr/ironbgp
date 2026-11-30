@@ -633,6 +633,15 @@ applies. eBGP peers are sent `local_ipv6` whatever was asked for
 ([#280](https://github.com/dbrucknr/pathvector/issues/280)). Originated IPv6
 routes are not installed in the kernel.
 
+**A peer's own address as next hop.** An originated route of either family is
+never sent to a peer with that peer's address as next hop (RFC 4271 §5.1.3).
+That peer is sent the daemon's own address instead: the session's local address
+for IPv4 (the router ID on an IPv6 session), `[daemon] local_ipv6` for IPv6. With
+no `local_ipv6` the route is not sent to it. Other peers are unaffected. Only
+the address the session is with is recognised, so a peer's address in the other
+family or on another interface is sent as given. Routes learned from peers are
+not covered by this rule.
+
 Full schema: [`proto/pathvector/v1/management.proto`](../proto/pathvector/v1/management.proto)
 
 The `pathvector` CLI wraps all services with a human-friendly interface. `grpcurl` works

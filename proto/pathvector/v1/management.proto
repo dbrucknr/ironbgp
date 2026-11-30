@@ -430,6 +430,10 @@ message OriginateRouteRequest {
   string prefix   = 1;
   /// Forwarding next-hop, an address of the prefix's family.
   ///
+  /// A peer is never sent its own address as next hop: the peer whose session
+  /// address this is gets the daemon's own address instead (RFC 4271 section
+  /// 5.1.3), or no route if the daemon has none for the family.
+  ///
   /// IPv4 prefix: required, in dotted-decimal notation, not "0.0.0.0".
   ///
   /// IPv6 prefix: "" or "::" means this speaker. Every peer is then sent the
