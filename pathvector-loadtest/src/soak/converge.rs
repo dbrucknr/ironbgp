@@ -19,7 +19,7 @@ use tokio::time::sleep;
 use super::{
     checks::{Check, CheckBook, Samples},
     speaker::Peer,
-    table::{ChangeKind, Diff, ExpectedTable, changes},
+    table::{ChangeKind, Diff, Expected, ExpectedTable, changes},
     wire::Prefix,
 };
 
@@ -66,10 +66,55 @@ impl Limits {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Obligation {
     issued: Instant,
     due: Instant,
+}
+
+/// Where verdicts and samples go.
+struct Record<'a> {
+    book: &'a mut CheckBook,
+    timings: &'a mut Timings,
+}
+
+impl Record<'_> {
+    /// Judges an obligation by when the advertisement arrived, never by when
+    /// this is called. Returns false while there is nothing to say yet: it has
+    /// not arrived and is not yet overdue.
+    fn judge(&mut self, peer: &Peer, p: Prefix, owed: &Obligation, now: Instant) -> bool {
+        let name = peer.spec.name;
+        let after = |t: Instant| t.saturating_duration_since(owed.issued);
+        let verdict = match peer.table(|t| t.arrived(p)) {
+            Some(at) => {
+                self.timings.readvertise.push(after(at));
+                if at <= owed.due {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{name}: {p} advertised {:?} after the change, {:?} past due",
+                        after(at),
+                        at - owed.due
+                    ))
+                }
+            }
+            None if now > owed.due => Err(format!(
+                "{name}: {p} still not advertised {:?} after the change",
+                after(now)
+            )),
+            None => return false,
+        };
+        self.book.record(Check::ReadvertisementLatency, verdict);
+        true
+    }
+
+    /// Ends an obligation that no longer applies: the route changed again, or
+    /// the session is going away. What was already overdue still fails; what
+    /// was not yet due is dropped without a verdict.
+    fn retire(&mut self, peer: &Peer, p: Prefix, owed: &Obligation, now: Instant) {
+        self.judge(peer, p, owed, now);
+        peer.table(|t| t.settle_debt(p));
+    }
 }
 
 /// Advertisements still owed under the rate limit.
@@ -87,17 +132,61 @@ impl Deferred {
         self.0.is_empty()
     }
 
-    /// Forgets observers whose sessions are gone: a new session gets a table
-    /// dump, which no rate limit applies to.
-    pub fn retain_observers(&mut self, ids: &BTreeSet<usize>) {
-        self.0.retain(|(id, _), _| ids.contains(id));
+    fn keys_of(&self, id: usize) -> Vec<Prefix> {
+        self.0
+            .keys()
+            .filter(|&&(i, _)| i == id)
+            .map(|&(_, p)| p)
+            .collect()
     }
 
-    /// Notes which of this step's changes the daemon may hold back, and drops
+    /// Ends every obligation toward one observer, before its session is closed
+    /// or it stops reading: a new session gets a table dump, which no rate
+    /// limit applies to.
+    pub fn drop_observer(
+        &mut self,
+        id: usize,
+        peer: &Peer,
+        book: &mut CheckBook,
+        timings: &mut Timings,
+    ) {
+        let now = Instant::now();
+        let mut record = Record { book, timings };
+        for p in self.keys_of(id) {
+            if let Some(owed) = self.0.remove(&(id, p)) {
+                record.retire(peer, p, &owed, now);
+            }
+        }
+    }
+
+    /// Starts an obligation, ending any earlier one for the same prefix.
+    #[allow(clippy::too_many_arguments)]
+    fn owe(
+        &mut self,
+        id: usize,
+        peer: &Peer,
+        p: Prefix,
+        want: &Expected,
+        owed: Obligation,
+        record: &mut Record<'_>,
+    ) {
+        if let Some(old) = self.0.remove(&(id, p)) {
+            record.retire(peer, p, &old, owed.issued);
+        }
+        peer.table(|t| t.owe(p, want));
+        self.0.insert((id, p), owed);
+    }
+
+    /// Notes which of this step's changes the daemon may hold back, and ends
     /// obligations the step has made moot.
-    fn adopt(&mut self, w: &Watch<'_>, issued: Instant, limits: Limits) {
-        self.0
-            .retain(|&(id, p), _| id != w.id || w.after.contains_key(&p));
+    fn adopt(&mut self, w: &Watch<'_>, issued: Instant, limits: Limits, record: &mut Record<'_>) {
+        for p in self.keys_of(w.id) {
+            if !w.after.contains_key(&p)
+                && let Some(owed) = self.0.remove(&(w.id, p))
+            {
+                record.retire(w.peer, p, &owed, issued);
+            }
+        }
         if !w.rate_limited {
             return;
         }
@@ -106,45 +195,31 @@ impl Deferred {
                 continue;
             }
             let last = w.peer.table(|t| t.announced_before(p, issued));
-            if let Some(last) = last.filter(|&last| issued < last + limits.mrai) {
-                self.0.insert(
-                    (w.id, p),
-                    Obligation {
-                        issued,
-                        due: limits.due(last),
-                    },
-                );
+            if let (Some(last), Some(want)) = (
+                last.filter(|&last| issued < last + limits.mrai),
+                w.after.get(&p),
+            ) {
+                let owed = Obligation {
+                    issued,
+                    due: limits.due(last),
+                };
+                self.owe(w.id, w.peer, p, want, owed, record);
             }
         }
     }
 
     /// Records the obligations now met or now overdue.
-    fn settle(&mut self, watches: &[Watch<'_>], book: &mut CheckBook, timings: &mut Timings) {
+    fn settle(&mut self, watches: &[Watch<'_>], record: &mut Record<'_>) {
         let now = Instant::now();
         self.0.retain(|&(id, p), owed| {
             let Some(w) = watches.iter().find(|w| w.id == id) else {
                 return true;
             };
-            let Some(want) = w.after.get(&p) else {
-                return false;
-            };
-            if let Some(latency) = w.peer.table(|t| t.latency(p, Some(want), owed.issued)) {
-                timings.readvertise.push(latency);
-                book.pass(Check::ReadvertisementLatency);
-                false
-            } else if now > owed.due {
-                book.fail(
-                    Check::ReadvertisementLatency,
-                    format!(
-                        "{}: {p} still not advertised {:?} after the change",
-                        w.peer.spec.name,
-                        owed.issued.elapsed()
-                    ),
-                );
-                false
-            } else {
-                true
+            if !record.judge(w.peer, p, owed, now) {
+                return true;
             }
+            w.peer.table(|t| t.settle_debt(p));
+            false
         });
     }
 
@@ -159,11 +234,19 @@ impl Deferred {
     }
 }
 
+/// The slowest of a step's changes of one kind, and any that never came.
+#[derive(Default)]
+struct Slowest {
+    worst: Option<Duration>,
+    never: Vec<Prefix>,
+}
+
 /// Waits until every watched table matches apart from held-back
 /// advertisements, or the deadline passes, or a watched session ends. Then
 /// records, per observer, what is missing, stale or wrong, and whether the
 /// step's slowest announcement and withdrawal since `issued` were within
-/// bounds. Returns whether all matched.
+/// bounds. Latencies come from when messages arrived. Returns whether all
+/// matched.
 pub async fn converge(
     watches: &[Watch<'_>],
     step: &str,
@@ -173,14 +256,18 @@ pub async fn converge(
     timings: &mut Timings,
     deferred: &mut Deferred,
 ) -> bool {
+    let mut record = Record {
+        book: &mut *book,
+        timings: &mut *timings,
+    };
     for w in watches {
-        deferred.adopt(w, issued, limits);
+        deferred.adopt(w, issued, limits, &mut record);
     }
     // Judged against their own deadline, however soon they arrive.
     let held: BTreeSet<(usize, Prefix)> = deferred.0.keys().copied().collect();
     let started = Instant::now();
     let converged = loop {
-        deferred.settle(watches, book, timings);
+        deferred.settle(watches, &mut record);
         if watches.iter().all(|w| deferred.outstanding(w).is_empty()) {
             break true;
         }
@@ -191,48 +278,70 @@ pub async fn converge(
         sleep(Duration::from_millis(20)).await;
     };
 
-    let mut worst_announce = None;
-    let mut worst_withdraw = None;
+    let mut announced = Slowest::default();
+    let mut withdrawn = Slowest::default();
     for w in watches {
         book.judge_table(w.peer.spec.name, step, &deferred.outstanding(w));
         for (p, kind) in changes(w.before, w.after) {
             if held.contains(&(w.id, p)) {
                 continue;
             }
+            // A lost session empties the table, which is not the daemon
+            // delivering a withdrawal.
             let latency = w
                 .peer
-                .table(|t| t.latency(p, w.after.get(&p), issued))
-                // Not there: at least as late as we have waited.
-                .unwrap_or_else(|| issued.elapsed());
-            let (worst, samples) = if kind == ChangeKind::Withdraw {
-                (&mut worst_withdraw, &mut timings.withdraw)
+                .is_up()
+                .then(|| w.peer.table(|t| t.latency(p, w.after.get(&p), issued)))
+                .flatten();
+            let (slowest, samples) = if kind == ChangeKind::Withdraw {
+                (&mut withdrawn, &mut timings.withdraw)
             } else {
-                (&mut worst_announce, &mut timings.announce)
+                (&mut announced, &mut timings.announce)
             };
-            samples.push(latency);
-            *worst = (*worst).max(Some(latency));
+            match latency {
+                Some(latency) => {
+                    samples.push(latency);
+                    slowest.worst = slowest.worst.max(Some(latency));
+                }
+                // However briefly we waited, it did not come.
+                None => slowest.never.push(p),
+            }
         }
     }
-    for (check, worst) in [
-        (Check::AnnounceLatency, worst_announce),
-        (Check::WithdrawLatency, worst_withdraw),
+    for (check, slowest) in [
+        (Check::AnnounceLatency, announced),
+        (Check::WithdrawLatency, withdrawn),
     ] {
-        if let Some(worst) = worst {
+        if let Some(first) = slowest.never.first() {
+            book.fail(
+                check,
+                format!(
+                    "{step}: {} never arrived, e.g. {first}",
+                    slowest.never.len()
+                ),
+            );
+        } else if let Some(worst) = slowest.worst {
             book.judge_latency(check, step, worst, limits.late);
         }
     }
     converged
 }
 
-/// Waits out every held-back advertisement, failing those that never come.
+/// Waits out every held-back advertisement toward the watched observers,
+/// failing those that come late or never.
 pub async fn drain(
     watches: &[Watch<'_>],
     book: &mut CheckBook,
     timings: &mut Timings,
     deferred: &mut Deferred,
 ) {
-    while !deferred.is_empty() {
-        deferred.settle(watches, book, timings);
+    let mut record = Record { book, timings };
+    while deferred
+        .0
+        .keys()
+        .any(|&(id, _)| watches.iter().any(|w| w.id == id))
+    {
+        deferred.settle(watches, &mut record);
         sleep(Duration::from_millis(50)).await;
     }
 }
@@ -253,7 +362,7 @@ mod tests {
     use crate::soak::{
         checks::Status,
         speaker::Spec,
-        table::{Expected, LocalPrefRule, Rule},
+        table::{LocalPrefRule, Rule},
         wire::{self, Announce, Prefix},
     };
 
@@ -565,5 +674,163 @@ mod tests {
         assert!(converged);
         assert_eq!(book.status(Check::AnnounceLatency), Status::Fail);
         assert_eq!(book.status(Check::ReadvertisementLatency), Status::NotRun);
+    }
+
+    fn ago(now: Instant, secs: u64) -> Instant {
+        now.checked_sub(Duration::from_secs(secs))
+            .expect("the clock is older than the test")
+    }
+
+    /// An obligation toward `peer` for `p(1)`, issued and due as given.
+    fn owing(peer: &Peer, issued: Instant, due: Instant) -> Deferred {
+        let mut deferred = Deferred::default();
+        let mut book = CheckBook::default();
+        let mut timings = Timings::default();
+        deferred.owe(
+            0,
+            peer,
+            p(1),
+            &table(&[p(1)])[&p(1)],
+            Obligation { issued, due },
+            &mut Record {
+                book: &mut book,
+                timings: &mut timings,
+            },
+        );
+        deferred
+    }
+
+    async fn arrive(peer: &Peer, daemon: &mpsc::UnboundedSender<Vec<Vec<u8>>>) {
+        daemon.send(wire::announce(&attrs(), &[p(1)])).unwrap();
+        while peer.table(|t| t.is_empty()) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn look(peer: &Peer, deferred: &mut Deferred) -> (CheckBook, Timings) {
+        let (none, one) = (ExpectedTable::new(), table(&[p(1)]));
+        let mut book = CheckBook::default();
+        let mut timings = Timings::default();
+        deferred.settle(
+            &[watch(peer, &none, &one, true)],
+            &mut Record {
+                book: &mut book,
+                timings: &mut timings,
+            },
+        );
+        (book, timings)
+    }
+
+    /// Reported on the pull request: issued ten seconds ago, due five seconds
+    /// ago, the advertisement arriving now. Looking only now must not pass it.
+    #[tokio::test]
+    async fn an_overdue_arrival_seen_at_the_next_look_fails() {
+        let (peer, daemon) = observer().await;
+        let now = Instant::now();
+        let mut deferred = owing(&peer, ago(now, 10), ago(now, 5));
+        arrive(&peer, &daemon).await;
+        let (book, timings) = look(&peer, &mut deferred);
+        assert_eq!(book.status(Check::ReadvertisementLatency), Status::Fail);
+        assert_eq!(timings.readvertise.len(), 1);
+        assert!(deferred.is_empty());
+    }
+
+    /// The other direction: it came in time and is only noticed afterwards,
+    /// even after the route has changed or gone again.
+    #[tokio::test]
+    async fn an_arrival_in_time_seen_after_the_deadline_passes() {
+        let (peer, daemon) = observer().await;
+        let now = Instant::now();
+        let mut deferred = owing(&peer, now, now + Duration::from_millis(500));
+        arrive(&peer, &daemon).await;
+        sleep(Duration::from_millis(900)).await;
+        daemon.send(wire::withdraw(&[p(1)])).unwrap();
+        while !peer.table(|t| t.is_empty()) {
+            sleep(Duration::from_millis(5)).await;
+        }
+        let (book, _) = look(&peer, &mut deferred);
+        assert_eq!(book.status(Check::ReadvertisementLatency), Status::Pass);
+        assert!(deferred.is_empty());
+    }
+
+    /// Ending an obligation early excuses only what was not yet due.
+    #[tokio::test]
+    async fn dropping_an_observer_still_fails_what_was_overdue() {
+        let (peer, _daemon) = observer().await;
+        let now = Instant::now();
+        for (due, want) in [
+            (ago(now, 1), Status::Fail),
+            (now + Duration::from_secs(60), Status::NotRun),
+        ] {
+            let mut deferred = owing(&peer, ago(now, 10), due);
+            let mut book = CheckBook::default();
+            deferred.drop_observer(0, &peer, &mut book, &mut Timings::default());
+            assert_eq!(book.status(Check::ReadvertisementLatency), want);
+            assert!(deferred.is_empty());
+        }
+    }
+
+    /// A newer change replacing an overdue one does not erase it.
+    #[tokio::test]
+    async fn a_superseded_obligation_that_was_overdue_fails() {
+        let (peer, _daemon) = observer().await;
+        let now = Instant::now();
+        let mut deferred = owing(&peer, ago(now, 10), ago(now, 5));
+        let mut book = CheckBook::default();
+        let mut timings = Timings::default();
+        deferred.owe(
+            0,
+            &peer,
+            p(1),
+            &table(&[p(1)])[&p(1)],
+            Obligation {
+                issued: now,
+                due: now + Duration::from_secs(60),
+            },
+            &mut Record {
+                book: &mut book,
+                timings: &mut timings,
+            },
+        );
+        assert_eq!(book.status(Check::ReadvertisementLatency), Status::Fail);
+        assert_eq!(deferred.len(), 1);
+    }
+
+    /// The wait ends early when a session is lost; what had not arrived then
+    /// must not look fast.
+    #[tokio::test]
+    async fn a_route_that_never_came_fails_latency_however_short_the_wait() {
+        let (mut peer, _daemon) = observer().await;
+        peer.close().await;
+        let (converged, book) = judge(
+            &peer,
+            &ExpectedTable::new(),
+            &table(&[p(1)]),
+            Instant::now(),
+        )
+        .await;
+        assert!(!converged);
+        assert_eq!(book.status(Check::AnnounceLatency), Status::Fail);
+    }
+
+    #[tokio::test]
+    async fn a_session_lost_instead_of_a_withdrawal_is_not_a_withdrawal() {
+        let (mut peer, daemon) = observer().await;
+        let one = table(&[p(1)]);
+        arrive(&peer, &daemon).await;
+        let issued = Instant::now();
+        peer.close().await;
+        let (_, book) = judge(&peer, &one, &ExpectedTable::new(), issued).await;
+        assert_eq!(book.status(Check::WithdrawLatency), Status::Fail);
+    }
+
+    /// Silence is the daemon's whether or not the session outlives the look.
+    #[tokio::test]
+    async fn silence_is_remembered_after_the_session_is_closed() {
+        let (mut peer, _daemon) = observer().await;
+        sleep(Duration::from_millis(300)).await;
+        peer.close().await;
+        assert!(peer.take_silence() >= Duration::from_millis(300));
+        assert_eq!(peer.take_silence(), Duration::ZERO);
     }
 }

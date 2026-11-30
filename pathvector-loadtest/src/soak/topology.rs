@@ -176,19 +176,20 @@ impl Ports {
     }
 }
 
-/// The configuration of the daemon under test.
+/// The configuration of the daemon under test, with `{bgp_port}`,
+/// `{grpc_port}`, `{metrics_port}`, `{health_port}` and `{rtr_port}` left to
+/// [`fill_config`]. Fixtures carry their own copy.
 #[must_use]
-pub fn daemon_toml(ports: Ports, rtr_port: u16) -> String {
+pub fn daemon_config_template() -> String {
     // `fib_table` is left at its default: on Linux next hops are resolved
     // against that table alone (#186), so a private one would make every
     // route unreachable. The harness instead refuses to run where the daemon
     // could write the kernel table. `health_port` is for the #235 hook; a
     // daemon without it ignores it.
     let mut s = format!(
-        "[daemon]\nlocal_as = {DAEMON_AS}\nbgp_id = \"10.255.255.1\"\nbgp_port = {}\n\
-         grpc_port = {}\nmetrics_port = {}\nhealth_port = {}\n\n\
-         [daemon.rpki]\nhost = \"127.0.0.1\"\nport = {rtr_port}\nreject_invalid = true\n",
-        ports.bgp, ports.grpc, ports.metrics, ports.health
+        "[daemon]\nlocal_as = {DAEMON_AS}\nbgp_id = \"10.255.255.1\"\nbgp_port = {{bgp_port}}\n\
+         grpc_port = {{grpc_port}}\nmetrics_port = {{metrics_port}}\nhealth_port = {{health_port}}\n\n\
+         [daemon.rpki]\nhost = \"127.0.0.1\"\nport = {{rtr_port}}\nreject_invalid = true\n"
     );
     for role in Role::ALL {
         let spec = role.spec();
@@ -208,6 +209,17 @@ pub fn daemon_toml(ports: Ports, rtr_port: u16) -> String {
         );
     }
     s
+}
+
+/// A configuration template with this run's ports.
+#[must_use]
+pub fn fill_config(template: &str, ports: Ports, rtr_port: u16) -> String {
+    template
+        .replace("{bgp_port}", &ports.bgp.to_string())
+        .replace("{grpc_port}", &ports.grpc.to_string())
+        .replace("{metrics_port}", &ports.metrics.to_string())
+        .replace("{health_port}", &ports.health.to_string())
+        .replace("{rtr_port}", &rtr_port.to_string())
 }
 
 #[cfg(test)]
@@ -237,7 +249,8 @@ mod tests {
 
     #[test]
     fn only_observers_are_exported_to() {
-        let toml = daemon_toml(
+        let toml = fill_config(
+            &daemon_config_template(),
             Ports {
                 bgp: 1,
                 grpc: 2,
@@ -246,6 +259,7 @@ mod tests {
             },
             5,
         );
+        assert!(!toml.contains('{'), "every placeholder is filled");
         assert!(!toml.contains("fib_table"), "the default table, see #186");
         assert_eq!(toml.matches("[[peers]]").count(), Role::ALL.len());
         assert_eq!(toml.matches("export_default = \"accept\"").count(), 3);

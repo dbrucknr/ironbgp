@@ -6,7 +6,12 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use super::{procstat::Sample, rng::Rng, table::Diff};
+use super::{
+    hooks::{self, Requirements},
+    procstat::Sample,
+    rng::Rng,
+    table::Diff,
+};
 
 /// A required assertion against today's daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -157,6 +162,8 @@ pub struct Hook {
 pub struct CheckBook {
     tallies: BTreeMap<Check, Tally>,
     pub hooks: Vec<Hook>,
+    /// Hooks that must work in this run.
+    pub required: Requirements,
 }
 
 impl CheckBook {
@@ -180,12 +187,28 @@ impl CheckBook {
         self.record(check, Err(why.into()));
     }
 
-    pub fn hook(&mut self, name: &'static str, issue: &'static str, outcome: HookOutcome) {
+    /// Records what a hook did.
+    ///
+    /// # Panics
+    ///
+    /// If `name` is not in [`hooks::HOOKS`].
+    pub fn hook(&mut self, name: &'static str, outcome: HookOutcome) {
+        let issue = hooks::find(name).expect("hook is in the table").issue;
         self.hooks.push(Hook {
             name,
             issue,
             outcome,
         });
+    }
+
+    /// How a hook counts in this run: a required one either passes or fails.
+    #[must_use]
+    pub fn label(&self, hook: &Hook) -> &'static str {
+        match (&hook.outcome, self.required.contains(hook.name)) {
+            (HookOutcome::Xpass(_), true) => "PASS",
+            (_, true) => "FAIL",
+            (outcome, false) => outcome.label(),
+        }
     }
 
     #[must_use]
@@ -202,15 +225,25 @@ impl CheckBook {
         }
     }
 
-    /// Every required check ran and none failed, and no hook failed. With
-    /// `strict_xfail`, a hook that unexpectedly passes also fails the run.
+    /// Every required check ran and none failed, no hook failed, and every
+    /// required hook ran and worked. With `strict_xfail`, a hook not yet
+    /// required that unexpectedly passes also fails the run.
     #[must_use]
     pub fn passed(&self, strict_xfail: bool) -> bool {
-        Check::ALL.iter().all(|&c| self.status(c) == Status::Pass)
-            && self.hooks.iter().all(|h| match h.outcome {
-                HookOutcome::Fail(_) => false,
-                HookOutcome::Xpass(_) => !strict_xfail,
-                HookOutcome::Xfail(_) | HookOutcome::Skipped(_) => true,
+        let required_ran = self.required.iter().all(|name| {
+            // Fixture-only hooks cannot run in a full run.
+            hooks::find(name).is_some_and(|h| !h.full_run)
+                || self.hooks.iter().any(|h| h.name == name)
+        });
+        required_ran
+            && Check::ALL.iter().all(|&c| self.status(c) == Status::Pass)
+            && self.hooks.iter().all(|h| {
+                let required = self.required.contains(h.name);
+                match h.outcome {
+                    HookOutcome::Fail(_) => false,
+                    HookOutcome::Xpass(_) => required || !strict_xfail,
+                    HookOutcome::Xfail(_) | HookOutcome::Skipped(_) => !required,
+                }
             })
     }
 
@@ -520,14 +553,40 @@ mod tests {
     #[test]
     fn hooks_never_pass_silently() {
         let mut book = all_passing();
-        book.hook("a", "#1", HookOutcome::Xfail("as expected".into()));
-        book.hook("b", "#2", HookOutcome::Skipped("no API".into()));
+        book.hook(hooks::REJECTED_OPEN, HookOutcome::Xfail("expected".into()));
+        book.hook(hooks::READINESS, HookOutcome::Skipped("no API".into()));
         assert!(book.passed(true));
-        book.hook("c", "#3", HookOutcome::Xpass("recovered".into()));
+        book.hook(hooks::FSM_ERROR, HookOutcome::Xpass("recovered".into()));
         assert!(book.passed(false), "reported, not fatal by default");
         assert!(!book.passed(true));
-        book.hook("d", "#4", HookOutcome::Fail("crashed".into()));
+        book.hook(hooks::LOCAL_PREF, HookOutcome::Fail("crashed".into()));
         assert!(!book.passed(false));
+    }
+
+    /// A promoted hook is a check like any other.
+    #[test]
+    fn a_required_hook_must_run_and_work() {
+        let required = Requirements::new(&[hooks::BATCH_OVERFLOW.to_string()]).unwrap();
+        let with = |outcome: Option<HookOutcome>| {
+            let mut book = all_passing();
+            book.required = required.clone();
+            if let Some(o) = outcome {
+                book.hook(hooks::BATCH_OVERFLOW, o);
+            }
+            book
+        };
+        for failing in [
+            None,
+            Some(HookOutcome::Xfail("still broken".into())),
+            Some(HookOutcome::Skipped("not run".into())),
+        ] {
+            assert!(!with(failing.clone()).passed(false), "{failing:?}");
+        }
+        let works = with(Some(HookOutcome::Xpass("delivered".into())));
+        assert!(works.passed(true), "even under strict_xfail");
+        assert_eq!(works.label(&works.hooks[0]), "PASS");
+        let broken = with(Some(HookOutcome::Xfail("still".into())));
+        assert_eq!(broken.label(&broken.hooks[0]), "FAIL");
     }
 
     const BOUNDS: ResourceBounds = ResourceBounds {

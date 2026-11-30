@@ -8,6 +8,8 @@ pub mod checks;
 pub mod controller;
 pub mod converge;
 pub mod evidence;
+pub mod fixture;
+pub mod hooks;
 pub mod link;
 pub mod params;
 pub mod procstat;

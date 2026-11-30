@@ -80,20 +80,31 @@ pub struct Link {
     last_rx: Option<Instant>,
     /// Longest silence between messages from the daemon.
     max_gap: Duration,
+    /// The longest not yet judged, carried across sessions.
+    unjudged: Duration,
     paused: bool,
     pub updates_rx: u64,
     pub bytes_rx: u64,
 }
 
 impl Link {
-    /// Longest silence so far, counting the one still running.
-    #[must_use]
-    pub fn longest_silence(&self) -> Duration {
-        let running = match self.last_rx {
+    /// The silence still running, if it counts.
+    fn running(&self) -> Duration {
+        match self.last_rx {
             Some(t) if self.up && !self.paused => t.elapsed(),
             _ => Duration::ZERO,
-        };
-        self.max_gap.max(running)
+        }
+    }
+
+    fn count(&mut self, gap: Duration) {
+        self.max_gap = self.max_gap.max(gap);
+        self.unjudged = self.unjudged.max(gap);
+    }
+
+    /// Counts the running silence now, before something stops it being seen.
+    fn fold_silence(&mut self) {
+        let running = self.running();
+        self.count(running);
     }
 
     fn heard(&mut self) {
@@ -101,7 +112,7 @@ impl Link {
         if let Some(last) = self.last_rx.replace(now)
             && !self.paused
         {
-            self.max_gap = self.max_gap.max(now - last);
+            self.count(now - last);
         }
     }
 }
@@ -192,11 +203,15 @@ impl Peer {
         let (rd, wr) = timeout(limit, handshake(self.spec, dst, open_as))
             .await
             .unwrap_or(Err(ConnectError::Silent))?;
-        *self.shared.link.lock().unwrap() = Link {
-            up: true,
-            last_rx: Some(Instant::now()),
-            ..Link::default()
-        };
+        {
+            let mut link = self.shared.link.lock().unwrap();
+            *link = Link {
+                up: true,
+                last_rx: Some(Instant::now()),
+                unjudged: link.unjudged,
+                ..Link::default()
+            };
+        }
         let (tx, rx) = mpsc::channel(4);
         let (pause, paused) = watch::channel(false);
         let interval = Duration::from_secs(u64::from((self.spec.hold / 3).max(1)));
@@ -261,10 +276,25 @@ impl Peer {
             .map_err(|_| format!("{name}: write not finished after {limit:?}"))?
     }
 
+    /// The longest silence since the last call, over every session since,
+    /// including one still running.
+    ///
+    /// # Panics
+    ///
+    /// If a session task panicked while holding the lock.
+    #[must_use]
+    pub fn take_silence(&self) -> Duration {
+        let mut link = self.shared.link.lock().unwrap();
+        let worst = link.unjudged.max(link.running());
+        link.unjudged = Duration::ZERO;
+        worst
+    }
+
     /// Stops or resumes reading what the daemon sends.
     pub fn set_reading(&self, reading: bool) {
         if let Some(s) = &self.session {
             let mut link = self.shared.link.lock().unwrap();
+            link.fold_silence();
             link.paused = !reading;
             // The pause is ours: it is not the daemon's silence.
             link.last_rx = Some(Instant::now());
@@ -278,6 +308,8 @@ impl Peer {
         let Some(session) = self.session.take() else {
             return;
         };
+        // Before the reader stops: what it has not heard by now is silence.
+        self.shared.link.lock().unwrap().fold_silence();
         session.stop().await;
         self.shared.link.lock().unwrap().up = false;
         self.table(|t| t.clear(Instant::now()));
@@ -399,6 +431,7 @@ async fn reader_task(
     // RFC 4271 §8.2.2: leaving Established deletes the routes of the session.
     shared.table.lock().unwrap().clear(Instant::now());
     let mut link = shared.link.lock().unwrap();
+    link.fold_silence();
     link.up = false;
     link.ended = Some(ended);
 }

@@ -100,6 +100,14 @@ pub fn environment(daemon_bin: &Path, commit: Option<&str>, note: &str) -> Envir
     }
 }
 
+/// How a finished run was judged.
+#[derive(Debug, Clone, Copy)]
+pub struct Judged<'a> {
+    pub verdict: &'static str,
+    pub strict_xfail: bool,
+    pub reproducing: Option<&'a str>,
+}
+
 #[derive(Serialize)]
 struct CheckRecord {
     name: &'static str,
@@ -113,6 +121,8 @@ struct CheckRecord {
 struct HookRecord {
     name: &'static str,
     issue: &'static str,
+    /// Whether this run required it to work.
+    required: bool,
     outcome: &'static str,
     detail: String,
 }
@@ -139,6 +149,8 @@ fn latency_record(l: Latencies) -> LatencyRecord {
 struct Summary<'a> {
     verdict: &'static str,
     strict_xfail: bool,
+    /// The hook this run set out to reproduce, if it was not a full run.
+    reproducing: Option<&'a str>,
     started_unix: u64,
     elapsed_secs: f64,
     aborted: Option<&'a str>,
@@ -177,10 +189,12 @@ fn summary<'a>(
     params: &'a Params,
     env: &'a Environment,
     started: SystemTime,
-    strict_xfail: bool,
+    judged: Judged<'a>,
 ) -> Summary<'a> {
     let checks = Check::ALL
         .iter()
+        // A reproduction is not meant to exercise the required checks.
+        .filter(|&&c| judged.reproducing.is_none() || outcome.book.status(c) != Status::NotRun)
         .map(|&c| {
             let t = outcome.book.tally(c);
             CheckRecord {
@@ -203,7 +217,8 @@ fn summary<'a>(
         .map(|h| HookRecord {
             name: h.name,
             issue: h.issue,
-            outcome: h.outcome.label(),
+            required: outcome.book.required.contains(h.name),
+            outcome: outcome.book.label(h),
             detail: h.outcome.detail().to_string(),
         })
         .collect();
@@ -217,8 +232,9 @@ fn summary<'a>(
         }
     }
     Summary {
-        verdict: verdict(outcome, strict_xfail),
-        strict_xfail,
+        verdict: judged.verdict,
+        strict_xfail: judged.strict_xfail,
+        reproducing: judged.reproducing,
         started_unix: started
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
@@ -274,6 +290,12 @@ fn markdown(s: &Summary<'_>) -> String {
     if !e.operator_note.is_empty() {
         let _ = writeln!(m, "- note: {}", e.operator_note);
     }
+    if let Some(hook) = s.reproducing {
+        let _ = writeln!(
+            m,
+            "- reproducing only `{hook}`; the checks listed are the incidental ones"
+        );
+    }
     if let Some(why) = s.aborted {
         let _ = writeln!(m, "\n**Aborted:** {why}");
     }
@@ -299,8 +321,12 @@ fn markdown(s: &Summary<'_>) -> String {
     for h in &s.hooks {
         let _ = writeln!(
             m,
-            "| {} | {} | {} | {} |",
-            h.name, h.issue, h.outcome, h.detail
+            "| {}{} | {} | {} | {} |",
+            h.name,
+            if h.required { " (required)" } else { "" },
+            h.issue,
+            h.outcome,
+            h.detail
         );
     }
     m.push_str("\n## Measurements\n\n| latency | samples | p50 ms | p99 ms | max ms |\n|---|---|---|---|---|\n");
@@ -345,9 +371,9 @@ pub fn write(
     params: &Params,
     env: &Environment,
     started: SystemTime,
-    strict_xfail: bool,
+    judged: Judged<'_>,
 ) -> std::io::Result<String> {
-    let s = summary(outcome, params, env, started, strict_xfail);
+    let s = summary(outcome, params, env, started, judged);
     let json = serde_json::to_string_pretty(&s).map_err(std::io::Error::other)?;
     std::fs::write(dir.join("summary.json"), json)?;
     let md = markdown(&s);
@@ -370,7 +396,7 @@ pub fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::soak::checks::HookOutcome;
+    use crate::soak::{checks::HookOutcome, hooks};
 
     fn passing() -> Outcome {
         let mut o = Outcome::default();
@@ -396,9 +422,14 @@ mod tests {
         o.book
             .fail(Check::DownstreamStale, "observer after step: 1 stale");
         o.book
-            .hook("h", "#164", HookOutcome::Skipped("no API".to_string()));
+            .hook(hooks::READINESS, HookOutcome::Skipped("no API".to_string()));
         let env = environment(Path::new("pathvectord"), Some("abc123"), "shared host");
-        let md = write(&dir, &o, &Params::smoke(7), &env, SystemTime::now(), false).unwrap();
+        let judged = Judged {
+            verdict: verdict(&o, false),
+            strict_xfail: false,
+            reproducing: None,
+        };
+        let md = write(&dir, &o, &Params::smoke(7), &env, SystemTime::now(), judged).unwrap();
         assert!(md.starts_with("# Soak run: FAIL"), "{md}");
         assert!(md.contains("1 stale") && md.contains("SKIPPED") && md.contains("shared host"));
         let json: serde_json::Value =

@@ -110,13 +110,13 @@ impl Soak {
         let before = self.expected_now();
         let issued = Instant::now();
         if graceful {
+            self.expect_end(i, "source reset");
             self.peers[i].close_with_cease().await?;
         }
         self.take_down(i).await;
         let gone = self.settle("source session loss", before, issued).await;
         let before = self.expected_now();
-        self.bring_up(i, "source reset").await?;
-        let issued = Instant::now();
+        let issued = self.bring_up(i, "source reset").await?;
         let back = self.settle("source return", before, issued).await;
         self.judge_step(Check::SourceResetRecovery, "source reset", gone && back);
         Ok(())
@@ -134,8 +134,7 @@ impl Soak {
         self.controller_churn().await?;
         let before = self.expected_now();
         // Up in the model only after `bring_up`, so `before` is empty for it.
-        self.bring_up(i, "observer reset").await?;
-        let issued = Instant::now();
+        let issued = self.bring_up(i, "observer reset").await?;
         let ok = self.settle("observer return", before, issued).await;
         self.judge_step(Check::ObserverResetRecovery, "observer reset", ok);
         Ok(())
@@ -297,19 +296,18 @@ impl Soak {
     /// drop that session only, and take the peer back.
     pub(super) async fn header_error(&mut self) -> Res {
         let before = self.expected_now();
+        // Its loss is expected from here on.
+        self.expect_end(Role::FaultySource, "header error");
         let issued = Instant::now();
         self.peers[Role::FaultySource]
             .send(vec![wire::bad_marker()], SEND_LIMIT)
             .await?;
-        // Its loss is expected from here on.
-        self.up[Role::FaultySource.index()] = false;
         let ended = self.ends(Role::FaultySource).await;
         let notification = self.peers[Role::FaultySource].link().notification;
         self.take_down(Role::FaultySource).await;
         let gone = self.settle("header error", before, issued).await;
         let before = self.expected_now();
-        self.bring_up(Role::FaultySource, "header error").await?;
-        let issued = Instant::now();
+        let issued = self.bring_up(Role::FaultySource, "header error").await?;
         let back = self.settle("faulty source return", before, issued).await;
         let ok = ended && notification == Some((1, 1)) && gone && back;
         self.out.book.record(
@@ -375,6 +373,8 @@ impl Soak {
         let mut client = connect_management(self.endpoint())?;
         let resets_before = self.out.book.tally(Check::NoUnexpectedReset).failed;
         let received_before = self.peers[Role::ObserverExternal].link().bytes_rx;
+        self.judge_session(Role::SlowPeer, "before it stopped reading");
+        self.drop_obligations(Role::SlowPeer);
         self.peers[Role::SlowPeer].set_reading(false);
         self.stalled = true;
         let mut healthy = true;
@@ -384,10 +384,13 @@ impl Soak {
             let before = self.expected_now();
             let issued = Instant::now();
             self.burst_round(rounds).await?;
-            // A live network always has some BGP traffic arriving, and today
-            // the daemon only acts on an overflow while processing it (see the
-            // management-overflow hook).
-            self.bgp_tick().await?;
+            // WORKAROUND for the management-overflow hook: today the daemon
+            // acts on an overflow only while processing something else, and a
+            // live network always has BGP traffic arriving. It would mask a
+            // fix, so it stops once that hook is required.
+            if !self.requires(hooks::MANAGEMENT_OVERFLOW) {
+                self.bgp_tick().await?;
+            }
             healthy &= self
                 .settle("burst past a stopped reader", before, issued)
                 .await;
@@ -398,8 +401,14 @@ impl Soak {
         }
         let sent_per_peer = self.peers[Role::ObserverExternal].link().bytes_rx - received_before;
         let note = format!(
-            "slow peer: {} after {rounds} rounds; a healthy external peer received {} KiB meanwhile",
+            "slow peer: {} after {rounds} rounds ({}); a healthy external peer received {} KiB \
+             meanwhile",
             if cut { "cut off" } else { "NOT cut off" },
+            if self.requires(hooks::MANAGEMENT_OVERFLOW) {
+                "no workaround"
+            } else {
+                "with a no-op UPDATE per round"
+            },
             sent_per_peer / 1024
         );
         self.log.log(&note);
@@ -433,8 +442,7 @@ impl Soak {
             self.ends(Role::SlowPeer).await;
             self.take_down(Role::SlowPeer).await;
             let before = self.expected_now();
-            self.bring_up(Role::SlowPeer, "slow peer").await?;
-            let issued = Instant::now();
+            let issued = self.bring_up(Role::SlowPeer, "slow peer").await?;
             self.settle("slow peer return", before, issued).await
         } else {
             let before = self.expected_now();

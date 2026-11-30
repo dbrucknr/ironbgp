@@ -137,10 +137,18 @@ land in `--work-dir` (default `target/loadtest`).
 
 The first stage of [issue #236](https://github.com/dbrucknr/pathvector/issues/236),
 for gate **PR-6** in [`PRODUCTION_READINESS.md`](../PRODUCTION_READINESS.md).
-Two states are tracked separately: **harness implemented**, which this is, and
-**readiness evidence obtained**, which stays outstanding until an uninterrupted
-soak completes against the combined candidate with its results retained. The
-issue and the gate stay open until then. No MRT file is needed: the workload is synthetic
+
+**A passing smoke or bounded run is not readiness evidence.** The states are
+separate, and the issue and the gate stay open until the last two are done:
+
+| State | What it takes | Status |
+|---|---|---|
+| Harness implemented | seeded workload, tested assertions | yes |
+| Smoke and bounded runs pass | today's required checks, with known failures reported as expected | passes against today's `main`; says nothing about readiness |
+| Combined candidate verified | the open fixes merged, their hooks required, runs passing | outstanding |
+| [Release gate](#c-release-gate-the-uninterrupted-soak) | an uninterrupted soak of at least 24 hours, and a longer one, by hand on a dedicated machine | outstanding |
+
+No MRT file is needed: the workload is synthetic
 (documentation AS numbers and next hops, prefixes under `10.0.0.0/8`) and a
 seed fixes the sequence of operations, though not their timing.
 
@@ -250,7 +258,10 @@ Linux container:
 
 ```bash
 just soak                                   # smoke: a few minutes
-just soak --mode long --duration-secs 86400 --strict-xfail --seed 1
+just soak --mode long --duration-secs 3600  # bounded long run
+./target/release/soak --list-hooks          # what is not yet required
+./target/release/soak --require 164         # require the hooks waiting on an issue
+./target/release/soak --reproduce pathvector-loadtest/fixtures/batch-larger-than-update-channel.toml
 ./target/release/soak --help                # every option
 ```
 
@@ -270,7 +281,8 @@ supported envelope is PR-1's.
 it gets promoted to a required check. `SIGINT`/`SIGTERM` still write the
 evidence, marked aborted.
 
-No CI workflow runs the harness yet.
+No CI workflow runs the harness yet. A manual-only one is proposed, not active,
+in [`ci/`](ci/README.md).
 
 ### Evidence
 
@@ -328,12 +340,17 @@ None of these passes silently: each is reported as `XFAIL` (failed as expected),
 | `task-metrics` | #235 | `SKIPPED`: no task metric. Task loss is only inferred from sessions recovering, threads and descriptors | assert no task failure over the run |
 | `restart-detection-by-instance-id` | [#237](https://github.com/dbrucknr/pathvector/issues/237) | `SKIPPED`: no instance ID to read; the harness restarts the daemon and then runs the ordinary reconcile | detect the restart by instance ID, and start a pass again if it changes during one |
 | `restart-keeps-acknowledged-restriction` | #237 | `XFAIL`: an import set to reject, and acknowledged, is accepting again after the restart | require it to hold; add the failed-write and changed-file cases |
+| `empty-fib-table-advertises-nothing` | [#186](https://github.com/dbrucknr/pathvector/issues/186), semantics under investigation | `--reproduce` only (it needs its own daemon config): no observer receives any route, and the inventory lists nothing | decide what `fib_table` should mean first |
 | `secure-management-connection` | [#232](https://github.com/dbrucknr/pathvector/issues/232) | `SKIPPED`: loopback plaintext | add mutual TLS in `connect_management` and run once with it |
 | `rib-fib-divergence` | [#240](https://github.com/dbrucknr/pathvector/issues/240), Linux | `SKIPPED`: no kernel table is read | in a network namespace with `CAP_NET_ADMIN`, compare the kernel table with the expected set |
 | `local-pref-toward-internal-peers` | [#231](https://github.com/dbrucknr/pathvector/issues/231) | `XFAIL`: no `LOCAL_PREF` unless one was set (RFC 4271 §5.1.5; recorded in `RFC_AUDIT.md`) | require it |
 | `batch-larger-than-update-channel` | [#281](https://github.com/dbrucknr/pathvector/issues/281) | `XFAIL`: one originate batch of 1000 routes with distinct attributes is not delivered to peers that are reading normally | require delivery |
 | `table-dump-larger-than-update-channel` | #281 | `XFAIL`: with 1000 distinct attribute sets in the table, 3 of 3 dumps to a connecting peer failed | require delivery |
 | `overflow-from-management-changes-acted-on` | no issue yet | `XFAIL`: see below | require an exact table or a reset |
+
+The **fixtures** in [`fixtures/`](fixtures/README.md) preserve each failing
+workload (parameters, seed, topology, config, expected, observed, issue and
+platform) so that it can be re-run alone with `--reproduce`.
 
 **Overflow not acted on.** An outbound-channel overflow caused by gRPC
 originations or withdrawals does not reset the peer until unrelated BGP traffic
@@ -354,23 +371,58 @@ nothing is selected or advertised. The first item of
 [#186](https://github.com/dbrucknr/pathvector/issues/186) records the
 mechanism. The harness therefore leaves `fib_table` at its default.
 
-### (c) Final integrated soak of a release candidate
+### Promoting an expected failure
 
-**Not run.** It needs the combined candidate (#164, #232, #235 and #237 merged).
+Hooks live in one table, [`src/soak/hooks.rs`](src/soak/hooks.rs). A required
+hook passes only if the behaviour works; `XFAIL` and `SKIPPED` then fail the
+run. When the fix for an issue is in the daemon under test:
 
-Procedure:
+1. Run its fixture: `soak --reproduce fixtures/<hook>.toml --daemon-bin <daemon>`.
+   Exit 3, `NO LONGER FAILS`, is the signal.
+2. Run the full workload with it required: `soak --require <issue>`. This is
+   what the combined candidate is tested with; no code changes.
+3. After the fix is merged, set that hook's `required` flag to `true` in the
+   table, in the same change that removes any workaround below. The fixture
+   stays: it is now a regression test that must print `PASS`.
+4. Rows (b) marks `SKIPPED` have nothing to assert yet. Write the assertion
+   first; requiring one today fails by design.
 
-1. Promote the hooks in (b) as each behaviour lands.
-2. On the candidate commit, with a clean tree, build `--release --locked`.
-3. Use a dedicated, otherwise idle Linux host, unprivileged, with no builds or
+**Workarounds that would mask a fix.** Each keeps today's required checks
+meaningful and must go when its issue is fixed:
+
+| Workaround | Would mask | When fixed |
+|---|---|---|
+| A source sends a no-op UPDATE in every slow-peer round, and one before observers are renewed after a probe | `overflow-from-management-changes-acted-on` | dropped automatically once that hook is required; then delete `bgp_tick` from those two places |
+| The main workload uses few distinct attribute sets, and `burst_routes` is capped at 200 | #281 | remove the cap in `params.rs`, and give originated routes distinct attributes |
+| `LOCAL_PREF` missing toward internal peers is tolerated per route, and judged once by the hook | #231 | replace `LocalPrefRule::KnownGap` in `workload.rs` with a required value |
+| `fib_table` is left at its default | `fib_table` semantics (#186) | add a run with a non-default table once its meaning is decided |
+| `connect_retry_time = 2` and reconnects that retry | #108 (120 s default, and connections accepted while Idle) | add a run with default timers |
+| The harness restarts the daemon itself before the controller replays | #237 instance ID | make the controller detect the restart |
+
+If #281 is fixed by bounding the queue differently, the slow-peer check (which
+expects the stalled session to be ended) may need revising with it. If
+[#280](https://github.com/dbrucknr/pathvector/issues/280) changes the next hop
+sent to external peers, change `workload::expected`.
+
+### (c) Release gate: the uninterrupted soak
+
+**Not run.** This is its own gate: smoke runs, bounded runs and the CI workflow
+do not satisfy it. It is run **by hand on a dedicated machine** (a GitHub-hosted
+job ends after [6 hours](https://docs.github.com/en/actions/reference/limits)).
+
+First, the combined candidate: #164, #232, #235 and #237 and the overflow fix
+merged, their hooks required (above), mutual TLS (#232) in one run, and the
+RIB/FIB comparison (#240) in a network namespace.
+
+Then the soak:
+
+1. On the candidate commit, with a clean tree, build `--release --locked`.
+2. Use a dedicated, otherwise idle Linux host, unprivileged, with no builds or
    other heavy load. A figure measured otherwise is labelled and is not used as
    a baseline.
-4. Run `smoke` with three different seeds, then
-   `--mode long --duration-secs 86400 --strict-xfail`, then the longer
-   pre-release run (72 hours proposed; not yet decided).
-5. Repeat one run with mutual TLS (#232), and the RIB/FIB comparison (#240) in
-   a network namespace.
-6. Keep every evidence directory with the release.
+3. Run `smoke` with three different seeds.
+4. Run `--mode long --duration-secs 86400 --strict-xfail`.
+5. Run a longer pre-release soak (its length is not yet decided).
 
 Pass criteria, all of them:
 
@@ -389,11 +441,6 @@ Pass criteria, all of them:
   time, RSS growth at most 128 MiB and peak at most 2 GiB at the `long` sizes,
   descriptor and thread growth at most 4;
 - no panic in any daemon log, and every `ERROR` line explained.
-
-A GitHub-hosted runner ends a job after
-[6 hours](https://docs.github.com/en/actions/reference/limits) (5 days on a
-self-hosted one), so the 24-hour and longer runs need a self-hosted runner or a
-manual run on a dedicated host. Which, is not yet decided.
 
 ### Not covered
 

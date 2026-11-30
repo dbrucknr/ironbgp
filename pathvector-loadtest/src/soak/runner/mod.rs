@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write as _,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -24,6 +24,7 @@ use super::{
         Controller, ManagementEndpoint, OriginSpec, Plan, Reconciled, Routes, connect_management,
     },
     converge::{Deferred, Limits, MRAI, Timings, Watch, converge, drain},
+    hooks::{self, Requirements},
     link::{Fault, ManagementLink},
     params::Params,
     procstat::{self, Sample, Sampler},
@@ -31,7 +32,7 @@ use super::{
     rtr::{MockRtr, Vrp},
     speaker::{ConnectError, Spec},
     table::{Diff, ExpectedTable},
-    topology::{Peers, Ports, Role, daemon_toml, peer_addresses},
+    topology::{Peers, Ports, Role, daemon_config_template, fill_config, peer_addresses},
     wire::{self, Announce, Defect, Prefix},
     workload::{
         DAEMON_AS, OTHER_ORIGIN_AS, ObserverKind, POOL_CAPACITY, Pool, Source, World, burst_spec,
@@ -40,21 +41,8 @@ use super::{
 };
 use crate::daemon::{Daemon, LogSummary, http_get, wait_ready_on};
 
-/// How long a peer the daemon should have given up on is given to come back
-/// in the #164 hooks: several retry intervals.
-const HOOK_RECOVERY_WINDOW: Duration = Duration::from_secs(15);
 const SEND_LIMIT: Duration = Duration::from_secs(30);
 const RPC_LIMIT: Duration = Duration::from_secs(30);
-/// Routes in the batch that needs more UPDATE messages than a session's
-/// channel holds (256).
-const DISTINCT_BATCH: usize = 1000;
-/// Burst rounds in the management-only overflow probe.
-const PROBE_ROUNDS: u32 = 40;
-/// Connections tried in the table-dump probe.
-const DUMP_ATTEMPTS: usize = 3;
-/// How long a probe waits for a table before calling it diverged.
-const PROBE_WINDOW: Duration = Duration::from_secs(5);
-
 fn next_hop_of(spec: Spec) -> Ipv4Addr {
     source_next_hop(spec.addr.octets()[3])
 }
@@ -125,6 +113,10 @@ struct Soak {
     dir: PathBuf,
     daemon_bin: PathBuf,
     rust_log: String,
+    /// The daemon configuration, ports still to be filled in.
+    config: String,
+    /// The one hook to reproduce, instead of the full workload.
+    only: Option<&'static str>,
     ports: Ports,
     log: EventLog,
     rtr: MockRtr,
@@ -187,6 +179,10 @@ impl Soak {
         self.peers[i].spec.name
     }
 
+    fn requires(&self, hook: &str) -> bool {
+        self.out.book.required.contains(hook)
+    }
+
     fn churn_count(&self, nominal: usize) -> usize {
         (nominal * self.params.churn_percent / 100).max(1)
     }
@@ -223,8 +219,7 @@ impl Soak {
         self.out.steps += 1;
         let after = self.expected_now();
         let observers: Vec<(usize, Role)> = self.judged_observers().collect();
-        let ids: BTreeSet<usize> = observers.iter().map(|&(_, i)| i.index()).collect();
-        self.deferred.retain_observers(&ids);
+        self.drop_unjudged_obligations(&observers);
         let watches = watches(&self.peers, &observers, &before, &after);
         let deadline = self.params.converge_deadline();
         let converged = converge(
@@ -273,25 +268,10 @@ impl Soak {
                 Err(format!("daemon gone at {step}"))
             },
         );
-        let bound = self.params.silence_bound();
         for i in Role::ALL {
             let name = self.name(i);
-            let link = self.peers[i].link();
             if self.up[i.index()] && !(i == Role::SlowPeer && self.stalled) {
-                if self.peers[i].is_up() {
-                    self.out.book.pass(Check::NoUnexpectedReset);
-                    self.out
-                        .book
-                        .judge_silence(name, link.longest_silence(), bound);
-                } else {
-                    let why = link.ended.unwrap_or_else(|| "closed".to_string());
-                    self.log.log(&format!("{name} lost at {step}: {why}"));
-                    self.out
-                        .book
-                        .fail(Check::NoUnexpectedReset, format!("{name} at {step}: {why}"));
-                    self.up[i.index()] = false;
-                    self.world.sources.remove(name);
-                }
+                self.judge_session(i, step);
             }
             let errors = self.peers[i].decode_errors();
             self.out.book.record(
@@ -328,8 +308,7 @@ impl Soak {
     /// starts from exact tables.
     async fn drain_deferred(&mut self) {
         let observers: Vec<(usize, Role)> = self.judged_observers().collect();
-        let ids: BTreeSet<usize> = observers.iter().map(|&(_, i)| i.index()).collect();
-        self.deferred.retain_observers(&ids);
+        self.drop_unjudged_obligations(&observers);
         self.log.log(&format!(
             "waiting for {} held-back advertisements",
             self.deferred.len()
@@ -350,14 +329,73 @@ impl Soak {
 
     // ── Peers ────────────────────────────────────────────────────────────────
 
-    /// Connects peer `i`; a source then announces what it holds.
-    async fn bring_up(&mut self, i: Role, step: &'static str) -> Res {
+    /// Judges what a session that is meant to be up has done since the last
+    /// look: whether it ended, and the longest it was left waiting. Everything
+    /// that closes or stops reading a session must call this first, or the
+    /// harness's own action would erase the evidence.
+    fn judge_session(&mut self, i: Role, step: &str) {
+        let name = self.name(i);
+        let silence = self.peers[i].take_silence();
+        let bound = self.params.silence_bound();
+        self.out.book.judge_silence(name, silence, bound);
+        if self.peers[i].is_up() {
+            self.out.book.pass(Check::NoUnexpectedReset);
+        } else {
+            let why = self.peers[i]
+                .link()
+                .ended
+                .unwrap_or_else(|| "closed".to_string());
+            self.log.log(&format!("{name} lost at {step}: {why}"));
+            self.out
+                .book
+                .fail(Check::NoUnexpectedReset, format!("{name} at {step}: {why}"));
+            self.up[i.index()] = false;
+            self.world.sources.remove(name);
+        }
+    }
+
+    /// The harness is about to end this session, or to expect its end: judges
+    /// it up to now.
+    fn expect_end(&mut self, i: Role, step: &str) {
+        if self.up[i.index()] {
+            self.judge_session(i, step);
+            self.up[i.index()] = false;
+        }
+    }
+
+    /// Ends the advertisements owed to an observer that is going away or
+    /// stopping; whatever was already overdue fails.
+    fn drop_obligations(&mut self, i: Role) {
+        self.deferred.drop_observer(
+            i.index(),
+            &self.peers[i],
+            &mut self.out.book,
+            &mut self.out.timings,
+        );
+    }
+
+    fn drop_unjudged_obligations(&mut self, judged: &[(usize, Role)]) {
+        for i in Role::OBSERVERS {
+            if !judged.iter().any(|&(_, j)| j == i) {
+                self.drop_obligations(i);
+            }
+        }
+    }
+
+    /// Connects peer `i`; a source then announces what it holds. Returns when
+    /// the session came up: latencies count from there, so that time spent
+    /// sending is part of them.
+    async fn bring_up(&mut self, i: Role, step: &'static str) -> Res<Instant> {
         let dst = self.bgp_addr();
         let deadline = self.params.converge_deadline();
         let took = self.peers[i]
             .connect_within(dst, deadline)
             .await
             .map_err(|e| format!("{} could not reconnect at {step}: {e}", self.name(i)))?;
+        let established = Instant::now();
+        // Anything left over belongs to a session already judged or not
+        // meant to be healthy.
+        let _ = self.peers[i].take_silence();
         self.out.timings.reconnect.push((step, took));
         self.up[i.index()] = true;
         if Role::SOURCES.contains(&i) {
@@ -368,7 +406,7 @@ impl Soak {
             let spec = self.peers[i].spec;
             self.world.sources.insert(spec.name, Source { routes });
         }
-        Ok(())
+        Ok(established)
     }
 
     /// Reconnects whatever was lost unexpectedly (already recorded as a
@@ -377,8 +415,7 @@ impl Soak {
         for i in Role::LONG_LIVED {
             if !self.up[i.index()] {
                 let before = self.expected_now();
-                self.bring_up(i, "repair").await?;
-                let issued = Instant::now();
+                let issued = self.bring_up(i, "repair").await?;
                 self.settle("repair", before, issued).await;
             }
         }
@@ -386,8 +423,9 @@ impl Soak {
     }
 
     async fn take_down(&mut self, i: Role) {
+        self.expect_end(i, "before the harness closed it");
+        self.drop_obligations(i);
         self.peers[i].close().await;
-        self.up[i.index()] = false;
         self.world.sources.remove(self.name(i));
     }
 
@@ -410,7 +448,7 @@ impl Soak {
         let log_name = format!("pathvectord-{}.log", self.daemon_starts);
         let daemon = Daemon::spawn_with_config(
             &self.daemon_bin,
-            &daemon_toml(self.ports, self.rtr.addr.port()),
+            &fill_config(&self.config, self.ports, self.rtr.addr.port()),
             &self.dir,
             &log_name,
             &self.rust_log,
@@ -441,7 +479,12 @@ impl Soak {
     }
 
     async fn stop_daemon(&mut self) {
-        if let Some(daemon) = self.daemon.take() {
+        if let Some(mut daemon) = self.daemon.take() {
+            if !daemon.is_running() {
+                self.out
+                    .book
+                    .fail(Check::DaemonAlive, "daemon gone before it was stopped");
+            }
             self.out.daemon_logs.push((
                 format!("pathvectord-{}.log", self.daemon_starts),
                 daemon.log_summary(),
@@ -472,19 +515,21 @@ impl Soak {
         let held_back = self.world.sources.remove(name);
         self.settle("import restriction", before, issued).await;
 
-        self.stop_daemon().await;
         for i in Role::LONG_LIVED {
             self.take_down(i).await;
         }
+        self.stop_daemon().await;
         self.given = Some(Routes::new());
         let endpoint = self.endpoint();
         self.controller.connect_to(endpoint)?;
         self.start_daemon().await?;
         let before = self.expected_now();
+        let mut first = None;
         for i in Role::LONG_LIVED {
-            self.bring_up(i, "daemon restart").await?;
+            let established = self.bring_up(i, "daemon restart").await?;
+            first.get_or_insert(established);
         }
-        let issued = Instant::now();
+        let issued = first.unwrap_or_else(Instant::now);
         let kept = self.restriction_survived(restricted).await;
         if kept {
             self.world.sources.remove(name);
@@ -504,11 +549,9 @@ impl Soak {
             "daemon restart",
             learned && replayed,
         );
-        self.out.book.hook(
-            "restart-keeps-acknowledged-restriction",
-            "#237",
-            restriction_outcome(kept, name),
-        );
+        self.out
+            .book
+            .hook(hooks::RESTRICTION, restriction_outcome(kept, name));
         if kept {
             // Lift it, so that the run ends as it began.
             let before = self.expected_now();
@@ -521,29 +564,46 @@ impl Soak {
         Ok(())
     }
 
-    /// Whether, for a while after `source` has returned, no observer is sent
-    /// anything it announces.
-    async fn restriction_survived(&self, source: Role) -> bool {
+    /// Whether no observer is ever sent anything `source` announces, judged
+    /// only once everything else has reached them, so that silence is not just
+    /// the daemon being slow.
+    async fn restriction_survived(&mut self, source: Role) -> bool {
         let announced: Vec<Prefix> = self
             .holdings
             .get(&source)
             .map(|h| h.keys().copied().collect())
             .unwrap_or_default();
+        let name = self.name(source);
+        let own = self.world.sources.remove(name);
+        let others = self.expected_now();
+        if let Some(own) = own {
+            self.world.sources.insert(name, own);
+        }
         let started = Instant::now();
-        while started.elapsed() < PROBE_WINDOW {
-            for observer in Role::OBSERVERS {
-                let sent = self.peers[observer].table(|t| {
+        loop {
+            let sent = Role::OBSERVERS.into_iter().any(|o| {
+                self.peers[o].table(|t| {
                     announced
                         .iter()
                         .any(|&p| t.announced_before(p, Instant::now()).is_some())
-                });
-                if sent {
-                    return false;
-                }
+                })
+            });
+            let rest_arrived = Role::OBSERVERS
+                .into_iter()
+                .enumerate()
+                .all(|(slot, o)| self.peers[o].table(|t| t.diff(&others[slot]).missing.is_empty()));
+            if sent {
+                return false;
+            }
+            if rest_arrived && started.elapsed() >= self.params.probe_window() {
+                return true;
+            }
+            // Cannot be shown to have been kept.
+            if started.elapsed() >= self.params.converge_deadline() {
+                return false;
             }
             sleep(Duration::from_millis(50)).await;
         }
-        true
     }
 
     // ── Workload ─────────────────────────────────────────────────────────────
@@ -558,7 +618,9 @@ impl Soak {
         Ok(())
     }
 
-    async fn setup(&mut self) -> Res {
+    /// Starts the daemon and brings up every long-lived peer with what it
+    /// announces. Nothing is originated yet.
+    async fn prepare(&mut self) -> Res<Instant> {
         self.start_daemon().await?;
         let canaries = [prefix(Pool::Canary, 0), prefix(Pool::Canary, 1)];
         for i in Role::OBSERVERS {
@@ -605,11 +667,20 @@ impl Soak {
         }
 
         self.given = Some(Routes::new());
-        let before = self.expected_now();
+        let mut first = None;
         for i in Role::LONG_LIVED {
-            self.bring_up(i, "initial").await?;
+            let established = self.bring_up(i, "initial").await?;
+            first.get_or_insert(established);
         }
-        let issued = Instant::now();
+        Ok(first.unwrap_or_else(Instant::now))
+    }
+
+    /// [`prepare`](Self::prepare), then originates and waits for every
+    /// observer to hold everything.
+    async fn setup(&mut self) -> Res {
+        let issued = self.prepare().await?;
+        // What an observer had before is nothing, as it was not yet up.
+        let before = vec![ExpectedTable::new(); Role::OBSERVERS.len()];
         self.given = None;
         self.controller.reconcile().await?;
         if !self.settle("initial convergence", before, issued).await {
@@ -665,6 +736,9 @@ impl Soak {
     }
 
     async fn workload(&mut self) -> Res {
+        if let Some(hook) = self.only {
+            return self.reproduce(hook).await;
+        }
         self.setup().await?;
         let started = Instant::now();
         let duration = Duration::from_secs(self.params.duration_secs);
@@ -689,6 +763,8 @@ impl Soak {
         self.hooks().await?;
         self.log.log("daemon restart and controller replay");
         self.daemon_restart().await?;
+        // Nothing may be left owed and unjudged when the run ends.
+        self.drain_deferred().await;
         Ok(())
     }
 }
@@ -731,22 +807,39 @@ async fn interrupted() -> String {
     }
 }
 
+/// One recorded failure to reproduce instead of the full workload.
+#[derive(Debug, Clone)]
+pub struct Only {
+    pub hook: &'static str,
+    /// The daemon configuration it was recorded with.
+    pub daemon_config: String,
+}
+
+/// How to run, apart from what the workload is.
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub daemon_bin: PathBuf,
+    /// Where the evidence goes.
+    pub dir: PathBuf,
+    /// `RUST_LOG` for the daemon.
+    pub rust_log: String,
+    pub allow_kernel_routes: bool,
+    /// Hooks that must work.
+    pub required: Requirements,
+    pub only: Option<Only>,
+}
+
 /// Runs the workload. Never panics on a daemon failure: whatever stopped the
 /// run is in [`Outcome::aborted`], and checks it did not reach are not run.
 ///
 /// # Errors
 ///
 /// Only if the harness cannot set itself up (parameters, ports, files).
-pub async fn run(
-    params: Params,
-    daemon_bin: &Path,
-    dir: &Path,
-    rust_log: &str,
-    allow_kernel_routes: bool,
-) -> Res<Outcome> {
+pub async fn run(params: Params, options: Options) -> Res<Outcome> {
     params.validate()?;
+    let dir = &options.dir;
     if std::fs::read_to_string("/proc/self/status").is_ok_and(|s| kernel_routes_writable(&s))
-        && !allow_kernel_routes
+        && !options.allow_kernel_routes
     {
         return Err(
             "this process has CAP_NET_ADMIN, so the daemon would install the synthetic routes in \
@@ -775,9 +868,13 @@ pub async fn run(
     let mut soak = Soak {
         rng: Rng::new(params.seed),
         params,
-        dir: dir.to_path_buf(),
-        daemon_bin: daemon_bin.to_path_buf(),
-        rust_log: rust_log.to_string(),
+        dir: dir.clone(),
+        daemon_bin: options.daemon_bin,
+        rust_log: options.rust_log,
+        only: options.only.as_ref().map(|o| o.hook),
+        config: options
+            .only
+            .map_or_else(daemon_config_template, |o| o.daemon_config),
         ports,
         log,
         rtr,
@@ -795,6 +892,7 @@ pub async fn run(
         world: World::default(),
         out: Outcome::default(),
     };
+    soak.out.book.required = options.required;
     soak.log.log(&format!(
         "{} run, seed {}",
         soak.params.mode, soak.params.seed

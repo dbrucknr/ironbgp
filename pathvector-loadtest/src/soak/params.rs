@@ -2,12 +2,13 @@
 
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::workload::POOL_CAPACITY;
 
 /// Everything that determines the workload. Saved with the evidence.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Params {
     pub mode: String,
     pub seed: u64,
@@ -33,6 +34,16 @@ pub struct Params {
     pub max_fd_growth: u64,
     pub max_thread_growth: u64,
     pub rpc_batch: usize,
+    /// Burst rounds in the management-only overflow probe.
+    pub probe_rounds: u32,
+    /// How long a probe waits for a table before calling it diverged.
+    pub probe_window_ms: u64,
+    /// Routes with distinct attributes in the batch and table-dump probes.
+    pub distinct_batch: usize,
+    /// Connections tried in the table-dump probe.
+    pub dump_attempts: usize,
+    /// How long a peer the daemon should have given up on has to come back.
+    pub hook_recovery_secs: u64,
 }
 
 impl Params {
@@ -60,6 +71,12 @@ impl Params {
             max_fd_growth: 4,
             max_thread_growth: 4,
             rpc_batch: 500,
+            probe_rounds: 40,
+            probe_window_ms: 5_000,
+            // More than the 256 UPDATEs a session's channel holds.
+            distinct_batch: 1000,
+            dump_attempts: 3,
+            hook_recovery_secs: 15,
         }
     }
 
@@ -92,6 +109,14 @@ impl Params {
         Duration::from_millis(self.silence_bound_ms)
     }
 
+    pub(super) fn probe_window(&self) -> Duration {
+        Duration::from_millis(self.probe_window_ms)
+    }
+
+    pub(super) fn hook_recovery(&self) -> Duration {
+        Duration::from_secs(self.hook_recovery_secs)
+    }
+
     /// Rejects values the workload cannot be built from.
     ///
     /// # Errors
@@ -114,6 +139,11 @@ impl Params {
         // the distinct-batch hook isolates.
         if self.burst_routes > 200 {
             return Err("burst_routes must be at most 200".to_string());
+        }
+        if !(100..POOL_CAPACITY).contains(&self.distinct_batch)
+            || !self.distinct_batch.is_multiple_of(100)
+        {
+            return Err("distinct_batch must be a multiple of 100 below the pool size".into());
         }
         if self.burst_large_communities > 300 {
             return Err("burst_large_communities must be at most 300".to_string());

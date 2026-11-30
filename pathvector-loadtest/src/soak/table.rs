@@ -148,11 +148,20 @@ pub struct ObservedTable {
     /// last), kept across withdrawals: what a
     /// `MinRouteAdvertisementIntervalTimer` counts from.
     announced_at: HashMap<Prefix, [Option<Instant>; 2]>,
+    /// Advertisements someone is waiting for, stamped as they arrive, so that
+    /// a verdict never depends on when it is looked at.
+    owed: HashMap<Prefix, Owed>,
     /// Prefixes this peer must never be sent, not even briefly.
     forbidden: BTreeSet<Prefix>,
     forbidden_seen: BTreeSet<Prefix>,
     /// Every prefix ever received, to prove an export-reject peer got none.
     announced_total: u64,
+}
+
+#[derive(Debug)]
+struct Owed {
+    want: Expected,
+    arrived: Option<Instant>,
 }
 
 /// How a table differs from what it should be.
@@ -220,6 +229,12 @@ impl ObservedTable {
             }
         }
         for p in &update.nlri {
+            if let Some(owed) = self.owed.get_mut(p)
+                && owed.arrived.is_none()
+                && owed.want.mismatch(&update.attrs).is_none()
+            {
+                owed.arrived = Some(at);
+            }
             self.announced_total += 1;
             let times = self.announced_at.entry(*p).or_default();
             *times = [times[1], Some(at)];
@@ -248,6 +263,35 @@ impl ObservedTable {
         for (p, _) in std::mem::take(&mut self.routes) {
             self.removed_at.insert(p, at);
         }
+    }
+
+    /// Starts watching for `prefix` to be advertised as `want`. What is
+    /// already held counts from when it was received.
+    pub fn owe(&mut self, prefix: Prefix, want: &Expected) {
+        let arrived = self
+            .routes
+            .get(&prefix)
+            .filter(|held| want.mismatch(&held.attrs).is_none())
+            .map(|held| held.since);
+        self.owed.insert(
+            prefix,
+            Owed {
+                want: want.clone(),
+                arrived,
+            },
+        );
+    }
+
+    /// When the advertisement owed for `prefix` first arrived, even if it has
+    /// been replaced or the session lost since.
+    #[must_use]
+    pub fn arrived(&self, prefix: Prefix) -> Option<Instant> {
+        self.owed.get(&prefix).and_then(|o| o.arrived)
+    }
+
+    /// Stops watching for `prefix`.
+    pub fn settle_debt(&mut self, prefix: Prefix) {
+        self.owed.remove(&prefix);
     }
 
     /// When `prefix` was last announced on this session before `time`.
@@ -505,6 +549,24 @@ pub(crate) mod tests {
         assert_eq!(t.announced_before(p(1), issued), Some(t0));
         t.clear(issued);
         assert_eq!(t.announced_before(p(1), issued), None);
+    }
+
+    #[test]
+    fn an_owed_arrival_keeps_its_time_whatever_happens_after() {
+        let t0 = Instant::now();
+        let mut t = ObservedTable::default();
+        t.owe(p(1), &want());
+        assert_eq!(t.arrived(p(1)), None);
+        let at = t0 + Duration::from_secs(3);
+        t.apply(&announce(good(), &[p(1)]), at);
+        t.apply(&announce(good(), &[p(1)]), at + Duration::from_secs(9));
+        let mut other = good();
+        other.origin = Some(2);
+        t.apply(&announce(other, &[p(1)]), at + Duration::from_secs(10));
+        t.clear(at + Duration::from_secs(11));
+        assert_eq!(t.arrived(p(1)), Some(at));
+        t.settle_debt(p(1));
+        assert_eq!(t.arrived(p(1)), None);
     }
 
     #[test]

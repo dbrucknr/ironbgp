@@ -10,6 +10,7 @@ impl Soak {
     /// A rejected OPEN, then a correct one from the same peer.
     pub(super) async fn hook_rejected_open(&mut self) -> HookOutcome {
         let dst = self.bgp_addr();
+        let window = self.params.hook_recovery();
         let peer = &mut self.peers[Role::RejectedOpen];
         let wrong = peer
             .connect_as(dst, peer.spec.asn + 100, Duration::from_secs(10))
@@ -26,17 +27,18 @@ impl Soak {
             ));
         }
         sleep(Duration::from_secs(1)).await;
-        let back = peer.connect_within(dst, HOOK_RECOVERY_WINDOW).await;
+        let back = peer.connect_within(dst, window).await;
         peer.close().await;
-        recovery_outcome(back)
+        recovery_outcome(back, window)
     }
 
     /// An FSM error in Established, then a fresh connection from the same peer.
     pub(super) async fn hook_fsm_error(&mut self) -> HookOutcome {
         let dst = self.bgp_addr();
+        let window = self.params.hook_recovery();
         let spec = self.peers[Role::FsmError].spec;
         if let Err(e) = self.peers[Role::FsmError]
-            .connect_within(dst, HOOK_RECOVERY_WINDOW)
+            .connect_within(dst, self.params.hook_recovery())
             .await
         {
             return HookOutcome::Fail(format!("could not establish at all: {e}"));
@@ -59,10 +61,10 @@ impl Soak {
         self.peers[Role::FsmError].close().await;
         sleep(Duration::from_secs(1)).await;
         let back = self.peers[Role::FsmError]
-            .connect_within(dst, HOOK_RECOVERY_WINDOW)
+            .connect_within(dst, self.params.hook_recovery())
             .await;
         self.peers[Role::FsmError].close().await;
-        recovery_outcome(back)
+        recovery_outcome(back, window)
     }
 
     // ── Probes: outbound-queue overflow (#281 and what it does not cover) ─────
@@ -107,16 +109,25 @@ impl Soak {
     /// Gives every observer a fresh session and table after a probe.
     pub(super) async fn renew_observers(&mut self, step: &str) -> Res {
         // Lets the daemon issue any reset it still owes before reconnecting.
-        self.bgp_tick().await?;
+        // Not once that is required to happen by itself.
+        if !self.requires(hooks::MANAGEMENT_OVERFLOW) {
+            self.bgp_tick().await?;
+        }
         sleep(Duration::from_secs(1)).await;
+        // A probe may have cost them their sessions: that is its outcome, not
+        // an unexpected reset.
         for i in Role::OBSERVERS {
+            self.up[i.index()] = false;
             self.take_down(i).await;
         }
-        for i in Role::OBSERVERS {
-            self.bring_up(i, "after a probe").await?;
-        }
         let before = self.expected_now();
-        self.settle(step, before, Instant::now()).await;
+        let mut first = None;
+        for i in Role::OBSERVERS {
+            let established = self.bring_up(i, "after a probe").await?;
+            first.get_or_insert(established);
+        }
+        self.settle(step, before, first.unwrap_or_else(Instant::now))
+            .await;
         Ok(())
     }
 
@@ -128,9 +139,11 @@ impl Soak {
         // holds advertisements back. Wait until it can hold none, so that the
         // outcome does not depend on where that tick falls.
         sleep(MRAI + MRAI / 2 + Duration::from_secs(1)).await;
+        self.judge_session(Role::SlowPeer, "before it stopped reading");
+        self.drop_obligations(Role::SlowPeer);
         self.peers[Role::SlowPeer].set_reading(false);
         self.stalled = true;
-        for round in 0..PROBE_ROUNDS {
+        for round in 0..self.params.probe_rounds {
             self.burst_round(round).await?;
             if let Err(off) = self
                 .observers_match(
@@ -149,7 +162,10 @@ impl Soak {
         self.controller.reconcile().await?;
         self.peers[Role::SlowPeer].set_reading(true);
         self.stalled = false;
-        let outcome = match self.observers_match(&[Role::SlowPeer], PROBE_WINDOW).await {
+        let outcome = match self
+            .observers_match(&[Role::SlowPeer], self.params.probe_window())
+            .await
+        {
             Ok(()) => {
                 HookOutcome::Xpass("the stopped reader ended up with an exact table".to_string())
             }
@@ -163,7 +179,7 @@ impl Soak {
                 let what = self.describe(&off);
                 self.bgp_tick().await?;
                 let reset = self.ends(Role::SlowPeer).await;
-                management_overflow_outcome(&what, held, reset)
+                management_overflow_outcome(&what, held, reset, self.params.probe_window())
             }
         };
         self.renew_observers("after the management overflow probe")
@@ -189,8 +205,9 @@ impl Soak {
     /// session's channel holds, to peers that are all reading.
     pub(super) async fn hook_distinct_batch(&mut self) -> Res<HookOutcome> {
         let batch = self.controller.batch;
-        self.controller.batch = DISTINCT_BATCH;
-        self.add_distinct_routes(0..DISTINCT_BATCH);
+        let count = self.params.distinct_batch;
+        self.controller.batch = count;
+        self.add_distinct_routes(0..count);
         self.controller.reconcile().await?;
         self.controller.batch = batch;
         let outcome = match self
@@ -200,17 +217,17 @@ impl Soak {
                     Role::ObserverInternal,
                     Role::SlowPeer,
                 ],
-                PROBE_WINDOW,
+                self.params.probe_window(),
             )
             .await
         {
             Ok(()) => HookOutcome::Xpass(format!(
-                "every observer received {DISTINCT_BATCH} distinct routes from one batch"
+                "every observer received {count} distinct routes from one batch"
             )),
             Err(off) => undelivered_outcome(
                 &off.2,
                 format!(
-                    "one batch of {DISTINCT_BATCH} routes with distinct attributes, to reading \
+                    "one batch of {count} routes with distinct attributes, to reading \
                      peers: {}",
                     self.describe(&off)
                 ),
@@ -226,7 +243,8 @@ impl Soak {
     /// The same number of distinct routes already in the table when a peer
     /// connects. They are added in small batches, so only the dump is large.
     pub(super) async fn hook_distinct_dump(&mut self) -> Res<HookOutcome> {
-        for start in (0..DISTINCT_BATCH).step_by(100) {
+        let count = self.params.distinct_batch;
+        for start in (0..count).step_by(100) {
             self.add_distinct_routes(start..start + 100);
             self.controller.reconcile().await?;
             if let Err(off) = self
@@ -247,12 +265,15 @@ impl Soak {
             }
         }
         let mut failed = Vec::new();
-        for _ in 0..DUMP_ATTEMPTS {
+        let attempts = self.params.dump_attempts;
+        for _ in 0..attempts {
+            // Losing this session is what the probe counts.
+            self.up[Role::ObserverExternal.index()] = false;
             self.take_down(Role::ObserverExternal).await;
             self.bring_up(Role::ObserverExternal, "distinct dump")
                 .await?;
             if let Err(off) = self
-                .observers_match(&[Role::ObserverExternal], PROBE_WINDOW)
+                .observers_match(&[Role::ObserverExternal], self.params.probe_window())
                 .await
             {
                 failed.push(off);
@@ -260,7 +281,7 @@ impl Soak {
         }
         let outcome = match failed.first() {
             None => HookOutcome::Xpass(format!(
-                "{DUMP_ATTEMPTS} connections each received {DISTINCT_BATCH} distinct routes"
+                "{attempts} connections each received {count} distinct routes"
             )),
             Some(first) => {
                 // The one that least resembles the expected failure decides.
@@ -268,7 +289,7 @@ impl Soak {
                 undelivered_outcome(
                     &odd.2,
                     format!(
-                        "{} of {DUMP_ATTEMPTS} table dumps with {DISTINCT_BATCH} distinct routes \
+                        "{} of {attempts} table dumps with {count} distinct routes \
                          to a connecting peer failed, one as: {}",
                         failed.len(),
                         self.describe(odd)
@@ -288,8 +309,7 @@ impl Soak {
     pub(super) async fn hook_unavailable(&mut self) -> Res {
         let ready = http_get(self.ports.health, "/readyz").await;
         self.out.book.hook(
-            "readiness-endpoints",
-            "#235",
+            hooks::READINESS,
             match ready {
                 Ok(body) => HookOutcome::Xpass(format!("/readyz answers: {body}")),
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
@@ -310,8 +330,7 @@ impl Soak {
             .lines()
             .find(|l| !l.starts_with('#') && l.contains("task"));
         self.out.book.hook(
-            "task-metrics",
-            "#235",
+            hooks::TASK_METRICS,
             match task_series {
                 Some(l) => HookOutcome::Xpass(format!("a task metric exists: {l}")),
                 None => HookOutcome::Skipped(
@@ -321,26 +340,23 @@ impl Soak {
                 ),
             },
         );
-        for (name, issue, why) in [
+        for (name, why) in [
             (
-                "restart-detection-by-instance-id",
-                "#237",
+                hooks::INSTANCE_ID,
                 "no instance ID on a read RPC yet; the harness itself told the controller to replay",
             ),
             (
-                "secure-management-connection",
-                "#232",
+                hooks::SECURE_MANAGEMENT,
                 "the daemon serves plaintext only; connect_management() has no TLS mode",
             ),
             (
-                "rib-fib-divergence",
-                "#240",
+                hooks::RIB_FIB,
                 "needs Linux with CAP_NET_ADMIN and reconciliation; no kernel table was compared",
             ),
         ] {
             self.out
                 .book
-                .hook(name, issue, HookOutcome::Skipped(why.to_string()));
+                .hook(name, HookOutcome::Skipped(why.to_string()));
         }
         Ok(())
     }
@@ -348,20 +364,33 @@ impl Soak {
     pub(super) async fn hooks(&mut self) -> Res {
         self.log.log("hooks: rejected OPEN (#164)");
         let outcome = self.hook_rejected_open().await;
-        self.out
-            .book
-            .hook("recovery-after-rejected-open", "#164", outcome);
+        self.out.book.hook(hooks::REJECTED_OPEN, outcome);
         self.log.log("hooks: FSM error (#164)");
         let outcome = self.hook_fsm_error().await;
-        self.out
-            .book
-            .hook("recovery-after-fsm-error", "#164", outcome);
+        self.out.book.hook(hooks::FSM_ERROR, outcome);
         // Neither may have disturbed anyone else.
         let before = self.expected_now();
         self.settle("rejected peers", before, Instant::now()).await;
 
         self.hook_unavailable().await?;
+        let outcome = self.local_pref_outcome();
+        self.out.book.hook(hooks::LOCAL_PREF, outcome);
 
+        self.log
+            .log("hooks: overflow from management changes alone");
+        let outcome = self.hook_management_overflow().await?;
+        self.out.book.hook(hooks::MANAGEMENT_OVERFLOW, outcome);
+        self.log.log("hooks: distinct-attribute batch");
+        let outcome = self.hook_distinct_batch().await?;
+        self.out.book.hook(hooks::BATCH_OVERFLOW, outcome);
+        self.log.log("hooks: distinct-attribute table dump");
+        let outcome = self.hook_distinct_dump().await?;
+        self.out.book.hook(hooks::DUMP_OVERFLOW, outcome);
+        Ok(())
+    }
+
+    /// `LOCAL_PREF` on what the internal observer holds without one assigned.
+    fn local_pref_outcome(&self) -> HookOutcome {
         let after = self.expected_now();
         let (mut missing, mut present) = (0, 0);
         for (slot, i) in Role::OBSERVERS.into_iter().enumerate() {
@@ -371,40 +400,87 @@ impl Soak {
                 present += p;
             }
         }
-        self.out.book.hook(
-            "local-pref-toward-internal-peers",
-            "#231",
-            if missing > 0 {
-                HookOutcome::Xfail(format!(
-                    "{missing} routes reached the internal peer without LOCAL_PREF \
-                     (RFC 4271 §5.1.5), {present} with it"
-                ))
-            } else if present > 0 {
-                HookOutcome::Xpass(format!("all {present} routes carried LOCAL_PREF"))
-            } else {
-                HookOutcome::Skipped("no route without an assigned LOCAL_PREF".to_string())
-            },
-        );
+        if missing > 0 {
+            HookOutcome::Xfail(format!(
+                "{missing} routes reached the internal peer without LOCAL_PREF \
+                 (RFC 4271 §5.1.5), {present} with it"
+            ))
+        } else if present > 0 {
+            HookOutcome::Xpass(format!("all {present} routes carried LOCAL_PREF"))
+        } else {
+            HookOutcome::Skipped("no route without an assigned LOCAL_PREF".to_string())
+        }
+    }
 
-        self.log
-            .log("hooks: overflow from management changes alone");
-        let outcome = self.hook_management_overflow().await?;
-        self.out.book.hook(
-            "overflow-from-management-changes-acted-on",
-            "unfiled",
-            outcome,
-        );
-        self.log.log("hooks: distinct-attribute batch");
-        let outcome = self.hook_distinct_batch().await?;
-        self.out
-            .book
-            .hook("batch-larger-than-update-channel", "#281", outcome);
-        self.log.log("hooks: distinct-attribute table dump");
-        let outcome = self.hook_distinct_dump().await?;
-        self.out
-            .book
-            .hook("table-dump-larger-than-update-channel", "#281", outcome);
+    // ── One recorded failure on its own (`--reproduce`) ──────────────────────
+
+    /// Brings the system up and runs only what reproduces `hook`.
+    pub(super) async fn reproduce(&mut self, hook: &'static str) -> Res {
+        if hook == hooks::FIB_TABLE {
+            // Nothing is expected to arrive, so convergence is the question
+            // rather than a precondition.
+            self.prepare().await?;
+            let outcome = self.hook_fib_table().await?;
+            self.out.book.hook(hook, outcome);
+            return Ok(());
+        }
+        self.setup().await?;
+        let outcome = match hook {
+            hooks::REJECTED_OPEN => self.hook_rejected_open().await,
+            hooks::FSM_ERROR => self.hook_fsm_error().await,
+            hooks::LOCAL_PREF => self.local_pref_outcome(),
+            hooks::MANAGEMENT_OVERFLOW => self.hook_management_overflow().await?,
+            hooks::BATCH_OVERFLOW => self.hook_distinct_batch().await?,
+            hooks::DUMP_OVERFLOW => self.hook_distinct_dump().await?,
+            // Records its own hook.
+            hooks::RESTRICTION => return self.daemon_restart().await,
+            other => return Err(format!("{other} has nothing to reproduce yet")),
+        };
+        self.out.book.hook(hook, outcome);
         Ok(())
+    }
+
+    /// With the daemon's `fib_table` holding no route to any next hop, do the
+    /// originations and learned routes still reach the observers? The
+    /// controller sends once: it cannot reconcile if the inventory stays empty.
+    async fn hook_fib_table(&mut self) -> Res<HookOutcome> {
+        if !cfg!(target_os = "linux") {
+            return Ok(HookOutcome::Skipped(
+                "next hops are looked up in a kernel table only on Linux".to_string(),
+            ));
+        }
+        let plan = Plan {
+            withdraw: Vec::new(),
+            originate: self.controller.desired.clone().into_iter().collect(),
+        };
+        self.given = None;
+        self.controller.apply(&plan).await?;
+        let wanted = self.expected_now()[0].len();
+        let result = self
+            .observers_match(&Role::OBSERVERS, self.params.probe_window())
+            .await;
+        let listed = self.controller.inventory().await?.len();
+        let Err(off) = result else {
+            return Ok(HookOutcome::Xpass(format!(
+                "every observer received its {wanted} routes"
+            )));
+        };
+        let nothing = off.1
+            && Role::OBSERVERS
+                .into_iter()
+                .all(|i| self.peers[i].table(|t| t.is_empty()));
+        let detail = format!(
+            "after {:?} the first observer that differs is {}; of {} originations the daemon \
+             acknowledged, ListOriginatedRoutes lists {listed}",
+            self.params.probe_window(),
+            self.describe(&off),
+            plan.originate.len()
+        );
+        Ok(if nothing {
+            HookOutcome::Xfail(format!("no observer received any route: {detail}"))
+        } else {
+            HookOutcome::Fail(detail)
+        })
     }
 }
 
@@ -424,9 +500,14 @@ fn undelivered_outcome(diff: &Diff, detail: String) -> HookOutcome {
 
 /// Expected to fail only one way: the daemon keeps the session it overflowed,
 /// and resets it once a BGP UPDATE arrives from someone else.
-fn management_overflow_outcome(what: &str, held: bool, reset_by_update: bool) -> HookOutcome {
+fn management_overflow_outcome(
+    what: &str,
+    held: bool,
+    reset_by_update: bool,
+    window: Duration,
+) -> HookOutcome {
     let detail = format!(
-        "{PROBE_WINDOW:?} after reading resumed, {what}; daemon reports Established={held}. One \
+        "{window:?} after reading resumed, {what}; daemon reports Established={held}. One \
          unrelated UPDATE then reset it: {reset_by_update}"
     );
     if held && reset_by_update {
@@ -436,12 +517,12 @@ fn management_overflow_outcome(what: &str, held: bool, reset_by_update: bool) ->
     }
 }
 
-fn recovery_outcome(back: Result<Duration, ConnectError>) -> HookOutcome {
+fn recovery_outcome(back: Result<Duration, ConnectError>, window: Duration) -> HookOutcome {
     match back {
         Ok(took) => HookOutcome::Xpass(format!("session re-established after {took:?}")),
-        Err(e @ (ConnectError::Silent | ConnectError::Closed)) => HookOutcome::Xfail(format!(
-            "no session within {HOOK_RECOVERY_WINDOW:?} of retrying: {e}"
-        )),
+        Err(e @ (ConnectError::Silent | ConnectError::Closed)) => {
+            HookOutcome::Xfail(format!("no session within {window:?} of retrying: {e}"))
+        }
         Err(e) => HookOutcome::Fail(format!("retry was answered with {e}")),
     }
 }
@@ -452,7 +533,7 @@ mod tests {
 
     #[test]
     fn a_hook_retry_is_expected_to_fail_only_by_getting_no_session() {
-        let label = |r| recovery_outcome(r).label();
+        let label = |r| recovery_outcome(r, Duration::from_secs(15)).label();
         assert_eq!(label(Ok(Duration::from_secs(1))), "XPASS");
         assert_eq!(label(Err(ConnectError::Silent)), "XFAIL");
         assert_eq!(label(Err(ConnectError::Closed)), "XFAIL");
@@ -490,7 +571,8 @@ mod tests {
         ] {
             assert_eq!(undelivered_outcome(&other, String::new()).label(), "FAIL");
         }
-        let label = |held, reset| management_overflow_outcome("x", held, reset).label();
+        let window = Duration::from_secs(5);
+        let label = |held, reset| management_overflow_outcome("x", held, reset, window).label();
         assert_eq!(label(true, true), "XFAIL");
         assert_eq!(label(true, false), "FAIL", "never reset at all");
         assert_eq!(
