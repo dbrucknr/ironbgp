@@ -260,6 +260,7 @@ impl Daemon {
                 fib_table: 254,
                 next_hop_table: None,
                 fib_metric: 20,
+                fib_journal: None,
                 graceful_restart_time,
                 restarting,
                 selection_deferral_time: 0,

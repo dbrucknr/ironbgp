@@ -98,6 +98,10 @@ daemon. A failure exits 2.
 - A route that would resolve its own next hop (`self`) is not selected (§9.1.2).
 - The sources' routes all reached the daemon, so "not advertised" is not "not sent".
 - The `refused` configuration exits 1 and names the setting to add.
+- In `default`, the daemon is killed, static routes and another speaker's route are added
+  at its metric, and it is started again: those survive, its own routes are removed and
+  reinstalled, the blocked prefixes stay advertised, and they install once the static
+  routes are removed.
 
 **`baseline.tsv`** records what the daemon is expected to do. A difference exits 1.
 Rows not covered by an invariant record behaviour and are not a statement that it is

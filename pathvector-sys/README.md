@@ -20,14 +20,13 @@ done via the **rtnetlink** interface.
 `pathvector-sys` provides:
 
 - **`KernelFib`** — watches for kernel route events and reads the current routing table
-- **`FibWriter`** — installs (`RTPROT_BGP`) and removes BGP routes via rtnetlink
+- **`FibWriter`** — installs (`RTPROT_BGP`), changes and removes its own routes via rtnetlink
 
-Every `FibWrite` method sets one prefix's state: after it succeeds the kernel holds a unicast
-route, a null route or neither, whatever it held before. An install replaces a route of either
-type, and a withdrawal removes the `RTPROT_BGP` route of either type (`withdraw_v4` and
-`withdraw_blackhole_v4` do the same thing). Routes of other protocols are not deleted. A caller
-that keeps only the latest operation per prefix therefore ends in the same state as one that
-makes them all (issue #266).
+Every `FibWrite` method sets the state of the writer's own route for one prefix: after it
+succeeds the kernel holds the writer's unicast route, its null route or neither, whatever the
+writer held before. `withdraw_v4` and `withdraw_blackhole_v4` do the same thing. Routes the
+writer did not add are never replaced or deleted (below). A caller that keeps only the latest
+operation per prefix therefore ends in the same state as one that makes them all (issue #266).
 
 Routes installed by `pathvectord` use the `RTPROT_BGP` protocol identifier so they can
 be distinguished from kernel-native (`KERNEL`), static (`STATIC`), or IGP routes (`OSPF`,
@@ -315,11 +314,36 @@ is not resolved: a `NEXT_HOP` behind it is not installed, and the kernel's refus
 logged. Only one leg of a multipath route is used. A link-local `NEXT_HOP` is installed
 only if the kernel can tell the interface, which it cannot without one being named.
 
-**Writes replace by prefix, table and metric, whoever owns the route.** `FibWriter` uses
-`NLM_F_REPLACE`, so a BGP route takes the place of a static or IGP route with the same
-three, and its withdrawal leaves neither. `pathvectord` refrains only where that route
-resolves the BGP route's own next hop; otherwise choose a `fib_metric` that no other
-source of routes uses.
+### Routes the writer did not add
+
+RFC 4271 §3.2 makes it local policy "whether a BGP route should override a route to the same
+destination installed by another source". `FibWriter`'s policy is that it never does: a
+static, IGP or connected route, or another BGP speaker's, is neither replaced nor deleted,
+even with the writer's own prefix, table and metric. An install over one fails with
+`AlreadyExists`.
+
+**Ownership** is not `RTPROT_BGP`, which every speaker uses. The writer remembers exactly
+what it added (prefix, table, metric, type, gateway, interface) and deletes only a route
+matching all of it. A `RouteLedger` hears of each one, before the kernel is asked, so the
+record can outlive the process; `remove_left_behind` removes a recorded route. `bgp_routes`
+lists every `RTPROT_BGP` route, for reporting only.
+
+**Operations.** `NLM_F_REPLACE` is never used. A new route is added with `NLM_F_EXCL`,
+which checks and writes in one step. The writer's own route is changed by appending the new
+one and then deleting the old by all its attributes, so the prefix is never without a route
+(IPv6 passes through a two-member ECMP set).
+
+**Limits**, since netlink has no compare-and-swap:
+
+- If another writer has replaced one of this writer's routes, the next change appends beside
+  the newcomer before finding the old one gone. IPv6 shares traffic between them for that
+  instant.
+- A route another writer appends or prepends beside one of this writer's is left alone, and
+  may be the one the kernel prefers.
+- A route another speaker puts in place of one of this writer's, identical in every
+  attribute above, cannot be told apart from it.
+
+The writer keeps one entry per installed route in memory.
 
 ### Reading the kernel FIB: lost notifications and recovery
 
@@ -383,7 +407,7 @@ Known limits:
   if their preferred source address was removed.
 - There is no periodic verification dump, so a divergence that is never signalled lasts
   until the next detected loss.
-- `FibWriter::stale_bgp_routes` still uses `rtnetlink`'s dump, which cannot tell a
+- `FibWriter::bgp_routes` still uses `rtnetlink`'s dump, which cannot tell a
   complete dump from one cut short by a closed connection.
 
 ---

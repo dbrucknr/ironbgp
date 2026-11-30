@@ -2316,9 +2316,8 @@ immediate next hop comes from the resolving route (#299).
 - *Multipath.* Only the first leg of the resolving route is used.
 - *Link-local `NEXT_HOP`.* No interface is named for it; the session's interface would be.
 - *Own address as immediate next hop* (RFC 4271 §5.1.3 "SHALL NOT"). See `RFC_AUDIT.md`.
-- *Replacing other sources' routes.* A write replaces whatever route has the same prefix,
-  table and metric, and the withdrawal removes it. Only the route resolving the BGP
-  route's own next hop is protected.
+- *Blocked routes* are retried on a timer (1 s doubling to 30 s) rather than on the other
+  route's removal being notified. One whose blocker discards traffic is still advertised.
 - *Originated routes.* An IPv4 originated route is not installed when originated, but is
   when a routing change makes it best, now including one with a next hop behind a gateway.
 
@@ -2351,7 +2350,7 @@ immediate next hop comes from the resolving route (#299).
 - *Readiness gate.* `pathvectord` does not wait for the first `Ready` before starting
   sessions; it relies on the change notification to re-evaluate next hops when the
   first dump lands.
-- *Stale-route dump.* `FibWriter::stale_bgp_routes` uses `rtnetlink`'s dump, which
+- *Route listing.* `FibWriter::bgp_routes` uses `rtnetlink`'s dump, which
   cannot tell a complete dump from one cut short by a closed connection; it should use
   the supervisor's `read_dump`.
 - *Resync cost.* A resync dumps every route of both families, BGP-installed ones
@@ -2364,7 +2363,8 @@ immediate next hop comes from the resolving route (#299).
 
 - E2e test (Gap 8): after session with GoBGP establishes and a prefix is learned,
   assert `ip route show table 254` inside the container contains the prefix;
-  on teardown assert it is removed. Also covers stale-route cleanup (Gap 4) end-to-end.
+  on teardown assert it is removed. Also covers stale-route cleanup (Gap 4) end-to-end:
+  a restart removes what `fib_journal` records, and only that.
 
 ### Maximum prefix limits
 

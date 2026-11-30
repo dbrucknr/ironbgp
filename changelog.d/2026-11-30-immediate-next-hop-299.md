@@ -12,9 +12,6 @@ Behaviour changes on Linux:
 - A route covering its own `NEXT_HOP` more specifically than the gateway route resolving
   it is no longer selected, nor is one whose installation would replace or be preferred
   over the route of the same prefix that resolves it (§9.1.2).
-- Because indirect next hops now install, more routes can take the place of a static or
-  IGP route with the same prefix, table and `fib_metric`; withdrawing the BGP route then
-  leaves neither. Check that nothing else installs at `fib_metric` (default 20).
 - An IPv4 originated route with a next hop behind a gateway is now installed when a
   routing change makes it best.
 - A route that cannot be installed leaves no BGP route for its prefix. It stays
@@ -23,6 +20,22 @@ Behaviour changes on Linux:
 
 Not covered: next hops behind routes that use nexthop objects, and link-local next hops
 (no interface is known for them).
+
+### The daemon no longer touches routes it did not add
+
+**Upgrade action needed:** routes left by an earlier version are not on record, so they stay
+and block installation of their prefixes. Remove them before starting this version (see
+`pathvectord/README.md`, "Routes the daemon did not add").
+
+It used to replace a static, IGP or other speaker's route with the same prefix, table and
+metric, delete it on withdrawal, and remove every `proto bgp` route at startup. It now does
+none of these. A blocked route is not installed, stays advertised, is counted in
+`pathvectord_bgp_fib_routes_blocked` and installs once the other route has gone. What is the
+daemon's own is recorded in `[daemon] fib_journal` (default `<config file>.fib-journal`),
+which should be writable (issue #61).
+
+API: `KernelFib::stale_bgp_routes` is replaced by `FibWriter::bgp_routes` (listing only) and
+`FibWriter::remove_left_behind`; `FibWriter::with_ledger` takes a `RouteLedger`.
 
 API: `FibWrite::install_v4` / `install_v6` take an `ImmediateNextHop`, `NextHopPath` has an
 `onlink` field, and `NextHopOracle` has `is_resolvable_for`.

@@ -233,6 +233,19 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default = "default_fib_metric")]
     pub fib_metric: u32,
+    /// File recording which kernel routes are this daemon's, so that the next
+    /// start removes those it left behind and no others. Unset, it is the
+    /// configuration file's path with `.fib-journal` appended. It must be
+    /// writable, and not shared between daemons.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as    = 65001
+    /// bgp_id      = "10.0.0.1"
+    /// fib_journal = "/var/lib/pathvectord/fib-journal"
+    /// ```
+    #[serde(default)]
+    pub fib_journal: Option<PathBuf>,
     /// RFC 4724 §3: how long (in seconds) peers should hold our routes if our
     /// BGP session drops unexpectedly.
     ///

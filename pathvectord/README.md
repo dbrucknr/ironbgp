@@ -111,6 +111,7 @@ remote_as = 65001
 | `fib_table` | `u32` | `254` | Linux routing table BGP routes are installed into. See [Kernel routing tables](#kernel-routing-tables) |
 | `next_hop_table` | `u32` | `254` or `0`, as `fib_table` | Routing table `NEXT_HOP` is resolved against. **Required** when `fib_table` is neither `254` nor `0` |
 | `fib_metric` | `u32` | `20` | Metric of installed BGP routes |
+| `fib_journal` | path | `<config file>.fib-journal` | Record of the kernel routes this daemon added. Must be writable and used by one daemon only. See [Routes the daemon did not add](#routes-the-daemon-did-not-add) |
 | `restarting` | `bool` | `false` | Set to `true` when restarting pathvectord to set the RFC 4724 Restart State (R) bit, so peers do not wait for our End-of-RIB before advertising to us. It does not affect the Forwarding State bit. Remove after restart. Ignored when `graceful_restart_time = 0` |
 | `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux, IPv6 peer). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
 
@@ -131,8 +132,7 @@ remote_as = 65001
 
 Two settings, on Linux only:
 
-- `fib_table` is where BGP routes are **installed**, and where routes left by a previous
-  run are removed at startup.
+- `fib_table` is where BGP routes are **installed**.
 - `next_hop_table` is what `NEXT_HOP` is **resolved** against (RFC 4271 §3.2, §5.1.3). It
   decides whether a route can be selected, its IGP metric, and the gateway and interface
   the installed route gets.
@@ -154,10 +154,6 @@ next_hop_table = 254
 
 The daemon adds no `ip rule`; add the rule that makes the kernel consult table 100.
 
-A BGP route replaces any other route with the same prefix, `fib_table` and `fib_metric`,
-and withdrawing it leaves neither. Pick a `fib_metric` that no other source of routes in
-that table uses.
-
 What resolves a next hop, in `next_hop_table`:
 
 - Connected, static and IGP routes do; policy routing rules are not followed, and only
@@ -169,7 +165,7 @@ What resolves a next hop, in `next_hop_table`:
   With one in the table, nearly every next hop resolves, and the check rejects little.
   Where that is not wanted, resolve against a table without one.
 - A route that would resolve its own next hop is not selected, including one that would
-  replace the route resolving it (same prefix, table and `fib_metric`).
+  be preferred to the route resolving it (same prefix and table).
 
 A route whose `NEXT_HOP` does not resolve is not selected, installed or advertised. One
 that resolves but cannot be installed stays advertised and is counted in
@@ -191,6 +187,46 @@ invalid config /etc/pathvectord.toml: [daemon] fib_table = 100 also needs next_h
    first.
 3. Then upgrade and restart. Older versions ignore `next_hop_table`, so it is safe to add
    beforehand.
+
+### Routes the daemon did not add
+
+On Linux the daemon never replaces or deletes a kernel route it did not add: a static, IGP or
+connected route, or another BGP speaker's, survives even with the same prefix, table and
+`fib_metric` as a BGP route, through announcements, updates, withdrawals and restarts.
+RFC 4271 §3.2 leaves that choice to local policy.
+
+A BGP route that another route stands in the way of:
+
+- is **not installed**, and is logged;
+- stays selected and **advertised**, since the destination is still forwarded, by the other
+  route. If that route discards traffic (`blackhole`, `unreachable`), peers are drawing
+  traffic that is dropped;
+- counts in `pathvectord_bgp_fib_routes_blocked` (and `..._uninstalled`);
+- is installed once the other route has gone, within 30 seconds, without a restart.
+
+The same applies to RFC 7999 null routes.
+
+**What is this daemon's** is recorded in `fib_journal`, not inferred from `proto bgp`, which
+other speakers use too. At startup exactly the recorded routes are removed. If the journal
+cannot be written the daemon logs an error and runs, but its routes are left behind at the
+next start, where they block new ones.
+
+**Upgrading from a version without the journal:** its routes are not recorded, so they are
+left in place and block this version from installing those prefixes. Before starting the new
+version, stop the old one and remove them. If nothing else on the host adds `proto bgp`
+routes to that table:
+
+```bash
+sudo ip route flush table main proto bgp
+sudo ip -6 route flush table main proto bgp
+```
+
+Replace `main` with `fib_table`. Where other speakers share the table, delete only
+pathvectord's routes. A reboot also clears them. The daemon warns at startup if the table
+holds `proto bgp` routes it has no record of.
+
+Limits when another program changes the same prefix at the same instant are listed in the
+`pathvector-sys` README.
 
 ### BLACKHOLE routes (RFC 7999)
 
@@ -300,6 +336,7 @@ INFO pathvectord: Prometheus metrics listening on http://0.0.0.0:9179/metrics
 | `pathvectord_bgp_originated_routes` | Gauge | `afi` | Routes this daemon self-originates (bypasses import policy; `afi=ipv4` or `afi=ipv6`) |
 | `pathvectord_bgp_fib_routes_installed` | Gauge | `afi` | Routes currently installed in the kernel FIB, per successful install/withdraw outcome |
 | `pathvectord_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or the install was refused. They are still advertised; each is logged and retried when the resolving table changes |
+| `pathvectord_bgp_fib_routes_blocked` | Gauge | `afi` | Of the uninstalled, routes another source's route stands in the way of. Retried until it has gone |
 | `pathvectord_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |
 | `pathvectord_bgp_import_policy_rejected_total` | Counter | `peer` | Routes rejected by import policy (`Decision::Reject`/`Next`); excludes RFC 7999 BLACKHOLE routes and transport-level drops |
 
@@ -1411,6 +1448,55 @@ stale_route_time = 360   # 0 disables the timer
 - It applies whether or not the "N" bit was exchanged.
 
 Peers added over gRPC (`AddPeer`) have the default; `AddPeer` does not carry the setting.
+
+---
+
+## Outbound queue overflow and recovery
+
+Each peer has a bounded queue of 256 outgoing UPDATE messages. An UPDATE that does
+not fit is dropped, so pathvectord resets that peer's session with Cease / Out of
+Resources (RFC 4486 §4) and sends the whole table again on the next session. Other
+peers are not affected.
+
+**A successful management request is not evidence of delivery.** `OriginateRoute`
+and the other mutating calls return success when the daemon's own tables have
+changed, whether or not the peers have been sent the change.
+
+### How long recovery takes
+
+| Step | What bounds it |
+|---|---|
+| The overflow is noticed | At once, as part of making the change. |
+| The reset is issued | When the event loop is next free: after the session events already queued have been handled. It does not depend on further traffic or timers. There is no wall-clock limit for a loop that is busy. |
+| The old connection closes | The Cease is queued behind data already being written. After 5 s the connection is dropped whether or not it was sent. This does not delay the next step. |
+| pathvectord reconnects | After the peer's `connect_retry_time`, **120 s by default** and never less than 1 s. Connections from the peer are refused until then, so the peer cannot shorten the wait. |
+| The table is correct again | When the new session's table dump has arrived. |
+
+So a peer that is reading again is correct after about `connect_retry_time` plus
+the time to open the session and send the table.
+
+There is **no bound** if the table itself cannot be sent without filling the
+queue, which routes with many differing attributes can cause: the new session is
+reset as well, and so on
+([#281](https://github.com/dbrucknr/pathvector/issues/281)).
+
+A peer that negotiated Graceful Restart with the RFC 8538 "N" bit may keep the old
+routes, withdrawn ones included, until the new session. End-of-RIB removes any
+that were not sent again.
+
+### What to watch
+
+| Signal | What it shows |
+|---|---|
+| Log, `ERROR`: `closing session: outbound UPDATE channel overflowed` | An overflow reset, with the `peer`. This is the only signal specific to overflow. |
+| `pathvectord_bgp_sessions_terminated_total{reason="notification_sent"}` | The session was ended by pathvectord. Other errors it detects count here too. |
+| `pathvectord_bgp_session_up` | `0` while the peer is down. |
+| `pathvectord_bgp_sessions_established_total` | Rises when the peer is back. Rising repeatedly with the above means the table cannot be sent. |
+| `GetPeer` / `ListPeers`: `session_state`, `uptime_seconds`, `prefixes_advertised` | Idle while down; afterwards Established with a new, small uptime. A poller can miss a short outage, so compare uptime or the counter rather than the state alone. |
+| `WatchPeers` | An event for each change of session state. |
+
+`prefixes_advertised` counts what pathvectord has put in the peer's Adj-RIB-Out. Between
+an overflow and the reset it includes changes that were dropped.
 
 ---
 

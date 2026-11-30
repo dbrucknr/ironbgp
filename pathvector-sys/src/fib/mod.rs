@@ -41,6 +41,16 @@
 //! Recursive next-hop resolution (tracked in TODO.md) is explicitly not
 //! implemented — see TODO.md § "Recursive next-hop resolution".
 //!
+//! # Routes the writer did not add
+//!
+//! [`FibWriter`] never replaces or deletes a route it did not add: a static,
+//! IGP or connected route, or another BGP speaker's, survives even at the
+//! writer's own prefix, table and metric. An install over one fails with
+//! [`io::ErrorKind::AlreadyExists`]. `RTPROT_BGP` does not identify the
+//! writer; its own record of what it added does, which a [`RouteLedger`] can
+//! keep beyond the process. The rules and their limits are in the `owned`
+//! module.
+//!
 //! # Platform behaviour
 //!
 //! On Linux the implementation uses one `rtnetlink` connection per
@@ -122,9 +132,14 @@ mod stub;
 #[cfg(not(target_os = "linux"))]
 pub use stub::FibWriter;
 
-/// The `(network, prefix_len)` pairs of the BGP routes a previous run left, by
-/// family. See `FibWriter::stale_bgp_routes`.
-pub type StaleRoutes = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>);
+// Used by the Linux adapter and the tests.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+mod owned;
+pub use owned::{Forwarding, OwnedRoute, RouteLedger};
+
+/// `(network, prefix_len)` pairs of `RTPROT_BGP` routes, by family. See
+/// `FibWriter::bgp_routes`.
+pub type BgpRoutes = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>);
 
 // ── FibWrite trait ────────────────────────────────────────────────────────────
 
@@ -140,9 +155,11 @@ pub type StaleRoutes = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>);
 /// for implementations (like the Linux backend) that borrow internal handles
 /// across the await point.
 ///
-/// Every method sets the state of one prefix: after a successful call the
-/// kernel holds the writer's unicast route, its null route, or neither,
-/// whatever it held before. A caller may therefore skip operations that a later
+/// Every method sets the state of the writer's route for one prefix: after a
+/// successful call the kernel holds the writer's unicast route, its null route,
+/// or neither, whatever the writer held before. Routes the writer did not add
+/// are not touched; an install that one of them stands in the way of fails
+/// with [`io::ErrorKind::AlreadyExists`]. A caller may therefore skip operations that a later
 /// one for the same prefix supersedes. A withdrawal removes the route of
 /// either type; the two pairs of withdraw methods differ only in what the caller
 /// meant.

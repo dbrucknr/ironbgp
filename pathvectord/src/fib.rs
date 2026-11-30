@@ -26,10 +26,25 @@
 //! immediate next hop).
 //!
 //! A route that cannot be installed — `NEXT_HOP` does not resolve, or the
-//! kernel refuses the route — leaves no BGP route for its prefix. It stays in
-//! the Loc-RIB and stays advertised: selection has no feedback from the
-//! writer. The count is `pathvectord_bgp_fib_routes_uninstalled`, each one is
-//! logged, and it is tried again on the next change of the resolving table.
+//! kernel refuses the route — leaves no BGP route of this daemon's for its
+//! prefix. It stays in the Loc-RIB and stays advertised: selection has no
+//! feedback from the writer. The count is
+//! `pathvectord_bgp_fib_routes_uninstalled`, each one is logged, and it is tried
+//! again on the next change of the resolving table.
+//!
+//! # Another source's route
+//!
+//! The writer never replaces or deletes a route it did not add
+//! ([`pathvector_sys::FibWriter`]). RFC 4271 §3.2 makes it a local policy
+//! "whether a BGP route should override a route to the same destination
+//! installed by another source", and the policy is that it does not. A route
+//! another one stands in the way of, at the same prefix, table and metric, is
+//! *blocked*: counted in `pathvectord_bgp_fib_routes_blocked` and among the
+//! uninstalled, and tried again on a timer, since the other route going away
+//! need not be seen. It stays selected and advertised: the destination is then
+//! forwarded by that other route.
+//!
+//! [`adopt_record`] keeps what is this daemon's across restarts ([`journal`]).
 //!
 //! # Deduplication
 //!
@@ -51,7 +66,7 @@
 //! withdrawal named the route type to delete (issue #266).
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt,
     future::Future,
     hash::Hash,
@@ -66,11 +81,72 @@ use std::{
 
 use pathvector_rib::{BestPathChange, oracle::NextHopOracle};
 use pathvector_sys::{
-    FibStatus, FibWrite, KernelOracle as SysOracle, SnapshotHealth,
+    FibStatus, FibWrite, KernelOracle as SysOracle, RouteLedger, SnapshotHealth,
     fib::{DegradedCause, ImmediateNextHop, Resolution},
 };
 use pathvector_types::{IpAddress, NextHop, Nlri};
 use tokio::sync::{Notify, watch};
+
+pub(crate) mod journal;
+
+/// The first wait before a blocked route is tried again, and the longest.
+const BLOCKED_RETRY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
+
+/// Gives `writer` the record of its own routes kept at `path`, removes those a
+/// previous run left behind, and reports the BGP routes it does not know.
+pub(crate) async fn adopt_record(
+    writer: pathvector_sys::FibWriter,
+    path: Option<&std::path::Path>,
+) -> pathvector_sys::FibWriter {
+    let record = path.and_then(|path| {
+        journal::FibJournal::open(path, &journal::kernel_scope())
+            .inspect_err(|e| {
+                tracing::error!(
+                    path = %path.display(),
+                    "cannot record installed routes: {e}; routes installed now will be left \
+                     behind at the next start, where they block installation until removed by \
+                     hand. Set [daemon] fib_journal to a writable file"
+                );
+            })
+            .ok()
+    });
+    let writer = match record {
+        Some((journal, left_behind)) => {
+            let journal = Arc::new(journal);
+            let writer = writer.with_ledger(Arc::clone(&journal) as Arc<dyn RouteLedger>);
+            let mut removed = 0usize;
+            for route in &left_behind {
+                match writer.remove_left_behind(route).await {
+                    Ok(there) => {
+                        removed += usize::from(there);
+                        journal.removed(route);
+                    }
+                    Err(e) => tracing::warn!(
+                        destination = %route.destination,
+                        prefix_len = route.prefix_len,
+                        "removing a route left by a previous run failed: {e}"
+                    ),
+                }
+            }
+            if removed > 0 {
+                tracing::info!(removed, "removed the routes a previous run left behind");
+            }
+            writer
+        }
+        None => writer,
+    };
+    match writer.bgp_routes().await {
+        Ok((v4, v6)) if !v4.is_empty() || !v6.is_empty() => tracing::warn!(
+            v4 = v4.len(),
+            v6 = v6.len(),
+            "the table holds BGP routes this daemon has no record of adding; they are left \
+             alone, and a route for one of their prefixes at fib_metric is not installed"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("failed to list BGP routes: {e}"),
+    }
+    writer
+}
 
 // ── DaemonOracle ─────────────────────────────────────────────────────────────
 
@@ -537,6 +613,8 @@ enum Written {
     Unresolved,
     /// The kernel refused the route.
     Refused,
+    /// Another route holds the prefix at the writer's metric.
+    Blocked,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -551,6 +629,10 @@ struct Unicasts<A: Family> {
     routes: HashMap<Nlri<A>, Unicast<A::NextHop>>,
     /// How many of them are not in the kernel.
     uninstalled: usize,
+    /// How many of those another route stands in the way of.
+    blocked: usize,
+    /// Null routes (RFC 7999) another route stands in the way of.
+    blocked_null: HashSet<Nlri<A>>,
 }
 
 impl<A: Family> Default for Unicasts<A> {
@@ -558,6 +640,8 @@ impl<A: Family> Default for Unicasts<A> {
         Self {
             routes: HashMap::new(),
             uninstalled: 0,
+            blocked: 0,
+            blocked_null: HashSet::new(),
         }
     }
 }
@@ -581,8 +665,34 @@ impl<A: Family> Unicasts<A> {
         let missing = |route: Option<Unicast<A::NextHop>>| {
             usize::from(route.is_some_and(|r| !matches!(r.written, Written::Via(_))))
         };
+        let blocked = |route: Option<Unicast<A::NextHop>>| {
+            usize::from(route.is_some_and(|r| r.written == Written::Blocked))
+        };
         self.uninstalled = self.uninstalled + missing(after) - missing(before);
-        crate::metrics::set_fib_routes_uninstalled(A::AFI, self.uninstalled);
+        self.blocked = self.blocked + blocked(after) - blocked(before);
+        self.publish();
+    }
+
+    /// Records whether the null route for `nlri` is blocked.
+    fn set_null_blocked(&mut self, nlri: Nlri<A>, blocked: bool) {
+        let changed = if blocked {
+            self.blocked_null.insert(nlri)
+        } else {
+            self.blocked_null.remove(&nlri)
+        };
+        if changed {
+            self.publish();
+        }
+    }
+
+    fn publish(&self) {
+        let null = self.blocked_null.len();
+        crate::metrics::set_fib_routes_uninstalled(A::AFI, self.uninstalled + null);
+        crate::metrics::set_fib_routes_blocked(A::AFI, self.blocked + null);
+    }
+
+    fn any_blocked(&self) -> bool {
+        self.blocked > 0 || !self.blocked_null.is_empty()
     }
 }
 
@@ -613,6 +723,11 @@ trait Family: IpAddress + Hash + fmt::Display {
     ) -> impl Future<Output = io::Result<()>> + Send;
 
     fn withdraw<W: FibWrite + Sync>(
+        writer: &W,
+        nlri: Nlri<Self>,
+    ) -> impl Future<Output = io::Result<()>> + Send;
+
+    fn install_null<W: FibWrite + Sync>(
         writer: &W,
         nlri: Nlri<Self>,
     ) -> impl Future<Output = io::Result<()>> + Send;
@@ -648,6 +763,13 @@ impl Family for Ipv4Addr {
     ) -> impl Future<Output = io::Result<()>> + Send {
         writer.withdraw_v4(nlri.prefix().ip(), nlri.prefix_len())
     }
+
+    fn install_null<W: FibWrite + Sync>(
+        writer: &W,
+        nlri: Nlri<Self>,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        writer.install_blackhole_v4(nlri.prefix().ip(), nlri.prefix_len())
+    }
 }
 
 impl Family for Ipv6Addr {
@@ -679,6 +801,13 @@ impl Family for Ipv6Addr {
         nlri: Nlri<Self>,
     ) -> impl Future<Output = io::Result<()>> + Send {
         writer.withdraw_v6(nlri.prefix().ip(), nlri.prefix_len())
+    }
+
+    fn install_null<W: FibWrite + Sync>(
+        writer: &W,
+        nlri: Nlri<Self>,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        writer.install_blackhole_v6(nlri.prefix().ip(), nlri.prefix_len())
     }
 }
 
@@ -721,6 +850,8 @@ async fn install<A, W, R>(
 {
     use crate::metrics::FibOp;
 
+    // A unicast route supersedes whatever null route was waiting.
+    book.set_null_blocked(nlri, false);
     let previous = book.written(&nlri);
     let was_installed = matches!(previous, Some(Written::Via(_)));
     let prefix = format_args!("{}/{}", nlri.prefix().ip(), nlri.prefix_len()).to_string();
@@ -736,6 +867,28 @@ async fn install<A, W, R>(
                 };
                 crate::metrics::on_fib_write(A::AFI, op, true);
                 Written::Via(via)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // The writer holds nothing here now.
+                if previous != Some(Written::Blocked) {
+                    tracing::warn!(
+                        %prefix,
+                        %next_hop,
+                        "not installed, though selected and advertised: {e}"
+                    );
+                    crate::metrics::on_fib_write(A::AFI, FibOp::Install, false);
+                    if was_installed {
+                        crate::metrics::on_fib_write(A::AFI, FibOp::Withdraw, true);
+                    }
+                }
+                book.insert(
+                    nlri,
+                    Unicast {
+                        next_hop,
+                        written: Written::Blocked,
+                    },
+                );
+                return;
             }
             Err(e) => {
                 // Said once; retries after a routing change are quieter.
@@ -780,6 +933,70 @@ async fn install<A, W, R>(
     book.insert(nlri, Unicast { next_hop, written });
 }
 
+/// Writes the null route for `nlri` (RFC 7999), remembering it if another
+/// route stands in the way.
+async fn install_null<A, W>(writer: &W, book: &mut Unicasts<A>, nlri: Nlri<A>)
+where
+    A: Family,
+    W: FibWrite + Sync,
+{
+    // It replaces whatever unicast route was asked for.
+    book.remove(&nlri);
+    let waiting = book.blocked_null.contains(&nlri);
+    let result = A::install_null(writer, nlri).await;
+    let blocked = matches!(&result, Err(e) if e.kind() == io::ErrorKind::AlreadyExists);
+    if let Err(e) = &result
+        && !waiting
+    {
+        tracing::warn!(
+            prefix = %format!("{}/{}", nlri.prefix().ip(), nlri.prefix_len()),
+            "FIB blackhole install failed: {e}"
+        );
+    }
+    if !(waiting && blocked) {
+        crate::metrics::on_fib_write(A::AFI, crate::metrics::FibOp::Blackhole, result.is_ok());
+    }
+    book.set_null_blocked(nlri, blocked);
+}
+
+/// Tries every blocked route of a family again.
+async fn retry_blocked<A, W, R>(writer: &W, resolver: &R, book: &mut Unicasts<A>)
+where
+    A: Family,
+    W: FibWrite + Sync,
+    R: ResolveImmediate,
+{
+    let waiting: Vec<(Nlri<A>, A::NextHop)> = book
+        .routes
+        .iter()
+        .filter(|(_, route)| route.written == Written::Blocked)
+        .map(|(nlri, route)| (*nlri, route.next_hop))
+        .collect();
+    for (nlri, next_hop) in waiting {
+        install(writer, resolver, book, nlri, next_hop).await;
+    }
+    let null: Vec<Nlri<A>> = book.blocked_null.iter().copied().collect();
+    for nlri in null {
+        install_null(writer, book, nlri).await;
+    }
+}
+
+/// Tries again every route another one stood in the way of.
+pub(crate) async fn retry_all_blocked<W, R>(writer: &W, resolver: &R, book: &mut RouteBook)
+where
+    W: FibWrite + Sync,
+    R: ResolveImmediate,
+{
+    retry_blocked(writer, resolver, &mut book.v4).await;
+    retry_blocked(writer, resolver, &mut book.v6).await;
+}
+
+impl RouteBook {
+    fn any_blocked(&self) -> bool {
+        self.v4.any_blocked() || self.v6.any_blocked()
+    }
+}
+
 /// Rewrites every unicast route whose immediate next hop is no longer what was
 /// written, and retries those that are not installed. Each distinct
 /// `NEXT_HOP` is looked up once.
@@ -801,7 +1018,7 @@ where
             match route.written {
                 Written::Via(via) => resolved != Some(via),
                 Written::Unresolved => resolved.is_some(),
-                Written::Refused => true,
+                Written::Refused | Written::Blocked => true,
             }
         })
         .map(|(nlri, route)| (*nlri, route.next_hop))
@@ -843,22 +1060,11 @@ pub(crate) async fn process_batch<W, R>(
                 install(writer, resolver, &mut book.v4, nlri, next_hop).await;
             }
             PendingV4::Blackhole => {
-                book.v4.remove(&nlri);
-                let result = writer.install_blackhole_v4(dst, prefix_len).await;
-                if let Err(e) = &result {
-                    tracing::warn!(
-                        prefix = %format!("{dst}/{prefix_len}"),
-                        "FIB blackhole install failed: {e}"
-                    );
-                }
-                crate::metrics::on_fib_write(
-                    "ipv4",
-                    crate::metrics::FibOp::Blackhole,
-                    result.is_ok(),
-                );
+                install_null(writer, &mut book.v4, nlri).await;
             }
             PendingV4::Withdraw => {
                 book.v4.remove(&nlri);
+                book.v4.set_null_blocked(nlri, false);
                 let result = writer.withdraw_v4(dst, prefix_len).await;
                 if let Err(e) = &result {
                     tracing::warn!(
@@ -874,6 +1080,7 @@ pub(crate) async fn process_batch<W, R>(
             }
             PendingV4::WithdrawBlackhole => {
                 book.v4.remove(&nlri);
+                book.v4.set_null_blocked(nlri, false);
                 let result = writer.withdraw_blackhole_v4(dst, prefix_len).await;
                 if let Err(e) = &result {
                     tracing::warn!(
@@ -897,22 +1104,11 @@ pub(crate) async fn process_batch<W, R>(
                 install(writer, resolver, &mut book.v6, nlri, next_hop).await;
             }
             PendingV6::Blackhole => {
-                book.v6.remove(&nlri);
-                let result = writer.install_blackhole_v6(dst, prefix_len).await;
-                if let Err(e) = &result {
-                    tracing::warn!(
-                        prefix = %format!("{dst}/{prefix_len}"),
-                        "FIB blackhole install (v6) failed: {e}"
-                    );
-                }
-                crate::metrics::on_fib_write(
-                    "ipv6",
-                    crate::metrics::FibOp::Blackhole,
-                    result.is_ok(),
-                );
+                install_null(writer, &mut book.v6, nlri).await;
             }
             PendingV6::Withdraw => {
                 book.v6.remove(&nlri);
+                book.v6.set_null_blocked(nlri, false);
                 let result = writer.withdraw_v6(dst, prefix_len).await;
                 if let Err(e) = &result {
                     tracing::warn!(
@@ -928,6 +1124,7 @@ pub(crate) async fn process_batch<W, R>(
             }
             PendingV6::WithdrawBlackhole => {
                 book.v6.remove(&nlri);
+                book.v6.set_null_blocked(nlri, false);
                 let result = writer.withdraw_blackhole_v6(dst, prefix_len).await;
                 if let Err(e) = &result {
                     tracing::warn!(
@@ -958,8 +1155,21 @@ fn spawn_writer<W, R>(
 {
     tokio::spawn(async move {
         let mut book = RouteBook::default();
+        let mut wait = BLOCKED_RETRY.0;
+        let mut retry_at = tokio::time::Instant::now() + wait;
         loop {
-            notify.notified().await;
+            let waiting = book.any_blocked();
+            tokio::select! {
+                () = notify.notified() => {}
+                // Made only when polled: `select!` evaluates a disabled
+                // branch's expression too.
+                () = async { tokio::time::sleep_until(retry_at).await }, if waiting => {
+                    retry_all_blocked(&writer, &resolver, &mut book).await;
+                    wait = (wait * 2).min(BLOCKED_RETRY.1);
+                    retry_at = tokio::time::Instant::now() + wait;
+                    continue;
+                }
+            }
             // Read before draining: a change flagged after this wakes the task
             // again.
             let changed = routing_changed.swap(false, Ordering::Acquire);
@@ -970,6 +1180,11 @@ fn spawn_writer<W, R>(
             process_batch(&writer, &resolver, &mut book, v4_batch, v6_batch).await;
             if changed {
                 reresolve_all(&writer, &resolver, &mut book).await;
+            }
+            // The first wait starts when something first is blocked.
+            if !waiting || changed {
+                wait = BLOCKED_RETRY.0;
+                retry_at = tokio::time::Instant::now() + wait;
             }
         }
     });
@@ -1811,6 +2026,167 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             assert_eq!(calls.lock().unwrap().installed_v4[1].2, address("10.0.0.8"));
+        }
+    }
+
+    // ── Another source's route (RFC 4271 §3.2: not overridden) ───────────────
+
+    mod blocked {
+        use std::{
+            io,
+            net::{Ipv4Addr, Ipv6Addr},
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::Duration,
+        };
+
+        use pathvector_rib::BestPathChange;
+        use pathvector_sys::FibWrite;
+
+        use super::{
+            ApplyFibChange, FibManager, ImmediateNextHop, NextHopAsGateway, nlri4, route4,
+        };
+
+        /// A kernel where another route may hold every prefix.
+        #[derive(Clone, Default)]
+        struct Contested {
+            taken: Arc<AtomicBool>,
+            attempts: Arc<Mutex<Vec<tokio::time::Instant>>>,
+            /// What the writer holds: `false` a unicast route, `true` a null one.
+            held: Arc<Mutex<Option<bool>>>,
+        }
+
+        impl Contested {
+            fn write(&self, null: bool) -> io::Result<()> {
+                self.attempts
+                    .lock()
+                    .unwrap()
+                    .push(tokio::time::Instant::now());
+                if self.taken.load(Ordering::Relaxed) {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                *self.held.lock().unwrap() = Some(null);
+                Ok(())
+            }
+
+            fn clear(&self) {
+                *self.held.lock().unwrap() = None;
+            }
+
+            fn attempts(&self) -> usize {
+                self.attempts.lock().unwrap().len()
+            }
+
+            fn held(&self) -> Option<bool> {
+                *self.held.lock().unwrap()
+            }
+        }
+
+        impl FibWrite for Contested {
+            async fn install_v4(&self, _: Ipv4Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
+                self.write(false)
+            }
+            async fn install_v6(&self, _: Ipv6Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
+                self.write(false)
+            }
+            async fn withdraw_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+                self.clear();
+                Ok(())
+            }
+            async fn withdraw_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+                self.clear();
+                Ok(())
+            }
+            async fn install_blackhole_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+                self.write(true)
+            }
+            async fn install_blackhole_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+                self.write(true)
+            }
+            async fn withdraw_blackhole_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+                self.clear();
+                Ok(())
+            }
+            async fn withdraw_blackhole_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+                self.clear();
+                Ok(())
+            }
+        }
+
+        const PREFIX: &str = "100.64.1.0/24";
+
+        fn manager(taken: bool) -> (FibManager, Contested) {
+            let kernel = Contested::default();
+            kernel.taken.store(taken, Ordering::Relaxed);
+            (FibManager::new(kernel.clone(), NextHopAsGateway), kernel)
+        }
+
+        fn announce(fib: &FibManager) {
+            fib.apply_v4(BestPathChange::Announced(
+                nlri4(PREFIX),
+                route4(PREFIX, "192.0.2.1"),
+            ));
+        }
+
+        async fn after(wait: Duration) {
+            tokio::time::sleep(wait).await;
+        }
+
+        /// The other route going away need not be signalled, so a blocked
+        /// route is tried again on a timer, ever less often.
+        #[tokio::test(start_paused = true)]
+        async fn a_blocked_route_installs_once_the_other_route_has_gone() {
+            let (fib, kernel) = manager(true);
+            announce(&fib);
+            after(Duration::from_secs(120)).await;
+            assert_eq!(kernel.held(), None);
+            let times = kernel.attempts.lock().unwrap().clone();
+            let gaps: Vec<u64> = times.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+            assert_eq!(gaps, [1, 2, 4, 8, 16, 30, 30]);
+
+            kernel.taken.store(false, Ordering::Relaxed);
+            after(Duration::from_secs(31)).await;
+            assert_eq!(kernel.held(), Some(false));
+            let settled = kernel.attempts();
+            after(Duration::from_secs(120)).await;
+            assert_eq!(kernel.attempts(), settled, "nothing left to retry");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_blocked_null_route_installs_once_the_other_route_has_gone() {
+            let (fib, kernel) = manager(true);
+            fib.apply_blackhole_v4(nlri4(PREFIX));
+            after(Duration::from_millis(100)).await;
+            assert_eq!(kernel.held(), None);
+            kernel.taken.store(false, Ordering::Relaxed);
+            after(Duration::from_secs(2)).await;
+            assert_eq!(kernel.held(), Some(true));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_withdrawn_route_is_no_longer_retried() {
+            for null in [false, true] {
+                let (fib, kernel) = manager(true);
+                if null {
+                    fib.apply_blackhole_v4(nlri4(PREFIX));
+                } else {
+                    announce(&fib);
+                }
+                after(Duration::from_millis(100)).await;
+                if null {
+                    fib.withdraw_blackhole_v4(nlri4(PREFIX));
+                } else {
+                    fib.apply_v4(BestPathChange::Withdrawn(nlri4(PREFIX)));
+                }
+                after(Duration::from_millis(100)).await;
+                kernel.taken.store(false, Ordering::Relaxed);
+                let attempts = kernel.attempts();
+                after(Duration::from_secs(120)).await;
+                assert_eq!(kernel.attempts(), attempts, "null: {null}");
+                assert_eq!(kernel.held(), None);
+            }
         }
     }
 

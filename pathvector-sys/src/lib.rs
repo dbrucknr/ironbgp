@@ -15,8 +15,8 @@ pub mod fib;
 pub mod tcp;
 
 pub use fib::{
-    FibSnapshot, FibStatus, FibWrite, FibWriter, KernelFib, KernelOracle, RT_TABLE_MAIN,
-    SnapshotHealth,
+    FibSnapshot, FibStatus, FibWrite, FibWriter, Forwarding, KernelFib, KernelOracle, OwnedRoute,
+    RT_TABLE_MAIN, RouteLedger, SnapshotHealth,
 };
 pub use tcp::{
     KernelTcpMd5, TCP_MD5SIG_MAXKEYLEN, TcpMd5Error, TcpMd5Key, TcpMd5KeyError, TcpMd5Port,

@@ -308,8 +308,11 @@ unicast or a null route is there, that a withdrawal leaves a static route alone,
 startup cleanup removes a null route left by a previous run. For #299 they check that what
 `resolve_v4` / `resolve_v6` report can be installed as it stands: through an attached
 subnet, a gateway, an `onlink` gateway and an IPv6 gateway, and that the kernel refuses
-`NEXT_HOP` itself where it is not on a link. For #300 they check that startup cleanup reads
-only the table routes are installed into.
+`NEXT_HOP` itself where it is not on a link. They also check that static and other speakers'
+routes survive every write, that the writer's own route changes in place, and that exactly the
+recorded routes are removed (#61). `fib::owned::tests` checks the same rules on every platform
+over a model of the three kernel operations. For #300 they check that the BGP routes listed
+at startup are those of the table installed into.
 
 `pathvectord/src/fib/kernel_tests.rs` runs the asynchronous writer itself (`FibManager` over
 `FibWriter`) and reads the table with `ip route`: every pair of operations from every starting
@@ -346,7 +349,8 @@ docker run --rm --network none --cap-add NET_ADMIN \
 [`pathvectord/tests/fib_table_next_hop/`](pathvectord/tests/fib_table_next_hop/README.md)
 runs the real daemon between BIRD peers in separate network namespaces and records what
 is selected, advertised and installed for each setting of the two tables (issues #186
-and #300), and checks the installed gateway (#299). It needs Docker and is not part of CI:
+and #300), and checks the installed gateway (#299) and that a kill and restart touches only
+the daemon's own routes. It needs Docker and is not part of CI:
 
 ```bash
 pathvectord/tests/fib_table_next_hop/run.sh

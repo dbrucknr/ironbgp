@@ -24,7 +24,6 @@ use super::{
     },
     deferral::SelectionDeferral,
     event_loop::{forward_events, run_event_loop},
-    fib::withdraw_stale_bgp_routes,
     gr_local::{LocalRestartBits, SessionHistory},
     peer::{run_bgp_listener, run_command_processor},
     peering::{
@@ -51,13 +50,14 @@ where
         .fib_tables()
         .expect("main refuses a config without usable tables");
     let fib_metric = cfg.daemon.fib_metric;
+    let fib_journal = cfg.daemon.fib_journal.clone();
     let local_as = cfg.daemon.local_as;
     let local_bgp_id = cfg.daemon.bgp_id;
     let hold_time = cfg.daemon.hold_time;
     let (state, event_rx, event_tx, stop_senders, incoming_senders, md5_passwords) =
         build_daemon(&cfg, spawn_fn.clone()).await;
 
-    let kernel = start_kernel_fib(fib_tables, fib_metric).await;
+    let kernel = start_kernel_fib(fib_tables, fib_metric, fib_journal.as_deref()).await;
     let fib_change_rx = kernel.changes;
 
     // Wire the live oracle and FIB writer into the daemon state now that
@@ -151,9 +151,13 @@ struct KernelFibParts {
     changes: watch::Receiver<()>,
 }
 
-/// Starts kernel FIB tracking and opens the route writer, after removing any
-/// BGP routes a previous run left behind.
-async fn start_kernel_fib(tables: config::FibTables, fib_metric: u32) -> KernelFibParts {
+/// Starts kernel FIB tracking and opens the route writer, after removing the
+/// routes a previous run recorded as its own and left behind.
+async fn start_kernel_fib(
+    tables: config::FibTables,
+    fib_metric: u32,
+    journal: Option<&std::path::Path>,
+) -> KernelFibParts {
     // Spawn the kernel FIB tracker and install the FibManager.
     //
     // KernelFib dumps the initial routing table and then tracks RTM_NEWROUTE /
@@ -192,23 +196,9 @@ async fn start_kernel_fib(tables: config::FibTables, fib_metric: u32) -> KernelF
 
     let fib_writer = match pathvector_sys::FibWriter::new(tables.install, fib_metric) {
         Ok(w) => {
-            // Gap 4: delete any RTPROT_BGP routes left by a previous daemon run
-            // before the event loop starts. See `withdraw_stale_bgp_routes`.
-            match w.stale_bgp_routes().await {
-                Ok((stale_v4, stale_v6)) => {
-                    if !stale_v4.is_empty() || !stale_v6.is_empty() {
-                        tracing::info!(
-                            v4 = stale_v4.len(),
-                            v6 = stale_v6.len(),
-                            "removing stale BGP routes from previous run"
-                        );
-                    }
-                    withdraw_stale_bgp_routes(stale_v4, stale_v6, &w).await;
-                }
-                Err(e) => {
-                    tracing::warn!("failed to query stale BGP routes: {e}");
-                }
-            }
+            // Gap 4: remove what a previous run left behind, before the event
+            // loop starts.
+            let w = crate_fib::adopt_record(w, journal).await;
             // The supervisor recovers from netlink loss on its own and
             // reports through the status channel; it returns only if no
             // netlink socket can be opened at all.
