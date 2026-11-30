@@ -5,27 +5,33 @@ them and still pass its container health check, which only opened the gRPC port.
 both BGP ports already taken it ran dial-only and "healthy"; with the gRPC port taken it
 ran with no management API, or, with no peers configured, exited with status 0.
 
-Every long-lived task is now watched. Losing the event loop, the command processor, the
-management gRPC server, the FIB writer or the health listener ends the process with
-status 1. Losing a BGP listener family, the RPKI cache or its tasks, kernel route
-integration, the metrics exporter or a peer's session task leaves it running, degraded,
-with a stable reason code. Nothing is restarted.
+Failures now fall in three classes. A **startup failure** exits with status 1 and is
+never ready. A **long-lived task that ends** while running, by panic, return or
+cancellation, ends the process if it is required and otherwise leaves it degraded. A
+**failing backend** (netlink, RPKI cache) never exits: it holds back readiness if
+required and is degraded otherwise. Nothing is restarted; recovering a dead session task
+is issue #223.
 
-**Behaviour change:** a gRPC port that cannot be bound is now a startup failure
-(status 1).
+**Behaviour changes:**
 
-New, optional `[daemon] health_port` (and `health_address`, loopback by default) serves
-`/livez` and `/readyz` with a JSON body. Readiness requires completed startup, a bound
-BGP listener and an event loop that has made progress within 10 seconds; it does not
-require Established peers. New metrics: `pathvectord_health_ready`,
-`pathvectord_health_degraded{reason}` and `pathvectord_task_failures_total{task}`. The
-metrics exporter is built with `PrometheusBuilder::build()` so that its task can be
-watched.
+- A gRPC port that cannot be bound is a startup failure.
+- So is being unable to bind any BGP listener; the daemon no longer runs dial-only with
+  neither. The default port 179 needs `CAP_NET_BIND_SERVICE` on Linux.
+- With `[daemon.rpki] reject_invalid = true` (the default), the daemon is not ready until
+  it has validation data.
+
+New `[daemon]` settings: `fib_required` (default `false`) for deployments that forward
+through the installed routes, and `health_port` with `health_address` (loopback by
+default), which serve `/livez` and `/readyz` with a JSON body. Readiness does not require
+Established peers. New metrics: `pathvectord_health_ready`,
+`pathvectord_health_degraded{reason}`, `pathvectord_health_unmet_requirement{reason}` and
+`pathvectord_task_failures_total{task}`. The metrics exporter is built with
+`PrometheusBuilder::build()` so that its task can be watched.
 
 The container `HEALTHCHECK` asks `/readyz` when a health listener is on port 9180
 (`PATHVECTOR_HEALTH_PORT`), and otherwise probes gRPC as before.
 
-Tests: `daemon/supervision_tests.rs` (the real composition root with occupied ports, a
-lost RPKI cache, a dead session task, a command processor panic, a FIB writer panic and
-an event loop that cannot take the state lock), `supervision/` unit tests, and
+Tests: `daemon/supervision_tests.rs` (the real composition root, including ending each
+watched task of a running daemon), `supervision/` unit tests (a return and a panic of
+every watched task), `tests/startup_failure.rs` (exit status of the real binary) and
 `pathvector-e2e/tests/health.rs`.

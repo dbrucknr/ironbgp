@@ -178,25 +178,29 @@ state while more than one session is spawned.
 
 ### PR-5: Supervise required background tasks and expose meaningful readiness
 
-**Status:** Implemented 2026-11-30 (issue #235); open for production-shaped
-evidence. Every long-lived task is watched, the loss of a required one ends the
-process with status 1, and `/livez`, `/readyz`, health gauges and a task-failure
-counter report the rest. The policy table is in
+**Status:** Detection and reporting implemented 2026-11-30 (issue #235); the
+gate stays open. Failures are classified as startup failure, task termination or
+backend failure, readiness follows what the configuration requires, and every
+long-lived task is watched. The policy is in
 [`ARCHITECTURE.md`](ARCHITECTURE.md#supervision-and-health).
 
-Failure injection so far is in-process or by occupying ports. No drill has been
-run on a deployed daemon.
+**Remaining readiness gap:**
+[#223](https://github.com/dbrucknr/pathvector/issues/223). A dead peer session
+task is detected and reported as degraded, but not recovered: its routes stay
+and no session is started. Detection is not self-recovery.
 
-**Known limits:**
+**Also open:**
 
-- Nothing is restarted. A dead peer session task is only reported
-  (issue #223).
+- Failure injection is in-process or by occupying ports. No drill has been run
+  on a deployed daemon, and none against a real netlink failure.
 - Health endpoints are off unless `[daemon] health_port` is set; without it the
   container health check still only probes the gRPC port.
-- Readiness does not confirm that the gRPC socket is bound; failing to bind it
-  ends the process just after startup instead.
+- A failed kernel write is not retried (PR-10), so it holds a deployment that
+  requires the FIB not ready until the prefix is written again.
 - A BGP listener that cannot be rebound after a TCP MD5 key change retries and
   logs, but is not reported as down.
+- Only configuration that does not parse is rejected before startup (PR-4).
+  Corrupt durable state is issue #237.
 - Exiting is abrupt until coordinated shutdown exists (PR-3).
 
 **Exit criteria:**
@@ -209,6 +213,7 @@ run on a deployed daemon.
 - Export task restart/failure metrics and a machine-readable degraded reason.
 - Test task panic, listener failure, RPKI loss, FIB writer failure, and metrics
   failure independently.
+- Recover a dead peer session task (#223).
 
 ### PR-6: Produce sustained-churn and soak evidence
 

@@ -2324,9 +2324,9 @@ semantic separation of IGP and BGP RIBs).
   degrades and resyncs would bound it.
 - *Metrics.* A degraded snapshot shows as the `kernel_fib_tracking_unavailable` health
   reason, but `FibStatus`'s loss and resync counts are only logged.
-- *Readiness gate.* `pathvectord` does not wait for the first `Ready` before starting
+- *Session gate.* `pathvectord` does not wait for the first `Ready` before starting
   sessions; it relies on the change notification to re-evaluate next hops when the
-  first dump lands.
+  first dump lands. (With `fib_required`, `/readyz` does wait for it.)
 - *Stale-route dump.* `KernelFib::stale_bgp_routes` uses `rtnetlink`'s dump, which
   cannot tell a complete dump from one cut short by a closed connection; it should use
   the supervisor's `read_dump`.

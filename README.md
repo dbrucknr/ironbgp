@@ -61,6 +61,8 @@ decides which Loc-RIB routes get advertised to each peer. pathvector defaults to
 [daemon]
 local_as = 65002
 bgp_id   = "10.0.0.2"   # must be a non-loopback address on this machine
+# bgp_port = 1179       # on Linux without CAP_NET_BIND_SERVICE: the daemon
+#                       # does not start if it cannot listen (default 179)
 
 [[peers]]
 address        = "10.0.0.1"
