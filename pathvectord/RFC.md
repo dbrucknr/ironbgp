@@ -382,7 +382,9 @@ GR window.
 | §4 NOTIFICATION from peer without N-bit → flush immediately (RFC 4724 §4.2 preserved) | `src/daemon/peer.rs` — `on_terminated` | ✅ | `notification_without_peer_n_bit_flushes` |
 | §4 WE must have N-bit for notification mode to engage; otherwise flush immediately | `src/daemon/peer.rs` — `on_terminated` | ✅ | `notification_flushes_when_local_daemon_has_no_gr` |
 | §4 "generating": Hold Timer expiry, header / FSM / UPDATE errors and automatic resets open a GR window with the N bit and flush without it — **fixed 2026-11-27 (issue #203)** | `pathvector-session/src/transport/mod.rs` (`local_reason`), `src/daemon/peer.rs` | ✅ | `daemon::gr_notification_tests::{hold_timer_expiry,message_header_error,unexpected_message,update_error_reset,automatic_reset}_retains_only_with_the_n_bit` |
-| §4 "generating", for an operator stop and peer removal: routes are flushed, but the NOTIFICATION sent is not a Hard Reset (§3.1, §5.1), so with the N bit the flush is not what §4 requires and the peer retains our routes | `pathvector-session/src/fsm/mod.rs` | ❌ | Open, [#217](https://github.com/dbrucknr/pathvector/issues/217). `operator_stop_flushes_with_and_without_the_n_bit` pins the flush |
+| §4 "generating" / §3.1 / §5.1 / §5.2: peer removal, which deletes the peer's routes and keeps it down, sends its Cease "Administrative Shutdown" inside a Hard Reset when both speakers set the N bit, the shutdown communication inside the encapsulated NOTIFICATION; unchanged without the bit — **fixed 2026-11-30 (issue #217)** | `src/daemon/peer.rs` (`SessionCommand::HardStop`), `pathvector-session/src/fsm/mod.rs` (`hard_reset_if_negotiated`) | ✅ | `daemon::remove_peer_hard_reset_tests` (real session, both N-bit states, with and without a message), e2e: `gr_phase2_rfc8538_remove_peer_makes_gobgp_drop_our_route` |
+| §2 the parameters of the last Established session apply to a NOTIFICATION sent before the next one is established | `pathvector-session/src/fsm/mod.rs` | ✅ | `removal_during_reconnection_goes_by_the_last_established_session`, `fsm::hard_reset_tests::the_last_established_session_decides` |
+| §5.1 "Provide user control" for Cease / Administrative Reset (a suggestion) | — | n/a | pathvectord has no operation that sends Administrative Reset |
 | §3.1/§4/§5.1 the maximum-prefix Cease, whose routes are deleted, is sent inside a Hard Reset when both speakers set the N bit (whatever Restart Time the peer gave), and plain otherwise | `src/daemon/max_prefix_cease.rs`, `src/daemon/gr.rs` (`n_bit_exchanged`) | ✅ | `the_cease_is_a_hard_reset_exactly_when_the_n_bit_was_exchanged`, `the_n_bit_of_an_earlier_session_does_not_count`, `max_prefix_hard_reset_stays_down` (real session) |
 | §4 a Hard Reset this side sent flushes even with the N bit | `src/daemon/peer.rs` | ✅ | `sent_hard_reset_flushes_with_n_bit` |
 | §4.1 consecutive restarts: with the N bit, still-stale routes are retained | `src/daemon/peer.rs` | ✅ | `daemon::gr_consecutive_restart_tests::second_loss_with_n_bit_retains_still_stale_routes` |
@@ -616,8 +618,8 @@ payload in `Cease/AdministrativeShutdown` NOTIFICATION during `RemovePeer`.
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
 | `shutdown_message: Option<String>` in `PeerConfig` | `src/config.rs` | ✅ | `test_sidecar_round_trips_all_fields` |
-| `RemovePeer` sends `Cease/AdministrativeShutdown` with encoded reason when configured | `src/daemon.rs` | ✅ | — |
-| `RemovePeer` falls back to bare `Stop` when no message is configured | `src/daemon.rs` | ✅ | `remove_peer_without_shutdown_message_sends_stop` |
+| `RemovePeer` sends `Cease/AdministrativeShutdown` with encoded reason when configured; with the RFC 8538 N bit, encapsulated in a Hard Reset (§5.2) | `src/daemon/peer.rs` | ✅ | `remove_peer_with_shutdown_message_sends_rfc9003_notification`, `removal_is_a_hard_reset_exactly_when_the_n_bit_was_exchanged` |
+| `RemovePeer` sends a bare `Cease/AdministrativeShutdown` when no message is configured | `src/daemon/peer.rs` | ✅ | `remove_peer_without_shutdown_message_sends_a_bare_cease` |
 
 ---
 

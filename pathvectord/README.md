@@ -1076,12 +1076,24 @@ the session ended and on the RFC 8538 "N" bit, which pathvectord advertises when
 | TCP failure, no NOTIFICATION either way | retained | retained |
 | NOTIFICATION sent or received, including Hold Timer expiry and detected errors | retained | flushed |
 | Hard Reset sent or received | flushed | flushed |
-| Operator stop, peer removal, maximum prefixes | flushed | flushed |
+| Peer removal, maximum prefixes | flushed | flushed |
 
-When both sides set N, only a Hard Reset tells the peer to drop what it learned from us. The
-maximum-prefix Cease is sent as one. An operator stop and a peer removal still send a plain
-Cease, so the peer retains our routes
-([#217](https://github.com/dbrucknr/pathvector/issues/217)).
+When both sides set N, only a Hard Reset tells the peer to drop what it learned from us, so
+the two cases where pathvectord deletes a peer's routes and keeps it down send one:
+
+| Why | NOTIFICATION without N | With N on both sides |
+|---|---|---|
+| `RemovePeer` | Cease / Administrative Shutdown (6/2), with `shutdown_message` if set | Cease / Hard Reset (6/9) carrying 6/2 and the same message (RFC 8538 §3.1, §5.2) |
+| Maximum prefixes | Cease / Maximum Number of Prefixes Reached (6/1) | Cease / Hard Reset carrying 6/1 |
+
+"Both sides set N" means on the last session with the peer that reached Established (RFC 8538
+§2), including when `RemovePeer` arrives while a new connection is still opening. If there is
+no connection at all when the peer is removed, nothing can be sent: a peer waiting out a
+restart keeps our routes until its own timers remove them.
+
+pathvectord has no administrative reset operation, so it never sends Cease / Administrative
+Reset. Stopping the daemon sends no NOTIFICATION, so peers retain its routes as for any lost
+session.
 
 Without N, a peer lost again before its End-of-RIB also loses the routes it had not
 re-announced since the previous loss.

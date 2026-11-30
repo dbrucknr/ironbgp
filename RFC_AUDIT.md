@@ -552,7 +552,7 @@ The clauses:
 | Hold Timer expiry, message header errors and FSM errors in Established were reported as `Unclean`, so routes were retained without the N bit | Confirmed gap (reproduced) | Fixed: `TerminationReason::NotificationSent` |
 | The converse: UPDATE-error resets (RFC 7606 session reset) and `AutomaticStop` were reported as `OperatorStop`, so routes were flushed with the N bit. An earlier fix and its tests had chosen this deliberately, from RFC 4271 alone | Confirmed gap (reproduced) | Fixed: same variant |
 | Still-stale routes were never deleted on a consecutive restart | Confirmed gap (reproduced) | Fixed: `delete_still_stale_routes` |
-| Operator stop, peer removal and the maximum-prefix Cease flush but do not send a Hard Reset, although §4 then applies the Receiving Speaker rules to us | Confirmed gap (read from code) | Maximum prefixes fixed 2026-11-28 (pass below); operator stop and peer removal open, [#217](https://github.com/dbrucknr/pathvector/issues/217) |
+| Operator stop, peer removal and the maximum-prefix Cease flush but do not send a Hard Reset, although §4 then applies the Receiving Speaker rules to us | Confirmed gap (read from code) | Maximum prefixes fixed 2026-11-28 (pass below); peer removal, pathvectord's only operator stop, fixed 2026-11-30 (issue #217, pass below) |
 | §4.2 re-establishment removal (F bit, family or capability absent) and the §4.1 stale timer | Confirmed gaps | Removal fixed 2026-11-28 (issue #215, pass below); stale timer open, `TODO.md` |
 
 ---
@@ -1271,3 +1271,37 @@ then wrote tests for each clause and ran them against the old code.
 | RFC 8654 §4/§6: OPEN and KEEPALIVE were accepted up to 65535 octets in extended mode. `test_decode_header_length_valid_in_extended_mode` asserted this for a KEEPALIVE header | Confirmed gap (read from code) | Fixed; the test now uses an UPDATE header |
 | RFC 8654 §4: an oversized IPv4 route was sent; for IPv6 it was withheld but stayed in Adj-RIB-Out; neither reached an extended peer unless we had advertised too | Confirmed gap (reproduced) | Fixed |
 | RFC 8654 §4 SHOULD (attribute discard) | Deviation | Not done; see `pathvectord/RFC.md` |
+
+---
+
+## RFC 8538 — Hard Reset on peer removal (2026-11-30, issue #217)
+
+**Method:** fetched RFC 8538 (§2–§6), RFC 4486 §4 and RFC 9003 §2. The RFC index
+lists no update to RFC 8538; RFC 4486 is updated by RFC 9003 (which obsoletes
+RFC 8203, the reference RFC 8538 §5.2 names).
+
+* RFC 8538 §4: "The BGP speaker generating the BGP NOTIFICATION message MUST
+  also follow the rules for the Receiving Speaker." (Requirement.)
+* §3.1: "When the "N" bit has been exchanged, a Hard Reset message is used to
+  indicate to the peer that the session is to be fully terminated."
+* §4: "A BGP speaker SHOULD NOT send a Hard Reset to a peer from which it has
+  not received the "N" bit."
+* §2: new Graceful Restart parameters "apply once the session has transitioned
+  into ESTABLISHED state."
+* §5.1: Hard Reset is *suggested* for Cease subcodes 2 and 3. "These
+  suggestions are only that -- suggestions, not requirements."
+* §5.2: with a shutdown communication, "the subcode of the outermost Cease MUST
+  be Hard Reset, with the Administrative Shutdown or Administrative Reset
+  subcodes encapsulated within."
+
+**Choices:** removal keeps the subcode it already sent (2) rather than RFC 4486's
+"Peer De-configured" ([#226](https://github.com/dbrucknr/pathvector/issues/226));
+the session task decides, so no daemon bookkeeping can lag the wire; no
+Administrative Reset setting, there being nothing that sends it.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| `RemovePeer` deleted the peer's routes and sent a plain Cease, so an N-bit peer retained ours | Confirmed gap (reproduced) | Fixed: `SessionCommand::HardStop` |
+| `encode_shutdown_message` cuts at 128 octets without regard to character boundaries, so a long non-ASCII message can be sent as invalid UTF-8 (RFC 9003 §2) | Found while reading; not tested | Open, `TODO.md` |
+| A received shutdown communication, plain or inside a Hard Reset (§5.2), is not decoded or reported as text | Found while reading | Open, `TODO.md` |
+
