@@ -238,14 +238,21 @@ external peer for 30 s, flushing every 15 s (RFC 4271 §9.2.1.1 allows this;
 §10 suggests 30 s). A prefix an external observer was sent less than 30 s ago is
 therefore not waited for: it becomes an obligation with its own deadline.
 Withdrawals, first advertisements and everything toward internal peers are held
-to the ordinary bounds.
+to the ordinary bounds. What `pathvectord` re-sends when a session is lost, and
+in a table dump, skips the interval
+([#180](https://github.com/dbrucknr/pathvector/issues/180)): a held-back value
+can then arrive early. The harness bounds only how late it is, so it does not
+judge this.
 
 **An old value released late.** The daemon may send a held-back older value
 just before a change reaches it, which restarts the interval. When a peer is
 sent exactly what the change replaces, between the change and 500 ms after the
 harness starts waiting, the new value is due 55 s after that instead. The
-evidence counts how often this happened. The cost: a daemon that wrongly
-repeated the old value in that span would be allowed the same wait.
+evidence counts how often this happened. The harness cannot tell a timer release
+from any other re-send of that value, so the count is not a count of timer
+releases, and after a re-send that does not start the interval (#180) it allows
+more than the daemon needs. A daemon that wrongly repeated the old value in
+that span would be allowed the same wait.
 
 **Slow peer.** Each round replaces 100 large originated routes while the slow
 peer does not read. A source also sends one no-op UPDATE per round, standing in
@@ -318,41 +325,66 @@ Written to `--out` (default `target/soak/<mode>-<seed>-<time>`):
 
 All the required checks above.
 
-> **The table and latencies below are not valid evidence for
-> `readvertisement-within-mrai-bound`, nor for any "25 of 25" verdict that
-> includes it.** They are from the harness before verdicts were judged by arrival
-> time ("Timing of verdicts" above). The corrected harness has not yet been
-> validated.
-
-Superseded results:
-
-Harness source tree `3976877` (`git rev-parse HEAD:pathvector-loadtest/src`),
-daemon as on `main` at `2c7709a`, 2026-11-30.
-Release build in a Linux container (arm64, 12 vCPUs, 10 GiB) on an Apple M2 Max
-that other builds share. **These are functional results, not a baseline.**
+Harness source tree `2f2e64f` (`git rev-parse HEAD:pathvector-loadtest/src`,
+commit `c47222b`), daemon as on `main` at `2c7709a`, 2026-11-30. Release build
+in a Linux container (arm64, 12 vCPUs, 10 GiB) on an Apple M2 Max that other
+builds share; each run records its load average. **These are functional results,
+not a baseline.**
 
 | Run | Verdict | Required checks | Elapsed | Cycles / steps | Peak RSS | Threads / descriptors |
 |---|---|---|---|---|---|---|
-| `smoke`, seed 236 | PASS | 25 of 25 | 224 s | 6 / 166 | 106 MiB | 13 / 26 |
-| `smoke`, seed 1 | PASS | 25 of 25 | 224 s | 6 / 166 | 108 MiB | 13 / 25 |
-| `smoke`, seed 2 | PASS | 25 of 25 | 224 s | 6 / 166 | 128 MiB | 13 / 25 |
-| `long --duration-secs 300`, seed 7 | PASS | 25 of 25 | 421 s | 20 / 515 | 188 MiB | 13 / 26 |
+| `smoke`, seed 236, three times | PASS | 25 of 25 | 224–226 s | 6 / 167 | 96–113 MiB | 13 / 25–26 |
+| `smoke`, seeds 1, 2, 3, 4, 5, 7 | PASS | 25 of 25 | 224–230 s | 6 / 167 | 102–115 MiB | 13 / 25–27 |
+| `long --duration-secs 300`, seed 7 | PASS | 25 of 25 | 421 s | 20 / 516 | 191 MiB | 13 / 26 |
+| `long --duration-secs 900`, seed 11 | PASS | 25 of 25 | 1052 s | 57 / 1456 | 205 MiB | 13 / 26 |
 
 Each run had the same hook outcomes: 7 `XFAIL`, 5 `SKIPPED`.
 
-| `long` run latency | Samples | p50 | p99 | Max |
+| seed 11 long run latency | Samples | p50 | p99 | Max |
 |---|---|---|---|---|
-| announcement or change | 693,824 | 33 ms | 2.08 s | 2.18 s |
-| withdrawal | 559,761 | 18 ms | 99 ms | 107 ms |
-| MRAI-eligible re-advertisement | 347,248 | 63 ms | 8.4 s | 16.0 s |
-| reconnect after a reset | 86 | 2.03 s | 2.05 s | 2.05 s |
+| announcement or change | 1,951,589 | 31 ms | 2.10 s | 2.22 s |
+| withdrawal | 1,583,325 | 22 ms | 147 ms | 181 ms |
+| MRAI-eligible re-advertisement | 998,251 | 59 ms | 9.0 s | 40.3 s |
+| reconnect after a reset | 201 | 2.02 s | 2.07 s | 2.14 s |
 
-Across the smoke runs withdrawals took at most 104 ms and re-advertisements at
-most 34.3 s. The 2 s tail on announcements is the controller's own RPC timeout
+Across the smoke runs withdrawals took at most 150 ms and re-advertisements at
+most 36.3 s. The 2 s tail on announcements is the controller's own RPC timeout
 in the cut-batch case, which the measurement includes. Reconnects wait out the
-daemon's 2 s `connect_retry_time` set by the harness. Settled RSS in the long run
-moved between 148 and 182 MiB over 20 cycles; that is far too short to say
-anything about a leak.
+daemon's 2 s `connect_retry_time` set by the harness. Settled RSS in the seed 11
+run moved between 133 and 194 MiB over 57 cycles, with the last five cycles
+(175–194 MiB) among the highest; 15 minutes is too short to tell a leak from
+allocator behaviour.
+
+The runs pass; they cover these seeds and timings only. A seed fixes the
+operations, not when they happen, and two false verdicts below depended on
+timing.
+
+**Earlier results are invalid** for `readvertisement-within-mrai-bound`, and so
+is any "25 of 25" that includes it: see "Timing of verdicts" above. Later
+commits had two false failures, both since fixed:
+
+- *A wait for a value that a later change had replaced was never ended.* With
+  one pause in the harness shortened by 0.35 s to force the timing, the old
+  logic failed 2 of 2 smoke runs (seed 236) on the recorded prefix and
+  observers, and the fixed logic passed 2 of 2. A regression test fails without
+  the fix.
+- *A 5-minute `long` run on `11b3559` (seed 7)* failed
+  `announce-latency-bounded` and `readvertisement-within-mrai-bound`; see "An
+  old value released late". With a 6 s pause added between the two halves of
+  the cut batch, the old harness failed 3 of 3 runs on the first check, and the
+  two that ran to the end on both. On one route the old value arrived 0.458 s
+  after the change and the new one at 30.474 s. In the recorded failure the
+  slowest change took 31.98 s, 30.00 s after the early advertisement that the
+  same report places 1.98 s after the change.
+- *What that does not show.* The corrected harness passed 8 of 8 runs with the
+  same pause, but no verdict in them depended on the later deadline. It no
+  longer waits at that step, and where logged, the next step's session loss
+  then made the daemon send the held value early (#180). That the later
+  deadline itself judges correctly is shown by unit tests only.
+
+One run in about 45 local ones aborted before it began, `pathvectord not ready`:
+a port the harness had picked for the daemon's metrics was taken by the time
+the daemon bound it.
 
 ### (b) Waiting on another issue
 
@@ -425,6 +457,13 @@ meaningful and must go when its issue is fixed:
 | `fib_table` is left at its default | `fib_table` semantics (#186) | add a run with a non-default table once its meaning is decided |
 | `connect_retry_time = 2` and reconnects that retry | #108 (120 s default, and connections accepted while Idle) | add a run with default timers |
 | The harness restarts the daemon itself before the controller replays | #237 instance ID | make the controller detect the restart |
+
+Requiring `overflow-from-management-changes-acted-on` before its fix drops the
+first workaround, and other checks then fail along with the hook, presumably
+because a peer is never reset. On `c47222b` those
+were `downstream-no-missing-routes`, `announce-latency-bounded`,
+`withdraw-latency-bounded`, `no-unexpected-session-reset` and
+`slow-peer-cut-off-others-unaffected`.
 
 If #281 is fixed by bounding the queue differently, the slow-peer check (which
 expects the stalled session to be ended) may need revising with it. If
