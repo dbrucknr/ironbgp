@@ -70,6 +70,7 @@ impl Limits {
 struct Obligation {
     issued: Instant,
     due: Instant,
+    want: Expected,
 }
 
 /// Where verdicts and samples go.
@@ -98,10 +99,24 @@ impl Record<'_> {
                     ))
                 }
             }
-            None if now > owed.due => Err(format!(
-                "{name}: {p} still not advertised {:?} after the change",
-                after(now)
-            )),
+            None if now > owed.due => {
+                // What did come, for whoever reads the failure.
+                let last = peer.table(|t| t.announced_before(p, now));
+                Err(format!(
+                    "{name}: {p} still not advertised {:?} after the change; due {:?} after it; \
+                     last announcement of it {}",
+                    after(now),
+                    after(owed.due),
+                    last.map_or_else(
+                        || "never".to_string(),
+                        |t| if t >= owed.issued {
+                            format!("{:?} after it", after(t))
+                        } else {
+                            format!("{:?} before it", owed.issued - t)
+                        }
+                    )
+                ))
+            }
             None => return false,
         };
         self.book.record(Check::ReadvertisementLatency, verdict);
@@ -160,30 +175,32 @@ impl Deferred {
     }
 
     /// Starts an obligation, ending any earlier one for the same prefix.
-    #[allow(clippy::too_many_arguments)]
     fn owe(
         &mut self,
         id: usize,
         peer: &Peer,
         p: Prefix,
-        want: &Expected,
         owed: Obligation,
         record: &mut Record<'_>,
     ) {
         if let Some(old) = self.0.remove(&(id, p)) {
             record.retire(peer, p, &old, owed.issued);
         }
-        peer.table(|t| t.owe(p, want));
+        peer.table(|t| t.owe(p, &owed.want));
         self.0.insert((id, p), owed);
     }
 
     /// Notes which of this step's changes the daemon may hold back, and ends
     /// obligations the step has made moot.
     fn adopt(&mut self, w: &Watch<'_>, issued: Instant, limits: Limits, record: &mut Record<'_>) {
+        // Whatever replaces a route ends the wait for it, whether or not the
+        // replacement may be held back in turn: the old value is never coming.
         for p in self.keys_of(w.id) {
-            if !w.after.contains_key(&p)
-                && let Some(owed) = self.0.remove(&(w.id, p))
-            {
+            let superseded = self
+                .0
+                .get(&(w.id, p))
+                .is_some_and(|o| w.after.get(&p) != Some(&o.want));
+            if superseded && let Some(owed) = self.0.remove(&(w.id, p)) {
                 record.retire(w.peer, p, &owed, issued);
             }
         }
@@ -202,8 +219,9 @@ impl Deferred {
                 let owed = Obligation {
                     issued,
                     due: limits.due(last),
+                    want: want.clone(),
                 };
-                self.owe(w.id, w.peer, p, want, owed, record);
+                self.owe(w.id, w.peer, p, owed, record);
             }
         }
     }
@@ -690,14 +708,21 @@ mod tests {
             0,
             peer,
             p(1),
-            &table(&[p(1)])[&p(1)],
-            Obligation { issued, due },
+            obligation(issued, due),
             &mut Record {
                 book: &mut book,
                 timings: &mut timings,
             },
         );
         deferred
+    }
+
+    fn obligation(issued: Instant, due: Instant) -> Obligation {
+        Obligation {
+            issued,
+            due,
+            want: table(&[p(1)])[&p(1)].clone(),
+        }
     }
 
     async fn arrive(peer: &Peer, daemon: &mpsc::UnboundedSender<Vec<Vec<u8>>>) {
@@ -782,11 +807,7 @@ mod tests {
             0,
             &peer,
             p(1),
-            &table(&[p(1)])[&p(1)],
-            Obligation {
-                issued: now,
-                due: now + Duration::from_secs(60),
-            },
+            obligation(now, now + Duration::from_secs(60)),
             &mut Record {
                 book: &mut book,
                 timings: &mut timings,
@@ -811,6 +832,49 @@ mod tests {
         .await;
         assert!(!converged);
         assert_eq!(book.status(Check::AnnounceLatency), Status::Fail);
+    }
+
+    /// Found by a smoke run: a prefix owed under the rate limit changes again
+    /// once the window has passed. The value first owed will never be sent, so
+    /// waiting for it must stop.
+    #[tokio::test]
+    async fn a_route_replaced_after_the_window_ends_the_wait_for_its_old_value() {
+        let (peer, daemon) = observer().await;
+        let none = ExpectedTable::new();
+        let value = |origin: u8| {
+            let mut t = table(&[p(1)]);
+            t.get_mut(&p(1)).unwrap().origin = origin;
+            t
+        };
+        let send = |origin: u8| {
+            let mut a = attrs();
+            a.origin = origin;
+            daemon.send(wire::announce(&a, &[p(1)])).unwrap();
+        };
+        let mut book = CheckBook::default();
+        let mut timings = Timings::default();
+        let mut deferred = Deferred::default();
+        let mut step = async |before: &ExpectedTable, after: &ExpectedTable| {
+            converge(
+                &[watch(&peer, before, after, true)],
+                "step",
+                Instant::now(),
+                LIMITS,
+                &mut book,
+                &mut timings,
+                &mut deferred,
+            )
+            .await
+        };
+        send(0);
+        assert!(step(&none, &value(0)).await);
+        // Held back: the change to 1 is never sent.
+        assert!(step(&value(0), &value(1)).await);
+        sleep(LIMITS.mrai + Duration::from_millis(200)).await;
+        send(2);
+        assert!(step(&value(1), &value(2)).await);
+        assert!(deferred.is_empty());
+        assert_ne!(book.status(Check::ReadvertisementLatency), Status::Fail);
     }
 
     #[tokio::test]
