@@ -68,6 +68,8 @@ fn assert_bad_peer_as(config: FsmConfig, peer: OpenMessage) {
             })),
             FsmOutput::StopHoldTimer,
             FsmOutput::CloseTcpConnection,
+            // A later connection is judged on its own OPEN.
+            FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
         ],
         "{what}"
     );
