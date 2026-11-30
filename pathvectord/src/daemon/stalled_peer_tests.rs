@@ -61,7 +61,8 @@ const CONSTRAINED: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const CONSTRAINED_ID: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 const HEALTHY: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
 const HEALTHY_ID: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 3);
-const CONNECT_RETRY: Duration = Duration::from_millis(100);
+/// The shortest wait before a redial that the session allows.
+const CONNECT_RETRY: Duration = transport::MIN_CONNECT_RETRY_TIME;
 /// How long any one step may take. Shorter than the MRAI tick (15 s).
 const TIMEOUT: Duration = Duration::from_secs(5);
 const NEXT_HOP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
