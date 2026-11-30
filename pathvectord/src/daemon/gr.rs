@@ -1,13 +1,14 @@
 // daemon/gr.rs — Graceful Restart: stale-route marking, repropagation, pruning, deadline handling.
 use super::gr_rules::{GrFamilies, StaleRouteVerdict, StaleRoutes};
+use super::stale_timer::{Due, StaleDeadlines};
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::config::StaleRouteTime;
 
 /// Per-daemon GR state: active windows, stale-NLRI snapshots, and peer family info.
 ///
-/// Consolidates four `DaemonState` fields that share a key type and lifecycle:
-/// created together on unclean termination, read together on re-establishment,
-/// and removed together on deadline expiry or peer removal.
+/// Fields that share a key type and lifecycle: created on a session loss, read
+/// on re-establishment, and removed on deadline expiry or peer removal.
 pub(crate) struct GracefulRestartState {
     /// Active GR windows: `peer_ip → Instant` at which the window expires.
     ///
@@ -45,6 +46,15 @@ pub(crate) struct GracefulRestartState {
     /// back to this address once the live session is gone (issue #138).
     /// Overwritten on re-establishment; cleared only on `remove_peer`.
     pub(crate) retained_local_v4: HashMap<IpAddr, Ipv4Addr>,
+    /// RFC 8538 §4.1 stale timer: when each peer's stale IPv4 routes have been
+    /// stale too long.
+    ///
+    /// Unlike `deadlines` (the Restart Time) this outlives re-establishment,
+    /// and a further session loss does not restart it. An entry may outlast the
+    /// last stale route; it then expires with nothing to remove.
+    stale_v4: HashMap<IpAddr, StaleDeadlines<Ipv4Addr>>,
+    /// IPv6 counterpart of `stale_v4`.
+    stale_v6: HashMap<IpAddr, StaleDeadlines<Ipv6Addr>>,
 }
 
 impl GracefulRestartState {
@@ -56,6 +66,8 @@ impl GracefulRestartState {
             peer_families: HashMap::new(),
             notification_capable_peers: HashSet::new(),
             retained_local_v4: HashMap::new(),
+            stale_v4: HashMap::new(),
+            stale_v6: HashMap::new(),
         }
     }
 
@@ -67,11 +79,31 @@ impl GracefulRestartState {
         self.peer_families.remove(&peer_ip);
         self.notification_capable_peers.remove(&peer_ip);
         self.retained_local_v4.remove(&peer_ip);
+        self.stop_stale_timer_v4(peer_ip);
+        self.stop_stale_timer_v6(peer_ip);
+    }
+
+    /// Ends the timing of `peer_ip`'s stale IPv4 routes, for a caller that has
+    /// removed them all.
+    pub(crate) fn stop_stale_timer_v4(&mut self, peer_ip: IpAddr) {
+        self.stale_v4.remove(&peer_ip);
+    }
+
+    /// IPv6 counterpart of [`stop_stale_timer_v4`](Self::stop_stale_timer_v4).
+    pub(crate) fn stop_stale_timer_v6(&mut self, peer_ip: IpAddr) {
+        self.stale_v6.remove(&peer_ip);
     }
 
     /// Earliest deadline across all active GR windows, or `None` when empty.
     pub(crate) fn earliest_deadline(&self) -> Option<Instant> {
         self.deadlines.values().copied().min()
+    }
+
+    /// Earliest stale-timer deadline of any peer, or `None` if none is armed.
+    pub(crate) fn next_stale_deadline(&self) -> Option<tokio::time::Instant> {
+        let v4 = self.stale_v4.values().map(StaleDeadlines::next);
+        let v6 = self.stale_v6.values().map(StaleDeadlines::next);
+        v4.chain(v6).min()
     }
 
     /// Drain all peers whose deadline has passed.  Returns their addresses.
@@ -101,6 +133,55 @@ pub(super) fn sorted_nlris<A: pathvector_types::IpAddress>(
     nlris
 }
 
+/// Arms or carries over the stale timer of one family as a session loss is
+/// about to mark `adj_rib_in` stale.
+fn arm_stale_timer<A: pathvector_types::IpAddress>(
+    timers: &mut HashMap<IpAddr, StaleDeadlines<A>>,
+    peer_ip: IpAddr,
+    adj_rib_in: Option<&AdjRibIn<A>>,
+    deadline: tokio::time::Instant,
+) {
+    let previous = timers.remove(&peer_ip);
+    if let Some(adj_rib_in) = adj_rib_in.filter(|adj| !adj.is_empty()) {
+        let next = StaleDeadlines::after_loss(previous, &still_stale(adj_rib_in), deadline);
+        timers.insert(peer_ip, next);
+    }
+}
+
+/// Takes from `timers` what is due at `now`, per peer.
+fn take_due<A: pathvector_types::IpAddress>(
+    timers: &mut HashMap<IpAddr, StaleDeadlines<A>>,
+    now: tokio::time::Instant,
+) -> Vec<(IpAddr, Due<A>)> {
+    let peers: Vec<IpAddr> = timers
+        .iter()
+        .filter(|(_, times)| times.next() <= now)
+        .map(|(peer, _)| *peer)
+        .collect();
+    peers
+        .into_iter()
+        .filter_map(|peer| {
+            let (due, rest) = timers.remove(&peer)?.expire(now);
+            if let Some(rest) = rest {
+                timers.insert(peer, rest);
+            }
+            due.map(|due| (peer, due))
+        })
+        .collect()
+}
+
+/// The prefixes `due` names that are still stale in `adj_rib_in`.
+fn expired_routes<A: pathvector_types::IpAddress>(
+    adj_rib_in: Option<&AdjRibIn<A>>,
+    due: &Due<A>,
+) -> HashSet<Nlri<A>> {
+    let mut stale = adj_rib_in.map(still_stale).unwrap_or_default();
+    if let Due::Listed(listed) = due {
+        stale.retain(|nlri| listed.contains(nlri));
+    }
+    stale
+}
+
 /// The prefixes in `adj_rib_in` that are still marked stale.
 fn still_stale<A: pathvector_types::IpAddress>(adj_rib_in: &AdjRibIn<A>) -> HashSet<Nlri<A>> {
     adj_rib_in
@@ -111,6 +192,83 @@ fn still_stale<A: pathvector_types::IpAddress>(adj_rib_in: &AdjRibIn<A>) -> Hash
 }
 
 impl DaemonState {
+    /// Sets `peer_ip`'s configured stale time.
+    pub(crate) fn set_stale_route_time(&mut self, peer_ip: IpAddr, time: StaleRouteTime) {
+        self.stale_route_times.insert(peer_ip, time);
+    }
+
+    /// Starts the RFC 8538 §4.1 stale timer for the routes this session loss is
+    /// making stale. Call it before they are marked: a route stale already
+    /// keeps the deadline it has.
+    pub(super) fn arm_stale_timers(&mut self, peer_ip: IpAddr, do_v4: bool, do_v6: bool) {
+        let time = self
+            .stale_route_times
+            .get(&peer_ip)
+            .copied()
+            .unwrap_or_default();
+        let Some(limit) = time.limit() else {
+            return;
+        };
+        let deadline = tokio::time::Instant::now() + limit;
+        if do_v4 {
+            let adj = self.adj_ribs_in.get(&peer_ip);
+            arm_stale_timer(&mut self.gr.stale_v4, peer_ip, adj, deadline);
+        }
+        if do_v6 {
+            let adj = self.adj_ribs_in_v6.get(&peer_ip);
+            arm_stale_timer(&mut self.gr.stale_v6, peer_ip, adj, deadline);
+        }
+    }
+
+    /// RFC 8538 §4.1: removes the routes that have been stale for their peer's
+    /// stale time at `now`, whether or not the session is back.
+    pub(crate) fn on_stale_timer(&mut self, now: tokio::time::Instant) {
+        for (peer_ip, due) in take_due(&mut self.gr.stale_v4, now) {
+            let expired = expired_routes(self.adj_ribs_in.get(&peer_ip), &due);
+            if expired.is_empty() {
+                continue;
+            }
+            tracing::warn!(
+                peer = %peer_ip,
+                withdrawn = expired.len(),
+                "stale timer expired — removing stale IPv4 routes (RFC 8538 §4.1)"
+            );
+            if let Some(awaited) = self.gr.stale_nlri.get_mut(&peer_ip) {
+                awaited.retain(|nlri| !expired.contains(nlri));
+            }
+            self.prune_stale_nlri(peer_ip, &expired);
+            self.after_stale_routes_expired(peer_ip);
+        }
+        for (peer_ip, due) in take_due(&mut self.gr.stale_v6, now) {
+            let expired = expired_routes(self.adj_ribs_in_v6.get(&peer_ip), &due);
+            if expired.is_empty() {
+                continue;
+            }
+            tracing::warn!(
+                peer = %peer_ip,
+                withdrawn = expired.len(),
+                "stale timer expired — removing stale IPv6 routes (RFC 8538 §4.1)"
+            );
+            if let Some(awaited) = self.gr.stale_nlri_v6.get_mut(&peer_ip) {
+                awaited.retain(|nlri| !expired.contains(nlri));
+            }
+            self.prune_stale_nlri_v6(peer_ip, &expired);
+            self.after_stale_routes_expired(peer_ip);
+        }
+    }
+
+    /// Brings what is reported about `peer_ip` up to date.
+    fn after_stale_routes_expired(&mut self, peer_ip: IpAddr) {
+        // A session that is down has no received-prefix count.
+        if self.rib.peer_types.contains_key(&peer_ip) {
+            self.sync_received(peer_ip);
+        }
+        let _ = self.peer_tx.send(proto::PeerEvent {
+            r#type: proto::PeerEventType::Changed as i32,
+            peer: None,
+        });
+    }
+
     /// RFC 8538 §2: both speakers set the "N" bit for `peer_ip`'s session.
     ///
     /// We set it whenever our Graceful Restart time is not zero
@@ -408,19 +566,15 @@ impl DaemonState {
         );
         self.program_fib_v4(effects);
 
-        let other_peers: Vec<IpAddr> = self
-            .rib
-            .peer_types
-            .keys()
-            .copied()
-            .filter(|&ip| ip != peer_ip)
-            .collect();
+        // The peer itself too, if its session is back: a route that takes over
+        // from its stale one was held from it by split horizon until now.
+        let established: Vec<IpAddr> = self.rib.peer_types.keys().copied().collect();
 
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
         let local_bgp_id = self.rib.local_bgp_id;
         let v4_deferred = self.selection_deferral.v4_deferred();
-        for other_ip in other_peers {
+        for other_ip in established {
             let other_type = self
                 .rib
                 .peer_types
@@ -486,19 +640,14 @@ impl DaemonState {
         );
         self.program_fib_v6(effects);
 
-        let other_peers: Vec<IpAddr> = self
-            .rib
-            .peer_types
-            .keys()
-            .copied()
-            .filter(|&ip| ip != peer_ip)
-            .collect();
+        // As in `prune_stale_nlri`, the peer itself is included.
+        let established: Vec<IpAddr> = self.rib.peer_types.keys().copied().collect();
 
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
         let local_ipv6 = self.rib.local_ipv6;
         let v6_deferred = self.selection_deferral.v6_deferred();
-        for other_ip in other_peers {
+        for other_ip in established {
             let other_type = self
                 .rib
                 .peer_types
@@ -557,6 +706,8 @@ impl DaemonState {
         // Remove any stale tracking (re-establishment was not attempted).
         self.gr.stale_nlri.remove(&peer_ip);
         self.gr.stale_nlri_v6.remove(&peer_ip);
+        self.gr.stop_stale_timer_v4(peer_ip);
+        self.gr.stop_stale_timer_v6(peer_ip);
         // Clear AdjRibIn and flush LocRib exactly as on_terminated does.
         if let Some(ari) = self.adj_ribs_in.get_mut(&peer_ip) {
             ari.clear();

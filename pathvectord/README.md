@@ -119,6 +119,7 @@ remote_as = 65001
 | `port` | `u16` | `179` | TCP port to connect to |
 | `import_default` | `"accept"` \| `"reject"` | eBGP: `"reject"`, iBGP: `"accept"` | What to do with routes that don't match any import policy term. eBGP defaults to reject per RFC 8212 |
 | `export_default` | `"accept"` \| `"reject"` | eBGP: `"reject"`, iBGP: `"accept"` | What to do with routes that don't match any export policy term |
+| `stale_route_time` | `u16` | `180` | RFC 8538 stale timer: the longest, in seconds, that a route kept by Graceful Restart may stay stale. `0` disables it. Dynamic peers use the default. See [The stale timer](#the-stale-timer-rfc-8538-41) |
 | `md5_password` | `string` | — | TCP MD5SIG authentication password (RFC 2385), 1–80 bytes; an empty or longer value is a config error. Both sides must use the same password. Linux only; see note below |
 | `blackhole_authorized_prefixes` | list of IPv4/IPv6 prefixes | — (**denied**) | RFC 7999 BLACKHOLE: setting this **is** the agreement to honor the BLACKHOLE community (65535:666) on this session, and the list is the scope the peer may blackhole (a `/32` or `/128` inside an authorized `/24` or `/48` is covered). Omitted: BLACKHOLE-tagged announcements are ignored — no null route, no Loc-RIB entry, nothing exported. See [BLACKHOLE](#blackhole-routes-rfc-7999) |
 
@@ -1067,8 +1068,9 @@ Keeping the kernel routes across a restart, which would allow the F bit, is not 
 ### When a peer's session is lost
 
 For a peer that advertised a non-zero restart time, pathvectord keeps that peer's routes,
-marked stale, until the peer's End-of-RIB or its restart time. Whether it does depends on how
-the session ended and on the RFC 8538 "N" bit, which pathvectord advertises whenever
+marked stale, until the session is back (for at most its restart time) and then until its
+End-of-RIB, never longer than [the stale timer](#the-stale-timer-rfc-8538-41) allows. Whether
+it keeps them depends on how the session ended and on the RFC 8538 "N" bit, which pathvectord advertises whenever
 `graceful_restart_time > 0`:
 
 | How the session ended | Both sides set N | Otherwise |
@@ -1112,6 +1114,33 @@ retained routes (RFC 4724 §4.2):
 routes return as the peer re-announces them, so a peer that reconnects without setting the F
 bit causes a brief withdrawal. If one capability lists a family twice, the F bit counts as set
 only if every entry sets it.
+
+### The stale timer (RFC 8538 §4.1)
+
+`stale_route_time` (per peer, seconds, default `180`) bounds how long any route stays stale:
+
+```toml
+[[peers]]
+address          = "10.0.0.2"
+remote_as        = 65001
+stale_route_time = 360   # 0 disables the timer
+```
+
+- The time runs from the session loss that made the route stale. Re-establishing the session
+  does not restart it, so a peer that comes back and never sends End-of-RIB keeps its stale
+  routes only until the time is up.
+- Losing the session again does not restart it either, for a route that is still stale. A route
+  the peer re-announced in between is fresh, and is timed from the later loss.
+- When it expires, the routes still stale are removed from the RIBs, the kernel FIB (null routes
+  included) and other peers. The routes the peer has re-announced stay.
+- It applies while the session is down too. **With a restart time longer than
+  `stale_route_time`, the routes go when the stale time is up**, not at the restart time. Raise
+  it for peers that need longer, counting the time to send their whole table after reconnecting.
+- `0` disables it: stale routes then last until the restart time while the session is down, and
+  until End-of-RIB after it is back, which may be never.
+- It applies whether or not the "N" bit was exchanged.
+
+Peers added over gRPC (`AddPeer`) have the default; `AddPeer` does not carry the setting.
 
 ---
 

@@ -1,6 +1,8 @@
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    num::NonZeroU16,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use pathvector_policy::DefaultAction;
@@ -459,6 +461,49 @@ impl From<PeerRole> for pathvector_types::Role {
     }
 }
 
+/// How long a route may stay stale under Graceful Restart: the RFC 8538 §4.1
+/// "stale timer", configured in seconds.
+///
+/// §4.1: "an implementation MUST support a (configurable) timer, called the
+/// "stale timer", that imposes this upper bound. A suggested default value for
+/// the stale timer is 180 seconds. An implementation MAY provide the option to
+/// disable the timer (i.e., to provide an infinite retention time) but MUST NOT
+/// do so by default."
+///
+/// The default is therefore bounded, and only an explicit `0` disables it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(from = "u16", into = "u16")]
+pub struct StaleRouteTime(Option<NonZeroU16>);
+
+impl StaleRouteTime {
+    /// The longest a stale route is retained, or `None` if the timer is off.
+    #[must_use]
+    pub fn limit(self) -> Option<Duration> {
+        self.0
+            .map(|secs| Duration::from_secs(u64::from(secs.get())))
+    }
+}
+
+impl Default for StaleRouteTime {
+    /// RFC 8538 §4.1's suggested 180 seconds.
+    fn default() -> Self {
+        Self::from(180)
+    }
+}
+
+impl From<u16> for StaleRouteTime {
+    /// Seconds; `0` disables the timer.
+    fn from(secs: u16) -> Self {
+        Self(NonZeroU16::new(secs))
+    }
+}
+
+impl From<StaleRouteTime> for u16 {
+    fn from(time: StaleRouteTime) -> Self {
+        time.0.map_or(0, NonZeroU16::get)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct PeerConfig {
     /// The peer's address — either IPv4 or IPv6. Determines which TCP
@@ -572,7 +617,8 @@ pub struct PeerConfig {
     /// UTF-8 reason string sent in the CEASE/AdministrativeShutdown NOTIFICATION
     /// when this peer is administratively removed (RFC 9003).
     ///
-    /// Truncated to 128 bytes at the wire layer per RFC 9003 §2.
+    /// At the wire layer, a longer string is cut to the whole characters that
+    /// fit in 128 bytes (RFC 9003 §2, §3).
     /// When omitted the CEASE carries no diagnostic payload.
     ///
     /// ```toml
@@ -686,6 +732,29 @@ pub struct PeerConfig {
     /// ```
     #[serde(default)]
     pub confederation_member: bool,
+    /// RFC 8538 §4.1 "stale timer": the longest, in seconds, that a route kept
+    /// by Graceful Restart may stay stale. See [`StaleRouteTime`].
+    ///
+    /// **Omitted: 180 s**, the RFC's suggested default. `0` disables the timer,
+    /// so a stale route is then bounded only by the peer's Restart Time (until
+    /// the session is back) and its End-of-RIB (after).
+    ///
+    /// The time runs from the session loss that made a route stale.
+    /// Reconnecting does not restart it, and neither does losing the session
+    /// again before the peer has re-announced the route. A value shorter than
+    /// the peer's Restart Time removes its routes before that time is up.
+    ///
+    /// Has no effect unless the peer negotiates Graceful Restart. Dynamic peers
+    /// added over gRPC use the default.
+    ///
+    /// ```toml
+    /// [[peers]]
+    /// address          = "10.0.0.2"
+    /// remote_as        = 65001
+    /// stale_route_time = 360
+    /// ```
+    #[serde(default)]
+    pub stale_route_time: StaleRouteTime,
     /// RFC 7999 BLACKHOLE: the prefixes this peer is authorized to blackhole
     /// on this session. **Setting it is the agreement to honor BLACKHOLE here.**
     ///
@@ -996,6 +1065,7 @@ mod sidecar_tests {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         }
     }
@@ -1258,6 +1328,7 @@ mod sidecar_tests {
             max_prefixes_restart: Some(300),
             role: Some(PeerRole::Provider),
             confederation_member: true,
+            stale_route_time: StaleRouteTime::from(0),
             blackhole_authorized_prefixes: Some(
                 crate::blackhole::BlackholeScope::new(["192.0.2.0/24", "2001:db8:100::/40"])
                     .unwrap(),
@@ -1291,6 +1362,11 @@ mod sidecar_tests {
             "max_prefixes_restart must round-trip"
         );
         assert_eq!(got.role, Some(PeerRole::Provider), "role must round-trip");
+        assert_eq!(
+            got.stale_route_time,
+            StaleRouteTime::from(0),
+            "a disabled stale timer must round-trip, not come back enabled"
+        );
         assert!(
             got.confederation_member,
             "confederation_member must round-trip"
@@ -2008,5 +2084,25 @@ mod as_zero_tests {
         let loaded = DynamicPeerStore::new(path).load();
         let addresses: Vec<_> = loaded.iter().map(|p| p.address.to_string()).collect();
         assert_eq!(addresses, ["10.0.0.3"]);
+    }
+
+    /// RFC 8538 §4.1: the stale timer is configurable, and disabling it "MUST
+    /// NOT" be the default; the suggested value is 180 seconds.
+    #[test]
+    fn stale_route_time_is_bounded_unless_explicitly_disabled() {
+        let time = |line: &str| {
+            let toml = format!(
+                "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n\n\
+                 [[peers]]\naddress = \"10.0.0.2\"\nremote_as = 65002\n{line}\n"
+            );
+            toml::from_str::<Config>(&toml).map(|c| c.peers[0].stale_route_time.limit())
+        };
+        let secs = |n| Some(Duration::from_secs(n));
+        assert_eq!(time("").unwrap(), secs(180));
+        assert_eq!(time("stale_route_time = 0").unwrap(), None);
+        assert_eq!(time("stale_route_time = 1").unwrap(), secs(1));
+        assert_eq!(time("stale_route_time = 65535").unwrap(), secs(65535));
+        assert!(time("stale_route_time = 65536").is_err());
+        assert!(time("stale_route_time = -1").is_err());
     }
 }

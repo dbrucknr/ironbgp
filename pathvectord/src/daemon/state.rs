@@ -33,6 +33,7 @@ use super::{
     },
     route::MraiTracker,
 };
+use crate::config::StaleRouteTime;
 use crate::outbound::{PrefixDecision, PrefixDecisionV6};
 use crate::{config, fib as crate_fib, proto};
 use crate_fib::ApplyFibChange;
@@ -121,6 +122,9 @@ pub(crate) struct DaemonState {
     /// Peers a session has been Established with since the process started,
     /// for the Graceful Restart bits of later OPENs to them.
     pub(super) established_peers: EstablishedPeers,
+    /// Each peer's configured RFC 8538 §4.1 stale time. A peer with no entry
+    /// has the default.
+    pub(super) stale_route_times: HashMap<IpAddr, StaleRouteTime>,
     /// RFC 4724 §4.2 GR state: active windows, stale-NLRI snapshots, peer families.
     ///
     /// See [`GracefulRestartState`] for field-level documentation.
@@ -330,6 +334,11 @@ impl DaemonState {
             .filter_map(|p| p.shutdown_message.as_ref().map(|m| (p.address, m.clone())))
             .collect();
 
+        let stale_route_times = peers
+            .iter()
+            .map(|p| (p.address, p.stale_route_time))
+            .collect();
+
         let peer_max_prefixes_v4: HashMap<IpAddr, u32> = peers
             .iter()
             .filter_map(|p| p.max_prefixes_v4.map(|n| (p.address, n)))
@@ -409,6 +418,7 @@ impl DaemonState {
             pending_decisions_v6: HashMap::new(),
             pending_removal: HashSet::new(),
             removal_torn_down: HashSet::new(),
+            stale_route_times,
             gr: GracefulRestartState::new(),
             established_peers: EstablishedPeers::default(),
             selection_deferral: SelectionDeferral::disabled(),

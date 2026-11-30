@@ -65,6 +65,7 @@ fn make_state(
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         })
         .collect();
@@ -170,6 +171,7 @@ fn export_reject_blocks_propagation_to_ipv6_identified_peer() {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         },
         config::PeerConfig {
@@ -190,6 +192,7 @@ fn export_reject_blocks_propagation_to_ipv6_identified_peer() {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         },
     ];

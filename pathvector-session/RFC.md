@@ -201,7 +201,7 @@ RFC 4486 / RFC 4271; this RFC only governs the `data` payload format.
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
 | `data` field: 1-byte length prefix + UTF-8 string, max 128 bytes | `src/message/notification.rs` | ✅ | `test_rfc9003_encode_decode_roundtrip` |
-| Strings longer than 128 bytes truncated on encode | `src/message/notification.rs` | ✅ | `test_rfc9003_message_truncated_to_128_bytes` |
+| §2, §3: a longer string is cut to the whole characters that fit in 128 octets, so the field stays valid UTF-8. §3 allows 255 only toward a peer known to support RFC 9003, which nothing tells us | `src/message/notification.rs` | ✅ | `test_rfc9003_message_truncated_to_128_bytes`, `test_rfc9003_truncation_does_not_split_a_character`, `test_rfc9003_truncation_at_every_offset_into_a_character`, `prop_rfc9003_encode_keeps_longest_whole_character_prefix` |
 | Empty `data` returns `None` (not an error) | `src/message/notification.rs` | ✅ | `test_rfc9003_empty_data_returns_none` |
 | Length byte exceeding remaining data handled safely | `src/message/notification.rs` | ✅ | `test_rfc9003_length_byte_exceeds_remaining_data` |
 | `AdministrativeShutdown` NOTIFICATION with reason round-trips | `src/message/notification.rs` | ✅ | `test_rfc9003_shutdown_notification_roundtrips` |

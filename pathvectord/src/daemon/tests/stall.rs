@@ -57,6 +57,7 @@ fn make_capped(
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         })
         .collect();
@@ -163,6 +164,7 @@ fn on_terminated_marks_stalled_when_channel_full() {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         },
         config::PeerConfig {
@@ -183,6 +185,7 @@ fn on_terminated_marks_stalled_when_channel_full() {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         },
     ];
@@ -342,6 +345,7 @@ fn set_import_default_marks_stalled_when_channel_full() {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         },
         config::PeerConfig {
@@ -362,6 +366,7 @@ fn set_import_default_marks_stalled_when_channel_full() {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         },
     ];

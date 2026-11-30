@@ -495,7 +495,7 @@ handling) genuinely matches the RFC text on a fresh read.
 | On re-establishment: if F-bit not set for a family, or family absent from the new capability, or GR capability absent entirely ⇒ MUST immediately remove all stale routes for that family | ~~Confirmed correct (cross-referenced)~~ **Confirmed gap, fixed 2026-11-28 (issue #215)** | `on_established` decided from the families of the *previous* session's capability and never read the F bit or the new capability. See the 2026-11-28 pass below | `daemon::gr_forwarding_state_tests`, `daemon::gr_rules::tests` |
 | MUST send EOR after completing initial update (including the no-routes case) | Confirmed correct | Already covered under §2 | — |
 | MUST replace stale routes with new updates as they arrive; MUST immediately remove any still-stale routes once peer's EOR is received | Confirmed correct | `eor_prunes_stale_routes_not_refreshed_by_peer`, `gr_phase2_eor_prunes_stale_routes_not_refreshed_by_peer` (e2e) | Existing test suite |
-| MAY support a configurable upper-bound timer on stale-route retention (independent of Restart Time) — **RFC 8538 §4.1 makes this MUST** | ~~Confirmed correct~~ **Confirmed gap, open** (2026-11-27) | The Restart Time deadline is removed at re-establishment, so a peer that comes back and never sends End-of-RIB keeps its stale routes. The Restart Time is not the "stale timer" | See `TODO.md` |
+| MAY support a configurable upper-bound timer on stale-route retention (independent of Restart Time) — **RFC 8538 §4.1 makes this MUST** | ~~Confirmed correct~~ **Confirmed gap, fixed 2026-11-30 (issue #216)** | The Restart Time deadline is removed at re-establishment, so a peer that came back and never sent End-of-RIB kept its stale routes. The Restart Time is not the "stale timer". See the 2026-11-30 pass below | `daemon::gr_stale_timer_tests`, `daemon::stale_timer::tests` |
 
 **§4.2 summary:** 8 clauses reviewed. This pass recorded all as confirmed
 correct; three of those verdicts were wrong (see the rows struck through above
@@ -553,7 +553,7 @@ The clauses:
 | The converse: UPDATE-error resets (RFC 7606 session reset) and `AutomaticStop` were reported as `OperatorStop`, so routes were flushed with the N bit. An earlier fix and its tests had chosen this deliberately, from RFC 4271 alone | Confirmed gap (reproduced) | Fixed: same variant |
 | Still-stale routes were never deleted on a consecutive restart | Confirmed gap (reproduced) | Fixed: `delete_still_stale_routes` |
 | Operator stop, peer removal and the maximum-prefix Cease flush but do not send a Hard Reset, although §4 then applies the Receiving Speaker rules to us | Confirmed gap (read from code) | Maximum prefixes fixed 2026-11-28 (pass below); peer removal, pathvectord's only operator stop, fixed 2026-11-30 (issue #217, pass below) |
-| §4.2 re-establishment removal (F bit, family or capability absent) and the §4.1 stale timer | Confirmed gaps | Removal fixed 2026-11-28 (issue #215, pass below); stale timer open, `TODO.md` |
+| §4.2 re-establishment removal (F bit, family or capability absent) and the §4.1 stale timer | Confirmed gaps | Removal fixed 2026-11-28 (issue #215, pass below); stale timer fixed 2026-11-30 (issue #216, pass below) |
 
 ---
 
@@ -1238,7 +1238,7 @@ not advertised first and withdrawn afterwards.
 | A prefix the exceeding UPDATE withdraws stayed in the FIB and in other peers' Adj-RIB-Out; a withdrawn blackhole's null route stayed programmed (IPv4 and IPv6) | Confirmed gap (reproduced) | Fixed: `daemon/connection_routes.rs` |
 | The same for a route it replaces: turned into a blackhole request, turned from one into unicast, or worsened so that another peer's route takes over | Confirmed gap (reproduced) | Fixed, same mechanism |
 | The connection's routes stayed in the tables until `Terminated`. A `Terminated` for an unclean loss, arriving after the Cease was decided, entered Graceful Restart helper mode and retained them | Confirmed gap (reproduced at the daemon, by passing `Unclean` after the Cease; the transport race itself was not) | Fixed: they are deleted with the Cease |
-| The FIB writer keeps one pending call per prefix, so a null-route withdrawal replaces a null-route install the writer has not yet made, and the unicast route that install was to replace stays in the kernel | Needs investigation (read from code, not tested) | Open, [#266](https://github.com/dbrucknr/pathvector/issues/266) |
+| The FIB writer keeps one pending call per prefix, so a null-route withdrawal replaces a null-route install the writer has not yet made, and the unicast route that install was to replace stays in the kernel | ~~Needs investigation~~ **Confirmed gap, fixed 2026-11-30** (reproduced on Linux 7.0.14, IPv4; IPv6 is not affected) | The cause is the delete: IPv4 `fib_table_delete` matches the route type it names. Withdrawals now name none. Also reproduced and fixed: the reverse (unicast withdrawn, null route left), and a null route from a previous run surviving startup cleanup. [#266](https://github.com/dbrucknr/pathvector/issues/266) |
 
 ### The Cease itself, with the RFC 8538 "N" bit (2026-11-28, review of pull 264)
 
@@ -1274,6 +1274,40 @@ then wrote tests for each clause and ran them against the old code.
 
 ---
 
+## RFC 8538 §4.1 — the stale timer (2026-11-30, issue #216)
+
+**Method:** fetched RFC 4724 and RFC 8538 and read RFC 4724 §4–§4.2 and RFC 8538
+§3–§9. RFC 4724 is updated by RFC 8538 only, which the RFC index shows as neither
+updated nor obsoleted; RFC 9494 does not update it.
+
+* RFC 8538 §4.1, replacing RFC 4724 §4.2: "an implementation MUST support a
+  (configurable) timer, called the "stale timer", that imposes this upper bound.
+  A suggested default value for the stale timer is 180 seconds. An
+  implementation MAY provide the option to disable the timer (i.e., to provide
+  an infinite retention time) but MUST NOT do so by default."
+* RFC 8538 §9: "To mitigate the consequent risk that an attacker could use
+  repeated session resets to prevent stale routes from ever being deleted, we
+  make the stale timer mandatory".
+
+**Choices the text leaves open**, taken here:
+
+* The time is per route and starts at the session loss that makes it stale. "The
+  amount of time a router retains the stale routes" begins there, and §9 rules
+  out starting it again at a later reset.
+* It runs while the session is down, so it can end a retention before the peer's
+  Restart Time does.
+* A re-announced route is no longer stale (RFC 4724 §4.2 "MUST replace the stale
+  routes by the routing updates received"); if lost again it gets a new period.
+* It applies with and without the "N" bit.
+* `0` disables it, as for the daemon's other timers.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| No stale timer: nothing bounded retention after re-establishment without End-of-RIB, or across repeated restarts with the N bit | Confirmed gap (reproduced) | Fixed: `daemon/stale_timer.rs` |
+| When End-of-RIB removed a stale route and another peer's route became best, the returned peer was not advertised it: the removal propagated to every peer but that one, from which split horizon had until then withheld the prefix (RFC 4271 §9.1.3) | Found while fixing (reproduced) | Fixed: `prune_stale_nlri` includes the established peer |
+
+---
+
 ## RFC 8538 — Hard Reset on peer removal (2026-11-30, issue #217)
 
 **Method:** fetched RFC 8538 (§2–§6), RFC 4486 §4 and RFC 9003 §2. The RFC index
@@ -1302,6 +1336,5 @@ Administrative Reset setting, there being nothing that sends it.
 | Finding | Confidence | Resolution |
 |---|---|---|
 | `RemovePeer` deleted the peer's routes and sent a plain Cease, so an N-bit peer retained ours | Confirmed gap (reproduced) | Fixed: `SessionCommand::HardStop` |
-| `encode_shutdown_message` cuts at 128 octets without regard to character boundaries, so a long non-ASCII message can be sent as invalid UTF-8 (RFC 9003 §2) | Found while reading; not tested | Open, `TODO.md` |
+| `encode_shutdown_message` cut at 128 octets without regard to character boundaries, so a long non-ASCII message could be sent as invalid UTF-8 (RFC 9003 §2) | ~~Found while reading~~ **Confirmed gap, fixed 2026-11-30** (pull 274) | Cut to the whole characters that fit in 128 octets |
 | A received shutdown communication, plain or inside a Hard Reset (§5.2), is not decoded or reported as text | Found while reading | Open, `TODO.md` |
-

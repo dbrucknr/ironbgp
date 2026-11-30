@@ -442,6 +442,7 @@ fn test_import_default_v6_falls_back_to_import_default() {
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     }];
     let state = DaemonState::new(
@@ -494,6 +495,7 @@ fn test_import_default_v6_overrides_import_default() {
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     }];
     let state = DaemonState::new(

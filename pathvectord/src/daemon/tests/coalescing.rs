@@ -61,6 +61,7 @@ fn make_state(
                 max_prefixes_restart: None,
                 role: None,
                 confederation_member: false,
+                stale_route_time: Default::default(),
                 blackhole_authorized_prefixes: None,
             }
         })
@@ -447,6 +448,7 @@ async fn regression_missing_mandatory_attr_in_drain_loop_treated_as_withdraw() {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         },
         config::PeerConfig {
@@ -467,6 +469,7 @@ async fn regression_missing_mandatory_attr_in_drain_loop_treated_as_withdraw() {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         },
     ];
@@ -642,6 +645,7 @@ async fn event_loop_drain_coalesces_rapid_burst() {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         },
         config::PeerConfig {
@@ -662,6 +666,7 @@ async fn event_loop_drain_coalesces_rapid_burst() {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         },
     ];

@@ -87,6 +87,9 @@ impl DaemonState {
             best: self.rib_withdraw_peer_v6(&peer_id),
             blackhole: self.blackholes.v6.release_peer(peer_id),
         };
+        // Nothing is left to be stale.
+        self.gr.stop_stale_timer_v4(peer_ip);
+        self.gr.stop_stale_timer_v6(peer_ip);
         (v4, v6)
     }
 

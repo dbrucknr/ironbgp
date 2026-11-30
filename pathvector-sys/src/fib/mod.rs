@@ -135,6 +135,13 @@ pub use stub::FibWriter;
 /// The `'_` lifetime ties the returned future to `&self`, which is necessary
 /// for implementations (like the Linux backend) that borrow internal handles
 /// across the await point.
+///
+/// Every method sets the state of one prefix: after a successful call the
+/// kernel holds the writer's unicast route, its null route, or neither,
+/// whatever it held before. A caller may therefore skip operations that a later
+/// one for the same prefix supersedes. A withdrawal removes the route of
+/// either type; the two pairs of withdraw methods differ only in what the caller
+/// meant.
 pub trait FibWrite {
     /// Install or replace an IPv4 prefix route via `gateway`.
     fn install_v4(
@@ -144,7 +151,7 @@ pub trait FibWrite {
         gateway: Ipv4Addr,
     ) -> impl Future<Output = io::Result<()>> + Send + '_;
 
-    /// Remove an IPv4 prefix route.
+    /// Remove the route for an IPv4 prefix, unicast or null.
     fn withdraw_v4(
         &self,
         dst: Ipv4Addr,
@@ -159,7 +166,7 @@ pub trait FibWrite {
         gateway: Ipv6Addr,
     ) -> impl Future<Output = io::Result<()>> + Send + '_;
 
-    /// Remove an IPv6 prefix route.
+    /// Remove the route for an IPv6 prefix, unicast or null.
     fn withdraw_v6(
         &self,
         dst: Ipv6Addr,
@@ -176,7 +183,8 @@ pub trait FibWrite {
         prefix_len: u8,
     ) -> impl Future<Output = io::Result<()>> + Send + '_;
 
-    /// Remove a kernel blackhole route for an IPv4 prefix.
+    /// Remove the route for an IPv4 prefix after a blackhole; as
+    /// [`withdraw_v4`](Self::withdraw_v4).
     fn withdraw_blackhole_v4(
         &self,
         dst: Ipv4Addr,
@@ -190,7 +198,8 @@ pub trait FibWrite {
         prefix_len: u8,
     ) -> impl Future<Output = io::Result<()>> + Send + '_;
 
-    /// Remove a kernel blackhole route for an IPv6 prefix.
+    /// Remove the route for an IPv6 prefix after a blackhole; as
+    /// [`withdraw_v6`](Self::withdraw_v6).
     fn withdraw_blackhole_v6(
         &self,
         dst: Ipv6Addr,

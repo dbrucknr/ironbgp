@@ -388,7 +388,9 @@ GR window.
 | §3.1/§4/§5.1 the maximum-prefix Cease, whose routes are deleted, is sent inside a Hard Reset when both speakers set the N bit (whatever Restart Time the peer gave), and plain otherwise | `src/daemon/max_prefix_cease.rs`, `src/daemon/gr.rs` (`n_bit_exchanged`) | ✅ | `the_cease_is_a_hard_reset_exactly_when_the_n_bit_was_exchanged`, `the_n_bit_of_an_earlier_session_does_not_count`, `max_prefix_hard_reset_stays_down` (real session) |
 | §4 a Hard Reset this side sent flushes even with the N bit | `src/daemon/peer.rs` | ✅ | `sent_hard_reset_flushes_with_n_bit` |
 | §4.1 consecutive restarts: with the N bit, still-stale routes are retained | `src/daemon/peer.rs` | ✅ | `daemon::gr_consecutive_restart_tests::second_loss_with_n_bit_retains_still_stale_routes` |
-| §4.1 MUST support a configurable "stale timer" bounding stale-route retention | — | ❌ | Only the Restart Time runs, and it stops at re-establishment; see `TODO.md` |
+| §4.1 MUST support a configurable "stale timer" bounding stale-route retention; suggested default 180 s; MAY be disabled but MUST NOT be by default — **fixed 2026-11-30 (issue #216)**: per peer `stale_route_time`, IPv4 and IPv6, from Adj-RIB-In, Loc-RIB, FIB, blackhole book and peers | `src/config.rs` (`StaleRouteTime`), `src/daemon/stale_timer.rs`, `src/daemon/gr.rs` (`arm_stale_timers`, `on_stale_timer`), `src/daemon/event_loop/` | ✅ | `daemon::gr_stale_timer_tests` (event loop with a paused clock, and a real session over loopback), `daemon::stale_timer::tests`, `stale_route_time_is_bounded_unless_explicitly_disabled` |
+| §4.1 / §9 the bound holds after re-establishment without End-of-RIB and across repeated restarts with the N bit. Implementation choice: each route is timed from the loss that made it stale, and the time runs while the session is down as well | `src/daemon/stale_timer.rs` | ✅ | `daemon::gr_stale_timer_tests::{reestablishment_without_end_of_rib_does_not_restart_the_time, repeated_restarts_with_the_n_bit_do_not_restart_the_time, each_route_is_timed_from_the_loss_that_made_it_stale}`, `prop_each_route_is_removed_a_limit_after_it_became_stale` |
+| RFC 4271 §9.1.3: when End-of-RIB or the stale timer removes a returned peer's stale route and another becomes best, that peer is advertised it too — **fixed 2026-11-30**: it was left out of the propagation | `src/daemon/gr.rs` (`prune_stale_nlri`) | ✅ | `the_returned_peer_is_told_of_the_route_that_takes_over` |
 | §4 "The BGP speaker generating the BGP NOTIFICATION message MUST also follow the rules for the Receiving Speaker": an RFC 9687 Send Hold Timer expiry opens a GR window only when the N bit was exchanged | `src/daemon/peer.rs` — `on_terminated` | ✅ | `send_hold_expiry_with_n_bit_enters_gr_window`, `send_hold_expiry_without_n_bit_flushes` |
 
 **Note on e2e peers:** GoBGP 4.6.0 sends `CEASE/Hard Reset` (subcode 9) on all shutdowns
@@ -463,12 +465,16 @@ place. RFC 9234 §5 leak detection is the one ordinary import rule that still ap
 | Not implemented: §3.2 "SHOULD add NO_ADVERTISE or NO_EXPORT" — moot, a blackhole is never exported at all | — | n/a | — |
 | Not implemented: §3.3 "store all updates carrying BLACKHOLE for audit" beyond the Adj-RIB-In (BMP covers the long-term case) | — | ⚠️ | — |
 
-**Known limitation — BLACKHOLE-to-unicast failover coalescing:** when the last blackhole for a
-prefix is withdrawn and the Loc-RIB has a best path for it, `FibManager`'s coalescing map
-receives `WithdrawBlackhole` immediately followed by `Install { gateway }`; the `Install`
-overwrites the pending delete, and the kernel receives `RTM_NEWROUTE` with `NLM_F_REPLACE`
-(`pathvector-sys` install path), which replaces the existing entry regardless of route type.
-Unit-tested against `RecordingFib`; not yet exercised by a Linux e2e with a competing unicast.
+**FIB writer coalescing (issue #266, fixed 2026-11-30):** `FibManager` keeps only the latest
+operation per prefix. Each operation therefore has to set the kernel's state whatever route is
+there: an install replaces a route of either type (`NLM_F_REPLACE`), and a withdrawal deletes
+the BGP route without naming its type (`RTN_UNSPEC`). Until then a withdrawal named the type,
+and `fib_table_delete` matches it for IPv4: a null route released before the writer ran left the
+unicast route it was to replace in the kernel, and the reverse left a null route. Verified on a
+real kernel for both families by `fib::kernel_tests` (the writer task, every pair of
+operations, written one at a time and coalesced) and `kernel_fib_netns` (the adapter); the
+coalescing itself by `fib::tests::coalescing`. A kernel write that fails is logged and counted,
+not retried.
 
 **Not runnable on macOS:** the e2e tests above need Docker and a Linux kernel
 (`CAP_NET_ADMIN` for `RTM_NEWROUTE`); they compile on macOS (`cargo check -p pathvector-e2e

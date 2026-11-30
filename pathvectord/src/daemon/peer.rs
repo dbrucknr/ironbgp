@@ -42,6 +42,7 @@ impl DaemonState {
         });
         self.blackhole_sessions
             .insert(peer.address, peer_blackhole(peer, resolved_role));
+        self.set_stale_route_time(peer.address, peer.stale_route_time);
         let (import_policy, import_policy_v6) =
             import_policy_pair(peer, local_as, resolved_role, self.rov_reject.as_ref());
         self.import_policies.insert(peer.address, import_policy);
@@ -101,6 +102,7 @@ impl DaemonState {
         self.ipv6_capable_peers.remove(&peer_ip);
         self.four_byte_peers.remove(&peer_ip);
         self.route_refresh_peers.remove(&peer_ip);
+        self.stale_route_times.remove(&peer_ip);
         self.rib_mut().gr_capable_peers.remove(&peer_ip);
         self.rib_mut().gr_advertised_peers.remove(&peer_ip);
         self.rib_mut().gr_peer_restarting.remove(&peer_ip);
@@ -435,6 +437,7 @@ impl DaemonState {
                 held
             })
             .unwrap_or_default();
+        self.gr.stop_stale_timer_v4(peer_ip);
         let oracle = Arc::clone(&self.oracle_v4);
         let effects = retire_routes(
             PeerId::from(peer_ip),
@@ -460,6 +463,7 @@ impl DaemonState {
                 held
             })
             .unwrap_or_default();
+        self.gr.stop_stale_timer_v6(peer_ip);
         let oracle = Arc::clone(&self.oracle_v6);
         let effects = retire_routes(
             PeerId::from(peer_ip),
@@ -599,6 +603,11 @@ impl DaemonState {
             if !n_bit_exchanged {
                 self.delete_still_stale_routes(peer_ip, gr_v4, gr_v6);
             }
+
+            // RFC 8538 §4.1: the stale timer bounds how long they stay stale,
+            // across re-establishment and further losses. Armed before they are
+            // marked, so that routes still stale keep their time.
+            self.arm_stale_timers(peer_ip, gr_v4, gr_v6);
 
             // GR helper path — retain covered routes; arm deadline timer.
             let deadline =

@@ -99,6 +99,7 @@ fn make_state(peers: &[(IpAddr, u32)], channel_cap: usize) -> StateBundle {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         })
         .collect();
@@ -928,6 +929,7 @@ async fn event_loop_sends_stop_to_stalled_peer() {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         },
         config::PeerConfig {
@@ -948,6 +950,7 @@ async fn event_loop_sends_stop_to_stalled_peer() {
             max_prefixes_restart: None,
             role: None,
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         },
     ];
@@ -1183,6 +1186,7 @@ fn peer_cfg(address: IpAddr, remote_as: u32) -> config::PeerConfig {
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     }
 }
@@ -1730,6 +1734,7 @@ async fn remove_peer_with_shutdown_message_sends_rfc9003_notification() {
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     };
     let state = Arc::new(RwLock::new(DaemonState::new(
@@ -1956,6 +1961,7 @@ fn build_daemon_uses_per_peer_hold_time_override() {
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     };
     assert_eq!(
@@ -2062,6 +2068,7 @@ async fn add_peer_wires_per_peer_hold_time_into_session_config() {
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     };
 
@@ -2311,6 +2318,7 @@ async fn retired_withdraws_routes_retained_for_graceful_restart() {
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     };
 

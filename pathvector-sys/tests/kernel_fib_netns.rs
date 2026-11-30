@@ -55,7 +55,7 @@ use netlink_packet_route::{
     },
 };
 use pathvector_sys::{
-    FibSnapshot, KernelFib, RT_TABLE_MAIN,
+    FibSnapshot, FibWrite, FibWriter, KernelFib, RT_TABLE_MAIN,
     fib::{FibLookup, FibStatus, KernelFibBuilder, RejectKind, ResyncBackoff},
 };
 use rtnetlink::{Handle, LinkDummy, RouteMessageBuilder};
@@ -1337,4 +1337,189 @@ async fn notifications_lost_to_enobufs_are_recovered_by_a_resync() {
     assert_eq!(recovered, routes_in_10_59(&fresh.read().unwrap()));
     fresh_task.abort();
     task.abort();
+}
+
+// ── Issue #266: FibWriter writes states, whatever route is there ────────────
+//
+// pathvectord's FIB writer keeps only the last operation per prefix, so each
+// operation has to give the same result whatever BGP route the kernel holds.
+// For IPv4, `fib_table_delete` matches the route type a delete names
+// (`!cfg->fc_type || fa->fa_type == cfg->fc_type`).
+
+/// `(protocol, type)` of every route in the main table for exactly this prefix.
+async fn routes_for(handle: &Handle, dst: IpAddr, len: u8) -> Vec<(RouteProtocol, RouteType)> {
+    let request = match dst {
+        IpAddr::V4(_) => RouteMessageBuilder::<Ipv4Addr>::new().build(),
+        IpAddr::V6(_) => RouteMessageBuilder::<Ipv6Addr>::new().build(),
+    };
+    let routes: Vec<RouteMessage> = handle
+        .route()
+        .get(request)
+        .execute()
+        .try_collect()
+        .await
+        .expect("route dump");
+    routes
+        .into_iter()
+        .filter(|r| {
+            r.header.destination_prefix_length == len
+                && r.attributes.iter().any(|a| match a {
+                    RouteAttribute::Destination(RouteAddress::Inet(v4)) => IpAddr::V4(*v4) == dst,
+                    RouteAttribute::Destination(RouteAddress::Inet6(v6)) => IpAddr::V6(*v6) == dst,
+                    _ => false,
+                })
+        })
+        .map(|r| (r.header.protocol, r.header.kind))
+        .collect()
+}
+
+/// A writer, and an interface with the gateways its unicast routes use.
+async fn writer_with_gateway(handle: &Handle, link: &str, v4: Ipv4Addr, v6: Ipv6Addr) -> FibWriter {
+    let index = dummy(handle, link).await;
+    handle
+        .address()
+        .add(index, IpAddr::V4(v4), 24)
+        .execute()
+        .await
+        .expect("add IPv4 address");
+    handle
+        .address()
+        .add(index, IpAddr::V6(v6), 64)
+        .execute()
+        .await
+        .expect("add IPv6 address");
+    FibWriter::new(RT_TABLE_MAIN, 20).expect("netlink socket")
+}
+
+const BGP_UNICAST: (RouteProtocol, RouteType) = (RouteProtocol::Bgp, RouteType::Unicast);
+const BGP_BLACKHOLE: (RouteProtocol, RouteType) = (RouteProtocol::Bgp, RouteType::BlackHole);
+
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+async fn ipv4_writes_do_not_depend_on_the_route_type_present() {
+    let handle = connect();
+    let writer = writer_with_gateway(
+        &handle,
+        "pvtest266a",
+        "10.66.1.1".parse().unwrap(),
+        "fd66:1::1".parse().unwrap(),
+    )
+    .await;
+    let dst: Ipv4Addr = "198.19.66.0".parse().unwrap();
+    let gw: Ipv4Addr = "10.66.1.2".parse().unwrap();
+    let held = || routes_for(&handle, IpAddr::V4(dst), 24);
+
+    // Each install replaces a route of the other type, leaving one route.
+    writer.install_v4(dst, 24, gw).await.unwrap();
+    assert_eq!(held().await, [BGP_UNICAST]);
+    writer.install_blackhole_v4(dst, 24).await.unwrap();
+    assert_eq!(held().await, [BGP_BLACKHOLE]);
+    writer.install_v4(dst, 24, gw).await.unwrap();
+    assert_eq!(held().await, [BGP_UNICAST]);
+
+    // Each withdrawal removes the BGP route of either type.
+    writer.withdraw_blackhole_v4(dst, 24).await.unwrap();
+    assert_eq!(held().await, [], "withdraw_blackhole over unicast");
+    writer.install_blackhole_v4(dst, 24).await.unwrap();
+    writer.withdraw_v4(dst, 24).await.unwrap();
+    assert_eq!(held().await, [], "withdraw over a null route");
+
+    // Neither touches a route that is not BGP's.
+    add_v4_static(&handle, dst, 24).await;
+    writer.withdraw_v4(dst, 24).await.unwrap();
+    writer.withdraw_blackhole_v4(dst, 24).await.unwrap();
+    assert_eq!(
+        held().await,
+        [(RouteProtocol::Static, RouteType::BlackHole)]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+async fn ipv6_writes_do_not_depend_on_the_route_type_present() {
+    let handle = connect();
+    let writer = writer_with_gateway(
+        &handle,
+        "pvtest266b",
+        "10.66.2.1".parse().unwrap(),
+        "fd66:2::1".parse().unwrap(),
+    )
+    .await;
+    let dst: Ipv6Addr = "2001:db8:266::".parse().unwrap();
+    let gw: Ipv6Addr = "fd66:2::2".parse().unwrap();
+    let held = || routes_for(&handle, IpAddr::V6(dst), 48);
+
+    writer.install_v6(dst, 48, gw).await.unwrap();
+    assert_eq!(held().await, [BGP_UNICAST]);
+    writer.install_blackhole_v6(dst, 48).await.unwrap();
+    assert_eq!(held().await, [BGP_BLACKHOLE]);
+    writer.install_v6(dst, 48, gw).await.unwrap();
+    assert_eq!(held().await, [BGP_UNICAST]);
+
+    writer.withdraw_blackhole_v6(dst, 48).await.unwrap();
+    assert_eq!(held().await, [], "withdraw_blackhole over unicast");
+    writer.install_blackhole_v6(dst, 48).await.unwrap();
+    writer.withdraw_v6(dst, 48).await.unwrap();
+    assert_eq!(held().await, [], "withdraw over a null route");
+
+    add_v6_static(&handle, dst, 48).await;
+    writer.withdraw_v6(dst, 48).await.unwrap();
+    writer.withdraw_blackhole_v6(dst, 48).await.unwrap();
+    assert_eq!(
+        held().await,
+        [(RouteProtocol::Static, RouteType::BlackHole)]
+    );
+}
+
+/// A static null route at the writer's metric.
+async fn add_v4_static(handle: &Handle, dst: Ipv4Addr, len: u8) {
+    let mut msg = RouteMessageBuilder::<Ipv4Addr>::new()
+        .destination_prefix(dst, len)
+        .priority(20)
+        .build();
+    msg.header.kind = RouteType::BlackHole;
+    handle
+        .route()
+        .add(msg)
+        .execute()
+        .await
+        .expect("add static route");
+}
+
+async fn add_v6_static(handle: &Handle, dst: Ipv6Addr, len: u8) {
+    let mut msg = RouteMessageBuilder::<Ipv6Addr>::new()
+        .destination_prefix(dst, len)
+        .priority(20)
+        .build();
+    msg.header.kind = RouteType::BlackHole;
+    handle
+        .route()
+        .add(msg)
+        .execute()
+        .await
+        .expect("add static route");
+}
+
+/// pathvectord's startup removes what a previous run left, taking each prefix
+/// from `stale_bgp_routes` to `withdraw_v4` / `withdraw_v6`. A null route left
+/// behind must go too.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+async fn a_null_route_left_by_a_previous_run_is_listed_and_removed() {
+    let handle = connect();
+    let writer = FibWriter::new(RT_TABLE_MAIN, 20).expect("netlink socket");
+    let dst4: Ipv4Addr = "198.19.67.0".parse().unwrap();
+    let dst6: Ipv6Addr = "2001:db8:267::".parse().unwrap();
+    writer.install_blackhole_v4(dst4, 24).await.unwrap();
+    writer.install_blackhole_v6(dst6, 48).await.unwrap();
+
+    let (fib, _) = KernelFib::new(RT_TABLE_MAIN);
+    let (stale_v4, stale_v6) = fib.stale_bgp_routes().await.unwrap();
+    assert!(stale_v4.contains(&(dst4, 24)), "{stale_v4:?}");
+    assert!(stale_v6.contains(&(dst6, 48)), "{stale_v6:?}");
+    writer.withdraw_v4(dst4, 24).await.unwrap();
+    writer.withdraw_v6(dst6, 48).await.unwrap();
+
+    assert_eq!(routes_for(&handle, IpAddr::V4(dst4), 24).await, []);
+    assert_eq!(routes_for(&handle, IpAddr::V6(dst6), 48).await, []);
 }

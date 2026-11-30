@@ -303,6 +303,23 @@ in `kernel_fib_netns.rs` blocks its single-threaded runtime while another thread
 resync, and then equal a fresh dump. The same scenario fails against the code before the
 fix.
 
+For #266 they check that `FibWriter`'s installs and withdrawals do not depend on whether a
+unicast or a null route is there, that a withdrawal leaves a static route alone, and that the
+startup cleanup removes a null route left by a previous run.
+
+`pathvectord/src/fib/kernel_tests.rs` runs the asynchronous writer itself (`FibManager` over
+`FibWriter`) and reads the table with `ip route`: every pair of operations from every starting
+state, written one at a time and coalesced, for both families. **CI does not run these**; they
+need `iproute2` and `--test-threads=1` in a disposable namespace:
+
+```bash
+cargo test -p pathvectord fib::kernel_tests --no-run   # prints the binary path
+sudo unshare --net -- sh -c 'ip link set lo up; <binary> fib::kernel_tests --ignored --test-threads=1'
+```
+
+The platform-independent `fib::tests::coalescing` property test runs the same writer task over a
+model of the `FibWrite` contract, with its turns falling at random between operations.
+
 They are `#[ignore]`d because they need `CAP_NET_ADMIN` in a throwaway network
 namespace; CI runs them with `sudo unshare --net`. Locally on Linux:
 

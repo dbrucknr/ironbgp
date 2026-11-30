@@ -22,6 +22,13 @@ done via the **rtnetlink** interface.
 - **`KernelFib`** — watches for kernel route events and reads the current routing table
 - **`FibWriter`** — installs (`RTPROT_BGP`) and removes BGP routes via rtnetlink
 
+Every `FibWrite` method sets one prefix's state: after it succeeds the kernel holds a unicast
+route, a null route or neither, whatever it held before. An install replaces a route of either
+type, and a withdrawal removes the `RTPROT_BGP` route of either type (`withdraw_v4` and
+`withdraw_blackhole_v4` do the same thing). Routes of other protocols are not deleted. A caller
+that keeps only the latest operation per prefix therefore ends in the same state as one that
+makes them all (issue #266).
+
 Routes installed by `pathvectord` use the `RTPROT_BGP` protocol identifier so they can
 be distinguished from kernel-native (`KERNEL`), static (`STATIC`), or IGP routes (`OSPF`,
 `ISIS`, etc.).
