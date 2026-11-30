@@ -46,7 +46,10 @@ use pathvector_sys::{
     FibStatus, FibWrite, KernelOracle as SysOracle, SnapshotHealth, fib::DegradedCause,
 };
 use pathvector_types::{NextHop, Nlri};
-use tokio::sync::{Notify, watch};
+use tokio::{
+    sync::{Notify, watch},
+    task::JoinHandle,
+};
 
 // ── DaemonOracle ─────────────────────────────────────────────────────────────
 
@@ -159,21 +162,30 @@ pub(crate) struct FibManager {
 }
 
 impl FibManager {
+    /// [`spawn`](Self::spawn) without the writer task's handle.
+    #[cfg(test)]
     pub(crate) fn new<W: FibWrite + Send + Sync + 'static>(writer: W) -> Self {
+        Self::spawn(writer).0
+    }
+
+    /// Starts the writer task. It never ends by itself: if the returned handle
+    /// completes, nothing applies later changes to the kernel.
+    pub(crate) fn spawn<W: FibWrite + Send + Sync + 'static>(writer: W) -> (Self, JoinHandle<()>) {
         let pending_v4 = Arc::new(Mutex::new(HashMap::new()));
         let pending_v6 = Arc::new(Mutex::new(HashMap::new()));
         let notify = Arc::new(Notify::new());
-        spawn_writer(
+        let task = spawn_writer(
             writer,
             Arc::clone(&pending_v4),
             Arc::clone(&pending_v6),
             Arc::clone(&notify),
         );
-        Self {
+        let manager = Self {
             pending_v4,
             pending_v6,
             notify,
-        }
+        };
+        (manager, task)
     }
 
     /// Snapshot the pending IPv4 map — used only in tests.
@@ -408,7 +420,7 @@ fn spawn_writer<W: FibWrite + Send + Sync + 'static>(
     pending_v4: Arc<Mutex<HashMap<Nlri<Ipv4Addr>, PendingV4>>>,
     pending_v6: Arc<Mutex<HashMap<Nlri<Ipv6Addr>, PendingV6>>>,
     notify: Arc<Notify>,
-) {
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             notify.notified().await;
@@ -418,7 +430,7 @@ fn spawn_writer<W: FibWrite + Send + Sync + 'static>(
             let v6_batch = std::mem::take(&mut *pending_v6.lock().unwrap());
             process_batch(&writer, v4_batch, v6_batch).await;
         }
-    });
+    })
 }
 
 // ── Kernel FIB status logging ────────────────────────────────────────────────
