@@ -2468,8 +2468,8 @@ If we do coerce: the fix is a small fallback in `parse_nlri` / `parse_nlri_v6` i
   is "Graceful": the peer retains our routes, and §4 requires us to follow the Receiving Speaker
   rules too. Send Cease / Hard Reset encapsulating the original code (§5.1 suggests it for
   subcodes 1–4; "Administrative Reset" is the operator's choice) when N was exchanged.
-- *No stale timer (RFC 8538 §4.1 MUST).* Nothing bounds retention after re-establishment if
-  End-of-RIB never comes, or across repeated restarts with the N bit.
+- *The stale timer cannot be set over gRPC.* `AddPeer` does not carry `stale_route_time`, so a
+  dynamic peer has the 180 s default. The setting is not shown by `ListPeers` either.
 - *A handshake that fails during the restart window flushes the retained routes.* The FSM emits
   `SessionTerminated` from `OpenConfirm` too, with the previous session's reason, and
   `on_terminated` then finds no GR capability and flushes. The daemon half is reproduced with a
@@ -2486,7 +2486,7 @@ If we do coerce: the fix is a small fallback in `parse_nlri` / `parse_nlri_v6` i
 - *A family can be kept without being negotiated.* A new OPEN that lists IPv6 in Graceful Restart
   with the F bit set but omits the IPv6 Multiprotocol capability keeps the stale IPv6 routes, and
   no IPv6 End-of-RIB can be expected (read from code). RFC 4724 §4.2 names no such case; the
-  stale timer would bound it.
+  stale timer bounds how long they stay.
 
 ### Graceful Restart — known gaps (2026-06-22)
 
