@@ -223,3 +223,30 @@ async fn a_call_abandoned_before_its_write_changes_nothing() {
     let (on_disk, running) = on_disk_and_running(&state, &path).await;
     assert_eq!((on_disk, running), (vec![], vec![]));
 }
+
+/// The same with a reader holding the state and the request's task aborted:
+/// what runs must be what a restart on the same sidecar would give.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aborted_request_leaves_what_a_restart_would_give() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dynamic_peers.toml");
+    let state = daemon(&path, Arc::new(OsDisk));
+
+    let reader = state.read().await;
+    let request = tokio::spawn(call(&state, Direction::Export, Reject));
+    while !fs::read_to_string(&path).is_ok_and(|s| s.contains("reject")) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // Long enough for the request to be waiting for the state.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    drop(reader);
+    settle(&state).await;
+
+    let restarted = daemon(&path, Arc::new(OsDisk));
+    let (_, running) = on_disk_and_running(&state, &path).await;
+    let (_, after_restart) = on_disk_and_running(&restarted, &path).await;
+    assert_eq!(running, after_restart);
+    assert_eq!(running, vec![(Direction::Export, Reject)]);
+}
