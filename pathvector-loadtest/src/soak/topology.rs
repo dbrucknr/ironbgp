@@ -3,7 +3,7 @@
 
 use std::{
     fmt::Write as _,
-    net::{Ipv4Addr, TcpListener},
+    net::Ipv4Addr,
     ops::{Index, IndexMut},
 };
 
@@ -143,37 +143,13 @@ impl IndexMut<Role> for Peers {
 }
 
 /// The TCP ports one run's daemon listens on.
-#[derive(Debug, Clone, Copy)]
+/// [`Reservation`](super::startup::Reservation) chooses and holds them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ports {
     pub bgp: u16,
     pub grpc: u16,
     pub metrics: u16,
     pub health: u16,
-}
-
-impl Ports {
-    /// Distinct free TCP ports, held together until all are chosen.
-    ///
-    /// # Errors
-    ///
-    /// If no port can be bound.
-    pub fn free() -> Result<Self, String> {
-        let held: Vec<TcpListener> = (0..4)
-            .map(|_| TcpListener::bind(("0.0.0.0", 0)).map_err(|e| e.to_string()))
-            .collect::<Result<_, _>>()?;
-        let port = |i: usize| {
-            held[i]
-                .local_addr()
-                .map(|a| a.port())
-                .map_err(|e| e.to_string())
-        };
-        Ok(Self {
-            bgp: port(0)?,
-            grpc: port(1)?,
-            metrics: port(2)?,
-            health: port(3)?,
-        })
-    }
 }
 
 /// The configuration of the daemon under test, with `{bgp_port}`,

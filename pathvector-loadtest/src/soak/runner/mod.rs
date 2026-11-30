@@ -31,6 +31,7 @@ use super::{
     rng::Rng,
     rtr::{MockRtr, Vrp},
     speaker::{ConnectError, Spec},
+    startup::{self, Launch, Reservation},
     table::{Diff, ExpectedTable},
     topology::{Peers, Ports, Role, daemon_config_template, fill_config, peer_addresses},
     wire::{self, Announce, Defect, Prefix},
@@ -118,6 +119,8 @@ struct Soak {
     /// The one hook to reproduce, instead of the full workload.
     only: Option<&'static str>,
     ports: Ports,
+    /// `ports`, held while no daemon has them.
+    reserved: Option<Reservation>,
     log: EventLog,
     rtr: MockRtr,
     daemon: Option<Daemon>,
@@ -154,6 +157,70 @@ fn group_by_attrs(routes: impl IntoIterator<Item = (Prefix, Announce)>) -> Vec<V
         .iter()
         .flat_map(|(a, v)| wire::announce(a, v))
         .collect()
+}
+
+impl Launch for Soak {
+    async fn launch(&mut self, ports: Ports) -> Res {
+        if ports != self.ports {
+            self.ports = ports;
+            let endpoint = self.endpoint();
+            self.controller.connect_to(endpoint)?;
+        }
+        let daemon = Daemon::spawn_with_config(
+            &self.daemon_bin,
+            &fill_config(&self.config, self.ports, self.rtr.addr.port()),
+            &self.dir,
+            &self.daemon_log_name(),
+            &self.rust_log,
+        )
+        .map_err(|e| format!("starting {}: {e}", self.daemon_bin.display()))?;
+        match &self.sampler {
+            Some(s) => s.retarget(daemon.pid),
+            None => self.sampler = Some(Sampler::start(daemon.pid)),
+        }
+        self.daemon = Some(daemon);
+        let mut client = connect_management(self.endpoint())?;
+        wait_ready_on(&client, self.ports.metrics, RPC_LIMIT).await?;
+        // Until the first sync the daemon cannot know the canary is Invalid.
+        let started = Instant::now();
+        loop {
+            let status = tokio::time::timeout(RPC_LIMIT, client.get_rpki_status())
+                .await
+                .map_err(|_| "get_rpki_status: no answer".to_string())?
+                .map_err(|e| format!("get_rpki_status: {e}"))?;
+            if status.connected && status.roa_count > 0 {
+                return Ok(());
+            }
+            if started.elapsed() > RPC_LIMIT {
+                return Err("the daemon never synced with the mock RTR cache".to_string());
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn daemon_log(&self) -> String {
+        std::fs::read_to_string(self.dir.join(self.daemon_log_name())).unwrap_or_default()
+    }
+
+    async fn discard(&mut self, attempt: u32) -> Result<String, String> {
+        // Its samples are not the run's.
+        self.sampler = None;
+        if let Some(daemon) = self.daemon.take() {
+            daemon.shutdown().await;
+        }
+        let kept = format!(
+            "pathvectord-{}-setup-attempt-{attempt}.log",
+            self.daemon_starts
+        );
+        std::fs::rename(self.dir.join(self.daemon_log_name()), self.dir.join(&kept))
+            .map_err(|e| format!("keeping the daemon log: {e}"))?;
+        Ok(kept)
+    }
+
+    fn note(&mut self, message: String) {
+        self.log.log(&message);
+        self.out.notes.push(message);
+    }
 }
 
 fn canary_vrp() -> Vrp {
@@ -443,39 +510,16 @@ impl Soak {
 
     // ── Daemon lifecycle ─────────────────────────────────────────────────────
 
+    fn daemon_log_name(&self) -> String {
+        format!("pathvectord-{}.log", self.daemon_starts)
+    }
+
     async fn start_daemon(&mut self) -> Res {
+        // Only the first start comes before the workload.
+        let retry = self.daemon_starts == 0;
         self.daemon_starts += 1;
-        let log_name = format!("pathvectord-{}.log", self.daemon_starts);
-        let daemon = Daemon::spawn_with_config(
-            &self.daemon_bin,
-            &fill_config(&self.config, self.ports, self.rtr.addr.port()),
-            &self.dir,
-            &log_name,
-            &self.rust_log,
-        )
-        .map_err(|e| format!("starting {}: {e}", self.daemon_bin.display()))?;
-        match &self.sampler {
-            Some(s) => s.retarget(daemon.pid),
-            None => self.sampler = Some(Sampler::start(daemon.pid)),
-        }
-        self.daemon = Some(daemon);
-        let mut client = connect_management(self.endpoint())?;
-        wait_ready_on(&client, self.ports.metrics, RPC_LIMIT).await?;
-        // Until the first sync the daemon cannot know the canary is Invalid.
-        let started = Instant::now();
-        loop {
-            let status = tokio::time::timeout(RPC_LIMIT, client.get_rpki_status())
-                .await
-                .map_err(|_| "get_rpki_status: no answer".to_string())?
-                .map_err(|e| format!("get_rpki_status: {e}"))?;
-            if status.connected && status.roa_count > 0 {
-                return Ok(());
-            }
-            if started.elapsed() > RPC_LIMIT {
-                return Err("the daemon never synced with the mock RTR cache".to_string());
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
+        let (reserved, ports) = (self.reserved.take(), self.ports);
+        startup::start(self, reserved, ports, retry).await
     }
 
     async fn stop_daemon(&mut self) {
@@ -485,11 +529,13 @@ impl Soak {
                     .book
                     .fail(Check::DaemonAlive, "daemon gone before it was stopped");
             }
-            self.out.daemon_logs.push((
-                format!("pathvectord-{}.log", self.daemon_starts),
-                daemon.log_summary(),
-            ));
+            self.out
+                .daemon_logs
+                .push((self.daemon_log_name(), daemon.log_summary()));
             daemon.shutdown().await;
+            // Keep the ports for a restart. If one is already gone, the
+            // daemon will say so.
+            self.reserved = Reservation::of(self.ports).ok();
         }
     }
 
@@ -854,7 +900,9 @@ pub async fn run(params: Params, options: Options) -> Res<Outcome> {
         file: std::fs::File::create(dir.join("events.log")).map_err(|e| e.to_string())?,
         started: Instant::now(),
     };
-    let ports = Ports::free()?;
+    // Held from here, so that nothing the harness binds is given one.
+    let reserved = Reservation::new()?;
+    let ports = reserved.ports;
     let rtr = MockRtr::start(BTreeSet::from([canary_vrp()]))
         .await
         .map_err(|e| format!("mock RTR cache: {e}"))?;
@@ -876,6 +924,7 @@ pub async fn run(params: Params, options: Options) -> Res<Outcome> {
             .only
             .map_or_else(daemon_config_template, |o| o.daemon_config),
         ports,
+        reserved: Some(reserved),
         log,
         rtr,
         daemon: None,

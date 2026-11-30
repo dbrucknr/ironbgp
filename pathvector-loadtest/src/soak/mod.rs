@@ -17,6 +17,7 @@ pub mod rng;
 pub mod rtr;
 pub mod runner;
 pub mod speaker;
+pub mod startup;
 pub mod table;
 pub mod topology;
 pub mod wire;

@@ -302,6 +302,15 @@ synthetic routes in the host's routing table; the harness refuses unless given
 These sizes exercise behaviour over time. They are **not** a capacity test; the
 supported envelope is PR-1's.
 
+**Ports.** The harness cannot hand the daemon a bound socket, only port numbers,
+so it holds them until just before starting it. If something else on the host
+takes one in between, and the daemon's log says so (`Address already in use`),
+the first start is made again on new ports, three attempts in all; each failed
+attempt's log is kept and the retry is recorded in the summary. Nothing else is
+retried: not another failure, and not a restart once the workload has begun. A
+daemon that does not name the port is not retried either; up to `2c7709a` it
+does not for its gRPC port.
+
 `--strict-xfail` also fails the run when a hook expected to fail passes, so that
 it gets promoted to a required check. `SIGINT`/`SIGTERM` still write the
 evidence, marked aborted.
