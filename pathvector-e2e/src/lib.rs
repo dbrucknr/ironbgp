@@ -120,6 +120,11 @@ pub const PATHVECTORD_GRPC_PORT: u16 = 51_200;
 /// published to the host simultaneously.
 pub const PATHVECTORD_METRICS_PORT: u16 = 51_300;
 
+/// Health endpoint port inside the pathvectord container, the image's default
+/// `PATHVECTOR_HEALTH_PORT`, so that [`Harness`]'s containers report healthy
+/// only once `/readyz` does.
+pub const PATHVECTORD_HEALTH_PORT: u16 = 9180;
+
 // ── Port / ID allocation ──────────────────────────────────────────────────────
 
 /// Per-test unique ID — used to name Docker networks and containers, and to
@@ -679,6 +684,7 @@ local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {PATHVECTORD_GRPC_PORT}
+health_port = {PATHVECTORD_HEALTH_PORT}
 "#
     )
     .expect("write pathvectord config header");
