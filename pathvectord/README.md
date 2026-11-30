@@ -461,9 +461,9 @@ grants. Use a CA dedicated to the management API: whoever can issue a
 certificate from it can issue any listed name.
 
 **Read and write.** Writes are `AddPeer`, `RemovePeer`, `SoftReset`,
-`SetImportDefault`, `SetExportDefault`, `OriginateRoute`, `OriginateRoutes`,
-`WithdrawOriginatedRoute` and `WithdrawOriginatedRoutes`. Every other RPC,
-streams included, is a read. Reads are not harmless: they show peers and the
+`SetImportDefault`, `SetExportDefault`, `ClearStoredPolicy`, `OriginateRoute`,
+`OriginateRoutes`, `WithdrawOriginatedRoute` and `WithdrawOriginatedRoutes`.
+Every other RPC, streams included, is a read. Reads are not harmless: they show peers and the
 routing table.
 
 A refused call returns `PERMISSION_DENIED` and is logged at `warn` with the
