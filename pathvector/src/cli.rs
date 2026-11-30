@@ -3,7 +3,7 @@
 //! All subcommand argument types live here so that `main.rs` stays focused on
 //! dispatch logic and `output.rs` stays focused on formatting.
 
-use std::ffi::OsStr;
+use std::{ffi::OsStr, path::PathBuf};
 
 use clap::builder::TypedValueParser;
 use clap::error::ErrorKind;
@@ -42,6 +42,32 @@ pub struct Cli {
         value_name = "URL"
     )]
     pub address: String,
+
+    /// CA certificate (PEM) that signed the daemon's certificate.
+    ///
+    /// With `--tls-cert` and `--tls-key`, connects with mutual TLS, for a
+    /// daemon with `[daemon.management.tls]`; `--address` must then be an
+    /// `https://` URL.
+    #[arg(long, global = true, env = "PATHVECTOR_TLS_CA", value_name = "FILE")]
+    pub tls_ca: Option<PathBuf>,
+
+    /// Client certificate (PEM).
+    #[arg(long, global = true, env = "PATHVECTOR_TLS_CERT", value_name = "FILE")]
+    pub tls_cert: Option<PathBuf>,
+
+    /// Private key (PEM) for `--tls-cert`.
+    #[arg(long, global = true, env = "PATHVECTOR_TLS_KEY", value_name = "FILE")]
+    pub tls_key: Option<PathBuf>,
+
+    /// Name to expect in the daemon's certificate, if not the host in
+    /// `--address`.
+    #[arg(
+        long,
+        global = true,
+        env = "PATHVECTOR_TLS_SERVER_NAME",
+        value_name = "NAME"
+    )]
+    pub tls_server_name: Option<String>,
 
     #[command(subcommand)]
     pub command: Commands,
