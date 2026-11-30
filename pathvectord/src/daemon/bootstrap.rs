@@ -145,7 +145,7 @@ struct KernelFibParts {
     oracle_v6: crate_fib::DaemonOracle,
     /// Finds the immediate next hop of each route the writer installs.
     #[cfg(target_os = "linux")]
-    resolver: pathvector_sys::KernelOracle,
+    resolver: crate_fib::KernelResolver,
     /// `None` when the kernel route table cannot be written.
     writer: Option<pathvector_sys::FibWriter>,
     changes: watch::Receiver<()>,
@@ -176,11 +176,19 @@ async fn start_kernel_fib(tables: config::FibTables, fib_metric: u32) -> KernelF
     // next-hop unreachable and silently drop all peer routes from best-path
     // selection.  AlwaysReachable (the DaemonState default) is correct there.
     #[cfg(target_os = "linux")]
-    let oracle_v4 = crate_fib::DaemonOracle(kernel_fib.oracle());
+    let slot = crate_fib::InstallSlot {
+        table: tables.install,
+        metric: fib_metric,
+    };
     #[cfg(target_os = "linux")]
-    let oracle_v6 = crate_fib::DaemonOracle(kernel_fib.oracle());
+    let oracle_v4 = crate_fib::DaemonOracle(kernel_fib.oracle(), slot);
     #[cfg(target_os = "linux")]
-    let resolver = kernel_fib.oracle();
+    let oracle_v6 = crate_fib::DaemonOracle(kernel_fib.oracle(), slot);
+    #[cfg(target_os = "linux")]
+    let resolver = crate_fib::KernelResolver {
+        oracle: kernel_fib.oracle(),
+        slot,
+    };
 
     let fib_writer = match pathvector_sys::FibWriter::new(tables.install, fib_metric) {
         Ok(w) => {

@@ -154,6 +154,10 @@ next_hop_table = 254
 
 The daemon adds no `ip rule`; add the rule that makes the kernel consult table 100.
 
+A BGP route replaces any other route with the same prefix, `fib_table` and `fib_metric`,
+and withdrawing it leaves neither. Pick a `fib_metric` that no other source of routes in
+that table uses.
+
 What resolves a next hop, in `next_hop_table`:
 
 - Connected, static and IGP routes do; policy routing rules are not followed, and only
@@ -164,7 +168,8 @@ What resolves a next hop, in `next_hop_table`:
 - **A default route does** (RFC 4271 §9.1.2.1: unresolvable is when "no route" matches).
   With one in the table, nearly every next hop resolves, and the check rejects little.
   Where that is not wanted, resolve against a table without one.
-- A route that would resolve its own next hop is not selected.
+- A route that would resolve its own next hop is not selected, including one that would
+  replace the route resolving it (same prefix, table and `fib_metric`).
 
 A route whose `NEXT_HOP` does not resolve is not selected, installed or advertised. One
 that resolves but cannot be installed stays advertised and is counted in

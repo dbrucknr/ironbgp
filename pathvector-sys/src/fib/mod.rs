@@ -218,12 +218,15 @@ mod route;
 pub use route::{
     FibLookup, ImmediateNextHop, InterfaceIndex, Ipv4Prefix, Ipv6Prefix, KernelRouteV4,
     KernelRouteV6, MultipathLeg, NextHopPath, NextHopV4, NextHopV6, PrefixError, RTN_UNICAST,
-    RTPROT_BGP, RejectKind, Resolution, RouteKind, RoutePreference, RouteSlotV4, RouteSlotV6,
-    TableId,
+    RTPROT_BGP, RejectKind, Resolution, ResolvingRoute, RouteKind, RoutePreference, RouteSlotV4,
+    RouteSlotV6, TableId,
 };
 // `Position` is used only by the Linux adapter and the tests.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(unused_imports))]
 pub(crate) use route::{Position, RouteMirror};
+
+/// `RT_SCOPE_LINK` in `<linux/rtnetlink.h>`; smaller values are wider scopes.
+const RT_SCOPE_LINK: u8 = 253;
 
 /// Returns `true` if `addr` is a link-local IPv6 address (`fe80::/10`).
 ///
@@ -385,20 +388,31 @@ impl FibSnapshot {
     pub fn resolve_v4(&self, addr: Ipv4Addr) -> Option<Resolution> {
         let route = self.route_to_v4(addr)?;
         let matched_len = route.slot.dst.prefix_len();
+        let resolving = ResolvingRoute {
+            table: route.slot.table,
+            priority: route.slot.priority,
+        };
         let target = IpAddr::V4(addr);
         let path = match &route.next_hop {
             NextHopV4::Path(path) => Some(*path),
             NextHopV4::Multipath(legs) => legs.first().map(|leg| leg.path),
             NextHopV4::Object(_) => None,
         };
-        Some(match path {
-            Some(path) => Resolution::through(target, path, matched_len),
-            None => Resolution {
+        let Some(path) = path else {
+            return Some(Resolution {
                 next_hop: ImmediateNextHop::direct(target),
                 matched_len,
                 attached: false,
-            },
-        })
+                route: Some(resolving),
+            });
+        };
+        let mut resolution = Resolution::through(target, path, matched_len, resolving);
+        // The kernel looks for a gateway only among routes of link scope, so
+        // one on a device route of wider scope has to be declared on-link.
+        if resolution.attached && route.scope < RT_SCOPE_LINK {
+            resolution.next_hop.onlink = true;
+        }
+        Some(resolution)
     }
 
     /// IPv6 counterpart of [`resolve_v4`](Self::resolve_v4).
@@ -413,18 +427,25 @@ impl FibSnapshot {
         }
         let route = self.route_to_v6(addr);
         let matched_len = route.map_or(0, |r| r.slot.dst.prefix_len());
+        let resolving = route.map(|r| ResolvingRoute {
+            table: r.slot.table,
+            priority: r.slot.priority,
+        });
         let target = IpAddr::V6(addr);
         let as_is = |attached| Resolution {
             next_hop: ImmediateNextHop::direct(target),
             matched_len,
             attached,
+            route: resolving,
         };
         if is_link_local_v6(addr) {
             return Some(as_is(true));
         }
-        Some(match route?.next_hop {
-            NextHopV6::Path(path) => Resolution::through(target, path, matched_len),
-            NextHopV6::Object(_) => as_is(false),
+        Some(match (route?.next_hop, resolving?) {
+            (NextHopV6::Path(path), resolving) => {
+                Resolution::through(target, path, matched_len, resolving)
+            }
+            (NextHopV6::Object(_), _) => as_is(false),
         })
     }
 }
@@ -818,6 +839,30 @@ mod tests {
 
     // ── Immediate next hop (RFC 4271 §5.1.3) ─────────────────────────────────
 
+    fn in_main(priority: u32) -> ResolvingRoute {
+        ResolvingRoute {
+            table: TableId::MAIN,
+            priority,
+        }
+    }
+
+    /// A device route of wider than link scope, as some routing daemons add:
+    /// its subnet is attached, but the kernel needs `onlink` to accept it.
+    #[test]
+    fn a_universe_scope_device_route_is_attached_and_needs_onlink() {
+        for (scope, onlink) in [(0, true), (200, true), (253, false)] {
+            let mut route = r4("10.0.0.0", 24, 7);
+            route.scope = scope;
+            route.next_hop = NextHopV4::Path(through(None, 3));
+            let mut snap = FibSnapshot::new();
+            snap.v4.insert(route, Position::Back);
+            let resolution = snap.resolve_v4("10.0.0.2".parse().unwrap()).unwrap();
+            assert!(resolution.attached);
+            assert_eq!(resolution.next_hop.onlink, onlink, "scope {scope}");
+            assert_eq!(resolution.route, Some(in_main(7)));
+        }
+    }
+
     fn through(gateway: Option<&str>, oif: u32) -> NextHopPath {
         NextHopPath {
             gateway: gateway.map(|g| g.parse().unwrap()),
@@ -838,6 +883,9 @@ mod tests {
         let mut snap = FibSnapshot::new();
         for &(network, len, path) in routes {
             let mut route = r4(network, len, 0);
+            if path.gateway.is_none() {
+                route.scope = RT_SCOPE_LINK; // as a connected route has
+            }
             route.next_hop = NextHopV4::Path(path);
             snap.v4.insert(route, Position::Back);
         }
@@ -856,6 +904,7 @@ mod tests {
                 next_hop: immediate("10.0.0.2", 3),
                 matched_len: 24,
                 attached: true,
+                route: Some(in_main(0)),
             })
         );
     }
@@ -875,6 +924,7 @@ mod tests {
                 next_hop: immediate("10.0.0.9", 3),
                 matched_len: 24,
                 attached: false,
+                route: Some(in_main(0)),
             })
         );
         // §9.1.2.1: unresolvable only when "the Routing Table contains no route
@@ -885,6 +935,7 @@ mod tests {
                 next_hop: immediate("10.0.0.1", 2),
                 matched_len: 0,
                 attached: false,
+                route: Some(in_main(0)),
             })
         );
     }
@@ -945,13 +996,14 @@ mod tests {
         let mut route = r6("fe80::", 64, 256);
         route.next_hop = NextHopV6::Path(through(None, 3));
         covered.v6.insert(route, Position::Back);
-        for (snap, matched_len) in [(empty, 0), (covered, 64)] {
+        for (snap, matched_len, route) in [(empty, 0, None), (covered, 64, Some(in_main(256)))] {
             assert_eq!(
                 snap.resolve_v6(target),
                 Some(Resolution {
                     next_hop: ImmediateNextHop::direct(target.into()),
                     matched_len,
                     attached: true,
+                    route,
                 })
             );
         }

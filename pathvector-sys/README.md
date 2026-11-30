@@ -299,7 +299,7 @@ take its result, an `ImmediateNextHop`:
 
 | Resolving route | Gateway | Interface | `onlink` |
 |---|---|---|---|
-| Attached subnet (no gateway) | `NEXT_HOP` | the route's | no |
+| Attached subnet (no gateway) | `NEXT_HOP` | the route's | no, unless the route's scope is wider than link (IPv4), where the kernel requires it |
 | Via a gateway | the route's gateway (an IPv6 one for an IPv4 route uses `RTA_VIA`) | the route's | as the route |
 | IPv4 multipath | the first leg's | the first leg's | as the leg |
 | Link-local `NEXT_HOP` | `NEXT_HOP` | none (not knowable from the table) | no |
@@ -314,6 +314,12 @@ interface. BGP routes are never used to resolve.
 is not resolved: a `NEXT_HOP` behind it is not installed, and the kernel's refusal is
 logged. Only one leg of a multipath route is used. A link-local `NEXT_HOP` is installed
 only if the kernel can tell the interface, which it cannot without one being named.
+
+**Writes replace by prefix, table and metric, whoever owns the route.** `FibWriter` uses
+`NLM_F_REPLACE`, so a BGP route takes the place of a static or IGP route with the same
+three, and its withdrawal leaves neither. `pathvectord` refrains only where that route
+resolves the BGP route's own next hop; otherwise choose a `fib_metric` that no other
+source of routes uses.
 
 ### Reading the kernel FIB: lost notifications and recovery
 

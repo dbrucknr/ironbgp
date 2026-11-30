@@ -444,6 +444,18 @@ pub struct Resolution {
     /// Whether the resolving route is an attached subnet with no next-hop
     /// address, so the resolved address is itself the immediate next hop.
     pub attached: bool,
+    /// Where the resolving route sits; `None` when no route was needed.
+    pub route: Option<ResolvingRoute>,
+}
+
+/// The table and metric of a resolving route. A route written with the same
+/// prefix, table and metric would replace it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvingRoute {
+    /// Routing table.
+    pub table: TableId,
+    /// `RTA_PRIORITY`.
+    pub priority: u32,
 }
 
 impl Resolution {
@@ -451,7 +463,12 @@ impl Resolution {
     /// not specify a next-hop address, then the address in the `NEXT_HOP`
     /// attribute SHOULD be used as the immediate next-hop address. If the entry
     /// also specifies the next-hop address, this address SHOULD be used".
-    pub(crate) fn through(target: IpAddr, path: NextHopPath, matched_len: u8) -> Self {
+    pub(crate) fn through(
+        target: IpAddr,
+        path: NextHopPath,
+        matched_len: u8,
+        route: ResolvingRoute,
+    ) -> Self {
         Self {
             next_hop: ImmediateNextHop {
                 gateway: path.gateway.unwrap_or(target),
@@ -460,6 +477,7 @@ impl Resolution {
             },
             matched_len,
             attached: path.gateway.is_none(),
+            route: Some(route),
         }
     }
 }
