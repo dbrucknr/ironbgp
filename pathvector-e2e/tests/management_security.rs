@@ -14,7 +14,7 @@ use std::{
 use pathvector_client::{
     ClientTls, DaemonClient, PathvectorClient,
     test_pki::{Issued, TestCa},
-    types::{AddPeerParams, Origin, OriginateRouteParams, SessionState},
+    types::{AddPeerParams, Origin, OriginateRouteParams, PolicyDirection, SessionState},
 };
 use pathvector_e2e::{
     ContainerGuard, DockerNetwork, GOBGPD_IMAGE, PATHVECTORD_GRPC_PORT, PATHVECTORD_IMAGE,
@@ -180,7 +180,9 @@ fn params(prefix: &str) -> OriginateRouteParams {
     }
 }
 
-/// Makes every mutating call as `client`, each of which must fail.
+/// Makes every mutating call as `client`, each of which must fail. There must
+/// be a stored export change for `peer`, so that `ClearStoredPolicy` has
+/// something to refuse.
 async fn every_mutation_fails(who: &str, client: &mut PathvectorClient, peer: Ipv4Addr) {
     let peer_ip = IpAddr::V4(peer);
     let peer = peer.to_string();
@@ -212,6 +214,13 @@ async fn every_mutation_fails(who: &str, client: &mut PathvectorClient, peer: Ip
             "WithdrawOriginatedRoutes",
             client
                 .withdraw_originated_routes(vec![KEPT.to_owned()])
+                .await
+                .is_err(),
+        ),
+        (
+            "ClearStoredPolicy",
+            client
+                .clear_stored_policy(peer_ip, PolicyDirection::Export)
                 .await
                 .is_err(),
         ),
@@ -256,6 +265,12 @@ async fn unauthorized_callers_cannot_change_routing() {
         .await
         .expect("permitted origination reaches GoBGP");
 
+    // A stored change that repeats what the config file says.
+    operator
+        .set_export_default(&h.peer.to_string(), true)
+        .await
+        .expect("operator stores a policy change");
+
     // No certificate and no TLS.
     let mut plaintext = PathvectorClient::connect(format!("http://127.0.0.1:{}", h.port))
         .expect("plaintext client");
@@ -294,6 +309,14 @@ async fn unauthorized_callers_cannot_change_routing() {
         .map(|route| route.prefix)
         .collect();
     assert_eq!(originated, [KEPT]);
+    let stored: Vec<_> = operator
+        .list_stored_policies()
+        .await
+        .expect("list stored policies")
+        .into_iter()
+        .map(|p| (p.peer, p.direction, p.accept))
+        .collect();
+    assert_eq!(stored, [(peer_ip, PolicyDirection::Export, true)]);
 
     operator
         .originate_route(params(SENTINEL))
@@ -314,6 +337,11 @@ async fn unauthorized_callers_cannot_change_routing() {
     wait_for_gobgp_rib_withdrawn(&h.gobgpd.0, KEPT, Duration::from_secs(15))
         .await
         .expect("permitted withdrawal reaches GoBGP");
+    // The call the others were refused is one the daemon would have made.
+    operator
+        .clear_stored_policy(peer_ip, PolicyDirection::Export)
+        .await
+        .expect("operator clears the stored change");
 }
 
 /// Without `[daemon.management]` the API listens on loopback inside the
