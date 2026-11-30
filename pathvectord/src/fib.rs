@@ -80,7 +80,32 @@ use tokio::sync::{Notify, watch};
 // Constructed only on Linux (where KernelFib::spawn() populates the snapshot);
 // tests on all platforms use it directly.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) struct DaemonOracle(pub(crate) SysOracle);
+pub(crate) struct DaemonOracle(pub(crate) SysOracle, pub(crate) InstallSlot);
+
+/// Where the writer puts routes: `fib_table` and `fib_metric`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InstallSlot {
+    pub(crate) table: u32,
+    pub(crate) metric: u32,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // as DaemonOracle
+impl InstallSlot {
+    /// The table a write ends up in: Linux puts table 0 in `main`.
+    fn written_table(self) -> u32 {
+        if self.table == 0 { 254 } else { self.table }
+    }
+
+    /// The metric a route gets: Linux gives an IPv6 route of metric 0 the
+    /// metric 1024.
+    fn written_metric(self, destination: IpAddr) -> u32 {
+        if self.metric == 0 && destination.is_ipv6() {
+            1024
+        } else {
+            self.metric
+        }
+    }
+}
 
 impl NextHopOracle for DaemonOracle {
     fn is_reachable(&self, next_hop: &NextHop) -> bool {
@@ -121,7 +146,7 @@ impl NextHopOracle for DaemonOracle {
             // The table changed since `is_reachable`; the change is signalled.
             return false;
         };
-        let recursive = would_resolve_itself(&resolution, destination, prefix_len, target);
+        let recursive = captures(self.1, &resolution, destination, prefix_len, target);
         if recursive {
             log_recursive_next_hop(destination, prefix_len, target);
         }
@@ -143,21 +168,38 @@ impl NextHopOracle for DaemonOracle {
     }
 }
 
-/// Whether a route for `destination/prefix_len`, once installed, would be the
-/// route that resolves `next_hop` — a route resolving itself (RFC 4271
-/// §9.1.2.1). It has to cover `next_hop` more specifically than the route that
-/// resolves it now. An attached subnet is not such a case: the immediate next
-/// hop is then `next_hop` on that interface, and no route is followed to it.
+/// Whether a route for `destination/prefix_len`, written into `slot`, would
+/// become the route that resolves `next_hop`, or remove the one that does now
+/// (RFC 4271 §9.1.2: unresolvable "if the route was installed").
+///
+/// - More specific than the resolving route: it would be followed instead, so
+///   it would resolve itself (§9.1.2.1). Not for an attached subnet: the
+///   immediate next hop is then `next_hop` on that interface, and no route is
+///   followed to it.
+/// - The same prefix in the same table: with the same metric the kernel
+///   replaces the resolving route, attached or not, and the withdrawal that
+///   follows would leave neither. With a lower metric it is followed instead.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // as DaemonOracle
-fn would_resolve_itself(
+fn captures(
+    slot: InstallSlot,
     resolution: &Resolution,
     destination: IpAddr,
     prefix_len: u8,
     next_hop: IpAddr,
 ) -> bool {
-    !resolution.attached
-        && prefix_len > resolution.matched_len
-        && covers(destination, prefix_len, next_hop)
+    if !covers(destination, prefix_len, next_hop) {
+        return false;
+    }
+    if prefix_len > resolution.matched_len {
+        return !resolution.attached;
+    }
+    let Some(route) = resolution.route else {
+        return false;
+    };
+    prefix_len == resolution.matched_len && route.table.get() == slot.written_table() && {
+        let metric = slot.written_metric(destination);
+        metric == route.priority || (metric < route.priority && !resolution.attached)
+    }
 }
 
 /// Whether `destination/prefix_len` covers `addr`.
@@ -188,7 +230,7 @@ fn log_recursive_next_hop(destination: IpAddr, prefix_len: u8, next_hop: IpAddr)
         tracing::warn!(
             prefix = %format!("{destination}/{prefix_len}"),
             %next_hop,
-            "route not selected: installed, it would resolve its own next hop"
+            "route not selected: installed, it would take over the resolution of its own next hop"
         );
     }
 }
@@ -270,12 +312,24 @@ pub(crate) trait ApplyFibChange: Send + Sync {
 
 // ── Resolving the immediate next hop ─────────────────────────────────────────
 
-/// Finds the immediate next hop towards a `NEXT_HOP` (RFC 4271 §5.1.3).
+/// Resolves a `NEXT_HOP` for the writer (RFC 4271 §5.1.3).
 pub(crate) trait ResolveImmediate: Send + Sync + 'static {
     /// `None` when `next_hop` does not resolve.
-    fn immediate_v4(&self, next_hop: Ipv4Addr) -> Option<ImmediateNextHop>;
-    /// IPv6 counterpart of [`immediate_v4`](Self::immediate_v4).
-    fn immediate_v6(&self, next_hop: Ipv6NextHop) -> Option<ImmediateNextHop>;
+    fn resolve_v4(&self, next_hop: Ipv4Addr) -> Option<Resolution>;
+    /// IPv6 counterpart of [`resolve_v4`](Self::resolve_v4).
+    fn resolve_v6(&self, next_hop: Ipv6NextHop) -> Option<Resolution>;
+    /// Where routes are written, if a write there can disturb resolution.
+    fn install_slot(&self) -> Option<InstallSlot>;
+}
+
+/// `next_hop` taken as it stands, with no route consulted.
+fn unrouted(next_hop: IpAddr) -> Resolution {
+    Resolution {
+        next_hop: ImmediateNextHop::direct(next_hop),
+        matched_len: 0,
+        attached: true,
+        route: None,
+    }
 }
 
 /// Hands `NEXT_HOP` to the writer as the gateway. For platforms without a
@@ -284,30 +338,45 @@ pub(crate) trait ResolveImmediate: Send + Sync + 'static {
 pub(crate) struct NextHopAsGateway;
 
 impl ResolveImmediate for NextHopAsGateway {
-    fn immediate_v4(&self, next_hop: Ipv4Addr) -> Option<ImmediateNextHop> {
-        Some(ImmediateNextHop::direct(next_hop.into()))
+    fn resolve_v4(&self, next_hop: Ipv4Addr) -> Option<Resolution> {
+        Some(unrouted(next_hop.into()))
     }
 
-    fn immediate_v6(&self, next_hop: Ipv6NextHop) -> Option<ImmediateNextHop> {
-        Some(ImmediateNextHop::direct(next_hop.address.into()))
+    fn resolve_v6(&self, next_hop: Ipv6NextHop) -> Option<Resolution> {
+        Some(unrouted(next_hop.address.into()))
+    }
+
+    fn install_slot(&self) -> Option<InstallSlot> {
+        None
     }
 }
 
-impl ResolveImmediate for SysOracle {
-    fn immediate_v4(&self, next_hop: Ipv4Addr) -> Option<ImmediateNextHop> {
-        self.resolve_v4(next_hop).map(|r| r.next_hop)
+/// Resolves from the live kernel snapshot, for a writer of `slot`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct KernelResolver {
+    pub(crate) oracle: SysOracle,
+    pub(crate) slot: InstallSlot,
+}
+
+impl ResolveImmediate for KernelResolver {
+    fn resolve_v4(&self, next_hop: Ipv4Addr) -> Option<Resolution> {
+        self.oracle.resolve_v4(next_hop)
     }
 
-    fn immediate_v6(&self, next_hop: Ipv6NextHop) -> Option<ImmediateNextHop> {
-        if let Some(resolution) = self.resolve_v6(next_hop.address) {
-            return Some(resolution.next_hop);
+    fn resolve_v6(&self, next_hop: Ipv6NextHop) -> Option<Resolution> {
+        if let Some(resolution) = self.oracle.resolve_v6(next_hop.address) {
+            return Some(resolution);
         }
         // Selected on the strength of the link-local address, whose interface
         // is not known here: leave the kernel to judge the global one.
         next_hop
             .link_local
-            .filter(|link_local| self.resolve_v6(*link_local).is_some())
-            .map(|_| ImmediateNextHop::direct(next_hop.address.into()))
+            .filter(|link_local| self.oracle.resolve_v6(*link_local).is_some())
+            .map(|_| unrouted(next_hop.address.into()))
+    }
+
+    fn install_slot(&self) -> Option<InstallSlot> {
+        Some(self.slot)
     }
 }
 
@@ -529,10 +598,13 @@ trait Family: IpAddress + Hash + fmt::Display {
     type NextHop: Copy + Eq + Hash + fmt::Display + Send + Sync;
     const AFI: &'static str;
 
-    fn resolve<R: ResolveImmediate>(
-        resolver: &R,
-        next_hop: Self::NextHop,
-    ) -> Option<ImmediateNextHop>;
+    fn resolve<R: ResolveImmediate>(resolver: &R, next_hop: Self::NextHop) -> Option<Resolution>;
+
+    /// The address `next_hop` is resolved from.
+    fn address(next_hop: Self::NextHop) -> IpAddr;
+
+    /// A destination address of this family.
+    fn address_of(destination: Self) -> IpAddr;
 
     fn install<W: FibWrite + Sync>(
         writer: &W,
@@ -550,8 +622,16 @@ impl Family for Ipv4Addr {
     type NextHop = Ipv4Addr;
     const AFI: &'static str = "ipv4";
 
-    fn resolve<R: ResolveImmediate>(resolver: &R, next_hop: Ipv4Addr) -> Option<ImmediateNextHop> {
-        resolver.immediate_v4(next_hop)
+    fn resolve<R: ResolveImmediate>(resolver: &R, next_hop: Ipv4Addr) -> Option<Resolution> {
+        resolver.resolve_v4(next_hop)
+    }
+
+    fn address(next_hop: Ipv4Addr) -> IpAddr {
+        next_hop.into()
+    }
+
+    fn address_of(destination: Self) -> IpAddr {
+        destination.into()
     }
 
     fn install<W: FibWrite + Sync>(
@@ -574,11 +654,16 @@ impl Family for Ipv6Addr {
     type NextHop = Ipv6NextHop;
     const AFI: &'static str = "ipv6";
 
-    fn resolve<R: ResolveImmediate>(
-        resolver: &R,
-        next_hop: Ipv6NextHop,
-    ) -> Option<ImmediateNextHop> {
-        resolver.immediate_v6(next_hop)
+    fn resolve<R: ResolveImmediate>(resolver: &R, next_hop: Ipv6NextHop) -> Option<Resolution> {
+        resolver.resolve_v6(next_hop)
+    }
+
+    fn address(next_hop: Ipv6NextHop) -> IpAddr {
+        next_hop.address.into()
+    }
+
+    fn address_of(destination: Self) -> IpAddr {
+        destination.into()
     }
 
     fn install<W: FibWrite + Sync>(
@@ -595,6 +680,30 @@ impl Family for Ipv6Addr {
     ) -> impl Future<Output = io::Result<()>> + Send {
         writer.withdraw_v6(nlri.prefix().ip(), nlri.prefix_len())
     }
+}
+
+/// The immediate next hop to write for `nlri`, unless `resolved` is none or
+/// writing it would take over the resolution it depends on. Selection excludes
+/// such a route; this holds too while the table has changed and selection has
+/// not yet run again.
+fn usable<A: Family, R: ResolveImmediate>(
+    resolver: &R,
+    nlri: Nlri<A>,
+    next_hop: A::NextHop,
+    resolved: Option<Resolution>,
+) -> Option<ImmediateNextHop> {
+    let resolution = resolved?;
+    let destination = A::address_of(nlri.prefix().ip());
+    let taken_over = resolver.install_slot().is_some_and(|slot| {
+        captures(
+            slot,
+            &resolution,
+            destination,
+            nlri.prefix_len(),
+            A::address(next_hop),
+        )
+    });
+    (!taken_over).then_some(resolution.next_hop)
 }
 
 /// Resolves `next_hop` and writes the unicast route for `nlri`, or removes the
@@ -615,7 +724,8 @@ async fn install<A, W, R>(
     let previous = book.written(&nlri);
     let was_installed = matches!(previous, Some(Written::Via(_)));
     let prefix = format_args!("{}/{}", nlri.prefix().ip(), nlri.prefix_len()).to_string();
-    let written = if let Some(via) = A::resolve(resolver, next_hop) {
+    let resolved = A::resolve(resolver, next_hop);
+    let written = if let Some(via) = usable(resolver, nlri, next_hop, resolved) {
         match A::install(writer, nlri, via).await {
             Ok(()) => {
                 // A replacement leaves the number of kernel routes as it was.
@@ -645,7 +755,11 @@ async fn install<A, W, R>(
         }
     } else {
         if previous != Some(Written::Unresolved) {
-            tracing::warn!(%prefix, %next_hop, "next hop does not resolve; route not installed");
+            tracing::warn!(
+                %prefix,
+                %next_hop,
+                "next hop does not resolve apart from this route; not installed"
+            );
         }
         Written::Unresolved
     };
@@ -675,14 +789,15 @@ where
     W: FibWrite + Sync,
     R: ResolveImmediate,
 {
-    let mut now: HashMap<A::NextHop, Option<ImmediateNextHop>> = HashMap::new();
+    let mut now: HashMap<A::NextHop, Option<Resolution>> = HashMap::new();
     let stale: Vec<(Nlri<A>, A::NextHop)> = book
         .routes
         .iter()
-        .filter(|(_, route)| {
-            let resolved = *now
+        .filter(|(nlri, route)| {
+            let looked_up = *now
                 .entry(route.next_hop)
                 .or_insert_with(|| A::resolve(resolver, route.next_hop));
+            let resolved = usable(resolver, **nlri, route.next_hop, looked_up);
             match route.written {
                 Written::Via(via) => resolved != Some(via),
                 Written::Unresolved => resolved.is_some(),
@@ -1473,7 +1588,9 @@ mod tests {
         use pathvector_sys::fib::InterfaceIndex;
         use pathvector_types::Nlri;
 
-        use super::super::{ResolveImmediate, reresolve_all};
+        use pathvector_sys::fib::Resolution;
+
+        use super::super::{InstallSlot, ResolveImmediate, reresolve_all};
         use super::{
             ImmediateNextHop, Ipv6NextHop, MockFibWriter, PendingV4, PendingV6, RouteBook, nlri4,
             nlri6,
@@ -1501,17 +1618,29 @@ mod tests {
             }
         }
 
+        impl Table {
+            fn get(&self, next_hop: IpAddr) -> Option<Resolution> {
+                let next_hop = *self.0.lock().unwrap().get(&next_hop)?;
+                Some(Resolution {
+                    next_hop,
+                    matched_len: 24,
+                    attached: false,
+                    route: None,
+                })
+            }
+        }
+
         impl ResolveImmediate for Table {
-            fn immediate_v4(&self, next_hop: Ipv4Addr) -> Option<ImmediateNextHop> {
-                self.0.lock().unwrap().get(&next_hop.into()).copied()
+            fn resolve_v4(&self, next_hop: Ipv4Addr) -> Option<Resolution> {
+                self.get(next_hop.into())
             }
 
-            fn immediate_v6(&self, next_hop: Ipv6NextHop) -> Option<ImmediateNextHop> {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .get(&next_hop.address.into())
-                    .copied()
+            fn resolve_v6(&self, next_hop: Ipv6NextHop) -> Option<Resolution> {
+                self.get(next_hop.address.into())
+            }
+
+            fn install_slot(&self) -> Option<InstallSlot> {
+                None
             }
         }
 
@@ -2320,7 +2449,7 @@ mod tests {
         use pathvector_rib::oracle::NextHopOracle;
         use pathvector_sys::KernelFib;
         let (kfib, _rx) = KernelFib::new(254);
-        let oracle = super::DaemonOracle(kfib.oracle());
+        let oracle = super::DaemonOracle(kfib.oracle(), SLOT);
         assert!(!oracle.is_reachable(&NextHop::V4(Ipv4Addr::new(10, 0, 0, 1))));
         assert!(
             oracle
@@ -2334,13 +2463,19 @@ mod tests {
         use pathvector_rib::oracle::NextHopOracle;
         use pathvector_sys::KernelFib;
         let (kfib, _rx) = KernelFib::new(254);
-        let oracle = super::DaemonOracle(kfib.oracle());
+        let oracle = super::DaemonOracle(kfib.oracle(), SLOT);
         let gw: Ipv6Addr = "2001:db8::1".parse().unwrap();
         assert!(!oracle.is_reachable(&NextHop::V6(gw)));
         assert!(oracle.igp_metric(&NextHop::V6(gw)).is_none());
     }
 
     // ── Self-resolving routes (RFC 4271 §9.1.2, §9.1.2.1) ────────────────────
+
+    /// The default `fib_table` and `fib_metric`.
+    const SLOT: super::InstallSlot = super::InstallSlot {
+        table: 254,
+        metric: 20,
+    };
 
     /// "it is also important that implementations do not consider feasible
     /// routes that would become unresolvable if they were installed in the
@@ -2350,37 +2485,88 @@ mod tests {
     fn a_route_that_would_become_its_own_resolver_is_recognised() {
         use std::net::IpAddr;
 
-        use pathvector_sys::fib::Resolution;
+        use pathvector_sys::fib::{Resolution, ResolvingRoute, TableId};
 
         let ip = |a: &str| a.parse::<IpAddr>().unwrap();
-        let via_gateway = |matched_len| Resolution {
+        let via_gateway = |matched_len, table, priority| Resolution {
             next_hop: ImmediateNextHop::direct(ip("10.0.0.9")),
             matched_len,
             attached: false,
+            route: Some(ResolvingRoute {
+                table: TableId::new(table).unwrap(),
+                priority,
+            }),
         };
-        let attached = Resolution {
+        let attached = |priority| Resolution {
             attached: true,
-            ..via_gateway(24)
+            ..via_gateway(24, 254, priority)
         };
         let check = |resolution, destination: &str, len, next_hop: &str| {
-            super::would_resolve_itself(&resolution, ip(destination), len, ip(next_hop))
+            super::captures(SLOT, &resolution, ip(destination), len, ip(next_hop))
         };
 
         // More specific than the resolving /23 and covering NEXT_HOP.
-        assert!(check(via_gateway(23), "198.18.10.0", 24, "198.18.10.10"));
+        let slash23 = via_gateway(23, 254, 0);
+        assert!(check(slash23, "198.18.10.0", 24, "198.18.10.10"));
         // Anything covering NEXT_HOP beats a default route.
-        assert!(check(via_gateway(0), "198.18.0.0", 15, "198.18.10.10"));
-        assert!(check(via_gateway(32), "2001:db8::", 48, "2001:db8::1"));
+        let default = via_gateway(0, 254, 0);
+        assert!(check(default, "198.18.0.0", 15, "198.18.10.10"));
+        assert!(check(
+            via_gateway(32, 254, 0),
+            "2001:db8::",
+            48,
+            "2001:db8::1"
+        ));
         // Does not cover NEXT_HOP.
-        assert!(!check(via_gateway(0), "198.18.11.0", 24, "198.18.10.10"));
-        // Less specific than, or the same as, the resolving route: that route
-        // keeps resolving NEXT_HOP.
-        assert!(!check(via_gateway(24), "198.18.0.0", 15, "198.18.10.10"));
-        assert!(!check(via_gateway(24), "198.18.10.0", 24, "198.18.10.10"));
-        assert!(!check(via_gateway(0), "0.0.0.0", 0, "198.18.10.10"));
-        assert!(!check(via_gateway(0), "::", 0, "2001:db8::1"));
-        // NEXT_HOP is on an attached subnet.
-        assert!(!check(attached, "10.0.0.2", 32, "10.0.0.2"));
+        assert!(!check(default, "198.18.11.0", 24, "198.18.10.10"));
+        // Less specific than the resolving route: that route keeps resolving.
+        let slash24 = via_gateway(24, 254, 100);
+        assert!(!check(slash24, "198.18.0.0", 15, "198.18.10.10"));
+        // A default route stands behind the one resolving it unless it would be
+        // preferred.
+        assert!(!check(default, "0.0.0.0", 0, "198.18.10.10"));
+        assert!(check(
+            via_gateway(0, 254, 100),
+            "0.0.0.0",
+            0,
+            "198.18.10.10"
+        ));
+
+        // The same prefix. Equal metric replaces the resolving route; a lower
+        // one is preferred over it; a higher one stands behind it.
+        let same = |table, priority| {
+            check(
+                via_gateway(24, table, priority),
+                "198.18.10.0",
+                24,
+                "198.18.10.10",
+            )
+        };
+        assert!(same(254, 20), "replaces");
+        assert!(same(254, 100), "preferred over it");
+        assert!(!same(254, 10), "stands behind it");
+        // Another table: neither replaced nor preferred.
+        assert!(!same(100, 20));
+
+        // NEXT_HOP is on an attached subnet: no route is followed to it, but
+        // replacing the subnet route would still lose it.
+        assert!(!check(attached(0), "10.0.0.2", 32, "10.0.0.2"));
+        assert!(!check(attached(0), "10.0.0.0", 24, "10.0.0.2"));
+        assert!(!check(attached(256), "10.0.0.0", 24, "10.0.0.2"));
+        assert!(check(attached(20), "10.0.0.0", 24, "10.0.0.2"));
+    }
+
+    /// Linux writes table 0 into `main`, and gives an IPv6 route of metric 0
+    /// the metric 1024.
+    #[test]
+    fn the_install_slot_is_what_the_kernel_makes_of_it() {
+        let slot = super::InstallSlot {
+            table: 0,
+            metric: 0,
+        };
+        assert_eq!(slot.written_table(), 254);
+        assert_eq!(slot.written_metric("10.0.0.0".parse().unwrap()), 0);
+        assert_eq!(slot.written_metric("2001:db8::".parse().unwrap()), 1024);
     }
 
     // ── Kernel FIB status logging (issue #59) ────────────────────────────────
@@ -2556,7 +2742,7 @@ mod tests {
     fn daemon_oracle_reads_health_from_the_kernel_fib() {
         use pathvector_sys::KernelFib;
         let (kfib, _rx) = KernelFib::new(254);
-        let oracle = super::DaemonOracle(kfib.oracle());
+        let oracle = super::DaemonOracle(kfib.oracle(), SLOT);
         assert_eq!(oracle.0.health(), pathvector_sys::SnapshotHealth::Starting);
         assert_eq!(oracle.0.status().resyncs(), 0);
     }
@@ -2568,7 +2754,7 @@ mod tests {
         use pathvector_rib::oracle::NextHopOracle;
         use pathvector_sys::KernelFib;
         let (kfib, _rx) = KernelFib::new(254);
-        let oracle = super::DaemonOracle(kfib.oracle());
+        let oracle = super::DaemonOracle(kfib.oracle(), SLOT);
         let nh = NextHop::V6WithLinkLocal {
             global: "2001:db8::1".parse().unwrap(),
             link_local: "fe80::1".parse().unwrap(),
@@ -2581,7 +2767,7 @@ mod tests {
         use pathvector_rib::oracle::NextHopOracle;
         use pathvector_sys::KernelFib;
         let (kfib, _rx) = KernelFib::new(254);
-        let oracle = super::DaemonOracle(kfib.oracle());
+        let oracle = super::DaemonOracle(kfib.oracle(), SLOT);
         let nh = NextHop::V6WithLinkLocal {
             global: "2001:db8::1".parse().unwrap(),
             link_local: "2001:db8::2".parse().unwrap(),
@@ -2597,7 +2783,7 @@ mod tests {
         use pathvector_rib::oracle::NextHopOracle;
         use pathvector_sys::KernelFib;
         let (kfib, _rx) = KernelFib::new(254);
-        let oracle = super::DaemonOracle(kfib.oracle());
+        let oracle = super::DaemonOracle(kfib.oracle(), SLOT);
         // global=:: (unspecified) forces the code to skip the global branch
         // and look up the link-local. Neither is in the empty FIB, so None.
         let nh = NextHop::V6WithLinkLocal {
@@ -2613,7 +2799,7 @@ mod tests {
         use pathvector_rib::oracle::NextHopOracle;
         use pathvector_sys::KernelFib;
         let (kfib, _rx) = KernelFib::new(254);
-        let oracle = super::DaemonOracle(kfib.oracle());
+        let oracle = super::DaemonOracle(kfib.oracle(), SLOT);
         // link_local here is not actually in fe80::/10, so is_link_local_v6 → false.
         let nh = NextHop::V6WithLinkLocal {
             global: "2001:db8::1".parse().unwrap(),
@@ -2630,7 +2816,7 @@ mod tests {
         use pathvector_rib::oracle::NextHopOracle;
         use pathvector_sys::KernelFib;
         let (kfib, _rx) = KernelFib::new(254);
-        let oracle = super::DaemonOracle(kfib.oracle());
+        let oracle = super::DaemonOracle(kfib.oracle(), SLOT);
         let nh = NextHop::V6WithLinkLocal {
             global: "fe80::1".parse().unwrap(),
             link_local: "fe80::2".parse().unwrap(),

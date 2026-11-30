@@ -19,11 +19,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pathvector_rib::{BestPathChange, RouteBuilder};
+use pathvector_rib::{BestPathChange, RouteBuilder, oracle::NextHopOracle};
 use pathvector_sys::{FibWriter, KernelFib};
 use pathvector_types::{AsPath, NextHop, Nlri, Origin};
 
-use super::{ApplyFibChange, FibManager};
+use super::{ApplyFibChange, DaemonOracle, FibManager, InstallSlot, KernelResolver};
+
+const SLOT: InstallSlot = InstallSlot {
+    table: TABLE,
+    metric: METRIC,
+};
 
 const TABLE: u32 = 254;
 const METRIC: u32 = 20;
@@ -113,6 +118,8 @@ trait Family {
     /// A prefix of its own for each case.
     fn prefix(case: usize) -> String;
     fn gateway(n: u8) -> String;
+    /// A host inside [`prefix`](Self::prefix).
+    fn inside(case: usize) -> String;
     /// A subnet that is not on the link, and a host inside it.
     const BEHIND: &'static str;
     const BEHIND_HOST: &'static str;
@@ -128,6 +135,10 @@ impl Family for V4 {
     const FLAG: &'static str = "-4";
     const BEHIND: &'static str = "192.0.2.0/24";
     const BEHIND_HOST: &'static str = "192.0.2.10";
+
+    fn inside(case: usize) -> String {
+        format!("198.{}.{}.10", 18 + case / 256, case % 256)
+    }
 
     fn apply_via(fib: &FibManager, prefix: &str, next_hop: &str) {
         let nlri: Nlri<Ipv4Addr> = prefix.parse().unwrap();
@@ -165,6 +176,10 @@ impl Family for V6 {
     const FLAG: &'static str = "-6";
     const BEHIND: &'static str = "fd00:c2::/64";
     const BEHIND_HOST: &'static str = "fd00:c2::10";
+
+    fn inside(case: usize) -> String {
+        format!("2001:db8:{case:x}::10")
+    }
 
     fn apply_via(fib: &FibManager, prefix: &str, next_hop: &str) {
         let nlri: Nlri<Ipv6Addr> = prefix.parse().unwrap();
@@ -228,7 +243,10 @@ async fn settle(fib: &FibManager) {
 async fn manager() -> FibManager {
     setup();
     let (kernel, _changes) = KernelFib::new(TABLE);
-    let resolver = kernel.oracle();
+    let resolver = KernelResolver {
+        oracle: kernel.oracle(),
+        slot: SLOT,
+    };
     let mut status = kernel.status();
     tokio::spawn(kernel.spawn());
     status
@@ -348,7 +366,10 @@ async fn a_moved_gateway_is_followed<F: Family>(case: usize) {
         &F::gateway(8),
     ]);
     let (kernel_fib, mut changes) = KernelFib::new(TABLE);
-    let resolver = kernel_fib.oracle();
+    let resolver = KernelResolver {
+        oracle: kernel_fib.oracle(),
+        slot: SLOT,
+    };
     let mut status = kernel_fib.status();
     tokio::spawn(kernel_fib.spawn());
     status
@@ -398,6 +419,114 @@ async fn a_moved_gateway_is_followed<F: Family>(case: usize) {
     becomes(Kernel::Via(F::gateway(8))).await;
 }
 
+/// Issue #299, RFC 4271 §9.1.2: a route for the very prefix that resolves its
+/// `NEXT_HOP`, at the same metric, would replace the resolving route, and the
+/// withdrawal that follows would leave neither. It is not selected, and the
+/// writer does not write it.
+async fn a_route_that_would_replace_its_resolver_is_not_written<F: Family>(case: usize) {
+    setup();
+    let prefix = F::prefix(case);
+    let metric = METRIC.to_string();
+    ip(&[
+        F::FLAG,
+        "route",
+        "replace",
+        &prefix,
+        "via",
+        &F::gateway(8),
+        "metric",
+        &metric,
+        "proto",
+        "ospf",
+    ]);
+    let next_hop = F::inside(case);
+    let (kernel_fib, _changes) = KernelFib::new(TABLE);
+    let oracle = DaemonOracle(kernel_fib.oracle(), SLOT);
+    let mut status = kernel_fib.status();
+    let resolver = KernelResolver {
+        oracle: kernel_fib.oracle(),
+        slot: SLOT,
+    };
+    tokio::spawn(kernel_fib.spawn());
+    status
+        .wait_for(|s| s.health().is_ready())
+        .await
+        .expect("the table is read");
+
+    let (address, len) = prefix.split_once('/').expect("a prefix");
+    let nh: std::net::IpAddr = next_hop.parse().unwrap();
+    let nh = match nh {
+        std::net::IpAddr::V4(a) => NextHop::V4(a),
+        std::net::IpAddr::V6(a) => NextHop::V6(a),
+    };
+    assert!(oracle.is_reachable(&nh));
+    assert!(!oracle.is_resolvable_for(&nh, address.parse().unwrap(), len.parse().unwrap()));
+
+    let fib = FibManager::new(
+        FibWriter::new(TABLE, METRIC).expect("netlink socket"),
+        resolver,
+    );
+    F::apply_via(&fib, &prefix, &next_hop);
+    settle(&fib).await;
+    let routes = ip(&[F::FLAG, "route", "show", "exact", &prefix]);
+    assert!(
+        routes.contains("proto ospf") && !routes.contains("proto bgp"),
+        "{routes}"
+    );
+}
+
+/// A device route of universe scope, as some routing daemons install: the
+/// kernel takes a gateway on it only as on-link.
+async fn next_hop_on_a_universe_scope_device_route_is_installed(case: usize) {
+    setup();
+    ip(&[
+        "route",
+        "replace",
+        "198.51.100.0/24",
+        "dev",
+        LINK,
+        "scope",
+        "global",
+    ]);
+    let fib = manager().await;
+    let prefix = V4::prefix(case);
+    V4::apply_via(&fib, &prefix, "198.51.100.10");
+    settle(&fib).await;
+    assert_eq!(kernel("-4", &prefix), Kernel::Via("198.51.100.10".into()));
+}
+
+/// An interior protocol commonly routes through a link-local gateway; the
+/// interface comes with it.
+async fn next_hop_behind_a_link_local_gateway_is_installed<F: Family>(case: usize) {
+    setup();
+    let via: &[&str] = if F::FLAG == "-4" {
+        &["via", "inet6", "fe80::9", "dev", LINK]
+    } else {
+        &["via", "fe80::9", "dev", LINK]
+    };
+    ip(&[&[F::FLAG, "route", "replace", F::BEHIND], via].concat());
+    let fib = manager().await;
+    let prefix = F::prefix(case);
+    F::apply_via(&fib, &prefix, F::BEHIND_HOST);
+    settle(&fib).await;
+    let routes = ip(&[F::FLAG, "route", "show", "exact", &prefix, "proto", "bgp"]);
+    assert!(routes.contains("fe80::9 dev"), "{routes}");
+}
+
+/// The kernel keeps the old route when it refuses a replacement; that route
+/// would forward to a next hop no longer selected. A link-local `NEXT_HOP`
+/// with no interface is refused.
+async fn a_refused_replacement_removes_the_superseded_route(case: usize) {
+    let fib = manager().await;
+    let prefix = V6::prefix(case);
+    V6::apply_via(&fib, &prefix, &V6::gateway(1));
+    settle(&fib).await;
+    assert_eq!(kernel("-6", &prefix), Kernel::Via(V6::gateway(1)));
+    V6::apply_via(&fib, &prefix, "fe80::9");
+    settle(&fib).await;
+    assert_eq!(kernel("-6", &prefix), Kernel::Absent);
+}
+
 macro_rules! kernel_test {
     ($name:ident, $body:expr) => {
         #[tokio::test(flavor = "current_thread")]
@@ -423,6 +552,30 @@ kernel_test!(
 kernel_test!(
     ipv6_moved_gateway_is_followed,
     a_moved_gateway_is_followed::<V6>(4)
+);
+kernel_test!(
+    ipv4_resolver_of_its_own_next_hop_is_not_replaced,
+    a_route_that_would_replace_its_resolver_is_not_written::<V4>(5)
+);
+kernel_test!(
+    ipv6_resolver_of_its_own_next_hop_is_not_replaced,
+    a_route_that_would_replace_its_resolver_is_not_written::<V6>(5)
+);
+kernel_test!(
+    ipv4_universe_scope_device_route_resolves,
+    next_hop_on_a_universe_scope_device_route_is_installed(6)
+);
+kernel_test!(
+    ipv4_link_local_gateway_resolves,
+    next_hop_behind_a_link_local_gateway_is_installed::<V4>(7)
+);
+kernel_test!(
+    ipv6_link_local_gateway_resolves,
+    next_hop_behind_a_link_local_gateway_is_installed::<V6>(7)
+);
+kernel_test!(
+    ipv6_refused_replacement_removes_the_old_route,
+    a_refused_replacement_removes_the_superseded_route(8)
 );
 kernel_test!(
     ipv4_released_blackhole_leaves_no_unicast_route,

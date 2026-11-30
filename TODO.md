@@ -2316,6 +2316,11 @@ immediate next hop comes from the resolving route (#299).
 - *Multipath.* Only the first leg of the resolving route is used.
 - *Link-local `NEXT_HOP`.* No interface is named for it; the session's interface would be.
 - *Own address as immediate next hop* (RFC 4271 §5.1.3 "SHALL NOT"). See `RFC_AUDIT.md`.
+- *Replacing other sources' routes.* A write replaces whatever route has the same prefix,
+  table and metric, and the withdrawal removes it. Only the route resolving the BGP
+  route's own next hop is protected.
+- *Originated routes.* An IPv4 originated route is not installed when originated, but is
+  when a routing change makes it best, now including one with a next hop behind a gateway.
 
 **Negative routes: what the snapshot still cannot see** (follow-ups to #57):
 
