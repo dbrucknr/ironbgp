@@ -1,5 +1,13 @@
 # pathvector-loadtest
 
+Two harnesses against a real `pathvectord`:
+
+- `loadtest`, described below: full tables from an MRT dump (**PR-1**).
+- `soak`: seeded, synthetic churn judged by what the peers receive (**PR-6**).
+  See [Churn and soak harness](#churn-and-soak-harness-soak).
+
+## Full-table load harness (`loadtest`)
+
 Multi-peer full-table load harness for `pathvectord`. It exists to produce the
 evidence [`PRODUCTION_READINESS.md`](../PRODUCTION_READINESS.md) **PR-1** asks
 for: when the daemon is busy with heavy work for one peer, do *other* peers
@@ -32,7 +40,7 @@ answering aborts the run with that step named.
 one sample per blocked episode. Since issue #102 the session task is not parked
 meanwhile: it stops reading that peer but keeps running timers and writes.
 
-## Scenarios
+### Scenarios
 
 | Name | What it does |
 |---|---|
@@ -46,7 +54,7 @@ meanwhile: it stops reading that peer but keeps running timers and writes.
 Not yet covered (PR-1 exit criteria): Graceful Restart recovery, route
 refresh, and RPKI cache replacement (needs `mock_rtr_server`).
 
-## Running
+### Running
 
 Peers are identified by **source IP**, so every simulated peer needs its own
 address.
@@ -86,7 +94,7 @@ cargo build --release -p pathvectord -p pathvector-loadtest
 Run `loadtest --help` for every option. The generated daemon config and log
 land in `--work-dir` (default `target/loadtest`).
 
-## Reading the output
+### Reading the output
 
 ```
 ━━ initial convergence (2 loaders × 1133510 prefixes) (6.20 s)
@@ -105,7 +113,7 @@ land in `--work-dir` (default `target/loadtest`).
 - A window shorter than the keepalive interval can show "0 msgs"; that is
   normal, not a stall. Judge the idle-baseline window first.
 
-## Known limitations
+### Known limitations
 
 - **Identical tables.** Every loader announces the same dump, so best-path
   selection is a tie-break rather than real multi-upstream churn. The lock
@@ -122,3 +130,274 @@ land in `--work-dir` (default `target/loadtest`).
   state over gRPC rather than trusting a single gauge, and it prints a
   `METRIC DISCREPANCY` note whenever a gauge disagrees with the daemon's own
   state, so a regression is visible.
+
+---
+
+## Churn and soak harness (`soak`)
+
+The first stage of [issue #236](https://github.com/dbrucknr/pathvector/issues/236),
+for gate **PR-6** in [`PRODUCTION_READINESS.md`](../PRODUCTION_READINESS.md).
+Two states are tracked separately: **harness implemented**, which this is, and
+**readiness evidence obtained**, which stays outstanding until an uninterrupted
+soak completes against the combined candidate with its results retained. The
+issue and the gate stay open until then. No MRT file is needed: the workload is synthetic
+(documentation AS numbers and next hops, prefixes under `10.0.0.0/8`) and a
+seed fixes the sequence of operations, though not their timing.
+
+### What counts as success
+
+A step succeeds only when every healthy observer peer's table, **built from the
+UPDATEs it read off the wire** and emptied when its session is lost, matches the
+expected prefixes *and attributes* with nothing missing, stale or wrong, within
+a deadline. A successful RPC and `ListOriginatedRoutes` are not evidence. The
+expected tables come from the workload's own model and RFC 4271 §5, and the
+harness has its own BGP codec, so a mistake shared by the daemon's encoder and
+decoder cannot hide.
+
+### Peers and workload
+
+| Peer | Source address | Role |
+|---|---|---|
+| `source-1`, `source-2` | `127.0.0.2`, `.3` | eBGP, announce and churn; `source-1` also carries the routes whose RPKI state changes |
+| `observer-ebgp`, `observer-ibgp` | `.4`, `.5` | receive only |
+| `slow-peer` | `.6` | eBGP observer that stops reading |
+| `faulty-source` | `.7` | announces, then sends malformed messages |
+| `rejected-open`, `fsm-error` | `.8`, `.9` | one-shot [#164](https://github.com/dbrucknr/pathvector/issues/164) hooks |
+
+A **generic external controller** keeps a desired set of originated routes. It
+is level-triggered, following the reconcile workflow of
+[#237](https://github.com/dbrucknr/pathvector/issues/237#issuecomment-7285308580):
+read the inventory, compare every prefix and every attribute a request can set,
+originate what is missing or different, withdraw what is extra, then read again.
+It remembers nothing about what it sent and assumes it is the only writer. The
+inventory is its working state, never the harness's evidence.
+
+A mock RTR cache (RFC 8210) changes VRPs with Serial Notify. All management
+connections are made by one function, `connect_management`, so secure transport
+can be added there.
+
+Each cycle runs, in a seeded order: source churn; controller reconcile; a source
+session reset (with or without a NOTIFICATION); an observer reset with routes
+changing meanwhile; RPKI changes (NotFound → Invalid → Valid → NotFound);
+treat-as-withdraw UPDATEs (RFC 7606); a bad message header; changes the
+controller never heard of; calls with ambiguous outcomes; and, every
+`slow_every` cycles, the slow peer. After the cycles come the hooks, then an
+import restriction followed by a daemon kill and restart, in which the
+controller replays its full desired set. No restart preservation of originated
+routes is assumed, with or without Graceful Restart, which the harness does not
+negotiate.
+
+The two controller steps change nothing but the daemon's inventory or the
+controller's connection, with no restart, and first show at the observers that
+the fault is real:
+
+- **missed events**: routes are removed, added and altered by someone else, one
+  alteration per settable attribute; one ordinary reconcile must find exactly
+  those;
+- **ambiguous outcomes**, through a relay that loses one direction: applied but
+  never acknowledged; never delivered; a change cut part way; and an abandoned
+  call landing after the controller has moved on (sent by a second client).
+
+### Required checks
+
+A run fails (exit 1) if any check fails **or never ran**, if the workload
+aborts, or if the daemon cannot be kept running; exit 2 means the harness could
+not start. Judging resource growth needs at least 5 cycles.
+
+| Check | Fails when | Smoke bound |
+|---|---|---|
+| `downstream-no-missing-routes`, `-no-stale-routes`, `-attributes-match` | an observer's table differs at the deadline | 30 s |
+| `announce-latency-bounded`, `withdraw-latency-bounded` | a change takes longer, even if it arrives | 10 s |
+| `readvertisement-within-mrai-bound` | see below | ≤ 55 s after the previous advertisement |
+| `rejected-routes-never-advertised` | an observer is ever sent an RPKI-Invalid or only-malformed route | |
+| `export-reject-peers-sent-nothing` | a source is sent any route | |
+| `healthy-peer-silence-bounded` | a healthy peer hears nothing from the daemon for too long (hold 9 s) | 6 s |
+| `no-unexpected-session-reset` | a session ends that the harness did not end | |
+| `daemon-messages-well-formed`, `daemon-stays-running` | | |
+| `rss-bounded` | peak RSS over the cap, or the median settled RSS of the last third of cycles exceeds that of the first third by too much (first cycle excluded) | 512 MiB; +64 MiB |
+| `open-descriptors-bounded`, `threads-bounded` | same comparison | +4 |
+| `recovery-source-reset`, `-observer-reset`, `-daemon-restart-full-replay` | tables do not become exact again | |
+| `malformed-update-treat-as-withdraw` | the routes stay, or the session drops | |
+| `malformed-header-reset-and-recovery` | no NOTIFICATION 1/1, routes stay, or the peer cannot return | |
+| `rpki-change-revalidates` | validity changes do not reach observers without a new BGP UPDATE | |
+| `controller-corrects-missed-events` | drift is not shown downstream, not corrected, or not exactly what the controller redid | |
+| `controller-recovers-ambiguous-rpc` | the tables do not end up exact after any of the four cases, or the controller redid the wrong amount | 2 s RPC timeout |
+| `slow-peer-cut-off-others-unaffected` | the daemon keeps a peer that stopped reading, or others suffer | 100 rounds |
+| `slow-peer-recovers` | the peer does not get an exact table afterwards | |
+
+**MRAI.** `pathvectord` holds back another advertisement of a prefix to an
+external peer for 30 s, flushing every 15 s (RFC 4271 §9.2.1.1 allows this;
+§10 suggests 30 s). A prefix an external observer was sent less than 30 s ago is
+therefore not waited for: it becomes an obligation with its own deadline.
+Withdrawals, first advertisements and everything toward internal peers are held
+to the ordinary bounds.
+
+**Slow peer.** Each round replaces 100 large originated routes while the slow
+peer does not read. A source also sends one no-op UPDATE per round, standing in
+for the ongoing BGP traffic of a live network, because today the daemon acts on
+an overflow only while processing BGP events or some timers, not on the
+management call that caused it (see the hooks).
+
+`soak`'s assertions have their own tests: injected missing, stale, wrong and
+late routes are caught, including end to end over TCP against a scripted
+stand-in for the daemon (`src/soak/converge.rs`, `table.rs`, `checks.rs`).
+
+### Running
+
+Peers are identified by source address, so `127.0.0.2`–`.9` must be bindable.
+On Linux they are. On macOS add `lo0` aliases first (needs sudo), or run in a
+Linux container:
+
+```bash
+just soak                                   # smoke: a few minutes
+just soak --mode long --duration-secs 86400 --strict-xfail --seed 1
+./target/release/soak --help                # every option
+```
+
+Run it unprivileged. With `CAP_NET_ADMIN` the daemon would install the
+synthetic routes in the host's routing table; the harness refuses unless given
+`--allow-kernel-routes` (use a throwaway network namespace).
+
+| Preset | Originated / per source / RPKI routes | Ends after |
+|---|---|---|
+| `smoke` | 300 / 200 / 50 | 6 cycles |
+| `long` | 4000 / 4000 / 500 | `--duration-secs` (default 3600) |
+
+These sizes exercise behaviour over time. They are **not** a capacity test; the
+supported envelope is PR-1's.
+
+`--strict-xfail` also fails the run when a hook expected to fail passes, so that
+it gets promoted to a required check. `SIGINT`/`SIGTERM` still write the
+evidence, marked aborted.
+
+No CI workflow runs the harness yet.
+
+### Evidence
+
+Written to `--out` (default `target/soak/<mode>-<seed>-<time>`):
+
+| File | Contents |
+|---|---|
+| `summary.json`, `summary.md` | verdict; every parameter and the seed; commit and whether the tree was dirty; rustc, OS, CPU, cores, memory, load average; every check and hook; latency percentiles; peak and per-cycle resources; daemon warning and error counts |
+| `resources.csv` | RSS, threads and descriptors once a second |
+| `events.log` | timestamped steps, and the table differences of any that did not converge |
+| `pathvectord-N.log`, `pathvectord.toml` | daemon logs (one per start) and config |
+
+### (a) Runs against today's daemon
+
+All the required checks above. Measured results:
+
+Harness source tree `3976877` (`git rev-parse HEAD:pathvector-loadtest/src`),
+daemon as on `main` at `2c7709a`, 2026-11-30.
+Release build in a Linux container (arm64, 12 vCPUs, 10 GiB) on an Apple M2 Max
+that other builds share. **These are functional results, not a baseline.**
+
+| Run | Verdict | Required checks | Elapsed | Cycles / steps | Peak RSS | Threads / descriptors |
+|---|---|---|---|---|---|---|
+| `smoke`, seed 236 | PASS | 25 of 25 | 224 s | 6 / 166 | 106 MiB | 13 / 26 |
+| `smoke`, seed 1 | PASS | 25 of 25 | 224 s | 6 / 166 | 108 MiB | 13 / 25 |
+| `smoke`, seed 2 | PASS | 25 of 25 | 224 s | 6 / 166 | 128 MiB | 13 / 25 |
+| `long --duration-secs 300`, seed 7 | PASS | 25 of 25 | 421 s | 20 / 515 | 188 MiB | 13 / 26 |
+
+Each run had the same hook outcomes: 7 `XFAIL`, 5 `SKIPPED`.
+
+| `long` run latency | Samples | p50 | p99 | Max |
+|---|---|---|---|---|
+| announcement or change | 693,824 | 33 ms | 2.08 s | 2.18 s |
+| withdrawal | 559,761 | 18 ms | 99 ms | 107 ms |
+| MRAI-eligible re-advertisement | 347,248 | 63 ms | 8.4 s | 16.0 s |
+| reconnect after a reset | 86 | 2.03 s | 2.05 s | 2.05 s |
+
+Across the smoke runs withdrawals took at most 104 ms and re-advertisements at
+most 34.3 s. The 2 s tail on announcements is the controller's own RPC timeout
+in the cut-batch case, which the measurement includes. Reconnects wait out the
+daemon's 2 s `connect_retry_time` set by the harness. Settled RSS in the long run
+moved between 148 and 182 MiB over 20 cycles; that is far too short to say
+anything about a leak.
+
+### (b) Waiting on another issue
+
+None of these passes silently: each is reported as `XFAIL` (failed as expected),
+`SKIPPED` (not exercised, with the reason), `XPASS` or `FAIL`.
+
+| Hook | Waits on | Today | To promote |
+|---|---|---|---|
+| `recovery-after-rejected-open` | [#164](https://github.com/dbrucknr/pathvector/issues/164) | `XFAIL`: no session within 15 s of a corrected OPEN | require re-establishment |
+| `recovery-after-fsm-error` | #164 | `XFAIL`: same, after a second OPEN in Established | require re-establishment |
+| `readiness-endpoints` | [#235](https://github.com/dbrucknr/pathvector/issues/235) | `SKIPPED`; the config already sets `[daemon] health_port` and `XPASS`es once `/readyz` answers | assert `/livez`, `/readyz` JSON through each step, including degraded on RPKI loss and non-zero exit on Failed |
+| `task-metrics` | #235 | `SKIPPED`: no task metric. Task loss is only inferred from sessions recovering, threads and descriptors | assert no task failure over the run |
+| `restart-detection-by-instance-id` | [#237](https://github.com/dbrucknr/pathvector/issues/237) | `SKIPPED`: no instance ID to read; the harness restarts the daemon and then runs the ordinary reconcile | detect the restart by instance ID, and start a pass again if it changes during one |
+| `restart-keeps-acknowledged-restriction` | #237 | `XFAIL`: an import set to reject, and acknowledged, is accepting again after the restart | require it to hold; add the failed-write and changed-file cases |
+| `secure-management-connection` | [#232](https://github.com/dbrucknr/pathvector/issues/232) | `SKIPPED`: loopback plaintext | add mutual TLS in `connect_management` and run once with it |
+| `rib-fib-divergence` | [#240](https://github.com/dbrucknr/pathvector/issues/240), Linux | `SKIPPED`: no kernel table is read | in a network namespace with `CAP_NET_ADMIN`, compare the kernel table with the expected set |
+| `local-pref-toward-internal-peers` | [#231](https://github.com/dbrucknr/pathvector/issues/231) | `XFAIL`: no `LOCAL_PREF` unless one was set (RFC 4271 §5.1.5; recorded in `RFC_AUDIT.md`) | require it |
+| `batch-larger-than-update-channel` | [#281](https://github.com/dbrucknr/pathvector/issues/281) | `XFAIL`: one originate batch of 1000 routes with distinct attributes is not delivered to peers that are reading normally | require delivery |
+| `table-dump-larger-than-update-channel` | #281 | `XFAIL`: with 1000 distinct attribute sets in the table, 3 of 3 dumps to a connecting peer failed | require delivery |
+| `overflow-from-management-changes-acted-on` | no issue yet | `XFAIL`: see below | require an exact table or a reset |
+
+**Overflow not acted on.** An outbound-channel overflow caused by gRPC
+originations or withdrawals does not reset the peer until unrelated BGP traffic
+arrives: the session stays Established and the table stays wrong. From the
+source, the overflow is recorded but only the event loop takes the recorded
+peers, on BGP events and on timers, among them the MRAI tick when it holds
+something back. The hook therefore first waits until nothing can be held back.
+#281 describes the overflow and assumes the reset follows.
+
+The expected `NEXT_HOP` toward external peers is the daemon's own address, the
+RFC 4271 §5.1.3 default, also for originated routes. If
+[#280](https://github.com/dbrucknr/pathvector/issues/280) changes that, change
+`workload::expected`.
+
+Also found while building it: on Linux, with a non-default `fib_table`, next
+hops are resolved against that table alone, so unless it holds routes to them
+nothing is selected or advertised. The first item of
+[#186](https://github.com/dbrucknr/pathvector/issues/186) records the
+mechanism. The harness therefore leaves `fib_table` at its default.
+
+### (c) Final integrated soak of a release candidate
+
+**Not run.** It needs the combined candidate (#164, #232, #235 and #237 merged).
+
+Procedure:
+
+1. Promote the hooks in (b) as each behaviour lands.
+2. On the candidate commit, with a clean tree, build `--release --locked`.
+3. Use a dedicated, otherwise idle Linux host, unprivileged, with no builds or
+   other heavy load. A figure measured otherwise is labelled and is not used as
+   a baseline.
+4. Run `smoke` with three different seeds, then
+   `--mode long --duration-secs 86400 --strict-xfail`, then the longer
+   pre-release run (72 hours proposed; not yet decided).
+5. Repeat one run with mutual TLS (#232), and the RIB/FIB comparison (#240) in
+   a network namespace.
+6. Keep every evidence directory with the release.
+
+Pass criteria, all of them:
+
+- each run completed on its own: one that was stopped, restarted or assembled
+  from pieces does not count (the daemon restart the harness performs as its
+  last step is part of the workload);
+- exit status 0, `verdict` `PASS`, `aborted` null, `dirty` false, and `commit`
+  equal to the candidate;
+- retained for each run: commit, workload parameters and seed, versions,
+  hardware, duration, peak resource use, every assertion result, and the logs;
+- every required check `PASS`, none `NOT RUN`;
+- no `XFAIL` or `FAIL` hook, and `SKIPPED` only for what the release states in
+  writing that it does not support;
+- over the 24-hour and longer runs: withdrawals within 10 s, MRAI-eligible
+  re-advertisements within 55 s, healthy-peer silence at most 6 s of a 9 s hold
+  time, RSS growth at most 128 MiB and peak at most 2 GiB at the `long` sizes,
+  descriptor and thread growth at most 4;
+- no panic in any daemon log, and every `ERROR` line explained.
+
+A GitHub-hosted runner ends a job after
+[6 hours](https://docs.github.com/en/actions/reference/limits) (5 days on a
+self-hosted one), so the 24-hour and longer runs need a self-hosted runner or a
+manual run on a dedicated host. Which, is not yet decided.
+
+### Not covered
+
+IPv6, Graceful Restart, route refresh, policy changes beyond the one restart
+restriction, BGP Roles, route reflection, TCP MD5, RTR disconnect and expiry,
+competing paths for one prefix, a controller restart, real link latency or loss,
+and Tokio task counts.

@@ -200,8 +200,16 @@ check only proves that the gRPC TCP port accepts connections.
 
 ### PR-6: Produce sustained-churn and soak evidence
 
-**Status:** Open; backpressure testing is already mentioned in
-[`TODO.md`](TODO.md), but a release gate and duration are not defined.
+**Status:** Open. *Harness implemented*; *readiness evidence not obtained*: that
+needs an uninterrupted soak of the combined candidate with retained results.
+A first-stage harness exists
+([`pathvector-loadtest`, `soak`](pathvector-loadtest/README.md#churn-and-soak-harness-soak),
+issue #236): a seeded multi-peer workload judged by what the peers receive.
+Still outstanding: a CI workflow for it, the 24-hour and pre-release soaks (a
+hosted CI job ends after 6 hours), RIB/FIB divergence (#240), task and
+readiness assertions (#235), and that run of the combined candidate. The
+harness reports outbound-overflow behaviour that fails on today's daemon as
+expected failures.
 
 Short correctness and replay benchmarks do not expose leaks, timer starvation,
 counter drift, reconnect storms, allocator fragmentation, or rare races that
