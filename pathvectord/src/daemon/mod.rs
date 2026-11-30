@@ -153,6 +153,9 @@ mod max_prefix_hard_reset_tests;
 // Issue #216: the RFC 8538 stale timer.
 #[cfg(test)]
 mod gr_stale_timer_tests;
+// Issue #217: what a removed peer is told, by the RFC 8538 "N" bit.
+#[cfg(test)]
+mod remove_peer_hard_reset_tests;
 // Issue #215: stale routes the new session does not preserve.
 #[cfg(test)]
 mod gr_forwarding_state_tests;

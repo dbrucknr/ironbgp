@@ -87,6 +87,21 @@ pub struct FsmConfig {
 
 // ── Events ────────────────────────────────────────────────────────────────────
 
+/// Whether an OPEN with these capabilities sets the "N" bit (RFC 8538 §2).
+///
+/// RFC 4724 §3: "the receiver of the advertisement MUST ignore all but the last
+/// instance of the Graceful Restart Capability."
+fn sets_n_bit(capabilities: &[Capability]) -> bool {
+    capabilities
+        .iter()
+        .rev()
+        .find_map(|capability| match capability {
+            Capability::GracefulRestart { restart_flags, .. } => Some(restart_flags & 0x04 != 0),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 /// Events that drive FSM state transitions.
 #[derive(Debug, Clone)]
 pub enum FsmInput {
@@ -279,6 +294,11 @@ pub struct Fsm {
     reconnect_capabilities: Option<Vec<Capability>>,
     /// Whether this session has ever reached [`State::Established`].
     has_been_established: bool,
+    /// Whether both speakers set the RFC 8538 "N" bit on the last session to
+    /// reach [`State::Established`]. Kept after it ends: RFC 8538 §2, new
+    /// Graceful Restart parameters "apply once the session has transitioned
+    /// into ESTABLISHED state".
+    n_bit_exchanged: bool,
 }
 
 impl Fsm {
@@ -293,6 +313,7 @@ impl Fsm {
             send_hold_running: false,
             reconnect_capabilities: None,
             has_been_established: false,
+            n_bit_exchanged: false,
         }
     }
 
@@ -329,6 +350,26 @@ impl Fsm {
     #[must_use]
     pub fn peer_bgp_id(&self) -> Option<Ipv4Addr> {
         self.peer_open.as_ref().map(|o| o.bgp_id)
+    }
+
+    /// The form `notification` takes when it ends the session for good: a
+    /// Cease / Hard Reset carrying it if both speakers set the RFC 8538 "N" bit
+    /// on the last established session, and unchanged otherwise.
+    ///
+    /// RFC 8538 §3.1: "When the "N" bit has been exchanged, a Hard Reset
+    /// message is used to indicate to the peer that the session is to be fully
+    /// terminated." §4: "A BGP speaker SHOULD NOT send a Hard Reset to a peer
+    /// from which it has not received the "N" bit."
+    pub(crate) fn hard_reset_if_negotiated(
+        &self,
+        notification: NotificationMessage,
+    ) -> NotificationMessage {
+        let already = notification.error == NotificationError::Cease(CeaseError::HardReset);
+        if self.n_bit_exchanged && !already {
+            notification.into_hard_reset()
+        } else {
+            notification
+        }
     }
 
     /// Whether the peer advertised the Graceful Restart capability in its OPEN.
@@ -574,6 +615,8 @@ impl Fsm {
                 };
                 self.state = State::Established;
                 self.has_been_established = true;
+                self.n_bit_exchanged =
+                    sets_n_bit(&self.config.capabilities) && sets_n_bit(&info.peer_capabilities);
                 let mut out = vec![FsmOutput::SessionEstablished(info)];
                 if self.negotiated_hold_time > 0 {
                     let ht = hold_duration(self.negotiated_hold_time);
@@ -1182,6 +1225,9 @@ fn push_timer_actions(out: &mut Vec<FsmOutput>, negotiated: u16) {
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod hard_reset_tests;
 
 #[cfg(test)]
 mod reconnect_capabilities_tests;

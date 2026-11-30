@@ -16,12 +16,18 @@
 //! RFC 8538 requirements tested:
 //!   - N-bit negotiated on both sides + GoBGP HardReset → GR window bypassed (immediate flush)
 //!   - N-bit negotiated on both sides + FRR non-HardReset CEASE → GR window opens
+//!   - N-bit negotiated on both sides + `RemovePeer` → GoBGP drops our routes
 
 use std::{process::Command, time::Duration};
 
+use pathvector_client::{
+    DaemonClient,
+    types::{Origin, OriginateRouteParams},
+};
 use pathvector_e2e::{
-    FrrHarness, GR_DROPPED_PREFIX, GR_KEPT_PREFIX, GrReconnectHarness, Harness, wait_for_log_lines,
-    wait_for_route, wait_for_route_withdrawn,
+    FrrHarness, GR_DROPPED_PREFIX, GR_KEPT_PREFIX, GrReconnectHarness, Harness,
+    wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn, wait_for_log_lines, wait_for_route,
+    wait_for_route_withdrawn,
 };
 
 /// RFC 4724 §4.2 — when a GR-capable peer disconnects via unclean TCP
@@ -278,4 +284,40 @@ async fn gr_phase2_rfc8538_frr_notification_opens_gr_window() {
     wait_for_route_withdrawn(&mut h.client, "203.0.113.4/32", Duration::from_secs(20))
         .await
         .expect("203.0.113.4/32 was not flushed after the 10 s GR restart window expired");
+}
+
+/// RFC 8538 §3.1 and §5.2, our side as sender (issue #217): removing a peer
+/// that exchanged the "N" bit sends a Hard Reset, so the peer drops our routes
+/// at once. Any other NOTIFICATION would have it retain them for our restart
+/// time (§4), which is set far longer than this test waits.
+#[tokio::test]
+async fn gr_phase2_rfc8538_remove_peer_makes_gobgp_drop_our_route() {
+    const PREFIX: &str = "198.51.100.0/24";
+    let mut h = Harness::new_rfc8538_gr(120).await;
+
+    h.client
+        .originate_route(OriginateRouteParams {
+            prefix: PREFIX.to_owned(),
+            next_hop: "10.0.0.1".parse().unwrap(),
+            origin: Origin::Igp,
+            communities: vec![],
+            large_communities: vec![],
+            extended_communities: vec![],
+            local_pref: None,
+            med: None,
+        })
+        .await
+        .expect("originate_route failed");
+    wait_for_gobgp_rib_entry(&h.gobgpd_id, PREFIX, Duration::from_secs(10))
+        .await
+        .expect("GoBGP never received the route");
+
+    h.client
+        .remove_peer(h.peer.into())
+        .await
+        .expect("remove_peer failed");
+
+    wait_for_gobgp_rib_withdrawn(&h.gobgpd_id, PREFIX, Duration::from_secs(15))
+        .await
+        .expect("GoBGP retained our route after the peer was removed");
 }

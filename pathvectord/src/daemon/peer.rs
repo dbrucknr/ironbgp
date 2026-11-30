@@ -78,8 +78,8 @@ impl DaemonState {
     /// Removes all per-peer state for a dynamically removed peer.
     ///
     /// Returns `true` if the peer existed and was removed, `false` if it was
-    /// not found.  Callers must also send `SessionCommand::Stop` to the peer's
-    /// session handle and update the BGP listener map.
+    /// not found.  Callers must also send `SessionCommand::HardStop` to the
+    /// peer's session handle and update the BGP listener map.
     pub(crate) fn remove_peer(&mut self, peer_ip: IpAddr) -> bool {
         if !self.adj_ribs_in.contains_key(&peer_ip) {
             return false;
@@ -935,25 +935,27 @@ pub(super) async fn run_command_processor<H, F, P>(
                 incoming_senders.write().await.remove(&peer_ip);
                 remove_listener_key(&listener_keys, peer_ip);
 
-                // Send Cease NOTIFICATION.
+                // Send Cease NOTIFICATION: "Administrative Shutdown", carrying
+                // the peer's shutdown_message (RFC 9003) if it has one.
                 //
-                // If the peer has a configured shutdown_message (RFC 9003), encode it
-                // into the CEASE/AdministrativeShutdown payload instead of bare Stop.
+                // `HardStop`: the peer's routes are deleted here, so the peer
+                // must not retain ours. With the RFC 8538 "N" bit exchanged the
+                // session sends the Cease inside a Hard Reset (§3.1, §5.1,
+                // §5.2).
                 //
                 // Then retire the session, which ends its task and with it the
                 // forwarding task. It first delivers the NOTIFICATION and any
                 // Terminated, and finishes with Retired, which completes the
                 // removal whatever state the session was in.
                 if let Some(tx) = stop_tx {
-                    if let Some(reason) = shutdown_reason {
-                        let cmd = SessionCommand::Notification(NotificationMessage {
-                            error: NotificationError::Cease(CeaseError::AdministrativeShutdown),
-                            data: encode_shutdown_message(&reason),
-                        });
-                        let _ = tx.send(cmd).await;
-                    } else {
-                        let _ = tx.send(SessionCommand::Stop).await;
-                    }
+                    let cease = NotificationMessage {
+                        error: NotificationError::Cease(CeaseError::AdministrativeShutdown),
+                        data: shutdown_reason
+                            .as_deref()
+                            .map(encode_shutdown_message)
+                            .unwrap_or_default(),
+                    };
+                    let _ = tx.send(SessionCommand::HardStop(cease)).await;
                     // A closed channel means the session task has died; its
                     // forwarding task still ends with Retired.
                     let _ = tx.send(SessionCommand::Retire).await;
