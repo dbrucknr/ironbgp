@@ -95,6 +95,22 @@ message Route {
   optional Aggregator aggregator = 13;
 }
 
+/// What a pathvectord restart does to the change a mutating RPC makes.
+///
+/// This is the class of the change, not a confirmation that anything has been
+/// written. See pathvectord/PERSISTENCE.md.
+enum Persistence {
+  PERSISTENCE_UNSPECIFIED = 0;
+  /// Lost when pathvectord restarts. The caller must make the change again.
+  PERSISTENCE_EPHEMERAL = 1;
+  /// Saved in the dynamic-peer sidecar and applied again at startup. The
+  /// response is sent before the sidecar is written, and a write that fails is
+  /// only logged and counted (pathvectord_sidecar_write_failures_total).
+  PERSISTENCE_DURABLE = 2;
+  /// The RPC changes no state, so there is nothing to keep.
+  PERSISTENCE_NONE = 3;
+}
+
 // ── Peer service ──────────────────────────────────────────────────────────────
 
 service PeerService {
@@ -247,14 +263,22 @@ message AddPeerRequest {
   string md5_password = 6;
 }
 
-message AddPeerResponse {}
+message AddPeerResponse {
+  /// DURABLE, or EPHEMERAL for an address the config file names: at the next
+  /// start the config file's entry is used.
+  Persistence persistence = 1;
+}
 
 message RemovePeerRequest {
   /// IPv4 or IPv6 address of the peer to remove.
   string address = 1;
 }
 
-message RemovePeerResponse {}
+message RemovePeerResponse {
+  /// DURABLE, or EPHEMERAL for a peer the config file names: it returns at the
+  /// next start.
+  Persistence persistence = 1;
+}
 
 message SoftResetRequest {
   /// IPv4 or IPv6 address of the peer to soft-reset.
@@ -263,7 +287,10 @@ message SoftResetRequest {
   string afi_safi = 2;
 }
 
-message SoftResetResponse {}
+message SoftResetResponse {
+  /// Always NONE.
+  Persistence persistence = 1;
+}
 
 // ── RIB service ───────────────────────────────────────────────────────────────
 
@@ -410,7 +437,10 @@ message SetImportDefaultRequest {
   PolicyAction action = 2;
 }
 
-message SetImportDefaultResponse {}
+message SetImportDefaultResponse {
+  /// Always EPHEMERAL.
+  Persistence persistence = 1;
+}
 
 message SetExportDefaultRequest {
   /// IPv4 or IPv6 address of the peer whose export policy to update.
@@ -419,7 +449,10 @@ message SetExportDefaultRequest {
   PolicyAction action = 2;
 }
 
-message SetExportDefaultResponse {}
+message SetExportDefaultResponse {
+  /// Always EPHEMERAL.
+  Persistence persistence = 1;
+}
 
 // ── Origination service ───────────────────────────────────────────────────────
 
@@ -443,7 +476,10 @@ message OriginateRouteRequest {
   optional uint32 med        = 8;
 }
 
-message OriginateRouteResponse {}
+message OriginateRouteResponse {
+  /// Always EPHEMERAL.
+  Persistence persistence = 1;
+}
 
 /// Parameters for a batch origination call.
 message OriginateRoutesRequest {
@@ -453,6 +489,8 @@ message OriginateRoutesRequest {
 message OriginateRoutesResponse {
   /// Number of routes accepted and inserted.
   uint32 count = 1;
+  /// Always EPHEMERAL.
+  Persistence persistence = 2;
 }
 
 message WithdrawOriginatedRouteRequest {
@@ -460,7 +498,10 @@ message WithdrawOriginatedRouteRequest {
   string prefix = 1;
 }
 
-message WithdrawOriginatedRouteResponse {}
+message WithdrawOriginatedRouteResponse {
+  /// Always EPHEMERAL.
+  Persistence persistence = 1;
+}
 
 message WithdrawOriginatedRoutesRequest {
   repeated string prefixes = 1;
@@ -469,6 +510,8 @@ message WithdrawOriginatedRoutesRequest {
 message WithdrawOriginatedRoutesResponse {
   /// Number of prefixes withdrawn.
   uint32 count = 1;
+  /// Always EPHEMERAL.
+  Persistence persistence = 2;
 }
 
 message ListOriginatedRoutesRequest {}
@@ -477,6 +520,11 @@ message ListOriginatedRoutesResponse {
   /// All currently originated routes. Uses the Route message with
   /// peer_address = "local".
   repeated Route routes = 1;
+  /// Identifies the daemon process that answered: a new value after every
+  /// restart, the same for the life of the process. Compare it only for
+  /// equality. Originated routes do not survive a restart, so a controller
+  /// that reads a different value must send its whole desired set again.
+  string daemon_instance_id = 2;
 }
 
 service OriginationService {

@@ -218,6 +218,35 @@ pub struct OriginateRouteParams {
     pub med: Option<u32>,
 }
 
+/// Identifies one `pathvectord` process.
+///
+/// A daemon makes a new value each time it starts. The value has no meaning
+/// beyond equality.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct DaemonInstanceId(pub String);
+
+impl std::fmt::Display for DaemonInstanceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The locally originated routes, and which daemon process holds them.
+///
+/// Originated routes are not saved across a daemon restart. A controller that
+/// reads a `daemon_instance_id` different from the one it read before must send
+/// its whole desired set again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct OriginatedRoutes {
+    /// The process that answered. `None` from a daemon too old to say.
+    pub daemon_instance_id: Option<DaemonInstanceId>,
+    /// The originated routes it lists. IPv6 routes are not yet included
+    /// (<https://github.com/dbrucknr/pathvector/issues/120>).
+    pub routes: Vec<Route>,
+}
+
 // ── Dynamic peer management ───────────────────────────────────────────────────
 
 /// Parameters for adding a new BGP peer at runtime.

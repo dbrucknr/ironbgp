@@ -190,6 +190,18 @@ pub(crate) mod tests {
             Ok(u32::try_from(prefixes.len()).unwrap_or(u32::MAX))
         }
 
+        async fn originated_routes(
+            &mut self,
+        ) -> Result<pathvector_client::types::OriginatedRoutes, pathvector_client::error::ClientError>
+        {
+            Ok(pathvector_client::types::OriginatedRoutes {
+                routes: self.list_originated_routes().await?,
+                daemon_instance_id: Some(pathvector_client::types::DaemonInstanceId(
+                    "mock-instance".to_owned(),
+                )),
+            })
+        }
+
         async fn list_originated_routes(
             &mut self,
         ) -> Result<Vec<pathvector_client::types::Route>, pathvector_client::error::ClientError>

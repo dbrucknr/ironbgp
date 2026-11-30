@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 use pathvector_session::{message::RouteRefreshMessage, transport::SessionCommand};
 use pathvector_types::AfiSafi;
 
-use crate::{DaemonState, RibSnapshot, daemon::DaemonCommand};
+use crate::{DaemonState, RibSnapshot, daemon::DaemonCommand, persistence::Persistence};
 
 // ── Generated protobuf/gRPC code ─────────────────────────────────────────────
 //
@@ -350,6 +350,15 @@ fn proto_policy_to_config_export(action: i32) -> Option<crate::config::ExportDef
     }
 }
 
+/// The wire form of a persistence class.
+fn proto_persistence(class: Persistence) -> i32 {
+    match class {
+        Persistence::Ephemeral => proto::Persistence::Ephemeral as i32,
+        Persistence::Durable => proto::Persistence::Durable as i32,
+        Persistence::NoState => proto::Persistence::None as i32,
+    }
+}
+
 /// RFC 7607 §2: AS 0 and AS 23456 (AS_TRANS) are invalid in `remote_as`.
 fn validate_remote_as(remote_as: u32) -> Result<(), Status> {
     match remote_as {
@@ -536,7 +545,7 @@ impl PeerService for PeerServiceImpl {
         // races after this point will still cause the add to be dropped with a
         // warn! in the command processor.  Callers should poll list_peers until
         // the peer is absent before retrying add_peer after a remove.
-        {
+        let persistence = {
             let s = self.state.read().await;
             if s.pending_removal.contains(&addr) {
                 return Err(Status::failed_precondition(format!(
@@ -544,14 +553,17 @@ impl PeerService for PeerServiceImpl {
                      retry add_peer after the peer disappears from list_peers"
                 )));
             }
-        }
+            s.peer_persistence.of_peer_change(addr)
+        };
 
         self.cmd_tx
             .send(DaemonCommand::AddPeer(peer))
             .await
             .map_err(|_| Status::internal("daemon command channel closed"))?;
 
-        Ok(Response::new(AddPeerResponse {}))
+        Ok(Response::new(AddPeerResponse {
+            persistence: proto_persistence(persistence),
+        }))
     }
 
     async fn remove_peer(
@@ -566,18 +578,22 @@ impl PeerService for PeerServiceImpl {
 
         // Verify the peer exists before sending the command so the caller gets a
         // NOT_FOUND immediately rather than silently doing nothing.
-        let snap = self.state.read().await.snapshot();
-        if !snap.peer_remote_as.contains_key(&addr) {
-            return Err(Status::not_found(format!("peer {addr} is not configured")));
-        }
-        drop(snap);
+        let persistence = {
+            let s = self.state.read().await;
+            if !s.rib.peer_remote_as.contains_key(&addr) {
+                return Err(Status::not_found(format!("peer {addr} is not configured")));
+            }
+            s.peer_persistence.of_peer_change(addr)
+        };
 
         self.cmd_tx
             .send(DaemonCommand::RemovePeer(addr))
             .await
             .map_err(|_| Status::internal("daemon command channel closed"))?;
 
-        Ok(Response::new(RemovePeerResponse {}))
+        Ok(Response::new(RemovePeerResponse {
+            persistence: proto_persistence(persistence),
+        }))
     }
 
     async fn soft_reset(
@@ -637,7 +653,9 @@ impl PeerService for PeerServiceImpl {
         .await
         .map_err(|_| Status::internal("session command channel closed"))?;
 
-        Ok(Response::new(SoftResetResponse {}))
+        Ok(Response::new(SoftResetResponse {
+            persistence: proto_persistence(Persistence::NoState),
+        }))
     }
 }
 
@@ -929,7 +947,9 @@ impl PolicyService for PolicyServiceImpl {
         }
 
         s.set_import_default(peer_ip, action);
-        Ok(Response::new(SetImportDefaultResponse {}))
+        Ok(Response::new(SetImportDefaultResponse {
+            persistence: proto_persistence(Persistence::Ephemeral),
+        }))
     }
 
     async fn set_export_default(
@@ -953,7 +973,9 @@ impl PolicyService for PolicyServiceImpl {
             "SetExportDefault: replacing export policy and re-evaluating Loc-RIB for peer"
         );
         s.set_export_default(peer_ip, action);
-        Ok(Response::new(SetExportDefaultResponse {}))
+        Ok(Response::new(SetExportDefaultResponse {
+            persistence: proto_persistence(Persistence::Ephemeral),
+        }))
     }
 }
 
@@ -1122,7 +1144,9 @@ impl OriginationService for OriginationServiceImpl {
                 .await
                 .originate_route(route);
         }
-        Ok(Response::new(OriginateRouteResponse {}))
+        Ok(Response::new(OriginateRouteResponse {
+            persistence: proto_persistence(Persistence::Ephemeral),
+        }))
     }
 
     async fn originate_routes(
@@ -1149,7 +1173,10 @@ impl OriginationService for OriginationServiceImpl {
         if !v6.is_empty() {
             state.originate_routes_v6(v6);
         }
-        Ok(Response::new(OriginateRoutesResponse { count }))
+        Ok(Response::new(OriginateRoutesResponse {
+            count,
+            persistence: proto_persistence(Persistence::Ephemeral),
+        }))
     }
 
     async fn withdraw_originated_route(
@@ -1166,7 +1193,9 @@ impl OriginationService for OriginationServiceImpl {
             let nlri: pathvector_types::Nlri<Ipv4Addr> = parse_nlri(&prefix)?;
             state.withdraw_originated_route(nlri);
         }
-        Ok(Response::new(WithdrawOriginatedRouteResponse {}))
+        Ok(Response::new(WithdrawOriginatedRouteResponse {
+            persistence: proto_persistence(Persistence::Ephemeral),
+        }))
     }
 
     async fn withdraw_originated_routes(
@@ -1192,14 +1221,20 @@ impl OriginationService for OriginationServiceImpl {
         if !v6.is_empty() {
             state.withdraw_originated_routes_v6(&v6);
         }
-        Ok(Response::new(WithdrawOriginatedRoutesResponse { count }))
+        Ok(Response::new(WithdrawOriginatedRoutesResponse {
+            count,
+            persistence: proto_persistence(Persistence::Ephemeral),
+        }))
     }
 
     async fn list_originated_routes(
         &self,
         _request: Request<ListOriginatedRoutesRequest>,
     ) -> Result<Response<ListOriginatedRoutesResponse>, Status> {
-        let snap = self.state.read().await.snapshot();
+        let (snap, daemon_instance_id) = {
+            let s = self.state.read().await;
+            (s.snapshot(), s.instance_id.to_string())
+        };
         let local_peer = PeerId::from(crate::LOCAL_ORIGIN_PEER);
         let routes: Vec<Route> = snap
             .originated_routes
@@ -1209,7 +1244,10 @@ impl OriginationService for OriginationServiceImpl {
                 Some(route_to_proto(local_peer, nlri, route))
             })
             .collect();
-        Ok(Response::new(ListOriginatedRoutesResponse { routes }))
+        Ok(Response::new(ListOriginatedRoutesResponse {
+            routes,
+            daemon_instance_id,
+        }))
     }
 }
 
@@ -1402,9 +1440,9 @@ mod tests {
         daemon::DaemonCommand,
     };
     use proto::{
-        AddPeerRequest, AddPeerResponse, GetBestRouteRequest, GetPeerRequest,
-        ListCandidatesRequest, ListOriginatedRoutesRequest, ListPeersRequest, ListRoutesRequest,
-        OriginateRouteRequest, OriginateRoutesRequest, RemovePeerRequest, SetExportDefaultRequest,
+        AddPeerRequest, GetBestRouteRequest, GetPeerRequest, ListCandidatesRequest,
+        ListOriginatedRoutesRequest, ListPeersRequest, ListRoutesRequest, OriginateRouteRequest,
+        OriginateRoutesRequest, RemovePeerRequest, SetExportDefaultRequest,
         SetImportDefaultRequest, WatchPeersRequest, WatchRoutesRequest,
         WithdrawOriginatedRouteRequest, WithdrawOriginatedRoutesRequest,
         origination_service_server::OriginationService, peer_service_server::PeerService,
@@ -2115,7 +2153,11 @@ mod tests {
             }))
             .await
             .expect("add_peer must succeed for valid args");
-        assert_eq!(resp.into_inner(), AddPeerResponse {});
+        // This daemon has no sidecar, so nothing it is told is saved.
+        assert_eq!(
+            resp.into_inner().persistence(),
+            proto::Persistence::Ephemeral
+        );
 
         let cmd = cmd_rx.try_recv().expect("command must have been sent");
         let DaemonCommand::AddPeer(cfg) = cmd else {

@@ -50,6 +50,14 @@ use cli::{
 use client_trait::DaemonClient;
 use error::CliError;
 
+/// Printed after a change the daemon does not save.
+const EPHEMERAL: &str = "note: ephemeral, lost when pathvectord restarts";
+
+/// Printed after a peer change, which the daemon saves unless its config file
+/// names the peer.
+const SAVED_UNLESS_STATIC: &str =
+    "note: saved across pathvectord restarts, unless the peer is in its config file";
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
@@ -179,6 +187,7 @@ where
                         })
                         .await?;
                     println!("Peer {ip} added.");
+                    eprintln!("{SAVED_UNLESS_STATIC}");
                 }
                 PeerCommands::Remove { address } => {
                     let ip: IpAddr = address.parse().map_err(|_| {
@@ -188,6 +197,7 @@ where
                     })?;
                     client.remove_peer(ip).await?;
                     println!("Peer {ip} removed.");
+                    eprintln!("{SAVED_UNLESS_STATIC}");
                 }
             }
         }
@@ -246,13 +256,18 @@ where
                         med,
                     };
                     client.originate_route(params).await?;
+                    eprintln!("{EPHEMERAL}");
                 }
                 RouteCommands::Withdraw { prefix } => {
                     client.withdraw_originated_route(&prefix).await?;
+                    eprintln!("{EPHEMERAL}");
                 }
                 RouteCommands::ListOriginated => {
-                    let routes = client.list_originated_routes().await?;
-                    output::print_route_table(&routes);
+                    let originated = client.originated_routes().await?;
+                    output::print_route_table(&originated.routes);
+                    if let Some(id) = originated.daemon_instance_id {
+                        eprintln!("daemon instance: {id}");
+                    }
                 }
             }
         }
@@ -262,9 +277,11 @@ where
             match command {
                 PolicyCommands::SetImport { peer, decision } => {
                     client.set_import_default(&peer, decision.as_bool()).await?;
+                    eprintln!("{EPHEMERAL}");
                 }
                 PolicyCommands::SetExport { peer, decision } => {
                     client.set_export_default(&peer, decision.as_bool()).await?;
+                    eprintln!("{EPHEMERAL}");
                 }
             }
         }

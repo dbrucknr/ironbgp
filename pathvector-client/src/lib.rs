@@ -173,14 +173,29 @@ impl PathvectorClient {
     /// Returns [`ClientError::Rpc`] on gRPC failure, or [`ClientError::Convert`]
     /// if the server returns malformed data.
     pub async fn list_originated_routes(&mut self) -> Result<Vec<types::Route>, ClientError> {
+        Ok(self.originated_routes().await?.routes)
+    }
+
+    /// Return the originated routes together with the daemon process that holds
+    /// them, so that a caller can tell that the daemon restarted.
+    ///
+    /// # Errors
+    ///
+    /// As [`list_originated_routes`](Self::list_originated_routes).
+    pub async fn originated_routes(&mut self) -> Result<types::OriginatedRoutes, ClientError> {
         let resp = self
             .origination
             .list_originated_routes(proto::ListOriginatedRoutesRequest {})
             .await?
             .into_inner();
-        resp.routes
-            .into_iter()
-            .map(|r| types::Route::try_from(r).map_err(ClientError::from))
-            .collect()
+        Ok(types::OriginatedRoutes {
+            daemon_instance_id: (!resp.daemon_instance_id.is_empty())
+                .then_some(types::DaemonInstanceId(resp.daemon_instance_id)),
+            routes: resp
+                .routes
+                .into_iter()
+                .map(|r| types::Route::try_from(r).map_err(ClientError::from))
+                .collect::<Result<_, _>>()?,
+        })
     }
 }

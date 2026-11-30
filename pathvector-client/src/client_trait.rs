@@ -51,6 +51,9 @@
 //!     fn list_originated_routes(&mut self) -> impl Future<Output = Result<Vec<Route>, ClientError>> + Send {
 //!         async { Ok(vec![]) }
 //!     }
+//!     fn originated_routes(&mut self) -> impl Future<Output = Result<pathvector_client::types::OriginatedRoutes, ClientError>> + Send {
+//!         async { Ok(pathvector_client::types::OriginatedRoutes { daemon_instance_id: None, routes: vec![] }) }
+//!     }
 //!     fn watch_routes(&mut self, _: Option<&str>) -> impl Future<Output = Result<pathvector_client::BoxStream<pathvector_client::types::RouteEvent>, ClientError>> + Send {
 //!         async { Ok(Box::pin(futures::stream::empty()) as pathvector_client::BoxStream<_>) }
 //!     }
@@ -87,19 +90,18 @@ use crate::{
     error::ClientError,
     proto::{
         AddPeerRequest, GetBestRouteRequest, GetPeerRequest, GetRpkiStatusRequest,
-        ListCandidatesRequest, ListOriginatedRoutesRequest, ListPeersRequest, ListRoutesRequest,
-        OriginateRouteRequest, OriginateRoutesRequest, PolicyAction, RemovePeerRequest,
-        SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest, ValidateRoaRequest,
-        WatchPeersRequest, WatchRoutesRequest, WithdrawOriginatedRouteRequest,
-        WithdrawOriginatedRoutesRequest,
+        ListCandidatesRequest, ListPeersRequest, ListRoutesRequest, OriginateRouteRequest,
+        OriginateRoutesRequest, PolicyAction, RemovePeerRequest, SetExportDefaultRequest,
+        SetImportDefaultRequest, SoftResetRequest, ValidateRoaRequest, WatchPeersRequest,
+        WatchRoutesRequest, WithdrawOriginatedRouteRequest, WithdrawOriginatedRoutesRequest,
     },
     types::{
-        AddPeerParams, OriginateRouteParams, PeerEvent, PeerState, RoaValidity, Route, RouteEvent,
-        RpkiStatus,
+        AddPeerParams, OriginateRouteParams, OriginatedRoutes, PeerEvent, PeerState, RoaValidity,
+        Route, RouteEvent, RpkiStatus,
     },
 };
 
-/// Abstracts the seven gRPC calls used to manage a running `pathvectord` daemon.
+/// Abstracts the gRPC calls used to manage a running `pathvectord` daemon.
 ///
 /// [`PathvectorClient`] implements this trait.  Implement it on your own type
 /// to write unit tests that exercise command or business logic without a live
@@ -206,6 +208,13 @@ pub trait DaemonClient {
     fn list_originated_routes(
         &mut self,
     ) -> impl Future<Output = Result<Vec<Route>, ClientError>> + Send;
+
+    /// Return the originated routes together with the daemon process that
+    /// holds them. Originated routes do not survive a daemon restart: compare
+    /// [`OriginatedRoutes::daemon_instance_id`] to notice one.
+    fn originated_routes(
+        &mut self,
+    ) -> impl Future<Output = Result<OriginatedRoutes, ClientError>> + Send;
 
     /// Subscribe to live Loc-RIB changes.
     ///
@@ -572,15 +581,11 @@ impl DaemonClient for PathvectorClient {
     }
 
     async fn list_originated_routes(&mut self) -> Result<Vec<Route>, ClientError> {
-        let resp = self
-            .origination
-            .list_originated_routes(ListOriginatedRoutesRequest {})
-            .await?
-            .into_inner();
-        resp.routes
-            .into_iter()
-            .map(|r| Route::try_from(r).map_err(ClientError::from))
-            .collect()
+        PathvectorClient::list_originated_routes(self).await
+    }
+
+    async fn originated_routes(&mut self) -> Result<OriginatedRoutes, ClientError> {
+        PathvectorClient::originated_routes(self).await
     }
 
     async fn watch_routes(
@@ -753,6 +758,13 @@ mod tests {
             prefixes: Vec<String>,
         ) -> Result<u32, ClientError> {
             Ok(u32::try_from(prefixes.len()).unwrap_or(u32::MAX))
+        }
+
+        async fn originated_routes(&mut self) -> Result<OriginatedRoutes, ClientError> {
+            Ok(OriginatedRoutes {
+                daemon_instance_id: None,
+                routes: vec![],
+            })
         }
 
         async fn list_originated_routes(&mut self) -> Result<Vec<Route>, ClientError> {
@@ -1064,6 +1076,13 @@ mod tests {
             ) -> Result<u32, ClientError> {
                 Ok(u32::try_from(p.len()).unwrap_or(u32::MAX))
             }
+            async fn originated_routes(&mut self) -> Result<OriginatedRoutes, ClientError> {
+                Ok(OriginatedRoutes {
+                    daemon_instance_id: None,
+                    routes: vec![],
+                })
+            }
+
             async fn list_originated_routes(&mut self) -> Result<Vec<Route>, ClientError> {
                 Ok(vec![])
             }
