@@ -288,6 +288,32 @@ Known limits:
   fails), neighbour reachability, or the early return `__find_rr_leaf` takes for a route
   through a blackhole nexthop object.
 
+### Installing: the immediate next hop
+
+`NEXT_HOP` may be several hops away, and Linux accepts only a gateway that is on a link.
+RFC 4271 §5.1.3 determines the immediate next hop "by performing a recursive route lookup
+operation for the IP address in the NEXT_HOP attribute". `resolve_v4` / `resolve_v6` on
+`FibSnapshot` and `KernelOracle` do that lookup, and `FibWrite::install_v4` / `install_v6`
+take its result, an `ImmediateNextHop`:
+
+| Resolving route | Gateway | Interface | `onlink` |
+|---|---|---|---|
+| Attached subnet (no gateway) | `NEXT_HOP` | the route's | no |
+| Via a gateway | the route's gateway (an IPv6 one for an IPv4 route uses `RTA_VIA`) | the route's | as the route |
+| IPv4 multipath | the first leg's | the first leg's | as the leg |
+| Link-local `NEXT_HOP` | `NEXT_HOP` | none (not knowable from the table) | no |
+| Through a nexthop object | `NEXT_HOP` (not resolved) | none | no |
+| Default route | the default route's gateway | its interface | as the route |
+| `blackhole`, `unreachable`, `prohibit`, `throw`, or none | unresolvable | | |
+
+One lookup is enough because the kernel already requires every gateway to be on its
+interface. BGP routes are never used to resolve.
+
+**Limits.** A route through a nexthop object (`RTA_NH_ID`, which some routing daemons use)
+is not resolved: a `NEXT_HOP` behind it is not installed, and the kernel's refusal is
+logged. Only one leg of a multipath route is used. A link-local `NEXT_HOP` is installed
+only if the kernel can tell the interface, which it cannot without one being named.
+
 ### Reading the kernel FIB: lost notifications and recovery
 
 netlink(7): "Netlink is not a reliable protocol." When a listener's receive buffer is

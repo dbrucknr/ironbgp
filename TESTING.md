@@ -305,11 +305,15 @@ fix.
 
 For #266 they check that `FibWriter`'s installs and withdrawals do not depend on whether a
 unicast or a null route is there, that a withdrawal leaves a static route alone, and that the
-startup cleanup removes a null route left by a previous run.
+startup cleanup removes a null route left by a previous run. For #299 they check that what
+`resolve_v4` / `resolve_v6` report can be installed as it stands: through an attached
+subnet, a gateway, an `onlink` gateway and an IPv6 gateway, and that the kernel refuses
+`NEXT_HOP` itself where it is not on a link.
 
 `pathvectord/src/fib/kernel_tests.rs` runs the asynchronous writer itself (`FibManager` over
 `FibWriter`) and reads the table with `ip route`: every pair of operations from every starting
-state, written one at a time and coalesced, for both families. **CI does not run these**; they
+state, written one at a time and coalesced, for both families; and that a route is installed
+behind a gateway and follows it when it moves, goes and returns (#299). **CI does not run these**; they
 need `iproute2` and `--test-threads=1` in a disposable namespace:
 
 ```bash
@@ -340,8 +344,8 @@ docker run --rm --network none --cap-add NET_ADMIN \
 
 [`pathvectord/tests/fib_table_next_hop/`](pathvectord/tests/fib_table_next_hop/README.md)
 runs the real daemon between BIRD peers in separate network namespaces and records what
-is selected, advertised and installed for each `fib_table` setting (issue #186). It
-needs Docker and is not part of CI:
+is selected, advertised and installed for each `fib_table` setting (issue #186), and
+checks the installed gateway (#299). It needs Docker and is not part of CI:
 
 ```bash
 pathvectord/tests/fib_table_next_hop/run.sh
@@ -349,6 +353,9 @@ pathvectord/tests/fib_table_next_hop/run.sh
 
 Its baseline records current behaviour, including open gaps; read its README before
 updating a row.
+
+`pathvectord`'s kernel tests and this lab are the end-to-end evidence for the writer and
+are run by hand.
 
 ---
 

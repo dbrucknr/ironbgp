@@ -1593,35 +1593,46 @@ async fn installed_via(
     Some((gateway, interface))
 }
 
-/// Runs `ip(8)`; these tests need route forms (`onlink`, `via inet6`) that are
-/// plainer there than as netlink messages.
-fn ip(args: &str) {
-    let out = std::process::Command::new("ip")
-        .args(args.split_whitespace())
-        .output()
-        .expect("run ip (iproute2)");
-    assert!(
-        out.status.success(),
-        "ip {args}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+/// Adds (or replaces) a static route to `network/24` through `gateway` on
+/// interface `oif`.
+async fn route_v4(handle: &Handle, network: Ipv4Addr, gateway: IpAddr, oif: u32, onlink: bool) {
+    let mut builder = RouteMessageBuilder::<Ipv4Addr>::new()
+        .destination_prefix(network, 24)
+        .output_interface(oif);
+    builder = match gateway {
+        IpAddr::V4(gateway) => builder.gateway(gateway),
+        IpAddr::V6(gateway) => builder.via(gateway),
+    };
+    if onlink {
+        builder = builder.onlink();
+    }
+    handle
+        .route()
+        .add(builder.build())
+        .replace()
+        .execute()
+        .await
+        .expect("add static route");
 }
 
 /// A resolution is installable as it stands: the kernel accepts it and the
 /// route carries the resolving route's gateway and interface.
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+#[allow(clippy::too_many_lines)] // one table, built once and probed case by case
 async fn a_resolved_next_hop_can_be_installed() {
     let handle = connect();
     let link = "pvtest299a";
-    let writer_link = writer_with_gateway(
-        &handle,
-        link,
-        "10.66.3.1".parse().unwrap(),
-        "fd66:3::1".parse().unwrap(),
-    )
-    .await;
-    drop(writer_link);
+    // The link and its addresses; the writer it returns is for the main table.
+    drop(
+        writer_with_gateway(
+            &handle,
+            link,
+            "10.66.3.1".parse().unwrap(),
+            "fd66:3::1".parse().unwrap(),
+        )
+        .await,
+    );
     let writer = FibWriter::new(INSTALL_TABLE, 20).expect("netlink socket");
     let index = InterfaceIndex::new(
         handle
@@ -1641,17 +1652,33 @@ async fn a_resolved_next_hop_can_be_installed() {
 
     // A static route, an onlink one, an IPv4 route through an IPv6 gateway,
     // and a negative route beneath a covering one.
-    ip(&format!("route add 10.99.2.0/24 via 10.66.3.9 dev {link}"));
-    ip(&format!(
-        "route add 10.99.51.0/24 via 169.254.9.9 dev {link} onlink"
-    ));
-    ip(&format!(
-        "route add 10.99.113.0/24 via inet6 fd66:3::9 dev {link}"
-    ));
-    ip("route add blackhole 10.99.2.66/32");
-    ip(&format!(
-        "-6 route add 2001:db8:299::/64 via fd66:3::9 dev {link}"
-    ));
+    let oif = index.get();
+    let v4 = |a: &str| a.parse::<Ipv4Addr>().unwrap();
+    let any = |a: &str| a.parse::<IpAddr>().unwrap();
+    route_v4(&handle, v4("10.99.2.0"), any("10.66.3.9"), oif, false).await;
+    route_v4(&handle, v4("10.99.51.0"), any("169.254.9.9"), oif, true).await;
+    route_v4(&handle, v4("10.99.113.0"), any("fd66:3::9"), oif, false).await;
+    let mut blackhole = RouteMessageBuilder::<Ipv4Addr>::new()
+        .destination_prefix(v4("10.99.2.66"), 32)
+        .build();
+    blackhole.header.kind = RouteType::BlackHole;
+    handle
+        .route()
+        .add(blackhole.clone())
+        .execute()
+        .await
+        .expect("add blackhole");
+    let v6_static = RouteMessageBuilder::<Ipv6Addr>::new()
+        .destination_prefix("2001:db8:299::".parse().unwrap(), 64)
+        .gateway("fd66:3::9".parse().unwrap())
+        .output_interface(oif)
+        .build();
+    handle
+        .route()
+        .add(v6_static)
+        .execute()
+        .await
+        .expect("add IPv6 static route");
     eventually(&snap, "routes mirrored", |s| {
         count_v4(s, "10.99.2.0".parse().unwrap()) == 1
             && count_v4(s, "10.99.51.0".parse().unwrap()) == 1
@@ -1734,9 +1761,7 @@ async fn a_resolved_next_hop_can_be_installed() {
     }
 
     // The resolving route moves: the resolution follows it.
-    ip(&format!(
-        "route replace 10.99.2.0/24 via 10.66.3.8 dev {link}"
-    ));
+    route_v4(&handle, v4("10.99.2.0"), any("10.66.3.8"), oif, false).await;
     eventually(&snap, "the new gateway", |s| {
         s.resolve_v4("10.99.2.10".parse().unwrap())
             .is_some_and(|r| r.next_hop == via("10.66.3.8", false))
@@ -1745,6 +1770,11 @@ async fn a_resolved_next_hop_can_be_installed() {
     task.abort();
     // The other tests share the namespace: removing the link takes the routes
     // through it, and the null route has none.
-    ip("route del blackhole 10.99.2.66/32");
-    ip(&format!("link del {link}"));
+    handle
+        .route()
+        .del(blackhole)
+        .execute()
+        .await
+        .expect("delete blackhole");
+    handle.link().del(oif).execute().await.expect("delete link");
 }

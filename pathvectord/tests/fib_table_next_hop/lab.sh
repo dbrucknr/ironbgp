@@ -416,6 +416,44 @@ check_received() { # scenario
     done
 }
 
+# The gateway and interface of the installed route for a prefix.
+installed_via() { # family prefix
+    dut ip "-$1" route show table all exact "$2" proto bgp |
+        awk '{ for (i = 1; i < NF; i++) {
+                 if ($i == "via") v = $(i + 1)
+                 if ($i == "dev") d = $(i + 1) }
+               print v, d }'
+}
+
+expect_via() { # family prefix "gateway interface" step
+    local got tries
+    for ((tries = 0; tries < 20; tries++)); do
+        got=$(installed_via "$1" "$2")
+        [[ $got == "$3" ]] && return 0
+        sleep 0.25
+    done
+    fail "$4: $2 is installed via '${got:-nothing}', expected '$3'"
+}
+
+# RFC 4271 §5.1.3: the installed next hop is the one the route resolving
+# NEXT_HOP names; §9.1.2: it follows a change of that route, with NEXT_HOP and
+# the best path unchanged.
+check_gateways() {
+    local p4 p6
+    p4=$(prefix ebgp v4 static)
+    p6=$(prefix ebgp v6 static)
+    expect_via 4 "$p4" "10.1.0.2 link1" resolved
+    expect_via 6 "$p6" "fd00:1::2 link1" resolved
+    ip -n "$DUT" route replace 192.0.2.0/24 via 10.2.0.2
+    ip -n "$DUT" route replace fd00:c2::/64 via fd00:2::2
+    expect_via 4 "$p4" "10.2.0.2 link2" moved
+    expect_via 6 "$p6" "fd00:2::2 link2" moved
+    ip -n "$DUT" route replace 192.0.2.0/24 via 10.1.0.2
+    ip -n "$DUT" route replace fd00:c2::/64 via fd00:1::2
+    expect_via 4 "$p4" "10.1.0.2 link1" restored
+    expect_via 6 "$p6" "fd00:1::2 link1" restored
+}
+
 # Changes made while the daemon runs. Prints "step<TAB>observation" rows.
 dynamic_checks() { # scenario
     local scenario=$1 via4=10.1.0.2 p=100.64.7.0/24
@@ -481,6 +519,9 @@ run_scenario() { # name
     check_received "$scenario"
     observe "$scenario" >>"$RESULTS"
     snapshot_evidence "$OUT/$scenario"
+    if [[ $scenario == default ]]; then
+        check_gateways
+    fi
     if [[ $scenario == default || $scenario == empty ]]; then
         dynamic_checks "$scenario" >>"$RESULTS"
     fi
@@ -489,8 +530,7 @@ run_scenario() { # name
 
 # ── Checks ───────────────────────────────────────────────────────────────────
 
-# These hold under every semantics under discussion, so they are not taken from
-# the baseline.
+# These come from the RFC, so they are not taken from the baseline.
 check_invariants() {
     local scenario source family class sel e i installed
     while IFS=$'\t' read -r scenario source family class sel e i installed; do
@@ -511,6 +551,17 @@ check_invariants() {
             [[ $sel != yes || $e != yes ]]; then
             fail "$row is resolvable in the main table but not advertised"
         fi
+        # RFC 4271 §5.1.3: a selected route is installed with the immediate
+        # next hop, so one received from a peer is in a table. (Originated
+        # IPv4 routes are not installed when originated; not covered here.)
+        if [[ $source != orig && $sel == yes && $installed == - ]]; then
+            fail "$row is selected but not installed"
+        fi
+        # RFC 4271 §9.1.2: a route covering its own NEXT_HOP more specifically
+        # than what resolves it "would become unresolvable if installed".
+        if [[ $class == self && $sel != no ]]; then
+            fail "$row would resolve its own next hop but is selected"
+        fi
     done <"$RESULTS"
 }
 
@@ -524,14 +575,6 @@ report_gap() {
             held, total }' "$RESULTS"
 }
 
-# A second, separate gap the same run shows: the daemon hands NEXT_HOP itself to
-# the kernel as the gateway, and the kernel refuses one that is not on a link
-# (RFC 4271 §5.1.3 asks for the immediate next hop).
-report_not_installed() {
-    awk -F'\t' '$2 != "orig" && $5 == "yes" && $8 == "-" { n++ }
-        END { printf "%d received routes are selected but not installed in any table\n", n }' \
-        "$RESULTS"
-}
 
 : >"$RESULTS"
 for s in $SCENARIOS; do
@@ -543,7 +586,6 @@ column -t "$RESULTS"
 echo
 check_invariants
 report_gap
-report_not_installed
 echo "results and evidence: $OUT"
 
 if ((FAILED)); then

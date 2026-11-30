@@ -2305,7 +2305,17 @@ used in MPLS/VPN and some overlay topologies). Requires a second snapshot layer 
 recursive lookup pass in `KernelOracle::is_reachable` that consults the BGP Loc-RIB,
 plus loop-detection to prevent infinite recursion. Explicitly not implemented; the
 current design excludes BGP routes from `FibSnapshot` for correctness (no feedback loop,
-semantic separation of IGP and BGP RIBs).
+semantic separation of IGP and BGP RIBs). Recursion through other routes is done: the
+immediate next hop comes from the resolving route (#299).
+
+**Immediate next hop: what is not resolved** (follow-ups to #299):
+
+- *Nexthop objects.* A `NEXT_HOP` behind a route that uses `RTA_NH_ID` is given to the
+  kernel as it is and refused. In compat mode the dump also carries the gateway and
+  interface; decoding them without making them part of the route's identity would fix it.
+- *Multipath.* Only the first leg of the resolving route is used.
+- *Link-local `NEXT_HOP`.* No interface is named for it; the session's interface would be.
+- *Own address as immediate next hop* (RFC 4271 §5.1.3 "SHALL NOT"). See `RFC_AUDIT.md`.
 
 **Negative routes: what the snapshot still cannot see** (follow-ups to #57):
 

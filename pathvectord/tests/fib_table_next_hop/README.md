@@ -86,10 +86,15 @@ daemon. A failure exits 2.
 - A next hop no route covers is never selected or advertised (RFC 4271 §9.1.2).
 - With the default table, a next hop reachable through `main` is advertised
   (RFC 4271 §3.2).
+- A selected route received from a peer is installed, with the immediate next hop of
+  the route resolving `NEXT_HOP`, and follows that route when it moves
+  (RFC 4271 §5.1.3, §9.1.2).
+- A route that would resolve its own next hop (`self`) is not selected (§9.1.2).
 - The sources' routes all reached the daemon, so "not advertised" is not "not sent".
 
-**`baseline.tsv`** records what the daemon did on the day it was written. A
-difference exits 1. It is not a statement that a row is correct. When a change alters
+**`baseline.tsv`** records what the daemon is expected to do. A difference exits 1.
+Rows not covered by an invariant record behaviour and are not a statement that it is
+correct. When a change alters
 behaviour on purpose, derive the expected rows from the agreed semantics and the RFC
 first, compare, and only then update the file.
 
@@ -103,15 +108,15 @@ Open gaps, none of them decided here:
    installed into table 100.
 2. `covering`: resolution follows table 100 alone, so `mainonly` is held back and
    `bh` is accepted although `main` blackholes it.
-3. Routes with a next hop behind a gateway are advertised but not installed, with the
-   default table too. The daemon passes `NEXT_HOP` itself to the kernel as the
-   gateway, and Linux refuses it ("Nexthop has invalid gateway" / "No route to
-   host"). RFC 4271 §5.1.3 determines the immediate next hop by a recursive lookup.
-4. IPv6 origination ignores the supplied next hop
+3. IPv6 origination ignores the supplied next hop
    (`grpc.rs::parse_originate_request_v6`), so it is never checked: even `none` is
    advertised to the eBGP peer, and the iBGP peer is sent `::`, which BIRD rejects
    ("Invalid NEXT_HOP attribute - zero address"). The script reports this as a known
    defect.
+
+Fixed since the fixture was added: routes with a next hop behind a gateway were
+advertised but not installed (issue #299). IPv4 originated routes are installed only
+after a routing change makes them best, not when originated.
 
 Not covered: `ip rule` chains, VRF devices, ECMP, nexthop objects, and kernels other
 than the one recorded in `baseline.tsv`.
