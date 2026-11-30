@@ -15,10 +15,10 @@
 //! RIB state.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, transport::server::TcpIncoming};
 
 use pathvector_policy::DefaultAction;
 use pathvector_rib::PeerId;
@@ -29,7 +29,11 @@ use tokio::sync::mpsc;
 use pathvector_session::{message::RouteRefreshMessage, transport::SessionCommand};
 use pathvector_types::AfiSafi;
 
-use crate::{DaemonState, RibSnapshot, daemon::DaemonCommand};
+use crate::{
+    DaemonState, RibSnapshot,
+    daemon::DaemonCommand,
+    management::{AccessGate, ManagementListener},
+};
 
 // ── Generated protobuf/gRPC code ─────────────────────────────────────────────
 //
@@ -1301,21 +1305,51 @@ impl RpkiService for RpkiServiceImpl {
 
 // ── Server entrypoint ─────────────────────────────────────────────────────────
 
-/// Start the gRPC management server on `0.0.0.0:<port>`.
+/// Start the gRPC management server where `listener` says.
 ///
 /// Called once from `run()` as a background Tokio task.  Logs an error and
 /// returns (rather than panicking) if the server fails to bind or encounters a
 /// fatal transport error.
 pub(crate) async fn serve(
     state: Arc<tokio::sync::RwLock<DaemonState>>,
-    port: u16,
+    listener: ManagementListener,
     cmd_tx: mpsc::Sender<DaemonCommand>,
     stop_senders: Arc<Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
 ) {
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let addr = listener.address;
+    let incoming = match TcpIncoming::bind(addr) {
+        // As `Server::serve` does; `serve_with_incoming` leaves it to us.
+        Ok(incoming) => incoming.with_nodelay(Some(true)),
+        Err(e) => {
+            tracing::error!(%addr, error = %e, "gRPC management API cannot listen");
+            return;
+        }
+    };
+    if listener.is_exposed_without_authentication() {
+        tracing::warn!(
+            %addr,
+            "management API is exposed in plaintext without authentication (allow_insecure): \
+             any host that can reach it can change routing"
+        );
+    }
+    tracing::info!(
+        %addr,
+        mutual_tls = listener.tls.is_some(),
+        reflection = listener.reflection,
+        "gRPC management API listening"
+    );
+    serve_on(incoming, state, listener, cmd_tx, stop_senders).await;
+}
 
-    tracing::info!(%addr, "gRPC management API listening");
-
+/// [`serve`] on a socket that is already bound, so that tests can use an
+/// ephemeral port. `listener.address` is not used.
+pub(crate) async fn serve_on(
+    incoming: TcpIncoming,
+    state: Arc<tokio::sync::RwLock<DaemonState>>,
+    listener: ManagementListener,
+    cmd_tx: mpsc::Sender<DaemonCommand>,
+    stop_senders: Arc<Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
+) {
     let peer_svc = PeerServiceServer::new(PeerServiceImpl {
         state: Arc::clone(&state),
         cmd_tx,
@@ -1333,9 +1367,14 @@ pub(crate) async fn serve(
     let rpki_svc = RpkiServiceServer::new(RpkiServiceImpl {
         state: Arc::clone(&state),
     });
-    let reflection_svc = match tonic_reflection::server::Builder::configure()
-        .register_encoded_file_descriptor_set(proto::FILE_DESCRIPTOR_SET)
-        .build_v1()
+    let reflection_svc = match listener
+        .reflection
+        .then(|| {
+            tonic_reflection::server::Builder::configure()
+                .register_encoded_file_descriptor_set(proto::FILE_DESCRIPTOR_SET)
+                .build_v1()
+        })
+        .transpose()
     {
         Ok(svc) => svc,
         Err(e) => {
@@ -1344,14 +1383,31 @@ pub(crate) async fn serve(
         }
     };
 
-    if let Err(e) = tonic::transport::Server::builder()
+    let mut server = tonic::transport::Server::builder();
+    let policy = match listener.tls {
+        Some(tls) => {
+            server = match server.tls_config(tls.server) {
+                Ok(server) => server,
+                // `ManagementListener::load` has built this once already.
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to configure management TLS");
+                    return;
+                }
+            };
+            Some(tls.policy)
+        }
+        None => None,
+    };
+
+    if let Err(e) = server
+        .layer(AccessGate::new(policy))
         .add_service(peer_svc)
         .add_service(rib_svc)
         .add_service(policy_svc)
         .add_service(origination_svc)
         .add_service(rpki_svc)
-        .add_service(reflection_svc)
-        .serve(addr)
+        .add_optional_service(reflection_svc)
+        .serve_with_incoming(incoming)
         .await
     {
         tracing::error!(error = %e, "gRPC server terminated with error");
