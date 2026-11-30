@@ -10,7 +10,7 @@ use pathvector_session::transport::tcp_md5::Md5Enforcement;
 use pathvector_types::SpeakerAsn;
 use serde::{Deserialize, Serialize};
 
-use crate::owner_only_file::OwnerOnlyFile;
+use crate::{management::access::ClientIdentity, owner_only_file::OwnerOnlyFile};
 
 /// Top-level daemon configuration.
 ///
@@ -19,7 +19,7 @@ use crate::owner_only_file::OwnerOnlyFile;
 /// local_as     = 65002
 /// bgp_id       = "127.0.0.2"
 /// hold_time    = 90          # optional, default 90 s
-/// grpc_port    = 50051       # optional, default 50051
+/// grpc_port    = 50051       # optional, default 50051; see [daemon.management]
 /// bgp_port     = 179         # optional, default 179 (use 1179+ without CAP_NET_BIND_SERVICE)
 /// metrics_port = 9179        # optional; omit to disable Prometheus scrape endpoint
 /// health_port  = 9180        # optional; omit to disable /livez and /readyz
@@ -52,11 +52,14 @@ pub struct DaemonConfig {
     pub hold_time: u16,
     /// TCP port on which the gRPC management API listens.
     ///
-    /// Binds on all interfaces (`0.0.0.0:<grpc_port>`).  Set to `0` to
-    /// disable the API entirely (not yet implemented — the server always
+    /// The address is `management.address`, loopback by default.  Set to `0`
+    /// to disable the API entirely (not yet implemented — the server always
     /// starts when the daemon runs).
     #[serde(default = "default_grpc_port")]
     pub grpc_port: u16,
+    /// Where the management API listens and who may use it.
+    #[serde(default)]
+    pub management: ManagementConfig,
     /// TCP port for the Prometheus `/metrics` scrape endpoint.
     ///
     /// When set, pathvectord binds an HTTP listener on `0.0.0.0:<metrics_port>`
@@ -322,6 +325,78 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub tcp_md5_enforcement: TcpMd5EnforcementConfig,
+}
+
+/// `[daemon.management]`: the gRPC management API's exposure and access control.
+///
+/// By default it listens on loopback only, in plaintext, with reflection off.
+/// A non-loopback `address` needs either `tls` or `allow_insecure = true`.
+///
+/// ```toml
+/// [daemon.management]
+/// address = "192.0.2.10"
+///
+/// [daemon.management.tls]
+/// certificate   = "tls/server.pem"      # relative to this file's directory
+/// private_key   = "tls/server.key"
+/// client_ca     = "tls/client-ca.pem"
+/// read_clients  = ["dns:monitor.example"]
+/// write_clients = ["uri:spiffe://example/controller"]
+/// ```
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct ManagementConfig {
+    /// IP address to bind. Default `127.0.0.1`.
+    #[serde(default = "default_management_address")]
+    pub address: IpAddr,
+    /// Serve gRPC reflection, which describes the API to any permitted client.
+    /// Default `false`.
+    #[serde(default)]
+    pub reflection: bool,
+    /// Serve a non-loopback address in plaintext without authentication: any
+    /// host that can reach it can change routing. Default `false`.
+    #[serde(default)]
+    pub allow_insecure: bool,
+    /// Mutual TLS. When present, every client needs a certificate.
+    #[serde(default)]
+    pub tls: Option<ManagementTlsConfig>,
+}
+
+impl Default for ManagementConfig {
+    fn default() -> Self {
+        Self {
+            address: default_management_address(),
+            reflection: false,
+            allow_insecure: false,
+            tls: None,
+        }
+    }
+}
+
+/// `[daemon.management.tls]`. All files are PEM, read once at startup.
+///
+/// A client is identified by a Subject Alternative Name of its certificate,
+/// written `dns:<name>` or `uri:<uri>`. A certificate with no listed name is
+/// denied every call.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct ManagementTlsConfig {
+    /// The server's certificate, followed by any intermediates.
+    pub certificate: PathBuf,
+    /// The private key for `certificate`.
+    pub private_key: PathBuf,
+    /// The CA certificates that client certificates must chain to.
+    pub client_ca: PathBuf,
+    /// Identities that may only inspect state.
+    #[serde(default)]
+    pub read_clients: Vec<ClientIdentity>,
+    /// Identities that may inspect and change state.
+    #[serde(default)]
+    pub write_clients: Vec<ClientIdentity>,
+}
+
+fn default_management_address() -> IpAddr {
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
 }
 
 /// A configured AS number that identifies a BGP speaker: AS 0 is refused

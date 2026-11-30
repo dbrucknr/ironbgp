@@ -40,6 +40,7 @@ use super::{
 };
 use crate::{
     config, fib as crate_fib, grpc,
+    management::ManagementListener,
     supervision::{
         FatalFailure, Startup, Supervisor, Task,
         fib::{FibFailures, ObservedFibWriter},
@@ -50,13 +51,13 @@ use crate::{
 
 /// Runs the daemon. Returns only if startup fails or something it cannot run
 /// without is lost; the caller exits the process.
-pub(crate) async fn run(cfg: config::Config) -> FatalFailure {
+pub(crate) async fn run(cfg: config::Config, management: ManagementListener) -> FatalFailure {
     let kernel = open_kernel_fib(
         cfg.daemon.fib_table,
         cfg.daemon.fib_metric,
         requirements(&cfg).fib,
     );
-    run_with(cfg, transport::spawn, Health::new(), kernel).await
+    run_with(cfg, management, transport::spawn, Health::new(), kernel).await
 }
 
 /// What the configuration makes necessary for readiness.
@@ -78,6 +79,7 @@ fn requirements(cfg: &config::Config) -> Requirements {
 /// caller. `kernel` is not polled before the health listener is up.
 pub(super) async fn run_with<H, F, W>(
     cfg: config::Config,
+    management: ManagementListener,
     spawn_fn: F,
     health: Health,
     kernel: impl Future<Output = KernelFibParts<W>>,
@@ -88,7 +90,6 @@ where
     W: FibWrite + Send + Sync + 'static,
 {
     let daemon_start = std::time::Instant::now();
-    let grpc_port = cfg.daemon.grpc_port;
     let bgp_port = cfg.daemon.bgp_port;
     let metrics_port = cfg.daemon.metrics_port;
     let local_as = cfg.daemon.local_as;
@@ -167,16 +168,17 @@ where
     let (cmd_tx, cmd_rx) = mpsc::channel::<DaemonCommand>(32);
 
     // Spawn the gRPC management API server alongside the BGP event loop.
+    let management_address = management.address;
     let grpc_state = Arc::clone(&state);
     let grpc_stop_senders = Arc::clone(&stop_senders);
     let _cmd_tx = cmd_tx.clone(); // See `_event_tx` above.
     let mut server = Box::pin(async move {
-        grpc::serve(grpc_state, grpc_port, cmd_tx, grpc_stop_senders).await;
+        grpc::serve(grpc_state, management, cmd_tx, grpc_stop_senders).await;
     });
-    // The server binds on its first poll, so one poll tells whether it could,
-    // before anything can call the daemon ready.
+    // `grpc::serve` binds before it first suspends and returns if it cannot, so
+    // one poll tells whether it could, before anything can call the daemon ready.
     if futures::poll!(server.as_mut()).is_ready() {
-        let detail = format!("cannot serve on port {grpc_port}; see the gRPC server's error");
+        let detail = format!("cannot serve on {management_address}; see the gRPC server's error");
         return startup_failed(&health, Startup::ManagementServer, detail);
     }
     supervisor.watch(Task::ManagementApi, tokio::spawn(server));

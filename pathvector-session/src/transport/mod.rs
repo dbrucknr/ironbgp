@@ -229,6 +229,15 @@ pub trait SessionHandle: Send + 'static {
 /// RFC 4271 §8.1 recommended default `ConnectRetry` interval.
 pub const DEFAULT_CONNECT_RETRY_TIME: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// The shortest time the session waits on its `ConnectRetry` timer, whatever
+/// [`SessionConfig::connect_retry_time`] says.
+///
+/// Every failure starts the timer again, so without a floor a zero or tiny
+/// interval makes a peer that keeps refusing the session into a busy loop of
+/// dials. RFC 4271 §8.2.2: the value "is a local matter, but it SHOULD be
+/// sufficiently large to allow TCP initialization."
+pub const MIN_CONNECT_RETRY_TIME: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Configuration for a BGP session.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -238,7 +247,8 @@ pub struct SessionConfig {
     pub hold_time: u16,
     /// RFC 4271 §8.1 `ConnectRetry` timer interval.  Use
     /// [`DEFAULT_CONNECT_RETRY_TIME`] for the RFC-recommended 120 s default.
-    /// Set lower in tests or latency-sensitive deployments.
+    /// Set lower in tests or latency-sensitive deployments. A value below
+    /// [`MIN_CONNECT_RETRY_TIME`] is raised to it.
     pub connect_retry_time: std::time::Duration,
     /// RFC 9687 `SendHoldTime`: how long the session stays up when no BGP
     /// message can be sent to the peer. [`SendHoldTime::default`] is the
@@ -631,6 +641,14 @@ impl<T: BgpTransport> Session<T> {
             send_hold_time: config.send_hold_time,
         });
         let events = Outbox::new(event_tx, config.peer_addr.ip());
+        if config.connect_retry_time < MIN_CONNECT_RETRY_TIME {
+            tracing::warn!(
+                peer = %config.peer_addr,
+                configured = ?config.connect_retry_time,
+                used = ?MIN_CONNECT_RETRY_TIME,
+                "ConnectRetry time is below the minimum"
+            );
+        }
 
         let session = Self {
             config,
@@ -1624,10 +1642,9 @@ impl<T: BgpTransport> Session<T> {
                     self.deadlines.cancel(Timer::SendHold);
                 }
                 FsmOutput::StartConnectRetryTimer(_) => {
-                    self.deadlines.arm(
-                        Timer::ConnectRetry,
-                        Instant::now() + self.config.connect_retry_time,
-                    );
+                    let delay = self.config.connect_retry_time.max(MIN_CONNECT_RETRY_TIME);
+                    self.deadlines
+                        .arm(Timer::ConnectRetry, Instant::now() + delay);
                 }
                 FsmOutput::StopConnectRetryTimer => {
                     self.deadlines.cancel(Timer::ConnectRetry);
@@ -1937,9 +1954,10 @@ mod tests {
 
     use super::{
         BgpReader, BgpTransport, BgpWriter, COLLISION_CANDIDATE_OPEN_TIMEOUT, ConnectionIdentity,
-        ConnectionOrigin, DEFAULT_CONNECT_RETRY_TIME, FramedBgpTransport, Link, MessagesWritten,
-        Session, SessionCommand, SessionConfig, SessionEvent, SessionHandle, SpawnedSessionHandle,
-        TerminationReason, spawn, spawn_with, spawn_with_collision_timeout,
+        ConnectionOrigin, DEFAULT_CONNECT_RETRY_TIME, FramedBgpTransport, Link,
+        MIN_CONNECT_RETRY_TIME, MessagesWritten, Session, SessionCommand, SessionConfig,
+        SessionEvent, SessionHandle, SpawnedSessionHandle, TerminationReason, spawn, spawn_with,
+        spawn_with_collision_timeout,
     };
     use crate::framing::FramingError;
     use pathvector_types::Nlri;
@@ -2596,7 +2614,7 @@ mod tests {
                 "{reason:?}"
             );
             assert!(
-                tokio::time::timeout(SHORT_RETRY * 3, peers.recv())
+                tokio::time::timeout(MIN_CONNECT_RETRY_TIME * 2, peers.recv())
                     .await
                     .is_err(),
                 "a stopped session dialled again"

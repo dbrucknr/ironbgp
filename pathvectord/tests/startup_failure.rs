@@ -84,7 +84,9 @@ fn an_invalid_configuration_exits_1() {
 #[test]
 fn a_taken_management_port_exits_1() {
     let dir = tempfile::tempdir().unwrap();
-    let (_taken, grpc) = taken_port();
+    // The management API's default address; see `supervision_tests.rs`.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let grpc = taken.local_addr().unwrap().port();
     let health = free_port();
     let config = config(grpc, free_port(), health);
     assert_eq!(exit_code(dir.path(), &config, Some(health)), Some(1));

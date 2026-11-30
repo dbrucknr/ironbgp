@@ -9,6 +9,7 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -36,6 +37,7 @@ use super::{
 };
 use crate::{
     config,
+    management::ManagementListener,
     supervision::{
         Cause, FatalFailure, Startup, Task,
         health::{Health, ListenerFamily, Report, Status},
@@ -296,7 +298,10 @@ fn start_with(cfg: config::Config, kernel: Kernel) -> Daemon {
     let (spawn, sessions) = mock_sessions();
     let health = Health::new();
     let kernel = std::future::ready(kernel.parts());
-    let run = tokio::spawn(run_with(cfg, spawn, health.clone(), kernel));
+    let management =
+        ManagementListener::load(&cfg.daemon.management, cfg.daemon.grpc_port, Path::new("."))
+            .unwrap();
+    let run = tokio::spawn(run_with(cfg, management, spawn, health.clone(), kernel));
     Daemon {
         health,
         run,
@@ -439,9 +444,23 @@ async fn a_health_port_that_cannot_be_bound_fails_startup() {
 
 #[tokio::test]
 async fn a_management_port_that_cannot_be_bound_fails_startup() {
-    let (_taken, grpc) = taken_port();
+    // The management API's default address. A wildcard holder would not do:
+    // macOS lets a loopback bind succeed beside it.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let grpc = taken.local_addr().unwrap().port();
     let ports = Ports { grpc, ..ports() };
     let daemon = start(config_with(&ports, ""));
+    assert_startup_failure(daemon, Startup::ManagementServer).await;
+}
+
+/// The bind check follows the configured address, not only the port.
+#[tokio::test]
+async fn a_management_address_that_cannot_be_bound_fails_startup() {
+    // TEST-NET-2 (RFC 5737) is assigned to no interface.
+    let daemon = start(config_with(
+        &ports(),
+        r#"management = { address = "198.51.100.1", allow_insecure = true }"#,
+    ));
     assert_startup_failure(daemon, Startup::ManagementServer).await;
 }
 

@@ -42,7 +42,7 @@ services:
     ports:
       # Expose the gRPC management API to the host for manual inspection.
       # HTTP/2 is unaffected by the macOS Docker Desktop TCP proxy.
-      - "51200:51200"
+      - "127.0.0.1:51200:51200"
     depends_on:
       gobgpd:
         condition: service_healthy

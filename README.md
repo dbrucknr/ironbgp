@@ -82,11 +82,12 @@ cargo run -p pathvector -- route list
 cargo run -p pathvector -- dashboard        # live ratatui TUI
 ```
 
-> **⚠️ Security:** the gRPC management API above binds to `0.0.0.0` with no
-> authentication by default — anyone who can reach it can add/remove peers
-> and originate/withdraw routes. Firewall it from untrusted networks before
-> running anywhere but a trusted local/lab environment. See
-> [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) before any real deployment.
+> **⚠️ Security:** the gRPC management API listens on `127.0.0.1` only, without
+> authentication: any local process that can connect can add/remove peers and
+> originate/withdraw routes. To reach it from another host, configure mutual TLS
+> as described in
+> [Securing the management API](pathvectord/README.md#securing-the-management-api).
+> See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) before any real deployment.
 
 See [pathvectord/README.md](pathvectord/README.md) for the full configuration reference,
 gRPC API, and GoBGP/BIRD interop guide.
@@ -296,7 +297,7 @@ services:
       - ./config.toml:/etc/pathvectord/config.toml:ro
     command: ["/etc/pathvectord/config.toml"]
     ports:
-      - "51200:51200"   # gRPC management API
+      - "127.0.0.1:51200:51200"   # gRPC management API, host loopback only
     cap_add:
       - NET_ADMIN       # required for kernel route installation (RTPROT_BGP)
     networks:
@@ -340,6 +341,10 @@ And `config.toml` for pathvectord pointing at the GoBGP container:
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 grpc_port = 51200
+# Needed for the published port: the default is loopback inside the container.
+# Unauthenticated, so for a throwaway lab only; otherwise use mutual TLS
+# (pathvectord/README.md, "Securing the management API").
+management = { address = "0.0.0.0", allow_insecure = true }
 
 [[peers]]
 address        = "gobgp"   # Docker DNS resolves the service name

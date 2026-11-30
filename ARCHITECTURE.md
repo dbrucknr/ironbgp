@@ -176,6 +176,9 @@ gRPC request (HTTP/2 + protobuf)
   │
   ▼
 tonic server                           pathvectord/src/grpc.rs
+  │  TLS handshake (mutual TLS when configured), then the access gate:
+  │  read or write by client certificate  pathvectord/src/management/
+  │
   │  PeerService  — list_peers(), get_peer()
   │  RibService   — get_best_route(), list_routes(), list_candidates()
   │

@@ -7,7 +7,7 @@
 //! | state       | RFC 4271 §8.2.2 clause                                              | required response                                         |
 //! |-------------|----------------------------------------------------------------------|-----------------------------------------------------------|
 //! | Idle        | "Any other event (Events 9-12, 15-28) received in the Idle state does not cause change in the state" | ignored                      |
-//! | Connect     | "In response to any other events (Events 8, 10-11, 13, 19, 23, 25-28)" | stop `ConnectRetryTimer`, drop TCP, → Idle (no NOTIFICATION) |
+//! | Connect     | "In response to any other events (Events 8, 10-11, 13, 19, 23, 25-28)" | drop TCP, → Idle (no NOTIFICATION), restart later (local policy) |
 //! | Active      | "In response to any other event (Events 8, 10-11, 13, 19, 23, 25-28)" | same as Connect                                           |
 //! | OpenSent    | "In response to any other event (Events 9, 11-13, 20, 25-28)"         | NOTIFICATION FSM Error (RFC 6608 subcode 1), drop TCP, → Idle |
 //! | OpenConfirm | "In response to any other event (Events 9, 12-13, 20, 27-28)"         | NOTIFICATION FSM Error (RFC 6608 subcode 2), drop TCP, → Idle |
@@ -254,8 +254,8 @@ fn rfc4271_8_2_2_connect_and_active_drop_to_idle_on_update_and_every_malformed_o
             assert_eq!(
                 out,
                 vec![
-                    FsmOutput::StopConnectRetryTimer,
-                    FsmOutput::CloseTcpConnection
+                    FsmOutput::CloseTcpConnection,
+                    FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
                 ],
                 "{state:?} / {label}"
             );
@@ -288,6 +288,7 @@ fn rfc4271_8_2_2_open_sent_sends_fsm_error_for_update_and_every_malformed_outcom
                 fsm_error_notification(NotificationError::FsmErrorOpenSent),
                 FsmOutput::StopHoldTimer,
                 FsmOutput::CloseTcpConnection,
+                FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
             ],
             "{label}"
         );
@@ -314,6 +315,7 @@ fn rfc4271_8_2_2_open_confirm_sends_fsm_error_for_update_and_every_malformed_out
                 FsmOutput::StopHoldTimer,
                 FsmOutput::StopKeepaliveTimer,
                 FsmOutput::CloseTcpConnection,
+                FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
             ],
             "{label}"
         );

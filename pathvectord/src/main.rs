@@ -5,6 +5,7 @@ mod egress;
 mod fib;
 mod grpc;
 mod lock_timing;
+mod management;
 mod metrics;
 mod outbound;
 mod owner_only_file;
@@ -42,12 +43,25 @@ async fn main() {
         std::process::exit(1);
     });
 
-    // Derive the sidecar path from the config file's directory.  Peers added
-    // via `add_peer` are persisted there and re-loaded on every startup.
-    let sidecar_path = std::path::PathBuf::from(&path)
+    // Checked before anything with a side effect runs, so a configuration that
+    // would expose the management API stops the daemon here.
+    let config_dir = std::path::PathBuf::from(&path)
         .parent()
         .unwrap_or(std::path::Path::new("."))
-        .join("dynamic_peers.toml");
+        .to_owned();
+    let management = management::ManagementListener::load(
+        &cfg.daemon.management,
+        cfg.daemon.grpc_port,
+        &config_dir,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("invalid [daemon.management] in {path}: {e}");
+        std::process::exit(1);
+    });
+
+    // Derive the sidecar path from the config file's directory.  Peers added
+    // via `add_peer` are persisted there and re-loaded on every startup.
+    let sidecar_path = config_dir.join("dynamic_peers.toml");
     let store = config::DynamicPeerStore::new(sidecar_path.clone());
     let dynamic_peers = store.load();
     if !dynamic_peers.is_empty() {
@@ -64,7 +78,7 @@ async fn main() {
     cfg.sidecar_path = Some(sidecar_path);
 
     // Returns only if startup fails or something required is lost.
-    let failure = daemon::run(cfg).await;
+    let failure = daemon::run(cfg, management).await;
     tracing::error!(%failure, "pathvectord exiting");
     std::process::exit(1);
 }
