@@ -173,7 +173,9 @@ mod session_retire_tests;
 pub(crate) use bootstrap::run;
 pub(crate) use command::DaemonCommand;
 pub(crate) use peering::policy_defaults;
-pub(crate) use policy_store::{PolicyChange, PolicyChangeError, change_policy};
+pub(crate) use policy_store::{
+    PolicyChange, PolicyChangeError, change_policy, list_stored_policies,
+};
 pub(crate) use rib_snapshot::RibSnapshot;
 pub(crate) use state::DaemonState;
 

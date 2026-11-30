@@ -31,7 +31,7 @@ use pathvector_types::AfiSafi;
 
 use crate::{
     DaemonState, RibSnapshot,
-    daemon::{DaemonCommand, PolicyChange, PolicyChangeError, change_policy},
+    daemon::{DaemonCommand, PolicyChange, PolicyChangeError, change_policy, list_stored_policies},
     persistence::{Action, Direction, Persistence},
 };
 
@@ -1024,11 +1024,8 @@ impl PolicyService for PolicyServiceImpl {
         _request: Request<ListStoredPoliciesRequest>,
     ) -> Result<Response<ListStoredPoliciesResponse>, Status> {
         let unspecified = PolicyAction::Unspecified as i32;
-        let policies = self
-            .state
-            .read()
+        let policies = list_stored_policies(&self.state)
             .await
-            .stored_policies()
             .into_iter()
             .map(|view| proto::StoredPolicy {
                 peer_address: view.stored.address.to_string(),

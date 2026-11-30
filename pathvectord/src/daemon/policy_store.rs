@@ -2,7 +2,8 @@
 //
 // The sidecar is written first, then the running daemon is changed, with the
 // sidecar's write lock held across both. `AddPeer` and `RemovePeer` take the
-// same lock, so neither can interleave with a policy change.
+// same lock, so neither can interleave with a policy change, and so does the
+// listing, so that it never sees one of the two without the other.
 //
 // A management call's future is dropped when its client gives up. Once the
 // write starts, the rest therefore runs in a task of its own.
@@ -40,6 +41,21 @@ pub(crate) struct StoredPolicyView {
     /// `None` when nothing defines the peer.
     pub(crate) in_force: Option<PerFamily>,
     pub(crate) definition_changed: bool,
+}
+
+/// Every stored policy change, each as the sidecar holds it and the daemon
+/// uses it.
+///
+/// The file is replaced before the running state follows, so this waits for a
+/// write in progress rather than answer from between the two.
+pub(crate) async fn list_stored_policies(state: &RwLock<DaemonState>) -> Vec<StoredPolicyView> {
+    let store = state.read().await.sidecar.clone();
+    // Taken before the state lock, as every writer does.
+    let _no_write = match &store {
+        Some(store) => Some(store.writer().await),
+        None => None,
+    };
+    state.read().await.stored_policies()
 }
 
 /// Makes `change` for `peer`. When this returns `Ok`, a durable change is on

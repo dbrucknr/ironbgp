@@ -440,7 +440,13 @@ service PolicyService {
   ///   INTERNAL         — the change could not be saved, and was not applied
   rpc SetExportDefault(SetExportDefaultRequest) returns (SetExportDefaultResponse);
 
-  /// Returns every stored policy change.
+  /// Returns every stored policy change, each as the sidecar holds it and the
+  /// daemon uses it: the call waits for a write in progress rather than answer
+  /// from the middle of one.
+  ///
+  /// RemovePeer answers before it is applied, so a removed peer's entries stay
+  /// listed until the removal has been saved. Poll this listing for them to go:
+  /// ListPeers no longer showing the peer does not mean that they have.
   rpc ListStoredPolicies(ListStoredPoliciesRequest) returns (ListStoredPoliciesResponse);
 
   /// Deletes a stored policy change and returns the peer to its definition.
