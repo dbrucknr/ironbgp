@@ -50,7 +50,7 @@ Sessions are either **iBGP** (internal — both routers are in the same AS) or *
                   └──► Connect
 ```
 
-An error this speaker detects in **`OpenSent`**, **`OpenConfirm`** or **`Established`** is sent to the peer in a NOTIFICATION before the TCP connection closes, giving it a machine-readable reason for the teardown.
+An error this speaker detects in **`OpenSent`**, **`OpenConfirm`** or **`Established`** is sent to the peer in a NOTIFICATION before the TCP connection closes, giving it a machine-readable reason for the teardown. Some OPENs that do not decode, such as one with the wrong version, are still dropped without one (see `TODO.md`).
 
 ### Retry policy
 
@@ -66,7 +66,7 @@ RFC 4271 §8.2.2 leaves a failed session in Idle and §8.1.1 leaves restarting i
 | We rejected the peer for lacking a required capability | Stays down until `Start`: RFC 5492 §3, "such peering SHOULD NOT be re-established automatically" |
 | Local AS configured as 0 | Not started (RFC 7607 §2) |
 
-After a header error or an undecodable OPEN the session waits in Active rather than Idle, so it also accepts a connection from the peer.
+A connection lost in `OpenSent`, including one the session closes for a message that does not decode, leaves it waiting in Active rather than Idle, so it also accepts a connection from the peer.
 
 The interval is fixed. There is no backoff, retry limit or peer oscillation damping (RFC 4271 §8.1.1 `DampPeerOscillations`), so a peer that keeps refusing the session is dialled once per interval indefinitely. The interval has a floor of `MIN_CONNECT_RETRY_TIME` (1 s): `connect_retry_time = 0` retries after one second.
 
