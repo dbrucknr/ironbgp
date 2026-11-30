@@ -413,6 +413,19 @@ async fn stop_cancels_the_retry_after_a_rejected_open() {
     session.assert_no_redial().await;
 }
 
+/// Peer removal: `HardStop` holds the session down like `Notification`.
+#[tokio::test]
+async fn hard_stop_cancels_the_retry_after_a_rejected_open() {
+    let session = Session::start().await;
+    rejected_open(&session).await;
+    session
+        .send_command(SessionCommand::HardStop(cease(
+            CeaseError::AdministrativeShutdown,
+        )))
+        .await;
+    session.assert_no_redial().await;
+}
+
 /// How a maximum-prefix limit holds a session down: its NOTIFICATION arrives
 /// while the retry for an error teardown is already pending.
 #[tokio::test]
