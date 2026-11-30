@@ -225,7 +225,8 @@ curl -s http://127.0.0.1:9180/readyz
   point it exits with status 1.
 - `/readyz` answers 200 once startup is complete, while the event loop is making
   progress and every requirement is met. It does not wait for peers to be Established,
-  or for originated routes to have been replayed.
+  or for originated routes to have been replayed, also while `replay_timeout` holds
+  the sessions.
 - A daemon that is ready but impaired in something optional still answers 200, with
   `"status":"degraded"` and the reasons in the body.
 
@@ -526,8 +527,9 @@ grants. Use a CA dedicated to the management API: whoever can issue a
 certificate from it can issue any listed name.
 
 **Read and write.** Writes are `AddPeer`, `RemovePeer`, `SoftReset`,
-`SetImportDefault`, `SetExportDefault`, `ClearStoredPolicy`, `OriginateRoute`,
-`OriginateRoutes`, `WithdrawOriginatedRoute` and `WithdrawOriginatedRoutes`.
+`CompleteReplay`, `SetImportDefault`, `SetExportDefault`, `ClearStoredPolicy`,
+`OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute` and
+`WithdrawOriginatedRoutes`.
 Every other RPC, streams included, is a read. Reads are not harmless: they show peers and the
 routing table.
 

@@ -238,7 +238,8 @@ metrics) but **dials no peer and accepts no BGP session** until a controller cal
 | `NOT_ENABLED` | `replay_timeout` is 0 |
 
 An ID from another process is refused with `FAILED_PRECONDITION`, and an empty one with
-`INVALID_ARGUMENT`; neither releases anything. It changes state: treat it like any other mutating call.
+`INVALID_ARGUMENT`; neither releases anything. It changes state: with mutual TLS it needs
+[write access](README.md#securing-the-management-api), like any other mutating call.
 
 **On timeout** the sessions start with whatever has been originated by then, possibly nothing. The
 daemon logs a warning and counts `pathvectord_replay_timeouts_total`. The gauge
@@ -251,8 +252,8 @@ Details:
   process. Nothing holds sessions again until the next start.
 - Peers added while holding are held too. Peer changes made before `CompleteReplay` are applied
   before it. A peer removed while holding is not started.
-- Do not make readiness or health wait for the release: a controller that waits for a ready
-  daemon would then never replay.
+- `/readyz` answers 200 while sessions are held. Do not make readiness or health wait for the
+  release elsewhere: a controller that waits for a ready daemon would then never replay.
 - `selection_deferral_time`, if set, starts counting when the sessions start, not when the daemon
   does. It delays the first update after the session is up, and so lengthens the gap in step 2 of
   the next list.

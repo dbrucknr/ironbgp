@@ -18,7 +18,7 @@ use pathvector_client::{
     ClientTls, DaemonClient as _, PathvectorClient,
     error::ClientError,
     test_pki::{Issued, TestCa},
-    types::{AddPeerParams, PolicyDirection},
+    types::{AddPeerParams, PolicyDirection, ReplayOutcome},
 };
 use pathvector_session::{
     framing::BgpCodec,
@@ -247,6 +247,44 @@ async fn a_read_only_client_cannot_lift_a_stored_restriction_after_a_restart() {
         .unwrap();
     assert!(operator.list_stored_policies().await.unwrap().is_empty());
     drop(daemon);
+}
+
+// ── Held sessions (#232, #235, #237) ────────────────────────────────────────
+
+/// Holding sessions for a replay does not hold readiness back: a controller
+/// that waits for a ready daemon would otherwise never replay.
+#[tokio::test]
+async fn a_daemon_holding_its_sessions_is_ready() {
+    let peer = FakePeer::bind().await;
+    let health = free_port();
+    let mut site = Site::new(peer.table("connect_retry_time = 1"));
+    site.daemon_lines = format!("health_port = {health}\nreplay_timeout = 600");
+    let mut daemon = Unattended::start(&site);
+    daemon.ready(health).await;
+    assert_no_dial(&peer, "a held peer was dialled").await;
+}
+
+#[tokio::test]
+async fn a_read_only_client_cannot_release_held_sessions() {
+    let ca = TestCa::new("cross-feature CA");
+    let peer = FakePeer::bind().await;
+    let mut site = Site::new(peer.table("connect_retry_time = 1"));
+    install_tls(&site, &ca);
+    site.daemon_lines = format!("replay_timeout = 600\n{MANAGEMENT_TLS}");
+
+    let (_daemon, mut operator, mut viewer) = start_secured(&site, &ca).await;
+    let originated = viewer.originated_routes().await.unwrap();
+    let instance = originated.daemon_instance_id.unwrap();
+    let result = viewer.complete_replay(&instance).await.map(drop);
+    assert!(denied(&result), "{result:?}");
+    assert_no_dial(&peer, "a refused CompleteReplay released the sessions").await;
+
+    let outcome = operator.complete_replay(&instance).await.unwrap();
+    assert_eq!(outcome, ReplayOutcome::Released);
+    tokio::time::timeout(TIMEOUT, peer.0.accept())
+        .await
+        .expect("the released session was never dialled")
+        .unwrap();
 }
 
 // ── Retries and peers that must stay down (#164, #237) ──────────────────────
