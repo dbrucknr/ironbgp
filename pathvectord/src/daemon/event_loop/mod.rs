@@ -14,6 +14,7 @@ use pathvector_session::transport::{SessionCommand, SessionEvent};
 use tokio::sync::{RwLock, mpsc, watch};
 
 use super::{DaemonState, MRAI};
+use crate::supervision::health::{HEARTBEAT_INTERVAL, Heartbeat};
 
 mod batch;
 mod forward;
@@ -27,11 +28,33 @@ pub(super) use session_control::handle_session_terminated;
 /// Each peer's session command channel, shared with the command processor.
 pub(super) type StopSenders = Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>;
 
+/// [`run_event_loop_with_heartbeat`] with nothing watching.
+#[cfg(test)]
 pub(crate) async fn run_event_loop(
+    event_rx: mpsc::Receiver<(IpAddr, SessionEvent)>,
+    state: Arc<RwLock<DaemonState>>,
+    stop_senders: Arc<StopSenders>,
+    fib_change_rx: Option<watch::Receiver<()>>,
+) {
+    run_event_loop_with_heartbeat(
+        event_rx,
+        state,
+        stop_senders,
+        fib_change_rx,
+        Heartbeat::default(),
+    )
+    .await;
+}
+
+/// Runs until `event_rx` closes, beating `heartbeat` each time round and at
+/// least every [`HEARTBEAT_INTERVAL`] while idle. A loop that is stuck in a
+/// handler, or cannot get the state lock, stops beating.
+pub(crate) async fn run_event_loop_with_heartbeat(
     mut event_rx: mpsc::Receiver<(IpAddr, SessionEvent)>,
     state: Arc<RwLock<DaemonState>>,
     stop_senders: Arc<StopSenders>,
     mut fib_change_rx: Option<watch::Receiver<()>>,
+    heartbeat: Heartbeat,
 ) {
     // MRAI flush timer — fires every MRAI/2 so suppressed eBGP routes are
     // re-advertised within one interval of their window expiring (RFC 4271 §9.2.1.1).
@@ -41,7 +64,13 @@ pub(crate) async fn run_event_loop(
     let mut mrai_timer = tokio::time::interval(MRAI / 2);
     mrai_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    // Wakes an idle loop so that it beats. Under load, each iteration does.
+    let mut heartbeat_timer = tokio::time::interval(HEARTBEAT_INTERVAL);
+    heartbeat_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
+        heartbeat.beat();
+
         // `std::future::pending()` for the None branch ensures the select arm
         // is compiled in but never resolves, keeping the loop alive on the
         // BGP event path alone.
@@ -59,6 +88,14 @@ pub(crate) async fn run_event_loop(
             }
 
             Ok(()) = fib_changed => timers::on_fib_change(&state, &stop_senders).await,
+
+            // A peer's outbound channel overflowed. Changes to the state from
+            // outside this loop (the management API, RPKI) can cause that, and
+            // nothing else would wake the loop to reset the peer.
+            () = async {
+                let reset_owed = state.read().await.closing.reset_owed();
+                reset_owed.notified().await;
+            } => timers::on_reset_owed(&state, &event_rx, &stop_senders).await,
 
             // RFC 4724 §4.2 — GR deadline timer.  Fire whenever the earliest
             // active deadline is reached.  If there are no active GR windows the
@@ -113,6 +150,10 @@ pub(crate) async fn run_event_loop(
             } => timers::on_max_prefix_idle_expired(&state, &stop_senders).await,
 
             _ = mrai_timer.tick() => timers::on_mrai_tick(&state, &stop_senders).await,
+
+            // Idle or not, show that the state lock can still be had: a
+            // loop that cannot take it can process nothing.
+            _ = heartbeat_timer.tick() => drop(state.read().await),
         }
     }
 }

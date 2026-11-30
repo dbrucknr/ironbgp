@@ -3,14 +3,15 @@
 
 use std::sync::Arc;
 
-use tokio::sync::RwLock;
+use tokio::{sync::RwLock, task::JoinHandle};
 
 use super::DaemonState;
 
 /// Installs the ROV import-policy term (if `reject_invalid`) and stores
 /// `handle` on `state`. If `reject_invalid`, also spawns the background task
 /// that re-evaluates every peer's import policy whenever `handle`'s ROA
-/// cache changes (see `pathvector_rpki::RtrHandle::subscribe`).
+/// cache changes (see `pathvector_rpki::RtrHandle::subscribe`), and returns it
+/// so that its loss can be noticed.
 ///
 /// Split out from `run_with` so this exact sequence is directly testable
 /// against any `RtrHandle` — a real one from `RtrClient::spawn`, or a
@@ -20,7 +21,7 @@ pub(super) async fn install_rpki(
     handle: pathvector_rpki::RtrHandle,
     reject_invalid: bool,
     state: &Arc<RwLock<DaemonState>>,
-) {
+) -> Option<JoinHandle<()>> {
     // Subscribe before doing anything else. `handle` was already returned
     // by `RtrClient::spawn`, whose background sync task starts running
     // concurrently the instant it's spawned — on a multi-thread runtime
@@ -40,6 +41,7 @@ pub(super) async fn install_rpki(
         }
         guard.rpki = Some(handle.clone());
     }
+    let mut reeval = None;
     if let Some(mut changed) = changed {
         // If the first sync already completed before we subscribed above,
         // its notification was sent to no receiver and this one will never
@@ -59,12 +61,13 @@ pub(super) async fn install_rpki(
         // channel, which never happens in practice (that task runs
         // forever) — a clean, non-panicking exit either way.
         let reeval_state = Arc::clone(state);
-        tokio::spawn(async move {
+        reeval = Some(tokio::spawn(async move {
             while changed.changed().await.is_ok() {
                 crate::lock_timing::write_timed(&reeval_state, "rpki_reeval")
                     .await
                     .reevaluate_all_import_policies();
             }
-        });
+        }));
     }
+    reeval
 }

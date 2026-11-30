@@ -107,6 +107,9 @@ remote_as = 65001
 | `grpc_port` | `u16` | `50051` | TCP port for the gRPC management API |
 | `management` | table | loopback, plaintext | Where the management API listens and who may use it. See [Securing the management API](#securing-the-management-api) |
 | `metrics_port` | `u16` | — | TCP port for the Prometheus `/metrics` scrape endpoint. Omit to disable. Conventional value: `9179` |
+| `fib_required` | `bool` | `false` | Set to `true` when forwarding depends on the kernel routes the daemon installs: startup then fails without a route writer (always, outside Linux), and the daemon is not ready while kernel integration is failing. See [Health and supervision](#health-and-supervision) |
+| `health_port` | `u16` | — | TCP port for the HTTP `/livez` and `/readyz` endpoints. Omit to disable. The container image expects `9180`. A port that cannot be bound fails startup. See [Health and supervision](#health-and-supervision) |
+| `health_address` | IP address | `127.0.0.1` | Address the health endpoints bind. They are unauthenticated |
 | `graceful_restart_time` | `u16` | `0` | Seconds peers should hold our routes after an unclean session loss (RFC 4724 §3). `0` lists no address family, so peers withdraw our routes immediately. See [Graceful Restart](#graceful-restart-rfc-4724) |
 | `restarting` | `bool` | `false` | Set to `true` when restarting pathvectord to set the RFC 4724 Restart State (R) bit, so peers do not wait for our End-of-RIB before advertising to us. It does not affect the Forwarding State bit. Remove after restart. Ignored when `graceful_restart_time = 0` |
 | `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux, IPv6 peer). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
@@ -198,6 +201,54 @@ remote_as = 65002
 
 ---
 
+## Health and supervision
+
+```toml
+[daemon]
+local_as     = 65001
+bgp_id       = "10.0.0.1"
+health_port  = 9180
+fib_required = false   # true on a forwarding router
+```
+
+```bash
+curl -s http://127.0.0.1:9180/readyz
+```
+
+- **Startup fails** (exit status 1) if the configuration does not parse, the management
+  or health port cannot be bound, no BGP listener can be bound, or the FIB is required
+  and cannot be written. Binding the default BGP port `179` needs
+  `CAP_NET_BIND_SERVICE` on Linux.
+- `/livez` answers 200 until the daemon loses something it cannot run without, at which
+  point it exits with status 1.
+- `/readyz` answers 200 once startup is complete, while the event loop is making
+  progress and every requirement is met. It does not wait for peers to be Established,
+  or for originated routes to have been replayed.
+- A daemon that is ready but impaired in something optional still answers 200, with
+  `"status":"degraded"` and the reasons in the body.
+
+What the configuration requires:
+
+| Setting | Effect on readiness |
+|---|---|
+| `fib_required = true` | Kernel integration must work. Otherwise its failures are reported as degraded |
+| `[daemon.rpki] reject_invalid = true` (default when RPKI is configured) | Not ready until validation data is loaded, and again if it expires or is flushed. A disconnect with data still usable is degraded |
+| `[daemon.rpki] reject_invalid = false` | RPKI failures are reported as degraded |
+
+The failure policy and every reason code are in
+[`ARCHITECTURE.md`](../ARCHITECTURE.md#supervision-and-health). The daemon restarts
+nothing: run it under systemd (`Restart=on-failure`), a container restart policy or the
+like.
+
+**Container image.** Its `HEALTHCHECK` asks `/readyz` on port `9180`
+(`PATHVECTOR_HEALTH_PORT`), so set `health_port = 9180`. It asks at the address the
+health listener is bound to, so `health_address` may be any address of the container; a
+wildcard (`0.0.0.0`, `::`) is asked over loopback. With no health listener on that port,
+the check only asks whether something listens on gRPC port `51200`, on any
+`[daemon.management]` address, which shows only that the port is open.
+
+---
+
 ## Observability
 
 pathvectord exposes a Prometheus-compatible `/metrics` endpoint for monitoring session
@@ -233,6 +284,10 @@ INFO pathvectord: Prometheus metrics listening on http://0.0.0.0:9179/metrics
 | `pathvectord_bgp_fib_routes_installed` | Gauge | `afi` | Routes currently installed in the kernel FIB, per successful install/withdraw outcome |
 | `pathvectord_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |
 | `pathvectord_bgp_import_policy_rejected_total` | Counter | `peer` | Routes rejected by import policy (`Decision::Reject`/`Next`); excludes RFC 7999 BLACKHOLE routes and transport-level drops |
+| `pathvectord_health_ready` | Gauge | — | `1` while `/readyz` would answer 200 |
+| `pathvectord_health_degraded` | Gauge | `reason` | `1` while that optional impairment holds |
+| `pathvectord_health_unmet_requirement` | Gauge | `reason` | `1` while that requirement is unmet, so the daemon is not ready |
+| `pathvectord_task_failures_total` | Counter | `task` | Long-lived tasks lost, including failures to bind. Nothing is restarted, so there is no restart counter. A required task's loss ends the process, so alert on the exit status as well |
 
 ### Quick check
 
@@ -300,6 +355,12 @@ scrape_configs:
 ### Useful PromQL queries
 
 ```promql
+# Is the daemon impaired, and how?
+pathvectord_health_degraded == 1
+
+# Why is it not ready?
+pathvectord_health_unmet_requirement == 1
+
 # Is any BGP session down?
 pathvectord_bgp_session_up == 0
 
@@ -1360,6 +1421,55 @@ stale_route_time = 360   # 0 disables the timer
 - It applies whether or not the "N" bit was exchanged.
 
 Peers added over gRPC (`AddPeer`) have the default; `AddPeer` does not carry the setting.
+
+---
+
+## Outbound queue overflow and recovery
+
+Each peer has a bounded queue of 256 outgoing UPDATE messages. An UPDATE that does
+not fit is dropped, so pathvectord resets that peer's session with Cease / Out of
+Resources (RFC 4486 §4) and sends the whole table again on the next session. Other
+peers are not affected.
+
+**A successful management request is not evidence of delivery.** `OriginateRoute`
+and the other mutating calls return success when the daemon's own tables have
+changed, whether or not the peers have been sent the change.
+
+### How long recovery takes
+
+| Step | What bounds it |
+|---|---|
+| The overflow is noticed | At once, as part of making the change. |
+| The reset is issued | When the event loop is next free: after the session events already queued have been handled. It does not depend on further traffic or timers. There is no wall-clock limit for a loop that is busy. |
+| The old connection closes | The Cease is queued behind data already being written. After 5 s the connection is dropped whether or not it was sent. This does not delay the next step. |
+| pathvectord reconnects | After the peer's `connect_retry_time`, **120 s by default** and never less than 1 s. Connections from the peer are refused until then, so the peer cannot shorten the wait. |
+| The table is correct again | When the new session's table dump has arrived. |
+
+So a peer that is reading again is correct after about `connect_retry_time` plus
+the time to open the session and send the table.
+
+There is **no bound** if the table itself cannot be sent without filling the
+queue, which routes with many differing attributes can cause: the new session is
+reset as well, and so on
+([#281](https://github.com/dbrucknr/pathvector/issues/281)).
+
+A peer that negotiated Graceful Restart with the RFC 8538 "N" bit may keep the old
+routes, withdrawn ones included, until the new session. End-of-RIB removes any
+that were not sent again.
+
+### What to watch
+
+| Signal | What it shows |
+|---|---|
+| Log, `ERROR`: `closing session: outbound UPDATE channel overflowed` | An overflow reset, with the `peer`. This is the only signal specific to overflow. |
+| `pathvectord_bgp_sessions_terminated_total{reason="notification_sent"}` | The session was ended by pathvectord. Other errors it detects count here too. |
+| `pathvectord_bgp_session_up` | `0` while the peer is down. |
+| `pathvectord_bgp_sessions_established_total` | Rises when the peer is back. Rising repeatedly with the above means the table cannot be sent. |
+| `GetPeer` / `ListPeers`: `session_state`, `uptime_seconds`, `prefixes_advertised` | Idle while down; afterwards Established with a new, small uptime. A poller can miss a short outage, so compare uptime or the counter rather than the state alone. |
+| `WatchPeers` | An event for each change of session state. |
+
+`prefixes_advertised` counts what pathvectord has put in the peer's Adj-RIB-Out. Between
+an overflow and the reset it includes changes that were dropped.
 
 ---
 
