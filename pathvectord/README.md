@@ -108,6 +108,7 @@ remote_as = 65001
 | `management` | table | loopback, plaintext | Where the management API listens and who may use it. See [Securing the management API](#securing-the-management-api) |
 | `metrics_port` | `u16` | — | TCP port for the Prometheus `/metrics` scrape endpoint. Omit to disable. Conventional value: `9179` |
 | `graceful_restart_time` | `u16` | `0` | Seconds peers should hold our routes after an unclean session loss (RFC 4724 §3). `0` lists no address family, so peers withdraw our routes immediately. See [Graceful Restart](#graceful-restart-rfc-4724) |
+| `fib_journal` | path | `<config file>.fib-journal` | Record of the kernel routes this daemon added. Must be writable and used by one daemon only. See [Routes the daemon did not add](#routes-the-daemon-did-not-add) |
 | `restarting` | `bool` | `false` | Set to `true` when restarting pathvectord to set the RFC 4724 Restart State (R) bit, so peers do not wait for our End-of-RIB before advertising to us. It does not affect the Forwarding State bit. Remove after restart. Ignored when `graceful_restart_time = 0` |
 | `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux, IPv6 peer). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
 
@@ -123,6 +124,46 @@ remote_as = 65001
 | `stale_route_time` | `u16` | `180` | RFC 8538 stale timer: the longest, in seconds, that a route kept by Graceful Restart may stay stale. `0` disables it. Dynamic peers use the default. See [The stale timer](#the-stale-timer-rfc-8538-41) |
 | `md5_password` | `string` | — | TCP MD5SIG authentication password (RFC 2385), 1–80 bytes; an empty or longer value is a config error. Both sides must use the same password. Linux only; see note below |
 | `blackhole_authorized_prefixes` | list of IPv4/IPv6 prefixes | — (**denied**) | RFC 7999 BLACKHOLE: setting this **is** the agreement to honor the BLACKHOLE community (65535:666) on this session, and the list is the scope the peer may blackhole (a `/32` or `/128` inside an authorized `/24` or `/48` is covered). Omitted: BLACKHOLE-tagged announcements are ignored — no null route, no Loc-RIB entry, nothing exported. See [BLACKHOLE](#blackhole-routes-rfc-7999) |
+
+### Routes the daemon did not add
+
+On Linux the daemon never replaces or deletes a kernel route it did not add: a static, IGP or
+connected route, or another BGP speaker's, survives even with the same prefix, table and
+`fib_metric` as a BGP route, through announcements, updates, withdrawals and restarts.
+RFC 4271 §3.2 leaves that choice to local policy.
+
+A BGP route that another route stands in the way of:
+
+- is **not installed**, and is logged;
+- stays selected and **advertised**, since the destination is still forwarded, by the other
+  route. If that route discards traffic (`blackhole`, `unreachable`), peers are drawing
+  traffic that is dropped;
+- counts in `pathvectord_bgp_fib_routes_blocked` (and `..._uninstalled`);
+- is installed once the other route has gone, within 30 seconds, without a restart.
+
+The same applies to RFC 7999 null routes.
+
+**What is this daemon's** is recorded in `fib_journal`, not inferred from `proto bgp`, which
+other speakers use too. At startup exactly the recorded routes are removed. If the journal
+cannot be written the daemon logs an error and runs, but its routes are left behind at the
+next start, where they block new ones.
+
+**Upgrading from a version without the journal:** its routes are not recorded, so they are
+left in place and block this version from installing those prefixes. Before starting the new
+version, stop the old one and remove them. If nothing else on the host adds `proto bgp`
+routes to that table:
+
+```bash
+sudo ip route flush table main proto bgp
+sudo ip -6 route flush table main proto bgp
+```
+
+Replace `main` with `fib_table`. Where other speakers share the table, delete only
+pathvectord's routes. A reboot also clears them. The daemon warns at startup if the table
+holds `proto bgp` routes it has no record of.
+
+Limits when another program changes the same prefix at the same instant are listed in the
+`pathvector-sys` README.
 
 ### BLACKHOLE routes (RFC 7999)
 
@@ -232,6 +273,7 @@ INFO pathvectord: Prometheus metrics listening on http://0.0.0.0:9179/metrics
 | `pathvectord_bgp_originated_routes` | Gauge | `afi` | Routes this daemon self-originates (bypasses import policy; `afi=ipv4` or `afi=ipv6`) |
 | `pathvectord_bgp_fib_routes_installed` | Gauge | `afi` | Routes currently installed in the kernel FIB, per successful install/withdraw outcome |
 | `pathvectord_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or the install was refused. They are still advertised; each is logged and retried when the resolving table changes |
+| `pathvectord_bgp_fib_routes_blocked` | Gauge | `afi` | Of the uninstalled, routes another source's route stands in the way of. Retried until it has gone |
 | `pathvectord_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |
 | `pathvectord_bgp_import_policy_rejected_total` | Counter | `peer` | Routes rejected by import policy (`Decision::Reject`/`Next`); excludes RFC 7999 BLACKHOLE routes and transport-level drops |
 
