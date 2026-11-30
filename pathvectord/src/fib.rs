@@ -51,12 +51,12 @@
 //! withdrawal named the route type to delete (issue #266).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fmt,
     future::Future,
     hash::Hash,
     io,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -67,7 +67,7 @@ use std::{
 use pathvector_rib::{BestPathChange, oracle::NextHopOracle};
 use pathvector_sys::{
     FibStatus, FibWrite, KernelOracle as SysOracle, SnapshotHealth,
-    fib::{DegradedCause, ImmediateNextHop},
+    fib::{DegradedCause, ImmediateNextHop, Resolution},
 };
 use pathvector_types::{IpAddress, NextHop, Nlri};
 use tokio::sync::{Notify, watch};
@@ -102,6 +102,32 @@ impl NextHopOracle for DaemonOracle {
         }
     }
 
+    /// RFC 4271 §9.1.2 / §9.1.2.1: not resolvable if a route for the prefix
+    /// would itself become the longest match for `NEXT_HOP`, unless an attached
+    /// subnet resolves it, in which case no route is used to forward to it.
+    fn is_resolvable_for(&self, next_hop: &NextHop, destination: IpAddr, prefix_len: u8) -> bool {
+        if !self.is_reachable(next_hop) {
+            return false;
+        }
+        let resolved = match next_hop {
+            NextHop::V4(addr) => self.0.resolve_v4(*addr).map(|r| (IpAddr::V4(*addr), r)),
+            NextHop::V6(addr) => self.0.resolve_v6(*addr).map(|r| (IpAddr::V6(*addr), r)),
+            NextHop::V6WithLinkLocal { global, link_local } => [*global, *link_local]
+                .into_iter()
+                .filter(|a| !a.is_unspecified())
+                .find_map(|a| self.0.resolve_v6(a).map(|r| (IpAddr::V6(a), r))),
+        };
+        let Some((target, resolution)) = resolved else {
+            // The table changed since `is_reachable`; the change is signalled.
+            return false;
+        };
+        let recursive = would_resolve_itself(&resolution, destination, prefix_len, target);
+        if recursive {
+            log_recursive_next_hop(destination, prefix_len, target);
+        }
+        !recursive
+    }
+
     fn igp_metric(&self, next_hop: &NextHop) -> Option<u32> {
         match next_hop {
             NextHop::V4(addr) => self.0.igp_metric_v4(*addr),
@@ -114,6 +140,56 @@ impl NextHopOracle for DaemonOracle {
                 }
             }
         }
+    }
+}
+
+/// Whether a route for `destination/prefix_len`, once installed, would be the
+/// route that resolves `next_hop` — a route resolving itself (RFC 4271
+/// §9.1.2.1). It has to cover `next_hop` more specifically than the route that
+/// resolves it now. An attached subnet is not such a case: the immediate next
+/// hop is then `next_hop` on that interface, and no route is followed to it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // as DaemonOracle
+fn would_resolve_itself(
+    resolution: &Resolution,
+    destination: IpAddr,
+    prefix_len: u8,
+    next_hop: IpAddr,
+) -> bool {
+    !resolution.attached
+        && prefix_len > resolution.matched_len
+        && covers(destination, prefix_len, next_hop)
+}
+
+/// Whether `destination/prefix_len` covers `addr`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // as DaemonOracle
+fn covers(destination: IpAddr, prefix_len: u8, addr: IpAddr) -> bool {
+    // The bits that differ, above the host part.
+    let same_above = |a: u128, b: u128, width: u32| {
+        (a ^ b)
+            .checked_shr(width.saturating_sub(prefix_len.into()))
+            .is_none_or(|above| above == 0)
+    };
+    match (destination, addr) {
+        (IpAddr::V4(d), IpAddr::V4(a)) => same_above(u32::from(d).into(), u32::from(a).into(), 32),
+        (IpAddr::V6(d), IpAddr::V6(a)) => same_above(d.into(), a.into(), 128),
+        _ => false,
+    }
+}
+
+/// §9.1.2.1: "Whenever a BGP speaker identifies a route that fails the
+/// resolvability check because of mutual recursion, an error message SHOULD be
+/// logged." Selection runs again on every change, so each prefix is named once.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // as DaemonOracle
+fn log_recursive_next_hop(destination: IpAddr, prefix_len: u8, next_hop: IpAddr) {
+    const MOST_NAMED: usize = 1024;
+    static NAMED: Mutex<BTreeSet<(IpAddr, u8)>> = Mutex::new(BTreeSet::new());
+    let Ok(mut named) = NAMED.lock() else { return };
+    if named.len() < MOST_NAMED && named.insert((destination, prefix_len)) {
+        tracing::warn!(
+            prefix = %format!("{destination}/{prefix_len}"),
+            %next_hop,
+            "route not selected: installed, it would resolve its own next hop"
+        );
     }
 }
 
@@ -2262,6 +2338,49 @@ mod tests {
         let gw: Ipv6Addr = "2001:db8::1".parse().unwrap();
         assert!(!oracle.is_reachable(&NextHop::V6(gw)));
         assert!(oracle.igp_metric(&NextHop::V6(gw)).is_none());
+    }
+
+    // ── Self-resolving routes (RFC 4271 §9.1.2, §9.1.2.1) ────────────────────
+
+    /// "it is also important that implementations do not consider feasible
+    /// routes that would become unresolvable if they were installed in the
+    /// Routing Table [...] (an example of such routes would be mutually
+    /// recursive routes)".
+    #[test]
+    fn a_route_that_would_become_its_own_resolver_is_recognised() {
+        use std::net::IpAddr;
+
+        use pathvector_sys::fib::Resolution;
+
+        let ip = |a: &str| a.parse::<IpAddr>().unwrap();
+        let via_gateway = |matched_len| Resolution {
+            next_hop: ImmediateNextHop::direct(ip("10.0.0.9")),
+            matched_len,
+            attached: false,
+        };
+        let attached = Resolution {
+            attached: true,
+            ..via_gateway(24)
+        };
+        let check = |resolution, destination: &str, len, next_hop: &str| {
+            super::would_resolve_itself(&resolution, ip(destination), len, ip(next_hop))
+        };
+
+        // More specific than the resolving /23 and covering NEXT_HOP.
+        assert!(check(via_gateway(23), "198.18.10.0", 24, "198.18.10.10"));
+        // Anything covering NEXT_HOP beats a default route.
+        assert!(check(via_gateway(0), "198.18.0.0", 15, "198.18.10.10"));
+        assert!(check(via_gateway(32), "2001:db8::", 48, "2001:db8::1"));
+        // Does not cover NEXT_HOP.
+        assert!(!check(via_gateway(0), "198.18.11.0", 24, "198.18.10.10"));
+        // Less specific than, or the same as, the resolving route: that route
+        // keeps resolving NEXT_HOP.
+        assert!(!check(via_gateway(24), "198.18.0.0", 15, "198.18.10.10"));
+        assert!(!check(via_gateway(24), "198.18.10.0", 24, "198.18.10.10"));
+        assert!(!check(via_gateway(0), "0.0.0.0", 0, "198.18.10.10"));
+        assert!(!check(via_gateway(0), "::", 0, "2001:db8::1"));
+        // NEXT_HOP is on an attached subnet.
+        assert!(!check(attached, "10.0.0.2", 32, "10.0.0.2"));
     }
 
     // ── Kernel FIB status logging (issue #59) ────────────────────────────────

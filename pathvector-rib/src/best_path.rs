@@ -1,4 +1,8 @@
-use std::{cmp::Ordering, collections::HashMap};
+use std::{
+    cmp::Ordering,
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 
 use ipnetx::interfaces::IpAddress;
 use pathvector_types::{Asn, LocalPref, PeerType};
@@ -115,6 +119,17 @@ pub fn select_best<A: IpAddress, S: std::hash::BuildHasher>(
 /// // With AlwaysReachable the route is kept.
 /// assert!(select_best_with_oracle(&candidates, &AlwaysReachable).is_some());
 /// ```
+/// `address` as an [`IpAddr`].
+fn ip_addr<A: IpAddress>(address: A) -> IpAddr {
+    let bits = address.to_u128();
+    if A::BITS == 32 {
+        // IpAddress::to_u128 puts an IPv4 address in the low 32 bits.
+        IpAddr::V4(Ipv4Addr::from(u32::try_from(bits).unwrap_or_default()))
+    } else {
+        IpAddr::V6(Ipv6Addr::from(bits))
+    }
+}
+
 #[must_use]
 pub fn select_best_with_oracle<'a, A: IpAddress, S: std::hash::BuildHasher>(
     candidates: &'a HashMap<PeerId, Route<A>, S>,
@@ -124,10 +139,10 @@ pub fn select_best_with_oracle<'a, A: IpAddress, S: std::hash::BuildHasher>(
     let reachable: Vec<_> = candidates
         .iter()
         .filter(|(_, route)| {
-            route
-                .next_hop
-                .as_ref()
-                .is_none_or(|nh| oracle.is_reachable(nh))
+            route.next_hop.as_ref().is_none_or(|nh| {
+                let prefix = route.nlri.prefix();
+                oracle.is_resolvable_for(nh, ip_addr(prefix.ip()), route.nlri.prefix_len())
+            })
         })
         .collect();
 
@@ -1654,6 +1669,35 @@ mod oracle_tests {
         let oracle = RejectOracle(unreachable_nh);
         let (winner, _) = select_best_with_oracle(&candidates, &oracle).unwrap();
         assert_eq!(winner, peer(2), "reachable route must win over unreachable");
+    }
+
+    /// §9.1.2: the oracle is asked about each candidate with that candidate's
+    /// own prefix, so it can exclude one that would resolve through itself.
+    #[test]
+    fn test_selection_asks_the_oracle_about_the_candidates_own_prefix() {
+        struct NotFor(IpAddr, u8);
+
+        impl NextHopOracle for NotFor {
+            fn is_reachable(&self, _: &NextHop) -> bool {
+                true
+            }
+            fn is_resolvable_for(&self, _: &NextHop, destination: IpAddr, len: u8) -> bool {
+                (destination, len) != (self.0, self.1)
+            }
+            fn igp_metric(&self, _: &NextHop) -> Option<u32> {
+                None
+            }
+        }
+
+        let candidates = HashMap::from([(
+            peer(1),
+            RouteBuilder::new(nlri(), Origin::Igp, AsPath::new())
+                .next_hop(nh(10, 0, 0, 9))
+                .build(),
+        )]);
+        let own = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0));
+        assert!(select_best_with_oracle(&candidates, &NotFor(own, 24)).is_none());
+        assert!(select_best_with_oracle(&candidates, &NotFor(own, 25)).is_some());
     }
 
     /// Step 1: when all candidates have unreachable next-hops, no route is
