@@ -2320,7 +2320,7 @@ immediate next hop comes from the resolving route (#299).
 **Negative routes: what the snapshot still cannot see** (follow-ups to #57):
 
 - *Policy routing.* A `throw` route, or any route in a table other than the mirrored
-  one, is resolved against the mirrored table alone: thrown traffic is reported
+  one (`next_hop_table`), is resolved against the mirrored table alone: thrown traffic is reported
   unreachable even if a later `ip rule` table would carry it. Modelling the rule chain
   (`fib_rules_lookup`) would need a rule dump and per-table snapshots.
 - *Nexthop objects.* A route through `RTA_NH_ID` is classified by the type the kernel
@@ -2346,7 +2346,7 @@ immediate next hop comes from the resolving route (#299).
 - *Readiness gate.* `pathvectord` does not wait for the first `Ready` before starting
   sessions; it relies on the change notification to re-evaluate next hops when the
   first dump lands.
-- *Stale-route dump.* `KernelFib::stale_bgp_routes` uses `rtnetlink`'s dump, which
+- *Stale-route dump.* `FibWriter::stale_bgp_routes` uses `rtnetlink`'s dump, which
   cannot tell a complete dump from one cut short by a closed connection; it should use
   the supervisor's `read_dump`.
 - *Resync cost.* A resync dumps every route of both families, BGP-installed ones

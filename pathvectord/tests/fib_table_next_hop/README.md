@@ -1,18 +1,16 @@
-# Next-hop resolution with a non-default `fib_table`
+# Next-hop resolution, `fib_table` and `next_hop_table`
 
-Regression fixture for [issue #186](https://github.com/dbrucknr/pathvector/issues/186).
-It changes no daemon behaviour; it records it.
+Regression fixture for issues
+[#186](https://github.com/dbrucknr/pathvector/issues/186),
+[#299](https://github.com/dbrucknr/pathvector/issues/299) and
+[#300](https://github.com/dbrucknr/pathvector/issues/300).
 
-## The workload that fails
+## The workload that failed
 
-On Linux, `[daemon] fib_table` names the table BGP routes are **installed** into. It
-is also the only table next hops are **resolved** against
-(`daemon/bootstrap.rs`: the same value goes to `KernelFib::new` and `FibWriter::new`).
-With a non-default table that holds no route to the next hops, such as a fresh table
-used with `ip rule`, every IPv4 route is held back: nothing is selected, installed
-or advertised, although the host reaches the next hops through `main`.
-
-Smallest form:
+`[daemon] fib_table` names the table BGP routes are installed into. It used to be the
+only table next hops were resolved against too. With a table of its own that held no
+route to the next hops, such as a fresh table used with `ip rule`, every IPv4 route was
+held back, although the host reached the next hops through `main`:
 
 ```toml
 [daemon]
@@ -20,9 +18,13 @@ fib_table = 100   # empty table; the next hop is on a connected subnet
 ```
 
 ```text
-pathvector route originate 100.64.1.0/24 --next-hop 10.1.0.2   # succeeds
-# no peer is sent the route; `route list-originated` does not show it
+pathvector route originate 100.64.1.0/24 --next-hop 10.1.0.2   # succeeded
+# no peer was sent the route; `route list-originated` did not show it
 ```
+
+Now that configuration is refused at startup until `next_hop_table` says what to resolve
+against. `next_hop_table = 254` advertises the routes (scenario `split`);
+`next_hop_table = 100` keeps holding them (scenario `empty`).
 
 ## Running it
 
@@ -49,15 +51,18 @@ It is not part of CI.
    10.2.0.2, fd00:2::2                                      10.4.0.2
 ```
 
-The daemon also originates one route per next-hop class through its API. No
-namespace has a default route.
+The daemon also originates one route per next-hop class through its API. Only the
+`defaultroute` scenario has a default route.
 
-| Scenario | `fib_table` | Contents of table 100 |
-|---|---|---|
-| `default` | 254 | one route not in `main` (class `t100`) |
-| `empty` | 100 | nothing |
-| `covering` | 100 | copies of the connected routes and of most static routes |
-| `all` | 0 | nothing |
+| Scenario | `fib_table` | `next_hop_table` | Extra routes |
+|---|---|---|---|
+| `default` | 254 | unset (254) | table 100: one route not in `main` (class `t100`) |
+| `split` | 100 | 254 | none |
+| `empty` | 100 | 100 | table 100 empty |
+| `covering` | 100 | 100 | table 100: the connected routes and most static routes |
+| `all` | 0 | unset (0) | none |
+| `defaultroute` | 254 | unset (254) | a default route in `main` |
+| `refused` | 100 | unset | the daemon must not start |
 
 Next-hop classes (the fourth column of `baseline.tsv`):
 
@@ -69,7 +74,7 @@ Next-hop classes (the fourth column of `baseline.tsv`):
 | `t100` | behind a route in table 100 only |
 | `bgp` | behind a route in `main` tagged `proto bgp` |
 | `bh` | behind a `blackhole` host route in `main` beneath a unicast route |
-| `none` | covered by no route anywhere |
+| `none` | covered by no route (other than a default route) |
 | `own` | the daemon's own loopback address |
 | `self` | inside the announced prefix itself |
 | `peerdef` | whatever BIRD chooses, over an IPv4 session (a global IPv6 address) |
@@ -80,43 +85,44 @@ Next-hop classes (the fourth column of `baseline.tsv`):
 The script prints one row per route (`selected`, `to_ebgp`, `to_ibgp`,
 `installed_in`) and applies two different kinds of check.
 
-**Invariants** hold under any choice of semantics and come from the RFC, not from the
+**Invariants** come from the RFC and the settings' documented meaning, not from the
 daemon. A failure exits 2.
 
-- A next hop no route covers is never selected or advertised (RFC 4271 §9.1.2).
-- With the default table, a next hop reachable through `main` is advertised
-  (RFC 4271 §3.2).
+- A next hop no route covers is never selected or advertised (RFC 4271 §9.1.2). A
+  blackholed one is not either, nor one only a BGP route covers.
+- Where next hops are resolved against `main`, one reachable through it is advertised
+  (RFC 4271 §3.2). This includes `split`, the workload above.
 - A selected route received from a peer is installed, with the immediate next hop of
   the route resolving `NEXT_HOP`, and follows that route when it moves
   (RFC 4271 §5.1.3, §9.1.2).
 - A route that would resolve its own next hop (`self`) is not selected (§9.1.2).
 - The sources' routes all reached the daemon, so "not advertised" is not "not sent".
+- The `refused` configuration exits 1 and names the setting to add.
 
 **`baseline.tsv`** records what the daemon is expected to do. A difference exits 1.
 Rows not covered by an invariant record behaviour and are not a statement that it is
-correct. When a change alters
-behaviour on purpose, derive the expected rows from the agreed semantics and the RFC
-first, compare, and only then update the file.
+correct. When a change alters behaviour on purpose, derive the expected rows from the
+agreed semantics and the RFC first, compare, and only then update the file.
 
 ## What the recorded run shows
 
-Open gaps, none of them decided here:
+- With `defaultroute`, `none`, `own` and `bgp` are resolvable: the default route is the
+  best route that is not BGP's. For `bgp` the kernel itself would reach the address
+  through the BGP route, while the daemon installs through the default route's gateway.
+- `empty` and `covering`: resolution follows table 100 alone, so `empty` holds back 20
+  of 20 routes reachable through `main`, `covering` holds `mainonly` back and accepts
+  `bh` although `main` blackholes it. That is what `next_hop_table = 100` asks for. The
+  exception is `linklocal`: the oracle accepts a link-local address no route covers.
 
-1. `empty`: 20 of 20 IPv4 and received IPv6 routes with a next hop reachable via
-   `main` are held back. The exception is `linklocal`: the oracle accepts a
-   link-local address that no route covers, so those routes are advertised and
-   installed into table 100.
-2. `covering`: resolution follows table 100 alone, so `mainonly` is held back and
-   `bh` is accepted although `main` blackholes it.
-3. IPv6 origination ignores the supplied next hop
-   (`grpc.rs::parse_originate_request_v6`), so it is never checked: even `none` is
-   advertised to the eBGP peer, and the iBGP peer is sent `::`, which BIRD rejects
-   ("Invalid NEXT_HOP attribute - zero address"). The script reports this as a known
-   defect.
+Open gaps:
 
-Fixed since the fixture was added: routes with a next hop behind a gateway were
-advertised but not installed (issue #299). IPv4 originated routes are installed only
-after a routing change makes them best, not when originated.
+- IPv6 origination ignores the supplied next hop
+  (`grpc.rs::parse_originate_request_v6`), so it is never checked: even `none` is
+  advertised to the eBGP peer, and the iBGP peer is sent `::`, which BIRD rejects
+  ("Invalid NEXT_HOP attribute - zero address"). The script reports this as a known
+  defect and does not apply the next-hop invariants to those rows.
+- IPv4 originated routes are installed only after a routing change makes them best, not
+  when originated.
 
 Not covered: `ip rule` chains, VRF devices, ECMP, nexthop objects, and kernels other
 than the one recorded in `baseline.tsv`.

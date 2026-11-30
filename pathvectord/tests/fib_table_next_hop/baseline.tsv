@@ -1,7 +1,8 @@
 # What pathvectord is expected to do (recorded 2026-11-30 on Linux 7.0.14 with
-# BIRD 2.0.12). The rows changed for issue #299 were derived from RFC 4271
-# §5.1.3 and §9.1.2 before the run. The other rows record behaviour and are NOT
-# a statement of what is correct: see README.md before changing one.
+# BIRD 2.0.12). The rows for issues #299 and #300 were derived from RFC 4271
+# and the settings' documented meaning before the run. Rows no invariant covers
+# record behaviour and are NOT a statement of what is correct: see README.md
+# before changing one.
 # scenario	source	family	next_hop_class	selected	to_ebgp	to_ibgp	installed_in
 default	orig	v4	conn	yes	yes	yes	-
 default	orig	v4	static	yes	yes	yes	-
@@ -59,6 +60,56 @@ default	ibgp	v6	mainonly	yes	yes	n/a	main
 default	ibgp	v6	peerdef	yes	yes	n/a	main
 default	orig	v4	none:add-main	yes	yes	-	main
 default	orig	v4	none:removed	no	no	-	-
+split	orig	v4	conn	yes	yes	yes	-
+split	orig	v4	static	yes	yes	yes	-
+split	orig	v4	ospf	yes	yes	yes	-
+split	orig	v4	bgp	no	no	no	-
+split	orig	v4	bh	no	no	no	-
+split	orig	v4	none	no	no	no	-
+split	orig	v4	mainonly	yes	yes	yes	-
+split	orig	v4	own	no	no	no	-
+split	orig	v6	conn	yes	yes	no	-
+split	orig	v6	static	yes	yes	no	-
+split	orig	v6	ospf	yes	yes	no	-
+split	orig	v6	bgp	yes	yes	no	-
+split	orig	v6	bh	yes	yes	no	-
+split	orig	v6	none	yes	yes	no	-
+split	orig	v6	mainonly	yes	yes	no	-
+split	orig	v6	own	yes	yes	no	-
+split	ebgp	v4	conn	yes	yes	yes	100
+split	ebgp	v4	static	yes	yes	yes	100
+split	ebgp	v4	ospf	yes	yes	yes	100
+split	ebgp	v4	bgp	no	no	no	-
+split	ebgp	v4	bh	no	no	no	-
+split	ebgp	v4	none	no	no	no	-
+split	ebgp	v4	mainonly	yes	yes	yes	100
+split	ebgp	v4	self	no	no	no	-
+split	ebgp	v6	conn	yes	yes	yes	100
+split	ebgp	v6	static	yes	yes	yes	100
+split	ebgp	v6	ospf	yes	yes	yes	100
+split	ebgp	v6	bgp	no	no	no	-
+split	ebgp	v6	bh	no	no	no	-
+split	ebgp	v6	none	no	no	no	-
+split	ebgp	v6	mainonly	yes	yes	yes	100
+split	ebgp	v6	peerdef	yes	yes	yes	100
+split	ebgp	v6	linklocal	yes	yes	yes	100
+split	ibgp	v4	conn	yes	yes	n/a	100
+split	ibgp	v4	static	yes	yes	n/a	100
+split	ibgp	v4	ospf	yes	yes	n/a	100
+split	ibgp	v4	bgp	no	no	n/a	-
+split	ibgp	v4	bh	no	no	n/a	-
+split	ibgp	v4	none	no	no	n/a	-
+split	ibgp	v4	mainonly	yes	yes	n/a	100
+split	ibgp	v6	conn	yes	yes	n/a	100
+split	ibgp	v6	static	yes	yes	n/a	100
+split	ibgp	v6	ospf	yes	yes	n/a	100
+split	ibgp	v6	bgp	no	no	n/a	-
+split	ibgp	v6	bh	no	no	n/a	-
+split	ibgp	v6	none	no	no	n/a	-
+split	ibgp	v6	mainonly	yes	yes	n/a	100
+split	ibgp	v6	peerdef	yes	yes	n/a	100
+split	orig	v4	none:add-main	yes	yes	-	100
+split	orig	v4	none:removed	no	no	-	-
 empty	orig	v4	conn	no	no	no	-
 empty	orig	v4	static	no	no	no	-
 empty	orig	v4	ospf	no	no	no	-
@@ -212,3 +263,51 @@ all	ibgp	v6	bh	no	no	n/a	-
 all	ibgp	v6	none	no	no	n/a	-
 all	ibgp	v6	mainonly	yes	yes	n/a	main
 all	ibgp	v6	peerdef	yes	yes	n/a	main
+defaultroute	orig	v4	conn	yes	yes	yes	-
+defaultroute	orig	v4	static	yes	yes	yes	-
+defaultroute	orig	v4	ospf	yes	yes	yes	-
+defaultroute	orig	v4	bgp	yes	yes	yes	-
+defaultroute	orig	v4	bh	no	no	no	-
+defaultroute	orig	v4	none	yes	yes	yes	-
+defaultroute	orig	v4	mainonly	yes	yes	yes	-
+defaultroute	orig	v4	own	yes	yes	yes	-
+defaultroute	orig	v6	conn	yes	yes	no	-
+defaultroute	orig	v6	static	yes	yes	no	-
+defaultroute	orig	v6	ospf	yes	yes	no	-
+defaultroute	orig	v6	bgp	yes	yes	no	-
+defaultroute	orig	v6	bh	yes	yes	no	-
+defaultroute	orig	v6	none	yes	yes	no	-
+defaultroute	orig	v6	mainonly	yes	yes	no	-
+defaultroute	orig	v6	own	yes	yes	no	-
+defaultroute	ebgp	v4	conn	yes	yes	yes	main
+defaultroute	ebgp	v4	static	yes	yes	yes	main
+defaultroute	ebgp	v4	ospf	yes	yes	yes	main
+defaultroute	ebgp	v4	bgp	yes	yes	yes	main
+defaultroute	ebgp	v4	bh	no	no	no	-
+defaultroute	ebgp	v4	none	yes	yes	yes	main
+defaultroute	ebgp	v4	mainonly	yes	yes	yes	main
+defaultroute	ebgp	v4	self	no	no	no	-
+defaultroute	ebgp	v6	conn	yes	yes	yes	main
+defaultroute	ebgp	v6	static	yes	yes	yes	main
+defaultroute	ebgp	v6	ospf	yes	yes	yes	main
+defaultroute	ebgp	v6	bgp	yes	yes	yes	main
+defaultroute	ebgp	v6	bh	no	no	no	-
+defaultroute	ebgp	v6	none	yes	yes	yes	main
+defaultroute	ebgp	v6	mainonly	yes	yes	yes	main
+defaultroute	ebgp	v6	peerdef	yes	yes	yes	main
+defaultroute	ebgp	v6	linklocal	yes	yes	yes	main
+defaultroute	ibgp	v4	conn	yes	yes	n/a	main
+defaultroute	ibgp	v4	static	yes	yes	n/a	main
+defaultroute	ibgp	v4	ospf	yes	yes	n/a	main
+defaultroute	ibgp	v4	bgp	yes	yes	n/a	main
+defaultroute	ibgp	v4	bh	no	no	n/a	-
+defaultroute	ibgp	v4	none	yes	yes	n/a	main
+defaultroute	ibgp	v4	mainonly	yes	yes	n/a	main
+defaultroute	ibgp	v6	conn	yes	yes	n/a	main
+defaultroute	ibgp	v6	static	yes	yes	n/a	main
+defaultroute	ibgp	v6	ospf	yes	yes	n/a	main
+defaultroute	ibgp	v6	bgp	yes	yes	n/a	main
+defaultroute	ibgp	v6	bh	no	no	n/a	-
+defaultroute	ibgp	v6	none	yes	yes	n/a	main
+defaultroute	ibgp	v6	mainonly	yes	yes	n/a	main
+defaultroute	ibgp	v6	peerdef	yes	yes	n/a	main
