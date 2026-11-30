@@ -315,6 +315,7 @@ pub enum PolicyCommands {
     ///
     /// Re-evaluates the peer's Adj-RIB-In against the new policy and propagates
     /// any Loc-RIB changes to all established peers — no session reset required.
+    /// The daemon saves the change: it applies across restarts.
     SetImport {
         /// Peer IPv4 or IPv6 address.
         #[arg(value_name = "ADDRESS")]
@@ -328,6 +329,7 @@ pub enum PolicyCommands {
     /// Re-evaluates the Loc-RIB for this peer against the new policy; the peer
     /// receives UPDATEs for newly accepted prefixes and WITHDRAWs for rejected
     /// ones — no session reset required.
+    /// The daemon saves the change: it applies across restarts.
     SetExport {
         /// Peer IPv4 or IPv6 address.
         #[arg(value_name = "ADDRESS")]
@@ -335,6 +337,26 @@ pub enum PolicyCommands {
         /// New default action.
         decision: Decision,
     },
+
+    /// List the saved policy changes. `set-import` and `set-export` are saved
+    /// by the daemon and override its config file across restarts.
+    List,
+
+    /// Delete a saved policy change and return the peer to its definition.
+    Clear {
+        /// Peer IPv4 or IPv6 address.
+        #[arg(value_name = "ADDRESS")]
+        peer: String,
+        /// Which saved change to delete.
+        direction: DirectionArg,
+    },
+}
+
+/// Which default policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DirectionArg {
+    Import,
+    Export,
 }
 
 /// Policy default action.

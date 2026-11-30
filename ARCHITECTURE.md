@@ -215,7 +215,7 @@ blocks waiting on slow gRPC clients.
 
 | Class | Result |
 |---|---|
-| **Startup failure**: configuration that does not parse; the management server or health listener cannot bind; no BGP listener can bind; `fib_required` and the route writer cannot be opened | exit 1, never ready |
+| **Startup failure**: configuration that does not parse; a sidecar of saved state that is corrupt or incompatible; the management server or health listener cannot bind; no BGP listener can bind; `fib_required` and the route writer cannot be opened | exit 1, never ready |
 | **Task termination** while running, by panic, return or cancellation | required task: exit 1. Optional task: degraded |
 | **Backend failure**: the task is alive, but netlink or the RPKI cache is failing | never exits. Required: not ready until it recovers. Optional: degraded |
 

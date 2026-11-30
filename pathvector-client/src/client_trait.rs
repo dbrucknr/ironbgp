@@ -36,6 +36,12 @@
 //!     fn set_export_default(&mut self, _: &str, _: bool) -> impl Future<Output = Result<(), ClientError>> + Send {
 //!         async { Ok(()) }
 //!     }
+//!     fn list_stored_policies(&mut self) -> impl Future<Output = Result<Vec<pathvector_client::types::StoredPolicy>, ClientError>> + Send {
+//!         async { Ok(vec![]) }
+//!     }
+//!     fn clear_stored_policy(&mut self, _: IpAddr, _: pathvector_client::types::PolicyDirection) -> impl Future<Output = Result<(), ClientError>> + Send {
+//!         async { Ok(()) }
+//!     }
 //!     fn originate_route(&mut self, _: OriginateRouteParams) -> impl Future<Output = Result<(), ClientError>> + Send {
 //!         async { Ok(()) }
 //!     }
@@ -50,6 +56,9 @@
 //!     }
 //!     fn list_originated_routes(&mut self) -> impl Future<Output = Result<Vec<Route>, ClientError>> + Send {
 //!         async { Ok(vec![]) }
+//!     }
+//!     fn originated_routes(&mut self) -> impl Future<Output = Result<pathvector_client::types::OriginatedRoutes, ClientError>> + Send {
+//!         async { Ok(pathvector_client::types::OriginatedRoutes { daemon_instance_id: None, routes: vec![] }) }
 //!     }
 //!     fn watch_routes(&mut self, _: Option<&str>) -> impl Future<Output = Result<pathvector_client::BoxStream<pathvector_client::types::RouteEvent>, ClientError>> + Send {
 //!         async { Ok(Box::pin(futures::stream::empty()) as pathvector_client::BoxStream<_>) }
@@ -86,20 +95,20 @@ use crate::{
     BoxStream, PathvectorClient,
     error::ClientError,
     proto::{
-        AddPeerRequest, GetBestRouteRequest, GetPeerRequest, GetRpkiStatusRequest,
-        ListCandidatesRequest, ListOriginatedRoutesRequest, ListPeersRequest, ListRoutesRequest,
-        OriginateRouteRequest, OriginateRoutesRequest, PolicyAction, RemovePeerRequest,
-        SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest, ValidateRoaRequest,
-        WatchPeersRequest, WatchRoutesRequest, WithdrawOriginatedRouteRequest,
-        WithdrawOriginatedRoutesRequest,
+        AddPeerRequest, ClearStoredPolicyRequest, GetBestRouteRequest, GetPeerRequest,
+        GetRpkiStatusRequest, ListCandidatesRequest, ListPeersRequest, ListRoutesRequest,
+        ListStoredPoliciesRequest, OriginateRouteRequest, OriginateRoutesRequest, PolicyAction,
+        PolicyDirection as ProtoPolicyDirection, RemovePeerRequest, SetExportDefaultRequest,
+        SetImportDefaultRequest, SoftResetRequest, ValidateRoaRequest, WatchPeersRequest,
+        WatchRoutesRequest, WithdrawOriginatedRouteRequest, WithdrawOriginatedRoutesRequest,
     },
     types::{
-        AddPeerParams, OriginateRouteParams, PeerEvent, PeerState, RoaValidity, Route, RouteEvent,
-        RpkiStatus,
+        AddPeerParams, OriginateRouteParams, OriginatedRoutes, PeerEvent, PeerState,
+        PolicyDirection, RoaValidity, Route, RouteEvent, RpkiStatus, StoredPolicy,
     },
 };
 
-/// Abstracts the seven gRPC calls used to manage a running `pathvectord` daemon.
+/// Abstracts the gRPC calls used to manage a running `pathvectord` daemon.
 ///
 /// [`PathvectorClient`] implements this trait.  Implement it on your own type
 /// to write unit tests that exercise command or business logic without a live
@@ -175,6 +184,23 @@ pub trait DaemonClient {
         accept: bool,
     ) -> impl Future<Output = Result<(), ClientError>> + Send;
 
+    /// Return every saved policy change. `set_import_default` and
+    /// `set_export_default` are saved before they succeed.
+    fn list_stored_policies(
+        &mut self,
+    ) -> impl Future<Output = Result<Vec<StoredPolicy>, ClientError>> + Send;
+
+    /// Delete a saved policy change and return the peer to its definition.
+    ///
+    /// # Errors
+    ///
+    /// `NOT_FOUND` if nothing is saved for that peer and direction.
+    fn clear_stored_policy(
+        &mut self,
+        peer: IpAddr,
+        direction: PolicyDirection,
+    ) -> impl Future<Output = Result<(), ClientError>> + Send;
+
     /// Inject a single locally originated route into the daemon's Loc-RIB.
     fn originate_route(
         &mut self,
@@ -206,6 +232,13 @@ pub trait DaemonClient {
     fn list_originated_routes(
         &mut self,
     ) -> impl Future<Output = Result<Vec<Route>, ClientError>> + Send;
+
+    /// Return the originated routes together with the daemon process that
+    /// holds them. Originated routes do not survive a daemon restart: compare
+    /// [`OriginatedRoutes::daemon_instance_id`] to notice one.
+    fn originated_routes(
+        &mut self,
+    ) -> impl Future<Output = Result<OriginatedRoutes, ClientError>> + Send;
 
     /// Subscribe to live Loc-RIB changes.
     ///
@@ -526,6 +559,37 @@ impl DaemonClient for PathvectorClient {
         Ok(())
     }
 
+    async fn list_stored_policies(&mut self) -> Result<Vec<StoredPolicy>, ClientError> {
+        let response = self
+            .policy
+            .list_stored_policies(ListStoredPoliciesRequest {})
+            .await?
+            .into_inner();
+        response
+            .policies
+            .into_iter()
+            .map(|p| StoredPolicy::try_from(p).map_err(ClientError::from))
+            .collect()
+    }
+
+    async fn clear_stored_policy(
+        &mut self,
+        peer: IpAddr,
+        direction: PolicyDirection,
+    ) -> Result<(), ClientError> {
+        let direction = match direction {
+            PolicyDirection::Import => ProtoPolicyDirection::Import,
+            PolicyDirection::Export => ProtoPolicyDirection::Export,
+        };
+        self.policy
+            .clear_stored_policy(ClearStoredPolicyRequest {
+                peer_address: peer.to_string(),
+                direction: direction as i32,
+            })
+            .await?;
+        Ok(())
+    }
+
     async fn originate_route(&mut self, params: OriginateRouteParams) -> Result<(), ClientError> {
         self.origination
             .originate_route(OriginateRouteRequest::from(params))
@@ -572,15 +636,11 @@ impl DaemonClient for PathvectorClient {
     }
 
     async fn list_originated_routes(&mut self) -> Result<Vec<Route>, ClientError> {
-        let resp = self
-            .origination
-            .list_originated_routes(ListOriginatedRoutesRequest {})
-            .await?
-            .into_inner();
-        resp.routes
-            .into_iter()
-            .map(|r| Route::try_from(r).map_err(ClientError::from))
-            .collect()
+        PathvectorClient::list_originated_routes(self).await
+    }
+
+    async fn originated_routes(&mut self) -> Result<OriginatedRoutes, ClientError> {
+        PathvectorClient::originated_routes(self).await
     }
 
     async fn watch_routes(
@@ -725,6 +785,18 @@ mod tests {
             Ok(())
         }
 
+        async fn list_stored_policies(&mut self) -> Result<Vec<StoredPolicy>, ClientError> {
+            Ok(vec![])
+        }
+
+        async fn clear_stored_policy(
+            &mut self,
+            _: IpAddr,
+            _: PolicyDirection,
+        ) -> Result<(), ClientError> {
+            Ok(())
+        }
+
         async fn set_export_default(
             &mut self,
             _peer: &str,
@@ -753,6 +825,13 @@ mod tests {
             prefixes: Vec<String>,
         ) -> Result<u32, ClientError> {
             Ok(u32::try_from(prefixes.len()).unwrap_or(u32::MAX))
+        }
+
+        async fn originated_routes(&mut self) -> Result<OriginatedRoutes, ClientError> {
+            Ok(OriginatedRoutes {
+                daemon_instance_id: None,
+                routes: vec![],
+            })
         }
 
         async fn list_originated_routes(&mut self) -> Result<Vec<Route>, ClientError> {
@@ -1040,6 +1119,18 @@ mod tests {
             async fn set_import_default(&mut self, _: &str, _: bool) -> Result<(), ClientError> {
                 Ok(())
             }
+            async fn list_stored_policies(&mut self) -> Result<Vec<StoredPolicy>, ClientError> {
+                Ok(vec![])
+            }
+
+            async fn clear_stored_policy(
+                &mut self,
+                _: IpAddr,
+                _: PolicyDirection,
+            ) -> Result<(), ClientError> {
+                Ok(())
+            }
+
             async fn set_export_default(&mut self, _: &str, _: bool) -> Result<(), ClientError> {
                 Ok(())
             }
@@ -1064,6 +1155,13 @@ mod tests {
             ) -> Result<u32, ClientError> {
                 Ok(u32::try_from(p.len()).unwrap_or(u32::MAX))
             }
+            async fn originated_routes(&mut self) -> Result<OriginatedRoutes, ClientError> {
+                Ok(OriginatedRoutes {
+                    daemon_instance_id: None,
+                    routes: vec![],
+                })
+            }
+
             async fn list_originated_routes(&mut self) -> Result<Vec<Route>, ClientError> {
                 Ok(vec![])
             }
