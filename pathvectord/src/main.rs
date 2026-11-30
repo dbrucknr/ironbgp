@@ -24,7 +24,9 @@ async fn main() {
 
     let mut args = std::env::args().skip(1);
     let path = args.next().unwrap_or_else(|| {
-        eprintln!("usage: pathvectord <config.toml>");
+        eprintln!(
+            "usage: pathvectord <config.toml>\n       pathvectord sidecar check|export|restore ..."
+        );
         std::process::exit(1);
     });
     if path == "sidecar" {

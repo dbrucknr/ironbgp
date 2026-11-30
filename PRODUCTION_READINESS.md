@@ -228,15 +228,34 @@ advertising the daemon as a general replacement for mature routing suites.
 
 ### PR-7: Define persistence and restart semantics for operator mutations
 
-Peer additions are persisted in a sidecar, while other runtime state—policy
-changes, originated routes, timers, and transient control-plane decisions—has
-different or implicit restart behavior. Operators need to know exactly what
-survives a process restart and how static config interacts with persisted state.
+**Status:** the exit criteria are implemented; the gate stays open on the items
+below. [`pathvectord/PERSISTENCE.md`](pathvectord/PERSISTENCE.md) holds the
+matrix for every mutating RPC, the tradeoffs, the controller replay procedure and
+the backup and restore commands.
+
+Only dynamic peers are saved, in a versioned sidecar that is written atomically
+and flushed, and that stops the start when it is corrupt or newer than the
+daemon. Every mutating response reports its persistence class, and
+`daemon_instance_id` lets a controller notice a restart. Restart tests run the
+real binary (`pathvectord/tests/restart.rs`).
 
 **Exit criteria:** document a persistence matrix for every mutating RPC; make
 durable mutations atomic and versioned; detect corrupt/incompatible state; and
 provide an explicit export/backup/restore path. Ephemeral mutations should be
 named and reported as such.
+
+**Still open:**
+
+- `AddPeer` and `RemovePeer` answer before the sidecar is written, so a failed
+  write reaches only the log and `pathvectord_sidecar_write_failures_total`
+  ([#182](https://github.com/dbrucknr/pathvector/issues/182)).
+- Product decision: Graceful Restart peers drop originated routes when the
+  session re-establishes after a restart, before a controller can replay them
+  ([options](pathvectord/PERSISTENCE.md#graceful-restart-does-not-cover-originated-routes)).
+- `ListOriginatedRoutes` omits IPv6 routes
+  ([#120](https://github.com/dbrucknr/pathvector/issues/120)).
+- Production-shaped evidence: no restart drill under load, no power-loss test,
+  and no interoperability run of the restart sequence.
 
 ### PR-8: Define compatibility, upgrade, and rollback contracts
 

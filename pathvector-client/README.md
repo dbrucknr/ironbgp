@@ -80,6 +80,7 @@ async fn list_peers(client: &mut impl DaemonClient) -> Result<Vec<PeerState>, Cl
 | `withdraw_originated_route(prefix)` | Withdraw a previously originated route |
 | `withdraw_originated_routes(vec)` | Batch withdrawal |
 | `list_originated_routes()` | All currently originated routes |
+| `originated_routes()` | The same, plus `daemon_instance_id` |
 | `watch_routes(peer)` | Stream live RIB changes (snapshot + deltas) |
 | `watch_peers()` | Stream live peer state changes |
 | `add_peer(params)` | Add a peer at runtime without restarting the daemon |
@@ -145,6 +146,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+**Originated routes do not survive a daemon restart.** `originated_routes()` returns a
+`daemon_instance_id` that is different after every restart; a controller that sees it change
+must send its whole desired set again. The
+[replay procedure](../pathvectord/PERSISTENCE.md#replaying-state-from-a-controller) covers a
+restart in the middle of a pass.
 
 ---
 

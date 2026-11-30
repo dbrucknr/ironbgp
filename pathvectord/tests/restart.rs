@@ -451,7 +451,17 @@ async fn dynamic_peer_changes_survive_a_restart() {
 
     daemon
         .client
-        .add_peer(dynamic_peer("192.0.2.20", 65020))
+        .add_peer(AddPeerParams {
+            export_default: Some(false),
+            ..dynamic_peer("192.0.2.20", 65020)
+        })
+        .await
+        .unwrap();
+    daemon.wait_for_peer(ip("192.0.2.20"), true).await;
+    // A later policy change is not written back to the saved peer.
+    daemon
+        .client
+        .set_export_default("192.0.2.20", true)
         .await
         .unwrap();
     daemon
@@ -477,6 +487,7 @@ async fn dynamic_peer_changes_survive_a_restart() {
     site.wait_for_sidecar(|t| t.contains("192.0.2.11") && !t.contains("192.0.2.21"))
         .await;
     assert!(site.sidecar_text().starts_with("version = 1\n"));
+    assert!(site.sidecar_text().contains("export_default = \"reject\""));
     daemon.kill();
 
     let mut daemon = site.start().await;
