@@ -241,9 +241,10 @@ nothing: run it under systemd (`Restart=on-failure`), a container restart policy
 like.
 
 **Container image.** Its `HEALTHCHECK` asks `/readyz` on port `9180`
-(`PATHVECTOR_HEALTH_PORT`) on loopback, so set `health_port = 9180` and leave
-`health_address` at loopback or `0.0.0.0`. With no health listener on that port, the
-check only asks whether something listens on gRPC port `51200`, on any
+(`PATHVECTOR_HEALTH_PORT`), so set `health_port = 9180`. It asks at the address the
+health listener is bound to, so `health_address` may be any address of the container; a
+wildcard (`0.0.0.0`, `::`) is asked over loopback. With no health listener on that port,
+the check only asks whether something listens on gRPC port `51200`, on any
 `[daemon.management]` address, which shows only that the port is open.
 
 ---
