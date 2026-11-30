@@ -40,6 +40,9 @@ pub struct Site {
     pub dir: tempfile::TempDir,
     /// The `[[peers]]` tables of the config file.
     pub peers: String,
+    /// More lines for `[daemon]`.
+    pub daemon_lines: String,
+    pub graceful_restart_time: u16,
 }
 
 impl Site {
@@ -47,6 +50,8 @@ impl Site {
         Self {
             dir: tempfile::tempdir().unwrap(),
             peers: peers.into(),
+            daemon_lines: String::new(),
+            graceful_restart_time: 120,
         }
     }
 
@@ -84,8 +89,8 @@ impl Site {
         let text = format!(
             "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\nlocal_ipv6 = \"2001:db8::1\"\n\
              grpc_port = {grpc_port}\nbgp_port = 0\nfib_table = 4242\n\
-             graceful_restart_time = 120\n\n{}",
-            self.peers
+             graceful_restart_time = {}\n{}\n{}",
+            self.graceful_restart_time, self.daemon_lines, self.peers
         );
         std::fs::write(self.config(), text).unwrap();
     }
