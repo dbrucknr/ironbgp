@@ -143,6 +143,7 @@ fn make_state() -> DaemonState {
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     };
     DaemonState::new(

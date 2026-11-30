@@ -65,6 +65,7 @@ fn make_state() -> DaemonState {
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     };
     // Build local capabilities with GR time 120 and N-bit set, matching a
@@ -441,6 +442,7 @@ fn notification_flushes_when_local_daemon_has_no_gr() {
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     };
     // Local daemon has graceful_restart_time = 0 → no N-bit advertised.

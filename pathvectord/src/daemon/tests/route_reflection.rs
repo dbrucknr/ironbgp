@@ -861,6 +861,7 @@ fn invariant_reflects_parity_after_add_peer() {
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     };
     let (tx, _rx) = mpsc::channel(64);

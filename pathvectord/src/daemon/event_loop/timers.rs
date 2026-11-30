@@ -65,6 +65,33 @@ pub(super) async fn on_gr_deadline(state: &Arc<RwLock<DaemonState>>, stop_sender
     }
 }
 
+/// RFC 8538 §4.1: some routes have been stale for their peer's stale time.
+pub(super) async fn on_stale_timer(state: &Arc<RwLock<DaemonState>>, stop_senders: &StopSenders) {
+    let mut s = crate::lock_timing::write_timed(state, "stale_timer").await;
+    s.on_stale_timer(tokio::time::Instant::now());
+    s.flush_pending();
+    crate::metrics::update_rib_sizes(
+        s.rib.loc_rib.len(),
+        s.rib.loc_rib_v6.len(),
+        &s.rib.prefixes_advertised,
+    );
+    let stalled = s.take_stalled_peers();
+    drop(s);
+
+    for peer in stalled {
+        tracing::error!(
+            peer = %peer,
+            "closing session: outbound UPDATE channel overflowed during stale timer flush"
+        );
+        send_to_session(
+            stop_senders,
+            peer,
+            automatic_stop(CeaseError::OutOfResources),
+        )
+        .await;
+    }
+}
+
 /// RFC 4724 §4.1: the Selection_Deferral_Timer expired.
 pub(super) async fn on_selection_deferral_expired(
     state: &Arc<RwLock<DaemonState>>,

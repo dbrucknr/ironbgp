@@ -48,6 +48,7 @@ fn make_state_with_limit(
         },
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     }];
     let mut senders = HashMap::new();
@@ -198,6 +199,7 @@ fn no_limit_when_unconfigured() {
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     }];
     let mut senders = HashMap::new();
@@ -245,6 +247,7 @@ fn add_peer_populates_max_prefix_maps() {
         max_prefixes_restart: Some(30),
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     };
     let mut state = DaemonState::new(
@@ -390,6 +393,7 @@ fn make_state_for_loop(
         },
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     };
     let mut senders = HashMap::new();
@@ -810,6 +814,7 @@ fn peer_cfg(address: IpAddr, remote_as: u32, v4_limit: Option<u32>) -> config::P
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     }
 }
@@ -949,6 +954,7 @@ fn cease_when_v6_limit_exceeded() {
         max_prefixes_restart: None,
         role: None,
         confederation_member: false,
+        stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     };
     let mut state = DaemonState::new(

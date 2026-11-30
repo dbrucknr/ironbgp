@@ -523,6 +523,7 @@ impl PeerService for PeerServiceImpl {
             // configured as confederation members until the proto surface
             // is extended.
             confederation_member: false,
+            stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         };
 
@@ -1436,6 +1437,7 @@ mod tests {
                 max_prefixes_restart: None,
                 role: None,
                 confederation_member: false,
+                stale_route_time: Default::default(),
                 blackhole_authorized_prefixes: None,
             })
             .collect();
