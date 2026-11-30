@@ -17,6 +17,8 @@
 mod class;
 pub(crate) mod cli;
 mod format;
+#[cfg(test)]
+pub(crate) mod held_disk;
 mod instance;
 mod policy;
 mod store;
@@ -28,4 +30,4 @@ pub(crate) use class::{
 pub(crate) use format::Contents;
 pub(crate) use instance::DaemonInstanceId;
 pub(crate) use policy::{Action, Direction, PerFamily, PolicyDefaults, PolicyLedger, StoredPolicy};
-pub(crate) use store::{DynamicPeerStore, Removal, StoreError, report_unsaved_change};
+pub(crate) use store::{DynamicPeerStore, Removal, StoreError, Writer, report_unsaved_change};

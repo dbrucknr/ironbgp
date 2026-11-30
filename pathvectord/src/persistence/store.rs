@@ -75,7 +75,8 @@ pub(crate) enum Removal {
 /// from interleaving with another change.
 pub(crate) struct Writer {
     store: DynamicPeerStore,
-    _held: OwnedMutexGuard<()>,
+    /// Shared with the write in progress, which outlives a dropped caller.
+    held: Arc<OwnedMutexGuard<()>>,
 }
 
 impl DynamicPeerStore {
@@ -191,7 +192,7 @@ impl DynamicPeerStore {
     pub(crate) async fn writer(&self) -> Writer {
         Writer {
             store: self.clone(),
-            _held: Arc::clone(&self.writing).lock_owned().await,
+            held: Arc::new(Arc::clone(&self.writing).lock_owned().await),
         }
     }
 }
@@ -251,13 +252,16 @@ impl Writer {
     }
 
     /// Reads, applies `change` and, if it returns true, writes back. Runs on a
-    /// blocking thread: the flushes can take milliseconds.
+    /// blocking thread: the flushes can take milliseconds. Dropping the future
+    /// does not stop that thread, so it keeps the write lock until it is done.
     async fn modify(
         &mut self,
         change: impl FnOnce(&mut Contents) -> bool + Send + 'static,
     ) -> Result<(), StoreError> {
         let store = self.store.clone();
+        let held = Arc::clone(&self.held);
         tokio::task::spawn_blocking(move || {
+            let _held = held;
             let mut contents = store.contents()?;
             if change(&mut contents) {
                 store.replace_all(&contents)?;

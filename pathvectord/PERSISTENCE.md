@@ -60,6 +60,10 @@ and are in force before any session starts.
 - **A write that fails, fails the call** with `INTERNAL`, and neither the running policy nor the
   file changes. If the directory is read-only, policy cannot be changed at runtime at all, not
   even to tighten it.
+- **A client that gives up does not stop a change half way.** A call abandoned before the write
+  starts (a deadline passed while it waited for an earlier change, say) changes nothing. Once the
+  write has started, the daemon saves and applies the whole change, and later changes wait for it.
+  The client cannot tell which happened: read `ListStoredPolicies` before assuming either.
 - **A stored change overrides the peer's definition**: its entry in the config file or, for a peer
   the file does not name, what `AddPeer` gave.
 - **If the definition has changed since the change was stored, reject wins** over accept. The

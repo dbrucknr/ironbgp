@@ -976,6 +976,9 @@ impl PolicyServiceImpl {
                 PolicyChangeError::NotSaved(e) => Status::internal(format!(
                     "the change was not saved, so it was not applied: {e}"
                 )),
+                PolicyChangeError::Interrupted(e) => Status::internal(format!(
+                    "the change did not finish; see ListStoredPolicies for what was saved: {e}"
+                )),
             })
     }
 }

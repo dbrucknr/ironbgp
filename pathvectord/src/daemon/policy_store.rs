@@ -3,11 +3,15 @@
 // The sidecar is written first, then the running daemon is changed, with the
 // sidecar's write lock held across both. `AddPeer` and `RemovePeer` take the
 // same lock, so neither can interleave with a policy change.
+//
+// A management call's future is dropped when its client gives up. Once the
+// write starts, the rest therefore runs in a task of its own.
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::persistence::{
-    Action, Direction, PerFamily, Persistence, Removal, StoreError, StoredPolicy, apply_stored,
+    Action, Direction, PerFamily, Persistence, Removal, StoreError, StoredPolicy, Writer,
+    apply_stored,
 };
 
 /// What to do with one peer's stored change in one direction.
@@ -25,6 +29,8 @@ pub(crate) enum PolicyChangeError {
     NothingStored,
     /// The sidecar could not be written. Nothing has changed.
     NotSaved(StoreError),
+    /// The task making the change ended early, so how far it got is unknown.
+    Interrupted(String),
 }
 
 /// A stored change and what it amounts to now.
@@ -37,15 +43,19 @@ pub(crate) struct StoredPolicyView {
 }
 
 /// Makes `change` for `peer`. When this returns `Ok`, a durable change is on
-/// disk and in force; when it returns an error, neither has happened.
+/// disk and in force; when it returns an error other than `Interrupted`,
+/// neither has happened.
+///
+/// Dropping the future leaves both as they were, or, once the write has
+/// started, still makes the whole change.
 pub(crate) async fn change_policy(
-    state: &RwLock<DaemonState>,
+    state: &Arc<RwLock<DaemonState>>,
     peer: IpAddr,
     direction: Direction,
     change: PolicyChange,
 ) -> Result<Persistence, PolicyChangeError> {
     let store = state.read().await.sidecar.clone();
-    let mut writer = match &store {
+    let writer = match &store {
         Some(store) => Some(store.writer().await),
         None => None,
     };
@@ -77,6 +87,24 @@ pub(crate) async fn change_policy(
         }
     };
 
+    // Nothing has changed yet, so being dropped up to here does no harm.
+    let saved_then_applied =
+        save_and_apply(Arc::clone(state), writer, peer, direction, change, stored);
+    tokio::spawn(saved_then_applied)
+        .await
+        .unwrap_or_else(|e| Err(PolicyChangeError::Interrupted(e.to_string())))
+}
+
+/// Writes `stored` (the checked form of `change`), then puts it in force,
+/// holding `writer` until both are done.
+async fn save_and_apply(
+    state: Arc<RwLock<DaemonState>>,
+    mut writer: Option<Writer>,
+    peer: IpAddr,
+    direction: Direction,
+    change: PolicyChange,
+    stored: Option<StoredPolicy>,
+) -> Result<Persistence, PolicyChangeError> {
     if let Some(writer) = &mut writer {
         match stored {
             Some(policy) => writer.store_policy(policy).await,
@@ -90,7 +118,7 @@ pub(crate) async fn change_policy(
         Direction::Import => "grpc_set_import_default",
         Direction::Export => "grpc_set_export_default",
     };
-    let mut s = crate::lock_timing::write_timed(state, kind).await;
+    let mut s = crate::lock_timing::write_timed(&state, kind).await;
     // Without a sidecar there is nothing to keep or to go back to.
     let in_force = if let (PolicyChange::Set(action), None) = (change, &writer) {
         Some(PerFamily::both(action))
@@ -189,3 +217,7 @@ impl DaemonState {
 #[cfg(test)]
 #[path = "policy_store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "policy_cancel_tests.rs"]
+mod cancel_tests;

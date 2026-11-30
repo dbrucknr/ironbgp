@@ -1,7 +1,7 @@
 //! Every mutating RPC says what a restart does to its change (the matrix in
 //! `PERSISTENCE.md`), and `ListOriginatedRoutes` identifies the process.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use tokio::sync::{RwLock, mpsc};
 use tonic::Request;
@@ -313,4 +313,71 @@ async fn the_inventory_returns_originated_routes_faithfully_in_pages() {
         }))
         .await;
     assert_eq!(bad.unwrap_err().code(), tonic::Code::InvalidArgument);
+}
+
+/// The same through a real server: a client that gives up resets its stream,
+/// which drops the handler where it stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_gives_up_does_not_split_disk_from_running_policy() {
+    use pathvector_client::{DaemonClient as _, PathvectorClient};
+
+    // Given up on while writing, then while waiting for the daemon state.
+    for state_is_busy in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dynamic_peers.toml");
+        let (disk, held) = crate::persistence::held_disk::gate();
+        let state = state();
+        state.write().await.sidecar = Some(crate::persistence::DynamicPeerStore::on(
+            crate::owner_only_file::OwnerOnlyFile::on(path.clone(), disk),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(proto::policy_service_server::PolicyServiceServer::new(
+                    PolicyServiceImpl {
+                        state: Arc::clone(&state),
+                    },
+                ))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let mut client = PathvectorClient::connect(format!("http://{address}")).unwrap();
+
+        let mut call = Box::pin(client.set_export_default(STATIC, false));
+        tokio::select! {
+            _ = &mut call => panic!("the write is held"),
+            () = held.reached() => {}
+        }
+        let busy = if state_is_busy {
+            let busy = state.write().await;
+            held.release();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Some(busy)
+        } else {
+            None
+        };
+        // The client's deadline passes. Give the server time to hear of it.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), call)
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        match busy {
+            Some(busy) => drop(busy),
+            None => held.release(),
+        }
+        // Wait for whatever is still making the change.
+        let store = state.read().await.sidecar.clone().unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(store.writer().await);
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("reject"), "{saved}");
+        assert_eq!(
+            state.read().await.stored_policies().len(),
+            1,
+            "saved but not in force (state busy: {state_is_busy})"
+        );
+    }
 }

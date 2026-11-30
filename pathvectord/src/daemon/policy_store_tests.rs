@@ -26,7 +26,7 @@ fn config(peer_lines: &str) -> config::Config {
 
 /// What one daemon process holds, as `main` and `build_daemon` set it up from
 /// a config file and the sidecar at `path`.
-fn start(mut cfg: config::Config, path: &std::path::Path) -> RwLock<DaemonState> {
+fn start(mut cfg: config::Config, path: &std::path::Path) -> Arc<RwLock<DaemonState>> {
     let store = DynamicPeerStore::new(path.to_path_buf());
     restore(&mut cfg, store.load().unwrap());
     let senders = cfg
@@ -48,7 +48,7 @@ fn start(mut cfg: config::Config, path: &std::path::Path) -> RwLock<DaemonState>
     state.peer_persistence =
         crate::persistence::PeerPersistence::with_sidecar(&cfg.peers, &cfg.restored.dynamic_peers);
     state.policy_ledger = cfg.restored.policies.clone();
-    RwLock::new(state)
+    Arc::new(RwLock::new(state))
 }
 
 /// The default action of each of the peer's four policies:
@@ -81,7 +81,11 @@ use Action::{Accept, Reject};
 
 const OPEN_FILE: &str = "import_default = \"accept\"\nexport_default = \"accept\"";
 
-async fn set(state: &RwLock<DaemonState>, direction: Direction, action: Action) -> Persistence {
+async fn set(
+    state: &Arc<RwLock<DaemonState>>,
+    direction: Direction,
+    action: Action,
+) -> Persistence {
     change_policy(state, peer(), direction, PolicyChange::Set(action))
         .await
         .unwrap()
@@ -314,7 +318,7 @@ fn dynamic_peer(export: &str) -> config::PeerConfig {
 async fn removing_a_dynamic_peer_removes_its_stored_policy() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("dynamic_peers.toml");
-    let state = Arc::new(start(config(""), &path));
+    let state = start(config(""), &path);
     let dynamic: IpAddr = DYNAMIC.parse().unwrap();
     run_commands(&state, vec![DaemonCommand::AddPeer(dynamic_peer("accept"))]).await;
     change_policy(
@@ -346,7 +350,7 @@ async fn removing_a_dynamic_peer_removes_its_stored_policy() {
 async fn removing_a_static_peer_keeps_its_stored_restriction() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("dynamic_peers.toml");
-    let state = Arc::new(start(config(OPEN_FILE), &path));
+    let state = start(config(OPEN_FILE), &path);
     set(&state, Direction::Export, Reject).await;
 
     run_commands(&state, vec![DaemonCommand::RemovePeer(peer())]).await;

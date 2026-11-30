@@ -718,3 +718,36 @@ async fn there_is_one_writer_at_a_time() {
     drop(held);
     other.writer().await;
 }
+
+/// A write goes on after its caller is gone, so the lock must too: two writes
+/// at once share a temporary file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_write_keeps_the_lock_until_it_is_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let (disk, held) = crate::persistence::held_disk::gate();
+    let store = DynamicPeerStore::on(OwnerOnlyFile::on(
+        dir.path().join("dynamic_peers.toml"),
+        disk,
+    ));
+    let mut writer = store.writer().await;
+    let mut write = Box::pin(writer.store_policy(stored(1, Direction::Export)));
+    tokio::select! {
+        _ = &mut write => panic!("the write is held"),
+        () = held.reached() => {}
+    }
+    drop(write);
+    drop(writer);
+
+    let waiting = tokio::time::timeout(std::time::Duration::from_millis(100), store.writer()).await;
+    assert!(
+        waiting.is_err(),
+        "a second writer while the first still writes"
+    );
+
+    held.release();
+    store.writer().await;
+    assert_eq!(
+        store.load().unwrap().policies,
+        [stored(1, Direction::Export)]
+    );
+}
