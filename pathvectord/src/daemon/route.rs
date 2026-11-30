@@ -8,16 +8,11 @@ impl DaemonState {
     /// Applies one UPDATE from `peer_ip`, returning the NOTIFICATION to send if
     /// it requires the session to be reset.
     ///
-    /// The UPDATE is ignored, with no effect on any table and no NOTIFICATION,
-    /// unless the session is registered: between [`on_established`] and
-    /// [`on_terminated`]. A session `run_event_loop` refused (max-prefix
-    /// idle-hold) is never registered, but its UPDATEs may already be queued
-    /// behind its `Established`. RFC 4271 §9: "An UPDATE message may be
-    /// received only in the Established state."
+    /// The UPDATE is ignored, with no effect on any table or timer and no
+    /// NOTIFICATION, unless [`update_peer_type`] accepts the session. A
+    /// returned NOTIFICATION closes the session, so the caller must send it.
     ///
-    /// [`on_established`]: DaemonState::on_established
-    /// [`on_terminated`]: DaemonState::on_terminated
-    #[allow(clippy::similar_names)]
+    /// [`update_peer_type`]: DaemonState::update_peer_type
     pub(crate) fn on_route_update(
         &mut self,
         peer_ip: IpAddr,
@@ -30,12 +25,54 @@ impl DaemonState {
             attrs = msg.attributes.len(),
             "on_route_update called"
         );
-        // Must stay ahead of everything below, End-of-RIB handling included.
+        // Must stay ahead of everything, End-of-RIB handling included.
         // `debug`, not `warn`: a refused session can have a full table queued.
-        let Some(peer_type) = self.rib.peer_types.get(&peer_ip).copied() else {
-            tracing::debug!(peer = %peer_ip, "ignoring UPDATE from an unregistered session");
+        let Some(peer_type) = self.update_peer_type(peer_ip) else {
+            tracing::debug!(
+                peer = %peer_ip,
+                "ignoring UPDATE from a session that is closing or not established"
+            );
             return None;
         };
+        let notification = self.apply_update(peer_ip, peer_type, msg);
+        // Here, and not where each NOTIFICATION is built, so that none can be
+        // returned without closing the session.
+        if notification.is_some() {
+            self.closing.close(peer_ip);
+        }
+        notification
+    }
+
+    /// The type of the session whose UPDATEs are to be applied, or `None` if
+    /// `peer_ip`'s must be ignored.
+    ///
+    /// RFC 4271 §9: "An UPDATE message may be received only in the Established
+    /// state." That excludes:
+    ///
+    /// - a session that is not registered, between [`on_established`] and
+    ///   [`on_terminated`]. One `run_event_loop` refused (max-prefix idle-hold)
+    ///   never is, but its UPDATEs may be queued behind its `Established`;
+    /// - a session the daemon has decided to end (RFC 4271 §6.7, §8.2.2),
+    ///   which stays registered until its `Terminated`;
+    /// - a peer being removed, which has been sent its stop.
+    ///
+    /// [`on_established`]: DaemonState::on_established
+    /// [`on_terminated`]: DaemonState::on_terminated
+    fn update_peer_type(&self, peer_ip: IpAddr) -> Option<PeerType> {
+        if self.closing.is_closing(peer_ip) || self.pending_removal.contains(&peer_ip) {
+            return None;
+        }
+        self.rib.peer_types.get(&peer_ip).copied()
+    }
+
+    /// [`on_route_update`](Self::on_route_update) for an accepted session.
+    #[allow(clippy::similar_names)]
+    fn apply_update(
+        &mut self,
+        peer_ip: IpAddr,
+        peer_type: PeerType,
+        msg: UpdateMessage,
+    ) -> Option<NotificationMessage> {
         // RFC 4724 §2 — detect End-of-RIB markers before any other processing.
         // IPv4 EOR: minimum-length UPDATE (all fields empty).
         if msg.withdrawn.is_empty() && msg.attributes.is_empty() && msg.announced.is_empty() {
@@ -288,9 +325,10 @@ impl DaemonState {
         // Per-AFI max-prefix enforcement (RFC 4486 §4).
         //
         // Checked after handle_update so AdjRibIn reflects the routes just
-        // accepted. Either limit firing causes an immediate CEASE; on_terminated
-        // cleans up RIB state. Checks are independent — IPv4 and IPv6 each have
-        // their own configured limit.
+        // accepted. Either limit firing causes an immediate CEASE and the
+        // deletion of the connection's routes, before any of this UPDATE reaches
+        // the FIB or another peer. Checks are independent — IPv4 and IPv6 each
+        // have their own configured limit.
         let exceed_v4 = self
             .peer_max_prefixes_v4
             .get(&peer_ip)
@@ -313,11 +351,13 @@ impl DaemonState {
                     *self.peer_max_prefixes_v6.get(&peer_ip).unwrap(),
                 )
             };
+            let hard_reset = self.n_bit_exchanged(peer_ip);
             tracing::warn!(
                 peer = %peer_ip,
                 afi,
                 adj_rib_size = size,
                 limit,
+                hard_reset,
                 "max-prefix limit exceeded ({size} > {limit} {afi}) — \
                  sending CEASE/MaximumNumberOfPrefixesReached (RFC 4486 §4)"
             );
@@ -339,10 +379,8 @@ impl DaemonState {
                      daemon restarts"
                 );
             }
-            return Some(NotificationMessage {
-                error: NotificationError::Cease(CeaseError::MaximumNumberOfPrefixesReached),
-                data: vec![],
-            });
+            self.delete_over_limit_connection(peer_ip, result.v4, result.v6);
+            return Some(max_prefix_cease(hard_reset));
         }
 
         let notification = result.notification;
@@ -682,7 +720,7 @@ impl DaemonState {
     /// it, and those would then undo it.
     ///
     /// Returns `false` if the peer's channel overflowed; it is then also
-    /// recorded in `stalled_peers`.
+    /// noted as stalled.
     fn flush_peer(&mut self, peer_ip: IpAddr) -> bool {
         let decisions = self.pending_decisions.remove(&peer_ip).unwrap_or_default();
         let decisions_v6 = self
@@ -730,7 +768,7 @@ impl DaemonState {
             .map(|v6| (v4, v6))
         });
         let Ok((withheld, withheld_v6)) = flushed else {
-            self.stalled_peers.push(peer_ip);
+            self.closing.stall(peer_ip);
             return false;
         };
         self.forget_withheld(peer_ip, &withheld, &withheld_v6);

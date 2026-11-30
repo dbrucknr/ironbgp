@@ -3,7 +3,12 @@
 //! All subcommand argument types live here so that `main.rs` stays focused on
 //! dispatch logic and `output.rs` stays focused on formatting.
 
+use std::ffi::OsStr;
+
+use clap::builder::TypedValueParser;
+use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
+use pathvector_client::types::Md5Password;
 
 /// BGP origin attribute for an originated route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
@@ -147,12 +152,8 @@ pub enum PeerCommands {
         ///
         /// An empty value is an error: it would otherwise add the peer
         /// without authentication.
-        #[arg(
-            long,
-            value_name = "PASSWORD",
-            value_parser = clap::builder::NonEmptyStringValueParser::new()
-        )]
-        md5_password: Option<String>,
+        #[arg(long, value_name = "PASSWORD", value_parser = Md5PasswordParser)]
+        md5_password: Option<Md5Password>,
     },
 
     /// Remove a BGP peer at runtime without restarting the daemon.
@@ -164,6 +165,31 @@ pub enum PeerCommands {
         #[arg(value_name = "ADDRESS")]
         address: String,
     },
+}
+
+/// Parses `--md5-password` without ever echoing it. clap's own error for a
+/// value that fails to parse quotes the value (`invalid value '…' for …`), so
+/// the error is built here, from the reason alone.
+#[derive(Debug, Clone, Copy)]
+pub struct Md5PasswordParser;
+
+impl TypedValueParser for Md5PasswordParser {
+    type Value = Md5Password;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        _arg: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<Md5Password, clap::Error> {
+        let reject = |kind, why: &dyn std::fmt::Display| {
+            clap::Error::raw(kind, format!("invalid --md5-password: {why}\n")).with_cmd(cmd)
+        };
+        let text = value
+            .to_str()
+            .ok_or_else(|| reject(ErrorKind::InvalidUtf8, &"not valid UTF-8"))?;
+        Md5Password::new(text).map_err(|e| reject(ErrorKind::ValueValidation, &e))
+    }
 }
 
 // ── route subcommands ─────────────────────────────────────────────────────────
@@ -411,7 +437,10 @@ mod tests {
             assert_eq!(port, Some(1179));
             assert_eq!(import_default, Some(Decision::Accept));
             assert_eq!(export_default, Some(Decision::Reject));
-            assert_eq!(md5_password.as_deref(), Some("s3cr3t"));
+            assert_eq!(
+                md5_password.as_ref().map(Md5Password::expose_secret),
+                Some("s3cr3t")
+            );
         } else {
             panic!("expected peer add");
         }
@@ -433,7 +462,70 @@ mod tests {
             "",
         ])
         .expect_err("empty --md5-password must be rejected");
-        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    fn peer_add_with_password(password: &str) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from([
+            "pathvector",
+            "peer",
+            "add",
+            "--address",
+            "10.0.0.3",
+            "--remote-as",
+            "65003",
+            "--md5-password",
+            password,
+        ])
+    }
+
+    /// 80 bytes parses; 81 is refused, and neither the rendered error nor its
+    /// `Debug` form quotes the value (clap's default error would).
+    #[test]
+    fn peer_add_over_long_md5_password_is_not_echoed() {
+        assert!(peer_add_with_password(&"é".repeat(40)).is_ok());
+
+        let secret = format!("hunter2-secret{}", "x".repeat(67));
+        let err = peer_add_with_password(&secret).expect_err("81 bytes");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        let shown = err.to_string();
+        assert!(shown.contains("--md5-password"), "{shown}");
+        assert!(shown.contains("81 bytes"), "{shown}");
+        for out in [shown, format!("{err:?}"), format!("{:?}", err.render())] {
+            assert!(!out.contains("hunter2"), "leaked: {out}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_add_non_utf8_md5_password_is_not_echoed() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut args: Vec<std::ffi::OsString> = [
+            "pathvector",
+            "peer",
+            "add",
+            "--address",
+            "10.0.0.3",
+            "--remote-as",
+            "65003",
+            "--md5-password",
+        ]
+        .map(Into::into)
+        .into();
+        args.push(std::ffi::OsString::from_vec(b"hunter2\xff".to_vec()));
+        let err = Cli::try_parse_from(args).expect_err("not UTF-8");
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidUtf8);
+        assert!(!err.to_string().contains("hunter2"), "{err}");
+    }
+
+    /// The parsed command line can be logged.
+    #[test]
+    fn parsed_cli_debug_redacts_the_md5_password() {
+        let cli = peer_add_with_password("hunter2-secret").unwrap();
+        for out in [format!("{cli:?}"), format!("{cli:#?}")] {
+            assert!(!out.contains("hunter2"), "leaked: {out}");
+        }
     }
 
     #[test]

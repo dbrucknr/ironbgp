@@ -92,7 +92,7 @@ fn take_stalled_peers_returns_and_clears() {
     let (mut state, _) = make_capped(&[(peer_ip, 64)], 64);
 
     assert!(state.take_stalled_peers().is_empty(), "initially empty");
-    state.stalled_peers.push(peer_ip);
+    state.closing.stall(peer_ip);
     let stalled = state.take_stalled_peers();
     assert_eq!(stalled, vec![peer_ip]);
     assert!(state.take_stalled_peers().is_empty(), "cleared after take");
@@ -633,7 +633,7 @@ fn eor_stall_when_channel_full_after_dump() {
     );
 
     assert!(
-        state.stalled_peers.contains(&peer_ip),
+        state.closing.take_stalled().contains(&peer_ip),
         "peer must be stalled when the channel is full at EOR time"
     );
 }
@@ -674,7 +674,7 @@ fn eor_stall_when_ipv6_eor_fails_after_ipv4_eor_succeeds() {
     );
 
     assert!(
-        state.stalled_peers.contains(&peer_ip),
+        state.closing.take_stalled().contains(&peer_ip),
         "peer must be stalled when IPv6 EOR cannot be sent after successful IPv4 EOR"
     );
 }
@@ -711,7 +711,7 @@ fn eor_no_stall_when_channel_has_capacity_for_dump_and_eors() {
     );
 
     assert!(
-        !state.stalled_peers.contains(&peer_ip),
+        !state.closing.take_stalled().contains(&peer_ip),
         "peer must not be stalled when the channel has room for the dump and both EORs"
     );
 }

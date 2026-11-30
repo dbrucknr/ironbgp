@@ -1,12 +1,15 @@
 //! Self-contained domain types returned by [`PathvectorClient`].
 //!
-//! These types mirror the proto schema but are independent of any internal
-//! pathvector crates, so this library can be published and consumed without
-//! pulling in the full BGP implementation stack.
+//! These types mirror the proto schema but are independent of the BGP
+//! implementation crates, so this library can be published and consumed
+//! without pulling in the full stack. The one shared type is [`Md5Password`],
+//! from the dependency-free `pathvector-credentials` leaf crate.
 //!
 //! [`PathvectorClient`]: crate::PathvectorClient
 
 use std::net::IpAddr;
+
+pub use pathvector_credentials::{Md5Password, Md5PasswordError};
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -221,6 +224,36 @@ pub struct OriginateRouteParams {
 ///
 /// Pass to [`DaemonClient::add_peer`].
 ///
+/// # Secrets
+///
+/// `Debug` never prints the TCP MD5 password: [`Md5Password`] redacts itself,
+/// so these parameters can be logged.
+///
+/// With the `serde` feature, **serializing writes the password in clear
+/// text**, so that saved parameters can be loaded again. Treat that output as
+/// secret. Deserializing rejects an empty or over-long password, and the error
+/// never quotes the input.
+///
+/// # Examples
+///
+/// ```
+/// use pathvector_client::types::{AddPeerParams, Md5Password};
+///
+/// let params = AddPeerParams {
+///     address: "10.0.0.3".parse()?,
+///     remote_as: 65003,
+///     port: None,
+///     import_default: None,
+///     export_default: None,
+///     md5_password: Some(Md5Password::new("s3cr3t")?),
+/// };
+/// assert!(!format!("{params:?}").contains("s3cr3t"));
+///
+/// // An empty password is not a way to ask for "no authentication".
+/// assert!(Md5Password::new("").is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
 /// [`DaemonClient::add_peer`]: crate::DaemonClient::add_peer
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -237,10 +270,8 @@ pub struct AddPeerParams {
     pub import_default: Option<bool>,
     /// Export-policy default action.  Same semantics as `import_default`.
     pub export_default: Option<bool>,
-    /// RFC 2385 TCP MD5 authentication key.  `None` means no MD5.
-    /// `Some("")` is rejected with `InvalidArgument` before anything is sent;
-    /// the daemon rejects keys longer than 80 bytes.
-    pub md5_password: Option<String>,
+    /// RFC 2385 TCP MD5 authentication password.  `None` means no MD5.
+    pub md5_password: Option<Md5Password>,
 }
 
 // ── Streaming watch events ────────────────────────────────────────────────────

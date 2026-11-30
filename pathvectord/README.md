@@ -106,8 +106,8 @@ remote_as = 65001
 | `hold_time` | `u16` | `90` | Proposed hold timer in seconds. Negotiated down to the peer's value if lower |
 | `grpc_port` | `u16` | `50051` | TCP port for the gRPC management API, bound on all interfaces |
 | `metrics_port` | `u16` | — | TCP port for the Prometheus `/metrics` scrape endpoint. Omit to disable. Conventional value: `9179` |
-| `graceful_restart_time` | `u16` | `0` | Seconds peers should hold our routes after an unclean session loss (RFC 4724 §3). `0` disables forwarding-state advertisement — peers withdraw our routes immediately. See [Graceful Restart](#graceful-restart-rfc-4724) |
-| `restarting` | `bool` | `false` | Set to `true` when restarting pathvectord mid-session to signal the RFC 4724 Restart State (R) bit, so peers stop their stale-route timers as soon as the session re-establishes. Remove after restart. Ignored when `graceful_restart_time = 0` |
+| `graceful_restart_time` | `u16` | `0` | Seconds peers should hold our routes after an unclean session loss (RFC 4724 §3). `0` lists no address family, so peers withdraw our routes immediately. See [Graceful Restart](#graceful-restart-rfc-4724) |
+| `restarting` | `bool` | `false` | Set to `true` when restarting pathvectord to set the RFC 4724 Restart State (R) bit, so peers do not wait for our End-of-RIB before advertising to us. It does not affect the Forwarding State bit. Remove after restart. Ignored when `graceful_restart_time = 0` |
 | `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux, IPv6 peer). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
 
 ### `[[peers]]` fields
@@ -505,18 +505,18 @@ daemon. Other sessions are never interrupted.
 | `port` | — | TCP port; defaults to 179 |
 | `import_default` | — | `POLICY_ACTION_ACCEPT` or `POLICY_ACTION_REJECT`; defaults to RFC 8212 (reject for eBGP, accept for iBGP) |
 | `export_default` | — | Same semantics as `import_default` |
-| `md5_password` | — | RFC 2385 TCP MD5 authentication key, 1–80 bytes (longer → `INVALID_ARGUMENT`). Empty or omitted means no MD5, because proto3 cannot tell an empty string from an unset one; `pathvector-client` and the CLI reject `Some("")` / `--md5-password ""` for that reason |
+| `md5_password` | — | RFC 2385 TCP MD5 authentication key, 1–80 bytes (longer → `INVALID_ARGUMENT`). Empty or omitted means no MD5, because proto3 cannot tell an empty string from an unset one; `pathvector-client` takes an `Md5Password`, which cannot be empty, and the CLI rejects `--md5-password ""` |
 
 `AddPeer` is idempotent — calling it for an already-configured peer is a no-op.
 `RemovePeer` returns `NOT_FOUND` if the address is not a configured peer.
 `AddPeer` returns `FAILED_PRECONDITION` if a `RemovePeer` for the same address is still
 in progress; poll `ListPeers` until the peer disappears before retrying.
 
-> **Persistence warning:** peers added via `AddPeer` are held in memory only. A daemon
-> restart (crash, deploy, `systemctl restart`) loses all dynamically-added peers — the
-> daemon starts with only the peers listed in `pathvectord.toml`. Operators running in
-> production should either add dynamic peers to the config file after verifying them, or
-> use the planned config-file watch feature (tracked in TODO.md) once it ships.
+**Persistence:** peers added via `AddPeer` are saved to `dynamic_peers.toml`, next to the
+config file, and loaded again at startup; `RemovePeer` takes them out of it. A peer that is
+also in the config file uses the config file's entry. The file holds any `md5_password` in
+clear text; see the sidecar notes under
+[TCP MD5 authentication](#tcp-md5-authentication-rfc-2385).
 
 **Side effects of `RemovePeer`:** the daemon clears the peer's Adj-RIB-In, re-runs
 best-path selection for every affected prefix, updates the kernel FIB (`RTPROT_BGP`
@@ -937,6 +937,28 @@ file is not valid TOML at all, no dynamic peers load and pathvectord will not ov
 until it is fixed or removed. Config errors report the line number without quoting it, so
 passwords never reach the logs.
 
+**Sidecar file permissions:** `dynamic_peers.toml` and the config file hold passwords
+**in clear text**. On Unix, pathvectord keeps the sidecar readable and writable by its owner only:
+
+- **Writes** (`AddPeer`, `RemovePeer`) create a new file with mode `0600`, whatever the
+  umask, and rename it over the old one. A `dynamic_peers.tmp` left by an interrupted write
+  is deleted first, never reused. If the new file cannot be created with that mode, the
+  failure is logged and the old sidecar stays.
+- **Your own mode or ownership is not kept** across a write. The new file belongs to the
+  user the daemon runs as, so a `chmod 640`, a `chown` or an ACL set on the file to let
+  another account read it is undone by the next `AddPeer` or `RemovePeer`.
+- **Startup** removes group and other access from an existing sidecar (older versions
+  created it with the umask, typically `0644`) and logs a warning with the old and new
+  mode. Content, ownership and the owner's own bits are left alone. If the mode cannot be
+  changed (for example the daemon does not own the file), that is logged and the peers
+  still load. If untrusted users could have read the file, change the passwords in it.
+
+Only mode bits are managed: ACLs are not inspected, and on other platforms the file gets
+the platform's default permissions. Anyone who can write to the directory can replace the
+file. pathvectord never changes the **config file's** mode, so restrict that one yourself.
+
+`Debug` output of a password, and of the gRPC `AddPeerRequest`, is redacted.
+
 **Inbound connections.** Each peer's key is also installed on the BGP listening socket
 for its address family, so a connection the peer initiates is protected too. A key on the
 socket used to dial the peer does not protect the listener; the two are configured
@@ -982,12 +1004,11 @@ warning on each.
 
 ## Graceful Restart (RFC 4724)
 
-### Helper role — preventing route flaps when pathvectord restarts
+### What pathvectord asks of its peers
 
-Configure `graceful_restart_time` to tell upstream peers how long to hold your routes
-if your BGP session drops unexpectedly. When restarting pathvectord intentionally, also
-set `restarting = true` so peers stop their stale timers as soon as the session comes
-back up (remove it after the restart):
+`graceful_restart_time` tells peers how long to hold your routes if the session is lost.
+`restarting = true` additionally sets the Restart State (R) bit after a restart (remove it
+afterwards):
 
 ```toml
 [daemon]
@@ -997,46 +1018,51 @@ graceful_restart_time = 120   # seconds
 restarting            = true  # RFC 4724 R-bit — remove after restart completes
 ```
 
-With this set, pathvectord advertises the RFC 4724 GracefulRestart capability in its
-OPEN message with `restart_time = 120` and both IPv4 and IPv6 unicast families marked
-`forwarding_preserved`. Peers that support RFC 4724 (GoBGP, BIRD, FRR, most production
-routers) will retain your routes as stale entries for up to 120 seconds rather than
-immediately withdrawing them.
+With `graceful_restart_time > 0`, every OPEN carries the GracefulRestart capability with that
+restart time and the IPv4 and IPv6 unicast families. Peers that support RFC 4724 (GoBGP,
+BIRD, FRR, most production routers) retain your routes as stale entries for up to that long
+instead of withdrawing them at once.
 
-This is particularly important for **BGP blackhole advertisement** (RFC 7999): if
-pathvectord restarts during an active DDoS event, upstream transit peers continue
-null-routing the attacked prefix while pathvectord reconnects.
+Each family also has a Forwarding State (F) bit, which says that the kernel routes for it were
+preserved. RFC 4724 §4.1 allows it only if they were, so it depends on whether this process has
+already had an Established session with the peer:
 
-**When to use:**
-- Any deployment where route flaps during a daemon restart cause observable impact
-- BGP blackhole advertisement where continuity during restarts is operationally critical
-- Anywhere upstream peers support RFC 4724 (virtually all modern BGP implementations)
+| OPEN sent to a peer | R bit | F bit | The peer, on re-establishment |
+|---|---|---|---|
+| before any session with it since pathvectord started | set if `restarting`, within `graceful_restart_time` of startup | clear | removes at once whatever it retained for us |
+| after one (a reconnect, or `RemovePeer` then `AddPeer`) | clear | set | keeps the retained routes until our End-of-RIB |
+
+An attempt that fails before reaching Established changes nothing.
 
 **Recommended values:** 120–300 seconds. The RFC maximum is 4095; values above 4095 are
-silently clamped. Setting `graceful_restart_time = 0` (the default) disables
-forwarding-state advertisement — peers will receive the GracefulRestart capability
-(required for EOR signalling) but withdraw your routes immediately on session loss.
+silently clamped. Setting `graceful_restart_time = 0` (the default) lists no family: peers
+still receive the GracefulRestart capability (required for EOR signalling) but withdraw your
+routes immediately on session loss.
 
-**Why the kernel routes matter:** on Linux, pathvectord installs routes with protocol tag
-`RTPROT_BGP`. These routes survive a pathvectord crash and continue forwarding traffic
-while the daemon is down. Setting `forwarding_preserved = true` in the capability (which
-`graceful_restart_time > 0` does automatically) accurately reflects this: the data plane
-is intact even though the control plane is restarting.
+### Restarting pathvectord
 
-### Behavior on restart
+Graceful restart does **not** currently carry your routes across a restart of pathvectord:
 
-When pathvectord starts, it removes all kernel routes it installed in a previous run
-(`RTPROT_BGP` protocol tag) before the BGP event loop begins. This prevents stale routes
-from persisting indefinitely after an unclean shutdown. The cleanup is logged at startup:
+- On Linux, pathvectord installs kernel routes with protocol tag `RTPROT_BGP`. They survive a
+  crash or a stop and keep forwarding while the daemon is down.
+- When pathvectord starts again, it removes them before the BGP event loop begins, so that
+  nothing stale persists after an unclean shutdown. The cleanup is logged:
 
-```
-INFO removing stale BGP routes v4=42 v6=0
-```
+  ```
+  INFO removing stale BGP routes v4=42 v6=0
+  ```
 
-> **Note:** stale kernel-route cleanup on startup and the GracefulRestart helper role
-> work together. During the restart window, the kernel routes continue forwarding traffic
-> (`forwarding_preserved = true`). When pathvectord starts, it cleans them up only after
-> new sessions are established and routes are re-installed.
+- Its first OPEN to each peer therefore has the F bit clear. A peer keeps your routes while
+  pathvectord is down (up to the restart time), removes them when the session re-establishes,
+  and learns them again as pathvectord advertises them.
+
+With `selection_deferral_time` set, that last gap lasts until pathvectord's deferred
+advertisement. For **BGP blackhole advertisement** (RFC 7999), expect upstream peers to stop
+discarding the attacked prefix from re-establishment until the blackhole is advertised again;
+routes originated over gRPC must also be re-added after a restart.
+
+Keeping the kernel routes across a restart, which would allow the F bit, is not implemented
+(see `TODO.md`).
 
 ### When a peer's session is lost
 
@@ -1052,8 +1078,28 @@ the session ended and on the RFC 8538 "N" bit, which pathvectord advertises when
 | Hard Reset sent or received | flushed | flushed |
 | Operator stop, peer removal, maximum prefixes | flushed | flushed |
 
+When both sides set N, only a Hard Reset tells the peer to drop what it learned from us. The
+maximum-prefix Cease is sent as one. An operator stop and a peer removal still send a plain
+Cease, so the peer retains our routes
+([#217](https://github.com/dbrucknr/pathvector/issues/217)).
+
 Without N, a peer lost again before its End-of-RIB also loses the routes it had not
 re-announced since the previous loss.
+
+When the session comes back, the new OPEN decides, per address family, what happens to the
+retained routes (RFC 4724 §4.2):
+
+| The new Graceful Restart capability | Retained routes of that family |
+|---|---|
+| includes the family with the Forwarding State (F) bit set | kept until End-of-RIB, which removes those not re-announced |
+| includes the family with the F bit clear | removed at once |
+| does not include the family | removed at once |
+| is absent altogether | removed at once, both families |
+
+"Removed" means from the RIBs, the kernel FIB (null routes included) and other peers. The
+routes return as the peer re-announces them, so a peer that reconnects without setting the F
+bit causes a brief withdrawal. If one capability lists a family twice, the F bit counts as set
+only if every entry sets it.
 
 ---
 

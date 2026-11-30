@@ -10,6 +10,7 @@ use pathvector_session::transport::TerminationReason;
 use pathvector_types::{AfiSafi, AsPath, Asn, Nlri, Origin, PeerType};
 
 use crate::config;
+use crate::daemon::gr_local::LocalRestartBits;
 use crate::daemon::*;
 
 const LOCAL_AS: u32 = 65001;
@@ -68,7 +69,8 @@ fn make_state() -> DaemonState {
     };
     // Build local capabilities with GR time 120 and N-bit set, matching a
     // realistic pathvectord deployment that participates in RFC 8538.
-    let local_caps = build_local_capabilities(LOCAL_AS, 120, false, None);
+    let local_caps =
+        build_local_capabilities(LOCAL_AS, 120, LocalRestartBits::RE_ESTABLISHING, None);
     DaemonState::new(
         LOCAL_AS,
         Ipv4Addr::new(10, 0, 0, 1),
@@ -315,7 +317,7 @@ fn operator_stop_always_flushes() {
 /// `restart_flags` whenever `graceful_restart_time > 0`.
 #[test]
 fn build_local_capabilities_sets_n_bit_when_gr_enabled() {
-    let caps = build_local_capabilities(LOCAL_AS, 120, false, None);
+    let caps = build_local_capabilities(LOCAL_AS, 120, LocalRestartBits::RE_ESTABLISHING, None);
     let gr_cap = caps.iter().find_map(|c| {
         if let Capability::GracefulRestart {
             restart_flags,
@@ -345,7 +347,7 @@ fn build_local_capabilities_sets_n_bit_when_gr_enabled() {
 /// When graceful_restart_time = 0, N-bit must NOT be set.
 #[test]
 fn build_local_capabilities_no_n_bit_when_gr_disabled() {
-    let caps = build_local_capabilities(LOCAL_AS, 0, false, None);
+    let caps = build_local_capabilities(LOCAL_AS, 0, LocalRestartBits::RE_ESTABLISHING, None);
     let gr_cap = caps.iter().find_map(|c| {
         if let Capability::GracefulRestart {
             restart_flags,
@@ -450,7 +452,7 @@ fn notification_flushes_when_local_daemon_has_no_gr() {
         None, // confederation_id (RFC 5065 — TODO: thread real value)
         &[peer],
         [(IpAddr::V4(PEER_IP), tx)].into(),
-        build_local_capabilities(LOCAL_AS, 0, false, None),
+        build_local_capabilities(LOCAL_AS, 0, LocalRestartBits::RE_ESTABLISHING, None),
     );
     // Peer advertises N-bit, but we don't → notification mode must NOT engage.
     establish(&mut state, &[gr_cap_with_n_bit(120)]);

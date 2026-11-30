@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc bea90f06fe9bb6b88de0408da6c25c45ca4c2dca6d3dac3d51dd8c97b6d0af98 # shrinks to v6 = false, slots = [Slot { a_held: None, b_held: None, change: Keep }, Slot { a_held: Some(Unicast), b_held: None, change: Withdraw }, Slot { a_held: None, b_held: None, change: Keep }], announced_form = Unicast, worsen = false

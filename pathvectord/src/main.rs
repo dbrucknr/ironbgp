@@ -7,6 +7,7 @@ mod grpc;
 mod lock_timing;
 mod metrics;
 mod outbound;
+mod owner_only_file;
 mod proto;
 
 #[global_allocator]

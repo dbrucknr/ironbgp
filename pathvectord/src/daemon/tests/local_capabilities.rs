@@ -1,5 +1,6 @@
 //! ── build_local_capabilities — RFC 4724 §3 graceful restart advertisement ────
 
+use crate::daemon::gr_local::{LocalRestartBits, RestartState, SessionHistory};
 use crate::daemon::*;
 use pathvector_session::message::{Capability, GracefulRestartFamily};
 use pathvector_types::AfiSafi;
@@ -21,7 +22,7 @@ fn find_gr(caps: &[Capability]) -> Option<(u8, u16, Vec<GracefulRestartFamily>)>
 
 #[test]
 fn test_build_local_capabilities_gr_disabled() {
-    let caps = build_local_capabilities(65001, 0, false, None);
+    let caps = build_local_capabilities(65001, 0, LocalRestartBits::RE_ESTABLISHING, None);
     let (flags, time, families) =
         find_gr(&caps).expect("GracefulRestart capability must be present");
     assert_eq!(flags, 0);
@@ -31,7 +32,7 @@ fn test_build_local_capabilities_gr_disabled() {
 
 #[test]
 fn test_build_local_capabilities_gr_enabled() {
-    let caps = build_local_capabilities(65001, 120, false, None);
+    let caps = build_local_capabilities(65001, 120, LocalRestartBits::RE_ESTABLISHING, None);
     let (flags, time, families) =
         find_gr(&caps).expect("GracefulRestart capability must be present");
     // RFC 8538: N-bit (0x04) is set whenever gr_time > 0; R-bit (0x08) is not
@@ -62,7 +63,7 @@ fn test_build_local_capabilities_gr_enabled() {
 
 #[test]
 fn test_build_local_capabilities_gr_clamps_at_4095() {
-    let caps = build_local_capabilities(65001, u16::MAX, false, None);
+    let caps = build_local_capabilities(65001, u16::MAX, LocalRestartBits::RE_ESTABLISHING, None);
     let (_, time, _) = find_gr(&caps).expect("GracefulRestart capability must be present");
     assert_eq!(
         time, 4095,
@@ -70,39 +71,47 @@ fn test_build_local_capabilities_gr_clamps_at_4095() {
     );
 }
 
-/// RFC 4724 §3: when restarting, F-bit must be false — our FIB was deleted on
-/// startup before reconvergence.
+/// A first OPEN to a peer, by whether the process counts as restarted.
+fn first_open(restart: RestartState) -> LocalRestartBits {
+    LocalRestartBits::for_open(SessionHistory::NeverEstablished, restart)
+}
+
+/// RFC 4724 §4.1: the F bit "can be set only if the forwarding state has
+/// indeed been preserved". A process with no earlier session with the peer
+/// has preserved nothing, restarted or not.
 #[test]
-fn test_build_local_capabilities_f_bit_false_when_restarting() {
-    let caps = build_local_capabilities(65001, 120, true, None);
-    let (_, _, families) = find_gr(&caps).expect("GracefulRestart must be present");
-    for fam in &families {
+fn test_build_local_capabilities_f_bit_false_before_the_first_session() {
+    for restart in [RestartState::Restarted, RestartState::NotRestarted] {
+        let caps = build_local_capabilities(65001, 120, first_open(restart), None);
+        let (_, _, families) = find_gr(&caps).expect("GracefulRestart must be present");
+        assert_eq!(families.len(), 2);
         assert!(
-            !fam.forwarding_preserved,
-            "forwarding_preserved must be false while restarting — FIB was wiped on startup"
+            families.iter().all(|f| !f.forwarding_preserved),
+            "{restart:?}"
         );
     }
 }
 
-/// RFC 4724 §3: when stable (not restarting), F-bit must be true — kernel
-/// routes survive session loss on Linux.
+/// RFC 8538 §4: "Once the session is re-established, both BGP speakers SHOULD
+/// set their Forwarding State bit to 1."
 #[test]
-fn test_build_local_capabilities_f_bit_true_when_stable() {
-    let caps = build_local_capabilities(65001, 120, false, None);
+fn test_build_local_capabilities_f_bit_true_when_re_establishing() {
+    let caps = build_local_capabilities(65001, 120, LocalRestartBits::RE_ESTABLISHING, None);
     let (_, _, families) = find_gr(&caps).expect("GracefulRestart must be present");
-    for fam in &families {
-        assert!(
-            fam.forwarding_preserved,
-            "forwarding_preserved must be true when not restarting — kernel FIB is intact"
-        );
-    }
+    assert_eq!(families.len(), 2);
+    assert!(families.iter().all(|f| f.forwarding_preserved));
 }
 
 /// RFC 4724 §3: when `restarting = true`, the R-bit (0x08 in restart_flags)
 /// must be set so peers know to stop their stale-route timers on re-establishment.
 #[test]
 fn test_build_local_capabilities_r_bit_set_when_restarting() {
-    let caps = build_local_capabilities(65001, 120, true, None);
+    let caps = build_local_capabilities(
+        65001,
+        120,
+        LocalRestartBits::for_open(SessionHistory::NeverEstablished, RestartState::Restarted),
+        None,
+    );
     let (flags, _, _) = find_gr(&caps).expect("GracefulRestart capability must be present");
     assert_eq!(
         flags & 0x08,
@@ -115,7 +124,7 @@ fn test_build_local_capabilities_r_bit_set_when_restarting() {
 /// not be set — we are not signalling a restart to peers.
 #[test]
 fn test_build_local_capabilities_r_bit_clear_on_normal_startup() {
-    let caps = build_local_capabilities(65001, 120, false, None);
+    let caps = build_local_capabilities(65001, 120, LocalRestartBits::RE_ESTABLISHING, None);
     let (flags, _, _) = find_gr(&caps).expect("GracefulRestart capability must be present");
     assert_eq!(
         flags & 0x08,
@@ -128,7 +137,12 @@ fn test_build_local_capabilities_r_bit_clear_on_normal_startup() {
 /// even if `restarting = true` — there is no GR window to signal.
 #[test]
 fn test_build_local_capabilities_r_bit_ignored_when_gr_disabled() {
-    let caps = build_local_capabilities(65001, 0, true, None);
+    let caps = build_local_capabilities(
+        65001,
+        0,
+        LocalRestartBits::for_open(SessionHistory::NeverEstablished, RestartState::Restarted),
+        None,
+    );
     let (flags, _, _) = find_gr(&caps).expect("GracefulRestart capability must be present");
     assert_eq!(
         flags & 0x08,
@@ -141,7 +155,12 @@ fn test_build_local_capabilities_r_bit_ignored_when_gr_disabled() {
 /// the output with the matching wire value.
 #[test]
 fn test_build_local_capabilities_includes_role_when_configured() {
-    let caps = build_local_capabilities(65001, 0, false, Some(Role::Customer));
+    let caps = build_local_capabilities(
+        65001,
+        0,
+        LocalRestartBits::RE_ESTABLISHING,
+        Some(Role::Customer),
+    );
     assert!(
         caps.iter()
             .any(|c| matches!(c, Capability::Role(Role::Customer))),
@@ -153,7 +172,7 @@ fn test_build_local_capabilities_includes_role_when_configured() {
 /// capability entirely, not send some default/placeholder role value.
 #[test]
 fn test_build_local_capabilities_omits_role_when_none() {
-    let caps = build_local_capabilities(65001, 0, false, None);
+    let caps = build_local_capabilities(65001, 0, LocalRestartBits::RE_ESTABLISHING, None);
     assert!(
         !caps.iter().any(|c| matches!(c, Capability::Role(_))),
         "Capability::Role must be absent when role is not configured"
@@ -173,11 +192,31 @@ fn spawn_cfg(gr_time: u16, configured_restarting: bool, age: std::time::Duration
     }
 }
 
+/// The first OPEN of a session with a peer never established before.
+fn first_caps(cfg: &SpawnConfig, role: Option<Role>) -> Vec<Capability> {
+    cfg.capabilities(role, 65001, SessionHistory::NeverEstablished)
+        .open
+}
+
+/// RFC 4724 §4.2: for a peer this process has had a session with, the R bit
+/// "MUST NOT be set", even inside the restart window; and the forwarding state
+/// has been kept since that session.
+#[test]
+fn spawn_config_for_a_previously_established_peer() {
+    let cfg = spawn_cfg(120, true, std::time::Duration::from_secs(10));
+    let caps = cfg.capabilities(None, 65001, SessionHistory::EstablishedSinceStart);
+    for set in [&caps.open, &caps.reconnect] {
+        let (flags, _, families) = find_gr(set).expect("GracefulRestart must be present");
+        assert_eq!(flags & 0x08, 0, "R bit");
+        assert!(families.iter().all(|f| f.forwarding_preserved), "F bit");
+    }
+}
+
 /// Within the restart window, SpawnConfig::capabilities() must set R=1.
 #[test]
 fn spawn_config_r_bit_set_within_restart_window() {
     let cfg = spawn_cfg(120, true, std::time::Duration::from_secs(10));
-    let caps = cfg.capabilities(None, 65001);
+    let caps = first_caps(&cfg, None);
     let (flags, _, _) = find_gr(&caps).expect("GracefulRestart must be present");
     assert_eq!(
         flags & 0x08,
@@ -191,7 +230,7 @@ fn spawn_config_r_bit_set_within_restart_window() {
 fn spawn_config_r_bit_cleared_after_restart_window() {
     // Simulate 130 s elapsed for a 120 s window.
     let cfg = spawn_cfg(120, true, std::time::Duration::from_secs(130));
-    let caps = cfg.capabilities(None, 65001);
+    let caps = first_caps(&cfg, None);
     let (flags, _, _) = find_gr(&caps).expect("GracefulRestart must be present");
     assert_eq!(
         flags & 0x08,
@@ -204,7 +243,7 @@ fn spawn_config_r_bit_cleared_after_restart_window() {
 #[test]
 fn spawn_config_r_bit_not_set_when_not_configured_restarting() {
     let cfg = spawn_cfg(120, false, std::time::Duration::from_secs(5));
-    let caps = cfg.capabilities(None, 65001);
+    let caps = first_caps(&cfg, None);
     let (flags, _, _) = find_gr(&caps).expect("GracefulRestart must be present");
     assert_eq!(
         flags & 0x08,
@@ -213,17 +252,13 @@ fn spawn_config_r_bit_not_set_when_not_configured_restarting() {
     );
 }
 
-/// RFC 9234: `SpawnConfig::capabilities()` — the same entry point used at
-/// every session spawn, including on reconnect — must carry `role`
-/// through to the output exactly like `build_local_capabilities` does.
-/// This is the exact seam the reconnect capability-refresh fix touches
-/// (`s.rib.peer_roles.get(&peer_ip).copied()` fed into this call); a
-/// regression here would silently drop Role on every reconnect, the same
-/// class of bug the R-bit lifetime fix (above) closed for GR.
+/// RFC 9234: `SpawnConfig::capabilities()` — the entry point used at every
+/// session spawn — must carry `role` through to the output exactly like
+/// `build_local_capabilities` does.
 #[test]
 fn spawn_config_capabilities_includes_role_when_configured() {
     let cfg = spawn_cfg(0, false, std::time::Duration::from_secs(0));
-    let caps = cfg.capabilities(Some(Role::Provider), 65001);
+    let caps = first_caps(&cfg, Some(Role::Provider));
     assert!(
         caps.iter()
             .any(|c| matches!(c, Capability::Role(Role::Provider))),

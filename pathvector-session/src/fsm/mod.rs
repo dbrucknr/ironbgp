@@ -274,9 +274,11 @@ pub struct Fsm {
     negotiated_hold_time: u16,
     /// Whether the `SendHoldTimer` was started and not yet stopped.
     send_hold_running: bool,
-    /// The capabilities in the latest OPEN. `config.capabilities` may already
-    /// hold the set for the next one.
-    advertised: Vec<Capability>,
+    /// Replaces `config.capabilities` in every OPEN sent after the session
+    /// has first reached [`State::Established`].
+    reconnect_capabilities: Option<Vec<Capability>>,
+    /// Whether this session has ever reached [`State::Established`].
+    has_been_established: bool,
 }
 
 impl Fsm {
@@ -289,7 +291,8 @@ impl Fsm {
             peer_open: None,
             negotiated_hold_time: 0,
             send_hold_running: false,
-            advertised: Vec::new(),
+            reconnect_capabilities: None,
+            has_been_established: false,
         }
     }
 
@@ -304,19 +307,16 @@ impl Fsm {
         self.state == State::Established
     }
 
-    /// Replace the local capability set for the next OPEN.
-    pub(crate) fn set_capabilities(&mut self, caps: Vec<crate::message::Capability>) {
-        self.config.capabilities = caps;
+    /// Set the capabilities to advertise once the session has been
+    /// Established. The OPEN of the current session, and what it negotiated,
+    /// are not affected.
+    pub(crate) fn set_reconnect_capabilities(&mut self, caps: Vec<Capability>) {
+        self.reconnect_capabilities = Some(caps);
     }
 
-    /// The capabilities in the latest OPEN, which are what this connection
-    /// has negotiated with. Empty before an OPEN has been built.
-    pub(crate) fn advertised_capabilities(&self) -> &[Capability] {
-        &self.advertised
-    }
-
-    /// Current local capability set (for tests and diagnostics).
-    #[cfg(test)]
+    /// The capability set of the current OPEN, or of the next one before it is
+    /// sent. [`SessionConfig::capabilities`](crate::transport::SessionConfig)
+    /// is only where it starts.
     pub(crate) fn local_capabilities(&self) -> &[crate::message::Capability] {
         &self.config.capabilities
     }
@@ -573,6 +573,7 @@ impl Fsm {
                     ];
                 };
                 self.state = State::Established;
+                self.has_been_established = true;
                 let mut out = vec![FsmOutput::SessionEstablished(info)];
                 if self.negotiated_hold_time > 0 {
                     let ht = hold_duration(self.negotiated_hold_time);
@@ -767,7 +768,7 @@ impl Fsm {
                     .peer_open
                     .as_ref()
                     .is_some_and(|o| o.capabilities.contains(&Capability::RouteRefresh))
-                    && self.advertised.contains(&Capability::RouteRefresh);
+                    && self.config.capabilities.contains(&Capability::RouteRefresh);
                 if negotiated {
                     vec![]
                 } else {
@@ -870,7 +871,12 @@ impl Fsm {
 
     /// [`FsmInput::TcpConnected`] from Connect or Active: send OPEN, enter [`State::OpenSent`].
     fn do_tcp_connected(&mut self) -> Vec<FsmOutput> {
-        // Checked again here: the capability set can be replaced between
+        if self.has_been_established
+            && let Some(caps) = &self.reconnect_capabilities
+        {
+            self.config.capabilities.clone_from(caps);
+        }
+        // Checked again here: the capability set can differ between
         // connection attempts.
         let public_as = match local_speaker_as(&self.config) {
             Ok(public_as) => public_as,
@@ -880,7 +886,6 @@ impl Fsm {
             }
         };
         let open = self.make_open(public_as);
-        self.advertised.clone_from(&open.capabilities);
         self.state = State::OpenSent;
         vec![
             FsmOutput::StopConnectRetryTimer,
@@ -1177,6 +1182,9 @@ fn push_timer_actions(out: &mut Vec<FsmOutput>, negotiated: u16) {
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod reconnect_capabilities_tests;
 
 #[cfg(test)]
 mod prop_tests;

@@ -212,10 +212,11 @@ async fn an_oversized_notification_is_cut_to_what_the_peer_accepts() {
     }
 }
 
-/// The limit and the OPEN must come from the same capability set: one replaced
-/// after the OPEN has left applies to the next connection, not to this one.
+/// The limit and the OPEN must come from the same capability set: one given for
+/// reconnecting, after the OPEN has left, does not apply to this connection.
+/// What the next connection negotiates is `tests/reconnect_capabilities.rs`.
 #[tokio::test]
-async fn capabilities_replaced_after_the_open_do_not_apply_to_this_connection() {
+async fn capabilities_set_for_reconnecting_do_not_apply_to_this_connection() {
     for advertised in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut handle = spawn(config(listener.local_addr().unwrap(), advertised));
@@ -224,7 +225,7 @@ async fn capabilities_replaced_after_the_open_do_not_apply_to_this_connection() 
         assert_eq!(read_frame(&mut s).await.unwrap()[18], 1, "local OPEN");
 
         handle
-            .set_capabilities(capabilities(65001, !advertised))
+            .set_reconnect_capabilities(capabilities(65001, !advertised))
             .await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         finish_handshake(&mut s, false).await;
@@ -238,38 +239,4 @@ async fn capabilities_replaced_after_the_open_do_not_apply_to_this_connection() 
             assert_refused(&mut s, 5000).await;
         }
     }
-}
-
-/// Capabilities replaced between connections govern the next one, in the OPEN
-/// and in the limit alike.
-#[tokio::test]
-async fn capabilities_replaced_between_connections_apply_to_the_next_one() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut config = config(listener.local_addr().unwrap(), false);
-    config.connect_retry_time = Duration::from_millis(200);
-    let mut handle = spawn(config);
-    handle.start().await;
-    let (mut s, _) = listener.accept().await.unwrap();
-    assert_eq!(read_frame(&mut s).await.unwrap()[18], 1, "local OPEN");
-    finish_handshake(&mut s, false).await;
-    expect_established(&mut handle).await;
-
-    drop(s);
-    let event = next_event(&mut handle).await;
-    assert!(matches!(event, SessionEvent::Terminated(_)), "{event:?}");
-    handle.set_capabilities(capabilities(65001, true)).await;
-    handle.start().await;
-
-    let (mut s, _) = listener.accept().await.unwrap();
-    let open = read_frame(&mut s).await.unwrap();
-    assert_eq!(open[18], 1, "second OPEN");
-    assert!(
-        open.windows(2).any(|w| w == [6, 0]),
-        "the OPEN advertises Extended Message: {open:02x?}"
-    );
-    finish_handshake(&mut s, false).await;
-    expect_established(&mut handle).await;
-    s.write_all(&raw_update(5000)).await.unwrap();
-    let event = next_event(&mut handle).await;
-    assert!(matches!(event, SessionEvent::RouteUpdate(_)), "{event:?}");
 }

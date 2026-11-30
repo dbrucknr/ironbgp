@@ -23,7 +23,13 @@ struct MockSessionHandle {
     update_tx: mpsc::Sender<UpdateMessage>,
     stop_tx: mpsc::Sender<SessionCommand>,
     started: Arc<AtomicBool>,
+    reconnect: ReconnectCapabilities,
 }
+
+/// What `set_reconnect_capabilities` was given, and whether `start` had
+/// already run by then.
+type ReconnectCapabilities =
+    Arc<Mutex<Option<(Vec<pathvector_session::message::Capability>, bool)>>>;
 
 impl SessionHandle for MockSessionHandle {
     async fn start(&self) {
@@ -48,7 +54,10 @@ impl SessionHandle for MockSessionHandle {
 
     async fn send_route_refresh(&self, _rr: pathvector_session::message::RouteRefreshMessage) {}
 
-    async fn set_capabilities(&self, _caps: Vec<pathvector_session::message::Capability>) {}
+    async fn set_reconnect_capabilities(&self, caps: Vec<pathvector_session::message::Capability>) {
+        let started = self.started.load(Ordering::SeqCst);
+        *self.reconnect.lock().unwrap() = Some((caps, started));
+    }
 }
 
 /// Test-side view of a spawned mock session.
@@ -81,6 +90,7 @@ fn make_mock_spawn() -> (
             update_tx,
             stop_tx,
             started,
+            reconnect: ReconnectCapabilities::default(),
         }
     };
     (spawn_fn, peers)
@@ -605,6 +615,7 @@ struct MockPeerWithStop {
     event_tx: mpsc::Sender<SessionEvent>,
     /// The capability set the session was spawned with.
     spawn_capabilities: Vec<pathvector_session::message::Capability>,
+    reconnect: ReconnectCapabilities,
     stop_rx: mpsc::Receiver<SessionCommand>,
     /// Keep the update receiver alive so `try_send` on the update channel
     /// does not fail with `TrySendError::Closed` when the EOR is sent.
@@ -622,9 +633,11 @@ fn make_mock_spawn_capturing_stop() -> (
         let (update_tx, update_rx) = mpsc::channel(8);
         let (stop_tx, stop_rx) = mpsc::channel(8);
         let started = Arc::new(AtomicBool::new(false));
+        let reconnect = ReconnectCapabilities::default();
         peers_clone.lock().unwrap().push(MockPeerWithStop {
             event_tx,
             spawn_capabilities: cfg.capabilities,
+            reconnect: Arc::clone(&reconnect),
             stop_rx,
             update_rx,
         });
@@ -633,6 +646,7 @@ fn make_mock_spawn_capturing_stop() -> (
             update_tx,
             stop_tx,
             started,
+            reconnect,
         }
     };
     (spawn_fn, peers)
@@ -722,118 +736,7 @@ async fn malformed_update_missing_origin_no_notification_route_not_installed() {
     );
 }
 
-// ── Reconnect capability refresh ──────────────────────────────────────────
-
-/// On an unclean, non-removal termination, the event loop rebuilds and
-/// resends this peer's capability set via `SessionCommand::SetCapabilities`
-/// before the peer reconnects — so per-session dynamic state (the RFC 4724
-/// R-bit, and RFC 9234 Role) survives a reconnect instead of reverting to
-/// whatever `DaemonState::new()` computed once at startup.
-///
-/// This is the exact call site the Role reconnect fix (mirroring the
-/// pre-existing GR R-bit fix) touches, but until now nothing exercised it
-/// through the real event loop — every other capability test calls the
-/// pure `build_local_capabilities`/`SpawnConfig::capabilities` functions
-/// directly, never `run_event_loop` end-to-end. Closes the gap tracked in
-/// `TODO.md` under "No event-loop integration test for the reconnect
-/// capability-refresh path".
-#[tokio::test]
-async fn reconnect_resends_role_and_gr_capabilities_via_set_capabilities() {
-    let peer_ip = Ipv4Addr::new(10, 0, 0, 2);
-    let (spawn_fn, peers) = make_mock_spawn_capturing_stop();
-    let mut cfg = make_config(&[(IpAddr::V4(peer_ip), 65002)]);
-    cfg.daemon.graceful_restart_time = 120;
-    cfg.peers[0].role = Some(config::PeerRole::Provider);
-    let (state, event_rx, _event_tx, stop_senders, _, _) = build_daemon(&cfg, spawn_fn).await;
-
-    tokio::spawn(run_event_loop(event_rx, state, stop_senders, None));
-    tokio::task::yield_now().await;
-
-    let (event_tx, mut stop_rx, _update_rx) = {
-        let mut guard = peers.lock().unwrap();
-        let p = guard.pop().expect("one peer spawned");
-        (p.event_tx, p.stop_rx, p.update_rx)
-    };
-
-    // Establish, then terminate uncleanly (not an operator-initiated
-    // removal) — this is the reconnect-eligible path.
-    event_tx
-        .send(established_info_for_peer(65002))
-        .await
-        .unwrap();
-    tokio::task::yield_now().await;
-    event_tx
-        .send(SessionEvent::Terminated(TerminationReason::Unclean))
-        .await
-        .unwrap();
-
-    let cmd = tokio::time::timeout(std::time::Duration::from_secs(2), stop_rx.recv())
-        .await
-        .expect("timed out waiting for SessionCommand")
-        .expect("stop channel closed without sending SetCapabilities");
-
-    let caps = match cmd {
-        SessionCommand::SetCapabilities(caps) => caps,
-        other => panic!("expected SetCapabilities, got {other:?}"),
-    };
-
-    assert!(
-        caps.iter()
-            .any(|c| matches!(c, Capability::Role(Role::Provider))),
-        "Role(Provider) must survive the reconnect capability refresh, got {caps:?}"
-    );
-    let (restart_flags, restart_time) = caps
-        .iter()
-        .find_map(|c| {
-            if let Capability::GracefulRestart {
-                restart_flags,
-                restart_time,
-                ..
-            } = c
-            {
-                Some((*restart_flags, *restart_time))
-            } else {
-                None
-            }
-        })
-        .expect("GracefulRestart capability must be present");
-    assert_eq!(
-        restart_time, 120,
-        "restart_time must reflect the configured GR window"
-    );
-    assert_eq!(
-        restart_flags & 0x08,
-        0,
-        "R-bit must always be 0 on reconnect — see `handle_session_terminated`"
-    );
-}
-
-// ── Capability refresh for coalesced teardowns (GH #148) ──────────────────
-
-const GR_PEER_A: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-const GR_PEER_B: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
-
-/// Two peers on a daemon that has itself just restarted, so both sessions
-/// are spawned with R=1 and F=0 (RFC 4724 §4.1).
-async fn build_restarting_daemon() -> (
-    Arc<RwLock<DaemonState>>,
-    mpsc::Receiver<(IpAddr, SessionEvent)>,
-    mpsc::Sender<(IpAddr, SessionEvent)>,
-    Arc<Mutex<std::collections::HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
-    MockPeerWithStop,
-    MockPeerWithStop,
-) {
-    let (spawn_fn, peers) = make_mock_spawn_capturing_stop();
-    let mut cfg = make_config(&[(GR_PEER_A, 65002), (GR_PEER_B, 65003)]);
-    cfg.daemon.graceful_restart_time = 120;
-    cfg.daemon.restarting = true;
-    let (state, event_rx, event_tx, stop_senders, _, _) = build_daemon(&cfg, spawn_fn).await;
-    // Mocks are pushed in `cfg.peers` order.
-    let mut spawned = std::mem::take(&mut *peers.lock().unwrap()).into_iter();
-    let a = spawned.next().expect("peer A spawned");
-    let b = spawned.next().expect("peer B spawned");
-    (state, event_rx, event_tx, stop_senders, a, b)
-}
+// ── Capabilities handed to a session at spawn ─────────────────────────────
 
 /// `(R bit set, F bit per advertised family)` of the GR capability.
 fn restart_bits(
@@ -857,138 +760,47 @@ fn restart_bits(
         .expect("GracefulRestart capability must be present")
 }
 
-async fn next_command(rx: &mut mpsc::Receiver<SessionCommand>) -> SessionCommand {
-    tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
-        .await
-        .expect("timed out waiting for a SessionCommand")
-        .expect("command channel closed")
-}
+/// A daemon that has itself just restarted spawns a static peer's session with
+/// R=1 and F=0 (RFC 4724 §4.1), and, before starting it, gives it R=0 and F=1
+/// for once it has been Established (RFC 4724 §4.2, RFC 8538 §4). The Role and
+/// the rest are the same in both.
+#[tokio::test]
+async fn session_is_given_first_and_reconnect_capabilities_before_start() {
+    use pathvector_session::message::Capability;
+    use pathvector_types::{AfiSafi, Role};
 
-/// RFC 4724 §4.2: in re-establishing a session the R bit "MUST NOT be set
-/// unless the Receiving Speaker has restarted", and the F bit depends on the
-/// actual forwarding state, which a session drop does not disturb (RFC 8538
-/// §4: speakers SHOULD set F once re-established; with F clear the peer
-/// deletes the routes it retained, RFC 4724 §4.2).
-fn assert_post_session_drop_refresh(cmd: SessionCommand) {
-    use pathvector_types::AfiSafi;
-    let SessionCommand::SetCapabilities(caps) = cmd else {
-        panic!("expected SetCapabilities, got {cmd:?}");
-    };
+    let peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let (spawn_fn, peers) = make_mock_spawn_capturing_stop();
+    let mut cfg = make_config(&[(peer_ip, 65002)]);
+    cfg.daemon.graceful_restart_time = 120;
+    cfg.daemon.restarting = true;
+    cfg.peers[0].role = Some(config::PeerRole::Provider);
+    let _daemon = build_daemon(&cfg, spawn_fn).await;
+
+    let peer = peers.lock().unwrap().pop().expect("one peer spawned");
+    let (reconnect, after_start) = peer
+        .reconnect
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("no reconnect capabilities given to the session");
+    assert!(!after_start, "they must be in place before Start");
+
+    let families = |f| vec![(AfiSafi::IPV4_UNICAST, f), (AfiSafi::IPV6_UNICAST, f)];
     assert_eq!(
-        restart_bits(&caps),
-        (
-            false,
-            vec![(AfiSafi::IPV4_UNICAST, true), (AfiSafi::IPV6_UNICAST, true)]
-        )
+        restart_bits(&peer.spawn_capabilities),
+        (true, families(false))
     );
-}
+    assert_eq!(restart_bits(&reconnect), (false, families(true)));
 
-fn assert_spawned_as_restarting(peer: &MockPeerWithStop) {
-    let (r_bit, families) = restart_bits(&peer.spawn_capabilities);
-    assert!(r_bit, "precondition: spawned with R=1");
-    assert!(
-        families.iter().all(|&(_, forwarding)| !forwarding),
-        "precondition: spawned with F=0"
-    );
-}
-
-/// Everything is queued before the loop starts, so peer B's teardown is
-/// drained behind peer A's Established rather than starting a batch.
-async fn queue_coalesced_teardown(event_tx: &mpsc::Sender<(IpAddr, SessionEvent)>) {
-    for event in [
-        (GR_PEER_A, established_info_for_peer(65002)),
-        (GR_PEER_B, established_info_for_peer(65003)),
-        (
-            GR_PEER_B,
-            SessionEvent::Terminated(TerminationReason::Unclean),
-        ),
-    ] {
-        event_tx.send(event).await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn coalesced_teardown_refreshes_capabilities() {
-    let (state, event_rx, event_tx, stop_senders, _a, mut b) = build_restarting_daemon().await;
-    assert_spawned_as_restarting(&b);
-    queue_coalesced_teardown(&event_tx).await;
-
-    tokio::spawn(run_event_loop(event_rx, state, stop_senders, None));
-
-    assert_post_session_drop_refresh(next_command(&mut b.stop_rx).await);
-}
-
-/// A later coalesced UPDATE that resets its session leaves the drain loop
-/// early; refreshes already owed must still be sent on that path.
-#[tokio::test]
-async fn coalesced_teardown_refreshes_capabilities_when_batch_ends_in_notification() {
-    let (state, event_rx, event_tx, stop_senders, mut a, mut b) = build_restarting_daemon().await;
-    queue_coalesced_teardown(&event_tx).await;
-    // Attributes, a missing ORIGIN and no NLRI: session reset
-    // (RFC 7606 §5.2).
-    event_tx
-        .send((
-            GR_PEER_A,
-            SessionEvent::RouteUpdate(UpdateMessage {
-                withdrawn: vec![],
-                attributes: vec![PathAttribute::AsPath(AsPath::from_sequence(vec![
-                    Asn::new(65002),
-                ]))],
-                announced: vec![],
-            }),
-        ))
-        .await
-        .unwrap();
-
-    tokio::spawn(run_event_loop(event_rx, state, stop_senders, None));
-
-    assert_post_session_drop_refresh(next_command(&mut b.stop_rx).await);
-    let cmd = next_command(&mut a.stop_rx).await;
-    assert!(
-        matches!(cmd, SessionCommand::AutomaticStop(_)),
-        "precondition: the batch must end on the NOTIFICATION path, got {cmd:?}"
-    );
-}
-
-/// A session that is slow to take commands must not stall every other user
-/// of the state lock.
-#[tokio::test]
-async fn coalesced_capability_refresh_is_sent_without_the_state_lock() {
-    let (state, event_rx, event_tx, stop_senders, _a, mut b) = build_restarting_daemon().await;
-    let b_commands = stop_senders.lock().unwrap()[&GR_PEER_B].clone();
-    while b_commands.try_send(SessionCommand::Stop).is_ok() {}
-    queue_coalesced_teardown(&event_tx).await;
-
-    tokio::spawn(run_event_loop(
-        event_rx,
-        Arc::clone(&state),
-        stop_senders,
-        None,
-    ));
-
-    // The refresh cannot be delivered until B's channel is drained, yet
-    // the lock must become free once the teardown has been applied.
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            tokio::task::yield_now().await;
-            if let Ok(s) = state.try_write()
-                && s.rib.peer_types.contains_key(&GR_PEER_A)
-                && !s.rib.peer_types.contains_key(&GR_PEER_B)
-            {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("state lock still held while the refresh is blocked");
-
-    let cmd = loop {
-        match next_command(&mut b.stop_rx).await {
-            SessionCommand::Stop => {}
-            other => break other,
-        }
+    let without_gr = |caps: &[Capability]| {
+        caps.iter()
+            .filter(|c| !matches!(c, Capability::GracefulRestart { .. }))
+            .cloned()
+            .collect::<Vec<_>>()
     };
-    assert_post_session_drop_refresh(cmd);
+    assert_eq!(without_gr(&reconnect), without_gr(&peer.spawn_capabilities));
+    assert!(reconnect.contains(&Capability::Role(Role::Provider)));
 }
 
 // ── withdraw_stale_bgp_routes ─────────────────────────────────────────────

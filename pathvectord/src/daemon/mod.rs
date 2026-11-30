@@ -4,7 +4,7 @@
 //!
 //! | Layer | Modules |
 //! |---|---|
-//! | Domain rules (no I/O) | `peering`, `ingress`, `blackhole` |
+//! | Domain rules (no I/O) | `peering`, `ingress`, `blackhole`, `closing`, `gr_rules` |
 //! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `origination`, `gr`, `deferral` |
 //! | Driving adapters | `event_loop` (sessions and timers), `command` (management port), `rpki_feed` |
 //! | Composition root | `bootstrap` |
@@ -63,13 +63,18 @@ use crate::{config, grpc, proto};
 mod blackhole;
 mod bootstrap;
 mod capabilities;
+mod closing;
 mod command;
+mod connection_routes;
 mod deferral;
 mod event_loop;
 mod fib;
 mod gr;
+mod gr_local;
+mod gr_rules;
 mod import;
 mod ingress;
+mod max_prefix_cease;
 mod origination;
 mod peer;
 mod peer_stats;
@@ -134,6 +139,21 @@ mod gr_notification_tests;
 // Issue #181: still-stale routes on a consecutive restart.
 #[cfg(test)]
 mod gr_consecutive_restart_tests;
+// Issue #171: nothing from a session the daemon is ending changes state.
+#[cfg(test)]
+mod closing_session_tests;
+// A session over its prefix limit leaves nothing behind.
+#[cfg(test)]
+mod max_prefix_teardown_tests;
+// And with the RFC 8538 "N" bit, says so with a Hard Reset.
+#[cfg(test)]
+mod max_prefix_hard_reset_tests;
+// Issue #215: stale routes the new session does not preserve.
+#[cfg(test)]
+mod gr_forwarding_state_tests;
+// RFC 4724 §4.1: the Forwarding State bit pathvectord sends.
+#[cfg(test)]
+mod gr_f_bit_tests;
 // Sessions the daemon resets on its own authority must reconnect.
 #[cfg(test)]
 mod session_restart_tests;
@@ -157,6 +177,7 @@ use import::{
     reapply_import_policy, retire_routes, withdraw_route,
 };
 use ingress::{Disposition, IngressDrop, IngressGate};
+use max_prefix_cease::max_prefix_cease;
 use peering::{
     config_peer_type, effective_confederation_member, effective_role, effective_session_as,
     install_otc_export_term, make_adj_ribs_out_pair, peer_blackhole, resolve_export_default,

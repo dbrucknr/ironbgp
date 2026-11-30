@@ -4,9 +4,11 @@ use std::{
 };
 
 use pathvector_policy::DefaultAction;
-use pathvector_session::transport::tcp_md5::{Md5Enforcement, TcpMd5Key, TcpMd5KeyError};
+use pathvector_session::transport::tcp_md5::Md5Enforcement;
 use pathvector_types::SpeakerAsn;
 use serde::{Deserialize, Serialize};
+
+use crate::owner_only_file::OwnerOnlyFile;
 
 /// Top-level daemon configuration.
 ///
@@ -163,12 +165,18 @@ pub struct DaemonConfig {
     /// BGP session drops unexpectedly.
     ///
     /// When non-zero, pathvectord advertises the GracefulRestart capability with
-    /// this restart time and marks IPv4/IPv6 unicast families as
-    /// `forwarding_preserved`. The upstream peer will retain our routes for up to
-    /// this many seconds after an unclean session loss, giving pathvectord time to
-    /// reconnect and re-announce without causing a route flap.
+    /// this restart time and the IPv4/IPv6 unicast families. The peer retains
+    /// our routes for up to this many seconds after an unclean session loss,
+    /// giving pathvectord time to reconnect and re-announce.
     ///
-    /// Set to `0` (the default) to disable forwarding-state advertisement.  Peers
+    /// Each family's Forwarding State bit (`forwarding_preserved`) is clear
+    /// until this process has had an Established session with the peer, because
+    /// startup removes the kernel routes of a previous run (RFC 4724 §4.1), and
+    /// set afterwards. So a lost session does not flap our routes at the peer,
+    /// but a restart of pathvectord does: the peer removes them when the new
+    /// session establishes and learns them again.
+    ///
+    /// Set to `0` (the default) to list no address family.  Peers
     /// will still receive the GracefulRestart capability (required for EOR
     /// signalling) but will withdraw our routes immediately on session loss.
     ///
@@ -187,9 +195,11 @@ pub struct DaemonConfig {
     /// that this daemon is the restarting speaker.
     ///
     /// Set this to `true` when restarting pathvectord during an active BGP
-    /// session (e.g., during a planned upgrade or after a crash) so that peers
-    /// stop their stale-route timers immediately when the session re-establishes.
-    /// Leave `false` (the default) on normal first-time startup.
+    /// session (e.g., during a planned upgrade or after a crash): peers then do
+    /// not wait for our End-of-RIB before advertising to us. The bit is sent for
+    /// `graceful_restart_time` seconds from startup, and not to a peer this
+    /// process has already had a session with. It does not affect the Forwarding
+    /// State bit. Leave `false` (the default) on normal first-time startup.
     ///
     /// Ignored when `graceful_restart_time = 0`.
     ///
@@ -724,97 +734,10 @@ fn default_bgp_port() -> u16 {
 
 // ── TCP MD5 ───────────────────────────────────────────────────────────────────
 
-/// A peer's TCP MD5 password, validated when it is parsed.
-///
-/// Holds the text as written (so the dynamic-peer sidecar can store it again)
-/// and the [`TcpMd5Key`] built from it. Construction fails for an empty value
-/// or one longer than 80 bytes; see [`TcpMd5Key`]. `Debug` hides the value.
-#[derive(Clone, PartialEq, Eq, Serialize)]
-#[serde(into = "String")]
-pub struct Md5Password {
-    text: String,
-    key: TcpMd5Key,
-}
-
-impl Md5Password {
-    /// The validated key.
-    pub fn key(&self) -> &TcpMd5Key {
-        &self.key
-    }
-}
-
-impl TryFrom<String> for Md5Password {
-    type Error = TcpMd5KeyError;
-
-    fn try_from(text: String) -> Result<Self, Self::Error> {
-        let key = TcpMd5Key::try_from(text.as_str())?;
-        Ok(Self { text, key })
-    }
-}
-
-impl std::str::FromStr for Md5Password {
-    type Err = TcpMd5KeyError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::try_from(s.to_owned())
-    }
-}
-
-impl From<Md5Password> for String {
-    fn from(p: Md5Password) -> Self {
-        p.text
-    }
-}
-
-/// Hand-written so that no error ever contains the value: serde's default
-/// "invalid type" errors quote non-string input (an unquoted numeric
-/// password, say), and those errors end up in logs.
-impl<'de> Deserialize<'de> for Md5Password {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Visitor;
-
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = Md5Password;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a TCP MD5 password string")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Md5Password, E> {
-                Md5Password::try_from(v.to_owned()).map_err(E::custom)
-            }
-
-            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Md5Password, E> {
-                Md5Password::try_from(v).map_err(E::custom)
-            }
-
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Md5Password, E> {
-                Err(E::custom(NOT_A_STRING))
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Md5Password, E> {
-                Err(E::custom(NOT_A_STRING))
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Md5Password, E> {
-                Err(E::custom(NOT_A_STRING))
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Md5Password, E> {
-                Err(E::custom(NOT_A_STRING))
-            }
-        }
-
-        const NOT_A_STRING: &str = "md5_password must be a quoted string";
-        d.deserialize_str(Visitor)
-    }
-}
-
-impl std::fmt::Debug for Md5Password {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Md5Password(<redacted>)")
-    }
-}
+/// A peer's TCP MD5 password, shared with `pathvector-client`. Validated when
+/// it is parsed (1 to 80 bytes), redacted by `Debug`, and written to the
+/// dynamic-peer sidecar in clear text so that it survives a restart.
+pub use pathvector_credentials::Md5Password;
 
 /// `[daemon] tcp_md5_enforcement`: `"required"` (default) or `"best-effort"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -873,36 +796,67 @@ struct SidecarUnreadable(String);
 /// skipped at load, and written back unchanged, so the operator can fix it.
 /// A file that cannot be read or parsed as TOML at all is never overwritten:
 /// writes are refused (and logged) until it is fixed or removed.
+///
+/// The file holds TCP MD5 passwords in clear text, so it is an
+/// [`OwnerOnlyFile`]: every write produces a new file with mode 0600, and
+/// [`load`](Self::load) removes group and other access from an existing one.
 pub struct DynamicPeerStore {
-    path: PathBuf,
+    file: OwnerOnlyFile,
 }
 
 impl DynamicPeerStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            file: OwnerOnlyFile::new(path),
+        }
     }
 
     /// Load all valid persisted dynamic peers.  Returns an empty vec if the
     /// sidecar does not exist yet (first run) or cannot be parsed (logged).
+    ///
+    /// Also removes any group and other access from the file, which older
+    /// versions created with the process umask.
     pub fn load(&self) -> Vec<PeerConfig> {
-        match Self::load_sync(&self.path) {
+        let peers = match Self::load_sync(self.file.path()) {
             Ok(loaded) => loaded.peers,
             Err(SidecarUnreadable(why)) => {
                 tracing::error!(
-                    path = %self.path.display(),
+                    path = %self.file.path().display(),
                     "dynamic peer sidecar unreadable, no dynamic peers loaded \
                      and the file will not be modified: {why}"
                 );
                 vec![]
             }
+        };
+        // After the read, so that it can never be the cause of a failed one.
+        self.restrict_access();
+        peers
+    }
+
+    fn restrict_access(&self) {
+        let path = self.file.path().display();
+        match self.file.restrict() {
+            Ok(None) => {}
+            Ok(Some(change)) => tracing::warn!(
+                %path,
+                "dynamic peer sidecar was accessible to other users; its mode \
+                 is changed from {} to {}",
+                change.from,
+                change.to
+            ),
+            Err(e) => tracing::warn!(
+                %path,
+                "dynamic peer sidecar may be readable by other users and its \
+                 mode could not be changed: {e}"
+            ),
         }
     }
 
     /// Upsert a peer into the sidecar (replace by address if already present).
     pub async fn upsert(&self, peer: PeerConfig) {
-        let path = self.path.clone();
+        let file = self.file.clone();
         tokio::task::spawn_blocking(move || {
-            Self::modify_sync(&path, |s| {
+            Self::modify_sync(&file, |s| {
                 s.peers.retain(|p| p.address != peer.address);
                 s.rejected
                     .retain(|t| raw_address(t) != Some(peer.address.to_string()));
@@ -915,9 +869,9 @@ impl DynamicPeerStore {
 
     /// Remove a peer from the sidecar by address.
     pub async fn remove(&self, address: IpAddr) {
-        let path = self.path.clone();
+        let file = self.file.clone();
         tokio::task::spawn_blocking(move || {
-            Self::modify_sync(&path, |s| s.peers.retain(|p| p.address != address));
+            Self::modify_sync(&file, |s| s.peers.retain(|p| p.address != address));
         })
         .await
         .ok();
@@ -925,14 +879,14 @@ impl DynamicPeerStore {
 
     /// Loads, applies `change`, and writes back — unless the file could not
     /// be read, in which case nothing is written.
-    fn modify_sync(path: &Path, change: impl FnOnce(&mut LoadedSidecar)) {
-        match Self::load_sync(path) {
+    fn modify_sync(file: &OwnerOnlyFile, change: impl FnOnce(&mut LoadedSidecar)) {
+        match Self::load_sync(file.path()) {
             Ok(mut loaded) => {
                 change(&mut loaded);
-                Self::write_sync(path, &loaded);
+                Self::write_sync(file, &loaded);
             }
             Err(SidecarUnreadable(why)) => tracing::error!(
-                path = %path.display(),
+                path = %file.path().display(),
                 "not persisting dynamic peer change: the sidecar is unreadable \
                  and will not be overwritten ({why}); fix or remove the file"
             ),
@@ -968,7 +922,7 @@ impl DynamicPeerStore {
         Ok(loaded)
     }
 
-    fn write_sync(path: &Path, sidecar: &LoadedSidecar) {
+    fn write_sync(file: &OwnerOnlyFile, sidecar: &LoadedSidecar) {
         let mut peers = Vec::with_capacity(sidecar.peers.len() + sidecar.rejected.len());
         for peer in &sidecar.peers {
             match toml::Table::try_from(peer) {
@@ -987,11 +941,8 @@ impl DynamicPeerStore {
                 return;
             }
         };
-        let tmp = path.with_extension("tmp");
-        if let Err(e) =
-            std::fs::write(&tmp, text.as_bytes()).and_then(|()| std::fs::rename(&tmp, path))
-        {
-            tracing::warn!(path = %path.display(), "failed to persist dynamic peers: {e}");
+        if let Err(e) = file.replace(text.as_bytes()) {
+            tracing::warn!(path = %file.path().display(), "failed to persist dynamic peers: {e}");
         }
     }
 }
@@ -1365,6 +1316,183 @@ mod sidecar_tests {
             ".tmp file must be cleaned up after atomic rename"
         );
         assert!(path.exists(), "sidecar file must exist after upsert");
+    }
+
+    // ── File permissions (the sidecar holds md5_password in clear text) ──
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn peer_with_password(octet: u8) -> PeerConfig {
+        PeerConfig {
+            md5_password: Some(SECRET.parse().unwrap()),
+            ..peer(octet, 65000 + u32::from(octet))
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn new_sidecar_is_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dynamic_peers.toml");
+        let store = DynamicPeerStore::new(path.clone());
+
+        store.upsert(peer_with_password(1)).await;
+
+        assert_eq!(mode_of(&path), 0o600);
+    }
+
+    /// A `.tmp` left by an interrupted write keeps its mode when it is
+    /// truncated and reused, and the rename would carry that mode over to the
+    /// sidecar. Unlike the other tests here, this one does not depend on the
+    /// umask of whoever runs it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_tmp_with_looser_mode_does_not_loosen_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dynamic_peers.toml");
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, "left over").unwrap();
+        set_mode(&tmp, 0o666);
+        let store = DynamicPeerStore::new(path.clone());
+
+        store.upsert(peer_with_password(1)).await;
+
+        assert_eq!(mode_of(&path), 0o600);
+        assert!(!tmp.exists());
+        assert_eq!(store.load().len(), 1);
+    }
+
+    /// A symlink at the `.tmp` path must be replaced, not written through.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_at_tmp_path_is_not_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dynamic_peers.toml");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, "untouched").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, path.with_extension("tmp")).unwrap();
+        let store = DynamicPeerStore::new(path.clone());
+
+        store.upsert(peer_with_password(1)).await;
+
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "untouched");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        assert_eq!(mode_of(&path), 0o600);
+    }
+
+    /// A rewrite replaces the file, so a mode the operator chose is not kept,
+    /// whether it was looser or stricter than 0600.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rewrite_replaces_operator_mode_with_owner_only() {
+        for chosen in [0o640, 0o644, 0o400] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dynamic_peers.toml");
+            let store = DynamicPeerStore::new(path.clone());
+            store.upsert(peer_with_password(1)).await;
+
+            set_mode(&path, chosen);
+            store.upsert(peer_with_password(2)).await;
+            assert_eq!(mode_of(&path), 0o600, "upsert over mode {chosen:o}");
+
+            set_mode(&path, chosen);
+            store.remove(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).await;
+            assert_eq!(mode_of(&path), 0o600, "remove over mode {chosen:o}");
+        }
+    }
+
+    /// A sidecar written by an older version is typically 0644. Loading it at
+    /// startup removes group and other access without waiting for the next
+    /// AddPeer, and never adds any access.
+    #[cfg(unix)]
+    #[test]
+    fn load_removes_group_and_other_access() {
+        for (before, after) in [(0o644, 0o600), (0o660, 0o600), (0o444, 0o400)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dynamic_peers.toml");
+            let text = "[[peers]]\naddress = \"10.0.0.1\"\nremote_as = 65001\n";
+            std::fs::write(&path, text).unwrap();
+            set_mode(&path, before);
+
+            let peers = DynamicPeerStore::new(path.clone()).load();
+
+            assert_eq!(peers.len(), 1);
+            assert_eq!(mode_of(&path), after, "loading a {before:o} sidecar");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    /// An unparseable sidecar can still hold passwords: its access is
+    /// restricted too, and its content is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn load_restricts_unparseable_sidecar_without_rewriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dynamic_peers.toml");
+        let text = format!("[[peers]]\nmd5_password = \"{SECRET}\" garbage\n");
+        std::fs::write(&path, &text).unwrap();
+        set_mode(&path, 0o644);
+
+        assert!(DynamicPeerStore::new(path.clone()).load().is_empty());
+
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// Only a regular file is restricted: if the sidecar path leads to
+    /// something else (a directory here, `/dev/null` in practice), its mode
+    /// is not the daemon's to change.
+    #[cfg(unix)]
+    #[test]
+    fn load_does_not_change_mode_of_non_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a-directory");
+        std::fs::create_dir(&target).unwrap();
+        set_mode(&target, 0o755);
+        let path = dir.path().join("dynamic_peers.toml");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        assert!(DynamicPeerStore::new(path).load().is_empty());
+
+        assert_eq!(mode_of(&target), 0o755);
+    }
+
+    /// The tightening at load is reported, so the operator knows the
+    /// passwords were exposed.
+    #[cfg(unix)]
+    #[test]
+    fn load_logs_the_mode_change_without_passwords() {
+        in_own_process("load_logs_the_mode_change_without_passwords", || {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dynamic_peers.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    "[[peers]]\naddress = \"10.0.0.1\"\nremote_as = 65001\nmd5_password = \"{SECRET}\"\n"
+                ),
+            )
+            .unwrap();
+            set_mode(&path, 0o644);
+
+            let (_, logs) = capture_logs(|| DynamicPeerStore::new(path.clone()).load());
+            assert!(logs.contains("WARN"), "{logs}");
+            assert!(logs.contains("0644"), "{logs}");
+            assert!(logs.contains("0600"), "{logs}");
+            assert!(!logs.contains(SECRET), "password leaked into logs: {logs}");
+
+            let (_, logs) = capture_logs(|| DynamicPeerStore::new(path).load());
+            assert!(logs.is_empty(), "nothing to report the second time: {logs}");
+        });
     }
 }
 

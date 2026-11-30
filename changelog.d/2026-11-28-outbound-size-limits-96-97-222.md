@@ -9,8 +9,8 @@ directional.
 - A route too large for one UPDATE is now withdrawn from that peer and left out
   of its Adj-RIB-Out, for IPv4 as for IPv6 (RFC 4271 §9.2, RFC 8654 §4).
   Attribute discard to make it fit is deliberately not done.
-- What is accepted follows the capabilities in the OPEN actually sent; what is
-  sent follows the peer's.
+- What is accepted follows our own advertisement on that connection alone; what
+  is sent follows the peer's.
 - `BgpCodec` refuses to encode a message over the limit or an OPEN whose
   one-octet lengths would wrap. An over-long NOTIFICATION is cut to fit
   (RFC 8654 §5). OPEN and KEEPALIVE over 4096 octets are refused on receipt.
