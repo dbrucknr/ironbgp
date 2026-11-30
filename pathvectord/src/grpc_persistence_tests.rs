@@ -128,7 +128,7 @@ async fn originations_are_ephemeral_and_the_listing_identifies_the_process() {
     assert_eq!(many.into_inner().persistence(), ephemeral);
 
     let listed = service
-        .list_originated_routes(Request::new(ListOriginatedRoutesRequest {}))
+        .list_originated_routes(Request::new(ListOriginatedRoutesRequest::default()))
         .await
         .unwrap()
         .into_inner();
@@ -149,4 +149,112 @@ async fn originations_are_ephemeral_and_the_listing_identifies_the_process() {
         .await
         .unwrap();
     assert_eq!(many.into_inner().persistence(), ephemeral);
+}
+
+/// The inventory a controller compares against (issue #120): both families,
+/// the route as originated with every attribute a request can set, whatever
+/// won best-path, a page at a time.
+#[tokio::test]
+async fn the_inventory_returns_originated_routes_faithfully_in_pages() {
+    let state = state();
+    let service = OriginationServiceImpl {
+        state: Arc::clone(&state),
+    };
+    let request = |prefix: &str| OriginateRouteRequest {
+        prefix: prefix.into(),
+        next_hop: "192.0.2.1".into(),
+        origin: proto::Origin::Egp as i32,
+        communities: vec![0x0001_0002, 0x0001_0001],
+        large_communities: vec![proto::LargeCommunity {
+            global_admin: 1,
+            local_data1: 2,
+            local_data2: 3,
+        }],
+        extended_communities: vec![vec![0, 2, 0, 1, 0, 0, 0, 7]],
+        local_pref: Some(200),
+        med: Some(30),
+    };
+    let prefixes = [
+        "198.51.100.0/24",
+        "203.0.113.0/24",
+        "203.0.113.0/25",
+        "2001:db8:1::/48",
+        "2001:db8:2::/48",
+    ];
+    service
+        .originate_routes(Request::new(OriginateRoutesRequest {
+            routes: prefixes.iter().map(|p| request(p)).collect(),
+        }))
+        .await
+        .unwrap();
+    // A peer's route for the same prefix that wins best-path: more preferred
+    // than the originated one.
+    {
+        let mut s = state.write().await;
+        let learned = pathvector_rib::RouteBuilder::new(
+            "198.51.100.0/24".parse().unwrap(),
+            pathvector_types::Origin::Igp,
+            pathvector_types::AsPath::new(),
+        )
+        .next_hop(pathvector_types::NextHop::V4("10.9.9.9".parse().unwrap()))
+        .local_pref(pathvector_types::LocalPref::new(1000))
+        .build();
+        let peer = PeerId::from(STATIC.parse::<IpAddr>().unwrap());
+        s.rib_insert_v4(peer, learned);
+        let best = s.rib.loc_rib.best_peer(&"198.51.100.0/24".parse().unwrap());
+        assert_eq!(best, Some(peer), "the learned route must be best");
+    }
+
+    let mut listed = Vec::new();
+    let mut page_token = String::new();
+    loop {
+        let page = service
+            .list_originated_routes(Request::new(ListOriginatedRoutesRequest {
+                page_size: 2,
+                page_token,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(page.routes.len() <= 2);
+        listed.extend(page.routes);
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        page_token = page.next_page_token;
+    }
+
+    let listed_prefixes: Vec<&str> = listed.iter().map(|r| r.prefix.as_str()).collect();
+    assert_eq!(listed_prefixes, prefixes);
+    for route in &listed {
+        let sent = request(&route.prefix);
+        assert_eq!(route.peer_address, "local", "{}", route.prefix);
+        let next_hop = if route.prefix.contains(':') {
+            ""
+        } else {
+            "192.0.2.1"
+        };
+        assert_eq!(route.next_hop, next_hop, "{}", route.prefix);
+        assert_eq!(route.origin, sent.origin);
+        assert_eq!(route.communities, sent.communities);
+        assert_eq!(route.large_communities, sent.large_communities);
+        assert_eq!(route.extended_communities, sent.extended_communities);
+        assert_eq!((route.local_pref, route.med), (sent.local_pref, sent.med));
+    }
+
+    let everything = service
+        .list_originated_routes(Request::new(ListOriginatedRoutesRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(everything.routes, listed);
+    assert!(everything.next_page_token.is_empty());
+
+    let bad = service
+        .list_originated_routes(Request::new(ListOriginatedRoutesRequest {
+            page_size: 2,
+            page_token: "nonsense".into(),
+        }))
+        .await;
+    assert_eq!(bad.unwrap_err().code(), tonic::Code::InvalidArgument);
 }

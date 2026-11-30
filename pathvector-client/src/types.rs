@@ -242,8 +242,8 @@ impl std::fmt::Display for DaemonInstanceId {
 pub struct OriginatedRoutes {
     /// The process that answered. `None` from a daemon too old to say.
     pub daemon_instance_id: Option<DaemonInstanceId>,
-    /// The originated routes it lists. IPv6 routes are not yet included
-    /// (<https://github.com/dbrucknr/pathvector/issues/120>).
+    /// Every originated route of both families, as originated. IPv6 routes
+    /// have no next hop: the daemon does not use the one in a request.
     pub routes: Vec<Route>,
 }
 

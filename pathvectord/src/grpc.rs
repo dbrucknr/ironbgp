@@ -183,7 +183,11 @@ pub(crate) fn route_v6_to_proto(
     nlri: pathvector_types::Nlri<std::net::Ipv6Addr>,
     route: &pathvector_rib::Route<std::net::Ipv6Addr>,
 ) -> Route {
-    let peer_address = peer_id.ip().to_string();
+    let peer_address = if route.peer_type == PeerType::Local {
+        "local".to_string()
+    } else {
+        peer_id.ip().to_string()
+    };
 
     let next_hop = match route.next_hop {
         Some(NextHop::V4(ip)) => ip.to_string(),
@@ -1305,26 +1309,100 @@ impl OriginationService for OriginationServiceImpl {
 
     async fn list_originated_routes(
         &self,
-        _request: Request<ListOriginatedRoutesRequest>,
+        request: Request<ListOriginatedRoutesRequest>,
     ) -> Result<Response<ListOriginatedRoutesResponse>, Status> {
-        let (snap, daemon_instance_id) = {
-            let s = self.state.read().await;
-            (s.snapshot(), s.instance_id.to_string())
-        };
-        let local_peer = PeerId::from(crate::LOCAL_ORIGIN_PEER);
-        let routes: Vec<Route> = snap
-            .originated_routes
-            .iter()
-            .filter_map(|&nlri| {
-                let route = snap.loc_rib.best(&nlri)?;
-                Some(route_to_proto(local_peer, nlri, route))
-            })
-            .collect();
+        let req = request.into_inner();
+        let page_size = req.page_size as usize;
+        let after = OriginCursor::parse(&req.page_token)?;
+
+        if page_size == 0 {
+            // Everything at once, converted without holding the lock.
+            let (snap, daemon_instance_id) = {
+                let s = self.state.read().await;
+                (s.snapshot(), s.instance_id.to_string())
+            };
+            let (routes, _) = originated_page(&snap, after, usize::MAX);
+            return Ok(Response::new(ListOriginatedRoutesResponse {
+                routes,
+                daemon_instance_id,
+                next_page_token: String::new(),
+            }));
+        }
+        // A page costs O(log n + page_size), so it is built under the lock
+        // rather than holding a snapshot, which would make a concurrent write
+        // copy the tables.
+        let s = self.state.read().await;
+        let (routes, more) = originated_page(&s.rib, after, page_size);
+        let next_page_token = routes
+            .last()
+            .filter(|_| more)
+            .map(|r| r.prefix.clone())
+            .unwrap_or_default();
         Ok(Response::new(ListOriginatedRoutesResponse {
             routes,
-            daemon_instance_id,
+            daemon_instance_id: s.instance_id.to_string(),
+            next_page_token,
         }))
     }
+}
+
+/// Where a page of originated routes starts: after this prefix. IPv4 prefixes
+/// come first, then IPv6.
+#[derive(Debug, Clone, Copy)]
+enum OriginCursor {
+    Start,
+    V4(pathvector_types::Nlri<Ipv4Addr>),
+    V6(pathvector_types::Nlri<Ipv6Addr>),
+}
+
+impl OriginCursor {
+    fn parse(token: &str) -> Result<Self, Status> {
+        Ok(if token.is_empty() {
+            Self::Start
+        } else if is_ipv6_prefix(token) {
+            Self::V6(parse_nlri_v6(token)?)
+        } else {
+            Self::V4(parse_nlri(token)?)
+        })
+    }
+}
+
+/// Up to `limit` originated routes after `after`, and whether more follow.
+///
+/// Each is the route that was originated, with the attributes it was given,
+/// whether or not it is the best path for its prefix.
+fn originated_page(rib: &RibSnapshot, after: OriginCursor, limit: usize) -> (Vec<Route>, bool) {
+    use std::ops::Bound::{Excluded, Unbounded};
+
+    let local = PeerId::from(crate::LOCAL_ORIGIN_PEER);
+    let v4_from = match after {
+        OriginCursor::Start => Some(Unbounded),
+        OriginCursor::V4(nlri) => Some(Excluded(nlri)),
+        OriginCursor::V6(_) => None,
+    };
+    let v6_from = match after {
+        OriginCursor::V6(nlri) => Excluded(nlri),
+        _ => Unbounded,
+    };
+    let v4 = v4_from
+        .into_iter()
+        .flat_map(|from| rib.originated_routes.range((from, Unbounded)))
+        .filter_map(|&nlri| {
+            let route = *rib.loc_rib.candidates(&nlri)?.get(&local)?;
+            Some(route_to_proto(local, nlri, route))
+        });
+    let v6 = rib
+        .originated_routes_v6
+        .range((v6_from, Unbounded))
+        .filter_map(|&nlri| {
+            let route = *rib.loc_rib_v6.candidates(&nlri)?.get(&local)?;
+            Some(route_v6_to_proto(local, nlri, route))
+        });
+
+    let mut routes = v4.chain(v6);
+    let page: Vec<Route> = routes.by_ref().take(limit).collect();
+    let more = routes.next().is_some();
+    (page, more)
 }
 
 // ── RpkiService ────────────────────────────────────────────────────────────────
@@ -2937,7 +3015,7 @@ mod tests {
         }
 
         let listed = origination
-            .list_originated_routes(Request::new(ListOriginatedRoutesRequest {}))
+            .list_originated_routes(Request::new(ListOriginatedRoutesRequest::default()))
             .await
             .unwrap()
             .into_inner()
@@ -4088,7 +4166,7 @@ mod tests {
         let state = arc_state(65001, &[]);
         let svc = OriginationServiceImpl { state };
         let resp = svc
-            .list_originated_routes(Request::new(ListOriginatedRoutesRequest {}))
+            .list_originated_routes(Request::new(ListOriginatedRoutesRequest::default()))
             .await
             .expect("list_originated_routes")
             .into_inner();
@@ -4105,7 +4183,7 @@ mod tests {
             .unwrap();
 
         let resp = svc
-            .list_originated_routes(Request::new(ListOriginatedRoutesRequest {}))
+            .list_originated_routes(Request::new(ListOriginatedRoutesRequest::default()))
             .await
             .expect("list_originated_routes")
             .into_inner();

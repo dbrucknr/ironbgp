@@ -391,6 +391,7 @@ impl OriginationService for MockOrigination {
         Ok(Response::new(ListOriginatedRoutesResponse {
             routes: vec![],
             daemon_instance_id: "mock-instance".to_owned(),
+            next_page_token: String::new(),
         }))
     }
 }

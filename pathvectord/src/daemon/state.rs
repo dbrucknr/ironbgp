@@ -5,7 +5,7 @@
 //! policy changes, origination, Graceful Restart, FIB notifications).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
     time::Instant,
@@ -378,8 +378,8 @@ impl DaemonState {
         let rib = Arc::new(RibSnapshot {
             loc_rib: LocRib::new(),
             loc_rib_v6: LocRib::new(),
-            originated_routes: HashSet::new(),
-            originated_routes_v6: HashSet::new(),
+            originated_routes: BTreeSet::new(),
+            originated_routes_v6: BTreeSet::new(),
             local_as,
             local_bgp_id,
             local_ipv6,

@@ -1,7 +1,7 @@
 //! [`RibSnapshot`]: the read-heavy half of the daemon's routing state.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
@@ -25,9 +25,9 @@ pub(crate) struct RibSnapshot {
     /// IPv6 Loc-RIB — best IPv6 routes, post-import-policy.
     pub(crate) loc_rib_v6: LocRib<Ipv6Addr>,
     /// NLRI set for locally originated IPv4 routes; routes live in `loc_rib`.
-    pub(crate) originated_routes: HashSet<Nlri<Ipv4Addr>>,
+    pub(crate) originated_routes: BTreeSet<Nlri<Ipv4Addr>>,
     /// NLRI set for locally originated IPv6 routes; routes live in `loc_rib_v6`.
-    pub(crate) originated_routes_v6: HashSet<Nlri<Ipv6Addr>>,
+    pub(crate) originated_routes_v6: BTreeSet<Nlri<Ipv6Addr>>,
     /// Immutable after startup.
     pub(crate) local_as: u32,
     /// Immutable after startup.

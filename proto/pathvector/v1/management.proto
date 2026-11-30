@@ -574,17 +574,29 @@ message WithdrawOriginatedRoutesResponse {
   Persistence persistence = 2;
 }
 
-message ListOriginatedRoutesRequest {}
+message ListOriginatedRoutesRequest {
+  /// Maximum number of routes in this response. 0 (default) returns all of
+  /// them, which fails for tables larger than the client's message limit
+  /// (4 MiB by default in gRPC); use a page size for those.
+  uint32 page_size = 1;
+
+  /// `next_page_token` from the previous response; empty for the first page.
+  string page_token = 2;
+}
 
 message ListOriginatedRoutesResponse {
-  /// All currently originated routes. Uses the Route message with
-  /// peer_address = "local".
+  /// Originated routes of both address families, IPv4 first. Each is the route
+  /// as originated, with peer_address = "local", whether or not it is the best
+  /// path. IPv6 routes have no next_hop: the one in the request is not used.
   repeated Route routes = 1;
   /// Identifies the daemon process that answered: a new value after every
   /// restart, the same for the life of the process. Compare it only for
   /// equality. Originated routes do not survive a restart, so a controller
   /// that reads a different value must send its whole desired set again.
   string daemon_instance_id = 2;
+  /// Pass as `page_token` to get the next page; empty on the last one. Pages
+  /// are read one at a time: changes made between them may or may not be seen.
+  string next_page_token = 3;
 }
 
 service OriginationService {
@@ -621,7 +633,10 @@ service OriginationService {
   rpc WithdrawOriginatedRoutes(WithdrawOriginatedRoutesRequest)
       returns (WithdrawOriginatedRoutesResponse);
 
-  /// Returns all currently originated routes.
+  /// Returns the originated routes, optionally a page at a time.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — page_token is not one this RPC returned
   rpc ListOriginatedRoutes(ListOriginatedRoutesRequest)
       returns (ListOriginatedRoutesResponse);
 }

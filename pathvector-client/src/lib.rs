@@ -179,23 +179,64 @@ impl PathvectorClient {
     /// Return the originated routes together with the daemon process that holds
     /// them, so that a caller can tell that the daemon restarted.
     ///
+    /// The routes are read a page at a time, so any table size fits in the
+    /// gRPC message limit, and all pages come from one daemon process. Changes
+    /// made while the pages are read may or may not be included.
+    ///
     /// # Errors
     ///
-    /// As [`list_originated_routes`](Self::list_originated_routes).
+    /// As [`list_originated_routes`](Self::list_originated_routes), and
+    /// [`ClientError::Rpc`] with `ABORTED` if the daemon restarted during
+    /// every attempt.
     pub async fn originated_routes(&mut self) -> Result<types::OriginatedRoutes, ClientError> {
-        let resp = self
-            .origination
-            .list_originated_routes(proto::ListOriginatedRoutesRequest {})
-            .await?
-            .into_inner();
-        Ok(types::OriginatedRoutes {
-            daemon_instance_id: (!resp.daemon_instance_id.is_empty())
-                .then_some(types::DaemonInstanceId(resp.daemon_instance_id)),
-            routes: resp
-                .routes
-                .into_iter()
-                .map(|r| types::Route::try_from(r).map_err(ClientError::from))
-                .collect::<Result<_, _>>()?,
-        })
+        const ATTEMPTS: u32 = 3;
+        for _ in 0..ATTEMPTS {
+            if let Some(all) = self.read_originated_pages().await? {
+                return Ok(all);
+            }
+        }
+        Err(ClientError::Rpc(tonic::Status::aborted(
+            "the daemon restarted during every attempt to list its originated routes",
+        )))
+    }
+
+    /// Every page, or `None` if they did not all come from one process.
+    async fn read_originated_pages(
+        &mut self,
+    ) -> Result<Option<types::OriginatedRoutes>, ClientError> {
+        /// Routes per request: well within the 4 MiB message limit.
+        const PAGE_SIZE: u32 = 2000;
+        let mut routes = Vec::new();
+        let mut page_token = String::new();
+        let mut instance: Option<String> = None;
+        loop {
+            let page = self
+                .origination
+                .list_originated_routes(proto::ListOriginatedRoutesRequest {
+                    page_size: PAGE_SIZE,
+                    page_token,
+                })
+                .await?
+                .into_inner();
+            if instance
+                .as_ref()
+                .is_some_and(|i| *i != page.daemon_instance_id)
+            {
+                return Ok(None);
+            }
+            instance = Some(page.daemon_instance_id);
+            for route in page.routes {
+                routes.push(types::Route::try_from(route)?);
+            }
+            if page.next_page_token.is_empty() {
+                return Ok(Some(types::OriginatedRoutes {
+                    daemon_instance_id: instance
+                        .filter(|i| !i.is_empty())
+                        .map(types::DaemonInstanceId),
+                    routes,
+                }));
+            }
+            page_token = page.next_page_token;
+        }
     }
 }
