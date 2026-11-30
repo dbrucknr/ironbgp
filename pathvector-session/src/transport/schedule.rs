@@ -72,6 +72,8 @@ impl Deadlines {
 
     /// The most overdue timer: earliest deadline first, so a timer that is
     /// re-armed with a very short interval cannot keep the others waiting.
+    /// (With a zero interval it can tie with a timer that falls due at that
+    /// same instant, and goes ahead of it once if declared earlier.)
     pub(super) fn due(&self, now: Instant) -> Option<Timer> {
         Timer::ALL
             .into_iter()
@@ -255,11 +257,69 @@ mod tests {
         assert!(EventBacklogLimit::DEFAULT.is_reached_by(64));
     }
 
+    /// Calls to [`Turns::next`] that always suffice to service every timer
+    /// already overdue: a timer turn for each, plus one for a tie, with an
+    /// input turn between consecutive ones.
+    ///
+    /// The tie: the first timer handed out, if re-armed with a zero interval,
+    /// gets the current instant as its deadline. That equals the deadline of a
+    /// timer falling due at that instant, and declaration order may favour the
+    /// re-armed one. Later re-arms are later than every overdue deadline, so
+    /// this happens at most once.
+    const SERVICE_BOUND: usize = 2 * Timer::ALL.len() + 1;
+
+    /// Calls [`Turns::next`] once a millisecond from `now`, re-arming each
+    /// timer it hands out after that timer's `rearm_ms`. Returns the number of
+    /// the call that serviced the last timer overdue at the start.
+    fn calls_to_service_overdue(
+        mut d: Deadlines,
+        rearm_ms: &[u64],
+        mut now: Instant,
+    ) -> Option<usize> {
+        let mut waiting: Vec<Timer> = Timer::ALL
+            .into_iter()
+            .filter(|t| d.get(*t).is_some_and(|a| a <= now))
+            .collect();
+        let mut turns = Turns::default();
+        let mut last_was_timer = false;
+        // Run past the bound, so that exceeding it is seen as such.
+        for call in 1..=2 * SERVICE_BOUND {
+            if waiting.is_empty() {
+                return Some(call - 1);
+            }
+            match turns.next(&d, now) {
+                Some(timer) => {
+                    assert!(!last_was_timer, "two timers with no input turn between");
+                    last_was_timer = true;
+                    waiting.retain(|t| *t != timer);
+                    d.arm(timer, at(now, rearm_ms[timer as usize]));
+                }
+                None => last_was_timer = false,
+            }
+            now = at(now, 1);
+        }
+        None
+    }
+
+    /// `CloseFlush` falls due at the first call. `Hold`, serviced there and
+    /// re-armed for the same instant, goes ahead of it a second time.
+    #[test]
+    fn a_zero_interval_rearm_can_delay_an_overdue_timer_by_one_turn() {
+        let base = Instant::now();
+        let mut d = Deadlines::default();
+        for (t, off) in Timer::ALL.into_iter().zip([6, 6, 0, 0, 0, 96]) {
+            d.arm(t, at(base, off));
+        }
+        assert_eq!(
+            calls_to_service_overdue(d, &[0; Timer::ALL.len()], at(base, 96)),
+            Some(SERVICE_BOUND),
+        );
+    }
+
     proptest! {
         /// Whatever is armed, and however fast serviced timers are re-armed,
         /// every timer that is overdue at the start is serviced within
-        /// `2 * Timer::ALL.len()` calls, while inputs never lose two turns in
-        /// a row.
+        /// [`SERVICE_BOUND`] calls, while inputs never lose two turns in a row.
         #[test]
         fn every_overdue_timer_is_serviced_within_a_bounded_number_of_turns(
             offsets in proptest::collection::vec(
@@ -276,27 +336,11 @@ mod tests {
                     d.arm(t, at(base, *off));
                 }
             }
-            let mut now = at(base, now_ms);
-            let mut waiting: Vec<Timer> = Timer::ALL
-                .into_iter()
-                .filter(|t| d.get(*t).is_some_and(|a| a <= now))
-                .collect();
-            let mut turns = Turns::default();
-            let mut last_was_timer = false;
-            for _ in 0..2 * Timer::ALL.len() {
-                match turns.next(&d, now) {
-                    Some(timer) => {
-                        prop_assert!(!last_was_timer, "two timers with no input turn between");
-                        last_was_timer = true;
-                        waiting.retain(|t| *t != timer);
-                        // Re-armed immediately, possibly with a zero interval.
-                        d.arm(timer, at(now, rearm[timer as usize]));
-                    }
-                    None => last_was_timer = false,
-                }
-                now = at(now, 1);
-            }
-            prop_assert!(waiting.is_empty(), "never serviced: {waiting:?}");
+            let calls = calls_to_service_overdue(d, &rearm, at(base, now_ms));
+            prop_assert!(
+                calls.is_some_and(|c| c <= SERVICE_BOUND),
+                "overdue timers took {calls:?} calls"
+            );
         }
     }
 }
