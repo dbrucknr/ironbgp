@@ -8,7 +8,8 @@ newer or misspelled started the daemon without some or all of its dynamic peers.
 `SetImportDefault` and `SetExportDefault` are now saved before they succeed and
 are in force from the start after a restart; a write that fails fails the call
 and changes nothing. A client that gives up part way cannot leave the file and
-the running policy different. A stored change overrides the config file; if the file's
+the running policy different, and `ListStoredPolicies` waits for a write in
+progress rather than answer from the middle of it. A stored change overrides the config file; if the file's
 value has changed since, reject wins, per address family. The sidecar has
 `version = 1`, is flushed around the atomic rename and is read all or nothing.
 [`pathvectord/PERSISTENCE.md`](pathvectord/PERSISTENCE.md) gives the matrix, the

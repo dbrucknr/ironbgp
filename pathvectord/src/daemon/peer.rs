@@ -77,6 +77,26 @@ impl DaemonState {
         true
     }
 
+    /// Records that `peer_ip`'s session task has died while the peer stays
+    /// configured. Health reports it as degraded until
+    /// [`clear_dead_session`](Self::clear_dead_session).
+    ///
+    /// Detection only. Recovering the session (GH #223) hooks in here, and
+    /// clears the record once the replacement session is running.
+    pub(crate) fn record_dead_session(&mut self, peer_ip: IpAddr) {
+        crate::metrics::on_task_failure(crate::supervision::Task::PeerSession);
+        self.dead_sessions.send_modify(|dead| {
+            dead.insert(peer_ip);
+        });
+    }
+
+    /// The peer no longer has a dead session task: it was removed, or its
+    /// session was replaced.
+    pub(crate) fn clear_dead_session(&mut self, peer_ip: IpAddr) {
+        self.dead_sessions
+            .send_if_modified(|dead| dead.remove(&peer_ip));
+    }
+
     /// Removes all per-peer state for a dynamically removed peer.
     ///
     /// Returns `true` if the peer existed and was removed, `false` if it was
@@ -86,6 +106,7 @@ impl DaemonState {
         if !self.adj_ribs_in.contains_key(&peer_ip) {
             return false;
         }
+        self.clear_dead_session(peer_ip);
         self.adj_ribs_in.remove(&peer_ip);
         self.adj_ribs_in_v6.remove(&peer_ip);
         self.adj_ribs_out.remove(&peer_ip);
@@ -1033,7 +1054,31 @@ pub(super) async fn run_command_processor<H, F, P>(
     }
 }
 
-/// Runs the BGP listener for `bind_addr`'s address family (RFC 4271 §8:
+/// Binds the listener for `bind_addr`'s address family, ready for
+/// [`serve_bgp_listener`]. Separate so that startup knows whether it did.
+pub(super) fn bind_bgp_listener<P: TcpMd5Port>(
+    bind_addr: std::net::SocketAddr,
+    keys: Md5Keys<P>,
+) -> std::io::Result<BgpListener<P>> {
+    let listener = BgpListener::bind(bind_addr, keys)?;
+    tracing::info!(addr = %bind_addr, "BGP listener started");
+    Ok(listener)
+}
+
+/// [`bind_bgp_listener`] then [`serve_bgp_listener`], for tests that need
+/// only a listener.
+#[cfg(test)]
+pub(super) async fn run_bgp_listener<P: TcpMd5Port>(
+    bind_addr: std::net::SocketAddr,
+    incoming_senders: Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
+    keys: Md5Keys<P>,
+) {
+    if let Ok(listener) = bind_bgp_listener(bind_addr, keys) {
+        serve_bgp_listener(listener, incoming_senders).await;
+    }
+}
+
+/// Runs a bound BGP listener (RFC 4271 §8:
 /// "A BGP implementation MUST connect to and listen on TCP port 179 for
 /// incoming connections") and hands each admitted connection to its peer's
 /// session.
@@ -1056,22 +1101,12 @@ pub(super) async fn run_command_processor<H, F, P>(
 /// port, and IPv4 peers only reach the socket that holds their keys. Each
 /// listener's bind failure is independent: if only one family fails to
 /// bind, the other keeps running (dial-only for the failed family).
-pub(super) async fn run_bgp_listener<P: TcpMd5Port>(
-    bind_addr: std::net::SocketAddr,
+///
+/// Never returns.
+pub(super) async fn serve_bgp_listener<P: TcpMd5Port>(
+    mut listener: BgpListener<P>,
     incoming_senders: Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
-    keys: Md5Keys<P>,
 ) {
-    let mut listener = match BgpListener::bind(bind_addr, keys) {
-        Ok(l) => {
-            tracing::info!(addr = %bind_addr, "BGP listener started");
-            l
-        }
-        Err(e) => {
-            tracing::error!(addr = %bind_addr, error = %e, "BGP listener failed to bind; operating in dial-only mode for this address family");
-            return;
-        }
-    };
-
     loop {
         match listener.accept().await {
             Ok(inbound) => route_inbound(&listener, inbound, &incoming_senders).await,

@@ -10,6 +10,8 @@ use pathvector_session::transport::tcp_md5::Md5Enforcement;
 use pathvector_types::SpeakerAsn;
 use serde::{Deserialize, Serialize};
 
+use crate::management::access::ClientIdentity;
+
 /// Top-level daemon configuration.
 ///
 /// ```toml
@@ -17,9 +19,11 @@ use serde::{Deserialize, Serialize};
 /// local_as     = 65002
 /// bgp_id       = "127.0.0.2"
 /// hold_time    = 90          # optional, default 90 s
-/// grpc_port    = 50051       # optional, default 50051
+/// grpc_port    = 50051       # optional, default 50051; see [daemon.management]
 /// bgp_port     = 179         # optional, default 179 (use 1179+ without CAP_NET_BIND_SERVICE)
 /// metrics_port = 9179        # optional; omit to disable Prometheus scrape endpoint
+/// health_port  = 9180        # optional; omit to disable /livez and /readyz
+/// fib_required = false       # optional; true if forwarding depends on kernel routes
 ///
 /// [[peers]]
 /// address   = "127.0.0.1"
@@ -51,11 +55,14 @@ pub struct DaemonConfig {
     pub hold_time: u16,
     /// TCP port on which the gRPC management API listens.
     ///
-    /// Binds on all interfaces (`0.0.0.0:<grpc_port>`).  Set to `0` to
-    /// disable the API entirely (not yet implemented — the server always
+    /// The address is `management.address`, loopback by default.  Set to `0`
+    /// to disable the API entirely (not yet implemented — the server always
     /// starts when the daemon runs).
     #[serde(default = "default_grpc_port")]
     pub grpc_port: u16,
+    /// Where the management API listens and who may use it.
+    #[serde(default)]
+    pub management: ManagementConfig,
     /// TCP port for the Prometheus `/metrics` scrape endpoint.
     ///
     /// When set, pathvectord binds an HTTP listener on `0.0.0.0:<metrics_port>`
@@ -72,6 +79,36 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub metrics_port: Option<u16>,
+    /// Whether this deployment forwards traffic through the kernel routes the
+    /// daemon installs. When `true`, startup fails if the route writer cannot
+    /// be opened, and the daemon is not ready while kernel integration is
+    /// failing. Defaults to `false`, which suits a speaker that only
+    /// originates or reflects routes: failures are then reported as degraded.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as     = 65001
+    /// bgp_id       = "10.0.0.1"
+    /// fib_required = true
+    /// ```
+    #[serde(default)]
+    pub fib_required: bool,
+    /// TCP port for the HTTP health endpoints, `/livez` and `/readyz`. Omit
+    /// to disable them. A port that cannot be bound fails startup.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as    = 65001
+    /// bgp_id      = "10.0.0.1"
+    /// health_port = 9180
+    /// ```
+    #[serde(default)]
+    pub health_port: Option<u16>,
+    /// Address the health endpoints bind. Defaults to `127.0.0.1`; they are
+    /// unauthenticated, so widen this only for probes that cannot use
+    /// loopback.
+    #[serde(default = "default_health_address")]
+    pub health_address: IpAddr,
     /// TCP port on which pathvectord listens for inbound BGP connections.
     ///
     /// Peers that also dial out will trigger RFC 4271 §6.8 collision detection.
@@ -314,6 +351,78 @@ pub struct DaemonConfig {
     pub tcp_md5_enforcement: TcpMd5EnforcementConfig,
 }
 
+/// `[daemon.management]`: the gRPC management API's exposure and access control.
+///
+/// By default it listens on loopback only, in plaintext, with reflection off.
+/// A non-loopback `address` needs either `tls` or `allow_insecure = true`.
+///
+/// ```toml
+/// [daemon.management]
+/// address = "192.0.2.10"
+///
+/// [daemon.management.tls]
+/// certificate   = "tls/server.pem"      # relative to this file's directory
+/// private_key   = "tls/server.key"
+/// client_ca     = "tls/client-ca.pem"
+/// read_clients  = ["dns:monitor.example"]
+/// write_clients = ["uri:spiffe://example/controller"]
+/// ```
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct ManagementConfig {
+    /// IP address to bind. Default `127.0.0.1`.
+    #[serde(default = "default_management_address")]
+    pub address: IpAddr,
+    /// Serve gRPC reflection, which describes the API to any permitted client.
+    /// Default `false`.
+    #[serde(default)]
+    pub reflection: bool,
+    /// Serve a non-loopback address in plaintext without authentication: any
+    /// host that can reach it can change routing. Default `false`.
+    #[serde(default)]
+    pub allow_insecure: bool,
+    /// Mutual TLS. When present, every client needs a certificate.
+    #[serde(default)]
+    pub tls: Option<ManagementTlsConfig>,
+}
+
+impl Default for ManagementConfig {
+    fn default() -> Self {
+        Self {
+            address: default_management_address(),
+            reflection: false,
+            allow_insecure: false,
+            tls: None,
+        }
+    }
+}
+
+/// `[daemon.management.tls]`. All files are PEM, read once at startup.
+///
+/// A client is identified by a Subject Alternative Name of its certificate,
+/// written `dns:<name>` or `uri:<uri>`. A certificate with no listed name is
+/// denied every call.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct ManagementTlsConfig {
+    /// The server's certificate, followed by any intermediates.
+    pub certificate: PathBuf,
+    /// The private key for `certificate`.
+    pub private_key: PathBuf,
+    /// The CA certificates that client certificates must chain to.
+    pub client_ca: PathBuf,
+    /// Identities that may only inspect state.
+    #[serde(default)]
+    pub read_clients: Vec<ClientIdentity>,
+    /// Identities that may inspect and change state.
+    #[serde(default)]
+    pub write_clients: Vec<ClientIdentity>,
+}
+
+fn default_management_address() -> IpAddr {
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
 /// A configured AS number that identifies a BGP speaker: AS 0 is refused
 /// (RFC 7607 §2, via [`SpeakerAsn`]), since no session could use it.
 fn speaker_as<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
@@ -368,6 +477,10 @@ fn default_fib_metric() -> u32 {
 
 fn default_hold_time() -> u16 {
     90
+}
+
+fn default_health_address() -> IpAddr {
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
 }
 
 fn default_grpc_port() -> u16 {
@@ -901,6 +1014,26 @@ bgp_id = "10.0.0.1"
 "#;
         let cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.daemon.grpc_port, 50051);
+    }
+
+    #[test]
+    fn test_config_health_endpoint_is_off_and_loopback_by_default() {
+        let toml = r#"
+[daemon]
+local_as = 65001
+bgp_id = "10.0.0.1"
+"#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.daemon.health_port, None);
+        assert!(cfg.daemon.health_address.is_loopback());
+        assert!(!cfg.daemon.fib_required);
+
+        let cfg: Config = toml::from_str(&format!(
+            "{toml}health_port = 9180\nhealth_address = \"0.0.0.0\"\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.daemon.health_port, Some(9180));
+        assert!(cfg.daemon.health_address.is_unspecified());
     }
 
     #[test]

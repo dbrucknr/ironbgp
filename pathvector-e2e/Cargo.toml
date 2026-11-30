@@ -10,7 +10,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-pathvector-client  = { workspace = true }
+pathvector-client  = { workspace = true, features = ["test-util"] }
 pathvector-session = { workspace = true }
 pathvector-types   = { workspace = true }
 tokio              = { workspace = true, features = ["io-util"] }

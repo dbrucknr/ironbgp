@@ -176,6 +176,9 @@ gRPC request (HTTP/2 + protobuf)
   │
   ▼
 tonic server                           pathvectord/src/grpc.rs
+  │  TLS handshake (mutual TLS when configured), then the access gate:
+  │  read or write by client certificate  pathvectord/src/management/
+  │
   │  PeerService  — list_peers(), get_peer()
   │  RibService   — get_best_route(), list_routes(), list_candidates()
   │
@@ -201,6 +204,100 @@ gRPC response
 The read/write lock split is deliberate: gRPC read queries never block BGP event
 processing, and BGP event processing (write lock, held briefly per event) never
 blocks waiting on slow gRPC clients.
+
+---
+
+## Supervision and health
+
+`pathvectord/src/supervision/` classifies failures and watches every long-lived task.
+
+### Failure classes
+
+| Class | Result |
+|---|---|
+| **Startup failure**: configuration that does not parse; a sidecar of saved state that is corrupt or incompatible; the management server or health listener cannot bind; no BGP listener can bind; `fib_required` and the route writer cannot be opened | exit 1, never ready |
+| **Task termination** while running, by panic, return or cancellation | required task: exit 1. Optional task: degraded |
+| **Backend failure**: the task is alive, but netlink or the RPKI cache is failing | never exits. Required: not ready until it recovers. Optional: degraded |
+
+Nothing is restarted here: each session task retries its own protocol failures.
+
+### What is required
+
+| Subsystem | Required when | Otherwise |
+|---|---|---|
+| Event loop, command processor, management server, health listener (if configured) | always | |
+| BGP listeners | at least one | one of the two down is degraded |
+| Kernel FIB | `[daemon] fib_required = true` | degraded |
+| RPKI | `[daemon.rpki] reject_invalid = true` (the default) | without rejection: degraded; not configured: no requirement |
+| Metrics exporter, peer session tasks | never | degraded |
+
+### Task termination
+
+| Lost | Result | Code |
+|---|---|---|
+| Event loop | exit | `event_loop_stopped` |
+| Command processor (`AddPeer` / `RemovePeer`) | exit | `command_processor_stopped` |
+| Management gRPC server | exit | `management_api_stopped` |
+| Health listener | exit | `health_listener_stopped` |
+| FIB writer, in either FIB mode: installed routes could no longer be withdrawn | exit | `fib_writer_stopped` |
+| One BGP listener | degraded | `bgp_listener_ipv4_down`, `bgp_listener_ipv6_down` |
+| The last BGP listener | exit | `bgp_listeners_stopped` |
+| Kernel route tracking | required: exit. Optional: degraded | `kernel_fib_tracking_stopped` / `kernel_fib_tracking_unavailable` |
+| RPKI client, RPKI import re-evaluation | required: exit. Optional: degraded | `rpki_client_stopped`, `rpki_reevaluation_stopped` |
+| Metrics exporter | degraded | `metrics_exporter_down` |
+| A configured peer's session task | degraded until `RemovePeer` | `peer_session_task_dead` |
+
+Startup failures are coded `management_server_bind_failed`,
+`health_listener_bind_failed`, `no_bgp_listener` and `fib_writer_unavailable`.
+
+### Conditions that do not end the process
+
+| Condition | Code | Not ready when |
+|---|---|---|
+| Kernel route snapshot resynchronizing, or (required only) not yet loaded | `kernel_fib_tracking_unavailable` | FIB required |
+| Prefixes whose latest kernel write failed | `kernel_fib_routes_not_applied` | FIB required |
+| FIB optional and the route writer could not be opened | `kernel_fib_unavailable` | never |
+| RPKI holds no usable data: not synchronized, expired (RFC 8210 §6) or flushed (§5.1) | `rpki_data_unavailable` | RPKI required |
+| RPKI cache disconnected | `rpki_cache_disconnected` | never; usable data is retained |
+
+A failed kernel write is not retried, so `kernel_fib_routes_not_applied` clears only when
+a later write for the same prefix succeeds. A route the kernel keeps refusing therefore
+keeps a deployment that requires the FIB not ready (`PRODUCTION_READINESS.md` PR-10).
+
+### States
+
+- **Live**: nothing fatal has happened. `/livez` answers 200.
+- **Ready**: live, startup complete, the event loop has made progress in the last 10
+  seconds, and no requirement is unmet. `/readyz` answers 200.
+- **Degraded**: ready, with something optional impaired.
+
+Ready does **not** mean that any peer is Established (none need be), or that a
+management client has replayed the routes it originates, which are not persisted.
+
+The event loop beats once per iteration, and once a second while idle after taking the
+state read lock, so a loop stuck in a handler or behind a held lock goes quiet
+(`event_loop_unresponsive`). A stall makes the daemon not ready but leaves it live:
+restarting a daemon that is only busy would drop every session.
+
+The endpoints are served on their own listener (`[daemon] health_port`, off unless set,
+bound to `health_address`, loopback by default), take no lock on the routing state and
+need no management API credentials. Both return the same JSON, which keeps unmet
+requirements (`not_ready`) apart from optional impairments (`degraded`):
+
+```json
+{"status":"not_ready","live":true,"ready":false,"failed":[],
+ "not_ready":[{"reason":"rpki_data_unavailable","detail":"no validation data: Connection refused (os error 111)"}],
+ "degraded":[{"reason":"rpki_cache_disconnected","detail":"Connection refused (os error 111)"}]}
+```
+
+`status` is `ok`, `degraded`, `not_ready` or `failed`. `reason` values are stable;
+`detail` is for people.
+
+Exiting on a lost task is abrupt: no NOTIFICATION is sent (peers see the TCP connection
+close, and apply Graceful Restart if negotiated), and installed kernel routes stay until
+the next start removes them. A startup failure found after the peers have been
+configured can likewise follow the first dials. Run the daemon under something that
+restarts it on failure.
 
 ---
 

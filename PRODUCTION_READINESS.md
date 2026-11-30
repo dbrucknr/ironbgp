@@ -14,16 +14,16 @@ unsafe to expose because its management API is unauthenticated, a background
 task can die silently, or a full-table operation can delay KEEPALIVEs for every
 peer.
 
-> **⚠️ Known security exposure — read before deploying.** By default,
-> `pathvectord`'s gRPC management API binds to `0.0.0.0`, speaks plaintext
-> HTTP/2, has gRPC reflection enabled, and requires no authentication or
-> authorization. Any host that can reach the configured `grpc_port` can add or
-> remove peers, change import/export policy, and originate or withdraw routes
-> — full control of the daemon's routing behavior. There is currently no
-> daemon-level mitigation; a network-level firewall restricting access to
-> trusted operator hosts is **required**, not optional, for any deployment
-> reachable from an untrusted network. See [PR-2](#pr-2-secure-the-management-plane)
-> below for the tracked fix and exit criteria.
+> **⚠️ Known security exposure — read before deploying.** `pathvectord`'s gRPC
+> management API listens on `127.0.0.1` by default, in plaintext and without
+> authentication: any local user or process that can connect has full control of
+> routing. A non-loopback address needs mutual TLS, with writes limited to listed
+> client certificates, or an explicit `allow_insecure = true` that restores
+> unauthenticated remote access — do not use it on a reachable network. The
+> Prometheus `/metrics` endpoint, when enabled, still listens on `0.0.0.0`
+> without authentication. See
+> [Securing the management API](pathvectord/README.md#securing-the-management-api)
+> and [PR-2](#pr-2-secure-the-management-plane) below.
 
 ---
 
@@ -105,13 +105,30 @@ shorten any lock hold, and the two-full-table-peer run is still outstanding.
 
 ### PR-2: Secure the management plane
 
-**Status:** Open; not previously represented as a production gate in
-[`TODO.md`](TODO.md).
+**Status:** Implemented (issue #232). The exit criteria below are met by:
 
-The gRPC server binds to `0.0.0.0`, uses plaintext HTTP/2, enables reflection,
-and has no authentication or authorization. Its services can add/remove peers,
-change policy, and originate/withdraw routes. A firewall is a necessary current
-mitigation, but it should not be the only boundary offered by the daemon.
+- `[daemon.management] address`, loopback by default; a non-loopback address
+  needs mutual TLS or `allow_insecure = true`, checked before startup does
+  anything else;
+- mutual TLS with read and write access granted separately by client
+  certificate name, anything unlisted denied;
+- reflection off unless `reflection = true`;
+- negative tests over real sockets (`pathvectord/src/management/tests.rs`) and
+  against a container (`pathvector-e2e/tests/management_security.rs`);
+- the certificate-rotation procedures followed against the daemon binary
+  (`pathvectord/tests/certificate_rotation.rs`);
+- firewall, certificate-rotation and upgrade procedures in
+  [pathvectord/README.md](pathvectord/README.md#securing-the-management-api).
+
+**Accepted limits**, which a deployment must plan around:
+
+- certificates and client lists are read only at startup, so rotating the server
+  certificate or CA, or revoking a client, takes a daemon restart;
+- no CRL or OCSP checking, and a renewed client certificate does not retire the
+  old one, which stays accepted until it expires;
+- the daemon does not warn before its certificate expires;
+- loopback plaintext trusts every local process;
+- no record of permitted mutations by client identity (refusals are logged).
 
 **Exit criteria:**
 
@@ -178,14 +195,30 @@ state while more than one session is spawned.
 
 ### PR-5: Supervise required background tasks and expose meaningful readiness
 
-**Status:** Partially tracked for the metrics exporter; broader daemon-level
-supervision and readiness are not.
+**Status:** Detection and reporting implemented 2026-11-30 (issue #235); the
+gate stays open. Failures are classified as startup failure, task termination or
+backend failure, readiness follows what the configuration requires, and every
+long-lived task is watched. The policy is in
+[`ARCHITECTURE.md`](ARCHITECTURE.md#supervision-and-health).
 
-The daemon spawns the gRPC server, BGP listeners, FIB tracker/writer, RPKI
-client, command processor, metrics exporter, and per-peer work in separate
-tasks. Some failures are logged, but there is no single supervisor defining
-which task deaths are fatal, restartable, or degraded. The container health
-check only proves that the gRPC TCP port accepts connections.
+**Remaining readiness gap:**
+[#223](https://github.com/dbrucknr/pathvector/issues/223). A dead peer session
+task is detected and reported as degraded, but not recovered: its routes stay
+and no session is started. Detection is not self-recovery.
+
+**Also open:**
+
+- Failure injection is in-process or by occupying ports. No drill has been run
+  on a deployed daemon, and none against a real netlink failure.
+- Health endpoints are off unless `[daemon] health_port` is set; without it the
+  container health check only shows that the gRPC port is listening.
+- A failed kernel write is not retried (PR-10), so it holds a deployment that
+  requires the FIB not ready until the prefix is written again.
+- A BGP listener that cannot be rebound after a TCP MD5 key change retries and
+  logs, but is not reported as down.
+- Only configuration that does not parse is rejected before startup (PR-4).
+  Corrupt durable state is issue #237.
+- Exiting is abrupt until coordinated shutdown exists (PR-3).
 
 **Exit criteria:**
 
@@ -197,6 +230,7 @@ check only proves that the gRPC TCP port accepts connections.
 - Export task restart/failure metrics and a machine-readable degraded reason.
 - Test task panic, listener failure, RPKI loss, FIB writer failure, and metrics
   failure independently.
+- Recover a dead peer session task (#223).
 
 ### PR-6: Produce sustained-churn and soak evidence
 

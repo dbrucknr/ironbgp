@@ -315,6 +315,40 @@ async fn the_inventory_returns_originated_routes_faithfully_in_pages() {
     assert_eq!(bad.unwrap_err().code(), tonic::Code::InvalidArgument);
 }
 
+/// The RPC waits for a write rather than answer from between the sidecar and
+/// the running daemon.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_listing_rpc_waits_for_a_write_in_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let (disk, held) = crate::persistence::held_disk::gate_after_rename();
+    let state = state();
+    state.write().await.sidecar = Some(crate::persistence::DynamicPeerStore::on(
+        crate::owner_only_file::OwnerOnlyFile::on(dir.path().join("dynamic_peers.toml"), disk),
+    ));
+    let writing = Arc::clone(&state);
+    let change = tokio::spawn(async move {
+        PolicyServiceImpl { state: writing }
+            .set_export_default(Request::new(SetExportDefaultRequest {
+                peer_address: STATIC.into(),
+                action: PolicyAction::Reject as i32,
+            }))
+            .await
+    });
+    held.reached().await;
+
+    let policy = PolicyServiceImpl { state };
+    let mut listing =
+        std::pin::pin!(policy.list_stored_policies(Request::new(ListStoredPoliciesRequest {})));
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut listing).await;
+    held.release();
+    let listed = match early {
+        Ok(listed) => listed,
+        Err(_) => listing.await,
+    };
+    change.await.unwrap().unwrap();
+    assert_eq!(listed.unwrap().into_inner().policies.len(), 1);
+}
+
 /// The same through a real server: a client that gives up resets its stream,
 /// which drops the handler where it stands.
 #[tokio::test(flavor = "multi_thread")]

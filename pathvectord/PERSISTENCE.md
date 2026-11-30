@@ -66,6 +66,12 @@ and are in force before any session starts.
   starts (a deadline passed while it waited for an earlier change, say) changes nothing. Once the
   write has started, the daemon saves and applies the whole change, and later changes wait for it.
   The client cannot tell which happened: read `ListStoredPolicies` before assuming either.
+- **The listing never shows half a change.** `ListStoredPolicies` waits for a write in progress,
+  then lists what the sidecar holds and the daemon uses; a write that fails changes neither. It can
+  therefore take as long as the writes ahead of it. `RemovePeer` answers before it is applied
+  ([#182](https://github.com/dbrucknr/pathvector/issues/182)), so a dynamic peer's entries leave
+  the listing only once its removal has been saved, which can be after `ListPeers` has stopped
+  showing the peer: poll the listing itself.
 - **A stored change overrides the peer's definition**: its entry in the config file or, for a peer
   the file does not name, what `AddPeer` gave.
 - **If the definition has changed since the change was stored, reject wins** over accept. The

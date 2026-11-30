@@ -45,6 +45,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Mutual TLS
+
+A daemon listening beyond loopback normally requires a client certificate (see
+[Securing the management API](../pathvectord/README.md#securing-the-management-api)):
+
+```rust,no_run
+use pathvector_client::{ClientTls, PathvectorClient};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let runtime = tokio::runtime::Runtime::new()?;
+# let _guard = runtime.enter();
+let tls = ClientTls::from_files("ca.pem", "operator.pem", "operator.key")?;
+let client = PathvectorClient::connect_tls("https://192.0.2.10:50051", &tls)?;
+# Ok(())
+# }
+```
+
+`ClientTls::from_pem` takes PEM already in memory, and `with_server_name`
+overrides the name expected in the daemon's certificate. The channel is lazy:
+a certificate either side rejects shows up as an error from the first RPC, and
+a call the daemon does not allow returns `PERMISSION_DENIED`.
+
+The `test-util` feature adds `test_pki`, which generates throwaway
+certificates for tests.
+
 ---
 
 ## `DaemonClient` trait
@@ -316,8 +341,9 @@ All methods return `Result<_, ClientError>`.
 | `ClientError::Rpc(tonic::Status)` | The daemon returned a gRPC error (NOT_FOUND, INVALID_ARGUMENT, etc.) |
 | `ClientError::Convert(ConvertError)` | A proto response could not be decoded into the Rust type |
 
-`ConnectError` is returned only by `PathvectorClient::connect` and indicates an invalid
-endpoint URI — not a connection failure (the gRPC channel is lazy).
+`ConnectError` is returned only by `PathvectorClient::connect` and `connect_tls`:
+an invalid endpoint URI, or certificates that cannot be read or used — not a
+connection failure (the gRPC channel is lazy).
 
 ---
 

@@ -25,6 +25,9 @@ tonic             = { workspace = true }
 
 [dev-dependencies]
 insta = "1"
+pathvector-client = { workspace = true, features = ["test-util"] }
+tonic             = { workspace = true }
+tempfile          = "3"
 
 [lints]
 workspace = true

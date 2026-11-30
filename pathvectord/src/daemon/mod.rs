@@ -9,6 +9,9 @@
 //! | Driving adapters | `event_loop` (sessions and timers), `command` (management port), `rpki_feed` |
 //! | Composition root | `bootstrap` |
 //!
+//! The composition root hands every long-lived task to [`crate::supervision`],
+//! which owns the failure policy and the health report.
+//!
 //! The driven ports are the traits `SessionHandle`, `ApplyFibChange` and
 //! `NextHopOracle`. [`DaemonState`] is declared in `state`; each use-case module
 //! adds its own `impl DaemonState` block.
@@ -96,6 +99,9 @@ pub(crate) use startup_gate::ReplayOutcome;
 // rest are per-issue regression suites.
 #[cfg(test)]
 mod import_reject_tests;
+// Issue #235: failure classes, task supervision and readiness.
+#[cfg(test)]
+mod supervision_tests;
 #[cfg(test)]
 mod tests;
 // Issue #138: announcements dropped before import policy still withdraw the
@@ -149,6 +155,9 @@ mod gr_consecutive_restart_tests;
 // Issue #171: nothing from a session the daemon is ending changes state.
 #[cfg(test)]
 mod closing_session_tests;
+// A stalled peer is reset without waiting for another event.
+#[cfg(test)]
+mod stalled_peer_tests;
 // A session over its prefix limit leaves nothing behind.
 #[cfg(test)]
 mod max_prefix_teardown_tests;
@@ -180,7 +189,9 @@ mod session_retire_tests;
 pub(crate) use bootstrap::run;
 pub(crate) use command::DaemonCommand;
 pub(crate) use peering::policy_defaults;
-pub(crate) use policy_store::{PolicyChange, PolicyChangeError, change_policy};
+pub(crate) use policy_store::{
+    PolicyChange, PolicyChangeError, change_policy, list_stored_policies,
+};
 pub(crate) use rib_snapshot::RibSnapshot;
 pub(crate) use state::DaemonState;
 

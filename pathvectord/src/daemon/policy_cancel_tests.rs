@@ -9,7 +9,8 @@ use crate::{
     owner_only_file::{Disk, OsDisk, OwnerOnlyFile},
     persistence::{
         Action::{self, Reject},
-        held_disk::gate,
+        PeerPersistence,
+        held_disk::{Held, gate, gate_after_rename},
         restore,
     },
 };
@@ -249,4 +250,81 @@ async fn an_aborted_request_leaves_what_a_restart_would_give() {
     let (_, after_restart) = on_disk_and_running(&restarted, &path).await;
     assert_eq!(running, after_restart);
     assert_eq!(running, vec![(Direction::Export, Reject)]);
+}
+
+// ── Listing while a write is in progress ────────────────────────────────────
+
+/// What `ListStoredPolicies` answers while the sidecar already holds a change
+/// that the call writing it has not finished with. The write is let go after
+/// the listing has either answered or been seen to wait.
+async fn listed_during(state: &Arc<RwLock<DaemonState>>, held: Held) -> Vec<(Direction, Action)> {
+    held.reached().await;
+    let mut listing = std::pin::pin!(list_stored_policies(state));
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut listing).await;
+    held.release();
+    let listed = match early {
+        Ok(listed) => listed,
+        Err(_) => listing.await,
+    };
+    listed
+        .iter()
+        .map(|v| (v.stored.direction, v.stored.action))
+        .collect()
+}
+
+/// `RemovePeer` of a dynamic peer: once the sidecar has dropped its stored
+/// policy, the listing must not still show it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_does_not_show_what_a_removal_has_already_deleted() {
+    const DYNAMIC: &str = "10.0.0.3";
+    let dynamic: IpAddr = DYNAMIC.parse().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dynamic_peers.toml");
+    fs::write(
+        &path,
+        format!(
+            "version = 1\n\
+             [[peers]]\naddress = \"{DYNAMIC}\"\nport = 179\nremote_as = 65003\n\
+             [[policy]]\naddress = \"{DYNAMIC}\"\ndirection = \"export\"\n\
+             action = \"reject\"\nbase_ipv4 = \"accept\"\nbase_ipv6 = \"accept\"\n"
+        ),
+    )
+    .unwrap();
+    let (disk, held) = gate_after_rename();
+    let state = daemon(&path, disk);
+    state.write().await.peer_persistence = PeerPersistence::with_sidecar(&[], &[dynamic].into());
+    assert_eq!(state.read().await.stored_policies().len(), 1);
+
+    let removal = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            let store = state.read().await.sidecar.clone().unwrap();
+            forget_removed_peer(&state, &store, dynamic).await;
+        }
+    });
+    let listed = listed_during(&state, held).await;
+    removal.await.unwrap();
+
+    let (on_disk, running) = on_disk_and_running(&state, &path).await;
+    assert_eq!((on_disk, running), (vec![], vec![]));
+    assert_eq!(listed, [], "listed what the sidecar no longer holds");
+}
+
+/// A change: once the sidecar holds it, the listing must show it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_shows_a_change_the_sidecar_already_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dynamic_peers.toml");
+    let (disk, held) = gate_after_rename();
+    let state = daemon(&path, disk);
+
+    let change = tokio::spawn(call(&state, Direction::Export, Reject));
+    let listed = listed_during(&state, held).await;
+    change.await.unwrap().unwrap();
+
+    assert_eq!(
+        listed,
+        [(Direction::Export, Reject)],
+        "the sidecar held a change the listing did not"
+    );
 }

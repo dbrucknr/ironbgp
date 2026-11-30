@@ -18,7 +18,7 @@ use pathvector_rib::{
 };
 use pathvector_session::message::{Capability, UpdateMessage};
 use pathvector_types::{Asn, PeerType, Role};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::persistence::{DaemonInstanceId, DynamicPeerStore, PeerPersistence, PolicyLedger};
 
@@ -119,6 +119,9 @@ pub(crate) struct DaemonState {
     /// `AddPeer` for its address is ignored. When `Retired` arrives, the event
     /// loop calls [`DaemonState::remove_peer`] to erase all per-peer state.
     pub(crate) pending_removal: HashSet<IpAddr>,
+    /// Configured peers whose session task has died, for health reporting.
+    /// A watch channel so that reading it needs no lock on this struct.
+    pub(crate) dead_sessions: watch::Sender<BTreeSet<IpAddr>>,
     /// Peers in `pending_removal` that `Terminated` has already torn down, so
     /// that `Retired` does not do it again.
     pub(super) removal_torn_down: HashSet<IpAddr>,
@@ -436,6 +439,7 @@ impl DaemonState {
             pending_decisions: HashMap::new(),
             pending_decisions_v6: HashMap::new(),
             pending_removal: HashSet::new(),
+            dead_sessions: watch::Sender::default(),
             removal_torn_down: HashSet::new(),
             stale_route_times,
             gr: GracefulRestartState::new(),

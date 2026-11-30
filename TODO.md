@@ -98,15 +98,6 @@ follow-ups from that work:
   release adds this).
 - **GR window active/expired events** — not yet emitted as metrics.
 - **NOTIFICATION send/receive events with subcode** — not yet emitted as metrics.
-- **Post-install task supervision.** `metrics_exporter_prometheus::install()` spawns
-  the HTTP listener as a detached Tokio task; we hold no `JoinHandle` to it (the
-  crate's `install()` API doesn't expose one). A bind failure at startup is caught
-  and logged (see 2026-07-01 CHANGELOG entry), but if the listener task panics or
-  errors *after* startup, it fails silently — no log, no restart, metrics just stop.
-  The rest of the daemon is unaffected (Tokio isolates per-task panics; BGP sessions
-  and gRPC run in separate tasks). Fix: switch from `PrometheusBuilder::install()` to
-  `.build()`, which returns the exporter future directly — spawn it ourselves and log
-  if the `JoinHandle` ever resolves.
 - **BMP (RFC 7854)** — complementary to, not a replacement for, Prometheus metrics:
   BMP streams every raw UPDATE/RIB-in/RIB-out event to a monitoring station for
   route-level introspection and incident forensics, while Prometheus exposes
@@ -2331,11 +2322,11 @@ semantic separation of IGP and BGP RIBs).
 - *No periodic verification.* A divergence that is never signalled lasts until the next
   detected loss. An optional low-rate verification dump that compares and, on mismatch,
   degrades and resyncs would bound it.
-- *Metrics.* `FibStatus` (health, losses, resyncs) is logged by `pathvectord` but not
-  exported to Prometheus.
-- *Readiness gate.* `pathvectord` does not wait for the first `Ready` before starting
+- *Metrics.* A degraded snapshot shows as the `kernel_fib_tracking_unavailable` health
+  reason, but `FibStatus`'s loss and resync counts are only logged.
+- *Session gate.* `pathvectord` does not wait for the first `Ready` before starting
   sessions; it relies on the change notification to re-evaluate next hops when the
-  first dump lands.
+  first dump lands. (With `fib_required`, `/readyz` does wait for it.)
 - *Stale-route dump.* `KernelFib::stale_bgp_routes` uses `rtnetlink`'s dump, which
   cannot tell a complete dump from one cut short by a closed connection; it should use
   the supervisor's `read_dump`.
@@ -2391,6 +2382,8 @@ What remains as optional future work:
 ### Remaining
 
 - Timer jitter (RFC 4271 §10 SHOULD): multiply the KeepaliveTimer and ConnectRetryTimer by a fresh random factor in 0.75–1.0 each time they are set (issue #102 audit)
+- A staged collision candidate that is waiting when the primary connection ends in Idle is installed as the session's connection although the FSM ignores `TcpConnected` there. It gets nothing and stays open until the next redial replaces it (up to `connect_retry_time`). RFC 4271 §8.2.2 Idle refuses connections, so it should be dropped (`try_resolve_pending_candidate`; related to #108; found with #164)
+- An OPEN whose version is not 4 is dropped without the NOTIFICATION RFC 4271 §6.2 requires (Unsupported Version Number): the decoder rejects it before the FSM's version check, and `header_error_notification` has no mapping for it (found with #164)
 - `pathvectord` has no `send_hold_time` setting; sessions use the RFC 9687 default. RFC 9687 §6 allows a per-peer value, and `SendHoldTime::from_secs` already validates one
 - RFC 9687 has not been exercised against GoBGP, FRR or BIRD
 - The `SendHoldTimer` counts from the last message the socket accepted in full, so an idle session behind a closed window is only detected once the kernel send buffer fills. `TCP_NOTSENT_LOWAT` or `TCP_USER_TIMEOUT` would tighten this

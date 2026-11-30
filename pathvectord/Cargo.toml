@@ -24,11 +24,19 @@ socket2            = { workspace = true }
 tonic              = { workspace = true }
 tonic-prost        = { workspace = true }
 tonic-reflection   = { workspace = true }
+# Management API TLS and access control. All five are already in the tree
+# through tonic or metrics-exporter-prometheus.
+rustls             = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+rustls-webpki      = { version = "0.103", default-features = false, features = ["std"] }
+http               = "1"
+tower-layer        = "0.3"
+tower-service      = "0.3"
 prost              = { workspace = true }
 prost-types        = { workspace = true }
 async-stream       = { workspace = true }
 futures            = { workspace = true }
 serde              = { version = "1", features = ["derive"] }
+serde_json         = "1"
 tokio-stream       = { workspace = true }
 toml               = "1"
 tracing            = "0.1"
@@ -42,7 +50,7 @@ tonic-prost-build = "0.14"
 
 [dev-dependencies]
 proptest          = { workspace = true }
-pathvector-client = { workspace = true }
+pathvector-client = { workspace = true, features = ["test-util"] }
 pathvector-rpki   = { workspace = true, features = ["test-util"] }
 tempfile          = "3"
 tokio-util        = { workspace = true }
