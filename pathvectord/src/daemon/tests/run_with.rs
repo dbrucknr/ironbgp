@@ -141,6 +141,7 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
             })
             .collect(),
         sidecar_path: None,
+        dynamic_peer_addresses: Default::default(),
     }
 }
 
@@ -844,7 +845,7 @@ async fn withdraw_stale_bgp_routes_empty_lists_is_noop() {
 async fn dynamic_peer_from_sidecar_is_loaded_on_restart() {
     let dir = tempfile::tempdir().unwrap();
     let sidecar_path = dir.path().join("dynamic_peers.toml");
-    let store = config::DynamicPeerStore::new(sidecar_path.clone());
+    let store = crate::persistence::DynamicPeerStore::new(sidecar_path.clone());
 
     // Write a peer into the sidecar as if it had been added via add_peer
     // during a previous run.
@@ -871,15 +872,12 @@ async fn dynamic_peer_from_sidecar_is_loaded_on_restart() {
             stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         })
-        .await;
+        .await
+        .unwrap();
 
-    // Replicate what main.rs does on startup: load sidecar, merge into cfg.
+    // What main.rs does on startup: load the sidecar, merge into cfg.
     let mut cfg = make_config(&[]);
-    for p in store.load() {
-        if !cfg.peers.iter().any(|x| x.address == p.address) {
-            cfg.peers.push(p);
-        }
-    }
+    crate::persistence::merge_dynamic_peers(&mut cfg, store.load().unwrap());
     cfg.sidecar_path = Some(sidecar_path);
 
     // Build daemon — the sidecar peer must be treated as a static peer.
@@ -899,12 +897,12 @@ async fn dynamic_peer_from_sidecar_is_loaded_on_restart() {
 }
 
 /// A peer in the sidecar must not be duplicated if it also appears in the
-/// static config — the deduplication in main.rs must prevent a double-add.
+/// static config — `merge_dynamic_peers` must prevent a double-add.
 #[tokio::test]
 async fn sidecar_peer_already_in_static_config_not_duplicated() {
     let dir = tempfile::tempdir().unwrap();
     let sidecar_path = dir.path().join("dynamic_peers.toml");
-    let store = config::DynamicPeerStore::new(sidecar_path.clone());
+    let store = crate::persistence::DynamicPeerStore::new(sidecar_path.clone());
 
     let peer_ip = Ipv4Addr::new(10, 0, 0, 5);
     store
@@ -929,15 +927,12 @@ async fn sidecar_peer_already_in_static_config_not_duplicated() {
             stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         })
-        .await;
+        .await
+        .unwrap();
 
     // Same peer already in the static config — dedup must skip the sidecar entry.
     let mut cfg = make_config(&[(IpAddr::V4(peer_ip), 65099)]);
-    for p in store.load() {
-        if !cfg.peers.iter().any(|x| x.address == p.address) {
-            cfg.peers.push(p);
-        }
-    }
+    crate::persistence::merge_dynamic_peers(&mut cfg, store.load().unwrap());
     cfg.sidecar_path = Some(sidecar_path);
 
     let (spawn_fn, spawned_peers) = make_mock_spawn();

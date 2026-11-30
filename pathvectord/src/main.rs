@@ -8,6 +8,7 @@ mod lock_timing;
 mod metrics;
 mod outbound;
 mod owner_only_file;
+mod persistence;
 mod proto;
 
 #[global_allocator]
@@ -21,10 +22,21 @@ async fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let path = std::env::args().nth(1).unwrap_or_else(|| {
+    let mut args = std::env::args().skip(1);
+    let path = args.next().unwrap_or_else(|| {
         eprintln!("usage: pathvectord <config.toml>");
         std::process::exit(1);
     });
+    if path == "sidecar" {
+        match persistence::cli::run(&args.collect::<Vec<_>>()) {
+            Ok(done) => println!("{done}"),
+            Err(why) => {
+                eprintln!("{why}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
         eprintln!("failed to read {path}: {e}");
@@ -41,26 +53,30 @@ async fn main() {
         std::process::exit(1);
     });
 
-    // Derive the sidecar path from the config file's directory.  Peers added
-    // via `add_peer` are persisted there and re-loaded on every startup.
-    let sidecar_path = std::path::PathBuf::from(&path)
-        .parent()
-        .unwrap_or(std::path::Path::new("."))
-        .join("dynamic_peers.toml");
-    let store = config::DynamicPeerStore::new(sidecar_path.clone());
-    let dynamic_peers = store.load();
-    if !dynamic_peers.is_empty() {
-        tracing::info!(
-            count = dynamic_peers.len(),
-            "loaded dynamic peers from sidecar"
+    // Peers added with AddPeer are saved beside the config file. A file that
+    // exists but cannot be used stops the start: running without them would
+    // silently undo an operator's change.
+    let store = persistence::DynamicPeerStore::beside_config(std::path::Path::new(&path));
+    let saved = store.load().unwrap_or_else(|e| {
+        let sidecar = store.path().display();
+        eprintln!(
+            "failed to load dynamic peers from {sidecar}: {e}\n\
+             Fix the file, replace it with a backup (pathvectord sidecar restore), or move it \
+             aside to start without dynamic peers."
         );
-        for peer in dynamic_peers {
-            if !cfg.peers.iter().any(|p| p.address == peer.address) {
-                cfg.peers.push(peer);
-            }
-        }
+        std::process::exit(1);
+    });
+    if !saved.is_empty() {
+        tracing::info!(count = saved.len(), "loaded dynamic peers from sidecar");
     }
-    cfg.sidecar_path = Some(sidecar_path);
+    for peer in persistence::merge_dynamic_peers(&mut cfg, saved) {
+        tracing::warn!(
+            %peer,
+            "the sidecar's entry for this peer has no effect: the config file names the \
+             peer too and its settings are used"
+        );
+    }
+    cfg.sidecar_path = Some(store.path().to_path_buf());
 
     daemon::run(cfg).await;
 }

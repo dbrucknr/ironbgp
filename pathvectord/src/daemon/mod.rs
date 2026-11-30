@@ -57,6 +57,7 @@ use crate::outbound::{
     PrefixDecision, PrefixDecisionV6, Withheld, flush_updates, flush_updates_v6, propagate_prefix,
     propagate_prefix_v6, send_eor_ipv4, send_eor_ipv6,
 };
+use crate::persistence::{DynamicPeerStore, report_unsaved_change};
 use crate::{config, grpc, proto};
 
 // Production modules. The layer each belongs to is in the table above.

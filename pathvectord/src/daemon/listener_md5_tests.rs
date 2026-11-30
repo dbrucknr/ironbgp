@@ -157,6 +157,7 @@ fn daemon_config(peers: Vec<config::PeerConfig>) -> config::Config {
         },
         peers,
         sidecar_path: None,
+        dynamic_peer_addresses: Default::default(),
     }
 }
 

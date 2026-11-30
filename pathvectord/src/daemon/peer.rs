@@ -803,7 +803,7 @@ pub(super) async fn run_command_processor<H, F, P>(
     event_tx: mpsc::Sender<(IpAddr, SessionEvent)>,
     spawn_fn: F,
     cfg: SpawnConfig,
-    peer_store: Option<Arc<config::DynamicPeerStore>>,
+    peer_store: Option<Arc<DynamicPeerStore>>,
 ) where
     H: SessionHandle + 'static,
     F: Fn(SessionConfig) -> H,
@@ -896,7 +896,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                 tokio::spawn(forward_events(handle, peer.address, event_tx.clone()));
 
                 if let Some(store) = &peer_store {
-                    store.upsert(peer.clone()).await;
+                    report_unsaved_change(peer.address, store.upsert(peer.clone()).await);
                 }
                 tracing::info!(peer = %peer.address, remote_as = peer.remote_as, "AddPeer: session started");
             }
@@ -965,7 +965,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                 // stop_senders entry is cleaned up when the event loop completes
                 // the removal.
                 if let Some(store) = &peer_store {
-                    store.remove(peer_ip).await;
+                    report_unsaved_change(peer_ip, store.remove(peer_ip).await);
                 }
                 tracing::info!(peer = %peer_ip, "RemovePeer: session teardown initiated");
             }

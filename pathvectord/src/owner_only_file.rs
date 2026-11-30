@@ -38,6 +38,47 @@ pub struct Restricted {
     pub to: FileMode,
 }
 
+/// The filesystem steps that make a write durable, as a port so that tests can
+/// observe their order and make them fail.
+trait Disk {
+    /// Flushes a file's contents to stable storage.
+    fn sync_file(&self, file: &fs::File) -> io::Result<()>;
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Flushes a directory, which is what makes a new name in it durable.
+    fn sync_dir(&self, dir: &Path) -> io::Result<()>;
+}
+
+struct OsDisk;
+
+impl Disk for OsDisk {
+    fn sync_file(&self, file: &fs::File) -> io::Result<()> {
+        file.sync_all()
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    #[cfg(unix)]
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        fs::File::open(dir)?.sync_all()
+    }
+
+    /// A directory cannot be opened and flushed here.
+    #[cfg(not(unix))]
+    fn sync_dir(&self, _dir: &Path) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The directory holding `path`.
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
 /// A file at a fixed path that other users must not be able to read.
 #[derive(Clone, Debug)]
 pub struct OwnerOnlyFile(PathBuf);
@@ -51,13 +92,23 @@ impl OwnerOnlyFile {
         &self.0
     }
 
-    /// Atomically replaces the file with `contents`: they are written to a
-    /// `.tmp` file next to it, which is then renamed over it.
+    /// Atomically and durably replaces the file with `contents`: they are
+    /// written to a `.tmp` file next to it and flushed, that file is renamed
+    /// over it, and the directory is flushed. After a crash or power loss the
+    /// file holds either its old contents or the new ones.
     ///
     /// The result is a new file with mode 0600, owned by the user and group the
     /// filesystem gives to files this process creates. The mode and ownership
     /// of the file being replaced are not carried over.
+    ///
+    /// An error before the rename leaves the file as it was. If only the
+    /// directory flush fails, the new contents are in place but may not
+    /// survive a power loss.
     pub fn replace(&self, contents: &[u8]) -> io::Result<()> {
+        self.replace_on(&OsDisk, contents)
+    }
+
+    fn replace_on(&self, disk: &impl Disk, contents: &[u8]) -> io::Result<()> {
         let tmp = self.0.with_extension("tmp");
         // A `.tmp` left by an interrupted write keeps its own mode and owner
         // if it is reused, and may be a symlink. Always start from a new file.
@@ -65,10 +116,32 @@ impl OwnerOnlyFile {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        let mut file = create_owner_only(&tmp)?;
-        file.write_all(contents)?;
-        drop(file);
-        fs::rename(&tmp, &self.0)
+        let renamed = write_new(disk, &tmp, contents).and_then(|()| disk.rename(&tmp, &self.0));
+        if renamed.is_err() {
+            // It holds secrets and is of no use. The first error is the one
+            // to report.
+            let _ = fs::remove_file(&tmp);
+        }
+        renamed?;
+        disk.sync_dir(parent_dir(&self.0))
+    }
+
+    /// Durably writes `contents` to the file, which must not exist, with mode
+    /// 0600. Nothing existing is overwritten.
+    pub fn create(&self, contents: &[u8]) -> io::Result<()> {
+        // Checked first, so that a failure below only ever removes our file.
+        if fs::symlink_metadata(&self.0).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the file already exists",
+            ));
+        }
+        write_new(&OsDisk, &self.0, contents).inspect_err(|e| {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                let _ = fs::remove_file(&self.0);
+            }
+        })?;
+        OsDisk.sync_dir(parent_dir(&self.0))
     }
 
     /// Removes group and other access from the file as it is now, leaving its
@@ -105,6 +178,13 @@ impl OwnerOnlyFile {
     pub fn restrict(&self) -> io::Result<Option<Restricted>> {
         Ok(None)
     }
+}
+
+/// Creates `path` owner-only, writes `contents` and flushes them.
+fn write_new(disk: &impl Disk, path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut file = create_owner_only(path)?;
+    file.write_all(contents)?;
+    disk.sync_file(&file)
 }
 
 /// Creates `path`, which must not exist, with mode 0600 whatever the umask.
@@ -173,6 +253,126 @@ mod tests {
 
         assert!(file.replace(b"new").is_err());
         assert_eq!(fs::read(file.path()).unwrap(), b"old");
+    }
+
+    /// Records the durability steps, and what the files held at each, then
+    /// fails the one named.
+    struct Recording<'a> {
+        target: &'a Path,
+        fail: Option<&'static str>,
+        steps: std::cell::RefCell<Vec<(&'static str, String, bool)>>,
+    }
+
+    impl<'a> Recording<'a> {
+        fn new(target: &'a Path, fail: Option<&'static str>) -> Self {
+            Self {
+                target,
+                fail,
+                steps: std::cell::RefCell::default(),
+            }
+        }
+
+        fn step(&self, name: &'static str) -> io::Result<()> {
+            self.steps.borrow_mut().push((
+                name,
+                fs::read_to_string(self.target).unwrap(),
+                self.target.with_extension("tmp").exists(),
+            ));
+            if self.fail == Some(name) {
+                return Err(io::Error::other(name));
+            }
+            Ok(())
+        }
+    }
+
+    impl Disk for Recording<'_> {
+        fn sync_file(&self, file: &fs::File) -> io::Result<()> {
+            self.step("sync_file")?;
+            OsDisk.sync_file(file)
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.step("rename")?;
+            OsDisk.rename(from, to)
+        }
+
+        fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+            assert_eq!(dir, self.target.parent().unwrap());
+            self.step("sync_dir")?;
+            OsDisk.sync_dir(dir)
+        }
+    }
+
+    fn old_file(dir: &Path) -> OwnerOnlyFile {
+        let file = OwnerOnlyFile::new(dir.join("secrets.toml"));
+        file.replace(b"old").unwrap();
+        file
+    }
+
+    /// The new contents are flushed before they get the file's name, and the
+    /// name is flushed after.
+    #[test]
+    fn replace_flushes_the_contents_then_renames_then_flushes_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = old_file(dir.path());
+        let disk = Recording::new(file.path(), None);
+
+        file.replace_on(&disk, b"new").unwrap();
+
+        assert_eq!(
+            disk.steps.into_inner(),
+            [
+                ("sync_file", "old".to_owned(), true),
+                ("rename", "old".to_owned(), true),
+                ("sync_dir", "new".to_owned(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failure_before_the_rename_leaves_the_old_file_and_no_tmp() {
+        for fail in ["sync_file", "rename"] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = old_file(dir.path());
+
+            let result = file.replace_on(&Recording::new(file.path(), Some(fail)), b"new");
+
+            assert!(result.is_err(), "{fail}");
+            assert_eq!(fs::read(file.path()).unwrap(), b"old", "{fail}");
+            assert!(!file.path().with_extension("tmp").exists(), "{fail}");
+        }
+    }
+
+    #[test]
+    fn a_failed_directory_flush_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = old_file(dir.path());
+
+        let result = file.replace_on(&Recording::new(file.path(), Some("sync_dir")), b"new");
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(file.path()).unwrap(), b"new");
+    }
+
+    #[test]
+    fn create_writes_a_new_owner_only_file_and_overwrites_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = OwnerOnlyFile::new(dir.path().join("backup.toml"));
+
+        file.create(b"first").unwrap();
+        assert_eq!(fs::read(file.path()).unwrap(), b"first");
+        assert_eq!(mode_of(file.path()), 0o600);
+
+        assert!(file.create(b"second").is_err());
+        assert_eq!(fs::read(file.path()).unwrap(), b"first");
+    }
+
+    /// A bare file name is in the current directory, which has to be named to
+    /// be flushed.
+    #[test]
+    fn the_directory_of_a_bare_name_is_the_current_one() {
+        assert_eq!(parent_dir(Path::new("a.toml")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("/etc/a.toml")), Path::new("/etc"));
     }
 
     #[test]

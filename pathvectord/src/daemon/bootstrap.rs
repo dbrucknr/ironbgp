@@ -32,6 +32,7 @@ use super::{
     },
     rpki_feed::install_rpki,
 };
+use crate::persistence::{DynamicPeerStore, PeerPersistence};
 use crate::{config, fib as crate_fib, grpc};
 
 pub(crate) async fn run(cfg: config::Config) {
@@ -95,7 +96,7 @@ where
         let peer_store = cfg
             .sidecar_path
             .as_ref()
-            .map(|p| Arc::new(config::DynamicPeerStore::new(p.clone())));
+            .map(|p| Arc::new(DynamicPeerStore::new(p.clone())));
         let proc_handle = tokio::spawn(run_command_processor(
             cmd_rx,
             state_cmd,
@@ -443,7 +444,7 @@ where
         LocalRestartBits::RE_ESTABLISHING,
         None,
     );
-    let state = Arc::new(RwLock::new(DaemonState::new(
+    let mut state = DaemonState::new(
         local_as,
         local_bgp_id,
         cfg.daemon.local_ipv6,
@@ -452,7 +453,12 @@ where
         &cfg.peers,
         update_senders,
         config_capabilities,
-    )));
+    );
+    if cfg.sidecar_path.is_some() {
+        state.peer_persistence =
+            PeerPersistence::with_sidecar(&cfg.peers, &cfg.dynamic_peer_addresses);
+    }
+    let state = Arc::new(RwLock::new(state));
 
     (
         state,

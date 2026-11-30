@@ -20,6 +20,8 @@ use pathvector_session::message::{Capability, UpdateMessage};
 use pathvector_types::{Asn, PeerType, Role};
 use tokio::sync::{broadcast, mpsc};
 
+use crate::persistence::{DaemonInstanceId, PeerPersistence};
+
 use super::{
     RibSnapshot,
     blackhole::{BlackholeBooks, PeerBlackhole},
@@ -181,6 +183,10 @@ pub(crate) struct DaemonState {
     ///
     /// `WatchPeers` gRPC handlers subscribe at call time.
     pub(crate) peer_tx: broadcast::Sender<proto::PeerEvent>,
+    /// Which peer changes are saved across a restart.
+    pub(crate) peer_persistence: PeerPersistence,
+    /// This process, for clients that must notice a restart.
+    pub(crate) instance_id: DaemonInstanceId,
     /// FIB manager: installs / removes kernel routes on best-path changes.
     ///
     /// `None` when no kernel FIB integration is configured (e.g. tests).
@@ -430,6 +436,8 @@ impl DaemonState {
             max_prefix_latched: HashSet::new(),
             route_tx,
             peer_tx,
+            peer_persistence: PeerPersistence::default(),
+            instance_id: DaemonInstanceId::generate(),
             fib_manager: None,
             rpki: None,
             rov_reject: None,
