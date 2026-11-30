@@ -336,6 +336,20 @@ docker run --rm --network none --cap-add NET_ADMIN \
   cargo test -p pathvector-sys --test kernel_fib_netns -- --ignored
 ```
 
+### Next-hop resolution with a non-default `fib_table`
+
+[`pathvectord/tests/fib_table_next_hop/`](pathvectord/tests/fib_table_next_hop/README.md)
+runs the real daemon between BIRD peers in separate network namespaces and records what
+is selected, advertised and installed for each `fib_table` setting (issue #186). It
+needs Docker and is not part of CI:
+
+```bash
+pathvectord/tests/fib_table_next_hop/run.sh
+```
+
+Its baseline records current behaviour, including open gaps; read its README before
+updating a row.
+
 ---
 
 ## Fuzz testing

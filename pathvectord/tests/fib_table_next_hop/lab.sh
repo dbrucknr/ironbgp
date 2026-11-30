@@ -1,0 +1,559 @@
+#!/usr/bin/env bash
+# Next-hop resolution with a non-default `[daemon] fib_table` (issue #186).
+#
+# Runs pathvectord between two BIRD route sources and two BIRD observers, each
+# in its own network namespace, once per `fib_table` scenario, and records what
+# is selected, advertised and installed. See README.md for the topology, the
+# next-hop classes and how to read the results.
+#
+# Needs root on Linux (CAP_NET_ADMIN and CAP_SYS_ADMIN), iproute2 and BIRD 2.
+# Every route it adds lives in a namespace it creates and deletes; it never
+# touches the tables of the namespace it is started from.
+#
+# Environment:
+#   PATHVECTORD  daemon binary   (default: pathvectord on PATH)
+#   PATHVECTOR   CLI binary      (default: pathvector on PATH)
+#   OUT          results folder  (default: a new temporary folder)
+#   SCENARIOS    subset to run   (default: "default empty covering all")
+#
+# Exit status: 0 results equal baseline.tsv; 1 they differ; 2 an invariant or a
+# harness check failed.
+
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+PATHVECTORD=${PATHVECTORD:-pathvectord}
+PATHVECTOR=${PATHVECTOR:-pathvector}
+OUT=${OUT:-$(mktemp -d)}
+SCENARIOS=${SCENARIOS:-"default empty covering all"}
+
+TAG="pv186-$$"
+DUT="$TAG-dut"
+SRC_E="$TAG-se" # eBGP source,   AS 65002, link 1
+SRC_I="$TAG-si" # iBGP source,   AS 65001, link 2
+OBS_E="$TAG-oe" # eBGP observer, AS 65003, link 3
+OBS_I="$TAG-oi" # iBGP observer, AS 65001, link 4
+NAMESPACES=("$DUT" "$SRC_E" "$SRC_I" "$OBS_E" "$OBS_I")
+WORK=$(mktemp -d)
+RESULTS="$OUT/results.tsv"
+FAILED=0
+mkdir -p "$OUT"
+
+cleanup() {
+    local ns
+    for ns in "${NAMESPACES[@]}"; do
+        ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null || true
+    done
+    sleep 0.5
+    for ns in "${NAMESPACES[@]}"; do
+        ip netns pids "$ns" 2>/dev/null | xargs -r kill -9 2>/dev/null || true
+        ip netns del "$ns" 2>/dev/null || true
+    done
+}
+trap 'cleanup; rm -rf "$WORK"' EXIT
+
+fail() {
+    echo "FAIL: $*" >&2
+    FAILED=1
+}
+
+dut() { ip netns exec "$DUT" "$@"; }
+cli() { dut "$PATHVECTOR" "$@"; }
+birdctl() { ip netns exec "$1" birdc -s "$WORK/$1.ctl" "${@:2}"; }
+
+# ── Next-hop classes ─────────────────────────────────────────────────────────
+#
+# class     index  how the daemon's host can reach the next hop
+# conn        1    the source's address on a connected link
+# static      2    static route in main
+# ospf        3    route in main installed by another protocol (proto ospf)
+# t100        4    route in table 100 only
+# bgp         5    route in main tagged proto bgp
+# bh          6    blackhole in main beneath a unicast route
+# none        7    no route in any table
+# mainonly    8    static route in main, never copied to table 100
+# own         9    the daemon's own loopback address (originated only)
+# self       10    inside the announced prefix itself (IPv4, eBGP only)
+# peerdef    11    whatever next hop BIRD picks itself (IPv6, received only)
+# linklocal  12    BIRD's own global and link-local pair, on a second eBGP
+#                  session over IPv6 transport (IPv6, eBGP only)
+declare -A IDX=([conn]=1 [static]=2 [ospf]=3 [t100]=4 [bgp]=5 [bh]=6 [none]=7
+    [mainonly]=8 [own]=9 [self]=10 [peerdef]=11
+    [linklocal]=12)
+
+COMMON=(conn static ospf t100 bgp bh none mainonly)
+
+classes() { # source family
+    local list=("${COMMON[@]}")
+    [[ $1 == orig ]] && list+=(own)
+    [[ $1 == ebgp && $2 == v4 ]] && list+=(self)
+    [[ $1 != orig && $2 == v6 ]] && list+=(peerdef)
+    [[ $1 == ebgp && $2 == v6 ]] && list+=(linklocal)
+    echo "${list[@]}"
+}
+
+prefix() { # source family class
+    local i=${IDX[$3]}
+    if [[ $3 == self ]]; then
+        echo "198.18.10.0/24"
+    elif [[ $2 == v4 ]]; then
+        local o
+        case $1 in orig) o=64 ;; ebgp) o=65 ;; ibgp) o=66 ;; esac
+        echo "100.$o.$i.0/24"
+    else
+        local o
+        case $1 in orig) o=a ;; ebgp) o=e ;; ibgp) o=b ;; esac
+        printf '2001:db8:%s%03d::/48\n' "$o" "$i"
+    fi
+}
+
+next_hop() { # source family class
+    local link=1
+    [[ $1 == ibgp ]] && link=2
+    if [[ $2 == v4 ]]; then
+        case $3 in
+        conn) echo "10.$link.0.2" ;;
+        static) echo 192.0.2.10 ;;
+        ospf) echo 198.18.3.10 ;;
+        t100) echo 198.18.4.10 ;;
+        bgp) echo 198.18.5.10 ;;
+        bh) echo 198.18.6.10 ;;
+        none) echo 203.0.113.10 ;;
+        mainonly) echo 198.18.8.10 ;;
+        own) echo 10.255.0.1 ;;
+        self) echo 198.18.10.10 ;;
+        esac
+    else
+        case $3 in
+        conn) echo "fd00:$link::2" ;;
+        static) echo fd00:c2::10 ;;
+        ospf) echo fd00:c3::10 ;;
+        t100) echo fd00:c4::10 ;;
+        bgp) echo fd00:c5::10 ;;
+        bh) echo fd00:c6::10 ;;
+        none) echo fd00:c7::10 ;;
+        mainonly) echo fd00:c8::10 ;;
+        own) echo fd00:255::1 ;;
+        peerdef | linklocal) echo "" ;;
+        esac
+    fi
+}
+
+# ── Topology ─────────────────────────────────────────────────────────────────
+
+setup_topology() {
+    local ns
+    for ns in "${NAMESPACES[@]}"; do
+        ip netns add "$ns"
+        ip netns exec "$ns" sysctl -qw net.ipv6.conf.all.disable_ipv6=0 \
+            net.ipv6.conf.default.disable_ipv6=0 net.ipv6.conf.default.accept_dad=0
+        ip -n "$ns" link set lo up
+    done
+    local link=1
+    for ns in "$SRC_E" "$SRC_I" "$OBS_E" "$OBS_I"; do
+        ip -n "$DUT" link add "link$link" type veth peer name eth0 netns "$ns"
+        ip -n "$DUT" addr add "10.$link.0.1/24" dev "link$link"
+        ip -n "$DUT" addr add "fd00:$link::1/64" dev "link$link" nodad
+        ip -n "$ns" addr add "10.$link.0.2/24" dev eth0
+        ip -n "$ns" addr add "fd00:$link::2/64" dev eth0 nodad
+        ip -n "$DUT" link set "link$link" up
+        ip -n "$ns" link set eth0 up
+        link=$((link + 1))
+    done
+    ip -n "$DUT" addr add 10.255.0.1/32 dev lo
+    ip -n "$DUT" addr add fd00:255::1/128 dev lo nodad
+    # No default route in any namespace, so "no route" really means none.
+}
+
+setup_dut_routes() { # scenario
+    local via4=10.1.0.2 via6=fd00:1::2
+    local r="ip -n $DUT route add"
+    # main
+    $r 192.0.2.0/24 via $via4
+    $r 198.18.3.0/24 via $via4 proto ospf
+    $r 198.18.5.0/24 via $via4 proto bgp
+    $r 198.18.6.0/24 via $via4
+    $r blackhole 198.18.6.10/32
+    $r 198.18.8.0/24 via $via4
+    $r 198.18.10.0/23 via $via4
+    $r fd00:c2::/64 via $via6
+    $r fd00:c3::/64 via $via6 proto ospf
+    $r fd00:c5::/64 via $via6 proto bgp
+    $r fd00:c6::/64 via $via6
+    $r blackhole fd00:c6::10/128
+    $r fd00:c8::/64 via $via6
+    case $1 in
+    default)
+        # fib_table is main; table 100 exists but is not the daemon's.
+        $r 198.18.4.0/24 via $via4 table 100
+        $r fd00:c4::/64 via $via6 table 100
+        ;;
+    empty | all) ;;
+    covering)
+        $r 10.1.0.0/24 dev link1 table 100
+        $r 10.2.0.0/24 dev link2 table 100
+        $r fd00:1::/64 dev link1 table 100
+        $r fd00:2::/64 dev link2 table 100
+        $r 192.0.2.0/24 via $via4 dev link1 onlink table 100
+        $r 198.18.3.0/24 via $via4 dev link1 onlink table 100 proto ospf
+        $r 198.18.4.0/24 via $via4 dev link1 onlink table 100
+        $r 198.18.6.0/24 via $via4 dev link1 onlink table 100
+        $r 198.18.10.0/23 via $via4 dev link1 onlink table 100
+        $r fd00:c2::/64 via $via6 table 100
+        $r fd00:c3::/64 via $via6 table 100 proto ospf
+        $r fd00:c4::/64 via $via6 table 100
+        $r fd00:c6::/64 via $via6 table 100
+        ;;
+    esac
+}
+
+# ── Configuration ────────────────────────────────────────────────────────────
+
+source_config() { # namespace source asn link
+    local ns=$1 src=$2 asn=$3 link=$4 family class p nh
+    cat >"$WORK/$ns.conf" <<EOF
+router id 10.$link.0.2;
+log "$WORK/$ns.log" all;
+protocol device {}
+EOF
+    for family in v4 v6; do
+        local af=ipv4
+        [[ $family == v6 ]] && af=ipv6
+        {
+            echo "protocol static s_$family {"
+            echo "  $af;"
+            for class in $(classes "$src" $family); do
+                echo "  route $(prefix "$src" $family "$class") blackhole;"
+            done
+            echo "}"
+            echo "filter nh_$family {"
+            echo "  if source != RTS_STATIC then reject;"
+            # That route is exported on the IPv6 session only.
+            [[ $src == ebgp && $family == v6 ]] &&
+                echo "  if net = $(prefix ebgp v6 linklocal) then reject;"
+            for class in $(classes "$src" $family); do
+                p=$(prefix "$src" $family "$class")
+                nh=$(next_hop "$src" $family "$class")
+                [[ -n $nh ]] && echo "  if net = $p then bgp_next_hop = $nh;"
+            done
+            echo "  accept;"
+            echo "}"
+        } >>"$WORK/$ns.conf"
+    done
+    cat >>"$WORK/$ns.conf" <<EOF
+protocol bgp dut {
+  local 10.$link.0.2 as $asn;
+  neighbor 10.$link.0.1 as 65001;
+  passive on;
+  ipv4 { import none; export filter nh_v4; };
+  ipv6 { import none; export filter nh_v6; };
+}
+EOF
+    [[ $src == ebgp ]] || return 0
+    cat >>"$WORK/$ns.conf" <<EOF
+protocol bgp dut6 {
+  local fd00:$link::2 as $asn;
+  neighbor fd00:$link::1 as 65001;
+  passive on;
+  ipv6 { import none; export where net = $(prefix ebgp v6 linklocal); };
+}
+EOF
+}
+
+observer_config() { # namespace asn link
+    cat >"$WORK/$1.conf" <<EOF
+router id 10.$3.0.2;
+log "$WORK/$1.log" all;
+protocol device {}
+protocol direct { ipv4; ipv6; }
+protocol bgp dut {
+  local 10.$3.0.2 as $2;
+  neighbor 10.$3.0.1 as 65001;
+  passive on;
+  ipv4 { import all; export none; };
+  ipv6 { import all; export none; };
+}
+EOF
+}
+
+dut_config() { # fib_table
+    cat >"$WORK/pathvectord.toml" <<EOF
+[daemon]
+local_as = 65001
+bgp_id = "10.255.0.1"
+grpc_port = 50051
+bgp_port = 179
+local_ipv6 = "fd00:3::1"
+fib_table = $1
+EOF
+    local link asn direction
+    for link in 1 2 3 4; do
+        case $link in 1) asn=65002 ;; 3) asn=65003 ;; *) asn=65001 ;; esac
+        if ((link <= 2)); then
+            direction='import_default = "accept"
+import_default_v6 = "accept"
+export_default = "reject"'
+        else
+            direction='import_default = "reject"
+import_default_v6 = "reject"
+export_default = "accept"'
+        fi
+        cat >>"$WORK/pathvectord.toml" <<EOF
+
+[[peers]]
+address = "10.$link.0.2"
+remote_as = $asn
+$direction
+EOF
+    done
+    cat >>"$WORK/pathvectord.toml" <<EOF
+
+[[peers]]
+address = "fd00:1::2"
+remote_as = 65002
+import_default = "accept"
+import_default_v6 = "accept"
+export_default = "reject"
+EOF
+}
+
+# ── Observation ──────────────────────────────────────────────────────────────
+
+wait_established() {
+    local ns tries
+    for ns in "$SRC_E" "$SRC_I" "$OBS_E" "$OBS_I"; do
+        for ((tries = 0; ; tries++)); do
+            birdctl "$ns" show protocols dut 2>/dev/null | grep -q Established && break
+            if ((tries > 180)); then
+                fail "session with $ns did not establish"
+                return 1
+            fi
+            sleep 0.5
+        done
+    done
+    for ((tries = 0; ; tries++)); do
+        birdctl "$SRC_E" show protocols dut6 2>/dev/null | grep -q Established && break
+        if ((tries > 180)); then
+            fail "IPv6 session with $SRC_E did not establish"
+            return 1
+        fi
+        sleep 0.5
+    done
+}
+
+installed_tables() { # prefix
+    local tables
+    tables=$({
+        dut ip -4 route show table all proto bgp
+        dut ip -6 route show table all proto bgp
+    } | awk -v p="$1" '$1 == p || ($1 == "blackhole" && $2 == p) {
+            t = "main"; for (i = 1; i < NF; i++) if ($i == "table") t = $(i + 1); print t }' |
+        sort -u | paste -sd, -)
+    echo "${tables:--}"
+}
+
+# One row per originated or received prefix:
+# scenario  source  family  class  selected  to_ebgp  to_ibgp  installed_in
+observe() { # scenario
+    local scenario=$1 best oe oi source family class p sel e i
+    best=$(cli route list)
+    oe=$(birdctl "$OBS_E" show route)
+    oi=$(birdctl "$OBS_I" show route)
+    for source in orig ebgp ibgp; do
+        for family in v4 v6; do
+            for class in $(classes $source $family); do
+                [[ $scenario == empty || $scenario == all ]] && [[ $class == t100 ]] && continue
+                p=$(prefix $source $family "$class")
+                sel=no e=no i=no
+                grep -qF -- "$p" <<<"$best" && sel=yes
+                grep -q -- "^$p " <<<"$oe" && e=yes
+                grep -q -- "^$p " <<<"$oi" && i=yes
+                # Learned over iBGP and this speaker is no route reflector.
+                [[ $source == ibgp ]] && i=n/a
+                printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$scenario" $source $family \
+                    "$class" $sel $e $i "$(installed_tables "$p")"
+            done
+        done
+    done
+}
+
+snapshot_evidence() { # directory
+    mkdir -p "$1"
+    {
+        for t in main 100; do
+            echo "== ip -4 route show table $t"
+            dut ip -4 route show table $t 2>&1 || true
+            echo "== ip -6 route show table $t"
+            dut ip -6 route show table $t 2>&1 || true
+        done
+    } >"$1/dut-routes.txt"
+    cli peer list >"$1/dut-peers.txt" 2>&1 || true
+    cli route list >"$1/dut-best.txt" 2>&1 || true
+    cli route list-originated >"$1/dut-originated.txt" 2>&1 || true
+    birdctl "$OBS_E" show route all >"$1/obs-ebgp.txt" 2>&1 || true
+    birdctl "$OBS_I" show route all >"$1/obs-ibgp.txt" 2>&1 || true
+    birdctl "$SRC_E" show route export dut all >"$1/src-ebgp.txt" 2>&1 || true
+    birdctl "$SRC_I" show route export dut all >"$1/src-ibgp.txt" 2>&1 || true
+}
+
+# A source that exported fewer routes than expected, or a daemon that received
+# fewer, would make "not advertised" mean nothing.
+check_received() { # scenario
+    local ns src link expected got
+    for src in ebgp ibgp; do
+        if [[ $src == ebgp ]]; then ns=$SRC_E link=1; else ns=$SRC_I link=2; fi
+        expected=$(($(classes $src v4 | wc -w) + $(classes $src v6 | wc -w)))
+        # The linklocal route arrives on the IPv6 session instead.
+        if [[ $src == ebgp ]]; then
+            expected=$((expected - 1))
+            got=$(cli peer get fd00:1::2 | awk '$1 == "Received:" { print $2 }' || true)
+            [[ $got == 1 ]] ||
+                fail "$1: daemon holds ${got:-?} routes from the IPv6 session, expected 1"
+        fi
+        got=$(cli peer get 10.$link.0.2 | awk '$1 == "Received:" { print $2 }' || true)
+        [[ $got == "$expected" ]] ||
+            fail "$1: daemon holds ${got:-?} routes from the $src source, expected $expected"
+    done
+}
+
+# Changes made while the daemon runs. Prints "step<TAB>observation" rows.
+dynamic_checks() { # scenario
+    local scenario=$1 via4=10.1.0.2 p=100.64.7.0/24
+    report() {
+        local sel=no e=no
+        grep -qF -- "$p" <<<"$(cli route list)" && sel=yes
+        grep -q -- "^$p " <<<"$(birdctl "$OBS_E" show route)" && e=yes
+        printf '%s\torig\tv4\tnone:%s\t%s\t%s\t-\t%s\n' "$scenario" "$1" $sel $e \
+            "$(installed_tables $p)"
+    }
+    # The next hop of originated prefix $p gains a route in main, then in the
+    # daemon's table (when different), then loses both.
+    ip -n "$DUT" route add 203.0.113.0/24 via $via4
+    sleep 2
+    report add-main
+    if [[ $scenario == empty ]]; then
+        ip -n "$DUT" route add 203.0.113.0/24 via $via4 dev link1 onlink table 100
+        sleep 2
+        report add-table100
+        ip -n "$DUT" route del 203.0.113.0/24 table 100
+    fi
+    ip -n "$DUT" route del 203.0.113.0/24 table main
+    sleep 2
+    report removed
+}
+
+run_scenario() { # name
+    local scenario=$1 table ns class family
+    case $scenario in
+    default) table=254 ;;
+    empty | covering) table=100 ;;
+    all) table=0 ;;
+    *)
+        fail "unknown scenario $scenario"
+        return
+        ;;
+    esac
+    echo "== scenario $scenario (fib_table = $table)" >&2
+    cleanup
+    rm -f "$WORK"/*
+    setup_topology
+    setup_dut_routes "$scenario"
+    source_config "$SRC_E" ebgp 65002 1
+    source_config "$SRC_I" ibgp 65001 2
+    observer_config "$OBS_E" 65003 3
+    observer_config "$OBS_I" 65001 4
+    dut_config $table
+    for ns in "$SRC_E" "$SRC_I" "$OBS_E" "$OBS_I"; do
+        ip netns exec "$ns" bird -c "$WORK/$ns.conf" -s "$WORK/$ns.ctl"
+    done
+    RUST_LOG=info ip netns exec "$DUT" "$PATHVECTORD" "$WORK/pathvectord.toml" \
+        >"$WORK/pathvectord.log" 2>&1 &
+    wait_established || return
+
+    for family in v4 v6; do
+        for class in $(classes orig $family); do
+            cli route originate "$(prefix orig $family "$class")" \
+                --next-hop "$(next_hop orig $family "$class")" >/dev/null
+        done
+    done
+    sleep 5
+
+    check_received "$scenario"
+    observe "$scenario" >>"$RESULTS"
+    snapshot_evidence "$OUT/$scenario"
+    if [[ $scenario == default || $scenario == empty ]]; then
+        dynamic_checks "$scenario" >>"$RESULTS"
+    fi
+    cp "$WORK"/*.log "$WORK"/*.toml "$WORK"/*.conf "$OUT/$scenario/"
+}
+
+# ── Checks ───────────────────────────────────────────────────────────────────
+
+# These hold under every semantics under discussion, so they are not taken from
+# the baseline.
+check_invariants() {
+    local scenario source family class sel e i installed
+    while IFS=$'\t' read -r scenario source family class sel e i installed; do
+        local row="$scenario $source $family $class"
+        # RFC 4271 §9.1.2: "If the NEXT_HOP attribute of a BGP route depicts an
+        # address that is not resolvable [...] the BGP route MUST be excluded
+        # from the Phase 2 decision function."
+        if [[ $class == none ]] && [[ $sel == yes || $e == yes || $i == yes ]]; then
+            if [[ $source == orig && $family == v6 ]]; then
+                echo "KNOWN DEFECT: $row is advertised (OriginateRoute drops an IPv6 next hop)"
+            else
+                fail "$row has an unresolvable next hop but is selected or advertised"
+            fi
+        fi
+        # RFC 4271 §3.2: "the Routing Table is used for resolution of the
+        # next-hop addresses". With the default table these are in it.
+        if [[ $scenario == default && $class =~ ^(conn|static|ospf|mainonly)$ ]] &&
+            [[ $sel != yes || $e != yes ]]; then
+            fail "$row is resolvable in the main table but not advertised"
+        fi
+    done <"$RESULTS"
+}
+
+# The failing workloads of issue #186: reachable through the main table, held
+# back because fib_table names another, empty one.
+report_gap() {
+    awk -F'\t' '$1 == "empty" && !($2 == "orig" && $3 == "v6") &&
+            $4 ~ /^(conn|static|ospf|mainonly)$/ {
+            total++; if ($5 == "no") held++ }
+        END { printf "empty fib_table: %d of %d routes with a next hop reachable via main are not selected\n",
+            held, total }' "$RESULTS"
+}
+
+# A second, separate gap the same run shows: the daemon hands NEXT_HOP itself to
+# the kernel as the gateway, and the kernel refuses one that is not on a link
+# (RFC 4271 §5.1.3 asks for the immediate next hop).
+report_not_installed() {
+    awk -F'\t' '$2 != "orig" && $5 == "yes" && $8 == "-" { n++ }
+        END { printf "%d received routes are selected but not installed in any table\n", n }' \
+        "$RESULTS"
+}
+
+: >"$RESULTS"
+for s in $SCENARIOS; do
+    run_scenario "$s"
+done
+
+echo
+column -t "$RESULTS"
+echo
+check_invariants
+report_gap
+report_not_installed
+echo "results and evidence: $OUT"
+
+if ((FAILED)); then
+    exit 2
+fi
+if [[ $SCENARIOS == "default empty covering all" ]]; then
+    if diff -u <(grep -v '^#' "$HERE/baseline.tsv") "$RESULTS"; then
+        echo "results equal baseline.tsv"
+    else
+        echo "results DIFFER from baseline.tsv (see README.md)" >&2
+        exit 1
+    fi
+fi
