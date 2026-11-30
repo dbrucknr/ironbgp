@@ -35,6 +35,32 @@ pub const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 // ── The daemon under test ────────────────────────────────────────────────────
 
+/// The kernel table the daemon is given.
+///
+/// On Linux pathvectord resolves next hops against this table alone, and does
+/// not advertise a route whose next hop it cannot resolve, so the table has to
+/// hold routes to the tests' next hops: the main table. The daemon also
+/// installs and removes BGP routes there, which it cannot do without
+/// `CAP_NET_ADMIN`, so the tests refuse to run with it.
+fn fib_table() -> u32 {
+    const CAP_NET_ADMIN: u64 = 1 << 12;
+    if !cfg!(target_os = "linux") {
+        // No kernel table is read or written.
+        return 254;
+    }
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let capabilities = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+        .expect("/proc/self/status lists the effective capabilities");
+    assert!(
+        capabilities & CAP_NET_ADMIN == 0,
+        "run these tests without CAP_NET_ADMIN: the daemon would write to the main routing table"
+    );
+    254
+}
+
 /// A directory holding one daemon's config file and sidecar.
 pub struct Site {
     pub dir: tempfile::TempDir,
@@ -84,13 +110,14 @@ impl Site {
     /// Writes the config file. Only the management port differs between
     /// starts.
     pub fn write_config(&self, grpc_port: u16) {
-        // A FIB table nothing else uses: on Linux with enough privilege the
-        // daemon removes BGP routes from its table at startup.
         let text = format!(
             "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\nlocal_ipv6 = \"2001:db8::1\"\n\
-             grpc_port = {grpc_port}\nbgp_port = 0\nfib_table = 4242\n\
+             grpc_port = {grpc_port}\nbgp_port = 0\nfib_table = {}\n\
              graceful_restart_time = {}\n{}\n{}",
-            self.graceful_restart_time, self.daemon_lines, self.peers
+            fib_table(),
+            self.graceful_restart_time,
+            self.daemon_lines,
+            self.peers
         );
         std::fs::write(self.config(), text).unwrap();
     }

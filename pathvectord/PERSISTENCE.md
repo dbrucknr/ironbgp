@@ -139,8 +139,9 @@ gRPC message limit). No supported maximum has been established.
 restart. Compare it for equality only. It detects a restart; it is not enough on its own, which is
 why the loop compares the inventory.
 
-**The inventory and a successful call are not evidence that a peer has the routes.** Check at the
-peers, and allow for the daemon's pacing: a *replacement* of a route already advertised to an
+**The inventory and a successful call are not evidence that a peer has the routes.** On Linux a
+route whose next hop does not resolve in `fib_table` is held and listed, but not advertised.
+Check at the peers, and allow for the daemon's pacing: a *replacement* of a route already advertised to an
 external peer can wait up to 30 seconds (MinRouteAdvertisementInterval, RFC 4271 §9.2.1.1).
 Withdrawals are not delayed. pathvectord also sends no `MULTI_EXIT_DISC` to external peers,
 whatever was set.

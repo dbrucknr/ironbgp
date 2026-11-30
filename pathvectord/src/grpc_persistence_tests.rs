@@ -285,6 +285,19 @@ async fn the_inventory_returns_originated_routes_faithfully_in_pages() {
         assert_eq!((route.local_pref, route.med), (sent.local_pref, sent.med));
     }
 
+    // Issue #120: the same IPv6 route is local wherever it is reported.
+    let rib = RibServiceImpl {
+        state: Arc::clone(&state),
+    };
+    let best = rib
+        .get_best_route(Request::new(GetBestRouteRequest {
+            prefix: "2001:db8:1::/48".into(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(best.route.unwrap().peer_address, "local");
+
     let everything = service
         .list_originated_routes(Request::new(ListOriginatedRoutesRequest::default()))
         .await
