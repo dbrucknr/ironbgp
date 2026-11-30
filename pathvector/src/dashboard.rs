@@ -162,9 +162,7 @@ impl DashboardState {
 /// Subscribes to `WatchPeers` and `WatchRoutes` before entering raw terminal
 /// mode so that connection errors surface in the normal terminal rather than
 /// corrupting the display.
-pub async fn run_dashboard(addr: String) -> Result<(), CliError> {
-    let mut client = PathvectorClient::connect(&addr)?;
-
+pub async fn run_dashboard(mut client: PathvectorClient, addr: String) -> Result<(), CliError> {
     // Subscribe before raw mode — errors are visible in the normal terminal.
     let mut peer_stream = client.watch_peers().await?;
     let mut route_stream = client.watch_routes(None).await?;
