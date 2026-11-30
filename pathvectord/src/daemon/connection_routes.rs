@@ -66,7 +66,6 @@ impl DaemonState {
     /// that changed.
     ///
     /// Programming the FIB and telling other peers are the caller's job.
-    #[allow(clippy::similar_names)]
     pub(super) fn delete_connection_routes(
         &mut self,
         peer_ip: IpAddr,
