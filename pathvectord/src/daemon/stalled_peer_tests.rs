@@ -51,7 +51,7 @@ use tokio::sync::{RwLock, mpsc};
 use super::peer::run_command_processor;
 use super::session_restart_tests::PeerConn;
 use super::{DaemonCommand, DaemonState, SpawnConfig, build_daemon, run_event_loop};
-use crate::{config, grpc};
+use crate::{config, grpc, management::ManagementListener};
 
 /// The AS in originated routes' communities. The daemon's own AS differs per
 /// test, see [`Harness::start`].
@@ -307,14 +307,20 @@ async fn serve_management(
         // `serve` binds the port itself, so one is found first. If something
         // else takes it in between, `serve` returns and another is tried;
         // `local_as` tells this daemon from another test's on that port.
-        let port = std::net::TcpListener::bind("0.0.0.0:0")
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
+        let listener = ManagementListener::load(
+            &config::ManagementConfig::default(),
+            port,
+            std::path::Path::new("."),
+        )
+        .unwrap_or_else(|e| panic!("default [daemon.management]: {e}"));
         let server = tokio::spawn(grpc::serve(
             Arc::clone(state),
-            port,
+            listener,
             commands.clone(),
             Arc::clone(stop_senders),
         ));

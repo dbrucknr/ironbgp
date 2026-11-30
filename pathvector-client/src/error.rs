@@ -1,18 +1,23 @@
 //! Error types for `pathvector-client`.
 
-/// Error returned by [`PathvectorClient::connect`].
+/// Error returned by [`PathvectorClient::connect`] and
+/// [`PathvectorClient::connect_tls`].
 ///
 /// [`PathvectorClient::connect`]: crate::PathvectorClient::connect
+/// [`PathvectorClient::connect_tls`]: crate::PathvectorClient::connect_tls
 #[derive(Debug)]
 pub enum ConnectError {
     /// The endpoint URI could not be parsed.
     InvalidEndpoint(String),
+    /// A certificate or key could not be read or used.
+    Tls(String),
 }
 
 impl std::fmt::Display for ConnectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidEndpoint(s) => write!(f, "invalid endpoint URI: {s}"),
+            Self::Tls(s) => write!(f, "TLS setup failed: {s}"),
         }
     }
 }
@@ -20,7 +25,7 @@ impl std::fmt::Display for ConnectError {
 impl std::error::Error for ConnectError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::InvalidEndpoint(_) => None,
+            Self::InvalidEndpoint(_) | Self::Tls(_) => None,
         }
     }
 }

@@ -4,6 +4,32 @@
 //! [`Fsm::process`] and execute the returned [`FsmOutput`] actions.
 //! The FSM holds no timers, no sockets, and performs no I/O — the transport
 //! layer owns those resources and drives the FSM.
+//!
+//! # Automatic restart
+//!
+//! RFC 4271 §8.2.2 leaves a failed session in Idle. §8.1.1
+//! (`AllowAutomaticStart`) leaves starting it again to local logic, and here
+//! that logic is: **every teardown the caller did not ask for starts the
+//! `ConnectRetryTimer`.** That covers a rejected OPEN, a Finite State Machine
+//! Error, an UPDATE error, a received NOTIFICATION, a failed connection and an
+//! expired hold or send-hold timer. The session owns this retry; nothing above
+//! it needs to send `ManualStart` to recover from a protocol failure.
+//!
+//! Three things stay down until [`FsmInput::ManualStart`]:
+//!
+//! * [`FsmInput::ManualStop`];
+//! * [`FsmInput::NotificationToSend`], which also cancels a retry that is
+//!   already pending (peer removal, or a maximum-prefix limit the caller holds
+//!   the session down for);
+//! * a peer rejected for lacking a required capability. RFC 5492 §3: "If
+//!   terminated, such peering SHOULD NOT be re-established automatically."
+//!
+//! A local identity of AS 0 is refused before any OPEN (RFC 7607 §2) and is not
+//! retried either.
+//!
+//! The interval is fixed: no backoff, retry limit or peer oscillation damping.
+//! The transport never waits less than
+//! [`MIN_CONNECT_RETRY_TIME`](crate::transport::MIN_CONNECT_RETRY_TIME).
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
@@ -461,7 +487,7 @@ impl Fsm {
             // NOTIFICATION is listed. Events 27 (UpdateMsg) and 28
             // (UpdateMsgErr) are handled here for every recovery outcome.
             FsmInput::MessageReceived(BgpMessage::Update(_)) | FsmInput::MalformedUpdate(_) => {
-                self.do_stop_pre_open()
+                self.drop_and_restart_pre_open()
             }
             _ => vec![],
         }
@@ -481,7 +507,7 @@ impl Fsm {
             // RFC 4271 §8.2.2 Active: "In response to any other event
             // (Events 8, 10-11, 13, 19, 23, 25-28)" — as Connect above.
             FsmInput::MessageReceived(BgpMessage::Update(_)) | FsmInput::MalformedUpdate(_) => {
-                self.do_stop_pre_open()
+                self.drop_and_restart_pre_open()
             }
             _ => vec![],
         }
@@ -499,16 +525,21 @@ impl Fsm {
                         push_timer_actions(&mut out, negotiated);
                         out
                     }
-                    Err((err, data)) => {
+                    Err((error, data)) => {
                         self.state = State::Idle;
-                        vec![
+                        let restart = restarts_after_rejecting_open(&error);
+                        let mut out = vec![
                             FsmOutput::SendMessage(BgpMessage::Notification(NotificationMessage {
-                                error: err,
+                                error,
                                 data,
                             })),
                             FsmOutput::StopHoldTimer,
                             FsmOutput::CloseTcpConnection,
-                        ]
+                        ];
+                        if restart {
+                            out.push(FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL));
+                        }
+                        out
                     }
                 }
             }
@@ -591,6 +622,7 @@ impl Fsm {
                     fsm_error(NotificationError::FsmErrorOpenSent, &unexpected),
                     FsmOutput::StopHoldTimer,
                     FsmOutput::CloseTcpConnection,
+                    FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
                 ]
             }
             _ => vec![],
@@ -611,6 +643,7 @@ impl Fsm {
                         FsmOutput::StopHoldTimer,
                         FsmOutput::StopKeepaliveTimer,
                         FsmOutput::CloseTcpConnection,
+                        FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
                     ];
                 };
                 self.state = State::Established;
@@ -725,6 +758,7 @@ impl Fsm {
                     FsmOutput::StopHoldTimer,
                     FsmOutput::StopKeepaliveTimer,
                     FsmOutput::CloseTcpConnection,
+                    FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
                 ]
             }
             _ => vec![],
@@ -822,6 +856,7 @@ impl Fsm {
                         FsmOutput::StopKeepaliveTimer,
                         FsmOutput::CloseTcpConnection,
                         FsmOutput::SessionTerminated,
+                        FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
                     ]
                 }
             }
@@ -834,6 +869,7 @@ impl Fsm {
                     FsmOutput::StopKeepaliveTimer,
                     FsmOutput::CloseTcpConnection,
                     FsmOutput::SessionTerminated,
+                    FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
                 ]
             }
             // RFC 4724 §4.2 (modifies RFC 4271 §8.2.2 Established): when the
@@ -937,7 +973,18 @@ impl Fsm {
         ]
     }
 
-    /// [`FsmInput::ManualStop`] from Connect or Active (no OPEN exchanged yet).
+    /// RFC 4271 §8.2.2 Connect and Active, "any other events": drop the TCP
+    /// connection, go to Idle, and start again later.
+    fn drop_and_restart_pre_open(&mut self) -> Vec<FsmOutput> {
+        self.state = State::Idle;
+        vec![
+            FsmOutput::CloseTcpConnection,
+            FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+        ]
+    }
+
+    /// Go to Idle from Connect or Active with no restart: the caller stopped
+    /// the session, or the local identity cannot be used.
     fn do_stop_pre_open(&mut self) -> Vec<FsmOutput> {
         self.state = State::Idle;
         vec![
@@ -1124,6 +1171,16 @@ impl Fsm {
 
 // ── Free helpers ──────────────────────────────────────────────────────────────
 
+/// Whether the session starts again by itself after rejecting the peer's OPEN
+/// with `error`.
+///
+/// RFC 5492 §3, on terminating because the peer lacks a capability: "If
+/// terminated, such peering SHOULD NOT be re-established automatically." No
+/// other OPEN Message Error carries such a restriction.
+fn restarts_after_rejecting_open(error: &NotificationError) -> bool {
+    *error != NotificationError::OpenMessage(OpenMsgError::UnsupportedCapability)
+}
+
 /// Encode a list of capabilities as NOTIFICATION data for Unsupported Capability
 /// (RFC 5492 §5): "Each such capability is encoded in the same way as it
 /// would be encoded in the OPEN message" — a full code(1) + length(1) + value
@@ -1240,6 +1297,9 @@ mod update_error_tests;
 
 #[cfg(test)]
 mod send_hold_tests;
+
+#[cfg(test)]
+mod restart_tests;
 
 #[cfg(test)]
 mod tests {

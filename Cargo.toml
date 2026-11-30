@@ -56,7 +56,9 @@ ahash      = "0.8"
 smallvec   = { version = "1", features = ["union"] }
 libc       = "0.2"
 tikv-jemallocator = "0.7"
-tonic            = { version = "0.14", features = ["transport"] }
+# `tls-aws-lc`: the crypto provider rustls already uses in this workspace
+# (through `metrics-exporter-prometheus`).
+tonic            = { version = "0.14", features = ["transport", "tls-aws-lc"] }
 tonic-prost      = "0.14"
 tonic-reflection = "0.14"
 prost            = "0.14"
