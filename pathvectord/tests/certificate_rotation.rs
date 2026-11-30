@@ -133,6 +133,11 @@ fn tls(trust: &str, identity: &Issued) -> ClientTls {
 
 // ── What a client can do ────────────────────────────────────────────────────
 
+/// What a permitted client originates.
+const ALLOWED: &str = "192.0.2.0/24";
+/// What a client that should be refused tries to originate.
+const FORBIDDEN: &str = "198.51.100.0/24";
+
 fn route(prefix: &str) -> OriginateRouteParams {
     OriginateRouteParams {
         prefix: prefix.to_owned(),
@@ -155,40 +160,46 @@ async fn originate(client: &mut PathvectorClient, prefix: &str) -> Result<(), Cl
     .expect("the call returns")
 }
 
-async fn originated(client: &mut PathvectorClient) -> Vec<String> {
-    let mut prefixes: Vec<String> = client
-        .list_originated_routes()
-        .await
-        .expect("list originated routes")
-        .into_iter()
-        .map(|route| route.prefix)
-        .collect();
-    prefixes.sort();
-    prefixes
+/// Which of [`ALLOWED`] and [`FORBIDDEN`] the daemon holds a route for.
+///
+/// Asks for candidates, not `ListOriginatedRoutes`: that lists only routes with
+/// a best path, and on Linux the next hop does not resolve in the empty
+/// `fib_table`, so its answer is empty whatever has happened.
+async fn held(client: &mut PathvectorClient) -> Vec<&'static str> {
+    let mut held = Vec::new();
+    for prefix in [ALLOWED, FORBIDDEN] {
+        let candidates = client.list_candidates(prefix).await.expect("candidates");
+        if !candidates.is_empty() {
+            held.push(prefix);
+        }
+    }
+    held
 }
 
-/// `client` can change state.
+/// `client` can change state, and the change shows.
 async fn assert_works(client: &mut PathvectorClient, who: &str) {
     // The first call after a restart may find the previous connection dead.
-    let mut result = originate(client, "192.0.2.0/24").await;
+    let mut result = originate(client, ALLOWED).await;
     if matches!(&result, Err(ClientError::Rpc(s)) if s.code() != Code::PermissionDenied) {
-        result = originate(client, "192.0.2.0/24").await;
+        result = originate(client, ALLOWED).await;
     }
     assert!(result.is_ok(), "{who} should work: {result:?}");
+    assert_eq!(held(client).await, [ALLOWED], "{who}: no visible effect");
 }
 
 /// `client` can neither read nor change anything; `witness` confirms the
-/// latter.
+/// latter. The witness must already see [`ALLOWED`]: one that sees nothing
+/// would find any state "unchanged".
 async fn assert_refused(client: &mut PathvectorClient, witness: &mut PathvectorClient, who: &str) {
-    let before = originated(witness).await;
+    assert_eq!(held(witness).await, [ALLOWED], "{who}: blind witness");
     for _ in 0..2 {
         assert!(
-            originate(client, "198.51.100.0/24").await.is_err(),
+            originate(client, FORBIDDEN).await.is_err(),
             "{who} could change state"
         );
         assert!(client.list_peers().await.is_err(), "{who} could read");
     }
-    assert_eq!(originated(witness).await, before, "{who} changed state");
+    assert_eq!(held(witness).await, [ALLOWED], "{who} changed state");
 }
 
 // ── The procedures ──────────────────────────────────────────────────────────
@@ -316,21 +327,20 @@ async fn retiring_a_client_certificate() {
 
     let mut holding_lost = daemon.client(ca.certificate(), &lost);
     assert_works(&mut holding_lost, "before").await;
-    assert_eq!(originated(&mut holding_lost).await, ["192.0.2.0/24"]);
 
     daemon.configure(&["operator-2.example"]);
     daemon.restart();
 
     let mut holding_new = daemon.client(ca.certificate(), &replacement);
     // Originated routes do not survive the restart.
-    assert!(originated(&mut holding_new).await.is_empty());
+    assert!(held(&mut holding_new).await.is_empty());
+    assert_works(&mut holding_new, "replacement").await;
     assert_refused(&mut holding_lost, &mut holding_new, "retired, open client").await;
     let mut fresh_lost = daemon.client(ca.certificate(), &lost);
     assert_refused(&mut fresh_lost, &mut holding_new, "retired, new client").await;
     // Refused as unlisted, not by accident of the connection.
-    match originate(&mut fresh_lost, "198.51.100.0/24").await {
+    match originate(&mut fresh_lost, FORBIDDEN).await {
         Err(ClientError::Rpc(status)) => assert_eq!(status.code(), Code::PermissionDenied),
         other => panic!("{other:?}"),
     }
-    assert_works(&mut holding_new, "replacement").await;
 }
