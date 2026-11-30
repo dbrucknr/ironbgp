@@ -9,163 +9,279 @@
 // RFC 4486 §4 lets a speaker that "runs out of resources" reset the session
 // with Cease / "Out of Resources".
 //
-// The management API changes `DaemonState` from outside the event loop, which
-// is what sends the reset, so these tests run the real loop and a real session
-// over loopback TCP, and give the loop nothing else to react to.
+// The failure these reproduce: a management request overflows the channel of a
+// peer, the daemon records the stall, and nothing resets the peer until an
+// unrelated session event or timer comes along. The peer keeps an Established
+// session and a table with missing or withdrawn routes in it.
+//
+// Each test runs the gRPC server, its client, the event loop, the command
+// processor and real sessions to two hand-driven peers on loopback:
+//
+// - `constrained` (127.0.0.1): its outbound channel has no free slot while the
+//   request is made, as if it had stopped reading.
+// - `healthy` (::1): reads normally. A route reflector client, so that the
+//   routes it announces are advertised to `constrained`.
+//
+// Both are iBGP, so no advertisement is held back by the MinRouteAdvertisement
+// interval and its timer has nothing to do. After the request the peers send
+// nothing and no further request is made until the reset has arrived, so
+// nothing but the stall itself can cause it. The channel is filled by reserving
+// its slots, so the overflow does not depend on how fast anything runs.
 
-use std::collections::{BTreeSet, HashMap};
-use std::net::{IpAddr, Ipv4Addr};
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use pathvector_policy::DefaultAction;
-use pathvector_rib::{Route, RouteBuilder};
+use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
+use pathvector_client::types::{Origin as ApiOrigin, OriginateRouteParams, SessionState};
+use pathvector_client::{DaemonClient, PathvectorClient};
 use pathvector_session::message::{
-    BgpMessage, CeaseError, NotificationError, PathAttribute, UpdateMessage,
+    BgpMessage, Capability, CeaseError, NotificationError, OpenMessage, PathAttribute,
+    UpdateMessage,
 };
-use pathvector_session::transport::{SessionCommand, SessionEvent, TerminationReason};
-use pathvector_types::{AsPath, Asn, NextHop, Nlri, Origin, PeerType};
+use pathvector_session::transport::{
+    self, SessionCommand, SessionConfig, SessionEvent, SpawnedSessionHandle, TerminationReason,
+};
+use pathvector_types::{AsPath, Asn, Community, Nlri, Origin, PeerType};
+use tokio::net::TcpListener;
 use tokio::sync::{RwLock, mpsc};
 
-use super::session_restart_tests::{Daemon, PeerConn};
-use super::{DaemonState, run_event_loop};
-use crate::config;
+use super::peer::run_command_processor;
+use super::session_restart_tests::PeerConn;
+use super::{DaemonCommand, DaemonState, SpawnConfig, build_daemon, run_event_loop};
+use crate::{config, grpc};
 
-const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const LOCAL_AS: u32 = 65001;
+const LOCAL_ID: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+const CONSTRAINED: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const CONSTRAINED_ID: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+const HEALTHY: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+const HEALTHY_ID: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 3);
+const CONNECT_RETRY: Duration = Duration::from_millis(100);
+/// How long any one step may take. Shorter than the MRAI tick (15 s).
 const TIMEOUT: Duration = Duration::from_secs(5);
+const NEXT_HOP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 
 fn nlri(s: &str) -> Nlri<Ipv4Addr> {
     s.parse().unwrap()
 }
 
-/// A route as the origination service builds one.
-fn originated(prefix: &str) -> Route<Ipv4Addr> {
-    RouteBuilder::new(nlri(prefix), Origin::Igp, AsPath::from_sequence(vec![]))
-        .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)))
-        .peer_type(PeerType::Internal)
-        .build()
+// ── Routes and tables ────────────────────────────────────────────────────
+
+/// The attributes of one route, in a fixed order.
+type Attributes = Vec<String>;
+
+/// What a peer holds from its current session.
+type Table = BTreeMap<Nlri<Ipv4Addr>, Attributes>;
+
+fn attributes(list: &[PathAttribute]) -> Attributes {
+    let mut list: Vec<String> = list.iter().map(|a| format!("{a:?}")).collect();
+    list.sort();
+    list
 }
-
-// ── The peer ─────────────────────────────────────────────────────────────
-
-/// The prefixes the peer holds from the current session.
-type Table = BTreeSet<Nlri<Ipv4Addr>>;
 
 fn apply(table: &mut Table, update: &UpdateMessage) {
     for prefix in &update.withdrawn {
         table.remove(prefix);
     }
-    table.extend(update.announced.iter().copied());
+    for &prefix in &update.announced {
+        table.insert(prefix, attributes(&update.attributes));
+    }
 }
 
-fn is_end_of_rib(update: &UpdateMessage) -> bool {
-    update.withdrawn.is_empty() && update.attributes.is_empty() && update.announced.is_empty()
+/// A route this daemon originates, as a request and as an iBGP peer must see it.
+#[derive(Clone, Copy)]
+struct Originated {
+    prefix: &'static str,
+    community: u16,
+    local_pref: u32,
+    med: u32,
 }
 
-async fn next_update(conn: &mut PeerConn) -> UpdateMessage {
-    loop {
-        match conn.recv().await {
-            BgpMessage::Update(update) => return update,
-            BgpMessage::Keepalive => {}
-            other => panic!("expected an UPDATE, got {other:?}"),
+const fn originated(prefix: &'static str, community: u16) -> Originated {
+    Originated {
+        prefix,
+        community,
+        local_pref: 150,
+        med: 20,
+    }
+}
+
+const FIRST: Originated = originated("10.1.0.0/16", 1);
+const SECOND: Originated = originated("10.2.0.0/16", 2);
+const THIRD: Originated = originated("10.3.0.0/16", 3);
+const FOURTH: Originated = originated("10.4.0.0/16", 4);
+/// `FIRST` with every attribute a request can change, changed.
+const FIRST_REPLACED: Originated = Originated {
+    prefix: "10.1.0.0/16",
+    community: 11,
+    local_pref: 200,
+    med: 5,
+};
+/// Originated after recovery, to read both peers up to a known point.
+const MARKER: Originated = originated("10.255.0.0/16", 255);
+/// Announced by the healthy peer, and reflected to the constrained one.
+const LEARNED: &str = "10.9.0.0/16";
+
+impl Originated {
+    fn params(self) -> OriginateRouteParams {
+        OriginateRouteParams {
+            prefix: self.prefix.to_owned(),
+            next_hop: NEXT_HOP.to_string(),
+            origin: ApiOrigin::Igp,
+            communities: vec![(LOCAL_AS << 16) | u32::from(self.community)],
+            large_communities: vec![],
+            extended_communities: vec![],
+            local_pref: Some(self.local_pref),
+            med: Some(self.med),
+        }
+    }
+
+    fn entry(self) -> (Nlri<Ipv4Addr>, Attributes) {
+        let community = Community::from((LOCAL_AS << 16) | u32::from(self.community));
+        (
+            nlri(self.prefix),
+            attributes(&[
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath::from_sequence(vec![])),
+                PathAttribute::NextHop(NEXT_HOP),
+                PathAttribute::Med(self.med),
+                PathAttribute::LocalPref(self.local_pref),
+                PathAttribute::Communities(vec![community]),
+            ]),
+        )
+    }
+}
+
+fn learned_attributes() -> Vec<PathAttribute> {
+    vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath::from_sequence(vec![])),
+        PathAttribute::NextHop(NEXT_HOP),
+        PathAttribute::LocalPref(100),
+    ]
+}
+
+/// [`LEARNED`] as reflected (RFC 4456 §8).
+fn reflected() -> (Nlri<Ipv4Addr>, Attributes) {
+    let mut list = learned_attributes();
+    list.push(PathAttribute::OriginatorId(HEALTHY_ID));
+    list.push(PathAttribute::ClusterList(vec![u32::from(LOCAL_ID)]));
+    (nlri(LEARNED), attributes(&list))
+}
+
+fn table(routes: &[Originated]) -> Table {
+    routes.iter().map(|r| r.entry()).collect()
+}
+
+fn with_reflected(routes: &[Originated]) -> Table {
+    let mut table = table(routes);
+    table.extend([reflected()]);
+    table
+}
+
+// ── The peers ────────────────────────────────────────────────────────────
+
+struct Peer {
+    listener: TcpListener,
+    id: Ipv4Addr,
+    conn: Option<PeerConn>,
+    table: Table,
+}
+
+impl Peer {
+    async fn bind(address: IpAddr, id: Ipv4Addr) -> Self {
+        Self {
+            listener: TcpListener::bind((address, 0)).await.unwrap(),
+            id,
+            conn: None,
+            table: Table::new(),
+        }
+    }
+
+    fn conn(&mut self) -> &mut PeerConn {
+        self.conn.as_mut().expect("no session")
+    }
+
+    /// Accepts the session's next dial and reads the table dump that follows.
+    async fn connect(&mut self) {
+        let (stream, _) = tokio::time::timeout(TIMEOUT, self.listener.accept())
+            .await
+            .expect("the session never dialled the peer")
+            .unwrap();
+        let mut conn = PeerConn::receive_open(stream).await;
+        conn.send(BgpMessage::Open(OpenMessage {
+            version: 4,
+            my_as: u16::try_from(LOCAL_AS).unwrap(),
+            hold_time: 90,
+            bgp_id: self.id,
+            capabilities: vec![Capability::FourByteAsn(LOCAL_AS)],
+        }))
+        .await;
+        assert!(matches!(conn.recv().await, BgpMessage::Keepalive));
+        conn.send(BgpMessage::Keepalive).await;
+        self.conn = Some(conn);
+        self.table.clear();
+        loop {
+            let update = self.next_update().await;
+            if update.withdrawn.is_empty()
+                && update.attributes.is_empty()
+                && update.announced.is_empty()
+            {
+                return;
+            }
+            apply(&mut self.table, &update);
+        }
+    }
+
+    /// The next UPDATE. Panics on a NOTIFICATION.
+    async fn next_update(&mut self) -> UpdateMessage {
+        loop {
+            match self.conn().recv().await {
+                BgpMessage::Update(update) => return update,
+                BgpMessage::Keepalive => {}
+                other => panic!("expected an UPDATE, got {other:?}"),
+            }
+        }
+    }
+
+    /// Reads UPDATEs until the table is `expected`.
+    async fn expect_table(&mut self, expected: &Table) {
+        let started = Instant::now();
+        while self.table != *expected {
+            assert!(
+                started.elapsed() < TIMEOUT,
+                "table is {:?}, expected {expected:?}",
+                self.table
+            );
+            let update = self.next_update().await;
+            apply(&mut self.table, &update);
         }
     }
 }
 
-/// Accepts the session's next dial and returns the table the daemon dumps.
-async fn connect(daemon: &Daemon) -> (PeerConn, Table) {
-    let (stream, _) = tokio::time::timeout(TIMEOUT, daemon.listener.accept())
-        .await
-        .expect("the session never dialled the peer")
-        .unwrap();
-    let mut conn = PeerConn::handshake(stream).await;
-    let mut table = Table::new();
-    loop {
-        let update = next_update(&mut conn).await;
-        if is_end_of_rib(&update) {
-            return (conn, table);
-        }
-        apply(&mut table, &update);
-    }
+// ── The daemon ───────────────────────────────────────────────────────────
+
+struct Harness {
+    api: PathvectorClient,
+    state: Arc<RwLock<DaemonState>>,
+    metrics: Snapshotter,
+    constrained: Peer,
+    healthy: Peer,
+    _recorder: metrics::LocalRecorderGuard<'static>,
 }
 
-/// Brings the session up, originates two prefixes, applies `change` while the
-/// peer's outbound channel has no room, and checks that the peer is reset and
-/// ends up with `expected`. The peer sends nothing after the handshake.
-async fn assert_recovers(change: impl FnOnce(&mut DaemonState), expected: &[&str]) {
-    let daemon = Daemon::start(None, None).await;
-    let (mut conn, mut table) = connect(&daemon).await;
-    assert!(table.is_empty());
-
-    daemon
-        .state
-        .write()
-        .await
-        .originate_routes(vec![originated("10.1.0.0/16"), originated("10.2.0.0/16")]);
-    while table.len() < 2 {
-        apply(&mut table, &next_update(&mut conn).await);
-    }
-
-    {
-        let mut state = daemon.state.write().await;
-        // Every free slot of the channel, as a peer that has stopped reading
-        // leaves it. Released after the change: the peer is reading again.
-        let sender = state.update_senders[&PEER].clone();
-        let _full: Vec<_> =
-            std::iter::from_fn(|| sender.clone().try_reserve_owned().ok()).collect();
-        change(&mut state);
-    }
-
-    assert_eq!(
-        conn.notification().await.error,
-        NotificationError::Cease(CeaseError::OutOfResources),
-    );
-    drop(conn);
-
-    let (_conn, table) = connect(&daemon).await;
-    assert_eq!(table, expected.iter().map(|p| nlri(p)).collect::<Table>());
-}
-
-#[tokio::test]
-async fn overflow_from_an_origination_resets_the_peer() {
-    assert_recovers(
-        |s| s.originate_route(originated("10.3.0.0/16")),
-        &["10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16"],
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn overflow_from_a_withdrawal_leaves_no_stale_route() {
-    assert_recovers(
-        |s| s.withdraw_originated_route(nlri("10.1.0.0/16")),
-        &["10.2.0.0/16"],
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn overflow_from_an_export_policy_change_leaves_no_stale_route() {
-    assert_recovers(|s| s.set_export_default(PEER, DefaultAction::Reject), &[]).await;
-}
-
-// ── Inside the event loop ────────────────────────────────────────────────
-
-/// `Terminated` returns from its handler before the end of the batch, and
-/// withdrawing the dead peer's routes can overflow another peer's channel.
-#[tokio::test]
-async fn overflow_from_a_session_teardown_resets_the_other_peer() {
-    let source = Ipv4Addr::new(10, 0, 0, 2);
-    let slow = Ipv4Addr::new(10, 0, 0, 3);
-    let peer = |address: Ipv4Addr, remote_as| config::PeerConfig {
-        address: IpAddr::V4(address),
-        port: 179,
-        remote_as,
+fn peer_config(address: IpAddr, port: u16, is_rr_client: bool) -> config::PeerConfig {
+    config::PeerConfig {
+        address,
+        port,
+        remote_as: LOCAL_AS,
         import_default: Some(config::ImportDefault::Accept),
         export_default: Some(config::ExportDefault::Accept),
         import_default_v6: None,
         md5_password: None,
-        is_rr_client: false,
+        is_rr_client,
         next_hop_self: false,
         hold_time: None,
         shutdown_message: None,
@@ -177,12 +293,447 @@ async fn overflow_from_a_session_teardown_resets_the_other_peer() {
         confederation_member: false,
         stale_route_time: config::StaleRouteTime::default(),
         blackhole_authorized_prefixes: None,
+    }
+}
+
+/// Serves the management API as `run_with` does and returns a client for it.
+async fn serve_management(
+    state: &Arc<RwLock<DaemonState>>,
+    commands: mpsc::Sender<DaemonCommand>,
+    stop_senders: &Arc<Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
+) -> PathvectorClient {
+    let started = Instant::now();
+    loop {
+        // `serve` binds the port itself, so one is found first. If something
+        // else takes it in between, `serve` returns and another is tried.
+        let port = std::net::TcpListener::bind("0.0.0.0:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let server = tokio::spawn(grpc::serve(
+            Arc::clone(state),
+            port,
+            commands.clone(),
+            Arc::clone(stop_senders),
+        ));
+        while !server.is_finished() {
+            assert!(started.elapsed() < TIMEOUT, "the API never answered");
+            let mut client = PathvectorClient::connect(format!("http://127.0.0.1:{port}")).unwrap();
+            if client.list_peers().await.is_ok_and(|p| p.len() == 2) {
+                return client;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+impl Harness {
+    /// Both sessions Established, `FIRST` and `SECOND` originated through the
+    /// API, and `LEARNED` announced by the healthy peer, all of it received.
+    async fn start() -> Self {
+        // The tests run on one thread, so a thread-local recorder sees all.
+        let recorder: &'static DebuggingRecorder = Box::leak(Box::default());
+        let metrics = recorder.snapshotter();
+        let guard = metrics::set_default_local_recorder(recorder);
+
+        let constrained = Peer::bind(CONSTRAINED, CONSTRAINED_ID).await;
+        let healthy = Peer::bind(HEALTHY, HEALTHY_ID).await;
+        let port = |p: &Peer| p.listener.local_addr().unwrap().port();
+        let cfg = config::Config {
+            daemon: config::DaemonConfig {
+                local_as: LOCAL_AS,
+                bgp_id: LOCAL_ID,
+                hold_time: 90,
+                grpc_port: 0,
+                bgp_port: 0,
+                metrics_port: None,
+                local_ipv6: None,
+                cluster_id: None,
+                confederation_id: None,
+                fib_table: 254,
+                fib_metric: 20,
+                graceful_restart_time: 0,
+                restarting: false,
+                selection_deferral_time: 0,
+                rpki: None,
+                tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
+            },
+            peers: vec![
+                peer_config(CONSTRAINED, port(&constrained), false),
+                peer_config(HEALTHY, port(&healthy), true),
+            ],
+            sidecar_path: None,
+        };
+        let spawn = |mut session: SessionConfig| -> SpawnedSessionHandle {
+            session.connect_retry_time = CONNECT_RETRY;
+            transport::spawn(session)
+        };
+        let (state, event_rx, event_tx, stop_senders, incoming, md5) =
+            build_daemon(&cfg, spawn).await;
+        tokio::spawn(run_event_loop(
+            event_rx,
+            Arc::clone(&state),
+            Arc::clone(&stop_senders),
+            None,
+        ));
+        let (commands, command_rx) = mpsc::channel(4);
+        tokio::spawn(run_command_processor(
+            command_rx,
+            Arc::clone(&state),
+            Arc::clone(&stop_senders),
+            incoming,
+            md5,
+            event_tx,
+            spawn,
+            SpawnConfig {
+                local_as: LOCAL_AS,
+                local_bgp_id: LOCAL_ID,
+                hold_time: 90,
+                graceful_restart_time: 0,
+                configured_restarting: false,
+                confederation_id: None,
+                startup_instant: Instant::now(),
+                md5_enforcement: cfg.daemon.tcp_md5_enforcement.into(),
+            },
+            None,
+        ));
+        let api = serve_management(&state, commands, &stop_senders).await;
+
+        let mut this = Self {
+            api,
+            state,
+            metrics,
+            constrained,
+            healthy,
+            _recorder: guard,
+        };
+        this.constrained.connect().await;
+        this.healthy.connect().await;
+        this.api
+            .originate_routes(vec![FIRST.params(), SECOND.params()])
+            .await
+            .unwrap();
+        this.healthy
+            .conn()
+            .send(BgpMessage::Update(UpdateMessage {
+                withdrawn: vec![],
+                attributes: learned_attributes(),
+                announced: vec![nlri(LEARNED)],
+            }))
+            .await;
+        this.constrained
+            .expect_table(&with_reflected(&[FIRST, SECOND]))
+            .await;
+        this.healthy.expect_table(&table(&[FIRST, SECOND])).await;
+        this
+    }
+
+    /// Takes every slot of the constrained peer's outbound channel until the
+    /// returned permits are dropped.
+    async fn constrain(&self) -> Vec<mpsc::OwnedPermit<UpdateMessage>> {
+        let sender = self.state.read().await.update_senders[&CONSTRAINED].clone();
+        let permits: Vec<_> =
+            std::iter::from_fn(|| sender.clone().try_reserve_owned().ok()).collect();
+        assert_eq!(permits.len(), sender.max_capacity(), "channel not drained");
+        permits
+    }
+
+    /// The constrained peer is reset with no further prompting, and its next
+    /// session carries exactly `expected`.
+    async fn assert_recovers(
+        &mut self,
+        permits: Vec<mpsc::OwnedPermit<UpdateMessage>>,
+        expected: &Table,
+    ) {
+        // The first message after the request: the change did not get through.
+        match self.constrained.conn().recv().await {
+            BgpMessage::Notification(n) => assert_eq!(
+                n.error,
+                NotificationError::Cease(CeaseError::OutOfResources)
+            ),
+            other => panic!("expected a NOTIFICATION, got {other:?}"),
+        }
+        drop(permits);
+        self.constrained.conn = None;
+
+        // What a controller sees while the peer is down.
+        let started = Instant::now();
+        while self.peer_state(CONSTRAINED).await.0 != SessionState::Idle {
+            assert!(started.elapsed() < TIMEOUT, "still reported Established");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        self.constrained.connect().await;
+        assert_eq!(self.constrained.table, *expected);
+        assert_eq!(
+            self.peer_state(CONSTRAINED).await,
+            (
+                SessionState::Established,
+                u32::try_from(expected.len()).unwrap()
+            )
+        );
+        assert_eq!(
+            self.terminated(CONSTRAINED),
+            [("notification_sent".to_owned(), 1)]
+        );
+        assert_eq!(self.established(CONSTRAINED), 2);
+    }
+
+    /// The healthy peer is on its first session and holds exactly `expected`.
+    ///
+    /// A marker route is originated first, and each peer read up to it, so that
+    /// anything sent before it has arrived too. `constrained_exports` is false
+    /// where the policy now sends the constrained peer nothing.
+    async fn assert_unaffected(&mut self, mut expected: Table, constrained_exports: bool) {
+        self.api.originate_route(MARKER.params()).await.unwrap();
+        if constrained_exports {
+            let mut constrained = self.constrained.table.clone();
+            constrained.extend([MARKER.entry()]);
+            self.constrained.expect_table(&constrained).await;
+        }
+        expected.extend([MARKER.entry()]);
+        self.healthy.expect_table(&expected).await;
+        assert_eq!(self.peer_state(HEALTHY).await.0, SessionState::Established);
+        assert_eq!(self.terminated(HEALTHY), []);
+        assert_eq!(self.established(HEALTHY), 1);
+    }
+
+    /// `session_state` and `prefixes_advertised`, as the API reports them.
+    async fn peer_state(&mut self, peer: IpAddr) -> (SessionState, u32) {
+        let state = self.api.get_peer(peer).await.unwrap();
+        (state.session_state, state.prefixes_advertised)
+    }
+
+    /// `pathvectord_bgp_sessions_terminated_total` for `peer`, by reason.
+    fn terminated(&self, peer: IpAddr) -> Vec<(String, u64)> {
+        self.counters("pathvectord_bgp_sessions_terminated_total", peer)
+    }
+
+    /// `pathvectord_bgp_sessions_established_total` for `peer`.
+    fn established(&self, peer: IpAddr) -> u64 {
+        self.counters("pathvectord_bgp_sessions_established_total", peer)
+            .iter()
+            .map(|(_, n)| n)
+            .sum()
+    }
+
+    fn counters(&self, name: &str, peer: IpAddr) -> Vec<(String, u64)> {
+        let peer = peer.to_string();
+        self.metrics
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter_map(|(key, _, _, value)| {
+                let (_, key) = key.into_parts();
+                let label = |name: &str| {
+                    key.labels()
+                        .find(|l| l.key() == name)
+                        .map(|l| l.value().to_owned())
+                };
+                match value {
+                    DebugValue::Counter(n)
+                        if key.name() == name && label("peer") == Some(peer.clone()) =>
+                    {
+                        Some((label("reason").unwrap_or_default(), n))
+                    }
+                    _ => None,
+                }
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect()
+    }
+}
+
+// ── Origination and withdrawal ───────────────────────────────────────────
+
+#[tokio::test]
+async fn originate_route_overflow_recovers() {
+    let mut daemon = Harness::start().await;
+    let permits = daemon.constrain().await;
+    daemon.api.originate_route(THIRD.params()).await.unwrap();
+
+    daemon
+        .assert_recovers(permits, &with_reflected(&[FIRST, SECOND, THIRD]))
+        .await;
+    daemon
+        .assert_unaffected(table(&[FIRST, SECOND, THIRD]), true)
+        .await;
+}
+
+#[tokio::test]
+async fn originate_routes_overflow_recovers_with_replaced_attributes() {
+    let mut daemon = Harness::start().await;
+    let permits = daemon.constrain().await;
+    daemon
+        .api
+        .originate_routes(vec![
+            FIRST_REPLACED.params(),
+            THIRD.params(),
+            FOURTH.params(),
+        ])
+        .await
+        .unwrap();
+
+    let routes = [FIRST_REPLACED, SECOND, THIRD, FOURTH];
+    daemon
+        .assert_recovers(permits, &with_reflected(&routes))
+        .await;
+    daemon.assert_unaffected(table(&routes), true).await;
+}
+
+#[tokio::test]
+async fn withdraw_originated_route_overflow_leaves_nothing_stale() {
+    let mut daemon = Harness::start().await;
+    let permits = daemon.constrain().await;
+    daemon
+        .api
+        .withdraw_originated_route(FIRST.prefix)
+        .await
+        .unwrap();
+
+    daemon
+        .assert_recovers(permits, &with_reflected(&[SECOND]))
+        .await;
+    daemon.assert_unaffected(table(&[SECOND]), true).await;
+}
+
+#[tokio::test]
+async fn withdraw_originated_routes_overflow_leaves_nothing_stale() {
+    let mut daemon = Harness::start().await;
+    let permits = daemon.constrain().await;
+    daemon
+        .api
+        .withdraw_originated_routes(vec![FIRST.prefix.to_owned(), SECOND.prefix.to_owned()])
+        .await
+        .unwrap();
+
+    daemon.assert_recovers(permits, &with_reflected(&[])).await;
+    daemon.assert_unaffected(table(&[]), true).await;
+}
+
+// ── Policy re-evaluation ─────────────────────────────────────────────────
+
+#[tokio::test]
+async fn set_export_default_reject_overflow_leaves_nothing_stale() {
+    let mut daemon = Harness::start().await;
+    let permits = daemon.constrain().await;
+    daemon
+        .api
+        .set_export_default(&CONSTRAINED.to_string(), false)
+        .await
+        .unwrap();
+
+    daemon.assert_recovers(permits, &Table::new()).await;
+    daemon
+        .assert_unaffected(table(&[FIRST, SECOND]), false)
+        .await;
+}
+
+#[tokio::test]
+async fn set_export_default_accept_overflow_recovers() {
+    let mut daemon = Harness::start().await;
+    daemon
+        .api
+        .set_export_default(&CONSTRAINED.to_string(), false)
+        .await
+        .unwrap();
+    daemon.constrained.expect_table(&Table::new()).await;
+    let permits = daemon.constrain().await;
+    daemon
+        .api
+        .set_export_default(&CONSTRAINED.to_string(), true)
+        .await
+        .unwrap();
+
+    daemon
+        .assert_recovers(permits, &with_reflected(&[FIRST, SECOND]))
+        .await;
+    daemon
+        .assert_unaffected(table(&[FIRST, SECOND]), true)
+        .await;
+}
+
+/// The healthy peer's import policy changes, so its route is withdrawn from the
+/// constrained peer.
+#[tokio::test]
+async fn set_import_default_reject_overflow_leaves_nothing_stale() {
+    let mut daemon = Harness::start().await;
+    let permits = daemon.constrain().await;
+    daemon
+        .api
+        .set_import_default(&HEALTHY.to_string(), false)
+        .await
+        .unwrap();
+
+    daemon
+        .assert_recovers(permits, &table(&[FIRST, SECOND]))
+        .await;
+    daemon
+        .assert_unaffected(table(&[FIRST, SECOND]), true)
+        .await;
+}
+
+#[tokio::test]
+async fn set_import_default_accept_overflow_recovers() {
+    let mut daemon = Harness::start().await;
+    daemon
+        .api
+        .set_import_default(&HEALTHY.to_string(), false)
+        .await
+        .unwrap();
+    daemon
+        .constrained
+        .expect_table(&table(&[FIRST, SECOND]))
+        .await;
+    let permits = daemon.constrain().await;
+    daemon
+        .api
+        .set_import_default(&HEALTHY.to_string(), true)
+        .await
+        .unwrap();
+
+    daemon
+        .assert_recovers(permits, &with_reflected(&[FIRST, SECOND]))
+        .await;
+    daemon
+        .assert_unaffected(table(&[FIRST, SECOND]), true)
+        .await;
+}
+
+// ── Peer removal ─────────────────────────────────────────────────────────
+
+/// The removed peer's route is withdrawn from the constrained peer by the event
+/// loop, in the handler for its session's `Terminated`, which returns before
+/// the end of the batch. The peer removed is the healthy one, so there is no
+/// third peer to show isolation with here.
+#[tokio::test]
+async fn remove_peer_overflow_leaves_nothing_stale() {
+    let mut daemon = Harness::start().await;
+    let permits = daemon.constrain().await;
+    daemon.api.remove_peer(HEALTHY).await.unwrap();
+
+    daemon
+        .assert_recovers(permits, &table(&[FIRST, SECOND]))
+        .await;
+}
+
+// ── A teardown no request asked for ──────────────────────────────────────
+
+/// The same path as above when the session is simply lost.
+#[tokio::test]
+async fn overflow_from_a_lost_session_resets_the_other_peer() {
+    let source = Ipv4Addr::new(10, 0, 0, 2);
+    let slow = Ipv4Addr::new(10, 0, 0, 3);
+    let peer = |address: Ipv4Addr, remote_as| config::PeerConfig {
+        remote_as,
+        ..peer_config(IpAddr::V4(address), 179, false)
     };
     let (source_tx, _source_rx) = mpsc::channel(64);
     let (slow_tx, mut slow_rx) = mpsc::channel(64);
     let mut state = DaemonState::new(
-        65001,
-        Ipv4Addr::new(10, 0, 0, 1),
+        LOCAL_AS,
+        LOCAL_ID,
         None,
         None,
         None,
@@ -211,7 +762,7 @@ async fn overflow_from_a_session_teardown_resets_the_other_peer() {
             PathAttribute::AsPath(AsPath::from_sequence(vec![Asn::new(65002)])),
             PathAttribute::NextHop(source),
         ],
-        announced: vec![nlri("10.9.0.0/16")],
+        announced: vec![nlri(LEARNED)],
     };
     assert!(
         state
