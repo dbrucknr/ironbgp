@@ -27,6 +27,12 @@
 //! This eliminates silent drops during full-table convergence and naturally
 //! coalesces rapid best-path oscillations (e.g., from FIB re-evaluation) into
 //! a single kernel operation per prefix.
+//!
+//! Keeping only the latest operation is sound because every operation sets the
+//! prefix's state — unicast route, null route or nothing — whatever the kernel
+//! holds (the [`FibWrite`] contract). A superseded operation therefore leaves
+//! nothing behind for the latest one to miss. It did not hold while a
+//! withdrawal named the route type to delete (issue #266).
 
 use std::{
     collections::HashMap,
@@ -97,11 +103,11 @@ pub(crate) enum PendingV4 {
     },
     /// RFC 7999: program a kernel null route (`RTN_BLACKHOLE`) for this prefix.
     Blackhole,
-    /// Remove a unicast (`RTN_UNICAST`) BGP route from the kernel FIB.
+    /// Leave no BGP route for this prefix: a best path was withdrawn.
     Withdraw,
-    /// Remove a blackhole (`RTN_BLACKHOLE`) BGP route from the kernel FIB.
-    /// Must use a separate netlink delete with `rtm_type = RTN_BLACKHOLE` because
-    /// the kernel matches the route type on deletion.
+    /// Leave no BGP route for this prefix: a null route was released. The same
+    /// kernel state as [`Withdraw`](Self::Withdraw), counted separately in the
+    /// metrics.
     WithdrawBlackhole,
 }
 
@@ -113,9 +119,9 @@ pub(crate) enum PendingV6 {
     },
     /// RFC 7999: program a kernel null route (`RTN_BLACKHOLE`) for this prefix.
     Blackhole,
-    /// Remove a unicast (`RTN_UNICAST`) BGP route from the kernel FIB.
+    /// Leave no BGP route for this prefix: a best path was withdrawn.
     Withdraw,
-    /// Remove a blackhole (`RTN_BLACKHOLE`) BGP route from the kernel FIB.
+    /// Leave no BGP route for this prefix: a null route was released.
     WithdrawBlackhole,
 }
 
@@ -565,6 +571,9 @@ fn log_fib_event(event: FibStatusEvent, status: &FibStatus) {
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
+#[cfg(all(test, target_os = "linux"))]
+mod kernel_tests;
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -780,6 +789,203 @@ mod tests {
                 .withdrawn_v6
                 .push((dst, prefix_len));
             Ok(())
+        }
+    }
+
+    // ── The writer task: coalescing (issue #266) ─────────────────────────────
+    //
+    // `ModelKernel` keeps the `FibWrite` contract: each call sets a prefix's
+    // state whatever it was. That the Linux adapter keeps it is checked against
+    // a real kernel in `pathvector-sys/tests/kernel_fib_netns.rs`, and the
+    // writer over that adapter in `fib::kernel_tests`.
+
+    mod coalescing {
+        use std::{
+            collections::BTreeMap,
+            io,
+            net::{IpAddr, Ipv4Addr, Ipv6Addr},
+            sync::{Arc, Mutex},
+        };
+
+        use pathvector_rib::BestPathChange;
+        use pathvector_sys::FibWrite;
+        use proptest::prelude::*;
+
+        use super::{ApplyFibChange, FibManager, nlri4, nlri6, route4, route6};
+
+        /// What the model holds for a prefix. No entry is no route.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Held {
+            Via(IpAddr),
+            Null,
+        }
+
+        type Table = BTreeMap<IpAddr, Held>;
+
+        #[derive(Clone, Default)]
+        struct ModelKernel(Arc<Mutex<Table>>);
+
+        impl ModelKernel {
+            fn set(&self, dst: impl Into<IpAddr>, route: Option<Held>) {
+                let mut table = self.0.lock().unwrap();
+                match route {
+                    Some(route) => table.insert(dst.into(), route),
+                    None => table.remove(&dst.into()),
+                };
+            }
+        }
+
+        impl FibWrite for ModelKernel {
+            async fn install_v4(&self, dst: Ipv4Addr, _: u8, gw: Ipv4Addr) -> io::Result<()> {
+                self.set(dst, Some(Held::Via(gw.into())));
+                Ok(())
+            }
+            async fn withdraw_v4(&self, dst: Ipv4Addr, _: u8) -> io::Result<()> {
+                self.set(dst, None);
+                Ok(())
+            }
+            async fn install_v6(&self, dst: Ipv6Addr, _: u8, gw: Ipv6Addr) -> io::Result<()> {
+                self.set(dst, Some(Held::Via(gw.into())));
+                Ok(())
+            }
+            async fn withdraw_v6(&self, dst: Ipv6Addr, _: u8) -> io::Result<()> {
+                self.set(dst, None);
+                Ok(())
+            }
+            async fn install_blackhole_v4(&self, dst: Ipv4Addr, _: u8) -> io::Result<()> {
+                self.set(dst, Some(Held::Null));
+                Ok(())
+            }
+            async fn withdraw_blackhole_v4(&self, dst: Ipv4Addr, _: u8) -> io::Result<()> {
+                self.set(dst, None);
+                Ok(())
+            }
+            async fn install_blackhole_v6(&self, dst: Ipv6Addr, _: u8) -> io::Result<()> {
+                self.set(dst, Some(Held::Null));
+                Ok(())
+            }
+            async fn withdraw_blackhole_v6(&self, dst: Ipv6Addr, _: u8) -> io::Result<()> {
+                self.set(dst, None);
+                Ok(())
+            }
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        enum Op {
+            Announce(u8),
+            Withdraw,
+            Blackhole,
+            WithdrawBlackhole,
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        struct Step {
+            v6: bool,
+            prefix: u8,
+            op: Op,
+            /// Whether the writer task gets to run after this operation.
+            writer_runs: bool,
+        }
+
+        fn step() -> impl Strategy<Value = Step> {
+            let op = prop_oneof![
+                (1u8..3).prop_map(Op::Announce),
+                Just(Op::Withdraw),
+                Just(Op::Blackhole),
+                Just(Op::WithdrawBlackhole),
+            ];
+            (any::<bool>(), 0u8..3, op, any::<bool>()).prop_map(|(v6, prefix, op, writer_runs)| {
+                Step {
+                    v6,
+                    prefix,
+                    op,
+                    writer_runs,
+                }
+            })
+        }
+
+        /// Makes the call and records in `intended` what it asks for.
+        fn apply(fib: &FibManager, intended: &mut Table, step: Step) {
+            let (dst, gw): (IpAddr, Option<IpAddr>) = if step.v6 {
+                let prefix = format!("2001:db8:{}::/48", step.prefix);
+                let nlri = nlri6(&prefix);
+                let gateway = match step.op {
+                    Op::Announce(n) => Some(format!("fd00::{n}")),
+                    _ => None,
+                };
+                match step.op {
+                    Op::Announce(_) => {
+                        let route = route6(&prefix, gateway.as_deref().unwrap());
+                        fib.apply_v6(BestPathChange::Announced(nlri, route));
+                    }
+                    Op::Withdraw => fib.apply_v6(BestPathChange::Withdrawn(nlri)),
+                    Op::Blackhole => fib.apply_blackhole_v6(nlri),
+                    Op::WithdrawBlackhole => fib.withdraw_blackhole_v6(nlri),
+                }
+                (
+                    nlri.prefix().ip().into(),
+                    gateway.map(|g| g.parse().unwrap()),
+                )
+            } else {
+                let prefix = format!("10.{}.0.0/16", step.prefix);
+                let nlri = nlri4(&prefix);
+                let gateway = match step.op {
+                    Op::Announce(n) => Some(format!("192.0.2.{n}")),
+                    _ => None,
+                };
+                match step.op {
+                    Op::Announce(_) => {
+                        let route = route4(&prefix, gateway.as_deref().unwrap());
+                        fib.apply_v4(BestPathChange::Announced(nlri, route));
+                    }
+                    Op::Withdraw => fib.apply_v4(BestPathChange::Withdrawn(nlri)),
+                    Op::Blackhole => fib.apply_blackhole_v4(nlri),
+                    Op::WithdrawBlackhole => fib.withdraw_blackhole_v4(nlri),
+                }
+                (
+                    nlri.prefix().ip().into(),
+                    gateway.map(|g| g.parse().unwrap()),
+                )
+            };
+            match step.op {
+                Op::Announce(_) => intended.insert(dst, Held::Via(gw.expect("a gateway"))),
+                Op::Blackhole => intended.insert(dst, Held::Null),
+                Op::Withdraw | Op::WithdrawBlackhole => intended.remove(&dst),
+            };
+        }
+
+        /// Runs the writer task until it has written everything queued. The
+        /// model never suspends, so one turn drains a batch.
+        async fn settle(fib: &FibManager) {
+            tokio::task::yield_now().await;
+            while !(fib.pending_v4_snapshot().is_empty() && fib.pending_v6_snapshot().is_empty()) {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        proptest! {
+            /// However the writer's turns fall between operations, the kernel
+            /// ends as the last operation on each prefix intends.
+            #[test]
+            fn prop_the_writer_converges_on_the_last_operation(
+                steps in proptest::collection::vec(step(), 1..40),
+            ) {
+                let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                runtime.block_on(async {
+                    let kernel = ModelKernel::default();
+                    let fib = FibManager::new(kernel.clone());
+                    let mut intended = Table::new();
+                    for step in steps {
+                        apply(&fib, &mut intended, step);
+                        if step.writer_runs {
+                            settle(&fib).await;
+                        }
+                    }
+                    settle(&fib).await;
+                    prop_assert_eq!(&*kernel.0.lock().unwrap(), &intended);
+                    Ok(())
+                })?;
+            }
         }
     }
 

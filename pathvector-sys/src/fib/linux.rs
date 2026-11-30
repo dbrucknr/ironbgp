@@ -94,13 +94,15 @@ impl FibWriter {
         .await
     }
 
-    /// Remove an IPv4 prefix route from the kernel FIB.
+    /// Remove the BGP route for an IPv4 prefix from the kernel FIB, whether it
+    /// is a unicast route or a null route.
     ///
     /// # Errors
     ///
     /// Returns an I/O error if the netlink call fails.
     pub async fn withdraw_v4(&self, dst: Ipv4Addr, prefix_len: u8) -> std::io::Result<()> {
-        withdraw_route_v4(&self.handle, dst, prefix_len, self.table, self.metric).await
+        let msg = delete_message_v4(dst, prefix_len, self.table, self.metric);
+        delete_route(&self.handle, msg).await
     }
 
     /// Install (or replace) an IPv6 prefix route via `gateway`.
@@ -125,13 +127,15 @@ impl FibWriter {
         .await
     }
 
-    /// Remove an IPv6 prefix route from the kernel FIB.
+    /// Remove the BGP route for an IPv6 prefix from the kernel FIB, whether it
+    /// is a unicast route or a null route.
     ///
     /// # Errors
     ///
     /// Returns an I/O error if the netlink call fails.
     pub async fn withdraw_v6(&self, dst: Ipv6Addr, prefix_len: u8) -> std::io::Result<()> {
-        withdraw_route_v6(&self.handle, dst, prefix_len, self.table, self.metric).await
+        let msg = delete_message_v6(dst, prefix_len, self.table, self.metric);
+        delete_route(&self.handle, msg).await
     }
 }
 
@@ -157,7 +161,7 @@ impl FibWrite for FibWriter {
     }
 
     async fn withdraw_blackhole_v4(&self, dst: Ipv4Addr, prefix_len: u8) -> io::Result<()> {
-        withdraw_blackhole_route_v4(&self.handle, dst, prefix_len, self.table, self.metric).await
+        self.withdraw_v4(dst, prefix_len).await
     }
 
     async fn install_blackhole_v6(&self, dst: Ipv6Addr, prefix_len: u8) -> io::Result<()> {
@@ -165,7 +169,7 @@ impl FibWrite for FibWriter {
     }
 
     async fn withdraw_blackhole_v6(&self, dst: Ipv6Addr, prefix_len: u8) -> io::Result<()> {
-        withdraw_blackhole_route_v6(&self.handle, dst, prefix_len, self.table, self.metric).await
+        self.withdraw_v6(dst, prefix_len).await
     }
 }
 
@@ -1032,106 +1036,49 @@ async fn install_blackhole_v6(
         .map_err(io::Error::other)
 }
 
-/// Remove an IPv4 blackhole route (`RTN_BLACKHOLE`) from the kernel FIB.
+/// The `RTM_DELROUTE` message that removes the `RTPROT_BGP` route for one IPv4
+/// prefix and metric, whatever its type.
 ///
-/// The route type must be specified in the `RTM_DELROUTE` message; using
-/// `RTN_UNSPEC` (the builder default) causes the kernel to return ESRCH for
-/// a blackhole route even when the prefix, table, metric, and protocol match.
-async fn withdraw_blackhole_route_v4(
-    handle: &rtnetlink::Handle,
-    dst: Ipv4Addr,
-    prefix_len: u8,
-    table: u32,
-    metric: u32,
-) -> io::Result<()> {
+/// The type is `RTN_UNSPEC`: `fib_table_delete` matches a named type
+/// (`!cfg->fc_type || fa->fa_type == cfg->fc_type`), so naming unicast leaves a
+/// null route in place and naming blackhole leaves a unicast one. A caller that
+/// keeps only the last operation per prefix cannot know which of the two is
+/// there (issue #266). The protocol still has to match.
+fn delete_message_v4(dst: Ipv4Addr, prefix_len: u8, table: u32, metric: u32) -> RouteMessage {
     let mut msg = RouteMessageBuilder::<Ipv4Addr>::new()
         .destination_prefix(dst, prefix_len)
         .table_id(table)
         .priority(metric)
         .protocol(RouteProtocol::Bgp)
         .build();
-    msg.header.kind = RouteType::BlackHole;
-    match handle.route().del(msg).execute().await {
-        Ok(()) => Ok(()),
-        Err(rtnetlink::Error::NetlinkError(ref e)) if e.code.is_some_and(|c| c.get() == -3) => {
-            Ok(())
-        }
-        Err(e) => Err(io::Error::other(e)),
-    }
+    msg.header.kind = RouteType::Unspec;
+    msg
 }
 
-/// Remove an IPv6 blackhole route (`RTN_BLACKHOLE`) from the kernel FIB.
-async fn withdraw_blackhole_route_v6(
-    handle: &rtnetlink::Handle,
-    dst: Ipv6Addr,
-    prefix_len: u8,
-    table: u32,
-    metric: u32,
-) -> io::Result<()> {
+/// IPv6 counterpart of [`delete_message_v4`]. `ip6_route_del` does not compare
+/// the type.
+fn delete_message_v6(dst: Ipv6Addr, prefix_len: u8, table: u32, metric: u32) -> RouteMessage {
     let mut msg = RouteMessageBuilder::<Ipv6Addr>::new()
         .destination_prefix(dst, prefix_len)
         .table_id(table)
         .priority(metric)
         .protocol(RouteProtocol::Bgp)
         .build();
-    msg.header.kind = RouteType::BlackHole;
-    match handle.route().del(msg).execute().await {
-        Ok(()) => Ok(()),
-        Err(rtnetlink::Error::NetlinkError(ref e)) if e.code.is_some_and(|c| c.get() == -3) => {
-            Ok(())
-        }
-        Err(e) => Err(io::Error::other(e)),
-    }
+    msg.header.kind = RouteType::Unspec;
+    msg
 }
 
-/// Remove an IPv4 route from the kernel FIB.
+/// Sends a delete built by [`delete_message_v4`] or [`delete_message_v6`].
 ///
 /// Returns `Ok(())` if the route was deleted **or was already absent**
 /// (errno `ESRCH`/3). The kernel returns `ESRCH` when the route does not
 /// exist, which is the expected outcome on a clean daemon shutdown (routes
 /// are withdrawn from Loc-RIB before the kernel is updated) and on restart
 /// when a previous run has already cleaned up.
-async fn withdraw_route_v4(
-    handle: &rtnetlink::Handle,
-    dst: Ipv4Addr,
-    prefix_len: u8,
-    table: u32,
-    metric: u32,
-) -> io::Result<()> {
-    let msg = RouteMessageBuilder::<Ipv4Addr>::new()
-        .destination_prefix(dst, prefix_len)
-        .table_id(table)
-        .priority(metric)
-        .protocol(RouteProtocol::Bgp)
-        .build();
+async fn delete_route(handle: &rtnetlink::Handle, msg: RouteMessage) -> io::Result<()> {
     match handle.route().del(msg).execute().await {
         Ok(()) => Ok(()),
         // ESRCH (3): route already absent — treat as success.
-        Err(rtnetlink::Error::NetlinkError(ref e)) if e.code.is_some_and(|c| c.get() == -3) => {
-            Ok(())
-        }
-        Err(e) => Err(io::Error::other(e)),
-    }
-}
-
-/// Remove an IPv6 route from the kernel FIB.
-///
-/// Returns `Ok(())` if the route was deleted or was already absent (ESRCH).
-async fn withdraw_route_v6(
-    handle: &rtnetlink::Handle,
-    dst: Ipv6Addr,
-    prefix_len: u8,
-    table: u32,
-    metric: u32,
-) -> io::Result<()> {
-    let msg = RouteMessageBuilder::<Ipv6Addr>::new()
-        .destination_prefix(dst, prefix_len)
-        .table_id(table)
-        .priority(metric)
-        .protocol(RouteProtocol::Bgp)
-        .build();
-    match handle.route().del(msg).execute().await {
-        Ok(()) => Ok(()),
         Err(rtnetlink::Error::NetlinkError(ref e)) if e.code.is_some_and(|c| c.get() == -3) => {
             Ok(())
         }
@@ -1267,6 +1214,18 @@ mod tests {
     }
 
     // ── install_blackhole_v4/v6 — message shape ───────────────────────────────
+
+    /// A delete names the protocol and no route type, so that it removes a
+    /// unicast route and a null route alike (issue #266).
+    #[test]
+    fn delete_messages_name_no_route_type() {
+        let v4 = super::delete_message_v4(Ipv4Addr::new(192, 0, 2, 0), 24, 254, 20);
+        let v6 = super::delete_message_v6("2001:db8::".parse().unwrap(), 32, 254, 20);
+        for msg in [v4, v6] {
+            assert_eq!(msg.header.kind, RouteType::Unspec);
+            assert_eq!(msg.header.protocol, RouteProtocol::Bgp);
+        }
+    }
 
     #[test]
     fn install_blackhole_v4_message_has_blackhole_type_and_bgp_protocol() {
