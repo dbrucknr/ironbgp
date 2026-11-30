@@ -578,6 +578,12 @@ message ListOriginatedRoutesRequest {
   /// Maximum number of routes in this response. 0 (default) returns all of
   /// them, which fails for tables larger than the client's message limit
   /// (4 MiB by default in gRPC); use a page size for those.
+  ///
+  /// With a page size, the daemon also ends a page before its routes pass
+  /// 3 MiB encoded, so a page can hold fewer: follow `next_page_token` until it
+  /// is empty. A route larger than that is returned alone. One accepted close
+  /// to the daemon's 4 MiB request limit lists as slightly more than 4 MiB, so
+  /// a client must accept larger messages to read it.
   uint32 page_size = 1;
 
   /// `next_page_token` from the previous response; empty for the first page.

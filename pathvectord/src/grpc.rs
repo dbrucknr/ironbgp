@@ -1324,18 +1324,18 @@ impl OriginationService for OriginationServiceImpl {
                 let s = self.state.read().await;
                 (s.snapshot(), s.instance_id.to_string())
             };
-            let (routes, _) = originated_page(&snap, after, usize::MAX);
+            let (routes, _) = originated_page(&snap, after, usize::MAX, usize::MAX);
             return Ok(Response::new(ListOriginatedRoutesResponse {
                 routes,
                 daemon_instance_id,
                 next_page_token: String::new(),
             }));
         }
-        // A page costs O(log n + page_size), so it is built under the lock
+        // A page costs O(log n + its size), so it is built under the lock
         // rather than holding a snapshot, which would make a concurrent write
         // copy the tables.
         let s = self.state.read().await;
-        let (routes, more) = originated_page(&s.rib, after, page_size);
+        let (routes, more) = originated_page(&s.rib, after, page_size, ORIGINATED_PAGE_BYTES);
         let next_page_token = routes
             .last()
             .filter(|_| more)
@@ -1370,11 +1370,24 @@ impl OriginCursor {
     }
 }
 
-/// Up to `limit` originated routes after `after`, and whether more follow.
+/// What a page of originated routes holds at most, in encoded bytes, unless its
+/// one route is larger. Under the 4 MiB a gRPC client takes by default, with
+/// room for the rest of the response.
+const ORIGINATED_PAGE_BYTES: usize = 3 << 20;
+
+/// Up to `limit` originated routes after `after`, and whether more follow. The
+/// page also ends before `byte_budget` is passed, but is never empty while
+/// routes remain.
 ///
 /// Each is the route that was originated, with the attributes it was given,
 /// whether or not it is the best path for its prefix.
-fn originated_page(rib: &RibSnapshot, after: OriginCursor, limit: usize) -> (Vec<Route>, bool) {
+fn originated_page(
+    rib: &RibSnapshot,
+    after: OriginCursor,
+    limit: usize,
+    byte_budget: usize,
+) -> (Vec<Route>, bool) {
+    use prost::Message as _;
     use std::ops::Bound::{Excluded, Unbounded};
 
     let local = PeerId::from(crate::LOCAL_ORIGIN_PEER);
@@ -1402,9 +1415,22 @@ fn originated_page(rib: &RibSnapshot, after: OriginCursor, limit: usize) -> (Vec
             Some(route_v6_to_proto(local, nlri, route))
         });
 
-    let mut routes = v4.chain(v6);
-    let page: Vec<Route> = routes.by_ref().take(limit).collect();
-    let more = routes.next().is_some();
+    let mut routes = v4.chain(v6).peekable();
+    let mut page = Vec::new();
+    let mut bytes = 0_usize;
+    while page.len() < limit {
+        let fits = |route: &Route| {
+            // As one element of the repeated field: tag, length, message.
+            let size = route.encoded_len();
+            bytes = bytes.saturating_add(1 + prost::length_delimiter_len(size) + size);
+            page.is_empty() || bytes <= byte_budget
+        };
+        let Some(route) = routes.next_if(fits) else {
+            break;
+        };
+        page.push(route);
+    }
+    let more = routes.peek().is_some();
     (page, more)
 }
 

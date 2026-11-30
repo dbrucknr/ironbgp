@@ -43,6 +43,11 @@ use types::OriginateRouteParams;
 /// stream in a variable binding, struct field, or `dyn` context.
 pub type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, ClientError>> + Send>>;
 
+/// The largest origination response accepted. A single originated route lists
+/// as a little more than the request that made it, which the daemon takes up to
+/// 4 MiB, so gRPC's default of 4 MiB is not enough.
+const ORIGINATION_DECODE_LIMIT: usize = 8 << 20;
+
 /// A connected client to a running `pathvectord` daemon.
 ///
 /// Construct one via [`PathvectorClient::connect`], then call methods from the
@@ -78,7 +83,8 @@ impl PathvectorClient {
             peers: PeerServiceClient::new(channel.clone()),
             rib: RibServiceClient::new(channel.clone()),
             policy: PolicyServiceClient::new(channel.clone()),
-            origination: OriginationServiceClient::new(channel.clone()),
+            origination: OriginationServiceClient::new(channel.clone())
+                .max_decoding_message_size(ORIGINATION_DECODE_LIMIT),
             rpki: RpkiServiceClient::new(channel),
         })
     }
@@ -204,7 +210,7 @@ impl PathvectorClient {
     async fn read_originated_pages(
         &mut self,
     ) -> Result<Option<types::OriginatedRoutes>, ClientError> {
-        /// Routes per request: well within the 4 MiB message limit.
+        /// Routes per request at most; the daemon also ends a page by size.
         const PAGE_SIZE: u32 = 2000;
         let mut routes = Vec::new();
         let mut page_token = String::new();

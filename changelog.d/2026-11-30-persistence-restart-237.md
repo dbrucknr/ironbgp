@@ -24,8 +24,10 @@ file.
   invalid entry, which was previously skipped.
 - Rolling back to an earlier release drops stored policy.
 - `ListOriginatedRoutes` includes IPv6, returns each route as originated rather
-  than the best path, and can be paged (issue #120). IPv6 local routes report
-  `peer_address` "local".
+  than the best path, and can be paged (issue #120). A page also ends by encoded
+  size, so it can hold fewer routes than asked for; `pathvector-client` accepts
+  origination replies up to 8 MiB. IPv6 local routes report `peer_address`
+  "local".
 - New RPCs `ListStoredPolicies` and `ClearStoredPolicy`; every mutating response
   has a `persistence` field; `ListOriginatedRoutesResponse` has
   `daemon_instance_id`.

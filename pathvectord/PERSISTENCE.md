@@ -136,8 +136,13 @@ and a late request may still be applied. Read again; convergence comes from repe
 **The inventory** holds both address families and returns each route as originated, whether or not
 it is the best path for its prefix. Read it a page at a time (`page_size`, `next_page_token`) for
 large tables; `pathvector-client`'s `originated_routes()` does, and starts again if the daemon
-restarts between pages. Tested with 30,000 routes carrying 40 communities each (over 4 MiB, the
-gRPC message limit). No supported maximum has been established.
+restarts between pages. With a page size, the daemon also ends a page before its routes pass 3 MiB
+encoded, so large attribute sets do not push a page over a client's message limit: follow
+`next_page_token` rather than counting routes. A route larger than 3 MiB is returned alone. One
+accepted close to the daemon's 4 MiB request limit lists as slightly more than 4 MiB, gRPC's
+default receive limit; `pathvector-client` accepts 8 MiB, and other clients need to raise theirs to
+read it. Tested with 30,000 routes carrying 40 communities each, with 2,500 carrying 600 each, and
+with single routes near the request limit. No supported maximum has been established.
 
 **`daemon_instance_id`** is constant while a daemon process lives and different after every
 restart. Compare it for equality only. It detects a restart; it is not enough on its own, which is

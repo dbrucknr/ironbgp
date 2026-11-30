@@ -381,3 +381,156 @@ async fn a_client_that_gives_up_does_not_split_disk_from_running_policy() {
         );
     }
 }
+
+/// A real server with the origination service, and the library's client.
+async fn originations_over_tcp() -> pathvector_client::PathvectorClient {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(
+                proto::origination_service_server::OriginationServiceServer::new(
+                    OriginationServiceImpl { state: state() },
+                ),
+            )
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    pathvector_client::PathvectorClient::connect(format!("http://{address}")).unwrap()
+}
+
+/// `count` standard communities, each five bytes on the gRPC wire.
+fn communities(count: u32) -> Vec<u32> {
+    (0..count).map(|i| 0xFDE8_0000 + i).collect()
+}
+
+fn with_communities(prefix: String, count: u32) -> pathvector_client::types::OriginateRouteParams {
+    pathvector_client::types::OriginateRouteParams {
+        next_hop: if prefix.contains(':') {
+            String::new()
+        } else {
+            "192.0.2.1".into()
+        },
+        prefix,
+        origin: pathvector_client::types::Origin::Igp,
+        communities: communities(count),
+        large_communities: vec![],
+        extended_communities: vec![],
+        local_pref: None,
+        med: None,
+    }
+}
+
+/// A page is bounded by its encoded size, not only by its route count, so
+/// large attribute sets can still be read.
+#[tokio::test]
+async fn an_inventory_with_large_attribute_sets_can_be_read() {
+    let mut client = originations_over_tcp().await;
+    let v4 = (0..2000_u32).map(|i| format!("10.{}.{}.0/24", i / 256, i % 256));
+    let v6 = (1..=500_u32).map(|i| format!("2001:db8:{i:x}::/48"));
+    let wanted: Vec<_> = v4.chain(v6).collect();
+    for batch in wanted.chunks(100) {
+        let routes = batch.iter().map(|p| with_communities(p.clone(), 600));
+        client.originate_routes(routes.collect()).await.unwrap();
+    }
+
+    let listed = client.originated_routes().await.unwrap().routes;
+
+    assert_eq!(listed.len(), wanted.len());
+    for (route, prefix) in listed.iter().zip(&wanted) {
+        assert_eq!(&route.prefix, prefix);
+        assert_eq!(route.communities, communities(600), "{prefix}");
+    }
+}
+
+/// Pages of at most the daemon's budget, whatever page size is asked for; a
+/// route larger than the budget travels alone. Both families, and the boundary
+/// between them.
+#[tokio::test]
+async fn pages_end_at_the_byte_budget_and_still_make_progress() {
+    use prost::Message as _;
+
+    let service = OriginationServiceImpl { state: state() };
+    // (prefix, communities): about 1 MB, small, over the budget, small, in
+    // each family.
+    let routes: [(&str, u32); 9] = [
+        ("10.0.0.0/24", 200_000),
+        ("10.0.1.0/24", 200_000),
+        ("10.0.2.0/24", 200_000),
+        ("10.0.3.0/24", 700_000),
+        ("10.0.4.0/24", 1),
+        ("2001:db8:0::/48", 1),
+        ("2001:db8:1::/48", 700_000),
+        ("2001:db8:2::/48", 700_000),
+        ("2001:db8:3::/48", 1),
+    ];
+    for (prefix, count) in routes {
+        service
+            .originate_route(Request::new(OriginateRouteRequest {
+                prefix: prefix.into(),
+                next_hop: "192.0.2.1".into(),
+                communities: communities(count),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+    }
+
+    let mut pages = Vec::new();
+    let mut page_token = String::new();
+    loop {
+        let page = service
+            .list_originated_routes(Request::new(ListOriginatedRoutesRequest {
+                page_size: u32::MAX,
+                page_token,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            page.routes.len() == 1 || page.encoded_len() < 4 << 20,
+            "{} routes in {} bytes",
+            page.routes.len(),
+            page.encoded_len()
+        );
+        pages.push(
+            page.routes
+                .iter()
+                .map(|r| r.prefix.clone())
+                .collect::<Vec<_>>(),
+        );
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        page_token = page.next_page_token;
+    }
+
+    let expected: [&[&str]; 6] = [
+        &["10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24"],
+        &["10.0.3.0/24"],
+        &["10.0.4.0/24", "2001:db8::/48"],
+        &["2001:db8:1::/48"],
+        &["2001:db8:2::/48"],
+        &["2001:db8:3::/48"],
+    ];
+    assert_eq!(pages, expected);
+}
+
+/// A route accepted close to the daemon's 4 MiB request limit lists as a little
+/// more than that request, past the 4 MiB a gRPC client takes by default.
+#[tokio::test]
+async fn the_largest_route_the_daemon_accepts_can_be_read_back() {
+    // Fills all but a few bytes of one request.
+    const MOST: u32 = 838_850;
+    for prefix in ["192.0.2.0/24", "2001:db8::/48"] {
+        let mut client = originations_over_tcp().await;
+        client
+            .originate_routes(vec![with_communities(prefix.into(), MOST)])
+            .await
+            .unwrap();
+
+        let listed = client.originated_routes().await.unwrap().routes;
+
+        assert_eq!(listed.len(), 1, "{prefix}");
+        assert_eq!(listed[0].communities.len(), MOST as usize, "{prefix}");
+    }
+}
