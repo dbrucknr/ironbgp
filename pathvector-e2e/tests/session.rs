@@ -7,6 +7,10 @@
 //!   - Peer state fields are populated correctly after establishment
 //!   - list_peers returns the correct peer
 //!   - Session stays Established after the EOR marker is sent (GoBGP did not reject it)
+//!
+//! NEXT_HOP is outside every announced prefix: a route that covers its own next
+//! hop, resolved only by the container's default route, would resolve itself once
+//! installed and is not selected (RFC 4271 §9.1.2).
 
 use std::{process::Command, time::Duration};
 
@@ -193,7 +197,7 @@ async fn eor_after_full_table_dump_does_not_cause_session_reset() {
     let mut h = Harness::new().await;
 
     // Pre-announce a route so the dump sends at least one UPDATE before the EOR.
-    h.gobgp_announce("10.0.0.0/8", "10.0.0.1");
+    h.gobgp_announce("10.0.0.0/8", "192.0.2.1");
 
     // Wait for pathvectord to receive the route — this confirms the session is
     // active and the dump UPDATE was accepted.
@@ -253,7 +257,7 @@ async fn eor_ipv4_received_persists_after_route_churn() {
     let mut h = Harness::new().await;
 
     // Announce then immediately withdraw so the daemon processes real UPDATEs.
-    h.gobgp_announce("10.0.0.0/8", "10.0.0.1");
+    h.gobgp_announce("10.0.0.0/8", "192.0.2.1");
     wait_for_route(&mut h.client, "10.0.0.0/8", Duration::from_secs(10))
         .await
         .expect("route must appear before withdrawal test");

@@ -135,7 +135,9 @@ pub use stub::FibWriter;
 // Used by the Linux adapter and the tests.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 mod owned;
-pub use owned::{Forwarding, OwnedRoute, RouteLedger};
+pub use owned::{
+    Change, Forwarding, OwnedRoute, RouteLedger, Unrecorded, is_unrecorded, unrecorded,
+};
 
 /// `(network, prefix_len)` pairs of `RTPROT_BGP` routes, by family. See
 /// `FibWriter::bgp_routes`.
@@ -165,6 +167,28 @@ pub type BgpRoutes = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>);
 /// either type; the two pairs of withdraw methods differ only in what the caller
 /// meant.
 pub trait FibWrite {
+    /// Records, in one step, what the writes about to be made for these
+    /// prefixes change. Each write records itself too; this saves their syncs.
+    ///
+    /// # Errors
+    ///
+    /// If nothing can be recorded ([`is_unrecorded`]). Writes would fail the
+    /// same way and leave the kernel as it is.
+    fn prepare(&self, changes: &[Change]) -> io::Result<()> {
+        let _ = changes;
+        Ok(())
+    }
+
+    /// Tries to make ownership recordable again after a write failed with
+    /// [`is_unrecorded`].
+    ///
+    /// # Errors
+    ///
+    /// If it still cannot be.
+    fn recover(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Install or replace an IPv4 prefix route via `next_hop`.
     fn install_v4(
         &self,

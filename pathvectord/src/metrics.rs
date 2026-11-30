@@ -12,6 +12,7 @@
 //     pathvectord_bgp_fib_routes_installed{afi}                     — routes currently installed in the kernel FIB
 //     pathvectord_bgp_fib_routes_uninstalled{afi}                   — selected routes the kernel does not hold
 //     pathvectord_bgp_fib_routes_blocked{afi}                       — of those, ones another source's route stands in the way of
+//     pathvectord_bgp_fib_journal_failing                           — 1 while the route journal cannot be written
 //
 //   Histograms (control-plane stall instrumentation — PRODUCTION_READINESS.md PR-1)
 //     pathvectord_state_lock_wait_seconds{kind}                     — time queued for the DaemonState write lock
@@ -291,6 +292,13 @@ pub fn init_fib_routes_installed() {
     set_fib_routes_uninstalled("ipv6", 0);
     set_fib_routes_blocked("ipv4", 0);
     set_fib_routes_blocked("ipv6", 0);
+    set_fib_journal_failing(false);
+}
+
+/// Set `pathvectord_bgp_fib_journal_failing`: 1 while kernel routes are not
+/// being changed because the change cannot be recorded.
+pub fn set_fib_journal_failing(failing: bool) {
+    metrics::gauge!("pathvectord_bgp_fib_journal_failing").set(f64::from(u8::from(failing)));
 }
 
 /// Set `pathvectord_bgp_fib_routes_blocked{afi}`: routes not installed because

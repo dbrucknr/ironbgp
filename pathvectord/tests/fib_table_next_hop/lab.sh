@@ -286,8 +286,11 @@ EOF
 }
 
 dut_config() { # fib_table [next_hop_table]
+    mkdir -p "$WORK/journal"
     cat >"$WORK/pathvectord.toml" <<EOF
 [daemon]
+health_port = 9100
+fib_journal = "$WORK/journal/routes"
 local_as = 65001
 bgp_id = "10.255.0.1"
 grpc_port = 50051
@@ -527,6 +530,71 @@ check_ownership() {
     expect_holders 6 "$taken6" "bgp fd00:1::2" "after the static went" 40
 }
 
+# The status line of /readyz, and its body.
+readyz() {
+    dut bash -c 'exec 3<>/dev/tcp/127.0.0.1/9100 &&
+        printf "GET /readyz HTTP/1.1\r\n\r\n" >&3 && cat <&3' 2>/dev/null || true
+}
+
+expect_ready() { # "200" or "503" step
+    local got tries
+    for ((tries = 0; tries < 160; tries++)); do
+        got=$(readyz)
+        [[ $got == "HTTP/1.1 $1 "* ]] && return 0
+        sleep 0.25
+    done
+    fail "$2: /readyz is not $1: ${got:-no answer}"
+}
+
+# A journal that stops being writable while the daemon runs: no kernel route is
+# changed, readiness fails and says why, and once it can be written again what
+# waited is applied. A read-only filesystem mounted over its directory, in the
+# daemon's own mount namespace, takes the file away and refuses a new one.
+check_journal() {
+    local p4 p6
+    p4=$(prefix ebgp v4 static)
+    p6=$(prefix ebgp v6 static)
+    expect_via 4 "$p4" "10.1.0.2 link1" "before the journal fails"
+    expect_ready 200 "before the journal fails"
+
+    nsenter -t "$DAEMON" -m mount -t tmpfs -o ro tmpfs "$WORK/journal"
+    expect_ready 503 "journal unwritable"
+    grep -q 'kernel_fib_journal_unwritable' <<<"$(readyz)" ||
+        fail "journal unwritable: /readyz does not name it"
+    # The routes' gateway moves: they would be rewritten.
+    ip -n "$DUT" route replace 192.0.2.0/24 via 10.2.0.2
+    ip -n "$DUT" -6 route replace fd00:c2::/64 via fd00:2::2
+    sleep 3
+    expect_via 4 "$p4" "10.1.0.2 link1" "kernel unchanged while unrecordable"
+    expect_via 6 "$p6" "fd00:1::2 link1" "kernel unchanged while unrecordable"
+    grep -q 'No kernel route is changed until the journal can be written' \
+        "$WORK/pathvectord.log" || fail "journal unwritable: not reported in the log"
+
+    nsenter -t "$DAEMON" -m umount "$WORK/journal"
+    expect_ready 200 "journal writable again"
+    expect_via 4 "$p4" "10.2.0.2 link2" "applied after recovery"
+    expect_via 6 "$p6" "fd00:2::2 link2" "applied after recovery"
+    ip -n "$DUT" route replace 192.0.2.0/24 via 10.1.0.2
+    ip -n "$DUT" -6 route replace fd00:c2::/64 via fd00:1::2
+    expect_via 4 "$p4" "10.1.0.2 link1" restored
+}
+
+# A journal that cannot be used at startup: the daemon says so and does not
+# start.
+check_unwritable_journal() {
+    local status=0
+    # The running daemon holds the ports a second one would need first.
+    kill "$DAEMON"
+    wait "$DAEMON" 2>/dev/null || true
+    sed 's|^fib_journal = .*|fib_journal = "/proc/no-journal-here"|' \
+        "$WORK/pathvectord.toml" >"$WORK/unwritable.toml"
+    ip netns exec "$DUT" timeout 20 "$PATHVECTORD" "$WORK/unwritable.toml" \
+        >"$WORK/unwritable.log" 2>&1 || status=$?
+    [[ $status == 1 ]] || fail "unwritable journal: exit status $status, expected 1"
+    grep -q 'cannot use the kernel route journal /proc/no-journal-here' \
+        "$WORK/unwritable.log" || fail "unwritable journal: not explained"
+}
+
 # Changes made while the daemon runs. Prints "step<TAB>observation" rows.
 dynamic_checks() { # scenario
     local scenario=$1 via4=10.1.0.2 p=100.64.7.0/24
@@ -580,7 +648,7 @@ run_scenario() { # name
     esac
     echo "== scenario $scenario (fib_table = $table, next_hop_table = ${next_hop_table:-unset})" >&2
     cleanup
-    rm -f "$WORK"/*
+    rm -rf "${WORK:?}"/*
     setup_topology
     setup_dut_routes "$scenario"
     if [[ $scenario == refused ]]; then
@@ -619,6 +687,9 @@ run_scenario() { # name
     fi
     if [[ $scenario == default ]]; then
         check_ownership
+        check_journal
+        # Last: it stops the daemon.
+        check_unwritable_journal
     fi
     cp "$WORK"/*.log "$WORK"/*.toml "$WORK"/*.conf "$OUT/$scenario/"
 }

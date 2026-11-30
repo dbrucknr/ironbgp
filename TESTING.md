@@ -311,8 +311,12 @@ subnet, a gateway, an `onlink` gateway and an IPv6 gateway, and that the kernel 
 `NEXT_HOP` itself where it is not on a link. They also check that static and other speakers'
 routes survive every write, that the writer's own route changes in place, and that exactly the
 recorded routes are removed (#61). `fib::owned::tests` checks the same rules on every platform
-over a model of the three kernel operations. For #300 they check that the BGP routes listed
-at startup are those of the table installed into.
+over a model of the three kernel operations, including a stop after every operation and a
+ledger that fails at random. The kernel tests also stop the writer between the record and the
+kernel. `pathvectord`'s `fib::journal` tests cover unwritable storage, failed writes, a removed
+or damaged file; `tests/startup_failure.rs` (Linux) that the daemon does not start, or dial,
+without a usable journal. For #300 the kernel tests check that the BGP routes listed at
+startup are those of the table installed into.
 
 `pathvectord/src/fib/kernel_tests.rs` runs the asynchronous writer itself (`FibManager` over
 `FibWriter`) and reads the table with `ip route`: every pair of operations from every starting
@@ -350,7 +354,9 @@ docker run --rm --network none --cap-add NET_ADMIN \
 runs the real daemon between BIRD peers in separate network namespaces and records what
 is selected, advertised and installed for each setting of the two tables (issues #186
 and #300), and checks the installed gateway (#299) and that a kill and restart touches only
-the daemon's own routes. It needs Docker and is not part of CI:
+the daemon's own routes, that a journal made unwritable freezes the kernel table and fails
+`/readyz` until it is repaired, and that an unusable one stops startup. It needs Docker and is
+not part of CI:
 
 ```bash
 pathvectord/tests/fib_table_next_hop/run.sh

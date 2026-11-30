@@ -39,7 +39,7 @@ use std::{
     collections::HashSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
-    sync::{Arc, RwLock},
+    sync::{Arc, RwLock, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -1549,7 +1549,7 @@ async fn routes_an_earlier_writer_recorded_are_removed_exactly() {
     // The later writer has another metric configured; the record has the one
     // used.
     let later = FibWriter::new(RT_TABLE_MAIN, 99).expect("netlink socket");
-    let left: Vec<OwnedRoute> = record.0.lock().unwrap().iter().copied().collect();
+    let left: Vec<OwnedRoute> = record.held.lock().unwrap().iter().copied().collect();
     assert_eq!(left.len(), 3);
     for route in &left {
         assert!(later.remove_left_behind(route).await.unwrap(), "{route:?}");
@@ -1564,16 +1564,156 @@ async fn routes_an_earlier_writer_recorded_are_removed_exactly() {
     assert_eq!(holders(&handle, IpAddr::V6(null6), 48).await, []);
 }
 
-/// What a [`RouteLedger`] has been told is held.
+/// What a [`RouteLedger`] has on record as possibly held, and a point at which
+/// to stop the process: a panic in the writing task.
 #[derive(Default)]
-struct Record(std::sync::Mutex<HashSet<OwnedRoute>>);
+struct Record {
+    held: std::sync::Mutex<HashSet<OwnedRoute>>,
+    /// Stop after recording a change, before the kernel is asked.
+    die_after_recording: std::sync::atomic::AtomicBool,
+    /// Stop after the kernel has removed, before that is noted.
+    die_before_noting: std::sync::atomic::AtomicBool,
+    broken: std::sync::atomic::AtomicBool,
+}
 
 impl RouteLedger for Record {
-    fn adding(&self, route: &OwnedRoute) {
-        self.0.lock().unwrap().insert(*route);
+    fn record(&self, adding: &[OwnedRoute], _removing: &[OwnedRoute]) -> std::io::Result<()> {
+        if self.broken.load(Ordering::Relaxed) {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        self.held.lock().unwrap().extend(adding);
+        assert!(
+            !self.die_after_recording.load(Ordering::Relaxed),
+            "stopped between the record and the kernel"
+        );
+        Ok(())
     }
     fn removed(&self, route: &OwnedRoute) {
-        self.0.lock().unwrap().remove(route);
+        assert!(
+            !self.die_before_noting.load(Ordering::Relaxed),
+            "stopped between the kernel and the record"
+        );
+        self.held.lock().unwrap().remove(route);
+    }
+    fn failure(&self) -> Option<String> {
+        None
+    }
+    fn recover(&self, _held: &[OwnedRoute]) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The next process: removes everything on record.
+async fn clean_up_after(record: &Record) {
+    let next = FibWriter::new(RT_TABLE_MAIN, 20).expect("netlink socket");
+    let left: Vec<OwnedRoute> = record.held.lock().unwrap().iter().copied().collect();
+    for route in &left {
+        next.remove_left_behind(route).await.unwrap();
+    }
+}
+
+/// A process stopped between recording a change and making it, or between
+/// removing a route and noting that, leaves nothing the next one cannot remove,
+/// and the next one touches nothing else.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+async fn a_stop_between_the_record_and_the_kernel_leaves_nothing_behind() {
+    let handle = connect();
+    drop(
+        writer_with_gateway(
+            &handle,
+            "pvtestownD",
+            "10.67.43.1".parse().unwrap(),
+            "fd67:43::1".parse().unwrap(),
+        )
+        .await,
+    );
+    for (dst, len, theirs, hops) in [
+        (
+            "198.19.43.0",
+            24,
+            "198.19.44.0",
+            ["10.67.43.2", "10.67.43.3", "10.67.43.9"],
+        ),
+        (
+            "2001:db8:6743::",
+            48,
+            "2001:db8:6744::",
+            ["fd67:43::2", "fd67:43::3", "fd67:43::9"],
+        ),
+    ] {
+        let dst: IpAddr = dst.parse().unwrap();
+        let theirs: IpAddr = theirs.parse().unwrap();
+        let [first, second, stranger] = hops.map(|a| a.parse::<IpAddr>().unwrap());
+        add_other(&handle, theirs, len, stranger, RouteProtocol::Static).await;
+
+        // (the writes already made, then the one the process dies in)
+        let cases: [(Option<IpAddr>, Option<IpAddr>); 3] = [
+            (None, Some(first)),         // dies before the first add
+            (Some(first), Some(second)), // dies before a change
+            (Some(first), None),         // dies after a removal
+        ];
+        for (before, during) in cases {
+            let record = Arc::new(Record::default());
+            let writer = Arc::new(
+                FibWriter::new(RT_TABLE_MAIN, 20)
+                    .expect("netlink socket")
+                    .with_ledger(Arc::clone(&record) as Arc<dyn RouteLedger>),
+            );
+            if before.is_some() {
+                set(&writer, dst, len, before).await;
+            }
+            match during {
+                Some(_) => record.die_after_recording.store(true, Ordering::Relaxed),
+                None => record.die_before_noting.store(true, Ordering::Relaxed),
+            }
+            let dying = Arc::clone(&writer);
+            let died = tokio::spawn(async move {
+                match during {
+                    Some(_) => set(&dying, dst, len, during).await,
+                    None => withdraw(&dying, dst, len).await,
+                }
+            })
+            .await;
+            assert!(died.is_err(), "{before:?} then {during:?}");
+
+            record.die_after_recording.store(false, Ordering::Relaxed);
+            record.die_before_noting.store(false, Ordering::Relaxed);
+            clean_up_after(&record).await;
+            assert_eq!(
+                holders(&handle, dst, len).await,
+                [],
+                "{before:?} then {during:?}"
+            );
+            assert_eq!(
+                holders(&handle, theirs, len).await,
+                [(RouteProtocol::Static, Some(stranger))]
+            );
+        }
+
+        // While nothing can be recorded, the kernel is left as it is.
+        let record = Arc::new(Record::default());
+        let writer = FibWriter::new(RT_TABLE_MAIN, 20)
+            .expect("netlink socket")
+            .with_ledger(Arc::clone(&record) as Arc<dyn RouteLedger>);
+        set(&writer, dst, len, Some(first)).await;
+        record.broken.store(true, Ordering::Relaxed);
+        for to in [Some(second), None] {
+            set(&writer, dst, len, to).await;
+            assert_eq!(
+                holders(&handle, dst, len).await,
+                [(RouteProtocol::Bgp, Some(first))]
+            );
+        }
+        let refused = match dst {
+            IpAddr::V4(dst) => writer.withdraw_v4(dst, len).await,
+            IpAddr::V6(dst) => writer.withdraw_v6(dst, len).await,
+        };
+        assert!(pathvector_sys::fib::is_unrecorded(&refused.unwrap_err()));
+        record.broken.store(false, Ordering::Relaxed);
+        withdraw(&writer, dst, len).await;
+        assert_eq!(holders(&handle, dst, len).await, []);
+        remove_other(&handle, theirs, len, stranger, RouteProtocol::Static).await;
     }
 }
 

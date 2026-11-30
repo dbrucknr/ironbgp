@@ -90,16 +90,88 @@ pub struct OwnedRoute {
     pub forwarding: Forwarding,
 }
 
-/// Hears of every route the writer adds and stops holding, so that the record
-/// of what is its own can outlive the process.
+/// The durable record of which routes are the writer's own.
 ///
-/// A record is kept before the kernel is asked, so it can name a route the
-/// kernel never got, but never misses one it did.
+/// The writer changes the kernel only once the change of ownership it makes is
+/// recorded: if [`record`](Self::record) fails, nothing is written. So a record
+/// may name a route the kernel does not hold, but never misses one it does,
+/// wherever the process stops.
 pub trait RouteLedger: Send + Sync + 'static {
-    /// The writer is about to ask the kernel for `route`.
-    fn adding(&self, route: &OwnedRoute);
-    /// The writer does not hold `route`: removed, gone, or never added.
+    /// Records durably that the writer is about to hold each of `adding` and
+    /// to remove each of `removing`.
+    ///
+    /// # Errors
+    ///
+    /// If that cannot be made durable. The ledger then
+    /// [fails](Self::failure) every call until [`recover`](Self::recover).
+    fn record(&self, adding: &[OwnedRoute], removing: &[OwnedRoute]) -> io::Result<()>;
+
+    /// [`record`](Self::record) for a batch of writes about to be made, so that
+    /// one sync covers them all and the call each write then makes costs none.
+    ///
+    /// # Errors
+    ///
+    /// As [`record`](Self::record).
+    fn prepare(&self, adding: &[OwnedRoute], removing: &[OwnedRoute]) -> io::Result<()> {
+        self.record(adding, removing)
+    }
+
+    /// The writer no longer holds `route`: removed, gone, or never added. A
+    /// failure to note it is the ledger's to remember and
+    /// [report](Self::failure).
     fn removed(&self, route: &OwnedRoute);
+
+    /// Why nothing can be recorded, if nothing can.
+    fn failure(&self) -> Option<String>;
+
+    /// Makes the ledger usable again, given every route the writer holds.
+    ///
+    /// # Errors
+    ///
+    /// If it still cannot be written.
+    fn recover(&self, held: &[OwnedRoute]) -> io::Result<()>;
+}
+
+/// A change a writer is about to make to its route for one prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Change {
+    /// Destination network.
+    pub destination: IpAddr,
+    /// Destination prefix length.
+    pub prefix_len: u8,
+    /// What the route will do; `None` removes it.
+    pub to: Option<Forwarding>,
+}
+
+/// Why a write was not made: the change could not be recorded.
+#[derive(Debug)]
+pub struct Unrecorded(String);
+
+impl std::fmt::Display for Unrecorded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "not written, because it could not be recorded: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Unrecorded {}
+
+/// Whether a write failed because it could not be recorded, so that the kernel
+/// was left as it was.
+#[must_use]
+// The method path clippy prefers is unreadable for a trait object.
+#[allow(clippy::redundant_closure_for_method_calls)]
+pub fn is_unrecorded(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<Unrecorded>())
+}
+
+/// The error for a change that could not be recorded.
+#[must_use]
+pub fn unrecorded(reason: &io::Error) -> io::Error {
+    io::Error::other(Unrecorded(reason.to_string()))
 }
 
 /// The three kernel operations ownership is built from.
@@ -154,9 +226,12 @@ impl Ownership {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn adding(&self, route: &OwnedRoute) {
-        if let Some(ledger) = &self.ledger {
-            ledger.adding(route);
+    /// Records a change before it is made. Without a ledger there is nothing
+    /// to lose.
+    fn record(&self, adding: &[OwnedRoute], removing: &[OwnedRoute]) -> io::Result<()> {
+        match &self.ledger {
+            Some(ledger) => ledger.record(adding, removing).map_err(|e| unrecorded(&e)),
+            None => Ok(()),
         }
     }
 
@@ -166,10 +241,74 @@ impl Ownership {
         }
     }
 
+    fn route(&self, (destination, prefix_len): (IpAddr, u8), forwarding: Forwarding) -> OwnedRoute {
+        OwnedRoute {
+            destination,
+            prefix_len,
+            table: self.table,
+            metric: self.metric,
+            forwarding,
+        }
+    }
+
+    /// Every route the writer holds.
+    pub(crate) fn held_routes(&self) -> Vec<OwnedRoute> {
+        self.held()
+            .iter()
+            .map(|(key, forwarding)| self.route(*key, *forwarding))
+            .collect()
+    }
+
+    /// Records what `changes` are about to do, in one step.
+    pub(crate) fn prepare(&self, changes: &[Change]) -> io::Result<()> {
+        let Some(ledger) = &self.ledger else {
+            return Ok(());
+        };
+        let (mut adding, mut removing) = (Vec::new(), Vec::new());
+        {
+            let held = self.held();
+            for change in changes {
+                let key = (change.destination, change.prefix_len);
+                let old = held.get(&key).copied();
+                if let Some(to) = change.to {
+                    adding.push(self.route(key, to));
+                }
+                if let Some(old) = old.filter(|old| Some(*old) != change.to) {
+                    removing.push(self.route(key, old));
+                }
+            }
+        }
+        ledger
+            .prepare(&adding, &removing)
+            .map_err(|e| unrecorded(&e))
+    }
+
+    /// Tries to make the ledger usable again.
+    pub(crate) fn recover(&self) -> io::Result<()> {
+        match &self.ledger {
+            Some(ledger) => ledger.recover(&self.held_routes()),
+            None => Ok(()),
+        }
+    }
+
+    /// Removes a route an earlier writer recorded, if exactly it is there.
+    pub(crate) async fn remove_left_behind<K: RouteOps>(
+        &self,
+        kernel: &K,
+        route: &OwnedRoute,
+    ) -> io::Result<bool> {
+        self.record(&[], std::slice::from_ref(route))?;
+        let there = kernel.delete(route).await?;
+        self.removed(route);
+        Ok(there)
+    }
+
     /// Makes the writer's route for the destination `forwarding`.
     ///
-    /// On any error the writer holds no route for the destination: the one it
-    /// held before is removed, since what it stood for has been superseded.
+    /// If the change [cannot be recorded](is_unrecorded) nothing is written,
+    /// and what the writer held it still holds. On any other error the writer
+    /// holds no route for the destination: the one it held before is removed,
+    /// since what it stood for has been superseded.
     /// [`io::ErrorKind::AlreadyExists`] means another route holds the
     /// destination.
     pub(crate) async fn set<K: RouteOps>(
@@ -197,7 +336,7 @@ impl Ownership {
             Some(old) if old == new => self.keep(kernel, key, new).await,
             Some(old) => self.change(kernel, key, old, new).await,
         };
-        if result.is_err() {
+        if result.as_ref().is_err_and(|e| !is_unrecorded(e)) {
             // If this fails too, the route stays held and the next withdrawal
             // tries again.
             let _ = self.remove(kernel, destination, prefix_len).await;
@@ -212,7 +351,7 @@ impl Ownership {
         key: (IpAddr, u8),
         new: OwnedRoute,
     ) -> io::Result<()> {
-        self.adding(&new);
+        self.record(&[new], &[])?;
         match kernel.add(&new).await {
             Ok(()) => {
                 self.held().insert(key, new.forwarding);
@@ -238,6 +377,8 @@ impl Ownership {
         key: (IpAddr, u8),
         route: OwnedRoute,
     ) -> io::Result<()> {
+        // Adding it again is a write like any other.
+        self.record(&[route], &[])?;
         match kernel.add(&route).await {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
@@ -264,7 +405,9 @@ impl Ownership {
         old: OwnedRoute,
         new: OwnedRoute,
     ) -> io::Result<()> {
-        self.adding(&new);
+        // Both halves before either: a crash between the two kernel writes
+        // leaves both routes, and both are on record.
+        self.record(&[new], &[old])?;
         match kernel.append(&new).await {
             Ok(()) => {
                 if kernel.delete(&old).await? {
@@ -315,6 +458,7 @@ impl Ownership {
             metric: self.metric,
             forwarding,
         };
+        self.record(&[], &[route])?;
         // `false` is success too: it is not there to remove.
         kernel.delete(&route).await?;
         self.held().remove(&key);

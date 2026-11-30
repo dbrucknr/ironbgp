@@ -46,6 +46,16 @@
 //!
 //! [`adopt_record`] keeps what is this daemon's across restarts ([`journal`]).
 //!
+//! # When changes cannot be recorded
+//!
+//! No kernel route is changed unless the change of ownership is on record
+//! first. When the journal fails, the writer task stops writing: the kernel
+//! keeps what it has, what is wanted stays pending (one entry per prefix, the
+//! latest), readiness reports `kernel_fib_journal_unwritable`, and
+//! `pathvectord_bgp_fib_journal_failing` is 1. It tries to rewrite the journal
+//! on a backoff and, once that succeeds, applies what is pending and resolves
+//! every route again. Nothing but repairing the storage is needed.
+//!
 //! # Deduplication
 //!
 //! Rather than a bounded channel (which silently drops updates when full),
@@ -81,8 +91,8 @@ use std::{
 
 use pathvector_rib::{BestPathChange, oracle::NextHopOracle};
 use pathvector_sys::{
-    FibStatus, FibWrite, KernelOracle as SysOracle, RouteLedger, SnapshotHealth,
-    fib::{DegradedCause, ImmediateNextHop, Resolution},
+    FibStatus, FibWrite, Forwarding, KernelOracle as SysOracle, RouteLedger, SnapshotHealth,
+    fib::{Change, DegradedCause, ImmediateNextHop, Resolution, is_unrecorded},
 };
 use pathvector_types::{IpAddress, NextHop, Nlri};
 use tokio::{
@@ -95,49 +105,56 @@ pub(crate) mod journal;
 /// The first wait before a blocked route is tried again, and the longest.
 const BLOCKED_RETRY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
 
+/// How often an idle writer checks that its record can still be written.
+const RECORD_CHECK: Duration = Duration::from_secs(5);
+
+/// The first wait before trying to rewrite a failed journal, and the longest.
+const RECOVERY_BACKOFF: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
+
 /// Gives `writer` the record of its own routes kept at `path`, removes those a
 /// previous run left behind, and reports the BGP routes it does not know.
+///
+/// # Errors
+///
+/// If the journal cannot be used, with what to do about it. The writer must not
+/// then be written with.
 pub(crate) async fn adopt_record(
     writer: pathvector_sys::FibWriter,
     path: Option<&std::path::Path>,
-) -> pathvector_sys::FibWriter {
-    let record = path.and_then(|path| {
-        journal::FibJournal::open(path, &journal::kernel_scope())
-            .inspect_err(|e| {
-                tracing::error!(
-                    path = %path.display(),
-                    "cannot record installed routes: {e}; routes installed now will be left \
-                     behind at the next start, where they block installation until removed by \
-                     hand. Set [daemon] fib_journal to a writable file"
-                );
-            })
-            .ok()
-    });
-    let writer = match record {
-        Some((journal, left_behind)) => {
-            let journal = Arc::new(journal);
-            let writer = writer.with_ledger(Arc::clone(&journal) as Arc<dyn RouteLedger>);
-            let mut removed = 0usize;
-            for route in &left_behind {
-                match writer.remove_left_behind(route).await {
-                    Ok(there) => {
-                        removed += usize::from(there);
-                        journal.removed(route);
-                    }
-                    Err(e) => tracing::warn!(
-                        destination = %route.destination,
-                        prefix_len = route.prefix_len,
-                        "removing a route left by a previous run failed: {e}"
-                    ),
-                }
-            }
-            if removed > 0 {
-                tracing::info!(removed, "removed the routes a previous run left behind");
-            }
-            writer
-        }
-        None => writer,
+) -> Result<(pathvector_sys::FibWriter, Arc<journal::FibJournal>), String> {
+    let unusable = |why: &str| {
+        let path = path.map_or_else(|| "(none)".to_owned(), |p| p.display().to_string());
+        format!(
+            "cannot use the kernel route journal {path}: {why}. No route is installed \
+             that cannot be recorded. Make its directory writable, set [daemon] \
+             fib_journal to a writable path (a tmpfs is enough), or set [daemon] \
+             fib_install = false to run without installing routes"
+        )
     };
+    let path_given = path.ok_or_else(|| unusable("no path is configured"))?;
+    let (journal, left_behind) = journal::FibJournal::open(path_given, &journal::kernel_scope())
+        .map_err(|e| unusable(&e.to_string()))?;
+    let journal = Arc::new(journal);
+    let writer = writer.with_ledger(Arc::clone(&journal) as Arc<dyn RouteLedger>);
+    let mut removed = 0usize;
+    for route in &left_behind {
+        match writer.remove_left_behind(route).await {
+            Ok(there) => removed += usize::from(there),
+            Err(e) if is_unrecorded(&e) => return Err(unusable(&e.to_string())),
+            Err(e) => tracing::warn!(
+                destination = %route.destination,
+                prefix_len = route.prefix_len,
+                "removing a route left by a previous run failed: {e}"
+            ),
+        }
+    }
+    if removed > 0 {
+        tracing::info!(removed, "removed the routes a previous run left behind");
+    }
+    if let Some(why) = journal.failure() {
+        return Err(unusable(&why));
+    }
+    tracing::info!(path = %journal.path().display(), "kernel route journal open");
     match writer.bgp_routes().await {
         Ok((v4, v6)) if !v4.is_empty() || !v6.is_empty() => tracing::warn!(
             v4 = v4.len(),
@@ -148,7 +165,7 @@ pub(crate) async fn adopt_record(
         Ok(_) => {}
         Err(e) => tracing::warn!("failed to list BGP routes: {e}"),
     }
-    writer
+    Ok((writer, journal))
 }
 
 // ── DaemonOracle ─────────────────────────────────────────────────────────────
@@ -159,7 +176,11 @@ pub(crate) async fn adopt_record(
 // Constructed only on Linux (where KernelFib::spawn() populates the snapshot);
 // tests on all platforms use it directly.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) struct DaemonOracle(pub(crate) SysOracle, pub(crate) InstallSlot);
+pub(crate) struct DaemonOracle(
+    pub(crate) SysOracle,
+    /// `None` where routes are not installed, so none can capture its next hop.
+    pub(crate) Option<InstallSlot>,
+);
 
 /// Where the writer puts routes: `fib_table` and `fib_metric`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +246,9 @@ impl NextHopOracle for DaemonOracle {
             // The table changed since `is_reachable`; the change is signalled.
             return false;
         };
-        let recursive = captures(self.1, &resolution, destination, prefix_len, target);
+        let recursive = self
+            .1
+            .is_some_and(|slot| captures(slot, &resolution, destination, prefix_len, target));
         if recursive {
             log_recursive_next_hop(destination, prefix_len, target);
         }
@@ -879,7 +902,8 @@ async fn install<A, W, R>(
     book: &mut Unicasts<A>,
     nlri: Nlri<A>,
     next_hop: A::NextHop,
-) where
+) -> Result<(), Unrecorded>
+where
     A: Family,
     W: FibWrite + Sync,
     R: ResolveImmediate,
@@ -904,6 +928,7 @@ async fn install<A, W, R>(
                 crate::metrics::on_fib_write(A::AFI, op, true);
                 Written::Via(via)
             }
+            Err(e) if is_unrecorded(&e) => return Err(Unrecorded(e)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 // The writer holds nothing here now.
                 if previous != Some(Written::Blocked) {
@@ -924,7 +949,7 @@ async fn install<A, W, R>(
                         written: Written::Blocked,
                     },
                 );
-                return;
+                return Ok(());
             }
             Err(e) => {
                 // Said once; retries after a routing change are quieter.
@@ -957,6 +982,7 @@ async fn install<A, W, R>(
             // Nothing was asked of the kernel, so what this route supersedes
             // (a unicast or a null route) has to be removed here.
             let result = A::withdraw(writer, nlri).await;
+            let result = recorded(result)?;
             if let Err(e) = &result {
                 tracing::warn!(%prefix, "FIB withdraw failed: {e}");
             }
@@ -974,11 +1000,16 @@ async fn install<A, W, R>(
         _ => {}
     }
     book.insert(nlri, Unicast { next_hop, written });
+    Ok(())
 }
 
 /// Writes the null route for `nlri` (RFC 7999), remembering it if another
 /// route stands in the way.
-async fn install_null<A, W>(writer: &W, book: &mut Unicasts<A>, nlri: Nlri<A>)
+async fn install_null<A, W>(
+    writer: &W,
+    book: &mut Unicasts<A>,
+    nlri: Nlri<A>,
+) -> Result<(), Unrecorded>
 where
     A: Family,
     W: FibWrite + Sync,
@@ -986,7 +1017,7 @@ where
     // It replaces whatever unicast route was asked for.
     book.remove(&nlri);
     let waiting = book.blocked_null.contains(&nlri);
-    let result = A::install_null(writer, nlri).await;
+    let result = recorded(A::install_null(writer, nlri).await)?;
     let blocked = matches!(&result, Err(e) if e.kind() == io::ErrorKind::AlreadyExists);
     if let Err(e) = &result
         && !waiting
@@ -1000,10 +1031,15 @@ where
         crate::metrics::on_fib_write(A::AFI, crate::metrics::FibOp::Blackhole, result.is_ok());
     }
     book.set_null_blocked(nlri, blocked);
+    Ok(())
 }
 
 /// Tries every blocked route of a family again.
-async fn retry_blocked<A, W, R>(writer: &W, resolver: &R, book: &mut Unicasts<A>)
+async fn retry_blocked<A, W, R>(
+    writer: &W,
+    resolver: &R,
+    book: &mut Unicasts<A>,
+) -> Result<(), Unrecorded>
 where
     A: Family,
     W: FibWrite + Sync,
@@ -1015,23 +1051,37 @@ where
         .filter(|(_, route)| route.written == Written::Blocked)
         .map(|(nlri, route)| (*nlri, route.next_hop))
         .collect();
-    for (nlri, next_hop) in waiting {
-        install(writer, resolver, book, nlri, next_hop).await;
-    }
     let null: Vec<Nlri<A>> = book.blocked_null.iter().copied().collect();
-    for nlri in null {
-        install_null(writer, book, nlri).await;
+    let mut changes: Vec<Change> = waiting
+        .iter()
+        .map(|(nlri, next_hop)| planned_install(resolver, *nlri, *next_hop))
+        .collect();
+    changes.extend(
+        null.iter()
+            .map(|nlri| change(*nlri, Some(Forwarding::Blackhole))),
+    );
+    recorded(writer.prepare(&changes))?.ok();
+    for (nlri, next_hop) in waiting {
+        install(writer, resolver, book, nlri, next_hop).await?;
     }
+    for nlri in null {
+        install_null(writer, book, nlri).await?;
+    }
+    Ok(())
 }
 
 /// Tries again every route another one stood in the way of.
-pub(crate) async fn retry_all_blocked<W, R>(writer: &W, resolver: &R, book: &mut RouteBook)
+pub(crate) async fn retry_all_blocked<W, R>(
+    writer: &W,
+    resolver: &R,
+    book: &mut RouteBook,
+) -> Result<(), Unrecorded>
 where
     W: FibWrite + Sync,
     R: ResolveImmediate,
 {
-    retry_blocked(writer, resolver, &mut book.v4).await;
-    retry_blocked(writer, resolver, &mut book.v6).await;
+    retry_blocked(writer, resolver, &mut book.v4).await?;
+    retry_blocked(writer, resolver, &mut book.v6).await
 }
 
 impl RouteBook {
@@ -1043,7 +1093,11 @@ impl RouteBook {
 /// Rewrites every unicast route whose immediate next hop is no longer what was
 /// written, and retries those that are not installed. Each distinct
 /// `NEXT_HOP` is looked up once.
-async fn reresolve<A, W, R>(writer: &W, resolver: &R, book: &mut Unicasts<A>)
+async fn reresolve<A, W, R>(
+    writer: &W,
+    resolver: &R,
+    book: &mut Unicasts<A>,
+) -> Result<(), Unrecorded>
 where
     A: Family,
     W: FibWrite + Sync,
@@ -1066,19 +1120,88 @@ where
         })
         .map(|(nlri, route)| (*nlri, route.next_hop))
         .collect();
+    let changes: Vec<Change> = stale
+        .iter()
+        .map(|(nlri, next_hop)| planned_install(resolver, *nlri, *next_hop))
+        .collect();
+    recorded(writer.prepare(&changes))?.ok();
     for (nlri, next_hop) in stale {
-        install(writer, resolver, book, nlri, next_hop).await;
+        install(writer, resolver, book, nlri, next_hop).await?;
     }
+    Ok(())
 }
 
 /// Resolves again after a change of the resolving table.
-pub(crate) async fn reresolve_all<W, R>(writer: &W, resolver: &R, book: &mut RouteBook)
+pub(crate) async fn reresolve_all<W, R>(
+    writer: &W,
+    resolver: &R,
+    book: &mut RouteBook,
+) -> Result<(), Unrecorded>
 where
     W: FibWrite + Sync,
     R: ResolveImmediate,
 {
-    reresolve(writer, resolver, &mut book.v4).await;
-    reresolve(writer, resolver, &mut book.v6).await;
+    reresolve(writer, resolver, &mut book.v4).await?;
+    reresolve(writer, resolver, &mut book.v6).await
+}
+
+/// A write that was not made because it could not be recorded.
+#[derive(Debug)]
+pub(crate) struct Unrecorded(io::Error);
+
+/// Separates a write that was never made from one that was made and failed.
+fn recorded(result: io::Result<()>) -> Result<io::Result<()>, Unrecorded> {
+    match result {
+        Err(e) if is_unrecorded(&e) => Err(Unrecorded(e)),
+        result => Ok(result),
+    }
+}
+
+fn change<A: Family>(nlri: Nlri<A>, to: Option<Forwarding>) -> Change {
+    Change {
+        destination: A::address_of(nlri.prefix().ip()),
+        prefix_len: nlri.prefix_len(),
+        to,
+    }
+}
+
+/// What installing `next_hop` for `nlri` will write, as far as can be told now.
+fn planned_install<A: Family, R: ResolveImmediate>(
+    resolver: &R,
+    nlri: Nlri<A>,
+    next_hop: A::NextHop,
+) -> Change {
+    let resolved = A::resolve(resolver, next_hop);
+    let via = usable(resolver, nlri, next_hop, resolved);
+    change(nlri, via.map(Forwarding::Via))
+}
+
+/// What a batch is about to change, for it to be recorded in one step.
+fn planned<R: ResolveImmediate>(
+    resolver: &R,
+    v4: &HashMap<Nlri<Ipv4Addr>, PendingV4>,
+    v6: &HashMap<Nlri<Ipv6Addr>, PendingV6>,
+) -> Vec<Change> {
+    let v4 = v4.iter().map(|(nlri, op)| match op {
+        PendingV4::Install { next_hop } => planned_install(resolver, *nlri, *next_hop),
+        PendingV4::Blackhole => change(*nlri, Some(Forwarding::Blackhole)),
+        PendingV4::Withdraw | PendingV4::WithdrawBlackhole => change(*nlri, None),
+    });
+    let v6 = v6.iter().map(|(nlri, op)| match op {
+        PendingV6::Install { next_hop } => planned_install(resolver, *nlri, *next_hop),
+        PendingV6::Blackhole => change(*nlri, Some(Forwarding::Blackhole)),
+        PendingV6::Withdraw | PendingV6::WithdrawBlackhole => change(*nlri, None),
+    });
+    v4.chain(v6).collect()
+}
+
+/// The operations of a batch that were not carried out.
+#[derive(Default)]
+pub(crate) struct Unwritten {
+    pub(crate) v4: HashMap<Nlri<Ipv4Addr>, PendingV4>,
+    pub(crate) v6: HashMap<Nlri<Ipv6Addr>, PendingV6>,
+    /// Why, if anything is left.
+    pub(crate) why: Option<io::Error>,
 }
 
 /// Apply one drained batch to the kernel FIB.
@@ -1092,97 +1215,144 @@ pub(crate) async fn process_batch<W, R>(
     book: &mut RouteBook,
     v4_batch: HashMap<Nlri<Ipv4Addr>, PendingV4>,
     v6_batch: HashMap<Nlri<Ipv6Addr>, PendingV6>,
-) where
+) -> Unwritten
+where
     W: FibWrite + Sync,
     R: ResolveImmediate,
 {
+    let mut unwritten = Unwritten::default();
+    if let Err(e) = writer.prepare(&planned(resolver, &v4_batch, &v6_batch))
+        && is_unrecorded(&e)
+    {
+        unwritten.v4 = v4_batch;
+        unwritten.v6 = v6_batch;
+        unwritten.why = Some(e);
+        return unwritten;
+    }
+    // Once one write cannot be recorded, the rest wait with it.
     for (nlri, op) in v4_batch {
-        let (dst, prefix_len) = (nlri.prefix().ip(), nlri.prefix_len());
-        match op {
-            PendingV4::Install { next_hop } => {
-                install(writer, resolver, &mut book.v4, nlri, next_hop).await;
-            }
-            PendingV4::Blackhole => {
-                install_null(writer, &mut book.v4, nlri).await;
-            }
-            PendingV4::Withdraw => {
-                book.v4.remove(&nlri);
-                book.v4.set_null_blocked(nlri, false);
-                let result = writer.withdraw_v4(dst, prefix_len).await;
-                if let Err(e) = &result {
-                    tracing::warn!(
-                        prefix = %format!("{dst}/{prefix_len}"),
-                        "FIB withdraw failed: {e}"
-                    );
-                }
-                crate::metrics::on_fib_write(
-                    "ipv4",
-                    crate::metrics::FibOp::Withdraw,
-                    result.is_ok(),
-                );
-            }
-            PendingV4::WithdrawBlackhole => {
-                book.v4.remove(&nlri);
-                book.v4.set_null_blocked(nlri, false);
-                let result = writer.withdraw_blackhole_v4(dst, prefix_len).await;
-                if let Err(e) = &result {
-                    tracing::warn!(
-                        prefix = %format!("{dst}/{prefix_len}"),
-                        "FIB blackhole withdraw failed: {e}"
-                    );
-                }
-                crate::metrics::on_fib_write(
-                    "ipv4",
-                    crate::metrics::FibOp::WithdrawBlackhole,
-                    result.is_ok(),
-                );
-            }
+        if unwritten.why.is_none()
+            && let Err(Unrecorded(e)) = apply_v4_op(writer, resolver, book, nlri, &op).await
+        {
+            unwritten.why = Some(e);
+        }
+        if unwritten.why.is_some() {
+            unwritten.v4.insert(nlri, op);
         }
     }
-
     for (nlri, op) in v6_batch {
-        let (dst, prefix_len) = (nlri.prefix().ip(), nlri.prefix_len());
-        match op {
-            PendingV6::Install { next_hop } => {
-                install(writer, resolver, &mut book.v6, nlri, next_hop).await;
-            }
-            PendingV6::Blackhole => {
-                install_null(writer, &mut book.v6, nlri).await;
-            }
-            PendingV6::Withdraw => {
-                book.v6.remove(&nlri);
-                book.v6.set_null_blocked(nlri, false);
-                let result = writer.withdraw_v6(dst, prefix_len).await;
-                if let Err(e) = &result {
-                    tracing::warn!(
-                        prefix = %format!("{dst}/{prefix_len}"),
-                        "FIB withdraw (v6) failed: {e}"
-                    );
-                }
-                crate::metrics::on_fib_write(
-                    "ipv6",
-                    crate::metrics::FibOp::Withdraw,
-                    result.is_ok(),
-                );
-            }
-            PendingV6::WithdrawBlackhole => {
-                book.v6.remove(&nlri);
-                book.v6.set_null_blocked(nlri, false);
-                let result = writer.withdraw_blackhole_v6(dst, prefix_len).await;
-                if let Err(e) = &result {
-                    tracing::warn!(
-                        prefix = %format!("{dst}/{prefix_len}"),
-                        "FIB blackhole withdraw (v6) failed: {e}"
-                    );
-                }
-                crate::metrics::on_fib_write(
-                    "ipv6",
-                    crate::metrics::FibOp::WithdrawBlackhole,
-                    result.is_ok(),
-                );
-            }
+        if unwritten.why.is_none()
+            && let Err(Unrecorded(e)) = apply_v6_op(writer, resolver, book, nlri, &op).await
+        {
+            unwritten.why = Some(e);
+        }
+        if unwritten.why.is_some() {
+            unwritten.v6.insert(nlri, op);
         }
     }
+    unwritten
+}
+
+async fn apply_v4_op<W, R>(
+    writer: &W,
+    resolver: &R,
+    book: &mut RouteBook,
+    nlri: Nlri<Ipv4Addr>,
+    op: &PendingV4,
+) -> Result<(), Unrecorded>
+where
+    W: FibWrite + Sync,
+    R: ResolveImmediate,
+{
+    let (dst, prefix_len) = (nlri.prefix().ip(), nlri.prefix_len());
+    match op {
+        PendingV4::Install { next_hop } => {
+            install(writer, resolver, &mut book.v4, nlri, *next_hop).await?;
+        }
+        PendingV4::Blackhole => {
+            install_null(writer, &mut book.v4, nlri).await?;
+        }
+        PendingV4::Withdraw => {
+            book.v4.remove(&nlri);
+            book.v4.set_null_blocked(nlri, false);
+            let result = recorded(writer.withdraw_v4(dst, prefix_len).await)?;
+            if let Err(e) = &result {
+                tracing::warn!(
+                    prefix = %format!("{dst}/{prefix_len}"),
+                    "FIB withdraw failed: {e}"
+                );
+            }
+            crate::metrics::on_fib_write("ipv4", crate::metrics::FibOp::Withdraw, result.is_ok());
+        }
+        PendingV4::WithdrawBlackhole => {
+            book.v4.remove(&nlri);
+            book.v4.set_null_blocked(nlri, false);
+            let result = recorded(writer.withdraw_blackhole_v4(dst, prefix_len).await)?;
+            if let Err(e) = &result {
+                tracing::warn!(
+                    prefix = %format!("{dst}/{prefix_len}"),
+                    "FIB blackhole withdraw failed: {e}"
+                );
+            }
+            crate::metrics::on_fib_write(
+                "ipv4",
+                crate::metrics::FibOp::WithdrawBlackhole,
+                result.is_ok(),
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn apply_v6_op<W, R>(
+    writer: &W,
+    resolver: &R,
+    book: &mut RouteBook,
+    nlri: Nlri<Ipv6Addr>,
+    op: &PendingV6,
+) -> Result<(), Unrecorded>
+where
+    W: FibWrite + Sync,
+    R: ResolveImmediate,
+{
+    let (dst, prefix_len) = (nlri.prefix().ip(), nlri.prefix_len());
+    match op {
+        PendingV6::Install { next_hop } => {
+            install(writer, resolver, &mut book.v6, nlri, *next_hop).await?;
+        }
+        PendingV6::Blackhole => {
+            install_null(writer, &mut book.v6, nlri).await?;
+        }
+        PendingV6::Withdraw => {
+            book.v6.remove(&nlri);
+            book.v6.set_null_blocked(nlri, false);
+            let result = recorded(writer.withdraw_v6(dst, prefix_len).await)?;
+            if let Err(e) = &result {
+                tracing::warn!(
+                    prefix = %format!("{dst}/{prefix_len}"),
+                    "FIB withdraw (v6) failed: {e}"
+                );
+            }
+            crate::metrics::on_fib_write("ipv6", crate::metrics::FibOp::Withdraw, result.is_ok());
+        }
+        PendingV6::WithdrawBlackhole => {
+            book.v6.remove(&nlri);
+            book.v6.set_null_blocked(nlri, false);
+            let result = recorded(writer.withdraw_blackhole_v6(dst, prefix_len).await)?;
+            if let Err(e) = &result {
+                tracing::warn!(
+                    prefix = %format!("{dst}/{prefix_len}"),
+                    "FIB blackhole withdraw (v6) failed: {e}"
+                );
+            }
+            crate::metrics::on_fib_write(
+                "ipv6",
+                crate::metrics::FibOp::WithdrawBlackhole,
+                result.is_ok(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn spawn_writer<W, R>(
@@ -1197,41 +1367,166 @@ where
     W: FibWrite + Send + Sync + 'static,
     R: ResolveImmediate,
 {
+    let mut task = WriterTask {
+        writer,
+        resolver,
+        pending_v4,
+        pending_v6,
+        routing_changed,
+        book: RouteBook::default(),
+        frozen: None,
+    };
     tokio::spawn(async move {
-        let mut book = RouteBook::default();
         let mut wait = BLOCKED_RETRY.0;
         let mut retry_at = tokio::time::Instant::now() + wait;
+        let mut check_at = tokio::time::Instant::now() + RECORD_CHECK;
         loop {
-            let waiting = book.any_blocked();
+            let frozen = task.frozen;
+            let waiting = frozen.is_none() && task.book.any_blocked();
+            // Each `async` block is there so that a timer is made only when
+            // polled: `select!` evaluates a disabled branch's expression too.
             tokio::select! {
-                () = notify.notified() => {}
-                // Made only when polled: `select!` evaluates a disabled
-                // branch's expression too.
+                () = notify.notified(), if frozen.is_none() => task.run().await,
                 () = async { tokio::time::sleep_until(retry_at).await }, if waiting => {
-                    retry_all_blocked(&writer, &resolver, &mut book).await;
+                    task.retry_blocked().await;
                     wait = (wait * 2).min(BLOCKED_RETRY.1);
                     retry_at = tokio::time::Instant::now() + wait;
                     continue;
                 }
-            }
-            // Read before draining: a change flagged after this wakes the task
-            // again.
-            let changed = routing_changed.swap(false, Ordering::Acquire);
-            // Drain both maps atomically so the event loop can keep writing
-            // new entries while we process this batch.
-            let v4_batch = std::mem::take(&mut *pending_v4.lock().unwrap());
-            let v6_batch = std::mem::take(&mut *pending_v6.lock().unwrap());
-            process_batch(&writer, &resolver, &mut book, v4_batch, v6_batch).await;
-            if changed {
-                reresolve_all(&writer, &resolver, &mut book).await;
+                () = async { tokio::time::sleep_until(check_at).await }, if frozen.is_none() => {
+                    task.check_record();
+                    check_at = tokio::time::Instant::now() + RECORD_CHECK;
+                    continue;
+                }
+                () = async {
+                    tokio::time::sleep_until(frozen.map_or(check_at, |f| f.retry_at)).await;
+                }, if frozen.is_some() => task.recover().await,
             }
             // The first wait starts when something first is blocked.
-            if !waiting || changed {
+            if !waiting {
                 wait = BLOCKED_RETRY.0;
                 retry_at = tokio::time::Instant::now() + wait;
             }
         }
     })
+}
+
+/// A journal that cannot be written, and when to try rewriting it.
+#[derive(Debug, Clone, Copy)]
+struct Frozen {
+    wait: Duration,
+    retry_at: tokio::time::Instant,
+}
+
+/// What the writer task owns.
+struct WriterTask<W, R> {
+    writer: W,
+    resolver: R,
+    pending_v4: Arc<Mutex<HashMap<Nlri<Ipv4Addr>, PendingV4>>>,
+    pending_v6: Arc<Mutex<HashMap<Nlri<Ipv6Addr>, PendingV6>>>,
+    routing_changed: Arc<AtomicBool>,
+    book: RouteBook,
+    /// `Some` while changes cannot be recorded, so none are made.
+    frozen: Option<Frozen>,
+}
+
+impl<W, R> WriterTask<W, R>
+where
+    W: FibWrite + Send + Sync + 'static,
+    R: ResolveImmediate,
+{
+    /// Applies what is pending.
+    async fn run(&mut self) {
+        // Read before draining: a change flagged after this wakes the task
+        // again.
+        let changed = self.routing_changed.swap(false, Ordering::Acquire);
+        // Drain both maps atomically so the event loop can keep writing new
+        // entries while we process this batch.
+        let v4_batch = std::mem::take(&mut *self.pending_v4.lock().unwrap());
+        let v6_batch = std::mem::take(&mut *self.pending_v6.lock().unwrap());
+        let unwritten = process_batch(
+            &self.writer,
+            &self.resolver,
+            &mut self.book,
+            v4_batch,
+            v6_batch,
+        )
+        .await;
+        if let Some(why) = unwritten.why {
+            // Back to pending, unless something newer has been asked since.
+            let mut pending = self.pending_v4.lock().unwrap();
+            for (nlri, op) in unwritten.v4 {
+                pending.entry(nlri).or_insert(op);
+            }
+            drop(pending);
+            let mut pending = self.pending_v6.lock().unwrap();
+            for (nlri, op) in unwritten.v6 {
+                pending.entry(nlri).or_insert(op);
+            }
+            drop(pending);
+            self.freeze(&why);
+            return;
+        }
+        if changed
+            && let Err(Unrecorded(why)) =
+                reresolve_all(&self.writer, &self.resolver, &mut self.book).await
+        {
+            self.freeze(&why);
+            return;
+        }
+        // A removal may have been made that could not be noted.
+        self.check_record();
+    }
+
+    async fn retry_blocked(&mut self) {
+        if let Err(Unrecorded(why)) =
+            retry_all_blocked(&self.writer, &self.resolver, &mut self.book).await
+        {
+            self.freeze(&why);
+        } else {
+            self.check_record();
+        }
+    }
+
+    fn check_record(&mut self) {
+        if let Err(why) = self.writer.prepare(&[])
+            && is_unrecorded(&why)
+        {
+            self.freeze(&why);
+        }
+    }
+
+    fn freeze(&mut self, why: &io::Error) {
+        tracing::error!(
+            "{why}. No kernel route is changed until the journal can be written; what is \
+             wanted is kept and applied then"
+        );
+        crate::metrics::set_fib_journal_failing(true);
+        self.frozen = Some(Frozen {
+            wait: RECOVERY_BACKOFF.0,
+            retry_at: tokio::time::Instant::now() + RECOVERY_BACKOFF.0,
+        });
+    }
+
+    /// Rewrites the journal and, if that works, applies everything that waited
+    /// and resolves every route again.
+    async fn recover(&mut self) {
+        let Some(frozen) = self.frozen else { return };
+        if let Err(e) = self.writer.recover() {
+            let wait = (frozen.wait * 2).min(RECOVERY_BACKOFF.1);
+            tracing::debug!(?wait, "the journal still cannot be written: {e}");
+            self.frozen = Some(Frozen {
+                wait,
+                retry_at: tokio::time::Instant::now() + wait,
+            });
+            return;
+        }
+        tracing::info!("the kernel route journal can be written again; applying what waited");
+        crate::metrics::set_fib_journal_failing(false);
+        self.frozen = None;
+        self.routing_changed.store(true, Ordering::Release);
+        self.run().await;
+    }
 }
 
 // ── Kernel FIB status logging ────────────────────────────────────────────────
@@ -1816,7 +2111,10 @@ mod tests {
             fn prop_the_writer_converges_on_the_last_operation(
                 steps in proptest::collection::vec(step(), 1..40),
             ) {
-                let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap();
                 runtime.block_on(async {
                     let kernel = ModelKernel::default();
                     let fib = FibManager::new(kernel.clone(), NextHopAsGateway);
@@ -1970,11 +2268,11 @@ mod tests {
             batch(&writer, &table, &mut book, install_v4("100.64.1.0/24")).await;
 
             // An unrelated change writes nothing.
-            reresolve_all(&writer, &table, &mut book).await;
+            reresolve_all(&writer, &table, &mut book).await.unwrap();
             assert_eq!(calls.lock().unwrap().installed_v4.len(), 1);
 
             table.route(NEXT_HOP, "10.0.0.8");
-            reresolve_all(&writer, &table, &mut book).await;
+            reresolve_all(&writer, &table, &mut book).await.unwrap();
             assert_eq!(
                 calls.lock().unwrap().installed_v4[1],
                 (address("100.64.1.0"), 24, address("10.0.0.8"))
@@ -1982,14 +2280,14 @@ mod tests {
 
             // Unresolvable: the route leaves the kernel, and returns with it.
             table.lose(NEXT_HOP);
-            reresolve_all(&writer, &table, &mut book).await;
+            reresolve_all(&writer, &table, &mut book).await.unwrap();
             assert_eq!(calls.lock().unwrap().withdrawn_v4.len(), 1);
             assert_eq!(book.v4.uninstalled, 1);
-            reresolve_all(&writer, &table, &mut book).await;
+            reresolve_all(&writer, &table, &mut book).await.unwrap();
             assert_eq!(calls.lock().unwrap().withdrawn_v4.len(), 1, "once");
 
             table.route(NEXT_HOP, "10.0.0.9");
-            reresolve_all(&writer, &table, &mut book).await;
+            reresolve_all(&writer, &table, &mut book).await.unwrap();
             assert_eq!(calls.lock().unwrap().installed_v4.len(), 3);
             assert_eq!(book.v4.uninstalled, 0);
         }
@@ -2006,7 +2304,7 @@ mod tests {
             assert_eq!(book.v4.uninstalled, 1);
 
             table.route(NEXT_HOP, "10.0.0.9");
-            reresolve_all(&writer, &table, &mut book).await;
+            reresolve_all(&writer, &table, &mut book).await.unwrap();
             assert_eq!(calls.lock().unwrap().installed_v4.len(), 1);
             assert_eq!(book.v4.uninstalled, 0);
         }
@@ -2021,7 +2319,7 @@ mod tests {
             assert_eq!(book.v4.uninstalled, 1);
 
             let (writer, calls) = MockFibWriter::new();
-            reresolve_all(&writer, &table, &mut book).await;
+            reresolve_all(&writer, &table, &mut book).await.unwrap();
             assert_eq!(calls.lock().unwrap().installed_v4.len(), 1);
             assert_eq!(book.v4.uninstalled, 0);
         }
@@ -2040,7 +2338,7 @@ mod tests {
                 batch(&writer, &table, &mut book, then).await;
 
                 table.route(NEXT_HOP, "10.0.0.8");
-                reresolve_all(&writer, &table, &mut book).await;
+                reresolve_all(&writer, &table, &mut book).await.unwrap();
                 assert_eq!(calls.lock().unwrap().installed_v4.len(), 1, "{op:?}");
                 assert_eq!(book.v4.uninstalled, 0, "{op:?}");
             }
@@ -2253,6 +2551,182 @@ mod tests {
             failures.describe().as_deref(),
             Some("1 prefixes not applied to the kernel")
         );
+    }
+
+    // ── A journal that cannot be written ─────────────────────────────────────
+
+    mod unrecorded {
+        use std::{
+            io,
+            net::{Ipv4Addr, Ipv6Addr},
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+
+        use pathvector_rib::BestPathChange;
+        use pathvector_sys::{FibWrite, fib::Change};
+
+        use super::{
+            ApplyFibChange, FibManager, ImmediateNextHop, NextHopAsGateway, nlri4, route4,
+        };
+
+        /// A destination and its gateway, or none for a removal.
+        type Write = (Ipv4Addr, Option<Ipv4Addr>);
+
+        /// A writer whose record can fail, as the real one reports it: writes
+        /// are then refused and change nothing.
+        #[derive(Clone, Default)]
+        struct Journaled {
+            broken: Arc<AtomicBool>,
+            /// Every write that reached the kernel.
+            written: Arc<Mutex<Vec<Write>>>,
+            batches: Arc<Mutex<Vec<usize>>>,
+            recoveries: Arc<AtomicUsize>,
+        }
+
+        impl Journaled {
+            fn check(&self) -> io::Result<()> {
+                if self.broken.load(Ordering::Relaxed) {
+                    return Err(pathvector_sys::fib::unrecorded(
+                        &io::ErrorKind::StorageFull.into(),
+                    ));
+                }
+                Ok(())
+            }
+
+            fn write(&self, dst: Ipv4Addr, via: Option<Ipv4Addr>) -> io::Result<()> {
+                self.check()?;
+                self.written.lock().unwrap().push((dst, via));
+                Ok(())
+            }
+
+            fn written(&self) -> Vec<Write> {
+                self.written.lock().unwrap().clone()
+            }
+        }
+
+        impl FibWrite for Journaled {
+            fn prepare(&self, changes: &[Change]) -> io::Result<()> {
+                self.check()?;
+                if !changes.is_empty() {
+                    self.batches.lock().unwrap().push(changes.len());
+                }
+                Ok(())
+            }
+            fn recover(&self) -> io::Result<()> {
+                self.recoveries.fetch_add(1, Ordering::Relaxed);
+                self.check()
+            }
+            async fn install_v4(
+                &self,
+                dst: Ipv4Addr,
+                _: u8,
+                next_hop: ImmediateNextHop,
+            ) -> io::Result<()> {
+                let std::net::IpAddr::V4(gateway) = next_hop.gateway else {
+                    panic!("an IPv4 gateway");
+                };
+                self.write(dst, Some(gateway))
+            }
+            async fn withdraw_v4(&self, dst: Ipv4Addr, _: u8) -> io::Result<()> {
+                self.write(dst, None)
+            }
+            async fn install_v6(&self, _: Ipv6Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
+                self.check()
+            }
+            async fn withdraw_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+                self.check()
+            }
+            async fn install_blackhole_v4(&self, dst: Ipv4Addr, _: u8) -> io::Result<()> {
+                self.write(dst, None)
+            }
+            async fn withdraw_blackhole_v4(&self, dst: Ipv4Addr, _: u8) -> io::Result<()> {
+                self.write(dst, None)
+            }
+            async fn install_blackhole_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+                self.check()
+            }
+            async fn withdraw_blackhole_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+                self.check()
+            }
+        }
+
+        fn announce(fib: &FibManager, prefix: &str, next_hop: &str) {
+            fib.apply_v4(BestPathChange::Announced(
+                nlri4(prefix),
+                route4(prefix, next_hop),
+            ));
+        }
+
+        async fn after(wait: Duration) {
+            tokio::time::sleep(wait).await;
+        }
+
+        fn a(address: &str) -> Ipv4Addr {
+            address.parse().unwrap()
+        }
+
+        /// While nothing can be recorded nothing is written; the latest wanted
+        /// state of each prefix is applied once it can be.
+        #[tokio::test(start_paused = true)]
+        async fn changes_wait_for_the_journal_and_the_latest_is_applied() {
+            let kernel = Journaled::default();
+            let fib = FibManager::new(kernel.clone(), NextHopAsGateway);
+            announce(&fib, "100.64.1.0/24", "192.0.2.1");
+            announce(&fib, "100.64.2.0/24", "192.0.2.1");
+            after(Duration::from_millis(100)).await;
+            assert_eq!(kernel.written().len(), 2);
+
+            kernel.broken.store(true, Ordering::Relaxed);
+            announce(&fib, "100.64.1.0/24", "192.0.2.2");
+            fib.apply_v4(BestPathChange::Withdrawn(nlri4("100.64.2.0/24")));
+            announce(&fib, "100.64.3.0/24", "192.0.2.1");
+            after(Duration::from_millis(100)).await;
+            announce(&fib, "100.64.1.0/24", "192.0.2.3");
+            after(Duration::from_secs(100)).await;
+            assert_eq!(kernel.written().len(), 2, "nothing written while broken");
+            // 1, 2, 4, 8, 16, 30, 30: backed off, and still trying.
+            assert_eq!(kernel.recoveries.load(Ordering::Relaxed), 7);
+
+            kernel.broken.store(false, Ordering::Relaxed);
+            after(Duration::from_secs(31)).await;
+            let mut applied = kernel.written().split_off(2);
+            applied.sort();
+            applied.dedup();
+            assert_eq!(
+                applied,
+                [
+                    (a("100.64.1.0"), Some(a("192.0.2.3"))),
+                    (a("100.64.2.0"), None),
+                    (a("100.64.3.0"), Some(a("192.0.2.1"))),
+                ]
+            );
+        }
+
+        /// One record for a batch, not one for each route in it.
+        #[tokio::test(start_paused = true)]
+        async fn a_batch_is_recorded_once() {
+            let kernel = Journaled::default();
+            let fib = FibManager::new(kernel.clone(), NextHopAsGateway);
+            for n in 0..50 {
+                announce(&fib, &format!("100.64.{n}.0/24"), "192.0.2.1");
+            }
+            after(Duration::from_millis(100)).await;
+            assert_eq!(*kernel.batches.lock().unwrap(), [50]);
+        }
+
+        /// A record found broken with nothing to write is still noticed.
+        #[tokio::test(start_paused = true)]
+        async fn an_idle_writer_notices_a_broken_journal_and_recovers() {
+            let kernel = Journaled::default();
+            let _fib = FibManager::new(kernel.clone(), NextHopAsGateway);
+            kernel.broken.store(true, Ordering::Relaxed);
+            after(Duration::from_secs(7)).await;
+            assert!(kernel.recoveries.load(Ordering::Relaxed) >= 1);
+        }
     }
 
     // ── process_batch unit tests ──────────────────────────────────────────────
@@ -2886,7 +3360,7 @@ mod tests {
         use pathvector_rib::oracle::NextHopOracle;
         use pathvector_sys::KernelFib;
         let (kfib, _rx) = KernelFib::new(254);
-        let oracle = super::DaemonOracle(kfib.oracle(), SLOT);
+        let oracle = super::DaemonOracle(kfib.oracle(), Some(SLOT));
         assert!(!oracle.is_reachable(&NextHop::V4(Ipv4Addr::new(10, 0, 0, 1))));
         assert!(
             oracle
@@ -2900,7 +3374,7 @@ mod tests {
         use pathvector_rib::oracle::NextHopOracle;
         use pathvector_sys::KernelFib;
         let (kfib, _rx) = KernelFib::new(254);
-        let oracle = super::DaemonOracle(kfib.oracle(), SLOT);
+        let oracle = super::DaemonOracle(kfib.oracle(), Some(SLOT));
         let gw: Ipv6Addr = "2001:db8::1".parse().unwrap();
         assert!(!oracle.is_reachable(&NextHop::V6(gw)));
         assert!(oracle.igp_metric(&NextHop::V6(gw)).is_none());
@@ -3179,7 +3653,7 @@ mod tests {
     fn daemon_oracle_reads_health_from_the_kernel_fib() {
         use pathvector_sys::KernelFib;
         let (kfib, _rx) = KernelFib::new(254);
-        let oracle = super::DaemonOracle(kfib.oracle(), SLOT);
+        let oracle = super::DaemonOracle(kfib.oracle(), Some(SLOT));
         assert_eq!(oracle.0.health(), pathvector_sys::SnapshotHealth::Starting);
         assert_eq!(oracle.0.status().resyncs(), 0);
     }
@@ -3191,7 +3665,7 @@ mod tests {
         use pathvector_rib::oracle::NextHopOracle;
         use pathvector_sys::KernelFib;
         let (kfib, _rx) = KernelFib::new(254);
-        let oracle = super::DaemonOracle(kfib.oracle(), SLOT);
+        let oracle = super::DaemonOracle(kfib.oracle(), Some(SLOT));
         let nh = NextHop::V6WithLinkLocal {
             global: "2001:db8::1".parse().unwrap(),
             link_local: "fe80::1".parse().unwrap(),
@@ -3204,7 +3678,7 @@ mod tests {
         use pathvector_rib::oracle::NextHopOracle;
         use pathvector_sys::KernelFib;
         let (kfib, _rx) = KernelFib::new(254);
-        let oracle = super::DaemonOracle(kfib.oracle(), SLOT);
+        let oracle = super::DaemonOracle(kfib.oracle(), Some(SLOT));
         let nh = NextHop::V6WithLinkLocal {
             global: "2001:db8::1".parse().unwrap(),
             link_local: "2001:db8::2".parse().unwrap(),
@@ -3220,7 +3694,7 @@ mod tests {
         use pathvector_rib::oracle::NextHopOracle;
         use pathvector_sys::KernelFib;
         let (kfib, _rx) = KernelFib::new(254);
-        let oracle = super::DaemonOracle(kfib.oracle(), SLOT);
+        let oracle = super::DaemonOracle(kfib.oracle(), Some(SLOT));
         // global=:: (unspecified) forces the code to skip the global branch
         // and look up the link-local. Neither is in the empty FIB, so None.
         let nh = NextHop::V6WithLinkLocal {
@@ -3236,7 +3710,7 @@ mod tests {
         use pathvector_rib::oracle::NextHopOracle;
         use pathvector_sys::KernelFib;
         let (kfib, _rx) = KernelFib::new(254);
-        let oracle = super::DaemonOracle(kfib.oracle(), SLOT);
+        let oracle = super::DaemonOracle(kfib.oracle(), Some(SLOT));
         // link_local here is not actually in fe80::/10, so is_link_local_v6 → false.
         let nh = NextHop::V6WithLinkLocal {
             global: "2001:db8::1".parse().unwrap(),
@@ -3253,7 +3727,7 @@ mod tests {
         use pathvector_rib::oracle::NextHopOracle;
         use pathvector_sys::KernelFib;
         let (kfib, _rx) = KernelFib::new(254);
-        let oracle = super::DaemonOracle(kfib.oracle(), SLOT);
+        let oracle = super::DaemonOracle(kfib.oracle(), Some(SLOT));
         let nh = NextHop::V6WithLinkLocal {
             global: "fe80::1".parse().unwrap(),
             link_local: "fe80::2".parse().unwrap(),

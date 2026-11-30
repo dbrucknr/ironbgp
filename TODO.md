@@ -2307,6 +2307,11 @@ immediate next hop comes from the resolving route (#299).
 - *Multipath.* Only the first leg of the resolving route is used.
 - *Link-local `NEXT_HOP`.* No interface is named for it; the session's interface would be.
 - *Own address as immediate next hop* (RFC 4271 §5.1.3 "SHALL NOT"). See `RFC_AUDIT.md`.
+- *A frozen kernel table.* While the route journal cannot be written, withdrawals are not
+  applied either, as required of an unrecorded change. A mode that still withdraws (safe for
+  forwarding, at the cost of a stale record) is not offered.
+- *Journal memory and sync.* One sync per batch; on a disk-backed journal a lone route
+  change costs one sync (about 0.5 ms measured on a Docker volume).
 - *Blocked routes* are retried on a timer (1 s doubling to 30 s) rather than on the other
   route's removal being notified. One whose blocker discards traffic is still advertised.
 - *Originated routes.* An IPv4 originated route is not installed when originated, but is

@@ -115,3 +115,84 @@ fn both_bgp_ports_taken_exits_1() {
     let config = config(free_port(), bgp, health);
     assert_eq!(exit_code(dir.path(), &config, Some(health)), Some(1));
 }
+
+/// With one peer, which the test listens as, and an unwritable `fib_journal`.
+#[cfg(target_os = "linux")]
+fn journal_config(dir: &Path, peer: u16, health: u16, extra: &str) -> String {
+    format!(
+        "{}fib_journal = \"{}\"\n{extra}\n[[peers]]\naddress = \"127.0.0.1\"\n\
+         remote_as = 65002\nport = {peer}\n",
+        config(free_port(), free_port(), health),
+        dir.join("no-such-directory/journal").display(),
+    )
+}
+
+/// Routes that cannot be recorded are not installed, so the daemon does not
+/// start: no session is dialled and it says what to do.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unwritable_route_journal_stops_startup_before_any_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (peer, port) = taken_port();
+    peer.set_nonblocking(true).unwrap();
+    let health = free_port();
+    let path = dir.path().join("pathvectord.toml");
+    std::fs::write(&path, journal_config(dir.path(), port, health, "")).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_pathvectord"))
+        .arg(&path)
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(1));
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for expected in [
+        "no-such-directory/journal",
+        "fib_journal",
+        "fib_install = false",
+    ] {
+        assert!(said.contains(expected), "{expected}: {said}");
+    }
+    assert!(peer.accept().is_err(), "a session was dialled");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn without_route_installation_no_journal_is_needed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_peer, port) = taken_port();
+    let health = free_port();
+    let path = dir.path().join("pathvectord.toml");
+    let config = journal_config(dir.path(), port, health, "fib_install = false");
+    std::fs::write(&path, config).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pathvectord"))
+        .arg(&path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut ready = false;
+    while !ready && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+        ready = answers_ready(health);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(ready, "the daemon did not become ready");
+}
+
+#[test]
+fn requiring_the_fib_without_installing_routes_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!(
+        "{}fib_required = true\nfib_install = false\n",
+        config(free_port(), free_port(), free_port())
+    );
+    assert_eq!(exit_code(dir.path(), &config, None), Some(1));
+}

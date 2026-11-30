@@ -324,9 +324,16 @@ even with the writer's own prefix, table and metric. An install over one fails w
 
 **Ownership** is not `RTPROT_BGP`, which every speaker uses. The writer remembers exactly
 what it added (prefix, table, metric, type, gateway, interface) and deletes only a route
-matching all of it. A `RouteLedger` hears of each one, before the kernel is asked, so the
-record can outlive the process; `remove_left_behind` removes a recorded route. `bgp_routes`
-lists every `RTPROT_BGP` route, for reporting only.
+matching all of it. A `RouteLedger` keeps that record beyond the process;
+`remove_left_behind` removes a recorded route. `bgp_routes` lists every `RTPROT_BGP` route,
+for reporting only.
+
+**No write is made that the ledger has not recorded.** `RouteLedger::record` must be durable
+when it returns; if it fails, the write fails with an error `is_unrecorded` recognises and the
+kernel is left as it was. Both sides of a change are recorded before either kernel operation,
+so a process that stops anywhere leaves a record naming every route it may hold.
+`FibWrite::prepare` records a batch in one step, and `recover` rewrites a failed ledger from
+what the writer holds.
 
 **Operations.** `NLM_F_REPLACE` is never used. A new route is added with `NLM_F_EXCL`,
 which checks and writes in one step. The writer's own route is changed by appending the new

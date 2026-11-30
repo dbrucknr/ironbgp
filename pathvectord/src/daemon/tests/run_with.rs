@@ -116,6 +116,7 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
             next_hop_table: None,
             fib_metric: 20,
             fib_journal: None,
+            fib_install: true,
             graceful_restart_time: 0,
             restarting: false,
             selection_deferral_time: 0,

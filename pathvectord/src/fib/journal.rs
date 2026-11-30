@@ -2,16 +2,25 @@
 //!
 //! `RTPROT_BGP` says a BGP speaker added a route, not which one. So that a
 //! restarted daemon can remove what it left behind, and nothing else, every
-//! route is written here before the kernel is asked for it (a
+//! change is written here, and synced, before the kernel is asked for it (a
 //! [`RouteLedger`]). At the next start exactly the recorded routes are removed
 //! (issue #61).
 //!
-//! The record only has to survive the process: the routes themselves do not
+//! The record only has to outlive the process: the routes themselves do not
 //! survive a reboot or their network namespace, and a record made in another
-//! boot or namespace is discarded. It is therefore written but never synced.
+//! boot or namespace is discarded. A tmpfs is enough.
 //!
-//! One line per change, `+` for a route now held and `-` for one given up; the
-//! file is rewritten when it has grown well past what it holds.
+//! One line per change: `+` a route about to be held, `~` one about to be
+//! removed, `-` one no longer held. The file is rewritten when it has grown
+//! well past what it holds.
+//!
+//! # When it cannot be written
+//!
+//! A failed write or sync, or the file being removed or replaced, fails the
+//! journal: [`record`](RouteLedger::record) refuses everything, so the kernel
+//! is not changed, until [`recover`](RouteLedger::recover) has written a whole
+//! new file. A route whose removal could not be noted stays recorded until
+//! then.
 
 use std::{
     collections::HashSet,
@@ -20,7 +29,7 @@ use std::{
     io::{self, Write as _},
     net::IpAddr,
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
 use pathvector_sys::{
@@ -28,7 +37,8 @@ use pathvector_sys::{
     fib::{ImmediateNextHop, InterfaceIndex},
 };
 
-const HEADER: &str = "pathvector-fib-journal 1";
+/// What every journal of this format begins with.
+const MAGIC: &str = "pathvector-fib-journal 1";
 
 /// Rewrite once the file has this many lines and four times what it holds.
 const COMPACT_AFTER: usize = 10_000;
@@ -54,22 +64,26 @@ struct State {
     file: File,
     lines: usize,
     held: usize,
-    /// Set once a write has failed, so it is reported once.
-    failed: bool,
+    /// Why nothing can be recorded.
+    failure: Option<String>,
+    /// Changes already synced by the latest batch, not to be written again.
+    adding: HashSet<OwnedRoute>,
+    removing: HashSet<OwnedRoute>,
+    /// Routes given up while that could not be noted.
+    given_up: HashSet<OwnedRoute>,
 }
 
 impl FibJournal {
-    /// Opens the journal at `path` for `scope` and returns it with the routes
-    /// a previous run recorded and did not give up.
+    /// Opens the journal at `path` for `scope`, proves it can be written, and
+    /// returns it with the routes a previous run recorded and did not give up.
+    ///
+    /// # Errors
+    ///
+    /// If it cannot be read or written, or `path` holds something else, which
+    /// is then left as it is.
     pub(crate) fn open(path: &Path, scope: &str) -> io::Result<(Self, Vec<OwnedRoute>)> {
-        let header = format!("{HEADER} {scope}");
-        let left_behind: Vec<OwnedRoute> = match fs::read_to_string(path) {
-            Ok(text) => replay(&text, &header),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => HashSet::new(),
-            Err(e) => return Err(e),
-        }
-        .into_iter()
-        .collect();
+        let header = format!("{MAGIC} {scope}");
+        let left_behind: Vec<OwnedRoute> = read(path, &header)?.into_iter().collect();
         let file = rewrite(path, &header, left_behind.iter())?;
         let journal = Self {
             path: path.to_owned(),
@@ -78,39 +92,70 @@ impl FibJournal {
                 file,
                 lines: left_behind.len(),
                 held: left_behind.len(),
-                failed: false,
+                failure: None,
+                adding: HashSet::new(),
+                removing: HashSet::new(),
+                given_up: HashSet::new(),
             }),
         };
         Ok((journal, left_behind))
     }
 
-    fn append(&self, sign: char, route: &OwnedRoute) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let line = format!("{sign} {}\n", encode(route));
-        let mut result = state.file.write_all(line.as_bytes());
-        state.lines += 1;
-        state.held = if sign == '+' {
-            state.held + 1
-        } else {
-            state.held.saturating_sub(1)
-        };
-        if result.is_ok() && state.lines > COMPACT_AFTER && state.lines / 4 > state.held {
-            result = self.compact(&mut state);
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Writes the lines for whatever of `adding` and `removing` the latest
+    /// batch has not, and syncs them.
+    fn commit(
+        &self,
+        state: &mut State,
+        adding: &[OwnedRoute],
+        removing: &[OwnedRoute],
+    ) -> io::Result<()> {
+        if let Some(why) = &state.failure {
+            return Err(io::Error::other(why.clone()));
         }
-        if let Err(e) = result
-            && !state.failed
-        {
-            state.failed = true;
-            tracing::error!(
-                path = %self.path.display(),
-                "cannot record installed routes: {e}; routes may be left behind at the next \
-                 start, where they block installation until removed by hand"
-            );
+        // Appending to a file that no longer has the name would record nothing.
+        if !same_file(&self.path, &state.file) {
+            let why = "the journal was removed or replaced".to_owned();
+            state.failure = Some(why.clone());
+            return Err(io::Error::other(why));
         }
+        let mut text = String::new();
+        let (mut lines, mut held) = (0, 0);
+        for route in adding.iter().filter(|r| !state.adding.contains(r)) {
+            // Writing to a String does not fail.
+            let _ = writeln!(text, "+ {}", encode(route));
+            lines += 1;
+            held += 1;
+        }
+        for route in removing.iter().filter(|r| !state.removing.contains(r)) {
+            let _ = writeln!(text, "~ {}", encode(route));
+            lines += 1;
+        }
+        if text.is_empty() {
+            return Ok(());
+        }
+        let result = state
+            .file
+            .write_all(text.as_bytes())
+            .and_then(|()| state.file.sync_data());
+        if let Err(e) = result {
+            state.failure = Some(e.to_string());
+            return Err(e);
+        }
+        state.lines += lines;
+        state.held += held;
+        Ok(())
     }
 
     fn compact(&self, state: &mut State) -> io::Result<()> {
-        let held = replay(&fs::read_to_string(&self.path)?, &self.header);
+        let held = read(&self.path, &self.header)?;
         state.file = rewrite(&self.path, &self.header, held.iter())?;
         state.lines = held.len();
         state.held = held.len();
@@ -119,17 +164,120 @@ impl FibJournal {
 }
 
 impl RouteLedger for FibJournal {
-    fn adding(&self, route: &OwnedRoute) {
-        self.append('+', route);
+    fn record(&self, adding: &[OwnedRoute], removing: &[OwnedRoute]) -> io::Result<()> {
+        let mut state = self.state();
+        self.commit(&mut state, adding, removing)
     }
 
+    fn prepare(&self, adding: &[OwnedRoute], removing: &[OwnedRoute]) -> io::Result<()> {
+        let mut state = self.state();
+        state.adding.clear();
+        state.removing.clear();
+        self.commit(&mut state, adding, removing)?;
+        state.adding.extend(adding);
+        state.removing.extend(removing);
+        if state.lines > COMPACT_AFTER
+            && state.lines / 4 > state.held
+            && let Err(e) = self.compact(&mut state)
+        {
+            state.failure = Some(e.to_string());
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Not synced: if it is lost the route stays recorded, and the next start
+    /// finds nothing to remove.
     fn removed(&self, route: &OwnedRoute) {
-        self.append('-', route);
+        let mut state = self.state();
+        state.adding.remove(route);
+        state.removing.remove(route);
+        let line = format!(
+            "- {}
+",
+            encode(route)
+        );
+        if state.failure.is_none() {
+            match state.file.write_all(line.as_bytes()) {
+                Ok(()) => {
+                    state.lines += 1;
+                    state.held = state.held.saturating_sub(1);
+                    return;
+                }
+                Err(e) => state.failure = Some(e.to_string()),
+            }
+        }
+        state.given_up.insert(*route);
+    }
+
+    fn failure(&self) -> Option<String> {
+        let mut state = self.state();
+        if state.failure.is_none() && !same_file(&self.path, &state.file) {
+            state.failure = Some("the journal was removed or replaced".to_owned());
+        }
+        state
+            .failure
+            .as_ref()
+            .map(|why| format!("{}: {why}", self.path.display()))
+    }
+
+    /// Writes a whole new journal of what is held, what the old one still
+    /// records, and nothing given up since it failed.
+    fn recover(&self, held: &[OwnedRoute]) -> io::Result<()> {
+        let mut state = self.state();
+        let mut records = match read(&self.path, &self.header) {
+            Ok(records) => records,
+            // A write cut short by the failure; what is held is known anyway.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData && is_ours(&self.path) => {
+                HashSet::new()
+            }
+            Err(e) => return Err(e),
+        };
+        records.retain(|route| !state.given_up.contains(route));
+        records.extend(held);
+        state.file = rewrite(&self.path, &self.header, records.iter())?;
+        state.lines = records.len();
+        state.held = records.len();
+        state.adding.clear();
+        state.removing.clear();
+        state.given_up.clear();
+        state.failure = None;
+        Ok(())
     }
 }
 
-/// Writes a new journal holding `routes`, atomically, and opens it for
-/// appending.
+/// Whether `path` still names `file`.
+fn same_file(path: &Path, file: &File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata(path), file.metadata()) {
+            (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        path.exists()
+    }
+}
+
+fn is_ours(path: &Path) -> bool {
+    fs::read(path).is_ok_and(|bytes| bytes.starts_with(MAGIC.as_bytes()))
+}
+
+/// The routes recorded at `path`; none if there is no file yet.
+fn read(path: &Path, header: &str) -> io::Result<HashSet<OwnedRoute>> {
+    match fs::read_to_string(path) {
+        Ok(text) => replay(&text, header),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(HashSet::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Writes a new journal holding `routes`, atomically and synced, and opens it
+/// for appending.
 fn rewrite<'a>(
     path: &Path,
     header: &str,
@@ -147,34 +295,61 @@ fn rewrite<'a>(
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(&temporary)?.write_all(text.as_bytes())?;
+    let mut file = options.open(&temporary)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
     fs::rename(&temporary, path)?;
+    // So that the new name is as durable as the contents.
+    if let Some(directory) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        File::open(directory)?.sync_all()?;
+    }
     OpenOptions::new().append(true).open(path)
 }
 
-/// The routes held at the end of `text`. A journal of another scope holds
-/// none; a line cut short or unreadable is skipped.
-fn replay(text: &str, header: &str) -> HashSet<OwnedRoute> {
-    let mut lines = text.split_inclusive('\n');
+/// The routes held at the end of `text`.
+///
+/// A last line without its newline was being written when the process stopped:
+/// the change it names was never made, so it is skipped. A journal of another
+/// scope holds nothing.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::InvalidData`] if `text` is not a journal, or a complete
+/// line cannot be read.
+fn replay(text: &str, header: &str) -> io::Result<HashSet<OwnedRoute>> {
+    let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
     let mut held = HashSet::new();
-    if lines.next().map(str::trim_end) != Some(header) {
-        return held;
+    if text.is_empty() {
+        return Ok(held);
     }
-    for line in lines {
+    let mut lines = text.split_inclusive('\n');
+    let first = lines.next().unwrap_or_default().trim_end();
+    if !first.starts_with(MAGIC) {
+        return Err(invalid("the file is not a route journal".to_owned()));
+    }
+    if first != header {
+        return Ok(held);
+    }
+    for (number, line) in lines.enumerate() {
         let Some(line) = line.strip_suffix('\n') else {
-            continue;
+            break;
         };
-        match line.split_once(' ') {
-            Some(("+", rest)) => held.extend(decode(rest)),
-            Some(("-", rest)) => {
-                if let Some(route) = decode(rest) {
-                    held.remove(&route);
-                }
+        let unreadable = || invalid(format!("line {} of the journal is damaged", number + 2));
+        let (sign, rest) = line.split_once(' ').ok_or_else(unreadable)?;
+        let route = decode(rest).ok_or_else(unreadable)?;
+        match sign {
+            "+" => {
+                held.insert(route);
             }
-            _ => {}
+            // About to be removed: still held until `-` says otherwise.
+            "~" => {}
+            "-" => {
+                held.remove(&route);
+            }
+            _ => return Err(unreadable()),
         }
     }
-    held
+    Ok(held)
 }
 
 fn encode(route: &OwnedRoute) -> String {
@@ -247,86 +422,185 @@ mod tests {
         })
     }
 
-    /// A temporary directory removed on drop.
-    struct Dir(PathBuf);
-
-    impl Dir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("pathvectord-journal-{name}-{}", std::process::id()));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-        fn journal(&self) -> PathBuf {
-            self.0.join("fib-journal")
-        }
-    }
-
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     fn sorted(mut routes: Vec<OwnedRoute>) -> Vec<OwnedRoute> {
         routes.sort_by_key(|r| (r.destination, r.metric));
         routes
     }
 
+    fn open(path: &Path) -> (FibJournal, Vec<OwnedRoute>) {
+        FibJournal::open(path, "boot ns").unwrap()
+    }
+
+    /// Makes every further write to the file fail, as a full or broken disk
+    /// would.
+    fn break_writes(journal: &FibJournal) {
+        let mut state = journal.state();
+        // The same file, so only the writing fails.
+        state.file = File::open(&journal.path).unwrap();
+    }
+
+    fn null(destination: &str) -> OwnedRoute {
+        route(destination, Forwarding::Blackhole)
+    }
+
     #[test]
     fn the_next_start_is_given_what_was_held_and_not_given_up() {
-        let dir = Dir::new("replay");
-        let (journal, left) = FibJournal::open(&dir.journal(), "boot ns").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let (journal, left) = open(&path);
         assert!(left.is_empty());
         let unicast = route("192.0.2.0", via("10.0.0.1", 3, true));
-        let null = route("198.51.100.0", Forwarding::Blackhole);
+        let blackhole = null("198.51.100.0");
         let withdrawn = route("203.0.113.0", via("fd00::1", 0, false));
-        journal.adding(&unicast);
-        journal.adding(&null);
-        journal.adding(&withdrawn);
+        journal
+            .record(&[unicast, blackhole, withdrawn], &[])
+            .unwrap();
+        journal.record(&[], &[withdrawn]).unwrap();
         journal.removed(&withdrawn);
         drop(journal);
 
-        let (_, left) = FibJournal::open(&dir.journal(), "boot ns").unwrap();
-        assert_eq!(sorted(left), [unicast, null]);
+        let (_, left) = open(&path);
+        assert_eq!(sorted(left), [unicast, blackhole]);
         // Nothing was given up since, so a further start is told again.
-        let (_, left) = FibJournal::open(&dir.journal(), "boot ns").unwrap();
-        assert_eq!(left.len(), 2);
+        assert_eq!(open(&path).1.len(), 2);
+    }
+
+    /// Crash points between the record and the kernel: after `+` the route may
+    /// be there; after `~` it may still be; either way it is reported.
+    #[test]
+    fn a_stop_after_any_line_still_names_what_the_kernel_may_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let a = null("192.0.2.0");
+
+        let (journal, _) = open(&path);
+        journal.record(&[a], &[]).unwrap();
+        drop(journal); // before the kernel was asked, or just after
+        assert_eq!(open(&path).1, [a]);
+
+        let (journal, _) = open(&path);
+        journal.record(&[], &[a]).unwrap();
+        drop(journal); // before the removal, or just after
+        assert_eq!(open(&path).1, [a]);
+
+        let (journal, _) = open(&path);
+        journal.removed(&a);
+        drop(journal);
+        assert!(open(&path).1.is_empty());
     }
 
     #[test]
-    fn a_journal_of_another_boot_or_namespace_is_discarded() {
-        let dir = Dir::new("scope");
-        let (journal, _) = FibJournal::open(&dir.journal(), "boot ns").unwrap();
-        journal.adding(&route("192.0.2.0", Forwarding::Blackhole));
+    fn a_batch_costs_no_further_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let (journal, _) = open(&path);
+        let (a, b) = (null("192.0.2.0"), null("198.51.100.0"));
+        journal.prepare(&[a, b], &[]).unwrap();
+        let after_batch = fs::read_to_string(&path).unwrap();
+        journal.record(&[a], &[]).unwrap();
+        journal.record(&[b], &[]).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), after_batch);
+        // Given up, so adding it again has to be written again.
+        journal.removed(&a);
+        journal.record(&[a], &[]).unwrap();
+        assert_eq!(open(&path).1.len(), 2);
+    }
+
+    #[test]
+    fn journal_of_another_boot_or_namespace_is_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let (journal, _) = open(&path);
+        journal.record(&[null("192.0.2.0")], &[]).unwrap();
         drop(journal);
-        let (_, left) = FibJournal::open(&dir.journal(), "other ns").unwrap();
+        let (_, left) = FibJournal::open(&path, "other ns").unwrap();
         assert!(left.is_empty());
     }
 
     #[test]
-    fn a_line_cut_short_by_a_dying_process_is_skipped() {
-        let header = format!("{HEADER} s");
-        let kept = route("192.0.2.0", Forwarding::Blackhole);
-        let text = format!("{header}\n+ {}\n+ 100 20 198.51.1", encode(&kept));
-        assert_eq!(replay(&text, &header), HashSet::from([kept]));
+    fn unwritable_storage_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        // No such directory, and a directory where the file should be.
+        for path in [dir.path().join("missing/journal"), dir.path().to_owned()] {
+            assert!(FibJournal::open(&path, "s").is_err(), "{}", path.display());
+        }
+    }
+
+    /// Pointing `fib_journal` at another file must not destroy it.
+    #[test]
+    fn another_file_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pathvectord.toml");
+        fs::write(&path, "[daemon]\n").unwrap();
+        let error = FibJournal::open(&path, "s").map(|_| ()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[daemon]\n");
+    }
+
+    #[test]
+    fn a_line_cut_short_is_skipped_but_a_damaged_one_is_refused() {
+        let header = format!("{MAGIC} s");
+        let kept = null("192.0.2.0");
+        let cut = format!("{header}\n+ {}\n+ 100 20 198.51.1", encode(&kept));
+        assert_eq!(replay(&cut, &header).unwrap(), HashSet::from([kept]));
+        let damaged = format!("{header}\n+ 100 20 198.51.1\n+ {}\n", encode(&kept));
+        assert_eq!(
+            replay(&damaged, &header).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn a_failed_write_refuses_everything_until_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let (journal, _) = open(&path);
+        let (a, b, c) = (null("192.0.2.0"), null("198.51.100.0"), null("203.0.113.0"));
+        journal.record(&[a, b], &[]).unwrap();
+        break_writes(&journal);
+
+        assert!(journal.record(&[c], &[]).is_err());
+        assert!(journal.prepare(&[], &[a]).is_err());
+        assert!(journal.failure().is_some());
+        // Removed from the kernel while the journal could not say so.
+        journal.removed(&a);
+
+        journal.recover(&[b]).unwrap();
+        assert_eq!(journal.failure(), None);
+        journal.record(&[c], &[]).unwrap();
+        assert_eq!(sorted(open(&path).1), [b, c]);
+    }
+
+    #[test]
+    fn a_journal_removed_underneath_fails_and_recovers_what_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let (journal, _) = open(&path);
+        let a = null("192.0.2.0");
+        journal.record(&[a], &[]).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        assert!(journal.record(&[null("198.51.100.0")], &[]).is_err());
+        assert!(journal.failure().unwrap().contains("removed or replaced"));
+        journal.recover(&[a]).unwrap();
+        assert_eq!(open(&path).1, [a]);
     }
 
     #[test]
     fn the_file_is_rewritten_once_it_has_outgrown_what_it_holds() {
-        let dir = Dir::new("compact");
-        let (journal, _) = FibJournal::open(&dir.journal(), "s").unwrap();
-        let held = route("192.0.2.0", Forwarding::Blackhole);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let (journal, _) = open(&path);
+        let held = null("192.0.2.0");
         let churned = route("198.51.100.0", via("10.0.0.1", 3, false));
-        journal.adding(&held);
-        for _ in 0..COMPACT_AFTER {
-            journal.adding(&churned);
+        journal.record(&[held], &[]).unwrap();
+        for _ in 0..COMPACT_AFTER / 2 {
+            journal.removed(&churned);
             journal.removed(&churned);
         }
-        let lines = fs::read_to_string(dir.journal()).unwrap().lines().count();
-        assert!(lines <= COMPACT_AFTER + 2, "{lines}");
-        drop(journal);
-        let (_, left) = FibJournal::open(&dir.journal(), "s").unwrap();
-        assert_eq!(left, [held]);
+        journal.prepare(&[held], &[]).unwrap();
+        let lines = fs::read_to_string(&path).unwrap().lines().count();
+        assert!(lines <= 3, "{lines}");
+        assert_eq!(open(&path).1, [held]);
     }
 }

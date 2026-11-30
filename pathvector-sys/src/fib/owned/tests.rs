@@ -3,9 +3,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    future::Future,
     io,
     net::IpAddr,
     sync::{Arc, Mutex},
+    task::{Context, Waker},
 };
 
 use proptest::prelude::*;
@@ -120,16 +122,39 @@ impl RouteOps for Kernel {
     }
 }
 
-/// What a ledger has been told it holds.
+/// A ledger over a set: what is on record as possibly held.
 #[derive(Default)]
-struct Record(Mutex<HashSet<OwnedRoute>>);
+struct Record {
+    held: Mutex<HashSet<OwnedRoute>>,
+    /// While set, nothing can be recorded.
+    broken: Mutex<bool>,
+}
 
 impl RouteLedger for Record {
-    fn adding(&self, route: &OwnedRoute) {
-        self.0.lock().unwrap().insert(*route);
+    fn record(&self, adding: &[OwnedRoute], _removing: &[OwnedRoute]) -> io::Result<()> {
+        if *self.broken.lock().unwrap() {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        self.held.lock().unwrap().extend(adding);
+        Ok(())
     }
     fn removed(&self, route: &OwnedRoute) {
-        self.0.lock().unwrap().remove(route);
+        // A broken ledger keeps naming it: more than is held, never less.
+        if !*self.broken.lock().unwrap() {
+            self.held.lock().unwrap().remove(route);
+        }
+    }
+    fn failure(&self) -> Option<String> {
+        self.broken.lock().unwrap().then(|| "full".to_owned())
+    }
+    fn recover(&self, held: &[OwnedRoute]) -> io::Result<()> {
+        self.record(held, &[])
+    }
+}
+
+impl Record {
+    fn is_empty(&self) -> bool {
+        self.held.lock().unwrap().is_empty()
     }
 }
 
@@ -185,7 +210,7 @@ async fn a_strangers_route_is_never_taken_over() {
     }
     writer.remove(&kernel, dst(1), 24).await.unwrap();
     assert_eq!(kernel.slot(dst(1)), theirs(via(9)));
-    assert!(record.0.lock().unwrap().is_empty());
+    assert!(record.is_empty());
 
     // It installs once the other route has gone.
     kernel.clear(dst(1));
@@ -200,7 +225,7 @@ async fn the_writers_route_changes_without_a_gap() {
     for to in [via(1), via(2), via(2), Forwarding::Blackhole, via(1)] {
         assert_eq!(set(&writer, &kernel, to).await, None);
         assert_eq!(kernel.slot(dst(1)), ours(to));
-        assert_eq!(record.0.lock().unwrap().len(), 1);
+        assert_eq!(record.held.lock().unwrap().len(), 1);
     }
     assert!(!*kernel.emptied.lock().unwrap(), "never without a route");
 }
@@ -222,7 +247,7 @@ async fn a_route_replaced_by_a_stranger_stays_theirs() {
         );
         writer.remove(&kernel, dst(1), 24).await.unwrap();
         assert_eq!(kernel.slot(dst(1)), theirs(via(9)), "{to:?}");
-        assert!(record.0.lock().unwrap().is_empty(), "{to:?}");
+        assert!(record.is_empty(), "{to:?}");
     }
 }
 
@@ -239,7 +264,155 @@ async fn a_refused_change_removes_the_superseded_route() {
         Some(io::ErrorKind::Other)
     );
     assert_eq!(kernel.slot(dst(1)), []);
-    assert!(record.0.lock().unwrap().is_empty());
+    assert!(record.is_empty());
+}
+
+/// Nothing is written that cannot be recorded: what was there stays, and the
+/// writer still holds it.
+#[tokio::test]
+async fn nothing_is_written_while_the_ledger_cannot_record() {
+    let kernel = Kernel::default();
+    let (writer, record) = writer();
+    assert_eq!(set(&writer, &kernel, via(1)).await, None);
+    *record.broken.lock().unwrap() = true;
+
+    // A change, a re-write of the same route, a withdrawal and a new route.
+    for to in [via(2), via(1), Forwarding::Blackhole] {
+        let error = writer.set(&kernel, dst(1), 24, to).await.unwrap_err();
+        assert!(is_unrecorded(&error), "{error}");
+    }
+    assert!(is_unrecorded(
+        &writer.remove(&kernel, dst(1), 24).await.unwrap_err()
+    ));
+    assert!(is_unrecorded(
+        &writer.set(&kernel, dst(2), 24, via(1)).await.unwrap_err()
+    ));
+    let left = writer.held_routes()[0];
+    assert!(is_unrecorded(
+        &writer.remove_left_behind(&kernel, &left).await.unwrap_err()
+    ));
+    assert_eq!(kernel.slot(dst(1)), ours(via(1)));
+    assert_eq!(kernel.slot(dst(2)), []);
+
+    *record.broken.lock().unwrap() = false;
+    writer.recover().unwrap();
+    assert_eq!(set(&writer, &kernel, via(2)).await, None);
+    assert_eq!(kernel.slot(dst(1)), ours(via(2)));
+    writer.remove(&kernel, dst(1), 24).await.unwrap();
+    assert_eq!(kernel.slot(dst(1)), []);
+}
+
+/// A batch is on record before any of it is written.
+#[tokio::test]
+async fn a_batch_is_recorded_before_it_is_written() {
+    let kernel = Kernel::default();
+    let (writer, record) = writer();
+    let change = |d, to| Change {
+        destination: dst(d),
+        prefix_len: 24,
+        to,
+    };
+    writer
+        .prepare(&[
+            change(1, Some(via(1))),
+            change(2, Some(Forwarding::Blackhole)),
+        ])
+        .unwrap();
+    assert_eq!(record.held.lock().unwrap().len(), 2);
+    assert_eq!(kernel.slot(dst(1)), []);
+
+    *record.broken.lock().unwrap() = true;
+    let error = writer.prepare(&[change(3, Some(via(1)))]).unwrap_err();
+    assert!(is_unrecorded(&error), "{error}");
+}
+
+/// A kernel that stops answering after `left` operations, as a process dying
+/// at that point would see it.
+struct Dying<'a> {
+    kernel: &'a Kernel,
+    left: Mutex<usize>,
+}
+
+impl Dying<'_> {
+    async fn alive(&self) {
+        let dead = {
+            let mut left = self.left.lock().unwrap();
+            let dead = *left == 0;
+            *left = left.saturating_sub(1);
+            dead
+        };
+        if dead {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl RouteOps for Dying<'_> {
+    async fn add(&self, route: &OwnedRoute) -> io::Result<()> {
+        self.alive().await;
+        self.kernel.add(route).await
+    }
+    async fn append(&self, route: &OwnedRoute) -> io::Result<()> {
+        self.alive().await;
+        self.kernel.append(route).await
+    }
+    async fn delete(&self, route: &OwnedRoute) -> io::Result<bool> {
+        self.alive().await;
+        self.kernel.delete(route).await
+    }
+}
+
+/// Wherever a process dies between recording a change and the kernel
+/// operations that make it, the next one removes everything of its own from the
+/// record and nothing else.
+#[tokio::test]
+async fn a_crash_between_any_two_operations_leaves_nothing_unrecorded() {
+    let steps = [
+        Some(via(1)),
+        Some(via(2)),
+        Some(Forwarding::Blackhole),
+        Some(via(1)),
+        None,
+        Some(via(2)),
+    ];
+    let mut operations = 0;
+    loop {
+        let kernel = Kernel::default();
+        let (writer, record) = writer();
+        kernel.put(dst(9), via(9));
+        let dying = Dying {
+            kernel: &kernel,
+            left: Mutex::new(operations),
+        };
+        let run = async {
+            for step in steps {
+                match step {
+                    Some(to) => drop(writer.set(&dying, dst(1), 24, to).await),
+                    None => writer.remove(&dying, dst(1), 24).await.unwrap(),
+                }
+            }
+        };
+        // Pending for ever once the kernel stops: dropping it is the crash.
+        let mut run = std::pin::pin!(run);
+        let finished = run
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready();
+
+        // The next process.
+        let left: Vec<OwnedRoute> = record.held.lock().unwrap().iter().copied().collect();
+        let next = Ownership::new(TABLE, METRIC);
+        for route in &left {
+            next.remove_left_behind(&kernel, route).await.unwrap();
+        }
+        assert_eq!(kernel.slot(dst(1)), [], "died after {operations}");
+        assert_eq!(kernel.slot(dst(9)), theirs(via(9)));
+        if finished {
+            break;
+        }
+        operations += 1;
+    }
+    assert!(operations >= 8, "every operation was a crash point");
 }
 
 /// The kernel dropped the route (a link went down): writing it again restores
@@ -265,6 +438,8 @@ enum Step {
     Take(u8),
     /// Someone else gives it up.
     Give(u8),
+    /// The ledger stops, or can again.
+    Ledger(bool),
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -274,6 +449,7 @@ fn step() -> impl Strategy<Value = Step> {
         (0u8..3).prop_map(Step::Remove),
         (0u8..3).prop_map(Step::Take),
         (0u8..3).prop_map(Step::Give),
+        any::<bool>().prop_map(Step::Ledger),
     ]
 }
 
@@ -293,15 +469,28 @@ proptest! {
             for step in steps {
                 match step {
                     Step::Set(d, g) => {
+                        let before = kernel.slot(dst(d));
                         let result = writer.set(&kernel, dst(d), 24, via(g)).await;
-                        prop_assert_eq!(result.is_err(), strangers.contains(&d));
+                        let broken = record.failure().is_some();
+                        prop_assert_eq!(result.is_err(), broken || strangers.contains(&d));
+                        if broken {
+                            prop_assert_eq!(kernel.slot(dst(d)), before);
+                        }
                     }
                     Step::Blackhole(d) => {
                         let result =
                             writer.set(&kernel, dst(d), 24, Forwarding::Blackhole).await;
-                        prop_assert_eq!(result.is_err(), strangers.contains(&d));
+                        let broken = record.failure().is_some();
+                        prop_assert_eq!(result.is_err(), broken || strangers.contains(&d));
                     }
-                    Step::Remove(d) => writer.remove(&kernel, dst(d), 24).await.unwrap(),
+                    Step::Remove(d) => {
+                        let before = kernel.slot(dst(d));
+                        if writer.remove(&kernel, dst(d), 24).await.is_err() {
+                            prop_assert!(record.failure().is_some());
+                            prop_assert_eq!(kernel.slot(dst(d)), before);
+                        }
+                    }
+                    Step::Ledger(broken) => *record.broken.lock().unwrap() = broken,
                     Step::Take(d) => {
                         kernel.clear(dst(d));
                         kernel.put(dst(d), via(9));
@@ -321,7 +510,7 @@ proptest! {
                         prop_assert!(slot.len() <= 1 && slot.iter().all(|e| !e.stranger));
                         // Whatever of ours is in the kernel is on record.
                         for entry in slot {
-                            let recorded = record.0.lock().unwrap().iter().any(|r| {
+                            let recorded = record.held.lock().unwrap().iter().any(|r| {
                                 r.destination == dst(d) && r.forwarding == entry.forwarding
                             });
                             prop_assert!(recorded);

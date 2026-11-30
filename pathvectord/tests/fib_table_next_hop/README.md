@@ -102,6 +102,9 @@ daemon. A failure exits 2.
   at its metric, and it is started again: those survive, its own routes are removed and
   reinstalled, the blocked prefixes stay advertised, and they install once the static
   routes are removed.
+- Then a read-only filesystem is mounted over the journal's directory: `/readyz` is 503
+  naming it, the kernel table does not change although the resolving routes move, and after
+  unmounting, what waited is applied. Finally an unusable journal stops startup.
 
 **`baseline.tsv`** records what the daemon is expected to do. A difference exits 1.
 Rows not covered by an invariant record behaviour and are not a statement that it is
