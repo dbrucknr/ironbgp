@@ -375,4 +375,42 @@ mod tests {
             "Loc-RIB unchanged"
         );
     }
+
+    /// A clone of the tables — what a management snapshot holds — shares
+    /// their routes. Later changes in the live tables (a replacement with new
+    /// attributes, as a policy re-evaluation installs, and GR stale marking)
+    /// must not show through in the clone.
+    #[test]
+    fn a_held_clone_is_unchanged_by_later_mutations() {
+        use crate::{LocRib, oracle::AlwaysReachable};
+        use pathvector_types::LocalPref;
+
+        let peer = PeerId::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        let mut adj = AdjRibIn::new(peer);
+        let mut loc = LocRib::new();
+        let shared = Arc::new(route("10.0.0.0/8"));
+        adj.insert(Arc::clone(&shared));
+        let _ = loc.insert(peer, shared, &AlwaysReachable);
+
+        let (held_adj, held_loc) = (adj.clone(), loc.clone());
+        let n = nlri("10.0.0.0/8");
+
+        let mut changed = loc.best(&n).unwrap().clone();
+        changed.local_pref = Some(LocalPref::new(300));
+        let _ = loc.insert(peer, changed, &AlwaysReachable);
+        adj.mark_all_stale();
+
+        assert_eq!(loc.best(&n).unwrap().local_pref, Some(LocalPref::new(300)));
+        assert_eq!(adj.get(&n).unwrap().staleness, Staleness::GrStale);
+        assert_eq!(
+            held_loc.best(&n).unwrap().local_pref,
+            None,
+            "held Loc-RIB unchanged"
+        );
+        assert_eq!(
+            held_adj.get(&n).unwrap().staleness,
+            Staleness::Fresh,
+            "held Adj-RIB-In unchanged"
+        );
+    }
 }
