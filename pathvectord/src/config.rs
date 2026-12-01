@@ -382,6 +382,27 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub selection_deferral_time: u16,
+    /// Hold every BGP session at startup until a controller says it has
+    /// replayed the routes it originates (the `CompleteReplay` RPC), or this
+    /// many seconds pass. While holding, no session is dialled or accepted.
+    ///
+    /// Set to `0` (the default) to start sessions at once.
+    ///
+    /// This does not preserve forwarding state, and does not change the
+    /// Graceful Restart capability. For peers to still hold the previous
+    /// routes when the sessions open, the time the daemon was down plus this
+    /// timeout must be well under `graceful_restart_time` (RFC 4724 §4.2).
+    /// See `PERSISTENCE.md`.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as              = 65001
+    /// bgp_id                = "10.0.0.1"
+    /// graceful_restart_time = 300
+    /// replay_timeout        = 60
+    /// ```
+    #[serde(default)]
+    pub replay_timeout: u16,
     /// RPKI Route Origin Validation via the RTR protocol (RFC 8210 / RFC 6810).
     ///
     /// When present, pathvectord connects to an external RPKI validator

@@ -69,6 +69,10 @@ pub struct Site {
     /// More lines for `[daemon]`.
     pub daemon_lines: String,
     pub graceful_restart_time: u16,
+    /// `0` lets the system choose one, which the test then cannot learn.
+    pub bgp_port: u16,
+    /// The daemon's `RUST_LOG`.
+    pub log_filter: &'static str,
 }
 
 impl Site {
@@ -78,6 +82,8 @@ impl Site {
             peers: peers.into(),
             daemon_lines: String::new(),
             graceful_restart_time: 120,
+            bgp_port: 0,
+            log_filter: "info",
         }
     }
 
@@ -112,8 +118,9 @@ impl Site {
     pub fn write_config(&self, grpc_port: u16) {
         let text = format!(
             "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\nlocal_ipv6 = \"2001:db8::1\"\n\
-             grpc_port = {grpc_port}\nbgp_port = 0\nfib_table = {}\n\
+             grpc_port = {grpc_port}\nbgp_port = {}\nfib_table = {}\n\
              graceful_restart_time = {}\n{}\n{}",
+            self.bgp_port,
             fib_table(),
             self.graceful_restart_time,
             self.daemon_lines,
@@ -124,7 +131,7 @@ impl Site {
 
     pub fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pathvectord"));
-        command.arg(self.config()).env("RUST_LOG", "info");
+        command.arg(self.config()).env("RUST_LOG", self.log_filter);
         command
     }
 
@@ -258,10 +265,16 @@ impl FakePeer {
         Self(TcpListener::bind("127.0.0.1:0").await.unwrap())
     }
 
+    /// A second peer, at the IPv6 loopback address.
+    pub async fn bind_v6() -> Self {
+        Self(TcpListener::bind("[::1]:0").await.unwrap())
+    }
+
     /// A `[[peers]]` table for this peer, with `extra` lines.
     pub fn table(&self, extra: &str) -> String {
         format!(
-            "[[peers]]\naddress = \"127.0.0.1\"\nport = {}\nremote_as = {PEER_AS}\n{extra}\n",
+            "[[peers]]\naddress = \"{}\"\nport = {}\nremote_as = {PEER_AS}\n{extra}\n",
+            self.0.local_addr().unwrap().ip(),
             self.0.local_addr().unwrap().port()
         )
     }
@@ -414,6 +427,18 @@ impl Session {
             }))
             .await
             .unwrap();
+    }
+
+    /// The Restart Flags of the daemon's Graceful Restart capability.
+    pub fn restart_flags(&self) -> u8 {
+        self.daemon_open
+            .capabilities
+            .iter()
+            .find_map(|c| match c {
+                Capability::GracefulRestart { restart_flags, .. } => Some(*restart_flags),
+                _ => None,
+            })
+            .expect("the daemon's OPEN has a Graceful Restart capability")
     }
 
     /// The F bit of each family the daemon's OPEN lists.

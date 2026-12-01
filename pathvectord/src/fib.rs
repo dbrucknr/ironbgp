@@ -296,9 +296,13 @@ impl NextHopOracle for DaemonOracle {
 ///   it would resolve itself (§9.1.2.1). Not for an attached subnet: the
 ///   immediate next hop is then `next_hop` on that interface, and no route is
 ///   followed to it.
-/// - The same prefix in the same table: with the same metric the kernel
-///   replaces the resolving route, attached or not, and the withdrawal that
-///   follows would leave neither. With a lower metric it is followed instead.
+/// - The same prefix in the same table with a lower metric: it would be
+///   followed instead. Not for an attached subnet, as above.
+/// - The same prefix, table and metric: excluded, attached or not. The first
+///   reason, that the write would replace the resolving route, no longer
+///   holds: the writer adds with exclusive creation, so the kernel would
+///   refuse it and keep that route. Existing behaviour whose acceptance is
+///   pending (`DECISIONS.md`, ADR-009).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // as DaemonOracle
 fn captures(
     slot: InstallSlot,
@@ -3556,8 +3560,9 @@ mod tests {
             "198.18.10.10"
         ));
 
-        // The same prefix. Equal metric replaces the resolving route; a lower
-        // one is preferred over it; a higher one stands behind it.
+        // The same prefix. Equal metric is excluded (the writer's exclusive
+        // creation would be refused there; see `captures`); a lower one is
+        // preferred over the resolving route; a higher one stands behind it.
         let same = |table, priority| {
             check(
                 via_gateway(24, table, priority),
@@ -3566,14 +3571,14 @@ mod tests {
                 "198.18.10.10",
             )
         };
-        assert!(same(254, 20), "replaces");
+        assert!(same(254, 20), "the same slot");
         assert!(same(254, 100), "preferred over it");
         assert!(!same(254, 10), "stands behind it");
-        // Another table: neither replaced nor preferred.
+        // Another table: neither the same slot nor preferred.
         assert!(!same(100, 20));
 
-        // NEXT_HOP is on an attached subnet: no route is followed to it, but
-        // replacing the subnet route would still lose it.
+        // NEXT_HOP is on an attached subnet: no route is followed to it. Only
+        // the subnet route's own slot is excluded, as above.
         assert!(!check(attached(0), "10.0.0.2", 32, "10.0.0.2"));
         assert!(!check(attached(0), "10.0.0.0", 24, "10.0.0.2"));
         assert!(!check(attached(256), "10.0.0.0", 24, "10.0.0.2"));

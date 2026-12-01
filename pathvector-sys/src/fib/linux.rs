@@ -1785,9 +1785,9 @@ mod tests {
 
     #[test]
     fn bgp_replacing_an_igp_route_removes_it_from_the_snapshot() {
-        // FibWriter installs with NLM_F_REPLACE. With the same prefix and
-        // priority as an IGP route, the kernel replaces the IGP alias; the
-        // only notification is RTM_NEWROUTE for the BGP route.
+        // A speaker installing with NLM_F_REPLACE (FibWriter never does): with
+        // the same prefix and priority as an IGP route, the kernel replaces the
+        // IGP alias; the only notification is RTM_NEWROUTE for the BGP route.
         let mut snap = FibSnapshot::new();
         apply_new(&mut snap, &igp_v4_msg("10.0.0.0", 8, 20, 254), CREATE, 254);
         apply_new(

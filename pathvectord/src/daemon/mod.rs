@@ -5,7 +5,7 @@
 //! | Layer | Modules |
 //! |---|---|
 //! | Domain rules (no I/O) | `peering`, `ingress`, `blackhole`, `closing`, `gr_rules`, `stale_timer` |
-//! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `policy_store`, `origination`, `gr`, `deferral` |
+//! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `policy_store`, `origination`, `gr`, `deferral`, `startup_gate`, `replay` |
 //! | Driving adapters | `event_loop` (sessions and timers), `command` (management port), `rpki_feed` |
 //! | Composition root | `bootstrap` |
 //!
@@ -85,11 +85,15 @@ mod peer_stats;
 mod peering;
 mod policy;
 mod policy_store;
+mod replay;
 mod rib_snapshot;
 mod route;
 mod rpki_feed;
 mod stale_timer;
+mod startup_gate;
 mod state;
+
+pub(crate) use startup_gate::ReplayOutcome;
 
 // Test modules. `tests` groups the topic suites and holds shared fixtures; the
 // rest are per-issue regression suites.
@@ -163,6 +167,9 @@ mod max_prefix_hard_reset_tests;
 // Issue #216: the RFC 8538 stale timer.
 #[cfg(test)]
 mod gr_stale_timer_tests;
+// Issue #237: sessions held until the controller has replayed.
+#[cfg(test)]
+mod replay_tests;
 // Issue #217: what a removed peer is told, by the RFC 8538 "N" bit.
 #[cfg(test)]
 mod remove_peer_hard_reset_tests;

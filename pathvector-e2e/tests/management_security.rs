@@ -14,7 +14,10 @@ use std::{
 use pathvector_client::{
     ClientTls, DaemonClient, PathvectorClient,
     test_pki::{Issued, TestCa},
-    types::{AddPeerParams, Origin, OriginateRouteParams, PolicyDirection, SessionState},
+    types::{
+        AddPeerParams, DaemonInstanceId, Origin, OriginateRouteParams, PolicyDirection,
+        ReplayOutcome, SessionState,
+    },
 };
 use pathvector_e2e::{
     ContainerGuard, DockerNetwork, GOBGPD_IMAGE, PATHVECTORD_GRPC_PORT, PATHVECTORD_IMAGE,
@@ -183,7 +186,12 @@ fn params(prefix: &str) -> OriginateRouteParams {
 /// Makes every mutating call as `client`, each of which must fail. There must
 /// be a stored export change for `peer`, so that `ClearStoredPolicy` has
 /// something to refuse.
-async fn every_mutation_fails(who: &str, client: &mut PathvectorClient, peer: Ipv4Addr) {
+async fn every_mutation_fails(
+    who: &str,
+    client: &mut PathvectorClient,
+    peer: Ipv4Addr,
+    instance: &DaemonInstanceId,
+) {
     let peer_ip = IpAddr::V4(peer);
     let peer = peer.to_string();
     let add = AddPeerParams {
@@ -241,6 +249,12 @@ async fn every_mutation_fails(who: &str, client: &mut PathvectorClient, peer: Ip
             DaemonClient::add_peer(client, add).await.is_err(),
         ),
         ("RemovePeer", client.remove_peer(peer_ip).await.is_err()),
+        // With this process's ID, which a caller let through would have
+        // accepted.
+        (
+            "CompleteReplay",
+            client.complete_replay(instance).await.is_err(),
+        ),
     ];
     for (method, failed) in outcomes {
         assert!(failed, "{who}: {method} succeeded");
@@ -270,6 +284,12 @@ async fn unauthorized_callers_cannot_change_routing() {
         .set_export_default(&h.peer.to_string(), true)
         .await
         .expect("operator stores a policy change");
+    let instance = operator
+        .originated_routes()
+        .await
+        .expect("read the instance ID")
+        .daemon_instance_id
+        .expect("the daemon names itself");
 
     // No certificate and no TLS.
     let mut plaintext = PathvectorClient::connect(format!("http://127.0.0.1:{}", h.port))
@@ -278,22 +298,22 @@ async fn unauthorized_callers_cannot_change_routing() {
         plaintext.list_peers().await.is_err(),
         "plaintext was served"
     );
-    every_mutation_fails("plaintext", &mut plaintext, h.peer).await;
+    every_mutation_fails("plaintext", &mut plaintext, h.peer, &instance).await;
 
     // The operator's name, signed by a CA the daemon does not trust.
     let forged = TestCa::new("another CA").client("operator.example");
     let mut wrong_ca = pki.client(h.port, &forged);
     assert!(wrong_ca.list_peers().await.is_err(), "wrong CA was served");
-    every_mutation_fails("wrong CA", &mut wrong_ca, h.peer).await;
+    every_mutation_fails("wrong CA", &mut wrong_ca, h.peer, &instance).await;
 
     // The right CA, a name that is not listed.
     let mut stranger = pki.client(h.port, &pki.ca.client("stranger.example"));
     assert!(stranger.list_peers().await.is_err(), "stranger was served");
-    every_mutation_fails("unlisted", &mut stranger, h.peer).await;
+    every_mutation_fails("unlisted", &mut stranger, h.peer, &instance).await;
 
     let mut viewer = pki.client(h.port, &pki.ca.client("viewer.example"));
     assert_eq!(viewer.list_peers().await.expect("viewer reads").len(), 1);
-    every_mutation_fails("read-only", &mut viewer, h.peer).await;
+    every_mutation_fails("read-only", &mut viewer, h.peer, &instance).await;
 
     // Nothing changed: the same peer, still established; the same originated
     // route; and GoBGP saw neither a withdrawal nor the refused prefix.
@@ -342,6 +362,13 @@ async fn unauthorized_callers_cannot_change_routing() {
         .clear_stored_policy(peer_ip, PolicyDirection::Export)
         .await
         .expect("operator clears the stored change");
+    assert_eq!(
+        operator
+            .complete_replay(&instance)
+            .await
+            .expect("operator completes the replay"),
+        ReplayOutcome::NotEnabled
+    );
 }
 
 /// Without `[daemon.management]` the API listens on loopback inside the

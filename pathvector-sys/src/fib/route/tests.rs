@@ -966,8 +966,8 @@ fn ipv4_replace_of_an_untracked_first_alias_keeps_the_tracked_one() {
 
 #[test]
 fn ipv4_untracked_replacement_of_a_tracked_alias_removes_it() {
-    // FibWriter installs with NLM_F_REPLACE: a BGP route with the same prefix
-    // and priority as an IGP route replaces it in the kernel.
+    // A speaker installing with NLM_F_REPLACE (FibWriter never does): a BGP
+    // route with the same prefix and priority as an IGP route replaces it.
     let stat = v4("10.0.0.0/8", 20, None);
     let bgp = bgp4("10.0.0.0/8", 20, Some("192.0.2.1"));
     let mut m = Mirror4::default();

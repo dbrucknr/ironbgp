@@ -164,6 +164,20 @@ service PeerService {
   ///   NOT_FOUND        — address is not a configured peer
   ///   FAILED_PRECONDITION — session is not currently established
   rpc SoftReset(SoftResetRequest) returns (SoftResetResponse);
+
+  /// Starts the BGP sessions that a daemon configured with `replay_timeout`
+  /// holds back at startup. A controller calls it once its whole set of
+  /// originated routes is in. Peer changes made before the call are applied
+  /// first.
+  ///
+  /// Safe to repeat, and safe to call on a daemon that holds nothing: the
+  /// outcome says which it was.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT    — daemon_instance_id is empty
+  ///   FAILED_PRECONDITION — daemon_instance_id is not this process's: the
+  ///                         daemon restarted since it was read
+  rpc CompleteReplay(CompleteReplayRequest) returns (CompleteReplayResponse);
 }
 
 message ListPeersRequest {}
@@ -282,6 +296,31 @@ message RemovePeerResponse {
   /// DURABLE, or EPHEMERAL for a peer the config file names: it returns at the
   /// next start.
   Persistence persistence = 1;
+}
+
+message CompleteReplayRequest {
+  /// The daemon_instance_id of the process that was replayed to, as
+  /// ListOriginatedRoutes returned it.
+  string daemon_instance_id = 1;
+}
+
+enum ReplayOutcome {
+  REPLAY_OUTCOME_UNSPECIFIED = 0;
+  /// This call started the held sessions.
+  REPLAY_OUTCOME_RELEASED = 1;
+  /// An earlier call had started them.
+  REPLAY_OUTCOME_ALREADY_RELEASED = 2;
+  /// The replay timeout had started them: a peer may have been sent its first
+  /// update before the replay was complete.
+  REPLAY_OUTCOME_TIMED_OUT = 3;
+  /// The daemon does not hold sessions (`replay_timeout = 0`).
+  REPLAY_OUTCOME_NOT_ENABLED = 4;
+}
+
+message CompleteReplayResponse {
+  ReplayOutcome outcome = 1;
+  /// Ephemeral: the next process holds its sessions again.
+  Persistence persistence = 2;
 }
 
 message SoftResetRequest {

@@ -232,6 +232,21 @@ impl std::fmt::Display for DaemonInstanceId {
     }
 }
 
+/// What a `CompleteReplay` did, on a daemon that holds its BGP sessions at
+/// startup (`replay_timeout`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayOutcome {
+    /// This call started the held sessions.
+    Released,
+    /// An earlier call had started them.
+    AlreadyReleased,
+    /// The replay timeout had started them: a peer may have been sent its
+    /// first update before the replay was complete.
+    TimedOut,
+    /// The daemon holds no sessions.
+    NotEnabled,
+}
+
 /// The locally originated routes, and which daemon process holds them.
 ///
 /// Originated routes are not saved across a daemon restart. A controller that

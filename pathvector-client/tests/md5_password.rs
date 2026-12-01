@@ -138,6 +138,13 @@ impl PeerService for CapturingPeer {
         Err(Status::unimplemented("not used"))
     }
 
+    async fn complete_replay(
+        &self,
+        _: Request<proto::CompleteReplayRequest>,
+    ) -> Result<Response<proto::CompleteReplayResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
     async fn soft_reset(
         &self,
         _: Request<proto::SoftResetRequest>,

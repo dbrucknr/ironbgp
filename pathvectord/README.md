@@ -111,6 +111,7 @@ remote_as = 65001
 | `health_port` | `u16` | — | TCP port for the HTTP `/livez` and `/readyz` endpoints. Omit to disable. The container image expects `9180`. A port that cannot be bound fails startup. See [Health and supervision](#health-and-supervision) |
 | `health_address` | IP address | `127.0.0.1` | Address the health endpoints bind. They are unauthenticated |
 | `graceful_restart_time` | `u16` | `0` | Seconds peers should hold our routes after an unclean session loss (RFC 4724 §3). `0` lists no address family, so peers withdraw our routes immediately. See [Graceful Restart](#graceful-restart-rfc-4724) |
+| `replay_timeout` | `u16` | `0` | Hold every BGP session at startup until a controller calls `CompleteReplay`, or this many seconds pass. `0` starts sessions at once. See [Holding sessions until a replay](PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed) |
 | `fib_table` | `u32` | `254` | Linux routing table BGP routes are installed into. See [Kernel routing tables](#kernel-routing-tables) |
 | `next_hop_table` | `u32` | `254` or `0`, as `fib_table` | Routing table `NEXT_HOP` is resolved against. **Required** when `fib_table` is neither `254` nor `0` |
 | `fib_metric` | `u32` | `20` | Metric of installed BGP routes |
@@ -380,7 +381,8 @@ curl -s http://127.0.0.1:9180/readyz
   point it exits with status 1.
 - `/readyz` answers 200 once startup is complete, while the event loop is making
   progress and every requirement is met. It does not wait for peers to be Established,
-  or for originated routes to have been replayed.
+  or for originated routes to have been replayed, also while `replay_timeout` holds
+  the sessions.
 - A daemon that is ready but impaired in something optional still answers 200, with
   `"status":"degraded"` and the reasons in the body.
 
@@ -445,6 +447,8 @@ INFO pathvectord: Prometheus metrics listening on http://0.0.0.0:9179/metrics
 | `pathvectord_bgp_fib_routes_blocked` | Gauge | `afi` | Of the uninstalled, routes another source's route stands in the way of. Retried until it has gone |
 | `pathvectord_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |
 | `pathvectord_bgp_import_policy_rejected_total` | Counter | `peer` | Routes rejected by import policy (`Decision::Reject`/`Next`); excludes RFC 7999 BLACKHOLE routes and transport-level drops |
+| `pathvectord_sessions_held` | Gauge | — | `1` while BGP sessions are held for a controller's replay (`replay_timeout`). No series when that is off |
+| `pathvectord_replay_timeouts_total` | Counter | — | Held sessions were started because no `CompleteReplay` came in time |
 | `pathvectord_sidecar_write_failures_total` | Counter | — | `AddPeer` / `RemovePeer` changes that are in effect but could not be saved, so a restart undoes them. See [PERSISTENCE.md](PERSISTENCE.md) |
 | `pathvectord_health_ready` | Gauge | — | `1` while `/readyz` would answer 200 |
 | `pathvectord_health_degraded` | Gauge | `reason` | `1` while that optional impairment holds |
@@ -683,8 +687,9 @@ grants. Use a CA dedicated to the management API: whoever can issue a
 certificate from it can issue any listed name.
 
 **Read and write.** Writes are `AddPeer`, `RemovePeer`, `SoftReset`,
-`SetImportDefault`, `SetExportDefault`, `ClearStoredPolicy`, `OriginateRoute`,
-`OriginateRoutes`, `WithdrawOriginatedRoute` and `WithdrawOriginatedRoutes`.
+`CompleteReplay`, `SetImportDefault`, `SetExportDefault`, `ClearStoredPolicy`,
+`OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute` and
+`WithdrawOriginatedRoutes`.
 Every other RPC, streams included, is a read. Reads are not harmless: they show peers and the
 routing table.
 
@@ -837,7 +842,7 @@ The management API used to listen on `0.0.0.0` with reflection on. Now:
 
 | Service | Methods |
 |---|---|
-| `pathvector.v1.PeerService` | `ListPeers`, `GetPeer`, `AddPeer`, `RemovePeer` |
+| `pathvector.v1.PeerService` | `ListPeers`, `GetPeer`, `AddPeer`, `RemovePeer`, `CompleteReplay` |
 | `pathvector.v1.RibService` | `GetBestRoute`, `ListRoutes`, `ListCandidates` |
 | `pathvector.v1.PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
 | `pathvector.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `ListOriginatedRoutes` |
@@ -1493,7 +1498,9 @@ Do **not** rely on graceful restart to carry your routes across a restart of pat
   follows RFC 4724 removes them at once, and learns them again as pathvectord advertises them.
 
 With `selection_deferral_time` set, that last gap lasts until pathvectord's deferred
-advertisement. For **BGP blackhole advertisement** (RFC 7999), expect upstream peers to stop
+advertisement. [`replay_timeout`](PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)
+(off by default) holds sessions until a controller has replayed its routes, which shortens the
+gap but preserves no forwarding state. For **BGP blackhole advertisement** (RFC 7999), expect upstream peers to stop
 discarding the attacked prefix from re-establishment until the blackhole is advertised again;
 routes originated over gRPC must also be re-added after a restart. See
 [PERSISTENCE.md](PERSISTENCE.md#graceful-restart-does-not-preserve-originated-routes) for what

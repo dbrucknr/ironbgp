@@ -448,8 +448,9 @@ pub struct Resolution {
     pub route: Option<ResolvingRoute>,
 }
 
-/// The table and metric of a resolving route. A route written with the same
-/// prefix, table and metric would replace it.
+/// The table and metric of a resolving route: a route with the same prefix,
+/// table and metric would want its slot, and one with a lower metric would be
+/// preferred to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvingRoute {
     /// Routing table.
