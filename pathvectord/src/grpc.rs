@@ -183,6 +183,23 @@ pub(crate) fn route_to_proto(
     }
 }
 
+/// A Loc-RIB best route, by reference, for `list_routes` to page through:
+/// only the routes a page returns are converted to proto. A full table is
+/// over a million routes, and converting all of them for every page made
+/// listing one quadratic.
+enum Best<'a> {
+    V4(
+        PeerId,
+        pathvector_types::Nlri<Ipv4Addr>,
+        &'a pathvector_rib::Route<Ipv4Addr>,
+    ),
+    V6(
+        PeerId,
+        pathvector_types::Nlri<Ipv6Addr>,
+        &'a pathvector_rib::Route<Ipv6Addr>,
+    ),
+}
+
 pub(crate) fn route_v6_to_proto(
     peer_id: PeerId,
     nlri: pathvector_types::Nlri<std::net::Ipv6Addr>,
@@ -803,22 +820,6 @@ impl RibService for RibServiceImpl {
         // Clone the Arc, release the lock, iterate without holding it.
         let snap = self.state.read().await.snapshot();
 
-        // Each best route keyed by its prefix as the API spells it
-        // (`Route::prefix`, `Nlri`'s `Display`). Only the routes returned are
-        // converted to proto: a full table is over a million routes, and
-        // converting all of them for every page made listing one quadratic.
-        enum Best<'a> {
-            V4(
-                PeerId,
-                pathvector_types::Nlri<Ipv4Addr>,
-                &'a pathvector_rib::Route<Ipv4Addr>,
-            ),
-            V6(
-                PeerId,
-                pathvector_types::Nlri<Ipv6Addr>,
-                &'a pathvector_rib::Route<Ipv6Addr>,
-            ),
-        }
         let to_proto = |b: &Best<'_>| match *b {
             Best::V4(peer, nlri, route) => route_to_proto(peer, nlri, route),
             Best::V6(peer, nlri, route) => route_v6_to_proto(peer, nlri, route),
