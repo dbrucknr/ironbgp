@@ -4,8 +4,12 @@ bgp_id   = "10.0.0.2"
 bgp_port  = 1180
 grpc_port = 50052
 
+# GoBGP, at its own loopback address: a peer is never sent its own address as the
+# next hop of an originated route (RFC 4271 §5.1.3), so the two ends of the
+# session must differ. GoBGP dials in; nothing listens here for our dials.
+# macOS first needs: sudo ifconfig lo0 alias 127.0.0.2 up
 [[peers]]
-address        = "127.0.0.1"
+address        = "127.0.0.2"
 port           = 1179
 remote_as      = 65001
 # RFC 8212: eBGP peers default to reject. Explicit accept for GoBGP interop testing.

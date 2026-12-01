@@ -260,9 +260,9 @@ fn tagged(prefix: &str, tag: u32) -> OriginateRouteParams {
 }
 
 /// A daemon exporting everything to one peer, with the peer established.
-async fn exporting_daemon() -> (Site, Daemon, FakePeer, Session) {
-    let peer = FakePeer::bind().await;
-    let site = Site::new(peer.table("export_default = \"accept\""));
+async fn exporting_daemon() -> (Site, Daemon, RoutePeer, Session) {
+    let peer = RoutePeer::bind().await;
+    let site = peer.site("export_default = \"accept\"");
     let daemon = site.start().await;
     let mut session = peer.accept().await;
     session.initial_update().await;

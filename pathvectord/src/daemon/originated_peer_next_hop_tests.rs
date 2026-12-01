@@ -311,3 +311,40 @@ async fn a_later_session_is_not_sent_its_own_address() {
     let messages = sent(&state, &mut receivers, IBGP6).await;
     assert_eq!(announced(&messages, PREFIX_V6), vec![IpAddr::V6(LOCAL_V6)]);
 }
+
+/// Both ends of the session on one address, as between two speakers on one
+/// host: toward an external peer our own end is then "an address of that peer"
+/// too, and the same holds for it. There is no exception for this case, so the
+/// route is not sent, whatever next hop was requested.
+#[tokio::test]
+async fn nothing_is_sent_when_our_end_of_the_session_is_the_peers_address() {
+    for peer in [EBGP, IBGP] {
+        let (state, mut receivers) = daemon(Some(LOCAL_V6), &[]);
+        {
+            let mut state = state.write().await;
+            let (_, peer_type, asn) = PEERS.into_iter().find(|(ip, ..)| *ip == peer).unwrap();
+            let caps = [Capability::MultiProtocol(AfiSafi::IPV4_UNICAST)];
+            let IpAddr::V4(bgp_id) = peer else {
+                unreachable!("an IPv4 peer")
+            };
+            state.on_established(peer, bgp_id, peer_type, asn, 90, &caps, Some(peer));
+            drain(&mut state, &mut receivers);
+        }
+        // An external peer is given our end whatever was asked for; an
+        // internal one is given what was asked for.
+        let next_hop = if peer == EBGP {
+            ELSEWHERE_V4.to_owned()
+        } else {
+            peer.to_string()
+        };
+
+        originate(&state, PREFIX_V4, &next_hop).await;
+
+        let messages = sent(&state, &mut receivers, peer).await;
+        assert_eq!(
+            announced(&messages, PREFIX_V4),
+            Vec::<IpAddr>::new(),
+            "{peer}"
+        );
+    }
+}

@@ -217,7 +217,8 @@ fn keep_peer_out_of_next_hop<A: IpAddress>(
             peer = %peer,
             prefix = %route.nlri,
             "not advertising route: its NEXT_HOP is the peer's own address (RFC 4271 \
-             section 5.1.3) and there is no local address to use instead"
+             section 5.1.3) and there is no local address, other than the peer's, to use \
+             instead"
         );
         return false;
     };
