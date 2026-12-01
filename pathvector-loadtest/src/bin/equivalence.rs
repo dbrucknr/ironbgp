@@ -107,6 +107,10 @@ struct Args {
     #[arg(long, default_value_t = 300)]
     timeout_secs: u64,
 
+    /// `RUST_LOG` filter for the daemons
+    #[arg(long, default_value = "warn")]
+    daemon_log: String,
+
     /// Directory for configs, logs and the state written after each phase
     #[arg(long, default_value = "target/equivalence")]
     work_dir: PathBuf,
@@ -198,7 +202,7 @@ async fn replay(args: &Args, bin: &Path, dir: &Path, views: &[Vec<RibEntry>]) ->
     let topo = Topology::new(prefix, args.loaders, 90);
     preflight(&topo.all_addrs())?;
     let _ = std::fs::remove_dir_all(dir);
-    let daemon = Daemon::spawn(bin, &topo, dir, "warn").map_err(|e| e.to_string())?;
+    let daemon = Daemon::spawn(bin, &topo, dir, &args.daemon_log).map_err(|e| e.to_string())?;
     wait_ready(&topo, Duration::from_secs(30)).await?;
     let timeout = Duration::from_secs(args.timeout_secs);
     let mut client = PathvectorClient::connect(grpc_url(&topo)).map_err(|e| e.to_string())?;
