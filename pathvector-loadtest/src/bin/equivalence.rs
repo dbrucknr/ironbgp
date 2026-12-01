@@ -22,8 +22,15 @@
 //! attributes the API reports) and every peer's received / accepted /
 //! advertised counters. With `--observer`, a further peer with an accepting
 //! export policy records every UPDATE it is sent; after the last phase and
-//! the MRAI interval its byte-exact view is compared too, and must hold
-//! exactly the Loc-RIB's prefixes.
+//! the MRAI interval its view is compared too, and must hold exactly the
+//! Loc-RIB prefixes not suppressed by an RFC 1997 community (`NO_EXPORT`,
+//! `NO_ADVERTISE`, `NO_EXPORT_SUBCONFED`).
+//!
+//! Scope: the observer comparison is of each prefix's *final* attribute
+//! bytes, not of the UPDATE sequence or of what the peer held between
+//! phases; the Loc-RIB comparison covers the attributes the management API
+//! reports (it does not carry `ORIGINATOR_ID`, `CLUSTER_LIST`, OTC or unknown
+//! attributes).
 //!
 //! Determinism: the daemon prefers the older of two otherwise-tied eBGP
 //! routes (`best_path` step 9, one-second resolution) before the BGP
@@ -56,7 +63,7 @@ use pathvector_client::{
 use pathvector_loadtest::{
     config::{Topology, preflight},
     daemon::{Daemon, grpc_url, wait_ready},
-    observed::ObservedRib,
+    observed::{ExportCheck, ObservedRib, exportable_to_external},
     peer::PeerHandle,
 };
 use pathvector_mrt::{
@@ -89,7 +96,11 @@ struct Args {
     #[arg(long, default_value_t = 4)]
     loaders: u8,
 
-    /// Use only the first N prefixes of the dump; 0 = all
+    /// Skip the dump's first N prefixes (with --limit, picks a window)
+    #[arg(long, default_value_t = 0)]
+    skip: usize,
+
+    /// Use only N prefixes of the dump (after --skip); 0 = all
     #[arg(long, default_value_t = 0)]
     limit: usize,
 
@@ -151,6 +162,7 @@ async fn run(args: Args) -> Res<bool> {
     let views_wanted = usize::from(args.loaders) + 1;
     println!("Parsing {} …", args.mrt.display());
     let mut table = read_mrt_views(&args.mrt, views_wanted).map_err(|e| e.to_string())?;
+    table.drain(..args.skip.min(table.len()));
     if args.limit > 0 {
         table.truncate(args.limit);
     }
@@ -301,7 +313,7 @@ async fn replay(args: &Args, bin: &Path, dir: &Path, views: &[Vec<RibEntry>]) ->
         "  5: loader2 replaced its routes ({} from view {k})",
         views[k].len()
     );
-    let loc_rib = snapshot(&mut client, &topo, dir, PHASES[4]).await?;
+    let exportable = snapshot(&mut client, &topo, dir, PHASES[4]).await?;
 
     // ── observer: what it was sent, once MRAI has released everything ─────
     let mut consistent = true;
@@ -321,22 +333,26 @@ async fn replay(args: &Args, bin: &Path, dir: &Path, views: &[Vec<RibEntry>]) ->
         }
         std::fs::write(dir.join(OBSERVER), rib.lines().join("\n") + "\n")
             .map_err(|e| e.to_string())?;
-        // The observer is the source of no route, so it must be sent every
-        // Loc-RIB prefix, and nothing else.
+        // The observer is an external peer that is the source of no route:
+        // it must hold every Loc-RIB route not suppressed by an RFC 1997
+        // community, and nothing else.
         let held: BTreeSet<String> = rib.prefixes().collect();
-        if held == loc_rib {
+        let check = ExportCheck::compare(&exportable, &held);
+        if check.is_ok() {
             println!(
-                "  observer holds exactly the Loc-RIB's {} prefixes",
+                "  observer holds exactly the {} exportable Loc-RIB prefixes",
                 held.len()
             );
         } else {
             consistent = false;
             println!(
-                "  INCONSISTENT: observer holds {} prefixes, the Loc-RIB {}; {} only sent, {} only in the Loc-RIB",
+                "  INCONSISTENT: observer holds {}, expected {}; {} missing, {} unexpected (first: {:?} / {:?})",
                 held.len(),
-                loc_rib.len(),
-                held.difference(&loc_rib).count(),
-                loc_rib.difference(&held).count()
+                exportable.len(),
+                check.missing.len(),
+                check.unexpected.len(),
+                check.missing.first(),
+                check.unexpected.first(),
             );
         }
     }
@@ -450,7 +466,8 @@ async fn wait_session(
 }
 
 /// Writes the Loc-RIB and peer counters to `dir/phase`, returning the
-/// Loc-RIB's prefixes.
+/// prefixes an external peer with an accepting export policy should hold
+/// (the Loc-RIB minus RFC 1997-suppressed routes).
 async fn snapshot(
     client: &mut PathvectorClient,
     topo: &Topology,
@@ -477,7 +494,11 @@ async fn snapshot(
         }
     }
     drop(stream);
-    let prefixes: BTreeSet<String> = routes.iter().map(|r| r.prefix.clone()).collect();
+    let exportable = exportable_to_external(
+        routes
+            .iter()
+            .map(|r| (r.prefix.as_str(), r.communities.as_slice())),
+    );
     let mut lines: Vec<String> = routes.iter().map(|r| format!("route {r:?}")).collect();
     lines.sort();
     for addr in topo.all_addrs() {
@@ -491,7 +512,7 @@ async fn snapshot(
         ));
     }
     std::fs::write(dir.join(phase), lines.join("\n") + "\n").map_err(|e| e.to_string())?;
-    Ok(prefixes)
+    Ok(exportable)
 }
 
 /// Compares one phase's snapshot from the two runs, printing a summary and

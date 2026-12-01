@@ -6,7 +6,11 @@
 //! advertised byte-identical routes. IPv4 unicast only, as carried in the
 //! UPDATE's own Withdrawn Routes and NLRI fields (RFC 4271 §4.3).
 
-use std::{collections::BTreeMap, fmt::Write as _, net::Ipv4Addr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+    net::Ipv4Addr,
+};
 
 /// `(prefix, length) → path attributes` as last announced.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -71,6 +75,54 @@ impl ObservedRib {
     /// The prefixes held, as `addr/len` strings.
     pub fn prefixes(&self) -> impl Iterator<Item = String> + '_ {
         self.routes.keys().map(|(a, l)| format!("{a}/{l}"))
+    }
+}
+
+/// RFC 1997 well-known communities that forbid advertising a route to an
+/// external peer: `NO_EXPORT` ("MUST NOT be advertised outside a BGP
+/// confederation boundary"), `NO_ADVERTISE` ("MUST NOT be advertised to other
+/// BGP peers") and `NO_EXPORT_SUBCONFED` ("MUST NOT be advertised to external
+/// BGP peers").
+pub const SUPPRESS_TO_EXTERNAL: [u32; 3] = [0xFFFF_FF01, 0xFFFF_FF02, 0xFFFF_FF03];
+
+/// Of the Loc-RIB's best routes, given as `(prefix, communities)`, the
+/// prefixes an external peer with an accepting export policy, which is the
+/// source of none of them, should hold: every one not carrying an
+/// [`SUPPRESS_TO_EXTERNAL`] community. Other export rules (RFC 9234 roles,
+/// routes too long for one UPDATE) are not modelled; the observer has no
+/// role, and a route that cannot be sent shows up as missing.
+#[must_use]
+pub fn exportable_to_external<'a>(
+    loc_rib: impl IntoIterator<Item = (&'a str, &'a [u32])>,
+) -> BTreeSet<String> {
+    loc_rib
+        .into_iter()
+        .filter(|(_, communities)| !communities.iter().any(|c| SUPPRESS_TO_EXTERNAL.contains(c)))
+        .map(|(prefix, _)| prefix.to_string())
+        .collect()
+}
+
+/// How what a peer holds differs from what it should.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ExportCheck {
+    /// Expected but not held.
+    pub missing: Vec<String>,
+    /// Held but not expected, e.g. a suppressed route that leaked.
+    pub unexpected: Vec<String>,
+}
+
+impl ExportCheck {
+    #[must_use]
+    pub fn compare(expected: &BTreeSet<String>, held: &BTreeSet<String>) -> Self {
+        Self {
+            missing: expected.difference(held).cloned().collect(),
+            unexpected: held.difference(expected).cloned().collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.missing.is_empty() && self.unexpected.is_empty()
     }
 }
 
@@ -157,5 +209,51 @@ mod tests {
             rib.apply(&update(&[], ATTRS_A, &[24, 10])).is_err(),
             "truncated NLRI"
         );
+    }
+
+    const NO_EXPORT: u32 = 0xFFFF_FF01;
+
+    fn loc_rib() -> Vec<(&'static str, Vec<u32>)> {
+        vec![
+            ("10.0.0.0/8", vec![0xFDE9_0001]),
+            ("192.0.2.0/24", vec![0xFDE9_0001, NO_EXPORT]),
+        ]
+    }
+
+    fn expected() -> BTreeSet<String> {
+        let rib = loc_rib();
+        exportable_to_external(rib.iter().map(|(p, c)| (*p, c.as_slice())))
+    }
+
+    fn held(prefixes: &[&str]) -> BTreeSet<String> {
+        prefixes.iter().map(|p| (*p).to_string()).collect()
+    }
+
+    /// RFC 1997: both routes are in the Loc-RIB, only the one without
+    /// `NO_EXPORT` belongs at an external peer.
+    #[test]
+    fn no_export_route_is_not_expected_at_an_external_peer() {
+        assert_eq!(expected(), held(&["10.0.0.0/8"]));
+        for c in SUPPRESS_TO_EXTERNAL {
+            let rib = [("192.0.2.0/24", vec![c])];
+            assert!(exportable_to_external(rib.iter().map(|(p, c)| (*p, c.as_slice()))).is_empty());
+        }
+        assert!(ExportCheck::compare(&expected(), &held(&["10.0.0.0/8"])).is_ok());
+    }
+
+    /// Negative control: the suppressed route leaking to the peer is caught.
+    #[test]
+    fn a_leaked_suppressed_route_is_reported() {
+        let check = ExportCheck::compare(&expected(), &held(&["10.0.0.0/8", "192.0.2.0/24"]));
+        assert_eq!(check.unexpected, vec!["192.0.2.0/24".to_string()]);
+        assert!(check.missing.is_empty());
+        assert!(!check.is_ok());
+    }
+
+    #[test]
+    fn a_missing_route_is_reported() {
+        let check = ExportCheck::compare(&expected(), &held(&[]));
+        assert_eq!(check.missing, vec!["10.0.0.0/8".to_string()]);
+        assert!(!check.is_ok());
     }
 }
