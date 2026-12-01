@@ -141,7 +141,7 @@ pub fn select_best_with_oracle<'a, A: IpAddress, S: std::hash::BuildHasher>(
 /// [`select_best_with_oracle`] over borrowed `(peer, route)` pairs, so a
 /// caller holding its candidates elsewhere need not copy them into a map.
 /// Each peer must appear at most once. The result does not depend on the
-/// order of `candidates`: [`prefer`] is a total order.
+/// order of `candidates`: the preference order is total.
 #[must_use]
 pub fn select_best_among<'a, A: IpAddress>(
     candidates: impl IntoIterator<Item = (&'a PeerId, &'a Route<A>)>,
@@ -158,9 +158,22 @@ pub fn select_best_among<'a, A: IpAddress>(
         })
         .collect();
 
-    if reachable.is_empty() {
-        return None;
+    match reachable.as_slice() {
+        [] => return None,
+        [(peer, route)] => return Some((**peer, *route)),
+        _ => {}
     }
+
+    // Step 8's IGP metric, looked up once per candidate: comparing through
+    // `prefer` would ask the oracle twice per comparison.
+    let reachable: Vec<Candidate<'_, A>> = reachable
+        .into_iter()
+        .map(|(peer, route)| Candidate {
+            peer,
+            route,
+            igp_metric: route.next_hop.as_ref().and_then(|nh| oracle.igp_metric(nh)),
+        })
+        .collect();
 
     // RFC 4271 §9.1.2.2 step 6: MED is only comparable within routes from the
     // same neighboring AS. A naive pairwise max_by comparator that conditionally
@@ -172,27 +185,34 @@ pub fn select_best_among<'a, A: IpAddress>(
     //      routes in a group share the same neighboring_as().
     //   3. Compare group winners — prefer() skips MED because winners come from
     //      different ASes, guaranteeing a total order for the final comparison.
-    let mut groups: HashMap<Option<Asn>, Vec<(&PeerId, &Route<A>)>> = HashMap::new();
-    for (peer, route) in &reachable {
+    let mut groups: HashMap<Option<Asn>, Vec<Candidate<'_, A>>> = HashMap::new();
+    for c in reachable {
         groups
-            .entry(route.as_path.neighboring_as())
+            .entry(c.route.as_path.neighboring_as())
             .or_default()
-            .push((peer, route));
+            .push(c);
     }
 
     let group_winners: Vec<_> = groups
         .into_values()
-        .filter_map(|group| {
-            group
-                .into_iter()
-                .max_by(|(pa, ra), (pb, rb)| prefer(pa, ra, pb, rb, oracle))
-        })
+        .filter_map(|group| group.into_iter().max_by(prefer_candidates))
         .collect();
 
     group_winners
         .into_iter()
-        .max_by(|(pa, ra), (pb, rb)| prefer(pa, ra, pb, rb, oracle))
-        .map(|(peer, route)| (*peer, route))
+        .max_by(prefer_candidates)
+        .map(|c| (*c.peer, c.route))
+}
+
+/// A reachable candidate with its step-8 IGP metric already looked up.
+struct Candidate<'a, A: IpAddress> {
+    peer: &'a PeerId,
+    route: &'a Route<A>,
+    igp_metric: Option<u32>,
+}
+
+fn prefer_candidates<A: IpAddress>(a: &Candidate<'_, A>, b: &Candidate<'_, A>) -> Ordering {
+    prefer_metrics(a.peer, a.route, a.igp_metric, b.peer, b.route, b.igp_metric)
 }
 
 /// Best-path preference rank for RFC 4271 §9.1 steps 3/7, extended by RFC
@@ -212,6 +232,19 @@ fn peer_type_rank(pt: PeerType) -> u8 {
     }
 }
 
+/// [`prefer_metrics`], looking each route's IGP metric up in `oracle`.
+#[cfg(test)]
+fn prefer<A: IpAddress>(
+    peer_a: &PeerId,
+    a: &Route<A>,
+    peer_b: &PeerId,
+    b: &Route<A>,
+    oracle: &dyn NextHopOracle,
+) -> Ordering {
+    let metric = |r: &Route<A>| r.next_hop.as_ref().and_then(|nh| oracle.igp_metric(nh));
+    prefer_metrics(peer_a, a, metric(a), peer_b, b, metric(b))
+}
+
 /// Compares two (peer, route) pairs and returns the ordering from the
 /// perspective of route preference — `Ordering::Greater` means the first
 /// pair is preferred.
@@ -224,12 +257,16 @@ fn peer_type_rank(pt: PeerType) -> u8 {
 /// during forwarding"). The least-preferred rule of RFC 9494 §4.4 belongs to
 /// Long-Lived GR, which is not implemented; see
 /// [`Staleness`](crate::Staleness).
-fn prefer<A: IpAddress>(
+///
+/// Each route's step-8 IGP metric is supplied by the caller, which looks it
+/// up once per candidate (see [`select_best_among`]).
+fn prefer_metrics<A: IpAddress>(
     peer_a: &PeerId,
     a: &Route<A>,
+    metric_a: Option<u32>,
     peer_b: &PeerId,
     b: &Route<A>,
-    oracle: &dyn NextHopOracle,
+    metric_b: Option<u32>,
 ) -> Ordering {
     // Step 2: Highest LOCAL_PREF (missing treated as the conventional default of 100).
     let lp = a
@@ -282,8 +319,6 @@ fn prefer<A: IpAddress>(
     // Step 8: Lowest IGP metric to NEXT_HOP (RFC 4271 §9.1.2.2 step 8).
     // Skipped when the oracle returns None for either route (AlwaysReachable,
     // or no FIB entry for the next-hop).
-    let metric_a = a.next_hop.as_ref().and_then(|nh| oracle.igp_metric(nh));
-    let metric_b = b.next_hop.as_ref().and_then(|nh| oracle.igp_metric(nh));
     if let (Some(ma), Some(mb)) = (metric_a, metric_b) {
         let metric = mb.cmp(&ma); // reverse: lower metric → Greater → preferred
         if metric != Ordering::Equal {
