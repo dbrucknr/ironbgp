@@ -98,15 +98,6 @@ follow-ups from that work:
   release adds this).
 - **GR window active/expired events** — not yet emitted as metrics.
 - **NOTIFICATION send/receive events with subcode** — not yet emitted as metrics.
-- **Post-install task supervision.** `metrics_exporter_prometheus::install()` spawns
-  the HTTP listener as a detached Tokio task; we hold no `JoinHandle` to it (the
-  crate's `install()` API doesn't expose one). A bind failure at startup is caught
-  and logged (see 2026-07-01 CHANGELOG entry), but if the listener task panics or
-  errors *after* startup, it fails silently — no log, no restart, metrics just stop.
-  The rest of the daemon is unaffected (Tokio isolates per-task panics; BGP sessions
-  and gRPC run in separate tasks). Fix: switch from `PrometheusBuilder::install()` to
-  `.build()`, which returns the exporter future directly — spawn it ourselves and log
-  if the `JoinHandle` ever resolves.
 - **BMP (RFC 7854)** — complementary to, not a replacement for, Prometheus metrics:
   BMP streams every raw UPDATE/RIB-in/RIB-out event to a monitoring station for
   route-level introspection and incident forensics, while Prometheus exposes
@@ -2280,7 +2271,7 @@ Best-path selection currently picks exactly one winner. BGP ECMP
 (equal-cost multi-path) allows multiple routes to be installed simultaneously
 when their path cost is equal up to and including step 8. Requires a
 `MultiPath` variant in the best-route representation and configuration to
-enable (`maximum-paths` knob).
+enable (`maximum-paths` knob). Tracked in [#247](https://github.com/dbrucknr/pathvector/issues/247).
 
 ### Route reflector — known sub-optimalities
 
@@ -2305,17 +2296,40 @@ used in MPLS/VPN and some overlay topologies). Requires a second snapshot layer 
 recursive lookup pass in `KernelOracle::is_reachable` that consults the BGP Loc-RIB,
 plus loop-detection to prevent infinite recursion. Explicitly not implemented; the
 current design excludes BGP routes from `FibSnapshot` for correctness (no feedback loop,
-semantic separation of IGP and BGP RIBs).
+semantic separation of IGP and BGP RIBs). Recursion through other routes is done: the
+immediate next hop comes from the resolving route (#299).
 
-**Negative routes: what the snapshot still cannot see** (follow-ups to #57):
+**Immediate next hop: what is not resolved** (follow-ups to #299):
+
+- *Nexthop objects.* A `NEXT_HOP` behind a route that uses `RTA_NH_ID` is given to the
+  kernel as it is and refused ([#186](https://github.com/dbrucknr/pathvector/issues/186)). In compat mode the dump also carries the gateway and
+  interface; decoding them without making them part of the route's identity would fix it.
+- *Multipath.* Only the first leg of the resolving route is used ([#247](https://github.com/dbrucknr/pathvector/issues/247)).
+- *Link-local `NEXT_HOP`.* No interface is named for it; the session's interface would be
+  ([#62](https://github.com/dbrucknr/pathvector/issues/62)).
+- *Own address as immediate next hop* (RFC 4271 §5.1.3 "SHALL NOT"). See `RFC_AUDIT.md`
+  and [#318](https://github.com/dbrucknr/pathvector/issues/318).
+- *A frozen kernel table.* While the route journal cannot be written, withdrawals are not
+  applied either, as required of an unrecorded change. A mode that still withdraws (safe for
+  forwarding, at the cost of a stale record) is not offered.
+- *Journal memory and sync.* One sync per batch; on a disk-backed journal a lone route
+  change costs one sync (about 0.5 ms measured on a Docker volume).
+- *Blocked routes* are retried on a timer (1 s doubling to 30 s) rather than on the other
+  route's removal being notified. One whose blocker discards traffic is still advertised ([#317](https://github.com/dbrucknr/pathvector/issues/317)).
+- *Originated routes.* An IPv4 originated route is not installed when originated, but is
+  when a routing change makes it best, now including one with a next hop behind a gateway
+  ([#280](https://github.com/dbrucknr/pathvector/issues/280)).
+
+**Negative routes: what the snapshot still cannot see** (follow-ups to #57, tracked in
+[#186](https://github.com/dbrucknr/pathvector/issues/186)):
 
 - *Policy routing.* A `throw` route, or any route in a table other than the mirrored
-  one, is resolved against the mirrored table alone: thrown traffic is reported
+  one (`next_hop_table`), is resolved against the mirrored table alone: thrown traffic is reported
   unreachable even if a later `ip rule` table would carry it. Modelling the rule chain
   (`fib_rules_lookup`) would need a rule dump and per-table snapshots.
 - *Nexthop objects.* A route through `RTA_NH_ID` is classified by the type the kernel
   reports; changing the object (for example to a blackhole nexthop) sends no route
-  notification. Needs an `RTM_NEWNEXTHOP` subscription.
+  notification. Needs an `RTM_NEWNEXTHOP` subscription ([#186](https://github.com/dbrucknr/pathvector/issues/186)).
 - *IPv6 unicast via `lo`.* `fib6_is_reject` turns it into a reject route but it is still
   reported as unicast.
 - *BGP-installed blackholes.* RFC 7999 null routes installed by `FibWriter` are excluded
@@ -2331,12 +2345,12 @@ semantic separation of IGP and BGP RIBs).
 - *No periodic verification.* A divergence that is never signalled lasts until the next
   detected loss. An optional low-rate verification dump that compares and, on mismatch,
   degrades and resyncs would bound it.
-- *Metrics.* `FibStatus` (health, losses, resyncs) is logged by `pathvectord` but not
-  exported to Prometheus.
-- *Readiness gate.* `pathvectord` does not wait for the first `Ready` before starting
+- *Metrics.* A degraded snapshot shows as the `kernel_fib_tracking_unavailable` health
+  reason, but `FibStatus`'s loss and resync counts are only logged.
+- *Session gate.* `pathvectord` does not wait for the first `Ready` before starting
   sessions; it relies on the change notification to re-evaluate next hops when the
-  first dump lands.
-- *Stale-route dump.* `KernelFib::stale_bgp_routes` uses `rtnetlink`'s dump, which
+  first dump lands. (With `fib_required`, `/readyz` does wait for it.)
+- *Route listing.* `FibWriter::bgp_routes` uses `rtnetlink`'s dump, which
   cannot tell a complete dump from one cut short by a closed connection; it should use
   the supervisor's `read_dump`.
 - *Resync cost.* A resync dumps every route of both families, BGP-installed ones
@@ -2349,7 +2363,8 @@ semantic separation of IGP and BGP RIBs).
 
 - E2e test (Gap 8): after session with GoBGP establishes and a prefix is learned,
   assert `ip route show table 254` inside the container contains the prefix;
-  on teardown assert it is removed. Also covers stale-route cleanup (Gap 4) end-to-end.
+  on teardown assert it is removed. Also covers stale-route cleanup (Gap 4) end-to-end:
+  a restart removes what `fib_journal` records, and only that.
 
 ### Maximum prefix limits
 

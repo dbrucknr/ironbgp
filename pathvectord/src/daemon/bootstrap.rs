@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
 };
@@ -14,7 +15,12 @@ use pathvector_session::{
         SessionEvent, SessionHandle, listener::ListenerKeys, tcp_md5::Md5Enforcement,
     },
 };
-use tokio::sync::{RwLock, mpsc, watch};
+use pathvector_sys::{FibWrite, SnapshotHealth};
+use tokio::{
+    net::TcpListener,
+    sync::{RwLock, mpsc, watch},
+    task::JoinHandle,
+};
 
 use super::{
     DaemonCommand, DaemonState,
@@ -23,50 +29,164 @@ use super::{
         warn_if_md5_best_effort,
     },
     deferral::SelectionDeferral,
-    event_loop::{forward_events, run_event_loop},
-    fib::withdraw_stale_bgp_routes,
+    event_loop::{forward_events, run_event_loop_with_heartbeat},
     gr_local::{LocalRestartBits, SessionHistory},
-    peer::{run_bgp_listener, run_command_processor},
+    peer::{bind_bgp_listener, run_command_processor, serve_bgp_listener},
     peering::{
         config_peer_type, effective_confederation_member, effective_role, effective_session_as,
+        policy_defaults,
     },
     rpki_feed::install_rpki,
 };
-use crate::{config, fib as crate_fib, grpc, management::ManagementListener};
+use crate::persistence::{DynamicPeerStore, PeerPersistence};
+use crate::{
+    config, fib as crate_fib, grpc,
+    management::ManagementListener,
+    supervision::{
+        FatalFailure, Startup, Supervisor, Task,
+        fib::{FibFailures, ObservedFibWriter},
+        health::{Condition, Health, ListenerFamily, Need, Requirements},
+        http, startup_failed, task_failed,
+    },
+};
 
-pub(crate) async fn run(cfg: config::Config, management: ManagementListener) {
-    run_with(cfg, management, transport::spawn).await;
+/// Runs the daemon. Returns only if startup fails or something it cannot run
+/// without is lost; the caller exits the process.
+pub(crate) async fn run(cfg: config::Config, management: ManagementListener) -> FatalFailure {
+    let kernel = open_kernel_fib(
+        cfg.daemon
+            .fib_tables()
+            .expect("main refuses a config without usable tables"),
+        cfg.daemon.fib_metric,
+        RouteInstall::configured(&cfg.daemon),
+        requirements(&cfg).fib,
+    );
+    run_with(cfg, management, transport::spawn, Health::new(), kernel).await
 }
 
-pub(crate) async fn run_with<H, F>(cfg: config::Config, management: ManagementListener, spawn_fn: F)
+/// What the configuration makes necessary for readiness.
+fn requirements(cfg: &config::Config) -> Requirements {
+    let need = |required| {
+        if required {
+            Need::Required
+        } else {
+            Need::Optional
+        }
+    };
+    Requirements {
+        fib: need(cfg.daemon.fib_required),
+        rpki: need(cfg.daemon.rpki.as_ref().is_some_and(|r| r.reject_invalid)),
+    }
+}
+
+/// [`run`] with the session factory, health record and kernel supplied by the
+/// caller. `kernel` is not polled before the health listener is up.
+pub(super) async fn run_with<H, F, W>(
+    cfg: config::Config,
+    management: ManagementListener,
+    spawn_fn: F,
+    health: Health,
+    kernel: impl Future<Output = KernelFibParts<W>>,
+) -> FatalFailure
 where
     H: SessionHandle + 'static,
     F: Fn(SessionConfig) -> H + Clone + Send + Sync + 'static,
+    W: FibWrite + Send + Sync + 'static,
 {
     let daemon_start = std::time::Instant::now();
     let bgp_port = cfg.daemon.bgp_port;
     let metrics_port = cfg.daemon.metrics_port;
-    let fib_table = cfg.daemon.fib_table;
-    let fib_metric = cfg.daemon.fib_metric;
     let local_as = cfg.daemon.local_as;
     let local_bgp_id = cfg.daemon.bgp_id;
     let hold_time = cfg.daemon.hold_time;
-    let (state, event_rx, event_tx, stop_senders, incoming_senders, md5_passwords) =
-        build_daemon(&cfg, spawn_fn.clone()).await;
+    let needs = requirements(&cfg);
+    health.require(needs);
+    let mut supervisor = Supervisor::new(health.clone());
 
-    let kernel = start_kernel_fib(fib_table, fib_metric).await;
+    // First, so that probes get an answer for the rest of startup.
+    if let Some(port) = cfg.daemon.health_port {
+        let addr = SocketAddr::new(cfg.daemon.health_address, port);
+        if let Err(failure) = start_health_listener(addr, &health, &mut supervisor).await {
+            return failure;
+        }
+    }
+    // Before any session exists, so none of its events go unrecorded.
+    start_metrics(metrics_port, &cfg.peers, &health, &mut supervisor);
+
+    // Also before any session exists: a required FIB that cannot be had stops
+    // startup with nothing dialled.
+    let kernel = kernel.await;
+    // Routes that cannot be recorded are not installed, and a daemon asked to
+    // install them does not run without.
+    if let Some(why) = kernel.journal_unusable {
+        return startup_failed(&health, Startup::FibJournal, why);
+    }
+    if let Some(failure) = kernel.journal_failure {
+        health.probe(
+            Condition::KernelFibJournalUnwritable,
+            Need::Required,
+            failure,
+        );
+    }
+    let fib_writer = match kernel.writer {
+        _ if kernel.disabled => {
+            tracing::info!("fib_install = false: no route is installed into the kernel");
+            None
+        }
+        Ok(writer) => Some(writer),
+        Err(e) if needs.fib == Need::Required => {
+            return startup_failed(&health, Startup::FibWriter, e.to_string());
+        }
+        Err(e) => {
+            tracing::warn!(
+                "FIB integration unavailable: {e} — running without kernel route install"
+            );
+            health.degrade(Condition::KernelFibUnavailable, e.to_string());
+            None
+        }
+    };
+    if let Some(snapshot) = kernel.snapshot {
+        probe_snapshot(snapshot, needs.fib, &health);
+    }
+    if let Some(tracker) = kernel.tracker {
+        supervisor.watch(Task::KernelFibTracking, tracker);
+    }
     let fib_change_rx = kernel.changes;
 
+    let (state, event_rx, event_tx, stop_senders, incoming_senders, md5_passwords) =
+        build_daemon(&cfg, spawn_fn.clone()).await;
+    // Held so that neither channel closes, ending its reader, merely because
+    // the task that writes to it was lost: the supervisor must name the task
+    // that actually failed.
+    let _event_tx = event_tx.clone();
+
     // Wire the live oracle and FIB writer into the daemon state now that
-    // KernelFib is initialised.  Sessions have not yet started, so no
+    // KernelFib is initialised.  No session event has been handled yet, so no
     // best-path recomputes are in flight — the update is safe.
     {
         let mut guard = state.write().await;
-        #[cfg(target_os = "linux")]
-        guard.set_oracles(kernel.oracle_v4, kernel.oracle_v6);
-        if let Some(writer) = kernel.writer {
-            guard.fib_manager = Some(Arc::new(crate_fib::FibManager::new(writer)));
+        if let Some((v4, v6)) = kernel.oracles {
+            guard.set_oracles(v4, v6);
         }
+        if let Some(writer) = fib_writer {
+            install_fib_writer(
+                writer,
+                kernel.resolver,
+                needs.fib,
+                &mut guard,
+                &health,
+                &mut supervisor,
+            );
+        }
+        // Read without the state lock when health is reported.
+        let dead_sessions = guard.dead_sessions.subscribe();
+        health.probe(Condition::PeerSessionTaskDead, Need::Optional, move || {
+            let dead = dead_sessions.borrow();
+            (!dead.is_empty()).then(|| {
+                let peers: Vec<String> = dead.iter().map(ToString::to_string).collect();
+                peers.join(",")
+            })
+        });
         guard.selection_deferral =
             SelectionDeferral::new(daemon_start, cfg.daemon.selection_deferral_time);
     }
@@ -75,15 +195,38 @@ where
     let (cmd_tx, cmd_rx) = mpsc::channel::<DaemonCommand>(32);
 
     // Spawn the gRPC management API server alongside the BGP event loop.
+    let management_address = management.address;
     let grpc_state = Arc::clone(&state);
     let grpc_stop_senders = Arc::clone(&stop_senders);
-    tokio::spawn(async move {
+    let _cmd_tx = cmd_tx.clone(); // See `_event_tx` above.
+    let mut server = Box::pin(async move {
         grpc::serve(grpc_state, management, cmd_tx, grpc_stop_senders).await;
     });
+    // `grpc::serve` binds before it first suspends and returns if it cannot, so
+    // one poll tells whether it could, before anything can call the daemon ready.
+    if futures::poll!(server.as_mut()).is_ready() {
+        let detail = format!("cannot serve on {management_address}; see the gRPC server's error");
+        return startup_failed(&health, Startup::ManagementServer, detail);
+    }
+    supervisor.watch(Task::ManagementApi, tokio::spawn(server));
 
-    start_metrics(metrics_port, &cfg.peers);
-    start_rpki(cfg.daemon.rpki.clone(), &state).await;
-    start_bgp_listeners(bgp_port, &incoming_senders, &md5_passwords);
+    start_rpki(
+        cfg.daemon.rpki.clone(),
+        needs.rpki,
+        &state,
+        &health,
+        &mut supervisor,
+    )
+    .await;
+    if let Err(failure) = start_bgp_listeners(
+        bgp_port,
+        &incoming_senders,
+        &md5_passwords,
+        &health,
+        &mut supervisor,
+    ) {
+        return failure;
+    }
 
     // Spawn the command processor that handles AddPeer / RemovePeer at runtime.
     {
@@ -91,11 +234,9 @@ where
         let stop_cmd = Arc::clone(&stop_senders);
         let incoming_cmd = Arc::clone(&incoming_senders);
         let keys_cmd = Arc::clone(&md5_passwords);
-        let peer_store = cfg
-            .sidecar_path
-            .as_ref()
-            .map(|p| Arc::new(config::DynamicPeerStore::new(p.clone())));
-        let proc_handle = tokio::spawn(run_command_processor(
+        // The same store as the policy RPCs use: one write lock.
+        let peer_store = state.read().await.sidecar.clone().map(Arc::new);
+        let processor = tokio::spawn(run_command_processor(
             cmd_rx,
             state_cmd,
             stop_cmd,
@@ -115,115 +256,281 @@ where
             },
             peer_store,
         ));
-        // Log a clear error if the command processor panics so operators know
-        // why AddPeer / RemovePeer gRPC calls are failing.
-        tokio::spawn(async move {
-            if let Err(e) = proc_handle.await {
-                tracing::error!(
-                    error = %e,
-                    "command processor task panicked — AddPeer/RemovePeer are unavailable"
-                );
-            }
-        });
+        supervisor.watch(Task::CommandProcessor, processor);
     }
 
-    run_event_loop(event_rx, state, stop_senders, Some(fib_change_rx)).await;
+    supervisor.watch(
+        Task::EventLoop,
+        tokio::spawn(run_event_loop_with_heartbeat(
+            event_rx,
+            state,
+            stop_senders,
+            Some(fib_change_rx),
+            health.heartbeat(),
+        )),
+    );
+    health.startup_complete();
+    supervisor.run().await
 }
 
-/// What [`start_kernel_fib`] hands back for wiring into the daemon.
-struct KernelFibParts {
-    #[cfg(target_os = "linux")]
-    oracle_v4: crate_fib::DaemonOracle,
-    #[cfg(target_os = "linux")]
-    oracle_v6: crate_fib::DaemonOracle,
-    /// `None` when the kernel route table cannot be written.
-    writer: Option<pathvector_sys::FibWriter>,
-    changes: watch::Receiver<()>,
+/// Starts the FIB writer task under supervision and hands `state` its input.
+pub(super) fn install_fib_writer<W>(
+    writer: W,
+    resolver: Option<crate_fib::KernelResolver>,
+    need: Need,
+    state: &mut DaemonState,
+    health: &Health,
+    supervisor: &mut Supervisor,
+) where
+    W: FibWrite + Send + Sync + 'static,
+{
+    let failures = FibFailures::default();
+    let observed = ObservedFibWriter {
+        writer,
+        failures: failures.clone(),
+    };
+    let (manager, task) = crate_fib::FibManager::spawn(observed, resolver);
+    supervisor.watch(Task::FibWriter, task);
+    health.probe(Condition::KernelFibRoutesNotApplied, need, move || {
+        failures.describe()
+    });
+    state.fib_manager = Some(Arc::new(manager));
 }
 
-/// Starts kernel FIB tracking and opens the route writer, after removing any
-/// BGP routes a previous run left behind.
-async fn start_kernel_fib(fib_table: u32, fib_metric: u32) -> KernelFibParts {
+/// Binds and serves `/livez` and `/readyz`. Failing to is a startup failure:
+/// whatever was configured to probe them would otherwise get no answer, or
+/// another process's.
+async fn start_health_listener(
+    addr: SocketAddr,
+    health: &Health,
+    supervisor: &mut Supervisor,
+) -> Result<(), FatalFailure> {
+    match TcpListener::bind(addr).await {
+        Ok(listener) => {
+            tracing::info!(%addr, "health endpoints listening");
+            supervisor.watch(
+                Task::HealthListener,
+                tokio::spawn(http::serve(listener, health.clone())),
+            );
+            Ok(())
+        }
+        Err(e) => Err(startup_failed(
+            health,
+            Startup::HealthListener,
+            format!("cannot bind {addr}: {e}"),
+        )),
+    }
+}
+
+/// Whether the kernel route snapshot can be trusted now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SnapshotState {
+    /// The first dump has not finished.
+    Loading,
+    Current,
+    /// Resynchronizing after a netlink failure.
+    Stale(String),
+}
+
+/// What the kernel route table gives the daemon.
+pub(super) struct KernelFibParts<W> {
+    /// Next-hop oracles; `None` keeps every next hop reachable.
+    pub(super) oracles: Option<(crate_fib::DaemonOracle, crate_fib::DaemonOracle)>,
+    /// Finds the immediate next hop of each route the writer installs; `None`
+    /// hands `NEXT_HOP` to the writer as it is.
+    pub(super) resolver: Option<crate_fib::KernelResolver>,
+    /// The route writer, or why it cannot be opened.
+    pub(super) writer: std::io::Result<W>,
+    /// `fib_install = false`: `writer` is not to be used.
+    pub(super) disabled: bool,
+    /// Why routes cannot be recorded, where they were to be installed.
+    pub(super) journal_unusable: Option<String>,
+    /// Reports a journal that has stopped being writable.
+    pub(super) journal_failure: Option<Box<dyn Fn() -> Option<String> + Send + Sync>>,
+    pub(super) changes: watch::Receiver<()>,
+    /// The tracking task, where there is one to watch.
+    pub(super) tracker: Option<JoinHandle<Result<(), String>>>,
+    pub(super) snapshot: Option<Box<dyn Fn() -> SnapshotState + Send + Sync>>,
+}
+
+/// Reports a snapshot that cannot be trusted. A first dump still running only
+/// matters where the FIB is required.
+fn probe_snapshot(
+    snapshot: Box<dyn Fn() -> SnapshotState + Send + Sync>,
+    need: Need,
+    health: &Health,
+) {
+    health.probe(
+        Condition::KernelFibTrackingUnavailable,
+        need,
+        move || match snapshot() {
+            SnapshotState::Current => None,
+            SnapshotState::Stale(reason) => Some(reason),
+            SnapshotState::Loading => {
+                (need == Need::Required).then(|| "initial route dump not finished".to_string())
+            }
+        },
+    );
+}
+
+/// Whether routes are to be installed, and where their record is kept.
+pub(super) enum RouteInstall {
+    /// `fib_install = false`.
+    Disabled,
+    Recorded(Option<std::path::PathBuf>),
+}
+
+impl RouteInstall {
+    fn configured(daemon: &config::DaemonConfig) -> Self {
+        if daemon.fib_install {
+            Self::Recorded(daemon.fib_journal.clone())
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+/// Starts kernel FIB tracking and opens the route writer, after removing the
+/// routes a previous run recorded as its own and left behind.
+async fn open_kernel_fib(
+    tables: config::FibTables,
+    fib_metric: u32,
+    install: RouteInstall,
+    need: Need,
+) -> KernelFibParts<pathvector_sys::FibWriter> {
     // Spawn the kernel FIB tracker and install the FibManager.
     //
     // KernelFib dumps the initial routing table and then tracks RTM_NEWROUTE /
     // RTM_DELROUTE events; KernelOracle exposes the snapshot for next-hop
     // reachability queries.  FibWriter handles the write side (route install /
     // remove).  On non-Linux platforms both are no-ops.
-    let (kernel_fib, fib_change_rx) = pathvector_sys::KernelFib::new(fib_table);
+    //
+    // The tracker follows the table next hops are resolved against; the writer
+    // owns the one routes are installed into (issue #300).
+    tracing::info!(
+        fib_table = tables.install,
+        next_hop_table = tables.next_hop,
+        "kernel routing tables"
+    );
+    let (kernel_fib, fib_change_rx) = pathvector_sys::KernelFib::new(tables.next_hop);
     // oracle() takes &self; build oracles before spawn() moves kernel_fib into
-    // the background task.  Only constructed on Linux where spawn() actually
-    // populates the FIB snapshot via rtnetlink — on non-Linux the snapshot stays
-    // empty (stub spawn is a no-op), so wiring DaemonOracle would mark every
-    // next-hop unreachable and silently drop all peer routes from best-path
-    // selection.  AlwaysReachable (the DaemonState default) is correct there.
-    #[cfg(target_os = "linux")]
-    let oracle_v4 = crate_fib::DaemonOracle(kernel_fib.oracle());
-    #[cfg(target_os = "linux")]
-    let oracle_v6 = crate_fib::DaemonOracle(kernel_fib.oracle());
-
-    let fib_writer = match pathvector_sys::FibWriter::new(fib_table, fib_metric) {
-        Ok(w) => {
-            // Gap 4: delete any RTPROT_BGP routes left by a previous daemon run
-            // before the event loop starts. See `withdraw_stale_bgp_routes`.
-            match kernel_fib.stale_bgp_routes().await {
-                Ok((stale_v4, stale_v6)) => {
-                    if !stale_v4.is_empty() || !stale_v6.is_empty() {
-                        tracing::info!(
-                            v4 = stale_v4.len(),
-                            v6 = stale_v6.len(),
-                            "removing stale BGP routes from previous run"
-                        );
-                    }
-                    withdraw_stale_bgp_routes(stale_v4, stale_v6, &w).await;
-                }
-                Err(e) => {
-                    tracing::warn!("failed to query stale BGP routes: {e}");
-                }
-            }
-            // The supervisor recovers from netlink loss on its own and
-            // reports through the status channel; it returns only if no
-            // netlink socket can be opened at all.
-            tokio::spawn(crate_fib::log_fib_status(kernel_fib.status()));
-            tokio::spawn(async move {
-                if let Err(e) = kernel_fib.spawn().await {
-                    tracing::error!(
-                        "kernel FIB tracking unavailable: {e} — next-hop reachability will \
-                         not reflect the kernel routing table"
-                    );
-                }
+    // the background task.  Only on Linux, where spawn() actually populates the
+    // FIB snapshot via rtnetlink — on non-Linux the snapshot stays empty (stub
+    // spawn is a no-op), so wiring DaemonOracle would mark every next-hop
+    // unreachable and silently drop all peer routes from best-path selection.
+    // AlwaysReachable (the DaemonState default) is correct there.
+    let disabled = matches!(install, RouteInstall::Disabled);
+    let slot = (!disabled).then_some(crate_fib::InstallSlot {
+        table: tables.install,
+        metric: fib_metric,
+        resolving_table: tables.next_hop,
+    });
+    let oracles = cfg!(target_os = "linux").then(|| {
+        (
+            crate_fib::DaemonOracle(kernel_fib.oracle(), slot),
+            crate_fib::DaemonOracle(kernel_fib.oracle(), slot),
+        )
+    });
+    let resolver =
+        slot.filter(|_| cfg!(target_os = "linux"))
+            .map(|slot| crate_fib::KernelResolver {
+                oracle: kernel_fib.oracle(),
+                slot,
             });
-            Some(w)
-        }
-        Err(e) => {
-            tracing::warn!(
-                "FIB integration unavailable: {e} — running without kernel route install"
-            );
-            None
-        }
+
+    // Elsewhere the writer does nothing, which is no forwarding to require.
+    let mut writer = if disabled {
+        Err(std::io::Error::other("fib_install = false"))
+    } else if need == Need::Required && !cfg!(target_os = "linux") {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "kernel FIB integration is only available on Linux",
+        ))
+    } else {
+        pathvector_sys::FibWriter::new(tables.install, fib_metric)
     };
 
+    // Gap 4: remove what a previous run left behind, before the event loop
+    // starts. Only on Linux is there anything to record or remove.
+    let mut journal_unusable = None;
+    let mut journal_failure: Option<Box<dyn Fn() -> Option<String> + Send + Sync>> = None;
+    if cfg!(target_os = "linux")
+        && let RouteInstall::Recorded(path) = &install
+        && let Ok(unrecorded) = writer
+    {
+        match crate_fib::adopt_record(unrecorded, path.as_deref()).await {
+            Ok((recorded, journal)) => {
+                writer = Ok(recorded);
+                journal_failure = Some(Box::new(move || {
+                    pathvector_sys::RouteLedger::failure(&*journal)
+                }));
+            }
+            Err(why) => {
+                writer = Err(std::io::Error::other(why.clone()));
+                journal_unusable = Some(why);
+            }
+        }
+    }
+
+    let mut tracker = None;
+    let mut snapshot: Option<Box<dyn Fn() -> SnapshotState + Send + Sync>> = None;
+    // The table is tracked wherever next hops are resolved, installing or not.
+    if writer.is_ok() || disabled {
+        // The supervisor recovers from netlink loss on its own and reports
+        // through the status channel; it returns only if no netlink socket
+        // can be opened at all.
+        tokio::spawn(crate_fib::log_fib_status(kernel_fib.status()));
+        // Elsewhere `spawn` is a stub that returns at once.
+        if cfg!(target_os = "linux") {
+            let status = kernel_fib.status();
+            snapshot = Some(Box::new(move || match status.borrow().health() {
+                SnapshotHealth::Ready { .. } => SnapshotState::Current,
+                SnapshotHealth::Degraded { cause, .. } => {
+                    SnapshotState::Stale(format!("resynchronizing: {cause}"))
+                }
+                _ => SnapshotState::Loading,
+            }));
+            tracker = Some(tokio::spawn(async move {
+                kernel_fib.spawn().await.map_err(|e| {
+                    format!("{e}; next-hop reachability will not reflect the kernel routing table")
+                })
+            }));
+        }
+    }
+
     KernelFibParts {
-        #[cfg(target_os = "linux")]
-        oracle_v4,
-        #[cfg(target_os = "linux")]
-        oracle_v6,
-        writer: fib_writer,
+        disabled,
+        journal_unusable,
+        journal_failure,
+        oracles,
+        resolver,
+        writer,
         changes: fib_change_rx,
+        tracker,
+        snapshot,
     }
 }
 
 /// Starts the Prometheus endpoint when a port is configured, and publishes
 /// the series that must exist before any event has happened.
-fn start_metrics(metrics_port: Option<u16>, peers: &[config::PeerConfig]) {
+fn start_metrics(
+    metrics_port: Option<u16>,
+    peers: &[config::PeerConfig],
+    health: &Health,
+    supervisor: &mut Supervisor,
+) {
     // Install Prometheus metrics endpoint when configured.  A bind failure
     // (e.g. port already in use) degrades observability only — BGP session
-    // management and route propagation do not depend on it — so we log and
-    // continue rather than crash the daemon, matching the FIB integration's
-    // failure-handling pattern above.
+    // management and route propagation do not depend on it — so the daemon
+    // continues, degraded.
     if let Some(port) = metrics_port {
         match crate::metrics::install(port) {
-            Ok(()) => {
+            Ok(exporter) => {
+                supervisor.watch(
+                    Task::MetricsExporter,
+                    tokio::spawn(async move { exporter.await.map_err(|e| format!("{e:?}")) }),
+                );
+                crate::metrics::init_task_failures();
                 // Pre-register every statically-configured peer so a peer
                 // that never reaches Established (misconfigured, unreachable)
                 // is still visible as "down" rather than having no metrics
@@ -248,10 +555,10 @@ fn start_metrics(metrics_port: Option<u16>, peers: &[config::PeerConfig]) {
                 crate::metrics::init_fib_routes_installed();
             }
             Err(e) => {
-                tracing::warn!(
-                    port,
-                    error = %e,
-                    "metrics endpoint unavailable — running without Prometheus export"
+                task_failed(
+                    health,
+                    Task::MetricsExporter,
+                    &format!("metrics endpoint on port {port} unavailable: {e}"),
                 );
             }
         }
@@ -259,19 +566,47 @@ fn start_metrics(metrics_port: Option<u16>, peers: &[config::PeerConfig]) {
 }
 
 /// Spawns the RPKI RTR client when configured.
-async fn start_rpki(rpki: Option<config::RpkiConfig>, state: &Arc<RwLock<DaemonState>>) {
+async fn start_rpki(
+    rpki: Option<config::RpkiConfig>,
+    need: Need,
+    state: &Arc<RwLock<DaemonState>>,
+    health: &Health,
+    supervisor: &mut Supervisor,
+) {
     // Spawn the RPKI RTR client when configured. Unlike FibWriter::new (sync,
     // fails fast), this is async-forever — there's no Result to match at
     // spawn time. "Failure" (connect refused, version mismatch, etc.)
     // surfaces later via RtrStatus.connected == false, which is why the
     // read-only gRPC/CLI status surface matters for operator visibility.
     if let Some(rpki_cfg) = rpki {
-        let (handle, _join) = pathvector_rpki::RtrClient::spawn(pathvector_rpki::RtrConfig {
+        let (handle, client) = pathvector_rpki::RtrClient::spawn(pathvector_rpki::RtrConfig {
             host: rpki_cfg.host.clone(),
             port: rpki_cfg.port,
             ..Default::default()
         });
-        install_rpki(handle, rpki_cfg.reject_invalid, state).await;
+        supervisor.watch(Task::RpkiClient, client);
+        // Rejecting Invalid routes needs data to judge them by; a lost
+        // connection with data still usable (RFC 8210 §6) does not.
+        let cache = handle.clone();
+        health.probe(Condition::RpkiDataUnavailable, need, move || {
+            unusable_validation_data(&cache.status())
+        });
+        let cache = handle.clone();
+        health.probe(
+            Condition::RpkiCacheDisconnected,
+            Need::Optional,
+            move || {
+                let status = cache.status();
+                (!status.connected).then(|| {
+                    status
+                        .last_error
+                        .unwrap_or_else(|| "not connected yet".to_string())
+                })
+            },
+        );
+        if let Some(reeval) = install_rpki(handle, rpki_cfg.reject_invalid, state).await {
+            supervisor.watch(Task::RpkiReevaluation, reeval);
+        }
         tracing::info!(
             host = %rpki_cfg.host,
             port = rpki_cfg.port,
@@ -281,33 +616,77 @@ async fn start_rpki(rpki: Option<config::RpkiConfig>, state: &Arc<RwLock<DaemonS
     }
 }
 
-/// Spawns the IPv4 and IPv6 BGP listeners.
+/// Why the cache holds nothing to validate with, or `None` while it holds
+/// data that RFC 8210 §6 still allows to be used.
+fn unusable_validation_data(status: &pathvector_rpki::RtrStatus) -> Option<String> {
+    if status
+        .expires_at
+        .is_some_and(|at| at > std::time::Instant::now())
+    {
+        return None;
+    }
+    Some(if status.expired {
+        "cache data expired".to_string()
+    } else {
+        match &status.last_error {
+            Some(error) => format!("no validation data: {error}"),
+            None => "not synchronized yet".to_string(),
+        }
+    })
+}
+
+/// Binds and spawns the IPv4 and IPv6 BGP listeners. At least one must bind.
 fn start_bgp_listeners(
     bgp_port: u16,
     incoming_senders: &Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
     md5_passwords: &Md5Keys,
-) {
+    health: &Health,
+    supervisor: &mut Supervisor,
+) -> Result<(), FatalFailure> {
     // Spawn the BGP TCP listeners for inbound connections (RFC 4271 §6.8).
     // Two independent listeners (IPv4 and IPv6) rather than one dual-stack
-    // socket — see run_bgp_listener's doc comment for why. Each family's
+    // socket — see serve_bgp_listener's doc comment for why. Each family's
     // bind failure is independent, so e.g. an environment with IPv6 disabled
     // still gets a working IPv4 listener (dial-only for v6 in that case).
-    {
-        let incoming = Arc::clone(incoming_senders);
-        let md5 = Arc::clone(md5_passwords);
-        let bind_addr_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), bgp_port);
-        tokio::spawn(async move {
-            run_bgp_listener(bind_addr_v4, incoming, md5).await;
-        });
+    let mut bound = Vec::new();
+    let mut failed = Vec::new();
+    for (family, ip) in [
+        (ListenerFamily::Ipv4, IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        (ListenerFamily::Ipv6, IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+    ] {
+        let addr = SocketAddr::new(ip, bgp_port);
+        match bind_bgp_listener(addr, Arc::clone(md5_passwords)) {
+            Ok(listener) => bound.push((family, listener)),
+            Err(e) => failed.push((family, format!("cannot bind {addr}: {e}"))),
+        }
     }
-    {
-        let incoming = Arc::clone(incoming_senders);
-        let md5 = Arc::clone(md5_passwords);
-        let bind_addr_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), bgp_port);
-        tokio::spawn(async move {
-            run_bgp_listener(bind_addr_v6, incoming, md5).await;
-        });
+    if bound.is_empty() {
+        let details: Vec<String> = failed.into_iter().map(|(_, detail)| detail).collect();
+        return Err(startup_failed(
+            health,
+            Startup::NoBgpListener,
+            details.join("; "),
+        ));
     }
+    for (family, detail) in failed {
+        tracing::error!(
+            detail,
+            "BGP listener failed; dial-only for this address family"
+        );
+        crate::metrics::on_task_failure(Task::BgpListener(family));
+        health.degrade(Condition::BgpListenerDown(family), detail);
+    }
+    // All recorded before any is watched: losing the last one is fatal.
+    for (family, _) in &bound {
+        health.listener_bound(*family);
+    }
+    for (family, listener) in bound {
+        supervisor.watch(
+            Task::BgpListener(family),
+            tokio::spawn(serve_bgp_listener(listener, Arc::clone(incoming_senders))),
+        );
+    }
+    Ok(())
 }
 
 /// Sets up BGP sessions for every configured peer and constructs the initial
@@ -442,7 +821,7 @@ where
         LocalRestartBits::RE_ESTABLISHING,
         None,
     );
-    let state = Arc::new(RwLock::new(DaemonState::new(
+    let mut state = DaemonState::new(
         local_as,
         local_bgp_id,
         cfg.daemon.local_ipv6,
@@ -451,7 +830,22 @@ where
         &cfg.peers,
         update_senders,
         config_capabilities,
-    )));
+    );
+    if let Some(path) = &cfg.sidecar_path {
+        state.sidecar = Some(DynamicPeerStore::new(path.clone()));
+        state.peer_persistence =
+            PeerPersistence::with_sidecar(&cfg.peers, &cfg.restored.dynamic_peers);
+        // `cfg.peers` holds the policy in force; the restored ledger holds the
+        // definitions it came from.
+        let mut ledger = cfg.restored.policies.clone();
+        for peer in &cfg.peers {
+            if ledger.definition(peer.address).is_none() {
+                ledger.define_from_file(peer.address, policy_defaults(peer, local_as));
+            }
+        }
+        state.policy_ledger = ledger;
+    }
+    let state = Arc::new(RwLock::new(state));
 
     (
         state,

@@ -309,6 +309,11 @@ other established peers.
 When changed to `reject`, previously accepted routes are withdrawn from Loc-RIB and
 corresponding WITHDRAWs are sent to peers.
 
+**The change is saved** before the command succeeds and overrides the daemon's config file across
+restarts; the same holds for `set-export`. If it cannot be saved the command fails and nothing
+changes. See
+[stored policy changes](../pathvectord/PERSISTENCE.md#stored-policy-changes).
+
 ---
 
 ### `policy set-export <ADDRESS> <accept|reject>`
@@ -318,6 +323,28 @@ Change the export-policy default for a peer at runtime.
 ```bash
 pathvector policy set-export 10.0.0.1 accept
 pathvector policy set-export 10.0.0.1 reject
+```
+
+---
+
+### `policy list`
+
+Every saved policy change, what is in force for IPv4 and IPv6, and whether the config file has
+changed since (then reject wins).
+
+```bash
+pathvector policy list
+```
+
+---
+
+### `policy clear <ADDRESS> <import|export>`
+
+Delete a saved change and return the peer to its config file entry (or, for a peer added at
+runtime, to what `peer add` gave).
+
+```bash
+pathvector policy clear 10.0.0.1 export
 ```
 
 ---

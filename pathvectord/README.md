@@ -107,7 +107,15 @@ remote_as = 65001
 | `grpc_port` | `u16` | `50051` | TCP port for the gRPC management API |
 | `management` | table | loopback, plaintext | Where the management API listens and who may use it. See [Securing the management API](#securing-the-management-api) |
 | `metrics_port` | `u16` | — | TCP port for the Prometheus `/metrics` scrape endpoint. Omit to disable. Conventional value: `9179` |
+| `fib_required` | `bool` | `false` | Set to `true` when forwarding depends on the kernel routes the daemon installs: startup then fails without a route writer (always, outside Linux), and the daemon is not ready while kernel integration is failing. See [Health and supervision](#health-and-supervision) |
+| `health_port` | `u16` | — | TCP port for the HTTP `/livez` and `/readyz` endpoints. Omit to disable. The container image expects `9180`. A port that cannot be bound fails startup. See [Health and supervision](#health-and-supervision) |
+| `health_address` | IP address | `127.0.0.1` | Address the health endpoints bind. They are unauthenticated |
 | `graceful_restart_time` | `u16` | `0` | Seconds peers should hold our routes after an unclean session loss (RFC 4724 §3). `0` lists no address family, so peers withdraw our routes immediately. See [Graceful Restart](#graceful-restart-rfc-4724) |
+| `fib_table` | `u32` | `254` | Linux routing table BGP routes are installed into. See [Kernel routing tables](#kernel-routing-tables) |
+| `next_hop_table` | `u32` | `254` or `0`, as `fib_table` | Routing table `NEXT_HOP` is resolved against. **Required** when `fib_table` is neither `254` nor `0` |
+| `fib_metric` | `u32` | `20` | Metric of installed BGP routes |
+| `fib_install` | `bool` | `true` | Whether routes are installed into the kernel (Linux). `false` needs no journal, and cannot be combined with `fib_required = true` |
+| `fib_journal` | path | `<config file>.fib-journal` | Record of the kernel routes this daemon added. Must be writable and used by one daemon only. See [Routes the daemon did not add](#routes-the-daemon-did-not-add) |
 | `restarting` | `bool` | `false` | Set to `true` when restarting pathvectord to set the RFC 4724 Restart State (R) bit, so peers do not wait for our End-of-RIB before advertising to us. It does not affect the Forwarding State bit. Remove after restart. Ignored when `graceful_restart_time = 0` |
 | `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux, IPv6 peer). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
 
@@ -123,6 +131,156 @@ remote_as = 65001
 | `stale_route_time` | `u16` | `180` | RFC 8538 stale timer: the longest, in seconds, that a route kept by Graceful Restart may stay stale. `0` disables it. Dynamic peers use the default. See [The stale timer](#the-stale-timer-rfc-8538-41) |
 | `md5_password` | `string` | — | TCP MD5SIG authentication password (RFC 2385), 1–80 bytes; an empty or longer value is a config error. Both sides must use the same password. Linux only; see note below |
 | `blackhole_authorized_prefixes` | list of IPv4/IPv6 prefixes | — (**denied**) | RFC 7999 BLACKHOLE: setting this **is** the agreement to honor the BLACKHOLE community (65535:666) on this session, and the list is the scope the peer may blackhole (a `/32` or `/128` inside an authorized `/24` or `/48` is covered). Omitted: BLACKHOLE-tagged announcements are ignored — no null route, no Loc-RIB entry, nothing exported. See [BLACKHOLE](#blackhole-routes-rfc-7999) |
+
+### Kernel routing tables
+
+Two settings, on Linux only:
+
+- `fib_table` is where BGP routes are **installed**.
+- `next_hop_table` is what `NEXT_HOP` is **resolved** against (RFC 4271 §3.2, §5.1.3). It
+  decides whether a route can be selected, its IGP metric, and the gateway and interface
+  the installed route gets.
+
+| `fib_table` | `next_hop_table` unset | Set |
+|---|---|---|
+| `254` (default) | `254` | as set |
+| `0` | `0` (all tables compared as one) | as set |
+| anything else | **the daemon does not start** | as set |
+
+To keep BGP routes in a table of their own and reach next hops through the host's usual
+routes:
+
+```toml
+[daemon]
+fib_table      = 100
+next_hop_table = 254
+```
+
+The daemon adds no `ip rule`; add the rule that makes the kernel consult table 100.
+
+What resolves a next hop, in `next_hop_table`:
+
+- Connected, static and IGP routes do; policy routing rules are not followed, and only
+  that one table is looked at ([#186](https://github.com/dbrucknr/pathvector/issues/186)).
+- A route installed by BGP, this daemon's or another speaker's, never does.
+- A `blackhole`, `unreachable`, `prohibit` or `throw` route makes what it covers
+  unresolvable, even beneath a covering unicast route.
+- **A default route does** (RFC 4271 §9.1.2.1: unresolvable is when "no route" matches).
+  With one in the table, nearly every next hop resolves, and the check rejects little.
+  Where that is not wanted, resolve against a table without one.
+- A route that would resolve its own next hop is not selected, including one that would
+  be preferred to the route resolving it (same prefix and table). That applies only where
+  routes are installed into the resolving table (`fib_table` is `next_hop_table`, or that
+  is `0`): installed elsewhere, a route cannot affect resolution and is selected.
+
+A route whose `NEXT_HOP` does not resolve is not selected, installed or advertised. One
+that resolves but cannot be installed stays advertised (open, [#317](https://github.com/dbrucknr/pathvector/issues/317)) and is
+counted in `pathvectord_bgp_fib_routes_uninstalled`.
+
+#### Upgrading a configuration with its own `fib_table`
+
+Earlier versions resolved next hops against `fib_table` itself. A configuration with
+`fib_table` other than `254` or `0` now stops at startup, before touching anything:
+
+```text
+invalid config /etc/pathvectord.toml: [daemon] fib_table = 100 also needs next_hop_table, the table next hops are resolved against (until now it was fib_table itself). Add one of: next_hop_table = 254 to resolve them with the main table and keep installing into table 100; next_hop_table = 100 to keep resolving them with table 100 alone; next_hop_table = 0 to compare all tables.
+```
+
+1. Before upgrading, find configurations that set `fib_table`.
+2. Add `next_hop_table`. `100` (the same value) keeps selection as it was. `254` selects
+   and advertises routes that were held back because table 100 had no route to their next
+   hop, and withdraws any whose next hop only table 100 can reach. Review export policy
+   first.
+3. Then upgrade and restart. Older versions ignore `next_hop_table`, so it is safe to add
+   beforehand.
+
+### Routes the daemon did not add
+
+On Linux the daemon never replaces or deletes a kernel route it did not add: a static, IGP or
+connected route, or another BGP speaker's, survives even with the same prefix, table and
+`fib_metric` as a BGP route, through announcements, updates, withdrawals and restarts.
+RFC 4271 §3.2 leaves that choice to local policy.
+
+A BGP route that another route stands in the way of:
+
+- is **not installed**, and is logged;
+- stays selected and **advertised**, since the destination is still forwarded, by the other
+  route. If that route discards traffic (`blackhole`, `unreachable`), peers are drawing
+  traffic that is dropped. Whether it should stay advertised is open ([#317](https://github.com/dbrucknr/pathvector/issues/317));
+- counts in `pathvectord_bgp_fib_routes_blocked` (and `..._uninstalled`);
+- is installed once the other route has gone, within 30 seconds, without a restart.
+
+A blocked route is a route not applied to the kernel for
+[readiness](#health-and-supervision) (`kernel_fib_routes_not_applied`): with
+`fib_required = true`, one blocked prefix makes `/readyz` fail until it installs.
+
+The same applies to RFC 7999 null routes.
+
+**What is this daemon's** is recorded in `fib_journal`, not inferred from `proto bgp`, which
+other speakers use too. At startup exactly the recorded routes are removed.
+
+A route of its own that the daemon **cannot delete** stays recorded as its own and is tried
+again, within 30 seconds at most, whether or not its prefix is announced again. When
+replacing a route fails at removing the old one, both are removed. Until then a withdrawal
+that failed counts as not applied for readiness.
+
+#### The route journal
+
+**No kernel route is changed unless the change is on record first.** Each change is written
+and synced to `fib_journal` before the kernel is asked, one sync for a batch of changes. The
+record only has to outlive the process (the routes do not survive a reboot), so a tmpfs such
+as a directory under `/run` is enough and makes the sync free.
+
+**At startup**, with routes to be installed (Linux, `fib_install = true`, the default), the
+daemon exits with status 1 before dialling any peer if the journal cannot be read and
+rewritten, or the file at that path is not a journal (it is left as it is) or is damaged:
+
+```text
+cannot use the kernel route journal /etc/pathvectord.toml.fib-journal: Read-only file system (os error 30). No route is installed that cannot be recorded. Make its directory writable, set [daemon] fib_journal to a writable path (a tmpfs is enough), or set [daemon] fib_install = false to run without installing routes
+```
+
+`fib_install = false` runs the control plane alone: next hops are still resolved against the
+kernel table, nothing is written to it and no journal is needed.
+
+**While running**, a failed write or sync, or the file being removed or replaced:
+
+| | |
+|---|---|
+| Kernel | **left exactly as it is**: nothing is added, changed **or withdrawn**. Routes withdrawn by BGP meanwhile keep forwarding |
+| BGP | sessions, selection and advertisement carry on |
+| Readiness | `/readyz` is 503 with `kernel_fib_journal_unwritable` and the error, whatever `fib_required` is |
+| Signals | an error in the log; `pathvectord_bgp_fib_journal_failing` is 1 |
+| Wanted state | kept, the latest for each prefix |
+
+**Recovery** needs no restart: repair the storage. The daemon tries to write a whole new
+journal after 1 s, doubling to every 30 s; when that works it applies what waited, resolves
+every route again, and `/readyz` recovers. An idle daemon checks its journal every 5 s.
+Restarting while the storage is still broken fails as above; the kernel keeps its routes,
+and the next successful start removes those on record.
+
+Because the kernel is frozen, treat `kernel_fib_journal_unwritable` as a forwarding fault
+and move traffic away if it persists.
+
+**Upgrading from a version without the journal:** its routes are not recorded, so they are
+left in place and block this version from installing those prefixes. Before starting the new
+version, stop the old one and remove them. If nothing else on the host adds `proto bgp`
+routes to that table:
+
+```bash
+sudo ip route flush table main proto bgp
+sudo ip -6 route flush table main proto bgp
+```
+
+Replace `main` with `fib_table`. Where other speakers share the table, delete only
+pathvectord's routes. A reboot also clears them. The daemon warns at startup if the table
+holds `proto bgp` routes it has no record of.
+
+**Upgrading where the configuration file's directory is read-only** (a mounted ConfigMap or
+`:ro` volume): the daemon now stops at startup. Set `fib_journal` to a writable path first,
+or `fib_install = false` if it should not install routes.
+
+Limits when another program changes the same prefix at the same instant are listed in the
+`pathvector-sys` README.
 
 ### BLACKHOLE routes (RFC 7999)
 
@@ -198,6 +356,57 @@ remote_as = 65002
 
 ---
 
+## Health and supervision
+
+```toml
+[daemon]
+local_as     = 65001
+bgp_id       = "10.0.0.1"
+health_port  = 9180
+fib_required = false   # true on a forwarding router
+```
+
+```bash
+curl -s http://127.0.0.1:9180/readyz
+```
+
+- **Startup fails** (exit status 1) if the configuration does not parse, the
+  [saved state](PERSISTENCE.md#the-sidecar) beside it cannot be used, the management
+  or health port cannot be bound, no BGP listener can be bound, the FIB is required
+  and cannot be written, or routes are to be installed and the
+  [route journal](#the-route-journal) cannot be used. Binding the default BGP port `179` needs
+  `CAP_NET_BIND_SERVICE` on Linux.
+- `/livez` answers 200 until the daemon loses something it cannot run without, at which
+  point it exits with status 1.
+- `/readyz` answers 200 once startup is complete, while the event loop is making
+  progress and every requirement is met. It does not wait for peers to be Established,
+  or for originated routes to have been replayed.
+- A daemon that is ready but impaired in something optional still answers 200, with
+  `"status":"degraded"` and the reasons in the body.
+
+What the configuration requires:
+
+| Setting | Effect on readiness |
+|---|---|
+| `fib_required = true` | Kernel integration must work. Otherwise its failures are reported as degraded |
+| `fib_install = true` (default, Linux) | Not ready while the [route journal](#the-route-journal) cannot be written, whatever `fib_required` is |
+| `[daemon.rpki] reject_invalid = true` (default when RPKI is configured) | Not ready until validation data is loaded, and again if it expires or is flushed. A disconnect with data still usable is degraded |
+| `[daemon.rpki] reject_invalid = false` | RPKI failures are reported as degraded |
+
+The failure policy and every reason code are in
+[`ARCHITECTURE.md`](../ARCHITECTURE.md#supervision-and-health). The daemon restarts
+nothing: run it under systemd (`Restart=on-failure`), a container restart policy or the
+like.
+
+**Container image.** Its `HEALTHCHECK` asks `/readyz` on port `9180`
+(`PATHVECTOR_HEALTH_PORT`), so set `health_port = 9180`. It asks at the address the
+health listener is bound to, so `health_address` may be any address of the container; a
+wildcard (`0.0.0.0`, `::`) is asked over loopback. With no health listener on that port,
+the check only asks whether something listens on gRPC port `51200`, on any
+`[daemon.management]` address, which shows only that the port is open.
+
+---
+
 ## Observability
 
 pathvectord exposes a Prometheus-compatible `/metrics` endpoint for monitoring session
@@ -231,8 +440,16 @@ INFO pathvectord: Prometheus metrics listening on http://0.0.0.0:9179/metrics
 | `pathvectord_bgp_updates_sent_total` | Counter | `peer` | BGP UPDATE messages sent to this peer |
 | `pathvectord_bgp_originated_routes` | Gauge | `afi` | Routes this daemon self-originates (bypasses import policy; `afi=ipv4` or `afi=ipv6`) |
 | `pathvectord_bgp_fib_routes_installed` | Gauge | `afi` | Routes currently installed in the kernel FIB, per successful install/withdraw outcome |
+| `pathvectord_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or the install was refused. They are still advertised ([#317](https://github.com/dbrucknr/pathvector/issues/317), open); each is logged and retried when the resolving table changes |
+| `pathvectord_bgp_fib_journal_failing` | Gauge | | 1 while no kernel route is changed because the change cannot be recorded |
+| `pathvectord_bgp_fib_routes_blocked` | Gauge | `afi` | Of the uninstalled, routes another source's route stands in the way of. Retried until it has gone |
 | `pathvectord_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |
 | `pathvectord_bgp_import_policy_rejected_total` | Counter | `peer` | Routes rejected by import policy (`Decision::Reject`/`Next`); excludes RFC 7999 BLACKHOLE routes and transport-level drops |
+| `pathvectord_sidecar_write_failures_total` | Counter | — | `AddPeer` / `RemovePeer` changes that are in effect but could not be saved, so a restart undoes them. See [PERSISTENCE.md](PERSISTENCE.md) |
+| `pathvectord_health_ready` | Gauge | — | `1` while `/readyz` would answer 200 |
+| `pathvectord_health_degraded` | Gauge | `reason` | `1` while that optional impairment holds |
+| `pathvectord_health_unmet_requirement` | Gauge | `reason` | `1` while that requirement is unmet, so the daemon is not ready |
+| `pathvectord_task_failures_total` | Counter | `task` | Long-lived tasks lost, including failures to bind. Nothing is restarted, so there is no restart counter. A required task's loss ends the process, so alert on the exit status as well |
 
 ### Quick check
 
@@ -300,6 +517,12 @@ scrape_configs:
 ### Useful PromQL queries
 
 ```promql
+# Is the daemon impaired, and how?
+pathvectord_health_degraded == 1
+
+# Why is it not ready?
+pathvectord_health_unmet_requirement == 1
+
 # Is any BGP session down?
 pathvectord_bgp_session_up == 0
 
@@ -460,9 +683,9 @@ grants. Use a CA dedicated to the management API: whoever can issue a
 certificate from it can issue any listed name.
 
 **Read and write.** Writes are `AddPeer`, `RemovePeer`, `SoftReset`,
-`SetImportDefault`, `SetExportDefault`, `OriginateRoute`, `OriginateRoutes`,
-`WithdrawOriginatedRoute` and `WithdrawOriginatedRoutes`. Every other RPC,
-streams included, is a read. Reads are not harmless: they show peers and the
+`SetImportDefault`, `SetExportDefault`, `ClearStoredPolicy`, `OriginateRoute`,
+`OriginateRoutes`, `WithdrawOriginatedRoute` and `WithdrawOriginatedRoutes`.
+Every other RPC, streams included, is a read. Reads are not harmless: they show peers and the
 routing table.
 
 A refused call returns `PERMISSION_DENIED` and is logged at `warn` with the
@@ -562,10 +785,11 @@ shutdown yet:
 - **Routes learned from peers** are forgotten and learned again.
 - **Kernel routes** (Linux) stay while the daemon is down; startup removes them
   and they return as routes are learned again.
-- **Runtime changes are lost:** originated routes and
-  `SetImportDefault` / `SetExportDefault` changes. A controller must originate
-  its routes again. Peers added with `AddPeer` return from
-  `dynamic_peers.toml`; a configured peer removed with `RemovePeer` comes back.
+- **Originated routes are lost;** a controller must originate them again.
+  Peers added with `AddPeer` and `SetImportDefault` / `SetExportDefault`
+  changes return from `dynamic_peers.toml` (see
+  [PERSISTENCE.md](PERSISTENCE.md)); a configured peer removed with
+  `RemovePeer` comes back.
 - **Management clients:** open streams end and calls fail until the daemon is
   listening again.
 
@@ -615,7 +839,7 @@ The management API used to listen on `0.0.0.0` with reflection on. Now:
 |---|---|
 | `pathvector.v1.PeerService` | `ListPeers`, `GetPeer`, `AddPeer`, `RemovePeer` |
 | `pathvector.v1.RibService` | `GetBestRoute`, `ListRoutes`, `ListCandidates` |
-| `pathvector.v1.PolicyService` | `SetImportDefault`, `SetExportDefault` |
+| `pathvector.v1.PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
 | `pathvector.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `ListOriginatedRoutes` |
 | `pathvector.v1.WatchService` | `WatchRoutes`, `WatchPeers` |
 
@@ -634,6 +858,14 @@ applies. eBGP peers are sent `local_ipv6` whatever was asked for
 routes are not installed in the kernel.
 
 Full schema: [`proto/pathvector/v1/management.proto`](../proto/pathvector/v1/management.proto)
+
+**Restarts:** dynamic peers and policy changes are saved; originated routes are not. Every
+mutating response says which in its `persistence` field. A policy change is saved before the call
+succeeds and overrides the config file; see
+[stored policy changes](PERSISTENCE.md#stored-policy-changes) for what happens when the file
+changes later. [PERSISTENCE.md](PERSISTENCE.md) also has the full matrix, how a controller
+[reconciles its originated routes](PERSISTENCE.md#reconciling-originated-routes), and backup and
+restore.
 
 The `pathvector` CLI wraps all services with a human-friendly interface. `grpcurl` works
 for ad-hoc queries or scripting:
@@ -726,8 +958,11 @@ in progress; poll `ListPeers` until the peer disappears before retrying.
 
 **Persistence:** peers added via `AddPeer` are saved to `dynamic_peers.toml`, next to the
 config file, and loaded again at startup; `RemovePeer` takes them out of it. A peer that is
-also in the config file uses the config file's entry. The file holds any `md5_password` in
-clear text; see the sidecar notes under
+also in the config file uses the config file's entry, so removing such a peer lasts only until
+the next restart. The response is sent before the file is written
+([#182](https://github.com/dbrucknr/pathvector/issues/182)). See
+[PERSISTENCE.md](PERSISTENCE.md#the-sidecar) for the format and when startup
+refuses the file. The file holds any `md5_password` in clear text; see the sidecar notes under
 [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385).
 
 **Side effects of `RemovePeer`:** the daemon clears the peer's Adj-RIB-In, re-runs
@@ -1143,11 +1378,10 @@ With `"best-effort"`, pathvectord logs a warning at startup for every peer with
 - **IPv6 peers:** not yet implemented; same as above.
 
 **Dynamic-peer sidecar:** an entry in `dynamic_peers.toml` with an invalid
-`md5_password` (empty or over 80 bytes, which older versions accepted) is logged and
-skipped at startup but kept in the file so you can fix it; other peers still load. If the
-file is not valid TOML at all, no dynamic peers load and pathvectord will not overwrite it
-until it is fixed or removed. Config errors report the line number without quoting it, so
-passwords never reach the logs.
+`md5_password` (empty or over 80 bytes, which older versions accepted) stops pathvectord at
+startup, as does any other [damaged sidecar](PERSISTENCE.md#the-sidecar). The
+error names the entry and the file is left for you to fix. Config and sidecar errors never
+quote the file, so passwords never reach the logs.
 
 **Sidecar file permissions:** `dynamic_peers.toml` and the config file hold passwords
 **in clear text**. On Unix, pathvectord keeps the sidecar readable and writable by its owner only:
@@ -1240,7 +1474,7 @@ already had an Established session with the peer:
 
 | OPEN sent to a peer | R bit | F bit | The peer, on re-establishment |
 |---|---|---|---|
-| before any session with it since pathvectord started | set if `restarting`, within `graceful_restart_time` of startup | clear | removes at once whatever it retained for us |
+| before any session with it since pathvectord started | set if `restarting`, within `graceful_restart_time` of startup | clear | removes at once whatever it retained for us (RFC 4724 §4.2; GoBGP 4.5.0 waits for our End-of-RIB) |
 | after one (a reconnect, or `RemovePeer` then `AddPeer`) | clear | set | keeps the retained routes until our End-of-RIB |
 
 An attempt that fails before reaching Established changes nothing.
@@ -1252,7 +1486,7 @@ routes immediately on session loss.
 
 ### Restarting pathvectord
 
-Graceful restart does **not** currently carry your routes across a restart of pathvectord:
+Do **not** rely on graceful restart to carry your routes across a restart of pathvectord:
 
 - On Linux, pathvectord installs kernel routes with protocol tag `RTPROT_BGP`. They survive a
   crash or a stop and keep forwarding while the daemon is down.
@@ -1264,13 +1498,15 @@ Graceful restart does **not** currently carry your routes across a restart of pa
   ```
 
 - Its first OPEN to each peer therefore has the F bit clear. A peer keeps your routes while
-  pathvectord is down (up to the restart time), removes them when the session re-establishes,
-  and learns them again as pathvectord advertises them.
+  pathvectord is down (up to the restart time). When the session re-establishes, a peer that
+  follows RFC 4724 removes them at once, and learns them again as pathvectord advertises them.
 
 With `selection_deferral_time` set, that last gap lasts until pathvectord's deferred
 advertisement. For **BGP blackhole advertisement** (RFC 7999), expect upstream peers to stop
 discarding the attacked prefix from re-establishment until the blackhole is advertised again;
-routes originated over gRPC must also be re-added after a restart.
+routes originated over gRPC must also be re-added after a restart. See
+[PERSISTENCE.md](PERSISTENCE.md#graceful-restart-does-not-preserve-originated-routes) for what
+two implementations were seen to do, and a proposed design.
 
 Keeping the kernel routes across a restart, which would allow the F bit, is not implemented
 (see `TODO.md`).
@@ -1351,6 +1587,55 @@ stale_route_time = 360   # 0 disables the timer
 - It applies whether or not the "N" bit was exchanged.
 
 Peers added over gRPC (`AddPeer`) have the default; `AddPeer` does not carry the setting.
+
+---
+
+## Outbound queue overflow and recovery
+
+Each peer has a bounded queue of 256 outgoing UPDATE messages. An UPDATE that does
+not fit is dropped, so pathvectord resets that peer's session with Cease / Out of
+Resources (RFC 4486 §4) and sends the whole table again on the next session. Other
+peers are not affected.
+
+**A successful management request is not evidence of delivery.** `OriginateRoute`
+and the other mutating calls return success when the daemon's own tables have
+changed, whether or not the peers have been sent the change.
+
+### How long recovery takes
+
+| Step | What bounds it |
+|---|---|
+| The overflow is noticed | At once, as part of making the change. |
+| The reset is issued | When the event loop is next free: after the session events already queued have been handled. It does not depend on further traffic or timers. There is no wall-clock limit for a loop that is busy. |
+| The old connection closes | The Cease is queued behind data already being written. After 5 s the connection is dropped whether or not it was sent. This does not delay the next step. |
+| pathvectord reconnects | After the peer's `connect_retry_time`, **120 s by default** and never less than 1 s. Connections from the peer are refused until then, so the peer cannot shorten the wait. |
+| The table is correct again | When the new session's table dump has arrived. |
+
+So a peer that is reading again is correct after about `connect_retry_time` plus
+the time to open the session and send the table.
+
+There is **no bound** if the table itself cannot be sent without filling the
+queue, which routes with many differing attributes can cause: the new session is
+reset as well, and so on
+([#281](https://github.com/dbrucknr/pathvector/issues/281)).
+
+A peer that negotiated Graceful Restart with the RFC 8538 "N" bit may keep the old
+routes, withdrawn ones included, until the new session. End-of-RIB removes any
+that were not sent again.
+
+### What to watch
+
+| Signal | What it shows |
+|---|---|
+| Log, `ERROR`: `closing session: outbound UPDATE channel overflowed` | An overflow reset, with the `peer`. This is the only signal specific to overflow. |
+| `pathvectord_bgp_sessions_terminated_total{reason="notification_sent"}` | The session was ended by pathvectord. Other errors it detects count here too. |
+| `pathvectord_bgp_session_up` | `0` while the peer is down. |
+| `pathvectord_bgp_sessions_established_total` | Rises when the peer is back. Rising repeatedly with the above means the table cannot be sent. |
+| `GetPeer` / `ListPeers`: `session_state`, `uptime_seconds`, `prefixes_advertised` | Idle while down; afterwards Established with a new, small uptime. A poller can miss a short outage, so compare uptime or the counter rather than the state alone. |
+| `WatchPeers` | An event for each change of session state. |
+
+`prefixes_advertised` counts what pathvectord has put in the peer's Adj-RIB-Out. Between
+an overflow and the reset it includes changes that were dropped.
 
 ---
 

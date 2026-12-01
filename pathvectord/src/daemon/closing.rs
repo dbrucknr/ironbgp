@@ -7,9 +7,13 @@
 //! "drops the TCP connection"), so an UPDATE still queued from such a session
 //! must be ignored.
 //!
-//! This is bookkeeping only: it sends nothing and touches no table.
+//! This is bookkeeping only: it sends nothing and touches no table. A stall
+//! does wake whoever sends the reset, since it may be recorded by something
+//! other than the code that does.
 
-use std::{collections::HashSet, net::IpAddr};
+use std::{collections::HashSet, net::IpAddr, sync::Arc};
+
+use tokio::sync::Notify;
 
 /// The sessions being closed.
 ///
@@ -23,6 +27,8 @@ pub(super) struct ClosingSessions {
     /// Peers whose outbound UPDATE channel overflowed and whose reset has not
     /// been taken. Private, so that it can only be taken by closing them.
     stalled: Vec<IpAddr>,
+    /// See [`reset_owed`](Self::reset_owed).
+    reset_owed: Arc<Notify>,
 }
 
 impl ClosingSessions {
@@ -36,6 +42,13 @@ impl ClosingSessions {
     /// not closed until [`take_stalled`](Self::take_stalled) issues the reset.
     pub(super) fn stall(&mut self, peer: IpAddr) {
         self.stalled.push(peer);
+        self.reset_owed.notify_one();
+    }
+
+    /// Notified by each [`stall`](Self::stall). It holds one permit, so a stall
+    /// recorded while nothing is waiting is not missed.
+    pub(super) fn reset_owed(&self) -> Arc<Notify> {
+        Arc::clone(&self.reset_owed)
     }
 
     /// The peers to reset since the last call, each now closing. The caller

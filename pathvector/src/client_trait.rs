@@ -150,6 +150,36 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        async fn list_stored_policies(
+            &mut self,
+        ) -> Result<
+            Vec<pathvector_client::types::StoredPolicy>,
+            pathvector_client::error::ClientError,
+        > {
+            if let Some(e) = self.check_error() {
+                return Err(e);
+            }
+            Ok(vec![pathvector_client::types::StoredPolicy {
+                peer: "192.0.2.1".parse().unwrap(),
+                direction: pathvector_client::types::PolicyDirection::Export,
+                accept: false,
+                in_force_ipv4: Some(false),
+                in_force_ipv6: None,
+                definition_changed: true,
+            }])
+        }
+
+        async fn clear_stored_policy(
+            &mut self,
+            _peer: std::net::IpAddr,
+            _direction: pathvector_client::types::PolicyDirection,
+        ) -> Result<(), pathvector_client::error::ClientError> {
+            if let Some(e) = self.check_error() {
+                return Err(e);
+            }
+            Ok(())
+        }
+
         async fn originate_route(
             &mut self,
             _params: pathvector_client::types::OriginateRouteParams,
@@ -188,6 +218,18 @@ pub(crate) mod tests {
                 return Err(e);
             }
             Ok(u32::try_from(prefixes.len()).unwrap_or(u32::MAX))
+        }
+
+        async fn originated_routes(
+            &mut self,
+        ) -> Result<pathvector_client::types::OriginatedRoutes, pathvector_client::error::ClientError>
+        {
+            Ok(pathvector_client::types::OriginatedRoutes {
+                routes: self.list_originated_routes().await?,
+                daemon_instance_id: Some(pathvector_client::types::DaemonInstanceId(
+                    "mock-instance".to_owned(),
+                )),
+            })
         }
 
         async fn list_originated_routes(

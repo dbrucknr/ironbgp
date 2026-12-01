@@ -305,11 +305,23 @@ fix.
 
 For #266 they check that `FibWriter`'s installs and withdrawals do not depend on whether a
 unicast or a null route is there, that a withdrawal leaves a static route alone, and that the
-startup cleanup removes a null route left by a previous run.
+startup cleanup removes a null route left by a previous run. For #299 they check that what
+`resolve_v4` / `resolve_v6` report can be installed as it stands: through an attached
+subnet, a gateway, an `onlink` gateway and an IPv6 gateway, and that the kernel refuses
+`NEXT_HOP` itself where it is not on a link. They also check that static and other speakers'
+routes survive every write, that the writer's own route changes in place, and that exactly the
+recorded routes are removed (#61). `fib::owned::tests` checks the same rules on every platform
+over a model of the three kernel operations, including a stop after every operation and a
+ledger that fails at random. The kernel tests also stop the writer between the record and the
+kernel. `pathvectord`'s `fib::journal` tests cover unwritable storage, failed writes, a removed
+or damaged file; `tests/startup_failure.rs` (Linux) that the daemon does not start, or dial,
+without a usable journal. For #300 the kernel tests check that the BGP routes listed at
+startup are those of the table installed into.
 
 `pathvectord/src/fib/kernel_tests.rs` runs the asynchronous writer itself (`FibManager` over
 `FibWriter`) and reads the table with `ip route`: every pair of operations from every starting
-state, written one at a time and coalesced, for both families. **CI does not run these**; they
+state, written one at a time and coalesced, for both families; and that a route is installed
+behind a gateway and follows it when it moves, goes and returns (#299). **CI does not run these**; they
 need `iproute2` and `--test-threads=1` in a disposable namespace:
 
 ```bash
@@ -335,6 +347,26 @@ docker run --rm --network none --cap-add NET_ADMIN \
   --sysctl net.ipv6.conf.all.disable_ipv6=0 -v "$PWD":/src -w /src rust:1.88 \
   cargo test -p pathvector-sys --test kernel_fib_netns -- --ignored
 ```
+
+### Next-hop resolution: `fib_table` and `next_hop_table`
+
+[`pathvectord/tests/fib_table_next_hop/`](pathvectord/tests/fib_table_next_hop/README.md)
+runs the real daemon between BIRD peers in separate network namespaces and records what
+is selected, advertised and installed for each setting of the two tables (issues #186
+and #300), and checks the installed gateway (#299) and that a kill and restart touches only
+the daemon's own routes, that a journal made unwritable freezes the kernel table and fails
+`/readyz` until it is repaired, and that an unusable one stops startup. It needs Docker and is
+not part of CI:
+
+```bash
+pathvectord/tests/fib_table_next_hop/run.sh
+```
+
+Its baseline records expected behaviour, including open gaps; read its README before
+updating a row.
+
+`pathvectord`'s kernel tests and this lab are the end-to-end evidence for the writer and
+are run by hand.
 
 ---
 
@@ -721,6 +753,16 @@ just e2e-down  # stop and clean up
 | `originated_route_with_blackhole_community_propagates` | RFC 7999 | BLACKHOLE-tagged route forwarded to peers that accept it |
 | `originated_and_peer_routes_coexist` | RFC 4271 §9.2 | Local originated routes and peer-received routes coexist correctly |
 
+#### Next-hop eligibility and blocked routes (`next_hop_eligibility.rs`, `fib.rs`)
+
+Both run the daemon with `CAP_NET_ADMIN` and add routes inside its container.
+
+| Test | Rule | What it proves |
+|---|---|---|
+| `an_originated_route_that_would_resolve_itself_is_not_advertised` | RFC 4271 §9.1.2, §9.1.2.1 | Originating it succeeds and it stays listed, but it is not selected and the peer is not sent it, while routes with the same next hop are. IPv4 only: an IPv6 request's next hop is not used |
+| `an_originated_route_installed_beside_the_resolving_table_is_advertised` | RFC 4271 §3.2, §9.1.2 (applying them to two Linux tables is an interpretation) | With `fib_table` apart from `next_hop_table`, the same origination is selected, advertised and listed |
+| `a_blocked_route_fails_readyz_until_the_other_route_is_gone` | `pathvectord/README.md`, "Routes the daemon did not add"; RFC 4271 §3.2 | A learned route held off by another source's route makes `/readyz` 503 (`kernel_fib_routes_not_applied`) and leaves that route alone; once it is removed the BGP route installs and `/readyz` recovers in the same process |
+
 ### Protocol validation notes
 
 These are lessons from the initial GoBGP interoperability validation (2026-05-31) that
@@ -776,9 +818,16 @@ UAPI exactly.
 | Session policy | `Required` (default) + unenforceable → error, no SYN sent | `required_key_that_cannot_be_enforced_is_an_error`, `required_but_unenforceable_never_connects` |
 | Session policy | `BestEffort` → `Unenforced(reason)` + warning; never hides `Os` errors | `best_effort_reports_unenforced_with_reason`, `best_effort_connects_when_unenforceable`, `best_effort_does_not_hide_os_errors` |
 | Session policy | A spawned session whose required key is unenforceable logs peer and reason | `required_md5_failure_is_logged_by_running_session` |
-| Config / sidecar | Parse errors never print a password (syntax error, over-length, bare value) | `test_config_errors_do_not_reveal_md5_password`, `unparseable_sidecar_log_does_not_reveal_passwords`, `rejected_sidecar_password_is_not_logged` |
-| Config / sidecar | One invalid sidecar entry keeps the others and is preserved on write; an unparseable file is never overwritten | `invalid_entry_does_not_drop_valid_peers`, `unparseable_sidecar_is_never_overwritten` |
-| Config / sidecar | The sidecar is written as 0600, over a looser stale `.tmp`, a symlinked one or an operator's mode; startup removes group and other access without touching content or non-regular files | `new_sidecar_is_owner_only`, `stale_tmp_with_looser_mode_does_not_loosen_sidecar`, `symlink_at_tmp_path_is_not_written_through`, `rewrite_replaces_operator_mode_with_owner_only`, `load_removes_group_and_other_access`, `load_restricts_unparseable_sidecar_without_rewriting_it`, `load_does_not_change_mode_of_non_regular_file`, `load_logs_the_mode_change_without_passwords` |
+| Config / sidecar | Parse errors never print a password (syntax error, over-length, bare value) | `test_config_errors_do_not_reveal_md5_password`, `an_unparseable_sidecar_error_does_not_reveal_passwords`, `a_refused_entry_does_not_reveal_its_password` |
+| Config / sidecar | A corrupt, newer, empty or partly invalid sidecar is refused, stops the start and is never overwritten | `damaged_text_is_refused`, `damaged_policy_entries_are_refused`, `a_newer_version_is_refused_as_newer`, `one_invalid_entry_refuses_the_sidecar`, `an_unusable_sidecar_is_never_overwritten`, `a_damaged_or_newer_sidecar_stops_the_start` |
+| Config / sidecar | The unversioned format loads and is migrated by the next write; earlier readers still find the peers; a new peer field forces a version decision | `the_unversioned_format_is_read`, `the_next_write_migrates_an_unversioned_sidecar`, `a_reader_that_predates_versions_still_finds_the_peers`, `a_new_peer_field_needs_a_new_format_version` |
+| Config / sidecar | Writes flush the file, rename, then flush the directory; a failed or interrupted write leaves what was saved; one writer at a time | `replace_flushes_the_contents_then_renames_then_flushes_the_directory`, `a_failure_before_the_rename_leaves_the_old_file_and_no_tmp`, `an_interrupted_write_keeps_the_previous_peers`, `a_failed_write_leaves_what_was_saved`, `there_is_one_writer_at_a_time` |
+| Config / sidecar | `pathvectord sidecar check` / `export` / `restore` | `persistence::cli::tests`, `an_exported_backup_restores_the_dynamic_peers` |
+| Stored policy | Saved before acknowledged; reject wins when the definition changed, per family; failed writes change nothing; cleared and removed with a dynamic peer; kept for a config-file peer | `persistence::policy::tests`, `daemon::policy_store::tests`, `an_acknowledged_restriction_survives_a_restart`, `a_restriction_that_cannot_be_saved_fails_the_call`, `a_config_file_restriction_added_later_wins_over_a_stored_permission` |
+| Restart (real binary) | Each row of the matrix in `pathvectord/PERSISTENCE.md`: peers, policy, originated routes and instance ID, max-prefix latch | `pathvectord/tests/restart.rs` |
+| Reconcile (real binary) | The level-triggered loop, judged by what a peer receives: replacement, withdrawal, missed changes, a lost response, a restart mid-pass, an inventory over 4 MiB | `pathvectord/tests/reconcile.rs` |
+| Inventory | Both families, as originated, paged; a restart between pages restarts the listing | `the_inventory_returns_originated_routes_faithfully_in_pages`, `pathvector-client/tests/originated_pages.rs` |
+| Restart at a GR peer (needs `gobgpd`; ignored by default, not run in CI) | Retention while down, removal on return, partial and full replay, Restart Time expiry | `pathvectord/tests/gr_restart_gobgp.rs` |
 | Daemon wiring | Key and policy reach static and dynamic sessions | `build_daemon_md5_password_reaches_session_config`, `build_daemon_best_effort_md5_reaches_session_config`, `add_peer_wires_md5_key_and_enforcement_into_session_config` |
 | Listener (fake port) | Keys installed before `listen()`; per address family; add / rotate / remove on the live socket; same key again is a no-op | `key_configured_before_bind_is_installed_before_listen`, `listener_installs_only_its_own_family`, `rotation_installs_the_new_key_and_replaces_the_socket`, `removing_an_installed_key_takes_it_off_the_socket`, `setting_the_same_key_again_is_a_no_op` |
 | Listener (fake port) | Connection queued before a key change is closed, not handed over; a key installed while listening makes the listener replace its socket, with every key installed before the new `listen()`; the per-family unsettled counter matches a scan through every transition | `connection_queued_before_a_new_key_is_rejected`, `key_change_replaces_the_socket_with_keys_installed_before_listen`, `unsettled_count_follows_every_transition` |

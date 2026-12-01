@@ -106,11 +106,17 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
             management: config::ManagementConfig::default(),
             bgp_port: 0, // 0 = OS assigns; listener will fail to bind but tests don't need it
             metrics_port: None,
+            fib_required: false,
+            health_port: None,
+            health_address: std::net::Ipv4Addr::LOCALHOST.into(),
             local_ipv6: None,
             cluster_id: None,
             confederation_id: None,
             fib_table: 254,
+            next_hop_table: None,
             fib_metric: 20,
+            fib_journal: None,
+            fib_install: true,
             graceful_restart_time: 0,
             restarting: false,
             selection_deferral_time: 0,
@@ -142,6 +148,7 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
             })
             .collect(),
         sidecar_path: None,
+        restored: Default::default(),
     }
 }
 
@@ -805,33 +812,6 @@ async fn session_is_given_first_and_reconnect_capabilities_before_start() {
     assert!(reconnect.contains(&Capability::Role(Role::Provider)));
 }
 
-// ── withdraw_stale_bgp_routes ─────────────────────────────────────────────
-//
-// Full integration coverage (actual netlink withdrawals against a Linux
-// kernel) belongs in the Gap 8 e2e test.  These unit tests verify the
-// portable logic: empty inputs are a no-op, and the function completes
-// without panicking.  On non-Linux platforms FibWriter::new always fails so
-// the stale lists are always empty — the tests reflect that reality.
-
-#[tokio::test]
-async fn withdraw_stale_bgp_routes_empty_lists_is_noop() {
-    // On non-Linux, FibWriter::new fails so this test exercises the
-    // `stale_bgp_routes` → empty path.  On Linux it exercises the real
-    // writer with no routes to delete (ESRCH suppressed by withdraw_v4/v6).
-    // Either way the function must complete without error or panic.
-    let (kernel_fib, _rx) = pathvector_sys::KernelFib::new(254);
-    let (stale_v4, stale_v6) = kernel_fib
-        .stale_bgp_routes()
-        .await
-        .unwrap_or((vec![], vec![]));
-
-    // If a writer is available, run the cleanup; otherwise just verify the
-    // stale list query itself didn't panic.
-    if let Ok(writer) = pathvector_sys::FibWriter::new(254, 20) {
-        withdraw_stale_bgp_routes(stale_v4, stale_v6, &writer).await;
-    }
-}
-
 // ── Dynamic peer persistence (sidecar) ───────────────────────────────────
 
 /// Simulates a daemon restart: a peer is written to the sidecar, then the
@@ -845,12 +825,14 @@ async fn withdraw_stale_bgp_routes_empty_lists_is_noop() {
 async fn dynamic_peer_from_sidecar_is_loaded_on_restart() {
     let dir = tempfile::tempdir().unwrap();
     let sidecar_path = dir.path().join("dynamic_peers.toml");
-    let store = config::DynamicPeerStore::new(sidecar_path.clone());
+    let store = crate::persistence::DynamicPeerStore::new(sidecar_path.clone());
 
     // Write a peer into the sidecar as if it had been added via add_peer
     // during a previous run.
     let peer_ip = Ipv4Addr::new(10, 0, 0, 5);
     store
+        .writer()
+        .await
         .upsert(config::PeerConfig {
             address: IpAddr::V4(peer_ip),
             port: 179,
@@ -872,15 +854,12 @@ async fn dynamic_peer_from_sidecar_is_loaded_on_restart() {
             stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         })
-        .await;
+        .await
+        .unwrap();
 
-    // Replicate what main.rs does on startup: load sidecar, merge into cfg.
+    // What main.rs does on startup: load the sidecar, merge into cfg.
     let mut cfg = make_config(&[]);
-    for p in store.load() {
-        if !cfg.peers.iter().any(|x| x.address == p.address) {
-            cfg.peers.push(p);
-        }
-    }
+    crate::persistence::restore(&mut cfg, store.load().unwrap());
     cfg.sidecar_path = Some(sidecar_path);
 
     // Build daemon — the sidecar peer must be treated as a static peer.
@@ -900,15 +879,17 @@ async fn dynamic_peer_from_sidecar_is_loaded_on_restart() {
 }
 
 /// A peer in the sidecar must not be duplicated if it also appears in the
-/// static config — the deduplication in main.rs must prevent a double-add.
+/// static config — `persistence::restore` must prevent a double-add.
 #[tokio::test]
 async fn sidecar_peer_already_in_static_config_not_duplicated() {
     let dir = tempfile::tempdir().unwrap();
     let sidecar_path = dir.path().join("dynamic_peers.toml");
-    let store = config::DynamicPeerStore::new(sidecar_path.clone());
+    let store = crate::persistence::DynamicPeerStore::new(sidecar_path.clone());
 
     let peer_ip = Ipv4Addr::new(10, 0, 0, 5);
     store
+        .writer()
+        .await
         .upsert(config::PeerConfig {
             address: IpAddr::V4(peer_ip),
             port: 179,
@@ -930,15 +911,12 @@ async fn sidecar_peer_already_in_static_config_not_duplicated() {
             stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         })
-        .await;
+        .await
+        .unwrap();
 
     // Same peer already in the static config — dedup must skip the sidecar entry.
     let mut cfg = make_config(&[(IpAddr::V4(peer_ip), 65099)]);
-    for p in store.load() {
-        if !cfg.peers.iter().any(|x| x.address == p.address) {
-            cfg.peers.push(p);
-        }
-    }
+    crate::persistence::restore(&mut cfg, store.load().unwrap());
     cfg.sidecar_path = Some(sidecar_path);
 
     let (spawn_fn, spawned_peers) = make_mock_spawn();
@@ -949,20 +927,4 @@ async fn sidecar_peer_already_in_static_config_not_duplicated() {
         1,
         "peer must not be spawned twice when present in both static config and sidecar"
     );
-}
-
-#[tokio::test]
-async fn withdraw_stale_bgp_routes_skips_absent_routes_gracefully() {
-    // Feed routes that are not in the kernel FIB.  On Linux, withdraw_v4/v6
-    // treat ESRCH as Ok(()); on non-Linux, FibWriter::new fails so the
-    // block is skipped.  Either way: no panic, no error propagation.
-    let routes_v4 = vec![
-        ("192.0.2.0".parse().unwrap(), 24u8),
-        ("198.51.100.0".parse().unwrap(), 24u8),
-    ];
-    let routes_v6 = vec![("2001:db8::".parse().unwrap(), 32u8)];
-
-    if let Ok(writer) = pathvector_sys::FibWriter::new(254, 20) {
-        withdraw_stale_bgp_routes(routes_v4, routes_v6, &writer).await;
-    }
 }
