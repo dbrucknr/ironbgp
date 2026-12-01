@@ -1043,11 +1043,12 @@ fn test_propagate_prefix_full_withdraw_on_empty_rib_returns_false() {
 
 // ── What an UPDATE propagates: best-path changes only (RFC 4271 §9.2) ─────────
 
-/// Every message the observer has been sent since the last drain, as
-/// (announced, withdrawn) prefixes and the ORIGIN of each announcement.
-fn drain_observer(
-    rx: &mut mpsc::Receiver<UpdateMessage>,
-) -> (Vec<(Nlri<Ipv4Addr>, Option<Origin>)>, Vec<Nlri<Ipv4Addr>>) {
+/// What the observer was sent: each announced prefix with its ORIGIN, and
+/// the withdrawn prefixes.
+type Observed = (Vec<(Nlri<Ipv4Addr>, Option<Origin>)>, Vec<Nlri<Ipv4Addr>>);
+
+/// Every message the observer has been sent since the last drain.
+fn drain_observer(rx: &mut mpsc::Receiver<UpdateMessage>) -> Observed {
     let mut announced = Vec::new();
     let mut withdrawn = Vec::new();
     while let Ok(msg) = rx.try_recv() {
@@ -1107,12 +1108,11 @@ fn update_propagates_exactly_the_best_path_changes() {
     let p = nlri("203.0.113.0/24");
     let mut obs = rx.remove(&c).unwrap();
     let mut step = |state: &mut DaemonState, from: IpAddr, msg: UpdateMessage| {
+        let expired = Instant::now()
+            .checked_sub(MRAI + std::time::Duration::from_secs(1))
+            .expect("the clock is past one MRAI interval");
         for peer in [a, b, c] {
-            state.mrai.set_last_sent(
-                peer,
-                p,
-                Instant::now() - MRAI - std::time::Duration::from_secs(1),
-            );
+            state.mrai.set_last_sent(peer, p, expired);
         }
         state.on_route_update(from, msg);
         state.flush_pending();
@@ -1187,4 +1187,46 @@ fn update_propagates_exactly_the_best_path_changes() {
         vec![p],
         "an unfeasible route with no replacement is withdrawn"
     );
+}
+
+/// The routes of one UPDATE carry the same rare attributes, so they are
+/// stored once: every prefix's Adj-RIB-In and Loc-RIB route points at one
+/// allocation, and it holds exactly what the UPDATE carried.
+#[test]
+fn routes_of_one_update_share_their_rare_attributes() {
+    let a: IpAddr = "10.0.0.1".parse().unwrap();
+    let (mut state, _rx) = make_state(65002, &[(a, 65001)]);
+    state.on_established(
+        a,
+        "10.0.0.1".parse().unwrap(),
+        PeerType::External,
+        65001,
+        90,
+        &[],
+        None,
+    );
+    let communities = vec![Community::new(0xFDE9_0001), Community::new(0xFDE9_0002)];
+    state.on_route_update(
+        a,
+        UpdateMessage {
+            withdrawn: vec![],
+            attributes: vec![
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath::from_sequence(vec![Asn::new(65001)])),
+                PathAttribute::NextHop("192.0.2.1".parse().unwrap()),
+                PathAttribute::Communities(communities.clone()),
+            ],
+            announced: vec![nlri("203.0.113.0/24"), nlri("198.51.100.0/24")],
+        },
+    );
+    let adj = &state.adj_ribs_in[&a];
+    let rare = |r: &Route<Ipv4Addr>| r.rare.clone().expect("communities were carried");
+    let first = rare(adj.get(&nlri("203.0.113.0/24")).unwrap());
+    for prefix in ["203.0.113.0/24", "198.51.100.0/24"] {
+        let in_adj = rare(adj.get(&nlri(prefix)).unwrap());
+        let in_loc = rare(state.rib.loc_rib.best(&nlri(prefix)).unwrap());
+        assert!(Arc::ptr_eq(&first, &in_adj), "{prefix}: Adj-RIB-In shares");
+        assert!(Arc::ptr_eq(&first, &in_loc), "{prefix}: Loc-RIB shares");
+    }
+    assert_eq!(first.communities, communities);
 }

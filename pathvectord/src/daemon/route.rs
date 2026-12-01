@@ -1565,6 +1565,24 @@ pub(super) fn process_update(
 
     // Wrap once; every route in this UPDATE shares the same Arc<AsPath>.
     let shared_as_path = Arc::new(as_path);
+    // Likewise the rare attributes, for IPv4 and IPv6 routes alike: one
+    // allocation per UPDATE instead of one per prefix, kept shared as the
+    // route is copied into the Loc-RIB. ORIGINATOR_ID and CLUSTER_LIST are
+    // stored exactly as received: RFC 4456 §9 best-path step (f), the
+    // CLUSTER_LIST step and RR loop prevention on re-advertisement read them
+    // from the stored route.
+    let shared_rare = pathvector_rib::RareAttrs {
+        communities,
+        large_communities,
+        extended_communities,
+        cluster_list,
+        atomic_aggregate,
+        aggregator,
+        originator_id,
+        otc,
+        unknown,
+    }
+    .into_shared();
 
     let all_announced = msg
         .announced
@@ -1617,37 +1635,7 @@ pub(super) fn process_update(
         if let Some(m) = med {
             builder = builder.med(m);
         }
-        for &c in &communities {
-            builder = builder.community(c);
-        }
-        for &lc in &large_communities {
-            builder = builder.large_community(lc);
-        }
-        for &ec in &extended_communities {
-            builder = builder.extended_community(ec);
-        }
-        if atomic_aggregate {
-            builder = builder.atomic_aggregate();
-        }
-        if let Some(agg) = aggregator {
-            builder = builder.aggregator(agg);
-        }
-        if let Some(asn) = otc {
-            builder = builder.otc(asn);
-        }
-        for attr in &unknown {
-            builder = builder.unknown_attribute(attr.clone());
-        }
-
-        // RFC 4456 §9: best-path step (f) and the CLUSTER_LIST step read
-        // these from the stored route, so they are stored exactly as
-        // received.
-        if let Some(id) = originator_id {
-            builder = builder.originator_id(id);
-        }
-        if !cluster_list.is_empty() {
-            builder = builder.cluster_list(cluster_list.clone());
-        }
+        builder = builder.shared_rare(shared_rare.clone());
 
         let raw = builder.build();
 
@@ -1739,35 +1727,7 @@ pub(super) fn process_update(
         if let Some(m) = med {
             builder = builder.med(m);
         }
-        for &c in &communities {
-            builder = builder.community(c);
-        }
-        for &lc in &large_communities {
-            builder = builder.large_community(lc);
-        }
-        for &ec in &extended_communities {
-            builder = builder.extended_community(ec);
-        }
-        if atomic_aggregate {
-            builder = builder.atomic_aggregate();
-        }
-        if let Some(agg) = aggregator {
-            builder = builder.aggregator(agg);
-        }
-        if let Some(asn) = otc {
-            builder = builder.otc(asn);
-        }
-        for attr in &unknown {
-            builder = builder.unknown_attribute(attr.clone());
-        }
-        // Same as the IPv4 path: RFC 4456 §9 selection and RR loop
-        // prevention on re-advertisement both need these on IPv6 routes too.
-        if let Some(id) = originator_id {
-            builder = builder.originator_id(id);
-        }
-        if !cluster_list.is_empty() {
-            builder = builder.cluster_list(cluster_list.clone());
-        }
+        builder = builder.shared_rare(shared_rare.clone());
 
         let raw = builder.build();
 
