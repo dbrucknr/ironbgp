@@ -27,14 +27,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use pathvector_rib::BestPathChange;
 use pathvector_rib::oracle::NextHopOracle;
-use pathvector_session::message::{Capability, PathAttribute, Prefix, UpdateMessage};
-use pathvector_types::{AfiSafi, NextHop, Nlri, PeerType};
+use pathvector_session::message::{Capability, MpReachNlri, PathAttribute, Prefix, UpdateMessage};
+use pathvector_types::{AfiSafi, AsPath, Asn, NextHop, Nlri, Origin, PeerType};
 use tokio::sync::RwLock;
 use tonic::{Code, Request};
 
 use super::DaemonState;
 use super::last_feasible_tests::{Receivers, drain, sent_to};
-use super::tests::{make_state, with_recording_fib};
+use super::tests::{RecordingFib, make_state, with_recording_fib};
 use crate::grpc::origination_service;
 use crate::proto::{
     self, OriginateRouteRequest, OriginateRoutesRequest,
@@ -404,9 +404,9 @@ async fn an_invalid_next_hop_is_refused_and_nothing_is_originated() {
     }
 }
 
-/// An originated route says what to advertise; it must not change how this host
-/// forwards. That holds when it is originated and when its next hop comes back,
-/// while a route no best path backs any more is still removed.
+/// An originated route says what to advertise; it is never a forwarding route.
+/// That holds when it is originated and when its next hop comes back, and a
+/// route no best path backs any more is removed.
 #[tokio::test]
 async fn an_originated_route_is_never_installed_in_the_kernel() {
     let (state, _receivers) = all_up(Some(LOCAL_V6));
@@ -437,5 +437,100 @@ async fn an_originated_route_is_never_installed_in_the_kernel() {
     assert!(
         changes.contains(&BestPathChange::Withdrawn(nlri("2001:db8:3::/48"))),
         "{changes:?}"
+    );
+}
+
+fn learned(prefix: &str) -> UpdateMessage {
+    UpdateMessage {
+        withdrawn: vec![],
+        attributes: vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath::from_sequence(vec![Asn::new(65002)])),
+            PathAttribute::MpReachNlri(MpReachNlri {
+                afi_safi: AfiSafi::IPV6_UNICAST,
+                next_hop: NextHop::V6(v6(OTHER)),
+                prefixes: vec![Prefix::V6(nlri(prefix))],
+            }),
+        ],
+        announced: vec![],
+    }
+}
+
+/// A daemon that has installed the external peer's route for [`PREFIX`], with
+/// [`UNRESOLVABLE`] resolving once the flag is set.
+async fn with_installed_learned_route() -> (
+    Arc<RwLock<DaemonState>>,
+    Receivers,
+    Arc<RecordingFib>,
+    Arc<AtomicBool>,
+) {
+    let (state, receivers) = all_up(Some(LOCAL_V6));
+    let recovered = Arc::new(AtomicBool::new(false));
+    let fib = {
+        let mut state = state.write().await;
+        state.set_oracles(Oracle(recovered.clone()), Oracle(recovered.clone()));
+        let fib = with_recording_fib(&mut state);
+        assert!(
+            state
+                .on_route_update(IpAddr::V4(EBGP), learned(PREFIX))
+                .is_none()
+        );
+        fib
+    };
+    let installed = std::mem::take(&mut *fib.v6.lock().unwrap());
+    assert!(
+        matches!(installed[..], [BestPathChange::Announced(..)]),
+        "precondition: {installed:?}"
+    );
+    (state, receivers, fib, recovered)
+}
+
+/// RFC 4271 §9.1.2: "care must be taken to ensure that existing routes to the
+/// same destination that are now considered invalid are removed from the
+/// Routing Table". An originated route that wins is not installed, so the
+/// learned route it displaced has to go.
+#[tokio::test]
+async fn an_originated_winner_removes_the_learned_kernel_route() {
+    for next_hop in ["", "::", SUPPLIED] {
+        let (state, _receivers, fib, _) = with_installed_learned_route().await;
+
+        originate(&state, PREFIX, next_hop).await.unwrap();
+
+        assert_eq!(
+            *fib.v6.lock().unwrap(),
+            [BestPathChange::Withdrawn(nlri(PREFIX))],
+            "{next_hop:?}"
+        );
+    }
+}
+
+/// The same when the originated route only wins once its next hop resolves.
+/// Withdrawing it puts the learned route back.
+#[tokio::test]
+async fn an_originated_route_that_wins_on_recovery_removes_the_learned_kernel_route() {
+    let (state, _receivers, fib, recovered) = with_installed_learned_route().await;
+    originate(&state, PREFIX, UNRESOLVABLE).await.unwrap();
+    assert_eq!(*fib.v6.lock().unwrap(), [], "the learned route still wins");
+
+    recovered.store(true, Ordering::SeqCst);
+    state.write().await.on_fib_change();
+
+    assert_eq!(
+        std::mem::take(&mut *fib.v6.lock().unwrap()),
+        [BestPathChange::Withdrawn(nlri(PREFIX))]
+    );
+
+    state
+        .write()
+        .await
+        .withdraw_originated_route_v6(nlri(PREFIX));
+
+    let restored = fib.v6.lock().unwrap().clone();
+    assert!(
+        matches!(
+            &restored[..],
+            [BestPathChange::Announced(_, route)] if route.next_hop == Some(NextHop::V6(v6(OTHER)))
+        ),
+        "{restored:?}"
     );
 }

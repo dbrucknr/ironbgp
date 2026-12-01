@@ -855,7 +855,8 @@ loopback, multicast or IPv4-mapped, and must resolve for the route to be
 advertised. iBGP and confederation peers are sent it unless `next_hop_self`
 applies. eBGP peers are sent `local_ipv6` whatever was asked for
 ([#280](https://github.com/dbrucknr/pathvector/issues/280)). Originated IPv6
-routes are not installed in the kernel.
+routes are not installed in the kernel, and one that becomes best removes the
+route the daemon had installed for that prefix.
 
 Full schema: [`proto/pathvector/v1/management.proto`](../proto/pathvector/v1/management.proto)
 

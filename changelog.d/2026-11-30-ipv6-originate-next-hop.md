@@ -20,7 +20,10 @@ NEXT_HOP.
 
 Originated IPv6 routes are still not installed in the kernel: a locally
 originated route is now excluded from IPv6 FIB programming explicitly, since
-having a next hop would otherwise have started installing it.
+having a next hop would otherwise have started installing it. When an originated
+route becomes best, the kernel route the daemon installed for a learned one is
+now removed (RFC 4271 §9.1.2), so the host no longer forwards through the
+displaced peer. This applies to IPv6 only.
 
 eBGP peers are still sent `local_ipv6` whatever next hop was requested (#280).
 

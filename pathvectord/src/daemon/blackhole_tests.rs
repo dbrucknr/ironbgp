@@ -548,6 +548,32 @@ fn originating_a_blackholed_prefix_does_not_overwrite_the_null_route() {
     );
 }
 
+/// Releasing a null route restores the best route, unless that is an originated
+/// IPv6 route, which is never installed.
+#[test]
+fn releasing_a_null_route_does_not_install_an_originated_ipv6_route() {
+    use pathvector_rib::RouteBuilder;
+    use pathvector_types::{AsPath, NextHop, Origin};
+
+    let (mut state, mut receivers, fib) = established_gr();
+    agree(&mut state, a(), &SCOPE);
+    state.originate_route_v6(
+        RouteBuilder::new(p6(HOST_V6), Origin::Igp, AsPath::new())
+            .next_hop(NextHop::V6("2001:db8::1".parse().unwrap()))
+            .peer_type(pathvector_types::PeerType::Local)
+            .build(),
+    );
+    state.on_route_update(a(), v6_update(HOST_V6, &[BH]));
+    drain(&mut state, &mut receivers);
+    assert_eq!(bh6(&fib), vec![(p6(HOST_V6), true)], "precondition");
+    fib.v6.lock().unwrap().clear();
+
+    state.on_route_update(a(), v6_withdraw(HOST_V6));
+
+    assert_eq!(bh6(&fib), vec![(p6(HOST_V6), true), (p6(HOST_V6), false)]);
+    assert_eq!(*fib.v6.lock().unwrap(), []);
+}
+
 // ── Session lifecycle ────────────────────────────────────────────────────────
 
 /// A clean session end releases every null route the peer held, both families,
