@@ -244,8 +244,8 @@ impl std::fmt::Display for DaemonInstanceId {
 pub struct OriginatedRoutes {
     /// The process that answered. `None` from a daemon too old to say.
     pub daemon_instance_id: Option<DaemonInstanceId>,
-    /// Every originated route of both families, as originated. IPv6 routes
-    /// have no next hop: the daemon does not use the one in a request.
+    /// Every originated route of both families, as originated. An IPv6 route
+    /// requested with next hop `""` or `"::"` (this speaker) has none.
     pub routes: Vec<Route>,
 }
 

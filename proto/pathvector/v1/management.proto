@@ -610,7 +610,8 @@ message ListOriginatedRoutesRequest {
 message ListOriginatedRoutesResponse {
   /// Originated routes of both address families, IPv4 first. Each is the route
   /// as originated, with peer_address = "local", whether or not it is the best
-  /// path. IPv6 routes have no next_hop: the one in the request is not used.
+  /// path. An IPv6 route requested with next_hop "" or "::" (this speaker) has
+  /// no next_hop here.
   repeated Route routes = 1;
   /// Identifies the daemon process that answered: a new value after every
   /// restart, the same for the life of the process. Compare it only for

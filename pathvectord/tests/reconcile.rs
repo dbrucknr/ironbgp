@@ -40,7 +40,7 @@ const MRAI: Duration = Duration::from_secs(30);
 /// Every attribute a request can set and the daemon keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Attributes {
-    /// `None` for IPv6: the daemon does not use the one in a request.
+    /// `None` when the request asked for this speaker (`""` or `::`).
     next_hop: Option<String>,
     origin: Origin,
     communities: Vec<u32>,
@@ -68,7 +68,7 @@ fn wanted(routes: &[OriginateRouteParams]) -> Table {
         .iter()
         .map(|r| {
             let attributes = Attributes {
-                next_hop: (!r.prefix.contains(':')).then(|| r.next_hop.clone()),
+                next_hop: (!matches!(r.next_hop.as_str(), "" | "::")).then(|| r.next_hop.clone()),
                 origin: r.origin,
                 communities: r.communities.clone(),
                 large_communities: r.large_communities.clone(),

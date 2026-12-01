@@ -134,7 +134,7 @@ and a late request may still be applied. Read again; convergence comes from repe
 
 | Attribute | Note |
 |---|---|
-| `next_hop` | IPv4 only. For IPv6 the request's value is not used and the inventory returns none |
+| `next_hop` | compare as addresses. For IPv6, `""` and `::` mean this speaker and the inventory returns none |
 | `origin` | |
 | `communities`, `large_communities`, `extended_communities` | returned in the order given |
 | `local_pref`, `med` | absent and 0 are different |

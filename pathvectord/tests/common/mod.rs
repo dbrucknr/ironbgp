@@ -444,9 +444,16 @@ pub fn collect(update: &UpdateMessage, announced: &mut Announced) {
 }
 
 pub fn route(prefix: &str) -> OriginateRouteParams {
+    // An IPv6 route asks for this speaker (the configured `local_ipv6`), which
+    // needs no route to resolve it on the host running the test.
+    let next_hop = if prefix.contains(':') {
+        "::"
+    } else {
+        "192.0.2.1"
+    };
     OriginateRouteParams {
         prefix: prefix.to_owned(),
-        next_hop: "192.0.2.1".to_owned(),
+        next_hop: next_hop.to_owned(),
         origin: Origin::Igp,
         communities: vec![],
         large_communities: vec![],
