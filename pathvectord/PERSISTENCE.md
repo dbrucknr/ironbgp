@@ -297,7 +297,9 @@ partial set.
   startup until the sessions are up and have been received again: up to `replay_timeout` longer
   than without holding. Meanwhile traffic for those destinations follows another route the host
   has, or has none. `selection_deferral_time` adds nothing to this, as it delays only what is
-  advertised. This is read from the code; no test combines `replay_timeout` with kernel installs.
+  advertised. The removal and the gap are read from the code; no test restarts a daemon that has
+  installed routes. What the hold does with kernel installs from a first start is covered by
+  [`replay_fib.rs`](../pathvector-e2e/tests/replay_fib.rs).
 - If a peer did **not** see the old session close (power loss, a partition), RFC 4724 §4.2 has it
   learn of the restart from the new connection, which holding delays. Its Hold Timer may expire
   first. It then keeps the routes only if both sides set the RFC 8538 "N" bit, which pathvectord

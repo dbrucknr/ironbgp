@@ -763,6 +763,15 @@ Both run the daemon with `CAP_NET_ADMIN` and add routes inside its container.
 | `an_originated_route_installed_beside_the_resolving_table_is_advertised` | RFC 4271 §3.2, §9.1.2 (applying them to two Linux tables is an interpretation) | With `fib_table` apart from `next_hop_table`, the same origination is selected, advertised and listed |
 | `a_blocked_route_fails_readyz_until_the_other_route_is_gone` | `pathvectord/README.md`, "Routes the daemon did not add"; RFC 4271 §3.2 | A learned route held off by another source's route makes `/readyz` 503 (`kernel_fib_routes_not_applied`) and leaves that route alone; once it is removed the BGP route installs and `/readyz` recovers in the same process |
 
+#### Replay hold with kernel installs (`replay_fib.rs`)
+
+`replay_timeout` with `fib_table = 100` and `next_hop_table = 254`, `CAP_NET_ADMIN`, and two iBGP
+GoBGP peers: one the daemon has to dial and one that dials it.
+
+| Test | Rule | What it proves |
+|---|---|---|
+| `held_replay_follows_the_kernel_and_a_learned_route_uses_the_current_next_hop` | RFC 4271 §8.2.2, §9.1.2, §9.1.2.1; `pathvectord/README.md`, "Kernel routing tables" | While held, neither peer receives a BGP message. Next-hop changes made during the hold decide what is sent: at End-of-RIB each peer holds exactly the replayed routes that resolve then. A route learned afterwards is installed into table 100 alone, by the gateway and interface that resolve its next hop then, not those at startup. Asserts nothing about originated routes in the kernel (#280) |
+
 ### Protocol validation notes
 
 These are lessons from the initial GoBGP interoperability validation (2026-05-31) that
