@@ -217,6 +217,11 @@ The same applies to RFC 7999 null routes.
 **What is this daemon's** is recorded in `fib_journal`, not inferred from `proto bgp`, which
 other speakers use too. At startup exactly the recorded routes are removed.
 
+A route of its own that the daemon **cannot delete** stays recorded as its own and is tried
+again, within 30 seconds at most, whether or not its prefix is announced again. When
+replacing a route fails at removing the old one, both are removed. Until then a withdrawal
+that failed counts as not applied for readiness.
+
 #### The route journal
 
 **No kernel route is changed unless the change is on record first.** Each change is written

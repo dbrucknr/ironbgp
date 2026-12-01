@@ -354,24 +354,46 @@ wait_established() {
     done
 }
 
+# Most rows record that something is absent, which is evidence only if the
+# question was answered. Every query behind a row therefore returns non-zero
+# when it fails, and its caller gives up instead of writing the row.
+unobserved() {
+    echo "FAIL: could not observe: $*" >&2
+    return 1
+}
+
+daemon_routes() {
+    cli route list || unobserved "the daemon's best routes"
+}
+
+# An observer whose session is down holds no routes and says so successfully.
+observer_routes() { # namespace
+    local protocol routes
+    protocol=$(birdctl "$1" show protocols dut) || { unobserved "$1's session"; return 1; }
+    grep -q Established <<<"$protocol" || { unobserved "$1 is not established"; return 1; }
+    routes=$(birdctl "$1" show route) || { unobserved "$1's routes"; return 1; }
+    grep -q '^BIRD ' <<<"$routes" || { unobserved "$1 did not answer"; return 1; }
+    printf '%s\n' "$routes"
+}
+
 installed_tables() { # prefix
-    local tables
-    tables=$({
-        dut ip -4 route show table all proto bgp
-        dut ip -6 route show table all proto bgp
-    } | awk -v p="$1" '$1 == p || ($1 == "blackhole" && $2 == p) {
+    local v4 v6 tables
+    v4=$(dut ip -4 route show table all proto bgp) || { unobserved "IPv4 routes"; return 1; }
+    v6=$(dut ip -6 route show table all proto bgp) || { unobserved "IPv6 routes"; return 1; }
+    tables=$(printf '%s\n%s\n' "$v4" "$v6" |
+        awk -v p="$1" '$1 == p || ($1 == "blackhole" && $2 == p) {
             t = "main"; for (i = 1; i < NF; i++) if ($i == "table") t = $(i + 1); print t }' |
-        sort -u | paste -sd, -)
+        sort -u | paste -sd, -) || { unobserved "installed tables of $1"; return 1; }
     echo "${tables:--}"
 }
 
 # One row per originated or received prefix:
 # scenario  source  family  class  selected  to_ebgp  to_ibgp  installed_in
 observe() { # scenario
-    local scenario=$1 best oe oi source family class p sel e i
-    best=$(cli route list)
-    oe=$(birdctl "$OBS_E" show route)
-    oi=$(birdctl "$OBS_I" show route)
+    local scenario=$1 best oe oi source family class p sel e i installed
+    best=$(daemon_routes) || return 1
+    oe=$(observer_routes "$OBS_E") || return 1
+    oi=$(observer_routes "$OBS_I") || return 1
     for source in orig ebgp ibgp; do
         for family in v4 v6; do
             for class in $(classes $source $family); do
@@ -384,8 +406,9 @@ observe() { # scenario
                 grep -q -- "^$p " <<<"$oi" && i=yes
                 # Learned over iBGP and this speaker is no route reflector.
                 [[ $source == ibgp ]] && i=n/a
+                installed=$(installed_tables "$p") || return 1
                 printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$scenario" $source $family \
-                    "$class" $sel $e $i "$(installed_tables "$p")"
+                    "$class" $sel $e $i "$installed"
             done
         done
     done
@@ -595,29 +618,55 @@ check_unwritable_journal() {
         "$WORK/unwritable.log" || fail "unwritable journal: not explained"
 }
 
+# With any one query failing, an observation must fail rather than report the
+# route absent. Each case runs with that helper replaced.
+negative_controls() { # observation...
+    local fault
+    for fault in \
+        'cli() { return 42; }' \
+        'birdctl() { return 42; }' \
+        'birdctl() { echo "BIRD 2 ready."; }' \
+        'dut() { return 42; }' \
+        'dut() { [[ $* == *-4* ]] && return 42; ip netns exec "$DUT" "$@"; }' \
+        'dut() { [[ $* == *-6* ]] && return 42; ip netns exec "$DUT" "$@"; }'; do
+        if (
+            eval "$fault"
+            "$@"
+        ) >/dev/null 2>&1; then
+            fail "negative control: '$*' succeeded with $fault"
+        fi
+    done
+}
+
 # Changes made while the daemon runs. Prints "step<TAB>observation" rows.
 dynamic_checks() { # scenario
     local scenario=$1 via4=10.1.0.2 p=100.64.7.0/24
     report() {
-        local sel=no e=no
-        grep -qF -- "$p" <<<"$(cli route list)" && sel=yes
-        grep -q -- "^$p " <<<"$(birdctl "$OBS_E" show route)" && e=yes
+        local sel=no e=no best observed installed
+        best=$(daemon_routes) || return 1
+        observed=$(observer_routes "$OBS_E") || return 1
+        installed=$(installed_tables $p) || return 1
+        grep -qF -- "$p" <<<"$best" && sel=yes
+        grep -q -- "^$p " <<<"$observed" && e=yes
         printf '%s\torig\tv4\tnone:%s\t%s\t%s\t-\t%s\n' "$scenario" "$1" $sel $e \
-            "$(installed_tables $p)"
+            "$installed"
     }
     # The next hop of originated prefix $p gains a route in main, then in the
     # daemon's table (when different), then loses both.
-    ip -n "$DUT" route add 203.0.113.0/24 via $via4
+    ip -n "$DUT" route add 203.0.113.0/24 via $via4 || return 1
     sleep 2
-    report add-main
+    report add-main || return 1
     if [[ $scenario == empty ]]; then
-        ip -n "$DUT" route add 203.0.113.0/24 via $via4 dev link1 onlink table 100
+        ip -n "$DUT" route add 203.0.113.0/24 via $via4 dev link1 onlink table 100 || return 1
         sleep 2
-        report add-table100
-        ip -n "$DUT" route del 203.0.113.0/24 table 100
+        report add-table100 || return 1
+        ip -n "$DUT" route del 203.0.113.0/24 table 100 || return 1
     fi
-    ip -n "$DUT" route del 203.0.113.0/24 table main
+    ip -n "$DUT" route del 203.0.113.0/24 table main || return 1
     sleep 2
+    # The removal row expects absence, so this is where a query that fails
+    # silently would pass.
+    negative_controls report removed
     report removed
 }
 
@@ -677,13 +726,14 @@ run_scenario() { # name
     sleep 5
 
     check_received "$scenario"
-    observe "$scenario" >>"$RESULTS"
+    # 2: a harness check failed, as opposed to 1: the results differ.
+    observe "$scenario" >>"$RESULTS" || exit 2
     snapshot_evidence "$OUT/$scenario"
     if [[ $scenario == default || $scenario == split ]]; then
         check_gateways
     fi
     if [[ $scenario == default || $scenario == split || $scenario == empty ]]; then
-        dynamic_checks "$scenario" >>"$RESULTS"
+        dynamic_checks "$scenario" >>"$RESULTS" || exit 2
     fi
     if [[ $scenario == default ]]; then
         check_ownership
@@ -699,6 +749,12 @@ run_scenario() { # name
 # These come from the RFC, so they are not taken from the baseline.
 check_invariants() {
     local scenario source family class sel e i installed
+    # No rows would satisfy every check below.
+    for scenario in $SCENARIOS; do
+        # `refused` checks that the daemon does not start, and records nothing.
+        [[ $scenario == refused ]] && continue
+        grep -q "^$scenario"$'\t' "$RESULTS" || fail "scenario $scenario produced no rows"
+    done
     while IFS=$'\t' read -r scenario source family class sel e i installed; do
         local row="$scenario $source $family $class" dropped=""
         # IPv6 OriginateRoute drops the next hop, so nothing is validated.

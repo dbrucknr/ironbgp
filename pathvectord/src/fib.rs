@@ -56,6 +56,13 @@
 //! on a backoff and, once that succeeds, applies what is pending and resolves
 //! every route again. Nothing but repairing the storage is needed.
 //!
+//! # A removal that fails
+//!
+//! A route of its own the writer could not delete stays its own
+//! ([`FibWrite::unfinished`]). The writer task tries again on the same timer as
+//! a blocked route, whether or not the prefix is ever announced or withdrawn
+//! again.
+//!
 //! # Deduplication
 //!
 //! Rather than a bounded channel (which silently drops updates when full),
@@ -1382,7 +1389,7 @@ where
         let mut check_at = tokio::time::Instant::now() + RECORD_CHECK;
         loop {
             let frozen = task.frozen;
-            let waiting = frozen.is_none() && task.book.any_blocked();
+            let waiting = frozen.is_none() && (task.book.any_blocked() || task.writer.unfinished());
             // Each `async` block is there so that a timer is made only when
             // polled: `select!` evaluates a disabled branch's expression too.
             tokio::select! {
@@ -1402,7 +1409,8 @@ where
                     tokio::time::sleep_until(frozen.map_or(check_at, |f| f.retry_at)).await;
                 }, if frozen.is_some() => task.recover().await,
             }
-            // The first wait starts when something first is blocked.
+            // The first wait starts when something first has to be tried
+            // again.
             if !waiting {
                 wait = BLOCKED_RETRY.0;
                 retry_at = tokio::time::Instant::now() + wait;
@@ -1479,6 +1487,13 @@ where
     }
 
     async fn retry_blocked(&mut self) {
+        if self.writer.unfinished()
+            && let Err(why) = self.writer.cleanup().await
+            && is_unrecorded(&why)
+        {
+            self.freeze(&why);
+            return;
+        }
         if let Err(Unrecorded(why)) =
             retry_all_blocked(&self.writer, &self.resolver, &mut self.book).await
         {
@@ -1686,8 +1701,13 @@ mod kernel_tests;
 mod tests {
     use std::{
         collections::HashMap,
-        net::{Ipv4Addr, Ipv6Addr},
-        sync::{Arc, Mutex},
+        io,
+        net::{IpAddr, Ipv4Addr, Ipv6Addr},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
     };
 
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
@@ -2530,6 +2550,87 @@ mod tests {
                 assert_eq!(kernel.held(), None);
             }
         }
+    }
+
+    // ── A removal that fails ──────────────────────────────────────────────────
+
+    /// A writer whose deletes fail while `failing`, leaving its route to be
+    /// removed by `cleanup`.
+    #[derive(Clone, Default)]
+    struct Undeletable {
+        failing: Arc<AtomicBool>,
+        left: Arc<AtomicBool>,
+        cleanups: Arc<Mutex<usize>>,
+    }
+
+    impl FibWrite for Undeletable {
+        fn unfinished(&self) -> bool {
+            self.left.load(Ordering::Relaxed)
+        }
+        async fn cleanup(&self) -> io::Result<Vec<(IpAddr, u8)>> {
+            *self.cleanups.lock().unwrap() += 1;
+            if self.failing.load(Ordering::Relaxed) {
+                return Ok(Vec::new());
+            }
+            self.left.store(false, Ordering::Relaxed);
+            Ok(vec![("100.64.1.0".parse().unwrap(), 24)])
+        }
+        async fn install_v4(&self, _: Ipv4Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
+            Ok(())
+        }
+        async fn withdraw_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+            if self.failing.load(Ordering::Relaxed) {
+                self.left.store(true, Ordering::Relaxed);
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Ok(())
+        }
+        async fn install_v6(&self, _: Ipv6Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
+            Ok(())
+        }
+        async fn withdraw_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+            Ok(())
+        }
+        async fn install_blackhole_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+            Ok(())
+        }
+        async fn install_blackhole_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+            Ok(())
+        }
+        async fn withdraw_blackhole_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+            Ok(())
+        }
+        async fn withdraw_blackhole_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A withdrawn prefix is asked for nothing again, so the writer task has to
+    /// return to the route by itself, and readiness follows.
+    #[tokio::test(start_paused = true)]
+    async fn a_route_that_could_not_be_removed_is_tried_again() {
+        let kernel = Undeletable::default();
+        let failures = crate::supervision::fib::FibFailures::default();
+        let fib = FibManager::new(
+            crate::supervision::fib::ObservedFibWriter {
+                writer: kernel.clone(),
+                failures: failures.clone(),
+            },
+            NextHopAsGateway,
+        );
+        kernel.failing.store(true, Ordering::Relaxed);
+        fib.apply_v4(BestPathChange::Withdrawn(nlri4("100.64.1.0/24")));
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(*kernel.cleanups.lock().unwrap(), 2, "after 1 s and 3 s");
+        assert!(failures.describe().is_some());
+
+        kernel.failing.store(false, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(!kernel.unfinished());
+        assert_eq!(failures.describe(), None);
+        let settled = *kernel.cleanups.lock().unwrap();
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(*kernel.cleanups.lock().unwrap(), settled);
     }
 
     /// Readiness (`ObservedFibWriter`) counts a prefix until a later call for
