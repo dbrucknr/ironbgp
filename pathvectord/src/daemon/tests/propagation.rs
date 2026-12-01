@@ -1040,3 +1040,151 @@ fn test_propagate_prefix_full_withdraw_on_empty_rib_returns_false() {
     );
     assert!(!ok, "full channel on WITHDRAW (no best) must return false");
 }
+
+// ── What an UPDATE propagates: best-path changes only (RFC 4271 §9.2) ─────────
+
+/// Every message the observer has been sent since the last drain, as
+/// (announced, withdrawn) prefixes and the ORIGIN of each announcement.
+fn drain_observer(
+    rx: &mut mpsc::Receiver<UpdateMessage>,
+) -> (Vec<(Nlri<Ipv4Addr>, Option<Origin>)>, Vec<Nlri<Ipv4Addr>>) {
+    let mut announced = Vec::new();
+    let mut withdrawn = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        let origin = msg.attributes.iter().find_map(|a| match a {
+            PathAttribute::Origin(o) => Some(*o),
+            _ => None,
+        });
+        announced.extend(msg.announced.iter().map(|n| (*n, origin)));
+        withdrawn.extend(msg.withdrawn);
+    }
+    (announced, withdrawn)
+}
+
+fn announce_from(asns: &[u32], origin: Origin, prefix: &str) -> UpdateMessage {
+    UpdateMessage {
+        withdrawn: vec![],
+        attributes: vec![
+            PathAttribute::Origin(origin),
+            PathAttribute::AsPath(AsPath::from_sequence(
+                asns.iter().map(|a| Asn::new(*a)).collect(),
+            )),
+            PathAttribute::NextHop("192.0.2.1".parse().unwrap()),
+        ],
+        announced: vec![nlri(prefix)],
+    }
+}
+
+fn withdraw_of(prefix: &str) -> UpdateMessage {
+    UpdateMessage {
+        withdrawn: vec![nlri(prefix)],
+        attributes: vec![],
+        announced: vec![],
+    }
+}
+
+/// RFC 4271 §9.2: "All newly installed routes and all newly unfeasible
+/// routes for which there is no replacement route SHALL be advertised", and
+/// a speaker "SHOULD NOT advertise a given feasible BGP route from its
+/// Adj-RIB-Out if it would produce an UPDATE message containing the same BGP
+/// route as was previously advertised."
+///
+/// So an observer peer hears about a prefix exactly when its Loc-RIB route
+/// changes: a new winner, new attributes from the same winner, or a
+/// replacement after a withdrawal — and nothing when a losing candidate comes
+/// or goes. Each step first moves every peer's MRAI window into the past, so
+/// a silent step means nothing was propagated, not that it was held back.
+#[test]
+fn update_propagates_exactly_the_best_path_changes() {
+    let a: IpAddr = "10.0.0.1".parse().unwrap();
+    let b: IpAddr = "10.0.0.3".parse().unwrap();
+    let c: IpAddr = "10.0.0.4".parse().unwrap();
+    let (mut state, mut rx) = make_state(65002, &[(a, 65001), (b, 65003), (c, 65004)]);
+    for (ip, asn) in [(a, 65001), (b, 65003), (c, 65004)] {
+        let IpAddr::V4(id) = ip else { unreachable!() };
+        state.on_established(ip, id, PeerType::External, asn, 90, &[], None);
+    }
+    let p = nlri("203.0.113.0/24");
+    let mut obs = rx.remove(&c).unwrap();
+    let mut step = |state: &mut DaemonState, from: IpAddr, msg: UpdateMessage| {
+        for peer in [a, b, c] {
+            state.mrai.set_last_sent(
+                peer,
+                p,
+                Instant::now() - MRAI - std::time::Duration::from_secs(1),
+            );
+        }
+        state.on_route_update(from, msg);
+        state.flush_pending();
+        assert!(!state.has_mrai_pending(), "nothing may be held back");
+        drain_observer(&mut obs)
+    };
+
+    // A's route is newly installed: advertised.
+    let (ann, wd) = step(
+        &mut state,
+        a,
+        announce_from(&[65001], Origin::Igp, "203.0.113.0/24"),
+    );
+    assert_eq!(ann, vec![(p, Some(Origin::Igp))], "new route is advertised");
+    assert!(wd.is_empty());
+
+    // B's longer path loses; the Loc-RIB route is unchanged: nothing sent.
+    let (ann, wd) = step(
+        &mut state,
+        b,
+        announce_from(&[65003, 65010], Origin::Igp, "203.0.113.0/24"),
+    );
+    assert!(
+        ann.is_empty() && wd.is_empty(),
+        "a losing candidate changes nothing: {ann:?} {wd:?}"
+    );
+
+    // A, still the winner, replaces its route with new attributes: the
+    // installed route changed, so the new one is advertised.
+    let (ann, wd) = step(
+        &mut state,
+        a,
+        announce_from(&[65001], Origin::Egp, "203.0.113.0/24"),
+    );
+    assert_eq!(
+        ann,
+        vec![(p, Some(Origin::Egp))],
+        "the winner's new attributes are advertised"
+    );
+    assert!(wd.is_empty());
+
+    // The losing candidate leaves: nothing sent.
+    let (ann, wd) = step(&mut state, b, withdraw_of("203.0.113.0/24"));
+    assert!(
+        ann.is_empty() && wd.is_empty(),
+        "a losing withdrawal changes nothing: {ann:?} {wd:?}"
+    );
+
+    // B returns, then the winner leaves: B's route replaces it and is
+    // advertised in its place, not withdrawn.
+    let _ = step(
+        &mut state,
+        b,
+        announce_from(&[65003, 65010], Origin::Igp, "203.0.113.0/24"),
+    );
+    let (ann, wd) = step(&mut state, a, withdraw_of("203.0.113.0/24"));
+    assert_eq!(
+        ann,
+        vec![(p, Some(Origin::Igp))],
+        "the replacement is advertised"
+    );
+    assert!(
+        wd.is_empty(),
+        "a prefix with a replacement is not withdrawn"
+    );
+
+    // The last candidate leaves: the prefix is withdrawn.
+    let (ann, wd) = step(&mut state, b, withdraw_of("203.0.113.0/24"));
+    assert!(ann.is_empty());
+    assert_eq!(
+        wd,
+        vec![p],
+        "an unfeasible route with no replacement is withdrawn"
+    );
+}
