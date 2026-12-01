@@ -248,9 +248,15 @@ impl FibWrite for Kernel {
 
 // ── A daemon ─────────────────────────────────────────────────────────────
 
+/// The ports a daemon is given. `health`, `metrics` and `rtr` are used only
+/// by a test whose config says so.
 struct Ports {
     grpc: u16,
     bgp: u16,
+    health: u16,
+    metrics: u16,
+    /// Where an RTR cache would be, with nothing listening.
+    rtr: u16,
 }
 
 fn free_port() -> u16 {
@@ -261,10 +267,16 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Ports nothing is listening on now. They are not held, so another process
+/// can take one before the daemon binds it: use [`start_free`], which starts
+/// the daemon again on other ports when that happens.
 fn ports() -> Ports {
     Ports {
         grpc: free_port(),
         bgp: free_port(),
+        health: free_port(),
+        metrics: free_port(),
+        rtr: free_port(),
     }
 }
 
@@ -318,6 +330,71 @@ fn start(cfg: config::Config) -> Daemon {
     start_with(cfg, Kernel::healthy())
 }
 
+/// How many times [`start_free_with`] gives the daemon other ports.
+const START_ATTEMPTS: usize = 8;
+
+/// [`start`] on free ports, which `extra` (lines for `[daemon]`) may use.
+async fn start_free(extra: impl Fn(&Ports) -> String) -> (Daemon, Ports) {
+    start_free_with(extra, Kernel::healthy()).await
+}
+
+/// [`start_with`] on free ports.
+async fn start_free_with(extra: impl Fn(&Ports) -> String, kernel: Kernel) -> (Daemon, Ports) {
+    start_free_after(Vec::new(), extra, kernel).await
+}
+
+/// [`start_free_with`], trying `first` before any free ports: to test that a
+/// taken one is replaced.
+///
+/// A port that is free when it is chosen can be taken before the daemon binds
+/// it, by another test or process. The daemon says so: it does not start, or
+/// it starts without a listener, which it reports as degraded. Either is
+/// answered by starting it again on others, so a collision does not fail a
+/// test that has nothing to do with ports.
+async fn start_free_after(
+    first: Vec<Ports>,
+    extra: impl Fn(&Ports) -> String,
+    kernel: Kernel,
+) -> (Daemon, Ports) {
+    let mut first = first.into_iter();
+    let mut conflicts = Vec::new();
+    for attempt in 1..=START_ATTEMPTS {
+        let ports = first.next().unwrap_or_else(ports);
+        let daemon = start_with(config_with(&ports, &extra(&ports)), kernel.clone());
+        let report = daemon.settled().await;
+        let Some(conflict) = port_conflict(&report) else {
+            return (daemon, ports);
+        };
+        eprintln!("start {attempt}: {conflict}; trying other ports");
+        conflicts.push(conflict);
+        daemon.run.abort();
+    }
+    panic!(
+        "the daemon could not bind its ports in {START_ATTEMPTS} tries:\n{}",
+        conflicts.join("\n")
+    );
+}
+
+/// What the report says about a port that the daemon could not bind.
+fn port_conflict(report: &Report) -> Option<String> {
+    const FAILURES: [&str; 3] = [
+        "management_server_bind_failed",
+        "health_listener_bind_failed",
+        "no_bgp_listener",
+    ];
+    // Not `metrics_exporter_down`: the recorder it installs is the process's
+    // only, so a second start in the process cannot install another.
+    const DEGRADED: [&str; 2] = ["bgp_listener_ipv4_down", "bgp_listener_ipv6_down"];
+    let failed = report.failed.iter().find(|r| FAILURES.contains(&r.reason));
+    let degraded = report
+        .degraded
+        .iter()
+        .find(|r| DEGRADED.contains(&r.reason));
+    failed
+        .or(degraded)
+        .map(|r| format!("{}: {}", r.reason, r.detail.as_deref().unwrap_or("")))
+}
+
 impl Daemon {
     async fn wait_for(&self, what: &str, holds: impl Fn(&Report) -> bool) -> Report {
         let wait = async {
@@ -336,6 +413,14 @@ impl Daemon {
 
     async fn ready(&self) -> Report {
         self.wait_for("ready", |r| r.ready).await
+    }
+
+    /// Startup is over, one way or the other: every port is bound or not.
+    async fn settled(&self) -> Report {
+        self.wait_for("settled", |r| {
+            !r.failed.is_empty() || !r.not_ready_codes().contains(&"starting")
+        })
+        .await
     }
 
     /// Startup is over, whether or not the daemon is ready.
@@ -367,6 +452,13 @@ impl Daemon {
 /// A port that stays taken while the listener lives.
 fn taken_port() -> (TcpListener, u16) {
     let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
+}
+
+/// A port that stays taken, on the loopback address the health listener binds.
+fn taken_loopback_port() -> (TcpListener, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     (listener, port)
 }
@@ -411,11 +503,7 @@ fn client(ports: &Ports) -> PathvectorClient {
 /// Its one peer never establishes: that alone does not make it unready.
 #[tokio::test]
 async fn a_started_daemon_is_ready_with_no_established_peer() {
-    let health_port = free_port();
-    let daemon = start(config_with(
-        &ports(),
-        &format!("health_port = {health_port}"),
-    ));
+    let (daemon, ports) = start_free(|p| format!("health_port = {}", p.health)).await;
     let report = daemon.ready().await;
     for reason in [
         "bgp_listener_ipv4_down",
@@ -424,7 +512,7 @@ async fn a_started_daemon_is_ready_with_no_established_peer() {
     ] {
         assert!(!degraded(&report, reason), "{report:?}");
     }
-    let readyz = http_get(health_port, "/readyz").await;
+    let readyz = http_get(ports.health, "/readyz").await;
     assert!(readyz.starts_with("HTTP/1.1 200 "), "{readyz}");
     assert!(!daemon.run.is_finished());
 }
@@ -489,7 +577,7 @@ async fn a_required_fib_without_a_writer_fails_startup() {
 
 #[tokio::test]
 async fn an_optional_fib_without_a_writer_is_degraded() {
-    let daemon = start_with(config_with(&ports(), ""), Kernel::without_writer());
+    let (daemon, _) = start_free_with(|_| String::new(), Kernel::without_writer()).await;
     let report = daemon.ready().await;
     assert!(degraded(&report, "kernel_fib_unavailable"), "{report:?}");
 }
@@ -514,6 +602,54 @@ async fn a_metrics_listener_that_cannot_be_bound_is_degraded() {
     assert!(report.live);
 }
 
+/// A port that is free when chosen can be taken before the daemon binds it
+/// (seen in CI as `left: Degraded` in `a_stale_kernel_snapshot_holds_back_
+/// readiness_only_when_required`: a BGP listener lost to a port another test
+/// had taken). Each start below is given one taken port, and the daemon that
+/// is returned has none of them.
+#[tokio::test]
+async fn a_port_taken_before_the_daemon_binds_it_is_replaced() {
+    let (_grpc, grpc) = taken_loopback_port();
+    let (_v4, bgp_v4) = taken_port();
+    let bgp_v6 = free_port();
+    let _v6 = hold_v6(bgp_v6);
+    let (_both, bgp_both) = taken_port();
+    let _both_v6 = hold_v6(bgp_both);
+    let (_health, health) = taken_loopback_port();
+    let first = vec![
+        Ports { grpc, ..ports() },
+        Ports {
+            bgp: bgp_v4,
+            ..ports()
+        },
+        // The IPv6 listener alone is lost, which leaves the daemon degraded.
+        Ports {
+            bgp: bgp_v6,
+            ..ports()
+        },
+        // Neither listener, which is fatal.
+        Ports {
+            bgp: bgp_both,
+            ..ports()
+        },
+        Ports { health, ..ports() },
+    ];
+
+    let (daemon, ports) = start_free_after(
+        first,
+        |p| format!("health_port = {}", p.health),
+        Kernel::healthy(),
+    )
+    .await;
+
+    let report = daemon.ready().await;
+    assert_eq!(report.status, Status::Ok, "{report:?}");
+    assert_ne!(ports.grpc, grpc);
+    assert!(![bgp_v4, bgp_v6, bgp_both].contains(&ports.bgp));
+    assert_ne!(ports.health, health);
+    assert!(!daemon.run.is_finished());
+}
+
 // ── A task ends while running ────────────────────────────────────────────
 
 /// What ending a task of a running daemon must do.
@@ -525,14 +661,14 @@ enum Ends {
 
 /// A daemon with every task it can have, bar the metrics exporter.
 async fn fully_configured(fib_required: bool, reject_invalid: bool) -> Daemon {
-    let daemon = start(config_with(
-        &ports(),
-        &format!(
+    let (daemon, _) = start_free(|p| {
+        format!(
             "health_port = {}\nfib_required = {fib_required}\n{}",
-            free_port(),
-            rpki(free_port(), reject_invalid)
-        ),
-    ));
+            p.health,
+            rpki(p.rtr, reject_invalid)
+        )
+    })
+    .await;
     daemon.started().await;
     daemon
 }
@@ -613,7 +749,7 @@ async fn every_task_is_watched_with_nothing_optional_required() {
 
 #[tokio::test]
 async fn losing_both_listeners_at_run_time_is_fatal() {
-    let daemon = start(config_with(&ports(), ""));
+    let (daemon, _) = start_free(|_| String::new()).await;
     daemon.ready().await;
     daemon.health.abort(V4);
     daemon
@@ -628,10 +764,7 @@ async fn losing_both_listeners_at_run_time_is_fatal() {
 /// The only test that installs the process-wide metrics recorder.
 #[tokio::test]
 async fn losing_a_running_metrics_exporter_is_degraded() {
-    let daemon = start(config_with(
-        &ports(),
-        &format!("metrics_port = {}", free_port()),
-    ));
+    let (daemon, _) = start_free(|p| format!("metrics_port = {}", p.metrics)).await;
     daemon.ready().await;
     daemon.health.abort(Task::MetricsExporter);
     let report = daemon
@@ -642,8 +775,7 @@ async fn losing_a_running_metrics_exporter_is_degraded() {
 
 #[tokio::test]
 async fn a_command_processor_panic_is_fatal_and_named() {
-    let ports = ports();
-    let daemon = start(config_with(&ports, ""));
+    let (daemon, ports) = start_free(|_| String::new()).await;
     daemon.ready().await;
     let mut client = client(&ports);
     // The session factory panics for this peer, inside the processor.
@@ -669,10 +801,8 @@ async fn a_command_processor_panic_is_fatal_and_named() {
 async fn a_fib_writer_panic_is_fatal_whether_or_not_the_fib_is_required() {
     for fib_required in [false, true] {
         let kernel = Kernel::healthy();
-        let daemon = start_with(
-            config_with(&ports(), &format!("fib_required = {fib_required}")),
-            kernel.clone(),
-        );
+        let (daemon, _) =
+            start_free_with(|_| format!("fib_required = {fib_required}"), kernel.clone()).await;
         daemon.ready().await;
         kernel.writer_panics.store(true, Ordering::SeqCst);
         daemon.learn_a_route().await;
@@ -687,8 +817,7 @@ async fn a_fib_writer_panic_is_fatal_whether_or_not_the_fib_is_required() {
 #[tokio::test]
 async fn a_dead_session_task_is_reported_until_the_peer_is_removed() {
     for panics in [false, true] {
-        let ports = ports();
-        let daemon = start(config_with(&ports, ""));
+        let (daemon, ports) = start_free(|_| String::new()).await;
         daemon.ready().await;
 
         let session = daemon.sessions.lock().unwrap().pop().unwrap();
@@ -726,10 +855,8 @@ async fn a_stale_kernel_snapshot_holds_back_readiness_only_when_required() {
     const REASON: &str = "kernel_fib_tracking_unavailable";
     for fib_required in [true, false] {
         let kernel = Kernel::healthy();
-        let daemon = start_with(
-            config_with(&ports(), &format!("fib_required = {fib_required}")),
-            kernel.clone(),
-        );
+        let (daemon, _) =
+            start_free_with(|_| format!("fib_required = {fib_required}"), kernel.clone()).await;
         daemon.ready().await;
 
         kernel.set_snapshot(SnapshotState::Stale("resynchronizing".into()));
@@ -740,7 +867,8 @@ async fn a_stale_kernel_snapshot_holds_back_readiness_only_when_required() {
         assert!(report.live);
 
         kernel.set_snapshot(SnapshotState::Current);
-        assert_eq!(daemon.health.report().status, Status::Ok);
+        let report = daemon.health.report();
+        assert_eq!(report.status, Status::Ok, "{report:?}");
         assert!(!daemon.run.is_finished(), "a backend failure never exits");
     }
 }
@@ -750,10 +878,8 @@ async fn a_first_route_dump_is_waited_for_only_when_the_fib_is_required() {
     for fib_required in [true, false] {
         let kernel = Kernel::healthy();
         kernel.set_snapshot(SnapshotState::Loading);
-        let daemon = start_with(
-            config_with(&ports(), &format!("fib_required = {fib_required}")),
-            kernel.clone(),
-        );
+        let (daemon, _) =
+            start_free_with(|_| format!("fib_required = {fib_required}"), kernel.clone()).await;
         let report = daemon.started().await;
         assert_eq!(report.ready, !fib_required, "{report:?}");
         assert!(report.degraded.is_empty(), "{report:?}");
@@ -765,10 +891,8 @@ async fn failed_kernel_writes_are_reported_until_a_later_write_succeeds() {
     const REASON: &str = "kernel_fib_routes_not_applied";
     for fib_required in [true, false] {
         let kernel = Kernel::healthy();
-        let daemon = start_with(
-            config_with(&ports(), &format!("fib_required = {fib_required}")),
-            kernel.clone(),
-        );
+        let (daemon, _) =
+            start_free_with(|_| format!("fib_required = {fib_required}"), kernel.clone()).await;
         daemon.ready().await;
 
         kernel.writes_fail.store(true, Ordering::SeqCst);
@@ -846,7 +970,7 @@ async fn synchronized(daemon: &Daemon) {
 
 #[tokio::test]
 async fn rejecting_invalid_routes_waits_for_validation_data() {
-    let daemon = start(config_with(&ports(), &rpki(free_port(), true)));
+    let (daemon, _) = start_free(|p| rpki(p.rtr, true)).await;
     let report = daemon
         .wait_for("refused", |r| degraded(r, "rpki_cache_disconnected"))
         .await;
@@ -858,7 +982,7 @@ async fn rejecting_invalid_routes_waits_for_validation_data() {
 
 #[tokio::test]
 async fn without_rejection_an_unreachable_cache_is_only_degraded() {
-    let daemon = start(config_with(&ports(), &rpki(free_port(), false)));
+    let (daemon, _) = start_free(|p| rpki(p.rtr, false)).await;
     let report = daemon
         .wait_for("ready and refused", |r| {
             r.ready && degraded(r, "rpki_cache_disconnected")
@@ -871,7 +995,7 @@ async fn without_rejection_an_unreachable_cache_is_only_degraded() {
 #[tokio::test]
 async fn a_disconnect_with_data_still_usable_is_only_degraded() {
     let (port, tell) = rtr_cache().await;
-    let daemon = start(config_with(&ports(), &rpki(port, true)));
+    let (daemon, _) = start_free(|_| rpki(port, true)).await;
     synchronized(&daemon).await;
 
     assert!(tell.send(CacheAction::Close).is_ok());
@@ -885,7 +1009,7 @@ async fn a_disconnect_with_data_still_usable_is_only_degraded() {
 #[tokio::test]
 async fn flushed_validation_data_makes_the_daemon_unready_again() {
     let (port, tell) = rtr_cache().await;
-    let daemon = start(config_with(&ports(), &rpki(port, true)));
+    let (daemon, _) = start_free(|_| rpki(port, true)).await;
     synchronized(&daemon).await;
 
     assert!(tell.send(CacheAction::ChangeSession).is_ok());

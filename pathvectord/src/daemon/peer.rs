@@ -1065,19 +1065,6 @@ pub(super) fn bind_bgp_listener<P: TcpMd5Port>(
     Ok(listener)
 }
 
-/// [`bind_bgp_listener`] then [`serve_bgp_listener`], for tests that need
-/// only a listener.
-#[cfg(test)]
-pub(super) async fn run_bgp_listener<P: TcpMd5Port>(
-    bind_addr: std::net::SocketAddr,
-    incoming_senders: Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
-    keys: Md5Keys<P>,
-) {
-    if let Ok(listener) = bind_bgp_listener(bind_addr, keys) {
-        serve_bgp_listener(listener, incoming_senders).await;
-    }
-}
-
 /// Runs a bound BGP listener (RFC 4271 §8:
 /// "A BGP implementation MUST connect to and listen on TCP port 179 for
 /// incoming connections") and hands each admitted connection to its peer's
