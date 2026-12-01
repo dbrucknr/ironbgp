@@ -15,8 +15,13 @@ canonical-NLRI rewrite in both `insert`s copies only when it changes
 something.
 
 `AdjRibIn::insert` and `LocRib::insert` take `impl Into<Arc<Route>>`, so
-callers passing a `Route` are unchanged; `AdjRibIn::insert` / `withdraw`
-return the `Arc` they replaced or removed. New: `AdjRibIn::get_shared`,
+callers passing a `Route` are unchanged. **Source-breaking:**
+`AdjRibIn::insert` / `withdraw` now return `Option<Arc<Route>>` (use
+`.as_deref()`), and with the earlier `RareAttrs` change, `Route::rare` is
+`Option<Arc<RareAttrs>>` — write through `rare_mut()` or
+`RouteBuilder::shared_rare` (which replaces any rare attributes built
+before). Branches touching these should be compiled and tested against the
+combined merge result, not only on their own. New: `AdjRibIn::get_shared`,
 `AdjRibIn::shared_routes`.
 
 Tests: `unchanged_route_is_stored_once_for_both_tables`,
