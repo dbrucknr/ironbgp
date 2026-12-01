@@ -16,6 +16,7 @@
 pub mod config;
 pub mod daemon;
 pub mod gaps;
+pub mod observed;
 pub mod peer;
 pub mod promtext;
 pub mod report;

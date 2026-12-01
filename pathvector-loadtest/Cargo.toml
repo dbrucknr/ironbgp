@@ -22,6 +22,12 @@ path = "src/main.rs"
 # bin must say `test = false`.
 test = false
 
+[[bin]]
+name = "equivalence"
+path = "src/bin/equivalence.rs"
+# Spawns real pathvectord children, like `loadtest`; see above.
+test = false
+
 [dependencies]
 pathvector-mrt     = { path = "../pathvector-mrt" }
 pathvector-client  = { workspace = true }

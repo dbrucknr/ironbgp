@@ -419,6 +419,33 @@ loadtest mrt_file='' *args:
     cargo build --release -p pathvectord -p pathvector-loadtest
     ./target/release/loadtest --mrt "{{mrt_file}}" {{args}}
 
+# For changes that should not alter behaviour (performance work, refactors).
+# Builds pathvectord at `ref` in a temporary worktree and from this tree,
+# replays the same multi-peer workload from an MRT dump into each (every loader
+# replays a different collector peer's view, then a peer drops and returns,
+# withdraws, and replaces its routes), and requires identical Loc-RIB and peer
+# counters after every phase. See pathvector-loadtest/src/bin/equivalence.rs.
+# Extra arguments pass through, e.g. to also compare what a peer is sent:
+#   just equivalence ./latest-bview.gz main --limit 300 --observer
+#
+# Check that this tree behaves exactly like a git ref (default main) on a real table
+equivalence mrt_file='' ref='main' *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -z "{{mrt_file}}" ]; then
+        echo "Usage: just equivalence ./latest-bview.gz [git-ref] [equivalence options…]"
+        exit 1
+    fi
+    src=target/equivalence/baseline-src
+    git worktree remove --force "$src" 2>/dev/null || true
+    git worktree add --detach "$src" "{{ref}}"
+    trap 'git worktree remove --force "$src" 2>/dev/null || true' EXIT
+    (cd "$src" && CARGO_TARGET_DIR="$PWD/../baseline-target" cargo build --release -p pathvectord)
+    cargo build --release -p pathvectord -p pathvector-loadtest
+    ./target/release/equivalence --mrt "{{mrt_file}}" \
+        --baseline-bin target/equivalence/baseline-target/release/pathvectord \
+        --candidate-bin target/release/pathvectord {{args}}
+
 # ── Fuzz ──────────────────────────────────────────────────────────────────────
 
 # Compile all fuzz targets (no fuzzing — fast compile check)

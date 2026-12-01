@@ -36,3 +36,24 @@ pub fn read_mrt_with_stats(
         Ok(mrt::parse_with_stats(std::io::BufReader::new(file))?)
     }
 }
+
+/// [`mrt::parse_views`] on a file, gzip-aware like [`read_mrt`].
+///
+/// # Errors
+///
+/// As [`read_mrt`].
+pub fn read_mrt_views(
+    path: &Path,
+    max_views: usize,
+) -> Result<Vec<Vec<RibEntry>>, Box<dyn std::error::Error>> {
+    let file = std::fs::File::open(path)?;
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    if ext == "gz" {
+        Ok(mrt::parse_views(
+            flate2::read::GzDecoder::new(file),
+            max_views,
+        )?)
+    } else {
+        Ok(mrt::parse_views(std::io::BufReader::new(file), max_views)?)
+    }
+}
