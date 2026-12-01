@@ -41,14 +41,6 @@ fn exporting(peer: &FakePeer) -> String {
     peer.table("export_default = \"accept\"\nconnect_retry_time = 1\n")
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 async fn originate(daemon: &mut Daemon, prefixes: &[&str]) {
     daemon
         .client
@@ -68,7 +60,7 @@ fn set(prefixes: &[&str]) -> Announced {
 
 async fn assert_not_dialled(peer: &FakePeer) {
     assert!(
-        tokio::time::timeout(QUIET, peer.0.accept()).await.is_err(),
+        !peer.is_dialled_within(QUIET).await,
         "the daemon dialled a held peer"
     );
 }
@@ -111,7 +103,7 @@ async fn while_the_controller_is_absent_the_peer_is_not_dialled() {
 /// and takes the same inbound connection it refused while holding.
 #[tokio::test]
 async fn a_held_peer_that_dials_in_is_refused() {
-    let closed = free_port();
+    let (_closed_socket, closed) = closed_port();
     let mut site = held_site(
         LONG,
         format!(
@@ -119,10 +111,10 @@ async fn a_held_peer_that_dials_in_is_refused() {
              connect_retry_time = 600\n"
         ),
     );
-    site.bgp_port = free_port();
+    site.choose_bgp_port = true;
     let mut daemon = site.start().await;
 
-    let mut stream = dial_daemon(site.bgp_port).await;
+    let mut stream = dial_daemon(daemon.bgp_port).await;
     let mut received = Vec::new();
     let closed_without_a_byte =
         tokio::time::timeout(TIMEOUT, stream.read_to_end(&mut received)).await;
@@ -133,7 +125,7 @@ async fn a_held_peer_that_dials_in_is_refused() {
     assert_eq!(complete(&mut daemon).await, ReplayOutcome::Released);
     // The first dial has failed by now, or will have in a moment.
     tokio::time::sleep(QUIET).await;
-    let session = Session::establish(dial_daemon(site.bgp_port).await).await;
+    let session = Session::establish(dial_daemon(daemon.bgp_port).await).await;
     assert_eq!(session.forwarding_state_bits(), [false, false]);
 }
 
@@ -162,11 +154,11 @@ async fn completing_the_replay_sends_it_in_the_first_update() {
 #[tokio::test]
 async fn a_partial_replay_waits_for_the_timeout() {
     let peer = FakePeer::bind().await;
-    let metrics_port = free_port();
     let mut site = held_site(5, exporting(&peer));
-    site.daemon_lines = format!("{}metrics_port = {metrics_port}\n", site.daemon_lines);
+    site.choose_metrics_port = true;
     let started = Instant::now();
     let mut daemon = site.start().await;
+    let metrics_port = daemon.metrics_port;
     originate(&mut daemon, &ROUTES[..1]).await;
     assert_not_dialled(&peer).await;
     let held = scrape(metrics_port).await;

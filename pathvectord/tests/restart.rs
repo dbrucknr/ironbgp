@@ -359,9 +359,7 @@ async fn a_max_prefix_latch_is_cleared_by_a_restart() {
     }
     // Three connect-retry times with no dial.
     assert!(
-        tokio::time::timeout(Duration::from_secs(3), peer.0.accept())
-            .await
-            .is_err(),
+        !peer.is_dialled_within(Duration::from_secs(3)).await,
         "a latched session must not reconnect"
     );
     daemon.kill();

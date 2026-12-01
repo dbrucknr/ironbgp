@@ -88,12 +88,7 @@ impl Drop for Unattended {
 }
 
 async fn assert_no_dial(peer: &FakePeer, why: &str) {
-    assert!(
-        tokio::time::timeout(NO_REDIAL, peer.0.accept())
-            .await
-            .is_err(),
-        "{why}"
-    );
+    assert!(!peer.is_dialled_within(NO_REDIAL).await, "{why}");
 }
 
 // ── Stored state under the failure classes (#235, #237) ─────────────────────
@@ -292,14 +287,21 @@ async fn a_read_only_client_cannot_release_held_sessions() {
 /// Accepts the daemon's next connection and rejects it with an OPEN from the
 /// wrong AS, which #164 retries.
 async fn accept_and_provoke_rejection(peer: &FakePeer) {
-    let (stream, _) = tokio::time::timeout(TIMEOUT, peer.0.accept())
-        .await
-        .expect("the daemon never dialled the peer")
-        .unwrap();
-    let (r, w) = stream.into_split();
-    let mut reader = FramedRead::new(r, BgpCodec::new());
-    let mut writer = FramedWrite::new(w, BgpCodec::new());
-    let open = tokio::time::timeout(TIMEOUT, reader.next()).await.unwrap();
+    // A connection that ends before the daemon's OPEN is a dead daemon's: see
+    // `FakePeer::accept`.
+    let (open, mut reader, mut writer) = loop {
+        let (stream, _) = tokio::time::timeout(TIMEOUT, peer.0.accept())
+            .await
+            .expect("the daemon never dialled the peer")
+            .unwrap();
+        let (r, w) = stream.into_split();
+        let mut reader = FramedRead::new(r, BgpCodec::new());
+        let writer = FramedWrite::new(w, BgpCodec::new());
+        let open = tokio::time::timeout(TIMEOUT, reader.next()).await.unwrap();
+        if !matches!(open, None | Some(Err(_))) {
+            break (open, reader, writer);
+        }
+    };
     assert!(matches!(open, Some(Ok(BgpMessage::Open(_)))), "{open:?}");
     writer
         .send(BgpMessage::Open(OpenMessage {
