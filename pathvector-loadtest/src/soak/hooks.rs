@@ -64,7 +64,7 @@ pub const HOOKS: [HookInfo; 13] = [
     HookInfo {
         name: FIB_TABLE,
         issue: "#300",
-        required: false,
+        required: true,
         full_run: false,
     },
 ];
@@ -162,7 +162,13 @@ mod tests {
         let r = Requirements::new(&[]).unwrap();
         assert_eq!(
             r.iter().collect::<BTreeSet<_>>(),
-            BTreeSet::from([REJECTED_OPEN, FSM_ERROR, MANAGEMENT_OVERFLOW, RESTRICTION])
+            BTreeSet::from([
+                REJECTED_OPEN,
+                FSM_ERROR,
+                MANAGEMENT_OVERFLOW,
+                RESTRICTION,
+                FIB_TABLE,
+            ])
         );
     }
 
