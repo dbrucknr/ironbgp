@@ -85,7 +85,23 @@ peers, over 30 s at eight) and every management read waited behind it.
 Batches now stop coalescing after 10 ms. The holds of up to 1 s that
 remained at eight peers were the Loc-RIB's per-(prefix, peer) table doubling
 under the lock; with one entry per prefix, no hold in the 1–8 loader runs
-exceeds 100 ms. The control peer kept its hold timer in every run. Teardown, GR recovery, route refresh, RPKI cache replacement and export
+exceeds 100 ms. The control peer kept its hold timer in every run. These are
+measurements of initial convergence only: the event batch limit is a
+coalescing budget, and a single large event — a full-table peer teardown
+(about 2.3 s), a session's initial dump — still holds the lock for its whole
+duration.
+
+**Full-table outbound is not qualified (issue #281).** A full-table dump to
+one peer — the initial dump to a peer whose export policy accepts a full
+table, or an export policy changed to accept — overflows the 256-message
+outbound queue after a few UPDATEs and resets the session. Closing this
+needs paced, resumable per-peer dumps with bounded work and memory (no
+waiting for queue capacity under the write lock; a change during a dump must
+not be overwritten by an older snapshot entry; End-of-RIB after the dump;
+disconnect, removal, policy change and cancellation invalidate it), tested
+for initial dumps, export reject→accept, route refresh, slow and non-reading
+peers, concurrent churn and reconnect, with peer-observed checks and a
+stale-dump negative control. Teardown, GR recovery, route refresh, RPKI cache replacement and export
 re-evaluation have not been rerun at more than one loader.
 
 All peer events currently converge on one daemon event loop and a broad

@@ -2270,6 +2270,17 @@ replace it with RFC 5004's rule, or drop it for strict RFC 4271 ordering. It
 also makes selection depend on arrival time (`received_at`, one-second
 resolution), so two runs over the same input can pick differently.
 
+Review of #324 recommends a separately reviewed change to an explicit RFC
+5004 mode (with strict RFC 4271 ordering as a coherent configurable
+alternative), not a description of "oldest" as RFC 5004. RFC 5004 keeps the
+*existing selected* path, so selection needs the previous winner as an
+input; `received_at` cannot implement it. Tests should cover re-announcement
+of the current winner, an older losing route becoming competitive, identical
+BGP Identifiers on parallel sessions, confederation peers, withdrawal of the
+incumbent, and a better higher-priority path displacing it. Record the
+chosen default in DECISIONS.md; documenting the current rule does not
+accept the deviation.
+
 Tested via `test_on_fib_change_withdraws_when_next_hop_goes_down`,
 `test_on_fib_change_reannounces_when_next_hop_recovers`, and
 `test_on_fib_change_noop_when_nothing_changes` in `daemon.rs`.
@@ -2791,7 +2802,9 @@ prefixes to every peer, a per-(prefix, peer) Loc-RIB table whose resize held
 the lock for up to 1 s, per-prefix `RareAttrs` copies, and quadratic UPDATE
 grouping in full dumps. Still open, in rough order of size:
 
-- **A full-table dump to a peer cannot complete (issue #281).** About 170k
+- **A full-table dump to a peer cannot complete (issue #281)** — tracked as a
+  production gate under PR-1, with the design requirements recorded there
+  (paced, resumable, bounded per-peer dumps). About 170k
   UPDATEs against the 256-message outbound channel: the peer receives 19 and is
   reset with Cease / Out of Resources, then re-dumped on reconnect. This hits
   `set_export_default` to accept and, through `dump_family_v4`, the initial dump
@@ -2804,7 +2817,18 @@ grouping in full dumps. Still open, in rough order of size:
   `FibSnapshot::select` answers by scanning every tracked kernel route (plus a
   second scan in `resolve_v4`). About 10–15% of event-loop CPU with eight peers;
   a per-next-hop cache invalidated on FIB change, or a longest-prefix-match
-  structure, would remove most of it.
+  structure, would remove most of it. Contract from review of #324: cache only
+  the underlying resolution (reachability, selected kernel route, metric) per
+  next hop within one routing-snapshot generation, keyed with the relevant
+  address family and scope, and keep applying the candidate-dependent checks
+  (ADR-007 self-recursion uses the destination and the resolving table) per
+  route; invalidate positive and negative entries on every relevant FIB
+  generation change and define behaviour during resync. Test with two
+  prefixes sharing a next hop where only one is self-recursive, resolving-route
+  replacement and deletion, metric and default-route changes, table selection,
+  IPv6 global/link-local fallback and resync, cached against uncached. Keep
+  ADR-008 (#317) and ADR-009 open; record the cache's ownership and
+  invalidation in DECISIONS.md.
 - **Peer teardown is one write-lock hold** of about 2.3 s for a full-table peer
   (`loadtest` `teardown`), the largest remaining hold.
 - **Concern 4 below is real.** In the `cow` scenario a client streaming
