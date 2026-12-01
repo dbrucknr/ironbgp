@@ -264,10 +264,6 @@ impl Soak {
         self.peers[i].spec.name
     }
 
-    fn requires(&self, hook: &str) -> bool {
-        self.out.book.required.contains(hook)
-    }
-
     fn churn_count(&self, nominal: usize) -> usize {
         (nominal * self.params.churn_percent / 100).max(1)
     }

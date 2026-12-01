@@ -145,7 +145,7 @@ separate, and the issue and the gate stay open until the last two are done:
 |---|---|---|
 | Harness implemented | seeded workload, tested assertions | yes |
 | Smoke and bounded runs pass | today's required checks, with known failures reported as expected | passes against today's `main`; says nothing about readiness |
-| Combined candidate verified | the open fixes merged, their hooks required, runs passing | outstanding |
+| Combined candidate verified | the open fixes merged, their hooks required, runs passing | outstanding: #164, #237 and the overflow fix are required; see [the release gate](#c-release-gate-the-uninterrupted-soak) |
 | [Release gate](#c-release-gate-the-uninterrupted-soak) | an uninterrupted soak of at least 24 hours, and a longer one, by hand on a dedicated machine | outstanding |
 
 No MRT file is needed: the workload is synthetic
@@ -256,10 +256,7 @@ more than the daemon needs. A daemon that wrongly repeated the old value in
 that span would be allowed the same wait.
 
 **Slow peer.** Each round replaces 100 large originated routes while the slow
-peer does not read. A source also sends one no-op UPDATE per round, standing in
-for the ongoing BGP traffic of a live network, because today the daemon acts on
-an overflow only while processing BGP events or some timers, not on the
-management call that caused it (see the hooks).
+peer does not read.
 
 **Timing of verdicts.** Latency, lateness and the re-advertisement deadline are
 judged by when each UPDATE arrived, never by when the harness looked at the
@@ -441,38 +438,45 @@ port (both `38363` in that run's configuration). See "Ports" under "Running".
 | No retry once the workload has started | forced at the final restart (metrics); a collision the daemon survives there, by unit test only |
 | A daemon that fails for another reason is not retried | a daemon that exits at once; unit test |
 
-### (b) Waiting on another issue
+### (b) Required since their fixes merged
+
+These were expected failures until #292, #295 and #297 merged. Each is now a
+check like any other: anything but `PASS` fails the run, so a daemon from before
+those changes fails.
+
+| Hook | Issue | What passing shows |
+|---|---|---|
+| `recovery-after-rejected-open` | [#164](https://github.com/dbrucknr/pathvector/issues/164) | after a NOTIFICATION for a wrong AS, a corrected OPEN from the same peer establishes within 15 s |
+| `recovery-after-fsm-error` | #164 | the same after a second OPEN in Established. Inbound connections only: what the daemon dials is not watched |
+| `overflow-from-management-changes-acted-on` | none filed; fixed by #297 | with only management-API changes and no workaround traffic, the session of a peer that stopped reading ends. An exact table on a live session does not count, since nothing then shows an overflow |
+| `restart-keeps-acknowledged-restriction` | [#237](https://github.com/dbrucknr/pathvector/issues/237) | an acknowledged import rejection still holds after the daemon is killed and started again. Failed writes and a changed config file are not covered |
+
+### Not yet required
 
 None of these passes silently: each is reported as `XFAIL` (failed as expected),
 `SKIPPED` (not exercised, with the reason), `XPASS` or `FAIL`.
 
 | Hook | Waits on | Today | To promote |
 |---|---|---|---|
-| `recovery-after-rejected-open` | [#164](https://github.com/dbrucknr/pathvector/issues/164) | `XFAIL`: no session within 15 s of a corrected OPEN | require re-establishment |
-| `recovery-after-fsm-error` | #164 | `XFAIL`: same, after a second OPEN in Established | require re-establishment |
-| `readiness-endpoints` | [#235](https://github.com/dbrucknr/pathvector/issues/235) | `SKIPPED`; the config already sets `[daemon] health_port` and `XPASS`es once `/readyz` answers | assert `/livez`, `/readyz` JSON through each step, including degraded on RPKI loss and non-zero exit on Failed |
-| `task-metrics` | #235 | `SKIPPED`: no task metric. Task loss is only inferred from sessions recovering, threads and descriptors | assert no task failure over the run |
-| `restart-detection-by-instance-id` | [#237](https://github.com/dbrucknr/pathvector/issues/237) | `SKIPPED`: no instance ID to read; the harness restarts the daemon and then runs the ordinary reconcile | detect the restart by instance ID, and start a pass again if it changes during one |
-| `restart-keeps-acknowledged-restriction` | #237 | `XFAIL`: an import set to reject, and acknowledged, is accepting again after the restart | require it to hold; add the failed-write and changed-file cases |
-| `empty-fib-table-advertises-nothing` | [#186](https://github.com/dbrucknr/pathvector/issues/186), semantics under investigation | `--reproduce` only (it needs its own daemon config): no observer receives any route, and the inventory lists nothing | decide what `fib_table` should mean first |
-| `secure-management-connection` | [#232](https://github.com/dbrucknr/pathvector/issues/232) | `SKIPPED`: loopback plaintext | add mutual TLS in `connect_management` and run once with it |
+| `readiness-endpoints` | [#235](https://github.com/dbrucknr/pathvector/issues/235) | `XPASS` since #294, which shows only that `/readyz` answers | assert `/livez` and `/readyz` JSON through each step, including degraded on RPKI loss and non-zero exit on Failed |
+| `task-metrics` | #235 | `XPASS` since #294, which shows only that a task series exists | assert no task failure over the run |
+| `restart-detection-by-instance-id` | [#237](https://github.com/dbrucknr/pathvector/issues/237) | `SKIPPED`: the daemon has an instance ID since #295, which the harness does not read; it restarts the daemon and then runs the ordinary reconcile | detect the restart by instance ID, and start a pass again if it changes during one |
+| `secure-management-connection` | [#232](https://github.com/dbrucknr/pathvector/issues/232) | `SKIPPED`: the daemon has mutual TLS since #293; the harness connects over loopback plaintext only | add mutual TLS in `connect_management` and run once with it |
+| `empty-fib-table-advertises-nothing` | [#186](https://github.com/dbrucknr/pathvector/issues/186), semantics under investigation | `--reproduce` only (it needs its own daemon config): no observer receives any route, and the inventory lists nothing | decide what `fib_table` should mean first. [#304](https://github.com/dbrucknr/pathvector/pull/304), if merged, needs `next_hop_table` in this fixture |
 | `rib-fib-divergence` | [#240](https://github.com/dbrucknr/pathvector/issues/240), Linux | `SKIPPED`: no kernel table is read | in a network namespace with `CAP_NET_ADMIN`, compare the kernel table with the expected set |
 | `local-pref-toward-internal-peers` | [#231](https://github.com/dbrucknr/pathvector/issues/231) | `XFAIL`: no `LOCAL_PREF` unless one was set (RFC 4271 §5.1.5; recorded in `RFC_AUDIT.md`) | require it |
 | `batch-larger-than-update-channel` | [#281](https://github.com/dbrucknr/pathvector/issues/281) | `XFAIL`: one originate batch of 1000 routes with distinct attributes is not delivered to peers that are reading normally | require delivery |
 | `table-dump-larger-than-update-channel` | #281 | `XFAIL`: with 1000 distinct attribute sets in the table, 3 of 3 dumps to a connecting peer failed | require delivery |
-| `overflow-from-management-changes-acted-on` | no issue yet | `XFAIL`: see below | require an exact table or a reset |
 
 The **fixtures** in [`fixtures/`](fixtures/README.md) preserve each failing
 workload (parameters, seed, topology, config, expected, observed, issue and
 platform) so that it can be re-run alone with `--reproduce`.
 
-**Overflow not acted on.** An outbound-channel overflow caused by gRPC
-originations or withdrawals does not reset the peer until unrelated BGP traffic
-arrives: the session stays Established and the table stays wrong. From the
-source, the overflow is recorded but only the event loop takes the recorded
-peers, on BGP events and on timers, among them the MRAI tick when it holds
-something back. The hook therefore first waits until nothing can be held back.
-#281 describes the overflow and assumes the reset follows.
+**Overflow not acted on** (fixed by #297). An outbound-channel overflow caused
+by gRPC originations or withdrawals did not reset the peer until unrelated BGP
+traffic arrived: the session stayed Established and the table stayed wrong. The
+hook waits until the daemon can hold no advertisement back, so that no MRAI tick
+issues the reset for it. #281 describes the overflow itself, which is still open.
 
 The expected `NEXT_HOP` toward external peers is the daemon's own address, the
 RFC 4271 §5.1.3 default, also for originated routes. If
@@ -498,27 +502,26 @@ run. When the fix for an issue is in the daemon under test:
 3. After the fix is merged, set that hook's `required` flag to `true` in the
    table, in the same change that removes any workaround below. The fixture
    stays: it is now a regression test that must print `PASS`.
-4. Rows (b) marks `SKIPPED` have nothing to assert yet. Write the assertion
-   first; requiring one today fails by design.
+4. A hook reported `SKIPPED`, or whose `XPASS` shows only that something
+   exists, has nothing to assert yet. Write the assertion first.
 
 **Workarounds that would mask a fix.** Each keeps today's required checks
 meaningful and must go when its issue is fixed:
 
 | Workaround | Would mask | When fixed |
 |---|---|---|
-| A source sends a no-op UPDATE in every slow-peer round, and one before observers are renewed after a probe | `overflow-from-management-changes-acted-on` | dropped automatically once that hook is required; then delete `bgp_tick` from those two places |
 | The main workload uses few distinct attribute sets, and `burst_routes` is capped at 200 | #281 | remove the cap in `params.rs`, and give originated routes distinct attributes |
 | `LOCAL_PREF` missing toward internal peers is tolerated per route, and judged once by the hook | #231 | replace `LocalPrefRule::KnownGap` in `workload.rs` with a required value |
 | `fib_table` is left at its default | `fib_table` semantics (#186) | add a run with a non-default table once its meaning is decided |
 | `connect_retry_time = 2` and reconnects that retry | #108 (120 s default, and connections accepted while Idle) | add a run with default timers |
 | The harness restarts the daemon itself before the controller replays | #237 instance ID | make the controller detect the restart |
 
-Requiring `overflow-from-management-changes-acted-on` before its fix drops the
-first workaround, and other checks then fail along with the hook, presumably
-because a peer is never reset. On `c47222b` those
-were `downstream-no-missing-routes`, `announce-latency-bounded`,
-`withdraw-latency-bounded`, `no-unexpected-session-reset` and
-`slow-peer-cut-off-others-unaffected`.
+The no-op UPDATE the slow-peer step used to send, standing in for ongoing BGP
+traffic so that the daemon acted on an overflow, is gone: it would mask a
+regression of #297. Against a daemon without that change other checks fail along
+with the hook. On `c47222b` those were `downstream-no-missing-routes`,
+`announce-latency-bounded`, `withdraw-latency-bounded`,
+`no-unexpected-session-reset` and `slow-peer-cut-off-others-unaffected`.
 
 If #281 is fixed by bounding the queue differently, the slow-peer check (which
 expects the stalled session to be ended) may need revising with it. If
@@ -531,9 +534,10 @@ sent to external peers, change `workload::expected`.
 do not satisfy it. It is run **by hand on a dedicated machine** (a GitHub-hosted
 job ends after [6 hours](https://docs.github.com/en/actions/reference/limits)).
 
-First, the combined candidate: #164, #232, #235 and #237 and the overflow fix
-merged, their hooks required (above), mutual TLS (#232) in one run, and the
-RIB/FIB comparison (#240) in a network namespace.
+First, what the combined candidate still needs: #281 fixed and its hooks
+required, mutual TLS (#232) in one run, the RIB/FIB comparison (#240) in a
+network namespace, and real readiness and task-metric assertions (#235). Until
+those last exist, their `XPASS` fails a `--strict-xfail` run.
 
 Then the soak:
 

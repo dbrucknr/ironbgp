@@ -384,13 +384,6 @@ impl Soak {
             let before = self.expected_now();
             let issued = Instant::now();
             self.burst_round(rounds).await?;
-            // WORKAROUND for the management-overflow hook: today the daemon
-            // acts on an overflow only while processing something else, and a
-            // live network always has BGP traffic arriving. It would mask a
-            // fix, so it stops once that hook is required.
-            if !self.requires(hooks::MANAGEMENT_OVERFLOW) {
-                self.bgp_tick().await?;
-            }
             healthy &= self
                 .settle("burst past a stopped reader", before, issued)
                 .await;
@@ -401,14 +394,9 @@ impl Soak {
         }
         let sent_per_peer = self.peers[Role::ObserverExternal].link().bytes_rx - received_before;
         let note = format!(
-            "slow peer: {} after {rounds} rounds ({}); a healthy external peer received {} KiB \
+            "slow peer: {} after {rounds} rounds; a healthy external peer received {} KiB \
              meanwhile",
             if cut { "cut off" } else { "NOT cut off" },
-            if self.requires(hooks::MANAGEMENT_OVERFLOW) {
-                "no workaround"
-            } else {
-                "with a no-op UPDATE per round"
-            },
             sent_per_peer / 1024
         );
         self.log.log(&note);

@@ -41,8 +41,7 @@ pub const INSTANCE_ID: &str = "restart-detection-by-instance-id";
 pub const SECURE_MANAGEMENT: &str = "secure-management-connection";
 pub const RIB_FIB: &str = "rib-fib-divergence";
 pub const LOCAL_PREF: &str = "local-pref-toward-internal-peers";
-/// Requiring this one also drops the workaround that would mask its fix: the
-/// no-op UPDATE the slow-peer step otherwise sends.
+/// Fixed with no issue of its own, by pull request #297.
 pub const MANAGEMENT_OVERFLOW: &str = "overflow-from-management-changes-acted-on";
 pub const BATCH_OVERFLOW: &str = "batch-larger-than-update-channel";
 pub const DUMP_OVERFLOW: &str = "table-dump-larger-than-update-channel";
@@ -50,18 +49,18 @@ pub const RESTRICTION: &str = "restart-keeps-acknowledged-restriction";
 pub const FIB_TABLE: &str = "empty-fib-table-advertises-nothing";
 
 pub const HOOKS: [HookInfo; 13] = [
-    hook(REJECTED_OPEN, "#164", false),
-    hook(FSM_ERROR, "#164", false),
+    hook(REJECTED_OPEN, "#164", true),
+    hook(FSM_ERROR, "#164", true),
     hook(READINESS, "#235", false),
     hook(TASK_METRICS, "#235", false),
     hook(INSTANCE_ID, "#237", false),
     hook(SECURE_MANAGEMENT, "#232", false),
     hook(RIB_FIB, "#240", false),
     hook(LOCAL_PREF, "#231", false),
-    hook(MANAGEMENT_OVERFLOW, "unfiled", false),
+    hook(MANAGEMENT_OVERFLOW, "unfiled", true),
     hook(BATCH_OVERFLOW, "#281", false),
     hook(DUMP_OVERFLOW, "#281", false),
-    hook(RESTRICTION, "#237", false),
+    hook(RESTRICTION, "#237", true),
     HookInfo {
         name: FIB_TABLE,
         issue: "#186",
@@ -151,9 +150,20 @@ mod tests {
         for name in [REJECTED_OPEN, FSM_ERROR, BATCH_OVERFLOW, DUMP_OVERFLOW] {
             assert!(r.contains(name), "{name}");
         }
-        assert!(!r.contains(MANAGEMENT_OVERFLOW));
-        let one = Requirements::new(&[MANAGEMENT_OVERFLOW.to_string()]).unwrap();
-        assert!(one.contains(MANAGEMENT_OVERFLOW));
+        assert!(!r.contains(LOCAL_PREF));
+        let one = Requirements::new(&[LOCAL_PREF.to_string()]).unwrap();
+        assert!(one.contains(LOCAL_PREF));
+    }
+
+    /// Required without being asked: the fixes that are merged and whose hook
+    /// shows the behaviour. The #235 hooks only show that something exists.
+    #[test]
+    fn merged_and_asserted_behaviour_is_required() {
+        let r = Requirements::new(&[]).unwrap();
+        assert_eq!(
+            r.iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([REJECTED_OPEN, FSM_ERROR, MANAGEMENT_OVERFLOW, RESTRICTION])
+        );
     }
 
     #[test]

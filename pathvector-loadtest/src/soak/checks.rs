@@ -569,6 +569,10 @@ mod tests {
         let with = |outcome: Option<HookOutcome>| {
             let mut book = all_passing();
             book.required = required.clone();
+            // The ones the table already requires do work here.
+            for name in required.iter().filter(|&n| n != hooks::BATCH_OVERFLOW) {
+                book.hook(name, HookOutcome::Xpass("works".into()));
+            }
             if let Some(o) = outcome {
                 book.hook(hooks::BATCH_OVERFLOW, o);
             }
@@ -583,9 +587,9 @@ mod tests {
         }
         let works = with(Some(HookOutcome::Xpass("delivered".into())));
         assert!(works.passed(true), "even under strict_xfail");
-        assert_eq!(works.label(&works.hooks[0]), "PASS");
+        assert_eq!(works.label(works.hooks.last().unwrap()), "PASS");
         let broken = with(Some(HookOutcome::Xfail("still".into())));
-        assert_eq!(broken.label(&broken.hooks[0]), "FAIL");
+        assert_eq!(broken.label(broken.hooks.last().unwrap()), "FAIL");
     }
 
     const BOUNDS: ResourceBounds = ResourceBounds {

@@ -109,10 +109,6 @@ impl Soak {
     /// Gives every observer a fresh session and table after a probe.
     pub(super) async fn renew_observers(&mut self, step: &str) -> Res {
         // Lets the daemon issue any reset it still owes before reconnecting.
-        // Not once that is required to happen by itself.
-        if !self.requires(hooks::MANAGEMENT_OVERFLOW) {
-            self.bgp_tick().await?;
-        }
         sleep(Duration::from_secs(1)).await;
         // A probe may have cost them their sessions: that is its outcome, not
         // an unexpected reset.
