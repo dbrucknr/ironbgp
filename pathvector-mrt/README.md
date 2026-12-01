@@ -21,20 +21,27 @@ depending on the date.
 
 ## What does pathvector-mrt do?
 
-It reads an MRT snapshot, converts each entry into a BGP UPDATE message, and sends those
-messages to a live `pathvectord` over a real BGP TCP session. Then it polls `pathvectord`
-via gRPC until the RIB stabilises.
+It reads an MRT snapshot, converts each IPv4 unicast entry into a BGP UPDATE message,
+sends those messages to a live `pathvectord` over a real BGP TCP session, and finishes
+with an End-of-RIB marker. Then it asks `pathvectord`, over gRPC, whether it has
+processed that marker.
 
-This measures two things:
+RFC 4724 §2 recommends sending End-of-RIB after the initial update even without Graceful
+Restart. One peer's UPDATEs are applied in order, and `GetPeer` reads under the daemon's
+state lock, so once the daemon reports the marker received, every route before it has
+been applied. That makes the completion time exact to within the poll interval
+(`--poll-ms`, default 10 ms). It needs no quiet window, and it does not stream the table
+back: an earlier version counted a full `watch_routes` snapshot on every poll. Each
+snapshot took about 2 s at full-table size, and holding it made the daemon deep-copy its
+Loc-RIB on the next write.
 
-1. **Announcement throughput** — how fast does the replayer build and send the table as
-   BGP UPDATEs?
-2. **RIB convergence time** — how long after the announcement until the Loc-RIB is stable?
+It also predicts which routes a conforming receiver must keep out of its Loc-RIB (AS_SET,
+AS 0, AS loops, malformed attributes, BLACKHOLE without an agreement, and so on — see
+`src/expect.rs`, where each rule cites its RFC clause) and checks the daemon's count
+against that prediction.
 
-Convergence is detected by snapshot polling: open a fresh `watch_routes` stream, count
-`Current` events until `EndInitial`, and repeat until the route count has not changed for
-`--idle-ms`. This avoids the broadcast-channel overflow problem
-that affects stream-based detection at high update rates.
+The MRT fixture sets `fib_install = false`: the benchmark measures RIB processing, not
+kernel writes.
 
 ---
 
@@ -64,55 +71,43 @@ cargo run -p pathvector-mrt --release -- --mrt ./latest-bview.gz
 
 ```
 Parsing MRT dump: ./latest-bview.gz
-  Prefixes:   1,133,510
-  Parse time: 3.4s
-
-Connecting to gRPC at http://127.0.0.1:51200...
-  gRPC reachable
-
-Connecting to BGP peer 127.0.0.1:1179 as AS65001 (router-id 10.0.0.1)
-  Session established
-
-Announcing 1,133,510 prefixes...
-  Done: 1,133,510 prefixes, 5,438 UPDATE messages, 3.30s (343,920/s)
-
-Waiting for RIB convergence (snapshot polling)...
-  snapshot: 892,430 routes
-  snapshot: 1,133,415 routes
-  snapshot: 1,133,415 routes
-
+  IPv4 prefixes: 1,131,289
+  IPv6 prefixes: 262,859 (skipped: only IPv4 unicast is replayed)
+  Parse time:    2.7s
+  Expected to be kept out of the Loc-RIB: 296
+...
 ── Results ──────────────────────────────────────────────────────
-  Announcement:   3.30s  (1,133,510 prefixes, 343,920/s)
-  RIB convergence:3.70s  (announcement start to stable snapshot)
-  Total:          7.00s
-  Unique attr sets: 168,840
-  Accepted:  1,133,415 / 1,133,510 sent
-  Rejected:  95 (0.0%)
+  Send:        2.20s  (writing 172,911 UPDATEs to the socket)
+  Processed:   2.45s  (first UPDATE sent → End-of-RIB processed, ±10ms)
+  Throughput:  461,987/s prefixes processed
+  Drain lag:   0.25s  (daemon still processing after the last write)
+  Attr sets:   172,796 unique (6.5 prefixes per UPDATE)
+
+  Sent:        1,131,289
+  Adj-RIB-In:  1,131,081
+  Loc-RIB:     1,130,993
+  Not in Loc-RIB: 296  (expected 296)
+          208  AS_SET in AS_PATH (RFC 9774 §3)
+           88  BLACKHOLE community, no agreement (RFC 7999 §3.3)
+    → matches the RFC-derived expectation
+
+  Daemon RSS:  15 MiB → 1241 MiB (peak 1241 MiB)
+               ~1136 bytes per Adj-RIB-In route
 ─────────────────────────────────────────────────────────────────
 ```
 
 ### Interpreting the results
 
-- **Announcement time** — sender-side wall-clock for the replayer to build every UPDATE
-  (grouping prefixes by attribute set and encoding them) and write it to the session.
-  The prefixes/sec figure covers both steps, so it does not isolate how fast
-  pathvectord processes UPDATEs.
-- **RIB convergence** — from the end of the announcement until the route count has been
-  stable for `--idle-ms`, so it includes that quiet window. **Total** adds the
-  announcement time.
-- **Accepted vs sent** — the small rejection rate (~0.01%) is expected. The MRT snapshot
-  records multiple peer perspectives per prefix; only the best-path winner enters Loc-RIB.
-
-### Benchmark context (Apple M2 Max)
-
-An earlier run, kept for reference. The [root README](../README.md#performance)
-has later figures.
-
-| Metric | Result | Context |
-|---|---|---|
-| Announcement throughput | **343,920 prefixes/sec** | UPDATE construction plus transmission, at the sender |
-| RIB convergence | **3.70 s** | Measured after the announcement finished |
-| Total | **7.00 s** | Announcement + convergence |
+- **Send** — time to write every UPDATE and the End-of-RIB marker. TCP backpressure ties
+  it to how fast the daemon reads, not to how fast it processes.
+- **Processed** — the headline number: from the first UPDATE written until the daemon
+  has applied the whole table. **Drain lag** is how far processing trailed the last write.
+- **Adj-RIB-In / Loc-RIB** — from the daemon's own counters. Treat-as-withdraw routes
+  (AS_SET here) never reach the Adj-RIB-In; ineligible ones (a BLACKHOLE route without an
+  agreement) are held in the Adj-RIB-In but not selected.
+- **Not in Loc-RIB vs expected** — a `MISMATCH` means the daemon and the RFC-derived
+  prediction disagree; the daemon logs each drop with its reason.
+- **Daemon RSS** — needs `--daemon-pid` (the `just` recipe passes it) and Linux `/proc`.
 
 ---
 
@@ -126,9 +121,12 @@ Options:
   --peer <ADDR>             pathvectord BGP address [default: 127.0.0.1:1179]
   --my-as <AS>              Our BGP AS number [default: 65001]
   --router-id <IP>          Our BGP router-ID [default: 10.0.0.1]
+  --daemon-as <AS>          The daemon's AS, to predict AS-loop drops [default: 65002]
   --grpc <URL>              pathvectord gRPC address [default: http://127.0.0.1:51200]
-  --idle-ms <MS>            Quiet window that declares convergence, in ms [default: 200]
+  --poll-ms <MS>            End-of-RIB poll interval; the timing resolution [default: 10]
+  --startup-secs <SECS>     How long to wait for the daemon to come up [default: 10]
   --timeout-secs <SECS>     Hard timeout before aborting [default: 120]
+  --daemon-pid <PID>        Report the daemon's memory (Linux)
 ```
 
 ---

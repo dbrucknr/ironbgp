@@ -17,24 +17,41 @@
 //!
 //! ## What it measures
 //!
-//! - Announcement throughput (prefixes/second to build and send the UPDATEs)
-//! - RIB convergence time: from the end of the announcement until the route count
-//!   has been stable for `--idle-ms` (default 200 ms)
-//! - Accepted vs rejected route count
+//! - **Send**: time to write every UPDATE and the End-of-RIB marker to the
+//!   socket. TCP backpressure ties it to the daemon's read rate, but not to
+//!   its processing.
+//! - **Processed**: from the first UPDATE written until the daemon reports
+//!   the End-of-RIB marker received (`GetPeer.eor_ipv4_received`). RFC 4724
+//!   §2 recommends sending the marker after the initial update even without
+//!   Graceful Restart. One peer's UPDATEs are applied in order and `GetPeer`
+//!   reads under the daemon's state lock, so once the marker shows, every
+//!   route before it has been applied. Resolution is `--poll-ms`.
+//! - Adj-RIB-In and Loc-RIB counts from the same `GetPeer`, compared with
+//!   the routes a conforming receiver must keep out of its Loc-RIB
+//!   ([`pathvector_mrt::expect`]).
+//! - With `--daemon-pid` (Linux): the daemon's resident memory before and
+//!   after, and its peak.
+//!
+//! Only IPv4 unicast is replayed; the IPv6 prefixes the dump holds are
+//! counted and reported as skipped.
 
 use std::{
+    collections::BTreeMap,
     fmt::Write as _,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 use clap::Parser;
-use futures::StreamExt as _;
-use pathvector_client::{DaemonClient, PathvectorClient, types::RouteEventType};
+use pathvector_client::{DaemonClient, PathvectorClient, types::SessionState};
 use tokio::time::sleep;
 
-use pathvector_mrt::{read_mrt, speaker::BgpSpeaker};
+use pathvector_mrt::{
+    expect::{ExpectedDrop, classify},
+    read_mrt_with_stats,
+    speaker::BgpSpeaker,
+};
 
 // ── CLI ───────────────────────────────────────────────────────────────────────
 
@@ -60,18 +77,31 @@ struct Args {
     #[arg(long, default_value = "10.0.0.1")]
     router_id: Ipv4Addr,
 
-    /// pathvectord gRPC address for the `watch_routes` stream
+    /// The daemon's local AS, used to predict which routes it must reject
+    /// as AS loops
+    #[arg(long, default_value = "65002")]
+    daemon_as: u32,
+
+    /// pathvectord gRPC address
     #[arg(long, default_value = "http://127.0.0.1:51200")]
     grpc: String,
 
-    /// Quiescence window in ms — declare convergence when no new route events
-    /// arrive for this long after the last one
-    #[arg(long, default_value = "200")]
-    idle_ms: u64,
+    /// How often to ask the daemon whether it has processed the End-of-RIB
+    /// marker; this is the resolution of the "processed" time
+    #[arg(long, default_value = "10")]
+    poll_ms: u64,
 
-    /// Hard timeout in seconds — abort if convergence never happens
+    /// How long to wait for the daemon to come up (gRPC and BGP)
+    #[arg(long, default_value = "10")]
+    startup_secs: u64,
+
+    /// Hard timeout in seconds — abort if the daemon never processes the table
     #[arg(long, default_value = "120")]
     timeout_secs: u64,
+
+    /// pathvectord's PID, to report its memory use (Linux /proc only)
+    #[arg(long)]
+    daemon_pid: Option<u32>,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -86,28 +116,46 @@ async fn main() {
     }
 }
 
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
 #[allow(clippy::too_many_lines)]
-async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    // ── 1. Parse MRT file ─────────────────────────────────────────────────────
+async fn run(args: Args) -> Res<()> {
+    // ── 1. Parse MRT file and predict rejections ──────────────────────────────
     println!("Parsing MRT dump: {}", args.mrt.display());
 
     let parse_start = Instant::now();
-    let entries = read_mrt(&args.mrt)?;
+    let (entries, parse_stats) = read_mrt_with_stats(&args.mrt)?;
     let parse_elapsed = parse_start.elapsed();
 
-    println!("  Prefixes:   {}", fmt_count(entries.len() as u64));
-    println!("  Parse time: {:.1}s", parse_elapsed.as_secs_f64());
-    println!();
+    println!("  IPv4 prefixes: {}", fmt_count(entries.len() as u64));
+    if parse_stats.ipv6_unicast_prefixes > 0 {
+        println!(
+            "  IPv6 prefixes: {} (skipped: only IPv4 unicast is replayed)",
+            fmt_count(parse_stats.ipv6_unicast_prefixes)
+        );
+    }
+    println!("  Parse time:    {:.1}s", parse_elapsed.as_secs_f64());
 
     if entries.is_empty() {
         return Err("MRT file contains no IPv4 unicast entries".into());
     }
 
-    // ── 2. Verify gRPC connectivity ───────────────────────────────────────────
+    let mut expected: BTreeMap<ExpectedDrop, u64> = BTreeMap::new();
+    for e in &entries {
+        if let Some(why) = classify(e, args.daemon_as) {
+            *expected.entry(why).or_default() += 1;
+        }
+    }
+    let expected_total: u64 = expected.values().sum();
+    println!(
+        "  Expected to be kept out of the Loc-RIB: {}",
+        fmt_count(expected_total)
+    );
+    println!();
+
+    // ── 2. Wait for the daemon's management plane ─────────────────────────────
     println!("Connecting to gRPC at {}...", args.grpc);
-    // Quick connectivity check — open and immediately close.
-    PathvectorClient::connect(args.grpc.clone())
-        .map_err(|e| format!("gRPC connect failed: {e}"))?;
+    let mut client = wait_for_grpc(&args.grpc, Duration::from_secs(args.startup_secs)).await?;
     println!("  gRPC reachable");
     println!();
 
@@ -116,114 +164,137 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         "Connecting to BGP peer {} as AS{} (router-id {})",
         args.peer, args.my_as, args.router_id
     );
-    let mut spkr = BgpSpeaker::connect(args.peer, args.my_as, args.router_id).await?;
-    println!("  Session established");
+    let mut spkr = BgpSpeaker::connect_within(
+        args.peer,
+        args.my_as,
+        args.router_id,
+        Duration::from_secs(args.startup_secs),
+    )
+    .await?;
+    // The daemon knows this peer by the address it sees us connect from.
+    let me: IpAddr = spkr.local_addr()?.ip();
+    println!("  Session established (daemon sees us as {me})");
+
+    let before = client.get_peer(me).await?;
+    if before.eor_ipv4_received {
+        return Err(format!(
+            "the daemon already reports End-of-RIB from {me} before the table was sent; \
+             restart pathvectord for a clean measurement"
+        )
+        .into());
+    }
+    let rss_before = args.daemon_pid.and_then(read_memory);
     println!();
 
-    // ── 4. Announce all prefixes ──────────────────────────────────────────────
+    // ── 4. Announce all prefixes, then End-of-RIB ─────────────────────────────
     println!("Announcing {} prefixes...", fmt_count(entries.len() as u64));
-    let announce_start = Instant::now();
+    let start = Instant::now();
     let result = spkr.announce(&entries).await?;
-    let announce_elapsed = announce_start.elapsed();
+    spkr.send_end_of_rib().await?;
+    let send_elapsed = start.elapsed();
 
     println!(
-        "  Done: {} prefixes, {} UPDATE messages, {:.2}s ({}/s)",
+        "  Sent {} prefixes in {} UPDATEs + End-of-RIB, {:.2}s",
         fmt_count(result.prefixes_sent),
         fmt_count(result.updates_sent),
-        announce_elapsed.as_secs_f64(),
-        fmt_count(prefixes_per_sec(result.prefixes_sent, announce_elapsed)),
+        send_elapsed.as_secs_f64(),
     );
     println!();
 
-    // ── 5. Poll snapshots until RIB stabilises ────────────────────────────────
-    // Open a fresh watch_routes stream each poll cycle and count Current events
-    // before EndInitial. Convergence is declared when the count has been stable
-    // for at least idle_ms — measured from the last time the count changed,
-    // not from when two consecutive polls agreed. This gives tighter timing
-    // than waiting for two identical polls with a fixed sleep between them.
-    println!("Waiting for RIB convergence (snapshot polling)...");
-
-    let quiescence = Duration::from_millis(args.idle_ms);
-    let poll_interval = Duration::from_millis(50);
-    let hard_deadline = Instant::now() + Duration::from_secs(args.timeout_secs);
-    let convergence_start = Instant::now();
-
-    let mut rib_count: u64 = 0;
-    let mut last_change: Option<Instant> = None;
-
-    loop {
-        if Instant::now() >= hard_deadline {
+    // ── 5. Wait for the daemon to process the End-of-RIB marker ───────────────
+    println!("Waiting for the daemon to process End-of-RIB...");
+    let poll = Duration::from_millis(args.poll_ms);
+    let deadline = start + Duration::from_secs(args.timeout_secs);
+    let state = loop {
+        let st = client.get_peer(me).await?;
+        if st.session_state != SessionState::Established {
             return Err(format!(
-                "timed out after {}s — last RIB count: {}",
-                args.timeout_secs,
-                fmt_count(rib_count),
+                "session went {:?} before End-of-RIB was processed — check the daemon's log",
+                st.session_state
             )
             .into());
         }
-
-        let mut client = PathvectorClient::connect(args.grpc.clone())
-            .map_err(|e| format!("gRPC reconnect failed: {e}"))?;
-        let mut stream = client
-            .watch_routes(None)
-            .await
-            .map_err(|e| format!("watch_routes failed: {e}"))?;
-
-        let mut snap_count: u64 = 0;
-        loop {
-            match stream.next().await {
-                Some(Ok(ev)) if ev.event_type == RouteEventType::Current => snap_count += 1,
-                Some(Ok(ev)) if ev.event_type == RouteEventType::EndInitial => break,
-                Some(Ok(_)) => {}
-                Some(Err(e)) => return Err(format!("stream error during snapshot: {e}").into()),
-                None => break,
-            }
+        if st.eor_ipv4_received {
+            break st;
         }
-
-        if snap_count != rib_count {
-            rib_count = snap_count;
-            last_change = Some(Instant::now());
-            println!("  snapshot: {} routes", fmt_count(rib_count));
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out after {}s; Adj-RIB-In holds {} of {} prefixes",
+                args.timeout_secs,
+                fmt_count(u64::from(st.prefixes_received)),
+                fmt_count(result.prefixes_sent),
+            )
+            .into());
         }
-
-        if last_change.is_some_and(|t| t.elapsed() >= quiescence) {
-            break;
-        }
-
-        sleep(poll_interval).await;
-    }
-
-    let convergence_elapsed = convergence_start.elapsed();
-    let total_elapsed = announce_elapsed + convergence_elapsed;
+        sleep(poll).await;
+    };
+    let processed_elapsed = start.elapsed();
+    let rss_after = args.daemon_pid.and_then(read_memory);
 
     // ── 6. Report ─────────────────────────────────────────────────────────────
+    let received = u64::from(state.prefixes_received);
+    let accepted = u64::from(state.prefixes_accepted);
+    let not_installed = result.prefixes_sent.saturating_sub(accepted);
+
     println!();
     println!("── Results ──────────────────────────────────────────────────────");
     println!(
-        "  Announcement:   {:.2}s  ({} prefixes, {}/s)",
-        announce_elapsed.as_secs_f64(),
-        fmt_count(result.prefixes_sent),
-        fmt_count(prefixes_per_sec(result.prefixes_sent, announce_elapsed)),
+        "  Send:        {:.2}s  (writing {} UPDATEs to the socket)",
+        send_elapsed.as_secs_f64(),
+        fmt_count(result.updates_sent),
     );
     println!(
-        "  RIB convergence:{:.2}s  (announcement start to stable snapshot)",
-        convergence_elapsed.as_secs_f64(),
-    );
-    println!("  Total:          {:.2}s", total_elapsed.as_secs_f64());
-    println!(
-        "  Unique attr sets: {}",
-        fmt_count(result.unique_attr_sets as u64)
+        "  Processed:   {:.2}s  (first UPDATE sent → End-of-RIB processed, ±{}ms)",
+        processed_elapsed.as_secs_f64(),
+        args.poll_ms,
     );
     println!(
-        "  Accepted:  {} / {} sent",
-        fmt_count(rib_count),
-        fmt_count(result.prefixes_sent),
+        "  Throughput:  {}/s prefixes processed",
+        fmt_count(per_sec(result.prefixes_sent, processed_elapsed)),
     );
+    println!(
+        "  Drain lag:   {:.2}s  (daemon still processing after the last write)",
+        processed_elapsed.saturating_sub(send_elapsed).as_secs_f64(),
+    );
+    println!(
+        "  Attr sets:   {} unique ({:.1} prefixes per UPDATE)",
+        fmt_count(result.unique_attr_sets as u64),
+        ratio(result.prefixes_sent, result.updates_sent),
+    );
+    println!();
+    println!("  Sent:        {}", fmt_count(result.prefixes_sent));
+    println!("  Adj-RIB-In:  {}", fmt_count(received));
+    println!("  Loc-RIB:     {}", fmt_count(accepted));
+    println!(
+        "  Not in Loc-RIB: {}  (expected {})",
+        fmt_count(not_installed),
+        fmt_count(expected_total)
+    );
+    for (why, n) in &expected {
+        println!("    {:>9}  {}", fmt_count(*n), why.describe());
+    }
+    if not_installed == expected_total {
+        println!("    → matches the RFC-derived expectation");
+    } else {
+        let diff = i128::from(not_installed) - i128::from(expected_total);
+        println!(
+            "    → MISMATCH: {diff:+} against the RFC-derived expectation; check the \
+             daemon's log for its drop reasons"
+        );
+    }
 
-    if rib_count < result.prefixes_sent {
-        let rejected = result.prefixes_sent - rib_count;
-        #[allow(clippy::cast_precision_loss)]
-        let pct = rejected as f64 / result.prefixes_sent as f64 * 100.0;
-        println!("  Rejected:  {} ({:.1}%)", fmt_count(rejected), pct);
+    if let (Some(b), Some(a)) = (rss_before, rss_after) {
+        println!();
+        println!(
+            "  Daemon RSS:  {} MiB → {} MiB (peak {} MiB)",
+            b.rss_kib / 1024,
+            a.rss_kib / 1024,
+            a.peak_kib / 1024,
+        );
+        let grown = a.rss_kib.saturating_sub(b.rss_kib) * 1024;
+        if let Some(per_route) = grown.checked_div(received) {
+            println!("               ~{per_route} bytes per Adj-RIB-In route");
+        }
     }
 
     println!("─────────────────────────────────────────────────────────────────");
@@ -232,15 +303,62 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Wait until the daemon answers a real RPC (`connect` alone is lazy).
+async fn wait_for_grpc(url: &str, wait: Duration) -> Res<PathvectorClient> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let attempt = async {
+            let mut c = PathvectorClient::connect(url.to_string())
+                .map_err(|e| format!("gRPC connect failed: {e}"))?;
+            c.list_peers()
+                .await
+                .map_err(|e| format!("gRPC list_peers failed: {e}"))?;
+            Ok::<_, String>(c)
+        };
+        match attempt.await {
+            Ok(c) => return Ok(c),
+            Err(e) if Instant::now() >= deadline => return Err(e.into()),
+            Err(_) => sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
+/// Resident and peak resident memory of a process, from `/proc`.
+struct Memory {
+    rss_kib: u64,
+    peak_kib: u64,
+}
+
+fn read_memory(pid: u32) -> Option<Memory> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|v| v.parse::<u64>().ok())
+    };
+    Some(Memory {
+        rss_kib: field("VmRSS:")?,
+        peak_kib: field("VmHWM:")?,
+    })
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Compute prefixes-per-second as a u64.
+/// `a / b` as a float, 0 when `b` is 0.
+#[allow(clippy::cast_precision_loss)]
+fn ratio(a: u64, b: u64) -> f64 {
+    if b == 0 { 0.0 } else { a as f64 / b as f64 }
+}
+
+/// Compute a per-second rate as a u64.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-fn prefixes_per_sec(count: u64, elapsed: Duration) -> u64 {
+fn per_sec(count: u64, elapsed: Duration) -> u64 {
     let secs = elapsed.as_secs_f64();
     if secs == 0.0 {
         0

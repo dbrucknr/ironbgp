@@ -356,7 +356,8 @@ stress-release:
 #   curl -O https://data.ris.ripe.net/rrc00/latest-bview.gz
 #
 # Starts pathvectord on port 1179 (non-privileged) and the MRT replayer, then
-# prints convergence time, throughput, and final RIB prefix count.
+# prints the time until the daemon has processed the table (End-of-RIB),
+# accepted vs RFC-expected rejected counts, and daemon memory.
 #
 # Usage:
 #   just mrt ./latest-bview.gz
@@ -375,8 +376,8 @@ mrt mrt_file='':
     ./target/release/pathvectord pathvector-e2e/fixtures/mrt-pathvectord.toml &
     PVDPID=$!
     trap "kill $PVDPID 2>/dev/null || true" EXIT
-    sleep 1
-    ./target/release/pathvector-mrt --mrt "{{mrt_file}}" --peer 127.0.0.1:1179
+    # The replayer waits for the daemon's gRPC and BGP listeners itself.
+    ./target/release/pathvector-mrt --mrt "{{mrt_file}}" --peer 127.0.0.1:1179 --daemon-pid "$PVDPID"
 
 # PR-1 control-plane stall harness: N full-table loaders + a control peer with
 # a short hold timer against a real pathvectord, measuring lock-hold times,

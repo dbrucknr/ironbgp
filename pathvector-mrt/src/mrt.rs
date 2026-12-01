@@ -16,6 +16,8 @@ use std::{
 
 const MRT_TYPE_TABLE_DUMP_V2: u16 = 13;
 const SUBTYPE_RIB_IPV4_UNICAST: u16 = 2;
+// RFC 6396 §4.3: one RIB_IPV6_UNICAST record per IPv6 prefix.
+const SUBTYPE_RIB_IPV6_UNICAST: u16 = 4;
 
 // MRT header is always 12 bytes: timestamp(4) + type(2) + subtype(2) + length(4)
 const MRT_HEADER_LEN: usize = 12;
@@ -35,6 +37,13 @@ pub struct RibEntry {
     pub attrs: Vec<u8>,
 }
 
+/// What a parse left out, so a caller can say what it did not replay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ParseStats {
+    /// `RIB_IPV6_UNICAST` records (one per IPv6 prefix) skipped.
+    pub ipv6_unicast_prefixes: u64,
+}
+
 /// Parse an MRT `TABLE_DUMP_V2` dump from `reader`, yielding all IPv4 unicast
 /// RIB entries.  The reader may wrap a [`flate2::read::GzDecoder`] for `.gz`
 /// files.
@@ -43,8 +52,18 @@ pub struct RibEntry {
 ///
 /// Returns an I/O error if the reader fails or the stream is truncated
 /// mid-record.
-pub fn parse<R: Read>(mut reader: R) -> io::Result<Vec<RibEntry>> {
+pub fn parse<R: Read>(reader: R) -> io::Result<Vec<RibEntry>> {
+    parse_with_stats(reader).map(|(entries, _)| entries)
+}
+
+/// [`parse`], also counting what was skipped.
+///
+/// # Errors
+///
+/// As [`parse`].
+pub fn parse_with_stats<R: Read>(mut reader: R) -> io::Result<(Vec<RibEntry>, ParseStats)> {
     let mut entries: Vec<RibEntry> = Vec::new();
+    let mut stats = ParseStats::default();
     let mut header = [0u8; MRT_HEADER_LEN];
 
     loop {
@@ -66,15 +85,19 @@ pub fn parse<R: Read>(mut reader: R) -> io::Result<Vec<RibEntry>> {
         // Skip non-TABLE_DUMP_V2 records and all subtypes other than RIB_IPV4_UNICAST.
         // PEER_INDEX_TABLE, RIB_IPV4_MULTICAST, RIB_IPV6_*, and RIB_GENERIC are not
         // needed for IPv4 unicast replay.
-        if mrt_type == MRT_TYPE_TABLE_DUMP_V2
-            && subtype == SUBTYPE_RIB_IPV4_UNICAST
+        if mrt_type != MRT_TYPE_TABLE_DUMP_V2 {
+            continue;
+        }
+        if subtype == SUBTYPE_RIB_IPV4_UNICAST
             && let Some(entry) = parse_rib_ipv4(&body)
         {
             entries.push(entry);
+        } else if subtype == SUBTYPE_RIB_IPV6_UNICAST {
+            stats.ipv6_unicast_prefixes += 1;
         }
     }
 
-    Ok(entries)
+    Ok((entries, stats))
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
@@ -192,6 +215,23 @@ mod tests {
 
         let entries = parse(data.as_slice()).unwrap();
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn ipv6_unicast_records_are_counted_not_parsed() {
+        let body = vec![0u8; 8];
+        let mut data = Vec::new();
+        for _ in 0..3 {
+            data.extend_from_slice(&mrt_header(
+                MRT_TYPE_TABLE_DUMP_V2,
+                SUBTYPE_RIB_IPV6_UNICAST,
+                8,
+            ));
+            data.extend_from_slice(&body);
+        }
+        let (entries, stats) = parse_with_stats(data.as_slice()).unwrap();
+        assert!(entries.is_empty());
+        assert_eq!(stats.ipv6_unicast_prefixes, 3);
     }
 
     #[test]

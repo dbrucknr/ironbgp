@@ -101,17 +101,18 @@ All numbers on Apple M2 Max, release profile.
 ### MRT replay — real internet table
 
 Replaying a RIPE RIS full-table MRT dump (`latest-bview.gz`, 1.13M IPv4 prefixes)
-against a live `pathvectord` over a loopback BGP TCP session.
+against a live `pathvectord` over a loopback BGP TCP session. These figures are from an
+Intel i9-13900K on Linux, release profile, with kernel route installation off.
 
 | Metric | Result | Context |
 |---|---|---|
-| Prefixes announced | 1,133,510 | Full internet routing table |
-| Announcement time | 2.20 s | Sender-side wall-clock to build and write every UPDATE |
-| **Announcement throughput** | **514,287 prefixes/sec** | The replayer's UPDATE construction plus transmission throughput |
-| Unique path-attribute sets | 168,840 | The replayer packs prefixes that share a set into the same UPDATE |
-| **RIB convergence time** | **2.88 s** | From the end of the announcement until the route count stops changing |
-| Routes accepted into Loc-RIB | 1,133,415 / 1,133,510 | 95 rejected: MRT records multiple peer views per prefix |
-| **Total (announce + converge)** | **5.09 s** | End-to-end benchmark time |
+| Prefixes announced | 1,131,289 | Full IPv4 table, one view per prefix |
+| UPDATE messages | 172,911 | 172,796 unique attribute sets, 6.5 prefixes per UPDATE |
+| **Processed** | **2.45 s** | First UPDATE sent until the daemon has applied the End-of-RIB marker (±10 ms) |
+| **Processing throughput** | **461,987 prefixes/sec** | Prefixes over the processed time |
+| Drain lag | 0.25 s | How far processing trailed the sender's last write |
+| Routes in Loc-RIB | 1,130,993 / 1,131,289 | The 296 left out are the ones the RFCs require: 208 AS_SET (RFC 9774), 88 BLACKHOLE without an agreement (RFC 7999) |
+| Daemon memory | 1,241 MiB RSS | About 1.1 KiB per route |
 
 These figures measure pathvectord only. No other daemon has been run through this
 replay, so they are not a comparison.

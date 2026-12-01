@@ -4,6 +4,10 @@
 //! handshake (OPEN → KEEPALIVE), then streams all MRT entries as BGP UPDATE
 //! messages.  Only IPv4 unicast is supported.
 //!
+//! After the table, [`BgpSpeaker::send_end_of_rib`] sends the IPv4 unicast
+//! End-of-RIB marker (RFC 4724 §2), which tells the receiver the initial
+//! update is complete.
+//!
 //! UPDATE messages carry raw MRT attribute bytes (already in BGP wire format)
 //! so no attribute parse→re-encode round-trip is needed.  Prefixes with
 //! identical attribute bytes are batched into the same UPDATE message up to
@@ -11,12 +15,15 @@
 
 use std::{
     collections::HashMap,
+    io,
     net::{Ipv4Addr, SocketAddr},
+    time::{Duration, Instant},
 };
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    time::sleep,
 };
 
 use pathvector_session::message::{BgpMessage, Capability, OpenMessage};
@@ -63,7 +70,36 @@ impl BgpSpeaker {
         my_as: u32,
         router_id: Ipv4Addr,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let stream = TcpStream::connect(peer_addr).await?;
+        Self::connect_within(peer_addr, my_as, router_id, Duration::ZERO).await
+    }
+
+    /// Like [`connect`](Self::connect), but retries a refused TCP connection
+    /// for up to `wait` — for a daemon that was just started and may not be
+    /// listening yet.
+    ///
+    /// # Errors
+    ///
+    /// As [`connect`](Self::connect); a connection still refused after `wait`
+    /// returns that error.
+    pub async fn connect_within(
+        peer_addr: SocketAddr,
+        my_as: u32,
+        router_id: Ipv4Addr,
+        wait: Duration,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let deadline = Instant::now() + wait;
+        let stream = loop {
+            match TcpStream::connect(peer_addr).await {
+                Ok(s) => break s,
+                Err(e)
+                    if e.kind() == io::ErrorKind::ConnectionRefused
+                        && Instant::now() < deadline =>
+                {
+                    sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
         stream.set_nodelay(true)?;
         let mut s = Self { stream };
         s.handshake(my_as, router_id).await?;
@@ -98,6 +134,25 @@ impl BgpSpeaker {
             updates_sent,
             unique_attr_sets: batch.unique_attr_sets,
         })
+    }
+
+    /// Send the IPv4 unicast End-of-RIB marker (RFC 4724 §2).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the write fails.
+    pub async fn send_end_of_rib(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.write_bytes(&end_of_rib_ipv4()).await
+    }
+
+    /// The local address of the BGP connection: the address the receiver
+    /// sees this peer as.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the socket has no local address.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.stream.local_addr()
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────
@@ -270,6 +325,23 @@ fn encode_update(attrs: &[u8], prefixes: &[(Ipv4Addr, u8)]) -> Vec<u8> {
     msg
 }
 
+/// The IPv4 unicast End-of-RIB marker. RFC 4724 §2: "For the IPv4 unicast
+/// address family, the End-of-RIB marker is an UPDATE message with the
+/// minimum length" — the 19-byte header plus a zero Withdrawn Routes Length
+/// and a zero Total Path Attribute Length (RFC 4271 §4.3), 23 bytes in all.
+#[must_use]
+pub fn end_of_rib_ipv4() -> Vec<u8> {
+    const LEN: usize = HEADER_LEN + 4;
+    let mut msg = Vec::with_capacity(LEN);
+    msg.extend_from_slice(&BGP_MARKER);
+    #[allow(clippy::cast_possible_truncation)]
+    msg.extend_from_slice(&(LEN as u16).to_be_bytes());
+    msg.push(MSG_TYPE_UPDATE);
+    msg.extend_from_slice(&0u16.to_be_bytes()); // Withdrawn Routes Length
+    msg.extend_from_slice(&0u16.to_be_bytes()); // Total Path Attribute Length
+    msg
+}
+
 /// Encodes `prefixes` as WITHDRAW-only UPDATE messages (RFC 4271 §4.3: a
 /// withdrawn-routes field, zero-length path attributes, no NLRI), split to
 /// respect the 4096-byte message limit.
@@ -331,6 +403,33 @@ fn encode_nlris(prefixes: &[(Ipv4Addr, u8)]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RFC 4724 §2: the IPv4 End-of-RIB marker is "an UPDATE message with
+    /// the minimum length". RFC 4271 §4.1/§4.3: that is a 19-byte header,
+    /// type 2, then two zero 2-octet length fields and nothing else.
+    #[test]
+    fn end_of_rib_ipv4_is_the_minimum_length_update() {
+        let eor = end_of_rib_ipv4();
+        assert_eq!(eor.len(), 23);
+        assert_eq!(&eor[..16], &[0xFF; 16], "marker");
+        assert_eq!(u16::from_be_bytes([eor[16], eor[17]]), 23, "length field");
+        assert_eq!(eor[18], 2, "type UPDATE");
+        assert_eq!(
+            &eor[19..],
+            &[0, 0, 0, 0],
+            "no withdrawn routes, no attributes"
+        );
+
+        // And a real decoder reads it as an UPDATE with nothing in it.
+        match BgpMessage::decode(&eor).expect("EOR decodes") {
+            BgpMessage::Update(u) => {
+                assert!(
+                    u.withdrawn.is_empty() && u.attributes.is_empty() && u.announced.is_empty()
+                );
+            }
+            other => panic!("expected UPDATE, got {other:?}"),
+        }
+    }
 
     #[test]
     fn encode_nlris_slash24() {
