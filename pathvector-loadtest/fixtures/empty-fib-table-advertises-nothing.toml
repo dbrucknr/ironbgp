@@ -1,9 +1,9 @@
 # Re-run: soak --reproduce pathvector-loadtest/fixtures/empty-fib-table-advertises-nothing.toml
 hook = "empty-fib-table-advertises-nothing"
-issue = "#186"
-summary = "The daemon runs with fib_table = 236, a table that holds no route to any next hop; every next hop is reachable through the main table. Sources announce and 300 routes are originated."
-expected = "Not decided: whether fib_table should affect next-hop reachability is under investigation. Recorded against the reading that it selects where routes are installed, so routes would still be advertised."
-observed = "Over 10 s no observer received any of the 800 expected routes although every session was up, and the daemon logged no warning or error. Of 300 originations it acknowledged, ListOriginatedRoutes listed 0, so a controller reconciling against that inventory never converges. With fib_table left at its default the same workload converges."
+issue = "#300"
+summary = "The daemon runs with fib_table = 236, a table that holds no route to any next hop, and next_hop_table = 254, the main table, through which every next hop is reachable. Sources announce and 300 routes are originated. The name records the original failure."
+expected = "Every observer receives its routes and ListOriginatedRoutes lists all 300 originations: next hops are resolved against next_hop_table, and fib_table is only where routes are installed (#300). Installation into table 236 is not checked, since the harness runs the daemon unprivileged."
+observed = "At 2c7709a, which resolved next hops against fib_table and ignores next_hop_table: over 10 s no observer received any of the 800 expected routes although every session was up, no warning or error was logged, and ListOriginatedRoutes listed 0 of 300 acknowledged originations. Fixed by #304."
 daemon_config = """
 [daemon]
 local_as = 64500
@@ -13,6 +13,7 @@ grpc_port = {grpc_port}
 metrics_port = {metrics_port}
 health_port = {health_port}
 fib_table = 236
+next_hop_table = 254
 
 [daemon.rpki]
 host = "127.0.0.1"

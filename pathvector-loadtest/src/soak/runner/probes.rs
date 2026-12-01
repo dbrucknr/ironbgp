@@ -447,9 +447,11 @@ impl Soak {
         Ok(())
     }
 
-    /// With the daemon's `fib_table` holding no route to any next hop, do the
-    /// originations and learned routes still reach the observers? The
-    /// controller sends once: it cannot reconcile if the inventory stays empty.
+    /// With routes installed into a table that holds no route to any next hop,
+    /// and next hops resolved against `next_hop_table` (#300), do the
+    /// originations and learned routes reach the observers and the inventory?
+    /// The controller sends once: it cannot reconcile if the inventory stays
+    /// empty.
     async fn hook_fib_table(&mut self) -> Res<HookOutcome> {
         if !cfg!(target_os = "linux") {
             return Ok(HookOutcome::Skipped(
@@ -468,9 +470,7 @@ impl Soak {
             .await;
         let listed = self.controller.inventory().await?.len();
         let Err(off) = result else {
-            return Ok(HookOutcome::Xpass(format!(
-                "every observer received its {wanted} routes"
-            )));
+            return Ok(fib_table_advertised(wanted, listed, plan.originate.len()));
         };
         let nothing = off.1
             && Role::OBSERVERS
@@ -509,6 +509,21 @@ fn undelivered_outcome(diff: &Diff, detail: String) -> HookOutcome {
 /// and resets it once a BGP UPDATE arrives from someone else.
 /// What the stopped reader's state says once it reads again, or `Err` with how
 /// it differs while its session is still up.
+/// What it says that every observer received its routes.
+fn fib_table_advertised(wanted: usize, listed: usize, originated: usize) -> HookOutcome {
+    if listed == originated {
+        HookOutcome::Xpass(format!(
+            "every observer received its {wanted} routes, and ListOriginatedRoutes lists all \
+             {originated} originations"
+        ))
+    } else {
+        HookOutcome::Fail(format!(
+            "every observer received its {wanted} routes, but ListOriginatedRoutes lists \
+             {listed} of {originated} originations"
+        ))
+    }
+}
+
 /// Only the end of the session shows the daemon acted: an exact table on a live
 /// one may mean its queue never overflowed.
 fn resumed_outcome(
@@ -559,6 +574,14 @@ fn recovery_outcome(back: Result<Duration, ConnectError>, window: Duration) -> H
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A controller reconciles against the inventory, so routes that reach the
+    /// observers but are not listed are still the failure.
+    #[test]
+    fn advertised_but_unlisted_originations_are_not_a_pass() {
+        assert_eq!(fib_table_advertised(800, 300, 300).label(), "XPASS");
+        assert_eq!(fib_table_advertised(800, 0, 300).label(), "FAIL");
+    }
 
     /// The table the stopped reader should end with is the one it had before,
     /// so matching it with the session up does not show an overflow happened.

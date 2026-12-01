@@ -157,11 +157,10 @@ pub struct Ports {
 /// [`fill_config`]. Fixtures carry their own copy.
 #[must_use]
 pub fn daemon_config_template() -> String {
-    // `fib_table` is left at its default: on Linux next hops are resolved
-    // against that table alone (#186), so a private one would make every
-    // route unreachable. The harness instead refuses to run where the daemon
-    // could write the kernel table. `health_port` is for the #235 hook; a
-    // daemon without it ignores it.
+    // `fib_table` and `next_hop_table` are left at their defaults, the main
+    // table; the `fib_table` fixture covers a table of its own. The harness
+    // refuses to run where the daemon could write the kernel table.
+    // `health_port` is for the #235 hook; a daemon without it ignores it.
     let mut s = format!(
         "[daemon]\nlocal_as = {DAEMON_AS}\nbgp_id = \"10.255.255.1\"\nbgp_port = {{bgp_port}}\n\
          grpc_port = {{grpc_port}}\nmetrics_port = {{metrics_port}}\nhealth_port = {{health_port}}\n\n\
@@ -236,7 +235,7 @@ mod tests {
             5,
         );
         assert!(!toml.contains('{'), "every placeholder is filled");
-        assert!(!toml.contains("fib_table"), "the default table, see #186");
+        assert!(!toml.contains("fib_table"), "the default tables");
         assert_eq!(toml.matches("[[peers]]").count(), Role::ALL.len());
         assert_eq!(toml.matches("export_default = \"accept\"").count(), 3);
         assert_eq!(toml.matches("import_default = \"accept\"").count(), 5);

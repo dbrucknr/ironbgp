@@ -63,7 +63,7 @@ pub const HOOKS: [HookInfo; 13] = [
     hook(RESTRICTION, "#237", true),
     HookInfo {
         name: FIB_TABLE,
-        issue: "#186",
+        issue: "#300",
         required: false,
         full_run: false,
     },
