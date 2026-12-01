@@ -288,7 +288,6 @@ impl CheckBook {
 /// Limits on what the daemon may grow to.
 #[derive(Debug, Clone, Copy)]
 pub struct ResourceBounds {
-    pub max_rss_mb: u64,
     /// Allowed growth between the early and late settled samples.
     pub max_rss_growth_mb: u64,
     pub max_fd_growth: u64,
@@ -310,26 +309,26 @@ fn median(mut v: Vec<u64>, lower: bool) -> Option<u64> {
     .copied()
 }
 
+/// Judges the peak RSS against the cap. Call it once nothing more will be
+/// sampled; it only ever fails the check, which [`judge_resources`] passes.
+pub fn judge_peak_rss(book: &mut CheckBook, peak_rss_kb: u64, max_rss_mb: u64) {
+    let peak_mb = peak_rss_kb / 1024;
+    if peak_mb > max_rss_mb {
+        book.fail(
+            Check::RssBounded,
+            format!("peak RSS {peak_mb} MiB exceeds {max_rss_mb} MiB"),
+        );
+    }
+}
+
 /// Judges growth across `settled`, one sample per workload cycle taken with
-/// the tables back at their nominal size, plus the peak RSS of the whole run.
+/// the tables back at their nominal size.
 ///
 /// The medians of the first and last thirds (at least two samples each) are
 /// compared, leaning toward passing on ties between two, so that one odd
 /// sample decides nothing. With fewer than [`MIN_SETTLED`] samples the growth
 /// checks are left unrecorded, which fails the run as not run.
-pub fn judge_resources(
-    book: &mut CheckBook,
-    settled: &[Sample],
-    peak_rss_kb: u64,
-    bounds: &ResourceBounds,
-) {
-    let peak_mb = peak_rss_kb / 1024;
-    if peak_mb > bounds.max_rss_mb {
-        book.fail(
-            Check::RssBounded,
-            format!("peak RSS {peak_mb} MiB exceeds {} MiB", bounds.max_rss_mb),
-        );
-    }
+pub fn judge_resources(book: &mut CheckBook, settled: &[Sample], bounds: &ResourceBounds) {
     if settled.len() < MIN_SETTLED {
         return;
     }
@@ -590,7 +589,6 @@ mod tests {
     }
 
     const BOUNDS: ResourceBounds = ResourceBounds {
-        max_rss_mb: 500,
         max_rss_growth_mb: 20,
         max_fd_growth: 4,
         max_thread_growth: 4,
@@ -606,7 +604,8 @@ mod tests {
 
     fn judged(settled: &[Sample], peak_mb: u64) -> CheckBook {
         let mut book = CheckBook::default();
-        judge_resources(&mut book, settled, peak_mb * 1024, &BOUNDS);
+        judge_resources(&mut book, settled, &BOUNDS);
+        judge_peak_rss(&mut book, peak_mb * 1024, 500);
         book
     }
 

@@ -470,7 +470,7 @@ pub async fn drain(
 /// The judgement end to end: a scripted stand-in for the daemon speaks BGP
 /// over real TCP to a real [`Peer`], and each injected fault must be caught.
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
     use tokio::{
@@ -544,7 +544,7 @@ mod tests {
         (addr, tx)
     }
 
-    async fn observer() -> (Peer, mpsc::UnboundedSender<Vec<Vec<u8>>>) {
+    pub(in crate::soak) async fn observer() -> (Peer, mpsc::UnboundedSender<Vec<Vec<u8>>>) {
         let (addr, tx) = stand_in().await;
         let mut peer = Peer::new(Spec {
             name: "observer",

@@ -19,7 +19,7 @@ use pathvector_client::{DaemonClient as _, PathvectorClient, types::SessionState
 use tokio::time::sleep;
 
 use super::{
-    checks::{Check, CheckBook, HookOutcome, ResourceBounds, judge_resources},
+    checks::{Check, CheckBook, HookOutcome, ResourceBounds, judge_peak_rss, judge_resources},
     controller::{
         Controller, ManagementEndpoint, OriginSpec, Plan, Reconciled, Routes, connect_management,
     },
@@ -30,7 +30,7 @@ use super::{
     procstat::{self, Sample, Sampler},
     rng::Rng,
     rtr::{MockRtr, Vrp},
-    speaker::{ConnectError, Spec},
+    speaker::{ConnectError, Peer, Spec},
     startup::{self, Launch, Reservation},
     table::{Diff, ExpectedTable},
     topology::{Peers, Ports, Role, daemon_config_template, fill_config, peer_addresses},
@@ -69,6 +69,24 @@ fn watches<'a>(
             rate_limited: i.observer_kind() == Some(ObserverKind::External),
         })
         .collect()
+}
+
+/// The verdicts on everything a peer has been sent so far, over all its
+/// sessions: it was all well-formed, and none of it was anything forbidden.
+fn received(peer: &Peer, observer: bool) -> [(Check, Result<(), String>); 2] {
+    let name = peer.spec.name;
+    let verdict = |why: Option<String>| why.map_or(Ok(()), |why| Err(format!("{name}{why}")));
+    let decoded = verdict(peer.decode_errors().first().map(|e| format!(": {e}")));
+    let routes = if observer {
+        let seen = peer.table(|t| t.forbidden_seen());
+        let why = (!seen.is_empty()).then(|| format!(" was sent {seen:?}"));
+        (Check::ForbiddenRoutes, verdict(why))
+    } else {
+        let sent = peer.table(|t| t.announced_total());
+        let why = (sent != 0).then(|| format!(" was sent {sent} routes"));
+        (Check::ExportRejectSilent, verdict(why))
+    };
+    [(Check::WireDecode, decoded), routes]
 }
 
 /// Timestamped progress, to the terminal and `events.log`.
@@ -336,37 +354,11 @@ impl Soak {
             },
         );
         for i in Role::ALL {
-            let name = self.name(i);
             if self.up[i.index()] && !(i == Role::SlowPeer && self.stalled) {
                 self.judge_session(i, step);
             }
-            let errors = self.peers[i].decode_errors();
-            self.out.book.record(
-                Check::WireDecode,
-                errors
-                    .first()
-                    .map_or(Ok(()), |e| Err(format!("{name}: {e}"))),
-            );
-            if i.observer_kind().is_some() {
-                let seen = self.peers[i].table(|t| t.forbidden_seen());
-                self.out.book.record(
-                    Check::ForbiddenRoutes,
-                    if seen.is_empty() {
-                        Ok(())
-                    } else {
-                        Err(format!("{name} was sent {seen:?}"))
-                    },
-                );
-            } else {
-                let sent = self.peers[i].table(|t| t.announced_total());
-                self.out.book.record(
-                    Check::ExportRejectSilent,
-                    if sent == 0 {
-                        Ok(())
-                    } else {
-                        Err(format!("{name} was sent {sent} routes"))
-                    },
-                );
+            for (check, verdict) in received(&self.peers[i], i.observer_kind().is_some()) {
+                self.out.book.record(check, verdict);
             }
         }
     }
@@ -796,15 +788,13 @@ impl Soak {
         }
         // Growth is judged before the restart resets the process, and without
         // the first cycle, in which caches and arenas fill.
-        let peak = self.sampler.as_ref().map_or(0, |s| s.peaks().rss_kb);
         let settled = self.out.settled.get(1..).unwrap_or_default().to_vec();
         let bounds = ResourceBounds {
-            max_rss_mb: self.params.max_rss_mb,
             max_rss_growth_mb: self.params.max_rss_growth_mb,
             max_fd_growth: self.params.max_fd_growth,
             max_thread_growth: self.params.max_thread_growth,
         };
-        judge_resources(&mut self.out.book, &settled, peak, &bounds);
+        judge_resources(&mut self.out.book, &settled, &bounds);
         self.drain_deferred().await;
         self.hooks().await?;
         self.log.log("daemon restart and controller replay");
@@ -956,21 +946,102 @@ pub async fn run(params: Params, options: Options) -> Res<Outcome> {
         soak.out.aborted = Some(e);
     }
     soak.stop_daemon().await;
-    if let Some(sampler) = soak.sampler.take() {
-        soak.out.peak = Some(sampler.peaks());
-        soak.out.series.clone_from(&sampler.series.lock().unwrap());
-    }
+    let sampled = soak.sampler.take().map(|sampler| Sampled {
+        peaks: sampler.peaks(),
+        series: sampler.series.lock().unwrap().clone(),
+    });
+    let peers = Role::ALL
+        .into_iter()
+        .map(|i| (&soak.peers[i], i.observer_kind().is_some()));
+    conclude(&mut soak.out, sampled, peers, soak.params.max_rss_mb);
     Ok(soak.out)
+}
+
+/// What the sampler saw of the daemon over the whole run.
+struct Sampled {
+    peaks: Sample,
+    series: Vec<(f64, Sample)>,
+}
+
+/// Closes the books once the daemon is gone: what is kept for the whole run is
+/// judged over the whole run, however late it arrived or was sampled. This only
+/// adds failures, so a check that no step exercised stays not run.
+fn conclude<'a>(
+    out: &mut Outcome,
+    sampled: Option<Sampled>,
+    peers: impl IntoIterator<Item = (&'a Peer, bool)>,
+    max_rss_mb: u64,
+) {
+    for (peer, observer) in peers {
+        for (check, verdict) in received(peer, observer) {
+            // Once is enough: the steps may have recorded it already.
+            if let Err(why) = verdict
+                && out.book.tally(check).failed == 0
+            {
+                out.book.fail(check, why);
+            }
+        }
+    }
+    if let Some(sampled) = sampled {
+        judge_peak_rss(&mut out.book, sampled.peaks.rss_kb, max_rss_mb);
+        out.peak = Some(sampled.peaks);
+        out.series = sampled.series;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::soak::checks::Status;
 
     #[test]
     fn a_restriction_lost_by_the_restart_is_never_a_pass() {
         assert_eq!(restriction_outcome(false, "s").label(), "XFAIL");
         assert_eq!(restriction_outcome(true, "s").label(), "XPASS");
+    }
+
+    fn sample(rss_mib: u64) -> Sample {
+        Sample {
+            rss_kb: rss_mib * 1024,
+            threads: Some(8),
+            fds: Some(30),
+        }
+    }
+
+    /// The cap holds over the whole run, not only up to the end of the cycles:
+    /// the drain, the probes and the restart come after.
+    #[test]
+    fn a_peak_first_seen_after_the_cycle_loop_fails_the_run() {
+        let bounds = ResourceBounds {
+            max_rss_growth_mb: 64,
+            max_fd_growth: 8,
+            max_thread_growth: 8,
+        };
+        let mut out = Outcome::default();
+        judge_resources(&mut out.book, &[sample(100); 6], &bounds);
+        assert_eq!(out.book.status(Check::RssBounded), Status::Pass);
+
+        let sampled = Sampled {
+            peaks: sample(1024),
+            series: Vec::new(),
+        };
+        conclude(&mut out, Some(sampled), [], 512);
+        assert_eq!(out.book.status(Check::RssBounded), Status::Fail);
+        assert_eq!(out.peak.map(|p| p.rss_kb), Some(1024 * 1024));
+    }
+
+    /// Nothing the daemon sent goes unjudged for arriving after the last step.
+    #[tokio::test]
+    async fn a_malformed_message_after_the_last_step_fails_the_run() {
+        let (peer, daemon) = crate::soak::converge::tests::observer().await;
+        daemon.send(vec![wire::bad_marker()]).unwrap();
+        sleep(Duration::from_millis(300)).await;
+        assert!(!peer.decode_errors().is_empty());
+        let mut out = Outcome::default();
+        conclude(&mut out, None, [(&peer, true)], 512);
+        assert_eq!(out.book.status(Check::WireDecode), Status::Fail);
+        // Only failures are added: a check no step exercised is not passed.
+        assert_eq!(out.book.status(Check::ForbiddenRoutes), Status::NotRun);
     }
 
     #[test]
