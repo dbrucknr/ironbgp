@@ -99,6 +99,11 @@ daemon. A failure exits 2.
   naming it, the kernel table does not change although the resolving routes move, and after
   unmounting, what waited is applied. Finally an unusable journal stops startup.
 
+Most rows record an absence, which is evidence only if the question was answered. A
+query that fails, or an observer whose session is down, ends the run with status 2. At the
+removal step, negative controls replace each query helper with a failing one and require the
+observation to fail; and a scenario that produced no rows fails.
+
 **`baseline.tsv`** records what the daemon is expected to do. A difference exits 1.
 Rows not covered by an invariant record behaviour and are not a statement that it is
 correct. When a change alters
