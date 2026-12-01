@@ -242,8 +242,8 @@ Its passing runs are not readiness evidence.
 | State | Status |
 |---|---|
 | Harness implemented | yes |
-| Smoke and bounded runs | smoke and 5- and 15-minute long runs pass against `main` at `2c7709a` and at `30aec5ae`. Earlier passes stay invalid for the re-advertisement check. Known failures are reported as expected failures and preserved as fixtures |
-| Combined candidate verified, expected failures required | outstanding |
+| Smoke and bounded runs | smoke and 5- and 15-minute long runs pass against `main` at `30aec5ae` with four formerly expected failures required. Earlier passes stay invalid for the re-advertisement check and did not check some message lengths or the RSS peak after the cycles. Remaining known failures are reported as expected failures and preserved as fixtures |
+| Combined candidate verified, expected failures required | partly: recovery after protocol errors (#164), the reset of a stalled peer and a persisted import restriction (#237) are required. #281 is open; TLS and RIB/FIB are not exercised |
 | **Release gate:** uninterrupted soak of at least 24 hours, and a longer one, run by hand on a dedicated machine, results retained | **outstanding** |
 
 No CI workflow runs the harness yet (one with a pull-request smoke run and

@@ -424,6 +424,32 @@ Each had the same hook outcomes: 6 `XPASS`, 3 `XFAIL` (#231, and #281 twice) and
 These runs did not record whether any verdict depended on the later deadline of
 a released value; that remains shown by unit tests only.
 
+#### With four hooks required (`f4032c17`)
+
+Harness at `f4032c17` (source tree `aa4e83a`), daemon with the sources of `main`
+at `30aec5ae`, 2026-12-01, same shared host. Functional results, not a baseline.
+
+| Run | Verdict | Required checks | Elapsed | Cycles / steps | Peak RSS |
+|---|---|---|---|---|---|
+| `smoke`, seed 236, three times | PASS | 25 of 25 | 190–191 s | 6 / 168 | 79–107 MiB |
+| `smoke`, seeds 1, 2, 3 | PASS | 25 of 25 | 190–191 s | 6 / 168 | 93–105 MiB |
+| `long --duration-secs 300`, seed 7 | PASS | 25 of 25 | 402 s | 19 / 493 | 166 MiB |
+| `long --duration-secs 900`, seed 11 | PASS | 25 of 25 | 1003 s | 55 / 1409 | 206 MiB |
+
+In each, the four required hooks passed, 2 hooks were `XPASS` (existence only,
+#235), 3 `XFAIL` (#231, and #281 twice) and 3 `SKIPPED`. Of the eight fixtures,
+the four now required print `PASS` and the other four `REPRODUCED`. No daemon
+log recorded a panic. As before, the runs did not record whether any verdict
+depended on the later deadline of a released value.
+
+**The two review findings end to end** (`smoke`, seed 236). The old harness is
+`581c472`:
+
+| Injected | Old harness | `f4032c17` |
+|---|---|---|
+| a daemon copy whose KEEPALIVEs after the handshake are 20 octets | PASS | FAIL: `daemon-messages-well-formed`, and `healthy-peer-silence-bounded`, since a malformed message is no sign of life |
+| a wrapper holding about 700 MiB at the daemon restart only (peak 669 MiB, cap 512 MiB) | PASS | FAIL: `rss-bounded` |
+
 #### A port race at startup (fixed)
 
 One run in about 45 aborted as `pathvectord not ready`: the harness had chosen
@@ -450,6 +476,27 @@ those changes fails.
 | `recovery-after-fsm-error` | #164 | the same after a second OPEN in Established. Inbound connections only: what the daemon dials is not watched |
 | `overflow-from-management-changes-acted-on` | none filed; fixed by #297 | with only management-API changes and no workaround traffic, the session of a peer that stopped reading ends. An exact table on a live session does not count, since nothing then shows an overflow |
 | `restart-keeps-acknowledged-restriction` | [#237](https://github.com/dbrucknr/pathvector/issues/237) | an acknowledged import rejection still holds after the daemon is killed and started again. Failed writes and a changed config file are not covered |
+
+**How each was confirmed before it was required.** At harness `f4032c17`
+(source tree `aa4e83a`), against a daemon with the sources of `main` at
+`30aec5ae`, and against four copies of it each with one defect put back. A merged
+fix or an `XPASS` was not taken as enough.
+
+| Hook | Defect put back | With the fix | With the defect |
+|---|---|---|---|
+| `recovery-after-rejected-open` | no `ConnectRetryTimer` after rejecting an OPEN | passed 3 of 3 | failed 3 of 3, and in a full `smoke` run |
+| `recovery-after-fsm-error` | no `ConnectRetryTimer` after an FSM error in Established | passed 3 of 3 | failed 3 of 3, and in a full run |
+| `overflow-from-management-changes-acted-on` | recording a stalled peer wakes nothing | passed 3 of 3 | failed 3 of 3, and in a full run, with five other checks |
+| `restart-keeps-acknowledged-restriction` | stored policy not applied at startup | passed 3 of 3 | failed 3 of 3, and in a full run |
+
+In the full runs the other three hooks still passed. The overflow check accepts
+any end of the stalled session. Passing runs usually read NOTIFICATION 6/8
+(Cease, Out of Resources) from the daemon, but in some the connection ended
+without the harness reading one, so the check does not require it.
+
+`readiness-endpoints` and `task-metrics` are not required: they would pass with
+the #235 supervision wrong, as long as `/readyz` answered and a task series
+existed.
 
 ### Not yet required
 
