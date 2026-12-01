@@ -2237,21 +2237,38 @@ stabilise (adding streaming RPCs will change the generated types).
 
 ### Best-path selection — decision steps
 
-All 10 RFC 4271 §9.1 decision steps are implemented. Steps 1 and 8 require live
+The step numbers are `pathvector-rib`'s own (see the table on
+`best_path::select_best`, which is authoritative and gives the source of each).
+RFC 4271 §9.1.2.2 letters its tie-breakers (a)–(g). Steps 1 and 8 require live
 FIB data and are active only on Linux where `KernelFib` populates the snapshot via
 rtnetlink. On macOS (development) the daemon falls back to `AlwaysReachable`.
 
-| Step | Criterion | Status |
-|---|---|---|
-| 1 | Prefer routes with a reachable next-hop | ✅ `DaemonOracle` + `KernelFib` on Linux; `AlwaysReachable` on macOS |
-| 2 | Highest LOCAL_PREF | ✅ |
-| 3/7 | Local origin > eBGP > iBGP | ✅ `PeerType` ordering |
-| 4 | Shortest AS_PATH | ✅ |
-| 5 | Lowest ORIGIN | ✅ |
-| 6 | Lowest MED (same neighboring AS only) | ✅ Group-based selection, insertion-order stable |
-| 8 | Lowest IGP metric to next-hop | ✅ `KernelOracle::igp_metric` on Linux; skipped on macOS |
-| 9 | Oldest eBGP route | ✅ |
-| 10 | Lowest peer router-id | ✅ |
+| Step | Criterion | Source | Status |
+|---|---|---|---|
+| 1 | Exclude unresolvable next-hops | RFC 4271 §9.1.2 | ✅ `DaemonOracle` + `KernelFib` on Linux; `AlwaysReachable` on macOS |
+| 2 | Highest LOCAL_PREF | RFC 4271 §9.1.1, §9.1.2 | ✅ |
+| 4 | Shortest AS_PATH | §9.1.2.2 (a) | ✅ |
+| 5 | Lowest ORIGIN | §9.1.2.2 (b) | ✅ |
+| 6 | Lowest MED (same neighboring AS only) | §9.1.2.2 (c) | ✅ Group-based selection, insertion-order stable |
+| 3/7 | Local origin > eBGP > iBGP | (d); local origin first is local policy | ✅ `PeerType` ordering |
+| 8 | Lowest IGP metric to next-hop | §9.1.2.2 (e) | ✅ `KernelOracle::igp_metric` on Linux; skipped on macOS |
+| 9 | Oldest eBGP route | **none** — see below | ⚠️ decide |
+| 10 | Lowest BGP Identifier (`ORIGINATOR_ID` on reflected routes), then shortest `CLUSTER_LIST` | §9.1.2.2 (f); RFC 4456 §9 | ✅ |
+| 11 | Lowest peer address | §9.1.2.2 (g) | ✅ |
+
+**Step 9 is not an RFC 4271 step (found 2026-12-01).** §9.1.2.2 says "The
+criteria MUST be applied in the order specified" and goes from (e) interior
+cost straight to (f) BGP Identifier; the code inserts "prefer the older eBGP
+route" between them, and its comment cited a nonexistent "RFC 4271 §9.1 step
+9" (corrected). The nearest standard, RFC 5004 §3, is different: when two
+external paths tie before (f), it keeps the *existing best* path rather than
+the older one, and "SHOULD NOT" apply to confederation peers or to peers with
+an identical BGP Identifier. Oldest and existing-best usually coincide but
+not always (e.g. after the best path's peer re-announces its route, or after a
+restart). Decide whether to keep step 9 as an explicit, documented deviation,
+replace it with RFC 5004's rule, or drop it for strict RFC 4271 ordering. It
+also makes selection depend on arrival time (`received_at`, one-second
+resolution), so two runs over the same input can pick differently.
 
 Tested via `test_on_fib_change_withdraws_when_next_hop_goes_down`,
 `test_on_fib_change_reannounces_when_next_hop_recovers`, and
@@ -2752,8 +2769,45 @@ Any function that can fail should say so in its return type. Conduct a systemati
 #### Memory
 
 Resolved by `rib-memory-opt`, 2026-06-17 — see CHANGELOG.md for the full benchmark table.
-No further memory audit planned unless profiling on a real multi-peer internet table
-(not synthetic) reveals a regression.
+
+Re-audited 2026-12-01 with dhat (`--features dhat-heap`) on a RIPE RIS
+full table (1.13M IPv4 prefixes, one peer): the heap peak was 1.23 GB, half in
+three hash tables and most of the rest in per-route `RareAttrs` copies. After
+the Loc-RIB table merge and shared `RareAttrs` (CHANGELOG, 2026-12-01) it is
+600 MB, and eight full-table peers fit in 3.25 GB (was 14.5 GB). The largest
+remaining items: the Adj-RIB-In table (each `Route` inline, 96-byte slots) and
+the Loc-RIB's per-prefix candidate list holding a second copy of each route.
+
+#### Profiling results (2026-12-01)
+
+Measured with `just mrt`, `pathvector-loadtest` (1–8 full-table loaders),
+samply and dhat; numbers and fixes are in CHANGELOG.md under 2026-12-01.
+Fixed: an uncapped event batch (one write-lock hold for a whole multi-peer
+load), best-path selection copying every candidate, propagating unchanged
+prefixes to every peer, a per-(prefix, peer) Loc-RIB table whose resize held
+the lock for up to 1 s, per-prefix `RareAttrs` copies, and quadratic UPDATE
+grouping in full dumps. Still open, in rough order of size:
+
+- **A full-table dump to a peer cannot complete (issue #281).** About 170k
+  UPDATEs against the 256-message outbound channel: the peer receives 19 and is
+  reset with Cease / Out of Resources, then re-dumped on reconnect. This hits
+  `set_export_default` to accept and, through `dump_family_v4`, the initial dump
+  to any newly established peer whose export policy accepts a full table.
+  Reproduce: `loadtest --loaders 2 --scenarios converge,teardown,reconverge,export`
+  (the `export` window reports `MISMATCH`, the daemon log "outbound UPDATE
+  channel overflowed").
+- **Next-hop resolution per candidate.** `select_best_among` asks the oracle
+  whether each candidate's `NEXT_HOP` is resolvable on every recompute, and
+  `FibSnapshot::select` answers by scanning every tracked kernel route (plus a
+  second scan in `resolve_v4`). About 10–15% of event-loop CPU with eight peers;
+  a per-next-hop cache invalidated on FIB change, or a longest-prefix-match
+  structure, would remove most of it.
+- **Peer teardown is one write-lock hold** of about 2.3 s for a full-table peer
+  (`loadtest` `teardown`), the largest remaining hold.
+- **Concern 4 below is real.** In the `cow` scenario a client streaming
+  `watch_routes` snapshots during churn raised event-loop lock time from 0.24 s
+  to 1.67 s and peak RSS from 1.0 GB to 2.7 GB.
+- **One core.** The daemon used 1.1–1.6 cores in every run; see concern 1.
 
 #### Known architectural concerns
 

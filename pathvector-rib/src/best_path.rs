@@ -20,20 +20,27 @@ use crate::{
 ///
 /// # Decision steps implemented
 ///
-/// | Step | Criterion | Winner |
-/// |---|---|---|
-/// | 2 | `LOCAL_PREF` | higher (missing → 100) |
-/// | 3/7 | Source type | `Local` > `External` > `Internal` |
-/// | 4 | AS path length | shorter |
-/// | 5 | `ORIGIN` | lower (`IGP=0` best) |
-/// | 6 | `MED` (same neighboring AS only) | lower (missing → `0`) |
-/// | 9 | Route age (eBGP only) | older |
-/// | 10 | BGP Identifier (RFC 4271 §9.1.2.2 (f)); `ORIGINATOR_ID` replaces it on reflected routes (RFC 4456 §9); unknown ranks last | lower |
-/// | 10a | `CLUSTER_LIST` length (RFC 4456 §9, inserted between (f) and (g)); absent → 0 | shorter |
-/// | 11 | Peer IP address (RFC 4271 §9.1.2.2 (g), final tie-breaker) | lower |
+/// In the order applied. The step numbers are this crate's own; the source
+/// column gives the clause each one implements. RFC 4271 §9.1.2.2 letters its
+/// tie-breakers (a)–(g) and says "The criteria MUST be applied in the order
+/// specified".
 ///
-/// Steps 1 and 8 require IGP reachability information not available at the
-/// RIB layer. See `TODO.md`.
+/// | Step | Criterion | Winner | Source |
+/// |---|---|---|---|
+/// | 1 | `NEXT_HOP` resolvable (only with an oracle: [`select_best_with_oracle`]) | others excluded | RFC 4271 §9.1.2 |
+/// | 2 | `LOCAL_PREF` as the degree of preference | higher (missing → 100) | RFC 4271 §9.1.1, §9.1.2 |
+/// | 4 | AS path length | shorter | RFC 4271 §9.1.2.2 (a) |
+/// | 5 | `ORIGIN` | lower (`IGP=0` best) | RFC 4271 §9.1.2.2 (b) |
+/// | 6 | `MED` (same neighboring AS only) | lower (missing → `0`) | RFC 4271 §9.1.2.2 (c) |
+/// | 3/7 | Source type | `Local` > `External` > `Internal` = `ConfedMember` | eBGP over iBGP: RFC 4271 §9.1.2.2 (d); confederation members as iBGP: RFC 5065 §5.3; locally originated first: local policy, not an RFC step |
+/// | 8 | IGP cost to `NEXT_HOP` (only with an oracle) | lower | RFC 4271 §9.1.2.2 (e) |
+/// | 9 | Route age (eBGP only) | older | **None.** RFC 4271 has no age step between (e) and (f). RFC 5004 §3 is the nearest standard and differs: it keeps the *current* best of two external paths, and not for confederation peers or peers with the same BGP Identifier. See `TODO.md`. |
+/// | 10 | BGP Identifier; `ORIGINATOR_ID` replaces it on reflected routes; unknown ranks last | lower | RFC 4271 §9.1.2.2 (f); RFC 4456 §9 |
+/// | 10a | `CLUSTER_LIST` length (absent → 0) | shorter | RFC 4456 §9, "between Steps f) and g)" |
+/// | 11 | Peer IP address, final tie-breaker | lower | RFC 4271 §9.1.2.2 (g) |
+///
+/// [`select_best`] has no oracle: every `NEXT_HOP` counts as resolvable and
+/// step 8 is skipped.
 ///
 /// # Route reflection
 ///
@@ -88,7 +95,8 @@ pub fn select_best<A: IpAddress, S: std::hash::BuildHasher>(
     select_best_with_oracle(candidates, &AlwaysReachable)
 }
 
-/// Like [`select_best`] but honours RFC 4271 §9.1 steps 1 and 8 via `oracle`.
+/// Like [`select_best`] but honours steps 1 and 8 via `oracle`: `NEXT_HOP`
+/// resolvability (RFC 4271 §9.1.2) and interior cost (§9.1.2.2 (e)).
 ///
 /// Step 1: routes whose `NEXT_HOP` the oracle marks unreachable are excluded
 /// from the candidate set before comparison begins.
@@ -175,7 +183,7 @@ pub fn select_best_among<'a, A: IpAddress>(
         })
         .collect();
 
-    // RFC 4271 §9.1.2.2 step 6: MED is only comparable within routes from the
+    // RFC 4271 §9.1.2.2 (c): MED is only comparable within routes from the
     // same neighboring AS. A naive pairwise max_by comparator that conditionally
     // applies MED is non-transitive for 3+ routes across multiple ASes, producing
     // unspecified results. The correct algorithm:
@@ -215,8 +223,9 @@ fn prefer_candidates<A: IpAddress>(a: &Candidate<'_, A>, b: &Candidate<'_, A>) -
     prefer_metrics(a.peer, a.route, a.igp_metric, b.peer, b.route, b.igp_metric)
 }
 
-/// Best-path preference rank for RFC 4271 §9.1 steps 3/7, extended by RFC
-/// 5065 §5.3.
+/// Best-path preference rank for steps 3/7: eBGP over iBGP (RFC 4271
+/// §9.1.2.2 (d)), with confederation members ranked as iBGP (RFC 5065 §5.3)
+/// and, as local policy, locally originated routes first.
 ///
 /// `Local` beats `External`, which beats `Internal`/`ConfedMember` — the
 /// latter two are a deliberate tie (RFC 5065 §5.3 requires confederation
@@ -268,7 +277,8 @@ fn prefer_metrics<A: IpAddress>(
     b: &Route<A>,
     metric_b: Option<u32>,
 ) -> Ordering {
-    // Step 2: Highest LOCAL_PREF (missing treated as the conventional default of 100).
+    // Step 2: Highest LOCAL_PREF, the degree of preference (RFC 4271 §9.1.1,
+    // §9.1.2); missing is treated as the conventional default of 100.
     let lp = a
         .local_pref
         .unwrap_or(LocalPref::DEFAULT)
@@ -277,20 +287,20 @@ fn prefer_metrics<A: IpAddress>(
         return lp; // higher LOCAL_PREF → Greater → preferred
     }
 
-    // Step 4: Shortest AS path length.
+    // Step 4: Shortest AS path length (RFC 4271 §9.1.2.2 (a)).
     let path_len = b.as_path.path_length().cmp(&a.as_path.path_length());
     if path_len != Ordering::Equal {
         return path_len; // reverse: shorter path_len(a) → Greater → preferred
     }
 
-    // Step 5: Lowest ORIGIN value.
+    // Step 5: Lowest ORIGIN value (RFC 4271 §9.1.2.2 (b)).
     let origin = b.origin.cmp(&a.origin);
     if origin != Ordering::Equal {
         return origin; // reverse: lower origin → Greater → preferred
     }
 
     // Step 6: Lowest MED (Multi-Exit Discriminator).
-    // RFC 4271 §9.1.2.2: compare MED only between routes from the same
+    // RFC 4271 §9.1.2.2 (c): compare MED only between routes from the same
     // neighboring AS (first AS in path). Routes from different ASes skip
     // this step — MED is not a meaningful cross-AS metric.
     let neighbor_a = a.as_path.neighboring_as();
@@ -304,8 +314,8 @@ fn prefer_metrics<A: IpAddress>(
         }
     }
 
-    // Steps 3/7: Prefer locally originated routes, then eBGP over iBGP
-    // (RFC 4271 §9.1 steps 3 and 7). RFC 5065 §5.3: a confederation
+    // Steps 3/7: Prefer locally originated routes (local policy, not an RFC
+    // step), then eBGP over iBGP (RFC 4271 §9.1.2.2 (d)). RFC 5065 §5.3: a confederation
     // Member-AS peer "MUST follow the same rules used for information
     // received from members inside the same autonomous system" — it ties
     // with Internal here, which `PeerType`'s derived `Ord` cannot express
@@ -316,7 +326,7 @@ fn prefer_metrics<A: IpAddress>(
         return session;
     }
 
-    // Step 8: Lowest IGP metric to NEXT_HOP (RFC 4271 §9.1.2.2 step 8).
+    // Step 8: Lowest IGP metric to NEXT_HOP (RFC 4271 §9.1.2.2 (e)).
     // Skipped when the oracle returns None for either route (AlwaysReachable,
     // or no FIB entry for the next-hop).
     if let (Some(ma), Some(mb)) = (metric_a, metric_b) {
@@ -326,7 +336,10 @@ fn prefer_metrics<A: IpAddress>(
         }
     }
 
-    // Step 9: Oldest eBGP route (RFC 4271 §9.1 step 9).
+    // Step 9: Oldest eBGP route. Not an RFC 4271 step: §9.1.2.2 goes from
+    // (e) straight to (f), and RFC 5004 §3, the nearest standard, keeps the
+    // current best path rather than the oldest. See the table on
+    // `select_best` and `TODO.md`.
     // Only applies when both routes are eBGP — iBGP and local routes were
     // resolved at step 3/7.
     if a.peer_type == PeerType::External {
@@ -651,7 +664,7 @@ mod prop_tests {
 
     // eBGP always beats iBGP when all higher steps tie.
     // The iBGP route is given the lower peer IP to confirm step 7 overrides
-    // the IP tiebreaker at step 10.
+    // the IP tiebreaker at step 11.
     proptest! {
         #[test]
         fn prop_select_best_ebgp_beats_ibgp(
@@ -678,7 +691,7 @@ mod prop_tests {
         }
     }
 
-    // ── Step 10: tiebreaker — lowest peer IP (RFC 4271 §9.1.2.2) ────────────
+    // ── Step 11: tiebreaker — lowest peer IP (RFC 4271 §9.1.2.2 (g)) ────────
 
     // When every attribute is identical, the numerically lowest peer IP wins.
     // ip_a (1..=127) is always < ip_b (128..=254) by construction.
@@ -734,7 +747,7 @@ mod prop_tests {
         }
     }
 
-    // ── Step 3: locally originated beats peer-learned (RFC 4271 §9.1) ────────
+    // ── Step 3: locally originated beats peer-learned (local policy) ─────────
 
     proptest! {
         #[test]
@@ -752,7 +765,7 @@ mod prop_tests {
                 .peer_type(PeerType::External)
                 .build();
 
-            // eBGP gets the lower peer IP — step 3 must override step 10.
+            // eBGP gets the lower peer IP — step 3 must override step 11.
             let mut candidates = HashMap::new();
             candidates.insert(peer(1), ebgp);   // lower IP, eBGP
             candidates.insert(peer(2), local);  // higher IP, Local
@@ -1114,7 +1127,7 @@ mod tests {
     fn test_med_ignored_for_different_neighboring_as() {
         // Routes from AS 65001 and AS 65002 — MED must not be compared across ASes.
         // The lower MED from AS 65002 must NOT win just because its MED is lower.
-        // Tiebreaker falls through to step 10 (lower peer IP wins).
+        // Tiebreaker falls through to step 11 (lower peer IP wins).
         let mut candidates = HashMap::new();
         candidates.insert(
             peer(1),
@@ -1139,7 +1152,7 @@ mod tests {
             .build(),
         );
         let (winner, _) = select_best(&candidates).unwrap();
-        // MED skipped — peer(1) wins on lower peer IP (step 10)
+        // MED skipped — peer(1) wins on lower peer IP (step 11)
         assert_eq!(winner, peer(1));
     }
 
@@ -1316,7 +1329,7 @@ mod tests {
     #[test]
     fn test_two_ebgp_routes_fall_through_to_tiebreak() {
         // When both routes are eBGP the step-7 comparison is Equal and
-        // resolution continues to step 10 (lower peer IP).
+        // resolution continues to step 11 (lower peer IP).
         let route = RouteBuilder::new(nlri(), Origin::Igp, AsPath::new())
             .peer_type(PeerType::External)
             .build();
@@ -1324,7 +1337,7 @@ mod tests {
         candidates.insert(peer(1), route.clone());
         candidates.insert(peer(2), route);
         let (winner, _) = select_best(&candidates).unwrap();
-        assert_eq!(winner, peer(1)); // step 10: lower peer IP
+        assert_eq!(winner, peer(1)); // step 11: lower peer IP
     }
 
     // ── RFC 5065 §5.3: ConfedMember ties with Internal ───────────────────────
@@ -1402,7 +1415,7 @@ mod tests {
             .local_pref(LocalPref::new(100))
             .peer_type(PeerType::External)
             .build();
-        // eBGP gets the lower peer IP — step 3 must override step 10.
+        // eBGP gets the lower peer IP — step 3 must override step 11.
         let mut candidates = HashMap::new();
         candidates.insert(peer(1), ebgp);
         candidates.insert(peer(2), local);
@@ -1460,7 +1473,7 @@ mod tests {
             .peer_type(PeerType::External)
             .build();
 
-        // newer gets the lower peer IP — step 9 must override step 10.
+        // newer gets the lower peer IP — step 9 must override step 11.
         let mut candidates = HashMap::new();
         candidates.insert(peer(1), newer);
         candidates.insert(peer(2), older);
@@ -1779,17 +1792,17 @@ mod oracle_tests {
             .next_hop(nh(192, 0, 2, 20)) // metric = 20
             .build();
 
-        // Give the high-metric route the lower peer IP so step 10 would pick
+        // Give the high-metric route the lower peer IP so step 11 would pick
         // it without the oracle — step 8 must fire first.
         let mut candidates = HashMap::new();
         candidates.insert(peer(1), route_high_metric); // lower IP, higher metric
         candidates.insert(peer(2), route_low_metric); // higher IP, lower metric
 
         let (winner, _) = select_best_with_oracle(&candidates, &MetricOracle).unwrap();
-        assert_eq!(winner, peer(2), "lower IGP metric must win before step 10");
+        assert_eq!(winner, peer(2), "lower IGP metric must win before step 11");
     }
 
-    /// Step 8 is skipped when oracle returns None — falls through to step 10.
+    /// Step 8 is skipped when oracle returns None — falls through to step 11.
     #[test]
     fn test_step8_skipped_when_oracle_returns_none() {
         use crate::oracle::AlwaysReachable;
@@ -1805,12 +1818,12 @@ mod oracle_tests {
         candidates.insert(peer(1), route_a); // lower IP
         candidates.insert(peer(2), route_b);
 
-        // AlwaysReachable returns None for igp_metric → step 8 skipped → step 10 picks peer(1).
+        // AlwaysReachable returns None for igp_metric → step 8 skipped → step 11 picks peer(1).
         let (winner, _) = select_best_with_oracle(&candidates, &AlwaysReachable).unwrap();
         assert_eq!(
             winner,
             peer(1),
-            "step 10 (lower peer IP) should win when step 8 is skipped"
+            "step 11 (lower peer IP) should win when step 8 is skipped"
         );
     }
 }
