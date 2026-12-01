@@ -208,7 +208,7 @@ Its passing runs are not readiness evidence.
 | State | Status |
 |---|---|
 | Harness implemented | yes |
-| Smoke and bounded runs | repeated on `c47222b`: smoke (seeds 236, 1–5, 7) and 5- and 15-minute long runs pass. Earlier passes stay invalid for the re-advertisement check. Known failures are reported as expected failures and preserved as fixtures |
+| Smoke and bounded runs | smoke and 5- and 15-minute long runs pass against `main` at `2c7709a` and at `30aec5ae`. Earlier passes stay invalid for the re-advertisement check. Known failures are reported as expected failures and preserved as fixtures |
 | Combined candidate verified, expected failures required | outstanding |
 | **Release gate:** uninterrupted soak of at least 24 hours, and a longer one, run by hand on a dedicated machine, results retained | **outstanding** |
 

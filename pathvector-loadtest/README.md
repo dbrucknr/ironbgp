@@ -391,9 +391,46 @@ commits had two false failures, both since fixed:
   then made the daemon send the held value early (#180). That the later
   deadline itself judges correctly is shown by unit tests only.
 
-One run in about 45 local ones aborted before it began, `pathvectord not ready`:
-a port the harness had picked for the daemon's metrics was taken by the time
-the daemon bound it.
+#### Against `main` at `30aec5ae`
+
+Harness at `ad26380` (source tree `168c8331`), daemon built from `main` at
+`30aec5ae` (with #292–#295 and #297), 2026-11-30, same shared host. Functional
+results, not a baseline.
+
+| Run | Verdict | Required checks | Elapsed | Cycles / steps | Peak RSS |
+|---|---|---|---|---|---|
+| `smoke`, seed 236, three times | PASS | 25 of 25 | 190 s | 6 / 168 | 101–116 MiB |
+| `smoke`, seeds 1, 2, 3 | PASS | 25 of 25 | 190 s | 6 / 168 | 86–110 MiB |
+| `long --duration-secs 300`, seed 7 | PASS | 25 of 25 | 387 s | 20 / 517 | 179 MiB |
+| `long --duration-secs 900`, seed 11 | PASS | 25 of 25 | 1002 s | 58 / 1481 | 223 MiB |
+
+Each had the same hook outcomes: 6 `XPASS`, 3 `XFAIL` (#231, and #281 twice) and
+3 `SKIPPED`. None was required, and these are not all equally strong:
+
+- recovery after a rejected OPEN and an FSM error (#164), the management
+  overflow, and the restriction surviving a restart (#237) were asserted;
+- `readiness-endpoints` and `task-metrics` (#235) only show that `/readyz`
+  answers and that a task metric exists;
+- two `SKIPPED` reasons are out of date for this daemon: it has an instance ID
+  (#237) and a TLS management mode (#232), which the harness does not yet
+  assert or use.
+
+These runs did not record whether any verdict depended on the later deadline of
+a released value; that remains shown by unit tests only.
+
+#### A port race at startup (fixed)
+
+One run in about 45 aborted as `pathvectord not ready`: the harness had chosen
+four ports, released them, and its own mock RTR cache was then given the metrics
+port (both `38363` in that run's configuration). See "Ports" under "Running".
+
+| Behaviour | Shown by |
+|---|---|
+| Nothing the harness binds can be given a reserved port | unit test only; the chance allocation cannot be forced in a run |
+| A reported collision at the first start is retried | forced against real daemons: all four listeners at `30aec5ae`; metrics and BGP at `2c7709a`, whose gRPC collision stays a failure |
+| Three attempts at most | forced (metrics, `30aec5ae`) |
+| No retry once the workload has started | forced at the final restart (metrics); a collision the daemon survives there, by unit test only |
+| A daemon that fails for another reason is not retried | a daemon that exits at once; unit test |
 
 ### (b) Waiting on another issue
 
