@@ -275,36 +275,25 @@ Phase 2 decision function. §9.1.2.1 names a route resolved through itself.
 
 ### Decision
 
-A route that would resolve its own next hop is not selected, so neither installed nor
-advertised, and is logged. The exception is installation into a table next hops are not
-resolved against, which cannot affect resolution: such a route is selected.
+A genuinely self-recursive route is not selected, so neither installed nor advertised, and
+is logged: for example one that covers its own `NEXT_HOP` more specifically than the route
+resolving it.
 
-The limits the code has, with what is interpretation marked:
+The exception is installation into a table next hops are not resolved against, which cannot
+affect resolution: such a route is selected. Installing into the resolving table means
+`fib_table` is `next_hop_table`, or `next_hop_table` is 0 (every table).
 
-| Case | Behaviour |
-|---|---|
-| Covers its `NEXT_HOP` more specifically than the route resolving it | excluded |
-| The same, where an attached subnet resolves `NEXT_HOP` | selected. **Interpretation:** the next hop is on that interface, and no route is followed to reach it |
-| Same prefix, table and metric as the resolving route | excluded, attached or not: the kernel would replace the resolving route |
-| Same prefix and table, lower metric than the resolving route | excluded unless attached |
-| Installed into a table next hops are not resolved against | selected. **Interpretation:** the RFC's "routing table" is the resolving one; it does not discuss several |
-| `fib_install = false` | nothing is excluded for this reason. **Interpretation:** no route is installed, so none can change resolution |
-| Not Linux | nothing is excluded: no kernel table is read, and every next hop counts as resolvable |
+### Rationale
 
-Installing into the resolving table means `fib_table` is `next_hop_table`, or
-`next_hop_table` is 0 (every table).
-
-A BGP route, this daemon's or another speaker's, never resolves a next hop, so mutual
-recursion between BGP routes cannot arise. This is narrower than §9.1.2.1, which lets a
-resolvable route resolve another: **local policy**.
+The RFC clause above. Reading its one "routing table" as the resolving one of several Linux
+tables is an **interpretation**; the RFC does not discuss several.
 
 ### Consequences
 
 - A route that is excluded remains in the Adj-RIB-In, or among the originated routes, and
   is considered again when the routing table changes.
-- Resolution has other documented limits: policy routing rules are not followed, only one
-  table is looked at (issue #186), and a default route resolves
-  (`pathvectord/README.md`, "Kernel routing tables").
+- The code also exempts some cases and restricts others. **This record does not accept
+  them**; see ADR-009.
 
 ---
 
@@ -339,3 +328,56 @@ interpretation. `PRODUCTION_READINESS.md`, PR-12, sets them out.
   `pathvectord_bgp_fib_routes_blocked`, the log, and `/readyz` with
   `fib_required = true`), but none of these withdraws anything from a peer.
 - PR-12's exit criteria remain open.
+
+---
+
+## ADR-009 — Further next-hop resolution behaviour of the code
+
+**Date:** 2026-12-01  
+**Status:** **Existing behaviour, pending explicit acceptance.** Nothing here is accepted.
+
+### Context
+
+The code does more than ADR-007 accepts. It is recorded so that each case can be accepted
+or changed. None of it was changed in recording it.
+
+### Decision
+
+None yet. The present behaviour:
+
+| Case | Existing behaviour | What is known |
+|---|---|---|
+| A route covering its `NEXT_HOP` more specifically than the route resolving it, where an attached subnet resolves it | selected | **Interpretation:** the next hop is on that interface, and no route is followed to reach it |
+| Same prefix, table and metric as the resolving route | excluded, attached or not | **No current justification found** (below) |
+| Same prefix and table, lower metric than the resolving route | excluded unless attached | Without the exclusion the route is installed beside the resolving one, is preferred, and a lookup of `NEXT_HOP` matches it: it would resolve through itself |
+| A BGP route, this daemon's or another speaker's | never resolves a next hop, so mutual recursion between BGP routes cannot arise | Narrower than §9.1.2.1, which lets a resolvable route resolve another: **local policy** |
+| `fib_install = false` | nothing is excluded as self-recursive | **Interpretation:** no route is installed, so none can change resolution |
+| Not Linux | nothing is excluded | No kernel table is read; every next hop counts as resolvable |
+
+### The same prefix, table and metric
+
+The exclusion was introduced on the grounds that the write would replace the resolving
+route, and the later withdrawal would leave neither. That no longer holds: since route
+ownership (#302) the writer adds with exclusive creation (`NLM_F_EXCL`) and never uses
+`NLM_F_REPLACE`.
+
+Checked on 2026-12-01 (Linux 7.0.14) in a private build with the exclusion removed:
+
+- IPv4 and IPv6: the kernel refuses the write, the resolving route is kept, and a later
+  withdrawal leaves it.
+- IPv4, at a peer: the route is advertised although not installed, counted as blocked,
+  and with `fib_required = true` `/readyz` answers 503. That is how every other blocked
+  route is treated (ADR-006, ADR-008). Once the resolving route was removed, the route
+  stopped being advertised.
+
+So today the exclusion's effect is to keep this one kind of blocked route from peers and
+from readiness. No reason found requires treating it differently. Whether to keep it is
+open.
+
+### Consequences
+
+- Each row awaits explicit acceptance, or a change of behaviour.
+- Resolution has other documented limits that neither this record nor ADR-007 decides:
+  policy routing rules are not followed, only one table is looked at (issue #186), and a
+  default route resolves (`pathvectord/README.md`, "Kernel routing tables").
+
