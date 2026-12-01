@@ -2650,3 +2650,50 @@ async fn bgp_listener_v4_and_v6_coexist_on_same_port() {
         .expect("must receive an IncomingConnection within 2 s")
         .expect("channel must not be closed");
 }
+
+// ── Batch hold bound (PR-1) ───────────────────────────────────────────────────
+
+/// Runs one batch whose first event is an Established for `peer_ip`, with
+/// three UPDATEs queued behind it, and returns how many are still queued.
+async fn queued_after_one_batch(max_hold: std::time::Duration) -> usize {
+    let peer_ip: IpAddr = "10.0.0.2".parse().unwrap();
+    let (state, _rxs, stop_senders) = make_state(&[(peer_ip, 65002)], 64);
+    let (event_tx, mut event_rx) = mpsc::channel(16);
+    for prefix in ["10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16"] {
+        event_tx
+            .send((
+                peer_ip,
+                SessionEvent::RouteUpdate(update_for("10.0.0.2".parse().unwrap(), 65002, prefix)),
+            ))
+            .await
+            .unwrap();
+    }
+    crate::daemon::event_loop::batch::on_session_events(
+        peer_ip,
+        SessionEvent::Established(established_info(65002)),
+        &mut event_rx,
+        &state,
+        &stop_senders,
+        max_hold,
+    )
+    .await;
+    event_rx.len()
+}
+
+/// A batch stops coalescing once it has held the write lock for its bound,
+/// leaving the rest queued, in order, for the next batch, so readers get the
+/// lock in between. With no bound, two full-table peers kept one batch going
+/// for the whole load.
+#[tokio::test]
+async fn batch_stops_coalescing_at_its_hold_bound() {
+    assert_eq!(
+        queued_after_one_batch(std::time::Duration::ZERO).await,
+        3,
+        "a spent bound coalesces nothing"
+    );
+    assert_eq!(
+        queued_after_one_batch(std::time::Duration::from_secs(3600)).await,
+        0,
+        "within the bound, everything queued is coalesced"
+    );
+}

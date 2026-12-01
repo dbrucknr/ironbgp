@@ -75,8 +75,18 @@ and keepalive-lateness histograms landed 2026-11-23, along with the
 `pathvector-loadtest` harness and first single-loader full-table measurements
 (see CHANGELOG.md: a full-table peer teardown holds the write lock for
 1.1–1.5 s; the same runs found that a `list_peers` call made the daemon clone
-the RIB under it, since fixed in GH #106). The two-full-table-peer run the exit
-criteria require has not been done.
+the RIB under it, since fixed in GH #106).
+
+The multi-peer initial-convergence run (2026-12-01, `loadtest --scenarios
+converge`, 1, 2, 4 and 8 full-table loaders plus the control peer) found the
+event-loop drain loop uncapped: with two or more busy peers the channel never
+emptied, so one batch held the write lock for the whole load (5.6 s at two
+peers, over 30 s at eight) and every management read waited behind it.
+Batches now stop coalescing after 10 ms. Afterwards the longest hold was at
+most 250 ms at two peers and at most 1 s at eight, which is still long; the
+cause is not yet identified. The control peer kept its hold timer in every
+run. Teardown, GR recovery, route refresh, RPKI cache replacement and export
+re-evaluation have not been rerun at more than one loader.
 
 All peer events currently converge on one daemon event loop and a broad
 `DaemonState` write lock. Full-table advertisement, Graceful Restart stale-route
@@ -87,7 +97,7 @@ therefore delay state transitions and management reads for every peer.
 The session side is fixed (issue #102, 2026-11-25): a busy or stalled daemon
 loop no longer delays a session's own timers, writes or commands, and a peer
 that stops reading is closed by the RFC 9687 `SendHoldTimer`. This does not
-shorten any lock hold, and the two-full-table-peer run is still outstanding.
+shorten any lock hold.
 
 **Exit criteria:**
 
