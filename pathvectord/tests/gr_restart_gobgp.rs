@@ -1,7 +1,8 @@
 //! What an independent Graceful Restart peer (`GoBGP`) does with originated
 //! routes across a pathvectord restart.
 //!
-//! These record present behaviour, in which **nothing is preserved by design**.
+//! These record present behaviour, in which **no forwarding state is preserved
+//! by design**. The `held_*` tests cover `[daemon] replay_timeout`.
 //! They are ignored by default because they need `gobgpd` and `gobgp`; run
 //! them with those on `PATH`, or named by `GOBGPD` and `GOBGP`:
 //!
@@ -32,6 +33,7 @@ use std::{
 };
 
 use common::*;
+use pathvector_client::{DaemonClient as _, types::ReplayOutcome};
 
 const ROUTES: [&str; 3] = ["198.51.100.0/24", "203.0.113.0/24", "192.0.2.128/25"];
 
@@ -65,6 +67,25 @@ impl GoBgp {
     }
 
     fn start() -> Self {
+        Self::start_with(None)
+    }
+
+    /// A `GoBGP` that dials pathvectord on `port` as well as taking its calls.
+    fn dialling(port: u16) -> Self {
+        Self::start_with(Some(port))
+    }
+
+    fn start_with(dial: Option<u16>) -> Self {
+        let transport = dial.map_or_else(
+            || "passive-mode = true\n".to_owned(),
+            |port| {
+                format!(
+                    "passive-mode = false\nremote-port = {port}\n\
+                     [neighbors.timers.config]\nconnect-retry = 1\n\
+                     idle-hold-time-after-reset = 1\n"
+                )
+            },
+        );
         let dir = tempfile::tempdir().unwrap();
         let (bgp_port, api_port) = (free_port(), free_port());
         let family = |name: &str| {
@@ -83,7 +104,7 @@ impl GoBgp {
                  local-address-list = [\"127.0.0.1\"]\n\
                  [[neighbors]]\n\
                  [neighbors.config]\nneighbor-address = \"127.0.0.1\"\npeer-as = 65001\n\
-                 [neighbors.transport.config]\npassive-mode = true\n\
+                 [neighbors.transport.config]\n{transport}\
                  [neighbors.graceful-restart.config]\nenabled = true\nrestart-time = 120\n\
                  {families}"
             ),
@@ -250,8 +271,8 @@ async fn gobgp_keeps_retained_routes_until_end_of_rib() {
 }
 
 /// The daemon and its replay do not arrive within the Restart Time: the peer
-/// drops the routes. pathvectord has no replay timeout of its own, so this is
-/// the only timeout there is.
+/// drops the routes. With no `replay_timeout`, this is the only timeout there
+/// is.
 #[tokio::test]
 #[ignore = "needs gobgpd and gobgp"]
 async fn retained_routes_expire_with_the_restart_time() {
@@ -267,4 +288,111 @@ async fn retained_routes_expire_with_the_restart_time() {
     assert!(gobgp.rib().is_empty());
     originate(&mut daemon, &ROUTES).await;
     until("the late replay", || gobgp.rib() == set(&ROUTES)).await;
+}
+
+/// A daemon restarted with `replay_timeout`, after a crash that left `gobgp`
+/// retaining [`ROUTES`].
+async fn restarted_holding(site: &mut Site, replay_timeout: u16) -> Daemon {
+    site.daemon_lines = format!("replay_timeout = {replay_timeout}\n");
+    site.start().await
+}
+
+async fn complete_replay(daemon: &mut Daemon) -> ReplayOutcome {
+    let (instance, _) = daemon.originated().await;
+    daemon.client.complete_replay(&instance).await.unwrap()
+}
+
+/// Several times `GoBGP`'s one-second retry, when it is the one dialling.
+const HELD_FOR: Duration = Duration::from_secs(8);
+
+/// While the sessions are held, the retained routes stay as they were, and a
+/// partial replay changes nothing at the peer. After `CompleteReplay` the peer
+/// holds what was replayed. Returns the daemon.
+async fn held_until_the_replay_is_complete(gobgp: &GoBgp, site: &mut Site) -> Daemon {
+    let mut daemon = restarted_holding(site, 60).await;
+    originate(&mut daemon, &ROUTES[..2]).await;
+    tokio::time::sleep(HELD_FOR).await;
+    assert!(!gobgp.established(), "no session while held");
+    assert_eq!(
+        gobgp.rib_with_stale(),
+        (set(&ROUTES), set(&ROUTES)),
+        "the retained routes are untouched, replayed or not"
+    );
+
+    assert_eq!(complete_replay(&mut daemon).await, ReplayOutcome::Released);
+
+    until("the session", || gobgp.established()).await;
+    // The route left out of the replay goes; the others are current again.
+    until("the replayed routes", || {
+        gobgp.rib_with_stale() == (set(&ROUTES[..2]), BTreeSet::new())
+    })
+    .await;
+    daemon
+}
+
+#[tokio::test]
+#[ignore = "needs gobgpd and gobgp"]
+async fn held_sessions_leave_retained_routes_until_the_replay() {
+    let gobgp = GoBgp::start();
+    let mut site = Site::new(gobgp.pathvector_peer());
+    retained_after_a_crash(&gobgp, &site).await;
+    held_until_the_replay_is_complete(&gobgp, &mut site).await;
+}
+
+/// The same when the peer keeps dialling in: each connection is accepted by
+/// the daemon's host and closed without an OPEN, and the peer goes on
+/// retaining.
+#[tokio::test]
+#[ignore = "needs gobgpd and gobgp"]
+async fn held_sessions_refuse_a_dialling_peer_which_keeps_its_routes() {
+    let bgp_port = free_port();
+    let gobgp = GoBgp::dialling(bgp_port);
+    let mut site = Site::new(gobgp.pathvector_peer());
+    site.bgp_port = bgp_port;
+    // The refusals are logged at debug level.
+    site.log_filter = "info,pathvector_session=debug";
+    retained_after_a_crash(&gobgp, &site).await;
+    let daemon = held_until_the_replay_is_complete(&gobgp, &mut site).await;
+    let log = daemon.log_text();
+    assert!(
+        log.contains("rejecting incoming connection: session is Idle"),
+        "the peer never dialled while held:\n{log}"
+    );
+}
+
+/// No controller: the timeout opens the sessions, and with nothing replayed
+/// the peer ends up with nothing.
+#[tokio::test]
+#[ignore = "needs gobgpd and gobgp"]
+async fn held_sessions_open_at_the_timeout_without_a_controller() {
+    let gobgp = GoBgp::start();
+    let mut site = Site::new(gobgp.pathvector_peer());
+    retained_after_a_crash(&gobgp, &site).await;
+
+    let mut daemon = restarted_holding(&mut site, 5).await;
+    assert_eq!(gobgp.rib(), set(&ROUTES));
+    until("the timeout to open the session", || gobgp.established()).await;
+    until("the retained routes to go", || gobgp.rib().is_empty()).await;
+    assert_eq!(complete_replay(&mut daemon).await, ReplayOutcome::TimedOut);
+}
+
+/// RFC 4724 §4.2: "If the session does not get re-established within the
+/// "Restart Time" that the peer advertised previously, the Receiving Speaker
+/// MUST delete all the stale routes". Holding the session does not stop that
+/// clock.
+#[tokio::test]
+#[ignore = "needs gobgpd and gobgp"]
+async fn held_sessions_do_not_extend_the_restart_time() {
+    let gobgp = GoBgp::start();
+    let mut site = Site::new(gobgp.pathvector_peer());
+    site.graceful_restart_time = 5;
+    retained_after_a_crash(&gobgp, &site).await;
+
+    let mut daemon = restarted_holding(&mut site, 60).await;
+    originate(&mut daemon, &ROUTES).await;
+    until("the Restart Time to pass", || gobgp.rib().is_empty()).await;
+    assert!(!gobgp.established(), "still held");
+
+    assert_eq!(complete_replay(&mut daemon).await, ReplayOutcome::Released);
+    until("the routes, anew", || gobgp.rib() == set(&ROUTES)).await;
 }

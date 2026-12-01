@@ -311,7 +311,11 @@ Dynamic peers and policy changes are saved in a versioned sidecar that is writte
 atomically and flushed, and that stops the start when it is corrupt or newer than
 the daemon. A policy change is saved before the call succeeds. Originated routes
 are not saved; `ListOriginatedRoutes` returns them for both families so that a
-controller can reconcile them.
+controller can reconcile them. Optionally (`replay_timeout`, off by default),
+BGP sessions are held at startup until the controller calls `CompleteReplay`;
+this
+[preserves no forwarding state](pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed).
+Removing a peer the config file names stays ephemeral, by decision.
 
 **Exit criteria:** document a persistence matrix for every mutating RPC; make
 durable mutations atomic and versioned; detect corrupt/incompatible state; and
@@ -320,13 +324,10 @@ named and reported as such.
 
 **Still open:**
 
-- Graceful Restart design: after a restart a peer following RFC 4724 removes
-  originated routes as the session returns. A
-  [design is proposed](pathvectord/PERSISTENCE.md#graceful-restart-does-not-preserve-originated-routes)
-  and awaits agreement. No preservation is claimed until it is resolved and
-  tested.
-- Removing a peer the config file names does not survive a restart (reported as
-  `EPHEMERAL`); whether it should is undecided.
+- Graceful Restart: after a restart a peer following RFC 4724 still removes
+  originated routes as the session returns. Holding sessions shortens the gap
+  to the first update; it does not remove it, and the daemon's downtime plus the
+  hold must stay within the peer's Restart Time. No preservation is claimed.
 - `AddPeer` and `RemovePeer` answer before the sidecar is written
   ([#182](https://github.com/dbrucknr/pathvector/issues/182)).
 - Rolling back to an earlier release drops stored policy (see PR-8).

@@ -37,6 +37,7 @@ use super::{
         policy_defaults,
     },
     rpki_feed::install_rpki,
+    startup_gate::StartupGate,
 };
 use crate::persistence::{DynamicPeerStore, PeerPersistence};
 use crate::{
@@ -187,8 +188,11 @@ where
                 peers.join(",")
             })
         });
-        guard.selection_deferral =
-            SelectionDeferral::new(daemon_start, cfg.daemon.selection_deferral_time);
+        guard.selection_deferral = if guard.startup_gate.is_holding() {
+            SelectionDeferral::held(cfg.daemon.selection_deferral_time)
+        } else {
+            SelectionDeferral::new(daemon_start, cfg.daemon.selection_deferral_time)
+        };
     }
 
     // Channel for gRPC → event-loop command injection (AddPeer / RemovePeer).
@@ -616,6 +620,21 @@ async fn start_rpki(
     }
 }
 
+/// RFC 4724 §4.2: "If the session does not get re-established within the
+/// "Restart Time" that the peer advertised previously, the Receiving Speaker
+/// MUST delete all the stale routes". A replay timeout that long cannot open
+/// the sessions in time by itself.
+fn warn_if_replay_timeout_outlasts_restart_time(daemon: &config::DaemonConfig) {
+    if daemon.graceful_restart_time > 0 && daemon.replay_timeout >= daemon.graceful_restart_time {
+        tracing::warn!(
+            replay_timeout = daemon.replay_timeout,
+            graceful_restart_time = daemon.graceful_restart_time,
+            "replay_timeout is not less than graceful_restart_time: unless CompleteReplay \
+             comes sooner, peers delete the routes they retained before the sessions start"
+        );
+    }
+}
+
 /// Why the cache holds nothing to validate with, or `None` while it holds
 /// data that RFC 8210 §6 still allows to be used.
 fn unusable_validation_data(status: &pathvector_rpki::RtrStatus) -> Option<String> {
@@ -754,6 +773,11 @@ where
         md5_enforcement,
     };
 
+    // Held sessions are spawned and registered but not started: the command
+    // processor starts them on `CompleteReplay` or the replay timeout.
+    let startup_gate = StartupGate::new(cfg.daemon.replay_timeout);
+    warn_if_replay_timeout_outlasts_restart_time(&cfg.daemon);
+
     for peer in &cfg.peers {
         let confed_member = effective_confederation_member(peer, cfg.daemon.confederation_id);
         let peer_type = config_peer_type(local_as, peer.remote_as, confed_member);
@@ -794,7 +818,9 @@ where
         handle
             .set_reconnect_capabilities(capabilities.reconnect)
             .await;
-        handle.start().await;
+        if !startup_gate.is_holding() {
+            handle.start().await;
+        }
 
         update_senders.insert(peer.address, handle.update_sender());
         stop_senders
@@ -831,6 +857,7 @@ where
         update_senders,
         config_capabilities,
     );
+    state.startup_gate = startup_gate;
     if let Some(path) = &cfg.sidecar_path {
         state.sidecar = Some(DynamicPeerStore::new(path.clone()));
         state.peer_persistence =

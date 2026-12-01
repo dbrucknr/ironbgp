@@ -10,8 +10,8 @@ Behaviour changes on Linux:
 - Routes that failed to install now appear in the kernel table and carry traffic.
 - Installed routes name an output interface.
 - A route covering its own `NEXT_HOP` more specifically than the gateway route resolving
-  it is no longer selected, nor is one whose installation would replace or be preferred
-  over the route of the same prefix that resolves it (§9.1.2).
+  it is no longer selected, nor is one for the same prefix as the route resolving it, at
+  that route's metric or a preferred one (§9.1.2).
 - An IPv4 originated route with a next hop behind a gateway is now installed when a
   routing change makes it best.
 - A route that cannot be installed leaves no BGP route for its prefix. It stays

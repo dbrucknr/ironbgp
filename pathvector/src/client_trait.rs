@@ -220,6 +220,17 @@ pub(crate) mod tests {
             Ok(u32::try_from(prefixes.len()).unwrap_or(u32::MAX))
         }
 
+        async fn complete_replay(
+            &mut self,
+            _instance: &pathvector_client::types::DaemonInstanceId,
+        ) -> Result<pathvector_client::types::ReplayOutcome, pathvector_client::error::ClientError>
+        {
+            if let Some(e) = self.check_error() {
+                return Err(e);
+            }
+            Ok(pathvector_client::types::ReplayOutcome::NotEnabled)
+        }
+
         async fn originated_routes(
             &mut self,
         ) -> Result<pathvector_client::types::OriginatedRoutes, pathvector_client::error::ClientError>

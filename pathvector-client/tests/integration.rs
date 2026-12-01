@@ -131,6 +131,17 @@ impl PeerService for MockPeer {
         Err(Status::not_found("peer not found"))
     }
 
+    /// Answers with the outcome the ID names.
+    async fn complete_replay(
+        &self,
+        req: Request<proto::CompleteReplayRequest>,
+    ) -> Result<Response<proto::CompleteReplayResponse>, Status> {
+        Ok(Response::new(proto::CompleteReplayResponse {
+            outcome: req.into_inner().daemon_instance_id.parse().unwrap(),
+            persistence: 1,
+        }))
+    }
+
     async fn soft_reset(
         &self,
         _req: Request<proto::SoftResetRequest>,
@@ -184,6 +195,13 @@ impl PeerService for MockPeerWithEvents {
         _req: Request<proto::RemovePeerRequest>,
     ) -> Result<Response<proto::RemovePeerResponse>, Status> {
         Err(Status::not_found("peer not found"))
+    }
+
+    async fn complete_replay(
+        &self,
+        _: Request<proto::CompleteReplayRequest>,
+    ) -> Result<Response<proto::CompleteReplayResponse>, Status> {
+        Err(Status::unimplemented("not used"))
     }
 
     async fn soft_reset(
@@ -475,6 +493,13 @@ impl PeerService for MockPeerRemoveOk {
         _req: Request<proto::RemovePeerRequest>,
     ) -> Result<Response<proto::RemovePeerResponse>, Status> {
         Ok(Response::new(proto::RemovePeerResponse::default()))
+    }
+
+    async fn complete_replay(
+        &self,
+        _: Request<proto::CompleteReplayRequest>,
+    ) -> Result<Response<proto::CompleteReplayResponse>, Status> {
+        Err(Status::unimplemented("not used"))
     }
 
     async fn soft_reset(
@@ -1086,4 +1111,26 @@ async fn list_all_routes_accumulates_across_pages() {
     assert_eq!(routes[0].prefix, "10.0.0.0/8");
     assert_eq!(routes[1].prefix, "192.168.0.0/16");
     assert_eq!(routes[2].prefix, "203.0.113.0/24");
+}
+
+#[tokio::test]
+async fn complete_replay_maps_each_outcome() {
+    use pathvector_client::types::{DaemonInstanceId, ReplayOutcome};
+
+    let addr = start_server().await;
+    let mut client = PathvectorClient::connect(format!("http://{addr}")).unwrap();
+    for (wire, expected) in [
+        (1, ReplayOutcome::Released),
+        (2, ReplayOutcome::AlreadyReleased),
+        (3, ReplayOutcome::TimedOut),
+        (4, ReplayOutcome::NotEnabled),
+    ] {
+        let id = DaemonInstanceId(wire.to_string());
+        assert_eq!(client.complete_replay(&id).await.unwrap(), expected);
+    }
+    // Unspecified, and a value this client does not know.
+    for wire in [0, 9] {
+        let id = DaemonInstanceId(wire.to_string());
+        assert!(client.complete_replay(&id).await.is_err(), "{wire}");
+    }
 }

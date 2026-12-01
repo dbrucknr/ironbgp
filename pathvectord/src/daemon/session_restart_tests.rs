@@ -268,6 +268,7 @@ impl Daemon {
                 graceful_restart_time,
                 restarting,
                 selection_deferral_time: 0,
+                replay_timeout: 0,
                 rpki: None,
                 tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
             },

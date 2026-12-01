@@ -8,7 +8,8 @@ use crate::{
     types::{
         AddPeerParams, Aggregator, AsSegment, AsSegmentType, LargeCommunity, Md5Password, Origin,
         OriginateRouteParams, PeerEvent, PeerEventType, PeerState, PeerType, PolicyDirection,
-        RoaValidity, Route, RouteEvent, RouteEventType, RpkiStatus, SessionState, StoredPolicy,
+        ReplayOutcome, RoaValidity, Route, RouteEvent, RouteEventType, RpkiStatus, SessionState,
+        StoredPolicy,
     },
 };
 
@@ -76,6 +77,22 @@ fn parse_route_peer(s: &str) -> Result<Option<IpAddr>, ConvertError> {
 }
 
 // ── SessionState ──────────────────────────────────────────────────────────────
+
+impl TryFrom<i32> for ReplayOutcome {
+    type Error = ConvertError;
+
+    fn try_from(value: i32) -> Result<Self, ConvertError> {
+        match proto::ReplayOutcome::try_from(value) {
+            Ok(proto::ReplayOutcome::Released) => Ok(Self::Released),
+            Ok(proto::ReplayOutcome::AlreadyReleased) => Ok(Self::AlreadyReleased),
+            Ok(proto::ReplayOutcome::TimedOut) => Ok(Self::TimedOut),
+            Ok(proto::ReplayOutcome::NotEnabled) => Ok(Self::NotEnabled),
+            Ok(proto::ReplayOutcome::Unspecified) | Err(_) => {
+                Err(ConvertError::UnknownEnumValue("ReplayOutcome", value))
+            }
+        }
+    }
+}
 
 impl TryFrom<i32> for SessionState {
     type Error = ConvertError;

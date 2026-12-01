@@ -1,0 +1,114 @@
+// daemon/replay.rs — Starting the sessions a `StartupGate` held back.
+//
+// Only the command processor calls these. It also applies AddPeer and
+// RemovePeer, so the peer set cannot change while they run.
+
+use std::net::IpAddr;
+
+use pathvector_session::transport::SessionCommand;
+use tokio::sync::{RwLock, mpsc};
+
+use super::{DaemonState, event_loop::StopSenders, startup_gate::ReplayOutcome};
+
+impl DaemonState {
+    /// The peers whose held sessions are to be started: every configured one
+    /// that is not on its way out and not held down by a maximum-prefix limit.
+    fn peers_to_start(&self) -> Vec<IpAddr> {
+        self.adj_ribs_in
+            .keys()
+            .copied()
+            .filter(|&peer| !self.pending_removal.contains(&peer) && !self.is_max_prefix_held(peer))
+            .collect()
+    }
+
+    /// What follows from the gate having just opened, apart from the session
+    /// commands.
+    fn on_startup_gate_opened(&mut self, stop_senders: &StopSenders) -> Vec<Held> {
+        // RFC 4724 §4.1's Selection_Deferral_Timer bounds the wait for peers'
+        // End-of-RIB, which cannot arrive before the sessions do.
+        self.selection_deferral
+            .start_timer(std::time::Instant::now());
+        crate::metrics::set_sessions_held(false);
+        let senders = stop_senders.lock().unwrap();
+        self.peers_to_start()
+            .into_iter()
+            .filter_map(|peer| Some((peer, senders.get(&peer)?.clone())))
+            .collect()
+    }
+}
+
+type Held = (IpAddr, mpsc::Sender<SessionCommand>);
+
+async fn start(sessions: Vec<Held>) {
+    for (peer, session) in sessions {
+        // A closed channel means the session task has died; its `Retired`
+        // clears the peer.
+        if session.send(SessionCommand::Start).await.is_err() {
+            tracing::warn!(%peer, "held BGP session is gone; not started");
+        }
+    }
+}
+
+/// Starts the replay timeout of a daemon that is holding its sessions.
+pub(super) async fn begin_holding(state: &RwLock<DaemonState>) -> Option<tokio::time::Instant> {
+    let mut s = state.write().await;
+    let now = tokio::time::Instant::now();
+    let deadline = s.startup_gate.start_timer(now)?;
+    crate::metrics::register_replay_timeouts();
+    crate::metrics::set_sessions_held(true);
+    tracing::info!(
+        timeout_secs = (deadline - now).as_secs(),
+        daemon_instance_id = %s.instance_id,
+        "holding BGP sessions: none is dialled or accepted until CompleteReplay or the \
+         replay timeout"
+    );
+    Some(deadline)
+}
+
+/// `CompleteReplay`: starts the held sessions, if they are still held.
+pub(super) async fn complete_replay(
+    state: &RwLock<DaemonState>,
+    stop_senders: &StopSenders,
+) -> ReplayOutcome {
+    let (outcome, sessions) = {
+        let mut s = state.write().await;
+        let outcome = s.startup_gate.complete();
+        let sessions = if outcome == ReplayOutcome::Released {
+            tracing::info!("replay complete: starting BGP sessions");
+            s.on_startup_gate_opened(stop_senders)
+        } else {
+            Vec::new()
+        };
+        (outcome, sessions)
+    };
+    start(sessions).await;
+    outcome
+}
+
+/// The replay timeout passed: starts the sessions with whatever has been
+/// replayed.
+pub(super) async fn expire_replay_timeout(state: &RwLock<DaemonState>, stop_senders: &StopSenders) {
+    let sessions = {
+        let mut s = state.write().await;
+        if !s.startup_gate.expire() {
+            return;
+        }
+        crate::metrics::on_replay_timeout();
+        let originated = s.rib.originated_routes.len() + s.rib.originated_routes_v6.len();
+        tracing::warn!(
+            originated,
+            "replay timeout passed without CompleteReplay: starting BGP sessions with the \
+             routes originated so far"
+        );
+        s.on_startup_gate_opened(stop_senders)
+    };
+    start(sessions).await;
+}
+
+/// The replay timeout, or never.
+pub(super) async fn replay_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}

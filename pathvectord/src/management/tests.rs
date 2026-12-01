@@ -614,10 +614,10 @@ async fn every_raw_mutation(
     channel: &tonic::transport::Channel,
 ) -> Vec<(&'static str, Result<(), tonic::Status>)> {
     use crate::proto::{
-        AddPeerRequest, ClearStoredPolicyRequest, OriginateRouteRequest, OriginateRoutesRequest,
-        PolicyAction, PolicyDirection, RemovePeerRequest, SetExportDefaultRequest,
-        SetImportDefaultRequest, SoftResetRequest, WithdrawOriginatedRouteRequest,
-        WithdrawOriginatedRoutesRequest,
+        AddPeerRequest, ClearStoredPolicyRequest, CompleteReplayRequest, OriginateRouteRequest,
+        OriginateRoutesRequest, PolicyAction, PolicyDirection, RemovePeerRequest,
+        SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest,
+        WithdrawOriginatedRouteRequest, WithdrawOriginatedRoutesRequest,
     };
 
     let originate = |prefix: &str| OriginateRouteRequest {
@@ -669,6 +669,14 @@ async fn every_raw_mutation(
             afi_safi: "ipv4".into(),
         }
     );
+    // Not this process's ID: a caller let through is told so, and nothing
+    // else in this harness has to answer.
+    call!(
+        "/pathvector.v1.PeerService/CompleteReplay",
+        CompleteReplayRequest {
+            daemon_instance_id: "another process".into(),
+        }
+    );
     call!(
         "/pathvector.v1.PeerService/AddPeer",
         AddPeerRequest {
@@ -718,6 +726,11 @@ async fn a_client_without_a_certificate_cannot_mutate() {
     // them above was the missing certificate.
     for (path, result) in every_raw_mutation(&channel(&daemon.url, &pki, Some(&pki.operator))).await
     {
+        if path.ends_with("/CompleteReplay") {
+            let code = result.map_err(|status| status.code());
+            assert_eq!(code, Err(Code::FailedPrecondition), "{path}");
+            continue;
+        }
         assert!(result.is_ok(), "{path}: {result:?}");
     }
     assert_ne!(daemon.routing().await, before);
