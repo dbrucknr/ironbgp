@@ -360,14 +360,17 @@ async fn start_free_after(
     let mut conflicts = Vec::new();
     for attempt in 1..=START_ATTEMPTS {
         let ports = first.next().unwrap_or_else(ports);
-        let daemon = start_with(config_with(&ports, &extra(&ports)), kernel.clone());
-        let report = daemon.settled().await;
-        let Some(conflict) = port_conflict(&report) else {
-            return (daemon, ports);
-        };
-        eprintln!("start {attempt}: {conflict}; trying other ports");
-        conflicts.push(conflict);
-        daemon.run.abort();
+        assert!(
+            !extra(&ports).contains("metrics_port"),
+            "a metrics exporter installs the process's only recorder: see `in_fresh_process`"
+        );
+        match start_once(ports, &extra, kernel.clone()).await {
+            Ok(started) => return started,
+            Err(conflict) => {
+                eprintln!("start {attempt}: {conflict}; trying other ports");
+                conflicts.push(conflict);
+            }
+        }
     }
     panic!(
         "the daemon could not bind its ports in {START_ATTEMPTS} tries:\n{}",
@@ -375,21 +378,45 @@ async fn start_free_after(
     );
 }
 
+/// One start on `ports`; `Err` says which could not be bound, and the daemon
+/// has been stopped.
+async fn start_once(
+    ports: Ports,
+    extra: &impl Fn(&Ports) -> String,
+    kernel: Kernel,
+) -> Result<(Daemon, Ports), String> {
+    let lines = extra(&ports);
+    let daemon = start_with(config_with(&ports, &lines), kernel);
+    let report = daemon.settled().await;
+    match port_conflict(&report, lines.contains("metrics_port")) {
+        None => Ok((daemon, ports)),
+        Some(conflict) => {
+            daemon.run.abort();
+            Err(conflict)
+        }
+    }
+}
+
 /// What the report says about a port that the daemon could not bind.
-fn port_conflict(report: &Report) -> Option<String> {
+///
+/// `with_metrics` also counts a metrics exporter that is down: the start is
+/// then given up on in a process of its own, never this one (see
+/// [`in_fresh_process`]).
+fn port_conflict(report: &Report, with_metrics: bool) -> Option<String> {
     const FAILURES: [&str; 3] = [
         "management_server_bind_failed",
         "health_listener_bind_failed",
         "no_bgp_listener",
     ];
-    // Not `metrics_exporter_down`: the recorder it installs is the process's
-    // only, so a second start in the process cannot install another.
-    const DEGRADED: [&str; 2] = ["bgp_listener_ipv4_down", "bgp_listener_ipv6_down"];
+    const DEGRADED: [&str; 3] = [
+        "bgp_listener_ipv4_down",
+        "bgp_listener_ipv6_down",
+        "metrics_exporter_down",
+    ];
     let failed = report.failed.iter().find(|r| FAILURES.contains(&r.reason));
-    let degraded = report
-        .degraded
-        .iter()
-        .find(|r| DEGRADED.contains(&r.reason));
+    let degraded = report.degraded.iter().find(|r| {
+        DEGRADED.contains(&r.reason) && (with_metrics || r.reason != "metrics_exporter_down")
+    });
     failed
         .or(degraded)
         .map(|r| format!("{}: {}", r.reason, r.detail.as_deref().unwrap_or("")))
@@ -761,16 +788,95 @@ async fn losing_both_listeners_at_run_time_is_fatal() {
     assert_eq!(report.failed[0].reason, "bgp_listeners_stopped");
 }
 
+// A metrics exporter installs the process's only metrics recorder, before the
+// management API binds. A start that is given up on because a port was taken
+// leaves it installed, and the next start in the process cannot install its
+// own: it is degraded from the first moment, which would satisfy a test that
+// waits for the exporter to be lost. So a start with metrics is never repeated
+// in the same process. The test runs in a process of its own (`in_fresh_process`),
+// and when that process finds a port taken it says so and exits, and another
+// is started.
+
+const FRESH_PROCESS: &str = "PATHVECTORD_TEST_FRESH_PROCESS";
+/// A management port for the first process to find taken, to test the retry.
+const TAKEN_MANAGEMENT_PORT: &str = "PATHVECTORD_TEST_TAKEN_MANAGEMENT_PORT";
+const PORT_CONFLICT: &str = "PORT_CONFLICT";
+const METRICS_TEST: &str =
+    "daemon::supervision_tests::losing_a_running_metrics_exporter_is_degraded";
+
+/// Runs `test` in processes of its own until one does not find a port taken.
+/// Returns how many it took. `taken_management_port` is what the first is
+/// told to use for the management API.
+fn in_fresh_process(test: &str, taken_management_port: Option<u16>) -> usize {
+    let exe = std::env::current_exe().unwrap();
+    for attempt in 1..=START_ATTEMPTS {
+        let mut command = std::process::Command::new(&exe);
+        command
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(FRESH_PROCESS, "1")
+            .env_remove(TAKEN_MANAGEMENT_PORT);
+        if let Some(port) = taken_management_port.filter(|_| attempt == 1) {
+            command.env(TAKEN_MANAGEMENT_PORT, port.to_string());
+        }
+        let output = command.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if output.status.success() {
+            assert!(text.contains("1 passed"), "{test} did not run:\n{text}");
+            return attempt;
+        }
+        assert!(
+            text.contains(PORT_CONFLICT) && attempt < START_ATTEMPTS,
+            "{test}, try {attempt}:\n{text}"
+        );
+        eprintln!("start {attempt}: a port was taken; trying again in a new process");
+    }
+    unreachable!("the last try returns or fails")
+}
+
+/// A daemon with a metrics exporter, started once: the test panics with
+/// [`PORT_CONFLICT`] when a port it was given is taken.
+async fn start_with_metrics() -> Daemon {
+    let first = std::env::var(TAKEN_MANAGEMENT_PORT)
+        .ok()
+        .map(|port| port.parse().unwrap());
+    let ports = Ports {
+        grpc: first.unwrap_or_else(free_port),
+        ..ports()
+    };
+    let lines = |p: &Ports| format!("metrics_port = {}", p.metrics);
+    match start_once(ports, &lines, Kernel::healthy()).await {
+        Ok((daemon, _)) => daemon,
+        Err(conflict) => panic!("{PORT_CONFLICT}: {conflict}"),
+    }
+}
+
 /// The only test that installs the process-wide metrics recorder.
 #[tokio::test]
 async fn losing_a_running_metrics_exporter_is_degraded() {
-    let (daemon, _) = start_free(|p| format!("metrics_port = {}", p.metrics)).await;
-    daemon.ready().await;
+    if std::env::var_os(FRESH_PROCESS).is_none() {
+        in_fresh_process(METRICS_TEST, None);
+        return;
+    }
+    let daemon = start_with_metrics().await;
+    let report = daemon.ready().await;
+    // The exporter is running, so that its loss is what degrades the daemon.
+    assert!(!degraded(&report, "metrics_exporter_down"), "{report:?}");
+    assert_eq!(report.status, Status::Ok, "{report:?}");
     daemon.health.abort(Task::MetricsExporter);
     let report = daemon
         .wait_for("degraded", |r| degraded(r, "metrics_exporter_down"))
         .await;
     assert!(report.ready);
+}
+
+#[tokio::test]
+async fn a_metrics_start_that_found_a_port_taken_runs_again_in_a_new_process() {
+    let (_taken, port) = taken_loopback_port();
+    assert_eq!(in_fresh_process(METRICS_TEST, Some(port)), 2);
 }
 
 #[tokio::test]

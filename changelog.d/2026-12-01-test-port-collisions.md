@@ -38,11 +38,20 @@ the daemon and start it again on other ports:
   one BGP listener lost). The metrics exporter is left out: the recorder it installs is
   the process's only one, so a second start in a process cannot install another.
 - The daemon dials its peers before it binds the management port, so a start that is
-  replaced can leave a dead connection at the test's peer. `FakePeer::accept` skips a
-  connection that ends before the daemon's KEEPALIVE (`Session::try_establish`), and
-  the "is not dialled" checks use `FakePeer::is_dialled_within`, which ignores one that
-  is closed. Found by a restart-suite run in which the second start's peer read the
+  replaced can leave a connection at the test's peer, closed by a daemon that has gone.
+  `Site::start` discards what the peers it dials have queued when it gives up on a start
+  (`FakePeer`s register their listeners for this), so that `FakePeer::accept` and
+  `is_dialled_within` see only the dials of the start that is kept, however soon it
+  closes them. Found by a restart-suite run in which the second start's peer read the
   first start's connection.
+- The BGP listener check covers both families: an IPv6-only collision also selects
+  another port. A failure to bind IPv6 for another reason is not a collision.
+- The metrics exporter installs the process's only recorder before the management API
+  binds, so a start repeated in the same process is degraded from the first moment and
+  would pass a test that waits for the exporter to be lost. `losing_a_running_metrics_
+  exporter_is_degraded` therefore runs in a process of its own (`in_fresh_process`),
+  which exits naming the taken port, and another process is started. It checks the
+  exporter is healthy before it is aborted. `start_free_after` refuses a metrics port.
 - The listener tests bind a loopback port of the system's choosing and keep the bound
   socket (`bind_bgp_listener` and `serve_bgp_listener`), instead of choosing and
   dropping one. The helper `run_bgp_listener`, which discarded a bind error, is gone.

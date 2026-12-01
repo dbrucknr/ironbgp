@@ -143,8 +143,9 @@ async fn several_collisions_in_a_row_are_survived() {
 }
 
 /// The daemon dials its peers before it binds the management port, so the
-/// start that fails may leave a dead connection at the peer. The peer's helpers
-/// skip it, and the connection that is kept is the second daemon's.
+/// start that fails may leave a connection at the peer, closed by the daemon
+/// that has gone. `start` discards it, so the peer's first connection is the
+/// second daemon's.
 #[tokio::test]
 async fn a_dead_daemons_connection_is_not_the_peers_session() {
     let (_held, port) = held_on_loopback();
@@ -157,6 +158,44 @@ async fn a_dead_daemons_connection_is_not_the_peers_session() {
     let mut session = peer.accept().await;
     assert!(session.initial_update().await.is_empty());
     assert!(!peer.is_dialled_within(QUIET).await, "a third connection");
+}
+
+/// What the daemon that is kept dials is never discarded, however soon it
+/// closes the connection: a held peer that is dialled and hung up on is still
+/// dialled.
+#[tokio::test]
+async fn a_dial_that_is_closed_at_once_is_still_a_dial() {
+    let peer = FakePeer::bind().await;
+    let port = peer.0.local_addr().unwrap().port();
+    let dialler = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await);
+    });
+
+    assert!(peer.is_dialled_within(QUIET).await);
+
+    dialler.await.unwrap();
+}
+
+/// The daemon binds IPv4 and IPv6 listeners on the BGP port, and either can be
+/// the one that finds it taken.
+#[tokio::test]
+async fn a_bgp_port_taken_on_ipv6_alone_is_replaced() {
+    let port = free_port();
+    let v6 = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
+    v6.set_only_v6(true).unwrap();
+    v6.bind(&std::net::SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), port).into())
+        .unwrap();
+    v6.listen(1).unwrap();
+    let mut site = Site::new("");
+    site.choose_bgp_port = true;
+    site.offer_first([free_port(), port]);
+
+    let daemon = site.start().await;
+
+    assert_ne!(daemon.bgp_port, port);
+    // Both of the daemon's listeners are up.
+    assert!(!daemon.log_text().contains("BGP listener failed"));
 }
 
 /// A port the test chose itself is not the harness's to replace.

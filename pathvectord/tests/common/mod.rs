@@ -249,6 +249,9 @@ impl Site {
                 Err(conflict) => {
                     eprintln!("start {attempt}: {conflict}; trying other ports");
                     conflicts.push(conflict);
+                    // That daemon has been stopped; what it dialled is not
+                    // this start's.
+                    discard_connections_to(&self.peers);
                 }
             }
         }
@@ -329,27 +332,36 @@ impl Site {
         {
             return Err(format!("metrics port {port} is another listener's"));
         }
-        // Bound after it. Not binding is not fatal to the daemon (it is then
-        // dial-only), so what it says is the only sign.
+        // Bound after it, IPv4 and then IPv6. Not binding either is not fatal
+        // to the daemon (it is then dial-only for that family), so what it
+        // says is the only sign. An IPv6 listener that cannot be made for
+        // another reason (no IPv6 here) is not a collision.
         if bgp_port != 0 {
-            let bound = format!("0.0.0.0:{bgp_port}");
-            let text = loop {
-                let text = daemon.log_text();
-                if mentions(&text, &bound) {
-                    break text;
+            for family in ["0.0.0.0", "[::]"] {
+                let bound = format!("{family}:{bgp_port}");
+                let text = loop {
+                    let text = daemon.log_text();
+                    if mentions(&text, &bound) {
+                        break text;
+                    }
+                    assert!(
+                        daemon.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                        "no word of the BGP listener on {bound}:\n{text}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+                let taken = if family == "[::]" {
+                    format!("cannot bind {bound}: Address already in use")
+                } else {
+                    format!("cannot bind {bound}")
+                };
+                if mentions(&text, &taken) {
+                    assert!(
+                        self.choose_bgp_port,
+                        "the daemon could not bind the BGP port {bgp_port} the test chose:\n{text}"
+                    );
+                    return Err(format!("BGP port {bound} was taken"));
                 }
-                assert!(
-                    daemon.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
-                    "no word of the BGP listener on {bgp_port}:\n{text}"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            };
-            if mentions(&text, &format!("cannot bind {bound}")) {
-                assert!(
-                    self.choose_bgp_port,
-                    "the daemon could not bind the BGP port {bgp_port} the test chose:\n{text}"
-                );
-                return Err(format!("BGP port {bgp_port} was taken"));
             }
         }
         Ok(daemon)
@@ -468,16 +480,30 @@ impl Drop for Daemon {
 
 // ── The peer on loopback ─────────────────────────────────────────────────────
 
-pub struct FakePeer(pub TcpListener);
+/// The listeners of the [`FakePeer`]s that are alive, so that a start of the
+/// daemon that is given up on can have the connections it made discarded.
+static FAKE_PEERS: std::sync::Mutex<Vec<std::sync::Weak<TcpListener>>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub struct FakePeer(pub std::sync::Arc<TcpListener>);
 
 impl FakePeer {
+    fn new(listener: TcpListener) -> Self {
+        let listener = std::sync::Arc::new(listener);
+        FAKE_PEERS
+            .lock()
+            .unwrap()
+            .push(std::sync::Arc::downgrade(&listener));
+        Self(listener)
+    }
+
     pub async fn bind() -> Self {
-        Self(TcpListener::bind("127.0.0.1:0").await.unwrap())
+        Self::new(TcpListener::bind("127.0.0.1:0").await.unwrap())
     }
 
     /// A second peer, at the IPv6 loopback address.
     pub async fn bind_v6() -> Self {
-        Self(TcpListener::bind("[::1]:0").await.unwrap())
+        Self::new(TcpListener::bind("[::1]:0").await.unwrap())
     }
 
     /// A `[[peers]]` table for this peer, with `extra` lines.
@@ -490,51 +516,42 @@ impl FakePeer {
     }
 
     /// Accepts the daemon's next connection and completes the handshake.
-    ///
-    /// A connection that ends before the daemon's OPEN is skipped: the daemon
-    /// dials its peers before it binds the management port, so one that could
-    /// not bind it (and was started again) has left a dead connection here.
     pub async fn accept(&self) -> Session {
-        loop {
-            let (stream, _) = tokio::time::timeout(TIMEOUT, self.0.accept())
-                .await
-                .expect("the daemon never dialled the peer")
-                .unwrap();
-            if let Some(session) = Session::try_establish(stream).await {
-                return session;
-            }
-        }
+        let (stream, _) = tokio::time::timeout(TIMEOUT, self.0.accept())
+            .await
+            .expect("the daemon never dialled the peer")
+            .unwrap();
+        Session::establish(stream).await
     }
-}
 
-impl FakePeer {
-    /// Whether the daemon dials within `wait`. A connection that is closed
-    /// already is not a dial: see [`FakePeer::accept`].
+    /// Whether the daemon dials within `wait`, however soon it closes the
+    /// connection.
     pub async fn is_dialled_within(&self, wait: Duration) -> bool {
-        let deadline = Instant::now() + wait;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let Ok(Ok((mut stream, _))) = tokio::time::timeout(left, self.0.accept()).await else {
-                return false;
-            };
-            if !closed_soon(&mut stream).await {
-                return true;
-            }
-        }
+        tokio::time::timeout(wait, self.0.accept()).await.is_ok()
     }
 }
 
-/// Whether `stream` ends (or is reset) before it has been quiet for a moment.
-/// A daemon that is waiting for the peer's OPEN says nothing more.
-async fn closed_soon(stream: &mut TcpStream) -> bool {
-    use tokio::io::AsyncReadExt as _;
+/// Discards the connections that daemons made to the peers `tables` (`[[peers]]`
+/// tables) name and that nobody has accepted.
+///
+/// The daemon dials its peers before it binds the management port, so a start
+/// that [`Site::start`] gives up on and repeats has left connections that the
+/// daemon behind them closed. They are queued at the peer before the start that
+/// is kept begins, and would be taken for its dials.
+fn discard_connections_to(tables: &str) {
+    use futures::FutureExt as _;
 
-    let mut buffer = [0; 4096];
-    loop {
-        match tokio::time::timeout(Duration::from_millis(200), stream.read(&mut buffer)).await {
-            Err(_) => return false,
-            Ok(Ok(0) | Err(_)) => return true,
-            Ok(Ok(_)) => {}
+    let ports: Vec<u16> = tables
+        .lines()
+        .filter_map(|line| {
+            let value = line.trim().strip_prefix("port")?.trim().strip_prefix('=')?;
+            value.trim().parse().ok()
+        })
+        .collect();
+    let peers = FAKE_PEERS.lock().unwrap();
+    for listener in peers.iter().filter_map(std::sync::Weak::upgrade) {
+        if ports.contains(&listener.local_addr().unwrap().port()) {
+            while let Some(Ok(_)) = listener.accept().now_or_never() {}
         }
     }
 }
@@ -679,22 +696,13 @@ pub struct Session {
 
 impl Session {
     pub async fn establish(stream: TcpStream) -> Self {
-        Self::try_establish(stream)
-            .await
-            .expect("the daemon closed the connection during the handshake")
-    }
-
-    /// [`Session::establish`], or `None` if the connection ended before the
-    /// daemon's OPEN. Such a connection is one that a daemon made and then
-    /// exited, when [`Site::start`] began again on other ports.
-    pub async fn try_establish(stream: TcpStream) -> Option<Self> {
         let (r, w) = stream.into_split();
         let mut reader = FramedRead::new(r, BgpCodec::new());
         let mut writer = FramedWrite::new(w, BgpCodec::new());
-        let daemon_open = match tokio::time::timeout(TIMEOUT, reader.next()).await.unwrap() {
-            Some(Ok(BgpMessage::Open(open))) => open,
-            None | Some(Err(_)) => return None,
-            Some(Ok(other)) => panic!("expected an OPEN from the daemon, not {other:?}"),
+        let Some(Ok(BgpMessage::Open(daemon_open))) =
+            tokio::time::timeout(TIMEOUT, reader.next()).await.unwrap()
+        else {
+            panic!("expected an OPEN from the daemon");
         };
         let families = [AfiSafi::IPV4_UNICAST, AfiSafi::IPV6_UNICAST];
         writer
@@ -722,22 +730,15 @@ impl Session {
                 ],
             }))
             .await
-            .ok()?;
-        writer.send(BgpMessage::Keepalive).await.ok()?;
+            .unwrap();
+        writer.send(BgpMessage::Keepalive).await.unwrap();
         let mut session = Self {
             daemon_open,
             reader,
             writer,
         };
-        // A live daemon answers with its KEEPALIVE; one that has gone does not.
-        match tokio::time::timeout(TIMEOUT, session.reader.next())
-            .await
-            .expect("timed out waiting for the daemon")
-        {
-            Some(Ok(BgpMessage::Keepalive)) => Some(session),
-            None | Some(Err(_)) => None,
-            Some(Ok(other)) => panic!("expected a KEEPALIVE, got {other:?}"),
-        }
+        assert!(matches!(session.recv().await, BgpMessage::Keepalive));
+        session
     }
 
     pub async fn recv(&mut self) -> BgpMessage {

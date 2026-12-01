@@ -278,40 +278,30 @@ async fn a_read_only_client_cannot_release_held_sessions() {
 /// Accepts the daemon's next connection and rejects it with an OPEN from the
 /// wrong AS, which #164 retries.
 async fn accept_and_provoke_rejection(peer: &FakePeer) {
-    // A connection that a dead daemon made (see `FakePeer::accept`) ends
-    // without the NOTIFICATION, and is skipped.
-    loop {
-        let (stream, _) = tokio::time::timeout(TIMEOUT, peer.0.accept())
-            .await
-            .expect("the daemon never dialled the peer")
-            .unwrap();
-        let (r, w) = stream.into_split();
-        let mut reader = FramedRead::new(r, BgpCodec::new());
-        let mut writer = FramedWrite::new(w, BgpCodec::new());
-        let open = tokio::time::timeout(TIMEOUT, reader.next()).await.unwrap();
-        if matches!(open, None | Some(Err(_))) {
-            continue;
-        }
-        assert!(matches!(open, Some(Ok(BgpMessage::Open(_)))), "{open:?}");
-        let sent = writer
-            .send(BgpMessage::Open(OpenMessage {
-                version: 4,
-                my_as: PEER_AS + 1,
-                hold_time: 90,
-                bgp_id: Ipv4Addr::new(10, 0, 0, 2),
-                capabilities: vec![Capability::FourByteAsn(u32::from(PEER_AS + 1))],
-            }))
-            .await;
-        let answer = tokio::time::timeout(TIMEOUT, reader.next()).await.unwrap();
-        if sent.is_err() || matches!(answer, None | Some(Err(_))) {
-            continue;
-        }
-        assert!(
-            matches!(answer, Some(Ok(BgpMessage::Notification(_)))),
-            "{answer:?}"
-        );
-        return;
-    }
+    let (stream, _) = tokio::time::timeout(TIMEOUT, peer.0.accept())
+        .await
+        .expect("the daemon never dialled the peer")
+        .unwrap();
+    let (r, w) = stream.into_split();
+    let mut reader = FramedRead::new(r, BgpCodec::new());
+    let mut writer = FramedWrite::new(w, BgpCodec::new());
+    let open = tokio::time::timeout(TIMEOUT, reader.next()).await.unwrap();
+    assert!(matches!(open, Some(Ok(BgpMessage::Open(_)))), "{open:?}");
+    writer
+        .send(BgpMessage::Open(OpenMessage {
+            version: 4,
+            my_as: PEER_AS + 1,
+            hold_time: 90,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 2),
+            capabilities: vec![Capability::FourByteAsn(u32::from(PEER_AS + 1))],
+        }))
+        .await
+        .unwrap();
+    let answer = tokio::time::timeout(TIMEOUT, reader.next()).await.unwrap();
+    assert!(
+        matches!(answer, Some(Ok(BgpMessage::Notification(_)))),
+        "{answer:?}"
+    );
 }
 
 /// `RemovePeer` stops a session that is between retries.
