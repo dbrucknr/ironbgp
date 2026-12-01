@@ -22,11 +22,16 @@ The daemon's behaviour is unchanged. The test harnesses now hear of a collision 
 the daemon and start it again on other ports:
 
 - `Site::start` (`pathvectord/tests/common/mod.rs`) picks the management port itself,
-  and the BGP and metrics ports with `choose_bgp_port` and `choose_metrics_port`
-  (read back from `Daemon::bgp_port` and `Daemon::metrics_port`). It starts again, up to
+  and the BGP, metrics and health ports with `choose_bgp_port`, `choose_metrics_port`
+  and `choose_health_port` (read back from `Daemon::bgp_port`, `Daemon::metrics_port`
+  and `Daemon::health_port`). `Site::start_unattended` does the same for a daemon the
+  test does not call (one with management TLS, say). It starts again, up to
   8 times, when the daemon's log says it could not bind one of them. A BGP port the test
   chose itself, in `Site::bgp_port`, is reported as taken instead of being a silent
-  timeout. The management API's answer counts only after the daemon has logged that it
+  timeout. On macOS a daemon's wildcard bind succeeds beside another daemon's loopback
+  listener on the same port, so a metrics port is also asked for a scrape: that was the
+  `Connection reset by peer` in `a_partial_replay_waits_for_the_timeout`, whose cause
+  issue 253 lists as unknown. The management API's answer counts only after the daemon has logged that it
   listens, so a different daemon on the port is not mistaken for this one.
 - `start_free`, `start_free_with` and `start_free_after` in `supervision_tests.rs` do the
   same from the health report (a failed management, health or BGP listener bind, or
@@ -49,6 +54,5 @@ is_replaced` offer ports that are held, one collision of each kind and then thre
 row, and check the daemon that comes back is on others. `TESTING.md` says how to pick a
 port in a test that starts the daemon.
 
-Not changed here: `cross_feature.rs` (`Unattended`, `start_secured`),
-`startup_failure.rs`, `certificate_rotation.rs`, `gr_restart_gobgp.rs` and
+Not changed here: `startup_failure.rs`, `certificate_rotation.rs`, `gr_restart_gobgp.rs` and
 `pathvector-e2e` still choose a port and release it.

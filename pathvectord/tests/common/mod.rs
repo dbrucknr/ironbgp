@@ -116,6 +116,8 @@ pub struct Site {
     pub choose_bgp_port: bool,
     /// The same for `metrics_port`, as [`Daemon::metrics_port`].
     pub choose_metrics_port: bool,
+    /// The same for `health_port`, as [`Daemon::health_port`].
+    pub choose_health_port: bool,
     /// The daemon's `RUST_LOG`. `start` reads the daemon's `info` lines about
     /// its listeners, so the filter has to let them through.
     pub log_filter: &'static str,
@@ -133,13 +135,14 @@ impl Site {
             bgp_port: 0,
             choose_bgp_port: false,
             choose_metrics_port: false,
+            choose_health_port: false,
             log_filter: "info",
             offers: Mutex::default(),
         }
     }
 
     /// Makes the next ports `start` chooses these, in the order it chooses
-    /// them: management, then BGP and metrics if asked for.
+    /// them: management, then BGP, metrics and health if asked for.
     pub fn offer_first(&self, ports: impl IntoIterator<Item = u16>) {
         self.offers.lock().unwrap().extend(ports);
     }
@@ -177,15 +180,22 @@ impl Site {
 
     /// Writes the config file. Only the ports differ between starts.
     pub fn write_config(&self, grpc_port: u16) {
-        self.write_config_with(grpc_port, self.bgp_port, None);
+        self.write_config_with(grpc_port, self.bgp_port, None, None);
     }
 
-    fn write_config_with(&self, grpc_port: u16, bgp_port: u16, metrics_port: Option<u16>) {
+    fn write_config_with(
+        &self,
+        grpc_port: u16,
+        bgp_port: u16,
+        metrics_port: Option<u16>,
+        health_port: Option<u16>,
+    ) {
         let metrics = metrics_port.map_or_else(String::new, |p| format!("metrics_port = {p}\n"));
+        let health = health_port.map_or_else(String::new, |p| format!("health_port = {p}\n"));
         let text = format!(
             "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\nlocal_ipv6 = \"2001:db8::1\"\n\
              grpc_port = {grpc_port}\nbgp_port = {bgp_port}\nfib_table = {}\n\
-             graceful_restart_time = {}\n{metrics}{}\n{}",
+             graceful_restart_time = {}\n{metrics}{health}{}\n{}",
             fib_table(),
             self.graceful_restart_time,
             self.daemon_lines,
@@ -206,9 +216,20 @@ impl Site {
     /// take one before the daemon binds it. When the daemon says it could not
     /// bind a port it was given, it is stopped and started again on others.
     pub async fn start(&self) -> Daemon {
+        self.start_checking(true).await
+    }
+
+    /// [`Site::start`] for a daemon whose management API this test does not
+    /// call (it may need TLS, or be left alone): it is started once the daemon
+    /// says it listens.
+    pub async fn start_unattended(&self) -> Daemon {
+        self.start_checking(false).await
+    }
+
+    async fn start_checking(&self, call_api: bool) -> Daemon {
         let mut conflicts = Vec::new();
         for attempt in 1..=START_ATTEMPTS {
-            match self.try_start().await {
+            match self.try_start(call_api).await {
                 Ok(daemon) => return daemon,
                 Err(conflict) => {
                     eprintln!("start {attempt}: {conflict}; trying other ports");
@@ -223,7 +244,7 @@ impl Site {
     }
 
     /// One start. `Err` says which port the daemon could not bind.
-    async fn try_start(&self) -> Result<Daemon, String> {
+    async fn try_start(&self, call_api: bool) -> Result<Daemon, String> {
         let grpc_port = self.choose_port();
         let bgp_port = if self.choose_bgp_port {
             self.choose_port()
@@ -231,7 +252,8 @@ impl Site {
             self.bgp_port
         };
         let metrics_port = self.choose_metrics_port.then(|| self.choose_port());
-        self.write_config_with(grpc_port, bgp_port, metrics_port);
+        let health_port = self.choose_health_port.then(|| self.choose_port());
+        self.write_config_with(grpc_port, bgp_port, metrics_port, health_port);
         let log = self.dir.path().join("daemon.log");
         let out = std::fs::File::create(&log).unwrap();
         let child = self
@@ -247,6 +269,7 @@ impl Site {
             grpc_port,
             bgp_port,
             metrics_port: metrics_port.unwrap_or(0),
+            health_port: health_port.unwrap_or(0),
             log,
         };
 
@@ -258,12 +281,15 @@ impl Site {
             let text = daemon.log_text();
             if exited.is_none()
                 && text.contains("gRPC management API listening")
-                && daemon.client.list_peers().await.is_ok()
+                && (!call_api || daemon.client.list_peers().await.is_ok())
             {
                 break;
             }
             if exited.is_some() && text.contains("management_server_bind_failed") {
                 return Err(format!("management port {grpc_port} was taken"));
+            }
+            if exited.is_some() && text.contains("health_listener_bind_failed") {
+                return Err(format!("health port {health_port:?} was taken"));
             }
             assert!(
                 exited.is_none() && Instant::now() < deadline,
@@ -279,6 +305,14 @@ impl Site {
                 .contains(&format!("metrics endpoint on port {port} unavailable"))
         {
             return Err(format!("metrics port {port} was taken"));
+        }
+        // On macOS a loopback listener can share a port with a wildcard one,
+        // as another daemon's management API can with this one's metrics: the
+        // bind succeeds and the scrape reaches the other.
+        if let Some(port) = metrics_port
+            && !serves_metrics(port).await
+        {
+            return Err(format!("metrics port {port} is another listener's"));
         }
         // Bound after it. Not binding is not fatal to the daemon (it is then
         // dial-only), so what it says is the only sign.
@@ -337,6 +371,27 @@ impl Site {
     }
 }
 
+/// Whether the HTTP listener on loopback `port` answers a scrape.
+async fn serves_metrics(port: u16) -> bool {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let scrape = async {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.ok()?;
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .ok()?;
+        let mut text = String::new();
+        stream.read_to_string(&mut text).await.ok()?;
+        Some(text.starts_with("HTTP/1.1 200 "))
+    };
+    tokio::time::timeout(TIMEOUT, scrape)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
 pub struct Daemon {
     pub child: Child,
     pub client: PathvectorClient,
@@ -345,6 +400,8 @@ pub struct Daemon {
     pub bgp_port: u16,
     /// `0` unless [`Site::choose_metrics_port`].
     pub metrics_port: u16,
+    /// `0` unless [`Site::choose_health_port`].
+    pub health_port: u16,
     pub log: PathBuf,
 }
 

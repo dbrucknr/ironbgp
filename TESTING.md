@@ -119,10 +119,11 @@ looks like anything but a collision. In order of preference:
    port 0 itself and ask it where it listens (`bind_bgp_listener(.., 0)`, then
    `local_addr()`).
 2. For the real binary, `Site::start` in `pathvectord/tests/common/mod.rs`
-   chooses the management port itself, and with `choose_bgp_port` or
-   `choose_metrics_port` those too. When the daemon's log says it could not
+   chooses the management port itself, and with `choose_bgp_port`,
+   `choose_metrics_port` or `choose_health_port` those too (`start_unattended`
+   for a daemon the test does not call). When the daemon's log says it could not
    bind one, it starts the daemon again on others. Read the ports back from
-   the `Daemon` (`grpc_port`, `bgp_port`, `metrics_port`), not the `Site`.
+   the `Daemon` (`grpc_port`, `bgp_port`, `metrics_port`, `health_port`), not the `Site`.
 3. For the daemon in a test process (`supervision_tests.rs`), `start_free` and
    `start_free_with` do the same from the health report.
 

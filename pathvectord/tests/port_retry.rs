@@ -72,6 +72,43 @@ async fn a_taken_metrics_port_is_replaced() {
     TcpStream::connect((Ipv4Addr::LOCALHOST, daemon.metrics_port)).unwrap();
 }
 
+#[tokio::test]
+async fn a_taken_health_port_is_replaced() {
+    let (_held, port) = held_on_loopback();
+    let mut site = Site::new("");
+    site.choose_health_port = true;
+    site.offer_first([free_port(), port]);
+
+    let daemon = site.start().await;
+
+    assert_ne!(daemon.health_port, port);
+    TcpStream::connect((Ipv4Addr::LOCALHOST, daemon.health_port)).unwrap();
+}
+
+/// On macOS a daemon's wildcard bind succeeds beside a loopback listener on
+/// the same port (another daemon's management API, say), and a scrape of
+/// `127.0.0.1` reaches that other listener: the harness has to ask the port,
+/// not only the log.
+#[tokio::test]
+async fn a_metrics_port_that_another_listener_answers_on_is_replaced() {
+    let (shadow, port) = held_on_loopback();
+    let hang_up = std::thread::spawn(move || {
+        // Closes what it accepts, as a management API does an HTTP/1 request.
+        while let Ok((stream, _)) = shadow.accept() {
+            drop(stream);
+        }
+    });
+    let mut site = Site::new("");
+    site.choose_metrics_port = true;
+    site.offer_first([free_port(), port]);
+
+    let daemon = site.start().await;
+
+    assert_ne!(daemon.metrics_port, port);
+    // The thread ends with the test process.
+    drop(hang_up);
+}
+
 /// Each kind of collision in turn, on three starts in a row.
 #[tokio::test]
 async fn several_collisions_in_a_row_are_survived() {
