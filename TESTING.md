@@ -753,6 +753,16 @@ just e2e-down  # stop and clean up
 | `originated_route_with_blackhole_community_propagates` | RFC 7999 | BLACKHOLE-tagged route forwarded to peers that accept it |
 | `originated_and_peer_routes_coexist` | RFC 4271 §9.2 | Local originated routes and peer-received routes coexist correctly |
 
+#### Next-hop eligibility and blocked routes (`next_hop_eligibility.rs`, `fib.rs`)
+
+Both run the daemon with `CAP_NET_ADMIN` and add routes inside its container.
+
+| Test | Rule | What it proves |
+|---|---|---|
+| `an_originated_route_that_would_resolve_itself_is_not_advertised` | RFC 4271 §9.1.2, §9.1.2.1 | Originating it succeeds and it stays listed, but it is not selected and the peer is not sent it, while routes with the same next hop are. IPv4 only: an IPv6 request's next hop is not used |
+| `an_originated_route_installed_beside_the_resolving_table_is_advertised` | RFC 4271 §3.2, §9.1.2 (applying them to two Linux tables is an interpretation) | With `fib_table` apart from `next_hop_table`, the same origination is selected, advertised and listed |
+| `a_blocked_route_fails_readyz_until_the_other_route_is_gone` | `pathvectord/README.md`, "Routes the daemon did not add"; RFC 4271 §3.2 | A learned route held off by another source's route makes `/readyz` 503 (`kernel_fib_routes_not_applied`) and leaves that route alone; once it is removed the BGP route installs and `/readyz` recovers in the same process |
+
 ### Protocol validation notes
 
 These are lessons from the initial GoBGP interoperability validation (2026-05-31) that

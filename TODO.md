@@ -2271,7 +2271,7 @@ Best-path selection currently picks exactly one winner. BGP ECMP
 (equal-cost multi-path) allows multiple routes to be installed simultaneously
 when their path cost is equal up to and including step 8. Requires a
 `MultiPath` variant in the best-route representation and configuration to
-enable (`maximum-paths` knob).
+enable (`maximum-paths` knob). Tracked in [#247](https://github.com/dbrucknr/pathvector/issues/247).
 
 ### Route reflector — known sub-optimalities
 
@@ -2302,22 +2302,26 @@ immediate next hop comes from the resolving route (#299).
 **Immediate next hop: what is not resolved** (follow-ups to #299):
 
 - *Nexthop objects.* A `NEXT_HOP` behind a route that uses `RTA_NH_ID` is given to the
-  kernel as it is and refused. In compat mode the dump also carries the gateway and
+  kernel as it is and refused ([#186](https://github.com/dbrucknr/pathvector/issues/186)). In compat mode the dump also carries the gateway and
   interface; decoding them without making them part of the route's identity would fix it.
-- *Multipath.* Only the first leg of the resolving route is used.
-- *Link-local `NEXT_HOP`.* No interface is named for it; the session's interface would be.
-- *Own address as immediate next hop* (RFC 4271 §5.1.3 "SHALL NOT"). See `RFC_AUDIT.md`.
+- *Multipath.* Only the first leg of the resolving route is used ([#247](https://github.com/dbrucknr/pathvector/issues/247)).
+- *Link-local `NEXT_HOP`.* No interface is named for it; the session's interface would be
+  ([#62](https://github.com/dbrucknr/pathvector/issues/62)).
+- *Own address as immediate next hop* (RFC 4271 §5.1.3 "SHALL NOT"). See `RFC_AUDIT.md`
+  and [#318](https://github.com/dbrucknr/pathvector/issues/318).
 - *A frozen kernel table.* While the route journal cannot be written, withdrawals are not
   applied either, as required of an unrecorded change. A mode that still withdraws (safe for
   forwarding, at the cost of a stale record) is not offered.
 - *Journal memory and sync.* One sync per batch; on a disk-backed journal a lone route
   change costs one sync (about 0.5 ms measured on a Docker volume).
 - *Blocked routes* are retried on a timer (1 s doubling to 30 s) rather than on the other
-  route's removal being notified. One whose blocker discards traffic is still advertised.
+  route's removal being notified. One whose blocker discards traffic is still advertised ([#317](https://github.com/dbrucknr/pathvector/issues/317)).
 - *Originated routes.* An IPv4 originated route is not installed when originated, but is
-  when a routing change makes it best, now including one with a next hop behind a gateway.
+  when a routing change makes it best, now including one with a next hop behind a gateway
+  ([#280](https://github.com/dbrucknr/pathvector/issues/280)).
 
-**Negative routes: what the snapshot still cannot see** (follow-ups to #57):
+**Negative routes: what the snapshot still cannot see** (follow-ups to #57, tracked in
+[#186](https://github.com/dbrucknr/pathvector/issues/186)):
 
 - *Policy routing.* A `throw` route, or any route in a table other than the mirrored
   one (`next_hop_table`), is resolved against the mirrored table alone: thrown traffic is reported
@@ -2325,7 +2329,7 @@ immediate next hop comes from the resolving route (#299).
   (`fib_rules_lookup`) would need a rule dump and per-table snapshots.
 - *Nexthop objects.* A route through `RTA_NH_ID` is classified by the type the kernel
   reports; changing the object (for example to a blackhole nexthop) sends no route
-  notification. Needs an `RTM_NEWNEXTHOP` subscription.
+  notification. Needs an `RTM_NEWNEXTHOP` subscription ([#186](https://github.com/dbrucknr/pathvector/issues/186)).
 - *IPv6 unicast via `lo`.* `fib6_is_reject` turns it into a reject route but it is still
   reported as unicast.
 - *BGP-installed blackholes.* RFC 7999 null routes installed by `FibWriter` are excluded
