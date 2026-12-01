@@ -30,6 +30,7 @@
 
 mod cli;
 mod client_trait;
+mod connection;
 mod dashboard;
 mod error;
 mod output;
@@ -40,15 +41,27 @@ use clap::Parser;
 use futures::StreamExt as _;
 use pathvector_client::{
     PathvectorClient,
-    types::{AddPeerParams, OriginateRouteParams},
+    types::{AddPeerParams, OriginateRouteParams, PolicyDirection},
 };
 
 use cli::{
-    Cli, Commands, Decision, OriginArg, PeerCommands, PolicyCommands, RouteCommands, RpkiCommands,
-    WatchCommands,
+    Cli, Commands, Decision, DirectionArg, OriginArg, PeerCommands, PolicyCommands, RouteCommands,
+    RpkiCommands, WatchCommands,
 };
 use client_trait::DaemonClient;
+use connection::Transport;
 use error::CliError;
+
+/// Printed after a change the daemon does not save.
+const EPHEMERAL: &str = "note: ephemeral, lost when pathvectord restarts";
+
+/// Printed after a policy change, which the daemon saves before it answers.
+const SAVED: &str = "note: saved; it applies across pathvectord restarts (see `policy list`)";
+
+/// Printed after a peer change, which the daemon saves unless its config file
+/// names the peer.
+const SAVED_UNLESS_STATIC: &str = "note: saved across pathvectord restarts. NOT saved if the peer is in its config file: \
+     the config file's entry applies again at the next start";
 
 #[tokio::main]
 async fn main() {
@@ -62,17 +75,23 @@ async fn main() {
 async fn run() -> Result<(), CliError> {
     let args = Cli::parse();
 
+    let transport = Transport::from_args(&args)?;
+
     // Watch commands require PathvectorClient directly (streaming RPCs are not
     // on the DaemonClient trait), so they bypass run_with.
     if let Commands::Watch { command } = args.command {
-        let mut client = PathvectorClient::connect(&args.address).map_err(CliError::from)?;
+        let mut client = transport.connect(&args.address)?;
         return run_watch(&mut client, command).await;
     }
 
+    let dashboard_transport = transport.clone();
     run_with(
         args,
-        |addr| PathvectorClient::connect(addr).map_err(CliError::from),
-        dashboard::run_dashboard,
+        |addr| transport.connect(addr),
+        |addr| async move {
+            let client = dashboard_transport.connect(&addr)?;
+            dashboard::run_dashboard(client, addr).await
+        },
     )
     .await
 }
@@ -179,6 +198,7 @@ where
                         })
                         .await?;
                     println!("Peer {ip} added.");
+                    eprintln!("{SAVED_UNLESS_STATIC}");
                 }
                 PeerCommands::Remove { address } => {
                     let ip: IpAddr = address.parse().map_err(|_| {
@@ -188,6 +208,7 @@ where
                     })?;
                     client.remove_peer(ip).await?;
                     println!("Peer {ip} removed.");
+                    eprintln!("{SAVED_UNLESS_STATIC}");
                 }
             }
         }
@@ -246,13 +267,18 @@ where
                         med,
                     };
                     client.originate_route(params).await?;
+                    eprintln!("{EPHEMERAL}");
                 }
                 RouteCommands::Withdraw { prefix } => {
                     client.withdraw_originated_route(&prefix).await?;
+                    eprintln!("{EPHEMERAL}");
                 }
                 RouteCommands::ListOriginated => {
-                    let routes = client.list_originated_routes().await?;
-                    output::print_route_table(&routes);
+                    let originated = client.originated_routes().await?;
+                    output::print_route_table(&originated.routes);
+                    if let Some(id) = originated.daemon_instance_id {
+                        eprintln!("daemon instance: {id}");
+                    }
                 }
             }
         }
@@ -262,9 +288,27 @@ where
             match command {
                 PolicyCommands::SetImport { peer, decision } => {
                     client.set_import_default(&peer, decision.as_bool()).await?;
+                    eprintln!("{SAVED}");
                 }
                 PolicyCommands::SetExport { peer, decision } => {
                     client.set_export_default(&peer, decision.as_bool()).await?;
+                    eprintln!("{SAVED}");
+                }
+                PolicyCommands::List => {
+                    let policies = client.list_stored_policies().await?;
+                    output::print_stored_policies(&policies);
+                }
+                PolicyCommands::Clear { peer, direction } => {
+                    let ip: IpAddr = peer.parse().map_err(|_| {
+                        pathvector_client::error::ClientError::Rpc(tonic::Status::invalid_argument(
+                            format!("'{peer}' is not a valid IP address"),
+                        ))
+                    })?;
+                    let direction = match direction {
+                        DirectionArg::Import => PolicyDirection::Import,
+                        DirectionArg::Export => PolicyDirection::Export,
+                    };
+                    client.clear_stored_policy(ip, direction).await?;
                 }
             }
         }
@@ -927,6 +971,21 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    // ── policy list / clear ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn policy_list_and_clear() {
+        for args in [
+            &["pv", "policy", "list"][..],
+            &["pv", "policy", "clear", "10.0.0.1", "export"],
+            &["pv", "policy", "clear", "10.0.0.1", "import"],
+        ] {
+            run_cmd(args, MockDaemonClient::new()).await.unwrap();
+        }
+        let bad = ["pv", "policy", "clear", "not-an-address", "import"];
+        assert!(run_cmd(&bad, MockDaemonClient::new()).await.is_err());
     }
 
     // ── policy set-import ─────────────────────────────────────────────────────

@@ -3,7 +3,7 @@
 //! All subcommand argument types live here so that `main.rs` stays focused on
 //! dispatch logic and `output.rs` stays focused on formatting.
 
-use std::ffi::OsStr;
+use std::{ffi::OsStr, path::PathBuf};
 
 use clap::builder::TypedValueParser;
 use clap::error::ErrorKind;
@@ -42,6 +42,32 @@ pub struct Cli {
         value_name = "URL"
     )]
     pub address: String,
+
+    /// CA certificate (PEM) that signed the daemon's certificate.
+    ///
+    /// With `--tls-cert` and `--tls-key`, connects with mutual TLS, for a
+    /// daemon with `[daemon.management.tls]`; `--address` must then be an
+    /// `https://` URL.
+    #[arg(long, global = true, env = "PATHVECTOR_TLS_CA", value_name = "FILE")]
+    pub tls_ca: Option<PathBuf>,
+
+    /// Client certificate (PEM).
+    #[arg(long, global = true, env = "PATHVECTOR_TLS_CERT", value_name = "FILE")]
+    pub tls_cert: Option<PathBuf>,
+
+    /// Private key (PEM) for `--tls-cert`.
+    #[arg(long, global = true, env = "PATHVECTOR_TLS_KEY", value_name = "FILE")]
+    pub tls_key: Option<PathBuf>,
+
+    /// Name to expect in the daemon's certificate, if not the host in
+    /// `--address`.
+    #[arg(
+        long,
+        global = true,
+        env = "PATHVECTOR_TLS_SERVER_NAME",
+        value_name = "NAME"
+    )]
+    pub tls_server_name: Option<String>,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -289,6 +315,7 @@ pub enum PolicyCommands {
     ///
     /// Re-evaluates the peer's Adj-RIB-In against the new policy and propagates
     /// any Loc-RIB changes to all established peers — no session reset required.
+    /// The daemon saves the change: it applies across restarts.
     SetImport {
         /// Peer IPv4 or IPv6 address.
         #[arg(value_name = "ADDRESS")]
@@ -302,6 +329,7 @@ pub enum PolicyCommands {
     /// Re-evaluates the Loc-RIB for this peer against the new policy; the peer
     /// receives UPDATEs for newly accepted prefixes and WITHDRAWs for rejected
     /// ones — no session reset required.
+    /// The daemon saves the change: it applies across restarts.
     SetExport {
         /// Peer IPv4 or IPv6 address.
         #[arg(value_name = "ADDRESS")]
@@ -309,6 +337,26 @@ pub enum PolicyCommands {
         /// New default action.
         decision: Decision,
     },
+
+    /// List the saved policy changes. `set-import` and `set-export` are saved
+    /// by the daemon and override its config file across restarts.
+    List,
+
+    /// Delete a saved policy change and return the peer to its definition.
+    Clear {
+        /// Peer IPv4 or IPv6 address.
+        #[arg(value_name = "ADDRESS")]
+        peer: String,
+        /// Which saved change to delete.
+        direction: DirectionArg,
+    },
+}
+
+/// Which default policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DirectionArg {
+    Import,
+    Export,
 }
 
 /// Policy default action.

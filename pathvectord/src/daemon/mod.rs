@@ -5,9 +5,12 @@
 //! | Layer | Modules |
 //! |---|---|
 //! | Domain rules (no I/O) | `peering`, `ingress`, `blackhole`, `closing`, `gr_rules`, `stale_timer` |
-//! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `origination`, `gr`, `deferral` |
+//! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `policy_store`, `origination`, `gr`, `deferral` |
 //! | Driving adapters | `event_loop` (sessions and timers), `command` (management port), `rpki_feed` |
 //! | Composition root | `bootstrap` |
+//!
+//! The composition root hands every long-lived task to [`crate::supervision`],
+//! which owns the failure policy and the health report.
 //!
 //! The driven ports are the traits `SessionHandle`, `ApplyFibChange` and
 //! `NextHopOracle`. [`DaemonState`] is declared in `state`; each use-case module
@@ -31,7 +34,7 @@ use std::{
     time::Instant,
 };
 
-use pathvector_policy::{Decision, DefaultAction, Policy};
+use pathvector_policy::{Decision, Policy};
 use pathvector_rib::{
     AdjRibIn, AdjRibOut, BestPathChange, LocRib, PeerId, Route, RouteBuilder, oracle::NextHopOracle,
 };
@@ -57,6 +60,7 @@ use crate::outbound::{
     PrefixDecision, PrefixDecisionV6, Withheld, flush_updates, flush_updates_v6, propagate_prefix,
     propagate_prefix_v6, send_eor_ipv4, send_eor_ipv6,
 };
+use crate::persistence::{DynamicPeerStore, report_unsaved_change};
 use crate::{config, grpc, proto};
 
 // Production modules. The layer each belongs to is in the table above.
@@ -80,6 +84,7 @@ mod peer;
 mod peer_stats;
 mod peering;
 mod policy;
+mod policy_store;
 mod rib_snapshot;
 mod route;
 mod rpki_feed;
@@ -90,6 +95,9 @@ mod state;
 // rest are per-issue regression suites.
 #[cfg(test)]
 mod import_reject_tests;
+// Issue #235: failure classes, task supervision and readiness.
+#[cfg(test)]
+mod supervision_tests;
 #[cfg(test)]
 mod tests;
 // Issue #138: announcements dropped before import policy still withdraw the
@@ -143,6 +151,9 @@ mod gr_consecutive_restart_tests;
 // Issue #171: nothing from a session the daemon is ending changes state.
 #[cfg(test)]
 mod closing_session_tests;
+// A stalled peer is reset without waiting for another event.
+#[cfg(test)]
+mod stalled_peer_tests;
 // A session over its prefix limit leaves nothing behind.
 #[cfg(test)]
 mod max_prefix_teardown_tests;
@@ -170,6 +181,10 @@ mod session_retire_tests;
 
 pub(crate) use bootstrap::run;
 pub(crate) use command::DaemonCommand;
+pub(crate) use peering::policy_defaults;
+pub(crate) use policy_store::{
+    PolicyChange, PolicyChangeError, change_policy, list_stored_policies,
+};
 pub(crate) use rib_snapshot::RibSnapshot;
 pub(crate) use state::DaemonState;
 
@@ -189,6 +204,7 @@ use peering::{
     config_peer_type, effective_confederation_member, effective_role, effective_session_as,
     install_otc_export_term, make_adj_ribs_out_pair, peer_blackhole, resolve_export_default,
 };
+use policy_store::forget_removed_peer;
 
 // Used only by the test suites.
 #[cfg(test)]
@@ -206,7 +222,7 @@ use gr::GracefulRestartState;
 #[cfg(test)]
 use import::reapply_without_blackholes;
 #[cfg(test)]
-use pathvector_policy::BgpRoute;
+use pathvector_policy::{BgpRoute, DefaultAction};
 #[cfg(test)]
 use pathvector_rib::oracle::AlwaysReachable;
 #[cfg(test)]

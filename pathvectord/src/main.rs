@@ -5,10 +5,13 @@ mod egress;
 mod fib;
 mod grpc;
 mod lock_timing;
+mod management;
 mod metrics;
 mod outbound;
 mod owner_only_file;
+mod persistence;
 mod proto;
+mod supervision;
 
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -21,10 +24,23 @@ async fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let path = std::env::args().nth(1).unwrap_or_else(|| {
-        eprintln!("usage: pathvectord <config.toml>");
+    let mut args = std::env::args().skip(1);
+    let path = args.next().unwrap_or_else(|| {
+        eprintln!(
+            "usage: pathvectord <config.toml>\n       pathvectord sidecar check|export|restore ..."
+        );
         std::process::exit(1);
     });
+    if path == "sidecar" {
+        match persistence::cli::run(&args.collect::<Vec<_>>()) {
+            Ok(done) => println!("{done}"),
+            Err(why) => {
+                eprintln!("{why}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
         eprintln!("failed to read {path}: {e}");
@@ -41,26 +57,74 @@ async fn main() {
         std::process::exit(1);
     });
 
-    // Derive the sidecar path from the config file's directory.  Peers added
-    // via `add_peer` are persisted there and re-loaded on every startup.
-    let sidecar_path = std::path::PathBuf::from(&path)
+    // Checked before anything with a side effect runs, so a configuration that
+    // would expose the management API stops the daemon here.
+    let config_dir = std::path::PathBuf::from(&path)
         .parent()
         .unwrap_or(std::path::Path::new("."))
-        .join("dynamic_peers.toml");
-    let store = config::DynamicPeerStore::new(sidecar_path.clone());
-    let dynamic_peers = store.load();
-    if !dynamic_peers.is_empty() {
-        tracing::info!(
-            count = dynamic_peers.len(),
-            "loaded dynamic peers from sidecar"
-        );
-        for peer in dynamic_peers {
-            if !cfg.peers.iter().any(|p| p.address == peer.address) {
-                cfg.peers.push(peer);
-            }
-        }
-    }
-    cfg.sidecar_path = Some(sidecar_path);
+        .to_owned();
+    let management = management::ManagementListener::load(
+        &cfg.daemon.management,
+        cfg.daemon.grpc_port,
+        &config_dir,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("invalid [daemon.management] in {path}: {e}");
+        std::process::exit(1);
+    });
 
-    daemon::run(cfg).await;
+    // Dynamic peers and policy changes are saved beside the config file. A
+    // file that exists but cannot be used stops the start: running without it
+    // would silently undo an operator's change, a restriction included.
+    let store = persistence::DynamicPeerStore::beside_config(std::path::Path::new(&path));
+    let saved = store.load().unwrap_or_else(|e| {
+        let sidecar = store.path().display();
+        eprintln!(
+            "failed to load saved state from {sidecar}: {e}\n\
+             Fix the file, replace it with a backup (pathvectord sidecar restore), or move it \
+             aside to start without dynamic peers and stored policy changes."
+        );
+        std::process::exit(1);
+    });
+    if !saved.peers.is_empty() || !saved.policies.is_empty() {
+        tracing::info!(
+            dynamic_peers = saved.peers.len(),
+            stored_policies = saved.policies.len(),
+            "loaded saved state from sidecar"
+        );
+    }
+    log_restore(&persistence::restore(&mut cfg, saved));
+    cfg.sidecar_path = Some(store.path().to_path_buf());
+
+    // Returns only if startup fails or something required is lost.
+    let failure = daemon::run(cfg, management).await;
+    tracing::error!(%failure, "pathvectord exiting");
+    std::process::exit(1);
+}
+
+/// Says where the sidecar and the config file disagree.
+fn log_restore(report: &persistence::RestoreReport) {
+    for peer in &report.shadowed {
+        tracing::warn!(
+            %peer,
+            "the sidecar's entry for this peer has no effect: the config file names the \
+             peer too and its settings are used"
+        );
+    }
+    for (peer, direction, in_force) in &report.redefined {
+        tracing::warn!(
+            %peer,
+            %direction,
+            "the config file's value changed since a policy change was stored; where \
+             the two disagree reject wins. In force: {in_force}"
+        );
+    }
+    for (peer, direction) in &report.orphaned {
+        tracing::warn!(
+            %peer,
+            %direction,
+            "a stored policy change is for a peer that nothing defines; it is kept and \
+             applies if the peer is defined again (ClearStoredPolicy removes it)"
+        );
+    }
 }

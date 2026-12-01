@@ -45,6 +45,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Mutual TLS
+
+A daemon listening beyond loopback normally requires a client certificate (see
+[Securing the management API](../pathvectord/README.md#securing-the-management-api)):
+
+```rust,no_run
+use pathvector_client::{ClientTls, PathvectorClient};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let runtime = tokio::runtime::Runtime::new()?;
+# let _guard = runtime.enter();
+let tls = ClientTls::from_files("ca.pem", "operator.pem", "operator.key")?;
+let client = PathvectorClient::connect_tls("https://192.0.2.10:50051", &tls)?;
+# Ok(())
+# }
+```
+
+`ClientTls::from_pem` takes PEM already in memory, and `with_server_name`
+overrides the name expected in the daemon's certificate. The channel is lazy:
+a certificate either side rejects shows up as an error from the first RPC, and
+a call the daemon does not allow returns `PERMISSION_DENIED`.
+
+The `test-util` feature adds `test_pki`, which generates throwaway
+certificates for tests.
+
 ---
 
 ## `DaemonClient` trait
@@ -80,6 +105,9 @@ async fn list_peers(client: &mut impl DaemonClient) -> Result<Vec<PeerState>, Cl
 | `withdraw_originated_route(prefix)` | Withdraw a previously originated route |
 | `withdraw_originated_routes(vec)` | Batch withdrawal |
 | `list_originated_routes()` | All currently originated routes |
+| `originated_routes()` | The same, plus `daemon_instance_id`; reads every page |
+| `list_stored_policies()` | Saved policy changes and what is in force |
+| `clear_stored_policy(peer, direction)` | Delete a saved change |
 | `watch_routes(peer)` | Stream live RIB changes (snapshot + deltas) |
 | `watch_peers()` | Stream live peer state changes |
 | `add_peer(params)` | Add a peer at runtime without restarting the daemon |
@@ -145,6 +173,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+**Originated routes do not survive a daemon restart**, and a call that times out may or may not
+have taken effect. Keep them right with a loop that compares `originated_routes()` with what you
+want, as in
+[reconciling originated routes](../pathvectord/PERSISTENCE.md#reconciling-originated-routes).
+`daemon_instance_id` is different after every restart.
+
+Policy changes (`set_import_default`, `set_export_default`) are saved by the daemon before they
+succeed.
 
 ---
 
@@ -304,8 +341,9 @@ All methods return `Result<_, ClientError>`.
 | `ClientError::Rpc(tonic::Status)` | The daemon returned a gRPC error (NOT_FOUND, INVALID_ARGUMENT, etc.) |
 | `ClientError::Convert(ConvertError)` | A proto response could not be decoded into the Rust type |
 
-`ConnectError` is returned only by `PathvectorClient::connect` and indicates an invalid
-endpoint URI — not a connection failure (the gRPC channel is lazy).
+`ConnectError` is returned only by `PathvectorClient::connect` and `connect_tls`:
+an invalid endpoint URI, or certificates that cannot be read or used — not a
+connection failure (the gRPC channel is lazy).
 
 ---
 

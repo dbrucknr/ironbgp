@@ -251,8 +251,12 @@ impl Daemon {
                 bgp_id: LOCAL_ID,
                 hold_time: 90,
                 grpc_port: 0,
+                management: config::ManagementConfig::default(),
                 bgp_port: 0,
                 metrics_port: None,
+                fib_required: false,
+                health_port: None,
+                health_address: std::net::Ipv4Addr::LOCALHOST.into(),
                 local_ipv6: None,
                 cluster_id: None,
                 confederation_id: None,
@@ -266,6 +270,7 @@ impl Daemon {
             },
             peers: vec![peer_cfg.clone()],
             sidecar_path: None,
+            restored: Default::default(),
         };
         let spawn = move |mut session: SessionConfig| -> SpawnedSessionHandle {
             session.connect_retry_time = connect_retry;

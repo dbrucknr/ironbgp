@@ -4,8 +4,8 @@
 //! side-effects beyond printing) so they are easy to unit-test.
 
 use pathvector_client::types::{
-    AsSegment, AsSegmentType, PeerEvent, PeerEventType, PeerState, Route, RouteEvent,
-    RouteEventType, SessionState,
+    AsSegment, AsSegmentType, PeerEvent, PeerEventType, PeerState, PolicyDirection, Route,
+    RouteEvent, RouteEventType, SessionState, StoredPolicy,
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -140,6 +140,38 @@ pub fn print_peer_detail(peer: &PeerState) {
 /// 192.168.1.0/24     10.0.0.1    10.0.0.1    65001           IGP     —
 /// 10.0.0.0/8         10.0.0.2    10.0.0.2    65003 65100     EGP     100
 /// ```
+/// Prints the saved policy changes, with what is in force where it is known.
+pub fn print_stored_policies(policies: &[StoredPolicy]) {
+    if policies.is_empty() {
+        println!("No saved policy changes.");
+        return;
+    }
+    println!(
+        "{:<24} {:<9} {:<7} {:<7} {:<7}  NOTE",
+        "PEER", "DIRECTION", "SAVED", "IPV4", "IPV6"
+    );
+    let action = |accept: bool| if accept { "accept" } else { "reject" };
+    let in_force = |value: Option<bool>| value.map_or("\u{2014}", action);
+    for p in policies {
+        let direction = match p.direction {
+            PolicyDirection::Import => "import",
+            PolicyDirection::Export => "export",
+        };
+        println!(
+            "{:<24} {direction:<9} {:<7} {:<7} {:<7}  {}",
+            p.peer.to_string(),
+            action(p.accept),
+            in_force(p.in_force_ipv4),
+            in_force(p.in_force_ipv6),
+            if p.definition_changed {
+                "config changed since; reject wins"
+            } else {
+                ""
+            }
+        );
+    }
+}
+
 pub fn print_route_table(routes: &[Route]) {
     if routes.is_empty() {
         println!("No routes.");

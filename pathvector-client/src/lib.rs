@@ -14,19 +14,39 @@
 //!     Ok(())
 //! }
 //! ```
+//!
+//! # Mutual TLS
+//!
+//! A daemon with `[daemon.management.tls]` needs a client certificate:
+//!
+//! ```rust,no_run
+//! use pathvector_client::{ClientTls, PathvectorClient};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let _runtime = tokio::runtime::Runtime::new()?;
+//! # let _guard = _runtime.enter();
+//! let tls = ClientTls::from_files("ca.pem", "client.pem", "client.key")?;
+//! let client = PathvectorClient::connect_tls("https://192.0.2.10:50051", &tls)?;
+//! # Ok(())
+//! # }
+//! ```
 
 mod client_trait;
 mod convert;
 pub mod error;
 mod proto;
+#[cfg(feature = "test-util")]
+pub mod test_pki;
+mod tls;
 pub mod types;
 
 pub use client_trait::DaemonClient;
+pub use tls::ClientTls;
 
 use std::pin::Pin;
 
 use futures::Stream;
-use tonic::transport::Channel;
+use tonic::transport::{Channel, Endpoint};
 
 use error::{ClientError, ConnectError};
 use proto::{
@@ -43,9 +63,28 @@ use types::OriginateRouteParams;
 /// stream in a variable binding, struct field, or `dyn` context.
 pub type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, ClientError>> + Send>>;
 
+/// The largest origination response accepted. A single originated route lists
+/// as a little more than the request that made it, which the daemon takes up to
+/// 4 MiB, so gRPC's default of 4 MiB is not enough.
+const ORIGINATION_DECODE_LIMIT: usize = 8 << 20;
+
+fn endpoint(addr: String) -> Result<Endpoint, ConnectError> {
+    Channel::from_shared(addr).map_err(|e| ConnectError::InvalidEndpoint(e.to_string()))
+}
+
+/// `tonic`'s transport error says only "transport error"; the reason is in its
+/// sources.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    std::iter::successors(Some(error), |e| e.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
 /// A connected client to a running `pathvectord` daemon.
 ///
-/// Construct one via [`PathvectorClient::connect`], then call methods from the
+/// Construct one via [`PathvectorClient::connect`] or
+/// [`PathvectorClient::connect_tls`], then call methods from the
 /// [`DaemonClient`] trait to query and control the daemon.  The client is cheap
 /// to clone — it shares the underlying gRPC channel.
 #[derive(Clone)]
@@ -58,7 +97,7 @@ pub struct PathvectorClient {
 }
 
 impl PathvectorClient {
-    /// Connect to a `pathvectord` daemon.
+    /// Connect to a `pathvectord` daemon in plaintext.
     ///
     /// `addr` should be a URI such as `"http://127.0.0.1:50051"`.  The
     /// underlying TCP connection is lazy — it is not established until the
@@ -69,18 +108,47 @@ impl PathvectorClient {
     /// Returns [`ConnectError::InvalidEndpoint`] if the endpoint URI cannot be
     /// parsed.
     pub fn connect(addr: impl Into<String>) -> Result<Self, ConnectError> {
-        let addr = addr.into();
-        let channel = Channel::from_shared(addr)
-            .map_err(|e| ConnectError::InvalidEndpoint(e.to_string()))?
-            .connect_lazy();
+        Ok(Self::over(endpoint(addr.into())?.connect_lazy()))
+    }
 
-        Ok(Self {
+    /// Connect to a `pathvectord` daemon with mutual TLS.
+    ///
+    /// `addr` must be an `https://` URI.  The daemon's certificate must name
+    /// its host, unless [`ClientTls::with_server_name`] says otherwise.  As
+    /// with [`connect`](Self::connect), nothing is sent until the first RPC,
+    /// so a certificate either side rejects shows up there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectError::InvalidEndpoint`] if the URI cannot be parsed
+    /// or is not `https`, and [`ConnectError::Tls`] if the certificates or key
+    /// cannot be used.
+    pub fn connect_tls(addr: impl Into<String>, tls: &ClientTls) -> Result<Self, ConnectError> {
+        let endpoint = endpoint(addr.into())?;
+        // With any other scheme the channel would ignore the TLS configuration
+        // and send plaintext.
+        if endpoint.uri().scheme_str() != Some("https") {
+            return Err(ConnectError::InvalidEndpoint(format!(
+                "{} is not an https:// URI",
+                endpoint.uri()
+            )));
+        }
+        let channel = endpoint
+            .tls_config(tls.config())
+            .map_err(|e| ConnectError::Tls(error_chain(&e)))?
+            .connect_lazy();
+        Ok(Self::over(channel))
+    }
+
+    fn over(channel: Channel) -> Self {
+        Self {
             peers: PeerServiceClient::new(channel.clone()),
             rib: RibServiceClient::new(channel.clone()),
             policy: PolicyServiceClient::new(channel.clone()),
-            origination: OriginationServiceClient::new(channel.clone()),
+            origination: OriginationServiceClient::new(channel.clone())
+                .max_decoding_message_size(ORIGINATION_DECODE_LIMIT),
             rpki: RpkiServiceClient::new(channel),
-        })
+        }
     }
 
     /// Inject a single locally originated route into the daemon's Loc-RIB.
@@ -173,14 +241,70 @@ impl PathvectorClient {
     /// Returns [`ClientError::Rpc`] on gRPC failure, or [`ClientError::Convert`]
     /// if the server returns malformed data.
     pub async fn list_originated_routes(&mut self) -> Result<Vec<types::Route>, ClientError> {
-        let resp = self
-            .origination
-            .list_originated_routes(proto::ListOriginatedRoutesRequest {})
-            .await?
-            .into_inner();
-        resp.routes
-            .into_iter()
-            .map(|r| types::Route::try_from(r).map_err(ClientError::from))
-            .collect()
+        Ok(self.originated_routes().await?.routes)
+    }
+
+    /// Return the originated routes together with the daemon process that holds
+    /// them, so that a caller can tell that the daemon restarted.
+    ///
+    /// The routes are read a page at a time, so any table size fits in the
+    /// gRPC message limit, and all pages come from one daemon process. Changes
+    /// made while the pages are read may or may not be included.
+    ///
+    /// # Errors
+    ///
+    /// As [`list_originated_routes`](Self::list_originated_routes), and
+    /// [`ClientError::Rpc`] with `ABORTED` if the daemon restarted during
+    /// every attempt.
+    pub async fn originated_routes(&mut self) -> Result<types::OriginatedRoutes, ClientError> {
+        const ATTEMPTS: u32 = 3;
+        for _ in 0..ATTEMPTS {
+            if let Some(all) = self.read_originated_pages().await? {
+                return Ok(all);
+            }
+        }
+        Err(ClientError::Rpc(tonic::Status::aborted(
+            "the daemon restarted during every attempt to list its originated routes",
+        )))
+    }
+
+    /// Every page, or `None` if they did not all come from one process.
+    async fn read_originated_pages(
+        &mut self,
+    ) -> Result<Option<types::OriginatedRoutes>, ClientError> {
+        /// Routes per request at most; the daemon also ends a page by size.
+        const PAGE_SIZE: u32 = 2000;
+        let mut routes = Vec::new();
+        let mut page_token = String::new();
+        let mut instance: Option<String> = None;
+        loop {
+            let page = self
+                .origination
+                .list_originated_routes(proto::ListOriginatedRoutesRequest {
+                    page_size: PAGE_SIZE,
+                    page_token,
+                })
+                .await?
+                .into_inner();
+            if instance
+                .as_ref()
+                .is_some_and(|i| *i != page.daemon_instance_id)
+            {
+                return Ok(None);
+            }
+            instance = Some(page.daemon_instance_id);
+            for route in page.routes {
+                routes.push(types::Route::try_from(route)?);
+            }
+            if page.next_page_token.is_empty() {
+                return Ok(Some(types::OriginatedRoutes {
+                    daemon_instance_id: instance
+                        .filter(|i| !i.is_empty())
+                        .map(types::DaemonInstanceId),
+                    routes,
+                }));
+            }
+            page_token = page.next_page_token;
+        }
     }
 }

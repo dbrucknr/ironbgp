@@ -142,8 +142,12 @@ fn daemon_config(peers: Vec<config::PeerConfig>) -> config::Config {
             bgp_id: Ipv4Addr::new(10, 0, 0, 1),
             hold_time: 90,
             grpc_port: 0,
+            management: config::ManagementConfig::default(),
             bgp_port: 0,
             metrics_port: None,
+            fib_required: false,
+            health_port: None,
+            health_address: std::net::Ipv4Addr::LOCALHOST.into(),
             local_ipv6: None,
             cluster_id: None,
             confederation_id: None,
@@ -157,6 +161,7 @@ fn daemon_config(peers: Vec<config::PeerConfig>) -> config::Config {
         },
         peers,
         sidecar_path: None,
+        restored: Default::default(),
     }
 }
 

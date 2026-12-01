@@ -5,7 +5,7 @@
 //! policy changes, origination, Graceful Restart, FIB notifications).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
     time::Instant,
@@ -18,7 +18,9 @@ use pathvector_rib::{
 };
 use pathvector_session::message::{Capability, UpdateMessage};
 use pathvector_types::{Asn, PeerType, Role};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
+
+use crate::persistence::{DaemonInstanceId, DynamicPeerStore, PeerPersistence, PolicyLedger};
 
 use super::{
     RibSnapshot,
@@ -29,7 +31,7 @@ use super::{
     gr_local::EstablishedPeers,
     peering::{
         base_export_policy, config_peer_type, effective_role, import_policy_pair,
-        install_rov_import_term, make_adj_ribs_out_pair, peer_blackhole,
+        install_rov_import_term, make_adj_ribs_out_pair, peer_blackhole, policy_defaults,
     },
     route::MraiTracker,
 };
@@ -116,6 +118,9 @@ pub(crate) struct DaemonState {
     /// `AddPeer` for its address is ignored. When `Retired` arrives, the event
     /// loop calls [`DaemonState::remove_peer`] to erase all per-peer state.
     pub(crate) pending_removal: HashSet<IpAddr>,
+    /// Configured peers whose session task has died, for health reporting.
+    /// A watch channel so that reading it needs no lock on this struct.
+    pub(crate) dead_sessions: watch::Sender<BTreeSet<IpAddr>>,
     /// Peers in `pending_removal` that `Terminated` has already torn down, so
     /// that `Retired` does not do it again.
     pub(super) removal_torn_down: HashSet<IpAddr>,
@@ -181,6 +186,14 @@ pub(crate) struct DaemonState {
     ///
     /// `WatchPeers` gRPC handlers subscribe at call time.
     pub(crate) peer_tx: broadcast::Sender<proto::PeerEvent>,
+    /// Which peer changes are saved across a restart.
+    pub(crate) peer_persistence: PeerPersistence,
+    /// Where they are saved, with policy changes; `None` saves nothing.
+    pub(crate) sidecar: Option<DynamicPeerStore>,
+    /// Peers' definitions and the stored policy changes.
+    pub(crate) policy_ledger: PolicyLedger,
+    /// This process, for clients that must notice a restart.
+    pub(crate) instance_id: DaemonInstanceId,
     /// FIB manager: installs / removes kernel routes on best-path changes.
     ///
     /// `None` when no kernel FIB integration is configured (e.g. tests).
@@ -368,8 +381,8 @@ impl DaemonState {
         let rib = Arc::new(RibSnapshot {
             loc_rib: LocRib::new(),
             loc_rib_v6: LocRib::new(),
-            originated_routes: HashSet::new(),
-            originated_routes_v6: HashSet::new(),
+            originated_routes: BTreeSet::new(),
+            originated_routes_v6: BTreeSet::new(),
             local_as,
             local_bgp_id,
             local_ipv6,
@@ -394,6 +407,11 @@ impl DaemonState {
             negotiated_roles: HashMap::new(),
         });
 
+        let mut policy_ledger = PolicyLedger::default();
+        for p in peers {
+            policy_ledger.define_from_file(p.address, policy_defaults(p, local_as));
+        }
+
         Self {
             rib,
             import_policies,
@@ -417,6 +435,7 @@ impl DaemonState {
             pending_decisions: HashMap::new(),
             pending_decisions_v6: HashMap::new(),
             pending_removal: HashSet::new(),
+            dead_sessions: watch::Sender::default(),
             removal_torn_down: HashSet::new(),
             stale_route_times,
             gr: GracefulRestartState::new(),
@@ -430,6 +449,10 @@ impl DaemonState {
             max_prefix_latched: HashSet::new(),
             route_tx,
             peer_tx,
+            peer_persistence: PeerPersistence::default(),
+            sidecar: None,
+            policy_ledger,
+            instance_id: DaemonInstanceId::generate(),
             fib_manager: None,
             rpki: None,
             rov_reject: None,
