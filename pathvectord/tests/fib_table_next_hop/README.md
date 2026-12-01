@@ -21,7 +21,8 @@ fib_table = 100   # empty table; the next hop is on a connected subnet
 
 ```text
 pathvector route originate 100.64.1.0/24 --next-hop 10.1.0.2   # succeeds
-# no peer is sent the route; `route list-originated` does not show it
+# no peer is sent the route. `route list-originated` still shows it: since #295 it
+# returns every originated route, whether or not it is the best one
 ```
 
 ## Running it
@@ -93,8 +94,8 @@ daemon. A failure exits 2.
 - The sources' routes all reached the daemon, so "not advertised" is not "not sent".
 - In `default`, the daemon is killed, static routes and another speaker's route are added
   at its metric, and it is started again: those survive, its own routes are removed and
-  reinstalled, the blocked prefixes stay advertised, and they install once the static
-  routes are removed.
+  reinstalled, the blocked prefixes stay advertised (as the daemon does now; whether it
+  should is open, [#317](https://github.com/dbrucknr/pathvector/issues/317)), and they install once the static routes are removed.
 - Then a read-only filesystem is mounted over the journal's directory: `/readyz` is 503
   naming it, the kernel table does not change although the resolving routes move, and after
   unmounting, what waited is applied. Finally an unusable journal stops startup.
@@ -124,11 +125,11 @@ Open gaps, none of them decided here:
    (`grpc.rs::parse_originate_request_v6`), so it is never checked: even `none` is
    advertised to the eBGP peer, and the iBGP peer is sent `::`, which BIRD rejects
    ("Invalid NEXT_HOP attribute - zero address"). The script reports this as a known
-   defect.
+   defect ([#280](https://github.com/dbrucknr/pathvector/issues/280)).
 
 Fixed since the fixture was added: routes with a next hop behind a gateway were
 advertised but not installed (issue #299). IPv4 originated routes are installed only
-after a routing change makes them best, not when originated.
+after a routing change makes them best, not when originated ([#280](https://github.com/dbrucknr/pathvector/issues/280)).
 
-Not covered: `ip rule` chains, VRF devices, ECMP, nexthop objects, and kernels other
-than the one recorded in `baseline.tsv`.
+Not covered: `ip rule` chains, VRF devices, ECMP ([#247](https://github.com/dbrucknr/pathvector/issues/247)), nexthop objects
+([#186](https://github.com/dbrucknr/pathvector/issues/186)), and kernels other than the one recorded in `baseline.tsv`.

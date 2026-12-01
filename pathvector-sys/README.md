@@ -241,7 +241,7 @@ table, the oracle does not follow them.
 `FibWriter`'s own RFC 7999 blackholes carry `RTPROT_BGP` and stay untracked, like every
 BGP route (see "BGP route exclusion" in the `fib` module docs).
 
-Known limits:
+Known limits ([#186](https://github.com/dbrucknr/pathvector/issues/186) tracks the reachability modelling ones):
 
 - **Mixed-protocol IPv6 ECMP sets learned from a dump (or a multipath `NLM_F_APPEND`)**
   are the one case the inference gets wrong, in either direction, because netlink reports
@@ -310,8 +310,9 @@ interface. BGP routes are never used to resolve.
 
 **Limits.** A route through a nexthop object (`RTA_NH_ID`, which some routing daemons use)
 is not resolved: a `NEXT_HOP` behind it is not installed, and the kernel's refusal is
-logged. Only one leg of a multipath route is used. A link-local `NEXT_HOP` is installed
-only if the kernel can tell the interface, which it cannot without one being named.
+logged ([#186](https://github.com/dbrucknr/pathvector/issues/186)). Only one leg of a multipath route is used ([#247](https://github.com/dbrucknr/pathvector/issues/247)). A link-local
+`NEXT_HOP` is installed only if the kernel can tell the interface, which it cannot without
+one being named ([#62](https://github.com/dbrucknr/pathvector/issues/62)).
 
 ### Routes the writer did not add
 

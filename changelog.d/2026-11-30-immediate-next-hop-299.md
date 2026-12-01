@@ -15,11 +15,14 @@ Behaviour changes on Linux:
 - An IPv4 originated route with a next hop behind a gateway is now installed when a
   routing change makes it best.
 - A route that cannot be installed leaves no BGP route for its prefix. It stays
-  advertised, is counted in the new `pathvectord_bgp_fib_routes_uninstalled` gauge, and
-  is retried when the resolving table changes.
+  advertised ([#317](https://github.com/dbrucknr/pathvector/issues/317), open), is counted in the new
+  `pathvectord_bgp_fib_routes_uninstalled` gauge, and is retried when the resolving table
+  changes.
 
-Not covered: next hops behind routes that use nexthop objects, and link-local next hops
-(no interface is known for them).
+Not covered: next hops behind routes that use nexthop objects ([#186](https://github.com/dbrucknr/pathvector/issues/186)), link-local next
+hops (no interface is known for them, [#62](https://github.com/dbrucknr/pathvector/issues/62)), more than one leg of a multipath route
+([#247](https://github.com/dbrucknr/pathvector/issues/247)), a next hop that is another of the host's own addresses ([#318](https://github.com/dbrucknr/pathvector/issues/318)), and
+what an originated route's next hop means ([#280](https://github.com/dbrucknr/pathvector/issues/280)).
 
 ### The daemon no longer touches routes it did not add
 
@@ -29,7 +32,7 @@ and block installation of their prefixes. Remove them before starting this versi
 
 It used to replace a static, IGP or other speaker's route with the same prefix, table and
 metric, delete it on withdrawal, and remove every `proto bgp` route at startup. It now does
-none of these. A blocked route is not installed, stays advertised, is counted in
+none of these. A blocked route is not installed, stays advertised ([#317](https://github.com/dbrucknr/pathvector/issues/317)), is counted in
 `pathvectord_bgp_fib_routes_blocked` and installs once the other route has gone. What is the
 daemon's own is recorded in `[daemon] fib_journal` (default `<config file>.fib-journal`),
 which should be writable (issue #61). A route of its own that it cannot delete stays on

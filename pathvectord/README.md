@@ -141,7 +141,7 @@ A BGP route that another route stands in the way of:
 - is **not installed**, and is logged;
 - stays selected and **advertised**, since the destination is still forwarded, by the other
   route. If that route discards traffic (`blackhole`, `unreachable`), peers are drawing
-  traffic that is dropped;
+  traffic that is dropped. Whether it should stay advertised is open ([#317](https://github.com/dbrucknr/pathvector/issues/317));
 - counts in `pathvectord_bgp_fib_routes_blocked` (and `..._uninstalled`);
 - is installed once the other route has gone, within 30 seconds, without a restart.
 
@@ -375,7 +375,7 @@ INFO pathvectord: Prometheus metrics listening on http://0.0.0.0:9179/metrics
 | `pathvectord_bgp_updates_sent_total` | Counter | `peer` | BGP UPDATE messages sent to this peer |
 | `pathvectord_bgp_originated_routes` | Gauge | `afi` | Routes this daemon self-originates (bypasses import policy; `afi=ipv4` or `afi=ipv6`) |
 | `pathvectord_bgp_fib_routes_installed` | Gauge | `afi` | Routes currently installed in the kernel FIB, per successful install/withdraw outcome |
-| `pathvectord_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or the install was refused. They are still advertised; each is logged and retried when the resolving table changes |
+| `pathvectord_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or the install was refused. They are still advertised ([#317](https://github.com/dbrucknr/pathvector/issues/317), open); each is logged and retried when the resolving table changes |
 | `pathvectord_bgp_fib_journal_failing` | Gauge | | 1 while no kernel route is changed because the change cannot be recorded |
 | `pathvectord_bgp_fib_routes_blocked` | Gauge | `afi` | Of the uninstalled, routes another source's route stands in the way of. Retried until it has gone |
 | `pathvectord_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |
