@@ -535,6 +535,13 @@ impl DaemonState {
     /// Loc-RIB state: `Announced` when a best route exists, `Withdrawn` when
     /// the prefix has been removed.
     pub(super) fn emit_route_events(&self, affected: &[Nlri<Ipv4Addr>]) {
+        // Building an event converts the route to its proto form; with no
+        // `watch_routes` subscriber every one would be discarded. Subscribing
+        // takes the state lock, which the caller holds, so none can appear
+        // between this check and the sends below.
+        if self.route_tx.receiver_count() == 0 {
+            return;
+        }
         for &nlri in affected {
             let event = match self.rib.loc_rib.best(&nlri) {
                 Some(route) => {
@@ -561,6 +568,13 @@ impl DaemonState {
 
     /// IPv6 counterpart of [`emit_route_events`](Self::emit_route_events).
     pub(super) fn emit_route_events_v6(&self, affected: &[Nlri<Ipv6Addr>]) {
+        // Building an event converts the route to its proto form; with no
+        // `watch_routes` subscriber every one would be discarded. Subscribing
+        // takes the state lock, which the caller holds, so none can appear
+        // between this check and the sends below.
+        if self.route_tx.receiver_count() == 0 {
+            return;
+        }
         for &nlri in affected {
             let event = match self.rib.loc_rib_v6.best(&nlri) {
                 Some(route) => {
