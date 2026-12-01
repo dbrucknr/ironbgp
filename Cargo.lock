@@ -2544,7 +2544,6 @@ dependencies = [
  "pathvector-types",
  "proptest",
  "routemap",
- "smallvec",
  "tikv-jemallocator",
 ]
 
