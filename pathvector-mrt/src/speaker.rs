@@ -121,6 +121,26 @@ impl BgpSpeaker {
         entries: &[RibEntry],
     ) -> Result<AnnounceResult, Box<dyn std::error::Error>> {
         let batch = build_update_messages(entries);
+        let updates_sent = self.send_batch(&batch).await?;
+        Ok(AnnounceResult {
+            prefixes_sent: batch.prefixes,
+            updates_sent,
+            unique_attr_sets: batch.unique_attr_sets,
+        })
+    }
+
+    /// Writes an already built [`UpdateBatch`] (see [`build_update_messages`]),
+    /// with a KEEPALIVE every `KEEPALIVE_EVERY_N_UPDATES` messages, and
+    /// returns how many UPDATEs were written. Building first lets a caller
+    /// time the sending alone.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a write to the peer fails.
+    pub async fn send_batch(
+        &mut self,
+        batch: &UpdateBatch,
+    ) -> Result<u64, Box<dyn std::error::Error>> {
         let mut updates_sent: u64 = 0;
         for msg in &batch.messages {
             self.write_bytes(msg).await?;
@@ -129,11 +149,7 @@ impl BgpSpeaker {
                 self.send_keepalive().await?;
             }
         }
-        Ok(AnnounceResult {
-            prefixes_sent: batch.prefixes,
-            updates_sent,
-            unique_attr_sets: batch.unique_attr_sets,
-        })
+        Ok(updates_sent)
     }
 
     /// Send the IPv4 unicast End-of-RIB marker (RFC 4724 §2).

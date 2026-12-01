@@ -50,7 +50,8 @@ pub enum ExpectedDrop {
     /// A well-known mandatory attribute (ORIGIN, `AS_PATH`, `NEXT_HOP`) is
     /// absent. RFC 7606 §3(d): "treat-as-withdraw" MUST be used.
     MissingMandatory,
-    /// An `AS_PATH` that cannot be parsed. RFC 7606 §7.2: an unrecognized
+    /// An ORIGIN whose length is not 1 or whose value is undefined (RFC 7606
+    /// §7.1), or an `AS_PATH` that cannot be parsed. RFC 7606 §7.2: an unrecognized
     /// segment type, a segment overrun, a single trailing octet, or a zero
     /// Path Segment Length makes it malformed, and the UPDATE "SHALL be
     /// handled using the approach of treat-as-withdraw". A `NEXT_HOP` whose
@@ -91,7 +92,7 @@ impl ExpectedDrop {
         match self {
             Self::MissingMandatory => "missing mandatory attribute (RFC 7606 §3(d))",
             Self::MalformedAttribute => {
-                "malformed AS_PATH / NEXT_HOP / COMMUNITIES (RFC 7606 §7.2, §7.3, §7.8)"
+                "malformed ORIGIN / AS_PATH / NEXT_HOP / COMMUNITIES (RFC 7606 §7.1–§7.3, §7.8)"
             }
             Self::ConfedSegment => "AS_CONFED_* segment from eBGP (RFC 5065 §5)",
             Self::AsZero => "AS 0 in AS_PATH (RFC 7607 §2)",
@@ -112,11 +113,17 @@ pub fn classify(entry: &RibEntry, receiver_as: u32) -> Option<ExpectedDrop> {
     };
 
     let find = |code: u8| attrs.iter().find(|(t, _)| *t == code).map(|(_, v)| *v);
-    let (Some(_), Some(as_path), Some(next_hop)) =
+    let (Some(origin), Some(as_path), Some(next_hop)) =
         (find(ATTR_ORIGIN), find(ATTR_AS_PATH), find(ATTR_NEXT_HOP))
     else {
         return Some(ExpectedDrop::MissingMandatory);
     };
+    // RFC 7606 §7.1: malformed "if its length is not 1 or if it has an
+    // undefined value" (RFC 4271 §4.3 defines IGP 0, EGP 1, INCOMPLETE 2).
+    // `find` sees the first instance only (RFC 7606 §3(g)).
+    if !matches!(origin, [0..=2]) {
+        return Some(ExpectedDrop::MalformedAttribute);
+    }
 
     let Some(segments) = parse_as_path(as_path) else {
         return Some(ExpectedDrop::MalformedAttribute);
@@ -406,6 +413,60 @@ mod tests {
                 "{c:?}"
             );
         }
+    }
+
+    fn entry_with_origin(origins: &[&[u8]]) -> RibEntry {
+        let mut attrs = Vec::new();
+        for o in origins {
+            attrs.extend(attr(ATTR_ORIGIN, o));
+        }
+        attrs.extend(attr(ATTR_AS_PATH, &segment(SEG_AS_SEQUENCE, &[64500])));
+        attrs.extend(attr(ATTR_NEXT_HOP, &[192, 0, 2, 1]));
+        RibEntry {
+            prefix: Ipv4Addr::new(203, 0, 113, 0),
+            prefix_len: 24,
+            attrs,
+        }
+    }
+
+    /// RFC 7606 §7.1: ORIGIN "is considered malformed if its length is not 1
+    /// or if it has an undefined value", and the UPDATE is treat-as-withdraw.
+    #[test]
+    fn malformed_origin_is_dropped() {
+        for (name, origin) in [
+            ("value 3", &[3u8][..]),
+            ("value 255", &[255]),
+            ("length 0", &[]),
+            ("length 2", &[0, 0]),
+        ] {
+            assert_eq!(
+                classify(&entry_with_origin(&[origin]), RECEIVER_AS),
+                Some(ExpectedDrop::MalformedAttribute),
+                "{name}"
+            );
+        }
+        for value in 0..=2u8 {
+            assert_eq!(
+                classify(&entry_with_origin(&[&[value]]), RECEIVER_AS),
+                None,
+                "{value}"
+            );
+        }
+    }
+
+    /// RFC 7606 §3(g): of repeated attributes, "all the occurrences of the
+    /// attribute other than the first one SHALL be discarded" — so the
+    /// first ORIGIN alone decides.
+    #[test]
+    fn first_of_repeated_origins_decides() {
+        assert_eq!(
+            classify(&entry_with_origin(&[&[0], &[3]]), RECEIVER_AS),
+            None
+        );
+        assert_eq!(
+            classify(&entry_with_origin(&[&[3], &[0]]), RECEIVER_AS),
+            Some(ExpectedDrop::MalformedAttribute)
+        );
     }
 
     #[test]

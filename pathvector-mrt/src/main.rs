@@ -18,17 +18,20 @@
 //! ## What it measures
 //!
 //! - **Send**: time to write every UPDATE and the End-of-RIB marker to the
-//!   socket. TCP backpressure ties it to the daemon's read rate, but not to
-//!   its processing.
-//! - **Processed**: from the first UPDATE written until the daemon reports
-//!   the End-of-RIB marker received (`GetPeer.eor_ipv4_received`). RFC 4724
-//!   §2 recommends sending the marker after the initial update even without
-//!   Graceful Restart. One peer's UPDATEs are applied in order and `GetPeer`
-//!   reads under the daemon's state lock, so once the marker shows, every
-//!   route before it has been applied. Resolution is `--poll-ms`.
-//! - Adj-RIB-In and Loc-RIB counts from the same `GetPeer`, compared with
-//!   the routes a conforming receiver must keep out of its Loc-RIB
-//!   ([`pathvector_mrt::expect`]).
+//!   socket, the UPDATEs having been built beforehand. TCP backpressure ties
+//!   it to the daemon's read rate, but not to its processing.
+//! - **Processed**: from the first UPDATE written until a `GetPeer` poll
+//!   (every `--poll-ms`) sees the End-of-RIB marker processed
+//!   (`eor_ipv4_received`). RFC 4724 §2 recommends sending the marker after
+//!   the initial update even without Graceful Restart. One peer's UPDATEs are
+//!   applied in order and `GetPeer` reads under the daemon's state lock, so
+//!   once the marker shows, every route before it has been applied. The poll
+//!   interval is not a bound on how late that is seen: the RPC and scheduling
+//!   add to it.
+//! - Which sent prefixes are not in the Loc-RIB afterwards, compared prefix
+//!   by prefix with the routes a conforming receiver must keep out
+//!   ([`pathvector_mrt::expect`]). Any difference is reported and the
+//!   process exits non-zero, so `just mrt` fails.
 //! - With `--daemon-pid` (Linux): the daemon's resident memory before and
 //!   after, and its peak.
 //!
@@ -36,7 +39,7 @@
 //! counted and reported as skipped.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
@@ -44,13 +47,18 @@ use std::{
 };
 
 use clap::Parser;
-use pathvector_client::{DaemonClient, PathvectorClient, types::SessionState};
+use futures::StreamExt as _;
+use pathvector_client::{
+    DaemonClient, PathvectorClient,
+    types::{RouteEventType, SessionState},
+};
 use tokio::time::sleep;
 
 use pathvector_mrt::{
     expect::{ExpectedDrop, classify},
+    mrt::RibEntry,
     read_mrt_with_stats,
-    speaker::BgpSpeaker,
+    speaker::{AnnounceResult, BgpSpeaker, build_update_messages},
 };
 
 // ── CLI ───────────────────────────────────────────────────────────────────────
@@ -140,13 +148,20 @@ async fn run(args: Args) -> Res<()> {
         return Err("MRT file contains no IPv4 unicast entries".into());
     }
 
-    let mut expected: BTreeMap<ExpectedDrop, u64> = BTreeMap::new();
+    // Which prefixes a conforming receiver must keep out of its Loc-RIB, and
+    // why. Compared prefix by prefix after the run: equal counts alone could
+    // hide one wrongly dropped route and one wrongly installed.
+    let mut expected_out: BTreeMap<String, ExpectedDrop> = BTreeMap::new();
     for e in &entries {
         if let Some(why) = classify(e, args.daemon_as) {
-            *expected.entry(why).or_default() += 1;
+            expected_out.insert(prefix_of(e), why);
         }
     }
-    let expected_total: u64 = expected.values().sum();
+    let mut expected: BTreeMap<ExpectedDrop, u64> = BTreeMap::new();
+    for why in expected_out.values() {
+        *expected.entry(*why).or_default() += 1;
+    }
+    let expected_total = expected_out.len() as u64;
     println!(
         "  Expected to be kept out of the Loc-RIB: {}",
         fmt_count(expected_total)
@@ -188,15 +203,25 @@ async fn run(args: Args) -> Res<()> {
 
     // ── 4. Announce all prefixes, then End-of-RIB ─────────────────────────────
     println!("Announcing {} prefixes...", fmt_count(entries.len() as u64));
+    // Built before the clock starts, so the times below are sending and
+    // processing only.
+    let built = Instant::now();
+    let batch = build_update_messages(&entries);
+    let build_elapsed = built.elapsed();
     let start = Instant::now();
-    let result = spkr.announce(&entries).await?;
+    let updates_sent = spkr.send_batch(&batch).await?;
     spkr.send_end_of_rib().await?;
     let send_elapsed = start.elapsed();
+    let result = AnnounceResult {
+        prefixes_sent: batch.prefixes,
+        updates_sent,
+        unique_attr_sets: batch.unique_attr_sets,
+    };
 
     println!(
-        "  Sent {} prefixes in {} UPDATEs + End-of-RIB, {:.2}s",
-        fmt_count(result.prefixes_sent),
+        "  Built {} UPDATEs in {:.2}s; sent them + End-of-RIB in {:.2}s",
         fmt_count(result.updates_sent),
+        build_elapsed.as_secs_f64(),
         send_elapsed.as_secs_f64(),
     );
     println!();
@@ -231,6 +256,14 @@ async fn run(args: Args) -> Res<()> {
     let processed_elapsed = start.elapsed();
     let rss_after = args.daemon_pid.and_then(read_memory);
 
+    // After the clock: which of the sent prefixes did not reach the Loc-RIB.
+    let installed = loc_rib_prefixes(&mut client).await?;
+    let missing: BTreeSet<String> = entries
+        .iter()
+        .map(prefix_of)
+        .filter(|p| !installed.contains(p))
+        .collect();
+
     // ── 6. Report ─────────────────────────────────────────────────────────────
     let received = u64::from(state.prefixes_received);
     let accepted = u64::from(state.prefixes_accepted);
@@ -244,7 +277,7 @@ async fn run(args: Args) -> Res<()> {
         fmt_count(result.updates_sent),
     );
     println!(
-        "  Processed:   {:.2}s  (first UPDATE sent → End-of-RIB processed, ±{}ms)",
+        "  Processed:   {:.2}s  (first UPDATE written → End-of-RIB seen processed; polled every {}ms)",
         processed_elapsed.as_secs_f64(),
         args.poll_ms,
     );
@@ -273,14 +306,30 @@ async fn run(args: Args) -> Res<()> {
     for (why, n) in &expected {
         println!("    {:>9}  {}", fmt_count(*n), why.describe());
     }
-    if not_installed == expected_total {
-        println!("    → matches the RFC-derived expectation");
+    let wrongly_dropped: Vec<&String> = missing
+        .iter()
+        .filter(|p| !expected_out.contains_key(*p))
+        .collect();
+    let wrongly_installed: Vec<(&String, &ExpectedDrop)> = expected_out
+        .iter()
+        .filter(|(p, _)| !missing.contains(*p))
+        .collect();
+    let matched = wrongly_dropped.is_empty() && wrongly_installed.is_empty();
+    if matched {
+        println!("    → exactly the prefixes the RFC-derived expectation names");
     } else {
-        let diff = i128::from(not_installed) - i128::from(expected_total);
         println!(
-            "    → MISMATCH: {diff:+} against the RFC-derived expectation; check the \
-             daemon's log for its drop reasons"
+            "    → MISMATCH: {} prefixes left out that should be installed, {} installed \
+             that should be left out; check the daemon's log for its drop reasons",
+            wrongly_dropped.len(),
+            wrongly_installed.len()
         );
+        for p in wrongly_dropped.iter().take(5) {
+            println!("      left out:  {p}");
+        }
+        for (p, why) in wrongly_installed.iter().take(5) {
+            println!("      installed: {p} ({})", why.describe());
+        }
     }
 
     if let (Some(b), Some(a)) = (rss_before, rss_after) {
@@ -300,7 +349,33 @@ async fn run(args: Args) -> Res<()> {
     println!("─────────────────────────────────────────────────────────────────");
     println!();
 
-    Ok(())
+    if matched {
+        Ok(())
+    } else {
+        Err("the daemon's Loc-RIB does not match the RFC-derived expectation".into())
+    }
+}
+
+/// `prefix/len`, as the management API spells a route's prefix.
+fn prefix_of(e: &RibEntry) -> String {
+    format!("{}/{}", e.prefix, e.prefix_len)
+}
+
+/// Every prefix in the daemon's Loc-RIB, from the initial snapshot of
+/// `watch_routes` (a stream; `list_all_routes` pages are slow on older
+/// builds).
+async fn loc_rib_prefixes(client: &mut PathvectorClient) -> Res<BTreeSet<String>> {
+    let mut stream = client.watch_routes(None).await?;
+    let mut prefixes = BTreeSet::new();
+    while let Some(ev) = stream.next().await {
+        let ev = ev?;
+        match ev.event_type {
+            RouteEventType::Current => prefixes.extend(ev.route.map(|r| r.prefix)),
+            RouteEventType::EndInitial => return Ok(prefixes),
+            _ => {}
+        }
+    }
+    Err("watch_routes ended before its initial snapshot did".into())
 }
 
 /// Wait until the daemon answers a real RPC (`connect` alone is lazy).

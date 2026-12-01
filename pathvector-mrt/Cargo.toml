@@ -17,6 +17,7 @@ pathvector-client  = { workspace = true }
 pathvector-types   = { workspace = true }
 tokio        = { workspace = true }
 clap         = { workspace = true }
+futures      = { workspace = true }
 flate2       = "1"
 
 [lints]
