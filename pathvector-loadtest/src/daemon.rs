@@ -189,6 +189,7 @@ pub fn rss_kb(pid: u32) -> Option<u64> {
 pub struct Monitor {
     pub probes: Arc<Mutex<Vec<Probe>>>,
     pub rss: Arc<Mutex<Vec<(Instant, u64)>>>,
+    pid: u32,
     metrics_port: u16,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -238,9 +239,25 @@ impl Monitor {
         Self {
             probes,
             rss,
+            pid,
             metrics_port: topo.metrics_port,
             tasks: probe_task.into_iter().chain([rss_task]).collect(),
         }
+    }
+
+    /// CPU time (user + system) the daemon has used so far, from
+    /// `/proc/<pid>/stat`. `None` where there is no `/proc` (macOS).
+    #[must_use]
+    pub fn cpu_secs(&self) -> Option<f64> {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.pid)).ok()?;
+        // Fields after the parenthesised command name, which may hold spaces.
+        let rest = &stat[stat.rfind(')')? + 2..];
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        // utime and stime are fields 14 and 15 of the full line (proc(5)),
+        // so 11 and 12 here, counted from field 3.
+        let ticks: u64 = f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?;
+        #[allow(clippy::cast_precision_loss)]
+        Some(ticks as f64 / clock_ticks_per_sec())
     }
 
     /// Scrapes `/metrics` now.
@@ -272,6 +289,20 @@ impl Drop for Monitor {
             t.abort();
         }
     }
+}
+
+/// `sysconf(_SC_CLK_TCK)` without `libc`: `getconf CLK_TCK`, falling back to
+/// 100, the value on every mainstream Linux.
+fn clock_ticks_per_sec() -> f64 {
+    static TCK: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *TCK.get_or_init(|| {
+        std::process::Command::new("getconf")
+            .arg("CLK_TCK")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+            .unwrap_or(100.0)
+    })
 }
 
 #[cfg(test)]

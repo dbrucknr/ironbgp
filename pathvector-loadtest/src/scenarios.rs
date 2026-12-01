@@ -25,7 +25,7 @@ use pathvector_client::{
 };
 use pathvector_mrt::{
     mrt::RibEntry,
-    speaker::{build_update_messages, build_withdraw_messages},
+    speaker::{build_update_messages, build_withdraw_messages, end_of_rib_ipv4},
 };
 use tokio::time::sleep;
 
@@ -266,45 +266,65 @@ impl Ctx {
         parts.join(", ")
     }
 
-    /// Waits until the gauge `name{labels}` is non-zero and has not changed
-    /// for `quiet`, returning `(settled value, time waited)`. Used where the
-    /// settled count is itself a result — how much of the table the daemon
-    /// kept.
-    async fn wait_stable(
-        &self,
-        name: &str,
-        labels: &[(&str, &str)],
-        quiet: Duration,
-    ) -> Res<(f64, Duration)> {
-        let start = Instant::now();
-        let mut last: Option<(f64, Instant)> = None;
+    /// Sends the full table on loader `i`, then the IPv4 End-of-RIB marker
+    /// (RFC 4724 §2), returning how long the table write took.
+    async fn send_table(&self, i: usize) -> Res<Duration> {
+        let l = self.loader(i)?;
+        let wrote = l
+            .send_all(Arc::clone(&self.table_msgs), self.timeout)
+            .await
+            .map_err(|e| format!("loader{i} send failed: {e}"))?;
+        l.send_all(Arc::new(vec![end_of_rib_ipv4()]), self.timeout)
+            .await
+            .map_err(|e| format!("loader{i} End-of-RIB send failed: {e}"))?;
+        Ok(wrote)
+    }
+
+    /// Waits until the daemon reports End-of-RIB processed for each loader
+    /// in `which`, returning for each the time from `since`. One peer's
+    /// UPDATEs are applied in order and `get_peer` reads under the state
+    /// lock, so at that moment that loader's whole table has been applied.
+    /// Accurate to the 10 ms poll interval.
+    async fn wait_eor(&self, which: &[usize], since: Instant) -> Res<Vec<Duration>> {
+        let mut done: Vec<Option<Duration>> = vec![None; which.len()];
         loop {
-            let (_, snap) = self.monitor.scrape().await.map_err(|e| e.to_string())?;
-            let v = snap.value(name, labels).unwrap_or(0.0);
-            match last {
-                Some((lv, _)) if (lv - v).abs() < f64::EPSILON => {}
-                _ => last = Some((v, Instant::now())),
+            for (slot, &i) in done.iter_mut().zip(which) {
+                if slot.is_some() {
+                    continue;
+                }
+                let st = self.peer_state(i).await?;
+                if st.session_state != SessionState::Established {
+                    return Err(format!(
+                        "loader{i}'s session went {:?} before its End-of-RIB was processed",
+                        st.session_state
+                    ));
+                }
+                if st.eor_ipv4_received {
+                    *slot = Some(since.elapsed());
+                }
             }
-            if let Some((lv, since)) = last
-                && lv > 0.0
-                && since.elapsed() >= quiet
-            {
-                return Ok((lv, start.elapsed()));
+            if let Some(all) = done.iter().copied().collect::<Option<Vec<_>>>() {
+                return Ok(all);
             }
-            if start.elapsed() > self.timeout {
+            if since.elapsed() > self.timeout {
+                let snap = self.monitor.scrape().await.map_err(|e| e.to_string())?;
                 return Err(format!(
-                    "timed out after {:?} waiting for {name}{labels:?} to settle (last {v}; {})",
+                    "timed out after {:?} waiting for End-of-RIB ({})",
                     self.timeout,
-                    self.gauge_summary(&snap)
+                    self.gauge_summary(&snap.1)
                 ));
             }
-            sleep(Duration::from_millis(250)).await;
+            sleep(Duration::from_millis(10)).await;
         }
     }
 
     async fn begin(&self) -> Res<Window> {
         let (t0, before) = self.monitor.scrape().await.map_err(|e| e.to_string())?;
-        Ok(Window { t0, before })
+        Ok(Window {
+            t0,
+            before,
+            cpu0: self.monitor.cpu_secs(),
+        })
     }
 
     async fn finish(&self, w: Window, title: &str, notes: Vec<String>) -> Res<WindowReport> {
@@ -334,6 +354,7 @@ impl Ctx {
             send_blocked: d("pathvector_session_event_send_blocked_seconds"),
             keepalive_lateness: d("pathvector_session_keepalive_lateness_seconds"),
             peak_rss_kb: self.monitor.peak_rss_kb(w.t0, t1),
+            cpu_secs: w.cpu0.zip(self.monitor.cpu_secs()).map(|(a, b)| b - a),
             notes,
         })
     }
@@ -342,6 +363,7 @@ impl Ctx {
 struct Window {
     t0: Instant,
     before: Snapshot,
+    cpu0: Option<f64>,
 }
 
 /// Idle baseline: no load. Validates the measurement itself — the control
@@ -363,31 +385,24 @@ pub async fn converge(ctx: &mut Ctx) -> Res<WindowReport> {
     let w = ctx.begin().await?;
     let started = Instant::now();
 
-    let sends = ctx
-        .loaders
-        .iter()
-        .flatten()
-        .map(|l| l.send_all(Arc::clone(&ctx.table_msgs), ctx.timeout));
-    let results = futures::future::join_all(sends).await;
+    let all: Vec<usize> = (0..ctx.loaders.len()).collect();
+    let writes = futures::future::join_all(all.iter().map(|&i| ctx.send_table(i))).await;
+    let applied = ctx.wait_eor(&all, started).await?;
     let mut notes = Vec::new();
-    for (i, r) in results.into_iter().enumerate() {
-        let d = r.map_err(|e| format!("loader{i} send failed: {e}"))?;
+    for (i, (wrote, applied)) in writes.into_iter().zip(&applied).enumerate() {
         notes.push(format!(
-            "loader{i} finished writing {} prefixes in {d:.2?}",
-            ctx.expected_prefixes
+            "loader{i}: wrote {} prefixes in {:.2?}; table applied {applied:.2?} after start",
+            ctx.expected_prefixes, wrote?
         ));
     }
-
-    // Settle on Loc-RIB size, which the daemon updates once per processed
-    // batch *after* its final flush — so it is correct at rest. (The per-peer
-    // Adj-RIB-In gauge is not: see the cross-check below.)
-    let quiet = Duration::from_millis(1500);
-    ctx.wait_stable(
-        "pathvectord_bgp_loc_rib_prefixes",
-        &[("afi", "ipv4")],
-        quiet,
-    )
-    .await?;
+    let last = applied.iter().max().copied().unwrap_or_default();
+    let total = ctx.expected_prefixes * all.len() as u64;
+    #[allow(clippy::cast_precision_loss)]
+    notes.push(format!(
+        "all {} tables applied {last:.2?} after start: {total} prefixes, {:.0}/s",
+        all.len(),
+        total as f64 / last.as_secs_f64().max(f64::EPSILON)
+    ));
 
     let (_, snap) = ctx.monitor.scrape().await.map_err(|e| e.to_string())?;
     let mut kept = Vec::new();
@@ -410,10 +425,6 @@ pub async fn converge(ctx: &mut Ctx) -> Res<WindowReport> {
         kept.push(kept_i);
     }
     ctx.accepted = Some(kept[0]);
-    notes.push(format!(
-        "everything settled {:.2?} after start (includes {quiet:?} of required quiet)",
-        started.elapsed()
-    ));
     ctx.finish(
         w,
         &format!(
@@ -560,20 +571,16 @@ pub async fn teardown(ctx: &mut Ctx) -> Res<WindowReport> {
 pub async fn reconverge(ctx: &mut Ctx) -> Res<WindowReport> {
     let reconnect = ctx.connect_loader_with_retry(0).await?;
     let w = ctx.begin().await?;
-    let sent = ctx
-        .loader(0)?
-        .send_all(Arc::clone(&ctx.table_msgs), ctx.timeout)
-        .await
-        .map_err(|e| e.to_string())?;
-    ctx.wait_daemon_quiet(&w.before, Duration::from_millis(1500))
-        .await?;
+    let started = Instant::now();
+    let sent = ctx.send_table(0).await?;
+    let applied = ctx.wait_eor(&[0], started).await?[0];
     let held = u64::from(ctx.peer_state(0).await?.prefixes_received);
     let mut notes = vec![
         format!(
             "loader0 re-established {reconnect:.2?} after teardown. A connection made right after the teardown got no OPEN for the 10 s handshake timeout: the FSM is Idle after an Established session ends and ignores inbound connections until its ConnectRetry timer fires (harness sets connect_retry_time = 3 s; the default is 120 s)"
         ),
         format!(
-            "write finished in {sent:.2?}; daemon holds {held} of {} prefixes from loader0",
+            "write finished in {sent:.2?}, table applied {applied:.2?} after start; daemon holds {held} of {} prefixes from loader0",
             ctx.want_prefixes()
         ),
     ];
