@@ -610,10 +610,28 @@ pub async fn export_reeval(ctx: &Ctx) -> Res<Vec<WindowReport>> {
         );
         return Ok(Vec::new());
     }
-    let target = 1;
+    // Export to the loader that is best for the fewest prefixes, so the dump
+    // is as large as it can be. A loader is never sent the prefixes it is
+    // itself best for, so that is also what its Adj-RIB-Out must lack. (Which
+    // loader wins a prefix depends on the scenarios before this one: after
+    // `teardown` and `reconverge`, the loader that stayed up holds the older
+    // routes, and the daemon prefers the older of two otherwise-tied eBGP
+    // routes before comparing BGP Identifiers (`best_path` step 9, in the
+    // spirit of RFC 5004), so a fixed choice can leave nothing to send.)
+    let mut wins = Vec::new();
+    for i in 0..ctx.loaders.len() {
+        wins.push(u64::from(ctx.peer_state(i).await?.prefixes_accepted));
+    }
+    let (target, own) = wins
+        .iter()
+        .copied()
+        .enumerate()
+        .min_by_key(|(_, w)| *w)
+        .expect("at least two loaders");
     let ip = ctx.loader_ip(target);
     let peer = ctx.loader(target)?;
-    let want = ctx.want_prefixes();
+    let loc_rib: u64 = wins.iter().sum();
+    let want = loc_rib - own;
 
     // accept
     let w = ctx.begin().await?;
@@ -628,11 +646,13 @@ pub async fn export_reeval(ctx: &Ctx) -> Res<Vec<WindowReport>> {
     let mut notes = vec![
         format!("set_export_default RPC returned after {rpc:.2?}"),
         format!(
-            "Adj-RIB-Out holds {advertised} of {want} prefixes; recipient got {received} UPDATE messages"
+            "loader{target} is best for {own} of {loc_rib} prefixes; its Adj-RIB-Out holds {advertised}, expected the other {want}; it got {received} UPDATE messages"
         ),
     ];
     if advertised != want {
-        notes.push("MISMATCH: Adj-RIB-Out differs from the Loc-RIB size".to_string());
+        notes.push(
+            "MISMATCH: Adj-RIB-Out is not the Loc-RIB minus the peer's own best routes".to_string(),
+        );
     }
     let up = ctx
         .finish(
