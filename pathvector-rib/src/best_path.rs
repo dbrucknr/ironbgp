@@ -193,6 +193,18 @@ pub fn select_best_among<'a, A: IpAddress>(
     //      routes in a group share the same neighboring_as().
     //   3. Compare group winners — prefer() skips MED because winners come from
     //      different ASes, guaranteeing a total order for the final comparison.
+    //
+    // RFC 4271 §9.1.2.2 (e): "If the NEXT_HOP hop for a route is reachable,
+    // but no cost can be determined, then this step should be skipped
+    // (equivalently, consider all routes to have equal costs)." The step
+    // applies to the routes still under consideration after (a)–(d), so it is
+    // decided once for the whole set; skipping it only for the pairs that
+    // involve an unknown cost makes the comparison cyclic (A < B < C < A),
+    // and the winner would depend on candidate order. A route eliminated
+    // earlier does not count.
+    let use_cost = contenders(&reachable)
+        .iter()
+        .all(|c| c.igp_metric.is_some());
     let mut groups: HashMap<Option<Asn>, Vec<Candidate<'_, A>>> = HashMap::new();
     for c in reachable {
         groups
@@ -203,12 +215,16 @@ pub fn select_best_among<'a, A: IpAddress>(
 
     let group_winners: Vec<_> = groups
         .into_values()
-        .filter_map(|group| group.into_iter().max_by(prefer_candidates))
+        .filter_map(|group| {
+            group
+                .into_iter()
+                .max_by(|a, b| prefer_candidates(a, b, use_cost))
+        })
         .collect();
 
     group_winners
         .into_iter()
-        .max_by(prefer_candidates)
+        .max_by(|a, b| prefer_candidates(a, b, use_cost))
         .map(|c| (*c.peer, c.route))
 }
 
@@ -219,8 +235,64 @@ struct Candidate<'a, A: IpAddress> {
     igp_metric: Option<u32>,
 }
 
-fn prefer_candidates<A: IpAddress>(a: &Candidate<'_, A>, b: &Candidate<'_, A>) -> Ordering {
-    prefer_metrics(a.peer, a.route, a.igp_metric, b.peer, b.route, b.igp_metric)
+fn prefer_candidates<A: IpAddress>(
+    a: &Candidate<'_, A>,
+    b: &Candidate<'_, A>,
+    use_cost: bool,
+) -> Ordering {
+    prefer_metrics(
+        a.peer,
+        a.route,
+        a.igp_metric,
+        b.peer,
+        b.route,
+        b.igp_metric,
+        use_cost,
+    )
+}
+
+/// The routes still under consideration when RFC 4271 §9.1.2.2 reaches step
+/// (e): those that survive the earlier steps applied to the whole set, by
+/// elimination as the RFC's procedure describes — `LOCAL_PREF` (§9.1.2), (a)
+/// AS path length, (b) ORIGIN, (c) MED among routes from the same neighboring
+/// AS, then (d) with this crate's source-type ranking (local, eBGP, iBGP).
+fn contenders<'s, 'a, A: IpAddress>(set: &'s [Candidate<'a, A>]) -> Vec<&'s Candidate<'a, A>> {
+    let mut left: Vec<&Candidate<'a, A>> = set.iter().collect();
+    // LOCAL_PREF, (a) and (b): keep the routes tied for best on each in turn.
+    for step in [
+        |a: &Route<A>, b: &Route<A>| {
+            a.local_pref
+                .unwrap_or(LocalPref::DEFAULT)
+                .cmp(&b.local_pref.unwrap_or(LocalPref::DEFAULT))
+        },
+        |a: &Route<A>, b: &Route<A>| b.as_path.path_length().cmp(&a.as_path.path_length()),
+        |a: &Route<A>, b: &Route<A>| b.origin.cmp(&a.origin),
+    ] {
+        let Some(best) = left
+            .iter()
+            .max_by(|x, y| step(x.route, y.route))
+            .map(|c| c.route)
+        else {
+            return left;
+        };
+        left.retain(|c| step(c.route, best) == Ordering::Equal);
+    }
+    // (c): "if (neighborAS(m) == neighborAS(n)) and (MED(n) < MED(m)) remove
+    // route m", with a missing MED as 0 and routes without a neighboring AS
+    // never compared, as in `prefer_before_cost`.
+    let med = |c: &Candidate<'a, A>| c.route.med.map_or(0, pathvector_types::Med::as_u32);
+    let snapshot = left.clone();
+    left.retain(|m| {
+        let nm = m.route.as_path.neighboring_as();
+        !snapshot
+            .iter()
+            .any(|n| nm.is_some() && n.route.as_path.neighboring_as() == nm && med(n) < med(m))
+    });
+    // (d) and local origin: keep the best source type.
+    if let Some(best) = left.iter().map(|c| peer_type_rank(c.route.peer_type)).max() {
+        left.retain(|c| peer_type_rank(c.route.peer_type) == best);
+    }
+    left
 }
 
 /// Best-path preference rank for steps 3/7: eBGP over iBGP (RFC 4271
@@ -251,32 +323,16 @@ fn prefer<A: IpAddress>(
     oracle: &dyn NextHopOracle,
 ) -> Ordering {
     let metric = |r: &Route<A>| r.next_hop.as_ref().and_then(|nh| oracle.igp_metric(nh));
-    prefer_metrics(peer_a, a, metric(a), peer_b, b, metric(b))
+    // For two routes the set rule and the pairwise one agree: the cost step
+    // is skipped if either cost is unknown.
+    prefer_metrics(peer_a, a, metric(a), peer_b, b, metric(b), true)
 }
 
-/// Compares two (peer, route) pairs and returns the ordering from the
-/// perspective of route preference — `Ordering::Greater` means the first
-/// pair is preferred.
-///
-/// [`Route::staleness`](crate::Route::staleness) is deliberately not read.
-/// The only staleness this crate represents is conventional Graceful Restart
-/// ([`Staleness::GrStale`](crate::Staleness::GrStale)), and RFC 9494 §1 says
-/// of it: "in conventional GR, route preference is not affected" (RFC 4724
-/// §4.2: "MUST NOT differentiate between stale and other routing information
-/// during forwarding"). The least-preferred rule of RFC 9494 §4.4 belongs to
-/// Long-Lived GR, which is not implemented; see
-/// [`Staleness`](crate::Staleness).
-///
-/// Each route's step-8 IGP metric is supplied by the caller, which looks it
-/// up once per candidate (see [`select_best_among`]).
-fn prefer_metrics<A: IpAddress>(
-    peer_a: &PeerId,
-    a: &Route<A>,
-    metric_a: Option<u32>,
-    peer_b: &PeerId,
-    b: &Route<A>,
-    metric_b: Option<u32>,
-) -> Ordering {
+/// The steps before interior cost — 2, 4, 5, 6 and 3/7 (`LOCAL_PREF`, RFC
+/// 4271 §9.1.2.2 (a)–(d)) — as a pairwise order. Shared by the comparison and
+/// by [`contenders`], so the two cannot disagree about which routes reach
+/// step 8.
+fn prefer_before_cost<A: IpAddress>(a: &Route<A>, b: &Route<A>) -> Ordering {
     // Step 2: Highest LOCAL_PREF, the degree of preference (RFC 4271 §9.1.1,
     // §9.1.2); missing is treated as the conventional default of 100.
     let lp = a
@@ -326,10 +382,41 @@ fn prefer_metrics<A: IpAddress>(
         return session;
     }
 
-    // Step 8: Lowest IGP metric to NEXT_HOP (RFC 4271 §9.1.2.2 (e)).
-    // Skipped when the oracle returns None for either route (AlwaysReachable,
-    // or no FIB entry for the next-hop).
-    if let (Some(ma), Some(mb)) = (metric_a, metric_b) {
+    Ordering::Equal
+}
+
+/// Compares two (peer, route) pairs and returns the ordering from the
+/// perspective of route preference — `Ordering::Greater` means the first
+/// pair is preferred.
+///
+/// [`Route::staleness`](crate::Route::staleness) is deliberately not read.
+/// The only staleness this crate represents is conventional Graceful Restart
+/// ([`Staleness::GrStale`](crate::Staleness::GrStale)), and RFC 9494 §1 says
+/// of it: "in conventional GR, route preference is not affected" (RFC 4724
+/// §4.2: "MUST NOT differentiate between stale and other routing information
+/// during forwarding"). The least-preferred rule of RFC 9494 §4.4 belongs to
+/// Long-Lived GR, which is not implemented; see
+/// [`Staleness`](crate::Staleness).
+///
+/// Each route's step-8 IGP metric is supplied by the caller, which looks it
+/// up once per candidate (see [`select_best_among`]).
+fn prefer_metrics<A: IpAddress>(
+    peer_a: &PeerId,
+    a: &Route<A>,
+    metric_a: Option<u32>,
+    peer_b: &PeerId,
+    b: &Route<A>,
+    metric_b: Option<u32>,
+    use_cost: bool,
+) -> Ordering {
+    let before_cost = prefer_before_cost(a, b);
+    if before_cost != Ordering::Equal {
+        return before_cost;
+    }
+
+    // Step 8: Lowest IGP metric to NEXT_HOP (RFC 4271 §9.1.2.2 (e)), unless
+    // the caller found it must be skipped for the whole set (`use_cost`).
+    if use_cost && let (Some(ma), Some(mb)) = (metric_a, metric_b) {
         let metric = mb.cmp(&ma); // reverse: lower metric → Greater → preferred
         if metric != Ordering::Equal {
             return metric;
@@ -2246,5 +2333,160 @@ mod reflection_tests {
         assert_eq!(cmp(peer(1), &a, peer(2), &b), Ordering::Greater);
         assert_eq!(cmp(peer(2), &b, peer(1), &a), Ordering::Less);
         assert_eq!(cmp(peer(1), &a, peer(1), &a), Ordering::Equal);
+    }
+}
+
+#[cfg(test)]
+mod cost_step_tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use pathvector_types::{AsPath, Asn, Med, NextHop, Nlri, Origin};
+    use proptest::prelude::*;
+
+    use super::select_best_among;
+    use crate::{PeerId, Route, RouteBuilder, oracle::NextHopOracle};
+
+    fn peer(last_octet: u8) -> PeerId {
+        PeerId::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last_octet)))
+    }
+
+    fn nlri() -> Nlri<Ipv4Addr> {
+        "10.0.0.0/8".parse().unwrap()
+    }
+
+    /// IGP cost by the `NEXT_HOP`'s last octet; last octet 0 means reachable
+    /// but no cost can be determined.
+    struct MixedCostOracle;
+
+    impl NextHopOracle for MixedCostOracle {
+        fn is_reachable(&self, _: &NextHop) -> bool {
+            true
+        }
+        fn igp_metric(&self, next_hop: &NextHop) -> Option<u32> {
+            match next_hop {
+                NextHop::V4(ip) if ip.octets()[3] != 0 => Some(u32::from(ip.octets()[3])),
+                _ => None,
+            }
+        }
+    }
+
+    /// An eBGP route from neighboring AS 64500 with the given `NEXT_HOP`
+    /// last octet (its cost under [`MixedCostOracle`]), BGP Identifier and
+    /// AS path length, received at a fixed time so step 9 always ties.
+    fn costed(nh: u8, bgp_id: u8, path_len: u32) -> Route<Ipv4Addr> {
+        let mut route = RouteBuilder::new(
+            nlri(),
+            Origin::Igp,
+            AsPath::from_sequence((0..path_len).map(|i| Asn::new(64500 + i)).collect()),
+        )
+        .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, nh)))
+        .peer_bgp_id(Ipv4Addr::new(10, 255, 0, bgp_id))
+        .build();
+        route.received_at = 1_000;
+        route
+    }
+
+    /// Every ordering of `cands` (all permutations for up to 4) must pick the
+    /// same winner; returns it.
+    fn winner_in_every_order(cands: &[(PeerId, Route<Ipv4Addr>)]) -> PeerId {
+        fn permutations<T: Clone>(v: &[T]) -> Vec<Vec<T>> {
+            if v.len() <= 1 {
+                return vec![v.to_vec()];
+            }
+            let mut out = Vec::new();
+            for i in 0..v.len() {
+                let mut rest = v.to_vec();
+                let first = rest.remove(i);
+                for mut p in permutations(&rest) {
+                    p.insert(0, first.clone());
+                    out.push(p);
+                }
+            }
+            out
+        }
+        let winners: Vec<PeerId> = permutations(cands)
+            .iter()
+            .map(|order| {
+                select_best_among(order.iter().map(|(p, r)| (p, r)), &MixedCostOracle)
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        assert!(
+            winners.iter().all(|w| *w == winners[0]),
+            "winner depends on order: {winners:?}"
+        );
+        winners[0]
+    }
+
+    /// RFC 4271 §9.1.2.2 (e): "If the `NEXT_HOP` hop for a route is reachable,
+    /// but no cost can be determined, then this step should be skipped
+    /// (equivalently, consider all routes to have equal costs)." All three
+    /// routes tie through (d) and C's cost is unknown, so (e) is skipped for
+    /// all of them and (f) decides: lowest BGP Identifier, A. Skipping it only
+    /// for the pairs that involve C made the order cyclic — A loses to B on
+    /// cost, B to C and C to A on identifier — and the winner depended on
+    /// the candidates' order (review of #324).
+    #[test]
+    fn unknown_cost_among_contenders_skips_the_cost_step_for_all() {
+        let a = (peer(1), costed(100, 1, 1));
+        let b = (peer(2), costed(10, 3, 1));
+        let c = (peer(3), costed(0, 2, 1));
+        assert_eq!(winner_in_every_order(&[a, b, c]), peer(1));
+    }
+
+    /// The same, but C has the longer AS path, so (a) removes it before (e):
+    /// its unknown cost no longer matters, and (e) picks B's lower cost.
+    #[test]
+    fn unknown_cost_of_an_eliminated_route_does_not_skip_the_cost_step() {
+        let a = (peer(1), costed(100, 1, 1));
+        let b = (peer(2), costed(10, 3, 1));
+        let c = (peer(3), costed(0, 2, 2));
+        assert_eq!(winner_in_every_order(&[a, b, c]), peer(2));
+    }
+
+    /// With every cost known, (e) applies as before: lowest cost wins over a
+    /// lower BGP Identifier.
+    #[test]
+    fn known_costs_still_decide_at_step_8() {
+        let a = (peer(1), costed(100, 1, 1));
+        let b = (peer(2), costed(10, 3, 1));
+        assert_eq!(winner_in_every_order(&[a, b]), peer(2));
+    }
+
+    proptest! {
+        // Small value ranges on purpose: ties through step (d) among three or
+        // more candidates, with mixed known and unknown costs, are what made
+        // the old pairwise rule cyclic, and they must be common enough to be
+        // found (with the pairwise rule restored this fails within a few
+        // hundred cases).
+        #![proptest_config(ProptestConfig::with_cases(2048))]
+
+        /// Two to four candidates from up to two neighboring ASes with
+        /// arbitrary path lengths, MEDs, costs (known or not) and identifiers:
+        /// the winner is the same in every order.
+        #[test]
+        fn prop_selection_is_order_independent_with_mixed_costs(
+            specs in proptest::collection::vec(
+                (0u8..3, 1u32..=2, proptest::option::of(0u32..2), 0u8..2, 1u8..4),
+                2..=4,
+            ),
+        ) {
+            let cands: Vec<(PeerId, Route<Ipv4Addr>)> = specs
+                .iter()
+                .enumerate()
+                .map(|(i, &(cost, path_len, med, neighbor, id))| {
+                    let mut r = costed(cost, id, path_len);
+                    r.as_path = std::sync::Arc::new(AsPath::from_sequence(
+                        (0..path_len)
+                            .map(|j| Asn::new(64500 + u32::from(neighbor) * 100 + j))
+                            .collect(),
+                    ));
+                    r.med = med.map(Med::new);
+                    (peer(u8::try_from(i).unwrap() + 1), r)
+                })
+                .collect();
+            let _ = winner_in_every_order(&cands);
+        }
     }
 }
