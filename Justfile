@@ -361,23 +361,46 @@ stress-release:
 #
 # Usage:
 #   just mrt ./latest-bview.gz
-mrt mrt_file='':
+#   just mrt ./latest-bview.gz 5     # five runs, each on a fresh daemon,
+#                                    # then the median, minimum and maximum
+mrt mrt_file='' runs='1':
     #!/usr/bin/env bash
     set -euo pipefail
     if [ -z "{{mrt_file}}" ]; then
-        echo "Usage: just mrt ./latest-bview.gz"
+        echo "Usage: just mrt ./latest-bview.gz [runs]"
         exit 1
     fi
     cargo build --release -p pathvectord -p pathvector-mrt
     # Kill any leftover pathvectord holding port 1179 or 51200 from a previous run.
     pkill -x pathvectord 2>/dev/null || true
     sleep 0.3
-    echo "Starting pathvectord on port 1179..."
-    ./target/release/pathvectord pathvector-e2e/fixtures/mrt-pathvectord.toml &
-    PVDPID=$!
-    trap "kill $PVDPID 2>/dev/null || true" EXIT
-    # The replayer waits for the daemon's gRPC and BGP listeners itself.
-    ./target/release/pathvector-mrt --mrt "{{mrt_file}}" --peer 127.0.0.1:1179 --daemon-pid "$PVDPID"
+    PVDPID=
+    trap '[ -n "$PVDPID" ] && kill $PVDPID 2>/dev/null || true' EXIT
+    times=(); rss=()
+    for i in $(seq {{runs}}); do
+        [ {{runs}} -gt 1 ] && echo "━━ run $i of {{runs}} ━━"
+        echo "Starting pathvectord on port 1179..."
+        ./target/release/pathvectord pathvector-e2e/fixtures/mrt-pathvectord.toml &
+        PVDPID=$!
+        # The replayer waits for the daemon's gRPC and BGP listeners itself.
+        out=$(./target/release/pathvector-mrt --mrt "{{mrt_file}}" --peer 127.0.0.1:1179 \
+            --daemon-pid "$PVDPID" | tee /dev/stderr)
+        kill $PVDPID; wait $PVDPID 2>/dev/null || true; PVDPID=
+        times+=("$(awk '/Processed:/ { sub("s", "", $2); print $2 }' <<<"$out")")
+        rss+=("$(awk '/Daemon RSS:/ { print $6 }' <<<"$out")")
+    done
+    if [ {{runs}} -gt 1 ]; then
+        # Median of a column of numbers (mean of the middle two when even).
+        median() { sort -n | awk '{ v[NR] = $1 } END { m = int((NR + 1) / 2); print (NR % 2 ? v[m] : (v[m] + v[m + 1]) / 2) }'; }
+        echo "━━ {{runs}} runs ━━"
+        printf '  Processed: median %ss, min %ss, max %ss\n' \
+            "$(printf '%s\n' "${times[@]}" | median)" \
+            "$(printf '%s\n' "${times[@]}" | sort -n | head -1)" \
+            "$(printf '%s\n' "${times[@]}" | sort -n | tail -1)"
+        if [ -n "${rss[0]}" ]; then
+            printf '  Daemon RSS: median %s MiB\n' "$(printf '%s\n' "${rss[@]}" | median)"
+        fi
+    fi
 
 # PR-1 control-plane stall harness: N full-table loaders + a control peer with
 # a short hold timer against a real pathvectord, measuring lock-hold times,

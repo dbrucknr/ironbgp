@@ -53,6 +53,9 @@ curl -O https://data.ris.ripe.net/rrc00/latest-bview.gz
 
 # Build, start pathvectord, run the replayer
 just mrt ./latest-bview.gz
+
+# Five runs, each against a fresh daemon, then median / min / max
+just mrt ./latest-bview.gz 5
 ```
 
 Or manually:
