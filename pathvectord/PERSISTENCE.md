@@ -160,7 +160,8 @@ restart. Compare it for equality only. It detects a restart; it is not enough on
 why the loop compares the inventory.
 
 **The inventory and a successful call are not evidence that a peer has the routes.** On Linux a
-route whose next hop does not resolve in `fib_table` is held and listed, but not advertised.
+route whose next hop does not resolve in
+[`next_hop_table`](README.md#kernel-routing-tables) is held and listed, but not advertised.
 Check at the peers, and allow for the daemon's pacing: a *replacement* of a route already advertised to an
 external peer can wait up to 30 seconds (MinRouteAdvertisementInterval, RFC 4271 §9.2.1.1).
 Withdrawals are not delayed. pathvectord also sends no `MULTI_EXIT_DISC` to external peers,
@@ -288,7 +289,15 @@ partial set.
 ### What it costs
 
 - Until the release, **nothing is routed through this daemon's sessions**: no routes are sent or
-  received, and none are installed in the kernel.
+  received, so none learned from a peer is installed in the kernel.
+- **The host is without its learned kernel routes for the whole hold.** The routes the previous
+  run installed stay while the daemon is down, but on Linux startup removes those its journal
+  records (see [Routes the daemon did not add](README.md#routes-the-daemon-did-not-add))
+  **before** it holds any session. The routes learned from peers are therefore missing from
+  startup until the sessions are up and have been received again: up to `replay_timeout` longer
+  than without holding. Meanwhile traffic for those destinations follows another route the host
+  has, or has none. `selection_deferral_time` adds nothing to this, as it delays only what is
+  advertised. This is read from the code; no test combines `replay_timeout` with kernel installs.
 - If a peer did **not** see the old session close (power loss, a partition), RFC 4724 §4.2 has it
   learn of the restart from the new connection, which holding delays. Its Hold Timer may expire
   first. It then keeps the routes only if both sides set the RFC 8538 "N" bit, which pathvectord
