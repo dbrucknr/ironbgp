@@ -116,6 +116,10 @@ mod last_feasible_tests;
 mod listener_md5_tests;
 #[cfg(test)]
 mod mrai_flush_tests;
+#[cfg(test)]
+mod originate_next_hop_v6_tests;
+#[cfg(test)]
+mod originated_peer_next_hop_tests;
 // Issue #160: session loss must withdraw or replace routes in both families.
 #[cfg(test)]
 mod session_loss_tests;

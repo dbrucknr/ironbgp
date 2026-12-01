@@ -852,6 +852,28 @@ Address bits beyond the prefix length are ignored in every request (RFC 4271
 §4.3): originating `10.1.2.3/8` originates `10.0.0.0/8`, any spelling withdraws
 or looks it up, and responses always name the canonical prefix.
 
+**Next hop of an originated IPv6 route.** `""` or `::` means this speaker: every
+peer is sent `[daemon] local_ipv6` (RFC 4271 §5.1.3), and while that is unset the
+route is sent to no peer, because `::` is not a valid next hop. Any other value
+must be an IPv6 address that is not link-local on its own (RFC 2545 §3),
+loopback, multicast or IPv4-mapped, and must resolve for the route to be
+advertised. iBGP and confederation peers are sent it unless `next_hop_self`
+applies. eBGP peers are sent `local_ipv6` whatever was asked for
+([#280](https://github.com/dbrucknr/pathvector/issues/280)). Originated IPv6
+routes are not installed in the kernel, and one that becomes best removes the
+route the daemon had installed for that prefix.
+
+**A peer's own address as next hop.** An originated route of either family is
+never sent to a peer with that peer's address as next hop (RFC 4271 §5.1.3).
+That peer is sent the daemon's own address instead: the session's local address
+for IPv4 (the router ID on an IPv6 session), `[daemon] local_ipv6` for IPv6. With
+no `local_ipv6` the route is not sent to it. Nor is it sent when the daemon's own
+address is the peer's too, as when both ends of a session are `127.0.0.1`: toward
+an external peer that means no originated IPv4 route reaches it. Other peers are
+unaffected. Only the address the session is with is recognised, so a peer's address in the other
+family or on another interface is sent as given. Routes learned from peers are
+not covered by this rule.
+
 Full schema: [`proto/pathvector/v1/management.proto`](../proto/pathvector/v1/management.proto)
 
 **Restarts:** dynamic peers and policy changes are saved; originated routes are not. Every
@@ -1013,10 +1035,21 @@ no cloud, just two processes on localhost.
 
 | Process | Binds | Notes |
 |---|---|---|
-| `gobgpd` | BGP `:1179`, gRPC `:50051` | Passive — waits for pathvectord to dial |
-| `pathvectord` | BGP `:1180`, gRPC `:50052` | Active — dials GoBGP at `127.0.0.1:1179` |
+| `gobgpd` | gRPC `:50051` | At `127.0.0.2`; dials pathvectord at `127.0.0.1:1180`, no BGP listener |
+| `pathvectord` | BGP `:1180`, gRPC `:50052` | At `127.0.0.1`; accepts GoBGP's connection |
 
-No `sudo` required. Ports above 1024 are unprivileged on macOS.
+**The two need different addresses.** A peer is never sent its own address as the
+next hop of an originated route (RFC 4271 §5.1.3), and toward an external peer
+that next hop is pathvectord's end of the session. With both on `127.0.0.1`,
+originated IPv4 routes are not sent. GoBGP does the dialling because macOS gives a
+dialled loopback address to both ends of a connection.
+
+Ports above 1024 are unprivileged. Linux needs no setup. macOS has only
+`127.0.0.1`, so add the second address (again after each restart of the machine):
+
+```bash
+sudo ifconfig lo0 alias 127.0.0.2 up
+```
 
 **Install GoBGP** (requires Go):
 
@@ -1025,26 +1058,27 @@ go install github.com/osrg/gobgp/v4/cmd/gobgpd@v4.6.0
 go install github.com/osrg/gobgp/v4/cmd/gobgp@v4.6.0
 ```
 
-**`gobgp.toml`** — GoBGP as AS 65001, passive mode:
+**`gobgp.toml`** — GoBGP as AS 65001, dialling pathvectord:
 
 ```toml
 [global.config]
 as        = 65001
 router-id = "1.0.0.1"
-port      = 1179
+port      = -1            # no BGP listener
 
 [[neighbors]]
 [neighbors.config]
     neighbor-address = "127.0.0.1"
     peer-as          = 65002
 [neighbors.transport.config]
-    passive-mode = true
+    local-address = "127.0.0.2"
+    remote-port   = 1180
+[neighbors.timers.config]
+    connect-retry              = 5
+    idle-hold-time-after-reset = 5
 ```
 
-> `passive-mode = true` is required. Without it GoBGP also dials port 1179
-> and connects to itself, flooding NOTIFICATIONs before pathvectord even starts.
-
-**`config.toml`** — pathvectord as AS 65002, dials GoBGP:
+**`config.toml`** — pathvectord as AS 65002:
 
 ```toml
 [daemon]
@@ -1054,8 +1088,8 @@ bgp_port  = 1180
 grpc_port = 50052
 
 [[peers]]
-address        = "127.0.0.1"
-port           = 1179
+address        = "127.0.0.2"
+port           = 1179   # nothing listens; GoBGP dials in
 remote_as      = 65001
 import_default = "accept"
 export_default = "accept"
@@ -1106,9 +1140,9 @@ pv *args:
     cargo run -p pathvector -- --address http://127.0.0.1:50052 {{args}}
 ```
 
-> **Start order matters.** Always start `gobgp-up` before `dev`. pathvectord
-> dials GoBGP immediately. If GoBGP is not listening yet, the BGP FSM starts a
-> 120-second `ConnectRetry` timer (RFC 4271 §8) before trying again.
+> **Start order does not matter.** pathvectord's own dials to `127.0.0.2:1179`
+> are refused, and it accepts GoBGP's connection, which GoBGP retries every few
+> seconds.
 
 ---
 
@@ -1437,7 +1471,6 @@ warning on each.
 
 | Feature | Status |
 |---|---|
-| IPv6 route origination via CLI | `route originate` only accepts IPv4; IPv6 origination works via gRPC directly |
 | RFC 7606 revised error handling | Malformed path attributes reset the session instead of being treated as withdrawals |
 | BGP port binding | Binding port 179 requires root or `CAP_NET_BIND_SERVICE`; use port 1179 in development |
 
