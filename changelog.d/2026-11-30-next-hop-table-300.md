@@ -19,8 +19,8 @@ To upgrade such a configuration, before or after installing the new version:
 advertises routes that were held back and stops advertising any only your table can
 reach. Older versions ignore the setting.
 
+A route covering its own next hop is excluded only where it would be installed into the
+resolving table; with separate tables it is selected and installed.
+
 Unreachable, blackholed and BGP-only next hops are not resolvable. A default route in the
 resolving table does resolve next hops.
-
-API: `KernelFib::stale_bgp_routes` moved to `FibWriter::stale_bgp_routes`, so startup
-cleanup reads the table routes are installed into.

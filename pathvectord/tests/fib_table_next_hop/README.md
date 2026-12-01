@@ -95,7 +95,9 @@ daemon. A failure exits 2.
 - A selected route received from a peer is installed, with the immediate next hop of
   the route resolving `NEXT_HOP`, and follows that route when it moves
   (RFC 4271 §5.1.3, §9.1.2).
-- A route that would resolve its own next hop (`self`) is not selected (§9.1.2).
+- A route that would resolve its own next hop (`self`) is not selected (§9.1.2), except
+  in `split`: installed into table 100 while `main` resolves, it cannot affect
+  resolution, so it is selected, advertised and installed.
 - The sources' routes all reached the daemon, so "not advertised" is not "not sent".
 - The `refused` configuration exits 1 and names the setting to add.
 - In `default`, the daemon is killed, static routes and another speaker's route are added

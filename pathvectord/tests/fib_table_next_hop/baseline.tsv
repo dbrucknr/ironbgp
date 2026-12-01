@@ -83,7 +83,7 @@ split	ebgp	v4	bgp	no	no	no	-
 split	ebgp	v4	bh	no	no	no	-
 split	ebgp	v4	none	no	no	no	-
 split	ebgp	v4	mainonly	yes	yes	yes	100
-split	ebgp	v4	self	no	no	no	-
+split	ebgp	v4	self	yes	yes	yes	100
 split	ebgp	v6	conn	yes	yes	yes	100
 split	ebgp	v6	static	yes	yes	yes	100
 split	ebgp	v6	ospf	yes	yes	yes	100

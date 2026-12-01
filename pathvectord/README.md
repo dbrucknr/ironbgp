@@ -169,7 +169,9 @@ What resolves a next hop, in `next_hop_table`:
   With one in the table, nearly every next hop resolves, and the check rejects little.
   Where that is not wanted, resolve against a table without one.
 - A route that would resolve its own next hop is not selected, including one that would
-  be preferred to the route resolving it (same prefix and table).
+  be preferred to the route resolving it (same prefix and table). That applies only where
+  routes are installed into the resolving table (`fib_table` is `next_hop_table`, or that
+  is `0`): installed elsewhere, a route cannot affect resolution and is selected.
 
 A route whose `NEXT_HOP` does not resolve is not selected, installed or advertised. One
 that resolves but cannot be installed stays advertised and is counted in

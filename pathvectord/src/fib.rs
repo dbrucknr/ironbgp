@@ -189,11 +189,14 @@ pub(crate) struct DaemonOracle(
     pub(crate) Option<InstallSlot>,
 );
 
-/// Where the writer puts routes: `fib_table` and `fib_metric`.
+/// Where the writer puts routes, `fib_table` and `fib_metric`, beside the
+/// table next hops are resolved in, `next_hop_table`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InstallSlot {
     pub(crate) table: u32,
     pub(crate) metric: u32,
+    /// 0 resolves against every table.
+    pub(crate) resolving_table: u32,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // as DaemonOracle
@@ -201,6 +204,11 @@ impl InstallSlot {
     /// The table a write ends up in: Linux puts table 0 in `main`.
     fn written_table(self) -> u32 {
         if self.table == 0 { 254 } else { self.table }
+    }
+
+    /// Whether a route written here is one next hops are resolved with.
+    fn changes_resolution(self) -> bool {
+        self.resolving_table == 0 || self.resolving_table == self.written_table()
     }
 
     /// The metric a route gets: Linux gives an IPv6 route of metric 0 the
@@ -234,9 +242,10 @@ impl NextHopOracle for DaemonOracle {
         }
     }
 
-    /// RFC 4271 §9.1.2 / §9.1.2.1: not resolvable if a route for the prefix
-    /// would itself become the longest match for `NEXT_HOP`, unless an attached
-    /// subnet resolves it, in which case no route is used to forward to it.
+    /// RFC 4271 §9.1.2 / §9.1.2.1: not resolvable if a route for the prefix,
+    /// installed into the resolving table, would itself become the longest
+    /// match for `NEXT_HOP`, unless an attached subnet resolves it, in which
+    /// case no route is used to forward to it.
     fn is_resolvable_for(&self, next_hop: &NextHop, destination: IpAddr, prefix_len: u8) -> bool {
         if !self.is_reachable(next_hop) {
             return false;
@@ -279,7 +288,9 @@ impl NextHopOracle for DaemonOracle {
 
 /// Whether a route for `destination/prefix_len`, written into `slot`, would
 /// become the route that resolves `next_hop`, or remove the one that does now
-/// (RFC 4271 §9.1.2: unresolvable "if the route was installed").
+/// (RFC 4271 §9.1.2: unresolvable "if the route was installed in the routing
+/// table"). That table is the one next hops are resolved in: a write into
+/// another leaves resolution as it is, whatever the prefix.
 ///
 /// - More specific than the resolving route: it would be followed instead, so
 ///   it would resolve itself (§9.1.2.1). Not for an attached subnet: the
@@ -296,7 +307,7 @@ fn captures(
     prefix_len: u8,
     next_hop: IpAddr,
 ) -> bool {
-    if !covers(destination, prefix_len, next_hop) {
+    if !slot.changes_resolution() || !covers(destination, prefix_len, next_hop) {
         return false;
     }
     if prefix_len > resolution.matched_len {
@@ -3487,6 +3498,7 @@ mod tests {
     const SLOT: super::InstallSlot = super::InstallSlot {
         table: 254,
         metric: 20,
+        resolving_table: 254,
     };
 
     /// "it is also important that implementations do not consider feasible
@@ -3568,6 +3580,70 @@ mod tests {
         assert!(check(attached(20), "10.0.0.0", 24, "10.0.0.2"));
     }
 
+    /// The routing table of §9.1.2 is the one next hops are resolved in. A
+    /// route installed elsewhere cannot make its `NEXT_HOP` unresolvable.
+    #[test]
+    fn only_a_write_into_the_resolving_table_can_take_over_a_next_hop() {
+        use std::net::IpAddr;
+
+        use pathvector_sys::fib::{Resolution, ResolvingRoute, TableId};
+
+        let ip = |a: &str| a.parse::<IpAddr>().unwrap();
+        let resolved = |matched_len, table| Resolution {
+            next_hop: ImmediateNextHop::direct(ip("10.0.0.9")),
+            matched_len,
+            attached: false,
+            route: Some(ResolvingRoute {
+                table: TableId::new(table).unwrap(),
+                priority: 20,
+            }),
+        };
+        // (installed into, resolved in, whether the write is seen)
+        let tables = [
+            (254, 254, true),
+            (100, 100, true),
+            // Linux writes table 0 into `main`.
+            (0, 254, true),
+            // Every table is compared, the installed one among them.
+            (100, 0, true),
+            (100, 254, false),
+            (254, 100, false),
+            (0, 100, false),
+        ];
+        // A default route resolves, and a longer prefix of each family.
+        let cases = [
+            (0, "198.18.10.0", 24, "198.18.10.10"),
+            (24, "198.18.10.10", 32, "198.18.10.10"),
+            (0, "2001:db8::", 48, "2001:db8::10"),
+            (64, "2001:db8::10", 128, "2001:db8::10"),
+        ];
+        for (table, resolving_table, seen) in tables {
+            let slot = super::InstallSlot {
+                table,
+                metric: 20,
+                resolving_table,
+            };
+            let in_table = if resolving_table == 0 {
+                254
+            } else {
+                resolving_table
+            };
+            for (matched_len, destination, len, next_hop) in cases {
+                assert_eq!(
+                    super::captures(
+                        slot,
+                        &resolved(matched_len, in_table),
+                        ip(destination),
+                        len,
+                        ip(next_hop)
+                    ),
+                    seen,
+                    "{destination}/{len}, installed into {table}, resolved in {resolving_table}"
+                );
+            }
+        }
+    }
+
     /// Linux writes table 0 into `main`, and gives an IPv6 route of metric 0
     /// the metric 1024.
     #[test]
@@ -3575,6 +3651,7 @@ mod tests {
         let slot = super::InstallSlot {
             table: 0,
             metric: 0,
+            resolving_table: 254,
         };
         assert_eq!(slot.written_table(), 254);
         assert_eq!(slot.written_metric("10.0.0.0".parse().unwrap()), 0);

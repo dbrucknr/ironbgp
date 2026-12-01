@@ -795,9 +795,15 @@ check_invariants() {
             fail "$row is selected but not installed"
         fi
         # RFC 4271 §9.1.2: a route covering its own NEXT_HOP more specifically
-        # than what resolves it "would become unresolvable if installed".
-        if [[ $class == self && $sel != no ]]; then
+        # than what resolves it "would become unresolvable if installed". Only
+        # a write into the resolving table can do that: in `split` it goes
+        # into another, so there the route is feasible.
+        if [[ $class == self && $scenario != split && $sel != no ]]; then
             fail "$row would resolve its own next hop but is selected"
+        fi
+        if [[ $class == self && $scenario == split ]] &&
+            [[ $sel != yes || $e != yes || $installed != 100 ]]; then
+            fail "$row cannot affect resolution but is held back"
         fi
     done <"$RESULTS"
 }

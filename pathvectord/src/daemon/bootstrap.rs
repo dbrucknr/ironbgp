@@ -423,6 +423,7 @@ async fn open_kernel_fib(
     let slot = (!disabled).then_some(crate_fib::InstallSlot {
         table: tables.install,
         metric: fib_metric,
+        resolving_table: tables.next_hop,
     });
     let oracles = cfg!(target_os = "linux").then(|| {
         (
