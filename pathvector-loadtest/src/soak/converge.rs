@@ -1132,6 +1132,63 @@ pub(super) mod tests {
         assert_eq!(book.status(Check::WithdrawLatency), Status::Fail);
     }
 
+    /// A 20-octet KEEPALIVE (RFC 4271 §4.4, §6.1) read off the wire is a
+    /// malformed message, and not a sign of life.
+    #[tokio::test]
+    async fn a_keepalive_with_a_body_is_reported_and_breaks_no_silence() {
+        let (peer, daemon) = observer().await;
+        let mut long = wire::keepalive();
+        long[17] = 20;
+        long.push(0);
+        sleep(Duration::from_millis(300)).await;
+        daemon.send(vec![long]).unwrap();
+        sleep(Duration::from_millis(300)).await;
+        let errors = peer.decode_errors();
+        assert!(errors.iter().any(|e| e.contains("KEEPALIVE")), "{errors:?}");
+        assert!(peer.take_silence() >= Duration::from_millis(550));
+    }
+
+    /// What a peer keeps of a handshake answered with `reply`.
+    async fn refused_handshake(reply: Vec<u8>) -> Vec<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut sink = [0u8; 4096];
+            let _ = stream.read(&mut sink).await.unwrap();
+            stream.write_all(&reply).await.unwrap();
+            let _ = stream.read(&mut sink).await;
+        });
+        let mut peer = Peer::new(Spec {
+            name: "observer",
+            addr: Ipv4Addr::LOCALHOST,
+            asn: 64510,
+            hold: 90,
+            recv_buffer: None,
+        });
+        let attempt = peer.connect_as(addr, 64510, Duration::from_secs(10)).await;
+        assert!(attempt.is_err());
+        peer.decode_errors()
+    }
+
+    /// A malformed message during the handshake fails that attempt, and the
+    /// next attempt may succeed: it must be remembered.
+    #[tokio::test]
+    async fn a_malformed_message_in_the_handshake_is_remembered() {
+        let errors = refused_handshake(wire::bad_marker()).await;
+        assert!(errors.iter().any(|e| e.contains("marker")), "{errors:?}");
+    }
+
+    /// RFC 4271 §6.1: an unrecognized message type is an error, also before
+    /// the session is up.
+    #[tokio::test]
+    async fn an_unknown_message_type_in_the_handshake_is_remembered() {
+        let mut unknown = wire::keepalive();
+        unknown[18] = 9;
+        let errors = refused_handshake(unknown).await;
+        assert!(errors.iter().any(|e| e.contains("Other(9)")), "{errors:?}");
+    }
+
     /// Silence is the daemon's whether or not the session outlives the look.
     #[tokio::test]
     async fn silence_is_remembered_after_the_session_is_closed() {

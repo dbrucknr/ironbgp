@@ -200,7 +200,8 @@ impl Peer {
         limit: Duration,
     ) -> Result<(), ConnectError> {
         self.close().await;
-        let (rd, wr) = timeout(limit, handshake(self.spec, dst, open_as))
+        let attempt = handshake(self.spec, dst, open_as, &self.shared.decode_errors);
+        let (rd, wr) = timeout(limit, attempt)
             .await
             .unwrap_or(Err(ConnectError::Silent))?;
         {
@@ -342,6 +343,7 @@ async fn handshake(
     spec: Spec,
     dst: SocketAddr,
     open_as: u32,
+    decode_errors: &Mutex<Vec<String>>,
 ) -> Result<(OwnedReadHalf, OwnedWriteHalf), ConnectError> {
     let io_err = |e: io::Error| ConnectError::Io(e.to_string());
     let sock = TcpSocket::new_v4().map_err(io_err)?;
@@ -362,13 +364,20 @@ async fn handshake(
     wr.write_all(&wire::open(open_as, spec.hold, spec.addr))
         .await
         .map_err(write_err)?;
+    // A later attempt may succeed, so a malformed message is kept here as
+    // well as failing this one.
+    let malformed = |why: String| {
+        decode_errors.lock().unwrap().push(why.clone());
+        ConnectError::Io(why)
+    };
     let mut opened = false;
     loop {
         let (ty, body) = read_message(&mut rd).await.map_err(|e| match e.kind() {
             io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => ConnectError::Closed,
+            io::ErrorKind::InvalidData => malformed(e.to_string()),
             _ => io_err(e),
         })?;
-        match wire::decode(ty, &body).map_err(ConnectError::Io)? {
+        match wire::decode(ty, &body).map_err(malformed)? {
             Message::Open { .. } if !opened => {
                 opened = true;
                 wr.write_all(&wire::keepalive()).await.map_err(write_err)?;
@@ -378,7 +387,7 @@ async fn handshake(
                 return Err(ConnectError::Notification { code, subcode });
             }
             other => {
-                return Err(ConnectError::Io(format!(
+                return Err(malformed(format!(
                     "unexpected message during the handshake: {other:?}"
                 )));
             }
@@ -405,12 +414,16 @@ async fn reader_task(
             Err(e) => break e.to_string(),
         };
         let at = Instant::now();
+        let decoded = wire::decode(ty, &body);
         {
             let mut link = shared.link.lock().unwrap();
-            link.heard();
+            // A malformed message is not a sign of life.
+            if decoded.is_ok() {
+                link.heard();
+            }
             link.bytes_rx += (HEADER_LEN + body.len()) as u64;
         }
-        match wire::decode(ty, &body) {
+        match decoded {
             Ok(Message::Update(update)) => {
                 shared.link.lock().unwrap().updates_rx += 1;
                 shared.table.lock().unwrap().apply(&update, at);

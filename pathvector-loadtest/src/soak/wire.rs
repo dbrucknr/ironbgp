@@ -386,6 +386,16 @@ fn seen_attrs(mut c: Cursor<'_>) -> Result<SeenAttrs, String> {
             return Err(format!("attribute {code} appears twice"));
         }
         check_flags(code, flags)?;
+        // RFC 7606 §7.8 and §7.14, RFC 8092 §6.
+        let member = match code {
+            ATTR_COMMUNITIES => Some(4),
+            ATTR_EXTENDED_COMMUNITIES => Some(8),
+            ATTR_LARGE_COMMUNITIES => Some(12),
+            _ => None,
+        };
+        if member.is_some_and(|m| v.is_empty() || !v.len().is_multiple_of(m)) {
+            return Err(format!("attribute {code} length {}", v.len()));
+        }
         match code {
             ATTR_ORIGIN => a.origin = Some(exact::<1>(v, "ORIGIN")?[0]),
             ATTR_AS_PATH => {
@@ -394,6 +404,10 @@ fn seen_attrs(mut c: Cursor<'_>) -> Result<SeenAttrs, String> {
                 while !s.0.is_empty() {
                     let kind = s.u8("segment type")?;
                     let count = s.u8("segment length")?;
+                    // RFC 7606 §7.2; types 3 and 4 are RFC 5065's.
+                    if !(1..=4).contains(&kind) || count == 0 {
+                        return Err(format!("AS_PATH segment type {kind} of {count}"));
+                    }
                     let asns = (0..count)
                         .map(|_| s.u32("segment ASN"))
                         .collect::<Result<_, _>>()?;
@@ -438,6 +452,25 @@ fn seen_attrs(mut c: Cursor<'_>) -> Result<SeenAttrs, String> {
     Ok(a)
 }
 
+/// The optional parameters, read from their length field on, must end exactly
+/// where the message does: no message is padded (RFC 4271 §4.1), and §4.2
+/// gives an OPEN at least this field. RFC 9072 §2: a first parameter type of
+/// 255 means the length is the two octets that follow it.
+fn open_parameters_end_the_message(mut c: Cursor<'_>) -> Result<(), String> {
+    let mut len = usize::from(c.u8("optional parameters length")?);
+    if len != 0 && c.0.first() == Some(&255) {
+        c.u8("extended length type")?;
+        len = usize::from(c.u16("extended optional parameters length")?);
+    }
+    if c.0.len() != len {
+        return Err(format!(
+            "OPEN optional parameters of {} octets, {len} announced",
+            c.0.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Decodes one message body of type `msg_type`.
 ///
 /// # Errors
@@ -452,6 +485,7 @@ pub fn decode(msg_type: u8, body: &[u8]) -> Result<Message, String> {
             let my_as = c.u16("my AS")?;
             let hold_time = c.u16("hold time")?;
             let bgp_id = Ipv4Addr::from(c.u32("BGP identifier")?);
+            open_parameters_end_the_message(c)?;
             Ok(Message::Open {
                 my_as,
                 hold_time,
@@ -474,7 +508,9 @@ pub fn decode(msg_type: u8, body: &[u8]) -> Result<Message, String> {
             code: c.u8("error code")?,
             subcode: c.u8("error subcode")?,
         }),
-        TYPE_KEEPALIVE => Ok(Message::Keepalive),
+        // RFC 4271 §4.4 and §6.1: a KEEPALIVE is the header alone.
+        TYPE_KEEPALIVE if body.is_empty() => Ok(Message::Keepalive),
+        TYPE_KEEPALIVE => Err(format!("KEEPALIVE of length {}", HEADER_LEN + body.len())),
         other => Ok(Message::Other(other)),
     }
 }
@@ -614,6 +650,58 @@ mod tests {
         assert!(decode(TYPE_UPDATE, &[0, 9, 24]).is_err());
         let header: [u8; HEADER_LEN] = bad_marker()[..HEADER_LEN].try_into().unwrap();
         assert!(body_len(&header).is_err());
+    }
+
+    /// RFC 4271 §4.4: "A KEEPALIVE message consists of only the message header
+    /// and has a length of 19 octets"; §6.1 makes any other length an error.
+    #[test]
+    fn a_keepalive_with_a_body_is_malformed() {
+        assert_eq!(decode(TYPE_KEEPALIVE, &[]), Ok(Message::Keepalive));
+        assert!(decode(TYPE_KEEPALIVE, &[0]).is_err());
+    }
+
+    /// RFC 4271 §4.2: an OPEN is at least 29 octets; §4.1: no padding after the
+    /// message. RFC 9072 §2: with an Optional Parameter type of 255 the length
+    /// is a two-octet Extended Optional Parameters Length.
+    #[test]
+    fn an_open_is_as_long_as_it_says() {
+        let fixed = [4, 0xFB, 0xF4, 0, 90, 192, 0, 2, 1];
+        let with = |rest: &[u8]| decode(TYPE_OPEN, &[&fixed[..], rest].concat());
+        assert!(with(&[0]).is_ok(), "29 octets, no parameters");
+        assert!(with(&[]).is_err(), "28 octets");
+        assert!(with(&[0, 0]).is_err(), "padding");
+        assert!(with(&[4, 2, 2, 2, 0]).is_ok());
+        assert!(with(&[4, 2, 2, 2]).is_err(), "parameters cut short");
+        assert!(with(&[255, 255, 0, 5, 2, 0, 2, 2, 0]).is_ok(), "extended");
+        assert!(with(&[255, 255, 0, 5, 2, 0, 2]).is_err(), "extended, cut");
+    }
+
+    /// RFC 4271 §4.3 and §4.5: an UPDATE is at least 23 octets and a
+    /// NOTIFICATION at least 21.
+    #[test]
+    fn updates_and_notifications_have_minimum_lengths() {
+        assert!(decode(TYPE_UPDATE, &[0, 0, 0, 0]).is_ok());
+        assert!(decode(TYPE_UPDATE, &[0, 0, 0]).is_err());
+        assert!(decode(TYPE_NOTIFICATION, &[6, 2]).is_ok());
+        assert!(decode(TYPE_NOTIFICATION, &[6]).is_err());
+    }
+
+    /// RFC 7606 §7.8 and §7.14, RFC 8092 §6: a community attribute's length is
+    /// a non-zero multiple of its member size. RFC 7606 §7.2: an `AS_PATH`
+    /// segment is of a known type and has at least one AS number.
+    #[test]
+    fn empty_community_attributes_and_bad_segments_are_malformed() {
+        let with = |attr: &[u8]| {
+            let len = u8::try_from(attr.len()).unwrap();
+            decode(TYPE_UPDATE, &[&[0, 0, 0, len][..], attr].concat())
+        };
+        for code in [8, 16, 32] {
+            assert!(with(&[0xC0, code, 0]).is_err(), "attribute {code} empty");
+        }
+        // An empty AS_PATH is what a route sent to an internal peer has.
+        assert!(with(&[0x40, 2, 0]).is_ok());
+        assert!(with(&[0x40, 2, 2, 2, 0]).is_err(), "empty segment");
+        assert!(with(&[0x40, 2, 6, 9, 1, 0, 0, 0, 1]).is_err(), "type 9");
     }
 
     /// The defects used by the malformed-peer scenarios are the ones the

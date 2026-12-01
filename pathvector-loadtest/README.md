@@ -221,7 +221,8 @@ not start. Judging resource growth needs at least 5 cycles.
 | `export-reject-peers-sent-nothing` | a source is sent any route | |
 | `healthy-peer-silence-bounded` | a healthy peer hears nothing from the daemon for too long (hold 9 s) | 6 s |
 | `no-unexpected-session-reset` | a session ends that the harness did not end | |
-| `daemon-messages-well-formed`, `daemon-stays-running` | | |
+| `daemon-messages-well-formed` | anything the daemon sends, in the handshake or after, has a bad header, a length its type does not allow (a KEEPALIVE is 19 octets, an OPEN ends with its parameters), an unexpected type, or a malformed UPDATE | |
+| `daemon-stays-running` | the daemon is gone when a step ends or when the harness stops it | |
 | `rss-bounded` | peak RSS over the cap, or the median settled RSS of the last third of cycles exceeds that of the first third by too much (first cycle excluded) | 512 MiB; +64 MiB |
 | `open-descriptors-bounded`, `threads-bounded` | same comparison | +4 |
 | `recovery-source-reset`, `-observer-reset`, `-daemon-restart-full-replay` | tables do not become exact again | |
@@ -264,12 +265,20 @@ management call that caused it (see the hooks).
 judged by when each UPDATE arrived, never by when the harness looked at the
 table. A change that never arrived fails latency however short the wait; a
 session is judged for silence and unexpected loss before the harness itself
-closes or pauses it; and nothing is left unjudged when a run ends. Peak
-resource figures are the highest of one-second samples.
+closes or pauses it; and nothing is left unjudged when a run ends. What is kept
+for the whole run (peak RSS, and what each peer was sent) is judged again after
+the daemon is stopped, so the RSS cap also covers the drain, the probes and the
+restart. Peak resource figures are the highest of one-second samples.
 
 **Results from harness commits before this rule** (source tree `3976877`, pushed
 head `fc447a8` and earlier) cannot be relied on for the re-advertisement check:
 a held-back advertisement passed if it was there at the next look, however late.
+
+**Results from `581c472` and earlier** also did not check the length of a
+KEEPALIVE or OPEN or of an empty community attribute, did not record malformed
+handshake messages, and judged the RSS cap only up to the end of the cycles. The
+peaks in the runs below are all under the cap; what the daemon sent in them
+cannot be re-checked.
 
 `soak`'s assertions have their own tests: injected missing, stale, wrong and
 late routes are caught, including end to end over TCP against a scripted
