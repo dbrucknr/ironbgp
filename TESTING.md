@@ -315,7 +315,8 @@ over a model of the three kernel operations, including a stop after every operat
 ledger that fails at random. The kernel tests also stop the writer between the record and the
 kernel. `pathvectord`'s `fib::journal` tests cover unwritable storage, failed writes, a removed
 or damaged file; `tests/startup_failure.rs` (Linux) that the daemon does not start, or dial,
-without a usable journal.
+without a usable journal. For #300 the kernel tests check that the BGP routes listed at
+startup are those of the table installed into.
 
 `pathvectord/src/fib/kernel_tests.rs` runs the asynchronous writer itself (`FibManager` over
 `FibWriter`) and reads the table with `ip route`: every pair of operations from every starting
@@ -347,20 +348,21 @@ docker run --rm --network none --cap-add NET_ADMIN \
   cargo test -p pathvector-sys --test kernel_fib_netns -- --ignored
 ```
 
-### Next-hop resolution with a non-default `fib_table`
+### Next-hop resolution: `fib_table` and `next_hop_table`
 
 [`pathvectord/tests/fib_table_next_hop/`](pathvectord/tests/fib_table_next_hop/README.md)
 runs the real daemon between BIRD peers in separate network namespaces and records what
-is selected, advertised and installed for each `fib_table` setting (issue #186), and
-checks the installed gateway (#299) and that a kill and restart touches only the daemon's own
-routes, that a journal made unwritable freezes the kernel table and fails `/readyz` until it
-is repaired, and that an unusable one stops startup. It needs Docker and is not part of CI:
+is selected, advertised and installed for each setting of the two tables (issues #186
+and #300), and checks the installed gateway (#299) and that a kill and restart touches only
+the daemon's own routes, that a journal made unwritable freezes the kernel table and fails
+`/readyz` until it is repaired, and that an unusable one stops startup. It needs Docker and is
+not part of CI:
 
 ```bash
 pathvectord/tests/fib_table_next_hop/run.sh
 ```
 
-Its baseline records current behaviour, including open gaps; read its README before
+Its baseline records expected behaviour, including open gaps; read its README before
 updating a row.
 
 `pathvectord`'s kernel tests and this lab are the end-to-end evidence for the writer and
@@ -758,6 +760,7 @@ Both run the daemon with `CAP_NET_ADMIN` and add routes inside its container.
 | Test | Rule | What it proves |
 |---|---|---|
 | `an_originated_route_that_would_resolve_itself_is_not_advertised` | RFC 4271 §9.1.2, §9.1.2.1 | Originating it succeeds and it stays listed, but it is not selected and the peer is not sent it, while routes with the same next hop are. IPv4 only: an IPv6 request's next hop is not used |
+| `an_originated_route_installed_beside_the_resolving_table_is_advertised` | RFC 4271 §3.2, §9.1.2 (applying them to two Linux tables is an interpretation) | With `fib_table` apart from `next_hop_table`, the same origination is selected, advertised and listed |
 | `a_blocked_route_fails_readyz_until_the_other_route_is_gone` | `pathvectord/README.md`, "Routes the daemon did not add"; RFC 4271 §3.2 | A learned route held off by another source's route makes `/readyz` 503 (`kernel_fib_routes_not_applied`) and leaves that route alone; once it is removed the BGP route installs and `/readyz` recovers in the same process |
 
 ### Protocol validation notes

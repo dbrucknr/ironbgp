@@ -68,7 +68,7 @@ fn exit_code(dir: &Path, config: &str, health_port: Option<u16>) -> Option<i32> 
 fn config(grpc: u16, bgp: u16, health: u16) -> String {
     format!(
         "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\ngrpc_port = {grpc}\n\
-         bgp_port = {bgp}\nhealth_port = {health}\nfib_table = 4242\n"
+         bgp_port = {bgp}\nhealth_port = {health}\nfib_table = 4242\nnext_hop_table = 4242\n"
     )
 }
 

@@ -28,6 +28,7 @@ use super::{ApplyFibChange, DaemonOracle, FibManager, InstallSlot, KernelResolve
 const SLOT: InstallSlot = InstallSlot {
     table: TABLE,
     metric: METRIC,
+    resolving_table: TABLE,
 };
 
 const TABLE: u32 = 254;
@@ -475,6 +476,80 @@ async fn a_route_that_would_replace_its_resolver_is_not_written<F: Family>(case:
     );
 }
 
+/// RFC 4271 §9.1.2 excludes a route that "would become unresolvable if [it]
+/// was installed in the routing table". Installed into another table than the
+/// one next hops are resolved in, a route covering its own `NEXT_HOP` more
+/// specifically leaves that resolution alone: it is selected and installed.
+async fn a_route_installed_beside_the_resolving_table_is_written<F: Family>() {
+    const INSTALL: u32 = 100;
+    setup();
+    ip(&[
+        F::FLAG,
+        "route",
+        "replace",
+        F::BEHIND,
+        "via",
+        &F::gateway(8),
+    ]);
+    let slot = InstallSlot {
+        table: INSTALL,
+        metric: METRIC,
+        resolving_table: TABLE,
+    };
+    let (kernel_fib, _changes) = KernelFib::new(TABLE);
+    let oracle = DaemonOracle(kernel_fib.oracle(), Some(slot));
+    let resolver = KernelResolver {
+        oracle: kernel_fib.oracle(),
+        slot,
+    };
+    let mut status = kernel_fib.status();
+    tokio::spawn(kernel_fib.spawn());
+    status
+        .wait_for(|s| s.health().is_ready())
+        .await
+        .expect("the table is read");
+
+    // A host route to NEXT_HOP itself.
+    let host: std::net::IpAddr = F::BEHIND_HOST.parse().unwrap();
+    let (nh, len) = match host {
+        std::net::IpAddr::V4(a) => (NextHop::V4(a), 32),
+        std::net::IpAddr::V6(a) => (NextHop::V6(a), 128),
+    };
+    assert!(oracle.is_resolvable_for(&nh, host, len));
+
+    let fib = FibManager::new(
+        FibWriter::new(INSTALL, METRIC).expect("netlink socket"),
+        resolver,
+    );
+    let prefix = format!("{host}/{len}");
+    F::apply_via(&fib, &prefix, F::BEHIND_HOST);
+    let installed = || {
+        let out = Command::new("ip")
+            .args([F::FLAG, "route", "show", "table", "100", "proto", "bgp"])
+            .output()
+            .expect("run ip");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !installed().contains(&format!("via {} ", F::gateway(8))) {
+        assert!(Instant::now() < deadline, "not installed: {}", installed());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Resolution is what it was, so the route stays selected.
+    assert!(oracle.is_resolvable_for(&nh, host, len));
+    assert_eq!(
+        kernel(F::FLAG, &prefix),
+        Kernel::Absent,
+        "main is untouched"
+    );
+    F::apply(&fib, &prefix, Op::Withdraw);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !installed().is_empty() {
+        assert!(Instant::now() < deadline, "not removed: {}", installed());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// A device route of universe scope, as some routing daemons install: the
 /// kernel takes a gateway on it only as on-link.
 async fn next_hop_on_a_universe_scope_device_route_is_installed(case: usize) {
@@ -603,6 +678,14 @@ kernel_test!(
 kernel_test!(
     ipv6_resolver_of_its_own_next_hop_is_not_replaced,
     a_route_that_would_replace_its_resolver_is_not_written::<V6>(5)
+);
+kernel_test!(
+    ipv4_route_installed_beside_the_resolving_table_is_written,
+    a_route_installed_beside_the_resolving_table_is_written::<V4>()
+);
+kernel_test!(
+    ipv6_route_installed_beside_the_resolving_table_is_written,
+    a_route_installed_beside_the_resolving_table_is_written::<V6>()
 );
 kernel_test!(
     ipv4_universe_scope_device_route_resolves,

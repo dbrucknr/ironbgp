@@ -4,7 +4,11 @@
 //! RFC 4271 §9.1.2: a route MUST be excluded from the Phase 2 decision
 //! function if its NEXT_HOP is not resolvable, "or if it would become
 //! unresolvable if the route was installed in the routing table". §9.1.2.1
-//! names the case: a route resolved through itself.
+//! names the case: a route resolved through itself. The routing table there is
+//! the one next hops are resolved in (§3.2). Reading that as Linux's
+//! `next_hop_table`, a route installed into another `fib_table` cannot change
+//! the resolution, so the exclusion does not apply to it. The RFC does not
+//! discuss several tables; that step is an interpretation.
 //!
 //! IPv4 only. `OriginateRoute` does not use the `next_hop` of an IPv6 request
 //! (the originated route has none), so IPv6 origination cannot express this
@@ -18,7 +22,7 @@ use pathvector_client::{
     DaemonClient,
     types::{Origin, OriginateRouteParams},
 };
-use pathvector_e2e::{FibHarness, docker_output, wait_for_gobgp_rib_entry};
+use pathvector_e2e::{FibHarness, docker_output, wait_for_gobgp_rib_entry, wait_for_route};
 
 /// Resolved only by `100.64.0.0/16`.
 const NEXT_HOP: &str = "100.64.1.1";
@@ -100,5 +104,21 @@ async fn an_originated_route_that_would_resolve_itself_is_not_advertised() {
     assert!(!at_peer.contains(COVERING), "advertised:\n{at_peer}");
     let best = h.client.get_best_route(COVERING).await.expect("best route");
     assert_eq!(best, None, "selected");
+    assert_listed(&mut h, COVERING).await;
+}
+
+/// With the route installed into another table than the one resolving its next
+/// hop, the same origination is selected and advertised.
+#[tokio::test]
+async fn an_originated_route_installed_beside_the_resolving_table_is_advertised() {
+    let mut h = FibHarness::new_with_daemon_settings("fib_table = 100\nnext_hop_table = 254").await;
+    resolve_by_a_shorter_route(&h);
+
+    originate(&mut h, COVERING).await;
+    wait_at_peer(&h, COVERING).await;
+    let best = wait_for_route(&mut h.client, COVERING, Duration::from_secs(5))
+        .await
+        .expect("selected");
+    assert_eq!(best.peer_address, None, "not the originated route");
     assert_listed(&mut h, COVERING).await;
 }

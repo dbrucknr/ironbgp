@@ -157,6 +157,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn there_are_no_routes_without_a_kernel_table() {
+        let fw = FibWriter::new(254, 20).unwrap();
+        assert_eq!(fw.bgp_routes().await.unwrap(), (vec![], vec![]));
+    }
+
+    #[tokio::test]
     async fn install_v4_is_noop() {
         let fw = FibWriter::new(254, 20).unwrap();
         assert!(

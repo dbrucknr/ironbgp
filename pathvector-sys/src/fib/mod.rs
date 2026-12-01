@@ -624,11 +624,12 @@ impl KernelOracle {
 
 // ── KernelFib ────────────────────────────────────────────────────────────────
 
-/// Routing table to track.
+/// The main routing table, populated by connected routes, static routes and,
+/// by default, installed BGP routes.
 ///
-/// `254` is `RT_TABLE_MAIN` — the default kernel routing table populated by
-/// connected routes, static routes, and BGP-installed routes. `0` means all
-/// tables (useful for debugging; not recommended for production).
+/// [`KernelFib`] takes the table next hops are resolved against and
+/// [`FibWriter`] the table routes are installed into; they need not be the same.
+/// To either, `0` means all tables.
 pub const RT_TABLE_MAIN: u32 = 254;
 
 /// Background subscriber that keeps a [`FibSnapshot`] current via netlink.

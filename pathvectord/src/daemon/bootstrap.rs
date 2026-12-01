@@ -54,7 +54,9 @@ use crate::{
 /// without is lost; the caller exits the process.
 pub(crate) async fn run(cfg: config::Config, management: ManagementListener) -> FatalFailure {
     let kernel = open_kernel_fib(
-        cfg.daemon.fib_table,
+        cfg.daemon
+            .fib_tables()
+            .expect("main refuses a config without usable tables"),
         cfg.daemon.fib_metric,
         RouteInstall::configured(&cfg.daemon),
         requirements(&cfg).fib,
@@ -391,7 +393,7 @@ impl RouteInstall {
 /// Starts kernel FIB tracking and opens the route writer, after removing the
 /// routes a previous run recorded as its own and left behind.
 async fn open_kernel_fib(
-    fib_table: u32,
+    tables: config::FibTables,
     fib_metric: u32,
     install: RouteInstall,
     need: Need,
@@ -402,7 +404,15 @@ async fn open_kernel_fib(
     // RTM_DELROUTE events; KernelOracle exposes the snapshot for next-hop
     // reachability queries.  FibWriter handles the write side (route install /
     // remove).  On non-Linux platforms both are no-ops.
-    let (kernel_fib, fib_change_rx) = pathvector_sys::KernelFib::new(fib_table);
+    //
+    // The tracker follows the table next hops are resolved against; the writer
+    // owns the one routes are installed into (issue #300).
+    tracing::info!(
+        fib_table = tables.install,
+        next_hop_table = tables.next_hop,
+        "kernel routing tables"
+    );
+    let (kernel_fib, fib_change_rx) = pathvector_sys::KernelFib::new(tables.next_hop);
     // oracle() takes &self; build oracles before spawn() moves kernel_fib into
     // the background task.  Only on Linux, where spawn() actually populates the
     // FIB snapshot via rtnetlink — on non-Linux the snapshot stays empty (stub
@@ -411,8 +421,9 @@ async fn open_kernel_fib(
     // AlwaysReachable (the DaemonState default) is correct there.
     let disabled = matches!(install, RouteInstall::Disabled);
     let slot = (!disabled).then_some(crate_fib::InstallSlot {
-        table: fib_table,
+        table: tables.install,
         metric: fib_metric,
+        resolving_table: tables.next_hop,
     });
     let oracles = cfg!(target_os = "linux").then(|| {
         (
@@ -436,7 +447,7 @@ async fn open_kernel_fib(
             "kernel FIB integration is only available on Linux",
         ))
     } else {
-        pathvector_sys::FibWriter::new(fib_table, fib_metric)
+        pathvector_sys::FibWriter::new(tables.install, fib_metric)
     };
 
     // Gap 4: remove what a previous run left behind, before the event loop

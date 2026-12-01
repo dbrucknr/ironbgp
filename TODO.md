@@ -2320,10 +2320,11 @@ immediate next hop comes from the resolving route (#299).
   when a routing change makes it best, now including one with a next hop behind a gateway
   ([#280](https://github.com/dbrucknr/pathvector/issues/280)).
 
-**Negative routes: what the snapshot still cannot see** (follow-ups to #57):
+**Negative routes: what the snapshot still cannot see** (follow-ups to #57, tracked in
+[#186](https://github.com/dbrucknr/pathvector/issues/186)):
 
 - *Policy routing.* A `throw` route, or any route in a table other than the mirrored
-  one, is resolved against the mirrored table alone: thrown traffic is reported
+  one (`next_hop_table`), is resolved against the mirrored table alone: thrown traffic is reported
   unreachable even if a later `ip rule` table would carry it. Modelling the rule chain
   (`fib_rules_lookup`) would need a rule dump and per-table snapshots.
 - *Nexthop objects.* A route through `RTA_NH_ID` is classified by the type the kernel

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Next-hop resolution with a non-default `[daemon] fib_table` (issue #186).
+# Next-hop resolution and the tables of `[daemon] fib_table` / `next_hop_table`
+# (issues #186, #299, #300).
 #
 # Runs pathvectord between two BIRD route sources and two BIRD observers, each
-# in its own network namespace, once per `fib_table` scenario, and records what
+# in its own network namespace, once per scenario, and records what
 # is selected, advertised and installed. See README.md for the topology, the
 # next-hop classes and how to read the results.
 #
@@ -14,7 +15,7 @@
 #   PATHVECTORD  daemon binary   (default: pathvectord on PATH)
 #   PATHVECTOR   CLI binary      (default: pathvector on PATH)
 #   OUT          results folder  (default: a new temporary folder)
-#   SCENARIOS    subset to run   (default: "default empty covering all")
+#   SCENARIOS    subset to run   (default: all of them, see ALL_SCENARIOS)
 #
 # Exit status: 0 results equal baseline.tsv; 1 they differ; 2 an invariant or a
 # harness check failed.
@@ -25,7 +26,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 PATHVECTORD=${PATHVECTORD:-pathvectord}
 PATHVECTOR=${PATHVECTOR:-pathvector}
 OUT=${OUT:-$(mktemp -d)}
-SCENARIOS=${SCENARIOS:-"default empty covering all"}
+ALL_SCENARIOS="default split empty covering all defaultroute refused"
+SCENARIOS=${SCENARIOS:-$ALL_SCENARIOS}
 
 TAG="pv186-$$"
 DUT="$TAG-dut"
@@ -188,7 +190,11 @@ setup_dut_routes() { # scenario
         $r 198.18.4.0/24 via $via4 table 100
         $r fd00:c4::/64 via $via6 table 100
         ;;
-    empty | all) ;;
+    split | empty | all | refused) ;;
+    defaultroute)
+        $r default via $via4
+        $r default via $via6
+        ;;
     covering)
         $r 10.1.0.0/24 dev link1 table 100
         $r 10.2.0.0/24 dev link2 table 100
@@ -279,7 +285,7 @@ protocol bgp dut {
 EOF
 }
 
-dut_config() { # fib_table
+dut_config() { # fib_table [next_hop_table]
     mkdir -p "$WORK/journal"
     cat >"$WORK/pathvectord.toml" <<EOF
 [daemon]
@@ -291,6 +297,7 @@ grpc_port = 50051
 bgp_port = 179
 local_ipv6 = "fd00:3::1"
 fib_table = $1
+${2:+next_hop_table = $2}
 EOF
     local link asn direction
     for link in 1 2 3 4; do
@@ -390,7 +397,8 @@ observe() { # scenario
     for source in orig ebgp ibgp; do
         for family in v4 v6; do
             for class in $(classes $source $family); do
-                [[ $scenario == empty || $scenario == all ]] && [[ $class == t100 ]] && continue
+                [[ $scenario != default && $scenario != covering ]] &&
+                    [[ $class == t100 ]] && continue
                 p=$(prefix $source $family "$class")
                 sel=no e=no i=no
                 grep -qF -- "$p" <<<"$best" && sel=yes
@@ -662,27 +670,47 @@ dynamic_checks() { # scenario
     report removed
 }
 
+# A table of its own without next_hop_table: the daemon says what to add and
+# does not start (issue #300).
+check_refused() {
+    local status=0
+    dut_config 100
+    ip netns exec "$DUT" timeout 20 "$PATHVECTORD" "$WORK/pathvectord.toml" \
+        >"$WORK/pathvectord.log" 2>&1 || status=$?
+    [[ $status == 1 ]] || fail "refused: exit status $status, expected 1"
+    grep -q 'next_hop_table = 254' "$WORK/pathvectord.log" ||
+        fail "refused: the message does not name the setting to add"
+}
+
 run_scenario() { # name
-    local scenario=$1 table ns class family
+    local scenario=$1 table next_hop_table="" ns class family
     case $scenario in
-    default) table=254 ;;
-    empty | covering) table=100 ;;
+    default | defaultroute) table=254 ;;
+    split) table=100 next_hop_table=254 ;;
+    empty | covering) table=100 next_hop_table=100 ;;
     all) table=0 ;;
+    refused) table=100 ;;
     *)
         fail "unknown scenario $scenario"
         return
         ;;
     esac
-    echo "== scenario $scenario (fib_table = $table)" >&2
+    echo "== scenario $scenario (fib_table = $table, next_hop_table = ${next_hop_table:-unset})" >&2
     cleanup
     rm -rf "${WORK:?}"/*
     setup_topology
     setup_dut_routes "$scenario"
+    if [[ $scenario == refused ]]; then
+        check_refused
+        mkdir -p "$OUT/$scenario"
+        cp "$WORK"/pathvectord.log "$WORK"/pathvectord.toml "$OUT/$scenario/"
+        return
+    fi
     source_config "$SRC_E" ebgp 65002 1
     source_config "$SRC_I" ibgp 65001 2
     observer_config "$OBS_E" 65003 3
     observer_config "$OBS_I" 65001 4
-    dut_config $table
+    dut_config $table "$next_hop_table"
     for ns in "$SRC_E" "$SRC_I" "$OBS_E" "$OBS_I"; do
         ip netns exec "$ns" bird -c "$WORK/$ns.conf" -s "$WORK/$ns.ctl"
     done
@@ -701,10 +729,10 @@ run_scenario() { # name
     # 2: a harness check failed, as opposed to 1: the results differ.
     observe "$scenario" >>"$RESULTS" || exit 2
     snapshot_evidence "$OUT/$scenario"
-    if [[ $scenario == default ]]; then
+    if [[ $scenario == default || $scenario == split ]]; then
         check_gateways
     fi
-    if [[ $scenario == default || $scenario == empty ]]; then
+    if [[ $scenario == default || $scenario == split || $scenario == empty ]]; then
         dynamic_checks "$scenario" >>"$RESULTS" || exit 2
     fi
     if [[ $scenario == default ]]; then
@@ -723,23 +751,40 @@ check_invariants() {
     local scenario source family class sel e i installed
     # No rows would satisfy every check below.
     for scenario in $SCENARIOS; do
+        # `refused` checks that the daemon does not start, and records nothing.
+        [[ $scenario == refused ]] && continue
         grep -q "^$scenario"$'\t' "$RESULTS" || fail "scenario $scenario produced no rows"
     done
     while IFS=$'\t' read -r scenario source family class sel e i installed; do
-        local row="$scenario $source $family $class"
+        local row="$scenario $source $family $class" dropped=""
+        # IPv6 OriginateRoute drops the next hop, so nothing is validated.
+        [[ $source == orig && $family == v6 ]] && dropped=yes
         # RFC 4271 §9.1.2: "If the NEXT_HOP attribute of a BGP route depicts an
         # address that is not resolvable [...] the BGP route MUST be excluded
         # from the Phase 2 decision function."
-        if [[ $class == none ]] && [[ $sel == yes || $e == yes || $i == yes ]]; then
-            if [[ $source == orig && $family == v6 ]]; then
+        # A default route does match, so there `none` is resolvable.
+        if [[ $scenario != defaultroute && $class == none ]] &&
+            [[ $sel == yes || $e == yes || $i == yes ]]; then
+            if [[ -n $dropped ]]; then
                 echo "KNOWN DEFECT: $row is advertised (OriginateRoute drops an IPv6 next hop)"
             else
                 fail "$row has an unresolvable next hop but is selected or advertised"
             fi
         fi
+        # A blackholed next hop is never resolvable where its table is used.
+        if [[ -z $dropped && $scenario =~ ^(default|split|all|defaultroute)$ && $class == bh ]] &&
+            [[ $sel == yes || $e == yes || $i == yes ]]; then
+            fail "$row has a blackholed next hop but is selected or advertised"
+        fi
+        # Only a BGP route covers `bgp` where there is no default route.
+        if [[ -z $dropped && $scenario != defaultroute && $scenario != covering && $class == bgp ]] &&
+            [[ $sel == yes || $e == yes || $i == yes ]]; then
+            fail "$row is covered by a BGP route alone but is selected or advertised"
+        fi
         # RFC 4271 §3.2: "the Routing Table is used for resolution of the
-        # next-hop addresses". With the default table these are in it.
-        if [[ $scenario == default && $class =~ ^(conn|static|ospf|mainonly)$ ]] &&
+        # next-hop addresses". Where that table is main, these are in it.
+        if [[ $scenario =~ ^(default|split|defaultroute)$ &&
+            $class =~ ^(conn|static|ospf|mainonly)$ ]] &&
             [[ $sel != yes || $e != yes ]]; then
             fail "$row is resolvable in the main table but not advertised"
         fi
@@ -750,20 +795,27 @@ check_invariants() {
             fail "$row is selected but not installed"
         fi
         # RFC 4271 §9.1.2: a route covering its own NEXT_HOP more specifically
-        # than what resolves it "would become unresolvable if installed".
-        if [[ $class == self && $sel != no ]]; then
+        # than what resolves it "would become unresolvable if installed". Only
+        # a write into the resolving table can do that: in `split` it goes
+        # into another, so there the route is feasible.
+        if [[ $class == self && $scenario != split && $sel != no ]]; then
             fail "$row would resolve its own next hop but is selected"
+        fi
+        if [[ $class == self && $scenario == split ]] &&
+            [[ $sel != yes || $e != yes || $installed != 100 ]]; then
+            fail "$row cannot affect resolution but is held back"
         fi
     done <"$RESULTS"
 }
 
-# The failing workloads of issue #186: reachable through the main table, held
-# back because fib_table names another, empty one.
+# The failing workload of issue #186: reachable through main, held back when
+# resolution is left to an empty table. `split` is the same install table with
+# next_hop_table = 254.
 report_gap() {
     awk -F'\t' '$1 == "empty" && !($2 == "orig" && $3 == "v6") &&
             $4 ~ /^(conn|static|ospf|mainonly)$/ {
             total++; if ($5 == "no") held++ }
-        END { printf "empty fib_table: %d of %d routes with a next hop reachable via main are not selected\n",
+        END { printf "next_hop_table naming an empty table: %d of %d routes with a next hop reachable via main are not selected\n",
             held, total }' "$RESULTS"
 }
 
@@ -783,7 +835,7 @@ echo "results and evidence: $OUT"
 if ((FAILED)); then
     exit 2
 fi
-if [[ $SCENARIOS == "default empty covering all" ]]; then
+if [[ $SCENARIOS == "$ALL_SCENARIOS" ]]; then
     if diff -u <(grep -v '^#' "$HERE/baseline.tsv") "$RESULTS"; then
         echo "results equal baseline.tsv"
     else

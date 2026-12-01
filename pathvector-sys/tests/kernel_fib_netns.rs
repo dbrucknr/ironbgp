@@ -2192,3 +2192,32 @@ async fn a_static_route_survives_the_writer() {
 async fn another_bgp_speakers_route_survives_the_writer() {
     another_sources_route_survives("pvtestownB", RouteProtocol::Bgp, 41).await;
 }
+
+// ── Issue #300: a table of one's own to install into ────────────────────────
+
+/// Next hops may be resolved against `main` while routes go elsewhere. What
+/// startup reports follows the table installed into.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+async fn bgp_routes_are_those_of_the_installed_table_alone() {
+    assert_disposable_namespace(&connect()).await;
+    let main = FibWriter::new(RT_TABLE_MAIN, 20).expect("netlink socket");
+    let own = FibWriter::new(4300, 20).expect("netlink socket");
+    let others4: Ipv4Addr = "198.19.30.0".parse().unwrap();
+    let ours4: Ipv4Addr = "198.19.31.0".parse().unwrap();
+    let others6: Ipv6Addr = "2001:db8:30::".parse().unwrap();
+    let ours6: Ipv6Addr = "2001:db8:31::".parse().unwrap();
+    main.install_blackhole_v4(others4, 24).await.unwrap();
+    main.install_blackhole_v6(others6, 48).await.unwrap();
+    own.install_blackhole_v4(ours4, 24).await.unwrap();
+    own.install_blackhole_v6(ours6, 48).await.unwrap();
+
+    let (v4, v6) = own.bgp_routes().await.unwrap();
+    assert_eq!(v4, [(ours4, 24)]);
+    assert_eq!(v6, [(ours6, 48)]);
+
+    main.withdraw_v4(others4, 24).await.unwrap();
+    main.withdraw_v6(others6, 48).await.unwrap();
+    own.withdraw_v4(ours4, 24).await.unwrap();
+    own.withdraw_v6(ours6, 48).await.unwrap();
+}

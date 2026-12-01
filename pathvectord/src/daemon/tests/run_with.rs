@@ -113,6 +113,7 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
             cluster_id: None,
             confederation_id: None,
             fib_table: 254,
+            next_hop_table: None,
             fib_metric: 20,
             fib_journal: None,
             fib_install: true,

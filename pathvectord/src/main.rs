@@ -57,6 +57,13 @@ async fn main() {
         std::process::exit(1);
     });
 
+    // Refused before anything is touched: guessing a table would change which
+    // routes are advertised.
+    if let Err(e) = cfg.daemon.fib_tables() {
+        eprintln!("invalid config {path}: {e}");
+        std::process::exit(1);
+    }
+
     // Checked before anything with a side effect runs, so a configuration that
     // would expose the management API stops the daemon here.
     let config_dir = std::path::PathBuf::from(&path)
