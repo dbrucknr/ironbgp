@@ -162,16 +162,19 @@ impl Soak {
         self.controller.reconcile().await?;
         self.peers[Role::SlowPeer].set_reading(true);
         self.stalled = false;
-        let outcome = match self
-            .observers_match(&[Role::SlowPeer], self.params.probe_window())
-            .await
-        {
-            Ok(()) => {
-                HookOutcome::Xpass("the stopped reader ended up with an exact table".to_string())
-            }
-            Err(off) if !off.1 => HookOutcome::Xpass(
-                "the daemon reset the stopped reader with no BGP traffic to prompt it".to_string(),
-            ),
+        // The final table is the one the reader had before it stopped, so a
+        // first look can match before its backlog is read: wait for the end
+        // of the session, then look.
+        let resumed = Instant::now();
+        while self.peers[Role::SlowPeer].is_up() && resumed.elapsed() < self.params.probe_window() {
+            sleep(Duration::from_millis(20)).await;
+        }
+        let result = self
+            .observers_match(&[Role::SlowPeer], Duration::ZERO)
+            .await;
+        let notification = self.peers[Role::SlowPeer].link().notification;
+        let outcome = match resumed_outcome(result, notification) {
+            Ok(outcome) => outcome,
             Err(off) => {
                 let held = self
                     .daemon_peer_established(&mut client, Role::SlowPeer)
@@ -311,7 +314,9 @@ impl Soak {
         self.out.book.hook(
             hooks::READINESS,
             match ready {
-                Ok(body) => HookOutcome::Xpass(format!("/readyz answers: {body}")),
+                Ok(body) => HookOutcome::Xpass(format!(
+                    "/readyz answers (existence only; nothing in it is asserted): {body}"
+                )),
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
                     HookOutcome::Skipped(
                         "nothing listens on [daemon] health_port; no /livez or /readyz \
@@ -320,7 +325,9 @@ impl Soak {
                     )
                 }
                 // Something is there: a 503 counts as an endpoint too.
-                Err(e) => HookOutcome::Xpass(format!("health_port answers /readyz with: {e}")),
+                Err(e) => HookOutcome::Xpass(format!(
+                    "health_port answers /readyz (existence only) with: {e}"
+                )),
             },
         );
         let metrics = http_get(self.ports.metrics, "/metrics")
@@ -332,7 +339,9 @@ impl Soak {
         self.out.book.hook(
             hooks::TASK_METRICS,
             match task_series {
-                Some(l) => HookOutcome::Xpass(format!("a task metric exists: {l}")),
+                Some(l) => HookOutcome::Xpass(format!(
+                    "a task metric exists (existence only; its value is not asserted): {l}"
+                )),
                 None => HookOutcome::Skipped(
                     "the daemon exports no task metric; task loss is only inferred from sessions \
                      recovering, threads and descriptors"
@@ -343,11 +352,13 @@ impl Soak {
         for (name, why) in [
             (
                 hooks::INSTANCE_ID,
-                "no instance ID on a read RPC yet; the harness itself told the controller to replay",
+                "not asserted: the harness does not read the daemon instance ID, and itself tells \
+                 the controller to replay",
             ),
             (
                 hooks::SECURE_MANAGEMENT,
-                "the daemon serves plaintext only; connect_management() has no TLS mode",
+                "not exercised: the harness connects over loopback plaintext only; \
+                 connect_management() has no TLS mode",
             ),
             (
                 hooks::RIB_FIB,
@@ -500,6 +511,28 @@ fn undelivered_outcome(diff: &Diff, detail: String) -> HookOutcome {
 
 /// Expected to fail only one way: the daemon keeps the session it overflowed,
 /// and resets it once a BGP UPDATE arrives from someone else.
+/// What the stopped reader's state says once it reads again, or `Err` with how
+/// it differs while its session is still up.
+/// Only the end of the session shows the daemon acted: an exact table on a live
+/// one may mean its queue never overflowed.
+fn resumed_outcome(
+    result: Result<(), (Role, bool, Diff)>,
+    notification: Option<(u8, u8)>,
+) -> Result<HookOutcome, (Role, bool, Diff)> {
+    match result {
+        Ok(()) => Ok(HookOutcome::Skipped(
+            "the stopped reader's session is up and its table exact: nothing shows that its \
+             queue overflowed"
+                .to_string(),
+        )),
+        Err(off) if !off.1 => Ok(HookOutcome::Xpass(format!(
+            "the daemon reset the stopped reader with no BGP traffic to prompt it (NOTIFICATION \
+             read: {notification:?})"
+        ))),
+        Err(off) => Err(off),
+    }
+}
+
 fn management_overflow_outcome(
     what: &str,
     held: bool,
@@ -530,6 +563,14 @@ fn recovery_outcome(back: Result<Duration, ConnectError>, window: Duration) -> H
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The table the stopped reader should end with is the one it had before,
+    /// so matching it with the session up does not show an overflow happened.
+    #[test]
+    fn an_exact_table_with_the_session_up_does_not_prove_the_overflow_was_handled() {
+        let outcome = resumed_outcome(Ok(()), None).unwrap();
+        assert_eq!(outcome.label(), "SKIPPED", "{outcome:?}");
+    }
 
     #[test]
     fn a_hook_retry_is_expected_to_fail_only_by_getting_no_session() {
