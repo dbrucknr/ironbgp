@@ -5,7 +5,7 @@ use proptest::prelude::*;
 
 use crate::{
     AdjRibIn, AdjRibOut, BestPathChange, LocRib, PeerId, Route, RouteBuilder,
-    best_path::select_best,
+    best_path::{select_best, select_best_among},
     oracle::{AlwaysReachable, NextHopOracle},
 };
 
@@ -108,6 +108,41 @@ proptest! {
         let first  = select_best(&candidates).map(|(p, _)| p);
         let second = select_best(&candidates).map(|(p, _)| p);
         prop_assert_eq!(first, second);
+    }
+
+    /// `select_best_among` compares borrowed candidates in whatever order
+    /// the caller holds them; the winner must be the same for every order
+    /// and equal `select_best` on the same set.
+    #[test]
+    fn prop_select_best_among_is_order_independent(candidates in arb_candidates()) {
+        let expected = select_best(&candidates).map(|(p, _)| p);
+        let mut pairs: Vec<_> = candidates.iter().collect();
+        pairs.sort_by_key(|(p, _)| **p);
+        let ascending = select_best_among(pairs.iter().copied(), &AlwaysReachable).map(|(p, _)| p);
+        pairs.reverse();
+        let descending = select_best_among(pairs.iter().copied(), &AlwaysReachable).map(|(p, _)| p);
+        prop_assert_eq!(ascending, expected);
+        prop_assert_eq!(descending, expected);
+    }
+
+    /// The Loc-RIB's winner, chosen in place on every insert, is the one
+    /// `select_best` picks from all the candidates inserted, in any order.
+    #[test]
+    fn prop_loc_rib_best_matches_select_best(candidates in arb_candidates()) {
+        let expected = select_best(&candidates).map(|(p, _)| p);
+        let nlri = candidates.values().next().unwrap().nlri;
+        let mut forward = LocRib::new();
+        let mut backward = LocRib::new();
+        let mut pairs: Vec<_> = candidates.iter().collect();
+        pairs.sort_by_key(|(p, _)| **p);
+        for (p, r) in &pairs {
+            let _ = forward.insert(**p, (*r).clone(), &AlwaysReachable);
+        }
+        for (p, r) in pairs.iter().rev() {
+            let _ = backward.insert(**p, (*r).clone(), &AlwaysReachable);
+        }
+        prop_assert_eq!(forward.best_peer(&nlri), expected);
+        prop_assert_eq!(backward.best_peer(&nlri), expected);
     }
 
     /// When all candidates carry distinct LOCAL_PREF values, the winner is

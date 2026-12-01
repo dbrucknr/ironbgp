@@ -4,7 +4,7 @@ use pathvector_types::Nlri;
 use smallvec::SmallVec;
 
 use crate::{
-    best_path::select_best_with_oracle, best_table::BestTable, canonical::CanonicalNlri,
+    best_path::select_best_among, best_table::BestTable, canonical::CanonicalNlri,
     oracle::NextHopOracle, peer::PeerId, route::Route,
 };
 
@@ -155,7 +155,7 @@ type PeerIndex<A> = AHashMap<CanonicalNlri<A>, SmallVec<[PeerId; 4]>>;
 /// - **Candidates** — every route for that prefix that passed import policy,
 ///   keyed by the peer that announced it. A prefix may have one candidate per
 ///   peer.
-/// - **Best** — the single winning route chosen by `select_best_with_oracle`, recomputed
+/// - **Best** — the single winning route chosen by `select_best_among`, recomputed
 ///   every time the candidate set changes.
 ///
 /// # Prefix identity
@@ -484,21 +484,21 @@ impl<A: IpAddress> LocRib<A> {
         previous: Option<PeerId>,
         oracle: &dyn NextHopOracle,
     ) {
-        // Use peer_index for O(k) lookup instead of scanning the full flat map.
-        // Clone routes into a temp AHashMap — k is typically 1–8, negligible cost.
-        let peer_map: AHashMap<PeerId, Route<A>> = self
-            .peer_index
-            .get(&key)
-            .into_iter()
-            .flatten()
-            .filter_map(|p| Some((*p, self.candidates.get(&(key, *p))?.clone())))
-            .collect();
-
-        if let Some((peer, _)) = select_best_with_oracle(&peer_map, oracle) {
-            self.best.set(key, previous, Some(peer));
-        } else {
-            self.best.set(key, previous, None);
-        }
+        // peer_index gives this prefix's k candidates without scanning the
+        // flat map. They are compared in place: this runs on every insert
+        // and withdrawal, and copying k routes each time made a full-table
+        // load cost O(k²) per prefix.
+        let candidates = &self.candidates;
+        let winner = select_best_among(
+            self.peer_index
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .filter_map(|p| candidates.get(&(key, *p)).map(|r| (p, r))),
+            oracle,
+        )
+        .map(|(peer, _)| peer);
+        self.best.set(key, previous, winner);
     }
 }
 

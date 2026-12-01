@@ -135,9 +135,21 @@ pub fn select_best_with_oracle<'a, A: IpAddress, S: std::hash::BuildHasher>(
     candidates: &'a HashMap<PeerId, Route<A>, S>,
     oracle: &dyn NextHopOracle,
 ) -> Option<(PeerId, &'a Route<A>)> {
+    select_best_among(candidates.iter(), oracle)
+}
+
+/// [`select_best_with_oracle`] over borrowed `(peer, route)` pairs, so a
+/// caller holding its candidates elsewhere need not copy them into a map.
+/// Each peer must appear at most once. The result does not depend on the
+/// order of `candidates`: [`prefer`] is a total order.
+#[must_use]
+pub fn select_best_among<'a, A: IpAddress>(
+    candidates: impl IntoIterator<Item = (&'a PeerId, &'a Route<A>)>,
+    oracle: &dyn NextHopOracle,
+) -> Option<(PeerId, &'a Route<A>)> {
     // Step 1: exclude routes with unreachable next-hops.
     let reachable: Vec<_> = candidates
-        .iter()
+        .into_iter()
         .filter(|(_, route)| {
             route.next_hop.as_ref().is_none_or(|nh| {
                 let prefix = route.nlri.prefix();
