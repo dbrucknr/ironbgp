@@ -175,6 +175,14 @@ impl FibWrite for FibWriter {
         self.own.recover()
     }
 
+    fn unfinished(&self) -> bool {
+        self.own.unfinished()
+    }
+
+    async fn cleanup(&self) -> io::Result<Vec<(IpAddr, u8)>> {
+        self.own.cleanup(&self.kernel).await
+    }
+
     async fn install_v4(
         &self,
         dst: Ipv4Addr,

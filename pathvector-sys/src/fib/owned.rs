@@ -25,6 +25,14 @@
 //!   without a route. For IPv6 the two are briefly an ECMP set.
 //! - A delete names every attribute, so it matches no other source's route.
 //!
+//! # A removal that fails
+//!
+//! A route the writer could not delete is still its own: it stays on record,
+//! is deleted before anything else is written for its destination, and is tried
+//! again by [`FibWrite::cleanup`](super::FibWrite::cleanup). That includes a
+//! replacement whose old route could not be deleted: both routes are then
+//! removed.
+//!
 //! # Limits
 //!
 //! Netlink has no compare-and-swap, so against another writer acting at the
@@ -203,7 +211,11 @@ fn occupied() -> io::Error {
 pub(crate) struct Ownership {
     table: u32,
     metric: u32,
+    /// The route in force for each destination.
     held: Mutex<HashMap<(IpAddr, u8), Forwarding>>,
+    /// Routes of the writer's that may be in the kernel and have to go. With
+    /// `held`, this names every route of the writer's that is there.
+    owed: Mutex<HashMap<(IpAddr, u8), Vec<OwnedRoute>>>,
     ledger: Option<Arc<dyn RouteLedger>>,
 }
 
@@ -213,6 +225,7 @@ impl Ownership {
             table,
             metric,
             held: Mutex::new(HashMap::new()),
+            owed: Mutex::new(HashMap::new()),
             ledger: None,
         }
     }
@@ -224,6 +237,81 @@ impl Ownership {
     fn held(&self) -> std::sync::MutexGuard<'_, HashMap<(IpAddr, u8), Forwarding>> {
         // The map is only read or written whole entries at a time.
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn owed(&self) -> std::sync::MutexGuard<'_, HashMap<(IpAddr, u8), Vec<OwnedRoute>>> {
+        self.owed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes that `route` may be in the kernel and has to go.
+    fn owe(&self, route: OwnedRoute) {
+        let mut owed = self.owed();
+        let routes = owed
+            .entry((route.destination, route.prefix_len))
+            .or_default();
+        if !routes.contains(&route) {
+            routes.push(route);
+        }
+    }
+
+    /// `route` is no longer owed.
+    fn settle(&self, route: &OwnedRoute) {
+        let key = (route.destination, route.prefix_len);
+        let mut owed = self.owed();
+        if let Some(routes) = owed.get_mut(&key) {
+            routes.retain(|r| r != route);
+            if routes.is_empty() {
+                owed.remove(&key);
+            }
+        }
+    }
+
+    /// Removes every route owed for one destination. Each is tried; the first
+    /// error is returned, and what failed stays owed.
+    async fn sweep<K: RouteOps>(&self, kernel: &K, key: (IpAddr, u8)) -> io::Result<()> {
+        let routes = self.owed().get(&key).cloned().unwrap_or_default();
+        let mut failed = None;
+        for route in routes {
+            let result = match self.record(&[], &[route]) {
+                // `false` is success too: it is not there to remove.
+                Ok(()) => kernel.delete(&route).await.map(drop),
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(()) => {
+                    self.settle(&route);
+                    self.removed(&route);
+                }
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Whether some route could not be removed and waits for
+    /// [`cleanup`](Self::cleanup).
+    pub(crate) fn unfinished(&self) -> bool {
+        !self.owed().is_empty()
+    }
+
+    /// Tries again to remove every owed route, and returns the destinations
+    /// that now owe none. Fails only if a removal [cannot be
+    /// recorded](is_unrecorded) before any destination was cleared; otherwise
+    /// the cleared ones are returned and the next call reports it.
+    pub(crate) async fn cleanup<K: RouteOps>(&self, kernel: &K) -> io::Result<Vec<(IpAddr, u8)>> {
+        let keys: Vec<(IpAddr, u8)> = self.owed().keys().copied().collect();
+        let mut cleared = Vec::new();
+        for key in keys {
+            match self.sweep(kernel, key).await {
+                Ok(()) => cleared.push(key),
+                Err(e) if is_unrecorded(&e) && cleared.is_empty() => return Err(e),
+                Err(e) if is_unrecorded(&e) => break,
+                Err(_) => {}
+            }
+        }
+        Ok(cleared)
     }
 
     /// Records a change before it is made. Without a ledger there is nothing
@@ -251,12 +339,15 @@ impl Ownership {
         }
     }
 
-    /// Every route the writer holds.
+    /// Every route of the writer's that may be in the kernel.
     pub(crate) fn held_routes(&self) -> Vec<OwnedRoute> {
-        self.held()
+        let mut routes: Vec<OwnedRoute> = self
+            .held()
             .iter()
             .map(|(key, forwarding)| self.route(*key, *forwarding))
-            .collect()
+            .collect();
+        routes.extend(self.owed().values().flatten());
+        routes
     }
 
     /// Records what `changes` are about to do, in one step.
@@ -267,6 +358,7 @@ impl Ownership {
         let (mut adding, mut removing) = (Vec::new(), Vec::new());
         {
             let held = self.held();
+            let owed = self.owed();
             for change in changes {
                 let key = (change.destination, change.prefix_len);
                 let old = held.get(&key).copied();
@@ -276,6 +368,7 @@ impl Ownership {
                 if let Some(old) = old.filter(|old| Some(*old) != change.to) {
                     removing.push(self.route(key, old));
                 }
+                removing.extend(owed.get(&key).into_iter().flatten());
             }
         }
         ledger
@@ -298,17 +391,25 @@ impl Ownership {
         route: &OwnedRoute,
     ) -> io::Result<bool> {
         self.record(&[], std::slice::from_ref(route))?;
-        let there = kernel.delete(route).await?;
-        self.removed(route);
-        Ok(there)
+        match kernel.delete(route).await {
+            Ok(there) => {
+                self.removed(route);
+                Ok(there)
+            }
+            Err(e) => {
+                self.owe(*route);
+                Err(e)
+            }
+        }
     }
 
     /// Makes the writer's route for the destination `forwarding`.
     ///
     /// If the change [cannot be recorded](is_unrecorded) nothing is written,
-    /// and what the writer held it still holds. On any other error the writer
-    /// holds no route for the destination: the one it held before is removed,
-    /// since what it stood for has been superseded.
+    /// and what the writer held it still holds. On any other error no route
+    /// of the writer's is in force for the destination: the one it held before
+    /// is removed, since what it stood for has been superseded, and one that
+    /// cannot be removed now is [owed](Self::cleanup).
     /// [`io::ErrorKind::AlreadyExists`] means another route holds the
     /// destination.
     pub(crate) async fn set<K: RouteOps>(
@@ -326,22 +427,32 @@ impl Ownership {
             metric: self.metric,
             forwarding,
         };
-        let old = self
-            .held()
-            .get(&key)
-            .copied()
-            .map(|forwarding| OwnedRoute { forwarding, ..new });
-        let result = match old {
-            None => self.add_alone(kernel, key, new).await,
-            Some(old) if old == new => self.keep(kernel, key, new).await,
-            Some(old) => self.change(kernel, key, old, new).await,
-        };
+        let result = self.replace(kernel, key, new).await;
         if result.as_ref().is_err_and(|e| !is_unrecorded(e)) {
-            // If this fails too, the route stays held and the next withdrawal
-            // tries again.
+            // What this cannot remove stays owed.
             let _ = self.remove(kernel, destination, prefix_len).await;
         }
         result
+    }
+
+    /// Puts `new` in place of whatever the writer has for the destination.
+    async fn replace<K: RouteOps>(
+        &self,
+        kernel: &K,
+        key: (IpAddr, u8),
+        new: OwnedRoute,
+    ) -> io::Result<()> {
+        // Nothing is written beside a route that has still to go.
+        self.sweep(kernel, key).await?;
+        let old = self.held().get(&key).map(|forwarding| OwnedRoute {
+            forwarding: *forwarding,
+            ..new
+        });
+        match old {
+            None => self.add_alone(kernel, key, new).await,
+            Some(old) if old == new => self.keep(kernel, key, new).await,
+            Some(old) => self.change(kernel, key, old, new).await,
+        }
     }
 
     /// Adds `new` where the writer holds nothing.
@@ -388,12 +499,24 @@ impl Ownership {
         match kernel.append(&route).await {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
             Err(e) => Err(e),
-            Ok(()) => {
-                kernel.delete(&route).await?;
-                self.held().remove(&key);
-                self.removed(&route);
-                Err(occupied())
-            }
+            Ok(()) => self.give_way(kernel, key, route).await,
+        }
+    }
+
+    /// Gives up `route`, the writer's, which another route stands beside or in
+    /// the way of. The destination is blocked whether or not `route` can be
+    /// removed now.
+    async fn give_way<K: RouteOps>(
+        &self,
+        kernel: &K,
+        key: (IpAddr, u8),
+        route: OwnedRoute,
+    ) -> io::Result<()> {
+        self.owe(route);
+        self.held().remove(&key);
+        match self.sweep(kernel, key).await {
+            Err(e) if is_unrecorded(&e) => Err(e),
+            _ => Err(occupied()),
         }
     }
 
@@ -409,18 +532,27 @@ impl Ownership {
         // leaves both routes, and both are on record.
         self.record(&[new], &[old])?;
         match kernel.append(&new).await {
-            Ok(()) => {
-                if kernel.delete(&old).await? {
+            Ok(()) => match kernel.delete(&old).await {
+                Ok(true) => {
                     self.held().insert(key, new.forwarding);
                     self.removed(&old);
-                    return Ok(());
+                    Ok(())
                 }
                 // The old route had gone, so `new` may sit beside a stranger.
-                kernel.delete(&new).await?;
-                self.removed(&old);
-                self.held().remove(&key);
-                self.add_alone(kernel, key, new).await
-            }
+                Ok(false) => {
+                    self.owe(new);
+                    self.held().remove(&key);
+                    self.removed(&old);
+                    self.sweep(kernel, key).await?;
+                    self.add_alone(kernel, key, new).await
+                }
+                // Both are there. The old one is still held, and the caller
+                // removes it along with this one.
+                Err(e) => {
+                    self.owe(new);
+                    Err(e)
+                }
+            },
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 self.removed(&new);
                 if old.forwarding.same_hop(new.forwarding) {
@@ -428,10 +560,7 @@ impl Ownership {
                     return Ok(());
                 }
                 // An identical route that is not ours is there.
-                kernel.delete(&old).await?;
-                self.held().remove(&key);
-                self.removed(&old);
-                Err(occupied())
+                self.give_way(kernel, key, old).await
             }
             Err(e) => {
                 self.removed(&new);
@@ -440,7 +569,7 @@ impl Ownership {
         }
     }
 
-    /// Removes the writer's route for the destination, if it holds one.
+    /// Removes the writer's routes for the destination, if it has any.
     pub(crate) async fn remove<K: RouteOps>(
         &self,
         kernel: &K,
@@ -448,22 +577,15 @@ impl Ownership {
         prefix_len: u8,
     ) -> io::Result<()> {
         let key = (destination, prefix_len);
-        let Some(forwarding) = self.held().get(&key).copied() else {
-            return Ok(());
-        };
-        let route = OwnedRoute {
-            destination,
-            prefix_len,
-            table: self.table,
-            metric: self.metric,
-            forwarding,
-        };
-        self.record(&[], &[route])?;
-        // `false` is success too: it is not there to remove.
-        kernel.delete(&route).await?;
-        self.held().remove(&key);
-        self.removed(&route);
-        Ok(())
+        let held = self.held().get(&key).copied();
+        if let Some(forwarding) = held {
+            let route = self.route(key, forwarding);
+            // Unrecorded, it stays held.
+            self.record(&[], &[route])?;
+            self.owe(route);
+            self.held().remove(&key);
+        }
+        self.sweep(kernel, key).await
     }
 }
 

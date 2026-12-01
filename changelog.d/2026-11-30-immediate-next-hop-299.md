@@ -32,7 +32,8 @@ metric, delete it on withdrawal, and remove every `proto bgp` route at startup. 
 none of these. A blocked route is not installed, stays advertised, is counted in
 `pathvectord_bgp_fib_routes_blocked` and installs once the other route has gone. What is the
 daemon's own is recorded in `[daemon] fib_journal` (default `<config file>.fib-journal`),
-which should be writable (issue #61).
+which should be writable (issue #61). A route of its own that it cannot delete stays on
+record and is retried, including both routes of a replacement that failed halfway.
 
 ### The route journal is required to install routes
 
@@ -51,7 +52,7 @@ A route covering its own next hop that only a default route resolves is not sele
 end-to-end tests that announced one now use a next hop outside the prefix.
 
 API: `RouteLedger` records changes before they are made and can fail; `FibWrite` gains
-`prepare` and `recover`.
+`prepare`, `recover`, `unfinished` and `cleanup`.
 
 API: `KernelFib::stale_bgp_routes` is replaced by `FibWriter::bgp_routes` (listing only) and
 `FibWriter::remove_left_behind`; `FibWriter::with_ledger` takes a `RouteLedger`.

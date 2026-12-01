@@ -161,9 +161,11 @@ pub type BgpRoutes = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>);
 /// successful call the kernel holds the writer's unicast route, its null route,
 /// or neither, whatever the writer held before. Routes the writer did not add
 /// are not touched; an install that one of them stands in the way of fails
-/// with [`io::ErrorKind::AlreadyExists`]. After a failed install the writer
-/// holds no route for the prefix, so the caller has nothing to undo. A caller may therefore skip operations that a later
-/// one for the same prefix supersedes. A withdrawal removes the route of
+/// with [`io::ErrorKind::AlreadyExists`]. After a failed install no route of
+/// the writer's is in force for the prefix, so the caller has nothing to undo:
+/// one the writer could not remove, after any call, it still owns and removes
+/// on [`cleanup`](Self::cleanup). A caller may therefore skip operations that a
+/// later one for the same prefix supersedes. A withdrawal removes the route of
 /// either type; the two pairs of withdraw methods differ only in what the caller
 /// meant.
 pub trait FibWrite {
@@ -187,6 +189,23 @@ pub trait FibWrite {
     /// If it still cannot be.
     fn recover(&self) -> io::Result<()> {
         Ok(())
+    }
+
+    /// Whether a failed call left a route of the writer's that
+    /// [`cleanup`](Self::cleanup) has still to remove.
+    fn unfinished(&self) -> bool {
+        false
+    }
+
+    /// Tries again to remove such routes, and returns the prefixes that now
+    /// have none left.
+    ///
+    /// # Errors
+    ///
+    /// If a removal cannot be recorded ([`is_unrecorded`]). Other failures
+    /// leave their route for the next call.
+    fn cleanup(&self) -> impl Future<Output = io::Result<Vec<(IpAddr, u8)>>> + Send + '_ {
+        std::future::ready(Ok(Vec::new()))
     }
 
     /// Install or replace an IPv4 prefix route via `next_hop`.
@@ -223,7 +242,7 @@ pub trait FibWrite {
     /// Install a kernel blackhole (null) route for an IPv4 prefix (RFC 7999).
     ///
     /// Uses `RTN_BLACKHOLE` — the kernel silently drops all matching packets.
-    /// No gateway is needed. `NLM_F_REPLACE` makes this idempotent.
+    /// No gateway is needed.
     fn install_blackhole_v4(
         &self,
         dst: Ipv4Addr,

@@ -36,6 +36,8 @@ struct Kernel {
     emptied: Mutex<bool>,
     /// A next hop the kernel will not take.
     refuse: Mutex<Option<Forwarding>>,
+    /// Which deletes fail: those numbered `.0 .. .0 + .1`, counting from 0.
+    failing_deletes: Mutex<(usize, usize)>,
 }
 
 impl Kernel {
@@ -100,6 +102,15 @@ impl RouteOps for Kernel {
     }
 
     async fn delete(&self, route: &OwnedRoute) -> io::Result<bool> {
+        {
+            let (skip, fail) = &mut *self.failing_deletes.lock().unwrap();
+            if *skip > 0 {
+                *skip -= 1;
+            } else if *fail > 0 {
+                *fail -= 1;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+        }
         let mut slots = self.slots.lock().unwrap();
         let Some(slot) = slots.get_mut(&(route.destination, route.prefix_len)) else {
             return Ok(false);
@@ -265,6 +276,171 @@ async fn a_refused_change_removes_the_superseded_route() {
     );
     assert_eq!(kernel.slot(dst(1)), []);
     assert!(record.is_empty());
+}
+
+/// Every route of the writer's that the kernel holds is one the writer still
+/// knows, and is on record.
+fn check_all_ours_are_known(writer: &Ownership, kernel: &Kernel, record: &Record) {
+    let known = writer.held_routes();
+    for (&(destination, prefix_len), slot) in kernel.slots.lock().unwrap().iter() {
+        for entry in slot.iter().filter(|e| !e.stranger) {
+            let same = |r: &OwnedRoute| {
+                (r.destination, r.prefix_len) == (destination, prefix_len)
+                    && r.forwarding.same_hop(entry.forwarding)
+            };
+            assert!(
+                known.iter().any(same),
+                "{destination}: {entry:?} is nobody's"
+            );
+            assert!(
+                record.held.lock().unwrap().iter().any(same),
+                "{destination}: {entry:?} is not on record"
+            );
+        }
+    }
+}
+
+/// Each way the writer comes to delete a route.
+#[derive(Debug, Clone, Copy)]
+enum Deletes {
+    /// A change of its route.
+    Change,
+    /// A change after the kernel dropped the old route.
+    ChangeOfADroppedRoute,
+    /// A change after another source replaced the old route.
+    ChangeOfAReplacedRoute,
+    /// A change to a route another source holds identically.
+    ChangeToATakenRoute,
+    /// A rewrite after another source replaced the route.
+    RewriteOfAReplacedRoute,
+    /// A change the kernel refuses.
+    RefusedChange,
+    Withdrawal,
+    /// The removal of an earlier writer's route.
+    LeftBehind,
+}
+
+/// However many deletes fail, and whichever, no route of the writer's is
+/// forgotten: once deletes work again, `cleanup` leaves none that a caller was
+/// told is gone or replaced, and a withdrawal leaves none at all.
+#[tokio::test]
+async fn a_failed_delete_leaves_the_route_owned_and_retried() {
+    use Deletes::*;
+    let scenarios = [
+        Change,
+        ChangeOfADroppedRoute,
+        ChangeOfAReplacedRoute,
+        ChangeToATakenRoute,
+        RewriteOfAReplacedRoute,
+        RefusedChange,
+        Withdrawal,
+        LeftBehind,
+    ];
+    for scenario in scenarios {
+        for (nth, persistent) in (0..4).flat_map(|n| [(n, false), (n, true)]) {
+            for finish_by_cleanup in [true, false] {
+                failed_delete(scenario, nth, persistent, finish_by_cleanup).await;
+            }
+        }
+    }
+}
+
+async fn failed_delete(scenario: Deletes, nth: usize, persistent: bool, by_cleanup: bool) {
+    let case = format!("{scenario:?}, delete {nth}, persistent {persistent}, {by_cleanup}");
+    let kernel = Kernel::default();
+    let (mut writer, record) = writer();
+    assert_eq!(set(&writer, &kernel, via(1)).await, None);
+    let first = writer.held_routes()[0];
+    let stranger = match scenario {
+        Deletes::ChangeOfADroppedRoute => {
+            kernel.clear(dst(1));
+            None
+        }
+        Deletes::ChangeOfAReplacedRoute | Deletes::RewriteOfAReplacedRoute => {
+            kernel.clear(dst(1));
+            Some(via(9))
+        }
+        Deletes::ChangeToATakenRoute => Some(via(2)),
+        Deletes::RefusedChange => {
+            *kernel.refuse.lock().unwrap() = Some(via(2));
+            None
+        }
+        Deletes::LeftBehind => {
+            writer = Ownership::new(TABLE, METRIC);
+            writer.set_ledger(Arc::clone(&record) as Arc<dyn RouteLedger>);
+            None
+        }
+        Deletes::Change | Deletes::Withdrawal => None,
+    };
+    if let Some(forwarding) = stranger {
+        kernel.put(dst(1), forwarding);
+    }
+    let strangers: Vec<Entry> = stranger.map(theirs).unwrap_or_default();
+
+    *kernel.failing_deletes.lock().unwrap() = (nth, if persistent { usize::MAX } else { 1 });
+    let ok = match scenario {
+        Deletes::Withdrawal => writer.remove(&kernel, dst(1), 24).await.is_ok(),
+        Deletes::LeftBehind => writer.remove_left_behind(&kernel, &first).await.is_ok(),
+        Deletes::RewriteOfAReplacedRoute => set(&writer, &kernel, via(1)).await.is_none(),
+        _ => set(&writer, &kernel, via(2)).await.is_none(),
+    };
+    check_all_ours_are_known(&writer, &kernel, &record);
+
+    *kernel.failing_deletes.lock().unwrap() = (0, 0);
+    if by_cleanup {
+        writer.cleanup(&kernel).await.unwrap();
+        assert!(!writer.unfinished(), "{case}");
+        // Only a change that succeeded has a route left: the new one.
+        let mut expected = strangers.clone();
+        if ok && !matches!(scenario, Deletes::Withdrawal | Deletes::LeftBehind) {
+            expected.extend(ours(via(2)));
+        }
+        assert_eq!(kernel.slot(dst(1)), expected, "{case}");
+        check_all_ours_are_known(&writer, &kernel, &record);
+    }
+    writer.remove(&kernel, dst(1), 24).await.unwrap();
+    assert_eq!(kernel.slot(dst(1)), strangers, "{case}");
+    assert!(!writer.unfinished(), "{case}");
+    assert!(
+        record.is_empty(),
+        "{case}: {:?}",
+        record.held.lock().unwrap()
+    );
+}
+
+/// A route that has still to go is removed before anything else is written for
+/// its destination, and nothing is written while it cannot be.
+#[tokio::test]
+async fn nothing_is_written_beside_a_route_that_has_to_go() {
+    let kernel = Kernel::default();
+    let (writer, record) = writer();
+    assert_eq!(set(&writer, &kernel, via(1)).await, None);
+    *kernel.failing_deletes.lock().unwrap() = (0, usize::MAX);
+    assert_eq!(
+        set(&writer, &kernel, via(2)).await,
+        Some(io::ErrorKind::TimedOut)
+    );
+    let both = kernel.slot(dst(1));
+    assert_eq!(both.len(), 2);
+    assert!(writer.unfinished());
+    assert_eq!(
+        set(&writer, &kernel, via(3)).await,
+        Some(io::ErrorKind::TimedOut)
+    );
+    assert_eq!(kernel.slot(dst(1)), both);
+    assert_eq!(writer.cleanup(&kernel).await.unwrap(), []);
+
+    // A ledger that stops and recovers is told of what is owed.
+    *record.broken.lock().unwrap() = true;
+    assert!(is_unrecorded(&writer.cleanup(&kernel).await.unwrap_err()));
+    record.held.lock().unwrap().clear();
+    *record.broken.lock().unwrap() = false;
+    writer.recover().unwrap();
+    check_all_ours_are_known(&writer, &kernel, &record);
+
+    *kernel.failing_deletes.lock().unwrap() = (0, 0);
+    assert_eq!(set(&writer, &kernel, via(3)).await, None);
+    assert_eq!(kernel.slot(dst(1)), ours(via(3)));
 }
 
 /// Nothing is written that cannot be recorded: what was there stays, and the
@@ -440,6 +616,9 @@ enum Step {
     Give(u8),
     /// The ledger stops, or can again.
     Ledger(bool),
+    /// Some of the coming deletes fail.
+    FailDeletes(usize, usize),
+    Cleanup,
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -450,13 +629,16 @@ fn step() -> impl Strategy<Value = Step> {
         (0u8..3).prop_map(Step::Take),
         (0u8..3).prop_map(Step::Give),
         any::<bool>().prop_map(Step::Ledger),
+        (0usize..3, 0usize..4).prop_map(|(skip, fail)| Step::FailDeletes(skip, fail)),
+        Just(Step::Cleanup),
     ]
 }
 
 proptest! {
     /// However other writers' changes fall between the writer's calls, their
-    /// routes are untouched, and the writer leaves at most its own route,
-    /// recorded in the ledger.
+    /// routes are untouched, every route of the writer's in the kernel is one
+    /// it knows and has recorded, and with nothing left to remove it has at
+    /// most one for each destination.
     #[test]
     fn prop_only_the_writers_own_routes_change(
         steps in proptest::collection::vec(step(), 1..60),
@@ -467,12 +649,17 @@ proptest! {
             let (writer, record) = writer();
             let mut strangers = BTreeSet::new();
             for step in steps {
+                // Whether a delete may fail during this step.
+                let failing =
+                    kernel.failing_deletes.lock().unwrap().1 > 0 || writer.unfinished();
                 match step {
                     Step::Set(d, g) => {
                         let before = kernel.slot(dst(d));
                         let result = writer.set(&kernel, dst(d), 24, via(g)).await;
                         let broken = record.failure().is_some();
-                        prop_assert_eq!(result.is_err(), broken || strangers.contains(&d));
+                        if !failing {
+                            prop_assert_eq!(result.is_err(), broken || strangers.contains(&d));
+                        }
                         if broken {
                             prop_assert_eq!(kernel.slot(dst(d)), before);
                         }
@@ -481,16 +668,22 @@ proptest! {
                         let result =
                             writer.set(&kernel, dst(d), 24, Forwarding::Blackhole).await;
                         let broken = record.failure().is_some();
-                        prop_assert_eq!(result.is_err(), broken || strangers.contains(&d));
+                        if !failing {
+                            prop_assert_eq!(result.is_err(), broken || strangers.contains(&d));
+                        }
                     }
                     Step::Remove(d) => {
                         let before = kernel.slot(dst(d));
-                        if writer.remove(&kernel, dst(d), 24).await.is_err() {
+                        if writer.remove(&kernel, dst(d), 24).await.is_err() && !failing {
                             prop_assert!(record.failure().is_some());
                             prop_assert_eq!(kernel.slot(dst(d)), before);
                         }
                     }
                     Step::Ledger(broken) => *record.broken.lock().unwrap() = broken,
+                    Step::FailDeletes(skip, fail) => {
+                        *kernel.failing_deletes.lock().unwrap() = (skip, fail);
+                    }
+                    Step::Cleanup => drop(writer.cleanup(&kernel).await),
                     Step::Take(d) => {
                         kernel.clear(dst(d));
                         kernel.put(dst(d), via(9));
@@ -502,21 +695,29 @@ proptest! {
                         }
                     }
                 }
+                check_all_ours_are_known(&writer, &kernel, &record);
                 for d in 0..3 {
                     let slot = kernel.slot(dst(d));
+                    let others: Vec<Entry> = slot.iter().copied().filter(|e| e.stranger).collect();
                     if strangers.contains(&d) {
-                        prop_assert_eq!(&slot, &theirs(via(9)));
+                        prop_assert_eq!(&others, &theirs(via(9)));
                     } else {
-                        prop_assert!(slot.len() <= 1 && slot.iter().all(|e| !e.stranger));
-                        // Whatever of ours is in the kernel is on record.
-                        for entry in slot {
-                            let recorded = record.held.lock().unwrap().iter().any(|r| {
-                                r.destination == dst(d) && r.forwarding == entry.forwarding
-                            });
-                            prop_assert!(recorded);
-                        }
+                        prop_assert!(others.is_empty());
+                    }
+                    if !writer.unfinished() {
+                        let mine = slot.len() - others.len();
+                        prop_assert!(mine <= usize::from(!strangers.contains(&d)));
                     }
                 }
+            }
+            // Once everything works again, nothing of the writer's survives
+            // its withdrawals.
+            *kernel.failing_deletes.lock().unwrap() = (0, 0);
+            *record.broken.lock().unwrap() = false;
+            writer.recover().unwrap();
+            for d in 0..3 {
+                writer.remove(&kernel, dst(d), 24).await.unwrap();
+                prop_assert!(kernel.slot(dst(d)).iter().all(|e| e.stranger));
             }
             Ok(())
         })?;
