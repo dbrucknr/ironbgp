@@ -24,6 +24,7 @@ use pathvector_session::{
     transport::{SessionCommand, SessionConfig, SessionEvent, SessionHandle},
 };
 use pathvector_sys::FibWrite;
+use pathvector_sys::fib::ImmediateNextHop;
 use pathvector_types::{AsPath, Asn, Nlri, Origin, PeerType};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -201,6 +202,10 @@ impl Kernel {
     fn parts(self) -> KernelFibParts<Kernel> {
         let snapshot = Arc::clone(&self.snapshot);
         KernelFibParts {
+            resolver: None,
+            disabled: false,
+            journal_unusable: None,
+            journal_failure: None,
             oracles: None,
             writer: if self.writer_missing {
                 Err(io::Error::other("injected: no netlink socket"))
@@ -215,13 +220,13 @@ impl Kernel {
 }
 
 impl FibWrite for Kernel {
-    async fn install_v4(&self, _: Ipv4Addr, _: u8, _: Ipv4Addr) -> io::Result<()> {
+    async fn install_v4(&self, _: Ipv4Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
         self.write()
     }
     async fn withdraw_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
         self.write()
     }
-    async fn install_v6(&self, _: Ipv6Addr, _: u8, _: Ipv6Addr) -> io::Result<()> {
+    async fn install_v6(&self, _: Ipv6Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
         self.write()
     }
     async fn withdraw_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {

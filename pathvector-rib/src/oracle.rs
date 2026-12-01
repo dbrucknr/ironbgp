@@ -1,5 +1,7 @@
 //! Next-hop reachability oracle for RFC 4271 §9.1 decision steps 1 and 8.
 
+use std::net::IpAddr;
+
 use pathvector_types::NextHop;
 
 /// Provides next-hop reachability and IGP metric information to the BGP
@@ -44,6 +46,20 @@ pub trait NextHopOracle {
     /// Routes for which this returns `false` are excluded from best-path
     /// selection (RFC 4271 §9.1.2.1 step 1).
     fn is_reachable(&self, next_hop: &NextHop) -> bool;
+
+    /// Returns `true` if `next_hop` is reachable and would stay so with a route
+    /// for `destination/prefix_len` installed. Selection calls this with each
+    /// candidate's own prefix.
+    ///
+    /// RFC 4271 §9.1.2 excludes a route whose `NEXT_HOP` "would become
+    /// unresolvable if the route was installed in the routing table", and
+    /// §9.1.2.1 counts routes that resolve through themselves as such. An
+    /// oracle that knows which route resolves `next_hop` checks that here; the
+    /// default only checks reachability.
+    fn is_resolvable_for(&self, next_hop: &NextHop, destination: IpAddr, prefix_len: u8) -> bool {
+        let _ = (destination, prefix_len);
+        self.is_reachable(next_hop)
+    }
 
     /// Returns the IGP metric to reach `next_hop`, or `None` if unknown.
     ///

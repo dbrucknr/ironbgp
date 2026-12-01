@@ -20,14 +20,13 @@ done via the **rtnetlink** interface.
 `pathvector-sys` provides:
 
 - **`KernelFib`** — watches for kernel route events and reads the current routing table
-- **`FibWriter`** — installs (`RTPROT_BGP`) and removes BGP routes via rtnetlink
+- **`FibWriter`** — installs (`RTPROT_BGP`), changes and removes its own routes via rtnetlink
 
-Every `FibWrite` method sets one prefix's state: after it succeeds the kernel holds a unicast
-route, a null route or neither, whatever it held before. An install replaces a route of either
-type, and a withdrawal removes the `RTPROT_BGP` route of either type (`withdraw_v4` and
-`withdraw_blackhole_v4` do the same thing). Routes of other protocols are not deleted. A caller
-that keeps only the latest operation per prefix therefore ends in the same state as one that
-makes them all (issue #266).
+Every `FibWrite` method sets the state of the writer's own route for one prefix: after it
+succeeds the kernel holds the writer's unicast route, its null route or neither, whatever the
+writer held before. `withdraw_v4` and `withdraw_blackhole_v4` do the same thing. Routes the
+writer did not add are never replaced or deleted (below). A caller that keeps only the latest
+operation per prefix therefore ends in the same state as one that makes them all (issue #266).
 
 Routes installed by `pathvectord` use the `RTPROT_BGP` protocol identifier so they can
 be distinguished from kernel-native (`KERNEL`), static (`STATIC`), or IGP routes (`OSPF`,
@@ -242,7 +241,7 @@ table, the oracle does not follow them.
 `FibWriter`'s own RFC 7999 blackholes carry `RTPROT_BGP` and stay untracked, like every
 BGP route (see "BGP route exclusion" in the `fib` module docs).
 
-Known limits:
+Known limits ([#186](https://github.com/dbrucknr/pathvector/issues/186) tracks the reachability modelling ones):
 
 - **Mixed-protocol IPv6 ECMP sets learned from a dump (or a multipath `NLM_F_APPEND`)**
   are the one case the inference gets wrong, in either direction, because netlink reports
@@ -287,6 +286,71 @@ Known limits:
   kernel's round-robin pointer (`fn->rr_ptr`, moved only when a gateway's neighbour
   fails), neighbour reachability, or the early return `__find_rr_leaf` takes for a route
   through a blackhole nexthop object.
+
+### Installing: the immediate next hop
+
+`NEXT_HOP` may be several hops away, and Linux accepts only a gateway that is on a link.
+RFC 4271 §5.1.3 determines the immediate next hop "by performing a recursive route lookup
+operation for the IP address in the NEXT_HOP attribute". `resolve_v4` / `resolve_v6` on
+`FibSnapshot` and `KernelOracle` do that lookup, and `FibWrite::install_v4` / `install_v6`
+take its result, an `ImmediateNextHop`:
+
+| Resolving route | Gateway | Interface | `onlink` |
+|---|---|---|---|
+| Attached subnet (no gateway) | `NEXT_HOP` | the route's | no, unless the route's scope is wider than link (IPv4), where the kernel requires it |
+| Via a gateway | the route's gateway (an IPv6 one for an IPv4 route uses `RTA_VIA`) | the route's | as the route |
+| IPv4 multipath | the first leg's | the first leg's | as the leg |
+| Link-local `NEXT_HOP` | `NEXT_HOP` | none (not knowable from the table) | no |
+| Through a nexthop object | `NEXT_HOP` (not resolved) | none | no |
+| Default route | the default route's gateway | its interface | as the route |
+| `blackhole`, `unreachable`, `prohibit`, `throw`, or none | unresolvable | | |
+
+One lookup is enough because the kernel already requires every gateway to be on its
+interface. BGP routes are never used to resolve.
+
+**Limits.** A route through a nexthop object (`RTA_NH_ID`, which some routing daemons use)
+is not resolved: a `NEXT_HOP` behind it is not installed, and the kernel's refusal is
+logged ([#186](https://github.com/dbrucknr/pathvector/issues/186)). Only one leg of a multipath route is used ([#247](https://github.com/dbrucknr/pathvector/issues/247)). A link-local
+`NEXT_HOP` is installed only if the kernel can tell the interface, which it cannot without
+one being named ([#62](https://github.com/dbrucknr/pathvector/issues/62)).
+
+### Routes the writer did not add
+
+RFC 4271 §3.2 makes it local policy "whether a BGP route should override a route to the same
+destination installed by another source". `FibWriter`'s policy is that it never does: a
+static, IGP or connected route, or another BGP speaker's, is neither replaced nor deleted,
+even with the writer's own prefix, table and metric. An install over one fails with
+`AlreadyExists`.
+
+**Ownership** is not `RTPROT_BGP`, which every speaker uses. The writer remembers exactly
+what it added (prefix, table, metric, type, gateway, interface) and deletes only a route
+matching all of it. A `RouteLedger` keeps that record beyond the process;
+`remove_left_behind` removes a recorded route. `bgp_routes` lists every `RTPROT_BGP` route,
+for reporting only.
+
+**No write is made that the ledger has not recorded.** `RouteLedger::record` must be durable
+when it returns; if it fails, the write fails with an error `is_unrecorded` recognises and the
+kernel is left as it was. Both sides of a change are recorded before either kernel operation,
+so a process that stops anywhere leaves a record naming every route it may hold.
+`FibWrite::prepare` records a batch in one step, and `recover` rewrites a failed ledger from
+what the writer holds.
+
+**Operations.** `NLM_F_REPLACE` is never used. A new route is added with `NLM_F_EXCL`,
+which checks and writes in one step. The writer's own route is changed by appending the new
+one and then deleting the old by all its attributes, so the prefix is never without a route
+(IPv6 passes through a two-member ECMP set).
+
+**Limits**, since netlink has no compare-and-swap:
+
+- If another writer has replaced one of this writer's routes, the next change appends beside
+  the newcomer before finding the old one gone. IPv6 shares traffic between them for that
+  instant.
+- A route another writer appends or prepends beside one of this writer's is left alone, and
+  may be the one the kernel prefers.
+- A route another speaker puts in place of one of this writer's, identical in every
+  attribute above, cannot be told apart from it.
+
+The writer keeps one entry per installed route in memory.
 
 ### Reading the kernel FIB: lost notifications and recovery
 
@@ -350,7 +414,7 @@ Known limits:
   if their preferred source address was removed.
 - There is no periodic verification dump, so a divergence that is never signalled lasts
   until the next detected loss.
-- `KernelFib::stale_bgp_routes` still uses `rtnetlink`'s dump, which cannot tell a
+- `FibWriter::bgp_routes` still uses `rtnetlink`'s dump, which cannot tell a
   complete dump from one cut short by a closed connection.
 
 ---

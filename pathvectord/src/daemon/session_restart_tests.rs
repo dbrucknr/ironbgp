@@ -262,6 +262,8 @@ impl Daemon {
                 confederation_id: None,
                 fib_table: 254,
                 fib_metric: 20,
+                fib_journal: None,
+                fib_install: true,
                 graceful_restart_time,
                 restarting,
                 selection_deferral_time: 0,

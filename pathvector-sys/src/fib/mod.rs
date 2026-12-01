@@ -41,6 +41,16 @@
 //! Recursive next-hop resolution (tracked in TODO.md) is explicitly not
 //! implemented — see TODO.md § "Recursive next-hop resolution".
 //!
+//! # Routes the writer did not add
+//!
+//! [`FibWriter`] never replaces or deletes a route it did not add: a static,
+//! IGP or connected route, or another BGP speaker's, survives even at the
+//! writer's own prefix, table and metric. An install over one fails with
+//! [`io::ErrorKind::AlreadyExists`]. `RTPROT_BGP` does not identify the
+//! writer; its own record of what it added does, which a [`RouteLedger`] can
+//! keep beyond the process. The rules and their limits are in the `owned`
+//! module.
+//!
 //! # Platform behaviour
 //!
 //! On Linux the implementation uses one `rtnetlink` connection per
@@ -92,7 +102,7 @@
 use std::{
     future::Future,
     io,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
     sync::{Arc, RwLock},
 };
@@ -122,6 +132,17 @@ mod stub;
 #[cfg(not(target_os = "linux"))]
 pub use stub::FibWriter;
 
+// Used by the Linux adapter and the tests.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+mod owned;
+pub use owned::{
+    Change, Forwarding, OwnedRoute, RouteLedger, Unrecorded, is_unrecorded, unrecorded,
+};
+
+/// `(network, prefix_len)` pairs of `RTPROT_BGP` routes, by family. See
+/// `FibWriter::bgp_routes`.
+pub type BgpRoutes = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>);
+
 // ── FibWrite trait ────────────────────────────────────────────────────────────
 
 /// Capability to write routes into the kernel FIB.
@@ -136,19 +157,63 @@ pub use stub::FibWriter;
 /// for implementations (like the Linux backend) that borrow internal handles
 /// across the await point.
 ///
-/// Every method sets the state of one prefix: after a successful call the
-/// kernel holds the writer's unicast route, its null route, or neither,
-/// whatever it held before. A caller may therefore skip operations that a later
-/// one for the same prefix supersedes. A withdrawal removes the route of
+/// Every method sets the state of the writer's route for one prefix: after a
+/// successful call the kernel holds the writer's unicast route, its null route,
+/// or neither, whatever the writer held before. Routes the writer did not add
+/// are not touched; an install that one of them stands in the way of fails
+/// with [`io::ErrorKind::AlreadyExists`]. After a failed install no route of
+/// the writer's is in force for the prefix, so the caller has nothing to undo:
+/// one the writer could not remove, after any call, it still owns and removes
+/// on [`cleanup`](Self::cleanup). A caller may therefore skip operations that a
+/// later one for the same prefix supersedes. A withdrawal removes the route of
 /// either type; the two pairs of withdraw methods differ only in what the caller
 /// meant.
 pub trait FibWrite {
-    /// Install or replace an IPv4 prefix route via `gateway`.
+    /// Records, in one step, what the writes about to be made for these
+    /// prefixes change. Each write records itself too; this saves their syncs.
+    ///
+    /// # Errors
+    ///
+    /// If nothing can be recorded ([`is_unrecorded`]). Writes would fail the
+    /// same way and leave the kernel as it is.
+    fn prepare(&self, changes: &[Change]) -> io::Result<()> {
+        let _ = changes;
+        Ok(())
+    }
+
+    /// Tries to make ownership recordable again after a write failed with
+    /// [`is_unrecorded`].
+    ///
+    /// # Errors
+    ///
+    /// If it still cannot be.
+    fn recover(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Whether a failed call left a route of the writer's that
+    /// [`cleanup`](Self::cleanup) has still to remove.
+    fn unfinished(&self) -> bool {
+        false
+    }
+
+    /// Tries again to remove such routes, and returns the prefixes that now
+    /// have none left.
+    ///
+    /// # Errors
+    ///
+    /// If a removal cannot be recorded ([`is_unrecorded`]). Other failures
+    /// leave their route for the next call.
+    fn cleanup(&self) -> impl Future<Output = io::Result<Vec<(IpAddr, u8)>>> + Send + '_ {
+        std::future::ready(Ok(Vec::new()))
+    }
+
+    /// Install or replace an IPv4 prefix route via `next_hop`.
     fn install_v4(
         &self,
         dst: Ipv4Addr,
         prefix_len: u8,
-        gateway: Ipv4Addr,
+        next_hop: ImmediateNextHop,
     ) -> impl Future<Output = io::Result<()>> + Send + '_;
 
     /// Remove the route for an IPv4 prefix, unicast or null.
@@ -158,12 +223,13 @@ pub trait FibWrite {
         prefix_len: u8,
     ) -> impl Future<Output = io::Result<()>> + Send + '_;
 
-    /// Install or replace an IPv6 prefix route via `gateway`.
+    /// Install or replace an IPv6 prefix route via `next_hop`, whose gateway
+    /// must be IPv6.
     fn install_v6(
         &self,
         dst: Ipv6Addr,
         prefix_len: u8,
-        gateway: Ipv6Addr,
+        next_hop: ImmediateNextHop,
     ) -> impl Future<Output = io::Result<()>> + Send + '_;
 
     /// Remove the route for an IPv6 prefix, unicast or null.
@@ -176,7 +242,7 @@ pub trait FibWrite {
     /// Install a kernel blackhole (null) route for an IPv4 prefix (RFC 7999).
     ///
     /// Uses `RTN_BLACKHOLE` — the kernel silently drops all matching packets.
-    /// No gateway is needed. `NLM_F_REPLACE` makes this idempotent.
+    /// No gateway is needed.
     fn install_blackhole_v4(
         &self,
         dst: Ipv4Addr,
@@ -211,13 +277,17 @@ pub trait FibWrite {
 
 mod route;
 pub use route::{
-    FibLookup, Ipv4Prefix, Ipv6Prefix, KernelRouteV4, KernelRouteV6, MultipathLeg, NextHopPath,
-    NextHopV4, NextHopV6, PrefixError, RTN_UNICAST, RTPROT_BGP, RejectKind, RouteKind,
-    RoutePreference, RouteSlotV4, RouteSlotV6, TableId,
+    FibLookup, ImmediateNextHop, InterfaceIndex, Ipv4Prefix, Ipv6Prefix, KernelRouteV4,
+    KernelRouteV6, MultipathLeg, NextHopPath, NextHopV4, NextHopV6, PrefixError, RTN_UNICAST,
+    RTPROT_BGP, RejectKind, Resolution, ResolvingRoute, RouteKind, RoutePreference, RouteSlotV4,
+    RouteSlotV6, TableId,
 };
 // `Position` is used only by the Linux adapter and the tests.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(unused_imports))]
 pub(crate) use route::{Position, RouteMirror};
+
+/// `RT_SCOPE_LINK` in `<linux/rtnetlink.h>`; smaller values are wider scopes.
+const RT_SCOPE_LINK: u8 = 253;
 
 /// Returns `true` if `addr` is a link-local IPv6 address (`fe80::/10`).
 ///
@@ -364,6 +434,81 @@ impl FibSnapshot {
     pub fn igp_metric_v6(&self, addr: Ipv6Addr) -> Option<u32> {
         self.route_to_v6(addr).map(|r| r.slot.priority)
     }
+
+    /// The immediate next hop towards `addr` (RFC 4271 §5.1.3), or `None` when
+    /// `addr` is not reachable.
+    ///
+    /// One lookup is enough for the recursion the RFC describes: the kernel
+    /// accepts a route only with a gateway that is on its interface (or marked
+    /// `onlink`), so the resolving route's gateway is already immediate. Of an
+    /// IPv4 multipath route the first leg is used ("selecting one entry if
+    /// multiple entries of equal cost exist"). A route through a nexthop object
+    /// does not say where it forwards, so `addr` itself is returned, which the
+    /// kernel refuses unless it is on a link.
+    #[must_use]
+    pub fn resolve_v4(&self, addr: Ipv4Addr) -> Option<Resolution> {
+        let route = self.route_to_v4(addr)?;
+        let matched_len = route.slot.dst.prefix_len();
+        let resolving = ResolvingRoute {
+            table: route.slot.table,
+            priority: route.slot.priority,
+        };
+        let target = IpAddr::V4(addr);
+        let path = match &route.next_hop {
+            NextHopV4::Path(path) => Some(*path),
+            NextHopV4::Multipath(legs) => legs.first().map(|leg| leg.path),
+            NextHopV4::Object(_) => None,
+        };
+        let Some(path) = path else {
+            return Some(Resolution {
+                next_hop: ImmediateNextHop::direct(target),
+                matched_len,
+                attached: false,
+                route: Some(resolving),
+            });
+        };
+        let mut resolution = Resolution::through(target, path, matched_len, resolving);
+        // The kernel looks for a gateway only among routes of link scope, so
+        // one on a device route of wider scope has to be declared on-link.
+        if resolution.attached && route.scope < RT_SCOPE_LINK {
+            resolution.next_hop.onlink = true;
+        }
+        Some(resolution)
+    }
+
+    /// IPv6 counterpart of [`resolve_v4`](Self::resolve_v4).
+    ///
+    /// A link-local address is its own immediate next hop. No interface is
+    /// named for it: every interface has an `fe80::/64` route, so the table
+    /// cannot say which one the address is on.
+    #[must_use]
+    pub fn resolve_v6(&self, addr: Ipv6Addr) -> Option<Resolution> {
+        if !self.is_v6_reachable(addr) {
+            return None;
+        }
+        let route = self.route_to_v6(addr);
+        let matched_len = route.map_or(0, |r| r.slot.dst.prefix_len());
+        let resolving = route.map(|r| ResolvingRoute {
+            table: r.slot.table,
+            priority: r.slot.priority,
+        });
+        let target = IpAddr::V6(addr);
+        let as_is = |attached| Resolution {
+            next_hop: ImmediateNextHop::direct(target),
+            matched_len,
+            attached,
+            route: resolving,
+        };
+        if is_link_local_v6(addr) {
+            return Some(as_is(true));
+        }
+        Some(match (route?.next_hop, resolving?) {
+            (NextHopV6::Path(path), resolving) => {
+                Resolution::through(target, path, matched_len, resolving)
+            }
+            (NextHopV6::Object(_), _) => as_is(false),
+        })
+    }
 }
 
 // ── KernelOracle ─────────────────────────────────────────────────────────────
@@ -448,6 +593,32 @@ impl KernelOracle {
             .read()
             .expect("FibSnapshot RwLock poisoned")
             .igp_metric_v6(addr)
+    }
+
+    /// [`FibSnapshot::resolve_v4`] on the live snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `FibSnapshot` `RwLock` is poisoned.
+    #[must_use]
+    pub fn resolve_v4(&self, addr: Ipv4Addr) -> Option<Resolution> {
+        self.snapshot
+            .read()
+            .expect("FibSnapshot RwLock poisoned")
+            .resolve_v4(addr)
+    }
+
+    /// [`FibSnapshot::resolve_v6`] on the live snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `FibSnapshot` `RwLock` is poisoned.
+    #[must_use]
+    pub fn resolve_v6(&self, addr: Ipv6Addr) -> Option<Resolution> {
+        self.snapshot
+            .read()
+            .expect("FibSnapshot RwLock poisoned")
+            .resolve_v6(addr)
     }
 }
 
@@ -578,34 +749,6 @@ impl KernelFib {
             Ok(())
         }
     }
-
-    /// Returns all `RTPROT_BGP` routes currently in the kernel table as
-    /// `(network, prefix_len)` pairs.
-    ///
-    /// These are routes installed by a previous daemon run that are now stale.
-    /// The caller is responsible for issuing the corresponding withdrawals via
-    /// `FibWriter` before the BGP event loop starts.
-    ///
-    /// On non-Linux platforms always returns `([], [])`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error if the netlink dump fails (Linux only).
-    #[allow(clippy::unused_async)]
-    pub async fn stale_bgp_routes(&self) -> io::Result<(Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>)> {
-        #[cfg(target_os = "linux")]
-        {
-            let (conn, handle, _) = rtnetlink::new_connection()?;
-            tokio::spawn(conn);
-            let v4 = linux::dump_stale_bgp_v4(&handle, self.table).await?;
-            let v6 = linux::dump_stale_bgp_v6(&handle, self.table).await?;
-            Ok((v4, v6))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Ok((vec![], vec![]))
-        }
-    }
 }
 
 /// Configures a [`KernelFib`]. Created by [`KernelFib::builder`].
@@ -686,6 +829,7 @@ mod tests {
             next_hop: NextHopV4::Path(NextHopPath {
                 gateway: None,
                 oif: None,
+                onlink: false,
             }),
         }
     }
@@ -706,6 +850,7 @@ mod tests {
             next_hop: NextHopV6::Path(NextHopPath {
                 gateway: None,
                 oif: None,
+                onlink: false,
             }),
         }
     }
@@ -750,6 +895,178 @@ mod tests {
         assert!(snap.is_v4_reachable("10.1.2.3".parse().unwrap()));
         assert!(snap.is_v4_reachable("10.255.255.255".parse().unwrap()));
         assert!(!snap.is_v4_reachable("11.0.0.1".parse().unwrap()));
+    }
+
+    // ── Immediate next hop (RFC 4271 §5.1.3) ─────────────────────────────────
+
+    fn in_main(priority: u32) -> ResolvingRoute {
+        ResolvingRoute {
+            table: TableId::MAIN,
+            priority,
+        }
+    }
+
+    /// A device route of wider than link scope, as some routing daemons add:
+    /// its subnet is attached, but the kernel needs `onlink` to accept it.
+    #[test]
+    fn a_universe_scope_device_route_is_attached_and_needs_onlink() {
+        for (scope, onlink) in [(0, true), (200, true), (253, false)] {
+            let mut route = r4("10.0.0.0", 24, 7);
+            route.scope = scope;
+            route.next_hop = NextHopV4::Path(through(None, 3));
+            let mut snap = FibSnapshot::new();
+            snap.v4.insert(route, Position::Back);
+            let resolution = snap.resolve_v4("10.0.0.2".parse().unwrap()).unwrap();
+            assert!(resolution.attached);
+            assert_eq!(resolution.next_hop.onlink, onlink, "scope {scope}");
+            assert_eq!(resolution.route, Some(in_main(7)));
+        }
+    }
+
+    fn through(gateway: Option<&str>, oif: u32) -> NextHopPath {
+        NextHopPath {
+            gateway: gateway.map(|g| g.parse().unwrap()),
+            oif: std::num::NonZeroU32::new(oif),
+            onlink: false,
+        }
+    }
+
+    fn immediate(gateway: &str, oif: u32) -> ImmediateNextHop {
+        ImmediateNextHop {
+            gateway: gateway.parse().unwrap(),
+            interface: InterfaceIndex::new(oif),
+            onlink: false,
+        }
+    }
+
+    fn snapshot_with_paths(routes: &[(&str, u8, NextHopPath)]) -> FibSnapshot {
+        let mut snap = FibSnapshot::new();
+        for &(network, len, path) in routes {
+            let mut route = r4(network, len, 0);
+            if path.gateway.is_none() {
+                route.scope = RT_SCOPE_LINK; // as a connected route has
+            }
+            route.next_hop = NextHopV4::Path(path);
+            snap.v4.insert(route, Position::Back);
+        }
+        snap
+    }
+
+    #[test]
+    fn an_attached_subnet_makes_next_hop_its_own_immediate_next_hop() {
+        // §5.1.3: "If the entry specifies an attached subnet, but does not
+        // specify a next-hop address, then the address in the NEXT_HOP
+        // attribute SHOULD be used as the immediate next-hop address."
+        let snap = snapshot_with_paths(&[("10.0.0.0", 24, through(None, 3))]);
+        assert_eq!(
+            snap.resolve_v4("10.0.0.2".parse().unwrap()),
+            Some(Resolution {
+                next_hop: immediate("10.0.0.2", 3),
+                matched_len: 24,
+                attached: true,
+                route: Some(in_main(0)),
+            })
+        );
+    }
+
+    #[test]
+    fn a_gateway_route_supplies_the_immediate_next_hop() {
+        // §5.1.3: "If the entry also specifies the next-hop address, this
+        // address SHOULD be used as the immediate next-hop address". §9.1.2.1:
+        // "only the longest matching route SHOULD be considered".
+        let snap = snapshot_with_paths(&[
+            ("0.0.0.0", 0, through(Some("10.0.0.1"), 2)),
+            ("192.0.2.0", 24, through(Some("10.0.0.9"), 3)),
+        ]);
+        assert_eq!(
+            snap.resolve_v4("192.0.2.10".parse().unwrap()),
+            Some(Resolution {
+                next_hop: immediate("10.0.0.9", 3),
+                matched_len: 24,
+                attached: false,
+                route: Some(in_main(0)),
+            })
+        );
+        // §9.1.2.1: unresolvable only when "the Routing Table contains no route
+        // matching" the NEXT_HOP, so a default route resolves any other.
+        assert_eq!(
+            snap.resolve_v4("203.0.113.1".parse().unwrap()),
+            Some(Resolution {
+                next_hop: immediate("10.0.0.1", 2),
+                matched_len: 0,
+                attached: false,
+                route: Some(in_main(0)),
+            })
+        );
+    }
+
+    #[test]
+    fn a_multipath_route_supplies_its_first_leg() {
+        // §5.1.3: "selecting one entry if multiple entries of equal cost exist".
+        let mut route = r4("192.0.2.0", 24, 0);
+        route.next_hop = NextHopV4::Multipath(
+            [("10.0.0.8", 4), ("10.0.0.9", 5)]
+                .map(|(gateway, oif)| MultipathLeg {
+                    path: through(Some(gateway), oif),
+                    hops: 0,
+                })
+                .into(),
+        );
+        let mut snap = FibSnapshot::new();
+        snap.v4.insert(route, Position::Back);
+        assert_eq!(
+            snap.resolve_v4("192.0.2.10".parse().unwrap())
+                .map(|r| r.next_hop),
+            Some(immediate("10.0.0.8", 4))
+        );
+    }
+
+    #[test]
+    fn a_nexthop_object_leaves_next_hop_as_it_is() {
+        let mut route = r4("192.0.2.0", 24, 0);
+        route.next_hop = NextHopV4::Object(7);
+        let mut snap = FibSnapshot::new();
+        snap.v4.insert(route, Position::Back);
+        let resolution = snap.resolve_v4("192.0.2.10".parse().unwrap()).unwrap();
+        assert_eq!(
+            resolution.next_hop,
+            ImmediateNextHop::direct("192.0.2.10".parse().unwrap())
+        );
+        assert!(!resolution.attached);
+    }
+
+    #[test]
+    fn an_unreachable_address_has_no_immediate_next_hop() {
+        // §9.1.2.1: no matching route, and a route that discards the traffic.
+        let mut snap = snapshot_with_paths(&[("10.0.0.0", 8, through(None, 3))]);
+        let mut blackhole = r4("10.9.9.9", 32, 0);
+        blackhole.kind = 6; // RTN_BLACKHOLE
+        blackhole.next_hop = NextHopV4::Path(through(None, 0));
+        snap.v4.insert(blackhole, Position::Back);
+        assert_eq!(snap.resolve_v4("10.9.9.9".parse().unwrap()), None);
+        assert_eq!(snap.resolve_v4("192.0.2.1".parse().unwrap()), None);
+        assert_eq!(snap.resolve_v6("2001:db8::1".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn a_link_local_address_is_resolved_without_naming_an_interface() {
+        let target: Ipv6Addr = "fe80::1".parse().unwrap();
+        let empty = FibSnapshot::new();
+        let mut covered = FibSnapshot::new();
+        let mut route = r6("fe80::", 64, 256);
+        route.next_hop = NextHopV6::Path(through(None, 3));
+        covered.v6.insert(route, Position::Back);
+        for (snap, matched_len, route) in [(empty, 0, None), (covered, 64, Some(in_main(256)))] {
+            assert_eq!(
+                snap.resolve_v6(target),
+                Some(Resolution {
+                    next_hop: ImmediateNextHop::direct(target.into()),
+                    matched_len,
+                    attached: true,
+                    route,
+                })
+            );
+        }
     }
 
     #[test]
@@ -893,6 +1210,7 @@ mod tests {
             next_hop: NextHopV6::Path(NextHopPath {
                 gateway: None,
                 oif: std::num::NonZeroU32::new(1),
+                onlink: false,
             }),
             ..r6(network, prefix_len, metric)
         }
@@ -1178,25 +1496,6 @@ mod tests {
             Some(7)
         );
         assert_eq!(oracle.igp_metric_v6("2001:db9::1".parse().unwrap()), None);
-    }
-
-    // ── KernelFib::stale_bgp_routes (non-Linux stub) ─────────────────────────
-
-    #[tokio::test]
-    async fn stale_bgp_routes_returns_empty_on_non_linux() {
-        let (fib, _rx) = KernelFib::new(RT_TABLE_MAIN);
-        let (v4, v6) = fib.stale_bgp_routes().await.expect("stub must not fail");
-        // On non-Linux platforms (including macOS CI), the stub always returns [].
-        // On Linux this test still compiles but would require a real netlink handle —
-        // the assertion holds: an empty kernel produces empty stale lists.
-        assert!(
-            v4.is_empty() || cfg!(target_os = "linux"),
-            "non-Linux stub must return empty v4"
-        );
-        assert!(
-            v6.is_empty() || cfg!(target_os = "linux"),
-            "non-Linux stub must return empty v6"
-        );
     }
 
     // ── KernelFib construction and spawn ─────────────────────────────────────

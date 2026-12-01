@@ -73,6 +73,20 @@ async fn main() {
         std::process::exit(1);
     });
 
+    if cfg.daemon.fib_required && !cfg.daemon.fib_install {
+        eprintln!(
+            "invalid config {path}: [daemon] fib_required = true needs routes installed, \
+             but fib_install = false"
+        );
+        std::process::exit(1);
+    }
+
+    cfg.daemon.fib_journal.get_or_insert_with(|| {
+        let mut journal = std::ffi::OsString::from(&path);
+        journal.push(".fib-journal");
+        journal.into()
+    });
+
     // Dynamic peers and policy changes are saved beside the config file. A
     // file that exists but cannot be used stops the start: running without it
     // would silently undo an operator's change, a restriction included.

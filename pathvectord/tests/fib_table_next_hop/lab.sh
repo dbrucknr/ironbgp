@@ -245,6 +245,7 @@ protocol bgp dut {
   local 10.$link.0.2 as $asn;
   neighbor 10.$link.0.1 as 65001;
   passive on;
+  error wait time 1, 2;
   ipv4 { import none; export filter nh_v4; };
   ipv6 { import none; export filter nh_v6; };
 }
@@ -255,6 +256,7 @@ protocol bgp dut6 {
   local fd00:$link::2 as $asn;
   neighbor fd00:$link::1 as 65001;
   passive on;
+  error wait time 1, 2;
   ipv6 { import none; export where net = $(prefix ebgp v6 linklocal); };
 }
 EOF
@@ -270,6 +272,7 @@ protocol bgp dut {
   local 10.$3.0.2 as $2;
   neighbor 10.$3.0.1 as 65001;
   passive on;
+  error wait time 1, 2;
   ipv4 { import all; export none; };
   ipv6 { import all; export none; };
 }
@@ -277,8 +280,11 @@ EOF
 }
 
 dut_config() { # fib_table
+    mkdir -p "$WORK/journal"
     cat >"$WORK/pathvectord.toml" <<EOF
 [daemon]
+health_port = 9100
+fib_journal = "$WORK/journal/routes"
 local_as = 65001
 bgp_id = "10.255.0.1"
 grpc_port = 50051
@@ -439,6 +445,171 @@ check_received() { # scenario
     done
 }
 
+# The gateway and interface of the installed route for a prefix.
+installed_via() { # family prefix
+    dut ip "-$1" route show table all exact "$2" proto bgp |
+        awk '{ for (i = 1; i < NF; i++) {
+                 if ($i == "via") v = $(i + 1)
+                 if ($i == "dev") d = $(i + 1) }
+               print v, d }'
+}
+
+expect_via() { # family prefix "gateway interface" step
+    local got tries
+    for ((tries = 0; tries < 20; tries++)); do
+        got=$(installed_via "$1" "$2")
+        [[ $got == "$3" ]] && return 0
+        sleep 0.25
+    done
+    fail "$4: $2 is installed via '${got:-nothing}', expected '$3'"
+}
+
+# RFC 4271 §5.1.3: the installed next hop is the one the route resolving
+# NEXT_HOP names; §9.1.2: it follows a change of that route, with NEXT_HOP and
+# the best path unchanged.
+check_gateways() {
+    local p4 p6
+    p4=$(prefix ebgp v4 static)
+    p6=$(prefix ebgp v6 static)
+    expect_via 4 "$p4" "10.1.0.2 link1" resolved
+    expect_via 6 "$p6" "fd00:1::2 link1" resolved
+    ip -n "$DUT" route replace 192.0.2.0/24 via 10.2.0.2
+    ip -n "$DUT" route replace fd00:c2::/64 via fd00:2::2
+    expect_via 4 "$p4" "10.2.0.2 link2" moved
+    expect_via 6 "$p6" "fd00:2::2 link2" moved
+    ip -n "$DUT" route replace 192.0.2.0/24 via 10.1.0.2
+    ip -n "$DUT" route replace fd00:c2::/64 via fd00:1::2
+    expect_via 4 "$p4" "10.1.0.2 link1" restored
+    expect_via 6 "$p6" "fd00:1::2 link1" restored
+}
+
+start_daemon() {
+    RUST_LOG=info ip netns exec "$DUT" "$PATHVECTORD" "$WORK/pathvectord.toml" \
+        >>"$WORK/pathvectord.log" 2>&1 &
+    DAEMON=$!
+}
+
+# The routes for exactly this prefix, one line each: "protocol gateway".
+holders() { # family prefix
+    dut ip "-$1" route show table main exact "$2" |
+        awk '{ p = "-"; v = "-"
+               for (i = 1; i < NF; i++) { if ($i == "proto") p = $(i + 1); if ($i == "via") v = $(i + 1) }
+               print p, v }'
+}
+
+expect_holders() { # family prefix expected step seconds
+    local got tries
+    for ((tries = 0; tries < $5 * 4; tries++)); do
+        got=$(holders "$1" "$2")
+        [[ $got == "$3" ]] && return 0
+        sleep 0.25
+    done
+    fail "$4: $2 is held by '${got:-nothing}', expected '$3'"
+}
+
+# The daemon changes only routes it added (RFC 4271 §3.2 leaves overriding
+# another source to local policy), across a kill and restart too (issue #61).
+check_ownership() {
+    local ours4 ours6 taken4 taken6 other=198.18.77.0/24
+    ours4=$(prefix ebgp v4 static)
+    ours6=$(prefix ebgp v6 static)
+    taken4=$(prefix ebgp v4 conn)
+    taken6=$(prefix ebgp v6 conn)
+    expect_holders 4 "$ours4" "bgp 10.1.0.2" before 5
+
+    kill -9 "$DAEMON"
+    wait "$DAEMON" 2>/dev/null || true
+    # While it is away, static routes take two of its prefixes and another BGP
+    # speaker adds a route of its own, all at the daemon's metric.
+    ip -n "$DUT" route replace "$taken4" via 10.2.0.2 metric 20 proto static
+    ip -n "$DUT" -6 route replace "$taken6" via fd00:2::2 metric 20 proto static
+    ip -n "$DUT" route add "$other" via 10.2.0.2 metric 20 proto bgp
+    start_daemon
+    wait_established || return
+    sleep 5
+
+    grep -q 'removed the routes a previous run left behind' "$WORK/pathvectord.log" ||
+        fail "restart: nothing recorded was removed"
+    expect_holders 4 "$other" "bgp 10.2.0.2" "another speaker's route" 2
+    expect_holders 4 "$taken4" "static 10.2.0.2" "static route" 2
+    expect_holders 6 "$taken6" "static fd00:2::2" "static route" 2
+    expect_holders 4 "$ours4" "bgp 10.1.0.2" reinstalled 5
+    expect_holders 6 "$ours6" "bgp fd00:1::2" reinstalled 5
+    grep -q -- "^$taken4 " <<<"$(birdctl "$OBS_E" show route)" ||
+        fail "$taken4 is not advertised while another route holds it"
+
+    # The other routes go away: the daemon installs on its own.
+    ip -n "$DUT" route del "$taken4" proto static
+    ip -n "$DUT" -6 route del "$taken6" proto static
+    expect_holders 4 "$taken4" "bgp 10.1.0.2" "after the static went" 40
+    expect_holders 6 "$taken6" "bgp fd00:1::2" "after the static went" 40
+}
+
+# The status line of /readyz, and its body.
+readyz() {
+    dut bash -c 'exec 3<>/dev/tcp/127.0.0.1/9100 &&
+        printf "GET /readyz HTTP/1.1\r\n\r\n" >&3 && cat <&3' 2>/dev/null || true
+}
+
+expect_ready() { # "200" or "503" step
+    local got tries
+    for ((tries = 0; tries < 160; tries++)); do
+        got=$(readyz)
+        [[ $got == "HTTP/1.1 $1 "* ]] && return 0
+        sleep 0.25
+    done
+    fail "$2: /readyz is not $1: ${got:-no answer}"
+}
+
+# A journal that stops being writable while the daemon runs: no kernel route is
+# changed, readiness fails and says why, and once it can be written again what
+# waited is applied. A read-only filesystem mounted over its directory, in the
+# daemon's own mount namespace, takes the file away and refuses a new one.
+check_journal() {
+    local p4 p6
+    p4=$(prefix ebgp v4 static)
+    p6=$(prefix ebgp v6 static)
+    expect_via 4 "$p4" "10.1.0.2 link1" "before the journal fails"
+    expect_ready 200 "before the journal fails"
+
+    nsenter -t "$DAEMON" -m mount -t tmpfs -o ro tmpfs "$WORK/journal"
+    expect_ready 503 "journal unwritable"
+    grep -q 'kernel_fib_journal_unwritable' <<<"$(readyz)" ||
+        fail "journal unwritable: /readyz does not name it"
+    # The routes' gateway moves: they would be rewritten.
+    ip -n "$DUT" route replace 192.0.2.0/24 via 10.2.0.2
+    ip -n "$DUT" -6 route replace fd00:c2::/64 via fd00:2::2
+    sleep 3
+    expect_via 4 "$p4" "10.1.0.2 link1" "kernel unchanged while unrecordable"
+    expect_via 6 "$p6" "fd00:1::2 link1" "kernel unchanged while unrecordable"
+    grep -q 'No kernel route is changed until the journal can be written' \
+        "$WORK/pathvectord.log" || fail "journal unwritable: not reported in the log"
+
+    nsenter -t "$DAEMON" -m umount "$WORK/journal"
+    expect_ready 200 "journal writable again"
+    expect_via 4 "$p4" "10.2.0.2 link2" "applied after recovery"
+    expect_via 6 "$p6" "fd00:2::2 link2" "applied after recovery"
+    ip -n "$DUT" route replace 192.0.2.0/24 via 10.1.0.2
+    ip -n "$DUT" -6 route replace fd00:c2::/64 via fd00:1::2
+    expect_via 4 "$p4" "10.1.0.2 link1" restored
+}
+
+# A journal that cannot be used at startup: the daemon says so and does not
+# start.
+check_unwritable_journal() {
+    local status=0
+    # The running daemon holds the ports a second one would need first.
+    kill "$DAEMON"
+    wait "$DAEMON" 2>/dev/null || true
+    sed 's|^fib_journal = .*|fib_journal = "/proc/no-journal-here"|' \
+        "$WORK/pathvectord.toml" >"$WORK/unwritable.toml"
+    ip netns exec "$DUT" timeout 20 "$PATHVECTORD" "$WORK/unwritable.toml" \
+        >"$WORK/unwritable.log" 2>&1 || status=$?
+    [[ $status == 1 ]] || fail "unwritable journal: exit status $status, expected 1"
+    grep -q 'cannot use the kernel route journal /proc/no-journal-here' \
+        "$WORK/unwritable.log" || fail "unwritable journal: not explained"
+}
+
 # With any one query failing, an observation must fail rather than report the
 # route absent. Each case runs with that helper replaced.
 negative_controls() { # observation...
@@ -504,7 +675,7 @@ run_scenario() { # name
     esac
     echo "== scenario $scenario (fib_table = $table)" >&2
     cleanup
-    rm -f "$WORK"/*
+    rm -rf "${WORK:?}"/*
     setup_topology
     setup_dut_routes "$scenario"
     source_config "$SRC_E" ebgp 65002 1
@@ -515,8 +686,7 @@ run_scenario() { # name
     for ns in "$SRC_E" "$SRC_I" "$OBS_E" "$OBS_I"; do
         ip netns exec "$ns" bird -c "$WORK/$ns.conf" -s "$WORK/$ns.ctl"
     done
-    RUST_LOG=info ip netns exec "$DUT" "$PATHVECTORD" "$WORK/pathvectord.toml" \
-        >"$WORK/pathvectord.log" 2>&1 &
+    start_daemon
     wait_established || return
 
     for family in v4 v6; do
@@ -531,16 +701,24 @@ run_scenario() { # name
     # 2: a harness check failed, as opposed to 1: the results differ.
     observe "$scenario" >>"$RESULTS" || exit 2
     snapshot_evidence "$OUT/$scenario"
+    if [[ $scenario == default ]]; then
+        check_gateways
+    fi
     if [[ $scenario == default || $scenario == empty ]]; then
         dynamic_checks "$scenario" >>"$RESULTS" || exit 2
+    fi
+    if [[ $scenario == default ]]; then
+        check_ownership
+        check_journal
+        # Last: it stops the daemon.
+        check_unwritable_journal
     fi
     cp "$WORK"/*.log "$WORK"/*.toml "$WORK"/*.conf "$OUT/$scenario/"
 }
 
 # ── Checks ───────────────────────────────────────────────────────────────────
 
-# These hold under every semantics under discussion, so they are not taken from
-# the baseline.
+# These come from the RFC, so they are not taken from the baseline.
 check_invariants() {
     local scenario source family class sel e i installed
     # No rows would satisfy every check below.
@@ -565,6 +743,17 @@ check_invariants() {
             [[ $sel != yes || $e != yes ]]; then
             fail "$row is resolvable in the main table but not advertised"
         fi
+        # RFC 4271 §5.1.3: a selected route is installed with the immediate
+        # next hop, so one received from a peer is in a table. (Originated
+        # IPv4 routes are not installed when originated; not covered here.)
+        if [[ $source != orig && $sel == yes && $installed == - ]]; then
+            fail "$row is selected but not installed"
+        fi
+        # RFC 4271 §9.1.2: a route covering its own NEXT_HOP more specifically
+        # than what resolves it "would become unresolvable if installed".
+        if [[ $class == self && $sel != no ]]; then
+            fail "$row would resolve its own next hop but is selected"
+        fi
     done <"$RESULTS"
 }
 
@@ -578,14 +767,6 @@ report_gap() {
             held, total }' "$RESULTS"
 }
 
-# A second, separate gap the same run shows: the daemon hands NEXT_HOP itself to
-# the kernel as the gateway, and the kernel refuses one that is not on a link
-# (RFC 4271 §5.1.3 asks for the immediate next hop).
-report_not_installed() {
-    awk -F'\t' '$2 != "orig" && $5 == "yes" && $8 == "-" { n++ }
-        END { printf "%d received routes are selected but not installed in any table\n", n }' \
-        "$RESULTS"
-}
 
 : >"$RESULTS"
 for s in $SCENARIOS; do
@@ -597,7 +778,6 @@ column -t "$RESULTS"
 echo
 check_invariants
 report_gap
-report_not_installed
 echo "results and evidence: $OUT"
 
 if ((FAILED)); then

@@ -7,9 +7,12 @@
 
 #![allow(clippy::unused_async)]
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    sync::Arc,
+};
 
-use super::FibWrite;
+use super::{BgpRoutes, FibWrite, ImmediateNextHop, OwnedRoute, RouteLedger};
 
 /// No-op FIB writer for non-Linux platforms.
 ///
@@ -36,9 +39,33 @@ impl FibWriter {
         &self,
         _dst: Ipv4Addr,
         _prefix_len: u8,
-        _gateway: Ipv4Addr,
+        _next_hop: ImmediateNextHop,
     ) -> std::io::Result<()> {
         Ok(())
+    }
+
+    /// Nothing to record without a kernel table.
+    #[must_use]
+    pub fn with_ledger(self, _ledger: Arc<dyn RouteLedger>) -> Self {
+        self
+    }
+
+    /// There is nothing to remove.
+    ///
+    /// # Errors
+    ///
+    /// Never errors on non-Linux platforms.
+    pub async fn remove_left_behind(&self, _route: &OwnedRoute) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Always empty: there is no kernel table to look in.
+    ///
+    /// # Errors
+    ///
+    /// Never errors on non-Linux platforms.
+    pub async fn bgp_routes(&self) -> std::io::Result<BgpRoutes> {
+        Ok((Vec::new(), Vec::new()))
     }
 
     /// No-op.
@@ -59,7 +86,7 @@ impl FibWriter {
         &self,
         _dst: Ipv6Addr,
         _prefix_len: u8,
-        _gateway: Ipv6Addr,
+        _next_hop: ImmediateNextHop,
     ) -> std::io::Result<()> {
         Ok(())
     }
@@ -79,7 +106,7 @@ impl FibWrite for FibWriter {
         &self,
         _dst: Ipv4Addr,
         _prefix_len: u8,
-        _gateway: Ipv4Addr,
+        _next_hop: ImmediateNextHop,
     ) -> std::io::Result<()> {
         Ok(())
     }
@@ -92,7 +119,7 @@ impl FibWrite for FibWriter {
         &self,
         _dst: Ipv6Addr,
         _prefix_len: u8,
-        _gateway: Ipv6Addr,
+        _next_hop: ImmediateNextHop,
     ) -> std::io::Result<()> {
         Ok(())
     }
@@ -122,7 +149,7 @@ impl FibWrite for FibWriter {
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
-    use super::{FibWrite, FibWriter};
+    use super::{FibWrite, FibWriter, ImmediateNextHop};
 
     #[test]
     fn new_returns_ok() {
@@ -133,9 +160,13 @@ mod tests {
     async fn install_v4_is_noop() {
         let fw = FibWriter::new(254, 20).unwrap();
         assert!(
-            fw.install_v4(Ipv4Addr::new(10, 0, 0, 0), 8, Ipv4Addr::new(192, 0, 2, 1))
-                .await
-                .is_ok()
+            fw.install_v4(
+                Ipv4Addr::new(10, 0, 0, 0),
+                8,
+                ImmediateNextHop::direct(Ipv4Addr::new(192, 0, 2, 1).into())
+            )
+            .await
+            .is_ok()
         );
     }
 
@@ -150,9 +181,13 @@ mod tests {
         let fw = FibWriter::new(254, 20).unwrap();
         let gw: Ipv6Addr = "2001:db8::1".parse().unwrap();
         assert!(
-            fw.install_v6("2001:db8::".parse().unwrap(), 32, gw)
-                .await
-                .is_ok()
+            fw.install_v6(
+                "2001:db8::".parse().unwrap(),
+                32,
+                ImmediateNextHop::direct(gw.into())
+            )
+            .await
+            .is_ok()
         );
     }
 
@@ -177,7 +212,7 @@ mod tests {
                 &fw,
                 Ipv4Addr::new(10, 0, 0, 0),
                 8,
-                Ipv4Addr::new(192, 0, 2, 1)
+                ImmediateNextHop::direct(Ipv4Addr::new(192, 0, 2, 1).into())
             )
             .await
             .is_ok()
@@ -199,9 +234,14 @@ mod tests {
         let fw = FibWriter::new(254, 20).unwrap();
         let gw: Ipv6Addr = "2001:db8::1".parse().unwrap();
         assert!(
-            <FibWriter as FibWrite>::install_v6(&fw, "2001:db8::".parse().unwrap(), 32, gw)
-                .await
-                .is_ok()
+            <FibWriter as FibWrite>::install_v6(
+                &fw,
+                "2001:db8::".parse().unwrap(),
+                32,
+                ImmediateNextHop::direct(gw.into())
+            )
+            .await
+            .is_ok()
         );
     }
 
