@@ -802,46 +802,64 @@ impl RibService for RibServiceImpl {
 
         // Clone the Arc, release the lock, iterate without holding it.
         let snap = self.state.read().await.snapshot();
+
+        // Each best route keyed by its prefix as the API spells it
+        // (`Route::prefix`, `Nlri`'s `Display`). Only the routes returned are
+        // converted to proto: a full table is over a million routes, and
+        // converting all of them for every page made listing one quadratic.
+        enum Best<'a> {
+            V4(
+                PeerId,
+                pathvector_types::Nlri<Ipv4Addr>,
+                &'a pathvector_rib::Route<Ipv4Addr>,
+            ),
+            V6(
+                PeerId,
+                pathvector_types::Nlri<Ipv6Addr>,
+                &'a pathvector_rib::Route<Ipv6Addr>,
+            ),
+        }
+        let to_proto = |b: &Best<'_>| match *b {
+            Best::V4(peer, nlri, route) => route_to_proto(peer, nlri, route),
+            Best::V6(peer, nlri, route) => route_v6_to_proto(peer, nlri, route),
+        };
         let v4_routes = snap.loc_rib.best_routes().filter_map(|(nlri, route)| {
             let peer_id = snap.loc_rib.best_peer(&nlri)?;
-            if peer_filter.is_none_or(|f| f == peer_id) {
-                Some(route_to_proto(peer_id, nlri, route))
-            } else {
-                None
-            }
+            peer_filter
+                .is_none_or(|f| f == peer_id)
+                .then(|| (nlri.to_string(), Best::V4(peer_id, nlri, route)))
         });
         let v6_routes = snap.loc_rib_v6.best_routes().filter_map(|(nlri, route)| {
             let peer_id = snap.loc_rib_v6.best_peer(&nlri)?;
-            if peer_filter.is_none_or(|f| f == peer_id) {
-                Some(route_v6_to_proto(peer_id, nlri, route))
-            } else {
-                None
-            }
+            peer_filter
+                .is_none_or(|f| f == peer_id)
+                .then(|| (nlri.to_string(), Best::V6(peer_id, nlri, route)))
         });
-
-        // Collect and sort so the cursor (last prefix CIDR) gives a stable ordering
-        // across pages.  The sort is O(n log n) but list_routes is a management
-        // operation, not a hot path.
-        let mut all: Vec<Route> = v4_routes.chain(v6_routes).collect();
-        if page_size > 0 {
-            all.sort_unstable_by(|a, b| a.prefix.cmp(&b.prefix));
-        }
+        let mut all: Vec<(String, Best<'_>)> = v4_routes.chain(v6_routes).collect();
 
         let (routes, next_page_token) = if page_size == 0 {
-            // No pagination requested — return everything (original behaviour).
-            (all, String::new())
+            // No pagination requested — return everything, unsorted.
+            (
+                all.iter().map(|(_, b)| to_proto(b)).collect(),
+                String::new(),
+            )
         } else {
-            // Skip entries up to and including the cursor prefix.
+            // Sorted by prefix so the cursor (the last prefix returned) orders
+            // the pages. The page starts at the first prefix after the cursor,
+            // found by its position in that order rather than by looking the
+            // cursor up: a cursor whose route has since left the table then
+            // still resumes in the right place, instead of starting over and
+            // returning every route again.
+            all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             let start = if page_token.is_empty() {
                 0
             } else {
-                all.iter()
-                    .position(|r| r.prefix == page_token)
-                    .map_or(0, |i| i + 1)
+                all.partition_point(|(prefix, _)| prefix.as_str() <= page_token.as_str())
             };
-            let page: Vec<Route> = all.iter().skip(start).take(page_size).cloned().collect();
-            let next_token = if start + page_size < all.len() {
-                page.last().map(|r| r.prefix.clone()).unwrap_or_default()
+            let end = start.saturating_add(page_size).min(all.len());
+            let page: Vec<Route> = all[start..end].iter().map(|(_, b)| to_proto(b)).collect();
+            let next_token = if end < all.len() {
+                all[end - 1].0.clone()
             } else {
                 String::new()
             };
@@ -3086,6 +3104,61 @@ mod tests {
         assert_eq!(resp.routes.len(), 1, "second page should have 1 route");
         assert!(resp.next_page_token.is_empty(), "no more pages");
         assert_eq!(resp.routes[0].prefix, "192.168.0.0/24");
+    }
+
+    /// A page resumes after its cursor even when the cursor's route has
+    /// left the table since the previous page: listing must neither restart
+    /// (returning routes again) nor skip any that remain.
+    #[tokio::test]
+    async fn test_list_routes_pagination_survives_a_withdrawn_cursor() {
+        let state = three_route_state().await;
+        let svc = RibServiceImpl {
+            state: Arc::clone(&state),
+        };
+        let page = |token: String| ListRoutesRequest {
+            peer_address: String::new(),
+            page_size: 1,
+            page_token: token,
+        };
+        let first = svc
+            .list_routes(Request::new(page(String::new())))
+            .await
+            .unwrap()
+            .into_inner();
+        let second = svc
+            .list_routes(Request::new(page(first.next_page_token)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(second.routes[0].prefix, "172.16.0.0/12");
+        let cursor = second.next_page_token;
+        assert_eq!(cursor, "172.16.0.0/12");
+
+        // The cursor's route goes away before the next page is asked for.
+        {
+            let mut s = state.write().await;
+            let winner = s.rib.loc_rib.best_peer(&nlri("172.16.0.0/12")).unwrap();
+            let _ = s.rib_withdraw_v4(&winner, &nlri("172.16.0.0/12"));
+        }
+
+        let third = svc
+            .list_routes(Request::new(page(cursor)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            third
+                .routes
+                .iter()
+                .map(|r| r.prefix.as_str())
+                .collect::<Vec<_>>(),
+            vec!["192.168.0.0/24"],
+            "resumes after the vanished cursor, not from the start"
+        );
+        assert!(
+            third.next_page_token.is_empty(),
+            "and that was the last page"
+        );
     }
 
     #[tokio::test]
