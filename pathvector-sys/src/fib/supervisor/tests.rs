@@ -1122,6 +1122,7 @@ fn leg(prefix: &str, gateway: &str, oif: u32, protocol: u8, inferred: bool) -> K
         next_hop: NextHopV6::Path(crate::fib::NextHopPath {
             gateway: Some(gateway.parse().unwrap()),
             oif: NonZeroU32::new(oif),
+            onlink: false,
         }),
         ..crate::fib::tests::r6(prefix, 48, 10)
     }

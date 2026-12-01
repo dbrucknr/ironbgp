@@ -105,7 +105,7 @@ impl PeerService for CapturingPeer {
         request: Request<proto::AddPeerRequest>,
     ) -> Result<Response<proto::AddPeerResponse>, Status> {
         self.0.send(request.into_inner().md5_password).unwrap();
-        Ok(Response::new(proto::AddPeerResponse {}))
+        Ok(Response::new(proto::AddPeerResponse::default()))
     }
 
     async fn list_peers(
@@ -135,6 +135,13 @@ impl PeerService for CapturingPeer {
         &self,
         _: Request<proto::RemovePeerRequest>,
     ) -> Result<Response<proto::RemovePeerResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn complete_replay(
+        &self,
+        _: Request<proto::CompleteReplayRequest>,
+    ) -> Result<Response<proto::CompleteReplayResponse>, Status> {
         Err(Status::unimplemented("not used"))
     }
 

@@ -377,6 +377,110 @@ pub struct NextHopPath {
     pub gateway: Option<IpAddr>,
     /// `RTA_OIF` (or `rtnh_ifindex` inside `RTA_MULTIPATH`); 0 is stored as `None`.
     pub oif: Option<NonZeroU32>,
+    /// `RTNH_F_ONLINK`: the gateway is taken to be on `oif` although no route
+    /// says so. The kernel compares it when it compares next hops.
+    pub onlink: bool,
+}
+
+// ── Immediate next hop ───────────────────────────────────────────────────────
+
+/// A network interface index (`ifindex`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InterfaceIndex(NonZeroU32);
+
+impl InterfaceIndex {
+    /// Returns `None` for 0, which names no interface.
+    #[must_use]
+    pub const fn new(index: u32) -> Option<Self> {
+        match NonZeroU32::new(index) {
+            Some(index) => Some(Self(index)),
+            None => None,
+        }
+    }
+
+    /// The numeric interface index.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+/// The immediate next hop of a route: what the kernel is told to forward to.
+///
+/// RFC 4271 §5.1.3 distinguishes it from the `NEXT_HOP` attribute, which may be
+/// several hops away and is resolved through the routing table to find this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImmediateNextHop {
+    /// A directly connected address. An IPv4 route may have an IPv6 one
+    /// (`RTA_VIA`).
+    pub gateway: IpAddr,
+    /// The outbound interface; `None` leaves the kernel to pick it.
+    pub interface: Option<InterfaceIndex>,
+    /// Whether to set `RTNH_F_ONLINK`, as the resolving route does.
+    pub onlink: bool,
+}
+
+impl ImmediateNextHop {
+    /// `gateway` itself, on whichever interface the kernel picks.
+    #[must_use]
+    pub const fn direct(gateway: IpAddr) -> Self {
+        Self {
+            gateway,
+            interface: None,
+            onlink: false,
+        }
+    }
+}
+
+/// How the routing table resolves an address: the immediate next hop towards it
+/// and what is needed to tell whether a new route would capture it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resolution {
+    /// Where to forward.
+    pub next_hop: ImmediateNextHop,
+    /// The prefix length of the resolving route; 0 when no route was needed
+    /// (a link-local address).
+    pub matched_len: u8,
+    /// Whether the resolving route is an attached subnet with no next-hop
+    /// address, so the resolved address is itself the immediate next hop.
+    pub attached: bool,
+    /// Where the resolving route sits; `None` when no route was needed.
+    pub route: Option<ResolvingRoute>,
+}
+
+/// The table and metric of a resolving route: a route with the same prefix,
+/// table and metric would want its slot, and one with a lower metric would be
+/// preferred to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvingRoute {
+    /// Routing table.
+    pub table: TableId,
+    /// `RTA_PRIORITY`.
+    pub priority: u32,
+}
+
+impl Resolution {
+    /// RFC 4271 §5.1.3: "If the entry specifies an attached subnet, but does
+    /// not specify a next-hop address, then the address in the `NEXT_HOP`
+    /// attribute SHOULD be used as the immediate next-hop address. If the entry
+    /// also specifies the next-hop address, this address SHOULD be used".
+    pub(crate) fn through(
+        target: IpAddr,
+        path: NextHopPath,
+        matched_len: u8,
+        route: ResolvingRoute,
+    ) -> Self {
+        Self {
+            next_hop: ImmediateNextHop {
+                gateway: path.gateway.unwrap_or(target),
+                interface: path.oif.map(InterfaceIndex),
+                onlink: path.onlink && path.gateway.is_some(),
+            },
+            matched_len,
+            attached: path.gateway.is_none(),
+            route: Some(route),
+        }
+    }
 }
 
 /// One leg of an IPv4 multipath route (`struct rtnexthop`).

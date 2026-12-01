@@ -30,14 +30,16 @@ use super::{
     },
     deferral::SelectionDeferral,
     event_loop::{forward_events, run_event_loop_with_heartbeat},
-    fib::withdraw_stale_bgp_routes,
     gr_local::{LocalRestartBits, SessionHistory},
     peer::{bind_bgp_listener, run_command_processor, serve_bgp_listener},
     peering::{
         config_peer_type, effective_confederation_member, effective_role, effective_session_as,
+        policy_defaults,
     },
     rpki_feed::install_rpki,
+    startup_gate::StartupGate,
 };
+use crate::persistence::{DynamicPeerStore, PeerPersistence};
 use crate::{
     config, fib as crate_fib, grpc,
     management::ManagementListener,
@@ -53,8 +55,11 @@ use crate::{
 /// without is lost; the caller exits the process.
 pub(crate) async fn run(cfg: config::Config, management: ManagementListener) -> FatalFailure {
     let kernel = open_kernel_fib(
-        cfg.daemon.fib_table,
+        cfg.daemon
+            .fib_tables()
+            .expect("main refuses a config without usable tables"),
         cfg.daemon.fib_metric,
+        RouteInstall::configured(&cfg.daemon),
         requirements(&cfg).fib,
     );
     run_with(cfg, management, transport::spawn, Health::new(), kernel).await
@@ -112,7 +117,23 @@ where
     // Also before any session exists: a required FIB that cannot be had stops
     // startup with nothing dialled.
     let kernel = kernel.await;
+    // Routes that cannot be recorded are not installed, and a daemon asked to
+    // install them does not run without.
+    if let Some(why) = kernel.journal_unusable {
+        return startup_failed(&health, Startup::FibJournal, why);
+    }
+    if let Some(failure) = kernel.journal_failure {
+        health.probe(
+            Condition::KernelFibJournalUnwritable,
+            Need::Required,
+            failure,
+        );
+    }
     let fib_writer = match kernel.writer {
+        _ if kernel.disabled => {
+            tracing::info!("fib_install = false: no route is installed into the kernel");
+            None
+        }
         Ok(writer) => Some(writer),
         Err(e) if needs.fib == Need::Required => {
             return startup_failed(&health, Startup::FibWriter, e.to_string());
@@ -149,7 +170,14 @@ where
             guard.set_oracles(v4, v6);
         }
         if let Some(writer) = fib_writer {
-            install_fib_writer(writer, needs.fib, &mut guard, &health, &mut supervisor);
+            install_fib_writer(
+                writer,
+                kernel.resolver,
+                needs.fib,
+                &mut guard,
+                &health,
+                &mut supervisor,
+            );
         }
         // Read without the state lock when health is reported.
         let dead_sessions = guard.dead_sessions.subscribe();
@@ -160,8 +188,11 @@ where
                 peers.join(",")
             })
         });
-        guard.selection_deferral =
-            SelectionDeferral::new(daemon_start, cfg.daemon.selection_deferral_time);
+        guard.selection_deferral = if guard.startup_gate.is_holding() {
+            SelectionDeferral::held(cfg.daemon.selection_deferral_time)
+        } else {
+            SelectionDeferral::new(daemon_start, cfg.daemon.selection_deferral_time)
+        };
     }
 
     // Channel for gRPC → event-loop command injection (AddPeer / RemovePeer).
@@ -207,10 +238,8 @@ where
         let stop_cmd = Arc::clone(&stop_senders);
         let incoming_cmd = Arc::clone(&incoming_senders);
         let keys_cmd = Arc::clone(&md5_passwords);
-        let peer_store = cfg
-            .sidecar_path
-            .as_ref()
-            .map(|p| Arc::new(config::DynamicPeerStore::new(p.clone())));
+        // The same store as the policy RPCs use: one write lock.
+        let peer_store = state.read().await.sidecar.clone().map(Arc::new);
         let processor = tokio::spawn(run_command_processor(
             cmd_rx,
             state_cmd,
@@ -251,6 +280,7 @@ where
 /// Starts the FIB writer task under supervision and hands `state` its input.
 pub(super) fn install_fib_writer<W>(
     writer: W,
+    resolver: Option<crate_fib::KernelResolver>,
     need: Need,
     state: &mut DaemonState,
     health: &Health,
@@ -259,10 +289,11 @@ pub(super) fn install_fib_writer<W>(
     W: FibWrite + Send + Sync + 'static,
 {
     let failures = FibFailures::default();
-    let (manager, task) = crate_fib::FibManager::spawn(ObservedFibWriter {
+    let observed = ObservedFibWriter {
         writer,
         failures: failures.clone(),
-    });
+    };
+    let (manager, task) = crate_fib::FibManager::spawn(observed, resolver);
     supervisor.watch(Task::FibWriter, task);
     health.probe(Condition::KernelFibRoutesNotApplied, need, move || {
         failures.describe()
@@ -309,8 +340,17 @@ pub(super) enum SnapshotState {
 pub(super) struct KernelFibParts<W> {
     /// Next-hop oracles; `None` keeps every next hop reachable.
     pub(super) oracles: Option<(crate_fib::DaemonOracle, crate_fib::DaemonOracle)>,
+    /// Finds the immediate next hop of each route the writer installs; `None`
+    /// hands `NEXT_HOP` to the writer as it is.
+    pub(super) resolver: Option<crate_fib::KernelResolver>,
     /// The route writer, or why it cannot be opened.
     pub(super) writer: std::io::Result<W>,
+    /// `fib_install = false`: `writer` is not to be used.
+    pub(super) disabled: bool,
+    /// Why routes cannot be recorded, where they were to be installed.
+    pub(super) journal_unusable: Option<String>,
+    /// Reports a journal that has stopped being writable.
+    pub(super) journal_failure: Option<Box<dyn Fn() -> Option<String> + Send + Sync>>,
     pub(super) changes: watch::Receiver<()>,
     /// The tracking task, where there is one to watch.
     pub(super) tracker: Option<JoinHandle<Result<(), String>>>,
@@ -337,11 +377,29 @@ fn probe_snapshot(
     );
 }
 
-/// Starts kernel FIB tracking and opens the route writer, after removing any
-/// BGP routes a previous run left behind.
+/// Whether routes are to be installed, and where their record is kept.
+pub(super) enum RouteInstall {
+    /// `fib_install = false`.
+    Disabled,
+    Recorded(Option<std::path::PathBuf>),
+}
+
+impl RouteInstall {
+    fn configured(daemon: &config::DaemonConfig) -> Self {
+        if daemon.fib_install {
+            Self::Recorded(daemon.fib_journal.clone())
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+/// Starts kernel FIB tracking and opens the route writer, after removing the
+/// routes a previous run recorded as its own and left behind.
 async fn open_kernel_fib(
-    fib_table: u32,
+    tables: config::FibTables,
     fib_metric: u32,
+    install: RouteInstall,
     need: Need,
 ) -> KernelFibParts<pathvector_sys::FibWriter> {
     // Spawn the kernel FIB tracker and install the FibManager.
@@ -350,50 +408,78 @@ async fn open_kernel_fib(
     // RTM_DELROUTE events; KernelOracle exposes the snapshot for next-hop
     // reachability queries.  FibWriter handles the write side (route install /
     // remove).  On non-Linux platforms both are no-ops.
-    let (kernel_fib, fib_change_rx) = pathvector_sys::KernelFib::new(fib_table);
+    //
+    // The tracker follows the table next hops are resolved against; the writer
+    // owns the one routes are installed into (issue #300).
+    tracing::info!(
+        fib_table = tables.install,
+        next_hop_table = tables.next_hop,
+        "kernel routing tables"
+    );
+    let (kernel_fib, fib_change_rx) = pathvector_sys::KernelFib::new(tables.next_hop);
     // oracle() takes &self; build oracles before spawn() moves kernel_fib into
     // the background task.  Only on Linux, where spawn() actually populates the
     // FIB snapshot via rtnetlink — on non-Linux the snapshot stays empty (stub
     // spawn is a no-op), so wiring DaemonOracle would mark every next-hop
     // unreachable and silently drop all peer routes from best-path selection.
     // AlwaysReachable (the DaemonState default) is correct there.
+    let disabled = matches!(install, RouteInstall::Disabled);
+    let slot = (!disabled).then_some(crate_fib::InstallSlot {
+        table: tables.install,
+        metric: fib_metric,
+        resolving_table: tables.next_hop,
+    });
     let oracles = cfg!(target_os = "linux").then(|| {
         (
-            crate_fib::DaemonOracle(kernel_fib.oracle()),
-            crate_fib::DaemonOracle(kernel_fib.oracle()),
+            crate_fib::DaemonOracle(kernel_fib.oracle(), slot),
+            crate_fib::DaemonOracle(kernel_fib.oracle(), slot),
         )
     });
+    let resolver =
+        slot.filter(|_| cfg!(target_os = "linux"))
+            .map(|slot| crate_fib::KernelResolver {
+                oracle: kernel_fib.oracle(),
+                slot,
+            });
 
     // Elsewhere the writer does nothing, which is no forwarding to require.
-    let writer = if need == Need::Required && !cfg!(target_os = "linux") {
+    let mut writer = if disabled {
+        Err(std::io::Error::other("fib_install = false"))
+    } else if need == Need::Required && !cfg!(target_os = "linux") {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "kernel FIB integration is only available on Linux",
         ))
     } else {
-        pathvector_sys::FibWriter::new(fib_table, fib_metric)
+        pathvector_sys::FibWriter::new(tables.install, fib_metric)
     };
+
+    // Gap 4: remove what a previous run left behind, before the event loop
+    // starts. Only on Linux is there anything to record or remove.
+    let mut journal_unusable = None;
+    let mut journal_failure: Option<Box<dyn Fn() -> Option<String> + Send + Sync>> = None;
+    if cfg!(target_os = "linux")
+        && let RouteInstall::Recorded(path) = &install
+        && let Ok(unrecorded) = writer
+    {
+        match crate_fib::adopt_record(unrecorded, path.as_deref()).await {
+            Ok((recorded, journal)) => {
+                writer = Ok(recorded);
+                journal_failure = Some(Box::new(move || {
+                    pathvector_sys::RouteLedger::failure(&*journal)
+                }));
+            }
+            Err(why) => {
+                writer = Err(std::io::Error::other(why.clone()));
+                journal_unusable = Some(why);
+            }
+        }
+    }
 
     let mut tracker = None;
     let mut snapshot: Option<Box<dyn Fn() -> SnapshotState + Send + Sync>> = None;
-    if let Ok(writer) = &writer {
-        // Gap 4: delete any RTPROT_BGP routes left by a previous daemon run
-        // before the event loop starts. See `withdraw_stale_bgp_routes`.
-        match kernel_fib.stale_bgp_routes().await {
-            Ok((stale_v4, stale_v6)) => {
-                if !stale_v4.is_empty() || !stale_v6.is_empty() {
-                    tracing::info!(
-                        v4 = stale_v4.len(),
-                        v6 = stale_v6.len(),
-                        "removing stale BGP routes from previous run"
-                    );
-                }
-                withdraw_stale_bgp_routes(stale_v4, stale_v6, writer).await;
-            }
-            Err(e) => {
-                tracing::warn!("failed to query stale BGP routes: {e}");
-            }
-        }
+    // The table is tracked wherever next hops are resolved, installing or not.
+    if writer.is_ok() || disabled {
         // The supervisor recovers from netlink loss on its own and reports
         // through the status channel; it returns only if no netlink socket
         // can be opened at all.
@@ -417,7 +503,11 @@ async fn open_kernel_fib(
     }
 
     KernelFibParts {
+        disabled,
+        journal_unusable,
+        journal_failure,
         oracles,
+        resolver,
         writer,
         changes: fib_change_rx,
         tracker,
@@ -526,6 +616,21 @@ async fn start_rpki(
             port = rpki_cfg.port,
             reject_invalid = rpki_cfg.reject_invalid,
             "RPKI RTR client started"
+        );
+    }
+}
+
+/// RFC 4724 §4.2: "If the session does not get re-established within the
+/// "Restart Time" that the peer advertised previously, the Receiving Speaker
+/// MUST delete all the stale routes". A replay timeout that long cannot open
+/// the sessions in time by itself.
+fn warn_if_replay_timeout_outlasts_restart_time(daemon: &config::DaemonConfig) {
+    if daemon.graceful_restart_time > 0 && daemon.replay_timeout >= daemon.graceful_restart_time {
+        tracing::warn!(
+            replay_timeout = daemon.replay_timeout,
+            graceful_restart_time = daemon.graceful_restart_time,
+            "replay_timeout is not less than graceful_restart_time: unless CompleteReplay \
+             comes sooner, peers delete the routes they retained before the sessions start"
         );
     }
 }
@@ -668,6 +773,11 @@ where
         md5_enforcement,
     };
 
+    // Held sessions are spawned and registered but not started: the command
+    // processor starts them on `CompleteReplay` or the replay timeout.
+    let startup_gate = StartupGate::new(cfg.daemon.replay_timeout);
+    warn_if_replay_timeout_outlasts_restart_time(&cfg.daemon);
+
     for peer in &cfg.peers {
         let confed_member = effective_confederation_member(peer, cfg.daemon.confederation_id);
         let peer_type = config_peer_type(local_as, peer.remote_as, confed_member);
@@ -708,7 +818,9 @@ where
         handle
             .set_reconnect_capabilities(capabilities.reconnect)
             .await;
-        handle.start().await;
+        if !startup_gate.is_holding() {
+            handle.start().await;
+        }
 
         update_senders.insert(peer.address, handle.update_sender());
         stop_senders
@@ -735,7 +847,7 @@ where
         LocalRestartBits::RE_ESTABLISHING,
         None,
     );
-    let state = Arc::new(RwLock::new(DaemonState::new(
+    let mut state = DaemonState::new(
         local_as,
         local_bgp_id,
         cfg.daemon.local_ipv6,
@@ -744,7 +856,23 @@ where
         &cfg.peers,
         update_senders,
         config_capabilities,
-    )));
+    );
+    state.startup_gate = startup_gate;
+    if let Some(path) = &cfg.sidecar_path {
+        state.sidecar = Some(DynamicPeerStore::new(path.clone()));
+        state.peer_persistence =
+            PeerPersistence::with_sidecar(&cfg.peers, &cfg.restored.dynamic_peers);
+        // `cfg.peers` holds the policy in force; the restored ledger holds the
+        // definitions it came from.
+        let mut ledger = cfg.restored.policies.clone();
+        for peer in &cfg.peers {
+            if ledger.definition(peer.address).is_none() {
+                ledger.define_from_file(peer.address, policy_defaults(peer, local_as));
+            }
+        }
+        state.policy_ledger = ledger;
+    }
+    let state = Arc::new(RwLock::new(state));
 
     (
         state,

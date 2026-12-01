@@ -9,6 +9,10 @@
 //!   - Multiple prefixes announced simultaneously
 //!   - Import-reject policy: prefix is NOT installed despite being received
 //!   - Soft reset (ROUTE-REFRESH): route survives; session stays Established
+//!
+//! NEXT_HOP is outside every announced prefix: a route that covers its own next
+//! hop, resolved only by the container's default route, would resolve itself once
+//! installed and is not selected (RFC 4271 §9.1.2).
 
 use std::time::Duration;
 
@@ -26,7 +30,7 @@ use pathvector_e2e::{
 async fn announced_route_appears_in_rib() {
     let mut h = Harness::new().await;
 
-    h.gobgp_announce("10.0.0.0/8", "10.0.0.1");
+    h.gobgp_announce("10.0.0.0/8", "192.0.2.1");
     let route = wait_for_route(&mut h.client, "10.0.0.0/8", Duration::from_secs(10))
         .await
         .expect("10.0.0.0/8 did not appear in RIB within 10 s");
@@ -42,7 +46,7 @@ async fn announced_route_appears_in_rib() {
 async fn withdrawn_route_removed_from_rib() {
     let mut h = Harness::new().await;
 
-    h.gobgp_announce("192.168.0.0/16", "10.0.0.1");
+    h.gobgp_announce("192.168.0.0/16", "192.0.2.1");
     wait_for_route(&mut h.client, "192.168.0.0/16", Duration::from_secs(10))
         .await
         .expect("192.168.0.0/16 did not appear in RIB within 10 s");
@@ -60,7 +64,7 @@ async fn multiple_routes_all_installed() {
 
     let prefixes = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
     for prefix in prefixes {
-        h.gobgp_announce(prefix, "10.0.0.1");
+        h.gobgp_announce(prefix, "192.0.2.1");
     }
 
     for prefix in prefixes {
@@ -83,8 +87,8 @@ async fn multiple_routes_all_installed() {
 async fn partial_withdrawal_leaves_others_intact() {
     let mut h = Harness::new().await;
 
-    h.gobgp_announce("10.0.0.0/8", "10.0.0.1");
-    h.gobgp_announce("172.16.0.0/12", "10.0.0.1");
+    h.gobgp_announce("10.0.0.0/8", "192.0.2.1");
+    h.gobgp_announce("172.16.0.0/12", "192.0.2.1");
     wait_for_route(&mut h.client, "10.0.0.0/8", Duration::from_secs(10))
         .await
         .expect("10.0.0.0/8 did not appear in RIB within 10 s");

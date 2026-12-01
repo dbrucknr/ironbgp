@@ -20,9 +20,11 @@ use std::time::Duration;
 /// Selection_Deferral_Timer expiry path). Once released, a family never
 /// re-defers even if a peer later disconnects.
 pub(crate) struct SelectionDeferral {
-    /// `None` once `selection_deferral_time == 0` (feature disabled) — no
-    /// timer to wait for.
+    /// `None` when there is no timer to wait for: the feature is disabled,
+    /// or the timer has yet to be started (see [`held`](Self::held)).
     deadline: Option<Instant>,
+    /// How long the timer runs, for [`start_timer`](Self::start_timer).
+    duration: Duration,
     v4_released: bool,
     v6_released: bool,
 }
@@ -36,10 +38,31 @@ impl SelectionDeferral {
         if deferral_secs == 0 {
             return Self::disabled();
         }
+        let mut deferral = Self::held(deferral_secs);
+        deferral.start_timer(daemon_start);
+        deferral
+    }
+
+    /// Both families deferred with the timer not yet running, for a daemon
+    /// whose sessions are held back (`replay_timeout`): the wait it bounds,
+    /// for peers' End-of-RIB, cannot begin before the sessions do.
+    pub(crate) fn held(deferral_secs: u16) -> Self {
+        if deferral_secs == 0 {
+            return Self::disabled();
+        }
         Self {
-            deadline: Some(daemon_start + Duration::from_secs(u64::from(deferral_secs))),
+            deadline: None,
+            duration: Duration::from_secs(u64::from(deferral_secs)),
             v4_released: false,
             v6_released: false,
+        }
+    }
+
+    /// Starts the timer, if there is still something to defer and it is not
+    /// running.
+    pub(crate) fn start_timer(&mut self, now: Instant) {
+        if !(self.v4_released && self.v6_released) {
+            self.deadline.get_or_insert(now + self.duration);
         }
     }
 
@@ -48,6 +71,7 @@ impl SelectionDeferral {
     pub(crate) fn disabled() -> Self {
         Self {
             deadline: None,
+            duration: Duration::ZERO,
             v4_released: true,
             v6_released: true,
         }
@@ -622,5 +646,28 @@ mod tests {
         assert!(sd.pending_deadline().is_some());
         sd.force_release();
         assert_eq!(sd.pending_deadline(), None);
+    }
+
+    #[test]
+    fn a_held_deferral_has_no_deadline_until_the_timer_starts() {
+        let mut deferral = SelectionDeferral::held(10);
+        assert!(deferral.v4_deferred() && deferral.v6_deferred());
+        assert_eq!(deferral.pending_deadline(), None);
+
+        let now = Instant::now();
+        deferral.start_timer(now);
+        deferral.start_timer(now + Duration::from_secs(5));
+        assert_eq!(
+            deferral.pending_deadline(),
+            Some(now + Duration::from_secs(10))
+        );
+    }
+
+    #[test]
+    fn holding_with_deferral_off_defers_nothing() {
+        let mut deferral = SelectionDeferral::held(0);
+        deferral.start_timer(Instant::now());
+        assert!(!deferral.v4_deferred() && !deferral.v6_deferred());
+        assert_eq!(deferral.pending_deadline(), None);
     }
 }

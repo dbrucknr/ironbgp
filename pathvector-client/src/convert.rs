@@ -7,12 +7,49 @@ use crate::{
     proto,
     types::{
         AddPeerParams, Aggregator, AsSegment, AsSegmentType, LargeCommunity, Md5Password, Origin,
-        OriginateRouteParams, PeerEvent, PeerEventType, PeerState, PeerType, RoaValidity, Route,
-        RouteEvent, RouteEventType, RpkiStatus, SessionState,
+        OriginateRouteParams, PeerEvent, PeerEventType, PeerState, PeerType, PolicyDirection,
+        ReplayOutcome, RoaValidity, Route, RouteEvent, RouteEventType, RpkiStatus, SessionState,
+        StoredPolicy,
     },
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// `None` for "unspecified", `Some(true)` for accept.
+fn accepts(action: i32) -> Result<Option<bool>, ConvertError> {
+    match proto::PolicyAction::try_from(action) {
+        Ok(proto::PolicyAction::Unspecified) => Ok(None),
+        Ok(proto::PolicyAction::Accept) => Ok(Some(true)),
+        Ok(proto::PolicyAction::Reject) => Ok(Some(false)),
+        Err(_) => Err(ConvertError::UnknownEnumValue("PolicyAction", action)),
+    }
+}
+
+impl TryFrom<proto::StoredPolicy> for StoredPolicy {
+    type Error = ConvertError;
+
+    fn try_from(p: proto::StoredPolicy) -> Result<Self, Self::Error> {
+        let direction = match proto::PolicyDirection::try_from(p.direction) {
+            Ok(proto::PolicyDirection::Import) => PolicyDirection::Import,
+            Ok(proto::PolicyDirection::Export) => PolicyDirection::Export,
+            _ => {
+                return Err(ConvertError::UnknownEnumValue(
+                    "PolicyDirection",
+                    p.direction,
+                ));
+            }
+        };
+        Ok(Self {
+            peer: parse_addr(&p.peer_address)?,
+            direction,
+            accept: accepts(p.action)?
+                .ok_or(ConvertError::UnknownEnumValue("PolicyAction", p.action))?,
+            in_force_ipv4: accepts(p.effective_ipv4)?,
+            in_force_ipv6: accepts(p.effective_ipv6)?,
+            definition_changed: p.definition_changed,
+        })
+    }
+}
 
 fn parse_addr(s: &str) -> Result<IpAddr, ConvertError> {
     s.parse()
@@ -40,6 +77,22 @@ fn parse_route_peer(s: &str) -> Result<Option<IpAddr>, ConvertError> {
 }
 
 // ── SessionState ──────────────────────────────────────────────────────────────
+
+impl TryFrom<i32> for ReplayOutcome {
+    type Error = ConvertError;
+
+    fn try_from(value: i32) -> Result<Self, ConvertError> {
+        match proto::ReplayOutcome::try_from(value) {
+            Ok(proto::ReplayOutcome::Released) => Ok(Self::Released),
+            Ok(proto::ReplayOutcome::AlreadyReleased) => Ok(Self::AlreadyReleased),
+            Ok(proto::ReplayOutcome::TimedOut) => Ok(Self::TimedOut),
+            Ok(proto::ReplayOutcome::NotEnabled) => Ok(Self::NotEnabled),
+            Ok(proto::ReplayOutcome::Unspecified) | Err(_) => {
+                Err(ConvertError::UnknownEnumValue("ReplayOutcome", value))
+            }
+        }
+    }
+}
 
 impl TryFrom<i32> for SessionState {
     type Error = ConvertError;
@@ -1593,5 +1646,41 @@ mod tests {
         assert_eq!(status.roa_count, 1000);
         assert_eq!(status.last_update_unix, Some(1_700_000_000));
         assert_eq!(status.rtr_version, "1");
+    }
+
+    #[test]
+    fn stored_policy_converts_and_refuses_unknown_values() {
+        let wire = proto::StoredPolicy {
+            peer_address: "192.0.2.1".to_owned(),
+            direction: proto::PolicyDirection::Export as i32,
+            action: proto::PolicyAction::Reject as i32,
+            effective_ipv4: proto::PolicyAction::Accept as i32,
+            effective_ipv6: proto::PolicyAction::Unspecified as i32,
+            definition_changed: true,
+        };
+        let policy = StoredPolicy::try_from(wire.clone()).unwrap();
+        assert_eq!(policy.direction, PolicyDirection::Export);
+        assert!(!policy.accept);
+        assert_eq!(
+            (policy.in_force_ipv4, policy.in_force_ipv6),
+            (Some(true), None)
+        );
+
+        for bad in [
+            proto::StoredPolicy {
+                direction: 0,
+                ..wire.clone()
+            },
+            proto::StoredPolicy {
+                action: 0,
+                ..wire.clone()
+            },
+            proto::StoredPolicy {
+                effective_ipv4: 9,
+                ..wire.clone()
+            },
+        ] {
+            assert!(StoredPolicy::try_from(bad).is_err());
+        }
     }
 }

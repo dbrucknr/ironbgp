@@ -1,7 +1,7 @@
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::NonZeroU16,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -10,7 +10,7 @@ use pathvector_session::transport::tcp_md5::Md5Enforcement;
 use pathvector_types::SpeakerAsn;
 use serde::{Deserialize, Serialize};
 
-use crate::{management::access::ClientIdentity, owner_only_file::OwnerOnlyFile};
+use crate::management::access::ClientIdentity;
 
 /// Top-level daemon configuration.
 ///
@@ -40,6 +40,58 @@ pub struct Config {
     /// added via `add_peer` across restarts.
     #[serde(skip)]
     pub sidecar_path: Option<PathBuf>,
+    /// What the sidecar added. Set by `persistence::restore`.
+    #[serde(skip)]
+    pub(crate) restored: crate::persistence::Restored,
+}
+
+/// The two routing tables of the kernel integration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FibTables {
+    /// BGP routes are installed into, and cleaned up from, this table.
+    pub install: u32,
+    /// Next hops are resolved against this one; 0 is all tables.
+    pub next_hop: u32,
+}
+
+/// `fib_table` names a table of its own and `next_hop_table` is not set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingNextHopTable {
+    pub fib_table: u32,
+}
+
+impl std::fmt::Display for MissingNextHopTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let table = self.fib_table;
+        write!(
+            f,
+            "[daemon] fib_table = {table} also needs next_hop_table, the table next hops \
+             are resolved against (until now it was fib_table itself). Add one of: \
+             next_hop_table = 254 to resolve them with the main table and keep \
+             installing into table {table}; next_hop_table = {table} to keep resolving \
+             them with table {table} alone; next_hop_table = 0 to compare all tables."
+        )
+    }
+}
+
+impl std::error::Error for MissingNextHopTable {}
+
+impl DaemonConfig {
+    /// The tables to install into and to resolve next hops against.
+    ///
+    /// # Errors
+    ///
+    /// [`MissingNextHopTable`] when `fib_table` is neither 254 nor 0 and
+    /// `next_hop_table` is unset: neither table is a safe guess.
+    pub fn fib_tables(&self) -> Result<FibTables, MissingNextHopTable> {
+        let install = self.fib_table;
+        let next_hop = match self.next_hop_table {
+            Some(table) => table,
+            None if install == default_fib_table() || install == 0 => install,
+            None => return Err(MissingNextHopTable { fib_table: install }),
+        };
+        Ok(FibTables { install, next_hop })
+    }
 }
 
 #[derive(Deserialize)]
@@ -176,18 +228,36 @@ pub struct DaemonConfig {
     #[serde(default, deserialize_with = "optional_speaker_as")]
     pub confederation_id: Option<u32>,
     /// Linux routing table into which BGP routes are installed (default: 254 = main).
+    /// It does not say what next hops are resolved against; see
+    /// `next_hop_table`, which is required when this is neither 254 nor 0.
     ///
     /// Set to a non-default value (e.g. 100) to keep BGP routes in a separate
     /// table and use policy routing (`ip rule`) to select them.
     ///
     /// ```toml
     /// [daemon]
-    /// local_as  = 65001
-    /// bgp_id    = "10.0.0.1"
-    /// fib_table = 100
+    /// local_as       = 65001
+    /// bgp_id         = "10.0.0.1"
+    /// fib_table      = 100
+    /// next_hop_table = 254
     /// ```
     #[serde(default = "default_fib_table")]
     pub fib_table: u32,
+    /// Linux routing table `NEXT_HOP` is resolved against (RFC 4271 §3.2,
+    /// §5.1.3): it decides which routes are selected, their IGP metric and the
+    /// immediate next hop installed. `0` compares all tables as one; policy
+    /// routing rules are not followed.
+    ///
+    /// Unset, it is 254 when `fib_table` is 254 and 0 when `fib_table` is 0.
+    /// With any other `fib_table` it must be set: the daemon does not start
+    /// without it.
+    ///
+    /// Routes installed by BGP, this daemon's or another's, never resolve a
+    /// next hop. A `blackhole`, `unreachable`, `prohibit` or `throw` route
+    /// makes what it covers unresolvable. Any other matching route resolves it,
+    /// a default route included.
+    #[serde(default)]
+    pub next_hop_table: Option<u32>,
     /// Metric assigned to installed BGP routes (default: 20).
     ///
     /// Lower values are preferred. Choose a value higher than connected and
@@ -201,6 +271,32 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default = "default_fib_metric")]
     pub fib_metric: u32,
+    /// File recording which kernel routes are this daemon's, so that the next
+    /// start removes those it left behind and no others. Unset, it is the
+    /// configuration file's path with `.fib-journal` appended. It must be
+    /// writable, and not shared between daemons.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as    = 65001
+    /// bgp_id      = "10.0.0.1"
+    /// fib_journal = "/var/lib/pathvectord/fib-journal"
+    /// ```
+    #[serde(default)]
+    pub fib_journal: Option<PathBuf>,
+    /// Whether routes are installed into the kernel (Linux only). `false` runs
+    /// the control plane alone: next hops are still resolved against the
+    /// kernel table, nothing is written to it, and no journal is needed.
+    /// Cannot be `false` with `fib_required = true`.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as    = 65001
+    /// bgp_id      = "10.0.0.1"
+    /// fib_install = false
+    /// ```
+    #[serde(default = "default_true")]
+    pub fib_install: bool,
     /// RFC 4724 §3: how long (in seconds) peers should hold our routes if our
     /// BGP session drops unexpectedly.
     ///
@@ -289,6 +385,27 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub selection_deferral_time: u16,
+    /// Hold every BGP session at startup until a controller says it has
+    /// replayed the routes it originates (the `CompleteReplay` RPC), or this
+    /// many seconds pass. While holding, no session is dialled or accepted.
+    ///
+    /// Set to `0` (the default) to start sessions at once.
+    ///
+    /// This does not preserve forwarding state, and does not change the
+    /// Graceful Restart capability. For peers to still hold the previous
+    /// routes when the sessions open, the time the daemon was down plus this
+    /// timeout must be well under `graceful_restart_time` (RFC 4724 §4.2).
+    /// See `PERSISTENCE.md`.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as              = 65001
+    /// bgp_id                = "10.0.0.1"
+    /// graceful_restart_time = 300
+    /// replay_timeout        = 60
+    /// ```
+    #[serde(default)]
+    pub replay_timeout: u16,
     /// RPKI Route Origin Validation via the RTR protocol (RFC 8210 / RFC 6810).
     ///
     /// When present, pathvectord connects to an external RPKI validator
@@ -491,6 +608,15 @@ pub enum ImportDefault {
     Reject,
 }
 
+impl From<crate::persistence::Action> for ImportDefault {
+    fn from(action: crate::persistence::Action) -> Self {
+        match action {
+            crate::persistence::Action::Accept => Self::Accept,
+            crate::persistence::Action::Reject => Self::Reject,
+        }
+    }
+}
+
 impl From<ImportDefault> for DefaultAction {
     fn from(d: ImportDefault) -> Self {
         match d {
@@ -519,6 +645,15 @@ pub enum ExportDefault {
     Accept,
     /// Suppress routes that matched no term.
     Reject,
+}
+
+impl From<crate::persistence::Action> for ExportDefault {
+    fn from(action: crate::persistence::Action) -> Self {
+        match action {
+            crate::persistence::Action::Accept => Self::Accept,
+            crate::persistence::Action::Reject => Self::Reject,
+        }
+    }
 }
 
 impl From<ExportDefault> for DefaultAction {
@@ -943,198 +1078,6 @@ impl From<TcpMd5EnforcementConfig> for Md5Enforcement {
     }
 }
 
-// ── Dynamic peer persistence ──────────────────────────────────────────────────
-
-/// Internal sidecar file format: a flat `[[peers]]` list, kept as raw TOML
-/// tables so one entry that fails validation cannot take the others with it.
-#[derive(Serialize, Deserialize, Default)]
-struct SidecarFile {
-    #[serde(default)]
-    peers: Vec<toml::Table>,
-}
-
-/// A sidecar read from disk: the entries that are valid peers, and the raw
-/// entries that are not (kept so a write never discards them).
-#[derive(Default)]
-struct LoadedSidecar {
-    peers: Vec<PeerConfig>,
-    rejected: Vec<toml::Table>,
-}
-
-/// Why the sidecar could not be read at all. Holds a description that never
-/// quotes the file (see [`describe_toml_error`]).
-struct SidecarUnreadable(String);
-
-/// Persists dynamically-added peers to a TOML sidecar file so they survive
-/// daemon restarts.
-///
-/// The sidecar lives next to the static config file (or at an explicit path)
-/// and uses the same `[[peers]]` format, making it easy to inspect or edit
-/// manually.  Writes are atomic: the new content is written to a `.tmp` file
-/// then `rename`d over the target, so a crash mid-write never corrupts the
-/// sidecar.
-///
-/// An entry that is not a valid peer (for example an `md5_password` that is
-/// empty or longer than 80 bytes, which older versions accepted) is logged,
-/// skipped at load, and written back unchanged, so the operator can fix it.
-/// A file that cannot be read or parsed as TOML at all is never overwritten:
-/// writes are refused (and logged) until it is fixed or removed.
-///
-/// The file holds TCP MD5 passwords in clear text, so it is an
-/// [`OwnerOnlyFile`]: every write produces a new file with mode 0600, and
-/// [`load`](Self::load) removes group and other access from an existing one.
-pub struct DynamicPeerStore {
-    file: OwnerOnlyFile,
-}
-
-impl DynamicPeerStore {
-    pub fn new(path: PathBuf) -> Self {
-        Self {
-            file: OwnerOnlyFile::new(path),
-        }
-    }
-
-    /// Load all valid persisted dynamic peers.  Returns an empty vec if the
-    /// sidecar does not exist yet (first run) or cannot be parsed (logged).
-    ///
-    /// Also removes any group and other access from the file, which older
-    /// versions created with the process umask.
-    pub fn load(&self) -> Vec<PeerConfig> {
-        let peers = match Self::load_sync(self.file.path()) {
-            Ok(loaded) => loaded.peers,
-            Err(SidecarUnreadable(why)) => {
-                tracing::error!(
-                    path = %self.file.path().display(),
-                    "dynamic peer sidecar unreadable, no dynamic peers loaded \
-                     and the file will not be modified: {why}"
-                );
-                vec![]
-            }
-        };
-        // After the read, so that it can never be the cause of a failed one.
-        self.restrict_access();
-        peers
-    }
-
-    fn restrict_access(&self) {
-        let path = self.file.path().display();
-        match self.file.restrict() {
-            Ok(None) => {}
-            Ok(Some(change)) => tracing::warn!(
-                %path,
-                "dynamic peer sidecar was accessible to other users; its mode \
-                 is changed from {} to {}",
-                change.from,
-                change.to
-            ),
-            Err(e) => tracing::warn!(
-                %path,
-                "dynamic peer sidecar may be readable by other users and its \
-                 mode could not be changed: {e}"
-            ),
-        }
-    }
-
-    /// Upsert a peer into the sidecar (replace by address if already present).
-    pub async fn upsert(&self, peer: PeerConfig) {
-        let file = self.file.clone();
-        tokio::task::spawn_blocking(move || {
-            Self::modify_sync(&file, |s| {
-                s.peers.retain(|p| p.address != peer.address);
-                s.rejected
-                    .retain(|t| raw_address(t) != Some(peer.address.to_string()));
-                s.peers.push(peer);
-            });
-        })
-        .await
-        .ok();
-    }
-
-    /// Remove a peer from the sidecar by address.
-    pub async fn remove(&self, address: IpAddr) {
-        let file = self.file.clone();
-        tokio::task::spawn_blocking(move || {
-            Self::modify_sync(&file, |s| s.peers.retain(|p| p.address != address));
-        })
-        .await
-        .ok();
-    }
-
-    /// Loads, applies `change`, and writes back — unless the file could not
-    /// be read, in which case nothing is written.
-    fn modify_sync(file: &OwnerOnlyFile, change: impl FnOnce(&mut LoadedSidecar)) {
-        match Self::load_sync(file.path()) {
-            Ok(mut loaded) => {
-                change(&mut loaded);
-                Self::write_sync(file, &loaded);
-            }
-            Err(SidecarUnreadable(why)) => tracing::error!(
-                path = %file.path().display(),
-                "not persisting dynamic peer change: the sidecar is unreadable \
-                 and will not be overwritten ({why}); fix or remove the file"
-            ),
-        }
-    }
-
-    fn load_sync(path: &Path) -> Result<LoadedSidecar, SidecarUnreadable> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(LoadedSidecar::default());
-            }
-            Err(e) => return Err(SidecarUnreadable(e.to_string())),
-        };
-        let file: SidecarFile = toml::from_str(&text)
-            .map_err(|e| SidecarUnreadable(describe_toml_error(&e, Some(&text))))?;
-
-        let mut loaded = LoadedSidecar::default();
-        for table in file.peers {
-            match toml::Value::Table(table.clone()).try_into::<PeerConfig>() {
-                Ok(peer) => loaded.peers.push(peer),
-                Err(e) => {
-                    tracing::error!(
-                        path = %path.display(),
-                        peer = raw_address(&table).as_deref().unwrap_or("<no address>"),
-                        "skipping invalid dynamic peer (kept in the file): {}",
-                        describe_toml_error(&e, None)
-                    );
-                    loaded.rejected.push(table);
-                }
-            }
-        }
-        Ok(loaded)
-    }
-
-    fn write_sync(file: &OwnerOnlyFile, sidecar: &LoadedSidecar) {
-        let mut peers = Vec::with_capacity(sidecar.peers.len() + sidecar.rejected.len());
-        for peer in &sidecar.peers {
-            match toml::Table::try_from(peer) {
-                Ok(table) => peers.push(table),
-                Err(e) => {
-                    tracing::warn!("failed to serialise dynamic peers: {e}");
-                    return;
-                }
-            }
-        }
-        peers.extend(sidecar.rejected.iter().cloned());
-        let text = match toml::to_string(&SidecarFile { peers }) {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!("failed to serialise dynamic peers: {e}");
-                return;
-            }
-        };
-        if let Err(e) = file.replace(text.as_bytes()) {
-            tracing::warn!(path = %file.path().display(), "failed to persist dynamic peers: {e}");
-        }
-    }
-}
-
-/// The `address` of a raw sidecar entry, for logs and de-duplication.
-fn raw_address(table: &toml::Table) -> Option<String> {
-    table.get("address")?.as_str().map(str::to_owned)
-}
-
 /// Describes a TOML error without quoting the input.
 ///
 /// `toml::de::Error`'s `Display` prints the offending source line, which can
@@ -1155,540 +1098,55 @@ pub fn describe_toml_error(err: &toml::de::Error, text: Option<&str>) -> String 
 }
 
 #[cfg(test)]
-mod sidecar_tests {
-    use std::net::Ipv4Addr;
-
-    use super::*;
-
-    fn peer(octet: u8, remote_as: u32) -> PeerConfig {
-        PeerConfig {
-            address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, octet)),
-            port: 179,
-            remote_as,
-            import_default: None,
-            import_default_v6: None,
-            export_default: None,
-            md5_password: None,
-            is_rr_client: false,
-            next_hop_self: false,
-            hold_time: None,
-            shutdown_message: None,
-            connect_retry_time: None,
-            max_prefixes_v4: None,
-            max_prefixes_v6: None,
-            max_prefixes_restart: None,
-            role: None,
-            confederation_member: false,
-            stale_route_time: Default::default(),
-            blackhole_authorized_prefixes: None,
-        }
-    }
-
-    /// Runs `body` as the test `name` in a child process of its own: the
-    /// test binary is run again, filtered to that one test, and must pass.
-    ///
-    /// For the tests that check what `tracing` logs. tracing-core caches
-    /// each callsite's interest process-wide, and while only one scoped
-    /// subscriber is alive it registers a callsite against the default of
-    /// whichever thread reaches it first, without a lock. A test running
-    /// in parallel with no subscriber (`invalid_entry_does_not_drop_valid_peers`
-    /// logs through the same callsite) can then cache it as never enabled,
-    /// and the capturing test sees no output. In the child, nothing else
-    /// runs.
-    fn in_own_process(name: &str, body: impl FnOnce()) {
-        const CHILD: &str = "PATHVECTORD_ISOLATED_TEST";
-        let module = module_path!();
-        let module = module.split_once("::").map_or(module, |(_, m)| m);
-        let test = format!("{module}::{name}");
-        if std::env::var(CHILD).is_ok_and(|v| v == test) {
-            body();
-            return;
-        }
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([test.as_str(), "--exact", "--test-threads=1"])
-            .env(CHILD, &test)
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            out.status.success(),
-            "{test} failed in its own process:\n{stdout}\n{stderr}"
-        );
-        assert!(
-            stdout.contains("1 passed"),
-            "{test} did not run in its own process:\n{stdout}\n{stderr}"
-        );
-    }
-
-    /// Captures what `f` logs through `tracing`, as plain text. Call it only
-    /// inside [`in_own_process`].
-    fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
-        #[derive(Clone, Default)]
-        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
-            type Writer = Buf;
-            fn make_writer(&'a self) -> Buf {
-                self.clone()
-            }
-        }
-        let buf = Buf::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buf.clone())
-            .with_ansi(false)
-            .finish();
-        let out = tracing::subscriber::with_default(subscriber, f);
-        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        (out, text)
-    }
-
-    const SECRET: &str = "review-valid-secret";
-
-    /// PR #124 review: `toml::de::Error`'s `Display` quotes the offending
-    /// source line, so logging it would print a password that sits next to
-    /// a syntax error. Diagnostics must not echo the file.
-    #[test]
-    fn unparseable_sidecar_log_does_not_reveal_passwords() {
-        in_own_process("unparseable_sidecar_log_does_not_reveal_passwords", || {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("dynamic_peers.toml");
-            std::fs::write(
-                &path,
-                format!(
-                    "[[peers]]\naddress = \"10.0.0.1\"\nremote_as = 65001\nmd5_password = \"{SECRET}\" oops\n"
-                ),
-            )
-            .unwrap();
-
-            let (peers, logs) = capture_logs(|| DynamicPeerStore::new(path).load());
-            assert!(peers.is_empty());
-            assert!(!logs.is_empty(), "the failure must still be logged");
-            assert!(!logs.contains(SECRET), "password leaked into logs: {logs}");
-        });
-    }
-
-    /// Same for a password the validator rejects (over 80 bytes): the
-    /// rejection is logged, the password is not.
-    #[test]
-    fn rejected_sidecar_password_is_not_logged() {
-        in_own_process("rejected_sidecar_password_is_not_logged", || {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("dynamic_peers.toml");
-            let long = format!("{SECRET}-{}", "x".repeat(80));
-            std::fs::write(
-                &path,
-                format!(
-                    "[[peers]]\naddress = \"10.0.0.1\"\nremote_as = 65001\nmd5_password = \"{long}\"\n"
-                ),
-            )
-            .unwrap();
-
-            let (_, logs) = capture_logs(|| DynamicPeerStore::new(path).load());
-            assert!(
-                logs.contains("too long"),
-                "rejection must be logged: {logs}"
-            );
-            assert!(!logs.contains(SECRET), "password leaked into logs: {logs}");
-        });
-    }
-
-    /// PR #124 review: a sidecar written before passwords were validated can
-    /// hold an entry that no longer parses. That entry must not take the
-    /// valid peers down with it, at load or at the next write.
-    #[tokio::test]
-    async fn invalid_entry_does_not_drop_valid_peers() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynamic_peers.toml");
-        std::fs::write(
-            &path,
-            "[[peers]]\naddress = \"10.0.0.1\"\nremote_as = 65001\n\n\
-             [[peers]]\naddress = \"10.0.0.2\"\nremote_as = 65002\nmd5_password = \"\"\n",
-        )
-        .unwrap();
-        let store = DynamicPeerStore::new(path.clone());
-
-        let loaded = store.load();
-        assert_eq!(loaded.len(), 1, "the valid peer must still load");
-        assert_eq!(loaded[0].address, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
-
-        store.upsert(peer(3, 65003)).await;
-
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            text.contains("10.0.0.1"),
-            "valid peer lost on write:\n{text}"
-        );
-        assert!(
-            text.contains("10.0.0.2"),
-            "rejected entry must be kept for the operator:\n{text}"
-        );
-        assert!(
-            text.contains("10.0.0.3"),
-            "new peer must be written:\n{text}"
-        );
-        let addrs: Vec<IpAddr> = store.load().iter().map(|p| p.address).collect();
-        assert_eq!(
-            addrs,
-            vec![
-                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
-            ]
-        );
-    }
-
-    /// A sidecar that is not valid TOML at all cannot be split into entries,
-    /// so writes must leave it untouched rather than replace it.
-    #[tokio::test]
-    async fn unparseable_sidecar_is_never_overwritten() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynamic_peers.toml");
-        let original = "[[peers]]\naddress = \"10.0.0.1\"\nremote_as = 65001 garbage\n";
-        std::fs::write(&path, original).unwrap();
-        let store = DynamicPeerStore::new(path.clone());
-
-        store.upsert(peer(3, 65003)).await;
-        store.remove(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).await;
-
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-    }
-
-    #[tokio::test]
-    async fn load_returns_empty_when_file_absent() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = DynamicPeerStore::new(dir.path().join("dynamic_peers.toml"));
-        assert!(store.load().is_empty());
-    }
-
-    #[tokio::test]
-    async fn upsert_persists_peer() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = DynamicPeerStore::new(dir.path().join("dynamic_peers.toml"));
-
-        store.upsert(peer(1, 65001)).await;
-
-        let loaded = store.load();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].address, Ipv4Addr::new(10, 0, 0, 1));
-        assert_eq!(loaded[0].remote_as, 65001);
-    }
-
-    #[tokio::test]
-    async fn upsert_is_idempotent_by_address() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = DynamicPeerStore::new(dir.path().join("dynamic_peers.toml"));
-
-        store.upsert(peer(1, 65001)).await;
-        store.upsert(peer(1, 65002)).await; // same address, different AS
-
-        let loaded = store.load();
-        assert_eq!(loaded.len(), 1, "upsert must replace, not append");
-        assert_eq!(loaded[0].remote_as, 65002, "latest value must win");
-    }
-
-    #[tokio::test]
-    async fn remove_deletes_peer() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = DynamicPeerStore::new(dir.path().join("dynamic_peers.toml"));
-
-        store.upsert(peer(1, 65001)).await;
-        store.upsert(peer(2, 65002)).await;
-        store.remove(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).await;
-
-        let loaded = store.load();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].address, Ipv4Addr::new(10, 0, 0, 2));
-    }
-
-    #[tokio::test]
-    async fn remove_unknown_address_is_noop() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = DynamicPeerStore::new(dir.path().join("dynamic_peers.toml"));
-
-        store.upsert(peer(1, 65001)).await;
-        store.remove(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99))).await; // not in sidecar
-
-        assert_eq!(store.load().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn sidecar_round_trips_all_fields() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = DynamicPeerStore::new(dir.path().join("dynamic_peers.toml"));
-
-        let full_peer = PeerConfig {
-            address: "10.0.0.1".parse().unwrap(),
-            port: 1179,
-            remote_as: 65001,
-            import_default: Some(ImportDefault::Accept),
-            import_default_v6: Some(ImportDefault::Reject),
-            export_default: Some(ExportDefault::Accept),
-            md5_password: Some("s3cr3t".parse().unwrap()),
-            is_rr_client: true,
-            next_hop_self: false,
-            hold_time: Some(60),
-            shutdown_message: Some("planned maintenance".into()),
-            connect_retry_time: Some(5),
-            max_prefixes_v4: Some(500_000),
-            max_prefixes_v6: Some(100_000),
-            max_prefixes_restart: Some(300),
-            role: Some(PeerRole::Provider),
-            confederation_member: true,
-            stale_route_time: StaleRouteTime::from(0),
-            blackhole_authorized_prefixes: Some(
-                crate::blackhole::BlackholeScope::new(["192.0.2.0/24", "2001:db8:100::/40"])
-                    .unwrap(),
-            ),
-        };
-        store.upsert(full_peer.clone()).await;
-
-        let loaded = store.load();
-        let got = &loaded[0];
-        assert_eq!(got.port, 1179);
-        assert!(matches!(got.import_default, Some(ImportDefault::Accept)));
-        assert!(matches!(got.import_default_v6, Some(ImportDefault::Reject)));
-        assert!(matches!(got.export_default, Some(ExportDefault::Accept)));
-        assert_eq!(got.md5_password, Some("s3cr3t".parse().unwrap()));
-        assert!(got.is_rr_client);
-        assert_eq!(got.hold_time, Some(60));
-        assert_eq!(got.shutdown_message.as_deref(), Some("planned maintenance"));
-        assert_eq!(
-            got.max_prefixes_v4,
-            Some(500_000),
-            "max_prefixes_v4 must round-trip"
-        );
-        assert_eq!(
-            got.max_prefixes_v6,
-            Some(100_000),
-            "max_prefixes_v6 must round-trip"
-        );
-        assert_eq!(
-            got.max_prefixes_restart,
-            Some(300),
-            "max_prefixes_restart must round-trip"
-        );
-        assert_eq!(got.role, Some(PeerRole::Provider), "role must round-trip");
-        assert_eq!(
-            got.stale_route_time,
-            StaleRouteTime::from(0),
-            "a disabled stale timer must round-trip, not come back enabled"
-        );
-        assert!(
-            got.confederation_member,
-            "confederation_member must round-trip"
-        );
-        assert_eq!(
-            got.blackhole_authorized_prefixes, full_peer.blackhole_authorized_prefixes,
-            "blackhole_authorized_prefixes must round-trip"
-        );
-    }
-
-    #[tokio::test]
-    async fn write_is_atomic_tmp_file_cleaned_up() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynamic_peers.toml");
-        let store = DynamicPeerStore::new(path.clone());
-
-        store.upsert(peer(1, 65001)).await;
-
-        // After a successful write, no .tmp file should remain.
-        let tmp = path.with_extension("tmp");
-        assert!(
-            !tmp.exists(),
-            ".tmp file must be cleaned up after atomic rename"
-        );
-        assert!(path.exists(), "sidecar file must exist after upsert");
-    }
-
-    // ── File permissions (the sidecar holds md5_password in clear text) ──
-
-    #[cfg(unix)]
-    fn set_mode(path: &Path, mode: u32) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-    }
-
-    #[cfg(unix)]
-    fn mode_of(path: &Path) -> u32 {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
-    }
-
-    fn peer_with_password(octet: u8) -> PeerConfig {
-        PeerConfig {
-            md5_password: Some(SECRET.parse().unwrap()),
-            ..peer(octet, 65000 + u32::from(octet))
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn new_sidecar_is_owner_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynamic_peers.toml");
-        let store = DynamicPeerStore::new(path.clone());
-
-        store.upsert(peer_with_password(1)).await;
-
-        assert_eq!(mode_of(&path), 0o600);
-    }
-
-    /// A `.tmp` left by an interrupted write keeps its mode when it is
-    /// truncated and reused, and the rename would carry that mode over to the
-    /// sidecar. Unlike the other tests here, this one does not depend on the
-    /// umask of whoever runs it.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn stale_tmp_with_looser_mode_does_not_loosen_sidecar() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynamic_peers.toml");
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, "left over").unwrap();
-        set_mode(&tmp, 0o666);
-        let store = DynamicPeerStore::new(path.clone());
-
-        store.upsert(peer_with_password(1)).await;
-
-        assert_eq!(mode_of(&path), 0o600);
-        assert!(!tmp.exists());
-        assert_eq!(store.load().len(), 1);
-    }
-
-    /// A symlink at the `.tmp` path must be replaced, not written through.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn symlink_at_tmp_path_is_not_written_through() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynamic_peers.toml");
-        let elsewhere = dir.path().join("elsewhere");
-        std::fs::write(&elsewhere, "untouched").unwrap();
-        std::os::unix::fs::symlink(&elsewhere, path.with_extension("tmp")).unwrap();
-        let store = DynamicPeerStore::new(path.clone());
-
-        store.upsert(peer_with_password(1)).await;
-
-        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "untouched");
-        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
-        assert_eq!(mode_of(&path), 0o600);
-    }
-
-    /// A rewrite replaces the file, so a mode the operator chose is not kept,
-    /// whether it was looser or stricter than 0600.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn rewrite_replaces_operator_mode_with_owner_only() {
-        for chosen in [0o640, 0o644, 0o400] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("dynamic_peers.toml");
-            let store = DynamicPeerStore::new(path.clone());
-            store.upsert(peer_with_password(1)).await;
-
-            set_mode(&path, chosen);
-            store.upsert(peer_with_password(2)).await;
-            assert_eq!(mode_of(&path), 0o600, "upsert over mode {chosen:o}");
-
-            set_mode(&path, chosen);
-            store.remove(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).await;
-            assert_eq!(mode_of(&path), 0o600, "remove over mode {chosen:o}");
-        }
-    }
-
-    /// A sidecar written by an older version is typically 0644. Loading it at
-    /// startup removes group and other access without waiting for the next
-    /// AddPeer, and never adds any access.
-    #[cfg(unix)]
-    #[test]
-    fn load_removes_group_and_other_access() {
-        for (before, after) in [(0o644, 0o600), (0o660, 0o600), (0o444, 0o400)] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("dynamic_peers.toml");
-            let text = "[[peers]]\naddress = \"10.0.0.1\"\nremote_as = 65001\n";
-            std::fs::write(&path, text).unwrap();
-            set_mode(&path, before);
-
-            let peers = DynamicPeerStore::new(path.clone()).load();
-
-            assert_eq!(peers.len(), 1);
-            assert_eq!(mode_of(&path), after, "loading a {before:o} sidecar");
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-        }
-    }
-
-    /// An unparseable sidecar can still hold passwords: its access is
-    /// restricted too, and its content is left alone.
-    #[cfg(unix)]
-    #[test]
-    fn load_restricts_unparseable_sidecar_without_rewriting_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynamic_peers.toml");
-        let text = format!("[[peers]]\nmd5_password = \"{SECRET}\" garbage\n");
-        std::fs::write(&path, &text).unwrap();
-        set_mode(&path, 0o644);
-
-        assert!(DynamicPeerStore::new(path.clone()).load().is_empty());
-
-        assert_eq!(mode_of(&path), 0o600);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-    }
-
-    /// Only a regular file is restricted: if the sidecar path leads to
-    /// something else (a directory here, `/dev/null` in practice), its mode
-    /// is not the daemon's to change.
-    #[cfg(unix)]
-    #[test]
-    fn load_does_not_change_mode_of_non_regular_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("a-directory");
-        std::fs::create_dir(&target).unwrap();
-        set_mode(&target, 0o755);
-        let path = dir.path().join("dynamic_peers.toml");
-        std::os::unix::fs::symlink(&target, &path).unwrap();
-
-        assert!(DynamicPeerStore::new(path).load().is_empty());
-
-        assert_eq!(mode_of(&target), 0o755);
-    }
-
-    /// The tightening at load is reported, so the operator knows the
-    /// passwords were exposed.
-    #[cfg(unix)]
-    #[test]
-    fn load_logs_the_mode_change_without_passwords() {
-        in_own_process("load_logs_the_mode_change_without_passwords", || {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("dynamic_peers.toml");
-            std::fs::write(
-                &path,
-                format!(
-                    "[[peers]]\naddress = \"10.0.0.1\"\nremote_as = 65001\nmd5_password = \"{SECRET}\"\n"
-                ),
-            )
-            .unwrap();
-            set_mode(&path, 0o644);
-
-            let (_, logs) = capture_logs(|| DynamicPeerStore::new(path.clone()).load());
-            assert!(logs.contains("WARN"), "{logs}");
-            assert!(logs.contains("0644"), "{logs}");
-            assert!(logs.contains("0600"), "{logs}");
-            assert!(!logs.contains(SECRET), "password leaked into logs: {logs}");
-
-            let (_, logs) = capture_logs(|| DynamicPeerStore::new(path).load());
-            assert!(logs.is_empty(), "nothing to report the second time: {logs}");
-        });
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tables(settings: &str) -> Result<FibTables, MissingNextHopTable> {
+        let toml = format!("[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n{settings}");
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        cfg.daemon.fib_tables()
+    }
+
+    /// Issue #300. RFC 4271 §3.2 resolves next hops with the Routing Table;
+    /// which kernel table BGP routes go into is local policy, so a table of
+    /// their own says nothing about where to resolve.
+    #[test]
+    fn next_hop_table_defaults_only_where_the_install_table_settles_it() {
+        let both = |install, next_hop| Ok(FibTables { install, next_hop });
+        assert_eq!(tables(""), both(254, 254));
+        assert_eq!(tables("fib_table = 254"), both(254, 254));
+        assert_eq!(tables("fib_table = 0"), both(0, 0));
+        for table in [1, 100, 253, 255, 4242] {
+            assert_eq!(
+                tables(&format!("fib_table = {table}")),
+                Err(MissingNextHopTable { fib_table: table })
+            );
+        }
+        assert_eq!(
+            tables("fib_table = 100\nnext_hop_table = 254"),
+            both(100, 254)
+        );
+        assert_eq!(
+            tables("fib_table = 100\nnext_hop_table = 100"),
+            both(100, 100)
+        );
+        assert_eq!(tables("fib_table = 100\nnext_hop_table = 0"), both(100, 0));
+        // It can be set apart from a default install table too.
+        assert_eq!(tables("next_hop_table = 10"), both(254, 10));
+    }
+
+    #[test]
+    fn a_missing_next_hop_table_names_the_choices() {
+        let message = tables("fib_table = 100").unwrap_err().to_string();
+        for expected in [
+            "fib_table = 100",
+            "next_hop_table = 254",
+            "next_hop_table = 100",
+            "next_hop_table = 0",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+    }
 
     #[test]
     fn test_config_grpc_port_defaults_to_50051() {
@@ -2202,22 +1660,6 @@ mod as_zero_tests {
             "remote_as = 131072",
         )
         .unwrap();
-    }
-
-    /// A persisted dynamic peer with AS 0 is not loaded, and the others are.
-    #[test]
-    fn sidecar_entry_with_as_zero_is_skipped() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynamic_peers.toml");
-        std::fs::write(
-            &path,
-            "[[peers]]\naddress = \"10.0.0.2\"\nremote_as = 0\n\n\
-             [[peers]]\naddress = \"10.0.0.3\"\nremote_as = 65003\n",
-        )
-        .unwrap();
-        let loaded = DynamicPeerStore::new(path).load();
-        let addresses: Vec<_> = loaded.iter().map(|p| p.address.to_string()).collect();
-        assert_eq!(addresses, ["10.0.0.3"]);
     }
 
     /// RFC 8538 §4.1: the stale timer is configurable, and disabling it "MUST

@@ -17,11 +17,17 @@ use pathvector_types::IpAddress;
 ///   programmed again (a blackhole bypasses the Loc-RIB, so no best-path
 ///   change announces it).
 ///
+/// A best route that `installable` refuses is not programmed, and one that
+/// becomes best removes the prefix's kernel route: the route it displaced
+/// must not go on forwarding (RFC 4271 §9.1.2: routes "now considered invalid
+/// are removed from the Routing Table").
+///
 /// Pure: only calls the closures it is given.
 fn program_effects<A: IpAddress>(
     effects: RibEffects<A>,
     book: &BlackholeBook<A>,
     loc_rib: &LocRib<A>,
+    installable: impl Fn(&Route<A>) -> bool,
     apply: impl Fn(BestPathChange<A>),
     install_blackhole: impl Fn(Nlri<A>),
     withdraw_blackhole: impl Fn(Nlri<A>),
@@ -32,7 +38,12 @@ fn program_effects<A: IpAddress>(
             BestPathChange::Unchanged => continue,
         };
         if !book.is_blackholed(&nlri) {
-            apply(change);
+            apply(match change {
+                BestPathChange::Announced(n, route) if !installable(&route) => {
+                    BestPathChange::Withdrawn(n)
+                }
+                change => change,
+            });
         }
     }
     for change in effects.blackhole {
@@ -42,6 +53,7 @@ fn program_effects<A: IpAddress>(
                 withdraw_blackhole(n);
                 if !book.is_blackholed(&n)
                     && let Some(route) = loc_rib.best(&n)
+                    && installable(route)
                 {
                     apply(BestPathChange::Announced(n, route.clone()));
                 }
@@ -70,6 +82,8 @@ impl DaemonState {
                 effects,
                 &self.blackholes.v4,
                 &self.rib.loc_rib,
+                // Originated IPv4 routes are not held back here (issue 280).
+                |_| true,
                 |c| fm.apply_v4(c),
                 |n| fm.apply_blackhole_v4(n),
                 |n| fm.withdraw_blackhole_v4(n),
@@ -81,22 +95,16 @@ impl DaemonState {
     ///
     /// A locally originated route is never installed: it says what to
     /// advertise, and its next hop is not an instruction to this host's
-    /// forwarding table. Its other changes still reach the port, so a kernel
-    /// route that no best path backs any more is removed.
+    /// forwarding table. When one becomes best, the kernel route for the prefix
+    /// is removed.
     pub(super) fn program_fib_v6(&self, effects: RibEffects<Ipv6Addr>) {
         if let Some(fm) = &self.fib_manager {
             program_effects(
                 effects,
                 &self.blackholes.v6,
                 &self.rib.loc_rib_v6,
-                |c| {
-                    if !matches!(
-                        &c,
-                        BestPathChange::Announced(_, route) if route.peer_type == PeerType::Local
-                    ) {
-                        fm.apply_v6(c);
-                    }
-                },
+                |route| route.peer_type != PeerType::Local,
+                |c| fm.apply_v6(c),
                 |n| fm.apply_blackhole_v6(n),
                 |n| fm.withdraw_blackhole_v6(n),
             );
@@ -205,6 +213,11 @@ impl DaemonState {
         // must not replace a null route the book still holds for the prefix.
         self.program_fib_v4(RibEffects::from_best(fib_changes_v4));
         self.program_fib_v6(RibEffects::from_best(fib_changes_v6));
+        // A route whose best path stands may still forward elsewhere now
+        // (RFC 4271 §9.1.2: a changed immediate next hop).
+        if let Some(fm) = &self.fib_manager {
+            fm.on_routing_change();
+        }
 
         if !changed_nlris_v4.is_empty() {
             self.propagate_to_all_peers(&changed_nlris_v4);
@@ -212,23 +225,6 @@ impl DaemonState {
         }
         if !changed_nlris_v6.is_empty() {
             self.propagate_to_all_peers_v6(&changed_nlris_v6);
-        }
-    }
-}
-
-pub(crate) async fn withdraw_stale_bgp_routes<W: pathvector_sys::FibWrite>(
-    stale_v4: Vec<(std::net::Ipv4Addr, u8)>,
-    stale_v6: Vec<(std::net::Ipv6Addr, u8)>,
-    writer: &W,
-) {
-    for (dst, prefix_len) in stale_v4 {
-        if let Err(e) = writer.withdraw_v4(dst, prefix_len).await {
-            tracing::warn!(%dst, prefix_len, "stale BGP route removal failed: {e}");
-        }
-    }
-    for (dst, prefix_len) in stale_v6 {
-        if let Err(e) = writer.withdraw_v6(dst, prefix_len).await {
-            tracing::warn!(%dst, prefix_len, "stale BGP v6 route removal failed: {e}");
         }
     }
 }

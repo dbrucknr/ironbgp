@@ -2119,7 +2119,18 @@ impl FibHarness {
     /// Panics if Docker is not running, either image is missing, or the BGP
     /// session does not reach `Established` within 30 seconds.
     pub async fn new() -> Self {
-        Self::start(None, false).await
+        Self::start(None, false, "").await
+    }
+
+    /// Like [`FibHarness::new`], with `settings` as extra lines of the
+    /// daemon's `[daemon]` table.
+    ///
+    /// # Panics
+    ///
+    /// Panics if Docker is not running, either image is missing, or the BGP
+    /// session does not reach `Established` within 30 seconds.
+    pub async fn new_with_daemon_settings(settings: &str) -> Self {
+        Self::start(None, false, settings).await
     }
 
     /// Like [`FibHarness::new`] but the GoBGP session has agreed to honor the
@@ -2133,7 +2144,7 @@ impl FibHarness {
     /// Panics if Docker is not running, either image is missing, or the BGP
     /// session does not reach `Established` within 30 seconds.
     pub async fn new_with_blackhole(authorized_prefixes: &[&str]) -> Self {
-        Self::start(Some(authorized_prefixes), false).await
+        Self::start(Some(authorized_prefixes), false, "").await
     }
 
     /// [`FibHarness::new_with_blackhole`] plus the metrics port of
@@ -2144,10 +2155,10 @@ impl FibHarness {
     /// Panics if Docker is not running, either image is missing, or the BGP
     /// session does not reach `Established` within 30 seconds.
     pub async fn new_with_metrics_and_blackhole(authorized_prefixes: &[&str]) -> Self {
-        Self::start(Some(authorized_prefixes), true).await
+        Self::start(Some(authorized_prefixes), true, "").await
     }
 
-    async fn start(blackhole: Option<&[&str]>, metrics: bool) -> Self {
+    async fn start(blackhole: Option<&[&str]>, metrics: bool, settings: &str) -> Self {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
         let metrics_host_port = metrics.then(alloc_metrics_port);
@@ -2183,6 +2194,16 @@ impl FibHarness {
                 "blackhole_authorized_prefixes = [{list}]"
             )
             .expect("write blackhole_authorized_prefixes");
+        }
+        if !settings.is_empty() {
+            let path = pathvectord_config.path();
+            let written = std::fs::read_to_string(path).expect("read pathvectord config");
+            assert!(
+                written.contains("[daemon]\n"),
+                "no [daemon] table:\n{written}"
+            );
+            let with = written.replacen("[daemon]\n", &format!("[daemon]\n{settings}\n"), 1);
+            std::fs::write(path, with).expect("write daemon settings");
         }
         let pathvectord_config_path = pathvectord_config.path().to_str().unwrap().to_owned();
 
@@ -2264,7 +2285,7 @@ impl FibHarness {
     /// Panics if Docker is not running, either image is missing, or the BGP
     /// session does not reach `Established` within 30 seconds.
     pub async fn new_with_metrics() -> Self {
-        Self::start(None, true).await
+        Self::start(None, true, "").await
     }
 
     /// Announce a prefix from GoBGP into pathvectord's RIB.
@@ -3368,6 +3389,29 @@ pub async fn wait_for_kernel_route_withdrawn(
             Err(_) => return Ok(()),
         }
     }
+}
+
+// ── Commands in containers ────────────────────────────────────────────────────
+
+/// Runs `args` in `container_id` and returns what it printed.
+///
+/// # Panics
+///
+/// Panics if the command cannot be run or does not succeed, so that a failed
+/// query is never mistaken for an empty answer.
+#[must_use]
+pub fn docker_output(container_id: &str, args: &[&str]) -> String {
+    let out = Command::new("docker")
+        .args(["exec", container_id])
+        .args(args)
+        .output()
+        .expect("docker exec");
+    assert!(
+        out.status.success(),
+        "{args:?} failed in {container_id}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 // ── Polling helpers ───────────────────────────────────────────────────────────

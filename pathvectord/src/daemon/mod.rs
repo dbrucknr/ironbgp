@@ -5,7 +5,7 @@
 //! | Layer | Modules |
 //! |---|---|
 //! | Domain rules (no I/O) | `peering`, `ingress`, `blackhole`, `closing`, `gr_rules`, `stale_timer` |
-//! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `origination`, `gr`, `deferral` |
+//! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `policy_store`, `origination`, `gr`, `deferral`, `startup_gate`, `replay` |
 //! | Driving adapters | `event_loop` (sessions and timers), `command` (management port), `rpki_feed` |
 //! | Composition root | `bootstrap` |
 //!
@@ -34,7 +34,7 @@ use std::{
     time::Instant,
 };
 
-use pathvector_policy::{Decision, DefaultAction, Policy};
+use pathvector_policy::{Decision, Policy};
 use pathvector_rib::{
     AdjRibIn, AdjRibOut, BestPathChange, LocRib, PeerId, Route, RouteBuilder, oracle::NextHopOracle,
 };
@@ -60,6 +60,7 @@ use crate::outbound::{
     PrefixDecision, PrefixDecisionV6, Withheld, flush_updates, flush_updates_v6, propagate_prefix,
     propagate_prefix_v6, send_eor_ipv4, send_eor_ipv6,
 };
+use crate::persistence::{DynamicPeerStore, report_unsaved_change};
 use crate::{config, grpc, proto};
 
 // Production modules. The layer each belongs to is in the table above.
@@ -83,11 +84,16 @@ mod peer;
 mod peer_stats;
 mod peering;
 mod policy;
+mod policy_store;
+mod replay;
 mod rib_snapshot;
 mod route;
 mod rpki_feed;
 mod stale_timer;
+mod startup_gate;
 mod state;
+
+pub(crate) use startup_gate::ReplayOutcome;
 
 // Test modules. `tests` groups the topic suites and holds shared fixtures; the
 // rest are per-issue regression suites.
@@ -165,6 +171,9 @@ mod max_prefix_hard_reset_tests;
 // Issue #216: the RFC 8538 stale timer.
 #[cfg(test)]
 mod gr_stale_timer_tests;
+// Issue #237: sessions held until the controller has replayed.
+#[cfg(test)]
+mod replay_tests;
 // Issue #217: what a removed peer is told, by the RFC 8538 "N" bit.
 #[cfg(test)]
 mod remove_peer_hard_reset_tests;
@@ -183,6 +192,10 @@ mod session_retire_tests;
 
 pub(crate) use bootstrap::run;
 pub(crate) use command::DaemonCommand;
+pub(crate) use peering::policy_defaults;
+pub(crate) use policy_store::{
+    PolicyChange, PolicyChangeError, change_policy, list_stored_policies,
+};
 pub(crate) use rib_snapshot::RibSnapshot;
 pub(crate) use state::DaemonState;
 
@@ -202,6 +215,7 @@ use peering::{
     config_peer_type, effective_confederation_member, effective_role, effective_session_as,
     install_otc_export_term, make_adj_ribs_out_pair, peer_blackhole, resolve_export_default,
 };
+use policy_store::forget_removed_peer;
 
 // Used only by the test suites.
 #[cfg(test)]
@@ -213,13 +227,11 @@ use capabilities::build_local_capabilities;
 #[cfg(test)]
 use event_loop::{handle_session_terminated, run_event_loop};
 #[cfg(test)]
-use fib::withdraw_stale_bgp_routes;
-#[cfg(test)]
 use gr::GracefulRestartState;
 #[cfg(test)]
 use import::reapply_without_blackholes;
 #[cfg(test)]
-use pathvector_policy::BgpRoute;
+use pathvector_policy::{BgpRoute, DefaultAction};
 #[cfg(test)]
 use pathvector_rib::oracle::AlwaysReachable;
 #[cfg(test)]

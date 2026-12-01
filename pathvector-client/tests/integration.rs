@@ -121,7 +121,7 @@ impl PeerService for MockPeer {
         &self,
         _req: Request<proto::AddPeerRequest>,
     ) -> Result<Response<proto::AddPeerResponse>, Status> {
-        Ok(Response::new(proto::AddPeerResponse {}))
+        Ok(Response::new(proto::AddPeerResponse::default()))
     }
 
     async fn remove_peer(
@@ -131,11 +131,22 @@ impl PeerService for MockPeer {
         Err(Status::not_found("peer not found"))
     }
 
+    /// Answers with the outcome the ID names.
+    async fn complete_replay(
+        &self,
+        req: Request<proto::CompleteReplayRequest>,
+    ) -> Result<Response<proto::CompleteReplayResponse>, Status> {
+        Ok(Response::new(proto::CompleteReplayResponse {
+            outcome: req.into_inner().daemon_instance_id.parse().unwrap(),
+            persistence: 1,
+        }))
+    }
+
     async fn soft_reset(
         &self,
         _req: Request<proto::SoftResetRequest>,
     ) -> Result<Response<proto::SoftResetResponse>, Status> {
-        Ok(Response::new(proto::SoftResetResponse {}))
+        Ok(Response::new(proto::SoftResetResponse::default()))
     }
 }
 
@@ -176,7 +187,7 @@ impl PeerService for MockPeerWithEvents {
         &self,
         _req: Request<proto::AddPeerRequest>,
     ) -> Result<Response<proto::AddPeerResponse>, Status> {
-        Ok(Response::new(proto::AddPeerResponse {}))
+        Ok(Response::new(proto::AddPeerResponse::default()))
     }
 
     async fn remove_peer(
@@ -186,11 +197,18 @@ impl PeerService for MockPeerWithEvents {
         Err(Status::not_found("peer not found"))
     }
 
+    async fn complete_replay(
+        &self,
+        _: Request<proto::CompleteReplayRequest>,
+    ) -> Result<Response<proto::CompleteReplayResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
     async fn soft_reset(
         &self,
         _req: Request<proto::SoftResetRequest>,
     ) -> Result<Response<proto::SoftResetResponse>, Status> {
-        Ok(Response::new(proto::SoftResetResponse {}))
+        Ok(Response::new(proto::SoftResetResponse::default()))
     }
 }
 
@@ -319,14 +337,28 @@ impl PolicyService for MockPolicy {
         &self,
         _req: Request<proto::SetImportDefaultRequest>,
     ) -> Result<Response<SetImportDefaultResponse>, Status> {
-        Ok(Response::new(SetImportDefaultResponse {}))
+        Ok(Response::new(SetImportDefaultResponse::default()))
     }
 
     async fn set_export_default(
         &self,
         _req: Request<proto::SetExportDefaultRequest>,
     ) -> Result<Response<SetExportDefaultResponse>, Status> {
-        Ok(Response::new(SetExportDefaultResponse {}))
+        Ok(Response::new(SetExportDefaultResponse::default()))
+    }
+
+    async fn list_stored_policies(
+        &self,
+        _req: Request<proto::ListStoredPoliciesRequest>,
+    ) -> Result<Response<proto::ListStoredPoliciesResponse>, Status> {
+        Ok(Response::new(proto::ListStoredPoliciesResponse::default()))
+    }
+
+    async fn clear_stored_policy(
+        &self,
+        _req: Request<proto::ClearStoredPolicyRequest>,
+    ) -> Result<Response<proto::ClearStoredPolicyResponse>, Status> {
+        Ok(Response::new(proto::ClearStoredPolicyResponse::default()))
     }
 }
 
@@ -338,7 +370,7 @@ impl OriginationService for MockOrigination {
         &self,
         _req: Request<proto::OriginateRouteRequest>,
     ) -> Result<Response<OriginateRouteResponse>, Status> {
-        Ok(Response::new(OriginateRouteResponse {}))
+        Ok(Response::new(OriginateRouteResponse::default()))
     }
 
     async fn originate_routes(
@@ -346,14 +378,17 @@ impl OriginationService for MockOrigination {
         req: Request<proto::OriginateRoutesRequest>,
     ) -> Result<Response<OriginateRoutesResponse>, Status> {
         let count = u32::try_from(req.into_inner().routes.len()).unwrap_or(u32::MAX);
-        Ok(Response::new(OriginateRoutesResponse { count }))
+        Ok(Response::new(OriginateRoutesResponse {
+            count,
+            ..Default::default()
+        }))
     }
 
     async fn withdraw_originated_route(
         &self,
         _req: Request<proto::WithdrawOriginatedRouteRequest>,
     ) -> Result<Response<WithdrawOriginatedRouteResponse>, Status> {
-        Ok(Response::new(WithdrawOriginatedRouteResponse {}))
+        Ok(Response::new(WithdrawOriginatedRouteResponse::default()))
     }
 
     async fn withdraw_originated_routes(
@@ -361,7 +396,10 @@ impl OriginationService for MockOrigination {
         req: Request<proto::WithdrawOriginatedRoutesRequest>,
     ) -> Result<Response<WithdrawOriginatedRoutesResponse>, Status> {
         let count = u32::try_from(req.into_inner().prefixes.len()).unwrap_or(u32::MAX);
-        Ok(Response::new(WithdrawOriginatedRoutesResponse { count }))
+        Ok(Response::new(WithdrawOriginatedRoutesResponse {
+            count,
+            ..Default::default()
+        }))
     }
 
     async fn list_originated_routes(
@@ -370,6 +408,8 @@ impl OriginationService for MockOrigination {
     ) -> Result<Response<ListOriginatedRoutesResponse>, Status> {
         Ok(Response::new(ListOriginatedRoutesResponse {
             routes: vec![],
+            daemon_instance_id: "mock-instance".to_owned(),
+            next_page_token: String::new(),
         }))
     }
 }
@@ -445,21 +485,28 @@ impl PeerService for MockPeerRemoveOk {
         &self,
         _req: Request<proto::AddPeerRequest>,
     ) -> Result<Response<proto::AddPeerResponse>, Status> {
-        Ok(Response::new(proto::AddPeerResponse {}))
+        Ok(Response::new(proto::AddPeerResponse::default()))
     }
 
     async fn remove_peer(
         &self,
         _req: Request<proto::RemovePeerRequest>,
     ) -> Result<Response<proto::RemovePeerResponse>, Status> {
-        Ok(Response::new(proto::RemovePeerResponse {}))
+        Ok(Response::new(proto::RemovePeerResponse::default()))
+    }
+
+    async fn complete_replay(
+        &self,
+        _: Request<proto::CompleteReplayRequest>,
+    ) -> Result<Response<proto::CompleteReplayResponse>, Status> {
+        Err(Status::unimplemented("not used"))
     }
 
     async fn soft_reset(
         &self,
         _req: Request<proto::SoftResetRequest>,
     ) -> Result<Response<proto::SoftResetResponse>, Status> {
-        Ok(Response::new(proto::SoftResetResponse {}))
+        Ok(Response::new(proto::SoftResetResponse::default()))
     }
 }
 
@@ -1064,4 +1111,26 @@ async fn list_all_routes_accumulates_across_pages() {
     assert_eq!(routes[0].prefix, "10.0.0.0/8");
     assert_eq!(routes[1].prefix, "192.168.0.0/16");
     assert_eq!(routes[2].prefix, "203.0.113.0/24");
+}
+
+#[tokio::test]
+async fn complete_replay_maps_each_outcome() {
+    use pathvector_client::types::{DaemonInstanceId, ReplayOutcome};
+
+    let addr = start_server().await;
+    let mut client = PathvectorClient::connect(format!("http://{addr}")).unwrap();
+    for (wire, expected) in [
+        (1, ReplayOutcome::Released),
+        (2, ReplayOutcome::AlreadyReleased),
+        (3, ReplayOutcome::TimedOut),
+        (4, ReplayOutcome::NotEnabled),
+    ] {
+        let id = DaemonInstanceId(wire.to_string());
+        assert_eq!(client.complete_replay(&id).await.unwrap(), expected);
+    }
+    // Unspecified, and a value this client does not know.
+    for wire in [0, 9] {
+        let id = DaemonInstanceId(wire.to_string());
+        assert!(client.complete_replay(&id).await.is_err(), "{wire}");
+    }
 }

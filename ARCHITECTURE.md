@@ -215,7 +215,7 @@ blocks waiting on slow gRPC clients.
 
 | Class | Result |
 |---|---|
-| **Startup failure**: configuration that does not parse; the management server or health listener cannot bind; no BGP listener can bind; `fib_required` and the route writer cannot be opened | exit 1, never ready |
+| **Startup failure**: configuration that does not parse; a sidecar of saved state that is corrupt or incompatible; the management server or health listener cannot bind; no BGP listener can bind; `fib_required` and the route writer cannot be opened | exit 1, never ready |
 | **Task termination** while running, by panic, return or cancellation | required task: exit 1. Optional task: degraded |
 | **Backend failure**: the task is alive, but netlink or the RPKI cache is failing | never exits. Required: not ready until it recovers. Optional: degraded |
 
@@ -248,7 +248,8 @@ Nothing is restarted here: each session task retries its own protocol failures.
 | A configured peer's session task | degraded until `RemovePeer` | `peer_session_task_dead` |
 
 Startup failures are coded `management_server_bind_failed`,
-`health_listener_bind_failed`, `no_bgp_listener` and `fib_writer_unavailable`.
+`health_listener_bind_failed`, `no_bgp_listener`, `fib_writer_unavailable` and
+`fib_journal_unusable`.
 
 ### Conditions that do not end the process
 
@@ -257,10 +258,15 @@ Startup failures are coded `management_server_bind_failed`,
 | Kernel route snapshot resynchronizing, or (required only) not yet loaded | `kernel_fib_tracking_unavailable` | FIB required |
 | Prefixes whose latest kernel write failed | `kernel_fib_routes_not_applied` | FIB required |
 | FIB optional and the route writer could not be opened | `kernel_fib_unavailable` | never |
+| Kernel route changes cannot be recorded, so none are made | `kernel_fib_journal_unwritable` | routes are installed (`fib_install`) |
 | RPKI holds no usable data: not synchronized, expired (RFC 8210 §6) or flushed (§5.1) | `rpki_data_unavailable` | RPKI required |
 | RPKI cache disconnected | `rpki_cache_disconnected` | never; usable data is retained |
 
-A failed kernel write is not retried, so `kernel_fib_routes_not_applied` clears only when
+The route journal is recovered by the FIB writer itself: it rewrites it on a backoff and
+then applies what waited (`pathvectord/README.md`, "The route journal").
+
+A refused kernel write is retried only when the resolving table changes (a blocked one also
+on a timer), so `kernel_fib_routes_not_applied` clears only when
 a later write for the same prefix succeeds. A route the kernel keeps refusing therefore
 keeps a deployment that requires the FIB not ready (`PRODUCTION_READINESS.md` PR-10).
 

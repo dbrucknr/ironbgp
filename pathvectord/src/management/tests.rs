@@ -20,7 +20,7 @@ use pathvector_client::{
     ClientTls, DaemonClient, PathvectorClient,
     error::ClientError,
     test_pki::{Issued, TestCa},
-    types::{AddPeerParams, Origin as ClientOrigin, OriginateRouteParams},
+    types::{AddPeerParams, Origin as ClientOrigin, OriginateRouteParams, PolicyDirection},
 };
 use pathvector_policy::DefaultAction;
 use pathvector_session::{
@@ -32,7 +32,7 @@ use tokio::sync::{RwLock, mpsc};
 use tonic::{Code, transport::server::TcpIncoming};
 
 use super::{ManagementError, ManagementListener};
-use crate::{DaemonState, config, daemon::DaemonCommand, grpc};
+use crate::{DaemonState, config, daemon::DaemonCommand, grpc, persistence::DynamicPeerStore};
 
 const PEER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 const PEER_ADDRESS: &str = "10.0.0.2";
@@ -113,6 +113,8 @@ struct Daemon {
     commands: mpsc::Receiver<DaemonCommand>,
     session_commands: mpsc::Receiver<SessionCommand>,
     updates: mpsc::Receiver<UpdateMessage>,
+    /// Holds the sidecar, so that policy changes are stored (#237).
+    _saved: tempfile::TempDir,
 }
 
 /// Everything a mutating RPC could change in [`DaemonState`].
@@ -123,6 +125,7 @@ struct Routing {
     loc_rib: Vec<String>,
     import_default: String,
     export_default: String,
+    stored: Vec<String>,
 }
 
 /// What left the daemon core since the last look.
@@ -200,6 +203,10 @@ export_default = "reject"
             .peer_type(PeerType::Local)
             .build(),
         );
+        let saved = tempfile::tempdir().unwrap();
+        state.sidecar = Some(DynamicPeerStore::beside_config(
+            &saved.path().join("config.toml"),
+        ));
         let state = Arc::new(RwLock::new(state));
 
         let listener = load(management, base).expect("management config loads");
@@ -229,6 +236,7 @@ export_default = "reject"
             commands,
             session_commands,
             updates,
+            _saved: saved,
         }
     }
 
@@ -261,6 +269,11 @@ export_default = "reject"
             loc_rib,
             import_default: default(state.import_policies[&IpAddr::V4(PEER)].default_action()),
             export_default: default(state.export_policies[&IpAddr::V4(PEER)].default_action()),
+            stored: state
+                .stored_policies()
+                .iter()
+                .map(|view| format!("{:?}", view.stored))
+                .collect(),
         }
     }
 
@@ -306,6 +319,16 @@ async fn every_mutation(client: &mut PathvectorClient) -> Outcomes {
         ),
         (
             "SetImportDefault",
+            client.set_import_default(PEER_ADDRESS, false).await,
+        ),
+        (
+            "ClearStoredPolicy",
+            client
+                .clear_stored_policy(IpAddr::V4(PEER), PolicyDirection::Import)
+                .await,
+        ),
+        (
+            "SetImportDefault again",
             client.set_import_default(PEER_ADDRESS, false).await,
         ),
         (
@@ -366,6 +389,10 @@ async fn every_read(client: &mut PathvectorClient) -> Outcomes {
             client.list_originated_routes().await.map(drop),
         ),
         ("GetRpkiStatus", client.get_rpki_status().await.map(drop)),
+        (
+            "ListStoredPolicies",
+            client.list_stored_policies().await.map(drop),
+        ),
         ("WatchPeers", client.watch_peers().await.map(drop)),
         ("WatchRoutes", client.watch_routes(None).await.map(drop)),
     ]
@@ -456,6 +483,43 @@ async fn a_read_only_client_can_read_and_cannot_mutate() {
         assert_all_denied(outcomes, Code::PermissionDenied);
     })
     .await;
+}
+
+/// #232 with #237: forgetting a stored restriction widens what the daemon
+/// accepts, so it takes write access; looking at it does not.
+#[tokio::test]
+async fn a_read_only_client_cannot_clear_a_stored_policy() {
+    let pki = Pki::new();
+    let mut daemon = Daemon::mutual_tls(&pki);
+    let connect = |identity: &Issued| {
+        PathvectorClient::connect_tls(daemon.url.clone(), &pki.client_tls(identity)).unwrap()
+    };
+    let (mut operator, mut viewer) = (connect(&pki.operator), connect(&pki.viewer));
+    operator
+        .set_import_default(PEER_ADDRESS, false)
+        .await
+        .unwrap();
+    let restricted = daemon.routing().await;
+    assert_eq!(restricted.import_default, "Reject");
+    assert_eq!(restricted.stored.len(), 1, "{restricted:?}");
+    daemon.emitted();
+
+    assert_eq!(viewer.list_stored_policies().await.unwrap().len(), 1);
+    let denied = viewer
+        .clear_stored_policy(IpAddr::V4(PEER), PolicyDirection::Import)
+        .await;
+    assert_eq!(code(&denied), Some(Code::PermissionDenied), "{denied:?}");
+    assert_eq!(daemon.routing().await, restricted, "state changed");
+    assert_eq!(daemon.emitted(), Emitted::default());
+
+    // The same call changes both when it is allowed.
+    operator
+        .clear_stored_policy(IpAddr::V4(PEER), PolicyDirection::Import)
+        .await
+        .unwrap();
+    let cleared = daemon.routing().await;
+    assert_eq!(cleared.import_default, "Accept");
+    assert!(cleared.stored.is_empty(), "{cleared:?}");
 }
 
 #[tokio::test]
@@ -550,8 +614,9 @@ async fn every_raw_mutation(
     channel: &tonic::transport::Channel,
 ) -> Vec<(&'static str, Result<(), tonic::Status>)> {
     use crate::proto::{
-        AddPeerRequest, OriginateRouteRequest, OriginateRoutesRequest, PolicyAction,
-        RemovePeerRequest, SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest,
+        AddPeerRequest, ClearStoredPolicyRequest, CompleteReplayRequest, OriginateRouteRequest,
+        OriginateRoutesRequest, PolicyAction, PolicyDirection, RemovePeerRequest,
+        SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest,
         WithdrawOriginatedRouteRequest, WithdrawOriginatedRoutesRequest,
     };
 
@@ -591,10 +656,25 @@ async fn every_raw_mutation(
         }
     );
     call!(
+        "/pathvector.v1.PolicyService/ClearStoredPolicy",
+        ClearStoredPolicyRequest {
+            peer_address: PEER_ADDRESS.into(),
+            direction: PolicyDirection::Import as i32,
+        }
+    );
+    call!(
         "/pathvector.v1.PeerService/SoftReset",
         SoftResetRequest {
             address: PEER_ADDRESS.into(),
             afi_safi: "ipv4".into(),
+        }
+    );
+    // Not this process's ID: a caller let through is told so, and nothing
+    // else in this harness has to answer.
+    call!(
+        "/pathvector.v1.PeerService/CompleteReplay",
+        CompleteReplayRequest {
+            daemon_instance_id: "another process".into(),
         }
     );
     call!(
@@ -646,6 +726,11 @@ async fn a_client_without_a_certificate_cannot_mutate() {
     // them above was the missing certificate.
     for (path, result) in every_raw_mutation(&channel(&daemon.url, &pki, Some(&pki.operator))).await
     {
+        if path.ends_with("/CompleteReplay") {
+            let code = result.map_err(|status| status.code());
+            assert_eq!(code, Err(Code::FailedPrecondition), "{path}");
+            continue;
+        }
         assert!(result.is_ok(), "{path}: {result:?}");
     }
     assert_ne!(daemon.routing().await, before);

@@ -212,8 +212,11 @@ and no session is started. Detection is not self-recovery.
   on a deployed daemon, and none against a real netlink failure.
 - Health endpoints are off unless `[daemon] health_port` is set; without it the
   container health check only shows that the gRPC port is listening.
-- A failed kernel write is not retried (PR-10), so it holds a deployment that
-  requires the FIB not ready until the prefix is written again.
+- A refused unicast install is retried only when the resolving table changes, and
+  a refused null route not at all (PR-10), so either can hold a deployment that
+  requires the FIB not ready until then or until the prefix is written again.
+  Routes blocked by another source's route, and removals that failed, are retried
+  on a timer.
 - A BGP listener that cannot be rebound after a TCP MD5 key change retries and
   logs, but is not reported as down.
 - Only configuration that does not parse is rejected before startup (PR-4).
@@ -253,6 +256,42 @@ appear after hours or days.
 - Preserve workload, version, hardware, peak resource use, and failure logs as
   release evidence rather than recording only a headline throughput number.
 
+### PR-12: Do not advertise what the host does not forward
+
+**Status:** Open, [#317](https://github.com/dbrucknr/pathvector/issues/317). Selection decides what is advertised, and the result
+of the kernel write is not fed back: a selected route that the kernel does not hold
+is still advertised. That happens when `NEXT_HOP` stops resolving at write time, the
+kernel refuses the write (a link-local next hop with no interface,
+[#62](https://github.com/dbrucknr/pathvector/issues/62); one behind a nexthop object, [#186](https://github.com/dbrucknr/pathvector/issues/186)), another source's route holds
+the prefix, or the route journal cannot be written.
+
+[RFC 4271 §9.1.3](https://www.rfc-editor.org/rfc/rfc4271.html#section-9.1.3) says
+a route "SHALL NOT be installed in the Adj-Rib-Out" unless its destination and
+`NEXT_HOP` may be forwarded appropriately by the Routing Table. The cases differ:
+
+| Selected route not in the kernel, and | Reading |
+|---|---|
+| nothing else forwards the destination, or what does discards it | conflicts with §9.1.3 |
+| another source's route at the same prefix forwards it | not overriding it is local policy (§3.2); whether this is forwarding "appropriately" is interpretation |
+| only a covering or default route would forward it | arguable; not claimed either way |
+| `fib_install = false` | deliberate local policy, which §9.1.3 puts out of scope; not part of this gate |
+
+The open issue records the gap. It does not establish that the behaviour is
+acceptable for a deployment. The failure is visible
+(`pathvectord_bgp_fib_routes_uninstalled`, `..._blocked`, the log, and `/readyz`
+with `fib_required = true`), but none of these withdraws anything from a peer.
+
+Separately, [#318](https://github.com/dbrucknr/pathvector/issues/318): an IPv4 `NEXT_HOP` equal to another of the host's own
+addresses is installed with the host as its gateway, which
+RFC 4271 §5.1.3 prohibits.
+
+**Exit criteria:**
+
+- Decide the behaviour for each case in the table above.
+- Withhold or withdraw what the decision says must not be advertised, and
+  re-advertise on recovery; or record the deviation with its conditions.
+- A test observing at a peer for each decided case.
+
 ---
 
 ## Required before a broad production recommendation
@@ -262,15 +301,38 @@ advertising the daemon as a general replacement for mature routing suites.
 
 ### PR-7: Define persistence and restart semantics for operator mutations
 
-Peer additions are persisted in a sidecar, while other runtime state—policy
-changes, originated routes, timers, and transient control-plane decisions—has
-different or implicit restart behavior. Operators need to know exactly what
-survives a process restart and how static config interacts with persisted state.
+**Status:** open. The persistence contract is implemented; restart preservation of
+originated routes is not, and is not claimed.
+[`pathvectord/PERSISTENCE.md`](pathvectord/PERSISTENCE.md) holds the matrix for
+every mutating RPC, the stored-policy rules, the controller reconcile loop and the
+backup and restore commands.
+
+Dynamic peers and policy changes are saved in a versioned sidecar that is written
+atomically and flushed, and that stops the start when it is corrupt or newer than
+the daemon. A policy change is saved before the call succeeds. Originated routes
+are not saved; `ListOriginatedRoutes` returns them for both families so that a
+controller can reconcile them. Optionally (`replay_timeout`, off by default),
+BGP sessions are held at startup until the controller calls `CompleteReplay`;
+this
+[preserves no forwarding state](pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed).
+Removing a peer the config file names stays ephemeral, by decision.
 
 **Exit criteria:** document a persistence matrix for every mutating RPC; make
 durable mutations atomic and versioned; detect corrupt/incompatible state; and
 provide an explicit export/backup/restore path. Ephemeral mutations should be
 named and reported as such.
+
+**Still open:**
+
+- Graceful Restart: after a restart a peer following RFC 4724 still removes
+  originated routes as the session returns. Holding sessions shortens the gap
+  to the first update; it does not remove it, and the daemon's downtime plus the
+  hold must stay within the peer's Restart Time. No preservation is claimed.
+- `AddPeer` and `RemovePeer` answer before the sidecar is written
+  ([#182](https://github.com/dbrucknr/pathvector/issues/182)).
+- Rolling back to an earlier release drops stored policy (see PR-8).
+- Production-shaped evidence: no restart drill under load, no power-loss test, no
+  supported originated table size, and FRR and hardware peers not observed.
 
 ### PR-8: Define compatibility, upgrade, and rollback contracts
 
@@ -323,7 +385,7 @@ which capability negotiation failures are retried versus terminal.
 The following should remain visible without becoming universal release blockers:
 
 - IPv6 TCP MD5 support;
-- ECMP/multipath;
+- ECMP/multipath ([#247](https://github.com/dbrucknr/pathvector/issues/247));
 - dynamic neighbors and peer groups;
 - AS-path regular-expression policy;
 - BMP export/monitoring;

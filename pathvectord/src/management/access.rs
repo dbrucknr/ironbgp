@@ -26,12 +26,16 @@ pub(crate) const RPC_ACCESS: &[(&str, RpcAccess)] = {
         ("/pathvector.v1.PeerService/RemovePeer", Write),
         // Changes no configuration, but makes the peer re-send its routes.
         ("/pathvector.v1.PeerService/SoftReset", Write),
+        ("/pathvector.v1.PeerService/CompleteReplay", Write),
         ("/pathvector.v1.RibService/GetBestRoute", Read),
         ("/pathvector.v1.RibService/ListRoutes", Read),
         ("/pathvector.v1.RibService/ListCandidates", Read),
         ("/pathvector.v1.RibService/WatchRoutes", Read),
         ("/pathvector.v1.PolicyService/SetImportDefault", Write),
         ("/pathvector.v1.PolicyService/SetExportDefault", Write),
+        ("/pathvector.v1.PolicyService/ListStoredPolicies", Read),
+        // Forgets a restriction an operator set, so it changes policy.
+        ("/pathvector.v1.PolicyService/ClearStoredPolicy", Write),
         ("/pathvector.v1.OriginationService/OriginateRoute", Write),
         ("/pathvector.v1.OriginationService/OriginateRoutes", Write),
         (
@@ -307,8 +311,10 @@ mod tests {
                 "AddPeer",
                 "RemovePeer",
                 "SoftReset",
+                "CompleteReplay",
                 "SetImportDefault",
                 "SetExportDefault",
+                "ClearStoredPolicy",
                 "OriginateRoute",
                 "OriginateRoutes",
                 "WithdrawOriginatedRoute",

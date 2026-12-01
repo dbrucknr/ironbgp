@@ -261,15 +261,20 @@ impl Daemon {
                 cluster_id: None,
                 confederation_id: None,
                 fib_table: 254,
+                next_hop_table: None,
                 fib_metric: 20,
+                fib_journal: None,
+                fib_install: true,
                 graceful_restart_time,
                 restarting,
                 selection_deferral_time: 0,
+                replay_timeout: 0,
                 rpki: None,
                 tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
             },
             peers: vec![peer_cfg.clone()],
             sidecar_path: None,
+            restored: Default::default(),
         };
         let spawn = move |mut session: SessionConfig| -> SpawnedSessionHandle {
             session.connect_retry_time = connect_retry;

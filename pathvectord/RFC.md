@@ -467,9 +467,11 @@ place. RFC 9234 §5 leak detection is the one ordinary import rule that still ap
 | Not implemented: §3.3 "store all updates carrying BLACKHOLE for audit" beyond the Adj-RIB-In (BMP covers the long-term case) | — | ⚠️ | — |
 
 **FIB writer coalescing (issue #266, fixed 2026-11-30):** `FibManager` keeps only the latest
-operation per prefix. Each operation therefore has to set the kernel's state whatever route is
-there: an install replaces a route of either type (`NLM_F_REPLACE`), and a withdrawal deletes
-the BGP route without naming its type (`RTN_UNSPEC`). Until then a withdrawal named the type,
+operation per prefix. Each operation therefore has to set the kernel's state whatever route of
+the daemon's is there. As first fixed, an install used `NLM_F_REPLACE` and a withdrawal named
+no type (`RTN_UNSPEC`); since [#302](https://github.com/dbrucknr/pathvector/pull/302) the writer records what it added, changes its own route
+by appending the new one and then deleting the old, and deletes by every recorded attribute.
+Before the first fix a withdrawal named the type,
 and `fib_table_delete` matches it for IPv4: a null route released before the writer ran left the
 unicast route it was to replace in the kernel, and the reverse left a null route. Verified on a
 real kernel for both families by `fib::kernel_tests` (the writer task, every pair of

@@ -19,11 +19,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pathvector_rib::{BestPathChange, RouteBuilder};
-use pathvector_sys::FibWriter;
+use pathvector_rib::{BestPathChange, RouteBuilder, oracle::NextHopOracle};
+use pathvector_sys::{FibWriter, KernelFib};
 use pathvector_types::{AsPath, NextHop, Nlri, Origin};
 
-use super::{ApplyFibChange, FibManager};
+use super::{ApplyFibChange, DaemonOracle, FibManager, InstallSlot, KernelResolver};
+
+const SLOT: InstallSlot = InstallSlot {
+    table: TABLE,
+    metric: METRIC,
+    resolving_table: TABLE,
+};
 
 const TABLE: u32 = 254;
 const METRIC: u32 = 20;
@@ -113,6 +119,13 @@ trait Family {
     /// A prefix of its own for each case.
     fn prefix(case: usize) -> String;
     fn gateway(n: u8) -> String;
+    /// A host inside [`prefix`](Self::prefix).
+    fn inside(case: usize) -> String;
+    /// A subnet that is not on the link, and a host inside it.
+    const BEHIND: &'static str;
+    const BEHIND_HOST: &'static str;
+    /// Announces `prefix` with `next_hop` as NEXT_HOP.
+    fn apply_via(fib: &FibManager, prefix: &str, next_hop: &str);
     fn apply(fib: &FibManager, prefix: &str, op: Op);
 }
 
@@ -121,6 +134,20 @@ struct V6;
 
 impl Family for V4 {
     const FLAG: &'static str = "-4";
+    const BEHIND: &'static str = "192.0.2.0/24";
+    const BEHIND_HOST: &'static str = "192.0.2.10";
+
+    fn inside(case: usize) -> String {
+        format!("198.{}.{}.10", 18 + case / 256, case % 256)
+    }
+
+    fn apply_via(fib: &FibManager, prefix: &str, next_hop: &str) {
+        let nlri: Nlri<Ipv4Addr> = prefix.parse().unwrap();
+        let route = RouteBuilder::new(nlri, Origin::Igp, AsPath::from_sequence(vec![]))
+            .next_hop(NextHop::V4(next_hop.parse().unwrap()))
+            .build();
+        fib.apply_v4(BestPathChange::Announced(nlri, route));
+    }
 
     fn prefix(case: usize) -> String {
         format!("198.{}.{}.0/24", 18 + case / 256, case % 256)
@@ -148,6 +175,20 @@ impl Family for V4 {
 
 impl Family for V6 {
     const FLAG: &'static str = "-6";
+    const BEHIND: &'static str = "fd00:c2::/64";
+    const BEHIND_HOST: &'static str = "fd00:c2::10";
+
+    fn inside(case: usize) -> String {
+        format!("2001:db8:{case:x}::10")
+    }
+
+    fn apply_via(fib: &FibManager, prefix: &str, next_hop: &str) {
+        let nlri: Nlri<Ipv6Addr> = prefix.parse().unwrap();
+        let route = RouteBuilder::new(nlri, Origin::Igp, AsPath::from_sequence(vec![]))
+            .next_hop(NextHop::V6(next_hop.parse().unwrap()))
+            .build();
+        fib.apply_v6(BestPathChange::Announced(nlri, route));
+    }
 
     fn prefix(case: usize) -> String {
         format!("2001:db8:{case:x}::/48")
@@ -198,15 +239,31 @@ async fn settle(fib: &FibManager) {
     }
 }
 
-fn manager() -> FibManager {
+/// A manager that resolves against the main table, as the daemon does with the
+/// default `next_hop_table`. Returns once the table has been read.
+async fn manager() -> FibManager {
     setup();
-    FibManager::new(FibWriter::new(TABLE, METRIC).expect("netlink socket"))
+    let (kernel, _changes) = KernelFib::new(TABLE);
+    let resolver = KernelResolver {
+        oracle: kernel.oracle(),
+        slot: SLOT,
+    };
+    let mut status = kernel.status();
+    tokio::spawn(kernel.spawn());
+    status
+        .wait_for(|s| s.health().is_ready())
+        .await
+        .expect("the table is read");
+    FibManager::new(
+        FibWriter::new(TABLE, METRIC).expect("netlink socket"),
+        resolver,
+    )
 }
 
 /// Issue #266 as reported: a unicast route, then a null route that is released
 /// before the writer runs.
 async fn released_before_written<F: Family>(case: usize) {
-    let fib = manager();
+    let fib = manager().await;
     let prefix = F::prefix(case);
     F::apply(&fib, &prefix, Op::Announce(1));
     settle(&fib).await;
@@ -221,7 +278,7 @@ async fn released_before_written<F: Family>(case: usize) {
 /// The reverse: a null route, replaced by a unicast route that is withdrawn
 /// before the writer runs.
 async fn unicast_withdrawn_before_written<F: Family>(case: usize) {
-    let fib = manager();
+    let fib = manager().await;
     let prefix = F::prefix(case);
     F::apply(&fib, &prefix, Op::Blackhole);
     settle(&fib).await;
@@ -237,7 +294,7 @@ async fn unicast_withdrawn_before_written<F: Family>(case: usize) {
 /// Every starting state, then every pair of operations: written one at a time,
 /// and coalesced. Both must leave what the second operation intends.
 async fn every_pair_of_operations<F: Family>(first_case: usize) {
-    let fib = manager();
+    let fib = manager().await;
     let starts = [None, Some(Op::Announce(1)), Some(Op::Blackhole)];
     let mut case = first_case;
     let mut wrong = Vec::new();
@@ -276,6 +333,319 @@ async fn every_pair_of_operations<F: Family>(first_case: usize) {
     );
 }
 
+/// Issue #299: a NEXT_HOP reached through a gateway. RFC 4271 §5.1.3 takes the
+/// immediate next hop from the route that resolves NEXT_HOP, so the kernel
+/// route carries that route's gateway, not NEXT_HOP.
+async fn next_hop_behind_a_gateway_is_installed<F: Family>(case: usize) {
+    setup();
+    // A static route to NEXT_HOP through a neighbour on the link.
+    ip(&[
+        F::FLAG,
+        "route",
+        "replace",
+        F::BEHIND,
+        "via",
+        &F::gateway(8),
+    ]);
+    let fib = manager().await;
+    let prefix = F::prefix(case);
+    F::apply_via(&fib, &prefix, F::BEHIND_HOST);
+    settle(&fib).await;
+    assert_eq!(kernel(F::FLAG, &prefix), Kernel::Via(F::gateway(8)));
+}
+
+/// The resolving route moves to another gateway while `NEXT_HOP`, and so the
+/// best path, stand (RFC 4271 §9.1.2); then it goes and comes back.
+async fn a_moved_gateway_is_followed<F: Family>(case: usize) {
+    setup();
+    ip(&[
+        F::FLAG,
+        "route",
+        "replace",
+        F::BEHIND,
+        "via",
+        &F::gateway(8),
+    ]);
+    let (kernel_fib, mut changes) = KernelFib::new(TABLE);
+    let resolver = KernelResolver {
+        oracle: kernel_fib.oracle(),
+        slot: SLOT,
+    };
+    let mut status = kernel_fib.status();
+    tokio::spawn(kernel_fib.spawn());
+    status
+        .wait_for(|s| s.health().is_ready())
+        .await
+        .expect("the table is read");
+    let fib = std::sync::Arc::new(FibManager::new(
+        FibWriter::new(TABLE, METRIC).expect("netlink socket"),
+        resolver,
+    ));
+    let told = std::sync::Arc::clone(&fib);
+    tokio::spawn(async move {
+        while changes.changed().await.is_ok() {
+            told.on_routing_change();
+        }
+    });
+    let prefix = F::prefix(case);
+    F::apply_via(&fib, &prefix, F::BEHIND_HOST);
+
+    let becomes = |expected: Kernel| {
+        let prefix = prefix.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while kernel(F::FLAG, &prefix) != expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "{prefix}: {:?}, expected {expected:?}",
+                    kernel(F::FLAG, &prefix)
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    becomes(Kernel::Via(F::gateway(8))).await;
+    ip(&[
+        F::FLAG,
+        "route",
+        "replace",
+        F::BEHIND,
+        "via",
+        &F::gateway(9),
+    ]);
+    becomes(Kernel::Via(F::gateway(9))).await;
+    ip(&[F::FLAG, "route", "del", F::BEHIND]);
+    becomes(Kernel::Absent).await;
+    ip(&[F::FLAG, "route", "add", F::BEHIND, "via", &F::gateway(8)]);
+    becomes(Kernel::Via(F::gateway(8))).await;
+}
+
+/// Issue #299, RFC 4271 §9.1.2: a route for the very prefix that resolves its
+/// `NEXT_HOP`, at the same metric, is not selected, and the writer does not
+/// write it. The resolving route is not at risk either way: the writer adds
+/// with exclusive creation, which the kernel would refuse there (see
+/// `DECISIONS.md`, ADR-009).
+async fn a_route_for_its_resolvers_slot_is_not_written<F: Family>(case: usize) {
+    setup();
+    let prefix = F::prefix(case);
+    let metric = METRIC.to_string();
+    ip(&[
+        F::FLAG,
+        "route",
+        "replace",
+        &prefix,
+        "via",
+        &F::gateway(8),
+        "metric",
+        &metric,
+        "proto",
+        "ospf",
+    ]);
+    let next_hop = F::inside(case);
+    let (kernel_fib, _changes) = KernelFib::new(TABLE);
+    let oracle = DaemonOracle(kernel_fib.oracle(), Some(SLOT));
+    let mut status = kernel_fib.status();
+    let resolver = KernelResolver {
+        oracle: kernel_fib.oracle(),
+        slot: SLOT,
+    };
+    tokio::spawn(kernel_fib.spawn());
+    status
+        .wait_for(|s| s.health().is_ready())
+        .await
+        .expect("the table is read");
+
+    let (address, len) = prefix.split_once('/').expect("a prefix");
+    let nh: std::net::IpAddr = next_hop.parse().unwrap();
+    let nh = match nh {
+        std::net::IpAddr::V4(a) => NextHop::V4(a),
+        std::net::IpAddr::V6(a) => NextHop::V6(a),
+    };
+    assert!(oracle.is_reachable(&nh));
+    assert!(!oracle.is_resolvable_for(&nh, address.parse().unwrap(), len.parse().unwrap()));
+
+    let fib = FibManager::new(
+        FibWriter::new(TABLE, METRIC).expect("netlink socket"),
+        resolver,
+    );
+    F::apply_via(&fib, &prefix, &next_hop);
+    settle(&fib).await;
+    let routes = ip(&[F::FLAG, "route", "show", "exact", &prefix]);
+    assert!(
+        routes.contains("proto ospf") && !routes.contains("proto bgp"),
+        "{routes}"
+    );
+}
+
+/// RFC 4271 §9.1.2 excludes a route that "would become unresolvable if [it]
+/// was installed in the routing table". Installed into another table than the
+/// one next hops are resolved in, a route covering its own `NEXT_HOP` more
+/// specifically leaves that resolution alone: it is selected and installed.
+async fn a_route_installed_beside_the_resolving_table_is_written<F: Family>() {
+    const INSTALL: u32 = 100;
+    setup();
+    ip(&[
+        F::FLAG,
+        "route",
+        "replace",
+        F::BEHIND,
+        "via",
+        &F::gateway(8),
+    ]);
+    let slot = InstallSlot {
+        table: INSTALL,
+        metric: METRIC,
+        resolving_table: TABLE,
+    };
+    let (kernel_fib, _changes) = KernelFib::new(TABLE);
+    let oracle = DaemonOracle(kernel_fib.oracle(), Some(slot));
+    let resolver = KernelResolver {
+        oracle: kernel_fib.oracle(),
+        slot,
+    };
+    let mut status = kernel_fib.status();
+    tokio::spawn(kernel_fib.spawn());
+    status
+        .wait_for(|s| s.health().is_ready())
+        .await
+        .expect("the table is read");
+
+    // A host route to NEXT_HOP itself.
+    let host: std::net::IpAddr = F::BEHIND_HOST.parse().unwrap();
+    let (nh, len) = match host {
+        std::net::IpAddr::V4(a) => (NextHop::V4(a), 32),
+        std::net::IpAddr::V6(a) => (NextHop::V6(a), 128),
+    };
+    assert!(oracle.is_resolvable_for(&nh, host, len));
+
+    let fib = FibManager::new(
+        FibWriter::new(INSTALL, METRIC).expect("netlink socket"),
+        resolver,
+    );
+    let prefix = format!("{host}/{len}");
+    F::apply_via(&fib, &prefix, F::BEHIND_HOST);
+    let installed = || {
+        let out = Command::new("ip")
+            .args([F::FLAG, "route", "show", "table", "100", "proto", "bgp"])
+            .output()
+            .expect("run ip");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !installed().contains(&format!("via {} ", F::gateway(8))) {
+        assert!(Instant::now() < deadline, "not installed: {}", installed());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Resolution is what it was, so the route stays selected.
+    assert!(oracle.is_resolvable_for(&nh, host, len));
+    assert_eq!(
+        kernel(F::FLAG, &prefix),
+        Kernel::Absent,
+        "main is untouched"
+    );
+    F::apply(&fib, &prefix, Op::Withdraw);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !installed().is_empty() {
+        assert!(Instant::now() < deadline, "not removed: {}", installed());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A device route of universe scope, as some routing daemons install: the
+/// kernel takes a gateway on it only as on-link.
+async fn next_hop_on_a_universe_scope_device_route_is_installed(case: usize) {
+    setup();
+    ip(&[
+        "route",
+        "replace",
+        "198.51.100.0/24",
+        "dev",
+        LINK,
+        "scope",
+        "global",
+    ]);
+    let fib = manager().await;
+    let prefix = V4::prefix(case);
+    V4::apply_via(&fib, &prefix, "198.51.100.10");
+    settle(&fib).await;
+    assert_eq!(kernel("-4", &prefix), Kernel::Via("198.51.100.10".into()));
+}
+
+/// An interior protocol commonly routes through a link-local gateway; the
+/// interface comes with it.
+async fn next_hop_behind_a_link_local_gateway_is_installed<F: Family>(case: usize) {
+    setup();
+    let via: &[&str] = if F::FLAG == "-4" {
+        &["via", "inet6", "fe80::9", "dev", LINK]
+    } else {
+        &["via", "fe80::9", "dev", LINK]
+    };
+    ip(&[&[F::FLAG, "route", "replace", F::BEHIND], via].concat());
+    let fib = manager().await;
+    let prefix = F::prefix(case);
+    F::apply_via(&fib, &prefix, F::BEHIND_HOST);
+    settle(&fib).await;
+    let routes = ip(&[F::FLAG, "route", "show", "exact", &prefix, "proto", "bgp"]);
+    assert!(routes.contains("fe80::9 dev"), "{routes}");
+}
+
+/// The kernel keeps the old route when it refuses a replacement; that route
+/// would forward to a next hop no longer selected. A link-local `NEXT_HOP`
+/// with no interface is refused.
+async fn a_refused_replacement_removes_the_superseded_route(case: usize) {
+    let fib = manager().await;
+    let prefix = V6::prefix(case);
+    V6::apply_via(&fib, &prefix, &V6::gateway(1));
+    settle(&fib).await;
+    assert_eq!(kernel("-6", &prefix), Kernel::Via(V6::gateway(1)));
+    V6::apply_via(&fib, &prefix, "fe80::9");
+    settle(&fib).await;
+    assert_eq!(kernel("-6", &prefix), Kernel::Absent);
+}
+
+/// Another source holds the prefix at the writer's metric: nothing happens to
+/// its route, and the BGP route installs once it has gone.
+async fn another_sources_route_is_waited_out<F: Family>(case: usize) {
+    setup();
+    let prefix = F::prefix(case);
+    let metric = METRIC.to_string();
+    ip(&[
+        F::FLAG,
+        "route",
+        "replace",
+        &prefix,
+        "via",
+        &F::gateway(9),
+        "metric",
+        &metric,
+        "proto",
+        "static",
+    ]);
+    let theirs = ip(&[F::FLAG, "route", "show", "exact", &prefix]);
+    let fib = manager().await;
+    for op in [
+        Op::Announce(1),
+        Op::Announce(2),
+        Op::Blackhole,
+        Op::Withdraw,
+        Op::Announce(1),
+    ] {
+        F::apply(&fib, &prefix, op);
+        settle(&fib).await;
+        assert_eq!(
+            ip(&[F::FLAG, "route", "show", "exact", &prefix]),
+            theirs,
+            "{op:?}"
+        );
+    }
+    ip(&[F::FLAG, "route", "del", &prefix, "proto", "static"]);
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while kernel(F::FLAG, &prefix) != Kernel::Via(F::gateway(1)) {
+        assert!(Instant::now() < deadline, "{prefix} was not installed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 macro_rules! kernel_test {
     ($name:ident, $body:expr) => {
         #[tokio::test(flavor = "current_thread")]
@@ -286,6 +656,62 @@ macro_rules! kernel_test {
     };
 }
 
+kernel_test!(
+    ipv4_next_hop_behind_a_gateway_is_installed,
+    next_hop_behind_a_gateway_is_installed::<V4>(3)
+);
+kernel_test!(
+    ipv6_next_hop_behind_a_gateway_is_installed,
+    next_hop_behind_a_gateway_is_installed::<V6>(3)
+);
+kernel_test!(
+    ipv4_moved_gateway_is_followed,
+    a_moved_gateway_is_followed::<V4>(4)
+);
+kernel_test!(
+    ipv6_moved_gateway_is_followed,
+    a_moved_gateway_is_followed::<V6>(4)
+);
+kernel_test!(
+    ipv4_resolver_of_its_own_next_hop_is_not_replaced,
+    a_route_for_its_resolvers_slot_is_not_written::<V4>(5)
+);
+kernel_test!(
+    ipv6_resolver_of_its_own_next_hop_is_not_replaced,
+    a_route_for_its_resolvers_slot_is_not_written::<V6>(5)
+);
+kernel_test!(
+    ipv4_route_installed_beside_the_resolving_table_is_written,
+    a_route_installed_beside_the_resolving_table_is_written::<V4>()
+);
+kernel_test!(
+    ipv6_route_installed_beside_the_resolving_table_is_written,
+    a_route_installed_beside_the_resolving_table_is_written::<V6>()
+);
+kernel_test!(
+    ipv4_universe_scope_device_route_resolves,
+    next_hop_on_a_universe_scope_device_route_is_installed(6)
+);
+kernel_test!(
+    ipv4_link_local_gateway_resolves,
+    next_hop_behind_a_link_local_gateway_is_installed::<V4>(7)
+);
+kernel_test!(
+    ipv6_link_local_gateway_resolves,
+    next_hop_behind_a_link_local_gateway_is_installed::<V6>(7)
+);
+kernel_test!(
+    ipv6_refused_replacement_removes_the_old_route,
+    a_refused_replacement_removes_the_superseded_route(8)
+);
+kernel_test!(
+    ipv4_another_sources_route_is_waited_out,
+    another_sources_route_is_waited_out::<V4>(9)
+);
+kernel_test!(
+    ipv6_another_sources_route_is_waited_out,
+    another_sources_route_is_waited_out::<V6>(9)
+);
 kernel_test!(
     ipv4_released_blackhole_leaves_no_unicast_route,
     released_before_written::<V4>(1)

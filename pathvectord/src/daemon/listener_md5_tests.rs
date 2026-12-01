@@ -152,15 +152,20 @@ fn daemon_config(peers: Vec<config::PeerConfig>) -> config::Config {
             cluster_id: None,
             confederation_id: None,
             fib_table: 254,
+            next_hop_table: None,
             fib_metric: 20,
+            fib_journal: None,
+            fib_install: true,
             graceful_restart_time: 0,
             restarting: false,
             selection_deferral_time: 0,
+            replay_timeout: 0,
             rpki: None,
             tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
         },
         peers,
         sidecar_path: None,
+        restored: Default::default(),
     }
 }
 

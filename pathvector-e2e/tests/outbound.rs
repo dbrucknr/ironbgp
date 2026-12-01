@@ -14,6 +14,10 @@
 //! Because the AS path is `[65002, 65003]` by the time the sink sees it,
 //! GoBGP (AS 65001) detects no loop and installs the route — giving us a clean
 //! end-to-end signal that pathvectord forwarded the UPDATE correctly.
+//!
+//! NEXT_HOP is outside every announced prefix: a route that covers its own next
+//! hop, resolved only by the container's default route, would resolve itself once
+//! installed and is not selected (RFC 4271 §9.1.2).
 
 use std::time::Duration;
 
@@ -26,7 +30,7 @@ use pathvector_e2e::{TwoPeerHarness, wait_for_gobgp_rib_entry, wait_for_gobgp_ri
 async fn announced_route_propagates_to_sink() {
     let h = TwoPeerHarness::new().await;
 
-    h.source_announce("10.0.0.0/8", "10.0.0.1");
+    h.source_announce("10.0.0.0/8", "192.0.2.1");
 
     wait_for_gobgp_rib_entry(&h.sink_id, "10.0.0.0/8", Duration::from_secs(15))
         .await
@@ -40,7 +44,7 @@ async fn multiple_routes_all_propagate_to_sink() {
 
     let prefixes = ["172.16.0.0/12", "192.168.0.0/16", "10.128.0.0/9"];
     for prefix in prefixes {
-        h.source_announce(prefix, "10.0.0.1");
+        h.source_announce(prefix, "192.0.2.1");
     }
 
     for prefix in prefixes {
