@@ -82,10 +82,10 @@ converge`, 1, 2, 4 and 8 full-table loaders plus the control peer) found the
 event-loop drain loop uncapped: with two or more busy peers the channel never
 emptied, so one batch held the write lock for the whole load (5.6 s at two
 peers, over 30 s at eight) and every management read waited behind it.
-Batches now stop coalescing after 10 ms. Afterwards the longest hold was at
-most 250 ms at two peers and at most 1 s at eight, which is still long; the
-cause is not yet identified. The control peer kept its hold timer in every
-run. Teardown, GR recovery, route refresh, RPKI cache replacement and export
+Batches now stop coalescing after 10 ms. The holds of up to 1 s that
+remained at eight peers were the Loc-RIB's per-(prefix, peer) table doubling
+under the lock; with one entry per prefix, no hold in the 1–8 loader runs
+exceeds 100 ms. The control peer kept its hold timer in every run. Teardown, GR recovery, route refresh, RPKI cache replacement and export
 re-evaluation have not been rerun at more than one loader.
 
 All peer events currently converge on one daemon event loop and a broad
