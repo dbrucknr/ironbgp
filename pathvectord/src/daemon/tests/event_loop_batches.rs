@@ -2697,3 +2697,89 @@ async fn batch_stops_coalescing_at_its_hold_bound() {
         "within the bound, everything queued is coalesced"
     );
 }
+
+/// Runs one workload — two peers come up; A announces twenty prefixes one
+/// UPDATE at a time, then withdraws five — through `on_session_events`
+/// batches with coalescing budget `max_hold` until nothing is queued.
+/// Returns the Loc-RIB's best routes and the routes B, whose export policy
+/// accepts, ends up holding from what it was sent.
+async fn outcome_with_budget(
+    max_hold: std::time::Duration,
+) -> (Vec<String>, std::collections::BTreeSet<String>) {
+    let a: IpAddr = "10.0.0.2".parse().unwrap();
+    let b: IpAddr = "10.0.0.3".parse().unwrap();
+    let (state, mut rxs, stop_senders) = make_state(&[(a, 65002), (b, 65003)], 256);
+    let (event_tx, mut event_rx) = mpsc::channel(64);
+    event_tx
+        .send((b, SessionEvent::Established(established_info(65003))))
+        .await
+        .unwrap();
+    for i in 0..20 {
+        let prefix = format!("10.{i}.0.0/16");
+        event_tx
+            .send((
+                a,
+                SessionEvent::RouteUpdate(update_for("10.0.0.2".parse().unwrap(), 65002, &prefix)),
+            ))
+            .await
+            .unwrap();
+    }
+    for i in 0..5 {
+        let withdraw = UpdateMessage {
+            withdrawn: vec![nlri(&format!("10.{i}.0.0/16"))],
+            attributes: vec![],
+            announced: vec![],
+        };
+        event_tx
+            .send((a, SessionEvent::RouteUpdate(withdraw)))
+            .await
+            .unwrap();
+    }
+    // Each batch starts with the event the loop would have received.
+    let mut first = Some((a, SessionEvent::Established(established_info(65002))));
+    while let Some((peer, event)) = first.take().or_else(|| event_rx.try_recv().ok()) {
+        crate::daemon::event_loop::batch::on_session_events(
+            peer,
+            event,
+            &mut event_rx,
+            &state,
+            &stop_senders,
+            max_hold,
+        )
+        .await;
+    }
+
+    let s = state.read().await;
+    let mut loc_rib: Vec<String> = s
+        .rib
+        .loc_rib
+        .best_routes()
+        .map(|(n, r)| format!("{n} {:?} {:?}", r.as_path, r.next_hop))
+        .collect();
+    loc_rib.sort();
+    let mut held = std::collections::BTreeSet::new();
+    let rx = rxs.get_mut(&b).unwrap();
+    while let Ok(msg) = rx.try_recv() {
+        for n in &msg.withdrawn {
+            held.remove(&n.to_string());
+        }
+        for n in &msg.announced {
+            held.insert(n.to_string());
+        }
+    }
+    (loc_rib, held)
+}
+
+/// Ending batches early changes when work happens, not what it does: with a
+/// spent budget (a batch boundary after every event) the Loc-RIB and what
+/// peer B was sent end up exactly as when everything is coalesced into one
+/// batch. Each prefix is announced at most once, so MRAI hold-back cannot
+/// differ between the two.
+#[tokio::test]
+async fn batch_boundaries_do_not_change_the_outcome() {
+    let coalesced = outcome_with_budget(std::time::Duration::from_secs(3600)).await;
+    let split = outcome_with_budget(std::time::Duration::ZERO).await;
+    assert_eq!(coalesced.0.len(), 15, "twenty announced, five withdrawn");
+    assert_eq!(coalesced.1.len(), 15, "B holds the same fifteen");
+    assert_eq!(split, coalesced);
+}

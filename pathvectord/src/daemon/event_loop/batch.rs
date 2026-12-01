@@ -23,14 +23,20 @@ use super::{
 use crate::daemon::DaemonState;
 use crate::lock_timing::TimedWriteGuard;
 
-/// How long one batch may keep coalescing queued events under the write lock.
+/// How long one batch may keep *taking further* queued events under the
+/// write lock: a coalescing budget, not a bound on how long the lock is held.
+/// The batch's first event, an event already being applied when the budget
+/// runs out, and the flush at the end all run to completion, so one large
+/// event (a full-table peer teardown, a session's initial dump) still holds
+/// the lock for as long as it takes.
 ///
-/// Without a bound, a busy channel never empties: with two or more peers
+/// Without a budget, a busy channel never empties: with two or more peers
 /// sending full tables, one batch held the lock for the whole load (5.6 s for
 /// two peers, over 30 s for eight), and every gRPC read waited behind it
 /// (PR-1). Events left in the channel stay queued in order, so each peer's
 /// UPDATEs are still applied in sequence; the next batch takes them after
-/// waiting readers have had the lock.
+/// waiting readers have had the lock. Internal on purpose: no deployment has
+/// yet shown a need for another value (review of #324).
 pub(in crate::daemon) const MAX_BATCH_HOLD: Duration = Duration::from_millis(10);
 
 /// Applies `event`, coalesces the events queued behind it, flushes once and
