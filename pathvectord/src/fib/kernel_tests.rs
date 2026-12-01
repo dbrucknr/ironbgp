@@ -421,10 +421,11 @@ async fn a_moved_gateway_is_followed<F: Family>(case: usize) {
 }
 
 /// Issue #299, RFC 4271 §9.1.2: a route for the very prefix that resolves its
-/// `NEXT_HOP`, at the same metric, would replace the resolving route, and the
-/// withdrawal that follows would leave neither. It is not selected, and the
-/// writer does not write it.
-async fn a_route_that_would_replace_its_resolver_is_not_written<F: Family>(case: usize) {
+/// `NEXT_HOP`, at the same metric, is not selected, and the writer does not
+/// write it. The resolving route is not at risk either way: the writer adds
+/// with exclusive creation, which the kernel would refuse there (see
+/// `DECISIONS.md`, ADR-009).
+async fn a_route_for_its_resolvers_slot_is_not_written<F: Family>(case: usize) {
     setup();
     let prefix = F::prefix(case);
     let metric = METRIC.to_string();
@@ -673,11 +674,11 @@ kernel_test!(
 );
 kernel_test!(
     ipv4_resolver_of_its_own_next_hop_is_not_replaced,
-    a_route_that_would_replace_its_resolver_is_not_written::<V4>(5)
+    a_route_for_its_resolvers_slot_is_not_written::<V4>(5)
 );
 kernel_test!(
     ipv6_resolver_of_its_own_next_hop_is_not_replaced,
-    a_route_that_would_replace_its_resolver_is_not_written::<V6>(5)
+    a_route_for_its_resolvers_slot_is_not_written::<V6>(5)
 );
 kernel_test!(
     ipv4_route_installed_beside_the_resolving_table_is_written,
