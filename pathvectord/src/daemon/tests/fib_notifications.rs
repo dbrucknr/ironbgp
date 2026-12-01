@@ -405,3 +405,21 @@ fn test_on_route_update_inserts_route_into_rib() {
     assert_eq!(state.rib.loc_rib.len(), 1);
     assert!(state.rib.loc_rib.best(&nlri("10.0.0.0/8")).is_some());
 }
+
+/// RFC 4271 §9.1.2: a changed immediate next hop is acted on. No best path
+/// changes when only the resolving route's gateway moves, so the FIB port is
+/// told of every routing change.
+#[test]
+fn test_on_fib_change_tells_the_fib_manager_even_when_no_best_path_changed() {
+    let (mut state, _receivers) = make_state(65001, &[]);
+    let fib = with_recording_fib(&mut state);
+
+    state.on_fib_change();
+
+    assert!(fib.v4_changes().is_empty());
+    assert_eq!(
+        fib.routing_changes
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}

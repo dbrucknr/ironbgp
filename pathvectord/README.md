@@ -111,6 +111,11 @@ remote_as = 65001
 | `health_port` | `u16` | — | TCP port for the HTTP `/livez` and `/readyz` endpoints. Omit to disable. The container image expects `9180`. A port that cannot be bound fails startup. See [Health and supervision](#health-and-supervision) |
 | `health_address` | IP address | `127.0.0.1` | Address the health endpoints bind. They are unauthenticated |
 | `graceful_restart_time` | `u16` | `0` | Seconds peers should hold our routes after an unclean session loss (RFC 4724 §3). `0` lists no address family, so peers withdraw our routes immediately. See [Graceful Restart](#graceful-restart-rfc-4724) |
+| `fib_table` | `u32` | `254` | Linux routing table BGP routes are installed into. See [Kernel routing tables](#kernel-routing-tables) |
+| `next_hop_table` | `u32` | `254` or `0`, as `fib_table` | Routing table `NEXT_HOP` is resolved against. **Required** when `fib_table` is neither `254` nor `0` |
+| `fib_metric` | `u32` | `20` | Metric of installed BGP routes |
+| `fib_install` | `bool` | `true` | Whether routes are installed into the kernel (Linux). `false` needs no journal, and cannot be combined with `fib_required = true` |
+| `fib_journal` | path | `<config file>.fib-journal` | Record of the kernel routes this daemon added. Must be writable and used by one daemon only. See [Routes the daemon did not add](#routes-the-daemon-did-not-add) |
 | `restarting` | `bool` | `false` | Set to `true` when restarting pathvectord to set the RFC 4724 Restart State (R) bit, so peers do not wait for our End-of-RIB before advertising to us. It does not affect the Forwarding State bit. Remove after restart. Ignored when `graceful_restart_time = 0` |
 | `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux, IPv6 peer). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
 
@@ -126,6 +131,156 @@ remote_as = 65001
 | `stale_route_time` | `u16` | `180` | RFC 8538 stale timer: the longest, in seconds, that a route kept by Graceful Restart may stay stale. `0` disables it. Dynamic peers use the default. See [The stale timer](#the-stale-timer-rfc-8538-41) |
 | `md5_password` | `string` | — | TCP MD5SIG authentication password (RFC 2385), 1–80 bytes; an empty or longer value is a config error. Both sides must use the same password. Linux only; see note below |
 | `blackhole_authorized_prefixes` | list of IPv4/IPv6 prefixes | — (**denied**) | RFC 7999 BLACKHOLE: setting this **is** the agreement to honor the BLACKHOLE community (65535:666) on this session, and the list is the scope the peer may blackhole (a `/32` or `/128` inside an authorized `/24` or `/48` is covered). Omitted: BLACKHOLE-tagged announcements are ignored — no null route, no Loc-RIB entry, nothing exported. See [BLACKHOLE](#blackhole-routes-rfc-7999) |
+
+### Kernel routing tables
+
+Two settings, on Linux only:
+
+- `fib_table` is where BGP routes are **installed**.
+- `next_hop_table` is what `NEXT_HOP` is **resolved** against (RFC 4271 §3.2, §5.1.3). It
+  decides whether a route can be selected, its IGP metric, and the gateway and interface
+  the installed route gets.
+
+| `fib_table` | `next_hop_table` unset | Set |
+|---|---|---|
+| `254` (default) | `254` | as set |
+| `0` | `0` (all tables compared as one) | as set |
+| anything else | **the daemon does not start** | as set |
+
+To keep BGP routes in a table of their own and reach next hops through the host's usual
+routes:
+
+```toml
+[daemon]
+fib_table      = 100
+next_hop_table = 254
+```
+
+The daemon adds no `ip rule`; add the rule that makes the kernel consult table 100.
+
+What resolves a next hop, in `next_hop_table`:
+
+- Connected, static and IGP routes do; policy routing rules are not followed, and only
+  that one table is looked at ([#186](https://github.com/dbrucknr/pathvector/issues/186)).
+- A route installed by BGP, this daemon's or another speaker's, never does.
+- A `blackhole`, `unreachable`, `prohibit` or `throw` route makes what it covers
+  unresolvable, even beneath a covering unicast route.
+- **A default route does** (RFC 4271 §9.1.2.1: unresolvable is when "no route" matches).
+  With one in the table, nearly every next hop resolves, and the check rejects little.
+  Where that is not wanted, resolve against a table without one.
+- A route that would resolve its own next hop is not selected, including one that would
+  be preferred to the route resolving it (same prefix and table). That applies only where
+  routes are installed into the resolving table (`fib_table` is `next_hop_table`, or that
+  is `0`): installed elsewhere, a route cannot affect resolution and is selected.
+
+A route whose `NEXT_HOP` does not resolve is not selected, installed or advertised. One
+that resolves but cannot be installed stays advertised (open, [#317](https://github.com/dbrucknr/pathvector/issues/317)) and is
+counted in `pathvectord_bgp_fib_routes_uninstalled`.
+
+#### Upgrading a configuration with its own `fib_table`
+
+Earlier versions resolved next hops against `fib_table` itself. A configuration with
+`fib_table` other than `254` or `0` now stops at startup, before touching anything:
+
+```text
+invalid config /etc/pathvectord.toml: [daemon] fib_table = 100 also needs next_hop_table, the table next hops are resolved against (until now it was fib_table itself). Add one of: next_hop_table = 254 to resolve them with the main table and keep installing into table 100; next_hop_table = 100 to keep resolving them with table 100 alone; next_hop_table = 0 to compare all tables.
+```
+
+1. Before upgrading, find configurations that set `fib_table`.
+2. Add `next_hop_table`. `100` (the same value) keeps selection as it was. `254` selects
+   and advertises routes that were held back because table 100 had no route to their next
+   hop, and withdraws any whose next hop only table 100 can reach. Review export policy
+   first.
+3. Then upgrade and restart. Older versions ignore `next_hop_table`, so it is safe to add
+   beforehand.
+
+### Routes the daemon did not add
+
+On Linux the daemon never replaces or deletes a kernel route it did not add: a static, IGP or
+connected route, or another BGP speaker's, survives even with the same prefix, table and
+`fib_metric` as a BGP route, through announcements, updates, withdrawals and restarts.
+RFC 4271 §3.2 leaves that choice to local policy.
+
+A BGP route that another route stands in the way of:
+
+- is **not installed**, and is logged;
+- stays selected and **advertised**, since the destination is still forwarded, by the other
+  route. If that route discards traffic (`blackhole`, `unreachable`), peers are drawing
+  traffic that is dropped. Whether it should stay advertised is open ([#317](https://github.com/dbrucknr/pathvector/issues/317));
+- counts in `pathvectord_bgp_fib_routes_blocked` (and `..._uninstalled`);
+- is installed once the other route has gone, within 30 seconds, without a restart.
+
+A blocked route is a route not applied to the kernel for
+[readiness](#health-and-supervision) (`kernel_fib_routes_not_applied`): with
+`fib_required = true`, one blocked prefix makes `/readyz` fail until it installs.
+
+The same applies to RFC 7999 null routes.
+
+**What is this daemon's** is recorded in `fib_journal`, not inferred from `proto bgp`, which
+other speakers use too. At startup exactly the recorded routes are removed.
+
+A route of its own that the daemon **cannot delete** stays recorded as its own and is tried
+again, within 30 seconds at most, whether or not its prefix is announced again. When
+replacing a route fails at removing the old one, both are removed. Until then a withdrawal
+that failed counts as not applied for readiness.
+
+#### The route journal
+
+**No kernel route is changed unless the change is on record first.** Each change is written
+and synced to `fib_journal` before the kernel is asked, one sync for a batch of changes. The
+record only has to outlive the process (the routes do not survive a reboot), so a tmpfs such
+as a directory under `/run` is enough and makes the sync free.
+
+**At startup**, with routes to be installed (Linux, `fib_install = true`, the default), the
+daemon exits with status 1 before dialling any peer if the journal cannot be read and
+rewritten, or the file at that path is not a journal (it is left as it is) or is damaged:
+
+```text
+cannot use the kernel route journal /etc/pathvectord.toml.fib-journal: Read-only file system (os error 30). No route is installed that cannot be recorded. Make its directory writable, set [daemon] fib_journal to a writable path (a tmpfs is enough), or set [daemon] fib_install = false to run without installing routes
+```
+
+`fib_install = false` runs the control plane alone: next hops are still resolved against the
+kernel table, nothing is written to it and no journal is needed.
+
+**While running**, a failed write or sync, or the file being removed or replaced:
+
+| | |
+|---|---|
+| Kernel | **left exactly as it is**: nothing is added, changed **or withdrawn**. Routes withdrawn by BGP meanwhile keep forwarding |
+| BGP | sessions, selection and advertisement carry on |
+| Readiness | `/readyz` is 503 with `kernel_fib_journal_unwritable` and the error, whatever `fib_required` is |
+| Signals | an error in the log; `pathvectord_bgp_fib_journal_failing` is 1 |
+| Wanted state | kept, the latest for each prefix |
+
+**Recovery** needs no restart: repair the storage. The daemon tries to write a whole new
+journal after 1 s, doubling to every 30 s; when that works it applies what waited, resolves
+every route again, and `/readyz` recovers. An idle daemon checks its journal every 5 s.
+Restarting while the storage is still broken fails as above; the kernel keeps its routes,
+and the next successful start removes those on record.
+
+Because the kernel is frozen, treat `kernel_fib_journal_unwritable` as a forwarding fault
+and move traffic away if it persists.
+
+**Upgrading from a version without the journal:** its routes are not recorded, so they are
+left in place and block this version from installing those prefixes. Before starting the new
+version, stop the old one and remove them. If nothing else on the host adds `proto bgp`
+routes to that table:
+
+```bash
+sudo ip route flush table main proto bgp
+sudo ip -6 route flush table main proto bgp
+```
+
+Replace `main` with `fib_table`. Where other speakers share the table, delete only
+pathvectord's routes. A reboot also clears them. The daemon warns at startup if the table
+holds `proto bgp` routes it has no record of.
+
+**Upgrading where the configuration file's directory is read-only** (a mounted ConfigMap or
+`:ro` volume): the daemon now stops at startup. Set `fib_journal` to a writable path first,
+or `fib_install = false` if it should not install routes.
+
+Limits when another program changes the same prefix at the same instant are listed in the
+`pathvector-sys` README.
 
 ### BLACKHOLE routes (RFC 7999)
 
@@ -217,8 +372,9 @@ curl -s http://127.0.0.1:9180/readyz
 
 - **Startup fails** (exit status 1) if the configuration does not parse, the
   [saved state](PERSISTENCE.md#the-sidecar) beside it cannot be used, the management
-  or health port cannot be bound, no BGP listener can be bound, or the FIB is required
-  and cannot be written. Binding the default BGP port `179` needs
+  or health port cannot be bound, no BGP listener can be bound, the FIB is required
+  and cannot be written, or routes are to be installed and the
+  [route journal](#the-route-journal) cannot be used. Binding the default BGP port `179` needs
   `CAP_NET_BIND_SERVICE` on Linux.
 - `/livez` answers 200 until the daemon loses something it cannot run without, at which
   point it exits with status 1.
@@ -233,6 +389,7 @@ What the configuration requires:
 | Setting | Effect on readiness |
 |---|---|
 | `fib_required = true` | Kernel integration must work. Otherwise its failures are reported as degraded |
+| `fib_install = true` (default, Linux) | Not ready while the [route journal](#the-route-journal) cannot be written, whatever `fib_required` is |
 | `[daemon.rpki] reject_invalid = true` (default when RPKI is configured) | Not ready until validation data is loaded, and again if it expires or is flushed. A disconnect with data still usable is degraded |
 | `[daemon.rpki] reject_invalid = false` | RPKI failures are reported as degraded |
 
@@ -283,6 +440,9 @@ INFO pathvectord: Prometheus metrics listening on http://0.0.0.0:9179/metrics
 | `pathvectord_bgp_updates_sent_total` | Counter | `peer` | BGP UPDATE messages sent to this peer |
 | `pathvectord_bgp_originated_routes` | Gauge | `afi` | Routes this daemon self-originates (bypasses import policy; `afi=ipv4` or `afi=ipv6`) |
 | `pathvectord_bgp_fib_routes_installed` | Gauge | `afi` | Routes currently installed in the kernel FIB, per successful install/withdraw outcome |
+| `pathvectord_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or the install was refused. They are still advertised ([#317](https://github.com/dbrucknr/pathvector/issues/317), open); each is logged and retried when the resolving table changes |
+| `pathvectord_bgp_fib_journal_failing` | Gauge | | 1 while no kernel route is changed because the change cannot be recorded |
+| `pathvectord_bgp_fib_routes_blocked` | Gauge | `afi` | Of the uninstalled, routes another source's route stands in the way of. Retried until it has gone |
 | `pathvectord_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |
 | `pathvectord_bgp_import_policy_rejected_total` | Counter | `peer` | Routes rejected by import policy (`Decision::Reject`/`Next`); excludes RFC 7999 BLACKHOLE routes and transport-level drops |
 | `pathvectord_sidecar_write_failures_total` | Counter | — | `AddPeer` / `RemovePeer` changes that are in effect but could not be saved, so a restart undoes them. See [PERSISTENCE.md](PERSISTENCE.md) |

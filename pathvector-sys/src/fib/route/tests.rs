@@ -54,6 +54,7 @@ fn via(gateway: Option<&str>) -> NextHopPath {
     NextHopPath {
         gateway: gateway.map(|g| g.parse::<IpAddr>().unwrap()),
         oif: NonZeroU32::new(1),
+        onlink: false,
     }
 }
 
@@ -111,6 +112,7 @@ fn neg4(prefix: &str, priority: u32, kind: RouteKind) -> KernelRouteV4 {
         next_hop: NextHopV4::Path(NextHopPath {
             gateway: None,
             oif: None,
+            onlink: false,
         }),
         ..v4(prefix, priority, None)
     }
@@ -1027,6 +1029,7 @@ fn ipv6_replace_with_a_non_ecmp_route_prefers_a_non_ecmp_victim() {
     new_dev.next_hop = NextHopV6::Path(NextHopPath {
         gateway: None,
         oif: NonZeroU32::new(9),
+        onlink: false,
     });
     let mut m = Mirror6::default();
     for r in [&a, &dev, &b] {
@@ -1350,6 +1353,7 @@ fn arb_v4() -> impl Strategy<Value = KernelRouteV4> + Clone {
                 r.next_hop = NextHopV4::Path(NextHopPath {
                     gateway: None,
                     oif: None,
+                    onlink: false,
                 });
             }
             r

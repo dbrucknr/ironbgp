@@ -212,8 +212,11 @@ and no session is started. Detection is not self-recovery.
   on a deployed daemon, and none against a real netlink failure.
 - Health endpoints are off unless `[daemon] health_port` is set; without it the
   container health check only shows that the gRPC port is listening.
-- A failed kernel write is not retried (PR-10), so it holds a deployment that
-  requires the FIB not ready until the prefix is written again.
+- A refused unicast install is retried only when the resolving table changes, and
+  a refused null route not at all (PR-10), so either can hold a deployment that
+  requires the FIB not ready until then or until the prefix is written again.
+  Routes blocked by another source's route, and removals that failed, are retried
+  on a timer.
 - A BGP listener that cannot be rebound after a TCP MD5 key change retries and
   logs, but is not reported as down.
 - Only configuration that does not parse is rejected before startup (PR-4).
@@ -266,6 +269,42 @@ appear after hours or days.
   healthy peer, no unexpected session reset, and no RIB/FIB divergence.
 - Preserve workload, version, hardware, peak resource use, and failure logs as
   release evidence rather than recording only a headline throughput number.
+
+### PR-12: Do not advertise what the host does not forward
+
+**Status:** Open, [#317](https://github.com/dbrucknr/pathvector/issues/317). Selection decides what is advertised, and the result
+of the kernel write is not fed back: a selected route that the kernel does not hold
+is still advertised. That happens when `NEXT_HOP` stops resolving at write time, the
+kernel refuses the write (a link-local next hop with no interface,
+[#62](https://github.com/dbrucknr/pathvector/issues/62); one behind a nexthop object, [#186](https://github.com/dbrucknr/pathvector/issues/186)), another source's route holds
+the prefix, or the route journal cannot be written.
+
+[RFC 4271 §9.1.3](https://www.rfc-editor.org/rfc/rfc4271.html#section-9.1.3) says
+a route "SHALL NOT be installed in the Adj-Rib-Out" unless its destination and
+`NEXT_HOP` may be forwarded appropriately by the Routing Table. The cases differ:
+
+| Selected route not in the kernel, and | Reading |
+|---|---|
+| nothing else forwards the destination, or what does discards it | conflicts with §9.1.3 |
+| another source's route at the same prefix forwards it | not overriding it is local policy (§3.2); whether this is forwarding "appropriately" is interpretation |
+| only a covering or default route would forward it | arguable; not claimed either way |
+| `fib_install = false` | deliberate local policy, which §9.1.3 puts out of scope; not part of this gate |
+
+The open issue records the gap. It does not establish that the behaviour is
+acceptable for a deployment. The failure is visible
+(`pathvectord_bgp_fib_routes_uninstalled`, `..._blocked`, the log, and `/readyz`
+with `fib_required = true`), but none of these withdraws anything from a peer.
+
+Separately, [#318](https://github.com/dbrucknr/pathvector/issues/318): an IPv4 `NEXT_HOP` equal to another of the host's own
+addresses is installed with the host as its gateway, which
+RFC 4271 §5.1.3 prohibits.
+
+**Exit criteria:**
+
+- Decide the behaviour for each case in the table above.
+- Withhold or withdraw what the decision says must not be advertised, and
+  re-advertise on recovery; or record the deviation with its conditions.
+- A test observing at a peer for each decided case.
 
 ---
 
@@ -359,7 +398,7 @@ which capability negotiation failures are retried versus terminal.
 The following should remain visible without becoming universal release blockers:
 
 - IPv6 TCP MD5 support;
-- ECMP/multipath;
+- ECMP/multipath ([#247](https://github.com/dbrucknr/pathvector/issues/247));
 - dynamic neighbors and peer groups;
 - AS-path regular-expression policy;
 - BMP export/monitoring;

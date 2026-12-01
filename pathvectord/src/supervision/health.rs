@@ -76,13 +76,14 @@ pub(crate) enum Condition {
     KernelFibUnavailable,
     KernelFibTrackingUnavailable,
     KernelFibRoutesNotApplied,
+    KernelFibJournalUnwritable,
     MetricsExporterDown,
     PeerSessionTaskDead,
 }
 
 impl Condition {
     /// Every condition, so that each has a metric series from the start.
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::BgpListenerDown(ListenerFamily::Ipv4),
         Self::BgpListenerDown(ListenerFamily::Ipv6),
         Self::RpkiCacheDisconnected,
@@ -92,6 +93,7 @@ impl Condition {
         Self::KernelFibUnavailable,
         Self::KernelFibTrackingUnavailable,
         Self::KernelFibRoutesNotApplied,
+        Self::KernelFibJournalUnwritable,
         Self::MetricsExporterDown,
         Self::PeerSessionTaskDead,
     ];
@@ -108,6 +110,7 @@ impl Condition {
             Self::KernelFibUnavailable => "kernel_fib_unavailable",
             Self::KernelFibTrackingUnavailable => "kernel_fib_tracking_unavailable",
             Self::KernelFibRoutesNotApplied => "kernel_fib_routes_not_applied",
+            Self::KernelFibJournalUnwritable => "kernel_fib_journal_unwritable",
             Self::MetricsExporterDown => "metrics_exporter_down",
             Self::PeerSessionTaskDead => "peer_session_task_dead",
         }

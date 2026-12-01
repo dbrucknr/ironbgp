@@ -65,6 +65,8 @@ grpc_port = {port}
 bgp_port  = 0
 # Not the main table: startup removes BGP routes it finds in this one.
 fib_table = 4242
+# Resolve there too, so the next hops stay unresolved (see `held`).
+next_hop_table = 4242
 
 [daemon.management.tls]
 certificate   = "server.pem"
@@ -164,7 +166,7 @@ async fn originate(client: &mut PathvectorClient, prefix: &str) -> Result<(), Cl
 ///
 /// Asks for candidates, not `ListOriginatedRoutes`: that lists only routes with
 /// a best path, and on Linux the next hop does not resolve in the empty
-/// `fib_table`, so its answer is empty whatever has happened.
+/// `next_hop_table`, so its answer is empty whatever has happened.
 async fn held(client: &mut PathvectorClient) -> Vec<&'static str> {
     let mut held = Vec::new();
     for prefix in [ALLOWED, FORBIDDEN] {
