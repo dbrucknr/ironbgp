@@ -10,6 +10,9 @@
 //     pathvectord_bgp_loc_rib_prefixes{afi}                         — best-path routes in Loc-RIB
 //     pathvectord_bgp_originated_routes{afi}                        — self-originated routes present in Loc-RIB
 //     pathvectord_bgp_fib_routes_installed{afi}                     — routes currently installed in the kernel FIB
+//     pathvectord_bgp_fib_routes_uninstalled{afi}                   — selected routes the kernel does not hold
+//     pathvectord_bgp_fib_routes_blocked{afi}                       — of those, ones another source's route stands in the way of
+//     pathvectord_bgp_fib_journal_failing                           — 1 while the route journal cannot be written
 //
 //   Histograms (control-plane stall instrumentation — PRODUCTION_READINESS.md PR-1)
 //     pathvectord_state_lock_wait_seconds{kind}                     — time queued for the DaemonState write lock
@@ -265,17 +268,22 @@ pub fn update_originated_routes(originated_v4: usize, originated_v6: usize) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FibOp {
     Install,
+    /// An install over a route the writer already has in the kernel.
+    Replace,
     Blackhole,
     Withdraw,
+    /// A withdrawal that makes sure no route is left where the writer had
+    /// none installed.
+    Clear,
     WithdrawBlackhole,
 }
 
 impl FibOp {
     fn label(self) -> &'static str {
         match self {
-            FibOp::Install => "install",
+            FibOp::Install | FibOp::Replace => "install",
             FibOp::Blackhole => "blackhole",
-            FibOp::Withdraw => "withdraw",
+            FibOp::Withdraw | FibOp::Clear => "withdraw",
             FibOp::WithdrawBlackhole => "withdraw_blackhole",
         }
     }
@@ -285,6 +293,7 @@ impl FibOp {
         match self {
             FibOp::Install | FibOp::Blackhole => 1.0,
             FibOp::Withdraw | FibOp::WithdrawBlackhole => -1.0,
+            FibOp::Replace | FibOp::Clear => 0.0,
         }
     }
 }
@@ -301,6 +310,32 @@ impl FibOp {
 pub fn init_fib_routes_installed() {
     metrics::gauge!("pathvectord_bgp_fib_routes_installed", "afi" => "ipv4").set(0.0);
     metrics::gauge!("pathvectord_bgp_fib_routes_installed", "afi" => "ipv6").set(0.0);
+    set_fib_routes_uninstalled("ipv4", 0);
+    set_fib_routes_uninstalled("ipv6", 0);
+    set_fib_routes_blocked("ipv4", 0);
+    set_fib_routes_blocked("ipv6", 0);
+    set_fib_journal_failing(false);
+}
+
+/// Set `pathvectord_bgp_fib_journal_failing`: 1 while kernel routes are not
+/// being changed because the change cannot be recorded.
+pub fn set_fib_journal_failing(failing: bool) {
+    metrics::gauge!("pathvectord_bgp_fib_journal_failing").set(f64::from(u8::from(failing)));
+}
+
+/// Set `pathvectord_bgp_fib_routes_blocked{afi}`: routes not installed because
+/// another route holds their prefix at `fib_metric`.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_fib_routes_blocked(afi: &'static str, count: usize) {
+    metrics::gauge!("pathvectord_bgp_fib_routes_blocked", "afi" => afi).set(count as f64);
+}
+
+/// Set `pathvectord_bgp_fib_routes_uninstalled{afi}`: unicast routes the
+/// decision process selected that the kernel does not hold, because their
+/// `NEXT_HOP` did not resolve or the kernel refused them.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_fib_routes_uninstalled(afi: &'static str, count: usize) {
+    metrics::gauge!("pathvectord_bgp_fib_routes_uninstalled", "afi" => afi).set(count as f64);
 }
 
 /// Records the outcome of one kernel FIB write from `fib::process_batch`.
@@ -315,8 +350,10 @@ pub fn init_fib_routes_installed() {
 #[allow(clippy::cast_precision_loss)]
 pub fn on_fib_write(afi: &'static str, op: FibOp, success: bool) {
     if success {
-        metrics::gauge!("pathvectord_bgp_fib_routes_installed", "afi" => afi)
-            .increment(op.gauge_delta());
+        let delta = op.gauge_delta();
+        if delta != 0.0 {
+            metrics::gauge!("pathvectord_bgp_fib_routes_installed", "afi" => afi).increment(delta);
+        }
     } else {
         metrics::counter!(
             "pathvectord_bgp_fib_write_failures_total",

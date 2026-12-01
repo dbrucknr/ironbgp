@@ -305,11 +305,23 @@ fix.
 
 For #266 they check that `FibWriter`'s installs and withdrawals do not depend on whether a
 unicast or a null route is there, that a withdrawal leaves a static route alone, and that the
-startup cleanup removes a null route left by a previous run.
+startup cleanup removes a null route left by a previous run. For #299 they check that what
+`resolve_v4` / `resolve_v6` report can be installed as it stands: through an attached
+subnet, a gateway, an `onlink` gateway and an IPv6 gateway, and that the kernel refuses
+`NEXT_HOP` itself where it is not on a link. They also check that static and other speakers'
+routes survive every write, that the writer's own route changes in place, and that exactly the
+recorded routes are removed (#61). `fib::owned::tests` checks the same rules on every platform
+over a model of the three kernel operations, including a stop after every operation and a
+ledger that fails at random. The kernel tests also stop the writer between the record and the
+kernel. `pathvectord`'s `fib::journal` tests cover unwritable storage, failed writes, a removed
+or damaged file; `tests/startup_failure.rs` (Linux) that the daemon does not start, or dial,
+without a usable journal. For #300 the kernel tests check that the BGP routes listed at
+startup are those of the table installed into.
 
 `pathvectord/src/fib/kernel_tests.rs` runs the asynchronous writer itself (`FibManager` over
 `FibWriter`) and reads the table with `ip route`: every pair of operations from every starting
-state, written one at a time and coalesced, for both families. **CI does not run these**; they
+state, written one at a time and coalesced, for both families; and that a route is installed
+behind a gateway and follows it when it moves, goes and returns (#299). **CI does not run these**; they
 need `iproute2` and `--test-threads=1` in a disposable namespace:
 
 ```bash
@@ -335,6 +347,26 @@ docker run --rm --network none --cap-add NET_ADMIN \
   --sysctl net.ipv6.conf.all.disable_ipv6=0 -v "$PWD":/src -w /src rust:1.88 \
   cargo test -p pathvector-sys --test kernel_fib_netns -- --ignored
 ```
+
+### Next-hop resolution: `fib_table` and `next_hop_table`
+
+[`pathvectord/tests/fib_table_next_hop/`](pathvectord/tests/fib_table_next_hop/README.md)
+runs the real daemon between BIRD peers in separate network namespaces and records what
+is selected, advertised and installed for each setting of the two tables (issues #186
+and #300), and checks the installed gateway (#299) and that a kill and restart touches only
+the daemon's own routes, that a journal made unwritable freezes the kernel table and fails
+`/readyz` until it is repaired, and that an unusable one stops startup. It needs Docker and is
+not part of CI:
+
+```bash
+pathvectord/tests/fib_table_next_hop/run.sh
+```
+
+Its baseline records expected behaviour, including open gaps; read its README before
+updating a row.
+
+`pathvectord`'s kernel tests and this lab are the end-to-end evidence for the writer and
+are run by hand.
 
 ---
 
@@ -720,6 +752,16 @@ just e2e-down  # stop and clean up
 | `batch_withdraw_removes_specified_prefixes` | RFC 4271 §9.3 | Batch withdrawal removes exactly the specified set |
 | `originated_route_with_blackhole_community_propagates` | RFC 7999 | BLACKHOLE-tagged route forwarded to peers that accept it |
 | `originated_and_peer_routes_coexist` | RFC 4271 §9.2 | Local originated routes and peer-received routes coexist correctly |
+
+#### Next-hop eligibility and blocked routes (`next_hop_eligibility.rs`, `fib.rs`)
+
+Both run the daemon with `CAP_NET_ADMIN` and add routes inside its container.
+
+| Test | Rule | What it proves |
+|---|---|---|
+| `an_originated_route_that_would_resolve_itself_is_not_advertised` | RFC 4271 §9.1.2, §9.1.2.1 | Originating it succeeds and it stays listed, but it is not selected and the peer is not sent it, while routes with the same next hop are. IPv4 only: an IPv6 request's next hop is not used |
+| `an_originated_route_installed_beside_the_resolving_table_is_advertised` | RFC 4271 §3.2, §9.1.2 (applying them to two Linux tables is an interpretation) | With `fib_table` apart from `next_hop_table`, the same origination is selected, advertised and listed |
+| `a_blocked_route_fails_readyz_until_the_other_route_is_gone` | `pathvectord/README.md`, "Routes the daemon did not add"; RFC 4271 §3.2 | A learned route held off by another source's route makes `/readyz` 503 (`kernel_fib_routes_not_applied`) and leaves that route alone; once it is removed the BGP route installs and `/readyz` recovers in the same process |
 
 ### Protocol validation notes
 

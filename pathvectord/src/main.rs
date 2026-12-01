@@ -57,6 +57,13 @@ async fn main() {
         std::process::exit(1);
     });
 
+    // Refused before anything is touched: guessing a table would change which
+    // routes are advertised.
+    if let Err(e) = cfg.daemon.fib_tables() {
+        eprintln!("invalid config {path}: {e}");
+        std::process::exit(1);
+    }
+
     // Checked before anything with a side effect runs, so a configuration that
     // would expose the management API stops the daemon here.
     let config_dir = std::path::PathBuf::from(&path)
@@ -71,6 +78,20 @@ async fn main() {
     .unwrap_or_else(|e| {
         eprintln!("invalid [daemon.management] in {path}: {e}");
         std::process::exit(1);
+    });
+
+    if cfg.daemon.fib_required && !cfg.daemon.fib_install {
+        eprintln!(
+            "invalid config {path}: [daemon] fib_required = true needs routes installed, \
+             but fib_install = false"
+        );
+        std::process::exit(1);
+    }
+
+    cfg.daemon.fib_journal.get_or_insert_with(|| {
+        let mut journal = std::ffi::OsString::from(&path);
+        journal.push(".fib-journal");
+        journal.into()
     });
 
     // Dynamic peers and policy changes are saved beside the config file. A

@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use pathvector_client::DaemonClient;
 use pathvector_e2e::{
-    FibHarness, assert_no_kernel_route_family, scrape_metrics_text,
-    wait_for_kernel_blackhole_route, wait_for_kernel_blackhole_route_family,
+    FibHarness, PATHVECTORD_HEALTH_PORT, assert_no_kernel_route_family, docker_output,
+    scrape_metrics_text, wait_for_kernel_blackhole_route, wait_for_kernel_blackhole_route_family,
     wait_for_kernel_blackhole_route_withdrawn, wait_for_kernel_route,
     wait_for_kernel_route_absent_family, wait_for_kernel_route_withdrawn, wait_for_metric,
     wait_for_route, wait_for_route_withdrawn,
@@ -421,4 +421,158 @@ async fn import_reject_counter_increments_on_real_reject_but_not_blackhole() {
         Duration::from_secs(10),
     )
     .await;
+}
+
+// ── A route of another source, and readiness ──────────────────────────────────
+
+/// The whole answer to `GET /readyz`, asked inside the daemon's container.
+fn readyz(container: &str) -> String {
+    let ask = format!(
+        "printf 'GET /readyz HTTP/1.0\\r\\n\\r\\n' | nc -w 2 127.0.0.1 {PATHVECTORD_HEALTH_PORT}"
+    );
+    docker_output(container, &["sh", "-c", &ask])
+}
+
+/// Polls `/readyz` until it answers `status`, and returns that answer.
+async fn wait_for_readyz(container: &str, status: u16, timeout: Duration) -> String {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let answer = readyz(container);
+        if answer.starts_with(&format!("HTTP/1.1 {status} ")) {
+            return answer;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "/readyz did not answer {status}: {answer}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The one reason `answer` gives for not being ready.
+fn only_reason_not_ready(answer: &str) -> &str {
+    let reasons = answer
+        .split_once(r#""not_ready":["#)
+        .and_then(|(_, rest)| rest.split_once(r#"],"degraded""#))
+        .unwrap_or_else(|| panic!("no not_ready list: {answer}"))
+        .0;
+    assert_eq!(reasons.matches(r#""reason":"#).count(), 1, "{answer}");
+    reasons
+        .split(r#""reason":""#)
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("no reason: {answer}"))
+}
+
+/// What identifies the running daemon: its container's process and start, and
+/// the instance ID it gives its clients.
+async fn running_daemon(h: &mut FibHarness) -> (String, String) {
+    let out = std::process::Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            "{{.State.Pid}} {{.State.StartedAt}} {{.RestartCount}}",
+            &h.pathvectord_id,
+        ])
+        .output()
+        .expect("docker inspect");
+    assert!(out.status.success());
+    let instance = h
+        .client
+        .originated_routes()
+        .await
+        .expect("originated_routes")
+        .daemon_instance_id
+        .expect("a daemon instance ID");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        format!("{instance:?}"),
+    )
+}
+
+/// The documented policy (pathvectord/README.md): another source's route at
+/// the same prefix, table and metric is never overridden, so the BGP route is
+/// not installed; with `fib_required = true` one such prefix makes `/readyz`
+/// fail until the route installs. RFC 4271 §3.2 leaves overriding another
+/// source's route to local policy.
+#[tokio::test]
+async fn a_blocked_route_fails_readyz_until_the_other_route_is_gone() {
+    const PREFIX: &str = "198.51.100.0/24";
+    let mut h = FibHarness::new_with_daemon_settings("fib_required = true").await;
+    let daemon = h.pathvectord_id.clone();
+    let peer = h.gobgp_ip.to_string();
+    let show = [
+        "ip", "-4", "route", "show", "table", "main", "exact", PREFIX,
+    ];
+    wait_for_readyz(&daemon, 200, Duration::from_secs(30)).await;
+    let before = running_daemon(&mut h).await;
+
+    // Another source's route, in the table and at the metric the daemon
+    // writes (254 and 20), by the Docker network's own gateway.
+    let gateway = {
+        let [a, b, c, _] = h.gobgp_ip.octets();
+        format!("{a}.{b}.{c}.1")
+    };
+    let other = [
+        PREFIX, "via", &gateway, "table", "main", "proto", "static", "metric", "20",
+    ];
+    let _ = docker_output(&daemon, &[&["ip", "route", "add"][..], &other].concat());
+    let blocker = docker_output(&daemon, &show);
+    assert!(blocker.contains("proto static"), "{blocker}");
+
+    // Learned from the peer.
+    h.gobgp_announce(PREFIX, &peer);
+    let route = wait_for_route(&mut h.client, PREFIX, Duration::from_secs(15))
+        .await
+        .expect("the announced route is not in the Loc-RIB");
+    assert_eq!(route.peer_address, Some(h.gobgp_ip.into()));
+
+    // Not ready, and the other route is as it was at every look: first until
+    // the write has been refused, then for long enough to have been retried.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut not_ready_since = None;
+    loop {
+        assert_eq!(docker_output(&daemon, &show), blocker, "the other route");
+        let answer = readyz(&daemon);
+        if answer.starts_with("HTTP/1.1 503 ") {
+            assert_eq!(
+                only_reason_not_ready(&answer),
+                "kernel_fib_routes_not_applied"
+            );
+            let since = *not_ready_since.get_or_insert_with(tokio::time::Instant::now);
+            if since.elapsed() >= Duration::from_secs(4) {
+                break;
+            }
+        } else {
+            assert!(not_ready_since.is_none(), "ready while blocked: {answer}");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "/readyz did not answer 503: {answer}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // Deleted by every attribute it was added with, so nothing else matches.
+    let _ = docker_output(&daemon, &[&["ip", "route", "del"][..], &other].concat());
+
+    // Retries back off to 30 s apart.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let installed = loop {
+        let routes = docker_output(&daemon, &show);
+        if routes.contains("proto bgp") {
+            break routes;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the BGP route was not installed: {routes:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(installed.lines().count(), 1, "{installed}");
+    assert!(installed.contains(&format!("via {peer} ")), "{installed}");
+    assert!(installed.contains("metric 20"), "{installed}");
+
+    wait_for_readyz(&daemon, 200, Duration::from_secs(15)).await;
+    assert_eq!(running_daemon(&mut h).await, before, "the daemon restarted");
 }
