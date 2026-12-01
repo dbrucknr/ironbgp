@@ -373,7 +373,7 @@ fn loader(loaders: &[Option<PeerHandle>], i: usize) -> Res<&PeerHandle> {
         .ok_or_else(|| format!("loader{i} is not connected"))
 }
 
-/// The sentinel /32 for `loader`'s `phase`: 198.18.<loader>.<phase>.
+/// The sentinel /32 for `loader`'s `phase`: `198.18.<loader>.<phase>`.
 fn sentinel_prefix(loader: usize, phase: u8) -> Ipv4Addr {
     Ipv4Addr::new(198, 18, u8::try_from(loader).unwrap_or(u8::MAX), phase)
 }
