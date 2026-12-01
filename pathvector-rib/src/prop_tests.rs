@@ -760,7 +760,7 @@ proptest! {
         let nlri = route1.nlri;
         rib.insert(route1.clone());
         let old = rib.insert(route2.clone());
-        prop_assert_eq!(old, Some(route1));
+        prop_assert_eq!(old.as_deref().cloned(), Some(route1));
         prop_assert_eq!(rib.get(&nlri), Some(&route2));
     }
 

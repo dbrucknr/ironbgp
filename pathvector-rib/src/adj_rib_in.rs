@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use ahash::AHashMap;
 use ipnetx::interfaces::IpAddress;
 use pathvector_types::Nlri;
@@ -49,7 +51,9 @@ use crate::{
 #[derive(Clone)]
 pub struct AdjRibIn<A: IpAddress> {
     peer: PeerId,
-    routes: AHashMap<CanonicalNlri<A>, Route<A>>,
+    /// Shared with the Loc-RIB when import policy leaves a route as it was
+    /// (most routes), so one route is stored once; see [`insert`](Self::insert).
+    routes: AHashMap<CanonicalNlri<A>, Arc<Route<A>>>,
 }
 
 impl<A: IpAddress> AdjRibIn<A> {
@@ -88,27 +92,53 @@ impl<A: IpAddress> AdjRibIn<A> {
     /// let old = rib.insert(RouteBuilder::new(nlri, Origin::Igp, AsPath::new()).build());
     /// assert!(old.is_none());
     /// ```
-    pub fn insert(&mut self, mut route: Route<A>) -> Option<Route<A>> {
+    ///
+    /// Takes a [`Route`] or an `Arc<Route>`: a caller that also gives the same
+    /// route to the [`LocRib`](crate::LocRib) passes one `Arc` to both, and
+    /// the route is stored once. Nothing here mutates a stored route in place
+    /// while it is shared ([`mark_all_stale`](Self::mark_all_stale) copies it
+    /// first).
+    pub fn insert(&mut self, route: impl Into<Arc<Route<A>>>) -> Option<Arc<Route<A>>> {
+        let mut route = route.into();
         let key = CanonicalNlri::new(route.nlri);
-        route.nlri = key.nlri();
+        if route.nlri != key.nlri() {
+            Arc::make_mut(&mut route).nlri = key.nlri();
+        }
         self.routes.insert(key, route)
     }
 
     /// Removes the route for a prefix and returns it, if present.
     ///
     /// Called when the peer sends a WITHDRAW for this prefix.
-    pub fn withdraw(&mut self, nlri: &Nlri<A>) -> Option<Route<A>> {
+    pub fn withdraw(&mut self, nlri: &Nlri<A>) -> Option<Arc<Route<A>>> {
         self.routes.remove(&CanonicalNlri::new(*nlri))
     }
 
     /// Returns the route for a prefix, if present.
     #[must_use]
     pub fn get(&self, nlri: &Nlri<A>) -> Option<&Route<A>> {
+        self.routes
+            .get(&CanonicalNlri::new(*nlri))
+            .map(AsRef::as_ref)
+    }
+
+    /// The stored route for a prefix as the shared handle, for a caller that
+    /// passes it on to the [`LocRib`](crate::LocRib) unchanged.
+    #[must_use]
+    pub fn get_shared(&self, nlri: &Nlri<A>) -> Option<&Arc<Route<A>>> {
         self.routes.get(&CanonicalNlri::new(*nlri))
     }
 
     /// Iterates over all `(prefix, route)` pairs in this table.
     pub fn routes(&self) -> impl Iterator<Item = (&Nlri<A>, &Route<A>)> {
+        self.routes
+            .iter()
+            .map(|(key, route)| (key.as_nlri(), route.as_ref()))
+    }
+
+    /// [`routes`](Self::routes) as the shared handles, for a caller that
+    /// passes routes on to the [`LocRib`](crate::LocRib) unchanged.
+    pub fn shared_routes(&self) -> impl Iterator<Item = (&Nlri<A>, &Arc<Route<A>>)> {
         self.routes
             .iter()
             .map(|(key, route)| (key.as_nlri(), route))
@@ -149,7 +179,9 @@ impl<A: IpAddress> AdjRibIn<A> {
     /// by the caller.
     pub fn mark_all_stale(&mut self) -> usize {
         for r in self.routes.values_mut() {
-            r.staleness = Staleness::GrStale;
+            // Copy-on-write: the Loc-RIB may share this route, and its own
+            // candidate is replaced by re-classification, not by this mark.
+            Arc::make_mut(r).staleness = Staleness::GrStale;
         }
         self.routes.len()
     }
@@ -317,6 +349,30 @@ mod tests {
         assert_eq!(
             rib.get(&nlri("10.0.0.0/8")).map(|r| r.staleness),
             Some(Staleness::Fresh)
+        );
+    }
+
+    /// RFC 4724 §4.2 marks the Adj-RIB-In's routes stale. A route the
+    /// Loc-RIB shares must not change with it: the Loc-RIB candidate is
+    /// replaced by re-classification, and until then keeps what it was.
+    #[test]
+    fn mark_all_stale_does_not_change_a_shared_route() {
+        use crate::{LocRib, oracle::AlwaysReachable};
+
+        let mut adj = AdjRibIn::new(PeerId::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        let mut loc = LocRib::new();
+        let shared = Arc::new(route("10.0.0.0/8"));
+        adj.insert(Arc::clone(&shared));
+        let _ = loc.insert(adj.peer(), shared, &AlwaysReachable);
+        let n = nlri("10.0.0.0/8");
+        assert!(std::ptr::eq(adj.get(&n).unwrap(), loc.best(&n).unwrap()));
+
+        assert_eq!(adj.mark_all_stale(), 1);
+        assert_eq!(adj.get(&n).unwrap().staleness, Staleness::GrStale);
+        assert_eq!(
+            loc.best(&n).unwrap().staleness,
+            Staleness::Fresh,
+            "Loc-RIB unchanged"
         );
     }
 }

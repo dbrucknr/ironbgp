@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use ahash::AHashMap;
 use ipnetx::interfaces::IpAddress;
 use pathvector_types::Nlri;
@@ -146,7 +148,10 @@ impl<A: IpAddress> RibView<A> for LocRib<A> {
 ///
 /// Uses `AHashMap` (non-cryptographic hasher) — ~15–20% faster than std's
 /// `SipHash` for internal keys that are not attacker-controlled.
-type CandidateMap<A> = AHashMap<CanonicalNlri<A>, Vec<(PeerId, Route<A>)>>;
+///
+/// Each route is an `Arc`, shared with the peer's Adj-RIB-In when import
+/// policy left it unchanged (see [`LocRib::insert`]).
+type CandidateMap<A> = AHashMap<CanonicalNlri<A>, Vec<(PeerId, Arc<Route<A>>)>>;
 
 /// The local routing table — best-path selected, post-import-policy.
 ///
@@ -228,6 +233,12 @@ impl<A: IpAddress> LocRib<A> {
     /// The route is stored with its NLRI in canonical form (see [prefix
     /// identity](LocRib#prefix-identity)).
     ///
+    /// Takes a [`Route`] or an `Arc<Route>`. Passing the `Arc` the peer's
+    /// [`AdjRibIn`](crate::AdjRibIn) holds, when import policy changed
+    /// nothing, stores the route once for both tables. Stored routes are
+    /// never mutated in place, so sharing cannot leak a change from one table
+    /// into the other.
+    ///
     /// If this peer previously had a route for this prefix, it is replaced —
     /// RFC 4271 §9: the new route "SHALL replace the older route [...] thus
     /// implicitly withdrawing the older route from service." Best-path
@@ -252,11 +263,14 @@ impl<A: IpAddress> LocRib<A> {
     pub fn insert(
         &mut self,
         peer: PeerId,
-        mut route: Route<A>,
+        route: impl Into<Arc<Route<A>>>,
         oracle: &dyn NextHopOracle,
     ) -> BestPathChange<A> {
+        let mut route = route.into();
         let key = CanonicalNlri::new(route.nlri);
-        route.nlri = key.nlri();
+        if route.nlri != key.nlri() {
+            Arc::make_mut(&mut route).nlri = key.nlri();
+        }
         let previous = self.best.get(key);
 
         let routes = self.candidates.entry(key).or_default();
@@ -418,7 +432,7 @@ impl<A: IpAddress> LocRib<A> {
             .candidates
             .get(&key)?
             .iter()
-            .map(|(p, r)| (*p, r))
+            .map(|(p, r)| (*p, r.as_ref()))
             .collect();
         if routes.is_empty() {
             None
@@ -467,7 +481,7 @@ impl<A: IpAddress> LocRib<A> {
             .get(&key)?
             .iter()
             .find(|(p, _)| *p == peer)
-            .map(|(_, r)| r)
+            .map(|(_, r)| r.as_ref())
     }
 
     /// Maps a [`BestTransition`] for `key` to the public [`BestPathChange`].
@@ -503,7 +517,7 @@ impl<A: IpAddress> LocRib<A> {
                 .get(&key)
                 .into_iter()
                 .flatten()
-                .map(|(p, r)| (p, r)),
+                .map(|(p, r)| (p, r.as_ref())),
             oracle,
         )
         .map(|(peer, _)| peer);

@@ -2774,9 +2774,12 @@ Re-audited 2026-12-01 with dhat (`--features dhat-heap`) on a RIPE RIS
 full table (1.13M IPv4 prefixes, one peer): the heap peak was 1.23 GB, half in
 three hash tables and most of the rest in per-route `RareAttrs` copies. After
 the Loc-RIB table merge and shared `RareAttrs` (CHANGELOG, 2026-12-01) it is
-600 MB, and eight full-table peers fit in 3.25 GB (was 14.5 GB). The largest
-remaining items: the Adj-RIB-In table (each `Route` inline, 96-byte slots) and
-the Loc-RIB's per-prefix candidate list holding a second copy of each route.
+600 MB, and eight full-table peers fit in 3.25 GB (was 14.5 GB). Sharing one
+`Arc<Route>` between the Adj-RIB-In and the Loc-RIB then took one peer to
+475 MB RSS and eight to 2.2 GB. What remains is mostly one allocation per route
+(`Route` behind its `Arc`) and per prefix (the Loc-RIB's candidate list), and
+hash tables that never shrink: after a full-table peer leaves, its tables keep
+their capacity (627 MB at the time of the first profile).
 
 #### Profiling results (2026-12-01)
 
