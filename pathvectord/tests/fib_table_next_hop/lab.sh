@@ -756,28 +756,22 @@ check_invariants() {
         grep -q "^$scenario"$'\t' "$RESULTS" || fail "scenario $scenario produced no rows"
     done
     while IFS=$'\t' read -r scenario source family class sel e i installed; do
-        local row="$scenario $source $family $class" dropped=""
-        # IPv6 OriginateRoute drops the next hop, so nothing is validated.
-        [[ $source == orig && $family == v6 ]] && dropped=yes
+        local row="$scenario $source $family $class"
         # RFC 4271 §9.1.2: "If the NEXT_HOP attribute of a BGP route depicts an
         # address that is not resolvable [...] the BGP route MUST be excluded
         # from the Phase 2 decision function."
         # A default route does match, so there `none` is resolvable.
         if [[ $scenario != defaultroute && $class == none ]] &&
             [[ $sel == yes || $e == yes || $i == yes ]]; then
-            if [[ -n $dropped ]]; then
-                echo "KNOWN DEFECT: $row is advertised (OriginateRoute drops an IPv6 next hop)"
-            else
-                fail "$row has an unresolvable next hop but is selected or advertised"
-            fi
+            fail "$row has an unresolvable next hop but is selected or advertised"
         fi
         # A blackholed next hop is never resolvable where its table is used.
-        if [[ -z $dropped && $scenario =~ ^(default|split|all|defaultroute)$ && $class == bh ]] &&
+        if [[ $scenario =~ ^(default|split|all|defaultroute)$ && $class == bh ]] &&
             [[ $sel == yes || $e == yes || $i == yes ]]; then
             fail "$row has a blackholed next hop but is selected or advertised"
         fi
         # Only a BGP route covers `bgp` where there is no default route.
-        if [[ -z $dropped && $scenario != defaultroute && $scenario != covering && $class == bgp ]] &&
+        if [[ $scenario != defaultroute && $scenario != covering && $class == bgp ]] &&
             [[ $sel == yes || $e == yes || $i == yes ]]; then
             fail "$row is covered by a BGP route alone but is selected or advertised"
         fi
@@ -812,7 +806,7 @@ check_invariants() {
 # resolution is left to an empty table. `split` is the same install table with
 # next_hop_table = 254.
 report_gap() {
-    awk -F'\t' '$1 == "empty" && !($2 == "orig" && $3 == "v6") &&
+    awk -F'\t' '$1 == "empty" &&
             $4 ~ /^(conn|static|ospf|mainonly)$/ {
             total++; if ($5 == "no") held++ }
         END { printf "next_hop_table naming an empty table: %d of %d routes with a next hop reachable via main are not selected\n",

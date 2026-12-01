@@ -54,5 +54,10 @@ is_replaced` offer ports that are held, one collision of each kind and then thre
 row, and check the daemon that comes back is on others. `TESTING.md` says how to pick a
 port in a test that starts the daemon.
 
-Not changed here: `startup_failure.rs`, `certificate_rotation.rs`, `gr_restart_gobgp.rs` and
-`pathvector-e2e` still choose a port and release it.
+- `RoutePeer` takes the BGP port the daemon was started on: `RoutePeer::listen_for` sets
+  `choose_bgp_port`, and `accept` and `take_over` are given the `Daemon` and dial its
+  `bgp_port`.
+
+Not changed here: `startup_failure.rs`, `certificate_rotation.rs`, `gr_restart_gobgp.rs`
+(`GoBGP`'s config needs the port before the daemon starts) and `pathvector-e2e` still
+choose a port and release it.

@@ -10,6 +10,7 @@ mod common;
 
 use std::{
     collections::BTreeSet,
+    net::IpAddr,
     time::{Duration, Instant},
 };
 
@@ -112,10 +113,10 @@ async fn dynamic_peer_changes_survive_a_restart() {
 /// anything can be replayed.
 #[tokio::test]
 async fn originated_routes_are_lost_and_the_instance_id_changes() {
-    let peer = FakePeer::bind().await;
-    let site = Site::new(peer.table("export_default = \"accept\""));
+    let peer = RoutePeer::bind().await;
+    let site = peer.site("export_default = \"accept\"");
     let mut daemon = site.start().await;
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     assert!(session.initial_update().await.is_empty());
 
     let (first_instance, none) = daemon.originated().await;
@@ -163,7 +164,7 @@ async fn originated_routes_are_lost_and_the_instance_id_changes() {
     daemon.kill();
 
     let mut daemon = site.start().await;
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     assert_eq!(session.forwarding_state_bits(), [false, false]);
     assert_eq!(session.initial_update().await, Announced::new());
     assert!(session.announced_while_quiet().await.is_empty());
@@ -183,12 +184,12 @@ async fn originated_routes_are_lost_and_the_instance_id_changes() {
     assert_eq!(daemon.originated().await.0, second_instance);
 }
 
-/// Waits until the daemon has accepted a route from the loopback peer, or
+/// Waits until the daemon has accepted a route from the peer at `peer`, or
 /// asserts that it only received it.
-async fn expect_import(daemon: &mut Daemon, accepted: bool) {
+async fn expect_import(daemon: &mut Daemon, peer: IpAddr, accepted: bool) {
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        let state = daemon.client.get_peer(LOOPBACK).await.unwrap();
+        let state = daemon.client.get_peer(peer).await.unwrap();
         // `received` is counted before policy, `accepted` after.
         if state.prefixes_received == 1 && state.prefixes_accepted == u32::from(accepted) {
             return;
@@ -208,28 +209,28 @@ async fn expect_import(daemon: &mut Daemon, accepted: bool) {
 /// crash, in both directions. `SoftReset` has nothing to keep.
 #[tokio::test]
 async fn an_acknowledged_restriction_survives_a_restart() {
-    let peer = FakePeer::bind().await;
-    let site = Site::new(peer.table("import_default = \"accept\"\nexport_default = \"accept\""));
+    let peer = RoutePeer::bind().await;
+    let site = peer.site("import_default = \"accept\"\nexport_default = \"accept\"");
 
     let mut daemon = site.start().await;
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     session.initial_update().await;
     daemon
         .client
-        .set_import_default("127.0.0.1", false)
+        .set_import_default("127.0.0.2", false)
         .await
         .unwrap();
     daemon
         .client
-        .set_export_default("127.0.0.1", false)
+        .set_export_default("127.0.0.2", false)
         .await
         .unwrap();
-    daemon.client.soft_reset(LOOPBACK, "ipv4").await.unwrap();
+    daemon.client.soft_reset(ROUTE_PEER, "ipv4").await.unwrap();
     // Saved by the time the calls returned: no waiting before the kill.
     daemon.kill();
 
     let mut daemon = site.start().await;
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     assert!(session.initial_update().await.is_empty());
     session.announce("192.0.2.128/25").await;
     daemon
@@ -238,19 +239,19 @@ async fn an_acknowledged_restriction_survives_a_restart() {
         .await
         .unwrap();
     assert!(session.announced_while_quiet().await.is_empty());
-    expect_import(&mut daemon, false).await;
+    expect_import(&mut daemon, ROUTE_PEER, false).await;
 
     // Clearing the export restriction returns to the config file, durably.
     daemon
         .client
-        .clear_stored_policy(LOOPBACK, PolicyDirection::Export)
+        .clear_stored_policy(ROUTE_PEER, PolicyDirection::Export)
         .await
         .unwrap();
     session.expect_announced(&["198.51.100.0/24"]).await;
     daemon.kill();
 
     let mut daemon = site.start().await;
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     session.initial_update().await;
     daemon
         .client
@@ -273,15 +274,15 @@ async fn an_acknowledged_restriction_survives_a_restart() {
 /// start are as before.
 #[tokio::test]
 async fn a_restriction_that_cannot_be_saved_fails_the_call() {
-    let peer = FakePeer::bind().await;
-    let site = Site::new(peer.table("export_default = \"accept\""));
+    let peer = RoutePeer::bind().await;
+    let site = peer.site("export_default = \"accept\"");
     let mut daemon = site.start().await;
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     session.initial_update().await;
     // A directory where the sidecar's temporary file goes.
     std::fs::create_dir(site.sidecar().with_extension("tmp")).unwrap();
 
-    let refused = daemon.client.set_export_default("127.0.0.1", false).await;
+    let refused = daemon.client.set_export_default("127.0.0.2", false).await;
 
     let error = refused.unwrap_err().to_string();
     assert!(error.contains("not saved"), "{error}");
@@ -305,20 +306,20 @@ async fn a_restriction_that_cannot_be_saved_fails_the_call() {
 /// not outlast a new restriction in the file, and the daemon says so.
 #[tokio::test]
 async fn a_config_file_restriction_added_later_wins_over_a_stored_permission() {
-    let peer = FakePeer::bind().await;
-    let mut site = Site::new(peer.table("export_default = \"accept\""));
+    let peer = RoutePeer::bind().await;
+    let mut site = peer.site("export_default = \"accept\"");
     let mut daemon = site.start().await;
-    peer.accept().await.initial_update().await;
+    peer.accept(&daemon).await.initial_update().await;
     daemon
         .client
-        .set_export_default("127.0.0.1", true)
+        .set_export_default("127.0.0.2", true)
         .await
         .unwrap();
     daemon.kill();
 
     site.peers = peer.table("export_default = \"reject\"");
     let mut daemon = site.start().await;
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     session.initial_update().await;
     daemon
         .client

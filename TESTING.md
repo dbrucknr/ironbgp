@@ -397,6 +397,28 @@ updating a row.
 `pathvectord`'s kernel tests and this lab are the end-to-end evidence for the writer and
 are run by hand.
 
+### Tests with the real daemon: a second loopback address
+
+The tests in `pathvectord/tests/` that exchange originated routes put the peer at
+`127.0.0.2`, because a peer is never sent its own address as next hop (RFC 4271
+§5.1.3) and a peer at `127.0.0.1` would share the daemon's. Linux has the
+address already. On macOS add it first, and again after each restart of the
+machine; without it those tests fail with this command in the message:
+
+```bash
+sudo ifconfig lo0 alias 127.0.0.2 up
+```
+
+The peer there dials the daemon (`RoutePeer` in `tests/common/mod.rs`): macOS
+gives a dialled loopback address to both ends of the connection, so only a
+connection the peer dials has two addresses.
+
+The GoBGP tests are ignored by default and need `gobgpd` and `gobgp`:
+
+```bash
+cargo test -p pathvectord --test gr_restart_gobgp -- --ignored
+```
+
 ---
 
 ## Fuzz testing

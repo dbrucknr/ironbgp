@@ -1,6 +1,10 @@
 //! What an independent Graceful Restart peer (`GoBGP`) does with originated
 //! routes across a pathvectord restart.
 //!
+//! `GoBGP` is at [`ROUTE_PEER`] and does the dialling, so that the two ends of
+//! the session have different addresses: see `RoutePeer` in `common`. On macOS
+//! add the address first: `sudo ifconfig lo0 alias 127.0.0.2 up`.
+//!
 //! These record present behaviour, in which **no forwarding state is preserved
 //! by design**. The `held_*` tests cover `[daemon] replay_timeout`.
 //! They are ignored by default because they need `gobgpd` and `gobgp`; run
@@ -41,18 +45,11 @@ fn binary(variable: &str, name: &str) -> PathBuf {
     std::env::var_os(variable).map_or_else(|| PathBuf::from(name), PathBuf::from)
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-/// A passive `GoBGP` with Graceful Restart, on loopback.
+/// A `GoBGP` with Graceful Restart at [`ROUTE_PEER`], which dials pathvectord.
 struct GoBgp {
     child: Child,
-    bgp_port: u16,
+    /// The pathvectord `bgp_port` it dials.
+    daemon_port: u16,
     api_port: u16,
     dir: tempfile::TempDir,
 }
@@ -67,27 +64,22 @@ impl GoBgp {
     }
 
     fn start() -> Self {
-        Self::start_with(None)
-    }
-
-    /// A `GoBGP` that dials pathvectord on `port` as well as taking its calls.
-    fn dialling(port: u16) -> Self {
-        Self::start_with(Some(port))
-    }
-
-    fn start_with(dial: Option<u16>) -> Self {
-        let transport = dial.map_or_else(
-            || "passive-mode = true\n".to_owned(),
-            |port| {
-                format!(
-                    "passive-mode = false\nremote-port = {port}\n\
-                     [neighbors.timers.config]\nconnect-retry = 1\n\
-                     idle-hold-time-after-reset = 1\n"
-                )
-            },
+        // Without the address `GoBGP` would only fail to connect, and the test
+        // time out.
+        std::net::TcpListener::bind((ROUTE_PEER, 0)).unwrap_or_else(|e| {
+            panic!(
+                "cannot use {ROUTE_PEER}: {e}\n\
+                 On macOS add it first: sudo ifconfig lo0 alias {ROUTE_PEER} up"
+            )
+        });
+        let daemon_port = free_port();
+        let transport = format!(
+            "local-address = \"{ROUTE_PEER}\"\nremote-port = {daemon_port}\n\
+             [neighbors.timers.config]\nconnect-retry = 1\n\
+             idle-hold-time-after-reset = 1\n"
         );
         let dir = tempfile::tempdir().unwrap();
-        let (bgp_port, api_port) = (free_port(), free_port());
+        let api_port = free_port();
         let family = |name: &str| {
             format!(
                 "[[neighbors.afi-safis]]\n\
@@ -100,8 +92,7 @@ impl GoBgp {
         std::fs::write(
             &config,
             format!(
-                "[global.config]\nas = {PEER_AS}\nrouter-id = \"10.0.0.2\"\nport = {bgp_port}\n\
-                 local-address-list = [\"127.0.0.1\"]\n\
+                "[global.config]\nas = {PEER_AS}\nrouter-id = \"10.0.0.2\"\nport = -1\n\
                  [[neighbors]]\n\
                  [neighbors.config]\nneighbor-address = \"127.0.0.1\"\npeer-as = 65001\n\
                  [neighbors.transport.config]\n{transport}\
@@ -121,7 +112,7 @@ impl GoBgp {
             .expect("these tests need gobgpd (PATH or GOBGPD)");
         Self {
             child,
-            bgp_port,
+            daemon_port,
             api_port,
             dir,
         }
@@ -163,12 +154,16 @@ impl GoBgp {
             .any(|l| l.contains("BGP state") && l.contains("ESTABLISHED"))
     }
 
-    fn pathvector_peer(&self) -> String {
-        format!(
-            "[[peers]]\naddress = \"127.0.0.1\"\nport = {}\nremote_as = {PEER_AS}\n\
+    /// A pathvectord site with this `GoBGP` as its peer.
+    fn site(&self) -> Site {
+        // `GoBGP` does not listen: the daemon's own dials are refused.
+        let mut site = Site::new(format!(
+            "[[peers]]\naddress = \"{ROUTE_PEER}\"\nport = {}\nremote_as = {PEER_AS}\n\
              export_default = \"accept\"\nconnect_retry_time = 1\n",
-            self.bgp_port
-        )
+            free_port()
+        ));
+        site.bgp_port = self.daemon_port;
+        site
     }
 }
 
@@ -221,7 +216,7 @@ async fn retained_after_a_crash(gobgp: &GoBgp, site: &Site) {
 #[ignore = "needs gobgpd and gobgp"]
 async fn the_peer_holds_only_what_has_been_replayed() {
     let gobgp = GoBgp::start();
-    let site = Site::new(gobgp.pathvector_peer());
+    let site = gobgp.site();
     retained_after_a_crash(&gobgp, &site).await;
 
     let mut daemon = site.start().await;
@@ -248,7 +243,7 @@ async fn the_peer_holds_only_what_has_been_replayed() {
 #[ignore = "needs gobgpd and gobgp"]
 async fn gobgp_keeps_retained_routes_until_end_of_rib() {
     let gobgp = GoBgp::start();
-    let mut site = Site::new(gobgp.pathvector_peer());
+    let mut site = gobgp.site();
     retained_after_a_crash(&gobgp, &site).await;
     site.daemon_lines = "selection_deferral_time = 10\n".to_owned();
     site.peers
@@ -277,7 +272,7 @@ async fn gobgp_keeps_retained_routes_until_end_of_rib() {
 #[ignore = "needs gobgpd and gobgp"]
 async fn retained_routes_expire_with_the_restart_time() {
     let gobgp = GoBgp::start();
-    let mut site = Site::new(gobgp.pathvector_peer());
+    let mut site = gobgp.site();
     site.graceful_restart_time = 5;
     retained_after_a_crash(&gobgp, &site).await;
 
@@ -334,21 +329,19 @@ async fn held_until_the_replay_is_complete(gobgp: &GoBgp, site: &mut Site) -> Da
 #[ignore = "needs gobgpd and gobgp"]
 async fn held_sessions_leave_retained_routes_until_the_replay() {
     let gobgp = GoBgp::start();
-    let mut site = Site::new(gobgp.pathvector_peer());
+    let mut site = gobgp.site();
     retained_after_a_crash(&gobgp, &site).await;
     held_until_the_replay_is_complete(&gobgp, &mut site).await;
 }
 
-/// The same when the peer keeps dialling in: each connection is accepted by
+/// And the peer did keep dialling while held: each connection is accepted by
 /// the daemon's host and closed without an OPEN, and the peer goes on
 /// retaining.
 #[tokio::test]
 #[ignore = "needs gobgpd and gobgp"]
 async fn held_sessions_refuse_a_dialling_peer_which_keeps_its_routes() {
-    let bgp_port = free_port();
-    let gobgp = GoBgp::dialling(bgp_port);
-    let mut site = Site::new(gobgp.pathvector_peer());
-    site.bgp_port = bgp_port;
+    let gobgp = GoBgp::start();
+    let mut site = gobgp.site();
     // The refusals are logged at debug level.
     site.log_filter = "info,pathvector_session=debug";
     retained_after_a_crash(&gobgp, &site).await;
@@ -366,7 +359,7 @@ async fn held_sessions_refuse_a_dialling_peer_which_keeps_its_routes() {
 #[ignore = "needs gobgpd and gobgp"]
 async fn held_sessions_open_at_the_timeout_without_a_controller() {
     let gobgp = GoBgp::start();
-    let mut site = Site::new(gobgp.pathvector_peer());
+    let mut site = gobgp.site();
     retained_after_a_crash(&gobgp, &site).await;
 
     let mut daemon = restarted_holding(&mut site, 5).await;
@@ -384,7 +377,7 @@ async fn held_sessions_open_at_the_timeout_without_a_controller() {
 #[ignore = "needs gobgpd and gobgp"]
 async fn held_sessions_do_not_extend_the_restart_time() {
     let gobgp = GoBgp::start();
-    let mut site = Site::new(gobgp.pathvector_peer());
+    let mut site = gobgp.site();
     site.graceful_restart_time = 5;
     retained_after_a_crash(&gobgp, &site).await;
 

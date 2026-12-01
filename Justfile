@@ -18,8 +18,9 @@ default:
 
 # ── Local interop (GoBGP + pathvectord, no Docker) ────────────────────────────
 
-# Start GoBGP for local interop testing (non-privileged ports, no sudo).
-# Reads gobgp.toml from the workspace root.
+# Start GoBGP for local interop testing (non-privileged ports).
+# Reads gobgp.toml from the workspace root. GoBGP uses 127.0.0.2, which macOS
+# needs added first: sudo ifconfig lo0 alias 127.0.0.2 up
 gobgp-up:
     gobgpd -f gobgp.toml
 

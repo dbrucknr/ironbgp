@@ -202,7 +202,9 @@ pub struct Route {
 pub struct OriginateRouteParams {
     /// Prefix in CIDR notation, e.g. `"1.2.3.4/32"`.
     pub prefix: String,
-    /// Forwarding next-hop in dotted-decimal notation.
+    /// Forwarding next-hop, an address of the prefix's family. For an IPv6
+    /// prefix, `""` or `"::"` means the daemon itself: peers are sent its
+    /// `local_ipv6`, and none is sent the route while that is unset.
     pub next_hop: String,
     /// ORIGIN attribute.
     pub origin: Origin,
@@ -257,8 +259,8 @@ pub enum ReplayOutcome {
 pub struct OriginatedRoutes {
     /// The process that answered. `None` from a daemon too old to say.
     pub daemon_instance_id: Option<DaemonInstanceId>,
-    /// Every originated route of both families, as originated. IPv6 routes
-    /// have no next hop: the daemon does not use the one in a request.
+    /// Every originated route of both families, as originated. An IPv6 route
+    /// requested with next hop `""` or `"::"` (this speaker) has none.
     pub routes: Vec<Route>,
 }
 

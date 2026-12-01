@@ -241,6 +241,8 @@ is immediately advertised to all peers whose export policy accepts it.
 ```bash
 pathvector route originate 203.0.113.0/24 --next-hop 10.0.0.2
 pathvector route originate 198.51.100.0/24 --next-hop 10.0.0.2 --med 100
+# IPv6, with the daemon itself (its `local_ipv6`) as the next hop:
+pathvector route originate 2001:db8:1::/48 --next-hop ::
 ```
 
 ---

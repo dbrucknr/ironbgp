@@ -49,6 +49,7 @@ use crate::{
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 
+use crate::originated_next_hop::RequestedNextHopV6;
 use crate::proto;
 
 use proto::{
@@ -1107,6 +1108,15 @@ struct OriginationServiceImpl {
     state: Arc<tokio::sync::RwLock<DaemonState>>,
 }
 
+/// The `OriginationService` handlers over `state`, for daemon tests that follow
+/// an RPC through to what peers are sent.
+#[cfg(test)]
+pub(crate) fn origination_service(
+    state: Arc<tokio::sync::RwLock<DaemonState>>,
+) -> impl OriginationService {
+    OriginationServiceImpl { state }
+}
+
 /// Parse an `OriginateRouteRequest` into a `Route<Ipv4Addr>`.
 fn parse_originate_request(
     req: OriginateRouteRequest,
@@ -1193,6 +1203,13 @@ fn parse_originate_request_v6(
         Status::invalid_argument(format!("'{}' is not valid CIDR notation", req.prefix))
     })?;
 
+    let next_hop = RequestedNextHopV6::parse(&req.next_hop).map_err(|why| {
+        Status::invalid_argument(format!(
+            "'{}' is not a valid IPv6 next-hop: {why}",
+            req.next_hop
+        ))
+    })?;
+
     let origin = match proto::Origin::try_from(req.origin) {
         Ok(proto::Origin::Igp) => Origin::Igp,
         Ok(proto::Origin::Egp) => Origin::Egp,
@@ -1222,6 +1239,9 @@ fn parse_originate_request_v6(
 
     let mut builder =
         RouteBuilder::new(nlri, origin, pathvector_types::AsPath::new()).peer_type(PeerType::Local);
+    if let RequestedNextHopV6::Address(address) = next_hop {
+        builder = builder.next_hop(pathvector_types::NextHop::V6(address.address()));
+    }
     for c in communities {
         builder = builder.community(c);
     }
@@ -3727,6 +3747,7 @@ mod tests {
         use super::parse_originate_request_v6;
         let route = parse_originate_request_v6(minimal_originate_req_v6()).unwrap();
         assert_eq!(route.nlri.to_string(), "2001:db8::/32");
+        assert_eq!(route.next_hop, None, "'::' means this speaker");
     }
 
     #[test]

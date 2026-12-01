@@ -195,6 +195,45 @@ fn permitted_on_wire<A: IpAddress>(route: &Route<A>, peer: PeerId) -> bool {
     }
 }
 
+/// Keeps a peer's own address out of the `NEXT_HOP` of a route this speaker
+/// originated and is sending it ([`egress::originated_next_hop`]), using `own`
+/// in its place. Any other route is left unchanged.
+///
+/// Returns `false` if the route must not be advertised: there is no address to
+/// use instead.
+fn keep_peer_out_of_next_hop<A: IpAddress>(
+    route: &mut Route<A>,
+    own: Option<NextHop>,
+    peer: PeerId,
+) -> bool {
+    if route.peer_type != PeerType::Local {
+        return true;
+    }
+    let Some(chosen) = route.next_hop else {
+        return true;
+    };
+    let Some(next_hop) = egress::originated_next_hop(chosen, own, peer.ip()) else {
+        tracing::warn!(
+            peer = %peer,
+            prefix = %route.nlri,
+            "not advertising route: its NEXT_HOP is the peer's own address (RFC 4271 \
+             section 5.1.3) and there is no local address, other than the peer's, to use \
+             instead"
+        );
+        return false;
+    };
+    if next_hop != chosen {
+        tracing::debug!(
+            peer = %peer,
+            prefix = %route.nlri,
+            "sending our own address as NEXT_HOP: the originated one is the peer's \
+             (RFC 4271 section 5.1.3)"
+        );
+        route.next_hop = Some(next_hop);
+    }
+    true
+}
+
 /// Adds `ORIGINATOR_ID` and `CLUSTER_LIST` to a route about to be reflected.
 ///
 /// A route is reflected when a route reflector advertises an iBGP-learned route
@@ -339,6 +378,11 @@ pub(crate) fn propagate_prefix(
                 Decision::Accept
                     if !is_export_suppressed(&route.rare_or_default().communities, peer_type)
                         && permitted_on_wire(&route, adj_rib_out.peer())
+                        && keep_peer_out_of_next_hop(
+                            &mut route,
+                            Some(NextHop::V4(local_next_hop)),
+                            adj_rib_out.peer(),
+                        )
                         && add_reflection_attributes(&mut route, adj_rib_out) =>
                 {
                     match adj_rib_out.insert(route.clone()) {
@@ -683,6 +727,11 @@ impl OutboundDecision for PrefixDecisionV6 {
 /// generated; if `None`, eBGP routes are silently suppressed (no next-hop to
 /// rewrite) but any previously advertised route is withdrawn.
 ///
+/// A route originated with this speaker as its next hop needs `local_ipv6` for
+/// every peer type: with none there is no next hop to send, so it is not
+/// advertised (RFC 4760 §3 gives the `MP_REACH_NLRI` next hop the rules of
+/// `NEXT_HOP`, which RFC 4271 §6.3 requires to be "a valid IP host address").
+///
 /// `deferred` — see [`propagate_prefix`]'s doc comment; same semantics.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn propagate_prefix_v6(
@@ -733,7 +782,13 @@ pub(crate) fn propagate_prefix_v6(
                 // regardless of what the export policy decided.
                 Decision::Accept
                     if !is_export_suppressed(&route.rare_or_default().communities, peer_type)
+                        && route.next_hop.is_some()
                         && permitted_on_wire(&route, adj_rib_out.peer())
+                        && keep_peer_out_of_next_hop(
+                            &mut route,
+                            local_ipv6.map(NextHop::V6),
+                            adj_rib_out.peer(),
+                        )
                         && add_reflection_attributes(&mut route, adj_rib_out) =>
                 {
                     match adj_rib_out.insert(route.clone()) {
@@ -2766,6 +2821,44 @@ mod propagate_tests {
             .next_hop(NextHop::V6("2001:db8::1".parse().unwrap()))
             .peer_type(PeerType::External)
             .build()
+    }
+
+    /// RFC 4271 §5.1.3 forbids a peer's own address only on "a route originated
+    /// by a BGP speaker". For one that "is not locally originated" the speaker
+    /// "SHOULD NOT modify the NEXT_HOP" sent to an internal peer.
+    #[test]
+    fn a_learned_routes_next_hop_is_kept_even_when_it_is_the_peers() {
+        let n = nlri4("203.0.113.0/24");
+        let destination = peer("10.0.0.3");
+        let next_hop = NextHop::V4(Ipv4Addr::new(10, 0, 0, 3));
+        let mut loc_rib: LocRib<Ipv4Addr> = LocRib::new();
+        loc_rib.insert(
+            peer("10.0.0.2"),
+            RouteBuilder::new(n, Origin::Igp, AsPath::new())
+                .next_hop(next_hop)
+                .peer_type(PeerType::External)
+                .build(),
+            &pathvector_rib::oracle::AlwaysReachable,
+        );
+
+        let decision = propagate_prefix(
+            n,
+            &loc_rib,
+            &mut AdjRibOut::new(destination, PeerType::Internal),
+            &HashSet::new(),
+            &accept_policy(),
+            PeerType::Internal,
+            65001,
+            65001,
+            Ipv4Addr::new(10, 0, 0, 1),
+            false,
+            false,
+        );
+
+        let PrefixDecision::Announce(route) = decision else {
+            panic!("expected an announcement, got {decision:?}");
+        };
+        assert_eq!(route.next_hop, Some(next_hop));
     }
 
     fn accept_policy() -> Policy<pathvector_rib::Route<Ipv4Addr>> {

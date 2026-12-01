@@ -1,14 +1,21 @@
 //! The real `pathvectord` binary and a BGP peer on loopback, for the tests that
 //! start, change, kill and restart it.
+//!
+//! Tests in which the peer is sent originated routes use a [`RoutePeer`], at
+//! [`ROUTE_PEER`]. macOS has no such address until it is added (until the next
+//! restart of the machine):
+//!
+//! ```text
+//! sudo ifconfig lo0 alias 127.0.0.2 up
+//! ```
 // Each test binary uses its own part of this.
 #![allow(dead_code)]
 
 use std::{
     collections::{BTreeSet, VecDeque},
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -25,14 +32,22 @@ use pathvector_session::{
     },
 };
 use pathvector_types::{AfiSafi, AsPath, Asn};
-use tokio::net::{TcpListener, TcpStream, tcp::OwnedReadHalf, tcp::OwnedWriteHalf};
+use tokio::{
+    net::{TcpListener, TcpSocket, TcpStream, tcp::OwnedReadHalf, tcp::OwnedWriteHalf},
+    sync::Mutex,
+};
 use tokio_util::codec::{FramedRead, FramedWrite};
 
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 /// How long to listen when asserting that nothing arrives.
 pub const QUIET: Duration = Duration::from_millis(1500);
+/// How long a [`RoutePeer`] waits for the daemon's OPEN before dialling again.
+const SILENCE: Duration = Duration::from_millis(500);
 pub const PEER_AS: u16 = 65002;
 pub const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+/// The address of a [`RoutePeer`]. Not [`LOOPBACK`], which is the daemon's end
+/// of its session.
+pub const ROUTE_PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 /// How many times [`Site::start`] gives the daemon a different port when it
 /// could not bind the one it was given.
 const START_ATTEMPTS: usize = 8;
@@ -122,7 +137,7 @@ pub struct Site {
     /// its listeners, so the filter has to let them through.
     pub log_filter: &'static str,
     /// Ports to try before any free one, to test the retry.
-    offers: Mutex<VecDeque<u16>>,
+    offers: std::sync::Mutex<VecDeque<u16>>,
 }
 
 impl Site {
@@ -137,7 +152,7 @@ impl Site {
             choose_metrics_port: false,
             choose_health_port: false,
             log_filter: "info",
-            offers: Mutex::default(),
+            offers: std::sync::Mutex::default(),
         }
     }
 
@@ -524,6 +539,135 @@ async fn closed_soon(stream: &mut TcpStream) -> bool {
     }
 }
 
+// ── A peer that is sent originated routes ────────────────────────────────────
+
+/// A peer at an address that is not the daemon's end of the session.
+///
+/// RFC 4271 §5.1.3: "A route originated by a BGP speaker SHALL NOT be
+/// advertised to a peer using an address of that peer as NEXT_HOP." Toward an
+/// external peer the daemon's next hop is its own end of the session, so a
+/// [`FakePeer`] at that same address is sent no originated IPv4 route.
+///
+/// The daemon dials this peer, but the session is the peer's connection back.
+/// macOS gives a dialled loopback address to both ends of the connection, and
+/// the daemon cannot choose its source address, so only a connection the peer
+/// dials from [`ROUTE_PEER`] to [`LOOPBACK`] has two addresses.
+pub struct RoutePeer {
+    /// Where the daemon dials. Closed while [`RoutePeer::take_over`] runs, so
+    /// that a retry by the daemon cannot collide with the peer's connection.
+    listener: Mutex<Option<TcpListener>>,
+    port: u16,
+}
+
+impl RoutePeer {
+    pub async fn bind() -> Self {
+        let listener = TcpListener::bind((ROUTE_PEER, 0))
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "cannot listen on {ROUTE_PEER}: {e}\n\
+                 On macOS add it first: sudo ifconfig lo0 alias {ROUTE_PEER} up"
+                )
+            });
+        Self {
+            port: listener.local_addr().unwrap().port(),
+            listener: Mutex::new(Some(listener)),
+        }
+    }
+
+    /// The port the daemon dials.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// A `[[peers]]` table for this peer, with `extra` lines.
+    pub fn table(&self, extra: &str) -> String {
+        format!(
+            "[[peers]]\naddress = \"{ROUTE_PEER}\"\nport = {}\nremote_as = {PEER_AS}\n{extra}\n",
+            self.port
+        )
+    }
+
+    /// A site with this peer in its config file.
+    pub fn site(&self, extra: &str) -> Site {
+        let mut site = Site::new(self.table(extra));
+        Self::listen_for(&mut site);
+        site
+    }
+
+    /// Has `site`'s daemon listen on a port the peer can dial: the
+    /// [`Daemon::bgp_port`] of the daemon that starts, which [`RoutePeer::accept`]
+    /// is given.
+    pub fn listen_for(site: &mut Site) {
+        site.choose_bgp_port = true;
+    }
+
+    pub async fn assert_not_dialled(&self) {
+        let listener = self.listener.lock().await;
+        assert!(
+            tokio::time::timeout(QUIET, listener.as_ref().unwrap().accept())
+                .await
+                .is_err(),
+            "the daemon dialled a held peer"
+        );
+    }
+
+    /// Waits for the daemon to dial.
+    pub async fn dialled(&self) -> TcpStream {
+        let listener = self.listener.lock().await;
+        tokio::time::timeout(TIMEOUT, listener.as_ref().unwrap().accept())
+            .await
+            .expect("the daemon never dialled the peer")
+            .unwrap()
+            .0
+    }
+
+    /// Drops the daemon's connection and completes the handshake on one the
+    /// peer dials to `daemon` instead.
+    pub async fn take_over(&self, dialled: TcpStream, daemon: &Daemon) -> Session {
+        let mut listener = self.listener.lock().await;
+        *listener = None;
+        drop(dialled);
+
+        let to = SocketAddr::from((Ipv4Addr::LOCALHOST, daemon.bgp_port));
+        let deadline = Instant::now() + TIMEOUT;
+        let stream = loop {
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.bind((ROUTE_PEER, 0).into()).unwrap();
+            // Not the port the listener comes back on, or it could not.
+            if socket.local_addr().unwrap().port() == self.port {
+                continue;
+            }
+            if let Ok(stream) = socket.connect(to).await {
+                // Take a connection only once the daemon sends its OPEN on it.
+                // It closes one it will not have yet. One that arrives before
+                // it has noticed the drop above it holds as a collision
+                // candidate (RFC 4271 §6.8), silent until the peer's OPEN, so
+                // silence is given up on quickly and the peer dials again.
+                let first = tokio::time::timeout(SILENCE, stream.peek(&mut [0])).await;
+                if matches!(first, Ok(Ok(1..))) {
+                    break stream;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the daemon never took the peer's connection"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let session = Session::establish(stream).await;
+        // For the daemon's next start.
+        *listener = Some(TcpListener::bind((ROUTE_PEER, self.port)).await.unwrap());
+        session
+    }
+
+    /// Waits for the daemon to dial, then establishes the session.
+    pub async fn accept(&self, daemon: &Daemon) -> Session {
+        let dialled = self.dialled().await;
+        self.take_over(dialled, daemon).await
+    }
+}
+
 /// What the daemon announced, by family.
 pub type Announced = BTreeSet<String>;
 
@@ -720,9 +864,16 @@ pub fn collect(update: &UpdateMessage, announced: &mut Announced) {
 }
 
 pub fn route(prefix: &str) -> OriginateRouteParams {
+    // An IPv6 route asks for this speaker (the configured `local_ipv6`), which
+    // needs no route to resolve it on the host running the test.
+    let next_hop = if prefix.contains(':') {
+        "::"
+    } else {
+        "192.0.2.1"
+    };
     OriginateRouteParams {
         prefix: prefix.to_owned(),
-        next_hop: "192.0.2.1".to_owned(),
+        next_hop: next_hop.to_owned(),
         origin: Origin::Igp,
         communities: vec![],
         large_communities: vec![],
