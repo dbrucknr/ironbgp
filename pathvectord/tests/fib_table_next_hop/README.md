@@ -88,6 +88,11 @@ daemon. A failure exits 2.
   (RFC 4271 §3.2).
 - The sources' routes all reached the daemon, so "not advertised" is not "not sent".
 
+Most rows record an absence, which is evidence only if the question was answered. A
+query that fails, or an observer whose session is down, ends the run with status 2. At the
+removal step, negative controls replace each query helper with a failing one and require the
+observation to fail; and a scenario that produced no rows fails.
+
 **`baseline.tsv`** records what the daemon did on the day it was written. A
 difference exits 1. It is not a statement that a row is correct. When a change alters
 behaviour on purpose, derive the expected rows from the agreed semantics and the RFC
