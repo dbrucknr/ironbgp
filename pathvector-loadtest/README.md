@@ -450,6 +450,24 @@ depended on the later deadline of a released value.
 | a daemon copy whose KEEPALIVEs after the handshake are 20 octets | PASS | FAIL: `daemon-messages-well-formed`, and `healthy-peer-silence-bounded`, since a malformed message is no sign of life |
 | a wrapper holding about 700 MiB at the daemon restart only (peak 669 MiB, cap 512 MiB) | PASS | FAIL: `rss-bounded` |
 
+#### Against `main` at `d07b3d1c` (`23c2a487`)
+
+Harness at `23c2a487` (source tree `f6e3ad4`), daemon with the sources of `main`
+at `d07b3d1c` (with #302 and #304), 2026-12-01, same shared host. Functional
+results, not a baseline.
+
+| Run | Verdict | Required checks | Elapsed | Cycles / steps | Peak RSS |
+|---|---|---|---|---|---|
+| `smoke`, seed 236, three times | PASS | 25 of 25 | 190–191 s | 6 / 168 | 91–101 MiB |
+| `smoke`, seeds 1, 2, 3 | PASS | 25 of 25 | 190 s | 6 / 168 | 100–116 MiB |
+| `long --duration-secs 300`, seed 7 | PASS | 25 of 25 | 402 s | 19 / 493 | 219 MiB |
+| `long --duration-secs 900`, seed 11 | PASS | 25 of 25 | 1018 s | 54 / 1385 | 242 MiB |
+
+Hook outcomes in each run were as above. Of the eight fixtures, the five
+required print `PASS` and the other three `REPRODUCED`. No daemon log recorded a
+panic, and every `ERROR` line was the reset of a session whose outbound channel
+overflowed.
+
 #### A port race at startup (fixed)
 
 One run in about 45 aborted as `pathvectord not ready`: the harness had chosen
@@ -466,9 +484,9 @@ port (both `38363` in that run's configuration). See "Ports" under "Running".
 
 ### (b) Required since their fixes merged
 
-These were expected failures until #292, #295 and #297 merged. Each is now a
-check like any other: anything but `PASS` fails the run, so a daemon from before
-those changes fails.
+These were expected failures until #292, #295, #297 and #304 merged. Each is now
+a check like any other: anything but `PASS` fails the run, so a daemon from
+before those changes fails.
 
 | Hook | Issue | What passing shows |
 |---|---|---|
@@ -476,6 +494,7 @@ those changes fails.
 | `recovery-after-fsm-error` | #164 | the same after a second OPEN in Established. Inbound connections only: what the daemon dials is not watched |
 | `overflow-from-management-changes-acted-on` | none filed; fixed by #297 | with only management-API changes and no workaround traffic, the session of a peer that stopped reading ends. An exact table on a live session does not count, since nothing then shows an overflow |
 | `restart-keeps-acknowledged-restriction` | [#237](https://github.com/dbrucknr/pathvector/issues/237) | an acknowledged import rejection still holds after the daemon is killed and started again. Failed writes and a changed config file are not covered |
+| `empty-fib-table-advertises-nothing` (`--reproduce` only) | [#300](https://github.com/dbrucknr/pathvector/issues/300) | with routes installed into a table of their own and next hops resolved with `next_hop_table`, observers receive every route and `ListOriginatedRoutes` lists every origination. Installation into that table is not checked |
 
 **How each was confirmed before it was required.** At harness `f4032c17`
 (source tree `aa4e83a`), against a daemon with the sources of `main` at
@@ -494,6 +513,15 @@ any end of the stalled session. Passing runs usually read NOTIFICATION 6/8
 (Cease, Out of Resources) from the daemon, but in some the connection ended
 without the harness reading one, so the check does not require it.
 
+**Confirmed again on `main` at `d07b3d1c`** (harness `4c9f6d40`), after #302 and
+#304. The four above passed 3 of 3 and failed 3 of 3 with their defects put back
+(`--reproduce` only this time). `empty-fib-table-advertises-nothing`, given
+`next_hop_table = 254`, passed 3 of 3; failed 3 of 3 on a copy resolving next
+hops against `fib_table` again; and failed on `2c7709a`, where it was recorded.
+On the first of those the daemon advertised nothing but still listed all 300
+originations, so that the check also rejects an incomplete inventory is shown by
+a unit test only.
+
 `readiness-endpoints` and `task-metrics` are not required: they would pass with
 the #235 supervision wrong, as long as `/readyz` answered and a task series
 existed.
@@ -509,7 +537,6 @@ None of these passes silently: each is reported as `XFAIL` (failed as expected),
 | `task-metrics` | #235 | `XPASS` since #294, which shows only that a task series exists | assert no task failure over the run |
 | `restart-detection-by-instance-id` | [#237](https://github.com/dbrucknr/pathvector/issues/237) | `SKIPPED`: the daemon has an instance ID since #295, which the harness does not read; it restarts the daemon and then runs the ordinary reconcile | detect the restart by instance ID, and start a pass again if it changes during one |
 | `secure-management-connection` | [#232](https://github.com/dbrucknr/pathvector/issues/232) | `SKIPPED`: the daemon has mutual TLS since #293; the harness connects over loopback plaintext only | add mutual TLS in `connect_management` and run once with it |
-| `empty-fib-table-advertises-nothing` | [#186](https://github.com/dbrucknr/pathvector/issues/186), semantics under investigation | `--reproduce` only (it needs its own daemon config): no observer receives any route, and the inventory lists nothing | decide what `fib_table` should mean first. [#304](https://github.com/dbrucknr/pathvector/pull/304), if merged, needs `next_hop_table` in this fixture |
 | `rib-fib-divergence` | [#240](https://github.com/dbrucknr/pathvector/issues/240), Linux | `SKIPPED`: no kernel table is read | in a network namespace with `CAP_NET_ADMIN`, compare the kernel table with the expected set |
 | `local-pref-toward-internal-peers` | [#231](https://github.com/dbrucknr/pathvector/issues/231) | `XFAIL`: no `LOCAL_PREF` unless one was set (RFC 4271 §5.1.5; recorded in `RFC_AUDIT.md`) | require it |
 | `batch-larger-than-update-channel` | [#281](https://github.com/dbrucknr/pathvector/issues/281) | `XFAIL`: one originate batch of 1000 routes with distinct attributes is not delivered to peers that are reading normally | require delivery |
@@ -530,11 +557,12 @@ RFC 4271 §5.1.3 default, also for originated routes. If
 [#280](https://github.com/dbrucknr/pathvector/issues/280) changes that, change
 `workload::expected`.
 
-Also found while building it: on Linux, with a non-default `fib_table`, next
-hops are resolved against that table alone, so unless it holds routes to them
-nothing is selected or advertised. The first item of
-[#186](https://github.com/dbrucknr/pathvector/issues/186) records the
-mechanism. The harness therefore leaves `fib_table` at its default.
+**Next hops and `fib_table`** (fixed by #304). Next hops used to be resolved
+against `fib_table` alone, so with that table holding no route to them nothing
+was advertised. They are now resolved against `next_hop_table`, and a daemon with
+a `fib_table` of its own does not start without it. The main workload leaves both
+at their default; only the fixture sets them. It runs unprivileged, so nothing is
+installed and the harness says nothing about the installed routes (#302, #240).
 
 ### Promoting an expected failure
 
@@ -559,7 +587,6 @@ meaningful and must go when its issue is fixed:
 |---|---|---|
 | The main workload uses few distinct attribute sets, and `burst_routes` is capped at 200 | #281 | remove the cap in `params.rs`, and give originated routes distinct attributes |
 | `LOCAL_PREF` missing toward internal peers is tolerated per route, and judged once by the hook | #231 | replace `LocalPrefRule::KnownGap` in `workload.rs` with a required value |
-| `fib_table` is left at its default | `fib_table` semantics (#186) | add a run with a non-default table once its meaning is decided |
 | `connect_retry_time = 2` and reconnects that retry | #108 (120 s default, and connections accepted while Idle) | add a run with default timers |
 | The harness restarts the daemon itself before the controller replays | #237 instance ID | make the controller detect the restart |
 
