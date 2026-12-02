@@ -760,6 +760,10 @@ export_default = "accept"
 
 /// Writes a pathvectord config with `metrics_port` set, for
 /// [`MetricsHarness`]. Otherwise identical to [`write_daemon_config`].
+///
+/// `metrics_address` is the wildcard: the endpoint is scraped through a
+/// published port, which Docker forwards to the container's own address, not
+/// to its loopback, where the default would leave it.
 fn write_daemon_config_with_metrics(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
     let mut f = NamedTempFile::new().expect("create temp pathvectord config");
     write!(
@@ -772,6 +776,7 @@ hold_time    = 9
 grpc_port    = {PATHVECTORD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 metrics_port = {PATHVECTORD_METRICS_PORT}
+metrics_address = "0.0.0.0"
 "#
     )
     .expect("write pathvectord config header");

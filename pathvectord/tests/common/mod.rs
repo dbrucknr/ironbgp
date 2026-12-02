@@ -198,16 +198,15 @@ impl Site {
         metrics_port: Option<u16>,
         health_port: Option<u16>,
     ) {
-        let mut metrics =
-            metrics_port.map_or_else(String::new, |p| format!("metrics_port = {p}\n"));
-        if let Some(address) = self.metrics_address {
-            metrics.push_str(&format!("metrics_address = \"{address}\"\n"));
-        }
+        let metrics = metrics_port.map_or_else(String::new, |p| format!("metrics_port = {p}\n"));
+        let metrics_address = self
+            .metrics_address
+            .map_or_else(String::new, |a| format!("metrics_address = \"{a}\"\n"));
         let health = health_port.map_or_else(String::new, |p| format!("health_port = {p}\n"));
         let text = format!(
             "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\nlocal_ipv6 = \"2001:db8::1\"\n\
              grpc_port = {grpc_port}\nbgp_port = {bgp_port}\nfib_table = {}\n\
-             graceful_restart_time = {}\n{metrics}{health}{}\n{}",
+             graceful_restart_time = {}\n{metrics}{metrics_address}{health}{}\n{}",
             fib_table(),
             self.graceful_restart_time,
             self.daemon_lines,
