@@ -381,3 +381,164 @@ open.
   policy routing rules are not followed, only one table is looked at (issue #186), and a
   default route resolves (`pathvectord/README.md`, "Kernel routing tables").
 
+
+---
+
+## ADR-010 — Originated routes: eBGP next-hop rewriting stays the default, preservation is explicit
+
+**Date:** 2026-12-02  
+**Status:** **Accepted; not implemented** (issue #280, also #323, #322)
+
+### Context
+
+`OriginateRoute` takes a `next_hop`, documented as the forwarding next hop. Toward an eBGP
+peer the daemon replaces it with the session's own address (`prepare_outbound`), with no
+error or log; for IPv6 the supplied next hop was ignored altogether (see the comments on
+#280). A controller that signals a black hole through a discard next hop gets a successful
+RPC and the router receives a different next hop.
+
+### Decision
+
+1. The conventional default stays: toward an eBGP peer the next hop is rewritten.
+2. Add a **per-peer, per-address-family** setting that preserves the next hop of an
+   originated route.
+3. The API distinguishes "use the normal export policy" from "this exact next hop is
+   required". An exact next hop that cannot be honoured toward some peer is **rejected
+   before it is committed**, so a successful RPC never means "advertised with a different
+   next hop".
+4. Expose the next hop that was actually advertised, so a controller can reconcile what
+   happened.
+5. For black-hole signalling, prefer an agreed community (RFC 7999) with the receiving
+   router applying the discard policy, where the operator controls that router.
+   Next-hop-based operation stays available for existing deployments.
+
+### Rationale
+
+Clauses re-read from the RFC texts on 2026-12-02:
+
+- RFC 4271 §5.1.3: toward a one-hop external peer a locally originated route may carry a
+  "third party" next hop only as an interface address of the router through which the
+  network is reachable, "provided that peer X shares a common subnet with this address". A
+  discard address that is on no shared subnet is not covered by that clause. The defaults
+  in §5.1.3 are `SHOULD`, so an explicit configuration that departs from them is a
+  **configured deviation from a default, not a `MUST` violation**, and is documented as
+  that rather than as something the RFC authorises.
+- RFC 4271 §5.1.3, multihop: the speaker "MAY be configured to propagate the NEXT_HOP
+  attribute" applies when advertising "a route that the speaker learned from one of its
+  peers". It says nothing about originated routes and is **not** a basis for preserving an
+  originated route's next hop.
+- RFC 4271 §5.1.3: "A route originated by a BGP speaker SHALL NOT be advertised to a peer
+  using an address of that peer as NEXT_HOP." This is the one `SHALL NOT` in the area and
+  binds the preserved path as well as the default path (#306 does this for the default).
+- RFC 2545 §§2-3 (IPv6): the next hop is a global address, with the link-local address
+  included if and only if the speaker shares a common subnet with the entity it names and
+  with the peer; address scope must be respected. `::` is not usable (BIRD 2.0.12 rejects
+  it, #280).
+- RFC 7999 (Informational): use of the BLACKHOLE community in a bilateral relationship
+  "MUST be agreed upon by the two networks before advertising it" (§3.1); a receiver must
+  honour it only for a prefix the neighbour may advertise and on a session where it agreed
+  (§3.3); a network element "SHOULD NOT discard" without explicit configuration (§4);
+  receivers SHOULD add `NO_ADVERTISE` or `NO_EXPORT` (§3.2); origin validation must not
+  block it (§3.3). Honouring it is the receiver's choice, so this speaker can only attach
+  it.
+- Amendments: the RFCs that update RFC 4271 (4724, 6286, 6608, 6793, 7606, 7607, 7705,
+  8212, 8654, 9072, 9687, 9774) were checked by subject; none concerns NEXT_HOP
+  construction. RFC 2545 and RFC 7999 have no updates. RFC 8950 (IPv4 NLRI with an IPv6
+  next hop) is out of scope here.
+
+BIRD's `next hop keep` and FRR's `attribute-unchanged next-hop` were cited in review as
+existing practice for explicit control; not checked here.
+
+### Consequences
+
+- The implementation of #280 follows this record; its acceptance criteria stand.
+- The preservation setting and the exact-next-hop request need their own RFC-derived tests
+  for IPv4 and IPv6, including the `SHALL NOT` case, and an assertion at a receiving router.
+- #323 (an originated IPv4 route passed to the FIB) and #322 are decided separately.
+
+---
+
+## ADR-011 — Restart of the speaker: a replay hold and a bounded, measured gap
+
+**Date:** 2026-12-02  
+**Status:** **Accepted; the replay hold exists (#303), the measurements do not** (issue #282, #283)
+
+### Context
+
+Originated routes are held in memory only. After a restart they are absent until the
+controller sends them again, so downstream blocks are lifted for that window. PR 303 added
+an optional hold: with `replay_timeout` set, BGP sessions are not opened or accepted until
+the controller signals that its replay is complete, or the timeout passes.
+
+### Decision
+
+1. The controller stays the authoritative owner of dynamic originated routes; they are not
+   persisted by the daemon (consistent with the #237 contract).
+2. The replay hold is enabled for controller-managed deployments and stays optional for
+   general routing deployments.
+3. The contract is: **sessions start after a complete replay, or after the documented
+   timeout, which may expose partial state.** Replay completion and timeout are observable
+   separately from daemon readiness.
+4. **No uninterrupted blocking across a restart is claimed.** The supported contract is a
+   withdrawal and re-announcement gap that is measured at a receiving router (#283).
+5. Automatic persistence is not added to imply continuity.
+
+### Rationale
+
+Clauses re-read from the RFC texts on 2026-12-02:
+
+- RFC 4724 §4.2: once the session is re-established, if the Forwarding State bit for a
+  family is not set (or the family or capability is absent), the Receiving Speaker "MUST
+  immediately remove all the stale routes from the peer that it is retaining for that
+  address family". The bit is read from the OPEN, before any End-of-RIB, so delaying
+  End-of-RIB cannot prevent the flush.
+- RFC 4724 §4.1: the Forwarding State bit "can be set only if the forwarding state has
+  indeed been preserved" (unless allowed by configuration). A restarted daemon has not
+  preserved forwarding state for routes it has not yet been given, so the bit must stay
+  clear for them.
+- RFC 4724 §4.2: if the session is not re-established within the Restart Time the peer
+  advertised, the Receiving Speaker "MUST delete all the stale routes". Holding sessions
+  therefore does not extend that time; it consumes it. A `replay_timeout` longer than a
+  peer's Restart Time can only lose routes sooner.
+- RFC 8538 (updates RFC 4724) extends Graceful Restart to NOTIFICATION and Hold Time expiry
+  and makes the stale timer mandatory. It repeats that when the Forwarding State bit is not
+  set "the relevant routes will be flushed" under RFC 4724 §4.2; it does not remove the
+  rule.
+- Persistence alone restores routes that may be obsolete, and does not stop the receiver's
+  flush at reconnect.
+
+### Consequences
+
+- A requirement that blocks **survive** a speaker restart needs more than this record:
+  redundant speakers that receive the same durable controller state, with the receiving
+  router shown to keep enforcing through either speaker's restart (#285), or genuine
+  forwarding-state preservation, which is a separate design with its own evidence.
+- The operator decision in #278 is unavoidable: how long an obsolete block may remain, and
+  how long a required block may be missing. RFC compliance permits more than one policy.
+- Open limitation, from the comment on #282: while sessions are held, a peer that is
+  removed receives no NOTIFICATION. Document it or design a remedy.
+- To do: document that `replay_timeout` should be set against the Restart Time the peers
+  advertise.
+
+---
+
+## ADR-012 — Outbound overflow and lock holds: sequencing after PR 324
+
+**Date:** 2026-12-02  
+**Status:** **Accepted** (issues #281, #107)
+
+### Decision
+
+PR 324 lands first. Paced, resumable outbound delivery (#281) follows it. Neither gate is
+treated as closed by the other:
+
+- Faster enqueueing does not fix overflow: PR 324 reproduces the overflow on a live session
+  (the peer received 19 of about 170,000 UPDATEs before the reset) and does not fix it.
+- Its coalescing budget is not a maximum lock-hold guarantee, so #107 and PR-1 stay open.
+
+### Consequences
+
+- #281 is not started before PR 324 merges, to avoid rewriting the same code twice.
+- A change for #281 must show, at a receiving peer, that a healthy peer is not reset by the
+  size or attribute diversity of a batch or of the table, and that a stopped peer is still
+  bounded.
