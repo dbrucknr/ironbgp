@@ -342,7 +342,7 @@ None of them is on crates.io yet.
 | [`pathvector-rib`](pathvector-rib) | Adj-RIB-In, Loc-RIB, Adj-RIB-Out, best-path selection | Understand route decision logic |
 | [`pathvector-session`](pathvector-session) | BGP FSM, TCP transport, message codec | Embed BGP session handling in an app |
 | [`pathvector-sys`](pathvector-sys) | Linux FIB (rtnetlink) and TCP MD5SIG | Understand kernel integration |
-| [`pathvector-bmp`](pathvector-bmp) | BMP receiver (RFC 7854) — **planned** | Monitor a router's routing table passively |
+| [`pathvector-bmp`](pathvector-bmp) | BMP monitoring station (RFC 7854) | Monitor a router's routing table passively |
 | [`pathvector-client`](pathvector-client) | Typed async Rust client for the gRPC management API | Control the daemon from Rust code |
 | [`pathvectord`](pathvectord) | BGP daemon: TOML config, gRPC management API | Run a BGP router |
 | [`pathvector`](pathvector) | CLI management tool (`peer`, `route`, `policy`, `dashboard`) | Inspect a running daemon |
@@ -509,7 +509,7 @@ providers or route reflectors.
 into an application. Useful for load balancers advertising VIPs, or Kubernetes nodes
 announcing pod CIDRs.
 
-**BGP monitoring** — deploy `pathvector-bmp` (planned) as a standalone BMP collector to
+**BGP monitoring** — embed `pathvector-bmp` as a standalone BMP collector to
 receive and inspect route updates from existing routers without participating in routing.
 
 **Policy testing** — use `pathvector-policy` in isolation to validate and unit-test BGP
@@ -541,7 +541,7 @@ Active development. Crates are not yet published to crates.io.
 | `pathvector-client` | Stable | Typed async Rust client wrapping all gRPC services |
 | `pathvectord` | Active | Full BGP speaker; gRPC management API; dynamic peer add/remove; GoBGP-validated |
 | `pathvector` | Active | CLI: peer/route/policy/origination subcommands; live ratatui dashboard |
-| `pathvector-bmp` | Planned | BMP receiver for passive route monitoring |
+| `pathvector-bmp` | Active | BMP monitoring station: all 7 message types; per-peer Adj-RIB-In/-Out and Loc-RIB views; GoBGP-validated |
 
 ---
 
