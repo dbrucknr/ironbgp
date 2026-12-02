@@ -141,39 +141,41 @@ impl DaemonState {
         // (`outbound::add_reflection_attributes`), so the Adj-RIB-In holds
         // what the peer sent (RFC 4271 §3.2) and the RFC 7606 checks judge
         // only the peer's attributes.
+        //
+        // A looped route "SHOULD be ignored", but the peer has still replaced
+        // its older route for each announced NLRI (RFC 4271 §3.1 (b), §9),
+        // and the UPDATE's withdrawals stand on their own (§9). So the UPDATE
+        // is not discarded: its announcements are treated as withdrawn (issue
+        // #308). Nothing of the looped route is kept, and the older route
+        // leaves the Adj-RIB-In and the Loc-RIB.
+        //
+        // Only `Internal` peers: RFC 7606 §7.9 / §7.10 discard both
+        // attributes from an external neighbor. Only an UPDATE that announces
+        // a route: one that announces none has no route to ignore, so it is
+        // processed as sent, and RFC 7606 §5.2 still judges its attributes.
         let is_rr = !self.rib.rr_clients.is_empty();
-        if is_rr && peer_type == PeerType::Internal {
-            let cluster_id = self.rib.cluster_id;
-            let local_bgp_id = self.rib.local_bgp_id;
-
-            // RFC 4456 §8: discard if ORIGINATOR_ID == our own BGP ID.
-            // This means the route originated from one of our clients and has
-            // been reflected back to us by another RR in the same cluster.
-            let originator_loop = msg
+        let announces = !msg.announced.is_empty()
+            || msg
                 .attributes
                 .iter()
-                .any(|a| matches!(a, PathAttribute::OriginatorId(id) if *id == local_bgp_id));
-            if originator_loop {
-                tracing::debug!(
-                    peer = %peer_ip,
-                    "RR loop: ORIGINATOR_ID matches local BGP ID — discarding UPDATE (RFC 4456)"
-                );
-                return None;
+                .any(|a| matches!(a, PathAttribute::MpReachNlri(mp) if !mp.prefixes.is_empty()));
+        let msg = if is_rr && peer_type == PeerType::Internal && announces {
+            match ReflectionLoop::find(&msg.attributes, self.rib.local_bgp_id, self.rib.cluster_id)
+            {
+                Some(found) => {
+                    tracing::debug!(
+                        peer = %peer_ip,
+                        cluster_id = self.rib.cluster_id,
+                        "RR loop: {} — announcements treated as withdrawn",
+                        found.describe()
+                    );
+                    treat_as_withdraw(msg)
+                }
+                None => msg,
             }
-
-            // RFC 4456 §8: discard if our cluster_id is already in CLUSTER_LIST.
-            let cluster_loop = msg.attributes.iter().any(
-                |a| matches!(a, PathAttribute::ClusterList(list) if list.contains(&cluster_id)),
-            );
-            if cluster_loop {
-                tracing::debug!(
-                    peer = %peer_ip,
-                    cluster_id,
-                    "RR loop: cluster_id in CLUSTER_LIST — discarding UPDATE (RFC 4456)"
-                );
-                return None;
-            }
-        }
+        } else {
+            msg
+        };
 
         // Collect all IPv4 prefixes the UPDATE names: traditional fields plus
         // any IPv4 NLRIs carried in MP_REACH/MP_UNREACH attributes (RFC 4760).
