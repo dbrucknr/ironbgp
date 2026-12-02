@@ -396,6 +396,15 @@ loadtest mrt_file='' *args:
     cargo build --release -p pathvectord -p pathvector-loadtest
     ./target/release/loadtest --mrt "{{mrt_file}}" {{args}}
 
+# A seeded, synthetic multi-peer workload against a real pathvectord, judged by
+# what the peers receive. Needs 127.0.0.2-9 (Linux has them; on macOS see
+# pathvector-loadtest/README.md). Smoke by default; arguments pass through:
+#   just soak --mode long --duration-secs 86400 --strict-xfail
+# PR-6 churn and soak harness (smoke by default)
+soak *args:
+    cargo build --release -p pathvectord -p pathvector-loadtest
+    ./target/release/soak {{args}}
+
 # ── Fuzz ──────────────────────────────────────────────────────────────────────
 
 # Compile all fuzz targets (no fuzzing — fast compile check)
