@@ -57,7 +57,7 @@ pub(super) fn check(peer: &PeerConfig, context: &PeerContext, report: &mut Repor
     if peer.port == 0 {
         report.error(
             field(peer, "port"),
-            "port 0 cannot be dialled; use 1 to 65535 (BGP is port 179, RFC 4271 §8)",
+            "0 cannot be dialled; use 1 to 65535 (BGP is port 179, RFC 4271 §8)",
         );
     }
     check_remote_as(peer, report);
@@ -193,7 +193,7 @@ fn check_peer_type(peer: &PeerConfig, context: &PeerContext, report: &mut Report
         // Identifier "SHALL" be treated as one containing its own AS number.
         report.error(
             field(peer, "remote_as"),
-            "remote_as is this speaker's confederation_id, the AS number it presents to \
+            "equals this speaker's confederation_id, the AS number it presents to \
              everyone outside its confederation (RFC 5065 §4), so a peer that is not a \
              member cannot have it; set confederation_member = true if it is one",
         );

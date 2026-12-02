@@ -266,7 +266,7 @@ fn confederation_settings_must_agree_with_each_other() {
     assert_one_error(
         "confederation_id = 64500",
         &["remote_as = 64500"],
-        "remote_as is this speaker's confederation_id",
+        "equals this speaker's confederation_id",
     );
     // The valid shapes.
     assert!(errors("confederation_id = 64500", &[member]).is_empty());

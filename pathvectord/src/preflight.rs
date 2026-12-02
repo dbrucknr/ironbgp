@@ -203,3 +203,203 @@ fn restore_notes(restored: &RestoreReport) -> Report {
     }
     report
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::validation::OsHost;
+
+    const BASE: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n";
+
+    /// A directory holding `config.toml` and, if given, the sidecar.
+    fn site(config: &str, sidecar: Option<&str>) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, config).unwrap();
+        if let Some(sidecar) = sidecar {
+            fs::write(dir.path().join("dynamic_peers.toml"), sidecar).unwrap();
+        }
+        (dir, path)
+    }
+
+    fn peer(address: &str, remote_as: u32) -> String {
+        format!("[[peers]]\naddress = \"{address}\"\nremote_as = {remote_as}\n")
+    }
+
+    fn sidecar(peers: &[(&str, u32)]) -> String {
+        let mut text = String::from("version = 1\n");
+        for (address, remote_as) in peers {
+            text.push_str(&peer(address, *remote_as));
+        }
+        text
+    }
+
+    fn refusal(path: &Path) -> Vec<String> {
+        match prepare(path, &OsHost) {
+            Err(Refused::Invalid { report, .. }) => report.error_lines(),
+            Err(other) => panic!("refused for another reason: {other}"),
+            Ok(_) => panic!("accepted"),
+        }
+    }
+
+    #[test]
+    fn a_good_configuration_is_prepared_without_touching_anything() {
+        let (dir, path) = site(
+            &format!("{BASE}{}", peer("192.0.2.1", 65002)),
+            Some(&sidecar(&[("192.0.2.2", 65003)])),
+        );
+        let before = listing(dir.path());
+        let prepared = prepare(&path, &OsHost).unwrap();
+        assert_eq!(prepared.cfg.peers.len(), 2);
+        assert_eq!(
+            prepared.warnings.warning_count(),
+            0,
+            "{}",
+            prepared.warnings
+        );
+        assert_eq!(
+            before,
+            listing(dir.path()),
+            "no file was created or changed"
+        );
+    }
+
+    /// Sorted names and sizes: enough to see a file made, removed or rewritten.
+    fn listing(dir: &Path) -> Vec<(String, u64)> {
+        let mut files: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    e.metadata().unwrap().len(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preparing_leaves_a_sidecars_mode_as_found() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, path) = site(BASE, Some(&sidecar(&[("192.0.2.2", 65003)])));
+        let sidecar_path = dir.path().join("dynamic_peers.toml");
+        fs::set_permissions(&sidecar_path, fs::Permissions::from_mode(0o644)).unwrap();
+        prepare(&path, &OsHost).unwrap();
+        let mode = fs::metadata(&sidecar_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "only a real start restricts it");
+    }
+
+    #[test]
+    fn a_peer_the_file_names_twice_is_refused() {
+        let config = format!(
+            "{BASE}{}{}",
+            peer("192.0.2.1", 65002),
+            peer("192.0.2.1", 65003)
+        );
+        let (_dir, path) = site(&config, None);
+        let errors = refusal(&path);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("defined more than once"), "{errors:?}");
+    }
+
+    /// PERSISTENCE.md: "The config file wins" over a saved peer of the same
+    /// address, so the pair never becomes two sessions. The operator is told.
+    #[test]
+    fn a_peer_in_both_the_file_and_the_sidecar_is_one_peer_and_a_warning() {
+        let (_dir, path) = site(
+            &format!("{BASE}{}", peer("192.0.2.1", 65002)),
+            Some(&sidecar(&[("192.0.2.1", 64999)])),
+        );
+        let prepared = prepare(&path, &OsHost).unwrap();
+        assert_eq!(prepared.cfg.peers.len(), 1);
+        assert_eq!(prepared.cfg.peers[0].remote_as, 65002);
+        let warnings: Vec<_> = prepared
+            .warnings
+            .warnings()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("has no effect"), "{warnings:?}");
+    }
+
+    /// A saved peer is held to the rules of today's file, and the error says
+    /// which file holds it.
+    #[test]
+    fn a_saved_peer_that_breaks_a_rule_stops_the_start_and_names_the_sidecar() {
+        let (_dir, path) = site(BASE, Some(&sidecar(&[("192.0.2.2", 23456)])));
+        let errors = refusal(&path);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("AS_TRANS"), "{errors:?}");
+        assert!(errors[0].contains("from the sidecar"), "{errors:?}");
+        assert!(errors[0].contains("dynamic_peers.toml"), "{errors:?}");
+    }
+
+    #[test]
+    fn a_damaged_sidecar_is_reported_with_the_other_errors() {
+        let config = format!("{BASE}hold_time = 2\n");
+        let (_dir, path) = site(&config, Some("this is not a sidecar ["));
+        let errors = refusal(&path);
+        assert!(errors.iter().any(|e| e.contains("hold_time")), "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("saved state")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn a_management_listener_that_needs_authentication_is_reported_with_the_rest() {
+        let config =
+            format!("{BASE}hold_time = 1\n[daemon.management]\naddress = \"192.0.2.10\"\n");
+        let (_dir, path) = site(&config, None);
+        let errors = refusal(&path);
+        assert!(
+            errors.iter().any(|e| e.contains("[daemon.management]")),
+            "{errors:?}"
+        );
+        assert!(errors.iter().any(|e| e.contains("hold_time")), "{errors:?}");
+    }
+
+    #[test]
+    fn an_unwritable_journal_directory_is_reported() {
+        let config = format!("{BASE}fib_journal = \"/nonexistent-dir/journal\"\n");
+        let (_dir, path) = site(&config, None);
+        let errors = refusal(&path);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("does not exist"), "{errors:?}");
+        // Not installing routes, the journal is not needed.
+        let config = format!("{config}fib_install = false\n");
+        fs::write(&path, config).unwrap();
+        assert!(prepare(&path, &OsHost).is_ok());
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_configuration_stops_everything_else() {
+        let (_dir, path) = site("[daemon]\nlocal_as = 0\nbgp_id = \"10.0.0.1\"\n", None);
+        assert!(matches!(
+            prepare(&path, &OsHost),
+            Err(Refused::Unparseable { .. })
+        ));
+        assert!(matches!(
+            prepare(Path::new("/nonexistent/config.toml"), &OsHost),
+            Err(Refused::Unreadable { .. })
+        ));
+    }
+
+    /// The parse error must not quote the line, which may hold a password.
+    #[test]
+    fn a_parse_error_does_not_repeat_the_file() {
+        let (_dir, path) = site(
+            &format!("{BASE}md5_password_typo = \"hunter2\" nonsense\n"),
+            None,
+        );
+        let Err(refused) = prepare(&path, &OsHost) else {
+            panic!("accepted")
+        };
+        assert!(!refused.to_string().contains("hunter2"), "{refused}");
+    }
+}

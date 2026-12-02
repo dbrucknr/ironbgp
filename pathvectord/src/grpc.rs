@@ -2435,6 +2435,52 @@ mod tests {
         assert!(err.message().contains("23456"));
     }
 
+    /// Issue #234: the file and `AddPeer` share one rule set, so a peer the
+    /// file would be refused for is refused here too, with the rule's reason.
+    #[tokio::test]
+    async fn add_peer_applies_the_same_rules_as_the_config_file() {
+        let state = arc_state(65001, &[]);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let svc = PeerServiceImpl {
+            state: Arc::clone(&state),
+            cmd_tx,
+            stop_senders: noop_stop_senders(),
+        };
+        let add = |address: &str, remote_as: u32, md5: &str| {
+            svc.add_peer(Request::new(AddPeerRequest {
+                address: address.into(),
+                remote_as,
+                md5_password: md5.into(),
+                ..Default::default()
+            }))
+        };
+
+        // RFC 5925 §8, tcp_md5_enforcement = "required" (the default): TCP MD5
+        // cannot be applied to an IPv6 peer, so the session could not connect.
+        let err = add("2001:db8::1", 65002, "key").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(err.message().starts_with("md5_password: "), "{}", err.message());
+        assert!(cmd_rx.try_recv().is_err(), "a refused add reached the daemon");
+
+        // Under "best-effort" the same request is a warning, and goes through.
+        state.write().await.peer_context.md5_enforcement =
+            crate::config::TcpMd5EnforcementConfig::BestEffort;
+        add("2001:db8::1", 65002, "key").await.unwrap();
+        assert!(cmd_rx.try_recv().is_ok());
+
+        // A host that cannot be a peer.
+        for address in ["0.0.0.0", "224.0.0.5"] {
+            let err = add(address, 65002, "").await.unwrap_err();
+            assert!(err.message().starts_with("address: "), "{}", err.message());
+        }
+        // RFC 7300 §5: a Last ASN is no protocol error, so it is accepted.
+        add("192.0.2.7", 65535, "").await.unwrap();
+        // All the problems at once, as for the file.
+        let err = add("0.0.0.0", 0, "").await.unwrap_err();
+        assert!(err.message().contains("address: "), "{}", err.message());
+        assert!(err.message().contains("remote_as: "), "{}", err.message());
+    }
+
     #[tokio::test]
     async fn test_add_peer_sends_command_on_valid_request() {
         let state = arc_state(65001, &[]);
