@@ -871,7 +871,8 @@ successful call does not by itself mean a peer was sent `next_hop`**
   deviation, **not something RFC 4271 authorises on its own**: §5.1.3 allows a
   third-party next hop toward an eBGP peer only if that peer "shares a common
   subnet with this address", and pathvectord does not know the peers' subnets, so
-  it does not check. Setting it is the operator saying so. Preserving the next
+  it does not check ([#351](https://github.com/dbrucknr/pathvector/issues/351)).
+  Setting it is the operator saying so. Preserving the next
   hop of a route *learned* from an eBGP peer is separate and not covered by this
   setting.
 - Set it in the config file (below), with `AddPeer`

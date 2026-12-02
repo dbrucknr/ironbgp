@@ -39,4 +39,4 @@ refusal and its all-or-nothing batch, withholding for a later session and policy
 `pathvectord/tests/originated_next_hop.rs`, which asserts the NEXT_HOP a mock peer receives from the
 real daemon for eBGP (preserve; the SHALL NOT case; an exact request) and iBGP. `RFC_AUDIT.md`'s
 row recording the unconditional rewrite as a deliberate default is updated. Not done: the shared-
-subnet condition is not enforced (the daemon does not know its peers' subnets).
+subnet condition is not enforced (the daemon does not know its peers' subnets, [#351](https://github.com/dbrucknr/pathvector/issues/351)).
