@@ -559,7 +559,7 @@ carries it, and never advertising it.
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
 | AS 0 refused in `local_as`, `confederation_id`, `remote_as` when the config (or dynamic-peer sidecar) is read | `src/config.rs` | ✅ | `as_zero_is_refused_in_every_identity_field`, `non_zero_identities_parse`, `sidecar_entry_with_as_zero_is_skipped` |
-| AS 0 and AS_TRANS (23456) rejected as `remote_as` over gRPC | `src/grpc.rs` `validate_remote_as` | ✅ | `test_add_peer_rejects_as_zero` |
+| AS 0 and AS_TRANS (23456) refused as `local_as`, `confederation_id` and `remote_as`, from the file, the sidecar and gRPC alike (issue #234; the file did not refuse AS_TRANS before) | `src/validation/asn.rs` | ✅ | `as_zero_and_as_trans_identify_no_speaker`, `only_zero_and_as_trans_are_unusable`, `test_add_peer_rejects_as_zero` |
 | Received AS_PATH containing AS 0: treat-as-withdraw, older route removed | `src/daemon/ingress.rs` | ✅ | `ingress_drop_tests.rs`, `prohibited_replacement_removes_the_installed_v4_route` / `_v6_route` (wire → FSM → daemon) |
 | Received AGGREGATOR with AS 0: attribute discarded, route kept | `pathvector-session` decoder | ✅ | `as_zero_aggregator_keeps_the_route_without_the_attribute` |
 | §2: "MUST NOT originate or propagate": AS 0 in AS_PATH is not advertised (a previous advertisement is withdrawn); an AS 0 AGGREGATOR is left off; AS4_PATH / AS4_AGGREGATOR are derived from these | `src/egress.rs`, `src/outbound.rs` | ✅ | `as_zero_in_as_path_is_never_advertised`, `as_zero_aggregator_is_omitted_by_both_builders` |
@@ -976,3 +976,28 @@ codebase for a "prepend N times" config field. Filed as a follow-up
 deferred: the gRPC `AddPeer` RPC does not yet expose a
 `confederation_member` field, so dynamically-added peers cannot be
 configured as confederation members (static config only, for now).
+
+---
+
+## Configuration validation (issue #234)
+
+**Owns:** What an operator may configure, checked before the daemon starts and when a
+peer is added. The wire behaviour each rule protects is in `pathvector-session`.  
+**Boundary:** `src/validation/` (pure rules and the filesystem port) and `src/preflight.rs`.
+
+| Requirement | File | Status | Verified by |
+|---|---|---|---|
+| RFC 6286 §2.1: the BGP Identifier is a 4-octet **non-zero** integer, so only `0.0.0.0` is refused (RFC 4271 §4.2's "valid IP host address" is relaxed) | `src/validation/daemon.rs` | ✅ | `only_a_zero_bgp_identifier_is_invalid` |
+| RFC 6286 §2.2: equality with a peer's identifier is known only from its OPEN | `pathvector-session` | n/a here | issue #99 |
+| RFC 4271 §4.2: "Hold Time MUST be either zero or at least three seconds", for the daemon default and each peer | `src/validation/daemon.rs` | ✅ | `hold_time_is_zero_or_at_least_three_everywhere` |
+| RFC 4271 §8.2.2: ConnectRetryTimer "SHOULD be sufficiently large to allow TCP initialization"; a configured 0 is refused because the session would raise it | `src/validation/peer.rs` | ✅ | `connect_retry_time_of_zero_is_refused` |
+| RFC 6793 §3: AS_TRANS (23456) is a placeholder, not an identity | `src/validation/asn.rs` | ✅ | `as_zero_and_as_trans_identify_no_speaker` |
+| RFC 7300 §5: Last ASNs "SHOULD NOT" be treated as errors; a warning for the local AS is allowed | `src/validation/daemon.rs` | ✅ | `a_last_asn_is_a_warning_for_the_local_as_and_nothing_for_a_peer` |
+| RFC 6996 / RFC 5398: private-use and documentation AS numbers are ordinary identities | `src/validation/asn.rs` | ✅ | `private_and_documentation_as_numbers_are_accepted` |
+| RFC 4724 §3: Restart Time is 12 bits (clamped, so a warning) | `src/validation/daemon.rs` | ✅ | `a_restart_time_that_does_not_fit_twelve_bits_is_a_warning` |
+| RFC 9234 §4: BGP Roles are for eBGP sessions | `src/validation/peer.rs` | ✅ | `a_role_on_an_ibgp_peer_conflicts` |
+| RFC 4456 §4: route reflection is among IBGP peers | `src/validation/peer.rs` | ✅ | `a_route_reflector_client_must_be_internal` |
+| RFC 5065 §4: Member-AS Number toward members, Confederation Identifier toward everyone else | `src/validation/peer.rs` | ✅ | `confederation_settings_must_agree_with_each_other` |
+| RFC 5925 §8: a required TCP MD5 key must be enforced; it cannot be toward an IPv6 peer | `src/validation/peer.rs` | ✅ | `md5_toward_an_ipv6_peer_cannot_be_enforced`, `add_peer_applies_the_same_rules_as_the_config_file` |
+| A peer address appears once, across the file and the sidecar (merged first; the file wins) | `src/validation/peer.rs`, `src/preflight.rs` | ✅ (ADR-010) | `a_peer_address_may_appear_only_once`, `a_peer_in_both_the_file_and_the_sidecar_is_one_peer_and_a_warning` |
+| Nothing is bound, spawned or written before the verdict; `check` changes nothing | `src/preflight.rs`, `src/main.rs` | ✅ | `a_refused_start_binds_no_port`, `check_accepts_a_good_configuration_and_changes_nothing` |

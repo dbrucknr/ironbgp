@@ -83,7 +83,9 @@ INFO pathvectord: session established peer=10.0.0.1 remote_as=65001 hold_time=90
 
 ## Configuration
 
-pathvectord takes a TOML file as its only argument.
+pathvectord takes a TOML file as its only argument. The whole file, and the peers
+saved beside it, are checked before anything is bound, started or written; see
+[Checking a configuration](#checking-a-configuration).
 
 ### Minimal example
 
@@ -102,8 +104,8 @@ remote_as = 65001
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `local_as` | `u32` | **required** | This router's AS number |
-| `bgp_id` | `IPv4` | **required** | Router-ID in dotted-decimal. Must not be a loopback address (`127.0.0.0/8`) — real BGP implementations reject loopback BGP IDs (RFC 6286 §2.1) |
-| `hold_time` | `u16` | `90` | Proposed hold timer in seconds. Negotiated down to the peer's value if lower |
+| `bgp_id` | `IPv4` | **required** | Router-ID in dotted-decimal. Only `0.0.0.0` is refused: RFC 6286 §2.1 makes the BGP Identifier a non-zero 32-bit value, no longer necessarily a host address. Some implementations nonetheless refuse a loopback identifier from a peer (GoBGP did in interoperability testing), so use a non-loopback value when peering with them |
+| `hold_time` | `u16` | `90` | Proposed hold timer in seconds. Negotiated down to the peer's value if lower. `0` or at least `3` (RFC 4271 §4.2); `1` and `2` are refused |
 | `grpc_port` | `u16` | `50051` | TCP port for the gRPC management API |
 | `management` | table | loopback, plaintext | Where the management API listens and who may use it. See [Securing the management API](#securing-the-management-api) |
 | `metrics_port` | `u16` | — | TCP port for the Prometheus `/metrics` scrape endpoint. Omit to disable. Conventional value: `9179` |
@@ -132,6 +134,54 @@ remote_as = 65001
 | `stale_route_time` | `u16` | `180` | RFC 8538 stale timer: the longest, in seconds, that a route kept by Graceful Restart may stay stale. `0` disables it. Dynamic peers use the default. See [The stale timer](#the-stale-timer-rfc-8538-41) |
 | `md5_password` | `string` | — | TCP MD5SIG authentication password (RFC 2385), 1–80 bytes; an empty or longer value is a config error. Both sides must use the same password. Linux only; see note below |
 | `blackhole_authorized_prefixes` | list of IPv4/IPv6 prefixes | — (**denied**) | RFC 7999 BLACKHOLE: setting this **is** the agreement to honor the BLACKHOLE community (65535:666) on this session, and the list is the scope the peer may blackhole (a `/32` or `/128` inside an authorized `/24` or `/48` is covered). Omitted: BLACKHOLE-tagged announcements are ignored — no null route, no Loc-RIB entry, nothing exported. See [BLACKHOLE](#blackhole-routes-rfc-7999) |
+
+### Checking a configuration
+
+```bash
+pathvectord check config.toml
+```
+
+reads what a start would read and decides what a start would decide, and does nothing
+else: it binds no port, starts no task, writes no file, and leaves the sidecar's
+permissions as they are. It is meant for CI and for the step before a deployment.
+
+- Exit status `0`: the configuration may be started. Warnings, if any, are on stderr
+  and counted on the `ok` line on stdout.
+- Exit status `1`: it may not. **Every** error found is on stderr, not just the first,
+  one line each. (A file that is not TOML at all is the one exception: nothing else
+  is known about it.)
+
+Starting the daemon runs the same check first, as the same code, and exits `1` with the
+same message before any socket is bound, task started, kernel route touched or file
+written. The peers saved in the sidecar are part of what is checked: the daemon runs the
+file's peers and the sidecar's together, so that is what has to hold, and an error on a
+saved peer says which file holds it. A peer added over gRPC (`AddPeer`) goes through the
+same peer rules, so it cannot be added if the file would be refused for it.
+
+Errors stop the start. Warnings do not; they say what the daemon will do other than the
+file seems to say.
+
+| Subject | Refused (error) | Accepted with a warning |
+|---|---|---|
+| AS numbers | `local_as`, `confederation_id` and `remote_as` of `0` (RFC 7607 §2) or `23456`, `AS_TRANS` (RFC 6793 §3) | `local_as` of `65535` or `4294967295`, the "Last ASNs" (RFC 7300 §5: "MAY" warn, "SHOULD NOT" treat as an error); `confederation_id` equal to `local_as` |
+| BGP Identifier | `0.0.0.0` (RFC 6286 §2.1) | |
+| Timers | `hold_time` of `1` or `2`, daemon or peer (RFC 4271 §4.2); `connect_retry_time = 0`, which the session would raise to 1 s | `graceful_restart_time` over `4095`, which is clamped (RFC 4724 §3); `restarting = true` without a restart time; `replay_timeout` not shorter than `graceful_restart_time` |
+| Peers | the same `address` twice; an address no peer can have (`0.0.0.0`, `::`, multicast, broadcast); `port = 0` | `max_prefixes_*` of `0`; `max_prefixes_restart` without a limit; a `shutdown_message` over 128 bytes (cut, RFC 9003 §2) |
+| TCP MD5 | `md5_password` toward an IPv6 peer with `tcp_md5_enforcement = "required"` (RFC 5925 §8: the session could never connect) | the same under `"best-effort"`: it connects unauthenticated |
+| Role and peer type | `role` on an iBGP peer (RFC 9234 §4); `is_rr_client` on an eBGP peer (RFC 4456 §4); `confederation_member` without a `confederation_id`, or toward the same AS (RFC 5065 §4); a peer that is not a member whose `remote_as` is the `confederation_id` | |
+| Ports | two listeners on one port where their addresses overlap (`bgp_port` takes every address; `metrics_port` is on `0.0.0.0`); a `[daemon.rpki]` port of `0` | a listener port of `0`, which the OS picks and no peer or probe can know |
+| Kernel tables | `fib_table` with no `next_hop_table` where one is required; `fib_required` with `fib_install = false` | `fib_table = 255`, the Linux `local` table |
+| Files | the management TLS files missing, unreadable or inconsistent; with `fib_install = true`, a `fib_journal` that cannot be created or written, or that is the config file or sidecar; a sidecar that is damaged or is not a file | a sidecar whose directory is not writable, so changes over gRPC could not be saved |
+
+A peer that the file and the sidecar both name is **not** an error, and is reported as a
+warning: the file wins, as [`PERSISTENCE.md`](PERSISTENCE.md) describes, so it is one
+peer and one session. (DECISIONS.md, ADR-010, says why.)
+
+What `check` cannot know: whether the kernel supports TCP MD5 or route writes, whether a
+port below 1024 may be bound by the user the daemon runs as, and whether a directory is
+writable beyond its permission bits (ACLs, read-only mounts). Those are reported by the
+daemon when it first uses them, as before. A BGP Identifier's uniqueness within the AS
+(RFC 6286 §2.2) depends on what a peer sends and is checked when the session opens.
 
 ### Kernel routing tables
 

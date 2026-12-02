@@ -381,3 +381,52 @@ open.
   policy routing rules are not followed, only one table is looked at (issue #186), and a
   default route resolves (`pathvectord/README.md`, "Kernel routing tables").
 
+---
+
+## ADR-010 — One configuration validator, and a peer in both the file and the sidecar is not an error
+
+**Date:** 2026-12-02  
+**Status:** Accepted for the code; the second point departs from the wording of issue #234
+and awaits explicit acceptance
+
+### Context
+
+Static TOML got no comprehensive check before sessions started, and the checks that
+existed lived in `main` (fib tables, management) or in the gRPC handler (`remote_as`
+0 and 23456). The same input was judged differently by the file and by `AddPeer`.
+Issue #234 asks for one validator, run before any side effect, used by startup and by
+gRPC, with a dry-run command, and for duplicate peers "across static and persisted
+dynamic config" to be rejected.
+
+### Decision
+
+1. **One validator.** `Config::validate()` (pure) and `check_paths` (behind the `Host`
+   port) in `pathvectord/src/validation/`, driven by `preflight::prepare`, which both
+   `pathvectord <config>` and `pathvectord check <config>` call. `AddPeer` calls the
+   per-peer part (`validate_peer`) with the daemon's AS, confederation and MD5 policy.
+2. **A peer in the file and the sidecar stays one peer and a warning.**
+   `persistence::restore` merges the two before validation, the file's entry wins, and
+   `validate()` rejects a duplicate in the merged list, so two sessions to one address
+   cannot start. A name in both is reported, not refused.
+3. **RFC "SHOULD NOT" is a warning.** RFC 7300 §5 says Last ASNs should not be treated
+   as errors, so `local_as = 65535` warns. AS 0 (RFC 7607) and AS_TRANS (RFC 6793) are
+   refused. A graceful restart time that does not fit 12 bits stays clamped, with a
+   warning, because that behaviour is documented and tested.
+
+### Rationale
+
+Point 2: `PERSISTENCE.md` has promised since the sidecar was added that "the config file
+wins" and that the saved entry takes effect again if the peer is later removed from the
+file. Promoting a runtime peer into the file is the natural way to adopt it; refusing to
+start because an operator did so would turn a tidy-up into an outage, and the hazard the
+issue names (two sessions, shared state) cannot occur once the merge has picked one.
+Rejecting would be a one-line change in `preflight::restore_notes` if wanted.
+
+### Consequences
+
+- Settings the daemon used to log a warning for and ignore are now errors: `role` on an
+  iBGP peer, `is_rr_client` on an eBGP peer, `confederation_member` without a
+  confederation. A configuration that started before may now be refused; `check` names
+  each. The runtime warnings remain for configurations built without the validator.
+- The validator reads, never writes. What only the host can say (kernel TCP MD5 support,
+  bind privilege, ACLs) is still reported by the daemon when it first needs it.

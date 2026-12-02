@@ -207,6 +207,19 @@ blocks waiting on slow gRPC clients.
 
 ---
 
+## Configuration validation
+
+`pathvectord/src/validation/` holds every rule about what an operator may configure:
+`Config::validate()` and `validate_peer()` are pure functions of the configuration, and
+the filesystem checks run against a `Host` port (`OsHost` only inspects metadata).
+`pathvectord/src/preflight.rs` is the one place that reads the config file and the
+sidecar, merges them, runs the rules and decides. `pathvectord <config>` calls it before
+binding, spawning or writing anything, `pathvectord check <config>` calls it and stops,
+and `AddPeer` calls `validate_peer` with the daemon's context, so the three cannot drift.
+See `pathvectord/README.md`, "Checking a configuration", and ADR-010.
+
+---
+
 ## Supervision and health
 
 `pathvectord/src/supervision/` classifies failures and watches every long-lived task.

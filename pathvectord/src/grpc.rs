@@ -2459,8 +2459,15 @@ mod tests {
         // cannot be applied to an IPv6 peer, so the session could not connect.
         let err = add("2001:db8::1", 65002, "key").await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert!(err.message().starts_with("md5_password: "), "{}", err.message());
-        assert!(cmd_rx.try_recv().is_err(), "a refused add reached the daemon");
+        assert!(
+            err.message().starts_with("md5_password: "),
+            "{}",
+            err.message()
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "a refused add reached the daemon"
+        );
 
         // Under "best-effort" the same request is a warning, and goes through.
         state.write().await.peer_context.md5_enforcement =
