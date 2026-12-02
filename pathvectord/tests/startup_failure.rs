@@ -117,7 +117,7 @@ fn both_bgp_ports_taken_exits_1() {
 }
 
 /// `config` with one static peer, at `peer_port` on loopback.
-fn with_peer(config: String, peer_port: u16) -> String {
+fn with_peer(config: &str, peer_port: u16) -> String {
     format!("{config}\n[[peers]]\naddress = \"127.0.0.1\"\nremote_as = 65002\nport = {peer_port}\n")
 }
 
@@ -128,7 +128,7 @@ fn assert_exits_without_dialling(dir: &Path, config: impl FnOnce(u16) -> String,
     let (peer, port) = taken_port();
     peer.set_nonblocking(true).unwrap();
     assert_eq!(
-        exit_code(dir, &with_peer(config(port), port), Some(health)),
+        exit_code(dir, &with_peer(&config(port), port), Some(health)),
         Some(1)
     );
     assert!(peer.accept().is_err(), "a session was dialled");

@@ -27,8 +27,8 @@ use pathvector_client::{
 use pathvector_session::{
     framing::BgpCodec,
     message::{
-        BgpMessage, Capability, GracefulRestartFamily, OpenMessage, PathAttribute, Prefix,
-        UpdateMessage,
+        BgpMessage, Capability, GracefulRestartFamily, NotificationMessage, OpenMessage,
+        PathAttribute, Prefix, UpdateMessage,
     },
 };
 use pathvector_types::{AfiSafi, AsPath, Asn};
@@ -435,6 +435,34 @@ impl Daemon {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
+    /// Sends the process `signal` (`TERM` or `INT`), as an operator or a
+    /// service manager would. The tests cannot call `kill(2)`: the crate
+    /// forbids `unsafe`.
+    pub fn signal(&self, signal: &str) {
+        let status = Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(self.child.id().to_string())
+            .status()
+            .unwrap();
+        assert!(status.success(), "kill -{signal} failed");
+    }
+
+    /// Waits for the daemon to exit, and panics if it has not within `within`.
+    pub async fn exit_status(&mut self, within: Duration) -> std::process::ExitStatus {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the daemon was still running {within:?} after it was told to stop:\n{}",
+                self.log_text()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// SIGKILL: the daemon gets no chance to write anything on the way out.
     pub fn kill(mut self) {
         self.child.kill().unwrap();
@@ -515,11 +543,17 @@ impl FakePeer {
 
     /// Accepts the daemon's next connection and completes the handshake.
     pub async fn accept(&self) -> Session {
+        self.accept_with(0).await
+    }
+
+    /// [`FakePeer::accept`], with these Restart Flags in the peer's Graceful
+    /// Restart capability ([`Session::establish_with`]).
+    pub async fn accept_with(&self, restart_flags: u8) -> Session {
         let (stream, _) = tokio::time::timeout(TIMEOUT, self.0.accept())
             .await
             .expect("the daemon never dialled the peer")
             .unwrap();
-        Session::establish(stream).await
+        Session::establish_with(stream, restart_flags).await
     }
 
     /// Whether the daemon dials within `wait`, however soon it closes the
@@ -694,6 +728,12 @@ pub struct Session {
 
 impl Session {
     pub async fn establish(stream: TcpStream) -> Self {
+        Self::establish_with(stream, 0).await
+    }
+
+    /// [`Session::establish`], with these Restart Flags in the peer's Graceful
+    /// Restart capability: `0b0100` is RFC 8538's "N" bit.
+    pub async fn establish_with(stream: TcpStream, restart_flags: u8) -> Self {
         let (r, w) = stream.into_split();
         let mut reader = FramedRead::new(r, BgpCodec::new());
         let mut writer = FramedWrite::new(w, BgpCodec::new());
@@ -715,7 +755,7 @@ impl Session {
                     Capability::FourByteAsn(u32::from(PEER_AS)),
                     Capability::RouteRefresh,
                     Capability::GracefulRestart {
-                        restart_flags: 0,
+                        restart_flags,
                         restart_time: 120,
                         families: families
                             .into_iter()
@@ -745,6 +785,29 @@ impl Session {
             .expect("timed out waiting for the daemon")
             .expect("the daemon closed the connection")
             .expect("decode error")
+    }
+
+    /// Reads until the daemon's NOTIFICATION, skipping what it sends before.
+    pub async fn notification(&mut self) -> NotificationMessage {
+        loop {
+            match self.recv().await {
+                BgpMessage::Notification(notification) => return notification,
+                BgpMessage::Update(_) | BgpMessage::Keepalive | BgpMessage::RouteRefresh(_) => {}
+                other => panic!("expected a NOTIFICATION, got {other:?}"),
+            }
+        }
+    }
+
+    /// Whether the daemon has closed the connection, after anything it had
+    /// left to send.
+    pub async fn closed_by_daemon(&mut self) -> bool {
+        loop {
+            match tokio::time::timeout(TIMEOUT, self.reader.next()).await {
+                Err(_) => return false,
+                Ok(None | Some(Err(_))) => return true,
+                Ok(Some(Ok(_))) => {}
+            }
+        }
     }
 
     pub async fn next_update(&mut self) -> UpdateMessage {
