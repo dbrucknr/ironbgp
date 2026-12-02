@@ -24,7 +24,8 @@ pathvector-credentials    (secret newtypes, no required deps — leaf)
 pathvector-client  pathvector-sys  pathvectord
 
 pathvector-client         (gRPC client library — only the leaf above)
-pathvector-bmp            (future BMP receiver — not yet started)
+pathvector-bmp            (BMP monitoring station — uses pathvector-session's codec
+                           and pathvector-rib's AdjRibIn; nothing depends on it)
 ```
 
 **`pathvector-client` depends on no BGP implementation crate.** Its one internal

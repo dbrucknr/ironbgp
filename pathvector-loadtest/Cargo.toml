@@ -28,6 +28,12 @@ path = "src/bin/equivalence.rs"
 # Spawns real pathvectord children, like `loadtest`; see above.
 test = false
 
+[[bin]]
+name = "headtohead"
+path = "src/bin/headtohead.rs"
+# Its main starts real daemons (pathvectord and BIRD, FRR, GoBGP containers);
+# its unit tests (the report, process lookup) start none.
+
 # The churn and soak harness (PR-6). Same reason for `test = false`.
 [[bin]]
 name = "soak"
