@@ -568,7 +568,8 @@ binds loopback by default.
 |---|---|
 | `metrics_port` only | `127.0.0.1:<metrics_port>`: a scraper on the same host (an agent, a sidecar) |
 | `metrics_port` and `metrics_address = "192.0.2.10"` | that address only |
-| `metrics_port` and `metrics_address = "0.0.0.0"` (or `"::"`) | every address of the host |
+| `metrics_port` and `metrics_address = "0.0.0.0"` | every IPv4 address of the host |
+| `metrics_port` and `metrics_address = "::"` | every IPv6 address of the host; whether IPv4 connections are accepted too (as IPv4-mapped addresses) depends on the platform's socket defaults, so do not rely on it |
 | `metrics_address` only | nothing is served: `metrics_port` is what enables the endpoint |
 
 `metrics_address` takes one IP address, not a name. Any address that is not loopback, a

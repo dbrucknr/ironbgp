@@ -9,9 +9,13 @@
 //! reachable at the same address, so that an address this host does not have
 //! cannot make the check pass.
 //!
-//! Needs an address of this host that is not `127.0.0.1`: an interface address,
-//! or `127.0.0.2` (always on Linux; on macOS after
-//! `sudo ifconfig lo0 alias 127.0.0.2 up`).
+//! Needs `127.0.0.2` (always there on Linux; on macOS after
+//! `sudo ifconfig lo0 alias 127.0.0.2 up`). The other address is the one
+//! traffic to the outside leaves from where there is one, and `127.0.0.2`
+//! where there is not (an isolated network namespace, a host with only
+//! loopback). The tests hold in both: whether a warning is expected follows
+//! from the address, not from which of the two was found. `127.0.0.2` is also
+//! dialled on its own, so the loopback case is checked on every host.
 
 mod common;
 
@@ -37,7 +41,7 @@ fn other_address() -> IpAddr {
     [outbound.ok(), Some(ROUTE_PEER)]
         .into_iter()
         .flatten()
-        .find(|ip| !ip.is_loopback() || *ip != LOOPBACK)
+        .find(|ip| *ip != LOOPBACK)
         .filter(|ip| TcpListener::bind((*ip, 0)).is_ok())
         .or_else(|| {
             TcpListener::bind((ROUTE_PEER, 0))
@@ -77,6 +81,17 @@ async fn start(address: Option<IpAddr>) -> Daemon {
 
 /// The warning that says the endpoint can be reached from elsewhere.
 const EXPOSED: &str = "which is not a loopback address";
+
+/// `127.0.0.2`, which these tests need whatever [`other_address`] finds.
+fn second_loopback() -> IpAddr {
+    if let Err(e) = TcpListener::bind((ROUTE_PEER, 0)) {
+        panic!(
+            "cannot listen on {ROUTE_PEER}: {e}\n\
+             On macOS add it first: sudo ifconfig lo0 alias {ROUTE_PEER} up"
+        );
+    }
+    ROUTE_PEER
+}
 
 #[tokio::test]
 async fn with_no_address_it_is_loopback_only() {
@@ -123,6 +138,10 @@ async fn an_explicit_loopback_address_is_loopback_only() {
     daemon.kill();
 }
 
+/// The address set is served and loopback is not. The warning is logged exactly
+/// when the address is not loopback: [`other_address`] is an interface address
+/// on most hosts and `127.0.0.2` on a host with no route out, and a warning for
+/// `127.0.0.2` would be as wrong as none for an interface address.
 #[tokio::test]
 async fn a_specific_address_is_served_there_and_not_on_loopback() {
     let other = other_address();
@@ -132,10 +151,29 @@ async fn a_specific_address_is_served_there_and_not_on_loopback() {
     assert!(serves_metrics(other, port).await, "{other}");
     assert_eq!(dial(LOOPBACK, port), Dial::Refused, "loopback");
     let log = daemon.log_text();
-    assert!(
-        log.contains(EXPOSED) && log.contains(&format!("{other}:{port}")),
-        "{log}"
+    assert!(log.contains(&format!("{other}:{port}")), "{log}");
+    assert_eq!(
+        log.contains(EXPOSED),
+        !other.is_loopback(),
+        "{other} warned about: {log}"
     );
+    daemon.kill();
+}
+
+/// The fallback of [`other_address`], checked on every host: a loopback address
+/// other than `127.0.0.1` is served only there, and it is not exposed, so no
+/// warning is logged.
+#[tokio::test]
+async fn another_loopback_address_is_served_there_without_a_warning() {
+    let address = second_loopback();
+    let daemon = start(Some(address)).await;
+    let port = daemon.metrics_port;
+
+    assert!(serves_metrics(address, port).await, "{address}");
+    assert_eq!(dial(LOOPBACK, port), Dial::Refused, "loopback");
+    let log = daemon.log_text();
+    assert!(log.contains(&format!("{address}:{port}")), "{log}");
+    assert!(!log.contains(EXPOSED), "{log}");
     daemon.kill();
 }
 
