@@ -999,5 +999,5 @@ peer is added. The wire behaviour each rule protects is in `pathvector-session`.
 | RFC 4456 §4: route reflection is among IBGP peers | `src/validation/peer.rs` | ✅ | `a_route_reflector_client_must_be_internal` |
 | RFC 5065 §4: Member-AS Number toward members, Confederation Identifier toward everyone else | `src/validation/peer.rs` | ✅ | `confederation_settings_must_agree_with_each_other` |
 | RFC 5925 §8: a required TCP MD5 key must be enforced; it cannot be toward an IPv6 peer | `src/validation/peer.rs` | ✅ | `md5_toward_an_ipv6_peer_cannot_be_enforced`, `add_peer_applies_the_same_rules_as_the_config_file` |
-| A peer address appears once, across the file and the sidecar (merged first; the file wins) | `src/validation/peer.rs`, `src/preflight.rs` | ✅ (ADR-010) | `a_peer_address_may_appear_only_once`, `a_peer_in_both_the_file_and_the_sidecar_is_one_peer_and_a_warning` |
+| A peer address appears once, across the file and the sidecar (merged first; the file wins) | `src/validation/peer.rs`, `src/preflight.rs` | ✅ (ADR-013) | `a_peer_address_may_appear_only_once`, `a_peer_in_both_the_file_and_the_sidecar_is_one_peer_and_a_warning` |
 | Nothing is bound, spawned or written before the verdict; `check` changes nothing | `src/preflight.rs`, `src/main.rs` | ✅ | `a_refused_start_binds_no_port`, `check_accepts_a_good_configuration_and_changes_nothing` |

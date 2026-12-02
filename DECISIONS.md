@@ -383,7 +383,7 @@ open.
 
 ---
 
-## ADR-010 — One configuration validator, and a peer in both the file and the sidecar is not an error
+## ADR-013 — One configuration validator, and a peer in both the file and the sidecar is not an error
 
 **Date:** 2026-12-02  
 **Status:** Accepted for the code; the second point departs from the wording of issue #234

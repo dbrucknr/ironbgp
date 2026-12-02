@@ -33,7 +33,7 @@ that do nothing.
 `confederation_id`) is now refused; `check` names each. The README no longer says a
 loopback BGP Identifier is refused by the RFC: RFC 6286 §2.1 requires only non-zero.
 A peer named in both the file and the sidecar is still one peer, the file's, now with a
-warning at `check` (ADR-010; issue #234 asked for an error).
+warning at `check` (ADR-013; issue #234 asked for an error).
 
 Proof: `src/validation/tests.rs` (each rule from its clause, accepted and refused
 cases, and that all errors come together), `src/preflight.rs` (sidecar and file

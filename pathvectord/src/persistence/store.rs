@@ -51,7 +51,8 @@ impl std::error::Error for StoreError {}
 ///
 /// The file holds TCP MD5 passwords in clear text, so it is an
 /// [`OwnerOnlyFile`]: every write produces a new file with mode 0600, and
-/// [`load`](Self::load) removes group and other access from an existing one.
+/// [`restrict_access`](Self::restrict_access) removes group and other access from an
+/// existing one; a start calls it after the configuration has been validated.
 ///
 /// Clones share one write lock.
 #[derive(Clone)]
@@ -112,8 +113,8 @@ impl DynamicPeerStore {
     }
 
     /// The saved state, without changing the file. What `pathvectord check`
-    /// and the validation before startup read; [`load`](Self::load) is this
-    /// plus [`restrict_access`](Self::restrict_access).
+    /// and the validation before startup read. A start then calls
+    /// [`restrict_access`](Self::restrict_access).
     pub(crate) fn contents(&self) -> Result<Contents, StoreError> {
         Ok(self
             .read()?

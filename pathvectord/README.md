@@ -175,7 +175,7 @@ file seems to say.
 
 A peer that the file and the sidecar both name is **not** an error, and is reported as a
 warning: the file wins, as [`PERSISTENCE.md`](PERSISTENCE.md) describes, so it is one
-peer and one session. (DECISIONS.md, ADR-010, says why.)
+peer and one session. (DECISIONS.md, ADR-013, says why.)
 
 What `check` cannot know: whether the kernel supports TCP MD5 or route writes, whether a
 port below 1024 may be bound by the user the daemon runs as, and whether a directory is
