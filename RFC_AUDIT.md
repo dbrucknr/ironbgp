@@ -1375,6 +1375,7 @@ does to routes retained from an earlier session. The RFC 4271 procedures release
 the connection's own resources, and this connection has none. **Interpretation:**
 every handshake failure, Hard Reset included, keeps the retained routes and the
 original deadline; the Restart Time and the stale timer still bound them.
+Recorded as ADR-016 in `DECISIONS.md`.
 
 | Finding | Confidence | Resolution |
 |---|---|---|

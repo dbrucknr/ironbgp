@@ -672,9 +672,10 @@ impl Fsm {
             // No `SessionTerminated`: this connection never reached
             // Established, so no BGP session ended, as with every other
             // failure before Established. Routes a consumer retains from an
-            // earlier session for Graceful Restart stay: RFC 4724 §4.2 deletes
-            // them only "If the session does not get re-established within the
-            // "Restart Time"" (issue #218).
+            // earlier session for Graceful Restart are bounded by RFC 4724
+            // §4.2's "If the session does not get re-established within the
+            // "Restart Time"", and a failed handshake re-establishes nothing
+            // (issue #218).
             FsmInput::MessageReceived(BgpMessage::Notification(_)) | FsmInput::TcpFailed => {
                 self.peer_open = None;
                 self.negotiated_hold_time = 0;
@@ -2305,13 +2306,13 @@ mod tests {
     /// Issue #218: no failure before Established reports a session as ended,
     /// whichever state it happens in, and each one still retries.
     ///
-    /// RFC 4724 §4.2 deletes a Graceful Restart peer's retained routes only "If
+    /// RFC 4724 §4.2 bounds a Graceful Restart peer's retained routes by "If
     /// the session does not get re-established within the "Restart Time" that
     /// the peer advertised previously", and RFC 8538 §2 applies a new OPEN's
-    /// Graceful Restart parameters only "once the session has transitioned into
-    /// ESTABLISHED state". So a connection that dies on the way there is not
-    /// an event about the retained routes, and must look the same to the
-    /// consumer in `Connect`, `Active`, `OpenSent` and `OpenConfirm`.
+    /// Graceful Restart parameters "once the session has transitioned into
+    /// ESTABLISHED state". A connection that dies on the way there ended no
+    /// BGP session, so it must look the same to the consumer in `Connect`,
+    /// `Active`, `OpenSent` and `OpenConfirm`: no `SessionTerminated`.
     #[test]
     fn no_failure_before_established_reports_a_terminated_session() {
         let notification = || {

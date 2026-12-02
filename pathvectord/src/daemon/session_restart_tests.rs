@@ -33,15 +33,15 @@ use futures::{SinkExt, StreamExt};
 use pathvector_session::framing::BgpCodec;
 use pathvector_session::message::{
     BgpMessage, Capability, CeaseError, NotificationError, NotificationMessage, OpenMessage,
-    PathAttribute, UpdateMessage, UpdateMsgError,
+    PathAttribute, RouteRefreshMessage, UpdateMessage, UpdateMsgError,
 };
 use pathvector_session::transport::{
-    self, SessionCommand, SessionConfig, SessionEvent, SpawnedSessionHandle,
+    self, SessionCommand, SessionConfig, SessionEvent, SessionHandle, SpawnedSessionHandle,
 };
 use pathvector_types::{AsPath, Asn, Nlri, Origin};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio_util::codec::{FramedRead, FramedWrite};
 
 use super::peer::run_command_processor;
@@ -172,6 +172,52 @@ pub(super) struct Daemon {
     commands: mpsc::Sender<DaemonCommand>,
     /// Whether both ends advertise the RFC 8538 "N" bit.
     n_bit: bool,
+    /// With [`Daemon::start_graceful_holding_established`]: one release per
+    /// `Established` the session has emitted and is held back.
+    held: Option<Mutex<mpsc::Receiver<oneshot::Sender<()>>>>,
+}
+
+/// A real session handle that, when `held` is set, holds each `Established`
+/// back from the event loop until the test releases it.
+///
+/// The forwarding task asks for the next event only once the previous one is
+/// in the event loop's channel, so while an `Established` is held, everything
+/// the session emitted before it is already queued for the event loop, and
+/// nothing after it is.
+struct HoldEstablished {
+    inner: SpawnedSessionHandle,
+    held: Option<mpsc::Sender<oneshot::Sender<()>>>,
+}
+
+impl SessionHandle for HoldEstablished {
+    async fn start(&self) {
+        self.inner.start().await;
+    }
+    async fn next_event(&mut self) -> Option<SessionEvent> {
+        let event = self.inner.next_event().await;
+        if let (Some(held), Some(SessionEvent::Established(_))) = (&self.held, &event) {
+            let (release, released) = oneshot::channel();
+            if held.send(release).await.is_ok() {
+                let _ = released.await;
+            }
+        }
+        event
+    }
+    fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
+        self.inner.update_sender()
+    }
+    fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
+        self.inner.stop_sender()
+    }
+    fn incoming_sender(&self) -> mpsc::Sender<SessionCommand> {
+        self.inner.incoming_sender()
+    }
+    async fn send_route_refresh(&self, rr: RouteRefreshMessage) {
+        self.inner.send_route_refresh(rr).await;
+    }
+    async fn set_reconnect_capabilities(&self, caps: Vec<Capability>) {
+        self.inner.set_reconnect_capabilities(caps).await;
+    }
 }
 
 impl Daemon {
@@ -199,6 +245,7 @@ impl Daemon {
             (graceful_restart_time, false),
             n_bit,
             config::StaleRouteTime::default(),
+            false,
         )
         .await
     }
@@ -207,12 +254,29 @@ impl Daemon {
     /// given `[daemon] restarting`.
     pub(super) async fn start_graceful(restarting: bool) -> Self {
         let stale = config::StaleRouteTime::default();
-        Self::assemble(None, None, CONNECT_RETRY, (120, restarting), false, stale).await
+        Self::assemble(
+            None,
+            None,
+            CONNECT_RETRY,
+            (120, restarting),
+            false,
+            stale,
+            false,
+        )
+        .await
+    }
+
+    /// As [`start_graceful`](Self::start_graceful) (`restarting = false`), with
+    /// each `Established` held back from the event loop until
+    /// [`release_established`](Self::release_established).
+    pub(super) async fn start_graceful_holding_established() -> Self {
+        let stale = config::StaleRouteTime::default();
+        Self::assemble(None, None, CONNECT_RETRY, (120, false), false, stale, true).await
     }
 
     /// With Graceful Restart enabled and the peer's `stale_route_time`.
     pub(super) async fn start_with_stale_route_time(stale: config::StaleRouteTime) -> Self {
-        Self::assemble(None, None, CONNECT_RETRY, (120, false), false, stale).await
+        Self::assemble(None, None, CONNECT_RETRY, (120, false), false, stale, false).await
     }
 
     async fn assemble(
@@ -222,6 +286,7 @@ impl Daemon {
         (graceful_restart_time, restarting): (u16, bool),
         n_bit: bool,
         stale_route_time: config::StaleRouteTime,
+        hold_established: bool,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer_cfg = config::PeerConfig {
@@ -276,13 +341,22 @@ impl Daemon {
             sidecar_path: None,
             restored: Default::default(),
         };
-        let spawn = move |mut session: SessionConfig| -> SpawnedSessionHandle {
+        let (held_tx, held) = if hold_established {
+            let (tx, rx) = mpsc::channel(1);
+            (Some(tx), Some(Mutex::new(rx)))
+        } else {
+            (None, None)
+        };
+        let spawn = move |mut session: SessionConfig| -> HoldEstablished {
             session.connect_retry_time = connect_retry;
-            transport::spawn(session)
+            HoldEstablished {
+                inner: transport::spawn(session),
+                held: held_tx.clone(),
+            }
         };
 
         let (state, event_rx, event_tx, stop_senders, incoming, md5) =
-            build_daemon(&cfg, spawn).await;
+            build_daemon(&cfg, spawn.clone()).await;
         tokio::spawn(run_event_loop(
             event_rx,
             Arc::clone(&state),
@@ -319,7 +393,47 @@ impl Daemon {
             incoming,
             commands,
             n_bit,
+            held,
         }
+    }
+
+    /// Waits for the session's next `Established` and returns its release:
+    /// the event loop sees the `Established` once it is sent. Only with
+    /// [`start_graceful_holding_established`](Self::start_graceful_holding_established).
+    pub(super) async fn held_established(&self) -> oneshot::Sender<()> {
+        let mut held = self
+            .held
+            .as_ref()
+            .expect("start_graceful_holding_established")
+            .lock()
+            .await;
+        tokio::time::timeout(TIMEOUT, held.recv())
+            .await
+            .expect("the session never reached Established")
+            .expect("no session is running")
+    }
+
+    /// Returns once the event loop has handled every event queued for it
+    /// before this call.
+    ///
+    /// The marker is a `Retired` for an address no peer has: queued behind
+    /// those events, it is handled after them, and all it does is record a
+    /// dead session for that address, which is what this waits for.
+    pub(super) async fn event_loop_caught_up(&self) {
+        const MARKER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 255));
+        let mut dead = self.state.read().await.dead_sessions.subscribe();
+        assert!(!dead.borrow().contains(&MARKER), "marker already used");
+        self.event_tx
+            .send((MARKER, SessionEvent::Retired))
+            .await
+            .unwrap();
+        tokio::time::timeout(TIMEOUT, dead.wait_for(|dead| dead.contains(&MARKER)))
+            .await
+            .expect("the event loop never reached the marker")
+            .unwrap();
+        // Once the marker's batch has let go of the lock; so the marker can
+        // be used again.
+        self.state.write().await.clear_dead_session(MARKER);
     }
 
     /// Accepts the session's next dial and completes the handshake.

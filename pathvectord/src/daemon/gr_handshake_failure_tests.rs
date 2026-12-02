@@ -19,22 +19,25 @@
 // parameters, these new parameters apply once the session has transitioned
 // into ESTABLISHED state."
 //
-// So the routes stay until the session is re-established (and then the new
-// capability and End-of-RIB decide) or until the Restart Time the peer
-// advertised *previously* runs out. A connection that dies in Connect, OpenSent
-// or OpenConfirm has re-established nothing: it neither deletes the routes nor
-// restarts or extends the Restart Time.
+// So a connection that dies in Connect, OpenSent or OpenConfirm has
+// re-established nothing: under §4.2 it neither ends the Restart Time the peer
+// advertised *previously* nor restarts or extends it. (Other things still end
+// retained routes, such as the RFC 8538 §4.1 stale timer or removing the peer;
+// none of them is a failed handshake.)
 //
 // RFC 4724 §4 ("the normal BGP procedures MUST be followed when the TCP session
 // terminates due to the sending or receiving of a BGP NOTIFICATION message")
 // and RFC 8538 §3.2 (on a Hard Reset, "terminate the BGP session following the
 // standard procedures in [RFC4271]") govern a NOTIFICATION that ends a BGP
-// session. Neither RFC says what a NOTIFICATION on a connection that never
-// reached Established does to routes retained from an earlier session. The
+// session, and RFC 8538 §3.2 opens "Whenever a BGP speaker receives a Hard
+// Reset". Neither RFC says whether a NOTIFICATION on a connection that never
+// reached Established also ends routes retained from an earlier session. The
 // RFC 4271 procedures act on the connection's own resources, and this
 // connection has none (it carried no UPDATE). This implementation therefore
 // keeps the retained routes for every handshake failure, Hard Reset included;
-// the Restart Time and the RFC 8538 §4.1 stale timer still bound them.
+// the Restart Time and the RFC 8538 §4.1 stale timer still bound them. This is
+// an interpretation, recorded as ADR-016 in DECISIONS.md, not an exemption the
+// RFCs state.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
@@ -276,10 +279,15 @@ async fn fail(failure: Failure, mut conn: PeerConn) {
 /// §4.2, the Restart Time "that the peer advertised previously"). After it, the
 /// route must still be held and stale: the new capability sets the F bit, so
 /// §4.2 keeps it until End-of-RIB, and the failed handshake must not have
-/// deleted it in between. The session's events reach the daemon in order, so
-/// any teardown the failure caused is processed before the Established check.
+/// deleted it in between.
+///
+/// The deadline is checked with the next session's `Established` held back
+/// from the event loop and after the loop has handled everything queued
+/// before it. Whatever the session emitted for the failure precedes that
+/// `Established` in its event stream, so it has been handled by then, however
+/// late; and the `Established`, which removes the deadline, has not.
 async fn failed_handshake_keeps_retained_routes(failure: Failure) {
-    let daemon = Daemon::start_graceful(false).await;
+    let daemon = Daemon::start_graceful_holding_established().await;
     let prefix: Nlri<Ipv4Addr> = "192.0.2.0/24".parse().unwrap();
     let route = async || {
         daemon
@@ -296,6 +304,7 @@ async fn failed_handshake_keeps_retained_routes(failure: Failure) {
     conn.send(open()).await;
     assert!(matches!(conn.recv().await, BgpMessage::Keepalive));
     conn.send(BgpMessage::Keepalive).await;
+    daemon.held_established().await.send(()).unwrap();
     daemon.wait_until_registered().await;
     conn.send(announce(&[[192, 0, 2, 0]])).await;
     wait_for("the route to be held", async || route().await.is_some()).await;
@@ -310,10 +319,12 @@ async fn failed_handshake_keeps_retained_routes(failure: Failure) {
     let deadline = daemon.state.read().await.gr.deadlines[&PEER];
 
     fail(failure, next_dial(&daemon).await).await;
-    // The session has handled the failure once it dials again.
     let mut conn = next_dial(&daemon).await;
-    // Room for the event loop to act on anything the failure sent it.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    conn.send(open()).await;
+    assert!(matches!(conn.recv().await, BgpMessage::Keepalive));
+    conn.send(BgpMessage::Keepalive).await;
+    let established = daemon.held_established().await;
+    daemon.event_loop_caught_up().await;
     assert_eq!(
         daemon.state.read().await.gr.deadlines.get(&PEER),
         Some(&deadline),
@@ -325,9 +336,7 @@ async fn failed_handshake_keeps_retained_routes(failure: Failure) {
         "{failure:?}: retained routes kept"
     );
 
-    conn.send(open()).await;
-    assert!(matches!(conn.recv().await, BgpMessage::Keepalive));
-    conn.send(BgpMessage::Keepalive).await;
+    established.send(()).unwrap();
     daemon.wait_until_registered().await;
     assert_eq!(
         route().await,
@@ -356,10 +365,11 @@ async fn cease_in_open_confirm_keeps_retained_routes() {
     failed_handshake_keeps_retained_routes(Failure::CeaseInOpenConfirm).await;
 }
 
-/// RFC 8538 §3.2 applies "standard procedures in [RFC4271]" to a Hard Reset; on
-/// a connection that never reached Established those delete nothing it holds.
-/// The "N" bit was not exchanged in the last Established session either. See
-/// the file comment for why the retained routes are kept.
+/// RFC 8538 §3.2 applies "standard procedures in [RFC4271]" to a Hard Reset.
+/// This connection never reached Established and carried no UPDATE; whether a
+/// Hard Reset on it also ends routes retained from an earlier session is not
+/// stated. Keeping them is ADR-016's interpretation; see the file comment. The
+/// "N" bit was not exchanged in the last Established session either.
 #[tokio::test]
 async fn hard_reset_in_open_confirm_keeps_retained_routes() {
     failed_handshake_keeps_retained_routes(Failure::HardResetInOpenConfirm).await;

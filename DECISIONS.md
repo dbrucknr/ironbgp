@@ -381,3 +381,71 @@ open.
   policy routing rules are not followed, only one table is looked at (issue #186), and a
   default route resolves (`pathvectord/README.md`, "Kernel routing tables").
 
+
+---
+
+## ADR-016 — A handshake that fails during a Graceful Restart window keeps the retained routes
+
+**Date:** 2026-12-02  
+**Status:** Accepted (issue #218, PR #348). An interpretation where the RFCs are silent.
+
+### Context
+
+While a Graceful Restart peer's routes are retained (RFC 4724 §4.2), the session keeps
+dialling. A new connection can fail before Established: TCP fails, or the peer sends a
+NOTIFICATION, possibly a Hard Reset (RFC 8538 §3), in OpenSent or OpenConfirm. Before
+issue #218, a failure in OpenConfirm was reported as `SessionTerminated` and the daemon
+flushed the retained routes.
+
+What the RFCs say:
+
+- RFC 4724 §4.2: "If the session does not get re-established within the "Restart Time"
+  that the peer advertised previously, the Receiving Speaker MUST delete all the stale
+  routes from the peer that it is retaining."
+- RFC 8538 §2: new Graceful Restart parameters "apply once the session has transitioned
+  into ESTABLISHED state."
+- RFC 4724 §4: "the normal BGP procedures MUST be followed when the TCP session terminates
+  due to the sending or receiving of a BGP NOTIFICATION message."
+- RFC 8538 §3.2: "Whenever a BGP speaker receives a Hard Reset, the speaker MUST terminate
+  the BGP session following the standard procedures in [RFC4271]."
+
+None of these says whether a NOTIFICATION, Hard Reset included, on a connection that
+never reached Established ends routing state retained from an earlier session. The RFCs
+do not exempt that case, and they do not make the Restart Time the only way retained
+routes end (the RFC 8538 §4.1 stale timer and removing the peer also end them).
+
+### Decision
+
+Every failure before Established, Hard Reset included, keeps the retained routes and the
+deadline the original loss set. The session emits no `SessionTerminated` before
+Established. The daemon ignores a `Terminated` that arrives while a restart window is open
+and no session has been Established since. Removing the peer still flushes, through
+`Retired`.
+
+### Rationale
+
+- A failed handshake re-establishes nothing, so under RFC 4724 §4.2 it neither ends nor
+  renews the Restart Time. Under RFC 8538 §2 the failed OPEN's parameters never apply.
+- The connection carried no UPDATE. The RFC 4271 procedures release the connection's own
+  resources, and it has none.
+- Retention stays bounded by the Restart Time the peer advertised previously and by the
+  stale timer.
+- The review of PR #348 cites BIRD as separating the two cases the same way at source
+  level: `bgp_conn_enter_close_state` and `bgp_conn_enter_idle_state` call
+  `bgp_conn_leave_established_state` only when the previous state was Established. This
+  supports the reading but is not an interoperability result.
+
+**Rejected:** flushing on a pre-Established Hard Reset, by reading RFC 8538 §3.1 ("the
+session is to be fully terminated") as covering routes retained from an earlier session.
+That reading is defensible. Choose it if an operator needs a Hard Reset sent during the
+handshake to clear retained state at once.
+
+### Consequences
+
+- A peer that keeps failing its handshakes keeps its stale routes until the Restart Time
+  or the stale timer ends them, not sooner.
+- `SessionTerminated` means what its documentation says ("after being Established").
+  Handshake attempts do not count as session losses in metrics. Diagnostics for failed
+  attempts, if needed, must come from somewhere else and must not reintroduce this event.
+- Tests: `pathvectord` `daemon::gr_handshake_failure_tests` and `pathvector-session`
+  `fsm::tests::no_failure_before_established_reports_a_terminated_session`.
