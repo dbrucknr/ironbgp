@@ -105,8 +105,9 @@ with other daemons over BGP sessions. Full-table outbound is not qualified yet
 
 ### Full-table inbound processing: real internet table
 
-The baseline is `main` at `1873641`; the candidate is
-[PR #324](https://github.com/dbrucknr/pathvector/pull/324). Setup:
+*Before* is `main` at `1873641`. *After* is the result of
+[PR #324](https://github.com/dbrucknr/pathvector/pull/324), which reworked route
+storage and the inbound path. Setup:
 
 - Intel i9-13900K (32 threads), Linux, release build, `fib_install = false`.
 - RIPE RIS rrc00 RIB dump of 2026-07-12 16:00 UTC (`bview.20260712.1600.gz`,
@@ -117,7 +118,7 @@ The baseline is `main` at `1873641`; the candidate is
 **One peer**: `just mrt`, median of 5 runs, a freshly started daemon for each run.
 Both builds were measured with the same timer (candidate revision `e625660`).
 
-| | `main` | PR #324 | |
+| | Before | After | |
 |---|---|---|---|
 | **Processing time** | 2.37 s | **1.11 s** | 2.1× faster |
 | Throughput | ~477k prefixes/s | **~1.02M prefixes/s** | |
@@ -127,7 +128,7 @@ Both builds were measured with the same timer (candidate revision `e625660`).
 loader count. These were measured separately from the single-peer runs, with a
 different harness, so don't compare the 1-loader row with the table above.
 
-| Loaders | Converge, `main` | Converge, PR #324 | Peak RSS, `main` | Peak RSS, PR #324 | Longest write-lock hold, `main` → PR #324 |
+| Loaders | Converge, before | Converge, after | Peak RSS, before | Peak RSS, after | Longest write-lock hold, before → after |
 |---|---|---|---|---|---|
 | 1 | 2.16 s | **1.33 s** | — | — | — |
 | 2 | 5.59 s | **3.17 s** | 2.6 GB | **0.73 GB** | 5.6 s → ≤ 50 ms |
