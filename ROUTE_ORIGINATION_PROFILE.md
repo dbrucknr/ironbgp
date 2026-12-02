@@ -21,8 +21,10 @@ and what this repository already knows.
 - **Evidence is tagged.** *test* names a test that exists, *observed* links the issue or pull
   request that recorded a run, *source* means read from the code and not run, *RFC* quotes the
   clause. Anything not tagged is a definition.
-- **This file does not decide** [#280] (next hop toward eBGP) or [#282] (restart behaviour). It
-  records what is known and which parameter each decision needs.
+- **This file decides nothing.** The maintainer's decisions on [#280], [#282] and [#281] are in
+  [`DECISIONS.md`](DECISIONS.md) (ADR-010 to ADR-012, [PR #329]); [what they settle and what
+  exists](#decisions-that-bear-on-the-profile) is stated below, and no decision is described
+  as implemented unless it is. Operator values stay `unknown`.
 
 Contents: [lab addressing](#lab-addressing) · [traffic and enforcement](#traffic-and-enforcement) ·
 [session](#session) · [topology and scale](#topology-and-scale) ·
@@ -50,7 +52,7 @@ Lab defaults only. Deployment values go in the operator's private copy.
 | `families` | IPv4 unicast. IPv6 unicast only for the cases in [#279] that need it | Both families can be originated. *source*: an IPv6 originated route is sent to no peer while `[daemon] local_ipv6` is unset, and is not installed in the kernel ([`pathvectord/README.md`](pathvectord/README.md#services)). TCP MD5 is IPv4 only ([#188]) | Which families carry blocks? |
 | `prefix_lengths` | Host routes (`/32`, `/128`) plus one covering `/24` for the overlap cases of [#279] | *RFC*: [RFC 7999] §3.3 notes that prefixes longer than `/24` (IPv4) or `/48` (IPv6) are usually not accepted on the Internet; it matters only if a block crosses an AS boundary. No supported maximum for the originated set is established | Distribution of lengths, and the shortest and longest block |
 | `direction` | Destination-based ([RFC 5635] §3): traffic *to* the blocked address is discarded | Source-based filtering uses the same BGP announcement plus uRPF on the router ([RFC 5635] §4). Nothing in `pathvectord` differs; the difference is entirely router configuration. *RFC* §4.1: such announcements "must NOT be propagated outside the local AS and should carry the NO_EXPORT community", and operators "SHOULD NOT accept" them from peers, only from local systems. See `well_known_communities` for what that does here | Destination, source with uRPF (strict or loose), or both? |
-| `recognition` | By community: the router matches `64496:666` and sets the next hop to its discard address ([#277]). This keeps the first milestone independent of [#280] | How the router recognises a block: **next hop**, **community**, or **both**. *source*, [#280]: a next hop given to `OriginateRoute` is replaced with the local session address toward eBGP peers, with no error; iBGP peers receive it unless `next_hop_self` is set. For IPv6 the request is validated and honoured toward iBGP, while eBGP peers get `local_ipv6` ([README](pathvectord/README.md#services)). So today **only community signalling reaches an eBGP receiver intact**. *RFC*: [RFC 4271] §5.1.3 allows a third-party next hop only on a shared subnet, and a multihop speaker "MAY be configured to propagate the NEXT_HOP attribute". Undecided here | Next hop, community or both? If next hop: toward which peer types? |
+| `recognition` | By community: the router matches `64496:666` and sets the next hop to its discard address ([#277]). This keeps the first milestone independent of [#280]. *Decided*, [ADR-010]: prefer an agreed [RFC 7999] community, with the receiving router applying the discard policy; next-hop operation stays supported | How the router recognises a block: **next hop**, **community**, or **both**. *source*, [#280]: a next hop given to `OriginateRoute` is replaced with the local session address toward eBGP peers, with no error; iBGP peers receive it unless `next_hop_self` is set. For IPv6 the request is validated and honoured toward iBGP, while eBGP peers get `local_ipv6` ([README](pathvectord/README.md#services)). So today **only community signalling reaches an eBGP receiver intact**. *RFC*: [RFC 4271] §5.1.3 allows a third-party next hop for a locally originated route only where the peer shares a subnet with it; the "MAY be configured to propagate" clause for multihop concerns routes learned from a peer ([ADR-010]). *Decided, not implemented*: rewriting stays the default; preservation will be a per-peer, per-family setting, and an exact next hop that cannot be honoured will be rejected before commit | Next hop, community or both? If next hop: toward which peer types? |
 | `well_known_communities` | None | *RFC*: [RFC 1997] `NO_EXPORT` "MUST NOT be advertised outside a BGP confederation boundary", and [RFC 8642] notes that policy may change them. *source* (`is_export_suppressed`, [`pathvector-rib/src/outbound.rs`](pathvector-rib/src/outbound.rs)); *test* `test_propagate_prefix_no_export_suppresses_ebgp_but_allows_ibgp`: a route carrying `NO_EXPORT` is **not sent to an eBGP peer at all**, `NO_ADVERTISE` to none, iBGP peers still receive it. No test originates such a route over gRPC. *RFC* ([RFC 7999] §3.3): a receiver honours `65535:666` only if the prefix is covered by one the sender may advertise and it agreed on that session. The tagging is allowed here (*test* `originated_route_with_blackhole_community_propagates`, to GoBGP) | Does the profile use `NO_EXPORT`, `NO_ADVERTISE` or `BLACKHOLE`? Toward which peer type? A `NO_EXPORT` block cannot reach an eBGP receiver |
 
 ## Session
@@ -62,7 +64,7 @@ Lab defaults only. Deployment values go in the operator's private copy.
 | `tcp_md5` | Off | Linux, IPv4 only ([#188]). `tcp_md5_enforcement = "required"` (default) refuses to connect when it cannot be enforced, including for an IPv6 peer ([README](pathvectord/README.md#tcp-md5-authentication-rfc-2385)). The sidecar stores a dynamic peer's password in clear text | Authentication on these sessions? IPv6 sessions? |
 | `timers` | Daemon defaults: hold 90 s, keepalive a third of the negotiated hold, ConnectRetry 120 s. A second, tuned run uses shorter values chosen by the lab, with **no operator basis** | *test* `test_keepalive_interval_is_third_of_hold_time`. `hold_time` and `connect_retry_time` are per peer ([`config.rs`](pathvectord/src/config.rs)). After an Established session ends the peer stays Idle until the ConnectRetry timer fires, 120 s by default, and is refused meanwhile ([#108], open; *observed* there with `pathvector-loadtest`). The 30 s MinRouteAdvertisementInterval (`daemon/mod.rs`) is not configurable (*source*) | Hold, keepalive and ConnectRetry the routers use or accept |
 | `graceful_restart` | Run with it off and on ([#283]); `graceful_restart_time` 0 (default) or 120 | See [the restart evidence](#restart-evidence). Range 0–4095 s, 120–300 recommended in the README | Does the router retain routes across a speaker restart? Its Restart Time? |
-| `replay_hold` | Run with it off (default) and on, `replay_timeout` well below `graceful_restart_time` | Optional ([#303], merged): sessions are held until the controller calls `CompleteReplay` or the timeout passes. It preserves no forwarding state; it lengthens the time the host lacks its learned kernel routes; a peer removed while holding gets no NOTIFICATION ([`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)) | Is a held start acceptable, and for how long? |
+| `replay_hold` | Run with it off (default) and on, `replay_timeout` well below `graceful_restart_time` | *Decided*, [ADR-011]: enabled for controller-managed deployments. *Implemented* ([#303], merged, optional, off by default): sessions are held until the controller calls `CompleteReplay` or the timeout passes. It preserves no forwarding state; it lengthens the time the host lacks its learned kernel routes; a peer removed while holding gets no NOTIFICATION ([`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)) | `replay_timeout` relative to the Restart Time the peers advertise: **unknown**. Holding consumes that time ([RFC 4724] §4.2), so a longer timeout only loses routes sooner |
 
 ## Topology and scale
 
@@ -84,6 +86,22 @@ operator's number, so the first run of that issue is blocked until they exist.
 |---|---|---|---|
 | `expiry` | The controller withdraws a block when it expires; the speaker has no timer | *source*: `OriginateRouteRequest` has no lifetime, lease or TTL field ([`management.proto`](proto/pathvector/v1/management.proto)). A block stays until withdrawn or the process ends. A controller that stops keeps its blocks | Who ends a block, and with what precision of timing? What if the controller is down at the expiry time? |
 | `reconciliation` | A reference controller ([#283]) runs the loop in [`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#reconciling-originated-routes) | The loop reads `ListOriginatedRoutes` (both families) with the daemon's `daemon_instance_id`, compares every attribute, then reads again; it assumes it is the only writer. *test* `tests/reconcile.rs` (replacement, withdrawal, a lost response, a restart mid-pass). The inventory is not evidence that a peer holds the routes | What does the controller read back (the speaker only, or the router too), and how often? A pass interval is **unknown** |
+
+## Decisions that bear on the profile
+
+Recorded in [`DECISIONS.md`](DECISIONS.md) by [PR #329] (open when this was written). *Decided* is
+a recorded choice; *implemented* means code and tests exist.
+
+| Issue | Decided | Implemented |
+|---|---|---|
+| [#280] ([ADR-010]) | Toward eBGP the next hop stays rewritten by default. Preservation becomes an explicit per-peer, per-family setting; the API will tell "normal export policy" from "this exact next hop is required" and reject the latter when it cannot be honoured; the advertised next hop will be exposed. Blackhole signalling prefers an agreed [RFC 7999] community; next-hop operation stays available | **No.** Today's behaviour is as in `recognition` |
+| [#282] ([ADR-011]) | The controller owns originated routes; they are not persisted. The replay hold is used for controller-managed deployments. **No uninterrupted blocking across a restart is claimed**: the contract is a withdrawal and re-announcement gap, measured at a receiving router | The hold: yes ([#303]). The measurement: **no** ([#283] not run) |
+| [#281], [#107] ([ADR-012]) | Wait for [#324]; paced, resumable outbound delivery follows. Neither gate counts as closed by the other | **No**; [#281] is open and not started |
+
+What the operator still has to say is unchanged: how long may an obsolete block remain, how long
+may a required block be missing, and the replay timeout relative to the peers' Restart Time.
+A requirement that blocks *survive* a speaker restart needs more than ADR-011: redundant speakers
+given the same state (shown in [#285]), or real forwarding-state preservation, a separate design.
 
 ## Failure policy
 
@@ -195,9 +213,9 @@ Parameter names above are the keys. The failure form is `failure_policy`.
 | [#276] harness | the lab addressing table; the parameter names as keys of the private overlay |
 | [#277] block and unblock | `families`, `prefix_lengths`, `direction`, `recognition`, `well_known_communities`, `session_type`, `hop_count`, `timers`, `block_latency`, `unblock_latency`, `router_software`, `probe_rate` |
 | [#279] semantics | `families`, `prefix_lengths`, `direction`, `recognition`, `well_known_communities`, `session_type`, `block_latency`, `unblock_latency` |
-| [#280] next hop | `recognition`, `session_type`, `hop_count` (inputs to the decision; not decided here) |
+| [#280] next hop | `recognition`, `session_type`, `hop_count` (inputs to the decision, now taken: [ADR-010]) |
 | [#281] queue overflow | `routes`, `burst_size`, `attribute_sets_per_batch`, `receivers` |
-| [#282] restart behaviour | `failure_policy` (speaker rows), `graceful_restart`, `replay_hold`, `timers` (not decided here) |
+| [#282] restart behaviour | `failure_policy` (speaker rows), `graceful_restart`, `replay_hold`, `timers` (decision taken: [ADR-011]) |
 | [#283] restart and reconciliation | `failure_policy`, `graceful_restart`, `replay_hold`, `timers`, `expiry`, `reconciliation`, `management_exposure` |
 | [#284] GoBGP comparison | `recognition`, `session_type`, `timers`, `block_latency`, `unblock_latency`, `router_software` |
 | [#285] isolation | `receivers`, `speakers`, `failure_policy` (router, link), `graceful_restart`, `block_latency`, `unblock_latency` |
@@ -208,6 +226,7 @@ Parameter names above are the keys. The failure form is `failure_policy`.
 | [#290] shared suite | `router_software`, `session_type`, `hop_count`, `timers` |
 | [#291] records | the template version, so a record says which profile it was judged against |
 
+[#107]: https://github.com/dbrucknr/pathvector/issues/107
 [#108]: https://github.com/dbrucknr/pathvector/issues/108
 [#188]: https://github.com/dbrucknr/pathvector/issues/188
 [#223]: https://github.com/dbrucknr/pathvector/issues/223
@@ -231,6 +250,10 @@ Parameter names above are the keys. The failure form is `failure_policy`.
 [#291]: https://github.com/dbrucknr/pathvector/issues/291
 [#338]: https://github.com/dbrucknr/pathvector/issues/338
 [#303]: https://github.com/dbrucknr/pathvector/pull/303
+[PR #329]: https://github.com/dbrucknr/pathvector/pull/329
+[ADR-010]: https://github.com/dbrucknr/pathvector/blob/ebe0908c/DECISIONS.md#adr-010--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit
+[ADR-011]: https://github.com/dbrucknr/pathvector/blob/ebe0908c/DECISIONS.md#adr-011--restart-of-the-speaker-a-replay-hold-and-a-bounded-measured-gap
+[ADR-012]: https://github.com/dbrucknr/pathvector/blob/ebe0908c/DECISIONS.md#adr-012--outbound-overflow-and-lock-holds-sequencing-after-pr-324
 [#307]: https://github.com/dbrucknr/pathvector/issues/307
 [#324]: https://github.com/dbrucknr/pathvector/pull/324
 [RFC 1997]: https://www.rfc-editor.org/rfc/rfc1997.html
