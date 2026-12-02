@@ -901,3 +901,279 @@ async fn exact_ipv6_with_a_peers_own_session_address_is_refused() {
     assert!(state.read().await.rib.originated_routes_v6.is_empty());
     let _ = Rewrite;
 }
+
+// ── EXACT does not bind a learned route that wins ────────────────────────────
+//
+// RFC 4271 §9.1.1: "If the route is learned from an internal peer, either the
+// value of the LOCAL_PREF attribute is taken as the degree of preference ...".
+// §9.1.2.1: the speaker "identifies the route that has: a) the highest degree
+// of preference of any route to the same set of destinations". The locally
+// originated route (LOCAL_PREF 100 by default) has no claim to win against an
+// iBGP-learned one with LOCAL_PREF 200, whatever its next-hop requirement.
+//
+// §5.1.3 governs the winner's NEXT_HOP toward each peer: toward an external
+// peer the learned route is "learned from an internal peer", and with no
+// shared subnet known the speaker "SHOULD use the IP address of the interface
+// that the speaker uses to establish the BGP connection to peer X".
+//
+// EXACT (README, proto: "constrains exports of this locally originated route
+// only. It does not constrain a competing learned route for the same prefix,
+// and it does not require this route to win best-path selection") therefore
+// leaves the learned winner's exports alone, and binds the originated route
+// only once it is the one selected.
+
+/// The AS that originated the learned route; it marks the learned route in
+/// what a peer is sent (our originated route's AS_PATH does not carry it).
+const LEARNED_ORIGIN_AS: u32 = 65010;
+const LEARNED_V4: &str = "203.0.113.1";
+const LEARNED_V6: &str = "2001:db8:ffff::3";
+
+/// `IBGP` announces `prefix` with `next_hop`, `LOCAL_PREF` 200 and AS_PATH
+/// `[LEARNED_ORIGIN_AS]`.
+async fn learn_from_ibgp(state: &Arc<RwLock<DaemonState>>, prefix: &str, next_hop: &str) {
+    use pathvector_session::message::MpReachNlri;
+    use pathvector_types::{AsPath, Asn, Origin};
+    let mut attributes = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath::from_sequence(vec![Asn::new(LEARNED_ORIGIN_AS)])),
+        PathAttribute::LocalPref(200),
+    ];
+    let mut announced = vec![];
+    match ip(next_hop) {
+        IpAddr::V4(next_hop) => {
+            attributes.push(PathAttribute::NextHop(next_hop));
+            announced.push(prefix.parse().unwrap());
+        }
+        IpAddr::V6(next_hop) => attributes.push(PathAttribute::MpReachNlri(MpReachNlri {
+            afi_safi: AfiSafi::IPV6_UNICAST,
+            next_hop: NextHop::V6(next_hop),
+            prefixes: vec![Prefix::V6(prefix.parse().unwrap())],
+        })),
+    }
+    state.write().await.on_route_update(
+        IBGP,
+        UpdateMessage {
+            withdrawn: vec![],
+            attributes,
+            announced,
+        },
+    );
+}
+
+/// `IBGP` withdraws `prefix`.
+async fn withdraw_from_ibgp(state: &Arc<RwLock<DaemonState>>, prefix: &str) {
+    use pathvector_session::message::MpUnreachNlri;
+    let update = match prefix.parse::<Nlri<Ipv4Addr>>() {
+        Ok(v4) => UpdateMessage {
+            withdrawn: vec![v4],
+            attributes: vec![],
+            announced: vec![],
+        },
+        Err(_) => UpdateMessage {
+            withdrawn: vec![],
+            attributes: vec![PathAttribute::MpUnreachNlri(MpUnreachNlri {
+                afi_safi: AfiSafi::IPV6_UNICAST,
+                prefixes: vec![Prefix::V6(prefix.parse().unwrap())],
+            })],
+            announced: vec![],
+        },
+    };
+    state.write().await.on_route_update(IBGP, update);
+}
+
+/// For each announcement of `prefix` in `messages`: its next hop, and whether
+/// its AS_PATH carries [`LEARNED_ORIGIN_AS`] (the learned route) or not (ours).
+fn exports(messages: &[UpdateMessage], prefix: &str) -> Vec<(IpAddr, bool)> {
+    let v4 = prefix.parse::<Nlri<Ipv4Addr>>().ok();
+    let v6 = prefix.parse().ok().map(Prefix::V6);
+    messages
+        .iter()
+        .filter(|message| {
+            v4.is_some_and(|v4| message.announced.contains(&v4))
+                || message.attributes.iter().any(|attribute| {
+                    matches!(attribute, PathAttribute::MpReachNlri(mp)
+                        if v6.as_ref().is_some_and(|v6| mp.prefixes.contains(v6)))
+                })
+        })
+        .map(|message| {
+            let learned = message.attributes.iter().any(|attribute| {
+                matches!(attribute, PathAttribute::AsPath(path)
+                    if path.contains(pathvector_types::Asn::new(LEARNED_ORIGIN_AS)))
+            });
+            let [next_hop] = announced(std::slice::from_ref(message), prefix)[..] else {
+                panic!("one next hop for {prefix}: {message:?}")
+            };
+            (next_hop, learned)
+        })
+        .collect()
+}
+
+/// Whether `prefix` is withdrawn in `messages`, either family.
+fn withdrawn(messages: &[UpdateMessage], prefix: &str) -> bool {
+    if let Ok(v4) = prefix.parse::<Nlri<Ipv4Addr>>() {
+        return messages
+            .iter()
+            .any(|message| message.withdrawn.contains(&v4));
+    }
+    let wanted = Prefix::V6(prefix.parse().unwrap());
+    messages
+        .iter()
+        .flat_map(|message| &message.attributes)
+        .any(|attribute| {
+            matches!(attribute, PathAttribute::MpUnreachNlri(mp) if mp.prefixes.contains(&wanted))
+        })
+}
+
+/// `advertised_next_hops` as `(peer, next hop)` addresses.
+fn advertised(list: &[proto::AdvertisedNextHop]) -> Vec<(IpAddr, IpAddr)> {
+    list.iter()
+        .map(|a| (ip(&a.peer_address), ip(&a.next_hop)))
+        .collect()
+}
+
+/// The one originated route `ListOriginatedRoutes` lists.
+async fn listed_route(state: &Arc<RwLock<DaemonState>>) -> proto::Route {
+    let listed = origination_service(Arc::clone(state))
+        .list_originated_routes(Request::new(proto::ListOriginatedRoutesRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    let [route] = listed.routes.as_slice() else {
+        panic!("one originated route: {listed:?}")
+    };
+    route.clone()
+}
+
+/// Runs out every peer's MinRouteAdvertisementIntervalTimer (RFC 4271
+/// §9.2.1.1), as the timer arm in `run_with` would, so a held-back
+/// replacement is sent now.
+async fn expire_mrai(state: &Arc<RwLock<DaemonState>>) {
+    let mut state = state.write().await;
+    let past = std::time::Instant::now()
+        .checked_sub(super::MRAI + std::time::Duration::from_secs(1))
+        .expect("monotonic clock far enough from its epoch");
+    for (peer, ..) in PEERS {
+        state.mrai.backdate_peer(peer, past);
+        state.mrai_v6.backdate_peer(peer, past);
+    }
+    state.flush_mrai_pending();
+}
+
+/// The peer whose route the Loc-RIB selected for `prefix`, either family.
+async fn selected_from(state: &Arc<RwLock<DaemonState>>, prefix: &str) -> Option<IpAddr> {
+    let state = state.read().await;
+    let peer = match prefix.parse::<Nlri<Ipv4Addr>>() {
+        Ok(v4) => state.rib.loc_rib.best_peer(&v4),
+        Err(_) => state.rib.loc_rib_v6.best_peer(&prefix.parse().unwrap()),
+    };
+    peer.map(pathvector_rib::PeerId::ip)
+}
+
+/// The whole contract, for one family. `own` is the address of ours an eBGP
+/// peer is sent for a learned route (§5.1.3 default).
+async fn exact_binds_only_the_originated_candidate(
+    prefix: &str,
+    required: &str,
+    learned: &str,
+    own: IpAddr,
+) {
+    // A preserving eBGP peer and an iBGP peer are both compatible with EXACT;
+    // EBGP_REWRITE, which would be sent our own address, is not, and comes up
+    // later (an established one would get the request refused).
+    let (state, mut receivers) = daemon(Some(LOCAL_V6), &[IBGP, EBGP_PRESERVE]);
+
+    learn_from_ibgp(&state, prefix, learned).await;
+    assert_eq!(
+        exports(&sent(&state, &mut receivers, EBGP_PRESERVE).await, prefix),
+        vec![(own, true)],
+        "the learned route is exported with our address (§5.1.3)"
+    );
+
+    // 2. Originating EXACT succeeds and is stored as asked, though it loses.
+    let response = originate(&state, prefix, required, EXACT).await.unwrap();
+    let route = listed_route(&state).await;
+    assert_eq!(ip(&route.next_hop), ip(required), "stored as originated");
+    assert!(route.next_hop_required, "stored with the EXACT requirement");
+
+    // 1. The learned route stays selected (§9.1.2.1 a: LOCAL_PREF 200 > 100),
+    // and no peer is sent the originated route, even once MRAI has run out:
+    // the preserving peer keeps the learned one, IBGP (split horizon) none.
+    assert_eq!(selected_from(&state, prefix).await, Some(IBGP));
+    expire_mrai(&state).await;
+    for peer in [IBGP, EBGP_PRESERVE] {
+        let after = sent(&state, &mut receivers, peer).await;
+        assert_eq!(
+            exports(&after, prefix),
+            vec![],
+            "{peer}: the originated route lost"
+        );
+        assert!(!withdrawn(&after, prefix), "{peer}");
+    }
+
+    // 3. The readback is the learned winner's next hop toward each peer: our
+    // own address, not `required`, and nothing for IBGP (split horizon).
+    let learned_winner = vec![(EBGP_PRESERVE, own)];
+    assert_eq!(advertised(&response.advertised_next_hops), learned_winner);
+    assert_eq!(advertised(&route.advertised_next_hops), learned_winner);
+
+    // 1. A peer EXACT would withhold the originated route from is still sent
+    // the learned winner, with its own next hop: EXACT does not reach it.
+    establish(&mut *state.write().await, EBGP_REWRITE);
+    assert_eq!(
+        exports(&sent(&state, &mut receivers, EBGP_REWRITE).await, prefix),
+        vec![(own, true)],
+        "the learned winner goes to a rewriting peer as usual"
+    );
+    assert_eq!(
+        advertised(&listed_route(&state).await.advertised_next_hops),
+        vec![(EBGP_REWRITE, own), (EBGP_PRESERVE, own)]
+    );
+
+    // 4. With the learned route withdrawn, the originated one is selected
+    // (§9.1.2.1 b: "the only route to that destination"), and EXACT binds:
+    // compatible peers are sent exactly `required`, the rewriting peer is
+    // sent no route at all (its learned one is withdrawn, not replaced).
+    withdraw_from_ibgp(&state, prefix).await;
+    // EBGP_PRESERVE was sent the learned route recently, so a replacement
+    // waits for its MinRouteAdvertisementIntervalTimer (§9.2.1.1); run it out.
+    expire_mrai(&state).await;
+    for peer in [IBGP, EBGP_PRESERVE] {
+        assert_eq!(
+            exports(&sent(&state, &mut receivers, peer).await, prefix),
+            vec![(ip(required), false)],
+            "{peer}"
+        );
+    }
+    let rewriting = sent(&state, &mut receivers, EBGP_REWRITE).await;
+    assert_eq!(exports(&rewriting, prefix), vec![], "never rewritten");
+    assert!(
+        withdrawn(&rewriting, prefix),
+        "the learned route is withdrawn"
+    );
+    assert_eq!(
+        advertised(&listed_route(&state).await.advertised_next_hops),
+        vec![(IBGP, ip(required)), (EBGP_PRESERVE, ip(required))]
+    );
+}
+
+#[tokio::test]
+async fn exact_does_not_bind_a_better_learned_route_ipv4() {
+    exact_binds_only_the_originated_candidate(
+        PREFIX_V4,
+        THIRD_PARTY_V4,
+        LEARNED_V4,
+        IpAddr::V4(SESSION_LOCAL_V4),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn exact_does_not_bind_a_better_learned_route_ipv6() {
+    exact_binds_only_the_originated_candidate(
+        PREFIX_V6,
+        THIRD_PARTY_V6,
+        LEARNED_V6,
+        IpAddr::V6(LOCAL_V6),
+    )
+    .await;
+}

@@ -76,9 +76,11 @@ client API; `pathvector-client` 0.1.0 is published on crates.io, so this ships a
   so both run the same feature check. Code calling `add_peer` through the trait is unaffected.
 
 Tests: RFC-derived unit tests for both families in `pathvector-rib` and
-`daemon/originated_next_hop_setting_tests.rs` (23 tests: default, preserve, SHALL NOT, learned routes, exact
+`daemon/originated_next_hop_setting_tests.rs` (25 tests: default, preserve, SHALL NOT, learned routes, exact
 refusal and its all-or-nothing batch, conflicting duplicates, withholding for a later session and
-policy), and
+policy, and, for IPv4 and IPv6, that EXACT does not bind an iBGP-learned route that wins on
+LOCAL_PREF: it is exported as usual, the readback shows its next hop, and only once it is withdrawn
+is the originated route sent, exactly, to compatible peers and withheld from a rewriting one), and
 `pathvectord/tests/originated_next_hop.rs`, which asserts the NEXT_HOP a mock peer receives from the
 real daemon for eBGP (preserve; the SHALL NOT case; an exact request) and iBGP. `RFC_AUDIT.md`'s
 row recording the unconditional rewrite as a deliberate default is updated. Not done: the shared-
