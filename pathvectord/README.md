@@ -158,6 +158,15 @@ file's peers and the sidecar's together, so that is what has to hold, and an err
 saved peer says which file holds it. A peer added over gRPC (`AddPeer`) goes through the
 same peer rules, so it cannot be added if the file would be refused for it.
 
+Only a file that is not TOML, or a value that is not of its field's type (`local_as =
+"x"`, `bgp_id = "10.0.0"`), stops the check at once. A value of the right type that breaks
+a rule (`local_as = 0`, `bgp_id = "0.0.0.0"`) is reported together with every other
+problem.
+
+The journal and the sidecar are written by creating a new file beside them and renaming it
+over the old one, so what must be writable is their directory, not the files themselves: a
+read-only journal in a writable directory is fine.
+
 Errors stop the start. Warnings do not; they say what the daemon will do other than the
 file seems to say.
 
@@ -165,17 +174,17 @@ file seems to say.
 |---|---|---|
 | AS numbers | `local_as`, `confederation_id` and `remote_as` of `0` (RFC 7607 §2) or `23456`, `AS_TRANS` (RFC 6793 §3) | `local_as` of `65535` or `4294967295`, the "Last ASNs" (RFC 7300 §5: "MAY" warn, "SHOULD NOT" treat as an error); `confederation_id` equal to `local_as` |
 | BGP Identifier | `0.0.0.0` (RFC 6286 §2.1) | |
-| Timers | `hold_time` of `1` or `2`, daemon or peer (RFC 4271 §4.2); `connect_retry_time = 0`, which the session would raise to 1 s | `graceful_restart_time` over `4095`, which is clamped (RFC 4724 §3); `restarting = true` without a restart time; `replay_timeout` not shorter than `graceful_restart_time` |
-| Peers | the same `address` twice; an address no peer can have (`0.0.0.0`, `::`, multicast, broadcast); `port = 0` | `max_prefixes_*` of `0`; `max_prefixes_restart` without a limit; a `shutdown_message` over 128 bytes (cut, RFC 9003 §2) |
+| Timers | `hold_time` of `1` or `2`, daemon or peer (RFC 4271 §4.2); `connect_retry_time = 0`, which the session would raise to 1 s | `graceful_restart_time` over `4095`, which is clamped (RFC 4724 §3); `restarting = true` without a restart time; `replay_timeout` not shorter than the advertised (clamped) Restart Time |
+| Peers | the same `address` twice; an address no peer can have (`0.0.0.0`, `::`, multicast, broadcast); `port = 0` | `max_prefixes_*` of `0`; `max_prefixes_restart` without a limit; a `shutdown_message` over 128 bytes (cut: RFC 9003 §3 allows 255 only toward a peer known to support it) |
 | TCP MD5 | `md5_password` toward an IPv6 peer with `tcp_md5_enforcement = "required"` (RFC 5925 §8: the session could never connect) | the same under `"best-effort"`: it connects unauthenticated |
 | Role and peer type | `role` on an iBGP peer (RFC 9234 §4); `is_rr_client` on an eBGP peer (RFC 4456 §4); `confederation_member` without a `confederation_id`, or toward the same AS (RFC 5065 §4); a peer that is not a member whose `remote_as` is the `confederation_id` | |
 | Ports | two listeners on one port where their addresses overlap (`bgp_port` takes every address; `metrics_port` is on `0.0.0.0`); a `[daemon.rpki]` port of `0` | a listener port of `0`, which the OS picks and no peer or probe can know |
 | Kernel tables | `fib_table` with no `next_hop_table` where one is required; `fib_required` with `fib_install = false` | `fib_table = 255`, the Linux `local` table |
-| Files | the management TLS files missing, unreadable or inconsistent; with `fib_install = true`, a `fib_journal` that cannot be created or written, or that is the config file or sidecar; a sidecar that is damaged or is not a file | a sidecar whose directory is not writable, so changes over gRPC could not be saved |
+| Files | the management TLS files missing, unreadable or inconsistent; with `fib_install = true`, a `fib_journal` that cannot be read or replaced (its directory not writable, or an unwritable `<fib_journal>.new` left by an interrupted write), or that is the config file or sidecar; a sidecar that is damaged or is not a file | a sidecar that could not be replaced (its directory not writable, or a non-file at its `.tmp` path), so changes over gRPC could not be saved |
 
 A peer that the file and the sidecar both name is **not** an error, and is reported as a
 warning: the file wins, as [`PERSISTENCE.md`](PERSISTENCE.md) describes, so it is one
-peer and one session. (DECISIONS.md, ADR-013, says why.)
+peer and one session. (DECISIONS.md, ADR-015, says why.)
 
 What `check` cannot know: whether the kernel supports TCP MD5 or route writes, whether a
 port below 1024 may be bound by the user the daemon runs as, and whether a directory is

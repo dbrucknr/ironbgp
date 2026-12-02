@@ -34,7 +34,7 @@ pub(super) fn check_hold_time(seconds: u16) -> Result<(), String> {
 /// integer." RFC 4271 §4.2 required an IP host address; RFC 6286 relaxes that
 /// to any non-zero value, so only 0.0.0.0 is refused. (Uniqueness within the
 /// AS is only knowable against the peer's OPEN, §2.2.)
-pub(crate) fn check_bgp_id(id: Ipv4Addr) -> Result<(), &'static str> {
+fn check_bgp_id(id: Ipv4Addr) -> Result<(), &'static str> {
     if id.is_unspecified() {
         Err("0.0.0.0 is zero, and a BGP Identifier must be non-zero (RFC 6286 §2.1)")
     } else {
@@ -118,13 +118,16 @@ fn check_timers(config: &DaemonConfig, report: &mut Report) {
     }
     // PERSISTENCE.md: peers keep our routes for at most the Restart Time
     // (RFC 4724 §4.2), counted from when the old session dropped, so a hold of
-    // the same length cannot be shorter than the time they wait.
-    if restart > 0 && config.replay_timeout >= restart {
+    // the same length cannot be shorter than the time they wait. The time
+    // they wait is the one advertised, after the clamp above.
+    let advertised = restart.min(MAX_RESTART_TIME);
+    if advertised > 0 && config.replay_timeout >= advertised {
         report.warning(
             daemon("replay_timeout"),
             format!(
-                "{} is not shorter than graceful_restart_time ({restart}): peers stop \
-                 holding our routes (RFC 4724 §4.2) before the sessions are allowed to open",
+                "{} is not shorter than the advertised Restart Time ({advertised}): peers \
+                 stop holding our routes (RFC 4724 §4.2) before the sessions are allowed \
+                 to open",
                 config.replay_timeout
             ),
         );

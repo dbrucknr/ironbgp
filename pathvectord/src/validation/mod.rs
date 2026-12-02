@@ -27,8 +27,7 @@ mod report;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use daemon::check_bgp_id;
-pub(crate) use host::{Host, OsHost, Paths, check_paths};
+pub(crate) use host::{Host, OsHost, Paths, Replaced, check_paths};
 pub(crate) use peer::{PeerContext, validate_peer};
 pub(crate) use report::{Report, Subject};
 

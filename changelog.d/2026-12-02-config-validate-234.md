@@ -28,12 +28,18 @@ Warnings, not errors: Last ASNs as `local_as` (RFC 7300 §5 says "SHOULD NOT" tr
 as errors), a Restart Time over 4095 (clamped as before), a listener port of 0, limits
 that do nothing.
 
+Only a file that is not TOML, or a value of the wrong type, stops the check at the first
+problem; AS 0 and a zero BGP Identifier are no longer refused by the parser but reported
+with everything else. The journal and sidecar checks follow how they are written (a new
+file renamed over the old one): their directory must be writable and a leftover temporary
+file usable, while the file itself need not be writable.
+
 **Behaviour changes to know about.** A configuration that only logged a warning before
 (role on an iBGP peer, `is_rr_client` on an eBGP peer, `confederation_member` with no
 `confederation_id`) is now refused; `check` names each. The README no longer says a
 loopback BGP Identifier is refused by the RFC: RFC 6286 §2.1 requires only non-zero.
 A peer named in both the file and the sidecar is still one peer, the file's, now with a
-warning at `check` (ADR-013; issue #234 asked for an error).
+warning at `check` (ADR-015; issue #234 asked for an error).
 
 Proof: `src/validation/tests.rs` (each rule from its clause, accepted and refused
 cases, and that all errors come together), `src/preflight.rs` (sidecar and file

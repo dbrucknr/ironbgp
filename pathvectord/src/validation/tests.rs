@@ -140,20 +140,30 @@ fn private_and_documentation_as_numbers_are_accepted() {
 
 // ── BGP Identifier ───────────────────────────────────────────────────────────
 
-/// RFC 6286 §2.1: non-zero is the only requirement, so a loopback or other
-/// non-host value is acceptable.
+/// RFC 6286 §2.1: "The BGP Identifier is a 4-octet, unsigned, non-zero
+/// integer", relaxing RFC 4271 §4.2's "set ... to an IP address that is
+/// assigned to that BGP speaker". Non-zero is the only requirement, so a
+/// loopback or other non-host value is acceptable.
 #[test]
 fn only_a_zero_bgp_identifier_is_invalid() {
     let toml = |id: &str| format!("[daemon]\nlocal_as = 65001\nbgp_id = \"{id}\"\n");
-    assert!(toml::from_str::<Config>(&toml("0.0.0.0")).is_err());
-    for id in ["127.0.0.2", "0.0.0.1", "239.1.1.1"] {
+    // Zero is a well-formed identifier that breaks a rule: it parses, and the
+    // rule refuses it, so that it is reported with every other problem.
+    let zero: Config = toml::from_str(&toml("0.0.0.0")).unwrap();
+    let errors = zero.validate().error_lines();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(mentions(&errors, "[daemon] bgp_id"), "{errors:?}");
+    for id in ["127.0.0.2", "0.0.0.1", "239.1.1.1", "255.255.255.255"] {
         let cfg: Config = toml::from_str(&toml(id)).unwrap();
         assert!(cfg.validate().is_valid(), "{id}");
     }
-    // A value built in code, not parsed, is caught by the rule itself.
-    let mut cfg = config("", &[]);
-    cfg.daemon.bgp_id = std::net::Ipv4Addr::UNSPECIFIED;
-    assert!(mentions(&cfg.validate().error_lines(), "bgp_id"));
+    // Only a value that is not an IPv4 address at all stops the parse.
+    for not_an_id in ["0", "10.0.0", "::1"] {
+        assert!(
+            toml::from_str::<Config>(&toml(not_an_id)).is_err(),
+            "{not_an_id}"
+        );
+    }
 }
 
 // ── timers ───────────────────────────────────────────────────────────────────
@@ -206,6 +216,18 @@ fn timers_that_defeat_each_other_are_warnings() {
     assert!(mentions(&found, "replay_timeout"), "{found:?}");
     assert!(warnings("graceful_restart_time = 300\nreplay_timeout = 60", &[]).is_empty());
     assert!(warnings("replay_timeout = 60", &[]).is_empty());
+}
+
+/// RFC 4724 §3: the Restart Time field is 12 bits, so a configured 5000 is
+/// advertised as 4095, and 4095 seconds is all peers wait. A replay_timeout of
+/// 4500 outlasts that, though it is below the configured value.
+#[test]
+fn the_replay_hold_is_compared_with_the_advertised_restart_time() {
+    let found = warnings("graceful_restart_time = 5000\nreplay_timeout = 4500", &[]);
+    assert!(mentions(&found, "replay_timeout"), "{found:?}");
+    assert!(mentions(&found, "(4095)"), "{found:?}");
+    let found = warnings("graceful_restart_time = 5000\nreplay_timeout = 4000", &[]);
+    assert!(!mentions(&found, "replay_timeout"), "{found:?}");
 }
 
 // ── TCP MD5 ──────────────────────────────────────────────────────────────────

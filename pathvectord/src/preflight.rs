@@ -16,7 +16,7 @@ use crate::{
     config::{self, Config},
     management::ManagementListener,
     persistence::{self, DynamicPeerStore, RestoreReport},
-    validation::{self, Host, Paths, Report, Subject},
+    validation::{self, Host, Paths, Replaced, Report, Subject},
 };
 
 /// A configuration that may be started.
@@ -141,8 +141,8 @@ pub(crate) fn prepare(path: &Path, host: &dyn Host) -> Result<Prepared, Refused>
     validation::check_paths(
         &Paths {
             config_file: path,
-            sidecar: store.path(),
-            fib_journal: journal,
+            sidecar: Replaced::sidecar(store.path()),
+            fib_journal: journal.map(Replaced::fib_journal),
         },
         host,
         &mut report,
@@ -327,6 +327,64 @@ mod tests {
         assert!(warnings[0].contains("has no effect"), "{warnings:?}");
     }
 
+    /// ADR-015: a runtime peer is promoted into the file without an outage.
+    /// While both name it, the file's settings are used, a stored restriction
+    /// still applies, and the sidecar is left alone; once the file stops
+    /// naming it, the saved entry and its restriction take effect again.
+    #[test]
+    fn a_saved_peer_promoted_into_the_file_and_removed_again_is_restored() {
+        let saved = "version = 1\n[[peers]]\naddress = \"192.0.2.1\"\nremote_as = 64999\n\
+                     import_default = \"accept\"\n\
+                     [[policy]]\naddress = \"192.0.2.1\"\ndirection = \"import\"\n\
+                     action = \"reject\"\nbase_ipv4 = \"accept\"\nbase_ipv6 = \"accept\"\n";
+        let promoted = format!(
+            "{BASE}{}import_default = \"accept\"\n",
+            peer("192.0.2.1", 65002)
+        );
+        let (dir, path) = site(&promoted, Some(saved));
+        let sidecar_path = dir.path().join("dynamic_peers.toml");
+
+        // Promoted, and started twice: one peer, the file's, restricted.
+        for _start in 0..2 {
+            let prepared = prepare(&path, &OsHost).unwrap();
+            assert_eq!(prepared.cfg.peers.len(), 1);
+            let peer = &prepared.cfg.peers[0];
+            assert_eq!(peer.remote_as, 65002, "the file's settings are used");
+            assert!(
+                matches!(peer.import_default, Some(config::ImportDefault::Reject)),
+                "the stored restriction still applies"
+            );
+            assert!(prepared.cfg.restored.dynamic_peers.is_empty());
+            assert!(
+                prepared
+                    .warnings
+                    .warnings()
+                    .any(|w| w.to_string().contains("has no effect")),
+                "{}",
+                prepared.warnings
+            );
+            assert_eq!(fs::read_to_string(&sidecar_path).unwrap(), saved);
+        }
+
+        // Removed from the file: the saved entry is the peer again.
+        fs::write(&path, BASE).unwrap();
+        let prepared = prepare(&path, &OsHost).unwrap();
+        assert_eq!(prepared.cfg.peers.len(), 1);
+        let peer = &prepared.cfg.peers[0];
+        assert_eq!(peer.remote_as, 64999);
+        assert!(prepared.cfg.restored.dynamic_peers.contains(&peer.address));
+        assert!(
+            matches!(peer.import_default, Some(config::ImportDefault::Reject)),
+            "the stored restriction is restored with it"
+        );
+        assert_eq!(
+            prepared.warnings.warning_count(),
+            0,
+            "{}",
+            prepared.warnings
+        );
+    }
+
     /// A saved peer is held to the rules of today's file, and the error says
     /// which file holds it.
     #[test]
@@ -379,15 +437,51 @@ mod tests {
 
     #[test]
     fn a_file_that_is_not_a_configuration_stops_everything_else() {
-        let (_dir, path) = site("[daemon]\nlocal_as = 0\nbgp_id = \"10.0.0.1\"\n", None);
-        assert!(matches!(
-            prepare(&path, &OsHost),
-            Err(Refused::Unparseable { .. })
-        ));
+        // Not TOML, and TOML whose values are not of the field's type.
+        for config in [
+            "[daemon\n",
+            "[daemon]\nlocal_as = \"x\"\nbgp_id = \"10.0.0.1\"\n",
+            "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0\"\n",
+        ] {
+            let (_dir, path) = site(config, None);
+            assert!(
+                matches!(prepare(&path, &OsHost), Err(Refused::Unparseable { .. })),
+                "{config:?}"
+            );
+        }
         assert!(matches!(
             prepare(Path::new("/nonexistent/config.toml"), &OsHost),
             Err(Refused::Unreadable { .. })
         ));
+    }
+
+    /// A value of the right type that breaks a rule is an *invalid* file, not
+    /// an unparseable one, so it does not hide the file's other problems.
+    /// Each expectation is the clause's own: a zero BGP Identifier (RFC 6286
+    /// §2.1, "a 4-octet, unsigned, non-zero integer"), AS 0 for this speaker
+    /// and for a peer (RFC 7607 §2, "A router MUST NOT initiate a connection
+    /// claiming to be AS 0"), a Hold Time of 1 (RFC 4271 §4.2, "MUST be either
+    /// zero or at least three seconds"), and fib_required without fib_install.
+    #[test]
+    fn a_well_formed_value_that_breaks_a_rule_is_reported_with_the_rest() {
+        let config = "[daemon]\nlocal_as = 0\nbgp_id = \"0.0.0.0\"\nhold_time = 1\n\
+                      fib_required = true\nfib_install = false\n\
+                      [[peers]]\naddress = \"192.0.2.1\"\nremote_as = 0\n";
+        let (_dir, path) = site(config, None);
+        let errors = refusal(&path);
+        for expected in [
+            "[daemon] bgp_id",
+            "[daemon] local_as",
+            "[daemon] hold_time",
+            "[daemon] fib_required",
+            "192.0.2.1 remote_as",
+        ] {
+            assert!(
+                errors.iter().any(|e| e.contains(expected)),
+                "{expected:?} missing from {errors:?}"
+            );
+        }
+        assert_eq!(errors.len(), 5, "{errors:?}");
     }
 
     /// The parse error must not quote the line, which may hold a password.

@@ -201,7 +201,7 @@ one validator, `Config::validate()` plus the filesystem checks in
 `pathvectord/src/validation/`, before anything is bound, spawned or written; `AddPeer`
 runs the same peer rules. One criterion is met differently: a peer named in both the
 file and the sidecar stays a warning (the file wins, as documented), not an error;
-DECISIONS.md, ADR-013. Not currently tracked as a production gate.
+DECISIONS.md, ADR-015. Not currently tracked as a production gate.
 
 The problem as first recorded: dynamic peer RPCs validated selected inputs, but static
 TOML loading did not run an equivalent, comprehensive preflight before sessions and

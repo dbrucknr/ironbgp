@@ -216,7 +216,7 @@ the filesystem checks run against a `Host` port (`OsHost` only inspects metadata
 sidecar, merges them, runs the rules and decides. `pathvectord <config>` calls it before
 binding, spawning or writing anything, `pathvectord check <config>` calls it and stops,
 and `AddPeer` calls `validate_peer` with the daemon's context, so the three cannot drift.
-See `pathvectord/README.md`, "Checking a configuration", and ADR-013.
+See `pathvectord/README.md`, "Checking a configuration", and ADR-015.
 
 ---
 

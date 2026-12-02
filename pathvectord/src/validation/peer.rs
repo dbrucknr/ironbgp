@@ -12,7 +12,11 @@ use std::{
 use super::{Report, Subject, asn};
 use crate::config::{DaemonConfig, PeerConfig, TcpMd5EnforcementConfig};
 
-/// RFC 9003 §2: the longest Shutdown Communication, in octets.
+/// The longest Shutdown Communication sent, in octets. RFC 9003 §2 gives the
+/// field an 8-bit length (up to 255), but §3 limits that to peers known to
+/// support RFC 9003: "Otherwise, a Shutdown Communication MAY be sent, but it
+/// SHOULD NOT be longer than 128 octets." Peer support cannot be known (there
+/// is no capability for it), so the encoder keeps to 128 for every peer.
 const SHUTDOWN_MESSAGE_LIMIT: usize = 128;
 
 /// What the daemon around a peer decides about whether the peer makes sense.
@@ -72,7 +76,8 @@ pub(super) fn check(peer: &PeerConfig, context: &PeerContext, report: &mut Repor
             field(peer, "shutdown_message"),
             format!(
                 "{} bytes long; only the whole characters that fit in {SHUTDOWN_MESSAGE_LIMIT} \
-                 bytes are sent (RFC 9003 §2)",
+                 bytes are sent, the most RFC 9003 §3 allows toward a peer not known to \
+                 support 255",
                 message.len()
             ),
         );

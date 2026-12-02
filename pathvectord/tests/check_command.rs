@@ -170,6 +170,30 @@ fn check_reports_every_error_at_once_and_exits_1() {
     assert_eq!(before, site.files());
 }
 
+/// A zero BGP Identifier (RFC 6286 §2.1) is well-formed TOML that breaks a
+/// rule, so `check` lists it with the file's other errors instead of stopping
+/// at it as if the file could not be read.
+#[test]
+fn check_reports_a_zero_bgp_identifier_with_the_other_errors() {
+    let site = Site::new(&format!(
+        "[daemon]\nlocal_as = 65001\nbgp_id = \"0.0.0.0\"\nhold_time = 1\n\
+         fib_required = true\nfib_install = false\n{}",
+        ports()
+    ));
+    let output = site.check();
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(!err.contains("failed to parse"), "{err}");
+    for expected in [
+        "[daemon] bgp_id",
+        "[daemon] hold_time",
+        "[daemon] fib_required",
+    ] {
+        assert!(err.contains(expected), "{expected:?} missing from:\n{err}");
+    }
+    assert!(err.contains("3 errors"), "{err}");
+}
+
 #[test]
 fn a_start_refuses_what_check_refuses_and_binds_and_writes_nothing() {
     let site = Site::new(&broken());
