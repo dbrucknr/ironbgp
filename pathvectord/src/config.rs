@@ -22,6 +22,7 @@ use crate::management::access::ClientIdentity;
 /// grpc_port    = 50051       # optional, default 50051; see [daemon.management]
 /// bgp_port     = 179         # optional, default 179 (use 1179+ without CAP_NET_BIND_SERVICE)
 /// metrics_port = 9179        # optional; omit to disable Prometheus scrape endpoint
+/// metrics_address = "127.0.0.1"  # optional; where it listens (default loopback)
 /// health_port  = 9180        # optional; omit to disable /livez and /readyz
 /// fib_required = false       # optional; true if forwarding depends on kernel routes
 ///
@@ -114,7 +115,7 @@ pub struct DaemonConfig {
     pub management: ManagementConfig,
     /// TCP port for the Prometheus `/metrics` scrape endpoint.
     ///
-    /// When set, pathvectord binds an HTTP listener on `0.0.0.0:<metrics_port>`
+    /// When set, pathvectord binds an HTTP listener on `metrics_address:<metrics_port>`
     /// that serves standard Prometheus text format.  Omit (or set to `None`) to
     /// disable the endpoint entirely.
     ///
@@ -126,8 +127,13 @@ pub struct DaemonConfig {
     /// bgp_id       = "10.0.0.1"
     /// metrics_port = 9179
     /// ```
-    #[serde(default)]
     pub metrics_port: Option<u16>,
+    /// Address the `/metrics` endpoint binds. Defaults to `127.0.0.1`: the
+    /// endpoint has no authentication or TLS and its series name every peer,
+    /// so widen this only for a scraper that cannot use loopback, and
+    /// firewall the port. It has no effect without `metrics_port`.
+    #[serde(default = "default_metrics_address")]
+    pub metrics_address: IpAddr,
     /// Whether this deployment forwards traffic through the kernel routes the
     /// daemon installs. When `true`, startup fails if the route writer cannot
     /// be opened, and the daemon is not ready while kernel integration is
@@ -577,6 +583,10 @@ fn default_hold_time() -> u16 {
 
 fn default_health_address() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
+fn default_metrics_address() -> IpAddr {
+    crate::metrics_endpoint::DEFAULT_ADDRESS
 }
 
 fn default_grpc_port() -> u16 {

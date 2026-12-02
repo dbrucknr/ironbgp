@@ -7,6 +7,7 @@ mod grpc;
 mod lock_timing;
 mod management;
 mod metrics;
+mod metrics_endpoint;
 mod originated_next_hop;
 mod outbound;
 mod owner_only_file;

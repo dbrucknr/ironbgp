@@ -120,6 +120,9 @@ pub struct Site {
     pub choose_bgp_port: bool,
     /// The same for `metrics_port`, as [`Daemon::metrics_port`].
     pub choose_metrics_port: bool,
+    /// `[daemon] metrics_address`; `None` leaves it out, which is loopback.
+    /// `start` checks that the endpoint answers at this address.
+    pub metrics_address: Option<IpAddr>,
     /// The same for `health_port`, as [`Daemon::health_port`].
     pub choose_health_port: bool,
     /// The daemon's `RUST_LOG`. `start` reads the daemon's `info` lines about
@@ -139,6 +142,7 @@ impl Site {
             bgp_port: 0,
             choose_bgp_port: false,
             choose_metrics_port: false,
+            metrics_address: None,
             choose_health_port: false,
             log_filter: "info",
             offers: std::sync::Mutex::default(),
@@ -194,7 +198,11 @@ impl Site {
         metrics_port: Option<u16>,
         health_port: Option<u16>,
     ) {
-        let metrics = metrics_port.map_or_else(String::new, |p| format!("metrics_port = {p}\n"));
+        let mut metrics =
+            metrics_port.map_or_else(String::new, |p| format!("metrics_port = {p}\n"));
+        if let Some(address) = self.metrics_address {
+            metrics.push_str(&format!("metrics_address = \"{address}\"\n"));
+        }
         let health = health_port.map_or_else(String::new, |p| format!("health_port = {p}\n"));
         let text = format!(
             "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\nlocal_ipv6 = \"2001:db8::1\"\n\
@@ -322,11 +330,11 @@ impl Site {
         {
             return Err(format!("metrics port {port} was taken"));
         }
-        // On macOS a loopback listener can share a port with a wildcard one,
-        // as another daemon's management API can with this one's metrics: the
-        // bind succeeds and the scrape reaches the other.
+        // On macOS a loopback listener can share a port with a wildcard one:
+        // the bind succeeds, and a scrape can reach the other listener if the
+        // daemon was told a wildcard or another address.
         if let Some(port) = metrics_port
-            && !serves_metrics(port).await
+            && !serves_metrics(self.metrics_address.unwrap_or(LOOPBACK), port).await
         {
             return Err(format!("metrics port {port} is another listener's"));
         }
@@ -396,12 +404,19 @@ impl Site {
     }
 }
 
-/// Whether the HTTP listener on loopback `port` answers a scrape.
-async fn serves_metrics(port: u16) -> bool {
+/// Whether the HTTP listener at `address:port` answers a scrape. A wildcard
+/// address is asked over loopback.
+pub async fn serves_metrics(address: IpAddr, port: u16) -> bool {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+    let address = if address.is_unspecified() {
+        LOOPBACK
+    } else {
+        address
+    };
+
     let scrape = async {
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.ok()?;
+        let mut stream = TcpStream::connect((address, port)).await.ok()?;
         stream
             .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             .await

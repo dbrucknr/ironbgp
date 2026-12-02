@@ -145,6 +145,7 @@ fn daemon_config(peers: Vec<config::PeerConfig>) -> config::Config {
             management: config::ManagementConfig::default(),
             bgp_port: 0,
             metrics_port: None,
+            metrics_address: std::net::Ipv4Addr::LOCALHOST.into(),
             fib_required: false,
             health_port: None,
             health_address: std::net::Ipv4Addr::LOCALHOST.into(),
