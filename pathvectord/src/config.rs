@@ -127,6 +127,7 @@ pub struct DaemonConfig {
     /// bgp_id       = "10.0.0.1"
     /// metrics_port = 9179
     /// ```
+    #[serde(default)]
     pub metrics_port: Option<u16>,
     /// Address the `/metrics` endpoint binds. Defaults to `127.0.0.1`: the
     /// endpoint has no authentication or TLS and its series name every peer,
