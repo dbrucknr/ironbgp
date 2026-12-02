@@ -384,7 +384,7 @@ open.
 
 ---
 
-## ADR-010 — A route-reflection loop is withdrawn; an AS_PATH loop is stored ineligible
+## ADR-014 — A route-reflection loop is withdrawn; an AS_PATH loop is stored ineligible
 
 **Date:** 2026-12-02  
 **Status:** Accepted (issue #308, PR #346)

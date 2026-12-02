@@ -20,7 +20,7 @@ sent a withdrawal. An UPDATE that announces nothing is processed as sent, so RFC
 Unlike an AS_PATH-looped route (#138), which is kept in Adj-RIB-In as
 ineligible, a reflection-looped route is not stored: it does not count toward
 max-prefix and does not appear among retained rejected routes (DECISIONS.md
-ADR-010).
+ADR-014).
 
 Tests: `daemon::rr_loop_tests` (sole best withdrawn, another peer takes over, no
 earlier route, withdrawals in a looped UPDATE, §5.2 reset, re-announcement, a
