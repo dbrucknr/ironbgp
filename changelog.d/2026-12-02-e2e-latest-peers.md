@@ -15,3 +15,9 @@
   non-Hard-Reset NOTIFICATION path is covered by unit tests only. The FRR
   config drops `neighbor X graceful-restart-notification`, which FRR 10.7.1
   rejects as an unknown command (it advertises the N bit without it).
+- `PRODUCTION_READINESS.md` records this upgrade as interoperability evidence,
+  not a closed gate: revision, peer versions and image digests, CI run and
+  results, and how they differ from the by-hand captures. Two gaps are named:
+  RFC 8538 §4's non-Hard-Reset NOTIFICATION path has no e2e test (#360), and
+  per-test Docker subnets can collide, so a pass after a retry is qualified
+  (#361).
