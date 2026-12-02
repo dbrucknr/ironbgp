@@ -384,7 +384,7 @@ open.
 
 ---
 
-## ADR-010 — `/metrics` binds loopback by default; other addresses are allowed with a warning
+## ADR-013 — `/metrics` binds loopback by default; other addresses are allowed with a warning
 
 **Date:** 2026-12  
 **Status:** Accepted (issue #307)
