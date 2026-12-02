@@ -353,7 +353,7 @@ impl DaemonState {
                 IpAddr::V6(_) => None,
             })
             .unwrap_or(local_bgp_id);
-        let next_hop_self = self.rib.next_hop_self_peers.contains(&peer_ip);
+        let next_hop_treatment = self.rib.next_hop_treatment_v4(&peer_ip);
         let rr_clients = &self.rib.rr_clients;
         let loc_rib = &self.rib.loc_rib;
 
@@ -370,7 +370,7 @@ impl DaemonState {
                     local_as,
                     public_as,
                     local_next_hop,
-                    next_hop_self,
+                    next_hop_treatment,
                     false, // never deferred inside the dump itself — the
                            // caller only invokes this once the gate is open.
                 )
@@ -424,7 +424,7 @@ impl DaemonState {
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
         let local_ipv6 = self.rib.local_ipv6;
-        let next_hop_self = self.rib.next_hop_self_peers.contains(&peer_ip);
+        let next_hop_treatment = self.rib.next_hop_treatment_v6(&peer_ip);
         let rr_clients = &self.rib.rr_clients;
         let loc_rib_v6 = &self.rib.loc_rib_v6;
 
@@ -441,7 +441,7 @@ impl DaemonState {
                     local_as,
                     public_as,
                     local_ipv6,
-                    next_hop_self,
+                    next_hop_treatment,
                     false,
                 )
             })

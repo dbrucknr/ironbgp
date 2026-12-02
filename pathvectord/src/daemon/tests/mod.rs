@@ -138,6 +138,17 @@ pub(super) fn make_state(
     local_as: u32,
     peers: &[(IpAddr, u32)],
 ) -> (DaemonState, HashMap<IpAddr, mpsc::Receiver<UpdateMessage>>) {
+    make_state_configured(local_as, peers, |_| {})
+}
+
+/// [`make_state`], with `configure` applied to each peer's configuration
+/// before the daemon is built from them: the path a config file's settings
+/// take.
+pub(super) fn make_state_configured(
+    local_as: u32,
+    peers: &[(IpAddr, u32)],
+    configure: impl Fn(&mut config::PeerConfig),
+) -> (DaemonState, HashMap<IpAddr, mpsc::Receiver<UpdateMessage>>) {
     let mut senders = HashMap::new();
     let mut receivers = HashMap::new();
     for &(ip, _) in peers {
@@ -147,26 +158,32 @@ pub(super) fn make_state(
     }
     let peer_configs: Vec<config::PeerConfig> = peers
         .iter()
-        .map(|&(address, remote_as)| config::PeerConfig {
-            address,
-            port: 179,
-            remote_as,
-            import_default: Some(config::ImportDefault::Accept),
-            export_default: Some(config::ExportDefault::Accept),
-            import_default_v6: None,
-            md5_password: None,
-            is_rr_client: false,
-            next_hop_self: false,
-            hold_time: None,
-            shutdown_message: None,
-            connect_retry_time: None,
-            max_prefixes_v4: None,
-            max_prefixes_v6: None,
-            max_prefixes_restart: None,
-            role: None,
-            confederation_member: false,
-            stale_route_time: Default::default(),
-            blackhole_authorized_prefixes: None,
+        .map(|&(address, remote_as)| {
+            let mut peer = config::PeerConfig {
+                address,
+                port: 179,
+                remote_as,
+                import_default: Some(config::ImportDefault::Accept),
+                export_default: Some(config::ExportDefault::Accept),
+                import_default_v6: None,
+                md5_password: None,
+                is_rr_client: false,
+                next_hop_self: false,
+                originated_next_hop_v4: Default::default(),
+                originated_next_hop_v6: Default::default(),
+                hold_time: None,
+                shutdown_message: None,
+                connect_retry_time: None,
+                max_prefixes_v4: None,
+                max_prefixes_v6: None,
+                max_prefixes_restart: None,
+                role: None,
+                confederation_member: false,
+                stale_route_time: Default::default(),
+                blackhole_authorized_prefixes: None,
+            };
+            configure(&mut peer);
+            peer
         })
         .collect();
     let local_bgp_id = Ipv4Addr::new(10, 0, 0, 1);
@@ -348,6 +365,8 @@ pub(super) fn make_rr_state(
             md5_password: None,
             is_rr_client: true,
             next_hop_self: false,
+            originated_next_hop_v4: Default::default(),
+            originated_next_hop_v6: Default::default(),
             hold_time: None,
             shutdown_message: None,
             connect_retry_time: None,
@@ -369,6 +388,8 @@ pub(super) fn make_rr_state(
             md5_password: None,
             is_rr_client: false,
             next_hop_self: false,
+            originated_next_hop_v4: Default::default(),
+            originated_next_hop_v6: Default::default(),
             hold_time: None,
             shutdown_message: None,
             connect_retry_time: None,

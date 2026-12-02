@@ -452,7 +452,7 @@ impl DaemonState {
             };
             let rr_clients = &self.rib.rr_clients;
             let loc_rib = &self.rib.loc_rib;
-            let next_hop_self = self.rib.next_hop_self_peers.contains(&peer_ip);
+            let next_hop_treatment = self.rib.next_hop_treatment_v4(&peer_ip);
             // RFC 4271 §9.2.1.1: MRAI is applied to eBGP peers only (option
             // (b) of the iBGP SHOULD), per destination. The gate wraps the
             // Adj-RIB-Out diff so a held-back announcement is rolled back out
@@ -473,7 +473,7 @@ impl DaemonState {
                             local_as,
                             public_as,
                             local_next_hop,
-                            next_hop_self,
+                            next_hop_treatment,
                             v4_deferred,
                         )
                     };
@@ -616,7 +616,7 @@ impl DaemonState {
             };
             let rr_clients = &self.rib.rr_clients;
             let loc_rib_v6 = &self.rib.loc_rib_v6;
-            let next_hop_self = self.rib.next_hop_self_peers.contains(&peer_ip);
+            let next_hop_treatment = self.rib.next_hop_treatment_v6(&peer_ip);
             // RFC 4271 §9.2.1.1 is per destination, not per address family,
             // and RFC 4760 does not exempt MP_REACH_NLRI: same eBGP gate as
             // `propagate_to_all_peers`.
@@ -636,7 +636,7 @@ impl DaemonState {
                             local_as,
                             public_as,
                             local_ipv6,
-                            next_hop_self,
+                            next_hop_treatment,
                             v6_deferred,
                         )
                     };

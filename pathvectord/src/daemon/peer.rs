@@ -71,6 +71,9 @@ impl DaemonState {
         if peer.next_hop_self {
             rib.next_hop_self_peers.insert(peer.address);
         }
+        if let Some(settings) = originated_next_hops(peer) {
+            rib.originated_next_hop.insert(peer.address, settings);
+        }
         if let Some(role) = resolved_role {
             rib.peer_roles.insert(peer.address, role);
         }
@@ -151,6 +154,7 @@ impl DaemonState {
         rib.local_addrs.remove(&peer_ip);
         rib.peer_bgp_ids.remove(&peer_ip);
         rib.next_hop_self_peers.remove(&peer_ip);
+        rib.originated_next_hop.remove(&peer_ip);
         rib.peer_roles.remove(&peer_ip);
         rib.negotiated_roles.remove(&peer_ip);
         // RFC 4724 §4.1: a permanently-removed peer can no longer block

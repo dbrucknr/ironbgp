@@ -9,6 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use pathvector_policy::{Decision, Policy};
 use pathvector_rib::{
     AdjRibOut, InsertOutcome, LocRib, PeerId, RibView, Route,
+    next_hop::NextHopTreatment,
     outbound::{is_export_suppressed, prepare_outbound, prepare_outbound_v6},
 };
 use pathvector_session::message::{
@@ -234,6 +235,146 @@ fn keep_peer_out_of_next_hop<A: IpAddress>(
     true
 }
 
+/// Why a route is not advertised to a peer, short of a route-reflection or
+/// Adj-RIB-Out rule.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum NotSent {
+    /// The export policy rejected it, or a well-known community forbids it, or
+    /// it may not go on the wire at all.
+    Policy,
+    /// RFC 4271 §5.1.3: its `NEXT_HOP` is the peer's own address and there is
+    /// no other address of ours to use.
+    PeersOwnAddress,
+    /// It was originated with a required next hop (see
+    /// [`Route::next_hop_required`]), and the peer would be sent `instead`.
+    NextHopRequired { instead: Option<NextHop> },
+    /// An IPv6 route with no next hop to send.
+    NoNextHop,
+}
+
+/// What a peer is to be sent for one route.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Export<A: IpAddress> {
+    Send(Route<A>),
+    NotSent(NotSent),
+}
+
+/// The rest of the outbound pipeline for `best`, once transformed for a
+/// peer: what [`prepare_outbound`] and the export policy make of it, and the
+/// rules that no peer or policy may override. Shared by the send path
+/// ([`propagate_prefix`], [`propagate_prefix_v6`]) and by the check an
+/// `EXACT` origination makes before committing, so the two cannot disagree
+/// about what a peer would be sent.
+///
+/// `own` is the address of ours to use where the originated next hop is the
+/// peer's ([`keep_peer_out_of_next_hop`]). `needs_next_hop` is set for IPv6,
+/// whose `MP_REACH_NLRI` must not carry `::` in place of one (RFC 4271 §6.3).
+fn finish_export<A: IpAddress>(
+    best: &Route<A>,
+    mut route: Route<A>,
+    export_policy: &Policy<Route<A>>,
+    peer_type: PeerType,
+    own: Option<NextHop>,
+    peer: PeerId,
+    needs_next_hop: bool,
+) -> Export<A> {
+    match export_policy.evaluate(&mut route) {
+        // RFC 1997: a well-known community (NO_ADVERTISE/NO_EXPORT/
+        // NO_EXPORT_SUBCONFED) can forbid advertising to this peer
+        // regardless of what the export policy decided.
+        Decision::Accept
+            if !is_export_suppressed(&route.rare_or_default().communities, peer_type)
+                && permitted_on_wire(&route, peer) => {}
+        Decision::Accept | Decision::Reject | Decision::Next => {
+            return Export::NotSent(NotSent::Policy);
+        }
+    }
+    if needs_next_hop && route.next_hop.is_none() {
+        return Export::NotSent(NotSent::NoNextHop);
+    }
+    if !keep_peer_out_of_next_hop(&mut route, own, peer) {
+        return Export::NotSent(NotSent::PeersOwnAddress);
+    }
+    if best.next_hop_required() && route.next_hop != best.next_hop {
+        tracing::warn!(
+            peer = %peer,
+            prefix = %route.nlri,
+            required = ?best.next_hop,
+            instead = ?route.next_hop,
+            "not advertising route: it was originated with a required NEXT_HOP, and this \
+             peer would be sent another (set originated_next_hop = \"preserve\" for the \
+             peer's address family, or originate without NEXT_HOP_REQUIREMENT_EXACT)"
+        );
+        return Export::NotSent(NotSent::NextHopRequired {
+            instead: route.next_hop,
+        });
+    }
+    Export::Send(route)
+}
+
+/// [`finish_export`] for an IPv4 route, from the best route and the peer's
+/// session settings.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn export_route_v4(
+    best: &Route<Ipv4Addr>,
+    export_policy: &Policy<Route<Ipv4Addr>>,
+    peer: PeerId,
+    peer_type: PeerType,
+    local_as: u32,
+    public_as: u32,
+    local_next_hop: Ipv4Addr,
+    treatment: NextHopTreatment,
+) -> Export<Ipv4Addr> {
+    let route = prepare_outbound(
+        best.clone(),
+        peer_type,
+        local_as,
+        public_as,
+        local_next_hop,
+        treatment,
+    );
+    finish_export(
+        best,
+        route,
+        export_policy,
+        peer_type,
+        Some(NextHop::V4(local_next_hop)),
+        peer,
+        false,
+    )
+}
+
+/// [`finish_export`] for an IPv6 route.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn export_route_v6(
+    best: &Route<Ipv6Addr>,
+    export_policy: &Policy<Route<Ipv6Addr>>,
+    peer: PeerId,
+    peer_type: PeerType,
+    local_as: u32,
+    public_as: u32,
+    local_ipv6: Option<Ipv6Addr>,
+    treatment: NextHopTreatment,
+) -> Export<Ipv6Addr> {
+    let route = prepare_outbound_v6(
+        best.clone(),
+        peer_type,
+        local_as,
+        public_as,
+        local_ipv6,
+        treatment,
+    );
+    finish_export(
+        best,
+        route,
+        export_policy,
+        peer_type,
+        local_ipv6.map(NextHop::V6),
+        peer,
+        true,
+    )
+}
+
 /// Adds `ORIGINATOR_ID` and `CLUSTER_LIST` to a route about to be reflected.
 ///
 /// A route is reflected when a route reflector advertises an iBGP-learned route
@@ -340,9 +481,10 @@ pub(crate) fn propagate_prefix(
     local_as: u32,
     public_as: u32,
     local_next_hop: Ipv4Addr,
-    next_hop_self: bool,
+    treatment: impl Into<NextHopTreatment>,
     deferred: bool,
 ) -> PrefixDecision {
+    let treatment = treatment.into();
     if deferred {
         return PrefixDecision::NoChange;
     }
@@ -363,41 +505,35 @@ pub(crate) fn propagate_prefix(
                     PrefixDecision::NoChange
                 };
             }
-            let mut route = prepare_outbound(
-                best.clone(),
+            let exported = export_route_v4(
+                best,
+                export_policy,
+                adj_rib_out.peer(),
                 peer_type,
                 local_as,
                 public_as,
                 local_next_hop,
-                next_hop_self,
+                treatment,
             );
-            match export_policy.evaluate(&mut route) {
-                // RFC 1997: a well-known community (NO_ADVERTISE/NO_EXPORT/
-                // NO_EXPORT_SUBCONFED) can forbid advertising to this peer
-                // regardless of what the export policy decided.
-                Decision::Accept
-                    if !is_export_suppressed(&route.rare_or_default().communities, peer_type)
-                        && permitted_on_wire(&route, adj_rib_out.peer())
-                        && keep_peer_out_of_next_hop(
-                            &mut route,
-                            Some(NextHop::V4(local_next_hop)),
-                            adj_rib_out.peer(),
-                        )
-                        && add_reflection_attributes(&mut route, adj_rib_out) =>
-                {
-                    match adj_rib_out.insert(route.clone()) {
-                        InsertOutcome::Accepted(prev) => {
-                            if prev.as_ref() == Some(&route) {
-                                PrefixDecision::NoChange
-                            } else {
-                                PrefixDecision::Announce(route)
-                            }
-                        }
-                        InsertOutcome::Filtered(Some(_)) => PrefixDecision::Withdraw(nlri),
-                        InsertOutcome::Filtered(None) => PrefixDecision::NoChange,
-                    }
+            let sendable = match exported {
+                Export::Send(mut route) => {
+                    add_reflection_attributes(&mut route, adj_rib_out).then_some(route)
                 }
-                Decision::Accept | Decision::Reject | Decision::Next => {
+                Export::NotSent(_) => None,
+            };
+            match sendable {
+                Some(route) => match adj_rib_out.insert(route.clone()) {
+                    InsertOutcome::Accepted(prev) => {
+                        if prev.as_ref() == Some(&route) {
+                            PrefixDecision::NoChange
+                        } else {
+                            PrefixDecision::Announce(route)
+                        }
+                    }
+                    InsertOutcome::Filtered(Some(_)) => PrefixDecision::Withdraw(nlri),
+                    InsertOutcome::Filtered(None) => PrefixDecision::NoChange,
+                },
+                None => {
                     if adj_rib_out.withdraw(&nlri).is_some() {
                         PrefixDecision::Withdraw(nlri)
                     } else {
@@ -744,15 +880,22 @@ pub(crate) fn propagate_prefix_v6(
     local_as: u32,
     public_as: u32,
     local_ipv6: Option<Ipv6Addr>,
-    next_hop_self: bool,
+    treatment: impl Into<NextHopTreatment>,
     deferred: bool,
 ) -> PrefixDecisionV6 {
     if deferred {
         return PrefixDecisionV6::NoChange;
     }
+    let treatment = treatment.into();
     // For eBGP with no local IPv6 address configured, we can't rewrite the
-    // next-hop, so don't announce — but do withdraw if we previously did.
-    let can_announce = peer_type != PeerType::External || local_ipv6.is_some();
+    // next-hop, so don't announce — but do withdraw if we previously did. A
+    // route originated here that keeps its next hop toward this peer is not
+    // rewritten, so needs no local address.
+    let can_announce = peer_type != PeerType::External
+        || local_ipv6.is_some()
+        || loc_rib.best(&nlri).is_some_and(|best| {
+            treatment.keeps_next_hop(best.peer_type) && best.next_hop.is_some()
+        });
 
     let best_peer = loc_rib.best_peer(&nlri);
     match loc_rib.best(&nlri) {
@@ -768,42 +911,35 @@ pub(crate) fn propagate_prefix_v6(
                     PrefixDecisionV6::NoChange
                 };
             }
-            let mut route = prepare_outbound_v6(
-                best.clone(),
+            let exported = export_route_v6(
+                best,
+                export_policy,
+                adj_rib_out.peer(),
                 peer_type,
                 local_as,
                 public_as,
                 local_ipv6,
-                next_hop_self,
+                treatment,
             );
-            match export_policy.evaluate(&mut route) {
-                // RFC 1997: a well-known community (NO_ADVERTISE/NO_EXPORT/
-                // NO_EXPORT_SUBCONFED) can forbid advertising to this peer
-                // regardless of what the export policy decided.
-                Decision::Accept
-                    if !is_export_suppressed(&route.rare_or_default().communities, peer_type)
-                        && route.next_hop.is_some()
-                        && permitted_on_wire(&route, adj_rib_out.peer())
-                        && keep_peer_out_of_next_hop(
-                            &mut route,
-                            local_ipv6.map(NextHop::V6),
-                            adj_rib_out.peer(),
-                        )
-                        && add_reflection_attributes(&mut route, adj_rib_out) =>
-                {
-                    match adj_rib_out.insert(route.clone()) {
-                        InsertOutcome::Accepted(prev) => {
-                            if prev.as_ref() == Some(&route) {
-                                PrefixDecisionV6::NoChange
-                            } else {
-                                PrefixDecisionV6::Announce(route)
-                            }
-                        }
-                        InsertOutcome::Filtered(Some(_)) => PrefixDecisionV6::Withdraw(nlri),
-                        InsertOutcome::Filtered(None) => PrefixDecisionV6::NoChange,
-                    }
+            let sendable = match exported {
+                Export::Send(mut route) => {
+                    add_reflection_attributes(&mut route, adj_rib_out).then_some(route)
                 }
-                Decision::Accept | Decision::Reject | Decision::Next => {
+                Export::NotSent(_) => None,
+            };
+            match sendable {
+                Some(route) => match adj_rib_out.insert(route.clone()) {
+                    InsertOutcome::Accepted(prev) => {
+                        if prev.as_ref() == Some(&route) {
+                            PrefixDecisionV6::NoChange
+                        } else {
+                            PrefixDecisionV6::Announce(route)
+                        }
+                    }
+                    InsertOutcome::Filtered(Some(_)) => PrefixDecisionV6::Withdraw(nlri),
+                    InsertOutcome::Filtered(None) => PrefixDecisionV6::NoChange,
+                },
+                None => {
                     if adj_rib_out.withdraw(&nlri).is_some() {
                         PrefixDecisionV6::Withdraw(nlri)
                     } else {

@@ -4,6 +4,8 @@
 //! `impl DaemonState` block per concern (session lifecycle, route processing,
 //! policy changes, origination, Graceful Restart, FIB notifications).
 
+use super::{OriginatedNextHops, originated_next_hops};
+
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -247,6 +249,10 @@ impl DaemonState {
             .filter(|p| p.next_hop_self)
             .map(|p| p.address)
             .collect();
+        let originated_next_hop: HashMap<IpAddr, OriginatedNextHops> = peers
+            .iter()
+            .filter_map(|p| originated_next_hops(p).map(|o| (p.address, o)))
+            .collect();
         let cluster_id = cluster_id.unwrap_or_else(|| u32::from_be_bytes(local_bgp_id.octets()));
         let is_rr = !rr_clients.is_empty();
 
@@ -398,6 +404,7 @@ impl DaemonState {
             prefixes_advertised: HashMap::new(),
             local_addrs: HashMap::new(),
             next_hop_self_peers,
+            originated_next_hop,
             rr_clients,
             cluster_id,
             confederation_id,

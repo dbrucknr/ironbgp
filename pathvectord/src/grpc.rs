@@ -181,6 +181,8 @@ pub(crate) fn route_to_proto(
         extended_communities,
         atomic_aggregate: rare.atomic_aggregate,
         aggregator,
+        advertised_next_hops: Vec::new(),
+        next_hop_required: rare.next_hop_required,
     }
 }
 
@@ -244,6 +246,8 @@ pub(crate) fn route_v6_to_proto(
         extended_communities,
         atomic_aggregate: rare.atomic_aggregate,
         aggregator,
+        advertised_next_hops: Vec::new(),
+        next_hop_required: rare.next_hop_required,
     }
 }
 
@@ -325,6 +329,12 @@ fn build_peer_state(snap: &RibSnapshot, addr: IpAddr) -> Option<PeerState> {
             .negotiated_roles
             .get(&addr)
             .map_or_else(String::new, |&r| role_to_str(r).to_string()),
+        originated_next_hop_v4: originated_next_hop_to_proto(
+            snap.next_hop_treatment_v4(&addr).originated(),
+        ),
+        originated_next_hop_v6: originated_next_hop_to_proto(
+            snap.next_hop_treatment_v6(&addr).originated(),
+        ),
     })
 }
 
@@ -348,6 +358,33 @@ type PeerEventStream =
     std::pin::Pin<Box<dyn futures::Stream<Item = Result<PeerEvent, Status>> + Send>>;
 type RouteEventStream =
     std::pin::Pin<Box<dyn futures::Stream<Item = Result<RouteEvent, Status>> + Send>>;
+
+/// The `originated_next_hop_*` of an `AddPeerRequest`. An unset field is the
+/// default; a value this daemon does not know is refused, not read as the
+/// default, so a newer client's setting is never silently dropped.
+fn originated_next_hop_from_proto(
+    value: i32,
+    field: &str,
+) -> Result<crate::config::OriginatedNextHop, Status> {
+    match proto::OriginatedNextHopMode::try_from(value) {
+        Ok(proto::OriginatedNextHopMode::Unspecified | proto::OriginatedNextHopMode::Rewrite) => {
+            Ok(crate::config::OriginatedNextHop::Rewrite)
+        }
+        Ok(proto::OriginatedNextHopMode::Preserve) => {
+            Ok(crate::config::OriginatedNextHop::Preserve)
+        }
+        Err(_) => Err(Status::invalid_argument(format!(
+            "{field}: {value} is not a known originated next-hop mode"
+        ))),
+    }
+}
+
+fn originated_next_hop_to_proto(mode: crate::config::OriginatedNextHop) -> i32 {
+    match mode {
+        crate::config::OriginatedNextHop::Rewrite => proto::OriginatedNextHopMode::Rewrite as i32,
+        crate::config::OriginatedNextHop::Preserve => proto::OriginatedNextHopMode::Preserve as i32,
+    }
+}
 
 fn proto_policy_to_config_import(action: i32) -> Option<crate::config::ImportDefault> {
     match PolicyAction::try_from(action).unwrap_or(PolicyAction::Unspecified) {
@@ -525,6 +562,11 @@ impl PeerService for PeerServiceImpl {
             )
         };
 
+        let originated_next_hop_v4 =
+            originated_next_hop_from_proto(req.originated_next_hop_v4, "originated_next_hop_v4")?;
+        let originated_next_hop_v6 =
+            originated_next_hop_from_proto(req.originated_next_hop_v6, "originated_next_hop_v6")?;
+
         let peer = crate::config::PeerConfig {
             address: addr,
             port,
@@ -535,6 +577,8 @@ impl PeerService for PeerServiceImpl {
             md5_password,
             is_rr_client: false,
             next_hop_self: false,
+            originated_next_hop_v4,
+            originated_next_hop_v6,
             hold_time: None,
             shutdown_message: None,
             connect_retry_time: None,
@@ -1117,6 +1161,20 @@ pub(crate) fn origination_service(
     OriginationServiceImpl { state }
 }
 
+/// Whether the request requires its next hop to be advertised exactly.
+fn next_hop_required(req: &OriginateRouteRequest) -> Result<bool, Status> {
+    match proto::NextHopRequirement::try_from(req.next_hop_requirement) {
+        Ok(proto::NextHopRequirement::Unspecified | proto::NextHopRequirement::ExportPolicy) => {
+            Ok(false)
+        }
+        Ok(proto::NextHopRequirement::Exact) => Ok(true),
+        Err(_) => Err(Status::invalid_argument(format!(
+            "next_hop_requirement: {} is not a known requirement",
+            req.next_hop_requirement
+        ))),
+    }
+}
+
 /// Parse an `OriginateRouteRequest` into a `Route<Ipv4Addr>`.
 fn parse_originate_request(
     req: OriginateRouteRequest,
@@ -1129,6 +1187,7 @@ fn parse_originate_request(
     let nlri: Nlri<Ipv4Addr> = req.prefix.parse().map_err(|_| {
         Status::invalid_argument(format!("'{}' is not valid CIDR notation", req.prefix))
     })?;
+    let required = next_hop_required(&req)?;
 
     let next_hop_ip: Ipv4Addr = req.next_hop.parse().map_err(|_| {
         Status::invalid_argument(format!("'{}' is not a valid IPv4 next-hop", req.next_hop))
@@ -1170,6 +1229,9 @@ fn parse_originate_request(
     let mut builder = RouteBuilder::new(nlri, origin, pathvector_types::AsPath::new())
         .next_hop(pathvector_types::NextHop::V4(next_hop_ip))
         .peer_type(PeerType::Local);
+    if required {
+        builder = builder.next_hop_required();
+    }
 
     for c in communities {
         builder = builder.community(c);
@@ -1209,6 +1271,13 @@ fn parse_originate_request_v6(
             req.next_hop
         ))
     })?;
+    let required = next_hop_required(&req)?;
+    if required && next_hop == RequestedNextHopV6::Speaker {
+        return Err(Status::invalid_argument(
+            "next_hop_requirement EXACT needs an address: \"\" and \"::\" mean this speaker, \
+             whose address differs per peer",
+        ));
+    }
 
     let origin = match proto::Origin::try_from(req.origin) {
         Ok(proto::Origin::Igp) => Origin::Igp,
@@ -1242,6 +1311,9 @@ fn parse_originate_request_v6(
     if let RequestedNextHopV6::Address(address) = next_hop {
         builder = builder.next_hop(pathvector_types::NextHop::V6(address.address()));
     }
+    if required {
+        builder = builder.next_hop_required();
+    }
     for c in communities {
         builder = builder.community(c);
     }
@@ -1261,6 +1333,98 @@ fn parse_originate_request_v6(
     Ok(builder.build())
 }
 
+/// One prefix of an origination batch, in request order.
+enum OriginatedPrefix {
+    V4(pathvector_types::Nlri<Ipv4Addr>),
+    V6(pathvector_types::Nlri<Ipv6Addr>),
+}
+
+/// Refuses the origination if a route that requires its next hop would be sent
+/// another one toward an established peer.
+///
+/// Called before anything is committed, so a refused request changes nothing
+/// (ADR-010): a successful call never means "advertised with a different next
+/// hop".
+fn refuse_unmet(
+    state: &DaemonState,
+    v4: &[pathvector_rib::Route<Ipv4Addr>],
+    v6: &[pathvector_rib::Route<Ipv6Addr>],
+) -> Result<(), Status> {
+    let mut problems = Vec::new();
+    for route in v4.iter().filter(|r| r.next_hop_required()) {
+        let unmet = state.unmet_required_next_hop_v4(route);
+        if !unmet.is_empty() {
+            problems.push(describe_unmet(
+                &route.nlri.to_string(),
+                route.next_hop,
+                "originated_next_hop_v4",
+                &unmet,
+            ));
+        }
+    }
+    for route in v6.iter().filter(|r| r.next_hop_required()) {
+        let unmet = state.unmet_required_next_hop_v6(route);
+        if !unmet.is_empty() {
+            problems.push(describe_unmet(
+                &route.nlri.to_string(),
+                route.next_hop,
+                "originated_next_hop_v6",
+                &unmet,
+            ));
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(Status::failed_precondition(format!(
+            "{}; nothing was originated",
+            problems.join("; ")
+        )))
+    }
+}
+
+fn describe_unmet(
+    prefix: &str,
+    required: Option<NextHop>,
+    setting: &str,
+    unmet: &[crate::daemon::UnmetNextHop],
+) -> String {
+    let show = |next_hop: Option<NextHop>| match next_hop {
+        Some(NextHop::V4(address)) => address.to_string(),
+        Some(
+            NextHop::V6(address)
+            | NextHop::V6WithLinkLocal {
+                global: address, ..
+            },
+        ) => address.to_string(),
+        None => "no next hop".to_owned(),
+    };
+    let peers: Vec<String> = unmet
+        .iter()
+        .map(|u| match u.why {
+            crate::daemon::Unmet::IsPeersAddress => format!(
+                "{} ({}): it is that peer's own address, which an originated route must not be \
+                 advertised with (RFC 4271 section 5.1.3)",
+                u.peer, u.peer_type
+            ),
+            crate::daemon::Unmet::SentInstead(instead) => {
+                format!(
+                    "{} ({}): it would be sent {}",
+                    u.peer,
+                    u.peer_type,
+                    show(instead)
+                )
+            }
+        })
+        .collect();
+    format!(
+        "{prefix}: next hop {} is required, but toward {}. Set {setting} = \"preserve\" on the \
+         peer, or originate without next_hop_requirement EXACT",
+        show(required),
+        peers.join(" and toward ")
+    )
+}
+
 /// Returns true if `prefix` parses as an IPv6 CIDR (contains ':').
 fn is_ipv6_prefix(prefix: &str) -> bool {
     prefix.contains(':')
@@ -1273,21 +1437,26 @@ impl OriginationService for OriginationServiceImpl {
         request: Request<OriginateRouteRequest>,
     ) -> Result<Response<OriginateRouteResponse>, Status> {
         let req = request.into_inner();
-        if is_ipv6_prefix(&req.prefix) {
+        let advertised_next_hops = if is_ipv6_prefix(&req.prefix) {
             let route = parse_originate_request_v6(req)?;
             tracing::info!(prefix = %route.nlri, "OriginateRoute (IPv6)");
-            crate::lock_timing::write_timed(&self.state, "grpc_originate")
-                .await
-                .originate_route_v6(route);
+            let mut state = crate::lock_timing::write_timed(&self.state, "grpc_originate").await;
+            refuse_unmet(&state, &[], std::slice::from_ref(&route))?;
+            let nlri = route.nlri.masked();
+            state.originate_route_v6(route);
+            state.advertised_next_hops_v6(&nlri)
         } else {
             let route = parse_originate_request(req)?;
             tracing::info!(prefix = %route.nlri, "OriginateRoute");
-            crate::lock_timing::write_timed(&self.state, "grpc_originate")
-                .await
-                .originate_route(route);
-        }
+            let mut state = crate::lock_timing::write_timed(&self.state, "grpc_originate").await;
+            refuse_unmet(&state, std::slice::from_ref(&route), &[])?;
+            let nlri = route.nlri.masked();
+            state.originate_route(route);
+            state.advertised_next_hops_v4(&nlri)
+        };
         Ok(Response::new(OriginateRouteResponse {
             persistence: proto_persistence(Persistence::Ephemeral),
+            advertised_next_hops,
         }))
     }
 
@@ -1298,26 +1467,48 @@ impl OriginationService for OriginationServiceImpl {
         let routes_req = request.into_inner().routes;
         let count = u32::try_from(routes_req.len()).unwrap_or(u32::MAX);
         // Split into v4 and v6 batches; process each with its own originate call.
+        // `order` keeps the request order for the per-entry results.
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
+        let mut order = Vec::with_capacity(routes_req.len());
         for req in routes_req {
             if is_ipv6_prefix(&req.prefix) {
-                v6.push(parse_originate_request_v6(req)?);
+                let route = parse_originate_request_v6(req)?;
+                order.push(OriginatedPrefix::V6(route.nlri.masked()));
+                v6.push(route);
             } else {
-                v4.push(parse_originate_request(req)?);
+                let route = parse_originate_request(req)?;
+                order.push(OriginatedPrefix::V4(route.nlri.masked()));
+                v4.push(route);
             }
         }
         tracing::info!(count, "OriginateRoutes (batch)");
         let mut state = crate::lock_timing::write_timed(&self.state, "grpc_originate_batch").await;
+        // All or nothing: one entry that cannot be honoured originates none.
+        refuse_unmet(&state, &v4, &v6)?;
         if !v4.is_empty() {
             state.originate_routes(v4);
         }
         if !v6.is_empty() {
             state.originate_routes_v6(v6);
         }
+        let results = order
+            .into_iter()
+            .map(|prefix| match prefix {
+                OriginatedPrefix::V4(nlri) => proto::OriginatedRouteResult {
+                    prefix: nlri.to_string(),
+                    advertised_next_hops: state.advertised_next_hops_v4(&nlri),
+                },
+                OriginatedPrefix::V6(nlri) => proto::OriginatedRouteResult {
+                    prefix: nlri.to_string(),
+                    advertised_next_hops: state.advertised_next_hops_v6(&nlri),
+                },
+            })
+            .collect();
         Ok(Response::new(OriginateRoutesResponse {
             count,
             persistence: proto_persistence(Persistence::Ephemeral),
+            results,
         }))
     }
 
@@ -1379,11 +1570,15 @@ impl OriginationService for OriginationServiceImpl {
 
         if page_size == 0 {
             // Everything at once, converted without holding the lock.
-            let (snap, daemon_instance_id) = {
+            let (snap, daemon_instance_id, advertised) = {
                 let s = self.state.read().await;
-                (s.snapshot(), s.instance_id.to_string())
+                (
+                    s.snapshot(),
+                    s.instance_id.to_string(),
+                    s.originated_advertised(),
+                )
             };
-            let (routes, _) = originated_page(&snap, after, usize::MAX, usize::MAX);
+            let (routes, _) = originated_page(&snap, &advertised, after, usize::MAX, usize::MAX);
             return Ok(Response::new(ListOriginatedRoutesResponse {
                 routes,
                 daemon_instance_id,
@@ -1394,7 +1589,7 @@ impl OriginationService for OriginationServiceImpl {
         // rather than holding a snapshot, which would make a concurrent write
         // copy the tables.
         let s = self.state.read().await;
-        let (routes, more) = originated_page(&s.rib, after, page_size, ORIGINATED_PAGE_BYTES);
+        let (routes, more) = originated_page(&s.rib, &*s, after, page_size, ORIGINATED_PAGE_BYTES);
         let next_page_token = routes
             .last()
             .filter(|_| more)
@@ -1405,6 +1600,37 @@ impl OriginationService for OriginationServiceImpl {
             daemon_instance_id: s.instance_id.to_string(),
             next_page_token,
         }))
+    }
+}
+
+/// What each peer has in its Adj-RIB-Out for an originated prefix.
+trait AdvertisedLookup {
+    fn v4(&self, nlri: &pathvector_types::Nlri<Ipv4Addr>) -> Vec<proto::AdvertisedNextHop>;
+    fn v6(&self, nlri: &pathvector_types::Nlri<Ipv6Addr>) -> Vec<proto::AdvertisedNextHop>;
+}
+
+impl AdvertisedLookup for DaemonState {
+    fn v4(&self, nlri: &pathvector_types::Nlri<Ipv4Addr>) -> Vec<proto::AdvertisedNextHop> {
+        self.advertised_next_hops_v4(nlri)
+    }
+    fn v6(&self, nlri: &pathvector_types::Nlri<Ipv6Addr>) -> Vec<proto::AdvertisedNextHop> {
+        self.advertised_next_hops_v6(nlri)
+    }
+}
+
+/// [`AdvertisedLookup`] read ahead, so that a long listing is converted
+/// without holding the daemon's lock.
+pub(crate) struct AdvertisedIndex {
+    pub(crate) v4: HashMap<pathvector_types::Nlri<Ipv4Addr>, Vec<proto::AdvertisedNextHop>>,
+    pub(crate) v6: HashMap<pathvector_types::Nlri<Ipv6Addr>, Vec<proto::AdvertisedNextHop>>,
+}
+
+impl AdvertisedLookup for AdvertisedIndex {
+    fn v4(&self, nlri: &pathvector_types::Nlri<Ipv4Addr>) -> Vec<proto::AdvertisedNextHop> {
+        self.v4.get(nlri).cloned().unwrap_or_default()
+    }
+    fn v6(&self, nlri: &pathvector_types::Nlri<Ipv6Addr>) -> Vec<proto::AdvertisedNextHop> {
+        self.v6.get(nlri).cloned().unwrap_or_default()
     }
 }
 
@@ -1442,6 +1668,7 @@ const ORIGINATED_PAGE_BYTES: usize = 3 << 20;
 /// whether or not it is the best path for its prefix.
 fn originated_page(
     rib: &RibSnapshot,
+    advertised: &dyn AdvertisedLookup,
     after: OriginCursor,
     limit: usize,
     byte_budget: usize,
@@ -1464,14 +1691,18 @@ fn originated_page(
         .flat_map(|from| rib.originated_routes.range((from, Unbounded)))
         .filter_map(|&nlri| {
             let route = *rib.loc_rib.candidates(&nlri)?.get(&local)?;
-            Some(route_to_proto(local, nlri, route))
+            let mut proto = route_to_proto(local, nlri, route);
+            proto.advertised_next_hops = advertised.v4(&nlri);
+            Some(proto)
         });
     let v6 = rib
         .originated_routes_v6
         .range((v6_from, Unbounded))
         .filter_map(|&nlri| {
             let route = *rib.loc_rib_v6.candidates(&nlri)?.get(&local)?;
-            Some(route_v6_to_proto(local, nlri, route))
+            let mut proto = route_v6_to_proto(local, nlri, route);
+            proto.advertised_next_hops = advertised.v6(&nlri);
+            Some(proto)
         });
 
     let mut routes = v4.chain(v6).peekable();
@@ -1765,6 +1996,8 @@ mod tests {
                 md5_password: None,
                 is_rr_client: false,
                 next_hop_self: false,
+                originated_next_hop_v4: Default::default(),
+                originated_next_hop_v6: Default::default(),
                 hold_time: None,
                 shutdown_message: None,
                 connect_retry_time: None,
@@ -2467,6 +2700,80 @@ mod tests {
         );
         assert_eq!(cfg.remote_as, 65002);
         assert_eq!(cfg.port, 179, "port 0 must default to 179");
+    }
+
+    /// The originated next-hop settings reach the daemon as the validated
+    /// type, per family. Unset is the default (`rewrite`); a value this daemon
+    /// does not know is refused, not read as the default.
+    #[tokio::test]
+    async fn test_add_peer_originated_next_hop_modes() {
+        use crate::config::OriginatedNextHop::{Preserve, Rewrite};
+        use proto::OriginatedNextHopMode as Mode;
+        for (v4, v6, expected) in [
+            (
+                Mode::Unspecified as i32,
+                Mode::Unspecified as i32,
+                (Rewrite, Rewrite),
+            ),
+            (
+                Mode::Rewrite as i32,
+                Mode::Preserve as i32,
+                (Rewrite, Preserve),
+            ),
+            (
+                Mode::Preserve as i32,
+                Mode::Unspecified as i32,
+                (Preserve, Rewrite),
+            ),
+        ] {
+            let state = arc_state(65001, &[]);
+            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            let svc = PeerServiceImpl {
+                state,
+                cmd_tx,
+                stop_senders: noop_stop_senders(),
+            };
+            svc.add_peer(Request::new(AddPeerRequest {
+                address: "10.0.0.2".into(),
+                remote_as: 65002,
+                originated_next_hop_v4: v4,
+                originated_next_hop_v6: v6,
+                ..Default::default()
+            }))
+            .await
+            .expect("add_peer must succeed");
+            let Ok(DaemonCommand::AddPeer(cfg)) = cmd_rx.try_recv() else {
+                panic!("expected AddPeer command")
+            };
+            assert_eq!(
+                (cfg.originated_next_hop_v4, cfg.originated_next_hop_v6),
+                expected
+            );
+        }
+
+        let state = arc_state(65001, &[]);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let svc = PeerServiceImpl {
+            state,
+            cmd_tx,
+            stop_senders: noop_stop_senders(),
+        };
+        let err = svc
+            .add_peer(Request::new(AddPeerRequest {
+                address: "10.0.0.2".into(),
+                remote_as: 65002,
+                originated_next_hop_v6: 9,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message().contains("originated_next_hop_v6"),
+            "{}",
+            err.message()
+        );
+        assert!(cmd_rx.try_recv().is_err(), "no peer may be added");
     }
 
     /// Linux limits keys to `TCP_MD5SIG_MAXKEYLEN` (80) bytes; a longer
@@ -3651,6 +3958,7 @@ mod tests {
             extended_communities: vec![],
             local_pref: None,
             med: None,
+            next_hop_requirement: Default::default(),
         }
     }
 
@@ -3739,6 +4047,7 @@ mod tests {
             extended_communities: vec![],
             local_pref: None,
             med: None,
+            next_hop_requirement: Default::default(),
         }
     }
 
@@ -4904,6 +5213,7 @@ mod tests {
             extended_communities: vec![],
             local_pref: None,
             med: None,
+            next_hop_requirement: Default::default(),
         };
         let err = super::parse_originate_request(req).unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
@@ -4930,6 +5240,7 @@ mod tests {
             extended_communities: vec![],
             local_pref: None,
             med: None,
+            next_hop_requirement: Default::default(),
         }))
         .await
         .unwrap();
@@ -4944,6 +5255,7 @@ mod tests {
             extended_communities: vec![],
             local_pref: None,
             med: None,
+            next_hop_requirement: Default::default(),
         }))
         .await
         .unwrap();
