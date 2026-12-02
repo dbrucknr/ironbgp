@@ -147,9 +147,9 @@ permissions as they are. It is meant for CI and for the step before a deployment
 
 - Exit status `0`: the configuration may be started. Warnings, if any, are on stderr
   and counted on the `ok` line on stdout.
-- Exit status `1`: it may not. **Every** error found is on stderr, not just the first,
-  one line each. (A file that is not TOML at all is the one exception: nothing else
-  is known about it.)
+- Exit status `1`: it may not. The errors are on stderr, one line each. Once the file
+  has been decoded, every error found is listed, not just the first; a decoding error
+  is reported alone (see below).
 
 Starting the daemon runs the same check first, as the same code, and exits `1` with the
 same message before any socket is bound, task started, kernel route touched or file
@@ -158,10 +158,14 @@ file's peers and the sidecar's together, so that is what has to hold, and an err
 saved peer says which file holds it. A peer added over gRPC (`AddPeer`) goes through the
 same peer rules, so it cannot be added if the file would be refused for it.
 
-Only a file that is not TOML, or a value that is not of its field's type (`local_as =
-"x"`, `bgp_id = "10.0.0"`), stops the check at once. A value of the right type that breaks
-a rule (`local_as = 0`, `bgp_id = "0.0.0.0"`) is reported together with every other
-problem.
+Syntax, type, and credential-construction errors stop decoding at the first error: a file
+that is not TOML, a value that is not of its field's type (`local_as = "x"`, `bgp_id =
+"10.0.0"`), or an `md5_password` that is empty or longer than 80 bytes. Once decoding
+succeeds, the check collects the remaining configuration errors together: a value of the
+right type that breaks a rule (`local_as = 0`, `bgp_id = "0.0.0.0"`) is reported with
+every other problem. Invalid MD5 passwords are rejected during decoding, so that a
+password is never held in an unchecked form (ADR-015), and diagnostics never print the
+password.
 
 The journal and the sidecar are written by creating a new file beside them and renaming it
 over the old one, so what must be writable is their directory, not the files themselves: a

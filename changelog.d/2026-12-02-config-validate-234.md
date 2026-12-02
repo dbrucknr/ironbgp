@@ -7,8 +7,8 @@ work (a BGP Role on an iBGP peer, TCP MD5 toward an IPv6 peer that must be enfor
 logged or noticed only when a session failed to come up.
 
 `Config::validate()` now runs, with the filesystem checks, before any socket is bound,
-task spawned, kernel route touched or file written, and returns **every** problem
-together. The sidecar's peers are merged in first, so the daemon is checked as it will
+task spawned, kernel route touched or file written, and, once the file has decoded,
+returns every problem together. The sidecar's peers are merged in first, so the daemon is checked as it will
 run, and an error on a saved peer names the sidecar. `AddPeer` runs the same per-peer
 rules, so a peer cannot be added that the file would be refused for.
 
@@ -28,9 +28,12 @@ Warnings, not errors: Last ASNs as `local_as` (RFC 7300 §5 says "SHOULD NOT" tr
 as errors), a Restart Time over 4095 (clamped as before), a listener port of 0, limits
 that do nothing.
 
-Only a file that is not TOML, or a value of the wrong type, stops the check at the first
-problem; AS 0 and a zero BGP Identifier are no longer refused by the parser but reported
-with everything else. The journal and sidecar checks follow how they are written (a new
+Syntax, type and credential-construction errors stop decoding at the first error: a file
+that is not TOML, a value of the wrong type, or an `md5_password` that is empty or over 80
+bytes (ADR-015: `Md5Password` stays a validated type that never holds an unchecked
+secret; diagnostics never print the password). Once decoding succeeds, the remaining
+errors are collected together; AS 0 and a zero BGP Identifier are no longer refused by
+the parser but reported with everything else. The journal and sidecar checks follow how they are written (a new
 file renamed over the old one): their directory must be writable and a leftover temporary
 file usable, while the file itself need not be writable.
 
@@ -39,10 +42,11 @@ file usable, while the file itself need not be writable.
 `confederation_id`) is now refused; `check` names each. The README no longer says a
 loopback BGP Identifier is refused by the RFC: RFC 6286 §2.1 requires only non-zero.
 A peer named in both the file and the sidecar is still one peer, the file's, now with a
-warning at `check` (ADR-015; issue #234 asked for an error).
+warning at `check`; the saved entry and its stored policy restrictions are kept (ADR-015,
+accepted; issue #234 asked for an error).
 
 Proof: `src/validation/tests.rs` (each rule from its clause, accepted and refused
-cases, and that all errors come together), `src/preflight.rs` (sidecar and file
+cases, and that errors found after decoding come together), `src/preflight.rs` (sidecar and file
 together, nothing created, the sidecar's mode untouched), `grpc.rs`
 (`add_peer_applies_the_same_rules_as_the_config_file`), and `tests/check_command.rs`,
 which runs the real binary: `check`'s exit status and messages, a refused start

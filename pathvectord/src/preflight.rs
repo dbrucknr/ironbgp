@@ -73,8 +73,10 @@ impl std::error::Error for Refused {}
 /// # Errors
 ///
 /// [`Refused`], carrying every problem that could be found without stopping
-/// at the first: a file that does not parse stops everything, since nothing
-/// else about it is known, but an invalid value does not hide the others.
+/// at the first. Decoding stops at its first error (a file that is not TOML,
+/// a value of the wrong type, or an `md5_password` that cannot be constructed:
+/// ADR-015 keeps `Md5Password` validated), since nothing else about the file
+/// is then known; once it decodes, an invalid value does not hide the others.
 pub(crate) fn prepare(path: &Path, host: &dyn Host) -> Result<Prepared, Refused> {
     let text = std::fs::read_to_string(path).map_err(|e| Refused::Unreadable {
         path: path.to_owned(),
