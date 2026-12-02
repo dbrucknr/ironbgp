@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvector-rib: an unknown IGP cost skips step (e) for every contender, not pairwise)
+## 2026-12-01 (pathvector-rib: an unknown IGP cost skips step (e) for every contender, not pairwise — issue #72)
 
 Behaviour change, RFC 4271 §9.1.2.2 (e): "If the NEXT_HOP hop for a route is
 reachable, but no cost can be determined, then this step should be skipped
@@ -18,7 +18,9 @@ eliminated earlier does not count. Unchanged when every cost is known, or
 when none is (`AlwaysReachable`, non-Linux), which covers the full-table
 equivalence runs.
 
-Tests: `unknown_cost_among_contenders_skips_the_cost_step_for_all` (A wins in
+Tests: `issue_72_acceptance_selects_c_in_every_order_and_grouping` (#72's
+three routes select C in every order, within one neighboring AS and across
+groups), `unknown_cost_among_contenders_skips_the_cost_step_for_all` (A wins in
 all six orders; with the pairwise rule three different routes win),
 `unknown_cost_of_an_eliminated_route_does_not_skip_the_cost_step`,
 `known_costs_still_decide_at_step_8`, and

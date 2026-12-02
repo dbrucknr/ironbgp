@@ -2435,6 +2435,36 @@ mod cost_step_tests {
         assert_eq!(winner_in_every_order(&[a, b, c]), peer(1));
     }
 
+    /// Issue #72's acceptance test: A (cost 10, identifier 1.1.1.3), B
+    /// (unknown cost, 1.1.1.2), C (cost 20, 1.1.1.1), every earlier criterion
+    /// tied and every next hop reachable. (e) is skipped for all three, so (f)
+    /// selects C — the lowest identifier — in every order. Repeated with the
+    /// three in different neighboring-AS groups, which the grouped selection
+    /// must not decide by a later criterion before (e)'s set rule applies.
+    #[test]
+    fn issue_72_acceptance_selects_c_in_every_order_and_grouping() {
+        let route = |cost: u8, id: u8, neighbor: u32| {
+            let mut r = costed(cost, 0, 1);
+            r.peer_bgp_id = Some(Ipv4Addr::new(1, 1, 1, id));
+            r.as_path = std::sync::Arc::new(AsPath::from_sequence(vec![Asn::new(neighbor)]));
+            r
+        };
+        for (na, nb, nc) in [
+            (64500, 64500, 64500),
+            (64500, 64501, 64502),
+            (64500, 64500, 64501),
+        ] {
+            let a = (peer(1), route(10, 3, na));
+            let b = (peer(2), route(0, 2, nb));
+            let c = (peer(3), route(20, 1, nc));
+            assert_eq!(
+                winner_in_every_order(&[a, b, c]),
+                peer(3),
+                "neighboring ASes {na}/{nb}/{nc}"
+            );
+        }
+    }
+
     /// The same, but C has the longer AS path, so (a) removes it before (e):
     /// its unknown cost no longer matters, and (e) picks B's lower cost.
     #[test]
