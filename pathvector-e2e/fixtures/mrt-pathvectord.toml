@@ -14,6 +14,10 @@ bgp_id    = "10.0.0.2"
 hold_time = 90
 grpc_port = 51200
 bgp_port  = 1179
+# Measure the RIB, not kernel writes: an unprivileged run would otherwise try
+# (and fail with EPERM) to install every replayed route, journal each attempt
+# beside this file, and spend the next start removing them one by one.
+fib_install = false
 
 [[peers]]
 address        = "127.0.0.1"

@@ -14,8 +14,13 @@ mod persistence;
 mod proto;
 mod supervision;
 
+#[cfg(not(feature = "dhat-heap"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static GLOBAL: dhat::Alloc = dhat::Alloc;
 
 pub(crate) use daemon::{DaemonState, LOCAL_ORIGIN_PEER, RibSnapshot};
 
@@ -24,6 +29,9 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
+
+    #[cfg(feature = "dhat-heap")]
+    write_heap_profile_on_signal();
 
     let mut args = std::env::args().skip(1);
     let path = args.next().unwrap_or_else(|| {
@@ -122,6 +130,26 @@ async fn main() {
     let failure = daemon::run(cfg, management).await;
     tracing::error!(%failure, "pathvectord exiting");
     std::process::exit(1);
+}
+
+/// Starts dhat's heap profiler and writes `dhat-heap.json` when the process
+/// gets SIGINT or SIGTERM. The daemon has no signal handling of its own, so
+/// without this the profile would never be written.
+#[cfg(feature = "dhat-heap")]
+fn write_heap_profile_on_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let profiler = dhat::Profiler::builder().trim_backtraces(Some(16)).build();
+    tracing::warn!("dhat heap profiling is on; dhat-heap.json is written on SIGINT/SIGTERM");
+    tokio::spawn(async move {
+        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+        drop(profiler);
+        std::process::exit(0);
+    });
 }
 
 /// Says where the sidecar and the config file disagree.

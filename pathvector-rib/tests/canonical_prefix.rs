@@ -313,7 +313,7 @@ fn adj_rib_in_treats_variants_as_one_destination<A: IpAddress>(
     assert_eq!(table.insert(route(variant_a, 100)), None);
     // RFC 4271 §9: replaces, and hands back what it replaced.
     assert_eq!(
-        table.insert(route(variant_b, 200)),
+        table.insert(route(variant_b, 200)).as_deref().cloned(),
         Some(route(canonical, 100))
     );
     assert_eq!(table.len(), 1);
@@ -324,11 +324,17 @@ fn adj_rib_in_treats_variants_as_one_destination<A: IpAddress>(
     let stored: Vec<_> = table.routes().map(|(n, r)| (*n, r.nlri)).collect();
     assert_eq!(stored, vec![(canonical, canonical)]);
 
-    assert_eq!(table.withdraw(&variant_a), Some(route(canonical, 200)));
+    assert_eq!(
+        table.withdraw(&variant_a).as_deref().cloned(),
+        Some(route(canonical, 200))
+    );
     assert!(table.is_empty());
 
     table.insert(route(variant_a, 100));
-    assert_eq!(table.withdraw(&canonical), Some(route(canonical, 100)));
+    assert_eq!(
+        table.withdraw(&canonical).as_deref().cloned(),
+        Some(route(canonical, 100))
+    );
     assert!(table.is_empty());
 }
 
@@ -701,7 +707,7 @@ fn run_adj_ribs<A: IpAddress>(universe: Universe, ops: &[AdjOp]) -> Result<(), T
                 let nlri: Nlri<A> = spelling.nlri(universe);
                 let previous = model.insert(dest(nlri), lp);
                 let replaced_in = inbound.insert(route(nlri, lp));
-                prop_assert_eq!(replaced_in.as_ref().map(lp_of), previous);
+                prop_assert_eq!(replaced_in.as_deref().map(lp_of), previous);
                 match outbound.insert(route(nlri, lp)) {
                     InsertOutcome::Accepted(old) => {
                         prop_assert_eq!(old.as_ref().map(lp_of), previous);
@@ -712,7 +718,7 @@ fn run_adj_ribs<A: IpAddress>(universe: Universe, ops: &[AdjOp]) -> Result<(), T
             AdjOp::Withdraw(spelling) => {
                 let nlri: Nlri<A> = spelling.nlri(universe);
                 let previous = model.remove(&dest(nlri));
-                prop_assert_eq!(inbound.withdraw(&nlri).as_ref().map(lp_of), previous);
+                prop_assert_eq!(inbound.withdraw(&nlri).as_deref().map(lp_of), previous);
                 prop_assert_eq!(outbound.withdraw(&nlri).as_ref().map(lp_of), previous);
             }
         }

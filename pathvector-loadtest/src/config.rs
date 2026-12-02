@@ -27,6 +27,11 @@ pub struct Topology {
     pub bgp_port: u16,
     pub grpc_port: u16,
     pub metrics_port: u16,
+    /// Let the daemon install routes in the kernel. Off by default: without
+    /// `CAP_NET_ADMIN` every install fails with EPERM, which is neither the
+    /// production path nor free, and each attempt is journaled and retried
+    /// as a removal on the next start.
+    pub fib_install: bool,
 }
 
 pub const DAEMON_AS: u32 = 65002;
@@ -56,6 +61,7 @@ impl Topology {
             bgp_port: 11_790,
             grpc_port: 59_381,
             metrics_port: 19_181,
+            fib_install: false,
         }
     }
 
@@ -92,6 +98,7 @@ impl Topology {
             bgp_port: 11_790,
             grpc_port: 59_381,
             metrics_port: 19_181,
+            fib_install: false,
         }
     }
 
@@ -114,8 +121,8 @@ impl Topology {
     pub fn daemon_toml(&self) -> String {
         let mut s = format!(
             "[daemon]\nlocal_as = {DAEMON_AS}\nbgp_id = \"10.255.255.2\"\n\
-             bgp_port = {}\ngrpc_port = {}\nmetrics_port = {}\n",
-            self.bgp_port, self.grpc_port, self.metrics_port
+             bgp_port = {}\ngrpc_port = {}\nmetrics_port = {}\nfib_install = {}\n",
+            self.bgp_port, self.grpc_port, self.metrics_port, self.fib_install
         );
         for l in &self.loaders {
             let _ = write!(
@@ -230,6 +237,10 @@ mod tests {
         );
         assert!(toml.contains("address = \"127.0.0.4\"\nremote_as = 65100\nhold_time = 9"));
         assert!(toml.contains("metrics_port = 19181"));
+        assert!(
+            toml.contains("fib_install = false"),
+            "kernel install is opt-in"
+        );
         assert_eq!(
             toml.matches("connect_retry_time = 3").count(),
             2,

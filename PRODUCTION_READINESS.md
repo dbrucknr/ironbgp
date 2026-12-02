@@ -75,8 +75,34 @@ and keepalive-lateness histograms landed 2026-11-23, along with the
 `pathvector-loadtest` harness and first single-loader full-table measurements
 (see CHANGELOG.md: a full-table peer teardown holds the write lock for
 1.1–1.5 s; the same runs found that a `list_peers` call made the daemon clone
-the RIB under it, since fixed in GH #106). The two-full-table-peer run the exit
-criteria require has not been done.
+the RIB under it, since fixed in GH #106).
+
+The multi-peer initial-convergence run (2026-12-01, `loadtest --scenarios
+converge`, 1, 2, 4 and 8 full-table loaders plus the control peer) found the
+event-loop drain loop uncapped: with two or more busy peers the channel never
+emptied, so one batch held the write lock for the whole load (5.6 s at two
+peers, over 30 s at eight) and every management read waited behind it.
+Batches now stop coalescing after 10 ms. The holds of up to 1 s that
+remained at eight peers were the Loc-RIB's per-(prefix, peer) table doubling
+under the lock; with one entry per prefix, no hold in the 1–8 loader runs
+exceeds 100 ms. The control peer kept its hold timer in every run. These are
+measurements of initial convergence only: the event batch limit is a
+coalescing budget, and a single large event — a full-table peer teardown
+(about 2.3 s), a session's initial dump — still holds the lock for its whole
+duration.
+
+**Full-table outbound is not qualified (issue #281).** A full-table dump to
+one peer — the initial dump to a peer whose export policy accepts a full
+table, or an export policy changed to accept — overflows the 256-message
+outbound queue after a few UPDATEs and resets the session. Closing this
+needs paced, resumable per-peer dumps with bounded work and memory (no
+waiting for queue capacity under the write lock; a change during a dump must
+not be overwritten by an older snapshot entry; End-of-RIB after the dump;
+disconnect, removal, policy change and cancellation invalidate it), tested
+for initial dumps, export reject→accept, route refresh, slow and non-reading
+peers, concurrent churn and reconnect, with peer-observed checks and a
+stale-dump negative control. Teardown, GR recovery, route refresh, RPKI cache replacement and export
+re-evaluation have not been rerun at more than one loader.
 
 All peer events currently converge on one daemon event loop and a broad
 `DaemonState` write lock. Full-table advertisement, Graceful Restart stale-route
@@ -87,7 +113,7 @@ therefore delay state transitions and management reads for every peer.
 The session side is fixed (issue #102, 2026-11-25): a busy or stalled daemon
 loop no longer delays a session's own timers, writes or commands, and a peer
 that stops reading is closed by the RFC 9687 `SendHoldTimer`. This does not
-shorten any lock hold, and the two-full-table-peer run is still outstanding.
+shorten any lock hold.
 
 **Exit criteria:**
 
@@ -402,7 +428,16 @@ The following should remain visible without becoming universal release blockers:
 - ECMP/multipath ([#247](https://github.com/dbrucknr/pathvector/issues/247));
 - dynamic neighbors and peer groups;
 - AS-path regular-expression policy;
-- BMP export/monitoring;
+- BMP: the `pathvector-bmp` monitoring station is a receiver for IPv4/IPv6
+  unicast only. It refuses Route Monitoring that uses ADD-PATH
+  ([#330](https://github.com/dbrucknr/pathvector/issues/330),
+  [#331](https://github.com/dbrucknr/pathvector/issues/331)), so GoBGP's Loc-RIB
+  is not shown; it only listens and does not connect out to routers
+  ([#332](https://github.com/dbrucknr/pathvector/issues/332)); its interop
+  evidence is one GoBGP capture
+  ([#334](https://github.com/dbrucknr/pathvector/issues/334) for FRR); a view
+  that may be stale is marked, not repaired (DECISIONS.md ADR-010). `pathvectord`
+  does not send BMP ([#335](https://github.com/dbrucknr/pathvector/issues/335));
 - full confederation-member operation;
 - live interop evidence for legacy two-byte-only peers (RFC 6793 wire handling is
   implemented and tested against hand-derived bytes, but never run against a real OLD speaker);
