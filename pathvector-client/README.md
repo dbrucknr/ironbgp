@@ -192,7 +192,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `originate_routes` returns an `OriginateRoutesOutcome` (the count and, per prefix, the same
 list). With `NextHopRequirement::Exact` a refusal is an `FAILED_PRECONDITION` status naming the
-peers. `AddPeerParams::originated_next_hop_v4` / `_v6` (`OriginatedNextHop`) set what a peer is
+peers. Before sending an exact request, or an `AddPeer` with a `Preserve` setting, the client asks
+the daemon (`DaemonService.GetFeatures`) whether it implements it: an older daemon would ignore the
+field and report success, so the client returns `ClientError::Unsupported` and sends nothing. `AddPeerParams::originated_next_hop_v4` / `_v6` (`OriginatedNextHop`) set what a peer is
 sent for an originated route; `PeerState` reports them, and `Route::advertised_next_hops` and
 `Route::next_hop_required` are filled by `originated_routes()`. See
 [the daemon README](../pathvectord/README.md#services).

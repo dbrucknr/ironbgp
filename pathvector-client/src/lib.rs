@@ -50,11 +50,12 @@ use tonic::transport::{Channel, Endpoint};
 
 use error::{ClientError, ConnectError};
 use proto::{
+    daemon_service_client::DaemonServiceClient,
     origination_service_client::OriginationServiceClient, peer_service_client::PeerServiceClient,
     policy_service_client::PolicyServiceClient, rib_service_client::RibServiceClient,
     rpki_service_client::RpkiServiceClient,
 };
-use types::OriginateRouteParams;
+use types::{AddPeerParams, NextHopRequirement, OriginateRouteParams, OriginatedNextHop};
 
 /// A heap-allocated, `Send` stream of fallible items.
 ///
@@ -94,6 +95,7 @@ pub struct PathvectorClient {
     policy: PolicyServiceClient<Channel>,
     origination: OriginationServiceClient<Channel>,
     rpki: RpkiServiceClient<Channel>,
+    daemon: DaemonServiceClient<Channel>,
 }
 
 impl PathvectorClient {
@@ -147,8 +149,76 @@ impl PathvectorClient {
             policy: PolicyServiceClient::new(channel.clone()),
             origination: OriginationServiceClient::new(channel.clone())
                 .max_decoding_message_size(ORIGINATION_DECODE_LIMIT),
-            rpki: RpkiServiceClient::new(channel),
+            rpki: RpkiServiceClient::new(channel.clone()),
+            daemon: DaemonServiceClient::new(channel),
         }
+    }
+
+    /// Fails with [`ClientError::Unsupported`] unless the daemon implements
+    /// `feature`.
+    ///
+    /// proto3 lets a daemon that predates a request field ignore it and
+    /// report success, so a request whose meaning depends on such a field
+    /// must not be sent until the daemon says it knows it. Asked each time,
+    /// not cached: the daemon behind the channel can be replaced by an older
+    /// one between calls. A daemon without `GetFeatures` answers
+    /// `UNIMPLEMENTED`, which means it implements none of them.
+    async fn require(
+        &mut self,
+        feature: proto::Feature,
+        what: &'static str,
+    ) -> Result<(), ClientError> {
+        let features = match self.daemon.get_features(proto::GetFeaturesRequest {}).await {
+            Ok(response) => response.into_inner().features,
+            Err(status) if status.code() == tonic::Code::Unimplemented => Vec::new(),
+            Err(status) => return Err(status.into()),
+        };
+        if features.contains(&(feature as i32)) {
+            Ok(())
+        } else {
+            Err(ClientError::Unsupported(what))
+        }
+    }
+
+    /// [`require`](Self::require)s what `routes` depend on.
+    async fn require_for_origination(
+        &mut self,
+        routes: &[OriginateRouteParams],
+    ) -> Result<(), ClientError> {
+        if routes
+            .iter()
+            .any(|r| r.next_hop_requirement == NextHopRequirement::Exact)
+        {
+            self.require(
+                proto::Feature::OriginateExactNextHop,
+                "next_hop_requirement EXACT",
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Add a dynamic peer; see [`DaemonClient::add_peer`].
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Unsupported`], with nothing sent, if `params` sets an
+    /// originated next-hop mode other than the default and the daemon does not
+    /// implement it; otherwise as the RPC fails.
+    pub async fn add_peer(&mut self, params: AddPeerParams) -> Result<(), ClientError> {
+        if params.originated_next_hop_v4 != OriginatedNextHop::Rewrite
+            || params.originated_next_hop_v6 != OriginatedNextHop::Rewrite
+        {
+            self.require(
+                proto::Feature::PeerOriginatedNextHop,
+                "originated_next_hop_v4/_v6 other than rewrite",
+            )
+            .await?;
+        }
+        self.peers
+            .add_peer(proto::AddPeerRequest::from(params))
+            .await?;
+        Ok(())
     }
 
     /// Inject a single locally originated route into the daemon's Loc-RIB.
@@ -168,11 +238,15 @@ impl PathvectorClient {
     /// Returns [`ClientError::Rpc`] with `INVALID_ARGUMENT` if the prefix or
     /// next_hop in `params` is malformed, and with `FAILED_PRECONDITION` if
     /// the next hop is required exactly and an established peer would be sent
-    /// another (nothing is originated then).
+    /// another (nothing is originated then). Returns
+    /// [`ClientError::Unsupported`], with nothing sent, if the next hop is
+    /// required exactly and the daemon is too old to honour that.
     pub async fn originate_route(
         &mut self,
         params: OriginateRouteParams,
     ) -> Result<Vec<types::AdvertisedNextHop>, ClientError> {
+        self.require_for_origination(std::slice::from_ref(&params))
+            .await?;
         let response = self
             .origination
             .originate_route(proto::OriginateRouteRequest::from(params))
@@ -197,11 +271,15 @@ impl PathvectorClient {
     /// Returns [`ClientError::Rpc`] with `INVALID_ARGUMENT` if any entry has
     /// a malformed prefix or next_hop, and with `FAILED_PRECONDITION` if any
     /// entry requires its next hop exactly and cannot get it: none is
-    /// originated then.
+    /// originated then. `INVALID_ARGUMENT` too if two entries name the same
+    /// prefix (host bits ignored) with different routes. Returns
+    /// [`ClientError::Unsupported`], with nothing sent, if any entry requires
+    /// its next hop exactly and the daemon is too old to honour that.
     pub async fn originate_routes(
         &mut self,
         routes: Vec<OriginateRouteParams>,
     ) -> Result<types::OriginateRoutesOutcome, ClientError> {
+        self.require_for_origination(&routes).await?;
         let resp = self
             .origination
             .originate_routes(proto::OriginateRoutesRequest {

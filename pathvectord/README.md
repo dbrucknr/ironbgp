@@ -849,10 +849,14 @@ The management API used to listen on `0.0.0.0` with reflection on. Now:
 | `pathvector.v1.PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
 | `pathvector.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `ListOriginatedRoutes` |
 | `pathvector.v1.WatchService` | `WatchRoutes`, `WatchPeers` |
+| `pathvector.v1.DaemonService` | `GetFeatures` (read-only: which request behaviours this daemon implements, so a client need not send a field an older daemon would silently ignore) |
 
 Address bits beyond the prefix length are ignored in every request (RFC 4271
 §4.3): originating `10.1.2.3/8` originates `10.0.0.0/8`, any spelling withdraws
-or looks it up, and responses always name the canonical prefix.
+or looks it up, and responses always name the canonical prefix. Two
+`OriginateRoutes` entries that name one prefix this way must describe the same
+route: if they differ, the batch is refused with `INVALID_ARGUMENT` and nothing
+is originated.
 
 **What a peer is sent as the next hop of an originated route.** The `next_hop`
 given to `OriginateRoute` is what this speaker holds the route with. What a peer

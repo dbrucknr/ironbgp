@@ -98,12 +98,12 @@ use crate::{
     BoxStream, PathvectorClient,
     error::ClientError,
     proto::{
-        AddPeerRequest, ClearStoredPolicyRequest, CompleteReplayRequest, GetBestRouteRequest,
-        GetPeerRequest, GetRpkiStatusRequest, ListCandidatesRequest, ListPeersRequest,
-        ListRoutesRequest, ListStoredPoliciesRequest, PolicyAction,
-        PolicyDirection as ProtoPolicyDirection, RemovePeerRequest, SetExportDefaultRequest,
-        SetImportDefaultRequest, SoftResetRequest, ValidateRoaRequest, WatchPeersRequest,
-        WatchRoutesRequest, WithdrawOriginatedRouteRequest, WithdrawOriginatedRoutesRequest,
+        ClearStoredPolicyRequest, CompleteReplayRequest, GetBestRouteRequest, GetPeerRequest,
+        GetRpkiStatusRequest, ListCandidatesRequest, ListPeersRequest, ListRoutesRequest,
+        ListStoredPoliciesRequest, PolicyAction, PolicyDirection as ProtoPolicyDirection,
+        RemovePeerRequest, SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest,
+        ValidateRoaRequest, WatchPeersRequest, WatchRoutesRequest, WithdrawOriginatedRouteRequest,
+        WithdrawOriginatedRoutesRequest,
     },
     types::{
         AddPeerParams, AdvertisedNextHop, DaemonInstanceId, OriginateRouteParams,
@@ -701,8 +701,7 @@ impl DaemonClient for PathvectorClient {
     }
 
     async fn add_peer(&mut self, params: AddPeerParams) -> Result<(), ClientError> {
-        self.peers.add_peer(AddPeerRequest::from(params)).await?;
-        Ok(())
+        PathvectorClient::add_peer(self, params).await
     }
 
     async fn remove_peer(&mut self, address: IpAddr) -> Result<(), ClientError> {

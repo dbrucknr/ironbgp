@@ -579,6 +579,131 @@ async fn a_batch_with_an_unmet_exact_entry_originates_nothing() {
     assert!(state.rib.originated_routes.is_empty(), "all or nothing");
 }
 
+/// Runs a batch and returns the status.
+async fn batch(
+    state: &Arc<RwLock<DaemonState>>,
+    routes: Vec<OriginateRouteRequest>,
+) -> Result<proto::OriginateRoutesResponse, tonic::Status> {
+    origination_service(Arc::clone(state))
+        .originate_routes(Request::new(OriginateRoutesRequest { routes }))
+        .await
+        .map(tonic::Response::into_inner)
+}
+
+/// Two entries for one prefix that differ would share one local-origin slot:
+/// the later one would replace the earlier after the earlier was validated.
+/// So the batch is refused whole, whether the conflict is EXACT against the
+/// default, EXACT against EXACT, or only a host-bit alias of the same prefix,
+/// in either family.
+#[tokio::test]
+async fn a_batch_with_conflicting_entries_for_one_prefix_originates_nothing() {
+    let cases: [(&str, [OriginateRouteRequest; 2]); 5] = [
+        (
+            "EXACT then the default, host-bit alias",
+            [
+                request(PREFIX_V4, THIRD_PARTY_V4, EXACT),
+                request("198.51.100.42/24", "192.0.2.100", POLICY),
+            ],
+        ),
+        (
+            "EXACT then EXACT, another next hop",
+            [
+                request(PREFIX_V4, THIRD_PARTY_V4, EXACT),
+                request(PREFIX_V4, "192.0.2.100", EXACT),
+            ],
+        ),
+        (
+            "same next hop, only the requirement differs",
+            [
+                request(PREFIX_V4, THIRD_PARTY_V4, EXACT),
+                request(PREFIX_V4, THIRD_PARTY_V4, POLICY),
+            ],
+        ),
+        (
+            "IPv6, host-bit alias, another next hop",
+            [
+                request(PREFIX_V6, THIRD_PARTY_V6, EXACT),
+                request("2001:db8:1::1/48", "2001:db8:ffff::100", EXACT),
+            ],
+        ),
+        (
+            "other attributes differ",
+            [
+                OriginateRouteRequest {
+                    med: Some(10),
+                    ..request(PREFIX_V4, THIRD_PARTY_V4, POLICY)
+                },
+                request(PREFIX_V4, THIRD_PARTY_V4, POLICY),
+            ],
+        ),
+    ];
+    for (case, entries) in cases {
+        // Every entry on its own would be honoured: only preserving peers.
+        let (state, mut receivers) = daemon(Some(LOCAL_V6), &[EBGP_PRESERVE]);
+        let mut routes = vec![request("203.0.113.0/24", "10.99.0.1", POLICY)];
+        routes.extend(entries);
+
+        let status = batch(&state, routes)
+            .await
+            .expect_err(&format!("{case}: conflicting entries"));
+
+        assert_eq!(status.code(), Code::InvalidArgument, "{case}");
+        assert!(
+            status.message().contains("routes[1] and routes[2]"),
+            "{case}: {}",
+            status.message()
+        );
+        {
+            let state = state.read().await;
+            assert!(state.rib.originated_routes.is_empty(), "{case}");
+            assert!(state.rib.originated_routes_v6.is_empty(), "{case}");
+        }
+        let messages = sent(&state, &mut receivers, EBGP_PRESERVE).await;
+        assert!(messages.is_empty(), "{case}: nothing was sent");
+    }
+}
+
+/// The same route given twice, literally or with host bits set, is one route:
+/// accepted, one result per entry, both reporting the one next hop.
+#[tokio::test]
+async fn a_batch_repeating_one_route_is_accepted() {
+    let (state, mut receivers) = daemon(Some(LOCAL_V6), &[EBGP_PRESERVE]);
+
+    let response = batch(
+        &state,
+        vec![
+            request(PREFIX_V4, THIRD_PARTY_V4, EXACT),
+            request(PREFIX_V4, THIRD_PARTY_V4, EXACT),
+            request("198.51.100.42/24", THIRD_PARTY_V4, EXACT),
+            request(PREFIX_V6, THIRD_PARTY_V6, EXACT),
+            request("2001:db8:1::1/48", THIRD_PARTY_V6, EXACT),
+        ],
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(response.count, 5);
+    let got: Vec<(&str, Vec<&str>)> = response
+        .results
+        .iter()
+        .map(|r| {
+            (
+                r.prefix.as_str(),
+                r.advertised_next_hops
+                    .iter()
+                    .map(|a| a.next_hop.as_str())
+                    .collect(),
+            )
+        })
+        .collect();
+    let v4 = (PREFIX_V4, vec![THIRD_PARTY_V4]);
+    let v6 = (PREFIX_V6, vec![THIRD_PARTY_V6]);
+    assert_eq!(got, vec![v4.clone(), v4.clone(), v4, v6.clone(), v6]);
+    let messages = sent(&state, &mut receivers, EBGP_PRESERVE).await;
+    assert_eq!(announced(&messages, PREFIX_V4), vec![ip(THIRD_PARTY_V4)]);
+    assert_eq!(announced(&messages, PREFIX_V6), vec![ip(THIRD_PARTY_V6)]);
+}
+
 /// A batch reports, in request order, what each peer has for each prefix.
 #[tokio::test]
 async fn a_batch_reports_per_entry_in_request_order() {

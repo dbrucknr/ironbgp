@@ -63,6 +63,7 @@ pub(crate) mod tests {
             self.force_error.as_ref().map(|e| match e {
                 ClientError::Rpc(s) => ClientError::Rpc(tonic::Status::new(s.code(), s.message())),
                 ClientError::Convert(c) => ClientError::Rpc(tonic::Status::internal(c.to_string())),
+                ClientError::Unsupported(what) => ClientError::Unsupported(what),
             })
         }
     }

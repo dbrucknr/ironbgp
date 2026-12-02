@@ -788,6 +788,59 @@ async fn plaintext_on_loopback_keeps_working() {
     assert_eq!(daemon.emitted().peer_commands, 2);
 }
 
+/// The served daemon lists the features a client checks for, so a current
+/// client sends it EXACT originations and PRESERVE peers instead of refusing
+/// them as it does for an older daemon. Read-only access is enough to ask.
+#[tokio::test]
+async fn the_daemon_lists_the_features_the_client_checks_for() {
+    let pki = Pki::new();
+    let mut daemon = Daemon::mutual_tls(&pki);
+    let mut client =
+        PathvectorClient::connect_tls(daemon.url.clone(), &pki.client_tls(&pki.operator)).unwrap();
+
+    let exact = OriginateRouteParams {
+        next_hop_requirement: pathvector_client::types::NextHopRequirement::Exact,
+        ..route("192.0.2.0/24")
+    };
+    client.originate_route(exact.clone()).await.expect("EXACT");
+    client
+        .originate_routes(vec![exact])
+        .await
+        .expect("batch EXACT");
+    DaemonClient::add_peer(
+        &mut client,
+        AddPeerParams {
+            address: "10.0.0.9".parse().unwrap(),
+            remote_as: 65009,
+            port: None,
+            import_default: None,
+            export_default: None,
+            md5_password: None,
+            originated_next_hop_v4: pathvector_client::types::OriginatedNextHop::Preserve,
+            originated_next_hop_v6: pathvector_client::types::OriginatedNextHop::Preserve,
+        },
+    )
+    .await
+    .expect("PRESERVE");
+    assert_eq!(
+        daemon.emitted().peer_commands,
+        1,
+        "AddPeer reached the daemon"
+    );
+
+    // A viewer gets past the feature query and is stopped by the gate.
+    let mut viewer =
+        PathvectorClient::connect_tls(daemon.url.clone(), &pki.client_tls(&pki.viewer)).unwrap();
+    let denied = viewer
+        .originate_route(OriginateRouteParams {
+            next_hop_requirement: pathvector_client::types::NextHopRequirement::Exact,
+            ..route("192.0.2.64/26")
+        })
+        .await
+        .map(drop);
+    assert_eq!(code(&denied), Some(Code::PermissionDenied), "{denied:?}");
+}
+
 // ── Reflection ──────────────────────────────────────────────────────────────
 
 async fn reflection_code(url: &str) -> Code {

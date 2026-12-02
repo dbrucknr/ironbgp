@@ -24,6 +24,26 @@ The default is unchanged. Now:
 - **The next hop actually advertised** is returned by `OriginateRoute` and `OriginateRoutes` (per
   prefix) and listed by `ListOriginatedRoutes` (`Route.advertised_next_hops`, `next_hop_required`),
   read back from each peer's Adj-RIB-Out.
+- **`OriginateRoutes` refuses conflicting duplicates**: two entries for the same prefix (host bits
+  ignored, both families) with different routes fail the batch with `INVALID_ARGUMENT` before
+  anything is committed, so a later entry can no longer replace an earlier, already-validated
+  `EXACT` one. Identical repeats are accepted as one route.
+- **Feature negotiation**: a new read-only `DaemonService.GetFeatures` RPC lists the request
+  behaviours the daemon implements. proto3 has an older daemon ignore fields it does not know and
+  report success, so `pathvector-client` asks first and does not send an `EXACT` origination
+  (single or batch) or an `AddPeer` with a `preserve` setting to a daemon that does not list the
+  feature (or answers `UNIMPLEMENTED`): it returns the new `ClientError::Unsupported` instead.
+  Default requests go to older daemons as before.
+- **`OriginateRoutes` refuses conflicting duplicates**: two entries for the same prefix (host bits
+  ignored, both families) with different routes fail the batch with `INVALID_ARGUMENT` before
+  anything is committed, so a later entry can no longer replace an earlier, already-validated
+  `EXACT` one. Identical repeats are accepted as one route.
+- **Feature negotiation**: a new read-only `DaemonService.GetFeatures` RPC lists the request
+  behaviours the daemon implements. proto3 has an older daemon ignore fields it does not know and
+  report success, so `pathvector-client` asks first and does not send an `EXACT` origination
+  (single or batch) or an `AddPeer` with a `preserve` setting to a daemon that does not list the
+  feature (or answers `UNIMPLEMENTED`): it returns the new `ClientError::Unsupported` instead.
+  Default requests go to older daemons as before.
 - IPv6: the requested next hop is honoured toward iBGP and confederation peers and toward eBGP
   peers set to preserve; an IPv6 exact request must name an address.
 - `pathvector-client`: `OriginatedNextHop`, `NextHopRequirement`, `AdvertisedNextHop`;

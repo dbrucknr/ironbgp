@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use pathvector_client::{
-    DaemonClient, PathvectorClient,
+    PathvectorClient,
     types::{AddPeerParams, Md5Password},
 };
 use proptest::prelude::*;

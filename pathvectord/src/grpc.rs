@@ -66,6 +66,7 @@ use proto::{
     ValidateRoaRequest, ValidateRoaResponse, WatchPeersRequest, WatchRoutesRequest,
     WithdrawOriginatedRouteRequest, WithdrawOriginatedRouteResponse,
     WithdrawOriginatedRoutesRequest, WithdrawOriginatedRoutesResponse,
+    daemon_service_server::{DaemonService, DaemonServiceServer},
     origination_service_server::{OriginationService, OriginationServiceServer},
     peer_service_server::{PeerService, PeerServiceServer},
     policy_service_server::{PolicyService, PolicyServiceServer},
@@ -1171,6 +1172,33 @@ struct OriginationServiceImpl {
     state: Arc<tokio::sync::RwLock<DaemonState>>,
 }
 
+// ── DaemonService ─────────────────────────────────────────────────────────────
+
+/// The request behaviours this daemon implements, for `GetFeatures`.
+///
+/// proto3 lets an older daemon ignore a field it does not know and report
+/// success, so a client asks for these before sending a request that depends
+/// on one (see `Feature` in the proto).
+pub(crate) const FEATURES: &[proto::Feature] = &[
+    proto::Feature::OriginateExactNextHop,
+    proto::Feature::PeerOriginatedNextHop,
+];
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DaemonServiceImpl;
+
+#[tonic::async_trait]
+impl DaemonService for DaemonServiceImpl {
+    async fn get_features(
+        &self,
+        _: Request<proto::GetFeaturesRequest>,
+    ) -> Result<Response<proto::GetFeaturesResponse>, Status> {
+        Ok(Response::new(proto::GetFeaturesResponse {
+            features: FEATURES.iter().map(|&f| f as i32).collect(),
+        }))
+    }
+}
+
 /// The `OriginationService` handlers over `state`, for daemon tests that follow
 /// an RPC through to what peers are sent.
 #[cfg(test)]
@@ -1358,6 +1386,60 @@ enum OriginatedPrefix {
     V6(pathvector_types::Nlri<Ipv6Addr>),
 }
 
+/// Refuses a batch in which two entries name the same prefix — host bits
+/// ignored, as the RIB keys on the masked prefix — with different routes.
+///
+/// There is one local-origin slot per prefix, so a later entry would silently
+/// replace an earlier one after that one was validated (an EXACT entry
+/// replaced by another next hop, say), and the per-entry results would report
+/// the survivor for both. Identical entries describe one route and are
+/// accepted. `routes` are one family's entries in request order; `order` is the
+/// whole batch, and `in_family` picks this family's entries out of it so the
+/// error can name request positions.
+fn refuse_conflicting_duplicates<A: pathvector_types::IpAddress>(
+    routes: &[pathvector_rib::Route<A>],
+    order: &[OriginatedPrefix],
+    in_family: impl Fn(&OriginatedPrefix) -> bool,
+) -> Result<(), Status> {
+    // The route as stored: masked prefix; `received_at` is a build timestamp,
+    // not part of the request.
+    let canonical = |route: &pathvector_rib::Route<A>| {
+        let mut route = route.clone();
+        route.nlri = route.nlri.masked();
+        route.received_at = 0;
+        route
+    };
+    let positions = order
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| in_family(p))
+        .map(|(i, _)| i);
+    let mut seen: HashMap<pathvector_types::Nlri<A>, (usize, pathvector_rib::Route<A>)> =
+        HashMap::with_capacity(routes.len());
+    let mut problems = Vec::new();
+    for (route, position) in routes.iter().zip(positions) {
+        let route = canonical(route);
+        match seen.get(&route.nlri) {
+            Some((first, earlier)) if *earlier != route => problems.push(format!(
+                "routes[{first}] and routes[{position}] both originate {} with different attributes",
+                route.nlri
+            )),
+            Some(_) => {}
+            None => {
+                seen.insert(route.nlri, (position, route));
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(Status::invalid_argument(format!(
+            "{} (one route per prefix; host bits are ignored); nothing was originated",
+            problems.join("; ")
+        )))
+    }
+}
+
 /// Refuses the origination if a route that requires its next hop would be sent
 /// another one toward an established peer.
 ///
@@ -1501,6 +1583,14 @@ impl OriginationService for OriginationServiceImpl {
                 v4.push(route);
             }
         }
+        refuse_conflicting_duplicates(&v4, &order, |p| match p {
+            OriginatedPrefix::V4(_) => true,
+            OriginatedPrefix::V6(_) => false,
+        })?;
+        refuse_conflicting_duplicates(&v6, &order, |p| match p {
+            OriginatedPrefix::V4(_) => false,
+            OriginatedPrefix::V6(_) => true,
+        })?;
         tracing::info!(count, "OriginateRoutes (batch)");
         let mut state = crate::lock_timing::write_timed(&self.state, "grpc_originate_batch").await;
         // All or nothing: one entry that cannot be honoured originates none.
@@ -1893,6 +1983,7 @@ pub(crate) async fn serve_on(
     let rpki_svc = RpkiServiceServer::new(RpkiServiceImpl {
         state: Arc::clone(&state),
     });
+    let daemon_svc = DaemonServiceServer::new(DaemonServiceImpl);
     let reflection_svc = match listener
         .reflection
         .then(|| {
@@ -1932,6 +2023,7 @@ pub(crate) async fn serve_on(
         .add_service(policy_svc)
         .add_service(origination_svc)
         .add_service(rpki_svc)
+        .add_service(daemon_svc)
         .add_optional_service(reflection_svc)
         .serve_with_incoming(incoming)
         .await
@@ -5180,6 +5272,9 @@ mod tests {
                 .add_service(peer_svc)
                 .add_service(policy_svc)
                 .add_service(origination_svc)
+                .add_service(proto::daemon_service_server::DaemonServiceServer::new(
+                    super::DaemonServiceImpl,
+                ))
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await
                 .unwrap();
