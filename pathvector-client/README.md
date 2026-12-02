@@ -180,15 +180,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         next_hop_requirement: NextHopRequirement::ExportPolicy,
     }).await?;
 
-    // The next hop each established peer has for the route. Success does not
-    // mean a peer was sent `10.0.0.2`: an eBGP peer gets this daemon's own
-    // address unless it is set to `OriginatedNextHop::Preserve`.
+    // The next hop in each peer's Adj-RIB-Out entry for the prefix, as the
+    // call returns. Success does not mean a peer was sent `10.0.0.2`: an eBGP
+    // peer gets this daemon's own address unless it is set to
+    // `OriginatedNextHop::Preserve`.
     for a in advertised {
-        println!("{} is sent next hop {}", a.peer_address, a.next_hop);
+        println!("{} has next hop {}", a.peer_address, a.next_hop);
     }
     Ok(())
 }
 ```
+
+**Success means the daemon accepted the route locally**, subject to best-path selection and
+export policy, not that any peer has received or installed it. The returned list (and
+`Route::advertised_next_hops`) is an observation of the daemon's Adj-RIB-Out, not a delivery
+receipt: an entry can be a better learned path for the prefix rather than this route, or an
+earlier advertisement while a newer one is held back by MRAI or still queued, and a missing peer
+can be down, filtered, unresolved, withheld or not yet advertised to. Check acceptance at the
+receiving router.
 
 `originate_routes` returns an `OriginateRoutesOutcome` (the count and, per prefix, the same
 list). With `NextHopRequirement::Exact` a refusal is an `FAILED_PRECONDITION` status naming the

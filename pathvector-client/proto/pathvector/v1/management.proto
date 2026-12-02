@@ -93,13 +93,24 @@ message Route {
   bool atomic_aggregate = 12;
   /// AGGREGATOR attribute (RFC 4271 §5.1.7); absent if not set.
   optional Aggregator aggregator = 13;
-  /// Locally originated routes only (ListOriginatedRoutes): the next hop each
-  /// established peer currently has in its Adj-RIB-Out for this prefix, which
-  /// is what was decided to send it, not necessarily `next_hop`. A peer that
-  /// is not listed has no such entry: its session is not established, export
-  /// policy rejects the route, it does not resolve, or it is held back (MRAI).
-  /// Empty for every other route. Compare it with `next_hop` to find a peer
-  /// that is sent something else, which is the case under the default
+  /// Locally originated routes only (ListOriginatedRoutes); empty for every
+  /// other route. A per-prefix observation of the daemon's Adj-RIB-Out at the
+  /// moment of the read: for each peer that has an entry for this prefix, the
+  /// NEXT_HOP of that entry. Diagnostic state, not a delivery receipt:
+  ///   - The entry is for whichever path is selected for the prefix toward
+  ///     that peer. That can be a better learned route rather than this
+  ///     originated one, and then the next hop is that route's.
+  ///   - It can be the previous advertisement while a newer one is held back
+  ///     by MRAI (RFC 4271 section 9.2.1.1), or a decision that is queued and
+  ///     not yet written to the session.
+  ///   - Neither its presence nor its value says the peer received, accepted
+  ///     or installed the route. Check that at the receiving router.
+  /// A peer that is not listed has no entry: its session is not established,
+  /// export policy rejects the route, the next hop does not resolve, an EXACT
+  /// route is withheld from it, or nothing has been advertised to it yet. The
+  /// list does not tell these apart, nor queued from sent (ADR-010 item 6
+  /// asks for that; not implemented). Compare it with `next_hop` to find a
+  /// peer that has something else, which is the case under the default
   /// `rewrite` of an eBGP peer (see OriginateRouteRequest.next_hop).
   repeated AdvertisedNextHop advertised_next_hops = 14;
   /// Locally originated routes only: true if the route was originated with
@@ -107,7 +118,8 @@ message Route {
   bool next_hop_required = 15;
 }
 
-/// The next hop one peer has been sent for a prefix.
+/// The NEXT_HOP of one peer's Adj-RIB-Out entry for a prefix. See
+/// Route.advertised_next_hops for what it does and does not mean.
 message AdvertisedNextHop {
   /// IPv4 or IPv6 address of the peer.
   string peer_address = 1;
@@ -651,8 +663,9 @@ message OriginateRouteRequest {
   /// is sent the daemon's own address instead, or no route if the daemon has
   /// none for the family, and an EXACT request is rejected.
   ///
-  /// The response and ListOriginatedRoutes report what each peer was sent;
-  /// the success of this call does not by itself say it was this address.
+  /// The response and ListOriginatedRoutes report the next hop in each peer's
+  /// Adj-RIB-Out entry for the prefix (see Route.advertised_next_hops); the
+  /// success of this call does not by itself say any peer has this address.
   ///
   /// IPv4 prefix: required, in dotted-decimal notation, not "0.0.0.0".
   ///
@@ -696,9 +709,10 @@ message OriginateRouteRequest {
 message OriginateRouteResponse {
   /// Always EPHEMERAL.
   Persistence persistence = 1;
-  /// The next hop each established peer has in its Adj-RIB-Out for the prefix
-  /// as this call returns. See Route.advertised_next_hops for what a missing
-  /// peer means. Sorted by peer address.
+  /// The next hop in each peer's Adj-RIB-Out entry for the prefix as this
+  /// call returns: an observation, not a delivery receipt, and possibly a
+  /// better learned path's or an earlier advertisement's (see
+  /// Route.advertised_next_hops). Sorted by peer address.
   repeated AdvertisedNextHop advertised_next_hops = 2;
 }
 
@@ -712,11 +726,12 @@ message OriginateRoutesResponse {
   uint32 count = 1;
   /// Always EPHEMERAL.
   Persistence persistence = 2;
-  /// One entry per request entry, in order: what each peer was sent.
+  /// One entry per request entry, in order: the Adj-RIB-Out observation for
+  /// its prefix (see Route.advertised_next_hops).
   repeated OriginatedRouteResult results = 3;
 }
 
-/// What the peers have for one originated prefix.
+/// The Adj-RIB-Out observation for one originated prefix.
 message OriginatedRouteResult {
   /// The prefix in canonical form (host bits cleared).
   string prefix = 1;
@@ -765,7 +780,8 @@ message ListOriginatedRoutesResponse {
   /// Originated routes of both address families, IPv4 first. Each is the route
   /// as originated, with peer_address = "local", whether or not it is the best
   /// path. An IPv6 route requested with next_hop "" or "::" (this speaker) has
-  /// no next_hop here. `advertised_next_hops` says what each peer has.
+  /// no next_hop here. `advertised_next_hops` is the Adj-RIB-Out observation
+  /// for each (see Route.advertised_next_hops).
   repeated Route routes = 1;
   /// Identifies the daemon process that answered: a new value after every
   /// restart, the same for the life of the process. Compare it only for
@@ -782,6 +798,16 @@ service OriginationService {
   /// established peers via export policy.  Idempotent: re-originating the same
   /// prefix replaces the previous route.
   ///
+  /// Success acknowledges local acceptance only: the route is held by this
+  /// daemon and is subject to best-path selection and export policy. It does
+  /// not mean any peer has received or installed it. A session that is down,
+  /// export policy, an unresolved next hop, a better competing path or MRAI
+  /// can each keep a peer from having it now. For EXACT, success also means
+  /// that no established peer export policy admits would be sent another next
+  /// hop as the call is made, and that none ever will be: such a peer is not
+  /// sent the route at all. Whether a receiving router accepts the route, or
+  /// discards traffic for it, has to be checked at that router.
+  ///
   /// Status codes:
   ///   INVALID_ARGUMENT — prefix or next_hop is malformed, next_hop cannot be a
   ///                      next hop (see OriginateRouteRequest), an EXACT
@@ -794,7 +820,8 @@ service OriginationService {
 
   /// Batch variant of OriginateRoute.  All routes are inserted before any
   /// outbound advertisement is computed, so a single propagation pass is
-  /// performed regardless of batch size.
+  /// performed regardless of batch size. Success means local acceptance of
+  /// every entry, as for OriginateRoute.
   ///
   /// Status codes:
   ///   INVALID_ARGUMENT — any entry has a malformed prefix, next_hop, or

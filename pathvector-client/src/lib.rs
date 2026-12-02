@@ -226,12 +226,23 @@ impl PathvectorClient {
     /// Idempotent: re-originating the same prefix replaces the previous route.
     /// Export policy still applies per peer.
     ///
-    /// Returns the next hop each established peer has for the prefix as the
-    /// call returns. **A successful call does not by itself mean a peer was
-    /// sent `params.next_hop`**: by default an eBGP peer is sent the daemon's
-    /// own address. Compare the result with the next hop you gave, or set
-    /// [`NextHopRequirement::Exact`](types::NextHopRequirement::Exact) to have
-    /// the call fail instead.
+    /// **Success acknowledges local acceptance only**: the daemon holds the
+    /// route, subject to best-path selection and export policy. It does not
+    /// mean any peer has received or installed it; a down session, export
+    /// policy, an unresolved next hop, a better competing path or MRAI can
+    /// each keep a peer from having it now. Whether a receiving router accepts
+    /// it has to be checked at that router.
+    ///
+    /// Returns the next hop in each peer's Adj-RIB-Out entry for the prefix as
+    /// the call returns: an observation, which can be a better learned path's
+    /// or an earlier advertisement's (see
+    /// [`Route::advertised_next_hops`](types::Route::advertised_next_hops)).
+    /// **Nor does success mean a peer is sent `params.next_hop`**: by default
+    /// an eBGP peer is sent the daemon's own address. Compare the result with
+    /// the next hop you gave, or set
+    /// [`NextHopRequirement::Exact`] to have
+    /// the call fail instead; with it, success also means no established peer
+    /// export policy admits is, or later will be, sent another next hop.
     ///
     /// # Errors
     ///
@@ -263,8 +274,9 @@ impl PathvectorClient {
     ///
     /// All routes are inserted before any outbound advertisement is computed,
     /// so a single propagation pass is performed regardless of batch size.
-    /// Returns the number of routes accepted and, for each, what each
-    /// established peer has (see [`originate_route`](Self::originate_route)).
+    /// Returns the number of routes accepted and, for each, the Adj-RIB-Out
+    /// observation (see [`originate_route`](Self::originate_route), including
+    /// what success does and does not mean).
     ///
     /// # Errors
     ///

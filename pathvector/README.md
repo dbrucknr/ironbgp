@@ -247,8 +247,11 @@ pathvector route originate 2001:db8:1::/48 --next-hop ::
 ```
 
 **A peer is not necessarily sent `--next-hop`.** By default an eBGP peer is sent this daemon's own
-address on the session (RFC 4271 §5.1.3), an iBGP peer the next hop given. The command prints the
-next hop each established peer has been sent, and says when it is not the one asked for:
+address on the session (RFC 4271 §5.1.3), an iBGP peer the next hop given. Success means the
+daemon accepted the route, not that a peer has received or installed it. The command prints the
+next hop in each peer's Adj-RIB-Out entry for the prefix as it returns, and says when it is not the
+one asked for. That entry is an observation, not a delivery receipt: it can be a better learned
+path for the prefix, or an earlier advertisement while a newer one is held back (MRAI) or queued:
 
 ```text
 Originated with next hop 10.0.0.2.

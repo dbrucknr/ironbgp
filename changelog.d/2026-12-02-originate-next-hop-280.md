@@ -44,6 +44,12 @@ The default is unchanged. Now:
   (single or batch) or an `AddPeer` with a `preserve` setting to a daemon that does not list the
   feature (or answers `UNIMPLEMENTED`): it returns the new `ClientError::Unsupported` instead.
   Default requests go to older daemons as before.
+- **What success and `advertised_next_hops` mean** (ADR-010 item 6): a successful origination
+  acknowledges local acceptance only, not that any peer received or installed the route, and
+  `advertised_next_hops` is a per-prefix observation of the Adj-RIB-Out, not a delivery receipt (an
+  entry can be a better learned path, or an earlier advertisement while MRAI holds a newer one
+  back). Documented in the proto, the client and the READMEs; the per-peer eligible / queued / sent
+  / suppressed status the ADR asks for is not implemented.
 - IPv6: the requested next hop is honoured toward iBGP and confederation peers and toward eBGP
   peers set to preserve; an IPv6 exact request must name an address.
 - `pathvector-client`: `OriginatedNextHop`, `NextHopRequirement`, `AdvertisedNextHop`;

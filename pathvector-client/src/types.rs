@@ -283,11 +283,24 @@ pub struct Route {
     pub atomic_aggregate: bool,
     /// AGGREGATOR attribute (RFC 4271 §5.1.7); absent if not set.
     pub aggregator: Option<Aggregator>,
-    /// Locally originated routes, from `list_originated_routes`: the next hop
-    /// each established peer currently has in its Adj-RIB-Out for this prefix,
-    /// which may differ from [`next_hop`](Self::next_hop). A peer that is not
-    /// listed has none: its session is not established, export policy rejects
-    /// the route, it does not resolve, or it is held back. Empty otherwise.
+    /// Locally originated routes, from `list_originated_routes`; empty
+    /// otherwise. A per-prefix observation of the daemon's Adj-RIB-Out when it
+    /// was read: for each peer with an entry for this prefix, that entry's
+    /// `NEXT_HOP`, which may differ from [`next_hop`](Self::next_hop).
+    ///
+    /// It is diagnostic state, not a delivery receipt:
+    ///
+    /// - The entry is for whichever path is selected toward that peer. That
+    ///   can be a better learned route, not this originated one.
+    /// - It can be the previous advertisement while a newer one is held back
+    ///   by MRAI (RFC 4271 §9.2.1.1), or a decision queued but not yet written
+    ///   to the session.
+    /// - It never says the peer received, accepted or installed the route.
+    ///
+    /// A peer that is not listed has no entry: its session is not established,
+    /// export policy rejects the route, the next hop does not resolve, an
+    /// exact route is withheld from it, or nothing has been advertised to it
+    /// yet. These cases are not told apart.
     #[cfg_attr(feature = "serde", serde(default))]
     pub advertised_next_hops: Vec<AdvertisedNextHop>,
     /// Locally originated routes: whether it was originated with
@@ -296,7 +309,8 @@ pub struct Route {
     pub next_hop_required: bool,
 }
 
-/// The next hop one peer has been sent for a prefix.
+/// The `NEXT_HOP` of one peer's Adj-RIB-Out entry for a prefix; see
+/// [`Route::advertised_next_hops`] for what it does and does not mean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct AdvertisedNextHop {
@@ -307,13 +321,13 @@ pub struct AdvertisedNextHop {
     pub next_hop: IpAddr,
 }
 
-/// What the peers have for one originated prefix.
+/// The Adj-RIB-Out observation for one originated prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct OriginatedPrefix {
     /// The prefix in canonical form (host bits cleared).
     pub prefix: String,
-    /// What each established peer has; see [`Route::advertised_next_hops`].
+    /// See [`Route::advertised_next_hops`].
     pub advertised_next_hops: Vec<AdvertisedNextHop>,
 }
 

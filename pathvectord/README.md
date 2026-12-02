@@ -896,13 +896,27 @@ successful call does not by itself mean a peer was sent `next_hop`**
   an exact route: the route is withheld from it, with a warning in the log.
   A request that cannot be honoured under any setting (a peer's own address, an
   IPv6 `::` that is no address) is refused too.
-- **What was advertised.** `OriginateRoute` returns, for each established peer
-  that has the route, the next hop it was sent (`advertised_next_hops`).
-  `OriginateRoutes` returns them per prefix. `ListOriginatedRoutes` and
-  `pathvector route list-originated` show the next hop each peer has now, and
-  whether the route is exact. A peer that is not listed has no such entry: its
-  session is not established, export policy rejects the route, it does not
-  resolve, or it is held back.
+- **What success means.** A successful `OriginateRoute` or `OriginateRoutes`
+  acknowledges **local acceptance only**: the daemon holds the route, subject to
+  best-path selection and export policy. It does not mean any peer has received
+  or installed it: a session that is down, export policy, an unresolved next
+  hop, a better competing path or MRAI can each keep a peer from having it now.
+  For an exact request it also means no established peer export policy admits
+  is, or later will be, sent another next hop. Whether a receiving router
+  accepts the route (or discards traffic for it) has to be checked there.
+- **What was advertised.** `OriginateRoute` returns `advertised_next_hops`: a
+  per-prefix observation of the Adj-RIB-Out as the call returns, the next hop of
+  each peer's entry for the prefix. `OriginateRoutes` returns it per prefix;
+  `ListOriginatedRoutes` and `pathvector route list-originated` show it as it is
+  now, and whether the route is exact. It is diagnostic state, not a delivery
+  receipt: the entry is for whichever path is selected toward that peer, which
+  can be a better learned route rather than this one; it can be the previous
+  advertisement while a newer one is held back by MRAI (RFC 4271 §9.2.1.1) or
+  still queued. A peer that is not listed has no entry: its session is not
+  established, export policy rejects the route, the next hop does not resolve,
+  an exact route is withheld from it, or nothing has been advertised to it yet.
+  These are not told apart, nor queued from sent (ADR-010 item 6 asks for that
+  per-peer status; not implemented).
 - **Black holes.** Prefer to signal them with the RFC 7999 BLACKHOLE community
   (`65535:666`; see [BLACKHOLE](#blackhole-routes-rfc-7999)) than with a next hop
   that is a discard route on the receiver. Signalling by next hop stays
