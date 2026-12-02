@@ -8,3 +8,10 @@
 - `get_bird_next_hop` reads BIRD 3's `bgp_next_hop:` attribute line as well as
   BIRD 2's `BGP.next_hop:`, and no longer depends on the attribute lines being
   indented.
+- Corrected: FRR does not send a NOTIFICATION when its container is stopped.
+  A capture against FRR 10.7.1 shows only a TCP FIN. The FRR stop test, now
+  `gr_phase2_frr_stop_without_notification_opens_gr_window`, checks the
+  RFC 4724 TCP-loss path with the N bit exchanged; RFC 8538 §4's
+  non-Hard-Reset NOTIFICATION path is covered by unit tests only. The FRR
+  config drops `neighbor X graceful-restart-notification`, which FRR 10.7.1
+  rejects as an unknown command (it advertises the N bit without it).

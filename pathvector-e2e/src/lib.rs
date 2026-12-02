@@ -5967,7 +5967,6 @@ router bgp 65001
  neighbor {pathvectord_ip} remote-as 65002
  neighbor {pathvectord_ip} passive
  neighbor {pathvectord_ip} graceful-restart
- neighbor {pathvectord_ip} graceful-restart-notification
  !
  address-family ipv4 unicast
   neighbor {pathvectord_ip} activate
@@ -6095,7 +6094,9 @@ impl FrrHarness {
     /// Both FRR and pathvectord configured with N-bit and `restart_time` for
     /// RFC 8538 notification-mode testing.
     ///
-    /// FRR uses `neighbor X graceful-restart-notification` (RFC 8538 N-bit).
+    /// FRR 10.7.1 advertises the N bit by default once graceful restart is
+    /// on (it rejects `neighbor X graceful-restart-notification` as an
+    /// unknown command, so the config no longer carries it).
     /// pathvectord uses `graceful_restart_time = restart_secs` (sets N-bit too).
     ///
     /// # Panics
