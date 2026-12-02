@@ -480,3 +480,58 @@ listens: this is operational policy.
   port: they must set `metrics_address` (`pathvectord/README.md`, "Where `/metrics`
   listens"). The e2e harness sets `0.0.0.0` for its Docker bridge.
 - `0.0.0.0` covers IPv4 only; whether `::` also accepts IPv4 depends on the platform.
+
+---
+
+## ADR-014 — A route-reflection loop is withdrawn; an AS_PATH loop is stored ineligible
+
+**Date:** 2026-12-02  
+**Status:** Accepted (issue #308, PR #346)
+
+### Context
+
+Both kinds of loop must keep the looped route out of selection and take the peer's
+older route for the same NLRI out of service: a replacement withdraws it (RFC 4271
+§3.1 (b), §9). Neither RFC says how the looped route itself is kept.
+
+- AS_PATH loop (RFC 4271 §9.1.2: "should be excluded from the Phase 2 decision
+  function"; issue #138): the route **is stored** in the Adj-RIB-In as an ineligible
+  replacement (`import::import_ineligible`).
+- Route-reflection loop, our BGP Identifier as ORIGINATOR_ID or our CLUSTER_ID in
+  CLUSTER_LIST (RFC 4456 §8: "SHOULD be ignored"; issue #308): the announcements are
+  **treated as withdrawn** (`ingress::treat_as_withdraw`), so the older route is removed
+  and nothing of the looped route is stored.
+
+### Decision
+
+Keep the two different on purpose.
+
+The reflection case reuses the withdrawal path that RFC 7606 §2 treat-as-withdraw
+also uses (`import::withdraw_route`). That is a choice of mechanism, not an RFC 7606
+error case: the looped UPDATE is well formed, and RFC 7606 does not revise RFC 4456 §8
+(§7.9 / §7.10 cover only an external neighbor and a wrong length).
+
+### Rationale
+
+- Redundant reflectors in one cluster reflect each other's routes back as a matter of
+  course. Storing those copies would count them toward the peer's max-prefix limit
+  (RFC 4486) and the received-prefix count, and every soft reconfiguration would have to
+  re-check them for the loop.
+- The loop depends only on the received attributes and this router's BGP Identifier
+  and CLUSTER_ID, not on import policy, so a policy change gives soft reconfiguration
+  nothing to re-evaluate.
+- Under Graceful Restart a looped refresh of a stale route removes it at once, and the
+  End-of-RIB sweep that follows finds nothing left (RFC 4724 §4.2;
+  `rr_loop_tests::looped_refresh_of_a_stale_route_withdraws_it_and_end_of_rib_changes_nothing`).
+
+### Consequences
+
+- A reflection-looped route is not in the Adj-RIB-In: it does not count toward
+  max-prefix or `prefixes_received`, and it does not appear anywhere the retained
+  Adj-RIB-In is shown, so it is **absent from rejected-route diagnostics**, unlike an
+  AS_PATH-looped route. The only trace is a `debug`-level log line per UPDATE.
+- An AS_PATH-looped route stays in the Adj-RIB-In, ineligible, counted toward
+  max-prefix, and re-judged on soft reconfiguration.
+- Aligning the two, in either direction, would be a separate decision.
+- The check runs only on a reflector; applying the ORIGINATOR_ID check on other iBGP
+  speakers is issue #356.

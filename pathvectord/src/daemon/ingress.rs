@@ -19,6 +19,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use pathvector_rib::Route;
+use pathvector_session::message::{MpReachNlri, MpUnreachNlri, PathAttribute, UpdateMessage};
 use pathvector_types::{AsPath, Asn, IpAddress, NextHop};
 
 /// Why an announcement is not usable as received, before import policy runs.
@@ -199,6 +200,104 @@ impl IngressGate {
                 .as_ref()
                 .and_then(|nh| self.check_next_hop(nh)),
         )
+    }
+}
+
+/// A route-reflection loop (RFC 4456 §8) found in a received UPDATE.
+///
+/// Both attributes belong to the whole UPDATE, so the verdict covers every
+/// route it announces. RFC 4456 §8 says such a route "SHOULD be ignored", but
+/// the peer has still replaced its older route for each announced NLRI (RFC
+/// 4271 §3.1 (b): "a replacement route with the same NLRI can be advertised"
+/// is one of the three ways a route is "withdrawn from service"). The daemon
+/// therefore handles the announcements with [`treat_as_withdraw`] (issue #308).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReflectionLoop {
+    /// "A router that recognizes the ORIGINATOR_ID attribute SHOULD ignore a
+    /// route received with its BGP Identifier as the ORIGINATOR_ID."
+    OriginatorId,
+    /// "If the local CLUSTER_ID is found in the CLUSTER_LIST, the
+    /// advertisement received SHOULD be ignored."
+    ClusterList,
+}
+
+impl ReflectionLoop {
+    /// Checks an UPDATE's attributes against our BGP Identifier and
+    /// CLUSTER_ID.
+    ///
+    /// Only the first ORIGINATOR_ID and the first CLUSTER_LIST count: RFC
+    /// 7606 §3(g) says that for an attribute that "appears more than once in
+    /// an UPDATE message, then all the occurrences of the attribute other than
+    /// the first one SHALL be discarded".
+    ///
+    /// The caller decides whether the check applies at all: RFC 7606 §7.9 /
+    /// §7.10 discard both attributes when they come from an external
+    /// neighbor, so only UPDATEs from internal peers reach this.
+    pub(crate) fn find(
+        attributes: &[PathAttribute],
+        local_bgp_id: Ipv4Addr,
+        cluster_id: u32,
+    ) -> Option<Self> {
+        let originator = attributes.iter().find_map(|a| match a {
+            PathAttribute::OriginatorId(id) => Some(*id),
+            _ => None,
+        });
+        let cluster_list = attributes.iter().find_map(|a| match a {
+            PathAttribute::ClusterList(list) => Some(list),
+            _ => None,
+        });
+        if originator == Some(local_bgp_id) {
+            Some(Self::OriginatorId)
+        } else if cluster_list.is_some_and(|list| list.contains(&cluster_id)) {
+            Some(Self::ClusterList)
+        } else {
+            None
+        }
+    }
+
+    /// Short reason for logs, with the clause it comes from.
+    pub(crate) const fn describe(self) -> &'static str {
+        match self {
+            Self::OriginatorId => "ORIGINATOR_ID is our BGP Identifier (RFC 4456 §8)",
+            Self::ClusterList => "CLUSTER_LIST contains our CLUSTER_ID (RFC 4456 §8)",
+        }
+    }
+}
+
+/// Rewrites `msg` so that every route it announces is withdrawn instead, as
+/// RFC 7606 §2 defines treat-as-withdraw: "as though all contained routes had
+/// been withdrawn just as if they had been listed in the WITHDRAWN ROUTES field
+/// (or in the MP_UNREACH_NLRI attribute if appropriate) of the UPDATE message".
+///
+/// The WITHDRAWN ROUTES field and every MP_UNREACH_NLRI are kept: RFC 4271 §9
+/// removes withdrawn routes whatever the UPDATE's attributes say. The classic
+/// NLRI move to WITHDRAWN ROUTES and each MP_REACH_NLRI becomes an
+/// MP_UNREACH_NLRI of the same AFI/SAFI. Every other attribute is dropped, as
+/// it described only the routes that are no longer being installed.
+pub(crate) fn treat_as_withdraw(msg: UpdateMessage) -> UpdateMessage {
+    let UpdateMessage {
+        mut withdrawn,
+        attributes,
+        announced,
+    } = msg;
+    withdrawn.extend(announced);
+    let attributes = attributes
+        .into_iter()
+        .filter_map(|attr| match attr {
+            PathAttribute::MpReachNlri(MpReachNlri {
+                afi_safi, prefixes, ..
+            }) => Some(PathAttribute::MpUnreachNlri(MpUnreachNlri {
+                afi_safi,
+                prefixes,
+            })),
+            unreach @ PathAttribute::MpUnreachNlri(_) => Some(unreach),
+            _ => None,
+        })
+        .collect();
+    UpdateMessage {
+        withdrawn,
+        attributes,
+        announced: vec![],
     }
 }
 
@@ -386,5 +485,125 @@ mod tests {
         ] {
             assert_eq!(IngressDrop::most_severe(a, b), want);
         }
+    }
+
+    // ── RFC 4456 §8 reflection loops (issue #308) ──────────────────────────
+
+    const OUR_ID: Ipv4Addr = Ipv4Addr::new(1, 2, 3, 4);
+    const OUR_CLUSTER: u32 = 42;
+
+    fn find(attributes: &[PathAttribute]) -> Option<ReflectionLoop> {
+        ReflectionLoop::find(attributes, OUR_ID, OUR_CLUSTER)
+    }
+
+    /// RFC 4456 §8: "SHOULD ignore a route received with its BGP Identifier
+    /// as the ORIGINATOR_ID"; "If the local CLUSTER_ID is found in the
+    /// CLUSTER_LIST, the advertisement received SHOULD be ignored" — found
+    /// anywhere in the list, not only at its head.
+    #[test]
+    fn our_originator_id_or_cluster_id_is_a_reflection_loop() {
+        assert_eq!(
+            find(&[PathAttribute::OriginatorId(OUR_ID)]),
+            Some(ReflectionLoop::OriginatorId)
+        );
+        assert_eq!(
+            find(&[PathAttribute::ClusterList(vec![7, OUR_CLUSTER, 9])]),
+            Some(ReflectionLoop::ClusterList)
+        );
+        assert_eq!(
+            find(&[
+                PathAttribute::OriginatorId(Ipv4Addr::new(9, 9, 9, 9)),
+                PathAttribute::ClusterList(vec![7, 9]),
+            ]),
+            None
+        );
+        assert_eq!(find(&[]), None);
+    }
+
+    /// RFC 7606 §3(g): every occurrence of a repeated attribute "other than
+    /// the first one SHALL be discarded", so a later copy carrying our
+    /// identity is not a loop, and a first copy carrying it is.
+    #[test]
+    fn only_the_first_of_a_repeated_attribute_counts() {
+        let other = Ipv4Addr::new(9, 9, 9, 9);
+        assert_eq!(
+            find(&[
+                PathAttribute::OriginatorId(other),
+                PathAttribute::OriginatorId(OUR_ID),
+            ]),
+            None
+        );
+        assert_eq!(
+            find(&[
+                PathAttribute::OriginatorId(OUR_ID),
+                PathAttribute::OriginatorId(other),
+            ]),
+            Some(ReflectionLoop::OriginatorId)
+        );
+        assert_eq!(
+            find(&[
+                PathAttribute::ClusterList(vec![7]),
+                PathAttribute::ClusterList(vec![OUR_CLUSTER]),
+            ]),
+            None
+        );
+    }
+
+    /// RFC 7606 §2: announced routes are handled "as if they had been listed
+    /// in the WITHDRAWN ROUTES field (or in the MP_UNREACH_NLRI attribute if
+    /// appropriate)"; RFC 4271 §9: listed withdrawals are removed regardless.
+    #[test]
+    fn treat_as_withdraw_moves_every_announcement_to_its_withdrawal_field() {
+        use pathvector_types::{AfiSafi, Nlri};
+        let w4: Nlri<Ipv4Addr> = "198.51.100.0/24".parse().unwrap();
+        let a4: Nlri<Ipv4Addr> = "192.0.2.0/24".parse().unwrap();
+        let mp4: Nlri<Ipv4Addr> = "203.0.113.0/24".parse().unwrap();
+        let a6: Nlri<Ipv6Addr> = "2001:db8:1::/48".parse().unwrap();
+        let w6: Nlri<Ipv6Addr> = "2001:db8:2::/48".parse().unwrap();
+        let msg = UpdateMessage {
+            withdrawn: vec![w4],
+            attributes: vec![
+                PathAttribute::Origin(pathvector_types::Origin::Igp),
+                PathAttribute::OriginatorId(OUR_ID),
+                PathAttribute::NextHop(Ipv4Addr::new(192, 0, 2, 1)),
+                PathAttribute::MpReachNlri(MpReachNlri {
+                    afi_safi: AfiSafi::IPV4_UNICAST,
+                    next_hop: NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                    prefixes: vec![pathvector_session::message::Prefix::V4(mp4)],
+                }),
+                PathAttribute::MpReachNlri(MpReachNlri {
+                    afi_safi: AfiSafi::IPV6_UNICAST,
+                    next_hop: NextHop::V6(OWN_V6),
+                    prefixes: vec![pathvector_session::message::Prefix::V6(a6)],
+                }),
+                PathAttribute::MpUnreachNlri(MpUnreachNlri {
+                    afi_safi: AfiSafi::IPV6_UNICAST,
+                    prefixes: vec![pathvector_session::message::Prefix::V6(w6)],
+                }),
+            ],
+            announced: vec![a4],
+        };
+
+        let out = treat_as_withdraw(msg);
+
+        assert_eq!(out.withdrawn, vec![w4, a4]);
+        assert!(out.announced.is_empty());
+        assert_eq!(
+            out.attributes,
+            vec![
+                PathAttribute::MpUnreachNlri(MpUnreachNlri {
+                    afi_safi: AfiSafi::IPV4_UNICAST,
+                    prefixes: vec![pathvector_session::message::Prefix::V4(mp4)],
+                }),
+                PathAttribute::MpUnreachNlri(MpUnreachNlri {
+                    afi_safi: AfiSafi::IPV6_UNICAST,
+                    prefixes: vec![pathvector_session::message::Prefix::V6(a6)],
+                }),
+                PathAttribute::MpUnreachNlri(MpUnreachNlri {
+                    afi_safi: AfiSafi::IPV6_UNICAST,
+                    prefixes: vec![pathvector_session::message::Prefix::V6(w6)],
+                }),
+            ]
+        );
     }
 }
