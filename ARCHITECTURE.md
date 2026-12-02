@@ -317,7 +317,7 @@ over three ports, each with its own part of the deadline (`policy::ShutdownDeadl
 | Step | Port | What the daemon does |
 |---|---|---|
 | refuse changes | `Management` | the `Lifecycle` flag, read by the management `AccessGate`, turns every write RPC into `UNAVAILABLE`; health reports `shutting_down` |
-| close sessions | `Sessions` | the command processor and the event loop hand over their channels (`Quiesce`), then each session is sent `[HardStop or Notification, Retire]` (`policy::closing_commands`) and the daemon waits for each `SessionEvent::Retired`, which a session sends once the NOTIFICATION has been handed to the connection. Everything else the sessions say is discarded |
+| close sessions | `Sessions` | the command processor and the event loop hand over their channels (`Quiesce`), then each session is sent `[HardStop or Notification, Retire]` (`policy::closing_commands`) and the daemon waits for each `SessionEvent::Retired`, which a session sends once the closing connection has written the NOTIFICATION or given up, and which says which (`NotificationDelivery`); one not written counts against a clean exit. Everything else the sessions say is discarded |
 | kernel | `Kernel` | `FibManager::finish` has the writer task, which owns all kernel writes, withdraw everything it holds (`withdraw` mode: pending changes dropped, journal emptied) or apply what is pending and leave it (`retain`) |
 
 The order matters: sessions first, so a peer is told before it stops receiving; the kernel

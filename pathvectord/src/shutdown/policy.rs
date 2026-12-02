@@ -193,9 +193,9 @@ pub fn reason_for<'a>(
 /// What to tell a session, in order: the Cease, then the end of the session
 /// task.
 ///
-/// [`SessionCommand::Retire`] makes the task deliver the NOTIFICATION, report
-/// it ended and then say it is gone ([`SessionEvent::Retired`]), which is how
-/// the daemon knows the NOTIFICATION has been handed to the connection.
+/// [`SessionCommand::Retire`] makes the task write the NOTIFICATION, report it
+/// ended and then say it is gone ([`SessionEvent::Retired`]) once the closing
+/// connection has written it or given up, which is how the daemon knows which.
 ///
 /// [`SessionEvent::Retired`]: pathvector_session::transport::SessionEvent::Retired
 #[must_use]

@@ -1048,7 +1048,14 @@ pub(super) async fn run_command_processor<H, F, P>(
                 } else {
                     // Nothing more is coming from the session: complete the
                     // removal from here, or the address would stay taken.
-                    let _ = event_tx.send((peer_ip, SessionEvent::Retired)).await;
+                    let _ = event_tx
+                        .send((
+                            peer_ip,
+                            SessionEvent::Retired(
+                                pathvector_session::transport::NotificationDelivery::NotWritten,
+                            ),
+                        ))
+                        .await;
                 }
                 // stop_senders entry is cleaned up when the event loop completes
                 // the removal.

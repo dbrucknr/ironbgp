@@ -58,6 +58,8 @@ const PEER: &str = "192.0.2.1";
 const DOOMED_PEER: &str = "192.0.2.99";
 /// A peer whose session never reports that it has finished closing.
 const STUCK_PEER: &str = "192.0.2.77";
+/// A peer whose session reports that its NOTIFICATION could not be written.
+const MUTE_PEER: &str = "192.0.2.78";
 const V4: Task = Task::BgpListener(ListenerFamily::Ipv4);
 const V6: Task = Task::BgpListener(ListenerFamily::Ipv6);
 
@@ -133,7 +135,8 @@ type CommandLog = Arc<Mutex<Vec<(IpAddr, Told)>>>;
 
 /// [`mock_sessions_counting`], also recording what each session is told. A
 /// session answers `SessionCommand::Retire` as a real one does, with
-/// `SessionEvent::Retired`, except one to [`STUCK_PEER`].
+/// `SessionEvent::Retired`, except one to [`STUCK_PEER`], and one to
+/// [`MUTE_PEER`] says its NOTIFICATION was not written.
 fn mock_sessions_recording() -> (
     impl Fn(SessionConfig) -> MockSession + Clone + Send + Sync + 'static,
     Sessions,
@@ -149,6 +152,11 @@ fn mock_sessions_recording() -> (
     let spawn = move |cfg: SessionConfig| {
         let peer = cfg.peer_addr.ip();
         let stuck = peer.to_string() == STUCK_PEER;
+        let delivery = if peer.to_string() == MUTE_PEER {
+            pathvector_session::transport::NotificationDelivery::NotWritten
+        } else {
+            pathvector_session::transport::NotificationDelivery::Written
+        };
         assert_ne!(
             cfg.peer_addr.ip().to_string(),
             DOOMED_PEER,
@@ -176,7 +184,7 @@ fn mock_sessions_recording() -> (
                 let is_retire = told == Told::Retire;
                 log.lock().unwrap().push((peer, told));
                 if let (true, Some(events)) = (is_retire && !stuck, retired.upgrade()) {
-                    let _ = events.send(SessionEvent::Retired).await;
+                    let _ = events.send(SessionEvent::Retired(delivery)).await;
                 }
             }
         });
@@ -1434,7 +1442,8 @@ async fn sigterm_closes_each_session_with_administrative_shutdown_and_withdraws_
     assert_eq!(
         report.sessions,
         Some(Closed {
-            closed: 1,
+            clean: 1,
+            undelivered: 0,
             outstanding: 0
         })
     );
@@ -1512,11 +1521,66 @@ async fn retain_mode_keeps_the_kernel_routes_and_sends_no_hard_reset() {
 
     let report = done(&stopped);
     assert!(report.complete(), "{report:?}");
-    assert_eq!(report.kernel, Some(KernelOutcome::Retained { routes: 1 }));
+    assert_eq!(
+        report.kernel,
+        Some(KernelOutcome::Retained {
+            routes: 1,
+            unapplied: 0
+        })
+    );
     assert_eq!(kernel.routes().len(), 1);
     let told = told.lock().unwrap().clone();
     assert_eq!(administrative_shutdown(&told[0].1), Some((false, None)));
     assert_eq!(told[1].1, Told::Retire);
+}
+
+/// PR #349 review: a session that could not write its NOTIFICATION leaves
+/// its peer to take the lost connection for a restart (RFC 4724 §4.2), so the
+/// shutdown is not clean, though the session ended in time.
+#[tokio::test]
+async fn a_notification_not_written_makes_the_exit_unclean() {
+    let (daemon, _) = start_tuned("", |cfg| {
+        cfg.peers[0].address = MUTE_PEER.parse().unwrap();
+    })
+    .await;
+    daemon.ready().await;
+    let stopped = daemon.terminated().await;
+    let report = done(&stopped);
+    assert_eq!(
+        report.sessions,
+        Some(Closed {
+            clean: 0,
+            undelivered: 1,
+            outstanding: 0
+        })
+    );
+    assert!(!report.complete(), "{report:?}");
+    assert_eq!(stopped.exit_code(), 1);
+}
+
+/// PR #349 review: `retain` promises the kernel what the Loc-RIB last chose.
+/// A write that failed breaks that promise, so the exit is not clean.
+#[tokio::test]
+async fn retain_with_a_failed_kernel_write_exits_unclean() {
+    let (daemon, _) = start_tuned("shutdown_mode = \"retain\"", |_| {}).await;
+    daemon.ready().await;
+    daemon.kernel.writes_fail.store(true, Ordering::SeqCst);
+    daemon.learn_a_route().await;
+    daemon
+        .wait_for("reported", |r| degraded(r, "kernel_fib_routes_not_applied"))
+        .await;
+
+    let stopped = daemon.terminated().await;
+    let report = done(&stopped);
+    assert!(
+        matches!(
+            report.kernel,
+            Some(KernelOutcome::Retained { unapplied: 1, .. })
+        ),
+        "{report:?}"
+    );
+    assert!(!report.complete(), "{report:?}");
+    assert_eq!(stopped.exit_code(), 1);
 }
 
 /// Asked before any session has started, the daemon starts none.
@@ -1589,7 +1653,8 @@ async fn a_session_that_never_closes_is_reported_at_the_deadline() {
     assert_eq!(
         report.sessions,
         Some(Closed {
-            closed: 0,
+            clean: 0,
+            undelivered: 0,
             outstanding: 1
         })
     );

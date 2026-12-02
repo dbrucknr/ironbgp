@@ -430,7 +430,10 @@ SIGTERM and SIGINT are the same request. The daemon does this, in this order, in
    forwarding to a router that is going away; whatever the peer needs it learns again
    when this daemon, or another speaker, comes back.
 4. **Every session is closed at once** with a NOTIFICATION, and the daemon waits until each
-   has been handed to its connection:
+   session has written it to the connection and closed it, or given up: a peer that does not
+   take it within 5 seconds has its connection reset. Written means handed to the operating
+   system before the close (RFC 4271 §3 assumes TCP then delivers it), not that the peer has
+   read it:
 
    | `shutdown_mode` | A peer that did **not** exchange the "N" bit | A peer that did |
    |---|---|---|
@@ -449,7 +452,7 @@ SIGTERM and SIGINT are the same request. The daemon does this, in this order, in
    | `shutdown_mode` | Kernel routes |
    |---|---|
    | `withdraw` | Every route the daemon installed, including null routes, is removed, and the [journal](#the-route-journal) is emptied. Changes that had not yet been applied are dropped |
-   | `retain` | Changes still waiting are applied, and the routes stay. The next start [removes them](#restarting-pathvectord) as it removes any it finds in the journal, so they forward only while the daemon is down, and are not a Graceful Restart: the Forwarding State bit is still clear |
+   | `retain` | Changes still waiting are applied (and writes that had failed are tried once more), and the routes stay. A prefix that still is not as last chosen — its write failed, or the journal cannot be written so nothing could be, which leaves the journal as it was — makes the exit status `1`. The next start [removes them](#restarting-pathvectord) as it removes any it finds in the journal, so they forward only while the daemon is down, and are not a Graceful Restart: the Forwarding State bit is still clear |
 
    `withdraw` is the default because a router that has stopped exchanging routes, and
    whose peers have just been told so, should not go on attracting traffic with routes it can
@@ -459,7 +462,8 @@ SIGTERM and SIGINT are the same request. The daemon does this, in this order, in
 
 **Exit status.** `0` when each step finished within the deadline, or when the stop came
 before any session started (no peer was dialled). `1` when a session had not finished
-closing, a kernel route could not be removed, or time ran out: the log (`ERROR`) says which and
+closing or could not write its NOTIFICATION, a kernel route could not be removed (`withdraw`)
+or a kernel change could not be applied (`retain`), or time ran out: the log (`ERROR`) says which and
 how many, and what a peer was not told it learns from the connection closing. A **second**
 SIGTERM or SIGINT while the daemon is stopping ends it at once with status `1`.
 
@@ -1648,8 +1652,9 @@ no connection at all when the peer is removed, nothing can be sent: a peer waiti
 restart keeps our routes until its own timers remove them.
 
 pathvectord has no administrative reset operation, so it never sends Cease / Administrative
-Reset. Stopping the daemon sends no NOTIFICATION, so peers retain its routes as for any lost
-session.
+Reset. Stopping the daemon with SIGTERM or SIGINT sends Cease / Administrative Shutdown (see
+[Stopping pathvectord](#stopping-pathvectord)); only a crash or SIGKILL sends no NOTIFICATION,
+and leaves peers to retain its routes as for any lost session.
 
 Without N, a peer lost again before its End-of-RIB also loses the routes it had not
 re-announced since the previous loss.

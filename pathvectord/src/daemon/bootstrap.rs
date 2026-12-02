@@ -47,7 +47,6 @@ use crate::{
     shutdown::{self, ShutdownDeadline, ShutdownMessage, ShutdownMode, Signal, StopRequests},
     supervision::{
         FatalFailure, Startup, Supervisor, Task,
-        fib::{FibFailures, ObservedFibWriter},
         health::{Condition, Health, ListenerFamily, Need, Requirements},
         http, startup_failed, task_failed,
     },
@@ -494,12 +493,8 @@ pub(super) fn install_fib_writer<W>(
 where
     W: FibWrite + Send + Sync + 'static,
 {
-    let failures = FibFailures::default();
-    let observed = ObservedFibWriter {
-        writer,
-        failures: failures.clone(),
-    };
-    let (manager, task) = crate_fib::FibManager::spawn(observed, resolver);
+    let (manager, task) = crate_fib::FibManager::spawn(writer, resolver);
+    let failures = manager.failures();
     supervisor.watch(Task::FibWriter, task);
     health.probe(Condition::KernelFibRoutesNotApplied, need, move || {
         failures.describe()

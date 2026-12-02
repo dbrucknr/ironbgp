@@ -10,7 +10,7 @@
 //!    discarded (a session about to close has no use for them), so nothing
 //!    sent after this can contradict the NOTIFICATION.
 //! 3. **Close the sessions** ([`Sessions::close`]) within the sessions' share
-//!    of the deadline, and learn which delivered their NOTIFICATION.
+//!    of the deadline, and learn which wrote their NOTIFICATION before closing.
 //! 4. **Finish the kernel routes** ([`Kernel::finish`]) within what remains.
 //!
 //! A step that runs out of time is abandoned and the next one still runs: a
@@ -31,9 +31,15 @@ pub trait Management {
 /// How the sessions ended.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Closed {
-    /// Sessions that delivered their NOTIFICATION (or had none to deliver).
-    pub closed: usize,
-    /// Sessions still going when the time was up.
+    /// Sessions that wrote their NOTIFICATION to the connection before closing
+    /// it, or had no connection to write it to.
+    pub clean: usize,
+    /// Sessions that ended without writing their NOTIFICATION: the write
+    /// failed, or the peer did not take it before the close flush timed out.
+    /// The peer may take the connection's loss for a restart (RFC 4724 §4.2).
+    pub undelivered: usize,
+    /// Sessions still going when the time was up, or whose end could not be
+    /// seen.
     pub outstanding: usize,
 }
 
@@ -44,8 +50,8 @@ pub trait Sessions {
     fn quiesce(&self) -> impl Future<Output = ()> + Send;
 
     /// Closes every session as `mode` says, with `message` as the reason where
-    /// a peer has none of its own, and returns when each has delivered its
-    /// NOTIFICATION or `until` has passed.
+    /// a peer has none of its own, and returns when each has written its
+    /// NOTIFICATION, or failed to, or `until` has passed.
     fn close(
         &self,
         mode: ShutdownMode,
@@ -58,7 +64,10 @@ pub trait Sessions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelOutcome {
     /// [`ShutdownMode::Retain`]: `routes` routes stay in the kernel.
-    Retained { routes: usize },
+    /// `unapplied` prefixes are not as the Loc-RIB last chose: a kernel write
+    /// for them failed, or could not be made because the route journal cannot
+    /// be written (which it still names them as before, for the next start).
+    Retained { routes: usize, unapplied: usize },
     /// [`ShutdownMode::Withdraw`]: `removed` were removed and `failed` could
     /// not be. The daemon's route journal still names them, and the next start
     /// removes them.
@@ -83,10 +92,12 @@ impl Report {
     /// Whether everything was done within the deadline.
     #[must_use]
     pub fn complete(&self) -> bool {
-        self.sessions.is_some_and(|s| s.outstanding == 0)
-            && self.kernel.is_some_and(
-                |k| !matches!(k, KernelOutcome::Withdrawn { failed, .. } if failed > 0),
-            )
+        self.sessions
+            .is_some_and(|s| s.outstanding == 0 && s.undelivered == 0)
+            && self.kernel.is_some_and(|k| match k {
+                KernelOutcome::Retained { unapplied, .. } => unapplied == 0,
+                KernelOutcome::Withdrawn { failed, .. } => failed == 0,
+            })
     }
 }
 
@@ -162,7 +173,8 @@ mod tests {
                 close_takes: None,
                 finish_takes: Duration::ZERO,
                 closed: Closed {
-                    closed: 2,
+                    clean: 2,
+                    undelivered: 0,
                     outstanding: 0,
                 },
                 kernel: KernelOutcome::Withdrawn {
@@ -294,16 +306,45 @@ mod tests {
     async fn a_session_left_outstanding_makes_it_incomplete() {
         let mut fake = Fake::new();
         fake.closed = Closed {
-            closed: 1,
+            clean: 1,
+            undelivered: 0,
             outstanding: 1,
         };
         assert!(!run(&fake, ShutdownMode::Withdraw, 10).await.complete());
     }
 
+    /// A NOTIFICATION that could not be written leaves the peer to take the
+    /// lost connection for a restart (RFC 4724 §4.2): not a clean stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_notification_not_written_makes_it_incomplete() {
+        let mut fake = Fake::new();
+        fake.closed = Closed {
+            clean: 1,
+            undelivered: 1,
+            outstanding: 0,
+        };
+        assert!(!run(&fake, ShutdownMode::Withdraw, 10).await.complete());
+    }
+
+    /// Kernel changes that could not be applied leave forwarding that is not
+    /// what the daemon last chose: retaining it is not a clean stop.
+    #[tokio::test(start_paused = true)]
+    async fn retained_routes_with_changes_not_applied_are_incomplete() {
+        let mut fake = Fake::new();
+        fake.kernel = KernelOutcome::Retained {
+            routes: 100,
+            unapplied: 1,
+        };
+        assert!(!run(&fake, ShutdownMode::Retain, 10).await.complete());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn retained_routes_are_complete() {
         let mut fake = Fake::new();
-        fake.kernel = KernelOutcome::Retained { routes: 100 };
+        fake.kernel = KernelOutcome::Retained {
+            routes: 100,
+            unapplied: 0,
+        };
         assert!(run(&fake, ShutdownMode::Retain, 10).await.complete());
     }
 }

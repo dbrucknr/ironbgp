@@ -13,10 +13,16 @@ characters) or the peer's own `shutdown_message`; work not yet sent or applied i
 discarded rather than drained; and the kernel routes are withdrawn or kept by the new
 `[daemon] shutdown_mode` (`"withdraw"`, the default, or `"retain"`). Where a peer
 exchanged the RFC 8538 "N" bit, `withdraw` sends a Hard Reset (§3.1) and `retain` the
-plain Cease, which leaves that peer to keep its stale routes. The exit status is 0 if
-all of it finished in time (or the stop came before any session started), 1 if not; a second
-signal ends it at once with 1. A daemon that loses a task it cannot run without, SIGKILL and a crash are
+plain Cease, which leaves that peer to keep its stale routes. The daemon waits for each
+session to write its NOTIFICATION and close the connection before it touches the kernel
+or exits. The exit status is 0 if all of it finished in time (or the stop came before any
+session started), 1 if not — including a NOTIFICATION that could not be written and, with
+`retain`, a kernel change that could not be applied; a second signal ends it at once with 1. A daemon that loses a task it cannot run without, SIGKILL and a crash are
 still abrupt.
+
+`pathvector-session`: `SessionEvent::Retired` now carries a `NotificationDelivery`
+(`NotOwed`, `Written` or `NotWritten`) for the NOTIFICATION last asked of the session, and is
+emitted only after the closing connection has written it or given up.
 
 Startup now starts no session until the management server, the health listener and a BGP
 listener are bound, so a failed start dials nobody.

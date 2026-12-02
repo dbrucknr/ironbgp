@@ -23,7 +23,7 @@ use std::{
 };
 
 use futures::{StreamExt as _, stream::FuturesUnordered};
-use pathvector_session::transport::{SessionCommand, SessionEvent};
+use pathvector_session::transport::{NotificationDelivery, SessionCommand, SessionEvent};
 use tokio::{
     sync::{RwLock, mpsc, oneshot},
     time::{Instant, timeout_at},
@@ -142,27 +142,39 @@ impl Sessions for DaemonSessions {
         let unsent = sending.len();
         drop(sending);
 
-        // A session emits `Retired` once it has delivered what it owed,
-        // the NOTIFICATION first.
+        // A session emits `Retired` once the connection it was closing has
+        // written its NOTIFICATION or given up, and says which (RFC 4271 §3
+        // assumes a graceful close: what was written before it is delivered).
         let mut events = self.events.lock().await.take();
-        let mut discarded = 0_usize;
+        let (mut discarded, mut undelivered) = (0_usize, 0_usize);
         if let Some(events) = events.as_mut() {
             while !awaiting.is_empty() {
                 match timeout_at(until, events.recv()).await {
-                    Ok(Some((peer, SessionEvent::Retired))) => {
-                        closed += usize::from(awaiting.remove(&peer));
+                    Ok(Some((peer, SessionEvent::Retired(delivery)))) => {
+                        if !awaiting.remove(&peer) {
+                            continue;
+                        }
+                        match delivery {
+                            NotificationDelivery::Written | NotificationDelivery::NotOwed => {
+                                closed += 1;
+                            }
+                            NotificationDelivery::NotWritten => {
+                                tracing::warn!(%peer, "the NOTIFICATION could not be written");
+                                undelivered += 1;
+                            }
+                        }
                     }
                     Ok(Some(_)) => discarded += 1,
                     Ok(None) | Err(_) => break,
                 }
             }
         } else {
+            // Nothing can say whether they were written, so none counts as
+            // closed: the wait only gives them their chance.
             tracing::warn!(
                 "the event loop did not give up its events; sessions are not waited for"
             );
             tokio::time::sleep_until(until.min(Instant::now() + BLIND_WAIT)).await;
-            closed += awaiting.len();
-            awaiting.clear();
         }
         if discarded > 0 {
             tracing::debug!(discarded, "events from sessions discarded while closing");
@@ -177,7 +189,8 @@ impl Sessions for DaemonSessions {
             );
         }
         Closed {
-            closed,
+            clean: closed,
+            undelivered,
             outstanding,
         }
     }
@@ -191,7 +204,10 @@ impl Kernel for KernelRoutes {
         match &self.0 {
             Some(fib) => fib.finish(mode).await,
             None => match mode {
-                ShutdownMode::Retain => KernelOutcome::Retained { routes: 0 },
+                ShutdownMode::Retain => KernelOutcome::Retained {
+                    routes: 0,
+                    unapplied: 0,
+                },
                 ShutdownMode::Withdraw => KernelOutcome::Withdrawn {
                     removed: 0,
                     failed: 0,

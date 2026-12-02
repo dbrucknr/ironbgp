@@ -487,7 +487,10 @@ async fn address_stays_taken_until_the_removed_session_is_retired() {
     p.task.await.expect("AddPeer was not ignored");
 
     event_tx
-        .send((PEER_IP, SessionEvent::Retired))
+        .send((
+            PEER_IP,
+            SessionEvent::Retired(pathvector_session::transport::NotificationDelivery::NotOwed),
+        ))
         .await
         .unwrap();
     wait_until(&state, |s| {
@@ -626,7 +629,10 @@ async fn dead_session_is_retired_after_the_events_it_left_behind() {
         next(&mut event_rx).await,
         SessionEvent::Terminated(_)
     ));
-    assert!(matches!(next(&mut event_rx).await, SessionEvent::Retired));
+    assert!(matches!(
+        next(&mut event_rx).await,
+        SessionEvent::Retired(_)
+    ));
 }
 
 /// The session task died some time before `RemovePeer`, and all it emitted has
