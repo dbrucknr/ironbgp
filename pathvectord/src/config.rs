@@ -11,6 +11,7 @@ use pathvector_types::SpeakerAsn;
 use serde::{Deserialize, Serialize};
 
 use crate::management::access::ClientIdentity;
+use crate::shutdown::{ShutdownDeadline, ShutdownMessage, ShutdownMode};
 
 /// Top-level daemon configuration.
 ///
@@ -445,6 +446,57 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub tcp_md5_enforcement: TcpMd5EnforcementConfig,
+    /// How long, in seconds, a stop requested by SIGINT or SIGTERM may take,
+    /// from the signal to the exit: 1 to 300, default 5.
+    ///
+    /// The whole sequence is bounded by it. Sessions are closed within the
+    /// first half; the rest is for removing kernel routes
+    /// (`shutdown_mode = "withdraw"`), which takes time in proportion to how
+    /// many there are. Routes not removed in time stay named in `fib_journal`
+    /// and are removed at the next start. Keep it below the time a service
+    /// manager or container runtime allows before it kills the process.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as          = 65001
+    /// bgp_id            = "10.0.0.1"
+    /// shutdown_deadline = 20
+    /// ```
+    #[serde(default)]
+    pub shutdown_deadline: ShutdownDeadline,
+    /// What a requested stop does to the routes the daemon installed in the
+    /// kernel, and what peers are told:
+    ///
+    /// - `"withdraw"` (default): every installed route is removed, and peers
+    ///   are told to drop ours too.
+    /// - `"retain"`: for a planned restart. The routes stay, so traffic keeps
+    ///   being forwarded while the daemon is down, and a peer that negotiated
+    ///   RFC 8538 keeps ours. The next start removes what is left.
+    ///
+    /// Every established peer is sent a Cease NOTIFICATION, "Administrative
+    /// Shutdown" (RFC 4486 §4), in either mode. See the README for what a
+    /// peer does with it.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as      = 65001
+    /// bgp_id        = "10.0.0.1"
+    /// shutdown_mode = "retain"
+    /// ```
+    #[serde(default)]
+    pub shutdown_mode: ShutdownMode,
+    /// The reason sent to every peer that has no `shutdown_message` of its own
+    /// (RFC 9003): at most 128 bytes, with no control characters. Omit it to
+    /// send none.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as         = 65001
+    /// bgp_id           = "10.0.0.1"
+    /// shutdown_message = "software upgrade; back in 10 minutes"
+    /// ```
+    #[serde(default)]
+    pub shutdown_message: Option<ShutdownMessage>,
 }
 
 /// `[daemon.management]`: the gRPC management API's exposure and access control.

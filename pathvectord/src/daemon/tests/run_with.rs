@@ -123,6 +123,9 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
             replay_timeout: 0,
             rpki: None,
             tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
+            shutdown_deadline: Default::default(),
+            shutdown_mode: Default::default(),
+            shutdown_message: None,
         },
         peers: peer_ips
             .iter()

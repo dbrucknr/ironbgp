@@ -12,6 +12,7 @@ mod outbound;
 mod owner_only_file;
 mod persistence;
 mod proto;
+mod shutdown;
 mod supervision;
 
 #[global_allocator]
