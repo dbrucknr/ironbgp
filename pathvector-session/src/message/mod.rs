@@ -6,6 +6,8 @@ mod asn_width;
 mod asn_width_tests;
 mod error;
 mod header;
+#[cfg(test)]
+mod mp_nlri_order_tests;
 mod notification;
 mod open;
 #[cfg(test)]
