@@ -72,6 +72,9 @@ cargo run -p pathvector-mrt --release -- --mrt ./latest-bview.gz
 
 ## Output
 
+This example shows the report format, from an earlier build. For current figures
+and how they were measured, see [Performance](../README.md#performance) in the top-level README.
+
 ```
 Parsing MRT dump: ./latest-bview.gz
   IPv4 prefixes: 1,131,289
