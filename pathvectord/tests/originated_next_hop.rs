@@ -1,5 +1,5 @@
 //! What a peer is sent as NEXT_HOP for a route given to `OriginateRoute`, seen
-//! at the receiving end of a real session (#280, ADR-010).
+//! at the receiving end of a real session (#280, ADR-018).
 //!
 //! RFC 4271 section 5.1.3, on the NEXT_HOP of a route an eBGP peer is sent:
 //! the speaker's own address on the session is the default, a "third party"

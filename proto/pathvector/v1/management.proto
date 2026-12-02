@@ -108,7 +108,7 @@ message Route {
   /// A peer that is not listed has no entry: its session is not established,
   /// export policy rejects the route, the next hop does not resolve, an EXACT
   /// route is withheld from it, or nothing has been advertised to it yet. The
-  /// list does not tell these apart, nor queued from sent (ADR-010 item 6
+  /// list does not tell these apart, nor queued from sent (ADR-018 item 6
   /// asks for that; not implemented). Compare it with `next_hop` to find a
   /// peer that has something else, which is the case under the default
   /// `rewrite` of an eBGP peer (see OriginateRouteRequest.next_hop).

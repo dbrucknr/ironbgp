@@ -1,5 +1,5 @@
 // daemon/originated_next_hop_setting_tests.rs — what a peer is sent as the
-// NEXT_HOP of a route this speaker originated (issue #280, ADR-010).
+// NEXT_HOP of a route this speaker originated (issue #280, ADR-018).
 //
 // RFC 4271 §5.1.3, read from the RFC text:
 //
@@ -380,7 +380,7 @@ async fn preserve_does_not_touch_learned_routes() {
 // ── EXACT ────────────────────────────────────────────────────────────────────
 
 /// An EXACT request that an established peer would be sent differently is
-/// refused before anything is committed (ADR-010), naming the peers.
+/// refused before anything is committed (ADR-018), naming the peers.
 #[tokio::test]
 async fn exact_is_refused_when_an_ebgp_peer_would_rewrite() {
     let (state, mut receivers) = all_up(Some(LOCAL_V6));

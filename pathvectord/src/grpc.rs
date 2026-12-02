@@ -1444,7 +1444,7 @@ fn refuse_conflicting_duplicates<A: pathvector_types::IpAddress>(
 /// another one toward an established peer.
 ///
 /// Called before anything is committed, so a refused request changes nothing
-/// (ADR-010): a successful call never means "advertised with a different next
+/// (ADR-018): a successful call never means "advertised with a different next
 /// hop".
 fn refuse_unmet(
     state: &DaemonState,

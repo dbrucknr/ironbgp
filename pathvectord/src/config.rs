@@ -1755,7 +1755,7 @@ mod originated_next_hop_tests {
             .map_err(|e| describe_toml_error(&e, Some(&text)))
     }
 
-    /// ADR-010 point 1: the rewrite stays the default.
+    /// ADR-018 point 1: the rewrite stays the default.
     #[test]
     fn omitted_is_rewrite_for_both_families() {
         let p = peer("").unwrap();

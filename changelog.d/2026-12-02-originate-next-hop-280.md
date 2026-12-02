@@ -1,4 +1,4 @@
-## 2026-12-02 (pathvectord, pathvector-rib, pathvector-client, pathvector: the next hop given to OriginateRoute — issue #280, ADR-010)
+## 2026-12-02 (pathvectord, pathvector-rib, pathvector-client, pathvector: the next hop given to OriginateRoute — issue #280, ADR-018)
 
 `OriginateRoute` took a `next_hop` and the daemon replaced it with its own address toward every
 eBGP peer, as RFC 4271 §5.1.3 says to by default, while the call returned success and nothing said
@@ -44,7 +44,7 @@ The default is unchanged. Now:
   (single or batch) or an `AddPeer` with a `preserve` setting to a daemon that does not list the
   feature (or answers `UNIMPLEMENTED`): it returns the new `ClientError::Unsupported` instead.
   Default requests go to older daemons as before.
-- **What success and `advertised_next_hops` mean** (ADR-010 item 6): a successful origination
+- **What success and `advertised_next_hops` mean** (ADR-018 item 6): a successful origination
   acknowledges local acceptance only, not that any peer received or installed the route, and
   `advertised_next_hops` is a per-prefix observation of the Adj-RIB-Out, not a delivery receipt (an
   entry can be a better learned path, or an earlier advertisement while MRAI holds a newer one

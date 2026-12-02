@@ -862,7 +862,7 @@ is originated.
 given to `OriginateRoute` is what this speaker holds the route with. What a peer
 receives depends on the peer and on one per-peer, per-family setting, so **a
 successful call does not by itself mean a peer was sent `next_hop`**
-([ADR-010](../DECISIONS.md), [#280](https://github.com/dbrucknr/pathvector/issues/280)):
+([ADR-018](../DECISIONS.md), [#280](https://github.com/dbrucknr/pathvector/issues/280)):
 
 | Peer | `originated_next_hop_v4/_v6 = "rewrite"` (default) | `"preserve"` |
 |---|---|---|
@@ -915,7 +915,7 @@ successful call does not by itself mean a peer was sent `next_hop`**
   still queued. A peer that is not listed has no entry: its session is not
   established, export policy rejects the route, the next hop does not resolve,
   an exact route is withheld from it, or nothing has been advertised to it yet.
-  These are not told apart, nor queued from sent (ADR-010 item 6 asks for that
+  These are not told apart, nor queued from sent (ADR-018 item 6 asks for that
   per-peer status; not implemented).
 - **Black holes.** Prefer to signal them with the RFC 7999 BLACKHOLE community
   (`65535:666`; see [BLACKHOLE](#blackhole-routes-rfc-7999)) than with a next hop
