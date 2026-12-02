@@ -9,7 +9,9 @@
 //! Received routes that break these rules are already rejected on ingress, so
 //! what reaches here comes from a non-wire source (policy rewrites, injection).
 
-use pathvector_types::{Aggregator, AsPath, Asn};
+use std::net::IpAddr;
+
+use pathvector_types::{Aggregator, AsPath, Asn, NextHop};
 
 /// Why a route must not be advertised.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +48,40 @@ pub(crate) fn check_as_path(as_path: &AsPath) -> Option<EgressBlock> {
     }
 }
 
+/// The `NEXT_HOP` to advertise to `peer` for a route this speaker originated
+/// and was about to send with `next_hop`. `None` means the route must not be
+/// advertised to that peer.
+///
+/// RFC 4271 §5.1.3: "A route originated by a BGP speaker SHALL NOT be
+/// advertised to a peer using an address of that peer as NEXT_HOP." The same
+/// section gives the replacement: "if the interface address of the router
+/// through which the announced network is reachable for the speaker is the
+/// internal peer's address, then the BGP speaker SHOULD use its own IP address
+/// for the NEXT_HOP attribute". `own` is that address, if this speaker has one
+/// in the route's address family.
+///
+/// `peer` is the address the session is with, the only one known to be the
+/// peer's. A peer's address in the other family, or on another interface, is
+/// not recognised.
+pub(crate) fn originated_next_hop(
+    next_hop: NextHop,
+    own: Option<NextHop>,
+    peer: IpAddr,
+) -> Option<NextHop> {
+    let is_peers = |candidate: NextHop| match candidate {
+        NextHop::V4(address) => peer == IpAddr::V4(address),
+        NextHop::V6(address)
+        | NextHop::V6WithLinkLocal {
+            global: address, ..
+        } => peer == IpAddr::V6(address),
+    };
+    if is_peers(next_hop) {
+        own.filter(|&own| !is_peers(own))
+    } else {
+        Some(next_hop)
+    }
+}
+
 /// The AGGREGATOR to advertise, if any.
 ///
 /// One naming AS 0 is left off (and with it AS4_AGGREGATOR): RFC 7607 §2
@@ -57,11 +93,47 @@ pub(crate) fn advertisable_aggregator(aggregator: Option<Aggregator>) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     use pathvector_types::AsPathSegment;
 
     use super::*;
+
+    /// RFC 4271 §5.1.3: an originated route is never sent to a peer with that
+    /// peer's address as `NEXT_HOP`; the speaker's own address replaces it.
+    #[test]
+    fn the_peers_address_is_replaced_by_our_own_or_nothing() {
+        let peer4 = Ipv4Addr::new(192, 0, 2, 1);
+        let own4 = NextHop::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let peer6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let own6 = NextHop::V6("2001:db8::2".parse().unwrap());
+        let paired = NextHop::V6WithLinkLocal {
+            global: peer6,
+            link_local: "fe80::1".parse().unwrap(),
+        };
+
+        for (next_hop, own, peer) in [
+            (NextHop::V4(peer4), own4, IpAddr::V4(peer4)),
+            (NextHop::V6(peer6), own6, IpAddr::V6(peer6)),
+            (paired, own6, IpAddr::V6(peer6)),
+        ] {
+            assert_eq!(originated_next_hop(next_hop, Some(own), peer), Some(own));
+            assert_eq!(originated_next_hop(next_hop, None, peer), None);
+            // Our own address cannot stand in if it is the peer's too.
+            assert_eq!(originated_next_hop(next_hop, Some(next_hop), peer), None);
+        }
+    }
+
+    #[test]
+    fn any_other_next_hop_is_kept() {
+        let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        for next_hop in [
+            NextHop::V4(Ipv4Addr::new(192, 0, 2, 3)),
+            NextHop::V6("2001:db8::1".parse().unwrap()),
+        ] {
+            assert_eq!(originated_next_hop(next_hop, None, peer), Some(next_hop));
+        }
+    }
 
     #[test]
     fn as_zero_in_any_segment_type_blocks() {

@@ -37,16 +37,17 @@ fn held_site(replay_timeout: u16, peers: impl Into<String>) -> Site {
     site
 }
 
+const EXPORTING: &str = "export_default = \"accept\"\nconnect_retry_time = 1\n";
+
 fn exporting(peer: &FakePeer) -> String {
-    peer.table("export_default = \"accept\"\nconnect_retry_time = 1\n")
+    peer.table(EXPORTING)
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// A held site whose peer is sent originated routes.
+fn held_route_site(replay_timeout: u16, peer: &RoutePeer) -> Site {
+    let mut site = held_site(replay_timeout, peer.table(EXPORTING));
+    RoutePeer::listen_for(&mut site);
+    site
 }
 
 async fn originate(daemon: &mut Daemon, prefixes: &[&str]) {
@@ -68,7 +69,7 @@ fn set(prefixes: &[&str]) -> Announced {
 
 async fn assert_not_dialled(peer: &FakePeer) {
     assert!(
-        tokio::time::timeout(QUIET, peer.0.accept()).await.is_err(),
+        !peer.is_dialled_within(QUIET).await,
         "the daemon dialled a held peer"
     );
 }
@@ -119,10 +120,10 @@ async fn a_held_peer_that_dials_in_is_refused() {
              connect_retry_time = 600\n"
         ),
     );
-    site.bgp_port = free_port();
+    site.choose_bgp_port = true;
     let mut daemon = site.start().await;
 
-    let mut stream = dial_daemon(site.bgp_port).await;
+    let mut stream = dial_daemon(daemon.bgp_port).await;
     let mut received = Vec::new();
     let closed_without_a_byte =
         tokio::time::timeout(TIMEOUT, stream.read_to_end(&mut received)).await;
@@ -133,21 +134,21 @@ async fn a_held_peer_that_dials_in_is_refused() {
     assert_eq!(complete(&mut daemon).await, ReplayOutcome::Released);
     // The first dial has failed by now, or will have in a moment.
     tokio::time::sleep(QUIET).await;
-    let session = Session::establish(dial_daemon(site.bgp_port).await).await;
+    let session = Session::establish(dial_daemon(daemon.bgp_port).await).await;
     assert_eq!(session.forwarding_state_bits(), [false, false]);
 }
 
 #[tokio::test]
 async fn completing_the_replay_sends_it_in_the_first_update() {
-    let peer = FakePeer::bind().await;
-    let site = held_site(LONG, exporting(&peer));
+    let peer = RoutePeer::bind().await;
+    let site = held_route_site(LONG, &peer);
     let mut daemon = site.start().await;
     originate(&mut daemon, &ROUTES).await;
-    assert_not_dialled(&peer).await;
+    peer.assert_not_dialled().await;
 
     assert_eq!(complete(&mut daemon).await, ReplayOutcome::Released);
 
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     // Holding claims nothing: F is clear, as for any first session, and R is
     // as configured (RFC 4724 §4.1, §4.2).
     assert_eq!(session.forwarding_state_bits(), [false, false]);
@@ -161,14 +162,14 @@ async fn completing_the_replay_sends_it_in_the_first_update() {
 /// sessions held; the timeout then sends exactly that part.
 #[tokio::test]
 async fn a_partial_replay_waits_for_the_timeout() {
-    let peer = FakePeer::bind().await;
-    let metrics_port = free_port();
-    let mut site = held_site(5, exporting(&peer));
-    site.daemon_lines = format!("{}metrics_port = {metrics_port}\n", site.daemon_lines);
+    let peer = RoutePeer::bind().await;
+    let mut site = held_route_site(5, &peer);
+    site.choose_metrics_port = true;
     let started = Instant::now();
     let mut daemon = site.start().await;
+    let metrics_port = daemon.metrics_port;
     originate(&mut daemon, &ROUTES[..1]).await;
-    assert_not_dialled(&peer).await;
+    peer.assert_not_dialled().await;
     let held = scrape(metrics_port).await;
     assert!(held.contains("pathvectord_sessions_held 1"), "{held}");
     assert!(
@@ -176,11 +177,12 @@ async fn a_partial_replay_waits_for_the_timeout() {
         "{held}"
     );
 
-    let mut session = peer.accept().await;
+    let dialled = peer.dialled().await;
     assert!(
         started.elapsed() >= Duration::from_secs(5),
         "dialled before the timeout"
     );
+    let mut session = peer.take_over(dialled, &daemon).await;
     assert_eq!(session.forwarding_state_bits(), [false, false]);
     assert_eq!(session.initial_update().await, set(&ROUTES[..1]));
 
@@ -219,8 +221,8 @@ async fn scrape(port: u16) -> String {
 
 #[tokio::test]
 async fn a_replay_completed_for_an_earlier_process_releases_nothing() {
-    let peer = FakePeer::bind().await;
-    let site = held_site(LONG, exporting(&peer));
+    let peer = RoutePeer::bind().await;
+    let site = held_route_site(LONG, &peer);
     let mut daemon = site.start().await;
     let (earlier, _) = daemon.originated().await;
     daemon.kill();
@@ -236,11 +238,11 @@ async fn a_replay_completed_for_an_earlier_process_releases_nothing() {
         };
         assert_eq!(format!("{:?}", status.code()), code, "{status:?}");
     }
-    assert_not_dialled(&peer).await;
+    peer.assert_not_dialled().await;
 
     assert_eq!(complete(&mut daemon).await, ReplayOutcome::Released);
     assert_eq!(
-        peer.accept().await.initial_update().await,
+        peer.accept(&daemon).await.initial_update().await,
         set(&ROUTES[..1])
     );
 }
@@ -265,21 +267,22 @@ async fn a_peer_removed_while_held_stays_down() {
 
 #[tokio::test]
 async fn a_peer_added_while_holding_is_held_too() {
-    let peer = FakePeer::bind().await;
-    let site = held_site(LONG, "");
+    let peer = RoutePeer::bind().await;
+    let mut site = held_site(LONG, "");
+    RoutePeer::listen_for(&mut site);
     let mut daemon = site.start().await;
-    let mut added = dynamic_peer("127.0.0.1", u32::from(PEER_AS));
-    added.port = Some(peer.0.local_addr().unwrap().port());
+    let mut added = dynamic_peer("127.0.0.2", u32::from(PEER_AS));
+    added.port = Some(peer.port());
     added.export_default = Some(true);
     daemon.client.add_peer(added).await.unwrap();
-    daemon.wait_for_peer(LOOPBACK, true).await;
+    daemon.wait_for_peer(ROUTE_PEER, true).await;
     originate(&mut daemon, &ROUTES[..1]).await;
-    assert_not_dialled(&peer).await;
+    peer.assert_not_dialled().await;
 
     assert_eq!(complete(&mut daemon).await, ReplayOutcome::Released);
 
     assert_eq!(
-        peer.accept().await.initial_update().await,
+        peer.accept(&daemon).await.initial_update().await,
         set(&ROUTES[..1])
     );
 }
@@ -303,8 +306,8 @@ async fn with_no_replay_timeout_the_peer_is_dialled_at_once() {
 /// for a peer that sends no End-of-RIB.
 #[tokio::test]
 async fn selection_deferral_is_not_used_up_by_the_hold() {
-    let peer = FakePeer::bind().await;
-    let mut site = held_site(LONG, exporting(&peer));
+    let peer = RoutePeer::bind().await;
+    let mut site = held_route_site(LONG, &peer);
     site.daemon_lines.push_str("selection_deferral_time = 4\n");
     let mut daemon = site.start().await;
     originate(&mut daemon, &ROUTES[..1]).await;
@@ -312,7 +315,7 @@ async fn selection_deferral_is_not_used_up_by_the_hold() {
 
     let released = Instant::now();
     assert_eq!(complete(&mut daemon).await, ReplayOutcome::Released);
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
 
     let mut first = session.recv().await;
     while matches!(first, BgpMessage::Keepalive) {

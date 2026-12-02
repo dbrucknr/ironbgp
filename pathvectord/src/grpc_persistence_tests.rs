@@ -203,9 +203,16 @@ async fn the_inventory_returns_originated_routes_faithfully_in_pages() {
     let service = OriginationServiceImpl {
         state: Arc::clone(&state),
     };
+    // An IPv6 route is listed with the next hop it was given, or with none when
+    // it asked for this speaker.
+    let next_hops = |prefix: &str| match prefix {
+        "2001:db8:1::/48" => ("2001:db8::9", "2001:db8::9"),
+        "2001:db8:2::/48" => ("::", ""),
+        _ => ("192.0.2.1", "192.0.2.1"),
+    };
     let request = |prefix: &str| OriginateRouteRequest {
         prefix: prefix.into(),
-        next_hop: "192.0.2.1".into(),
+        next_hop: next_hops(prefix).0.into(),
         origin: proto::Origin::Egp as i32,
         communities: vec![0x0001_0002, 0x0001_0001],
         large_communities: vec![proto::LargeCommunity {
@@ -272,12 +279,12 @@ async fn the_inventory_returns_originated_routes_faithfully_in_pages() {
     for route in &listed {
         let sent = request(&route.prefix);
         assert_eq!(route.peer_address, "local", "{}", route.prefix);
-        let next_hop = if route.prefix.contains(':') {
-            ""
-        } else {
-            "192.0.2.1"
-        };
-        assert_eq!(route.next_hop, next_hop, "{}", route.prefix);
+        assert_eq!(
+            route.next_hop,
+            next_hops(&route.prefix).1,
+            "{}",
+            route.prefix
+        );
         assert_eq!(route.origin, sent.origin);
         assert_eq!(route.communities, sent.communities);
         assert_eq!(route.large_communities, sent.large_communities);
@@ -498,10 +505,15 @@ async fn pages_end_at_the_byte_budget_and_still_make_progress() {
         ("2001:db8:3::/48", 1),
     ];
     for (prefix, count) in routes {
+        let next_hop = if prefix.contains(':') {
+            "::"
+        } else {
+            "192.0.2.1"
+        };
         service
             .originate_route(Request::new(OriginateRouteRequest {
                 prefix: prefix.into(),
-                next_hop: "192.0.2.1".into(),
+                next_hop: next_hop.into(),
                 communities: communities(count),
                 ..Default::default()
             }))

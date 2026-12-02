@@ -263,8 +263,22 @@ and no session is started. Detection is not self-recovery.
 
 ### PR-6: Produce sustained-churn and soak evidence
 
-**Status:** Open; backpressure testing is already mentioned in
-[`TODO.md`](TODO.md), but a release gate and duration are not defined.
+**Status:** Open. A first-stage harness exists
+([`pathvector-loadtest`, `soak`](pathvector-loadtest/README.md#churn-and-soak-harness-soak),
+issue #236): a seeded multi-peer workload judged by what the peers receive.
+Its passing runs are not readiness evidence.
+
+| State | Status |
+|---|---|
+| Harness implemented | yes |
+| Smoke and bounded runs | smoke and 5- and 15-minute long runs pass against `main` at `d07b3d1c` with formerly expected failures required. Earlier passes stay invalid for the re-advertisement check and did not check some message lengths or the RSS peak after the cycles. Remaining known failures are reported as expected failures and preserved as fixtures |
+| Combined candidate verified, expected failures required | partly: recovery after protocol errors (#164), the reset of a stalled peer, a persisted import restriction (#237) and next-hop resolution apart from `fib_table` (#300, by fixture) are required. #281 is open; TLS and RIB/FIB are not exercised |
+| **Release gate:** uninterrupted soak of at least 24 hours, and a longer one, run by hand on a dedicated machine, results retained | **outstanding** |
+
+No CI workflow runs the harness yet (one with a pull-request smoke run and
+manual runs, no schedule, is proposed in `pathvector-loadtest/ci/`).
+RIB/FIB divergence (#240) and task and readiness assertions (#235) are not yet
+covered.
 
 Short correctness and replay benchmarks do not expose leaks, timer starvation,
 counter drift, reconnect storms, allocator fragmentation, or rare races that

@@ -51,7 +51,7 @@ fn readyz(port: u16) -> Option<u16> {
     response.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// A daemon this test starts without opening a management connection.
+/// A daemon that is expected to exit, so that no port is chosen again for it.
 struct Unattended(Child);
 
 impl Unattended {
@@ -65,18 +65,19 @@ impl Unattended {
                 .unwrap(),
         )
     }
+}
 
-    async fn ready(&mut self, health: u16) {
-        let deadline = Instant::now() + TIMEOUT;
-        while readyz(health) != Some(200) {
-            let exited = self.0.try_wait().unwrap();
-            assert!(
-                exited.is_none() && Instant::now() < deadline,
-                "never ready (exit {exited:?}, last {:?})",
-                readyz(health)
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+/// Waits until the daemon's `/readyz` says 200.
+async fn ready(daemon: &mut Daemon) {
+    let deadline = Instant::now() + TIMEOUT;
+    while readyz(daemon.health_port) != Some(200) {
+        let exited = daemon.child.try_wait().unwrap();
+        assert!(
+            exited.is_none() && Instant::now() < deadline,
+            "never ready (exit {exited:?}, last {:?})",
+            readyz(daemon.health_port)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -88,12 +89,7 @@ impl Drop for Unattended {
 }
 
 async fn assert_no_dial(peer: &FakePeer, why: &str) {
-    assert!(
-        tokio::time::timeout(NO_REDIAL, peer.0.accept())
-            .await
-            .is_err(),
-        "{why}"
-    );
+    assert!(!peer.is_dialled_within(NO_REDIAL).await, "{why}");
 }
 
 // ── Stored state under the failure classes (#235, #237) ─────────────────────
@@ -139,9 +135,8 @@ async fn bad_stored_state_exits_1_without_ever_being_ready() {
 /// has connected, let alone replayed.
 #[tokio::test]
 async fn readiness_does_not_wait_for_a_controller() {
-    let health = free_port();
     let mut site = Site::new(static_peer("192.0.2.10", 65010));
-    site.daemon_lines = format!("health_port = {health}");
+    site.choose_health_port = true;
 
     let mut daemon = site.start().await;
     daemon
@@ -158,8 +153,8 @@ async fn readiness_does_not_wait_for_a_controller() {
 
     let pki = TestCa::new("cross-feature CA");
     install_tls(&site, &pki);
-    site.daemon_lines = format!("health_port = {health}\n{MANAGEMENT_TLS}");
-    Unattended::start(&site).ready(health).await;
+    site.daemon_lines = MANAGEMENT_TLS.to_owned();
+    ready(&mut site.start_unattended().await).await;
 }
 
 // ── Access control over stored state (#232, #237) ───────────────────────────
@@ -181,18 +176,9 @@ fn install_tls(site: &Site, ca: &TestCa) {
 
 /// Starts the daemon with mutual TLS and returns it with an operator and a
 /// viewer connection.
-async fn start_secured(
-    site: &Site,
-    ca: &TestCa,
-) -> (Unattended, PathvectorClient, PathvectorClient) {
-    let grpc = free_port();
-    site.write_config(grpc);
-    let child = site
-        .command()
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+async fn start_secured(site: &Site, ca: &TestCa) -> (Daemon, PathvectorClient, PathvectorClient) {
+    let daemon = site.start_unattended().await;
+    let grpc = daemon.grpc_port;
     let connect = |identity: &Issued| {
         let tls = ClientTls::from_pem(
             ca.certificate(),
@@ -208,7 +194,7 @@ async fn start_secured(
         assert!(Instant::now() < deadline, "management never answered");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    (Unattended(child), operator, viewer)
+    (daemon, operator, viewer)
 }
 
 fn denied(result: &Result<(), ClientError>) -> bool {
@@ -256,11 +242,11 @@ async fn a_read_only_client_cannot_lift_a_stored_restriction_after_a_restart() {
 #[tokio::test]
 async fn a_daemon_holding_its_sessions_is_ready() {
     let peer = FakePeer::bind().await;
-    let health = free_port();
     let mut site = Site::new(peer.table("connect_retry_time = 1"));
-    site.daemon_lines = format!("health_port = {health}\nreplay_timeout = 600");
-    let mut daemon = Unattended::start(&site);
-    daemon.ready(health).await;
+    site.choose_health_port = true;
+    site.daemon_lines = "replay_timeout = 600".to_owned();
+    let mut daemon = site.start_unattended().await;
+    ready(&mut daemon).await;
     assert_no_dial(&peer, "a held peer was dialled").await;
 }
 

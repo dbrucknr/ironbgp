@@ -106,6 +106,35 @@ cargo test -p pathvector-policy
 cargo test                        # all crates in the workspace
 ```
 
+### Ports in tests that start the daemon
+
+Never pick a free port by binding port 0 and dropping the listener, then hand
+the number to the daemon: another test or process can take it in between (about
+1 run in 50 of the `replay_gate` and `restart` suites did on macOS). The
+daemon binds its management port at startup and exits when it cannot, and
+treats a BGP or metrics port it cannot bind as a degradation, so the failure
+looks like anything but a collision. In order of preference:
+
+1. Hand over a socket that is already bound, or have the code under test bind
+   port 0 itself and ask it where it listens (`bind_bgp_listener(.., 0)`, then
+   `local_addr()`).
+2. For the real binary, `Site::start` in `pathvectord/tests/common/mod.rs`
+   chooses the management port itself, and with `choose_bgp_port`,
+   `choose_metrics_port` or `choose_health_port` those too (`start_unattended`
+   for a daemon the test does not call). When the daemon's log says it could not
+   bind one, it starts the daemon again on others. Read the ports back from
+   the `Daemon` (`grpc_port`, `bgp_port`, `metrics_port`, `health_port`), not the `Site`.
+3. For the daemon in a test process (`supervision_tests.rs`), `start_free` and
+   `start_free_with` do the same from the health report.
+
+Tests that need a port to be taken (`taken_port()`) hold the listener for the
+length of the test. A port that is only to refuse connections is a free one:
+macOS drops, rather than refuses, a connection to a port that is bound and not
+listening (seen 2026-12-02), so holding the socket does not make it refuse.
+`pathvectord/tests/port_retry.rs` and
+`a_port_taken_before_the_daemon_binds_it_is_replaced` prove the retries by
+offering ports that are held.
+
 ---
 
 ## Doc tests
@@ -367,6 +396,28 @@ updating a row.
 
 `pathvectord`'s kernel tests and this lab are the end-to-end evidence for the writer and
 are run by hand.
+
+### Tests with the real daemon: a second loopback address
+
+The tests in `pathvectord/tests/` that exchange originated routes put the peer at
+`127.0.0.2`, because a peer is never sent its own address as next hop (RFC 4271
+§5.1.3) and a peer at `127.0.0.1` would share the daemon's. Linux has the
+address already. On macOS add it first, and again after each restart of the
+machine; without it those tests fail with this command in the message:
+
+```bash
+sudo ifconfig lo0 alias 127.0.0.2 up
+```
+
+The peer there dials the daemon (`RoutePeer` in `tests/common/mod.rs`): macOS
+gives a dialled loopback address to both ends of the connection, so only a
+connection the peer dials has two addresses.
+
+The GoBGP tests are ignored by default and need `gobgpd` and `gobgp`:
+
+```bash
+cargo test -p pathvectord --test gr_restart_gobgp -- --ignored
+```
 
 ---
 

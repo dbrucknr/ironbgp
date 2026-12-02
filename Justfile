@@ -18,8 +18,9 @@ default:
 
 # ── Local interop (GoBGP + pathvectord, no Docker) ────────────────────────────
 
-# Start GoBGP for local interop testing (non-privileged ports, no sudo).
-# Reads gobgp.toml from the workspace root.
+# Start GoBGP for local interop testing (non-privileged ports).
+# Reads gobgp.toml from the workspace root. GoBGP uses 127.0.0.2, which macOS
+# needs added first: sudo ifconfig lo0 alias 127.0.0.2 up
 gobgp-up:
     gobgpd -f gobgp.toml
 
@@ -469,6 +470,15 @@ headtohead mrt_file='' *args: headtohead-images
     fi
     cargo build --release -p pathvectord -p pathvector-loadtest
     ./target/release/headtohead --mrt "{{mrt_file}}" {{args}}
+
+# A seeded, synthetic multi-peer workload against a real pathvectord, judged by
+# what the peers receive. Needs 127.0.0.2-9 (Linux has them; on macOS see
+# pathvector-loadtest/README.md). Smoke by default; arguments pass through:
+#   just soak --mode long --duration-secs 86400 --strict-xfail
+# PR-6 churn and soak harness (smoke by default)
+soak *args:
+    cargo build --release -p pathvectord -p pathvector-loadtest
+    ./target/release/soak {{args}}
 
 # ── Fuzz ──────────────────────────────────────────────────────────────────────
 
