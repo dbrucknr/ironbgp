@@ -223,6 +223,9 @@ pub(crate) struct DaemonState {
     pub(super) oracle_v4: Arc<dyn NextHopOracle + Send + Sync>,
     /// Next-hop oracle for IPv6 best-path recompute.
     pub(super) oracle_v6: Arc<dyn NextHopOracle + Send + Sync>,
+    /// What a peer added at run time is validated against: the same rules the
+    /// configuration file's peers pass at startup.
+    pub(crate) peer_context: crate::validation::PeerContext,
 }
 
 impl DaemonState {
@@ -465,6 +468,13 @@ impl DaemonState {
             blackholes: BlackholeBooks::default(),
             oracle_v4: Arc::new(AlwaysReachable),
             oracle_v6: Arc::new(AlwaysReachable),
+            // The daemon sets the rest from its configuration; see
+            // `bootstrap`.
+            peer_context: crate::validation::PeerContext {
+                local_as,
+                confederation_id,
+                md5_enforcement: crate::config::TcpMd5EnforcementConfig::default(),
+            },
         }
     }
 

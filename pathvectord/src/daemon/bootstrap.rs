@@ -39,6 +39,7 @@ use super::{
     rpki_feed::install_rpki,
     startup_gate::StartupGate,
 };
+use crate::metrics_endpoint::MetricsEndpoint;
 use crate::persistence::{DynamicPeerStore, PeerPersistence};
 use crate::{
     config, fib as crate_fib, grpc,
@@ -96,7 +97,7 @@ where
 {
     let daemon_start = std::time::Instant::now();
     let bgp_port = cfg.daemon.bgp_port;
-    let metrics_port = cfg.daemon.metrics_port;
+    let metrics = cfg.daemon.metrics_endpoint();
     let local_as = cfg.daemon.local_as;
     let local_bgp_id = cfg.daemon.bgp_id;
     let hold_time = cfg.daemon.hold_time;
@@ -112,7 +113,7 @@ where
         }
     }
     // Before any session exists, so none of its events go unrecorded.
-    start_metrics(metrics_port, &cfg.peers, &health, &mut supervisor);
+    start_metrics(metrics, &cfg.peers, &health, &mut supervisor);
 
     // Also before any session exists: a required FIB that cannot be had stops
     // startup with nothing dialled.
@@ -518,7 +519,7 @@ async fn open_kernel_fib(
 /// Starts the Prometheus endpoint when a port is configured, and publishes
 /// the series that must exist before any event has happened.
 fn start_metrics(
-    metrics_port: Option<u16>,
+    metrics: Option<MetricsEndpoint>,
     peers: &[config::PeerConfig],
     health: &Health,
     supervisor: &mut Supervisor,
@@ -527,8 +528,8 @@ fn start_metrics(
     // (e.g. port already in use) degrades observability only — BGP session
     // management and route propagation do not depend on it — so the daemon
     // continues, degraded.
-    if let Some(port) = metrics_port {
-        match crate::metrics::install(port) {
+    if let Some(endpoint) = metrics {
+        match crate::metrics::install(endpoint) {
             Ok(exporter) => {
                 supervisor.watch(
                     Task::MetricsExporter,
@@ -562,7 +563,10 @@ fn start_metrics(
                 task_failed(
                     health,
                     Task::MetricsExporter,
-                    &format!("metrics endpoint on port {port} unavailable: {e}"),
+                    &format!(
+                        "metrics endpoint on port {} unavailable: {e}",
+                        endpoint.port()
+                    ),
                 );
             }
         }
@@ -858,6 +862,7 @@ where
         config_capabilities,
     );
     state.startup_gate = startup_gate;
+    state.peer_context = crate::validation::PeerContext::of(&cfg.daemon);
     if let Some(path) = &cfg.sidecar_path {
         state.sidecar = Some(DynamicPeerStore::new(path.clone()));
         state.peer_persistence =

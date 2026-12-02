@@ -10,7 +10,7 @@
 
 FROM alpine:3.19
 
-ARG GOBGP_VERSION=4.6.0
+ARG GOBGP_VERSION=4.12.0
 ARG TARGETARCH
 
 RUN apk add --no-cache wget \

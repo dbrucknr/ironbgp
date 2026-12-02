@@ -1407,3 +1407,28 @@ loopback TCP (`pathvector-session/tests/error_recovery.rs`).
 | Header errors and undecodable OPENs | Confirmed correct (retried, via `TcpFailed`) | Regression tests added |
 | A version-3 OPEN gets no NOTIFICATION (§6.2 MUST) | Confirmed gap (reproduced) | Open, see `TODO.md` |
 | A staged collision candidate is installed on a session that has gone to Idle | Confirmed gap (read from code) | Open, see `TODO.md`; it does not block the redial |
+
+---
+
+## RFC 4456 §8 — a route-reflection loop and the route it replaces (2026-12-02, issue #308)
+
+**Method:** fetched and read RFC 4456 §8, RFC 4271 §1.1, §3.1 and §9, and RFC
+7606 §2, §3(g), §5.2, §7.9 and §7.10 from rfc-editor.org.
+
+* RFC 4456 §8: "A router that recognizes the ORIGINATOR_ID attribute SHOULD
+  ignore a route received with its BGP Identifier as the ORIGINATOR_ID." And:
+  "If the local CLUSTER_ID is found in the CLUSTER_LIST, the advertisement
+  received SHOULD be ignored."
+* RFC 4271 §3.1: a route is withdrawn from service by "(b) a replacement route
+  with the same NLRI". §9: withdrawn routes "SHALL be removed from the
+  Adj-RIB-In", independent of the UPDATE's attributes.
+* RFC 7606 does not revise the §8 loop rule. §7.9 / §7.10 discard the two
+  attributes from an external neighbor and treat a wrong length from an
+  internal one as malformed; §3(g) keeps only the first of a repeated attribute.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| A looped UPDATE returned early: the route it replaced stayed in Adj-RIB-In and Loc-RIB and stayed advertised, and its withdrawals were ignored | Confirmed gap (failing-first daemon tests) | Fixed: announcements of a looped UPDATE are treated as withdrawn (`ingress::treat_as_withdraw`), withdrawals are applied |
+| "Ignored" read as treat-as-withdraw (removed from Adj-RIB-In) rather than as an ineligible replacement kept there, which issue #138 chose for an AS_PATH loop | Interpretation | Nothing of a looped route is stored, so it never counts toward max-prefix and never needs a re-evaluation gate. Both readings take the older route out of service. Recorded as `DECISIONS.md` ADR-014 |
+| An UPDATE that announces nothing has no route to ignore | Interpretation | Processed as sent, so RFC 7606 §5.2 still resets the session for a missing ORIGIN |
+| The check runs only on a reflector (`rr_clients` non-empty). §8's ORIGINATOR_ID sentence applies to any "router that recognizes the ORIGINATOR_ID attribute", so a client could check it too | Found while reading | Not changed here |

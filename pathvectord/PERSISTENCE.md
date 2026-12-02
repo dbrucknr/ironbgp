@@ -110,6 +110,10 @@ authorized RFC 7999 blackhole is honored instead of import policy, as before.
 - **The config file wins** over a saved *peer* with the same address. Such an entry stays in the
   sidecar, is logged at startup, and takes effect again if the peer is later deleted from the
   config file.
+- **The saved peers are validated with the file's**, by the same rules, before anything is
+  started (`pathvectord check` shows the verdict without starting). A saved peer that
+  breaks a rule stops the start, and the error says it came from the sidecar.
+  A peer named in both is not an error: see the first point.
 - **A sidecar that cannot be used stops the start.** Running without it would silently drop peers
   and restrictions. The cost is availability: a damaged file needs an operator.
 
