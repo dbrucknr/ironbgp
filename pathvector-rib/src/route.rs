@@ -204,10 +204,10 @@ impl EffectiveRouterId {
 /// ```
 /// Path attributes that are absent on the vast majority of routes.
 ///
-/// Stored behind `Option<Box<_>>` on [`Route`] so that routes without any of
+/// Stored behind `Option<Arc<_>>` on [`Route`] so that routes without any of
 /// these attributes pay only 8 bytes (a null pointer) instead of 96+ bytes of
-/// inline empty `Vec`s. The box is allocated lazily — only when at least one
-/// field is non-default.
+/// inline empty `Vec`s, and routes with the same ones can share them. They
+/// are allocated lazily — only when at least one field is non-default.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RareAttrs {
     /// Standard BGP communities (RFC 1997).
@@ -243,6 +243,17 @@ pub struct RareAttrs {
     /// ever stored here — unrecognized non-transitive attributes are
     /// quietly dropped at ingest, per the same RFC clause.
     pub unknown: Vec<UnknownAttribute>,
+}
+
+impl RareAttrs {
+    /// Wraps these attributes for sharing among routes, or `None` when every
+    /// field is at its default — the same `None` a [`RouteBuilder`] given
+    /// none of them produces, so a route's `rare` is `None` exactly when it
+    /// carries no rare attribute however it was built.
+    #[must_use]
+    pub fn into_shared(self) -> Option<Arc<Self>> {
+        (self != Self::default()).then(|| Arc::new(self))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -297,7 +308,11 @@ pub struct Route<A: IpAddress> {
     ///
     /// `None` when all rare attributes are at their default values, saving
     /// ~96 bytes per route (four empty `Vec`s + padding) on the common path.
-    pub rare: Option<Box<RareAttrs>>,
+    ///
+    /// Shared like `as_path`: every route built from one UPDATE, and the
+    /// Adj-RIB-In and Loc-RIB copies of a route, point at one allocation.
+    /// [`rare_mut`](Self::rare_mut) copies it first if it is shared.
+    pub rare: Option<Arc<RareAttrs>>,
     /// Whether this route is current or retained across a peer restart.
     ///
     /// [`Staleness::GrStale`] is set by
@@ -316,11 +331,11 @@ impl<A: IpAddress> Route<A> {
         self.rare.as_deref().unwrap_or(&RARE_DEFAULT)
     }
 
-    /// Returns a mutable reference to rare attributes, allocating the box if
-    /// not yet present.
+    /// Returns a mutable reference to rare attributes, allocating them if
+    /// not yet present and copying them first if another route shares them.
     #[inline]
     pub fn rare_mut(&mut self) -> &mut RareAttrs {
-        self.rare.get_or_insert_with(Box::default)
+        Arc::make_mut(self.rare.get_or_insert_with(Arc::default))
     }
 
     /// The `ORIGINATOR_ID` this route carries (RFC 4456 §8), if any.
@@ -429,8 +444,11 @@ impl<A: IpAddress> BgpRoute for Route<A> {
     }
     fn set_communities(&mut self, c: Vec<Community>) {
         if c.is_empty() {
-            if let Some(r) = &mut self.rare {
-                r.communities.clear();
+            // Copy shared attributes only if there is something to clear.
+            if let Some(r) = &mut self.rare
+                && !r.communities.is_empty()
+            {
+                Arc::make_mut(r).communities.clear();
             }
         } else {
             self.rare_mut().communities = c;
@@ -438,8 +456,11 @@ impl<A: IpAddress> BgpRoute for Route<A> {
     }
     fn set_large_communities(&mut self, c: Vec<LargeCommunity>) {
         if c.is_empty() {
-            if let Some(r) = &mut self.rare {
-                r.large_communities.clear();
+            // Copy shared attributes only if there is something to clear.
+            if let Some(r) = &mut self.rare
+                && !r.large_communities.is_empty()
+            {
+                Arc::make_mut(r).large_communities.clear();
             }
         } else {
             self.rare_mut().large_communities = c;
@@ -447,8 +468,11 @@ impl<A: IpAddress> BgpRoute for Route<A> {
     }
     fn set_extended_communities(&mut self, c: Vec<ExtendedCommunity>) {
         if c.is_empty() {
-            if let Some(r) = &mut self.rare {
-                r.extended_communities.clear();
+            // Copy shared attributes only if there is something to clear.
+            if let Some(r) = &mut self.rare
+                && !r.extended_communities.is_empty()
+            {
+                Arc::make_mut(r).extended_communities.clear();
             }
         } else {
             self.rare_mut().extended_communities = c;
@@ -514,7 +538,7 @@ pub struct RouteBuilder<A: IpAddress> {
     peer_type: PeerType,
     received_at: u32,
     peer_bgp_id: Option<Ipv4Addr>,
-    rare: Option<Box<RareAttrs>>,
+    rare: Option<Arc<RareAttrs>>,
 }
 
 impl<A: IpAddress> RouteBuilder<A> {
@@ -588,51 +612,42 @@ impl<A: IpAddress> RouteBuilder<A> {
     /// Appends a standard community.
     #[must_use]
     pub fn community(mut self, c: Community) -> Self {
-        self.rare
-            .get_or_insert_with(Box::default)
-            .communities
-            .push(c);
+        self.rare_mut().communities.push(c);
         self
     }
 
     /// Appends a large community.
     #[must_use]
     pub fn large_community(mut self, lc: LargeCommunity) -> Self {
-        self.rare
-            .get_or_insert_with(Box::default)
-            .large_communities
-            .push(lc);
+        self.rare_mut().large_communities.push(lc);
         self
     }
 
     /// Appends an extended community.
     #[must_use]
     pub fn extended_community(mut self, ec: ExtendedCommunity) -> Self {
-        self.rare
-            .get_or_insert_with(Box::default)
-            .extended_communities
-            .push(ec);
+        self.rare_mut().extended_communities.push(ec);
         self
     }
 
     /// Sets the `ATOMIC_AGGREGATE` flag.
     #[must_use]
     pub fn atomic_aggregate(mut self) -> Self {
-        self.rare.get_or_insert_with(Box::default).atomic_aggregate = true;
+        self.rare_mut().atomic_aggregate = true;
         self
     }
 
     /// Sets the `AGGREGATOR` attribute.
     #[must_use]
     pub fn aggregator(mut self, agg: Aggregator) -> Self {
-        self.rare.get_or_insert_with(Box::default).aggregator = Some(agg);
+        self.rare_mut().aggregator = Some(agg);
         self
     }
 
     /// Sets the `ONLY_TO_CUSTOMER` attribute (RFC 9234 §3).
     #[must_use]
     pub fn otc(mut self, asn: Asn) -> Self {
-        self.rare.get_or_insert_with(Box::default).otc = Some(asn);
+        self.rare_mut().otc = Some(asn);
         self
     }
 
@@ -642,7 +657,7 @@ impl<A: IpAddress> RouteBuilder<A> {
     /// (RFC 4456 §9) — see [`Route::effective_router_id`].
     #[must_use]
     pub fn originator_id(mut self, id: Ipv4Addr) -> Self {
-        self.rare.get_or_insert_with(Box::default).originator_id = Some(id);
+        self.rare_mut().originator_id = Some(id);
         self
     }
 
@@ -653,10 +668,10 @@ impl<A: IpAddress> RouteBuilder<A> {
     pub fn cluster_list(mut self, list: Vec<u32>) -> Self {
         if list.is_empty() {
             if let Some(rare) = &mut self.rare {
-                rare.cluster_list.clear();
+                Arc::make_mut(rare).cluster_list.clear();
             }
         } else {
-            self.rare.get_or_insert_with(Box::default).cluster_list = list;
+            self.rare_mut().cluster_list = list;
         }
         self
     }
@@ -664,10 +679,7 @@ impl<A: IpAddress> RouteBuilder<A> {
     /// Appends an unrecognized transitive optional attribute (RFC 4271 §5).
     #[must_use]
     pub fn unknown_attribute(mut self, attr: UnknownAttribute) -> Self {
-        self.rare
-            .get_or_insert_with(Box::default)
-            .unknown
-            .push(attr);
+        self.rare_mut().unknown.push(attr);
         self
     }
 
@@ -675,6 +687,20 @@ impl<A: IpAddress> RouteBuilder<A> {
     ///
     /// Defaults to [`PeerType::External`] if not called. Set to
     /// [`PeerType::Internal`] for routes received from an iBGP peer.
+    /// Sets every rare attribute at once to `rare`, shared rather than
+    /// copied: how the routes of one UPDATE come to share one allocation
+    /// (see [`RareAttrs::into_shared`]). Replaces any set before.
+    #[must_use]
+    pub fn shared_rare(mut self, rare: Option<Arc<RareAttrs>>) -> Self {
+        self.rare = rare;
+        self
+    }
+
+    /// The rare attributes being built, allocated (or unshared) on demand.
+    fn rare_mut(&mut self) -> &mut RareAttrs {
+        Arc::make_mut(self.rare.get_or_insert_with(Arc::default))
+    }
+
     #[must_use]
     pub fn peer_type(mut self, pt: PeerType) -> Self {
         self.peer_type = pt;
@@ -1011,5 +1037,108 @@ mod tests {
         let original = RouteBuilder::new(nlri("10.0.0.0/8"), Origin::Igp, AsPath::new()).build();
         let cloned = original.clone();
         assert_eq!(original, cloned);
+    }
+
+    // ── Shared rare attributes (copy-on-write) ──────────────────────────────
+
+    fn with_communities(prefix: &str, rare: Option<Arc<RareAttrs>>) -> Route<Ipv4Addr> {
+        RouteBuilder::new(nlri(prefix), Origin::Igp, AsPath::new())
+            .shared_rare(rare)
+            .build()
+    }
+
+    fn community(n: u32) -> Community {
+        Community::new(n)
+    }
+
+    #[test]
+    fn into_shared_is_none_exactly_when_nothing_is_set() {
+        assert!(RareAttrs::default().into_shared().is_none());
+        let set = RareAttrs {
+            atomic_aggregate: true,
+            ..RareAttrs::default()
+        };
+        assert!(set.into_shared().is_some());
+    }
+
+    /// A route built from a shared block equals one built attribute by
+    /// attribute, so sharing changes no comparison (e.g. the Adj-RIB-Out's
+    /// "already advertised" check).
+    #[test]
+    fn shared_rare_equals_built_rare() {
+        let shared = RareAttrs {
+            communities: vec![community(1), community(2)],
+            cluster_list: vec![7],
+            ..RareAttrs::default()
+        }
+        .into_shared();
+        let built = RouteBuilder::new(nlri("10.0.0.0/8"), Origin::Igp, AsPath::new())
+            .community(community(1))
+            .community(community(2))
+            .cluster_list(vec![7])
+            .build();
+        assert_eq!(with_communities("10.0.0.0/8", shared), built);
+        assert_eq!(
+            with_communities("10.0.0.0/8", RareAttrs::default().into_shared()),
+            RouteBuilder::new(nlri("10.0.0.0/8"), Origin::Igp, AsPath::new()).build(),
+        );
+    }
+
+    /// Routes sharing rare attributes are independent: changing one, as
+    /// import or export policy does, leaves the others as they were.
+    #[test]
+    fn changing_shared_rare_attributes_copies_them() {
+        let shared = RareAttrs {
+            communities: vec![community(1)],
+            ..RareAttrs::default()
+        }
+        .into_shared();
+        let mut a = with_communities("10.0.0.0/8", shared.clone());
+        let b = with_communities("11.0.0.0/8", shared);
+        assert!(Arc::ptr_eq(
+            a.rare.as_ref().unwrap(),
+            b.rare.as_ref().unwrap()
+        ));
+
+        a.set_communities(vec![community(9)]);
+        assert_eq!(a.rare_or_default().communities, vec![community(9)]);
+        assert_eq!(
+            b.rare_or_default().communities,
+            vec![community(1)],
+            "b unchanged"
+        );
+
+        let mut c = b.clone();
+        c.rare_mut().originator_id = Some(Ipv4Addr::new(192, 0, 2, 1));
+        assert_eq!(
+            b.originator_id(),
+            None,
+            "b unchanged by rare_mut on a clone"
+        );
+
+        let mut d = b.clone();
+        d.set_communities(Vec::new());
+        assert!(d.rare_or_default().communities.is_empty());
+        assert_eq!(
+            b.rare_or_default().communities,
+            vec![community(1)],
+            "b unchanged by a clear"
+        );
+    }
+
+    /// Clearing an attribute that is already empty does not copy the block.
+    #[test]
+    fn clearing_an_empty_attribute_keeps_the_block_shared() {
+        let shared = RareAttrs {
+            otc: Some(Asn::new(64500)),
+            ..RareAttrs::default()
+        }
+        .into_shared();
+        let mut a = with_communities("10.0.0.0/8", shared.clone());
+        a.set_communities(Vec::new());
+        assert!(Arc::ptr_eq(
+            a.rare.as_ref().unwrap(),
+            shared.as_ref().unwrap()
+        ));
     }
 }
