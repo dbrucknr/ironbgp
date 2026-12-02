@@ -1,0 +1,32 @@
+## 2026-12-02 (pathvectord: coordinated shutdown on SIGINT and SIGTERM, and no session before every listener is bound — issue #233)
+
+A stop used to be abrupt: nothing handled SIGINT or SIGTERM, peers saw the TCP
+connection die, and kernel routes stayed behind. And the configured peers were dialled
+before the management and BGP listeners were bound, so a daemon that then failed to start
+had already opened sessions.
+
+Now, on SIGINT or SIGTERM, inside `[daemon] shutdown_deadline` (new, 1–300 s, default 5):
+the management API refuses changes (`UNAVAILABLE`) and `/readyz` reports `shutting_down`;
+every session is closed with Cease / Administrative Shutdown (RFC 4486 §4) carrying the
+RFC 9003 reason from the new `[daemon] shutdown_message` (≤128 bytes, no control
+characters) or the peer's own `shutdown_message`; work not yet sent or applied is
+discarded rather than drained; and the kernel routes are withdrawn or kept by the new
+`[daemon] shutdown_mode` (`"withdraw"`, the default, or `"retain"`). Where a peer
+exchanged the RFC 8538 "N" bit, `withdraw` sends a Hard Reset (§3.1) and `retain` the
+plain Cease, which leaves that peer to keep its stale routes. The exit status is 0 if
+all of it finished in time (or the stop came before any session started), 1 if not; a second
+signal ends it at once with 1. A daemon that loses a task it cannot run without, SIGKILL and a crash are
+still abrupt.
+
+Startup now starts no session until the management server, the health listener and a BGP
+listener are bound, so a failed start dials nobody.
+
+Documented in `pathvectord/README.md` ("Stopping pathvectord"), `ARCHITECTURE.md`
+("Shutdown") and `PRODUCTION_READINESS.md` (PR-3). Tests: `shutdown::*`,
+`daemon::supervision_tests` (the sequence over mock sessions and a recording kernel,
+including a session that never closes and a second signal), `fib::tests::finishing`,
+and the real-process `pathvectord/tests/shutdown.rs` (idle, mid-convergence, a Graceful
+Restart stale-route window, the replay hold, SIGINT, and the N-bit shapes) and
+`tests/startup_failure.rs` (nothing dialled when a port is taken). Kernel route removal on
+a real kernel is not covered by a real-process test: it needs `CAP_NET_ADMIN`, which
+those tests refuse to run with.
