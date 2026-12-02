@@ -28,6 +28,12 @@ path = "src/bin/equivalence.rs"
 # Spawns real pathvectord children, like `loadtest`; see above.
 test = false
 
+[[bin]]
+name = "headtohead"
+path = "src/bin/headtohead.rs"
+# Starts real daemons (pathvectord and BIRD, FRR, GoBGP containers).
+test = false
+
 [dependencies]
 pathvector-mrt     = { path = "../pathvector-mrt" }
 pathvector-client  = { workspace = true }

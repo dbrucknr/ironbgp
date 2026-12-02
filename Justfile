@@ -446,6 +446,30 @@ equivalence mrt_file='' ref='main' *args:
         --baseline-bin target/equivalence/baseline-target/release/pathvectord \
         --candidate-bin target/release/pathvectord {{args}}
 
+# The current releases, not the e2e suite's Debian packages.
+#
+# Build the BIRD, FRR and GoBGP images the head-to-head benchmark runs
+headtohead-images:
+    docker build -t h2h-bird:3.4.1 --build-arg BIRD_VERSION=3.4.1 \
+        -f pathvector-loadtest/headtohead/Dockerfile.bird pathvector-loadtest/headtohead
+    docker pull quay.io/frrouting/frr:10.7.1
+    docker build -t h2h-gobgp:4.12.0 --build-arg GOBGP_VERSION=4.12.0 \
+        -f pathvector-e2e/Dockerfile pathvector-e2e
+
+# Linux and Docker. Method and results: pathvector-loadtest/HEADTOHEAD.md.
+# Extra arguments pass through, e.g. `--peers 1 --runs 1`.
+#
+# Same full-table workload against pathvectord, BIRD, FRR and GoBGP
+headtohead mrt_file='' *args: headtohead-images
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -z "{{mrt_file}}" ]; then
+        echo "Usage: just headtohead ./latest-bview.gz [headtohead options…]"
+        exit 1
+    fi
+    cargo build --release -p pathvectord -p pathvector-loadtest
+    ./target/release/headtohead --mrt "{{mrt_file}}" {{args}}
+
 # ── Fuzz ──────────────────────────────────────────────────────────────────────
 
 # Compile all fuzz targets (no fuzzing — fast compile check)

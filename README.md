@@ -96,7 +96,9 @@ gRPC API, and GoBGP/BIRD interop guide.
 
 ## Performance
 
-All numbers on Apple M2 Max, release profile.
+Release profile. The MRT replay and real-table head-to-head below were measured
+on an Intel i9-13900K (Linux); the synthetic GoBGP comparison and allocator
+figures on an Apple M2 Max.
 
 ### MRT replay — real internet table
 
@@ -108,20 +110,49 @@ Intel i9-13900K on Linux, release profile, with kernel route installation off.
 |---|---|---|
 | Prefixes announced | 1,131,289 | Full IPv4 table, one view per prefix |
 | UPDATE messages | 172,911 | 172,796 unique attribute sets, 6.5 prefixes per UPDATE |
-| **Processed** | **2.45 s** | First UPDATE sent until the daemon has applied the End-of-RIB marker (±10 ms) |
-| **Processing throughput** | **461,987 prefixes/sec** | Prefixes over the processed time |
-| Drain lag | 0.25 s | How far processing trailed the sender's last write |
+| **Processed** | **1.11 s** | First UPDATE written until the daemon has applied the End-of-RIB marker; median of 5 runs (`just mrt ./latest-bview.gz 5`), UPDATEs built beforehand |
+| **Processing throughput** | **~1,000,000 prefixes/sec** | Prefixes over the processed time |
+| Drain lag | 0.16 s | How far processing trailed the sender's last write |
 | Routes in Loc-RIB | 1,130,993 / 1,131,289 | The 296 left out are the ones the RFCs require: 208 AS_SET (RFC 9774), 88 BLACKHOLE without an agreement (RFC 7999) |
-| Daemon memory | 1,241 MiB RSS | About 1.1 KiB per route |
+| Daemon memory | 474 MiB RSS | About 425 bytes per route |
 
-These figures measure pathvectord only. No other daemon has been run through this
-replay, so they are not a comparison.
+`just mrt` also checks, prefix by prefix, that exactly the routes the RFCs
+exclude are missing, and fails otherwise.
 
 To reproduce:
 
 ```bash
 curl -O https://data.ris.ripe.net/rrc00/latest-bview.gz
 just mrt ./latest-bview.gz
+```
+
+### Head-to-head on a real table — BIRD, FRR, GoBGP
+
+The same full-table workload against current releases of BIRD (3.4.1), FRR
+(10.7.1) and GoBGP (4.12.0): 1, 4 or 8 eBGP peers, each replaying a different
+collector peer's view of the RIPE RIS table, all at once. Medians of 3 runs on
+one machine (i9-13900K), inbound only, no kernel installation. Method, full
+results and caveats: [`pathvector-loadtest/HEADTOHEAD.md`](pathvector-loadtest/HEADTOHEAD.md).
+
+| Peers | | pathvectord | BIRD 3.4.1 | FRR 10.7.1 | GoBGP 4.12.0 |
+|---|---|---|---|---|---|
+| 1 | converge | **1.10 s** | 1.41 s | 6.29 s | 2.93 s |
+| 1 | peak RSS | 474 MiB | **374 MiB** | 1,039 MiB | 978 MiB |
+| 4 | converge | **8.22 s** | 9.90 s | 18.5 s | 8.37 s |
+| 4 | peak RSS | 1,231 MiB | **843 MiB** | 2,336 MiB | 3,304 MiB |
+| 8 | converge | 22.7 s | 30.1 s | 36.1 s | **17.0 s** |
+| 8 | peak RSS | 2,295 MiB | **1,494 MiB** | 4,025 MiB | 6,547 MiB |
+| 8 | CPU time | **30.8 s** | 39.5 s | 36.2 s | 273 s |
+
+pathvectord converges fastest up to four peers and uses the least CPU
+throughout, on one event-loop thread; GoBGP is fastest at eight peers by using
+about 16 cores; BIRD uses the least memory throughout. FRR's times are with
+`bgp input-queue-limit` raised; at its default the input queue stalls reading
+for about 28 s per run (35 / 46 / 61 s). Outbound is not compared: pathvectord
+cannot yet send a full table to a peer (issue #281).
+
+```bash
+just headtohead ./latest-bview.gz --peers 1,4,8 --runs 3
 ```
 
 ### Head-to-head vs GoBGP — synthetic stress test
