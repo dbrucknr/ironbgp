@@ -19,8 +19,9 @@ use pathvector_client::{
     types::{Origin, OriginateRouteParams, PeerType, SessionState},
 };
 use pathvector_e2e::{
-    Harness, wait_for_established, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn,
-    wait_for_route, wait_for_route_withdrawn,
+    Harness, gobgp_gr_negotiated_for_ipv4_unicast, wait_for_established, wait_for_gobgp_rib_entry,
+    wait_for_gobgp_rib_withdrawn, wait_for_gobgp_rib_withdrawn_by, wait_for_route,
+    wait_for_route_withdrawn,
 };
 
 fn gr_blackhole_params(prefix: &str) -> OriginateRouteParams {
@@ -423,19 +424,55 @@ async fn sigterm_shutdown_has_a_gr_helper_drop_our_routes_at_once() {
         .await
         .expect("GoBGP did not receive 192.0.2.0/24 from pathvectord within 15 s");
 
-    // SIGTERM, with more time than the default 5 s shutdown deadline.
-    Command::new("docker")
+    // Without a negotiated Graceful Restart GoBGP would drop the route on any
+    // connection loss, and its withdrawal would prove nothing about the
+    // NOTIFICATION. RFC 4724 §4.2: the Receiving Speaker "MUST retain the
+    // routes received from the peer for all the address families that were
+    // previously received in the Graceful Restart Capability".
+    let neighbor = Command::new("docker")
+        .args([
+            "exec",
+            &h.gobgpd_id,
+            "gobgp",
+            "neighbor",
+            &h.pathvectord_ip.to_string(),
+            "-j",
+        ])
+        .output()
+        .expect("docker exec gobgp neighbor -j");
+    assert!(
+        neighbor.status.success(),
+        "gobgp neighbor -j failed: {}",
+        String::from_utf8_lossy(&neighbor.stderr)
+    );
+    gobgp_gr_negotiated_for_ipv4_unicast(&String::from_utf8_lossy(&neighbor.stdout))
+        .expect("Graceful Restart must be negotiated for this test to mean anything");
+
+    // SIGTERM, with more time than the default 5 s shutdown deadline. The
+    // withdrawal is timed from here, not from when `docker stop` returns.
+    let trigger = tokio::time::Instant::now();
+    let stopped = Command::new("docker")
         .args(["stop", "--time=10", &h.pathvectord_id])
         .status()
         .expect("docker stop pathvectord");
+    assert!(
+        stopped.success(),
+        "docker stop pathvectord failed: {stopped}"
+    );
 
-    // Well inside the 30 s restart window: only the NOTIFICATION explains it.
-    wait_for_gobgp_rib_withdrawn(&h.gobgpd_id, "192.0.2.0/24", Duration::from_secs(10))
-        .await
-        .expect(
-            "GoBGP kept 192.0.2.0/24 after a SIGTERM shutdown; the Cease NOTIFICATION \
-             did not reach it before pathvectord exited",
-        );
+    // Half the 30 s restart window from the SIGTERM: GoBGP's stale-route
+    // timer cannot explain it, only the NOTIFICATION. GoBGP must stay
+    // observable throughout; a failed observation fails the test.
+    wait_for_gobgp_rib_withdrawn_by(
+        &h.gobgpd_id,
+        "192.0.2.0/24",
+        trigger + Duration::from_secs(15),
+    )
+    .await
+    .expect(
+        "GoBGP kept 192.0.2.0/24 for 15 s after a SIGTERM shutdown, or could not be \
+         observed; the Cease NOTIFICATION did not reach it before pathvectord exited",
+    );
 }
 
 /// RFC 4724 §3 — Without `graceful_restart_time` (default 0), GoBGP must

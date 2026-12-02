@@ -4197,6 +4197,12 @@ mod tests {
             refusing: Arc<AtomicBool>,
             /// Nothing can be recorded: the route journal cannot be written.
             unrecordable: Arc<AtomicBool>,
+            /// Another source's route holds these: installs of them fail with
+            /// `AlreadyExists`, as the netlink writer reports an ownership
+            /// collision.
+            taken: Arc<Mutex<Vec<IpAddr>>>,
+            /// Every install tried of a taken prefix.
+            blocked_attempts: Arc<Mutex<Vec<IpAddr>>>,
         }
 
         impl Kernel {
@@ -4223,6 +4229,11 @@ mod tests {
                 self.recordable()?;
                 if self.refusing.load(Ordering::SeqCst) {
                     return Err(io::Error::other("refused"));
+                }
+                let dst = dst.into();
+                if self.taken.lock().unwrap().contains(&dst) {
+                    self.blocked_attempts.lock().unwrap().push(dst);
+                    return Err(io::ErrorKind::AlreadyExists.into());
                 }
                 self.set(dst, len, Some(what));
                 Ok(())
@@ -4494,6 +4505,79 @@ mod tests {
                 "{outcome:?}"
             );
             assert_eq!(kernel.routes(), before);
+        }
+
+        /// A route blocked by another source's route for the same prefix, and
+        /// still blocked when `finish` tries it one last time, is not as the
+        /// Loc-RIB chose: retaining is incomplete (ADR-017; PR #349 re-review
+        /// decision 1). RFC 4271 §3.2 leaves FIB installation to local policy,
+        /// so this is the daemon's own contract, not an RFC requirement. The
+        /// foreign route is left where it is.
+        #[tokio::test]
+        async fn retain_counts_a_route_still_blocked_after_the_final_retry() {
+            for null in [false, true] {
+                let (fib, kernel) = with_routes().await;
+                let prefix: IpAddr = "10.3.0.0".parse().unwrap();
+                kernel.taken.lock().unwrap().push(prefix);
+                if null {
+                    fib.apply_blackhole_v4(nlri4("10.3.0.0/16"));
+                } else {
+                    fib.apply_v4(BestPathChange::Announced(
+                        nlri4("10.3.0.0/16"),
+                        route4("10.3.0.0/16", "192.0.2.1"),
+                    ));
+                }
+                settle(&fib).await;
+                let before = kernel.blocked_attempts.lock().unwrap().len();
+                assert!(before >= 1, "null: {null}");
+
+                let outcome = fib.finish(ShutdownMode::Retain).await;
+
+                assert!(
+                    kernel.blocked_attempts.lock().unwrap().len() > before,
+                    "finish did not try the blocked route again (null: {null})"
+                );
+                assert!(
+                    matches!(outcome, KernelOutcome::Retained { unapplied: 1, .. }),
+                    "{outcome:?} (null: {null})"
+                );
+                let report = crate::shutdown::coordinator::Report {
+                    sessions: Some(crate::shutdown::coordinator::Closed::default()),
+                    kernel: Some(outcome),
+                    elapsed: std::time::Duration::ZERO,
+                };
+                assert!(!report.complete(), "null: {null}");
+                assert!(
+                    !kernel.routes().iter().any(|((d, _), _)| *d == prefix),
+                    "null: {null}"
+                );
+            }
+        }
+
+        /// The other side of the same final retry: a route whose prefix was
+        /// freed before shutdown is installed then, and nothing is unapplied.
+        #[tokio::test]
+        async fn retain_installs_a_blocked_route_freed_before_the_final_retry() {
+            let (fib, kernel) = with_routes().await;
+            let prefix: IpAddr = "10.3.0.0".parse().unwrap();
+            kernel.taken.lock().unwrap().push(prefix);
+            fib.apply_v4(BestPathChange::Announced(
+                nlri4("10.3.0.0/16"),
+                route4("10.3.0.0/16", "192.0.2.1"),
+            ));
+            settle(&fib).await;
+            kernel.taken.lock().unwrap().clear();
+
+            let outcome = fib.finish(ShutdownMode::Retain).await;
+
+            assert_eq!(
+                outcome,
+                KernelOutcome::Retained {
+                    routes: 4,
+                    unapplied: 0
+                }
+            );
+            assert!(kernel.routes().iter().any(|((d, _), _)| *d == prefix));
         }
 
         /// Nothing failed: retaining is complete.

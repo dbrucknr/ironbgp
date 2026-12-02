@@ -4163,37 +4163,106 @@ pub async fn wait_for_gobgp_rib_entry_v6(
     }
 }
 
-/// Polls `gobgp global rib` until `prefix` is absent (withdrawn from the RIB).
+/// Reads one `gobgp [-a FAMILY] global rib -j` observation: whether `prefix`
+/// is in GoBGP's global RIB.
+///
+/// Only a successful run that printed a JSON object counts as an observation
+/// (GoBGP 4.6.0 `cmd/gobgp/neighbor.go` prints `map[prefix]Destination`, so an
+/// empty RIB is `{}`). A failed `docker exec` or `gobgp` run, or output that is
+/// not that object, is an error: losing the observer is not evidence that a
+/// route was withdrawn.
 ///
 /// # Errors
 ///
-/// Returns `Err(String)` if `timeout` expires before the prefix disappears.
+/// Returns `Err(String)` when `success` is false or `stdout` is not a JSON
+/// object.
+pub fn gobgp_rib_holds(
+    success: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+    prefix: &str,
+) -> Result<bool, String> {
+    if !success {
+        return Err(format!(
+            "`gobgp global rib` failed; stderr: {}",
+            String::from_utf8_lossy(stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(stdout);
+    match serde_json::from_str::<serde_json::Value>(text.trim()) {
+        Ok(serde_json::Value::Object(rib)) => Ok(rib.contains_key(prefix)),
+        Ok(_) | Err(_) => Err(format!(
+            "`gobgp global rib -j` printed no RIB object: {:?}",
+            text.trim()
+        )),
+    }
+}
+
+/// Runs `gobgp global rib -j` (with `-a ipv6` for IPv6) in `container_id`
+/// once, and says whether `prefix` is there ([`gobgp_rib_holds`]).
+fn observe_gobgp_rib(container_id: &str, prefix: &str, ipv6: bool) -> Result<bool, String> {
+    let mut args = vec!["exec", container_id, "gobgp", "global", "rib", "-j"];
+    if ipv6 {
+        args.extend(["-a", "ipv6"]);
+    }
+    let out = Command::new("docker")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("could not run docker exec in {container_id}: {e}"))?;
+    gobgp_rib_holds(out.status.success(), &out.stdout, &out.stderr, prefix)
+        .map_err(|e| format!("observing {prefix} in {container_id}: {e}"))
+}
+
+async fn wait_for_absent(
+    container_id: &str,
+    prefix: &str,
+    ipv6: bool,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    loop {
+        if !observe_gobgp_rib(container_id, prefix, ipv6)? {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "prefix {prefix} was still in GoBGP's global RIB at the deadline"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Polls `gobgp global rib` until `prefix` is absent (withdrawn from the RIB).
+///
+/// Absence counts only from a successful observation; see
+/// [`gobgp_rib_holds`].
+///
+/// # Errors
+///
+/// Returns `Err(String)` if `timeout` expires with the prefix still present,
+/// or as soon as the RIB cannot be observed (Docker cannot be run, the
+/// container or `gobgp` fails, or the output cannot be read).
 pub async fn wait_for_gobgp_rib_withdrawn(
     container_id: &str,
     prefix: &str,
     timeout: Duration,
 ) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        if tokio::time::Instant::now() > deadline {
-            return Err(format!(
-                "timed out waiting for prefix {prefix} to be withdrawn from GoBGP global RIB"
-            ));
-        }
-        let out = Command::new("docker")
-            .args(["exec", container_id, "gobgp", "global", "rib"])
-            .output();
-        match out {
-            Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if !text.contains(prefix) {
-                    return Ok(());
-                }
-            }
-            Err(_) => return Ok(()), // container gone — route is certainly absent
-        }
-    }
+    wait_for_gobgp_rib_withdrawn_by(container_id, prefix, tokio::time::Instant::now() + timeout)
+        .await
+}
+
+/// [`wait_for_gobgp_rib_withdrawn`] with a deadline fixed by the caller, so
+/// that it can be measured from the event the withdrawal must follow.
+///
+/// # Errors
+///
+/// As [`wait_for_gobgp_rib_withdrawn`].
+pub async fn wait_for_gobgp_rib_withdrawn_by(
+    container_id: &str,
+    prefix: &str,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    wait_for_absent(container_id, prefix, false, deadline).await
 }
 
 /// Polls `gobgp global rib -a ipv6` until `prefix` is absent (withdrawn).
@@ -4202,32 +4271,63 @@ pub async fn wait_for_gobgp_rib_withdrawn(
 ///
 /// # Errors
 ///
-/// Returns `Err(String)` if `timeout` expires before the prefix disappears.
+/// As [`wait_for_gobgp_rib_withdrawn`].
 pub async fn wait_for_gobgp_rib_withdrawn_v6(
     container_id: &str,
     prefix: &str,
     timeout: Duration,
 ) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        if tokio::time::Instant::now() > deadline {
-            return Err(format!(
-                "timed out waiting for IPv6 prefix {prefix} to be withdrawn from GoBGP global RIB"
-            ));
-        }
-        let out = Command::new("docker")
-            .args(["exec", container_id, "gobgp", "global", "rib", "-a", "ipv6"])
-            .output();
-        match out {
-            Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if !text.contains(prefix) {
-                    return Ok(());
-                }
-            }
-            Err(_) => return Ok(()), // container gone — route is certainly absent
-        }
+    wait_for_absent(
+        container_id,
+        prefix,
+        true,
+        tokio::time::Instant::now() + timeout,
+    )
+    .await
+}
+
+/// Checks `gobgp neighbor ADDR -j` output for a negotiated Graceful Restart
+/// in which GoBGP is the Receiving Speaker for IPv4 unicast: GoBGP advertised
+/// the capability itself, and received it from the neighbor with IPv4 unicast
+/// among its families. RFC 4724 §4.2: "When the Receiving Speaker detects
+/// termination of the TCP session for a BGP session with a peer that has
+/// advertised the Graceful Restart Capability, it MUST retain the routes
+/// received from the peer for all the address families that were previously
+/// received in the Graceful Restart Capability".
+///
+/// GoBGP 4.6.0 prints the `api.Peer` with `encoding/json`, so a capability is
+/// `{"Cap":{"GracefulRestart":{"time":..,"tuples":[{"family":{"afi":1,"safi":1}}]}}}`
+/// under `state.remote_cap` / `state.local_cap`.
+///
+/// # Errors
+///
+/// Returns `Err(String)` if the JSON cannot be read or the capability is not
+/// on both sides.
+pub fn gobgp_gr_negotiated_for_ipv4_unicast(json: &str) -> Result<(), String> {
+    let peer: serde_json::Value = serde_json::from_str(json.trim())
+        .map_err(|e| format!("`gobgp neighbor -j` output is not JSON ({e}): {json:?}"))?;
+    let graceful_restart = |side: &str| -> Vec<serde_json::Value> {
+        peer["state"][side]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|cap| cap["Cap"].get("GracefulRestart").cloned())
+            .collect()
+    };
+    if graceful_restart("local_cap").is_empty() {
+        return Err(format!("GoBGP did not advertise Graceful Restart: {json}"));
+    }
+    let ipv4_unicast = graceful_restart("remote_cap").iter().any(|gr| {
+        gr["tuples"].as_array().into_iter().flatten().any(|t| {
+            t["family"]["afi"].as_u64() == Some(1) && t["family"]["safi"].as_u64() == Some(1)
+        })
+    });
+    if ipv4_unicast {
+        Ok(())
+    } else {
+        Err(format!(
+            "GoBGP did not receive Graceful Restart for IPv4 unicast from the neighbor: {json}"
+        ))
     }
 }
 
@@ -8283,7 +8383,84 @@ exit
 
 #[cfg(test)]
 mod tests {
-    use super::{daemon_binary, target_dir, workspace_root};
+    use super::{
+        daemon_binary, gobgp_gr_negotiated_for_ipv4_unicast, gobgp_rib_holds, target_dir,
+        workspace_root,
+    };
+
+    const PREFIX: &str = "192.0.2.0/24";
+
+    /// A failed `docker exec` (container gone, `gobgp` cannot reach `gobgpd`)
+    /// prints nothing on stdout. That is not an empty RIB.
+    #[test]
+    fn a_failed_rib_observation_is_an_error_not_an_absence() {
+        let err = gobgp_rib_holds(false, b"", b"Error: No such container: abc", PREFIX)
+            .expect_err("a failed exec must not read as withdrawn");
+        assert!(err.contains("No such container"), "{err}");
+        // Even with output that would otherwise say "absent".
+        assert!(gobgp_rib_holds(false, b"{}", b"", PREFIX).is_err());
+    }
+
+    #[test]
+    fn malformed_rib_output_is_an_error() {
+        for stdout in [
+            &b""[..],
+            b"Network not in table",
+            b"[]",
+            b"null",
+            b"{\"192.0.2",
+        ] {
+            assert!(
+                gobgp_rib_holds(true, stdout, b"", PREFIX).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(stdout)
+            );
+        }
+    }
+
+    #[test]
+    fn a_route_still_present_is_seen() {
+        let stdout = br#"{"192.0.2.0/24":[{"nlri":{"prefix":"192.0.2.0/24"}}]}"#;
+        assert_eq!(gobgp_rib_holds(true, stdout, b"", PREFIX), Ok(true));
+    }
+
+    /// The prefix is matched as a whole key, not as a substring.
+    #[test]
+    fn only_a_successful_observation_without_the_prefix_is_absence() {
+        assert_eq!(gobgp_rib_holds(true, b"{}\n", b"", PREFIX), Ok(false));
+        let other = br#"{"192.0.2.0/25":[{}],"10.192.0.2/32":[{}]}"#;
+        assert_eq!(gobgp_rib_holds(true, other, b"", PREFIX), Ok(false));
+    }
+
+    fn neighbor(local: &str, remote: &str) -> String {
+        format!(
+            r#"{{"conf":{{"peer_asn":65002}},"state":{{"session_state":6,"local_cap":[{local}],"remote_cap":[{remote}]}}}}"#
+        )
+    }
+
+    const MP: &str = r#"{"Cap":{"MultiProtocol":{"family":{"afi":1,"safi":1}}}}"#;
+    const GR_V4: &str = r#"{"Cap":{"GracefulRestart":{"flags":4,"time":30,"tuples":[{"family":{"afi":1,"safi":1}}]}}}"#;
+    const GR_V6_ONLY: &str =
+        r#"{"Cap":{"GracefulRestart":{"time":30,"tuples":[{"family":{"afi":2,"safi":1}}]}}}"#;
+
+    #[test]
+    fn gr_is_negotiated_when_both_sides_advertise_it_for_ipv4_unicast() {
+        let json = neighbor(&format!("{MP},{GR_V4}"), &format!("{MP},{GR_V4}"));
+        assert_eq!(gobgp_gr_negotiated_for_ipv4_unicast(&json), Ok(()));
+    }
+
+    #[test]
+    fn gr_is_not_negotiated_without_both_sides_and_the_family() {
+        // The neighbor did not advertise it.
+        assert!(gobgp_gr_negotiated_for_ipv4_unicast(&neighbor(GR_V4, MP)).is_err());
+        // GoBGP did not.
+        assert!(gobgp_gr_negotiated_for_ipv4_unicast(&neighbor(MP, GR_V4)).is_err());
+        // Not for IPv4 unicast (RFC 4724 §4.2 retains only listed families).
+        assert!(gobgp_gr_negotiated_for_ipv4_unicast(&neighbor(GR_V4, GR_V6_ONLY)).is_err());
+        // No state, or not JSON at all.
+        assert!(gobgp_gr_negotiated_for_ipv4_unicast("{}").is_err());
+        assert!(gobgp_gr_negotiated_for_ipv4_unicast("").is_err());
+    }
 
     /// `workspace_root()` resolves `env!("CARGO_MANIFEST_DIR").parent()`, which
     /// must be the directory that owns the workspace `Cargo.toml`.

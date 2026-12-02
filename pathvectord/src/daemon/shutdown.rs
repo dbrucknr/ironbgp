@@ -122,7 +122,6 @@ impl Sessions for DaemonSessions {
                 async move {
                     for command in commands {
                         if sender.send(command).await.is_err() {
-                            // The session task is gone: nothing to wait for.
                             return (peer, false);
                         }
                     }
@@ -131,12 +130,19 @@ impl Sessions for DaemonSessions {
             })
             .collect();
 
-        let (mut closed, mut awaiting) = (0, HashSet::new());
+        let (mut closed, mut undelivered, mut awaiting) = (0, 0_usize, HashSet::new());
         while let Ok(Some((peer, sent))) = timeout_at(until, sending.next()).await {
             if sent {
                 awaiting.insert(peer);
             } else {
-                closed += 1;
+                // The session task ended before it took both commands. A task
+                // ends only on `Retire` or when every sender is dropped, and
+                // one is held here, so it ended on its own, mid-shutdown or
+                // before: whatever it reported, or will, is not about this
+                // NOTIFICATION, which it never wrote (`Retire` is what has it
+                // written). Unknown completion is not success (ADR-017).
+                tracing::warn!(%peer, "the session ended before it could be closed");
+                undelivered += 1;
             }
         }
         let unsent = sending.len();
@@ -146,7 +152,7 @@ impl Sessions for DaemonSessions {
         // written its NOTIFICATION or given up, and says which (RFC 4271 §3
         // assumes a graceful close: what was written before it is delivered).
         let mut events = self.events.lock().await.take();
-        let (mut discarded, mut undelivered) = (0_usize, 0_usize);
+        let mut discarded = 0_usize;
         if let Some(events) = events.as_mut() {
             while !awaiting.is_empty() {
                 match timeout_at(until, events.recv()).await {
@@ -214,5 +220,171 @@ impl Kernel for KernelRoutes {
                 },
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! `close()` against sessions whose command channel is lost. ADR-017:
+    //! "Anything unknown counts as not done", so a session that could not be
+    //! handed its NOTIFICATION and `Retire` must never count as clean,
+    //! whatever it reports.
+
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    const LOST: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    const HEALTHY: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+
+    fn daemon_sessions(
+        senders: Vec<(IpAddr, mpsc::Sender<SessionCommand>)>,
+        events: Events,
+    ) -> DaemonSessions {
+        let state = DaemonState::new(
+            65001,
+            Ipv4Addr::new(192, 0, 2, 254),
+            None,
+            None,
+            None,
+            &[],
+            HashMap::new(),
+            vec![],
+        );
+        let (commands, _) = mpsc::channel(1);
+        DaemonSessions {
+            state: Arc::new(RwLock::new(state)),
+            sessions: Arc::new(Mutex::new(senders.into_iter().collect())),
+            incoming: Arc::new(RwLock::new(HashMap::new())),
+            commands,
+            event_loop: Mutex::new(None),
+            events: tokio::sync::Mutex::new(Some(events)),
+        }
+    }
+
+    /// A session whose task has already gone: the first command fails.
+    fn gone() -> mpsc::Sender<SessionCommand> {
+        let (sender, receiver) = mpsc::channel(4);
+        drop(receiver);
+        sender
+    }
+
+    /// A session whose task takes the NOTIFICATION command and then ends,
+    /// so `Retire` cannot be sent.
+    fn lost_after_notification() -> mpsc::Sender<SessionCommand> {
+        let (sender, mut receiver) = mpsc::channel(1);
+        tokio::spawn(async move {
+            let first = receiver.recv().await;
+            assert!(matches!(
+                first,
+                Some(SessionCommand::HardStop(_) | SessionCommand::Notification(_))
+            ));
+            drop(receiver);
+        });
+        sender
+    }
+
+    /// A session that takes both commands; the test queues its `Retired`.
+    fn healthy() -> mpsc::Sender<SessionCommand> {
+        let (sender, mut receiver) = mpsc::channel(4);
+        tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+        sender
+    }
+
+    async fn close(
+        senders: Vec<(IpAddr, mpsc::Sender<SessionCommand>)>,
+        queued: Vec<(IpAddr, SessionEvent)>,
+        mode: ShutdownMode,
+    ) -> Closed {
+        let (tx, rx) = mpsc::channel(16);
+        for event in queued {
+            tx.send(event).await.unwrap();
+        }
+        let sessions = daemon_sessions(senders, rx);
+        sessions
+            .close(mode, None, Instant::now() + Duration::from_secs(2))
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_session_gone_before_the_first_command_is_not_clean() {
+        for mode in [ShutdownMode::Withdraw, ShutdownMode::Retain] {
+            let closed = close(vec![(LOST, gone())], vec![], mode).await;
+            assert_eq!(
+                closed,
+                Closed {
+                    clean: 0,
+                    undelivered: 1,
+                    outstanding: 0
+                },
+                "{mode}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_lost_between_notification_and_retire_is_not_clean() {
+        for mode in [ShutdownMode::Withdraw, ShutdownMode::Retain] {
+            let closed = close(vec![(LOST, lost_after_notification())], vec![], mode).await;
+            assert_eq!(
+                closed,
+                Closed {
+                    clean: 0,
+                    undelivered: 1,
+                    outstanding: 0
+                },
+                "{mode}"
+            );
+        }
+    }
+
+    /// Codex's reproduction: the forwarder had already synthesized
+    /// `Retired(NotWritten)` for the lost task. It is counted once, as
+    /// undelivered, and a healthy session beside it is still clean.
+    #[tokio::test]
+    async fn an_already_queued_not_written_retirement_is_undelivered() {
+        let closed = close(
+            vec![(LOST, gone()), (HEALTHY, healthy())],
+            vec![
+                (
+                    LOST,
+                    SessionEvent::Retired(NotificationDelivery::NotWritten),
+                ),
+                (
+                    HEALTHY,
+                    SessionEvent::Retired(NotificationDelivery::Written),
+                ),
+            ],
+            ShutdownMode::Withdraw,
+        )
+        .await;
+        assert_eq!(
+            closed,
+            Closed {
+                clean: 1,
+                undelivered: 1,
+                outstanding: 0
+            }
+        );
+    }
+
+    /// A `Retired(Written)` from a task that never took `Retire` from this
+    /// shutdown is about some earlier NOTIFICATION, not this one.
+    #[tokio::test]
+    async fn a_stale_written_retirement_does_not_make_a_lost_session_clean() {
+        let closed = close(
+            vec![(LOST, gone())],
+            vec![(LOST, SessionEvent::Retired(NotificationDelivery::Written))],
+            ShutdownMode::Retain,
+        )
+        .await;
+        assert_eq!(
+            closed,
+            Closed {
+                clean: 0,
+                undelivered: 1,
+                outstanding: 0
+            }
+        );
     }
 }

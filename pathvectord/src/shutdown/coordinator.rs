@@ -35,7 +35,8 @@ pub struct Closed {
     /// it, or had no connection to write it to.
     pub clean: usize,
     /// Sessions that ended without writing their NOTIFICATION: the write
-    /// failed, or the peer did not take it before the close flush timed out.
+    /// failed, the peer did not take it before the close flush timed out, or
+    /// the session had ended before it could be asked to write it.
     /// The peer may take the connection's loss for a restart (RFC 4724 §4.2).
     pub undelivered: usize,
     /// Sessions still going when the time was up, or whose end could not be

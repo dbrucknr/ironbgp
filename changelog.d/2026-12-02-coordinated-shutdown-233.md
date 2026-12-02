@@ -17,7 +17,10 @@ plain Cease, which leaves that peer to keep its stale routes. The daemon waits f
 session to write its NOTIFICATION and close the connection before it touches the kernel
 or exits. The exit status is 0 if all of it finished in time (or the stop came before any
 session started), 1 if not — including a NOTIFICATION that could not be written and, with
-`retain`, a kernel change that could not be applied; a second signal ends it at once with 1. A daemon that loses a task it cannot run without, SIGKILL and a crash are
+`retain`, a kernel change that could not be applied (a route still blocked by another
+source's route after the final retry among them), and a session whose task had ended
+before it could be handed its NOTIFICATION, whatever that task reported; a second signal
+ends it at once with 1. A daemon that loses a task it cannot run without, SIGKILL and a crash are
 still abrupt.
 
 `pathvector-session`: `SessionEvent::Retired` now carries a `NotificationDelivery`
@@ -36,3 +39,11 @@ Restart stale-route window, the replay hold, SIGINT, and the N-bit shapes) and
 `tests/startup_failure.rs` (nothing dialled when a port is taken). Kernel route removal on
 a real kernel is not covered by a real-process test: it needs `CAP_NET_ADMIN`, which
 those tests refuse to run with.
+
+`pathvector-e2e`: `wait_for_gobgp_rib_withdrawn` (and `_v6`) no longer take a failed
+`docker exec`, a failed `gobgp` run or unreadable output for a withdrawn route. They read
+`gobgp global rib -j` and count the prefix absent only from a successful observation
+(`gobgp_rib_holds`), and fail at once otherwise. `wait_for_gobgp_rib_withdrawn_by` takes a
+deadline fixed by the caller. The SIGTERM test checks that Graceful Restart was negotiated
+for IPv4 unicast (`gobgp_gr_negotiated_for_ipv4_unicast`), that `docker stop` succeeded,
+and that GoBGP dropped the route within 15 s of the signal.
