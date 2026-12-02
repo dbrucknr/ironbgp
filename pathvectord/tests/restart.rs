@@ -116,7 +116,7 @@ async fn originated_routes_are_lost_and_the_instance_id_changes() {
     let peer = RoutePeer::bind().await;
     let site = peer.site("export_default = \"accept\"");
     let mut daemon = site.start().await;
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     assert!(session.initial_update().await.is_empty());
 
     let (first_instance, none) = daemon.originated().await;
@@ -164,7 +164,7 @@ async fn originated_routes_are_lost_and_the_instance_id_changes() {
     daemon.kill();
 
     let mut daemon = site.start().await;
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     assert_eq!(session.forwarding_state_bits(), [false, false]);
     assert_eq!(session.initial_update().await, Announced::new());
     assert!(session.announced_while_quiet().await.is_empty());
@@ -213,7 +213,7 @@ async fn an_acknowledged_restriction_survives_a_restart() {
     let site = peer.site("import_default = \"accept\"\nexport_default = \"accept\"");
 
     let mut daemon = site.start().await;
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     session.initial_update().await;
     daemon
         .client
@@ -230,7 +230,7 @@ async fn an_acknowledged_restriction_survives_a_restart() {
     daemon.kill();
 
     let mut daemon = site.start().await;
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     assert!(session.initial_update().await.is_empty());
     session.announce("192.0.2.128/25").await;
     daemon
@@ -251,7 +251,7 @@ async fn an_acknowledged_restriction_survives_a_restart() {
     daemon.kill();
 
     let mut daemon = site.start().await;
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     session.initial_update().await;
     daemon
         .client
@@ -277,7 +277,7 @@ async fn a_restriction_that_cannot_be_saved_fails_the_call() {
     let peer = RoutePeer::bind().await;
     let site = peer.site("export_default = \"accept\"");
     let mut daemon = site.start().await;
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     session.initial_update().await;
     // A directory where the sidecar's temporary file goes.
     std::fs::create_dir(site.sidecar().with_extension("tmp")).unwrap();
@@ -309,7 +309,7 @@ async fn a_config_file_restriction_added_later_wins_over_a_stored_permission() {
     let peer = RoutePeer::bind().await;
     let mut site = peer.site("export_default = \"accept\"");
     let mut daemon = site.start().await;
-    peer.accept().await.initial_update().await;
+    peer.accept(&daemon).await.initial_update().await;
     daemon
         .client
         .set_export_default("127.0.0.2", true)
@@ -319,7 +319,7 @@ async fn a_config_file_restriction_added_later_wins_over_a_stored_permission() {
 
     site.peers = peer.table("export_default = \"reject\"");
     let mut daemon = site.start().await;
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     session.initial_update().await;
     daemon
         .client
@@ -360,9 +360,7 @@ async fn a_max_prefix_latch_is_cleared_by_a_restart() {
     }
     // Three connect-retry times with no dial.
     assert!(
-        tokio::time::timeout(Duration::from_secs(3), peer.0.accept())
-            .await
-            .is_err(),
+        !peer.is_dialled_within(Duration::from_secs(3)).await,
         "a latched session must not reconnect"
     );
     daemon.kill();

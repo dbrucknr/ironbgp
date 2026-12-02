@@ -264,7 +264,7 @@ async fn exporting_daemon() -> (Site, Daemon, RoutePeer, Session) {
     let peer = RoutePeer::bind().await;
     let site = peer.site("export_default = \"accept\"");
     let daemon = site.start().await;
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     session.initial_update().await;
     (site, daemon, peer, session)
 }
@@ -411,7 +411,7 @@ async fn a_restart_in_the_middle_of_a_pass_is_seen() {
     let instance = change(&mut daemon.client, &desired).await.unwrap().unwrap();
     daemon.kill();
     let mut daemon = site.start().await;
-    let mut session = peer.accept().await;
+    let mut session = peer.accept(&daemon).await;
     session.initial_update().await;
     // Someone else has already put the same route into the new process.
     daemon

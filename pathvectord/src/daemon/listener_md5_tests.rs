@@ -184,17 +184,17 @@ fn spawn_config() -> SpawnConfig {
 
 type Incoming = Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>;
 
-/// Starts `run_bgp_listener` on a free loopback port and waits until it is
-/// accepting.
-async fn start_listener<P: TcpMd5Port + Send + Sync + 'static>(
+/// Starts a BGP listener on a loopback port of the system's choosing and
+/// returns where it listens. It is bound before this returns, so no port is
+/// chosen and given up on the way: another process could take it.
+fn start_listener<P: TcpMd5Port + Send + Sync + 'static>(
     incoming: Incoming,
     keys: Md5Keys<P>,
 ) -> SocketAddr {
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = probe.local_addr().unwrap();
-    drop(probe);
-    tokio::spawn(run_bgp_listener(addr, incoming, keys));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let listener = super::peer::bind_bgp_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), keys)
+        .expect("a loopback listener");
+    let addr = listener.local_addr();
+    tokio::spawn(super::peer::serve_bgp_listener(listener, incoming));
     addr
 }
 
@@ -295,7 +295,7 @@ fn host_supports_md5(test: &str) -> bool {
 async fn add_peer_installs_listener_key_before_routing_inbound() {
     let keys: Md5Keys<FakePort> = Arc::new(ListenerKeys::new(FakePort::new(true)));
     let incoming: Incoming = Arc::default();
-    let addr = start_listener(Arc::clone(&incoming), Arc::clone(&keys)).await;
+    let addr = start_listener(Arc::clone(&incoming), Arc::clone(&keys));
 
     let installed_before_spawn = Arc::new(StdMutex::new(None));
     let (cmd_tx, mut session_rx, _state) = {
@@ -329,7 +329,7 @@ async fn add_peer_installs_listener_key_before_routing_inbound() {
 async fn add_peer_with_unenforceable_required_key_refuses_inbound() {
     let keys: Md5Keys<FakePort> = Arc::new(ListenerKeys::new(FakePort::new(false)));
     let incoming: Incoming = Arc::default();
-    let addr = start_listener(Arc::clone(&incoming), Arc::clone(&keys)).await;
+    let addr = start_listener(Arc::clone(&incoming), Arc::clone(&keys));
     let (cmd_tx, mut session_rx, _state) =
         start_processor(Arc::clone(&incoming), Arc::clone(&keys), || {}).await;
 
@@ -354,7 +354,7 @@ async fn add_peer_with_unenforceable_required_key_refuses_inbound() {
 async fn remove_peer_removes_the_listener_key() {
     let keys: Md5Keys<FakePort> = Arc::new(ListenerKeys::new(FakePort::new(true)));
     let incoming: Incoming = Arc::default();
-    let _addr = start_listener(Arc::clone(&incoming), Arc::clone(&keys)).await;
+    let _addr = start_listener(Arc::clone(&incoming), Arc::clone(&keys));
     let (cmd_tx, _session_rx, _state) =
         start_processor(Arc::clone(&incoming), Arc::clone(&keys), || {}).await;
 
@@ -418,7 +418,7 @@ async fn connection_accepted_before_add_peer_is_not_routed_to_the_new_session() 
 async fn add_peer_without_password_installs_nothing() {
     let keys: Md5Keys<FakePort> = Arc::new(ListenerKeys::new(FakePort::new(true)));
     let incoming: Incoming = Arc::default();
-    let _addr = start_listener(Arc::clone(&incoming), Arc::clone(&keys)).await;
+    let _addr = start_listener(Arc::clone(&incoming), Arc::clone(&keys));
     let (cmd_tx, _session_rx, _state) =
         start_processor(Arc::clone(&incoming), Arc::clone(&keys), || {}).await;
 
@@ -448,7 +448,7 @@ async fn static_peer_inbound_requires_the_key() {
             incoming: session_tx.clone(),
         })
         .await;
-    let addr = start_listener(incoming, keys).await;
+    let addr = start_listener(incoming, keys);
 
     if enforced {
         assert!(connect(addr, None).await.is_none(), "unsigned SYN dropped");
@@ -473,7 +473,7 @@ async fn dynamic_peer_inbound_requires_the_key_until_removed() {
     let enforced = host_supports_md5("dynamic_peer_inbound_requires_the_key_until_removed");
     let keys: Md5Keys = Arc::new(ListenerKeys::default());
     let incoming: Incoming = Arc::default();
-    let addr = start_listener(Arc::clone(&incoming), Arc::clone(&keys)).await;
+    let addr = start_listener(Arc::clone(&incoming), Arc::clone(&keys));
     let (cmd_tx, mut session_rx, _state) =
         start_processor(Arc::clone(&incoming), Arc::clone(&keys), || {}).await;
 

@@ -235,7 +235,7 @@ use pathvector_policy::{BgpRoute, DefaultAction};
 #[cfg(test)]
 use pathvector_rib::oracle::AlwaysReachable;
 #[cfg(test)]
-use peer::{run_bgp_listener, run_command_processor};
+use peer::run_command_processor;
 #[cfg(test)]
 use peering::{install_otc_import_term, resolve_import_default};
 #[cfg(test)]

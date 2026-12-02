@@ -12,7 +12,7 @@
 #![allow(dead_code)]
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
@@ -48,8 +48,14 @@ pub const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 /// The address of a [`RoutePeer`]. Not [`LOOPBACK`], which is the daemon's end
 /// of its session.
 pub const ROUTE_PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+/// How many times [`Site::start`] gives the daemon a different port when it
+/// could not bind the one it was given.
+const START_ATTEMPTS: usize = 8;
 
-pub fn unused_port() -> u16 {
+/// A port nothing is listening on now. Another process can take it before the
+/// daemon binds it, so [`Site::start`] chooses the daemon's ports itself and
+/// tries others when the daemon reports that it could not bind them.
+pub fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -58,6 +64,17 @@ pub fn unused_port() -> u16 {
 }
 
 // ── The daemon under test ────────────────────────────────────────────────────
+
+/// Whether `text` has `address`, a socket address, not as the start of a longer
+/// port.
+fn mentions(text: &str, address: &str) -> bool {
+    text.match_indices(address).any(|(at, _)| {
+        !text[at + address.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    })
+}
 
 /// The kernel table the daemon is given.
 ///
@@ -93,10 +110,23 @@ pub struct Site {
     /// More lines for `[daemon]`.
     pub daemon_lines: String,
     pub graceful_restart_time: u16,
-    /// `0` lets the system choose one, which the test then cannot learn.
+    /// `0` lets the system choose one, which the test then cannot learn. A
+    /// port the test chose itself is not replaced if the daemon cannot bind it:
+    /// `start` panics, saying so. Use [`Site::choose_bgp_port`] to have it
+    /// replaced.
     pub bgp_port: u16,
-    /// The daemon's `RUST_LOG`.
+    /// Gives each start a free BGP port of the daemon's, as
+    /// [`Daemon::bgp_port`], and another if the daemon cannot bind it.
+    pub choose_bgp_port: bool,
+    /// The same for `metrics_port`, as [`Daemon::metrics_port`].
+    pub choose_metrics_port: bool,
+    /// The same for `health_port`, as [`Daemon::health_port`].
+    pub choose_health_port: bool,
+    /// The daemon's `RUST_LOG`. `start` reads the daemon's `info` lines about
+    /// its listeners, so the filter has to let them through.
     pub log_filter: &'static str,
+    /// Ports to try before any free one, to test the retry.
+    offers: std::sync::Mutex<VecDeque<u16>>,
 }
 
 impl Site {
@@ -107,8 +137,23 @@ impl Site {
             daemon_lines: String::new(),
             graceful_restart_time: 120,
             bgp_port: 0,
+            choose_bgp_port: false,
+            choose_metrics_port: false,
+            choose_health_port: false,
             log_filter: "info",
+            offers: std::sync::Mutex::default(),
         }
+    }
+
+    /// Makes the next ports `start` chooses these, in the order it chooses
+    /// them: management, then BGP, metrics and health if asked for.
+    pub fn offer_first(&self, ports: impl IntoIterator<Item = u16>) {
+        self.offers.lock().unwrap().extend(ports);
+    }
+
+    fn choose_port(&self) -> u16 {
+        let offered = self.offers.lock().unwrap().pop_front();
+        offered.unwrap_or_else(free_port)
     }
 
     pub fn config(&self) -> PathBuf {
@@ -137,14 +182,24 @@ impl Site {
         }
     }
 
-    /// Writes the config file. Only the management port differs between
-    /// starts.
+    /// Writes the config file. Only the ports differ between starts.
     pub fn write_config(&self, grpc_port: u16) {
+        self.write_config_with(grpc_port, self.bgp_port, None, None);
+    }
+
+    fn write_config_with(
+        &self,
+        grpc_port: u16,
+        bgp_port: u16,
+        metrics_port: Option<u16>,
+        health_port: Option<u16>,
+    ) {
+        let metrics = metrics_port.map_or_else(String::new, |p| format!("metrics_port = {p}\n"));
+        let health = health_port.map_or_else(String::new, |p| format!("health_port = {p}\n"));
         let text = format!(
             "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\nlocal_ipv6 = \"2001:db8::1\"\n\
-             grpc_port = {grpc_port}\nbgp_port = {}\nfib_table = {}\n\
-             graceful_restart_time = {}\n{}\n{}",
-            self.bgp_port,
+             grpc_port = {grpc_port}\nbgp_port = {bgp_port}\nfib_table = {}\n\
+             graceful_restart_time = {}\n{metrics}{health}{}\n{}",
             fib_table(),
             self.graceful_restart_time,
             self.daemon_lines,
@@ -160,13 +215,52 @@ impl Site {
     }
 
     /// Starts the daemon and waits until its management API answers.
+    ///
+    /// The ports are chosen by looking for free ones, and another process can
+    /// take one before the daemon binds it. When the daemon says it could not
+    /// bind a port it was given, it is stopped and started again on others.
     pub async fn start(&self) -> Daemon {
-        let grpc_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        self.write_config(grpc_port);
+        self.start_checking(true).await
+    }
+
+    /// [`Site::start`] for a daemon whose management API this test does not
+    /// call (it may need TLS, or be left alone): it is started once the daemon
+    /// says it listens.
+    pub async fn start_unattended(&self) -> Daemon {
+        self.start_checking(false).await
+    }
+
+    async fn start_checking(&self, call_api: bool) -> Daemon {
+        let mut conflicts = Vec::new();
+        for attempt in 1..=START_ATTEMPTS {
+            match self.try_start(call_api).await {
+                Ok(daemon) => return daemon,
+                Err(conflict) => {
+                    eprintln!("start {attempt}: {conflict}; trying other ports");
+                    conflicts.push(conflict);
+                    // That daemon has been stopped; what it dialled is not
+                    // this start's.
+                    discard_connections_to(&self.peers);
+                }
+            }
+        }
+        panic!(
+            "the daemon could not bind its ports in {START_ATTEMPTS} tries:\n{}",
+            conflicts.join("\n")
+        );
+    }
+
+    /// One start. `Err` says which port the daemon could not bind.
+    async fn try_start(&self, call_api: bool) -> Result<Daemon, String> {
+        let grpc_port = self.choose_port();
+        let bgp_port = if self.choose_bgp_port {
+            self.choose_port()
+        } else {
+            self.bgp_port
+        };
+        let metrics_port = self.choose_metrics_port.then(|| self.choose_port());
+        let health_port = self.choose_health_port.then(|| self.choose_port());
+        self.write_config_with(grpc_port, bgp_port, metrics_port, health_port);
         let log = self.dir.path().join("daemon.log");
         let out = std::fs::File::create(&log).unwrap();
         let child = self
@@ -180,20 +274,95 @@ impl Site {
             child,
             client,
             grpc_port,
+            bgp_port,
+            metrics_port: metrics_port.unwrap_or(0),
+            health_port: health_port.unwrap_or(0),
             log,
         };
 
+        // Only a daemon that says it listens is the one that answers: if
+        // something else holds the port, it is that which would.
         let deadline = Instant::now() + TIMEOUT;
-        while daemon.client.list_peers().await.is_err() {
+        loop {
             let exited = daemon.child.try_wait().unwrap();
+            let text = daemon.log_text();
+            if exited.is_none()
+                && text.contains("gRPC management API listening")
+                && (!call_api || daemon.client.list_peers().await.is_ok())
+            {
+                break;
+            }
+            if exited.is_some() && text.contains("management_server_bind_failed") {
+                return Err(format!("management port {grpc_port} was taken"));
+            }
+            if exited.is_some() && text.contains("health_listener_bind_failed") {
+                return Err(format!("health port {health_port:?} was taken"));
+            }
+            // Neither BGP listener could be made: the port is taken on both
+            // families, and the daemon exits before it listens on anything.
+            if exited.is_some() && text.contains("no_bgp_listener") {
+                assert!(
+                    self.choose_bgp_port,
+                    "the daemon could not bind the BGP port {bgp_port} the test chose:\n{text}"
+                );
+                return Err(format!("BGP port {bgp_port} was taken on both families"));
+            }
             assert!(
                 exited.is_none() && Instant::now() < deadline,
-                "the daemon did not come up ({exited:?}):\n{}",
-                daemon.log_text()
+                "the daemon did not come up ({exited:?}):\n{text}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        daemon
+
+        // Bound before the management API starts.
+        if let Some(port) = metrics_port
+            && daemon
+                .log_text()
+                .contains(&format!("metrics endpoint on port {port} unavailable"))
+        {
+            return Err(format!("metrics port {port} was taken"));
+        }
+        // On macOS a loopback listener can share a port with a wildcard one,
+        // as another daemon's management API can with this one's metrics: the
+        // bind succeeds and the scrape reaches the other.
+        if let Some(port) = metrics_port
+            && !serves_metrics(port).await
+        {
+            return Err(format!("metrics port {port} is another listener's"));
+        }
+        // Bound after it, IPv4 and then IPv6. Not binding either is not fatal
+        // to the daemon (it is then dial-only for that family), so what it
+        // says is the only sign. An IPv6 listener that cannot be made for
+        // another reason (no IPv6 here) is not a collision.
+        if bgp_port != 0 {
+            for family in ["0.0.0.0", "[::]"] {
+                let bound = format!("{family}:{bgp_port}");
+                let text = loop {
+                    let text = daemon.log_text();
+                    if mentions(&text, &bound) {
+                        break text;
+                    }
+                    assert!(
+                        daemon.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                        "no word of the BGP listener on {bound}:\n{text}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+                let taken = if family == "[::]" {
+                    format!("cannot bind {bound}: Address already in use")
+                } else {
+                    format!("cannot bind {bound}")
+                };
+                if mentions(&text, &taken) {
+                    assert!(
+                        self.choose_bgp_port,
+                        "the daemon could not bind the BGP port {bgp_port} the test chose:\n{text}"
+                    );
+                    return Err(format!("BGP port {bound} was taken"));
+                }
+            }
+        }
+        Ok(daemon)
     }
 
     /// Runs the daemon expecting it to give up at startup.
@@ -227,10 +396,37 @@ impl Site {
     }
 }
 
+/// Whether the HTTP listener on loopback `port` answers a scrape.
+async fn serves_metrics(port: u16) -> bool {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let scrape = async {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.ok()?;
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .ok()?;
+        let mut text = String::new();
+        stream.read_to_string(&mut text).await.ok()?;
+        Some(text.starts_with("HTTP/1.1 200 "))
+    };
+    tokio::time::timeout(TIMEOUT, scrape)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
 pub struct Daemon {
     pub child: Child,
     pub client: PathvectorClient,
     pub grpc_port: u16,
+    /// What the daemon was told to listen on: `0` if the system chose.
+    pub bgp_port: u16,
+    /// `0` unless [`Site::choose_metrics_port`].
+    pub metrics_port: u16,
+    /// `0` unless [`Site::choose_health_port`].
+    pub health_port: u16,
     pub log: PathBuf,
 }
 
@@ -282,16 +478,30 @@ impl Drop for Daemon {
 
 // ── The peer on loopback ─────────────────────────────────────────────────────
 
-pub struct FakePeer(pub TcpListener);
+/// The listeners of the [`FakePeer`]s that are alive, so that a start of the
+/// daemon that is given up on can have the connections it made discarded.
+static FAKE_PEERS: std::sync::Mutex<Vec<std::sync::Weak<TcpListener>>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub struct FakePeer(pub std::sync::Arc<TcpListener>);
 
 impl FakePeer {
+    fn new(listener: TcpListener) -> Self {
+        let listener = std::sync::Arc::new(listener);
+        FAKE_PEERS
+            .lock()
+            .unwrap()
+            .push(std::sync::Arc::downgrade(&listener));
+        Self(listener)
+    }
+
     pub async fn bind() -> Self {
-        Self(TcpListener::bind("127.0.0.1:0").await.unwrap())
+        Self::new(TcpListener::bind("127.0.0.1:0").await.unwrap())
     }
 
     /// A second peer, at the IPv6 loopback address.
     pub async fn bind_v6() -> Self {
-        Self(TcpListener::bind("[::1]:0").await.unwrap())
+        Self::new(TcpListener::bind("[::1]:0").await.unwrap())
     }
 
     /// A `[[peers]]` table for this peer, with `extra` lines.
@@ -310,6 +520,37 @@ impl FakePeer {
             .expect("the daemon never dialled the peer")
             .unwrap();
         Session::establish(stream).await
+    }
+
+    /// Whether the daemon dials within `wait`, however soon it closes the
+    /// connection.
+    pub async fn is_dialled_within(&self, wait: Duration) -> bool {
+        tokio::time::timeout(wait, self.0.accept()).await.is_ok()
+    }
+}
+
+/// Discards the connections that daemons made to the peers `tables` (`[[peers]]`
+/// tables) name and that nobody has accepted.
+///
+/// The daemon dials its peers before it binds the management port, so a start
+/// that [`Site::start`] gives up on and repeats has left connections that the
+/// daemon behind them closed. They are queued at the peer before the start that
+/// is kept begins, and would be taken for its dials.
+fn discard_connections_to(tables: &str) {
+    use futures::FutureExt as _;
+
+    let ports: Vec<u16> = tables
+        .lines()
+        .filter_map(|line| {
+            let value = line.trim().strip_prefix("port")?.trim().strip_prefix('=')?;
+            value.trim().parse().ok()
+        })
+        .collect();
+    let peers = FAKE_PEERS.lock().unwrap();
+    for listener in peers.iter().filter_map(std::sync::Weak::upgrade) {
+        if ports.contains(&listener.local_addr().unwrap().port()) {
+            while let Some(Ok(_)) = listener.accept().now_or_never() {}
+        }
     }
 }
 
@@ -331,8 +572,6 @@ pub struct RoutePeer {
     /// that a retry by the daemon cannot collide with the peer's connection.
     listener: Mutex<Option<TcpListener>>,
     port: u16,
-    /// The daemon's `bgp_port`, which the peer dials.
-    daemon_port: u16,
 }
 
 impl RoutePeer {
@@ -348,7 +587,6 @@ impl RoutePeer {
         Self {
             port: listener.local_addr().unwrap().port(),
             listener: Mutex::new(Some(listener)),
-            daemon_port: unused_port(),
         }
     }
 
@@ -368,13 +606,15 @@ impl RoutePeer {
     /// A site with this peer in its config file.
     pub fn site(&self, extra: &str) -> Site {
         let mut site = Site::new(self.table(extra));
-        self.listen_for(&mut site);
+        Self::listen_for(&mut site);
         site
     }
 
-    /// Has `site`'s daemon listen where this peer dials.
-    pub fn listen_for(&self, site: &mut Site) {
-        site.bgp_port = self.daemon_port;
+    /// Has `site`'s daemon listen on a port the peer can dial: the
+    /// [`Daemon::bgp_port`] of the daemon that starts, which [`RoutePeer::accept`]
+    /// is given.
+    pub fn listen_for(site: &mut Site) {
+        site.choose_bgp_port = true;
     }
 
     pub async fn assert_not_dialled(&self) {
@@ -398,13 +638,13 @@ impl RoutePeer {
     }
 
     /// Drops the daemon's connection and completes the handshake on one the
-    /// peer dials instead.
-    pub async fn take_over(&self, dialled: TcpStream) -> Session {
+    /// peer dials to `daemon` instead.
+    pub async fn take_over(&self, dialled: TcpStream, daemon: &Daemon) -> Session {
         let mut listener = self.listener.lock().await;
         *listener = None;
         drop(dialled);
 
-        let to = SocketAddr::from((Ipv4Addr::LOCALHOST, self.daemon_port));
+        let to = SocketAddr::from((Ipv4Addr::LOCALHOST, daemon.bgp_port));
         let deadline = Instant::now() + TIMEOUT;
         let stream = loop {
             let socket = TcpSocket::new_v4().unwrap();
@@ -437,9 +677,9 @@ impl RoutePeer {
     }
 
     /// Waits for the daemon to dial, then establishes the session.
-    pub async fn accept(&self) -> Session {
+    pub async fn accept(&self, daemon: &Daemon) -> Session {
         let dialled = self.dialled().await;
-        self.take_over(dialled).await
+        self.take_over(dialled, daemon).await
     }
 }
 

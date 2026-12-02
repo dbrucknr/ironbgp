@@ -432,7 +432,7 @@ async fn build_daemon_no_peers_closes_event_channel() {
 // ── TCP MD5 wiring tests ──────────────────────────────────────────────────
 
 /// A peer configured with `md5_password` must appear in the password map
-/// returned by `build_daemon` so `run_bgp_listener` can apply the key to
+/// returned by `build_daemon` so `serve_bgp_listener` can apply the key to
 /// the listener socket before any SYN arrives.
 #[tokio::test]
 async fn build_daemon_md5_password_present_in_map() {

@@ -72,14 +72,14 @@ impl GoBgp {
                  On macOS add it first: sudo ifconfig lo0 alias {ROUTE_PEER} up"
             )
         });
-        let daemon_port = unused_port();
+        let daemon_port = free_port();
         let transport = format!(
             "local-address = \"{ROUTE_PEER}\"\nremote-port = {daemon_port}\n\
              [neighbors.timers.config]\nconnect-retry = 1\n\
              idle-hold-time-after-reset = 1\n"
         );
         let dir = tempfile::tempdir().unwrap();
-        let api_port = unused_port();
+        let api_port = free_port();
         let family = |name: &str| {
             format!(
                 "[[neighbors.afi-safis]]\n\
@@ -160,7 +160,7 @@ impl GoBgp {
         let mut site = Site::new(format!(
             "[[peers]]\naddress = \"{ROUTE_PEER}\"\nport = {}\nremote_as = {PEER_AS}\n\
              export_default = \"accept\"\nconnect_retry_time = 1\n",
-            unused_port()
+            free_port()
         ));
         site.bgp_port = self.daemon_port;
         site
