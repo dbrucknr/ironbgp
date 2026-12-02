@@ -356,9 +356,10 @@ async fn run(args: Args) -> Res<()> {
     }
 }
 
-/// `prefix/len`, as the management API spells a route's prefix.
+/// The destination as the management API spells a route's prefix: the
+/// network address, padding bits cleared (see [`RibEntry::destination`]).
 fn prefix_of(e: &RibEntry) -> String {
-    format!("{}/{}", e.prefix, e.prefix_len)
+    e.destination()
 }
 
 /// Every prefix in the daemon's Loc-RIB, from the initial snapshot of

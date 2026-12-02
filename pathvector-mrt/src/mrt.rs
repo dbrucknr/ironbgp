@@ -44,6 +44,27 @@ pub struct ParseStats {
     pub ipv6_unicast_prefixes: u64,
 }
 
+impl RibEntry {
+    /// The prefix's network address: `prefix` with the bits beyond
+    /// `prefix_len` cleared. RFC 6396 §4.3.2 stores the prefix as in an
+    /// UPDATE, whose trailing bits are irrelevant (RFC 4271 §4.3), so
+    /// `203.0.113.255/25` and `203.0.113.128/25` name one destination. Kept
+    /// raw in `prefix` so a replay sends what the dump holds.
+    #[must_use]
+    pub fn network(&self) -> Ipv4Addr {
+        let mask = u32::MAX
+            .checked_shl(32 - u32::from(self.prefix_len.min(32)))
+            .unwrap_or(0);
+        Ipv4Addr::from(u32::from(self.prefix) & mask)
+    }
+
+    /// `network/len`, the destination as the management API names it.
+    #[must_use]
+    pub fn destination(&self) -> String {
+        format!("{}/{}", self.network(), self.prefix_len)
+    }
+}
+
 /// Parse an MRT `TABLE_DUMP_V2` dump from `reader`, yielding all IPv4 unicast
 /// RIB entries.  The reader may wrap a [`flate2::read::GzDecoder`] for `.gz`
 /// files.
@@ -315,6 +336,47 @@ mod tests {
         let (entries, stats) = parse_with_stats(data.as_slice()).unwrap();
         assert!(entries.is_empty());
         assert_eq!(stats.ipv6_unicast_prefixes, 3);
+    }
+
+    fn entry(prefix: [u8; 4], prefix_len: u8) -> RibEntry {
+        RibEntry {
+            prefix: Ipv4Addr::from(prefix),
+            prefix_len,
+            attrs: Vec::new(),
+        }
+    }
+
+    /// RFC 6396 §4.3.2 / RFC 4271 §4.3: padding bits after the prefix length
+    /// do not change the destination; every encoding of one names it alike.
+    #[test]
+    fn destination_ignores_padding_bits() {
+        assert_eq!(
+            entry([203, 0, 113, 255], 25).destination(),
+            "203.0.113.128/25"
+        );
+        assert_eq!(
+            entry([203, 0, 113, 255], 25).destination(),
+            entry([203, 0, 113, 128], 25).destination()
+        );
+        assert_eq!(entry([10, 255, 255, 255], 9).destination(), "10.128.0.0/9");
+        assert_eq!(entry([192, 0, 2, 7], 32).destination(), "192.0.2.7/32");
+        assert_eq!(entry([255, 1, 2, 3], 0).destination(), "0.0.0.0/0");
+    }
+
+    /// A parsed record keeps the dump's bytes; `destination` masks them.
+    #[test]
+    fn parse_keeps_raw_padding_and_destination_masks_it() {
+        let attrs = [0x40, 0x01, 0x01, 0x00];
+        let body = rib_ipv4_record(Ipv4Addr::new(203, 0, 113, 255), 25, &attrs);
+        let mut data = mrt_header(
+            MRT_TYPE_TABLE_DUMP_V2,
+            SUBTYPE_RIB_IPV4_UNICAST,
+            u32::try_from(body.len()).unwrap(),
+        );
+        data.extend_from_slice(&body);
+        let parsed = parse(data.as_slice()).unwrap();
+        assert_eq!(parsed[0].prefix, Ipv4Addr::new(203, 0, 113, 255));
+        assert_eq!(parsed[0].destination(), "203.0.113.128/25");
     }
 
     #[test]
