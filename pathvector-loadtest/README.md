@@ -1,6 +1,6 @@
 # pathvector-loadtest
 
-Three harnesses against a real `pathvectord`:
+Four harnesses against a real `pathvectord`:
 
 - `loadtest`, described below: full tables from an MRT dump (**PR-1**).
 - `equivalence`: one multi-peer workload replayed into two builds, requiring
@@ -8,6 +8,8 @@ Three harnesses against a real `pathvectord`:
   [`equivalence`](#equivalence-does-a-change-alter-behaviour).
 - `soak`: seeded, synthetic churn judged by what the peers receive (**PR-6**).
   See [Churn and soak harness](#churn-and-soak-harness-soak).
+- `headtohead`: the same full-table workload against `pathvectord`, BIRD, FRR
+  and GoBGP. See [`HEADTOHEAD.md`](HEADTOHEAD.md).
 
 ## Full-table load harness (`loadtest`)
 
@@ -141,10 +143,11 @@ A second binary in this crate, for changes meant to leave behaviour alone
 and a candidate build and requires identical state after every phase:
 
 1. Loaders send their tables one after another. Each replays a **different**
-   collector peer's view from the dump, so best-path selection works on real
-   differences in AS path, ORIGIN, MED and next hop.
+   collector peer's table from the dump (the fullest peers, each route chosen
+   by its MRT Peer Index), so best-path selection works on real differences in
+   AS path, ORIGIN, MED and next hop.
 2. Loader 0 drops; 3. it returns and re-sends; 4. loader 1 withdraws half its
-   prefixes; 5. loader 2 replaces its routes with another view's attributes.
+   prefixes; 5. loader 2 re-announces with another collector peer's routes.
 
 Compared after each phase: every Loc-RIB best route with its attributes, and
 every peer's received / accepted / advertised counters. With `--observer`, a

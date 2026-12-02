@@ -384,6 +384,64 @@ open.
 
 ---
 
+## ADR-010 — The BMP station marks views it can no longer vouch for
+
+**Date:** 2026-12-02  
+**Status:** Accepted
+
+### Context
+
+`pathvector-bmp` rebuilds each monitored peer's RIB from Route Monitoring
+(RFC 7854 §5). Some UPDATEs cannot be read in full: one that does not decode,
+one that carries another BGP message type, or one with an error that RFC 7606
+answers with a session reset (§3(g), a repeated `MP_REACH_NLRI` or
+`MP_UNREACH_NLRI`; §3(j), NLRI that cannot be located). Treat-as-withdraw
+(RFC 7606 §2) is not one of them: every prefix it carried is known and
+withdrawn, as the router did.
+
+After such an UPDATE the view may keep a route the router withdrew, or miss
+one it announced. BMP has no Route Refresh: the station cannot ask for the
+RIB again, and RFC 7606 has no recovery procedure for a receiver that holds
+no BGP session. The first version reported the error as an anomaly and
+otherwise carried on, so a consumer had to notice that event to know the
+view had become unreliable.
+
+### Decision
+
+- The view is marked: `RibView::out_of_sync` holds the first error, and
+  `Event::ViewOutOfSync` is sent once, when the mark is set. Prefixes the
+  decoder found in a reset-class UPDATE are still withdrawn.
+- A Peer Up, Peer Down or Route Monitoring message whose BMP body does not
+  decode cannot be tied to a peer, so the whole router is marked
+  (`RouterMonitor::out_of_sync`, `Event::RouterOutOfSync`).
+- The mark lasts until the view is replaced: a new Peer Up for the peer, or a
+  new BMP session (the router re-sends everything, RFC 7854 §3.3, §5). A
+  repeated Loc-RIB Peer Up keeps its routes (RFC 9069 §6.1.1) and so keeps
+  the mark.
+- The station never closes a session on its own for this. The embedding
+  code decides, and can close the session to get a fresh dump.
+
+### Rejected
+
+- **Closing the BMP session on every such error.** It guarantees a fresh
+  view, but one bad UPDATE would drop every peer's views from that router,
+  and a router that keeps sending it would reconnect in a loop.
+- **A configurable close.** Not needed yet: the event gives the embedding
+  code everything it needs to close the session itself.
+- **Reporting only.** The previous behaviour: a consumer that missed or
+  ignored the anomaly would present a stale view as current.
+
+### Consequences
+
+- A view is either known to match the router's reports, or says why it may
+  not; consumers should check `out_of_sync` before presenting a view as
+  current.
+- Verified by the `out_of_sync` tests in `pathvector-bmp/tests/monitor.rs`;
+  the rest of the station's RFC-required behaviour and local policies are in
+  `pathvector-bmp/RFC.md`, "Required by an RFC, and local policy".
+
+---
+
 ## ADR-016 — A handshake that fails during a Graceful Restart window keeps the retained routes
 
 **Date:** 2026-12-02  
