@@ -490,14 +490,33 @@ fn taken_loopback_port() -> (TcpListener, u16) {
     (listener, port)
 }
 
-fn hold_v6(port: u16) -> socket2::Socket {
-    let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
-    socket.set_only_v6(true).unwrap();
-    socket
-        .bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port).into())
-        .unwrap();
-    socket.listen(1).unwrap();
-    socket
+/// Listens on `[::]:port`, IPv6 only; port 0 lets the system choose.
+fn try_hold_v6(port: u16) -> std::io::Result<socket2::Socket> {
+    let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
+    socket.set_only_v6(true)?;
+    socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port).into())?;
+    socket.listen(1)?;
+    Ok(socket)
+}
+
+/// A port that stays taken on IPv6 only, chosen by the system so that it is
+/// free there (a port free on IPv4 can be in use on IPv6, by another test).
+fn taken_v6_port() -> (socket2::Socket, u16) {
+    let socket = try_hold_v6(0).unwrap();
+    let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+    (socket, port)
+}
+
+/// A port that stays taken on both IPv4 and IPv6. The system chooses it on
+/// IPv4; if another process holds it on IPv6, another one is chosen.
+fn taken_dual_port() -> (TcpListener, socket2::Socket, u16) {
+    for _ in 0..64 {
+        let (v4, port) = taken_port();
+        if let Ok(v6) = try_hold_v6(port) {
+            return (v4, v6, port);
+        }
+    }
+    panic!("no port free on both IPv4 and IPv6 in 64 tries");
 }
 
 fn degraded(report: &Report, reason: &str) -> bool {
@@ -586,8 +605,7 @@ async fn a_management_address_that_cannot_be_bound_fails_startup() {
 
 #[tokio::test]
 async fn no_bindable_bgp_listener_fails_startup() {
-    let (_v4, bgp) = taken_port();
-    let _v6 = hold_v6(bgp);
+    let (_v4, _v6, bgp) = taken_dual_port();
     let ports = Ports { bgp, ..ports() };
     let daemon = start(config_with(&ports, ""));
     assert_startup_failure(daemon, Startup::NoBgpListener).await;
@@ -638,10 +656,8 @@ async fn a_metrics_listener_that_cannot_be_bound_is_degraded() {
 async fn a_port_taken_before_the_daemon_binds_it_is_replaced() {
     let (_grpc, grpc) = taken_loopback_port();
     let (_v4, bgp_v4) = taken_port();
-    let bgp_v6 = free_port();
-    let _v6 = hold_v6(bgp_v6);
-    let (_both, bgp_both) = taken_port();
-    let _both_v6 = hold_v6(bgp_both);
+    let (_v6, bgp_v6) = taken_v6_port();
+    let (_both, _both_v6, bgp_both) = taken_dual_port();
     let (_health, health) = taken_loopback_port();
     let first = vec![
         Ports { grpc, ..ports() },
