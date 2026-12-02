@@ -17,6 +17,8 @@
 //! * events that do not fit the channel are held in order, and the peer is not
 //!   read while any are held (`outbox`).
 
+#[cfg(test)]
+mod late_dial_tests;
 mod link;
 pub mod listener;
 mod outbox;
@@ -155,8 +157,11 @@ enum CollisionPurpose {
     GracefulRestart,
 }
 
-/// A second incoming connection staged while resolving a potential RFC
-/// 4271 §6.8 collision or RFC 4724 §4.2 GR override.
+/// A second connection staged while resolving a potential RFC 4271 §6.8
+/// collision or RFC 4724 §4.2 GR override: an inbound connection accepted
+/// while `link` already holds one, or this session's own outbound dial when
+/// it completes after an inbound connection was adopted (issue #364; see
+/// `handle_dial_result`). `identity.origin` says which.
 ///
 /// `open` is `None` until the candidate has sent (and had validated) its
 /// own OPEN message. Once `Some`, the candidate is no longer read from —
@@ -573,8 +578,16 @@ struct Session<T: BgpTransport> {
     // Set when pending_transport is activated so the FSM receives TcpConnected
     // without going through the async connect-task path.
     pending_input: Option<FsmInput>,
-    // Pending outbound TCP connect (production path only).
+    // Pending outbound TCP connect (production path only). It is *not*
+    // abandoned when an inbound connection is adopted in Connect/Active: RFC
+    // 4271 §8.2.2 OpenSent/OpenConfirm/Established expect it to complete
+    // later (Event 16) and have it tracked per §6.8. See `handle_dial_result`.
     connect_task: Option<JoinHandle<io::Result<TcpStream>>>,
+    // Test-only: when set, `start_dial` hands the test a sender that completes
+    // the dial instead of connecting, so a test decides when and how the dial
+    // ends relative to an inbound connection.
+    #[cfg(test)]
+    test_dials: Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<io::Result<TcpStream>>>>,
     // Constructs a T from a freshly connected TcpStream. None in injected-transport
     // (test) mode — any reconnect attempt is treated as TcpFailed instead.
     connect_factory: Option<Box<dyn Fn(TcpStream) -> T + Send>>,
@@ -669,6 +682,8 @@ impl<T: BgpTransport> Session<T> {
             pending_transport: None,
             pending_input: None,
             connect_task: None,
+            #[cfg(test)]
+            test_dials: None,
             connect_factory: None,
             local_addr: None,
             transport_identity: None,
@@ -863,18 +878,9 @@ impl<T: BgpTransport> Session<T> {
 
                 result = recv_connect(&mut self.connect_task) => {
                     self.connect_task = None;
-                    return match result {
-                        Ok(stream) => {
-                            self.local_addr = stream.local_addr().ok().map(|a| a.ip());
-                            self.transport_identity =
-                                connection_identity(&stream, ConnectionOrigin::Outbound);
-                            // connect_task is only spawned when connect_factory is Some.
-                            self.link =
-                                Some(Link::new(self.connect_factory.as_ref().unwrap()(stream)));
-                            FsmInput::TcpConnected
-                        }
-                        Err(_) => FsmInput::TcpFailed,
-                    };
+                    if let Some(input) = self.handle_dial_result(result) {
+                        return input;
+                    }
                 }
 
                 msg = recv_message(reader), if reading => {
@@ -1197,6 +1203,16 @@ impl<T: BgpTransport> Session<T> {
             }
 
             // No established connection yet — accept the incoming one directly.
+            //
+            // An outbound dial may still be in flight (`connect_task`, from
+            // Connect). It is deliberately left running: RFC 4271 §8.2.2
+            // OpenSent says that if Tcp_CR_Acked (Event 16) is then received,
+            // "a second TCP connection may be in progress. This second TCP
+            // connection is tracked per Connection Collision processing
+            // (Section 6.8) until an OPEN message is received." The adopted
+            // connection stays `self.link`; `handle_dial_result` stages a late
+            // dial as a §6.8 candidate and never lets it replace this one
+            // (issue #364).
             State::Connect | State::Active => {
                 self.local_addr = stream.local_addr().ok().map(|a| a.ip());
                 self.transport_identity = connection_identity(&stream, ConnectionOrigin::Inbound);
@@ -1212,11 +1228,19 @@ impl<T: BgpTransport> Session<T> {
             // used for a direct accept, but hold it separately from
             // `self.link` until its OPEN is read and validated.
             State::OpenSent | State::OpenConfirm => {
-                self.stage_collision_candidate(stream, CollisionPurpose::Collision);
+                self.stage_collision_candidate(
+                    stream,
+                    ConnectionOrigin::Inbound,
+                    CollisionPurpose::Collision,
+                );
                 None
             }
             State::Established if self.fsm.peer_has_graceful_restart() => {
-                self.stage_collision_candidate(stream, CollisionPurpose::GracefulRestart);
+                self.stage_collision_candidate(
+                    stream,
+                    ConnectionOrigin::Inbound,
+                    CollisionPurpose::GracefulRestart,
+                );
                 None
             }
 
@@ -1237,20 +1261,149 @@ impl<T: BgpTransport> Session<T> {
         }
     }
 
+    /// Handles the end of this session's outbound dial (`connect_task`).
+    ///
+    /// In Idle, Connect or Active the FSM has no connection, and the dial is
+    /// the session's connection attempt: success is RFC 4271 Event 16
+    /// (`Tcp_CR_Acked`) and returns `TcpConnected`; failure is Event 18 and
+    /// returns `TcpFailed`. (A `link` can be left over in those states — a
+    /// candidate adopted after the primary failed into Idle, see `TODO.md` —
+    /// but the FSM never sent an OPEN on it, so it is not the session's
+    /// connection, and the dial replaces it as before.)
+    ///
+    /// In `OpenSent`, `OpenConfirm` or Established the FSM already has a
+    /// connection: an inbound one was adopted while the dial was in flight
+    /// (issue #364). That connection is *the*
+    /// session's connection — RFC 4271 §8.2.2 Connect/Active, Event 17: the
+    /// local system "completes BGP initialization", "sends an OPEN message to
+    /// its peer" and "changes its state to `OpenSent`" on it — so the dial's
+    /// outcome must never replace or fail it:
+    ///
+    /// - A failed dial is the failure of a second attempt, not of the live
+    ///   connection, so no `TcpFailed` reaches the FSM.
+    /// - A successful dial is a second connection. In `OpenSent`: "If a
+    ///   `TcpConnection_Valid` (Event 14), `Tcp_CR_Acked` (Event 16), or a
+    ///   `TcpConnectionConfirmed` event (Event 17) is received, a second TCP
+    ///   connection may be in progress. This second TCP connection is tracked
+    ///   per Connection Collision processing (Section 6.8) until an OPEN
+    ///   message is received." In `OpenConfirm`: "the success of a TCP
+    ///   connection (Event 16 or Event 17) while in `OpenConfirm`, the local
+    ///   system needs to track the second connection." So it is staged as a
+    ///   §6.8 candidate exactly like an inbound one, and §6.8 decides which
+    ///   connection survives once the BGP Identifiers are known.
+    /// - In Established, §6.8: "Unless allowed via configuration, a connection
+    ///   collision with an existing BGP connection that is in the Established
+    ///   state causes closing of the newly created connection." The dial is
+    ///   closed. (The RFC 4724 §4.2 override is for the *peer* reconnecting
+    ///   after a restart; our own stale dial is not that.)
+    ///
+    /// A connection closed here has had no OPEN sent on it, so it is closed
+    /// without a NOTIFICATION, as every staged candidate is: RFC 4271 §8.1.1
+    /// `SendNOTIFICATIONwithoutOPEN` is not supported, and "Without this
+    /// optional session attribute, the BGP connection assumes that an OPEN
+    /// message must be sent by a peer prior to the peer sending a NOTIFICATION
+    /// message."
+    fn handle_dial_result(&mut self, result: io::Result<TcpStream>) -> Option<FsmInput> {
+        use crate::fsm::State;
+
+        if matches!(
+            self.fsm.state(),
+            State::Idle | State::Connect | State::Active
+        ) {
+            return Some(match result {
+                Ok(stream) => {
+                    self.local_addr = stream.local_addr().ok().map(|a| a.ip());
+                    self.transport_identity =
+                        connection_identity(&stream, ConnectionOrigin::Outbound);
+                    // connect_task is only spawned when connect_factory is Some.
+                    self.link = Some(Link::new(self.connect_factory.as_ref().unwrap()(stream)));
+                    FsmInput::TcpConnected
+                }
+                Err(_) => FsmInput::TcpFailed,
+            });
+        }
+
+        let stream = match result {
+            Ok(stream) => stream,
+            Err(e) => {
+                tracing::debug!(
+                    peer = %self.config.peer_addr,
+                    error = %e,
+                    "outbound dial failed after an inbound connection was adopted; \
+                     keeping the adopted connection"
+                );
+                return None;
+            }
+        };
+
+        match self.fsm.state() {
+            State::OpenSent | State::OpenConfirm if self.pending_collision_candidate.is_none() => {
+                tracing::debug!(
+                    peer = %self.config.peer_addr,
+                    "outbound dial completed after an inbound connection was adopted; \
+                     tracking it as a collision candidate (RFC 4271 §6.8)"
+                );
+                self.stage_collision_candidate(
+                    stream,
+                    ConnectionOrigin::Outbound,
+                    CollisionPurpose::Collision,
+                );
+            }
+            state => {
+                // Established (§6.8 closes the new connection), or a candidate
+                // already staged (only one at a time, as for inbound ones).
+                tracing::debug!(
+                    peer = %self.config.peer_addr,
+                    fsm_state = ?state,
+                    "outbound dial completed after an inbound connection was adopted; \
+                     closing it and keeping the adopted connection"
+                );
+                drop(stream);
+            }
+        }
+        None
+    }
+
+    /// Starts the outbound TCP connection to the peer.
+    fn start_dial(&self) -> JoinHandle<io::Result<TcpStream>> {
+        #[cfg(test)]
+        if let Some(dials) = &self.test_dials {
+            let (done, result) = tokio::sync::oneshot::channel();
+            let _ = dials.send(done);
+            return tokio::spawn(async move {
+                result
+                    .await
+                    .unwrap_or_else(|_| Err(io::Error::other("test dial abandoned")))
+            });
+        }
+        let addr = self.config.peer_addr;
+        let md5_auth = self.config.tcp_md5.clone();
+        tokio::spawn(
+            async move { tcp_connect(&tcp_md5::KernelTcpMd5, addr, md5_auth.as_ref()).await },
+        )
+    }
+
     /// Wraps `stream` via `connect_factory` and stores it as
     /// `pending_collision_candidate`, starting the OPEN-wait deadline. A
     /// no-op (drops `stream`) if no `connect_factory` is configured
     /// (injected-transport/test mode without one set up), or if the
     /// identity can't be determined (conservatively refuse to stage
-    /// something we can't ever prove is a genuine reversed pair). Always
-    /// `Inbound` — every candidate arrives via `SessionCommand::IncomingConnection`.
+    /// something we can't ever prove is a genuine reversed pair). `origin`
+    /// is `Inbound` for a connection from `SessionCommand::IncomingConnection`
+    /// and `Outbound` for this session's own dial completing late (see
+    /// `handle_dial_result`).
     ///
     /// `purpose` is fixed here, at staging time, from the primary's state at
     /// this exact moment — see `CollisionPurpose` for why it must not be
     /// re-derived later from whatever the primary's state has become by the
     /// time the candidate is actually resolved.
-    fn stage_collision_candidate(&mut self, stream: TcpStream, purpose: CollisionPurpose) {
-        let Some(identity) = connection_identity(&stream, ConnectionOrigin::Inbound) else {
+    fn stage_collision_candidate(
+        &mut self,
+        stream: TcpStream,
+        origin: ConnectionOrigin,
+        purpose: CollisionPurpose,
+    ) {
+        let Some(identity) = connection_identity(&stream, origin) else {
             return;
         };
         let Some(factory) = &self.connect_factory else {
@@ -1434,6 +1587,7 @@ impl<T: BgpTransport> Session<T> {
             return;
         };
         let purpose = candidate.purpose;
+        let origin = candidate.identity.origin;
 
         let adopt = match self.fsm.state() {
             // Primary's own identity still unknown — wait for its own OPEN
@@ -1456,7 +1610,7 @@ impl<T: BgpTransport> Session<T> {
             State::OpenConfirm if purpose == CollisionPurpose::Collision => {
                 match self.fsm.peer_bgp_id() {
                     Some(existing_id) if existing_id == open.bgp_id => {
-                        self.config.local_bgp_id < open.bgp_id
+                        candidate_wins_collision(origin, self.config.local_bgp_id, open.bgp_id)
                     }
                     Some(_) => false,
                     None => return, // Shouldn't happen in OpenConfirm; wait rather than guess.
@@ -1535,7 +1689,7 @@ impl<T: BgpTransport> Session<T> {
                     peer = %self.config.peer_addr,
                     local_bgp_id = %self.config.local_bgp_id,
                     candidate_bgp_id = %open.bgp_id,
-                    "BGP collision: adopting validated incoming connection, closing existing"
+                    "BGP collision: adopting validated candidate connection, closing existing"
                 );
                 let outputs = self.fsm.process(FsmInput::CollisionDetected);
                 let _ = self.execute(outputs);
@@ -1602,11 +1756,14 @@ impl<T: BgpTransport> Session<T> {
                         self.link = Some(Link::new(t));
                         self.pending_input = Some(FsmInput::TcpConnected);
                     } else if self.connect_factory.is_some() {
-                        let addr = self.config.peer_addr;
-                        let md5_auth = self.config.tcp_md5.clone();
-                        self.connect_task = Some(tokio::spawn(async move {
-                            tcp_connect(&tcp_md5::KernelTcpMd5, addr, md5_auth.as_ref()).await
-                        }));
+                        // RFC 4271 §8.2.2 Connect, Event 9: "drops the TCP
+                        // connection, ... initiates a TCP connection". A dial
+                        // still in flight from the previous attempt is
+                        // aborted, not left to complete unobserved.
+                        if let Some(stale) = self.connect_task.take() {
+                            stale.abort();
+                        }
+                        self.connect_task = Some(self.start_dial());
                     } else {
                         // Injected-transport mode with no transport remaining — signal
                         // failure so the FSM can back off rather than hanging forever.
@@ -1761,6 +1918,28 @@ impl<T: BgpTransport> Session<T> {
         if let Some(t) = self.connect_task.take() {
             t.abort();
         }
+    }
+}
+
+/// Whether a validated collision candidate replaces the existing connection.
+///
+/// RFC 4271 §6.8: "The convention is to compare the BGP Identifiers of the
+/// peers involved in the collision and to retain only the connection
+/// initiated by the BGP speaker with the higher-valued BGP Identifier."
+/// Comparison is "done by converting them to host byte order and treating
+/// them as 4-octet unsigned integers", which is `Ipv4Addr`'s ordering.
+///
+/// The numbered steps 2 and 3 of §6.8 are written for the usual case, where
+/// the new connection is "the BGP connection initiated by the remote system";
+/// for an inbound candidate this is step 2, adopt when local < remote. A
+/// candidate can also be this session's own late dial (issue #364), which the
+/// local system initiated, so the convention keeps it when local > remote.
+/// Equal identifiers keep the existing connection (the RFC 6286 §2.3 AS-number
+/// tie-break is not implemented).
+fn candidate_wins_collision(origin: ConnectionOrigin, local: Ipv4Addr, remote: Ipv4Addr) -> bool {
+    match origin {
+        ConnectionOrigin::Inbound => local < remote,
+        ConnectionOrigin::Outbound => local > remote,
     }
 }
 
