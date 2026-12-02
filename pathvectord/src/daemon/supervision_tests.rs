@@ -1,7 +1,7 @@
 //! Issue #235: the three failure classes (startup failure, a task ending while
 //! the daemon runs, and a failing backend) and what each does to readiness.
 //!
-//! The tests drive the real composition root (`run_with`) with mock sessions,
+//! The tests drive the real composition root (`run_until`) with mock sessions,
 //! a scripted kernel and real sockets. That a supervisor notices both a return
 //! and a panic of each task is proved in `supervision/mod.rs`; here, ending
 //! each task of a running daemon proves that it is watched.
@@ -20,7 +20,10 @@ use std::{
 use pathvector_client::{DaemonClient, PathvectorClient, types::AddPeerParams};
 use pathvector_session::{
     fsm::SessionInfo,
-    message::{Capability, PathAttribute, RouteRefreshMessage, UpdateMessage},
+    message::{
+        Capability, CeaseError, NotificationError, NotificationMessage, PathAttribute,
+        RouteRefreshMessage, UpdateMessage, decode_shutdown_message,
+    },
     transport::{SessionCommand, SessionConfig, SessionEvent, SessionHandle},
 };
 use pathvector_sys::FibWrite;
@@ -33,12 +36,18 @@ use tokio::{
 };
 
 use super::{
-    bootstrap::{KernelFibParts, SnapshotState, build_daemon, run_with},
+    bootstrap::{
+        Exit, KernelFibParts, SnapshotState, StopOutcome, Stopped, build_daemon, run_until,
+    },
     event_loop::run_event_loop_with_heartbeat,
 };
 use crate::{
     config,
     management::ManagementListener,
+    shutdown::{
+        Signal, StopRequests,
+        coordinator::{Closed, KernelOutcome},
+    },
     supervision::{
         Cause, FatalFailure, Startup, Task,
         health::{Health, ListenerFamily, Report, Status},
@@ -47,6 +56,8 @@ use crate::{
 
 const PEER: &str = "192.0.2.1";
 const DOOMED_PEER: &str = "192.0.2.99";
+/// A peer whose session never reports that it has finished closing.
+const STUCK_PEER: &str = "192.0.2.77";
 const V4: Task = Task::BgpListener(ListenerFamily::Ipv4);
 const V6: Task = Task::BgpListener(ListenerFamily::Ipv6);
 
@@ -103,11 +114,41 @@ fn mock_sessions_counting() -> (
     Sessions,
     Arc<AtomicUsize>,
 ) {
+    let (spawn, sessions, starts, _) = mock_sessions_recording();
+    (spawn, sessions, starts)
+}
+
+/// What a mock session was told, other than to start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Told {
+    /// `SessionCommand::Notification`.
+    Notification(NotificationMessage),
+    /// `SessionCommand::HardStop`.
+    HardStop(NotificationMessage),
+    Retire,
+    Other,
+}
+
+type CommandLog = Arc<Mutex<Vec<(IpAddr, Told)>>>;
+
+/// [`mock_sessions_counting`], also recording what each session is told. A
+/// session answers `SessionCommand::Retire` as a real one does, with
+/// `SessionEvent::Retired`, except one to [`STUCK_PEER`].
+fn mock_sessions_recording() -> (
+    impl Fn(SessionConfig) -> MockSession + Clone + Send + Sync + 'static,
+    Sessions,
+    Arc<AtomicUsize>,
+    CommandLog,
+) {
     let sessions = Sessions::default();
     let scripts = Arc::clone(&sessions);
     let starts = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&starts);
+    let log = CommandLog::default();
+    let logged = Arc::clone(&log);
     let spawn = move |cfg: SessionConfig| {
+        let peer = cfg.peer_addr.ip();
+        let stuck = peer.to_string() == STUCK_PEER;
         assert_ne!(
             cfg.peer_addr.ip().to_string(),
             DOOMED_PEER,
@@ -117,10 +158,25 @@ fn mock_sessions_counting() -> (
         let (updates, mut update_rx) = mpsc::channel(8);
         let (commands, mut command_rx) = mpsc::channel(8);
         let started = Arc::clone(&counted);
+        let log = Arc::clone(&logged);
+        // Weak: the session's event stream must end when its script does.
+        let retired = event_tx.downgrade();
         tokio::spawn(async move {
             while let Some(command) = command_rx.recv().await {
-                if matches!(command, SessionCommand::Start) {
-                    started.fetch_add(1, Ordering::SeqCst);
+                let told = match command {
+                    SessionCommand::Start => {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    SessionCommand::Notification(n) => Told::Notification(n),
+                    SessionCommand::HardStop(n) => Told::HardStop(n),
+                    SessionCommand::Retire => Told::Retire,
+                    _ => Told::Other,
+                };
+                let is_retire = told == Told::Retire;
+                log.lock().unwrap().push((peer, told));
+                if let (true, Some(events)) = (is_retire && !stuck, retired.upgrade()) {
+                    let _ = events.send(SessionEvent::Retired).await;
                 }
             }
         });
@@ -142,7 +198,7 @@ fn mock_sessions_counting() -> (
             starts: Arc::clone(&counted),
         }
     };
-    (spawn, sessions, starts)
+    (spawn, sessions, starts, log)
 }
 
 fn established() -> SessionEvent {
@@ -189,6 +245,8 @@ struct Kernel {
     writes_fail: Arc<AtomicBool>,
     writer_panics: Arc<AtomicBool>,
     snapshot: Arc<Mutex<SnapshotState>>,
+    /// The routes written and not removed.
+    routes: Arc<Mutex<std::collections::BTreeSet<(IpAddr, u8)>>>,
 }
 
 impl Kernel {
@@ -198,7 +256,25 @@ impl Kernel {
             writes_fail: Arc::default(),
             writer_panics: Arc::default(),
             snapshot: Arc::new(Mutex::new(SnapshotState::Current)),
+            routes: Arc::default(),
         }
+    }
+
+    fn routes(&self) -> Vec<(IpAddr, u8)> {
+        self.routes.lock().unwrap().iter().copied().collect()
+    }
+
+    /// A write: it fails or not as the test says, and is recorded if it
+    /// succeeds.
+    fn put(&self, destination: impl Into<IpAddr>, len: u8, present: bool) -> io::Result<()> {
+        self.write()?;
+        let mut routes = self.routes.lock().unwrap();
+        if present {
+            routes.insert((destination.into(), len));
+        } else {
+            routes.remove(&(destination.into(), len));
+        }
+        Ok(())
     }
 
     fn without_writer() -> Self {
@@ -245,29 +321,32 @@ impl Kernel {
 }
 
 impl FibWrite for Kernel {
-    async fn install_v4(&self, _: Ipv4Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
-        self.write()
+    fn held_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        self.routes()
     }
-    async fn withdraw_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
-        self.write()
+    async fn install_v4(&self, d: Ipv4Addr, l: u8, _: ImmediateNextHop) -> io::Result<()> {
+        self.put(d, l, true)
     }
-    async fn install_v6(&self, _: Ipv6Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
-        self.write()
+    async fn withdraw_v4(&self, d: Ipv4Addr, l: u8) -> io::Result<()> {
+        self.put(d, l, false)
     }
-    async fn withdraw_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
-        self.write()
+    async fn install_v6(&self, d: Ipv6Addr, l: u8, _: ImmediateNextHop) -> io::Result<()> {
+        self.put(d, l, true)
     }
-    async fn install_blackhole_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
-        self.write()
+    async fn withdraw_v6(&self, d: Ipv6Addr, l: u8) -> io::Result<()> {
+        self.put(d, l, false)
     }
-    async fn withdraw_blackhole_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
-        self.write()
+    async fn install_blackhole_v4(&self, d: Ipv4Addr, l: u8) -> io::Result<()> {
+        self.put(d, l, true)
     }
-    async fn install_blackhole_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
-        self.write()
+    async fn withdraw_blackhole_v4(&self, d: Ipv4Addr, l: u8) -> io::Result<()> {
+        self.put(d, l, false)
     }
-    async fn withdraw_blackhole_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
-        self.write()
+    async fn install_blackhole_v6(&self, d: Ipv6Addr, l: u8) -> io::Result<()> {
+        self.put(d, l, true)
+    }
+    async fn withdraw_blackhole_v6(&self, d: Ipv6Addr, l: u8) -> io::Result<()> {
+        self.put(d, l, false)
     }
 }
 
@@ -332,25 +411,43 @@ fn rpki(port: u16, reject_invalid: bool) -> String {
 
 struct Daemon {
     health: Health,
-    run: JoinHandle<FatalFailure>,
+    run: JoinHandle<Exit>,
     sessions: Sessions,
     /// How many sessions the daemon has started.
     starts: Arc<AtomicUsize>,
+    /// What each session has been told.
+    told: CommandLog,
+    /// A SIGINT or SIGTERM sent here reaches the daemon as one would.
+    stop: mpsc::UnboundedSender<Signal>,
+    kernel: Kernel,
 }
 
 fn start_with(cfg: config::Config, kernel: Kernel) -> Daemon {
-    let (spawn, sessions, starts) = mock_sessions_counting();
+    let (spawn, sessions, starts, told) = mock_sessions_recording();
     let health = Health::new();
+    let stopped = StopRequests::none();
+    let stop = stopped.sender();
+    let table = kernel.clone();
     let kernel = std::future::ready(kernel.parts());
     let management =
         ManagementListener::load(&cfg.daemon.management, cfg.daemon.grpc_port, Path::new("."))
             .unwrap();
-    let run = tokio::spawn(run_with(cfg, management, spawn, health.clone(), kernel));
+    let run = tokio::spawn(run_until(
+        cfg,
+        management,
+        spawn,
+        health.clone(),
+        kernel,
+        stopped,
+    ));
     Daemon {
         health,
         run,
         sessions,
         starts,
+        told,
+        stop,
+        kernel: table,
     }
 }
 
@@ -488,7 +585,10 @@ impl Daemon {
         let failure = tokio::time::timeout(Duration::from_secs(10), self.run)
             .await
             .expect("the daemon kept running")
-            .expect("run_with panicked");
+            .expect("run_until panicked");
+        let Exit::Failed(failure) = failure else {
+            panic!("the daemon was stopped, not failed");
+        };
         (failure, self.health.report())
     }
 
@@ -1224,4 +1324,295 @@ async fn an_event_loop_that_cannot_progress_is_not_ready() {
     drop(stuck);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(health.report().ready);
+}
+
+// ── Shutdown (issue #233) ────────────────────────────────────────────────
+
+/// A daemon on free ports, its one peer changed by `tune`.
+async fn start_tuned(extra: &str, tune: impl Fn(&mut config::Config)) -> (Daemon, Ports) {
+    for attempt in 1..=START_ATTEMPTS {
+        let ports = ports();
+        let mut cfg = config_with(&ports, extra);
+        tune(&mut cfg);
+        let daemon = start_with(cfg, Kernel::healthy());
+        let report = daemon.settled().await;
+        match port_conflict(&report, false) {
+            None => return (daemon, ports),
+            Some(conflict) => {
+                eprintln!("start {attempt}: {conflict}; trying other ports");
+                daemon.run.abort();
+            }
+        }
+    }
+    panic!("the daemon could not bind its ports in {START_ATTEMPTS} tries");
+}
+
+impl Daemon {
+    /// A SIGTERM, and what the daemon did about it.
+    async fn terminated(self) -> Stopped {
+        self.stop.send(Signal::Terminate).unwrap();
+        self.stopped().await
+    }
+
+    async fn stopped(self) -> Stopped {
+        let exit = tokio::time::timeout(Duration::from_secs(10), self.run)
+            .await
+            .expect("the daemon kept running")
+            .expect("run_until panicked");
+        match exit {
+            Exit::Stopped(stopped) => stopped,
+            Exit::Failed(failure) => panic!("the daemon failed instead: {failure}"),
+        }
+    }
+
+    /// Establishes the peer, has it announce a route and waits for the kernel
+    /// to hold it.
+    async fn installed_a_route(&self) {
+        self.ready().await;
+        self.learn_a_route().await;
+        for _ in 0..500 {
+            if !self.kernel.routes().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the route never reached the kernel");
+    }
+
+    fn told(&self) -> Vec<(IpAddr, Told)> {
+        self.told.lock().unwrap().clone()
+    }
+
+    async fn told_something(&self, what: &str) {
+        for _ in 0..500 {
+            if !self.told().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{what}: no session was told anything");
+    }
+}
+
+/// RFC 4486 §4: Cease / Administrative Shutdown, with RFC 9003's message.
+fn administrative_shutdown(told: &Told) -> Option<(bool, Option<String>)> {
+    let (hard, n) = match told {
+        Told::HardStop(n) => (true, n),
+        Told::Notification(n) => (false, n),
+        _ => return None,
+    };
+    (n.error == NotificationError::Cease(CeaseError::AdministrativeShutdown))
+        .then(|| (hard, decode_shutdown_message(&n.data)))
+}
+
+fn done(stopped: &Stopped) -> &crate::shutdown::coordinator::Report {
+    match &stopped.outcome {
+        StopOutcome::Done(report) => report,
+        _ => panic!("shutdown did not run to its end"),
+    }
+}
+
+/// RFC 4486 §4: an administrative shutdown is a Cease with subcode 2, and
+/// RFC 9003 §2 puts the reason in it. The peer's own reason beats the
+/// daemon's. By default the kernel's routes are withdrawn, after the sessions
+/// close, so that a peer is not still sending traffic to a router that has
+/// stopped forwarding for it.
+#[tokio::test]
+async fn sigterm_closes_each_session_with_administrative_shutdown_and_withdraws_routes() {
+    let (daemon, _) = start_tuned("shutdown_message = \"upgrade at 02:00\"", |_| {}).await;
+    daemon.installed_a_route().await;
+    assert_eq!(daemon.kernel.routes().len(), 1);
+    let peer: IpAddr = PEER.parse().unwrap();
+    let kernel = daemon.kernel.clone();
+    let told = Arc::clone(&daemon.told);
+
+    let stopped = daemon.terminated().await;
+
+    assert_eq!(stopped.signal, Signal::Terminate);
+    let report = done(&stopped);
+    assert!(report.complete(), "{report:?}");
+    assert_eq!(
+        report.sessions,
+        Some(Closed {
+            closed: 1,
+            outstanding: 0
+        })
+    );
+    assert_eq!(
+        report.kernel,
+        Some(KernelOutcome::Withdrawn {
+            removed: 1,
+            failed: 0
+        })
+    );
+    assert_eq!(stopped.exit_code(), 0);
+    assert!(kernel.routes().is_empty());
+    let told = told.lock().unwrap().clone();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told[0].0, peer);
+    assert_eq!(
+        administrative_shutdown(&told[0].1),
+        Some((true, Some("upgrade at 02:00".to_string()))),
+        "{told:?}"
+    );
+    assert_eq!(told[1], (peer, Told::Retire));
+}
+
+#[tokio::test]
+async fn a_peers_own_reason_is_sent_in_place_of_the_daemons() {
+    let (daemon, _) = start_tuned("shutdown_message = \"daemon wide\"", |cfg| {
+        cfg.peers[0].shutdown_message = Some("just this peer".into());
+    })
+    .await;
+    daemon.ready().await;
+    let told = Arc::clone(&daemon.told);
+    daemon.terminated().await;
+    let told = told.lock().unwrap().clone();
+    assert_eq!(
+        administrative_shutdown(&told[0].1),
+        Some((true, Some("just this peer".to_string())))
+    );
+}
+
+/// With nothing configured there is no message to send: RFC 9003 makes it
+/// optional.
+#[tokio::test]
+async fn no_reason_is_sent_unless_one_is_configured() {
+    let (daemon, _) = start_tuned("", |_| {}).await;
+    daemon.ready().await;
+    let told = Arc::clone(&daemon.told);
+    daemon.terminated().await;
+    let told = told.lock().unwrap().clone();
+    assert_eq!(administrative_shutdown(&told[0].1), Some((true, None)));
+}
+
+/// SIGINT is the same stop, and says so.
+#[tokio::test]
+async fn sigint_stops_the_daemon_like_sigterm() {
+    let (daemon, _) = start_tuned("", |_| {}).await;
+    daemon.ready().await;
+    daemon.stop.send(Signal::Interrupt).unwrap();
+    let stopped = daemon.stopped().await;
+    assert_eq!(stopped.signal, Signal::Interrupt);
+    assert!(done(&stopped).complete());
+}
+
+/// `retain`: the daemon leaves the kernel as it is and closes the session
+/// with a plain NOTIFICATION. RFC 8538 §3.1: only a Hard Reset makes a
+/// restarting peer flush, so the one that is not a Hard Reset leaves its
+/// routes to be retained.
+#[tokio::test]
+async fn retain_mode_keeps_the_kernel_routes_and_sends_no_hard_reset() {
+    let (daemon, _) = start_tuned("shutdown_mode = \"retain\"", |_| {}).await;
+    daemon.installed_a_route().await;
+    let kernel = daemon.kernel.clone();
+    let told = Arc::clone(&daemon.told);
+
+    let stopped = daemon.terminated().await;
+
+    let report = done(&stopped);
+    assert!(report.complete(), "{report:?}");
+    assert_eq!(report.kernel, Some(KernelOutcome::Retained { routes: 1 }));
+    assert_eq!(kernel.routes().len(), 1);
+    let told = told.lock().unwrap().clone();
+    assert_eq!(administrative_shutdown(&told[0].1), Some((false, None)));
+    assert_eq!(told[1].1, Told::Retire);
+}
+
+/// Asked before any session has started, the daemon starts none.
+#[tokio::test]
+async fn a_stop_requested_during_startup_starts_no_session() {
+    for attempt in 1..=START_ATTEMPTS {
+        let ports = ports();
+        let daemon = start_with(config_with(&ports, ""), Kernel::healthy());
+        // The runtime has not yet run the daemon: this is queued before it
+        // binds anything.
+        daemon.stop.send(Signal::Terminate).unwrap();
+        let starts = Arc::clone(&daemon.starts);
+        let exit = tokio::time::timeout(Duration::from_secs(10), daemon.run)
+            .await
+            .expect("the daemon kept running")
+            .expect("run_until panicked");
+        match exit {
+            Exit::Stopped(stopped) => {
+                assert!(matches!(stopped.outcome, StopOutcome::BeforeStart));
+                assert_eq!(stopped.exit_code(), 0);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(starts.load(Ordering::SeqCst), 0);
+                return;
+            }
+            // A port was taken by someone else: try others.
+            Exit::Failed(failure) => eprintln!("start {attempt}: {failure}"),
+        }
+    }
+    panic!("the daemon could not bind its ports in {START_ATTEMPTS} tries");
+}
+
+/// The shutdown has a deadline: a session that never reports it is closed is
+/// reported, the exit is not clean, and the daemon does not wait for it.
+/// Meanwhile it is alive but not ready, and refuses to change.
+#[tokio::test]
+async fn a_session_that_never_closes_is_reported_at_the_deadline() {
+    let (daemon, ports) = start_tuned("shutdown_deadline = 1", |cfg| {
+        cfg.peers[0].address = STUCK_PEER.parse().unwrap();
+    })
+    .await;
+    daemon.ready().await;
+    daemon.stop.send(Signal::Terminate).unwrap();
+    let began = std::time::Instant::now();
+
+    // While it waits.
+    daemon.told_something("closing").await;
+    let report = daemon.health.report();
+    assert!(report.live, "{report:?}");
+    assert!(!report.ready, "{report:?}");
+    assert!(unmet(&report, "shutting_down"), "{report:?}");
+    let mut client = client(&ports);
+    let refused = client
+        .add_peer(AddPeerParams {
+            address: "192.0.2.50".parse().unwrap(),
+            remote_as: 65050,
+            port: None,
+            import_default: None,
+            export_default: None,
+            md5_password: None,
+        })
+        .await
+        .expect_err("a change was accepted during shutdown");
+    assert!(refused.to_string().contains("shutting down"), "{refused}");
+    // Reading still works.
+    client.list_peers().await.expect("reads are still served");
+
+    let stopped = daemon.stopped().await;
+    let report = done(&stopped);
+    assert!(!report.complete(), "{report:?}");
+    assert_eq!(
+        report.sessions,
+        Some(Closed {
+            closed: 0,
+            outstanding: 1
+        })
+    );
+    assert_eq!(stopped.exit_code(), 1);
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "took {:?}",
+        began.elapsed()
+    );
+}
+
+/// A second SIGTERM or SIGINT is an operator who will not wait.
+#[tokio::test]
+async fn a_second_request_abandons_the_shutdown() {
+    let (daemon, _) = start_tuned("shutdown_deadline = 60", |cfg| {
+        cfg.peers[0].address = STUCK_PEER.parse().unwrap();
+    })
+    .await;
+    daemon.ready().await;
+    daemon.stop.send(Signal::Terminate).unwrap();
+    daemon.told_something("closing").await;
+    daemon.stop.send(Signal::Interrupt).unwrap();
+    let stopped = daemon.stopped().await;
+    assert!(matches!(stopped.outcome, StopOutcome::Abandoned));
+    assert_eq!(stopped.exit_code(), 1);
 }

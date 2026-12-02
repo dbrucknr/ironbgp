@@ -119,10 +119,22 @@ async fn main() {
     log_restore(&persistence::restore(&mut cfg, saved));
     cfg.sidecar_path = Some(store.path().to_path_buf());
 
-    // Returns only if startup fails or something required is lost.
-    let failure = daemon::run(cfg, management).await;
-    tracing::error!(%failure, "pathvectord exiting");
-    std::process::exit(1);
+    // Before anything starts: from here a SIGINT or SIGTERM is a request to
+    // stop, never the end of the process by itself.
+    let stop = shutdown::StopRequests::install().unwrap_or_else(|e| {
+        eprintln!("cannot handle SIGINT and SIGTERM: {e}");
+        std::process::exit(1);
+    });
+
+    // Returns if startup fails, something required is lost, or it is asked to
+    // stop.
+    match daemon::run(cfg, management, stop).await {
+        daemon::Exit::Failed(failure) => {
+            tracing::error!(%failure, "pathvectord exiting");
+            std::process::exit(1);
+        }
+        daemon::Exit::Stopped(stopped) => std::process::exit(stopped.exit_code()),
+    }
 }
 
 /// Says where the sidecar and the config file disagree.

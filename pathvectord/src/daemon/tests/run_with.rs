@@ -64,8 +64,6 @@ impl SessionHandle for MockSessionHandle {
 struct MockPeer {
     /// Send events into the forwarding task that `build_daemon` spawned.
     event_tx: mpsc::Sender<SessionEvent>,
-    /// `true` after `start()` has been called on the handle.
-    started: Arc<AtomicBool>,
 }
 
 /// Returns a `spawn_fn` compatible with [`build_daemon`] together with a
@@ -81,10 +79,7 @@ fn make_mock_spawn() -> (
         let (update_tx, _update_rx) = mpsc::channel(8);
         let (stop_tx, _stop_rx) = mpsc::channel(8);
         let started = Arc::new(AtomicBool::new(false));
-        peers_clone.lock().unwrap().push(MockPeer {
-            event_tx,
-            started: Arc::clone(&started),
-        });
+        peers_clone.lock().unwrap().push(MockPeer { event_tx });
         MockSessionHandle {
             event_rx,
             update_tx,

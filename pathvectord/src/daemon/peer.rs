@@ -862,6 +862,13 @@ pub(super) async fn run_command_processor<H, F, P>(
             else => break,
         };
         match cmd {
+            DaemonCommand::Quiesce(reply) => {
+                // No peer changes after this: shutdown closes the sessions
+                // that exist, so none may be added behind it.
+                let _ = reply.send(());
+                break;
+            }
+
             DaemonCommand::CompleteReplay(reply) => {
                 let outcome = replay::complete_replay(&state, &stop_senders).await;
                 if outcome == ReplayOutcome::Released {

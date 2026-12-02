@@ -1159,6 +1159,40 @@ mod tests {
         cfg.daemon.fib_tables()
     }
 
+    fn daemon(settings: &str) -> Result<DaemonConfig, toml::de::Error> {
+        let toml = format!("[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n{settings}");
+        toml::from_str::<Config>(&toml).map(|cfg| cfg.daemon)
+    }
+
+    /// Issue #233: what a stop does is decided by the operator, and a value
+    /// that could not work is refused when the file is read.
+    #[test]
+    fn shutdown_settings_default_and_refuse_what_cannot_work() {
+        let default = daemon("").unwrap();
+        assert_eq!(default.shutdown_deadline, ShutdownDeadline::default());
+        assert_eq!(default.shutdown_mode, ShutdownMode::Withdraw);
+        assert!(default.shutdown_message.is_none());
+
+        let set = daemon(
+            "shutdown_deadline = 20\nshutdown_mode = \"retain\"\nshutdown_message = \"upgrade\"",
+        )
+        .unwrap();
+        assert_eq!(
+            set.shutdown_deadline,
+            ShutdownDeadline::try_from(20).unwrap()
+        );
+        assert_eq!(set.shutdown_mode, ShutdownMode::Retain);
+        assert_eq!(set.shutdown_message.unwrap().as_str(), "upgrade");
+
+        // No time to say anything, more than a service manager would wait.
+        assert!(daemon("shutdown_deadline = 0").is_err());
+        assert!(daemon("shutdown_deadline = 301").is_err());
+        assert!(daemon("shutdown_mode = \"leave\"").is_err());
+        // RFC 9003 §3: no more than 128 octets; §6: no line breaks.
+        assert!(daemon(&format!("shutdown_message = \"{}\"", "x".repeat(129))).is_err());
+        assert!(daemon("shutdown_message = \"a\\nb\"").is_err());
+    }
+
     /// Issue #300. RFC 4271 §3.2 resolves next hops with the Routing Table;
     /// which kernel table BGP routes go into is local policy, so a table of
     /// their own says nothing about where to resolve.

@@ -89,6 +89,7 @@ mod replay;
 mod rib_snapshot;
 mod route;
 mod rpki_feed;
+mod shutdown;
 mod stale_timer;
 mod startup_gate;
 mod state;
@@ -190,7 +191,7 @@ mod session_restart_tests;
 #[cfg(test)]
 mod session_retire_tests;
 
-pub(crate) use bootstrap::run;
+pub(crate) use bootstrap::{Exit, run};
 pub(crate) use command::DaemonCommand;
 pub(crate) use peering::policy_defaults;
 pub(crate) use policy_store::{

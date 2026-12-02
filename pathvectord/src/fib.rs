@@ -103,9 +103,11 @@ use pathvector_sys::{
 };
 use pathvector_types::{IpAddress, NextHop, Nlri};
 use tokio::{
-    sync::{Notify, watch},
+    sync::{Notify, mpsc, oneshot, watch},
     task::JoinHandle,
 };
+
+use crate::shutdown::{ShutdownMode, coordinator::KernelOutcome};
 
 pub(crate) mod journal;
 
@@ -538,6 +540,14 @@ pub(crate) struct FibManager {
     pending_v6: Arc<Mutex<HashMap<Nlri<Ipv6Addr>, PendingV6>>>,
     reresolve: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    /// Asks the writer task to finish for good ([`FibManager::finish`]).
+    finish: mpsc::UnboundedSender<Finish>,
+}
+
+/// A request to the writer task to end, with where to say what it did.
+struct Finish {
+    mode: ShutdownMode,
+    done: oneshot::Sender<KernelOutcome>,
 }
 
 impl FibManager {
@@ -562,6 +572,7 @@ impl FibManager {
         let pending_v6 = Arc::new(Mutex::new(HashMap::new()));
         let reresolve = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
+        let (finish, finish_rx) = mpsc::unbounded_channel();
         let task = spawn_writer(
             writer,
             resolver,
@@ -569,14 +580,46 @@ impl FibManager {
             Arc::clone(&pending_v6),
             Arc::clone(&reresolve),
             Arc::clone(&notify),
+            finish_rx,
         );
         let manager = Self {
             pending_v4,
             pending_v6,
             reresolve,
             notify,
+            finish,
         };
         (manager, task)
+    }
+
+    /// Ends the writer task for good, as `mode` says, once nothing else
+    /// would change a route. The caller has stopped the changes first (the
+    /// event loop is quiesced): the task takes what is pending as it is.
+    ///
+    /// - [`ShutdownMode::Retain`]: what is pending is applied, so that the
+    ///   kernel holds what the Loc-RIB last chose, and every route stays.
+    /// - [`ShutdownMode::Withdraw`]: what is pending is dropped, and every
+    ///   route the writer holds is removed, null routes included. One that
+    ///   cannot be is counted, and stays named in the route journal for the
+    ///   next start to remove.
+    ///
+    /// Afterwards nothing is written, whatever is applied.
+    ///
+    /// If the task is already gone, the routes it left are not known: it
+    /// returns what it can say, nothing removed.
+    pub(crate) async fn finish(&self, mode: ShutdownMode) -> KernelOutcome {
+        let (done, outcome) = oneshot::channel();
+        let gone = match mode {
+            ShutdownMode::Retain => KernelOutcome::Retained { routes: 0 },
+            ShutdownMode::Withdraw => KernelOutcome::Withdrawn {
+                removed: 0,
+                failed: 0,
+            },
+        };
+        if self.finish.send(Finish { mode, done }).is_err() {
+            return gone;
+        }
+        outcome.await.unwrap_or(gone)
     }
 
     /// Snapshot the pending IPv4 map — used only in tests.
@@ -1384,6 +1427,7 @@ fn spawn_writer<W, R>(
     pending_v6: Arc<Mutex<HashMap<Nlri<Ipv6Addr>, PendingV6>>>,
     routing_changed: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    mut finish: mpsc::UnboundedReceiver<Finish>,
 ) -> JoinHandle<()>
 where
     W: FibWrite + Send + Sync + 'static,
@@ -1408,6 +1452,13 @@ where
             // Each `async` block is there so that a timer is made only when
             // polled: `select!` evaluates a disabled branch's expression too.
             tokio::select! {
+                // First: a stop that has been asked for is not put off by work.
+                biased;
+                Some(request) = finish.recv() => {
+                    let outcome = task.finish(request.mode).await;
+                    let _ = request.done.send(outcome);
+                    return;
+                }
                 () = notify.notified(), if frozen.is_none() => task.run().await,
                 () = async { tokio::time::sleep_until(retry_at).await }, if waiting => {
                     task.retry_blocked().await;
@@ -1499,6 +1550,92 @@ where
         }
         // A removal may have been made that could not be noted.
         self.check_record();
+    }
+
+    /// The last thing the task does: see [`FibManager::finish`].
+    async fn finish(&mut self, mode: ShutdownMode) -> KernelOutcome {
+        match mode {
+            ShutdownMode::Retain => {
+                // A journal that cannot be written means nothing can be.
+                if self.frozen.is_none() {
+                    self.run().await;
+                }
+                KernelOutcome::Retained {
+                    routes: self.routes_held().len(),
+                }
+            }
+            ShutdownMode::Withdraw => {
+                self.pending_v4.lock().unwrap().clear();
+                self.pending_v6.lock().unwrap().clear();
+                self.withdraw_everything().await
+            }
+        }
+    }
+
+    /// Every prefix the writer has a route for: what it was asked to install,
+    /// and what the writer itself says it holds (null routes among them).
+    fn routes_held(&self) -> HashSet<(IpAddr, u8)> {
+        let mut held: HashSet<(IpAddr, u8)> = self.writer.held_prefixes().into_iter().collect();
+        held.extend(
+            self.book
+                .v4
+                .routes
+                .keys()
+                .map(|n| (IpAddr::from(n.prefix().ip()), n.prefix_len())),
+        );
+        held.extend(
+            self.book
+                .v6
+                .routes
+                .keys()
+                .map(|n| (IpAddr::from(n.prefix().ip()), n.prefix_len())),
+        );
+        held
+    }
+
+    async fn withdraw_everything(&mut self) -> KernelOutcome {
+        let routes: Vec<(IpAddr, u8)> = self.routes_held().into_iter().collect();
+        // One record for all of them, as a batch makes, rather than a sync per
+        // route.
+        let changes: Vec<Change> = routes
+            .iter()
+            .map(|&(destination, prefix_len)| Change {
+                destination,
+                prefix_len,
+                to: None,
+            })
+            .collect();
+        if let Err(e) = self.writer.prepare(&changes)
+            && is_unrecorded(&e)
+        {
+            tracing::error!(
+                routes = routes.len(),
+                "kernel routes not removed at shutdown: {e}; the next start removes them"
+            );
+            return KernelOutcome::Withdrawn {
+                removed: 0,
+                failed: routes.len(),
+            };
+        }
+        let (mut removed, mut failed) = (0, 0);
+        for (destination, prefix_len) in routes {
+            let result = match destination {
+                IpAddr::V4(dst) => self.writer.withdraw_v4(dst, prefix_len).await,
+                IpAddr::V6(dst) => self.writer.withdraw_v6(dst, prefix_len).await,
+            };
+            match result {
+                Ok(()) => removed += 1,
+                Err(e) => {
+                    failed += 1;
+                    tracing::warn!(
+                        prefix = %format!("{destination}/{prefix_len}"),
+                        "kernel route not removed at shutdown: {e}"
+                    );
+                }
+            }
+        }
+        self.book = RouteBook::default();
+        KernelOutcome::Withdrawn { removed, failed }
     }
 
     async fn retry_blocked(&mut self) {
@@ -3257,6 +3394,7 @@ mod tests {
             pending_v6: Default::default(),
             reresolve: Default::default(),
             notify: Default::default(),
+            finish: tokio::sync::mpsc::unbounded_channel().0,
         }
     }
 
@@ -3961,5 +4099,218 @@ mod tests {
             c.withdrawn_v6.is_empty(),
             "failed withdraw_v6 must not be recorded"
         );
+    }
+
+    // ── Finishing at shutdown (issue #233) ───────────────────────────────────
+
+    mod finishing {
+        use std::{
+            collections::BTreeMap,
+            io,
+            net::{IpAddr, Ipv4Addr, Ipv6Addr},
+            sync::{Arc, Mutex},
+        };
+
+        use pathvector_rib::BestPathChange;
+        use pathvector_sys::FibWrite;
+
+        use super::{
+            ApplyFibChange, FibManager, ImmediateNextHop, NextHopAsGateway, nlri4, nlri6, route4,
+            route6,
+        };
+        use crate::shutdown::{ShutdownMode, coordinator::KernelOutcome};
+
+        /// A kernel that keeps a table and, as the real writer does, says what
+        /// it holds.
+        #[derive(Clone, Default)]
+        struct Kernel {
+            table: Arc<Mutex<BTreeMap<(IpAddr, u8), &'static str>>>,
+            /// Removals of these fail.
+            stuck: Arc<Mutex<Vec<IpAddr>>>,
+        }
+
+        impl Kernel {
+            fn set(&self, dst: impl Into<IpAddr>, len: u8, what: Option<&'static str>) {
+                let mut table = self.table.lock().unwrap();
+                match what {
+                    Some(what) => table.insert((dst.into(), len), what),
+                    None => table.remove(&(dst.into(), len)),
+                };
+            }
+
+            fn routes(&self) -> Vec<((IpAddr, u8), &'static str)> {
+                self.table.lock().unwrap().clone().into_iter().collect()
+            }
+
+            fn remove(&self, dst: IpAddr, len: u8) -> io::Result<()> {
+                if self.stuck.lock().unwrap().contains(&dst) {
+                    return Err(io::Error::other("stuck"));
+                }
+                self.set(dst, len, None);
+                Ok(())
+            }
+        }
+
+        impl FibWrite for Kernel {
+            fn held_prefixes(&self) -> Vec<(IpAddr, u8)> {
+                self.table.lock().unwrap().keys().copied().collect()
+            }
+            async fn install_v4(&self, d: Ipv4Addr, l: u8, _: ImmediateNextHop) -> io::Result<()> {
+                self.set(d, l, Some("unicast"));
+                Ok(())
+            }
+            async fn withdraw_v4(&self, d: Ipv4Addr, l: u8) -> io::Result<()> {
+                self.remove(d.into(), l)
+            }
+            async fn install_v6(&self, d: Ipv6Addr, l: u8, _: ImmediateNextHop) -> io::Result<()> {
+                self.set(d, l, Some("unicast"));
+                Ok(())
+            }
+            async fn withdraw_v6(&self, d: Ipv6Addr, l: u8) -> io::Result<()> {
+                self.remove(d.into(), l)
+            }
+            async fn install_blackhole_v4(&self, d: Ipv4Addr, l: u8) -> io::Result<()> {
+                self.set(d, l, Some("null"));
+                Ok(())
+            }
+            async fn withdraw_blackhole_v4(&self, d: Ipv4Addr, l: u8) -> io::Result<()> {
+                self.remove(d.into(), l)
+            }
+            async fn install_blackhole_v6(&self, d: Ipv6Addr, l: u8) -> io::Result<()> {
+                self.set(d, l, Some("null"));
+                Ok(())
+            }
+            async fn withdraw_blackhole_v6(&self, d: Ipv6Addr, l: u8) -> io::Result<()> {
+                self.remove(d.into(), l)
+            }
+        }
+
+        /// Lets the writer task apply everything queued.
+        async fn settle(fib: &FibManager) {
+            tokio::task::yield_now().await;
+            while !(fib.pending_v4_snapshot().is_empty() && fib.pending_v6_snapshot().is_empty()) {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// Two unicast routes, one per family, and a null route.
+        async fn with_routes() -> (FibManager, Kernel) {
+            let kernel = Kernel::default();
+            let fib = FibManager::new(kernel.clone(), NextHopAsGateway);
+            fib.apply_v4(BestPathChange::Announced(
+                nlri4("10.1.0.0/16"),
+                route4("10.1.0.0/16", "192.0.2.1"),
+            ));
+            fib.apply_v6(BestPathChange::Announced(
+                nlri6("2001:db8:1::/48"),
+                route6("2001:db8:1::/48", "fd00::1"),
+            ));
+            fib.apply_blackhole_v4(nlri4("10.2.0.0/16"));
+            settle(&fib).await;
+            assert_eq!(kernel.routes().len(), 3);
+            (fib, kernel)
+        }
+
+        /// A route the writer holds that was never in its book is removed too:
+        /// the null route is not tracked there.
+        #[tokio::test]
+        async fn withdraw_removes_every_route_it_holds_null_routes_included() {
+            let (fib, kernel) = with_routes().await;
+            let outcome = fib.finish(ShutdownMode::Withdraw).await;
+            assert_eq!(
+                outcome,
+                KernelOutcome::Withdrawn {
+                    removed: 3,
+                    failed: 0
+                }
+            );
+            assert!(kernel.routes().is_empty(), "{:?}", kernel.routes());
+        }
+
+        /// What was asked for and not yet applied is dropped, not installed
+        /// only to be removed.
+        #[tokio::test]
+        async fn withdraw_drops_what_is_still_pending() {
+            let (fib, kernel) = with_routes().await;
+            fib.apply_v4(BestPathChange::Announced(
+                nlri4("10.3.0.0/16"),
+                route4("10.3.0.0/16", "192.0.2.1"),
+            ));
+            let outcome = fib.finish(ShutdownMode::Withdraw).await;
+            assert!(matches!(
+                outcome,
+                KernelOutcome::Withdrawn { failed: 0, .. }
+            ));
+            assert!(kernel.routes().is_empty(), "{:?}", kernel.routes());
+        }
+
+        /// Routes that will not go are counted, and the rest still go.
+        #[tokio::test]
+        async fn withdraw_counts_what_could_not_be_removed() {
+            let (fib, kernel) = with_routes().await;
+            kernel
+                .stuck
+                .lock()
+                .unwrap()
+                .push("10.1.0.0".parse().unwrap());
+            let outcome = fib.finish(ShutdownMode::Withdraw).await;
+            assert_eq!(
+                outcome,
+                KernelOutcome::Withdrawn {
+                    removed: 2,
+                    failed: 1
+                }
+            );
+            assert_eq!(kernel.routes().len(), 1);
+        }
+
+        /// Retaining keeps every route, and first applies what is pending, so
+        /// the kernel holds what the Loc-RIB last chose.
+        #[tokio::test]
+        async fn retain_keeps_the_routes_and_applies_what_is_pending() {
+            let (fib, kernel) = with_routes().await;
+            fib.apply_v4(BestPathChange::Announced(
+                nlri4("10.3.0.0/16"),
+                route4("10.3.0.0/16", "192.0.2.1"),
+            ));
+            fib.apply_v4(BestPathChange::Withdrawn(nlri4("10.1.0.0/16")));
+            let outcome = fib.finish(ShutdownMode::Retain).await;
+            assert_eq!(outcome, KernelOutcome::Retained { routes: 3 });
+            let held: Vec<IpAddr> = kernel.routes().iter().map(|((d, _), _)| *d).collect();
+            assert!(held.contains(&"10.3.0.0".parse::<IpAddr>().unwrap()));
+            assert!(!held.contains(&"10.1.0.0".parse::<IpAddr>().unwrap()));
+        }
+
+        /// After either, nothing more is written.
+        #[tokio::test]
+        async fn nothing_is_written_after_finishing() {
+            for mode in [ShutdownMode::Retain, ShutdownMode::Withdraw] {
+                let (fib, kernel) = with_routes().await;
+                fib.finish(mode).await;
+                let before = kernel.routes();
+                fib.apply_v4(BestPathChange::Announced(
+                    nlri4("10.9.0.0/16"),
+                    route4("10.9.0.0/16", "192.0.2.1"),
+                ));
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(kernel.routes(), before, "{mode}");
+                // A second request finds the task gone and says nothing was
+                // done, rather than waiting for ever.
+                let again =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), fib.finish(mode))
+                        .await
+                        .expect("finish waited on a task that has ended");
+                assert!(matches!(
+                    again,
+                    KernelOutcome::Retained { routes: 0 }
+                        | KernelOutcome::Withdrawn {
+                            removed: 0,
+                            failed: 0
+                        }
+                ));
+            }
+        }
     }
 }
