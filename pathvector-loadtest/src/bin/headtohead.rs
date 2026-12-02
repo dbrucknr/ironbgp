@@ -31,8 +31,8 @@
 //! CPU.
 //!
 //! A run that fails (a daemon that does not start, a send error, no
-//! convergence by `--timeout-secs`) is listed in the report, and the command
-//! then exits 1.
+//! convergence by `--timeout-secs`, a container that cannot be removed
+//! afterwards) is listed in the report, and the command then exits 1.
 //!
 //! Requires Docker and the images named by `--bird-image`, `--frr-image`,
 //! `--gobgp-image`; pathvectord runs from `--pathvectord-bin`. Linux only
@@ -266,7 +266,13 @@ async fn run(mut args: Args) -> Res<bool> {
                 let o = one_run(&args, kind, peers, r + 1, &msgs, &views)
                     .await
                     .map(|o| Outcome { start_temp_c, ..o });
-                stop(kind).await;
+                // A daemon that could not be stopped may still be running
+                // during the next run, so the run that left it fails too.
+                let o = match (o, stop(kind).await) {
+                    (o, Ok(())) => o,
+                    (Ok(_), Err(c)) => Err(format!("cleanup: {c}")),
+                    (Err(e), Err(c)) => Err(format!("{}; cleanup: {c}", e.trim())),
+                };
                 match o {
                     Ok(o) => {
                         println!(
@@ -360,7 +366,7 @@ async fn one_run(
     msgs: &[Arc<Vec<Vec<u8>>>],
     views: &[Vec<RibEntry>],
 ) -> Res<Outcome> {
-    stop(kind).await;
+    stop(kind).await?;
     // One directory per run, so a failed run's configs and logs are kept.
     let dir = args
         .work_dir
@@ -706,22 +712,46 @@ async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<()> {
 static PATHVECTORD: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
 
 /// Kills what this run started: the pathvectord child (killed and reaped),
-/// or the container (`docker rm -f` returns once it is gone).
-async fn stop(kind: Kind) {
+/// or the container (`docker rm -f` returns once it is gone). Fails if the
+/// container could not be removed within [`QUERY_TIMEOUT`], rather than
+/// waiting on a Docker that has stopped answering.
+async fn stop(kind: Kind) -> Res<()> {
     if kind == Kind::Pathvectord {
         let child = PATHVECTORD.lock().expect("lock").take();
         if let Some(mut child) = child {
             let _ = child.kill();
             let _ = child.wait();
         }
+        Ok(())
     } else {
-        let _ = Command::new("docker")
-            .args(["rm", "-f", kind.container()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+        let mut cmd = Command::new("docker");
+        cmd.args(["rm", "-f", kind.container()]);
+        remove_container(cmd, QUERY_TIMEOUT)
+            .await
+            .map_err(|e| format!("removing {}: {e}", kind.container()))
+    }
+}
+
+/// Runs `cmd` (a `docker rm -f`), giving up after `limit`: the timed-out
+/// client is killed and reaped (`kill_on_drop`) when its future is dropped.
+/// A container that is already gone counts as removed: current Docker exits
+/// 0 for it, older releases 1 with "No such container".
+async fn remove_container(mut cmd: Command, limit: Duration) -> Res<()> {
+    let out = tokio::time::timeout(
+        limit,
+        cmd.stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .status()
-            .await;
+            .output(),
+    )
+    .await
+    .map_err(|_| format!("no answer within {limit:?}"))?
+    .map_err(|e| e.to_string())?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() || stderr.contains("No such container") {
+        Ok(())
+    } else {
+        Err(format!("{}: {}", out.status, stderr.trim()))
     }
 }
 
@@ -1269,9 +1299,71 @@ mod tests {
         assert!(!is_cool(35.5, 30.0));
     }
 
+    /// A `docker rm` that never answers fails after the limit instead of
+    /// blocking the benchmark, and its client is killed.
+    #[tokio::test]
+    async fn remove_container_gives_up_on_a_stalled_client() {
+        let pidfile = std::env::temp_dir().join(format!("headtohead-stall-{}", std::process::id()));
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo $$ > \"$1\"; exec sleep 30", "sh"])
+            .arg(&pidfile);
+        let started = Instant::now();
+        let e = remove_container(cmd, Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert!(e.contains("no answer within"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        let _ = std::fs::remove_file(&pidfile);
+        // `kill -0` fails once the client is gone (killed, then reaped).
+        let mut gone = false;
+        for _ in 0..100 {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", pid.trim()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if !alive {
+                gone = true;
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(gone, "the timed-out client {} is still running", pid.trim());
+    }
+
+    /// A failed removal is reported; a container that is already gone is not
+    /// a failure, whichever way the Docker release reports it.
+    #[tokio::test]
+    async fn remove_container_reports_failure_but_not_a_missing_container() {
+        let sh = |script: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            c
+        };
+        let limit = Duration::from_secs(10);
+        remove_container(sh("exit 0"), limit).await.unwrap();
+        remove_container(
+            sh("echo 'Error response from daemon: No such container: x' >&2; exit 1"),
+            limit,
+        )
+        .await
+        .unwrap();
+        let e = remove_container(
+            sh("echo 'Cannot connect to the Docker daemon' >&2; exit 1"),
+            limit,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("Cannot connect to the Docker daemon"), "{e}");
+    }
+
     /// Two processes with the same name: only the one descended from the
     /// given root is found, as `wait_pid` relies on to measure the daemon
     /// this run started rather than another one already on the host.
+    /// `/proc` only, like the harness.
+    #[cfg(target_os = "linux")]
     #[test]
     fn descendant_named_ignores_a_same_named_process_outside_the_tree() {
         // An unrelated `sleep`: a child of this test process, not of `tree`.

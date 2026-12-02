@@ -187,5 +187,6 @@ just headtohead ./latest-bview.gz --daemons frr --frr-input-queue-limit 1000000
 
 Results are printed and written to `target/headtohead/results.md`. A run that
 fails (a daemon that does not start, a send error, no convergence within
-`--timeout-secs`) is listed there with its error, the "Runs" column counts
-only the successful runs a median covers, and the command exits 1.
+`--timeout-secs`, a container Docker does not remove within 30 s) is listed
+there with its error, the "Runs" column counts only the successful runs a
+median covers, and the command exits 1.
