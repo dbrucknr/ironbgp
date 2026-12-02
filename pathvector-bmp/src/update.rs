@@ -1,0 +1,343 @@
+//! Applying the BGP UPDATE of a Route Monitoring message to a RIB view.
+
+use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use pathvector_rib::{AdjRibIn, Route, RouteBuilder};
+use pathvector_session::message::{BgpMessage, PathAttribute, Prefix, UpdateMessage};
+use pathvector_types::{
+    AfiSafi, AsPath, IpAddress, LocalPref, Med, NextHop, Nlri, Origin, PeerType, UnknownAttribute,
+};
+
+use crate::message::PerPeerHeader;
+
+/// What one UPDATE did to a view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AppliedUpdate {
+    /// Prefixes announced (added or replaced).
+    pub announced: usize,
+    /// Prefixes withdrawn that the view held.
+    pub withdrawn: usize,
+    /// Withdrawals for prefixes the view did not hold. RFC 7854 §9: "the
+    /// monitoring station may receive a bogus withdraw it can safely
+    /// ignore."
+    pub withdrawn_unknown: usize,
+    /// Prefixes of families other than IPv4 and IPv6 unicast, not kept.
+    pub other_families: usize,
+}
+
+/// Why an UPDATE was not applied, or not applied as sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateError {
+    /// The PDU is not a decodable BGP message; nothing was applied.
+    Undecodable(String),
+    /// The PDU is a BGP message of another type; nothing was applied.
+    NotAnUpdate(u8),
+    /// The UPDATE was applied as treat-as-withdraw (RFC 7606 §2): every
+    /// prefix it announced was withdrawn instead. `reason` says why.
+    TreatedAsWithdraw {
+        /// What made it so.
+        reason: String,
+    },
+}
+
+impl fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Undecodable(e) => write!(f, "undecodable UPDATE: {e}"),
+            Self::NotAnUpdate(t) => write!(f, "BGP message type {t} is not an UPDATE"),
+            Self::TreatedAsWithdraw { reason } => write!(f, "treated as withdraw: {reason}"),
+        }
+    }
+}
+
+/// The result of [`apply_update`].
+#[derive(Debug, Default)]
+pub(crate) struct UpdateResult {
+    pub(crate) applied: AppliedUpdate,
+    pub(crate) end_of_rib: Option<AfiSafi>,
+    pub(crate) error: Option<UpdateError>,
+}
+
+/// The End-of-RIB marker `msg` is, if it is one (RFC 4724 §2): an UPDATE
+/// with nothing in it for IPv4 unicast, or one holding only an empty
+/// `MP_UNREACH_NLRI` for any other family.
+fn end_of_rib(msg: &UpdateMessage) -> Option<AfiSafi> {
+    if !msg.withdrawn.is_empty() || !msg.announced.is_empty() {
+        return None;
+    }
+    match msg.attributes.as_slice() {
+        [] => Some(AfiSafi::IPV4_UNICAST),
+        [PathAttribute::MpUnreachNlri(mp)] if mp.prefixes.is_empty() => Some(mp.afi_safi),
+        _ => None,
+    }
+}
+
+/// The prefixes of one UPDATE, by family.
+#[derive(Default)]
+struct Nlris {
+    withdrawn_v4: Vec<Nlri<Ipv4Addr>>,
+    withdrawn_v6: Vec<Nlri<Ipv6Addr>>,
+    announced_v4: Vec<(Nlri<Ipv4Addr>, Option<NextHop>)>,
+    announced_v6: Vec<(Nlri<Ipv6Addr>, NextHop)>,
+    other_families: usize,
+}
+
+/// Applies a decoded Route Monitoring PDU to the view's two tables.
+///
+/// Prefixes are applied as a BGP speaker applies an UPDATE to an Adj-RIB-In
+/// (RFC 4271 §9): each withdrawn prefix is removed, then each announced
+/// prefix replaces any route the view holds for it. The order matters only
+/// if one UPDATE both withdraws and announces a prefix, which no RFC
+/// settles; withdrawals first, as `pathvectord` applies them, leaves the
+/// prefix announced.
+///
+/// Errors follow RFC 7606, which the router applied before storing the
+/// route: an attribute the codec discarded is simply absent; an UPDATE the
+/// codec marks treat-as-withdraw has its announcements withdrawn (§2); and
+/// one missing `ORIGIN`, `AS_PATH`, or for IPv4 NLRI `NEXT_HOP`, is likewise
+/// treat-as-withdraw (§3(d)). An error a BGP speaker answers with a session
+/// reset cannot reset anything here, so it is treated as withdraw too: the
+/// view stops showing routes the station cannot vouch for.
+pub(crate) fn apply_update(
+    msg: BgpMessage,
+    header: &PerPeerHeader,
+    peer_type: PeerType,
+    v4: &mut AdjRibIn<Ipv4Addr>,
+    v6: &mut AdjRibIn<Ipv6Addr>,
+) -> UpdateResult {
+    let mut result = UpdateResult::default();
+    let (msg, mut treat_as_withdraw) = match msg {
+        BgpMessage::Update(u) => (u, None),
+        BgpMessage::MalformedUpdate(m) => {
+            let reason = if m.session_reset || m.treat_as_withdraw {
+                let details: Vec<String> = m
+                    .errors
+                    .iter()
+                    .map(|e| format!("attribute {}: {}", e.type_code, e.detail))
+                    .collect();
+                Some(details.join("; "))
+            } else {
+                // Attribute discard only: the codec has already dropped
+                // them, the rest of the UPDATE stands.
+                None
+            };
+            (m.update, reason)
+        }
+        other => {
+            result.error = Some(UpdateError::NotAnUpdate(other.type_code()));
+            return result;
+        }
+    };
+
+    if treat_as_withdraw.is_none()
+        && let Some(afi_safi) = end_of_rib(&msg)
+    {
+        result.end_of_rib = Some(afi_safi);
+        return result;
+    }
+
+    let nlris = collect_nlris(&msg);
+    let has_announcements = !nlris.announced_v4.is_empty() || !nlris.announced_v6.is_empty();
+    if treat_as_withdraw.is_none() && has_announcements {
+        treat_as_withdraw = missing_mandatory(&msg).map(|code| {
+            format!("well-known mandatory attribute {code} is missing (RFC 7606 §3(d))")
+        });
+    }
+
+    let a = &mut result.applied;
+    a.other_families = nlris.other_families;
+    withdraw_all(v4, nlris.withdrawn_v4, a);
+    withdraw_all(v6, nlris.withdrawn_v6, a);
+
+    if let Some(reason) = treat_as_withdraw {
+        withdraw_all(v4, nlris.announced_v4.into_iter().map(|(n, _)| n), a);
+        withdraw_all(v6, nlris.announced_v6.into_iter().map(|(n, _)| n), a);
+        result.error = Some(UpdateError::TreatedAsWithdraw { reason });
+        return result;
+    }
+
+    let attrs = Attributes::from_update(&msg);
+    for (nlri, next_hop) in nlris.announced_v4 {
+        v4.insert(attrs.route(nlri, next_hop, header, peer_type));
+        a.announced += 1;
+    }
+    for (nlri, next_hop) in nlris.announced_v6 {
+        v6.insert(attrs.route(nlri, Some(next_hop), header, peer_type));
+        a.announced += 1;
+    }
+    result
+}
+
+fn withdraw_all<A: IpAddress>(
+    rib: &mut AdjRibIn<A>,
+    nlris: impl IntoIterator<Item = Nlri<A>>,
+    applied: &mut AppliedUpdate,
+) {
+    for nlri in nlris {
+        if rib.withdraw(&nlri).is_some() {
+            applied.withdrawn += 1;
+        } else {
+            applied.withdrawn_unknown += 1;
+        }
+    }
+}
+
+fn collect_nlris(msg: &UpdateMessage) -> Nlris {
+    let mut n = Nlris {
+        withdrawn_v4: msg.withdrawn.clone(),
+        ..Nlris::default()
+    };
+    let next_hop = msg.attributes.iter().find_map(|a| match a {
+        PathAttribute::NextHop(ip) => Some(NextHop::V4(*ip)),
+        _ => None,
+    });
+    n.announced_v4 = msg.announced.iter().map(|p| (*p, next_hop)).collect();
+    for attr in &msg.attributes {
+        match attr {
+            PathAttribute::MpReachNlri(mp) => {
+                for prefix in &mp.prefixes {
+                    match prefix {
+                        Prefix::V4(p) if mp.afi_safi == AfiSafi::IPV4_UNICAST => {
+                            n.announced_v4.push((*p, Some(mp.next_hop)));
+                        }
+                        Prefix::V6(p) if mp.afi_safi == AfiSafi::IPV6_UNICAST => {
+                            n.announced_v6.push((*p, mp.next_hop));
+                        }
+                        _ => n.other_families += 1,
+                    }
+                }
+            }
+            PathAttribute::MpUnreachNlri(mp) => {
+                for prefix in &mp.prefixes {
+                    match prefix {
+                        Prefix::V4(p) if mp.afi_safi == AfiSafi::IPV4_UNICAST => {
+                            n.withdrawn_v4.push(*p);
+                        }
+                        Prefix::V6(p) if mp.afi_safi == AfiSafi::IPV6_UNICAST => {
+                            n.withdrawn_v6.push(*p);
+                        }
+                        _ => n.other_families += 1,
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+/// The type code of the first well-known mandatory attribute an UPDATE that
+/// announces routes lacks (RFC 4271 §5: `ORIGIN`, `AS_PATH`, and `NEXT_HOP`
+/// when IPv4 prefixes are announced in the NLRI field; RFC 4760 §3 moves the
+/// next hop of `MP_REACH_NLRI` prefixes into that attribute).
+fn missing_mandatory(msg: &UpdateMessage) -> Option<u8> {
+    let has = |f: fn(&PathAttribute) -> bool| msg.attributes.iter().any(f);
+    if !has(|a| matches!(a, PathAttribute::Origin(_))) {
+        Some(1)
+    } else if !has(|a| matches!(a, PathAttribute::AsPath(_))) {
+        Some(2)
+    } else if !msg.announced.is_empty() && !has(|a| matches!(a, PathAttribute::NextHop(_))) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// The path attributes of one UPDATE, as a route carries them.
+struct Attributes<'a> {
+    origin: Origin,
+    as_path: AsPath,
+    local_pref: Option<u32>,
+    med: Option<u32>,
+    rest: Vec<&'a PathAttribute>,
+}
+
+impl<'a> Attributes<'a> {
+    fn from_update(msg: &'a UpdateMessage) -> Self {
+        let mut attrs = Self {
+            origin: Origin::Incomplete,
+            as_path: AsPath::new(),
+            local_pref: None,
+            med: None,
+            rest: Vec::new(),
+        };
+        for attr in &msg.attributes {
+            match attr {
+                PathAttribute::Origin(o) => attrs.origin = *o,
+                PathAttribute::AsPath(p) => attrs.as_path = p.clone(),
+                PathAttribute::LocalPref(v) => attrs.local_pref = Some(*v),
+                PathAttribute::Med(v) => attrs.med = Some(*v),
+                // Carried as the route's next hop or its prefixes.
+                PathAttribute::NextHop(_)
+                | PathAttribute::MpReachNlri(_)
+                | PathAttribute::MpUnreachNlri(_) => {}
+                other => attrs.rest.push(other),
+            }
+        }
+        attrs
+    }
+
+    /// A route for `nlri`, with every attribute as received.
+    fn route<A: IpAddress>(
+        &self,
+        nlri: Nlri<A>,
+        next_hop: Option<NextHop>,
+        header: &PerPeerHeader,
+        peer_type: PeerType,
+    ) -> Route<A> {
+        let mut b = RouteBuilder::new(nlri, self.origin, self.as_path.clone())
+            .peer_type(peer_type)
+            .peer_bgp_id(header.bgp_id);
+        if let Some(nh) = next_hop {
+            b = b.next_hop(nh);
+        }
+        if let Some(lp) = self.local_pref {
+            b = b.local_pref(LocalPref::new(lp));
+        }
+        if let Some(med) = self.med {
+            b = b.med(Med::new(med));
+        }
+        for attr in &self.rest {
+            b = match attr {
+                PathAttribute::AtomicAggregate => b.atomic_aggregate(),
+                PathAttribute::Aggregator(a) => b.aggregator(*a),
+                PathAttribute::Communities(cs) => cs.iter().fold(b, |b, c| b.community(*c)),
+                PathAttribute::LargeCommunities(cs) => {
+                    cs.iter().fold(b, |b, c| b.large_community(*c))
+                }
+                PathAttribute::ExtendedCommunities(cs) => {
+                    cs.iter().fold(b, |b, c| b.extended_community(*c))
+                }
+                PathAttribute::OriginatorId(id) => b.originator_id(*id),
+                PathAttribute::ClusterList(list) => b.cluster_list(list.clone()),
+                PathAttribute::OnlyToCustomer(asn) => b.otc(*asn),
+                // Every other attribute, whatever its flags: it was in the
+                // RIB the router reported.
+                PathAttribute::Unknown {
+                    type_code, value, ..
+                } => b.unknown_attribute(UnknownAttribute::new(*type_code, value.clone())),
+                // Read above, or (AS4_*) merged into AS_PATH / AGGREGATOR
+                // by the codec (RFC 6793 §4.2.3). Listed, not wildcarded, so
+                // a new attribute variant cannot be dropped unnoticed.
+                PathAttribute::Origin(_)
+                | PathAttribute::AsPath(_)
+                | PathAttribute::NextHop(_)
+                | PathAttribute::LocalPref(_)
+                | PathAttribute::Med(_)
+                | PathAttribute::MpReachNlri(_)
+                | PathAttribute::MpUnreachNlri(_)
+                | PathAttribute::As4Path(_)
+                | PathAttribute::As4Aggregator { .. } => b,
+            };
+        }
+        let mut route = b.build();
+        // RFC 7854 §4.2: the timestamp is "the time when the encapsulated
+        // routes were received ... If zero, the time is unavailable", in
+        // which case the route keeps the time the station received it.
+        if header.timestamp_secs != 0 {
+            route.received_at = header.timestamp_secs;
+        }
+        route
+    }
+}

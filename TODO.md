@@ -102,8 +102,8 @@ follow-ups from that work:
   BMP streams every raw UPDATE/RIB-in/RIB-out event to a monitoring station for
   route-level introspection and incident forensics, while Prometheus exposes
   aggregate health signals (session up/down, counts, rates) for dashboards and
-  alerting. Both are useful; BMP is still not started (`pathvector-bmp` crate is a
-  stub).
+  alerting. Both are useful. `pathvector-bmp` now receives BMP (issue #251);
+  `pathvectord` does not yet send it.
 
 **Capability negotiation retry (RFC 5492)**
 If a peer sends `Unsupported Capability` NOTIFICATION, pathvectord does not
@@ -2429,11 +2429,20 @@ RFC 8538 (2026-06-24), RFC 4724 Phase 1+2 (2026-06-22), RFC 7313 (2026-06-18), R
 
 ## pathvector-bmp
 
-Not yet started. Key work items:
+The monitoring station (receiver) is implemented (issue #251; see
+`pathvector-bmp/RFC.md`). Open items:
 
-- BMP receiver (RFC 7854): Route Monitoring, Stats Reports, Peer Up/Down messages
-- Route Monitoring NLRI → `Route<A>` → `AdjRibIn` pipeline
-- Per-peer RIB view reconstruction from BMP stream
+- **ADD-PATH Route Monitoring (RFC 7911)** — refused, not decoded, because the
+  session codec cannot read Path Identifiers. GoBGP's Loc-RIB stream needs it.
+  Depends on ADD-PATH support in `pathvector-session` (RFC 7911 is ❌ there too).
+- **Station as the active party** (RFC 7854 §3.2) — connect out to routers that
+  listen, with exponential backoff (30 s initial, 720 s max suggested).
+- **RFC 8671 §5.2 empty mandatory attributes** in pre-policy Adj-RIB-Out — an
+  empty-length `NEXT_HOP` is treat-as-withdraw by the codec instead of
+  "self-originated".
+- **FRR interop** — validated against a GoBGP 4.12.0 capture only.
+- **BMP export from `pathvectord`** (the router side) — separate scope; would
+  reuse `pathvector-bmp`'s message types once it has an encoder.
 
 ---
 

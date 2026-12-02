@@ -406,10 +406,11 @@ fuzz-build:
 # Corpus dirs aren't committed (see .gitignore) — cargo-fuzz errors if the
 # target directory doesn't exist, so create it on a fresh clone / cache miss.
 fuzz-smoke: fuzz-build
-    mkdir -p pathvector-fuzz/corpus/session_framing pathvector-fuzz/corpus/session_message pathvector-fuzz/corpus/rtr_pdu
+    mkdir -p pathvector-fuzz/corpus/session_framing pathvector-fuzz/corpus/session_message pathvector-fuzz/corpus/rtr_pdu pathvector-fuzz/corpus/bmp_stream
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz session_framing pathvector-fuzz/corpus/session_framing -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz session_message pathvector-fuzz/corpus/session_message -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz rtr_pdu pathvector-fuzz/corpus/rtr_pdu -- -max_total_time=60
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz bmp_stream pathvector-fuzz/corpus/bmp_stream -- -max_total_time=60
 
 # Extended fuzzing of the framing decode path — runs until Ctrl-C, grows corpus
 fuzz-framing corpus="pathvector-fuzz/corpus/session_framing":

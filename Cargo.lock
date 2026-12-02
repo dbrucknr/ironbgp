@@ -2377,7 +2377,13 @@ dependencies = [
 name = "pathvector-bmp"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "futures",
+ "pathvector-rib",
+ "pathvector-session",
  "pathvector-types",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
