@@ -55,8 +55,6 @@ the daemon and start it again on other ports:
 - The listener tests bind a loopback port of the system's choosing and keep the bound
   socket (`bind_bgp_listener` and `serve_bgp_listener`), instead of choosing and
   dropping one. The helper `run_bgp_listener`, which discarded a bind error, is gone.
-- `closed_port()` gives the one test that needs a port nothing listens on a bound,
-  non-listening socket, so connections are refused and nobody else can take it.
 
 Proof: `pathvectord/tests/port_retry.rs` and `a_port_taken_before_the_daemon_binds_it_
 is_replaced` offer ports that are held, one collision of each kind and then three in a

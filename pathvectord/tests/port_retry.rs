@@ -109,6 +109,43 @@ async fn a_metrics_port_that_another_listener_answers_on_is_replaced() {
     drop(hang_up);
 }
 
+/// Taken on both families, the daemon has no BGP listener at all and exits
+/// before its management API listens.
+#[tokio::test]
+async fn a_bgp_port_taken_on_both_families_is_replaced() {
+    let v6 = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
+    v6.set_only_v6(true).unwrap();
+    v6.bind(&std::net::SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), 0).into())
+        .unwrap();
+    v6.listen(1).unwrap();
+    let port = v6.local_addr().unwrap().as_socket().unwrap().port();
+    let _v4 = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap();
+    let mut site = Site::new("");
+    site.choose_bgp_port = true;
+    site.offer_first([free_port(), port]);
+
+    let daemon = site.start().await;
+
+    assert_ne!(daemon.bgp_port, port);
+    TcpStream::connect((Ipv4Addr::LOCALHOST, daemon.bgp_port)).unwrap();
+}
+
+/// The same collision on a port the test chose itself is the test's to see.
+#[tokio::test]
+#[should_panic(expected = "could not bind the BGP port")]
+async fn a_bgp_port_the_test_chose_that_is_taken_on_both_families_is_reported() {
+    let v6 = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
+    v6.set_only_v6(true).unwrap();
+    v6.bind(&std::net::SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), 0).into())
+        .unwrap();
+    v6.listen(1).unwrap();
+    let port = v6.local_addr().unwrap().as_socket().unwrap().port();
+    let _v4 = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap();
+    let mut site = Site::new("");
+    site.bgp_port = port;
+    let _daemon = site.start().await;
+}
+
 /// Each kind of collision in turn, on three starts in a row.
 #[tokio::test]
 async fn several_collisions_in_a_row_are_survived() {
@@ -206,11 +243,4 @@ async fn a_taken_bgp_port_the_test_chose_is_reported() {
     let mut site = Site::new("");
     site.bgp_port = port;
     let _daemon = site.start().await;
-}
-
-#[test]
-fn a_closed_port_refuses_connections_and_cannot_be_taken() {
-    let (_guard, port) = closed_port();
-    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
-    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err());
 }

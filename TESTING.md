@@ -127,10 +127,10 @@ looks like anything but a collision. In order of preference:
 3. For the daemon in a test process (`supervision_tests.rs`), `start_free` and
    `start_free_with` do the same from the health report.
 
-A port that must be *closed* (a peer that is never reachable) is not a free
-port but a held one: `closed_port()` binds without listening, so connections
-are refused and nobody else can take it. Tests that need a port to be taken
-(`taken_port()`) hold the listener for the length of the test.
+Tests that need a port to be taken (`taken_port()`) hold the listener for the
+length of the test. A port that is only to refuse connections is a free one:
+macOS drops, rather than refuses, a connection to a port that is bound and not
+listening (seen 2026-12-02), so holding the socket does not make it refuse.
 `pathvectord/tests/port_retry.rs` and
 `a_port_taken_before_the_daemon_binds_it_is_replaced` prove the retries by
 offering ports that are held.

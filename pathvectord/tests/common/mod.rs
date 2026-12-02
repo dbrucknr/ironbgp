@@ -63,17 +63,6 @@ pub fn free_port() -> u16 {
         .port()
 }
 
-/// A port that nothing listens on and that stays unavailable to everyone
-/// else for as long as the guard lives: a connection to it is refused.
-pub fn closed_port() -> (socket2::Socket, u16) {
-    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-    socket
-        .bind(&std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
-        .unwrap();
-    let port = socket.local_addr().unwrap().as_socket().unwrap().port();
-    (socket, port)
-}
-
 // ── The daemon under test ────────────────────────────────────────────────────
 
 /// Whether `text` has `address`, a socket address, not as the start of a longer
@@ -308,6 +297,15 @@ impl Site {
             }
             if exited.is_some() && text.contains("health_listener_bind_failed") {
                 return Err(format!("health port {health_port:?} was taken"));
+            }
+            // Neither BGP listener could be made: the port is taken on both
+            // families, and the daemon exits before it listens on anything.
+            if exited.is_some() && text.contains("no_bgp_listener") {
+                assert!(
+                    self.choose_bgp_port,
+                    "the daemon could not bind the BGP port {bgp_port} the test chose:\n{text}"
+                );
+                return Err(format!("BGP port {bgp_port} was taken on both families"));
             }
             assert!(
                 exited.is_none() && Instant::now() < deadline,

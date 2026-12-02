@@ -112,7 +112,7 @@ async fn while_the_controller_is_absent_the_peer_is_not_dialled() {
 /// and takes the same inbound connection it refused while holding.
 #[tokio::test]
 async fn a_held_peer_that_dials_in_is_refused() {
-    let (_closed_socket, closed) = closed_port();
+    let closed = free_port();
     let mut site = held_site(
         LONG,
         format!(
