@@ -298,6 +298,7 @@ fn route(prefix: &str) -> OriginateRouteParams {
         extended_communities: vec![],
         local_pref: None,
         med: None,
+        next_hop_requirement: Default::default(),
     }
 }
 
@@ -308,7 +309,10 @@ async fn every_mutation(client: &mut PathvectorClient) -> Outcomes {
     vec![
         (
             "OriginateRoute",
-            client.originate_route(route("192.0.2.0/24")).await,
+            client
+                .originate_route(route("192.0.2.0/24"))
+                .await
+                .map(drop),
         ),
         (
             "OriginateRoutes",
@@ -350,6 +354,8 @@ async fn every_mutation(client: &mut PathvectorClient) -> Outcomes {
                     import_default: None,
                     export_default: None,
                     md5_password: None,
+                    originated_next_hop_v4: Default::default(),
+                    originated_next_hop_v6: Default::default(),
                 },
             )
             .await,

@@ -306,6 +306,7 @@ fn originated((prefix, next_hop): (&str, &str)) -> OriginateRouteParams {
         extended_communities: vec![],
         local_pref: None,
         med: None,
+        next_hop_requirement: pathvector_client::types::NextHopRequirement::default(),
     }
 }
 

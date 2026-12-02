@@ -195,6 +195,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 extended_communities: vec![],
                 local_pref: Some(100),
                 med: None,
+                next_hop_requirement: pathvector_client::types::NextHopRequirement::default(),
             });
             if batch.len() == BATCH {
                 client.originate_routes(std::mem::take(&mut batch)).await?;
@@ -304,6 +305,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 extended_communities: vec![],
                 local_pref: Some(100),
                 med: None,
+                next_hop_requirement: pathvector_client::types::NextHopRequirement::default(),
             });
             if batch.len() == BATCH {
                 client.originate_routes(std::mem::take(&mut batch)).await?;

@@ -879,6 +879,7 @@ pub fn route(prefix: &str) -> OriginateRouteParams {
         extended_communities: vec![],
         local_pref: None,
         med: None,
+        next_hop_requirement: Default::default(),
     }
 }
 
@@ -894,6 +895,8 @@ pub fn dynamic_peer(address: &str, remote_as: u32) -> AddPeerParams {
         import_default: None,
         export_default: None,
         md5_password: None,
+        originated_next_hop_v4: Default::default(),
+        originated_next_hop_v6: Default::default(),
     }
 }
 

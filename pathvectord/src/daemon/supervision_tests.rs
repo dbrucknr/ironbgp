@@ -892,6 +892,8 @@ async fn a_command_processor_panic_is_fatal_and_named() {
         import_default: None,
         export_default: None,
         md5_password: None,
+        originated_next_hop_v4: Default::default(),
+        originated_next_hop_v6: Default::default(),
     };
     // Retried while the server is still starting to accept.
     while client.add_peer(doomed.clone()).await.is_err() {

@@ -26,6 +26,8 @@ fn params(md5_password: Option<Md5Password>) -> AddPeerParams {
         import_default: None,
         export_default: None,
         md5_password,
+        originated_next_hop_v4: Default::default(),
+        originated_next_hop_v6: Default::default(),
     }
 }
 

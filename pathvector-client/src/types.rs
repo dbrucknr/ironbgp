@@ -16,6 +16,96 @@ use serde::{Deserialize, Serialize};
 
 // ── Enumerations ──────────────────────────────────────────────────────────────
 
+/// What a session does with the `NEXT_HOP` of a route the daemon originated,
+/// for one address family (`OriginateRoute`).
+///
+/// [`Rewrite`](Self::Rewrite), the default, is the conventional behaviour of
+/// RFC 4271 §5.1.3: toward an eBGP peer the route carries the daemon's own
+/// address on the session, whatever next hop it was originated with.
+/// [`Preserve`](Self::Preserve) sends the next hop it was originated with, to
+/// this peer, whatever its type and `next_hop_self`.
+///
+/// `Preserve` is a configured **deviation** from the §5.1.3 default toward an
+/// external peer, not something the RFC authorises: a "third party" next hop is
+/// allowed there only "provided that peer X shares a common subnet with this
+/// address", which the daemon does not check. The `SHALL NOT` of the same
+/// section still holds: a peer is never sent its own address as the next hop
+/// of a route the daemon originated. Learned routes are never affected.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+#[non_exhaustive]
+pub enum OriginatedNextHop {
+    /// The daemon's own address toward an eBGP peer (the default).
+    #[default]
+    Rewrite,
+    /// The next hop the route was originated with.
+    Preserve,
+}
+
+impl OriginatedNextHop {
+    /// The spelling the daemon's configuration and the CLI use.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rewrite => "rewrite",
+            Self::Preserve => "preserve",
+        }
+    }
+}
+
+impl std::fmt::Display for OriginatedNextHop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Not `rewrite` or `preserve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseOriginatedNextHopError(String);
+
+impl std::fmt::Display for ParseOriginatedNextHopError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "'{}' is not an originated next-hop mode: use \"rewrite\" or \"preserve\"",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ParseOriginatedNextHopError {}
+
+impl std::str::FromStr for OriginatedNextHop {
+    type Err = ParseOriginatedNextHopError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "rewrite" => Ok(Self::Rewrite),
+            "preserve" => Ok(Self::Preserve),
+            other => Err(ParseOriginatedNextHopError(other.to_owned())),
+        }
+    }
+}
+
+/// Whether a caller of `OriginateRoute` depends on the next hop it gave.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum NextHopRequirement {
+    /// The next hop is a starting point: each peer is sent what its session
+    /// settings and the export policy produce, which may be another address.
+    /// The call's result says which. The default.
+    #[default]
+    ExportPolicy,
+    /// Every peer that is sent the route must be sent exactly this next hop. A
+    /// request for which that cannot be done is rejected
+    /// (`FAILED_PRECONDITION`), with nothing originated, not weakened. Such a
+    /// route is also never sent later to a peer that would get another next
+    /// hop.
+    Exact,
+}
+
 /// BGP FSM session state for a configured peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -151,6 +241,13 @@ pub struct PeerState {
     /// capability in OPEN. [`None`] if the session is not established or the
     /// peer did not advertise a Role capability.
     pub negotiated_role: Option<String>,
+    /// What this peer's session does with the next hop of an originated IPv4
+    /// route.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub originated_next_hop_v4: OriginatedNextHop,
+    /// The same for an originated IPv6 route.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub originated_next_hop_v6: OriginatedNextHop,
 }
 
 /// A single BGP route with all path attributes.
@@ -186,6 +283,48 @@ pub struct Route {
     pub atomic_aggregate: bool,
     /// AGGREGATOR attribute (RFC 4271 §5.1.7); absent if not set.
     pub aggregator: Option<Aggregator>,
+    /// Locally originated routes, from `list_originated_routes`: the next hop
+    /// each established peer currently has in its Adj-RIB-Out for this prefix,
+    /// which may differ from [`next_hop`](Self::next_hop). A peer that is not
+    /// listed has none: its session is not established, export policy rejects
+    /// the route, it does not resolve, or it is held back. Empty otherwise.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub advertised_next_hops: Vec<AdvertisedNextHop>,
+    /// Locally originated routes: whether it was originated with
+    /// [`NextHopRequirement::Exact`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub next_hop_required: bool,
+}
+
+/// The next hop one peer has been sent for a prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct AdvertisedNextHop {
+    /// The peer.
+    pub peer_address: IpAddr,
+    /// Its `NEXT_HOP` (for an IPv6 next hop with a link-local address, the
+    /// global one).
+    pub next_hop: IpAddr,
+}
+
+/// What the peers have for one originated prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct OriginatedPrefix {
+    /// The prefix in canonical form (host bits cleared).
+    pub prefix: String,
+    /// What each established peer has; see [`Route::advertised_next_hops`].
+    pub advertised_next_hops: Vec<AdvertisedNextHop>,
+}
+
+/// The result of `originate_routes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct OriginateRoutesOutcome {
+    /// Number of routes accepted and inserted.
+    pub count: u32,
+    /// One entry per route of the request, in order.
+    pub results: Vec<OriginatedPrefix>,
 }
 
 // ── Origination ───────────────────────────────────────────────────────────────
@@ -205,6 +344,13 @@ pub struct OriginateRouteParams {
     /// Forwarding next-hop, an address of the prefix's family. For an IPv6
     /// prefix, `""` or `"::"` means the daemon itself: peers are sent its
     /// `local_ipv6`, and none is sent the route while that is unset.
+    ///
+    /// What a peer is sent depends on the peer unless `next_hop_requirement` is
+    /// [`NextHopRequirement::Exact`]: an eBGP peer is sent the daemon's own
+    /// address on the session unless it is set to
+    /// [`OriginatedNextHop::Preserve`]; an iBGP peer is sent this address
+    /// unless `next_hop_self` applies. The result of the call says what each
+    /// peer was sent. A peer is never sent its own address.
     pub next_hop: String,
     /// ORIGIN attribute.
     pub origin: Origin,
@@ -218,6 +364,10 @@ pub struct OriginateRouteParams {
     pub local_pref: Option<u32>,
     /// `MULTI_EXIT_DISC`; absent means unset.
     pub med: Option<u32>,
+    /// Whether `next_hop` must be what peers are sent. See
+    /// [`NextHopRequirement`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub next_hop_requirement: NextHopRequirement,
 }
 
 /// Identifies one `pathvectord` process.
@@ -320,6 +470,8 @@ pub struct StoredPolicy {
 ///     import_default: None,
 ///     export_default: None,
 ///     md5_password: Some(Md5Password::new("s3cr3t")?),
+///     originated_next_hop_v4: Default::default(),
+///     originated_next_hop_v6: Default::default(),
 /// };
 /// assert!(!format!("{params:?}").contains("s3cr3t"));
 ///
@@ -346,6 +498,13 @@ pub struct AddPeerParams {
     pub export_default: Option<bool>,
     /// RFC 2385 TCP MD5 authentication password.  `None` means no MD5.
     pub md5_password: Option<Md5Password>,
+    /// What this session does with the next hop of an originated IPv4 route.
+    /// See [`OriginatedNextHop`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub originated_next_hop_v4: OriginatedNextHop,
+    /// The same for an originated IPv6 route; the two are independent.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub originated_next_hop_v6: OriginatedNextHop,
 }
 
 // ── Streaming watch events ────────────────────────────────────────────────────

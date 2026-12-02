@@ -6,8 +6,9 @@ use crate::{
     error::ConvertError,
     proto,
     types::{
-        AddPeerParams, Aggregator, AsSegment, AsSegmentType, LargeCommunity, Md5Password, Origin,
-        OriginateRouteParams, PeerEvent, PeerEventType, PeerState, PeerType, PolicyDirection,
+        AddPeerParams, AdvertisedNextHop, Aggregator, AsSegment, AsSegmentType, LargeCommunity,
+        Md5Password, NextHopRequirement, Origin, OriginateRouteParams, OriginatedNextHop,
+        OriginatedPrefix, PeerEvent, PeerEventType, PeerState, PeerType, PolicyDirection,
         ReplayOutcome, RoaValidity, Route, RouteEvent, RouteEventType, RpkiStatus, SessionState,
         StoredPolicy,
     },
@@ -236,6 +237,11 @@ impl TryFrom<proto::Route> for Route {
             .collect::<Result<Vec<_>, _>>()?;
 
         let aggregator = p.aggregator.map(Aggregator::try_from).transpose()?;
+        let advertised_next_hops = p
+            .advertised_next_hops
+            .into_iter()
+            .map(AdvertisedNextHop::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Self {
             prefix: p.prefix,
@@ -251,7 +257,64 @@ impl TryFrom<proto::Route> for Route {
             extended_communities,
             atomic_aggregate: p.atomic_aggregate,
             aggregator,
+            advertised_next_hops,
+            next_hop_required: p.next_hop_required,
         })
+    }
+}
+
+impl TryFrom<proto::AdvertisedNextHop> for AdvertisedNextHop {
+    type Error = ConvertError;
+
+    fn try_from(p: proto::AdvertisedNextHop) -> Result<Self, Self::Error> {
+        Ok(Self {
+            peer_address: parse_addr(&p.peer_address)?,
+            next_hop: parse_addr(&p.next_hop)?,
+        })
+    }
+}
+
+impl TryFrom<proto::OriginatedRouteResult> for OriginatedPrefix {
+    type Error = ConvertError;
+
+    fn try_from(p: proto::OriginatedRouteResult) -> Result<Self, Self::Error> {
+        Ok(Self {
+            prefix: p.prefix,
+            advertised_next_hops: p
+                .advertised_next_hops
+                .into_iter()
+                .map(AdvertisedNextHop::try_from)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+// ── OriginatedNextHop ─────────────────────────────────────────────────────────
+
+impl TryFrom<i32> for OriginatedNextHop {
+    type Error = ConvertError;
+
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        match proto::OriginatedNextHopMode::try_from(value) {
+            // An older daemon sends nothing: that was the rewrite.
+            Ok(
+                proto::OriginatedNextHopMode::Unspecified | proto::OriginatedNextHopMode::Rewrite,
+            ) => Ok(Self::Rewrite),
+            Ok(proto::OriginatedNextHopMode::Preserve) => Ok(Self::Preserve),
+            Err(_) => Err(ConvertError::UnknownEnumValue(
+                "OriginatedNextHopMode",
+                value,
+            )),
+        }
+    }
+}
+
+impl From<OriginatedNextHop> for i32 {
+    fn from(mode: OriginatedNextHop) -> Self {
+        match mode {
+            OriginatedNextHop::Rewrite => proto::OriginatedNextHopMode::Rewrite as i32,
+            OriginatedNextHop::Preserve => proto::OriginatedNextHopMode::Preserve as i32,
+        }
     }
 }
 
@@ -277,6 +340,8 @@ impl TryFrom<proto::PeerState> for PeerState {
             peer_gr_restart_time: p.peer_gr_restart_time,
             configured_role: (!p.configured_role.is_empty()).then_some(p.configured_role),
             negotiated_role: (!p.negotiated_role.is_empty()).then_some(p.negotiated_role),
+            originated_next_hop_v4: OriginatedNextHop::try_from(p.originated_next_hop_v4)?,
+            originated_next_hop_v6: OriginatedNextHop::try_from(p.originated_next_hop_v6)?,
         })
     }
 }
@@ -303,6 +368,8 @@ impl From<AddPeerParams> for proto::AddPeerRequest {
                 .md5_password
                 .map(Md5Password::into_secret)
                 .unwrap_or_default(),
+            originated_next_hop_v4: p.originated_next_hop_v4.into(),
+            originated_next_hop_v6: p.originated_next_hop_v6.into(),
         }
     }
 }
@@ -334,6 +401,10 @@ impl From<OriginateRouteParams> for proto::OriginateRouteRequest {
                 .collect(),
             local_pref: p.local_pref,
             med: p.med,
+            next_hop_requirement: match p.next_hop_requirement {
+                NextHopRequirement::ExportPolicy => proto::NextHopRequirement::ExportPolicy as i32,
+                NextHopRequirement::Exact => proto::NextHopRequirement::Exact as i32,
+            },
         }
     }
 }
@@ -462,6 +533,8 @@ mod tests {
             extended_communities: vec![],
             atomic_aggregate: false,
             aggregator: None,
+            advertised_next_hops: Vec::new(),
+            next_hop_required: false,
         }
     }
 
@@ -483,6 +556,8 @@ mod tests {
             peer_gr_restart_time: 0,
             configured_role: String::new(),
             negotiated_role: String::new(),
+            originated_next_hop_v4: Default::default(),
+            originated_next_hop_v6: Default::default(),
         }
     }
 
@@ -1258,6 +1333,8 @@ mod tests {
             import_default: Some(true),
             export_default: None,
             md5_password,
+            originated_next_hop_v4: Default::default(),
+            originated_next_hop_v6: Default::default(),
         })
     }
 
@@ -1303,6 +1380,7 @@ mod tests {
             extended_communities: vec![],
             local_pref: None,
             med: None,
+            next_hop_requirement: Default::default(),
         }
     }
 
@@ -1682,5 +1760,83 @@ mod tests {
         ] {
             assert!(StoredPolicy::try_from(bad).is_err());
         }
+    }
+
+    #[test]
+    fn route_carries_the_advertised_next_hops_and_the_exact_flag() {
+        let mut wire = minimal_proto_route();
+        wire.next_hop_required = true;
+        wire.advertised_next_hops = vec![proto::AdvertisedNextHop {
+            peer_address: "192.0.2.1".into(),
+            next_hop: "192.0.2.254".into(),
+        }];
+        let route = Route::try_from(wire).unwrap();
+        assert!(route.next_hop_required);
+        assert_eq!(route.advertised_next_hops.len(), 1);
+        assert_eq!(
+            route.advertised_next_hops[0].next_hop,
+            "192.0.2.254".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn advertised_next_hop_refuses_a_malformed_address() {
+        for (peer, next_hop) in [("not-an-ip", "192.0.2.1"), ("192.0.2.1", "")] {
+            let wire = proto::AdvertisedNextHop {
+                peer_address: peer.into(),
+                next_hop: next_hop.into(),
+            };
+            assert!(
+                AdvertisedNextHop::try_from(wire).is_err(),
+                "{peer} {next_hop}"
+            );
+        }
+    }
+
+    #[test]
+    fn originated_next_hop_mode_maps_both_ways_and_refuses_unknown() {
+        assert_eq!(
+            OriginatedNextHop::try_from(0).unwrap(),
+            OriginatedNextHop::Rewrite
+        );
+        for mode in [OriginatedNextHop::Rewrite, OriginatedNextHop::Preserve] {
+            assert_eq!(OriginatedNextHop::try_from(i32::from(mode)).unwrap(), mode);
+        }
+        assert!(OriginatedNextHop::try_from(99).is_err());
+    }
+
+    #[test]
+    fn peer_state_carries_the_originated_next_hop_settings() {
+        let mut wire = minimal_proto_peer_state();
+        wire.originated_next_hop_v4 = i32::from(OriginatedNextHop::Preserve);
+        let peer = PeerState::try_from(wire).unwrap();
+        assert_eq!(peer.originated_next_hop_v4, OriginatedNextHop::Preserve);
+        assert_eq!(peer.originated_next_hop_v6, OriginatedNextHop::Rewrite);
+    }
+
+    #[test]
+    fn originate_request_carries_the_next_hop_requirement() {
+        let request = |requirement| {
+            proto::OriginateRouteRequest::from(OriginateRouteParams {
+                prefix: "192.0.2.0/24".into(),
+                next_hop: "192.0.2.1".into(),
+                origin: Origin::Igp,
+                communities: vec![],
+                large_communities: vec![],
+                extended_communities: vec![],
+                local_pref: None,
+                med: None,
+                next_hop_requirement: requirement,
+            })
+            .next_hop_requirement
+        };
+        assert_eq!(
+            request(NextHopRequirement::Exact),
+            proto::NextHopRequirement::Exact as i32
+        );
+        assert_eq!(
+            request(NextHopRequirement::ExportPolicy),
+            proto::NextHopRequirement::ExportPolicy as i32
+        );
     }
 }

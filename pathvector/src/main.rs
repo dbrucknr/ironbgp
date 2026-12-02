@@ -41,7 +41,7 @@ use clap::Parser;
 use futures::StreamExt as _;
 use pathvector_client::{
     PathvectorClient,
-    types::{AddPeerParams, OriginateRouteParams, PolicyDirection},
+    types::{AddPeerParams, NextHopRequirement, OriginateRouteParams, PolicyDirection},
 };
 
 use cli::{
@@ -181,6 +181,8 @@ where
                     import_default,
                     export_default,
                     md5_password,
+                    originated_next_hop_v4,
+                    originated_next_hop_v6,
                 } => {
                     let ip: IpAddr = address.parse().map_err(|_| {
                         pathvector_client::error::ClientError::Rpc(tonic::Status::invalid_argument(
@@ -195,6 +197,8 @@ where
                             import_default: import_default.map(Decision::as_bool),
                             export_default: export_default.map(Decision::as_bool),
                             md5_password,
+                            originated_next_hop_v4: originated_next_hop_v4.unwrap_or_default(),
+                            originated_next_hop_v6: originated_next_hop_v6.unwrap_or_default(),
                         })
                         .await?;
                     println!("Peer {ip} added.");
@@ -247,6 +251,7 @@ where
                     communities,
                     local_pref,
                     med,
+                    exact_next_hop,
                 } => {
                     let communities = communities
                         .iter()
@@ -265,8 +270,15 @@ where
                         extended_communities: vec![],
                         local_pref,
                         med,
+                        next_hop_requirement: if exact_next_hop {
+                            NextHopRequirement::Exact
+                        } else {
+                            NextHopRequirement::ExportPolicy
+                        },
                     };
-                    client.originate_route(params).await?;
+                    let requested = params.next_hop.clone();
+                    let advertised = client.originate_route(params).await?;
+                    output::print_originated(&requested, &advertised);
                     eprintln!("{EPHEMERAL}");
                 }
                 RouteCommands::Withdraw { prefix } => {
@@ -275,7 +287,7 @@ where
                 }
                 RouteCommands::ListOriginated => {
                     let originated = client.originated_routes().await?;
-                    output::print_route_table(&originated.routes);
+                    output::print_originated_routes(&originated.routes);
                     if let Some(id) = originated.daemon_instance_id {
                         eprintln!("daemon instance: {id}");
                     }
@@ -435,6 +447,8 @@ mod tests {
             peer_gr_restart_time: 0,
             configured_role: None,
             negotiated_role: None,
+            originated_next_hop_v6: pathvector_client::types::OriginatedNextHop::default(),
+            originated_next_hop_v4: pathvector_client::types::OriginatedNextHop::default(),
         }
     }
 
@@ -456,6 +470,8 @@ mod tests {
             extended_communities: vec![],
             atomic_aggregate: false,
             aggregator: None,
+            next_hop_required: false,
+            advertised_next_hops: Vec::new(),
         }
     }
 
@@ -934,11 +950,11 @@ mod tests {
 
     #[tokio::test]
     async fn route_originate_batch_success() {
-        let count = MockDaemonClient::new()
+        let outcome = MockDaemonClient::new()
             .originate_routes(vec![])
             .await
             .unwrap();
-        assert_eq!(count, 0);
+        assert_eq!(outcome.count, 0);
     }
 
     #[tokio::test]

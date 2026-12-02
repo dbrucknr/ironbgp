@@ -183,21 +183,30 @@ pub(crate) mod tests {
         async fn originate_route(
             &mut self,
             _params: pathvector_client::types::OriginateRouteParams,
-        ) -> Result<(), pathvector_client::error::ClientError> {
+        ) -> Result<
+            Vec<pathvector_client::types::AdvertisedNextHop>,
+            pathvector_client::error::ClientError,
+        > {
             if let Some(e) = self.check_error() {
                 return Err(e);
             }
-            Ok(())
+            Ok(Vec::new())
         }
 
         async fn originate_routes(
             &mut self,
             routes: Vec<pathvector_client::types::OriginateRouteParams>,
-        ) -> Result<u32, pathvector_client::error::ClientError> {
+        ) -> Result<
+            pathvector_client::types::OriginateRoutesOutcome,
+            pathvector_client::error::ClientError,
+        > {
             if let Some(e) = self.check_error() {
                 return Err(e);
             }
-            Ok(u32::try_from(routes.len()).unwrap_or(u32::MAX))
+            Ok(pathvector_client::types::OriginateRoutesOutcome {
+                count: u32::try_from(routes.len()).unwrap_or(u32::MAX),
+                results: Vec::new(),
+            })
         }
 
         async fn withdraw_originated_route(

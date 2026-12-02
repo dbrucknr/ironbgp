@@ -156,34 +156,52 @@ impl PathvectorClient {
     /// Idempotent: re-originating the same prefix replaces the previous route.
     /// Export policy still applies per peer.
     ///
+    /// Returns the next hop each established peer has for the prefix as the
+    /// call returns. **A successful call does not by itself mean a peer was
+    /// sent `params.next_hop`**: by default an eBGP peer is sent the daemon's
+    /// own address. Compare the result with the next hop you gave, or set
+    /// [`NextHopRequirement::Exact`](types::NextHopRequirement::Exact) to have
+    /// the call fail instead.
+    ///
     /// # Errors
     ///
     /// Returns [`ClientError::Rpc`] with `INVALID_ARGUMENT` if the prefix or
-    /// next_hop in `params` is malformed.
+    /// next_hop in `params` is malformed, and with `FAILED_PRECONDITION` if
+    /// the next hop is required exactly and an established peer would be sent
+    /// another (nothing is originated then).
     pub async fn originate_route(
         &mut self,
         params: OriginateRouteParams,
-    ) -> Result<(), ClientError> {
-        self.origination
+    ) -> Result<Vec<types::AdvertisedNextHop>, ClientError> {
+        let response = self
+            .origination
             .originate_route(proto::OriginateRouteRequest::from(params))
-            .await?;
-        Ok(())
+            .await?
+            .into_inner();
+        Ok(response
+            .advertised_next_hops
+            .into_iter()
+            .map(types::AdvertisedNextHop::try_from)
+            .collect::<Result<_, _>>()?)
     }
 
     /// Batch-inject routes into the daemon's Loc-RIB.
     ///
     /// All routes are inserted before any outbound advertisement is computed,
     /// so a single propagation pass is performed regardless of batch size.
-    /// Returns the number of routes accepted.
+    /// Returns the number of routes accepted and, for each, what each
+    /// established peer has (see [`originate_route`](Self::originate_route)).
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::Rpc`] with `INVALID_ARGUMENT` if any entry has
-    /// a malformed prefix or next_hop.
+    /// a malformed prefix or next_hop, and with `FAILED_PRECONDITION` if any
+    /// entry requires its next hop exactly and cannot get it: none is
+    /// originated then.
     pub async fn originate_routes(
         &mut self,
         routes: Vec<OriginateRouteParams>,
-    ) -> Result<u32, ClientError> {
+    ) -> Result<types::OriginateRoutesOutcome, ClientError> {
         let resp = self
             .origination
             .originate_routes(proto::OriginateRoutesRequest {
@@ -194,7 +212,14 @@ impl PathvectorClient {
             })
             .await?
             .into_inner();
-        Ok(resp.count)
+        Ok(types::OriginateRoutesOutcome {
+            count: resp.count,
+            results: resp
+                .results
+                .into_iter()
+                .map(types::OriginatedPrefix::try_from)
+                .collect::<Result<_, _>>()?,
+        })
     }
 
     /// Withdraw a single locally originated route.

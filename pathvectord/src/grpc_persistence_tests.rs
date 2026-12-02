@@ -459,6 +459,7 @@ fn with_communities(prefix: String, count: u32) -> pathvector_client::types::Ori
         extended_communities: vec![],
         local_pref: None,
         med: None,
+        next_hop_requirement: Default::default(),
     }
 }
 

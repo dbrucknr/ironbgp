@@ -58,6 +58,8 @@ fn proto_peer() -> ProtoPeerState {
         peer_gr_restart_time: 0,
         configured_role: String::new(),
         negotiated_role: String::new(),
+        originated_next_hop_v6: Default::default(),
+        originated_next_hop_v4: Default::default(),
     }
 }
 
@@ -76,6 +78,8 @@ fn proto_route(prefix: &str) -> ProtoRoute {
         extended_communities: vec![],
         atomic_aggregate: false,
         aggregator: None,
+        advertised_next_hops: vec![],
+        next_hop_required: false,
     }
 }
 
@@ -793,6 +797,7 @@ fn make_params(prefix: &str) -> pathvector_client::types::OriginateRouteParams {
         extended_communities: vec![],
         local_pref: None,
         med: None,
+        next_hop_requirement: Default::default(),
     }
 }
 
@@ -817,7 +822,7 @@ async fn originate_routes_inherent_returns_count() {
         ])
         .await
         .expect("originate_routes");
-    assert_eq!(count, 2);
+    assert_eq!(count.count, 2);
 }
 
 #[tokio::test]
@@ -868,7 +873,7 @@ async fn originate_via_trait<C: DaemonClient>(client: &mut C) {
         .originate_routes(vec![make_params("10.1.0.0/16"), make_params("10.2.0.0/16")])
         .await
         .expect("trait originate_routes");
-    assert_eq!(count, 2);
+    assert_eq!(count.count, 2);
     client
         .withdraw_originated_route("10.0.0.0/8")
         .await
@@ -992,6 +997,8 @@ fn add_peer_params(import_default: Option<bool>, export_default: Option<bool>) -
         import_default,
         export_default,
         md5_password: None,
+        originated_next_hop_v6: Default::default(),
+        originated_next_hop_v4: Default::default(),
     }
 }
 
