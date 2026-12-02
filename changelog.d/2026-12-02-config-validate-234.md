@@ -23,7 +23,8 @@ address; an address no peer can have; peer `port = 0`; `role` on an iBGP peer
 (RFC 9234 §4), `is_rr_client` on an eBGP peer (RFC 4456 §4), `confederation_member`
 without or against the confederation (RFC 5065 §4); TCP MD5 toward an IPv6 peer under
 `tcp_md5_enforcement = "required"` (RFC 5925 §8); two listeners on overlapping addresses
-and one port; a `fib_journal`, sidecar or management file that cannot be used.
+and one port (each at the address it binds: `metrics_address`, `health_address`, the
+management address, and every address for BGP); a `fib_journal`, sidecar or management file that cannot be used.
 Warnings, not errors: Last ASNs as `local_as` (RFC 7300 §5 says "SHOULD NOT" treat them
 as errors), a Restart Time over 4095 (clamped as before), a listener port of 0, limits
 that do nothing.

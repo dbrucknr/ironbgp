@@ -341,7 +341,7 @@ fn a_peer_port_is_dialled_so_it_cannot_be_zero() {
 fn two_listeners_cannot_share_a_port_where_their_addresses_overlap() {
     // The BGP listener takes every address.
     assert_one_error("bgp_port = 50051", &[], "also bgp_port's");
-    // Metrics bind 0.0.0.0, which includes the loopback health address.
+    // Metrics and health both default to 127.0.0.1: the same socket.
     assert_one_error(
         "metrics_port = 9180\nhealth_port = 9180",
         &[],
@@ -352,6 +352,35 @@ fn two_listeners_cannot_share_a_port_where_their_addresses_overlap() {
     assert!(errors(v6, &[]).is_empty());
     // Distinct ports are fine.
     assert!(errors("metrics_port = 9179\nhealth_port = 9180", &[]).is_empty());
+}
+
+/// The metrics listener is modelled at `metrics_address`, where startup binds
+/// it (`DaemonConfig::metrics_endpoint`), not at a fixed wildcard.
+#[test]
+fn the_metrics_listener_is_checked_at_its_configured_address() {
+    let same_port = "metrics_port = 19179\nhealth_port = 19179\n";
+    // Both ask for [::1]:19179, the same socket.
+    assert_one_error(
+        &format!("{same_port}metrics_address = \"::1\"\nhealth_address = \"::1\""),
+        &[],
+        "also metrics_port's",
+    );
+    // [::1] and 127.0.0.1 are distinct loopback endpoints in different families.
+    assert!(
+        errors(
+            &format!("{same_port}metrics_address = \"::1\"\nhealth_address = \"127.0.0.1\""),
+            &[]
+        )
+        .is_empty()
+    );
+    // A wildcard metrics address covers the loopback health address of its family.
+    assert_one_error(
+        &format!("{same_port}metrics_address = \"0.0.0.0\""),
+        &[],
+        "also metrics_port's",
+    );
+    // A specific non-loopback address is distinct from the loopback health address.
+    assert!(errors(&format!("{same_port}metrics_address = \"192.0.2.10\""), &[]).is_empty());
 }
 
 #[test]

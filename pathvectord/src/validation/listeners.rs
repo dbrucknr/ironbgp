@@ -1,7 +1,7 @@
 //! The TCP ports the daemon listens on: each must be usable, and no two may
 //! claim the same one on addresses that overlap.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
 use super::{Report, Subject};
 use crate::config::DaemonConfig;
@@ -36,8 +36,10 @@ impl Listener {
 }
 
 /// The listeners `config` asks for. Management is `[daemon.management]`'s
-/// address; the BGP listener takes every address; metrics are served on
-/// `0.0.0.0` (the exporter's default bind).
+/// address; the BGP listener takes every address; metrics and health bind
+/// `metrics_address` and `health_address`. Metrics come from
+/// [`DaemonConfig::metrics_endpoint`], the endpoint startup binds, so the two
+/// cannot disagree.
 fn of(config: &DaemonConfig) -> Vec<Listener> {
     let mut all = vec![
         Listener {
@@ -51,11 +53,11 @@ fn of(config: &DaemonConfig) -> Vec<Listener> {
             address: Some(config.management.address),
         },
     ];
-    if let Some(port) = config.metrics_port {
+    if let Some(endpoint) = config.metrics_endpoint() {
         all.push(Listener {
             key: "metrics_port",
-            port,
-            address: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            port: endpoint.port(),
+            address: Some(endpoint.bind().ip()),
         });
     }
     if let Some(port) = config.health_port {
