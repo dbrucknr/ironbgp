@@ -402,6 +402,13 @@ pub enum SessionEvent {
     Terminated(TerminationReason),
     /// An UPDATE message was received; forward to the RIB layer.
     RouteUpdate(UpdateMessage),
+    /// The peer sent a ROUTE-REFRESH request for this address family, which
+    /// our OPEN advertised. RFC 2918 §4: re-advertise to the peer "the
+    /// Adj-RIB-Out of the <AFI, SAFI> carried in the message, based on its
+    /// outbound route filtering policy", through the same UPDATE channel as
+    /// any other advertisement. Requests that RFC 2918 §4 and RFC 7313 say to
+    /// ignore never reach this event.
+    RouteRefresh(pathvector_types::AfiSafi),
     /// The session acted on [`SessionCommand::Retire`]. Always the last event,
     /// and emitted from any state: a session that never reached Established
     /// emits it without a [`Self::Terminated`]. Its command senders already
@@ -1682,6 +1689,9 @@ impl<T: BgpTransport> Session<T> {
                 }
                 FsmOutput::RouteUpdate(update) => {
                     self.events.push(SessionEvent::RouteUpdate(update));
+                }
+                FsmOutput::RouteRefreshRequested(afi_safi) => {
+                    self.events.push(SessionEvent::RouteRefresh(afi_safi));
                 }
             }
         }

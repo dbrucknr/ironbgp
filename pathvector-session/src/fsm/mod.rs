@@ -34,11 +34,12 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
-use pathvector_types::{PeerType, ReservedAsZero, SpeakerAsn};
+use pathvector_types::{AfiSafi, PeerType, ReservedAsZero, SpeakerAsn};
 
 #[cfg(test)]
 mod open_as_zero_tests;
 mod recovery;
+mod route_refresh;
 mod send_hold;
 
 use recovery::Outcome;
@@ -243,6 +244,10 @@ pub enum FsmOutput {
     SessionTerminated,
     /// An UPDATE was received; forward to the RIB layer.
     RouteUpdate(UpdateMessage),
+    /// The peer asked for the Adj-RIB-Out of this address family again
+    /// (RFC 2918 §4). Emitted only in Established, for a normal request
+    /// (RFC 7313 subtype 0) for a family our OPEN advertised.
+    RouteRefreshRequested(AfiSafi),
 }
 
 /// Information surfaced when the session reaches [`State::Established`].
@@ -837,28 +842,14 @@ impl Fsm {
                     FsmOutput::SessionTerminated,
                 ]
             }
-            // ROUTE-REFRESH: honoured only when both sides negotiated RFC 2918.
-            // Full re-advertisement (FsmOutput::RouteRefreshRequested) is deferred;
-            // for now we accept it silently when negotiated and reject it when not.
-            unexpected @ FsmInput::MessageReceived(BgpMessage::RouteRefresh(_)) => {
-                let negotiated = self
-                    .peer_open
-                    .as_ref()
-                    .is_some_and(|o| o.capabilities.contains(&Capability::RouteRefresh))
-                    && self.config.capabilities.contains(&Capability::RouteRefresh);
-                if negotiated {
-                    vec![]
-                } else {
-                    self.state = State::Idle;
-                    vec![
-                        fsm_error(NotificationError::FsmErrorEstablished, &unexpected),
-                        FsmOutput::StopHoldTimer,
-                        FsmOutput::StopKeepaliveTimer,
-                        FsmOutput::CloseTcpConnection,
-                        FsmOutput::SessionTerminated,
-                        FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
-                    ]
-                }
+            // RFC 2918 §4: "A BGP speaker may send a ROUTE-REFRESH message to
+            // its peer only if it has received the Route Refresh Capability
+            // from its peer." So whether one is allowed here depends on our
+            // OPEN alone; without it, the arm below sends an FSM Error.
+            FsmInput::MessageReceived(BgpMessage::RouteRefresh(request))
+                if self.config.capabilities.contains(&Capability::RouteRefresh) =>
+            {
+                self.on_route_refresh(&request)
             }
             // Any other unexpected message type in Established (RFC 4271 §6.5 subcode 3).
             unexpected @ FsmInput::MessageReceived(_) => {
@@ -1300,6 +1291,9 @@ mod send_hold_tests;
 
 #[cfg(test)]
 mod restart_tests;
+
+#[cfg(test)]
+mod route_refresh_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2401,9 +2395,14 @@ mod tests {
         )));
 
         assert_eq!(fsm.state(), State::Established, "session must stay up");
-        assert!(
-            out.is_empty(),
-            "no outputs expected until re-advert is wired"
+        // RFC 2918 §4: re-advertise the Adj-RIB-Out of the requested family.
+        // Our OPEN had no Multiprotocol capability, so it carried IPv4
+        // unicast. More cases in `route_refresh_tests.rs`.
+        assert_eq!(
+            out,
+            vec![FsmOutput::RouteRefreshRequested(
+                pathvector_types::AfiSafi::IPV4_UNICAST
+            )]
         );
     }
 
