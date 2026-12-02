@@ -57,6 +57,13 @@ sustained production-shaped load.
 | Full-table edge with another proven implementation available for fallback | Not yet pilot-ready by default | All blocking gates below, plus deployment-scale validation |
 | Sole critical internet-edge speaker | Not ready | All blocking and required gates, operational history, independent interoperability evidence |
 
+The controlled route origination profile has no stated parameters of its own yet:
+[`ROUTE_ORIGINATION_PROFILE.md`](ROUTE_ORIGINATION_PROFILE.md) is the template an operator fills in
+(families, enforcement, session, scale, block lifecycle, failure policy, latency targets), with
+what this repository already knows about each. Its pass/fail limits come from that profile, not
+from this table; readiness work for it is tracked in
+[#275](https://github.com/dbrucknr/pathvector/issues/275).
+
 "Suitable" here is not a warranty. Operators must still validate their exact
 peer mix, policy, kernel, route scale, and failure model.
 

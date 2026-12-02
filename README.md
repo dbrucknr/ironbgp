@@ -259,6 +259,7 @@ pathvector-credentials
 | Contribute code | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Understand the test strategy | [TESTING.md](TESTING.md) |
 | Assess production deployment readiness | [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) |
+| Describe a route-origination (blackhole) deployment and its failure policy | [ROUTE_ORIGINATION_PROFILE.md](ROUTE_ORIGINATION_PROFILE.md) |
 | Review known gaps and planned work | [TODO.md](TODO.md) |
 
 ---
