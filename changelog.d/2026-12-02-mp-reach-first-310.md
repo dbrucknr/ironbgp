@@ -25,3 +25,13 @@ attribute lists at either ASN width. In pathvectord,
 `daemon/tests/mp_nlri_first_on_wire.rs` encodes what the reflection, eBGP
 (two-octet peer), full-table-dump and End-of-RIB paths queue and reads the
 attribute order from the bytes.
+
+The encoder puts the MP attributes first with two filtered passes over the
+list rather than partitioning it into two temporary vectors, so an UPDATE
+with no MP attributes allocates nothing extra.
+
+`RFC_REQUIREMENTS.md` now marks RFC 7606 as partial (⚠️): the receive-side
+gaps found while working on this, tracked in #353 (malformed
+`MP_REACH_NLRI` / `MP_UNREACH_NLRI`, §3(j), §5.3, §7.11) and #354
+(attribute length overrun, §4), are listed as open in
+`pathvector-session/RFC.md`.

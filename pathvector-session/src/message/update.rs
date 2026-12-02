@@ -1016,9 +1016,11 @@ pub fn encode_attributes(attrs: &[PathAttribute]) -> Vec<u8> {
 /// to get the order right. The other attributes keep their relative order.
 fn encode_path_attributes(attrs: &[PathAttribute], asn_width: AsnWidth) -> Vec<u8> {
     let mut out = Writer::new();
-    let (mp, rest): (Vec<&PathAttribute>, Vec<&PathAttribute>) =
-        attrs.iter().partition(|a| is_mp_nlri_attribute(a));
-    for attr in mp.into_iter().chain(rest) {
+    // Two passes over `attrs` instead of a partition into temporary vectors:
+    // the same stable order, without allocating on every UPDATE.
+    let mp = attrs.iter().filter(|a| is_mp_nlri_attribute(a));
+    let rest = attrs.iter().filter(|a| !is_mp_nlri_attribute(a));
+    for attr in mp.chain(rest) {
         let skip = match attr {
             PathAttribute::As4Path(p) => asn_width.is_four() || p.is_empty(),
             PathAttribute::As4Aggregator { .. } => asn_width.is_four(),
