@@ -304,8 +304,13 @@ partial set.
   learn of the restart from the new connection, which holding delays. Its Hold Timer may expire
   first. It then keeps the routes only if both sides set the RFC 8538 "N" bit, which pathvectord
   does when `graceful_restart_time > 0` (RFC 8538 §4).
-- A peer removed while holding gets no NOTIFICATION, there being no session: anything it retained
-  stays until its Restart Time runs out.
+- A peer removed while holding is not started, also after release, and gets no NOTIFICATION:
+  there is no session, and none is opened to notify it. If it retained our routes, the peer may
+  keep them until the Restart Time pathvectord advertised before the restart expires, or an
+  applicable receiver-side retention limit removes them earlier. `RemovePeer` does not confirm
+  that the receiving router flushed them; where earlier revocation is required, remove or
+  disable the neighbour at that router and check its RIB and FIB there. See ADR-019 in
+  [`DECISIONS.md`](../DECISIONS.md).
 
 ### What was observed
 
