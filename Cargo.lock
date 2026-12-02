@@ -2505,9 +2505,13 @@ dependencies = [
  "futures",
  "pathvector-client",
  "pathvector-mrt",
+ "pathvector-rpki",
  "pathvector-session",
  "pathvector-types",
+ "serde",
+ "serde_json",
  "tokio",
+ "toml",
 ]
 
 [[package]]

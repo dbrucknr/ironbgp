@@ -45,10 +45,26 @@ impl Daemon {
     ///
     /// Fails if the files cannot be written or the process cannot start.
     pub fn spawn(bin: &Path, topo: &Topology, dir: &Path, rust_log: &str) -> io::Result<Self> {
+        Self::spawn_with_config(bin, &topo.daemon_toml(), dir, "pathvectord.log", rust_log)
+    }
+
+    /// [`spawn`](Self::spawn) with the config given as text and the log file
+    /// named, so that a restarted daemon does not overwrite the first log.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the files cannot be written or the process cannot start.
+    pub fn spawn_with_config(
+        bin: &Path,
+        config: &str,
+        dir: &Path,
+        log_name: &str,
+        rust_log: &str,
+    ) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let cfg_path = dir.join("pathvectord.toml");
-        std::fs::write(&cfg_path, topo.daemon_toml())?;
-        let log_path = dir.join("pathvectord.log");
+        std::fs::write(&cfg_path, config)?;
+        let log_path = dir.join(log_name);
         let log = std::fs::File::create(&log_path)?;
 
         let child = Command::new(bin)
@@ -144,19 +160,35 @@ pub async fn http_get(port: u16, path: &str) -> io::Result<String> {
 ///
 /// Returns a message if the daemon is not ready within `limit`.
 pub async fn wait_ready(topo: &Topology, limit: Duration) -> Result<(), String> {
+    match PathvectorClient::connect(grpc_url(topo)) {
+        Ok(client) => wait_ready_on(&client, topo.metrics_port, limit).await,
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// [`wait_ready`] over a management client the caller made.
+///
+/// # Errors
+///
+/// Returns a message if the daemon is not ready within `limit`.
+pub async fn wait_ready_on(
+    client: &PathvectorClient,
+    metrics_port: u16,
+    limit: Duration,
+) -> Result<(), String> {
     let deadline = Instant::now() + limit;
     loop {
-        let metrics_ok = http_get(topo.metrics_port, "/metrics").await.is_ok();
-        let grpc_ok = match PathvectorClient::connect(grpc_url(topo)) {
+        let metrics_ok = http_get(metrics_port, "/metrics").await.is_ok();
+        let grpc_ok = {
+            let mut c = client.clone();
             // Bounded by what is left of `limit`: a server that accepts and
             // never answers must not hang startup.
-            Ok(mut c) => timeout(
+            timeout(
                 deadline.saturating_duration_since(Instant::now()),
                 c.list_peers(),
             )
             .await
-            .is_ok_and(|r| r.is_ok()),
-            Err(_) => false,
+            .is_ok_and(|r| r.is_ok())
         };
         if metrics_ok && grpc_ok {
             return Ok(());

@@ -21,3 +21,4 @@ pub mod peer;
 pub mod promtext;
 pub mod report;
 pub mod scenarios;
+pub mod soak;

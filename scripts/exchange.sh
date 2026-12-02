@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Simulated BGP exchange for local interop testing.
 #
-# Requires gobgpd and pathvectord already running:
+# Requires gobgpd and pathvectord already running (macOS: first
+# `sudo ifconfig lo0 alias 127.0.0.2 up`, see pathvectord/README.md):
 #   just gobgp-up   (terminal 1)
 #   just dev        (terminal 2)
 #
@@ -60,14 +61,14 @@ $GOBGP global rib
 # ── Phase 3: policy change — flip peer to reject-import ──────────────────────
 
 log "pathvectord: switching GoBGP peer to reject-import (RFC 8212 default)..."
-$PV policy set-import 127.0.0.1 reject
+$PV policy set-import 127.0.0.2 reject
 sleep 1
 
 log "pathvectord Loc-RIB after policy change (GoBGP routes should be gone):"
 $PV route list
 
 log "pathvectord: restoring accept-import..."
-$PV policy set-import 127.0.0.1 accept
+$PV policy set-import 127.0.0.2 accept
 sleep 1
 
 log "pathvectord Loc-RIB after policy restore:"

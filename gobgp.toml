@@ -1,11 +1,16 @@
 [global.config]
 as = 65001
 router-id = "1.0.0.1"
-port = 1179
+# No BGP listener: GoBGP dials pathvectord, from the address below.
+port = -1
 
 [[neighbors]]
 [neighbors.config]
     neighbor-address = "127.0.0.1"
     peer-as = 65002
 [neighbors.transport.config]
-    passive-mode = true
+    local-address = "127.0.0.2"
+    remote-port = 1180
+[neighbors.timers.config]
+    connect-retry = 5
+    idle-hold-time-after-reset = 5

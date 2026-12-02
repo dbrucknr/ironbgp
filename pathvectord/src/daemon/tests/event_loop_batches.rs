@@ -2458,7 +2458,7 @@ async fn on_terminated_notify_true_sends_changed_broadcast() {
 /// entry must be gone from `incoming_senders`.
 ///
 /// This proves that new inbound TCP connections from the removed peer are
-/// rejected by `run_bgp_listener` before `Terminated` even fires — closing
+/// rejected by `serve_bgp_listener` before `Terminated` even fires — closing
 /// the reconnect race window.
 #[tokio::test]
 async fn remove_peer_clears_incoming_senders() {
@@ -2539,7 +2539,7 @@ async fn remove_peer_clears_incoming_senders() {
     );
 }
 
-/// `run_bgp_listener` must drop (RST) inbound TCP connections whose source
+/// `serve_bgp_listener` must drop (RST) inbound TCP connections whose source
 /// address is not in `incoming_senders`.
 ///
 /// This proves the other half of the race-safety invariant: even if an
@@ -2556,20 +2556,11 @@ async fn bgp_listener_drops_unlisted_peer() {
         Arc::new(RwLock::new(HashMap::new()));
     let md5: Md5Keys = Arc::new(ListenerKeys::default());
 
-    // Spawn on port 0 so the OS assigns a free port.
-    let listener_sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener_sock.local_addr().unwrap().port();
-    drop(listener_sock);
-
-    let incoming_clone = Arc::clone(&incoming);
-    let md5_clone = Arc::clone(&md5);
-    let bind_addr = SocketAddr::from(([127, 0, 0, 1], port));
-    tokio::spawn(async move {
-        run_bgp_listener(bind_addr, incoming_clone, md5_clone).await;
-    });
-
-    // Give the listener a moment to bind.
-    tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+    // Bound on port 0, so that the OS assigns a free port and nothing can take
+    // it before the listener does.
+    let listener = peer::bind_bgp_listener(SocketAddr::from(([127, 0, 0, 1], 0)), md5).unwrap();
+    let port = listener.local_addr().port();
+    tokio::spawn(peer::serve_bgp_listener(listener, Arc::clone(&incoming)));
 
     // Connect from 127.0.0.1 — not present in incoming_senders.
     let mut conn = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
@@ -2600,12 +2591,6 @@ async fn bgp_listener_drops_unlisted_peer() {
 async fn bgp_listener_v4_and_v6_coexist_on_same_port() {
     use std::net::SocketAddr;
 
-    // Pick a free port via a throwaway IPv4 bind, then drop it so both
-    // real listeners can claim that exact port on their own family.
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-
     let peer_v4: Ipv4Addr = "127.0.0.1".parse().unwrap();
     let peer_v6: Ipv6Addr = "::1".parse().unwrap();
     let (tx_v4, mut rx_v4) = mpsc::channel(1);
@@ -2617,19 +2602,27 @@ async fn bgp_listener_v4_and_v6_coexist_on_same_port() {
         ])));
     let md5: Md5Keys = Arc::new(ListenerKeys::default());
 
-    let bind_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-    let bind_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
-    let (incoming_v4, md5_v4) = (Arc::clone(&incoming), Arc::clone(&md5));
-    tokio::spawn(async move {
-        run_bgp_listener(bind_v4, incoming_v4, md5_v4).await;
-    });
-    let (incoming_v6, md5_v6) = (Arc::clone(&incoming), Arc::clone(&md5));
-    tokio::spawn(async move {
-        run_bgp_listener(bind_v6, incoming_v6, md5_v6).await;
-    });
-
-    // Give both listeners a moment to bind.
-    tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+    // The IPv4 listener takes a port of the system's choosing and the IPv6
+    // one then the same port. Another process can take that on the IPv6 side
+    // alone, which is then tried again on another port; every try failing is
+    // the collision this test is about.
+    let mut failures = Vec::new();
+    let (listener_v4, listener_v6, port) = loop {
+        let any_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let listener_v4 = peer::bind_bgp_listener(any_v4, Arc::clone(&md5)).unwrap();
+        let port = listener_v4.local_addr().port();
+        let any_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+        match peer::bind_bgp_listener(any_v6, Arc::clone(&md5)) {
+            Ok(listener_v6) => break (listener_v4, listener_v6, port),
+            Err(e) => failures.push(format!("[::]:{port}: {e}")),
+        }
+        assert!(
+            failures.len() < 8,
+            "the IPv6 listener could not share the IPv4 listener's port: {failures:?}"
+        );
+    };
+    tokio::spawn(peer::serve_bgp_listener(listener_v4, Arc::clone(&incoming)));
+    tokio::spawn(peer::serve_bgp_listener(listener_v6, Arc::clone(&incoming)));
 
     let _conn_v4 = tokio::net::TcpStream::connect(SocketAddr::new(IpAddr::V4(peer_v4), port))
         .await

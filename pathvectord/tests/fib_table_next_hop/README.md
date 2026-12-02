@@ -124,18 +124,18 @@ agreed semantics and the RFC first, compare, and only then update the file.
 - With `defaultroute`, `none`, `own` and `bgp` are resolvable: the default route is the
   best route that is not BGP's. For `bgp` the kernel itself would reach the address
   through the BGP route, while the daemon installs through the default route's gateway.
-- `empty` and `covering`: resolution follows table 100 alone, so `empty` holds back 20
-  of 20 routes reachable through `main`, `covering` holds `mainonly` back and accepts
+- `empty` and `covering`: resolution follows table 100 alone, so `empty` holds back 24
+  of 24 routes reachable through `main`, `covering` holds `mainonly` back and accepts
   `bh` although `main` blackholes it. That is what `next_hop_table = 100` asks for. The
   exception is `linklocal`: the oracle accepts a link-local address no route covers.
 
+- An originated route's next hop is resolved the same way in both families, and no
+  originated route is installed here. `own` differs: the daemon's own IPv6 loopback
+  address resolves from the tables built from `main`, its IPv4 one only through a
+  default route.
+
 Open gaps:
 
-- IPv6 origination ignores the supplied next hop
-  (`grpc.rs::parse_originate_request_v6`), so it is never checked: even `none` is
-  advertised to the eBGP peer, and the iBGP peer is sent `::`, which BIRD rejects
-  ("Invalid NEXT_HOP attribute - zero address"). The script reports this as a known
-  defect ([#280](https://github.com/dbrucknr/pathvector/issues/280)) and does not apply the next-hop invariants to those rows.
 - IPv4 originated routes are installed only after a routing change makes them best, not
   when originated ([#280](https://github.com/dbrucknr/pathvector/issues/280)).
 

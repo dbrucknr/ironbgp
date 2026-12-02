@@ -495,7 +495,11 @@ fn nlri_v6_rr(s: &str) -> Nlri<Ipv6Addr> {
 
 fn route_v6_ibgp(prefix: &str) -> Route<Ipv6Addr> {
     use pathvector_types::{AsPath, Origin};
+    // A received route always has a next hop (RFC 4760 §3).
     RouteBuilder::new(nlri_v6_rr(prefix), Origin::Igp, AsPath::new())
+        .next_hop(pathvector_types::NextHop::V6(
+            "2001:db8::1".parse().unwrap(),
+        ))
         .peer_type(PeerType::Internal)
         .build()
 }
