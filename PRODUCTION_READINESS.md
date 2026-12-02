@@ -176,8 +176,12 @@ it could not. No session is started until every required listener is bound.
   in-process**, against a recording kernel (`daemon/supervision_tests.rs`,
   `fib.rs`'s `finishing` tests).
 
-**Not covered:** a daemon that exits because a task it cannot run without was lost, SIGKILL
-and a crash still end abruptly (the journal cleans up at the next start). SIGHUP is not handled.
+**Not covered, and tracked:** a daemon that exits because a required task was lost (#343), SIGKILL
+and a crash still end abruptly (the journal cleans up at the next start); a Graceful Restart
+peer without the "N" bit flushes on any NOTIFICATION, so `retain` does not keep its routes (#340);
+per-peer `shutdown_message` is not validated like the daemon's (#341); removal of kernel routes
+is not yet proved on a real kernel (#342); and unread data at close could turn the NOTIFICATION
+into a RST (#344). SIGHUP is not handled.
 
 ### PR-4: Add one authoritative startup configuration validation boundary
 

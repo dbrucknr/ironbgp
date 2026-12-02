@@ -474,7 +474,11 @@ close.
 
 **What this does not cover.** A daemon that exits because a task it cannot run without is lost
 (see [Health and supervision](#health-and-supervision)) stops at once, without a NOTIFICATION,
-and leaves its kernel routes for the next start. So do SIGKILL and a crash. SIGHUP is not handled.
+and leaves its kernel routes for the next start ([#343](https://github.com/dbrucknr/pathvector/issues/343)). So do SIGKILL and a crash. SIGHUP is not handled.
+
+A peer that negotiated Graceful Restart **without** the "N" bit flushes what it learned on any
+NOTIFICATION (RFC 4724 §4), so `retain` keeps only the kernel routes for it
+([#340](https://github.com/dbrucknr/pathvector/issues/340)).
 
 ---
 
