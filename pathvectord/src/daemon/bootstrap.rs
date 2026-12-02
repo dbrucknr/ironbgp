@@ -862,6 +862,7 @@ where
         config_capabilities,
     );
     state.startup_gate = startup_gate;
+    state.peer_context = crate::validation::PeerContext::of(&cfg.daemon);
     if let Some(path) = &cfg.sidecar_path {
         state.sidecar = Some(DynamicPeerStore::new(path.clone()));
         state.peer_persistence =

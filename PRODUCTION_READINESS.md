@@ -197,11 +197,16 @@ management endpoint can leave a partially useful daemon running.
 
 ### PR-4: Add one authoritative startup configuration validation boundary
 
-**Status:** Open; not currently tracked as a production gate.
+**Status:** Implemented (issue #234): `pathvectord check <config>` and every start run
+one validator, `Config::validate()` plus the filesystem checks in
+`pathvectord/src/validation/`, before anything is bound, spawned or written; `AddPeer`
+runs the same peer rules. One criterion is met differently: a peer named in both the
+file and the sidecar stays a warning (the file wins, as documented), not an error;
+DECISIONS.md, ADR-015. Not currently tracked as a production gate.
 
-Dynamic peer RPCs validate selected inputs, but static TOML loading does not
-appear to run an equivalent, comprehensive preflight before sessions and
-background tasks start. Map-based construction also makes duplicate peer
+The problem as first recorded: dynamic peer RPCs validated selected inputs, but static
+TOML loading did not run an equivalent, comprehensive preflight before sessions and
+background tasks started. Map-based construction also makes duplicate peer
 addresses particularly dangerous: one entry can overwrite another subsystem's
 state while more than one session is spawned.
 
@@ -246,8 +251,9 @@ and no session is started. Detection is not self-recovery.
   on a timer.
 - A BGP listener that cannot be rebound after a TCP MD5 key change retries and
   logs, but is not reported as down.
-- Only configuration that does not parse is rejected before startup (PR-4).
-  Corrupt durable state is issue #237.
+- Configuration is validated before startup (PR-4, issue #234), but the validator
+  covers only what the file and the sidecar say, not the host (kernel support, bind
+  privileges). Corrupt durable state is issue #237.
 - Exiting is abrupt until coordinated shutdown exists (PR-3).
 
 **Exit criteria:**
