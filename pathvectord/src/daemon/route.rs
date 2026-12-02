@@ -175,18 +175,17 @@ impl DaemonState {
             }
         }
 
-        // Collect all IPv4 prefixes that may change best-path: traditional
-        // fields plus any IPv4 NLRIs carried in MP_REACH/MP_UNREACH attributes
-        // (RFC 4760). These are used after `handle_update` to drive outbound
-        // propagation, so they must be collected before `msg` is moved.
+        // Collect all IPv4 prefixes the UPDATE names: traditional fields plus
+        // any IPv4 NLRIs carried in MP_REACH/MP_UNREACH attributes (RFC 4760).
+        // They drive the `watch_routes` events below, so they must be
+        // collected before `msg` is moved. Outbound propagation uses the
+        // best-path changes instead.
         let mut affected: Vec<Nlri<Ipv4Addr>> = msg
             .withdrawn
             .iter()
             .chain(msg.announced.iter())
             .copied()
             .collect();
-
-        let mut affected_v6: Vec<Nlri<Ipv6Addr>> = Vec::new();
 
         for attr in &msg.attributes {
             match attr {
@@ -206,28 +205,6 @@ impl DaemonState {
                 }) if *afi_safi == AfiSafi::IPV4_UNICAST => {
                     affected.extend(prefixes.iter().filter_map(|p| {
                         if let Prefix::V4(nlri) = p {
-                            Some(*nlri)
-                        } else {
-                            None
-                        }
-                    }));
-                }
-                PathAttribute::MpUnreachNlri(MpUnreachNlri { afi_safi, prefixes })
-                    if *afi_safi == AfiSafi::IPV6_UNICAST =>
-                {
-                    affected_v6.extend(prefixes.iter().filter_map(|p| {
-                        if let Prefix::V6(nlri) = p {
-                            Some(*nlri)
-                        } else {
-                            None
-                        }
-                    }));
-                }
-                PathAttribute::MpReachNlri(MpReachNlri {
-                    afi_safi, prefixes, ..
-                }) if *afi_safi == AfiSafi::IPV6_UNICAST => {
-                    affected_v6.extend(prefixes.iter().filter_map(|p| {
-                        if let Prefix::V6(nlri) = p {
                             Some(*nlri)
                         } else {
                             None
@@ -385,6 +362,17 @@ impl DaemonState {
 
         let notification = result.notification;
 
+        // RFC 4271 §9.2: "All newly installed routes and all newly unfeasible
+        // routes for which there is no replacement route SHALL be advertised",
+        // and a route already advertised SHOULD NOT be sent again. What a peer
+        // is sent depends only on the prefix's best route, so a prefix whose
+        // best did not change has nothing to send to anyone. Propagating every
+        // prefix of the UPDATE instead cost one Adj-RIB-Out decision per
+        // established peer per prefix, O(peers²) per prefix during a
+        // multi-peer full-table load.
+        let changed = best_changed(&result.v4);
+        let changed_v6 = best_changed(&result.v6);
+
         // FIB programming: best-path changes and RFC 7999 null routes, from
         // one place (`program_fib_*`) so a null route and a forwarding route
         // never both end up in the kernel for one prefix.
@@ -393,11 +381,11 @@ impl DaemonState {
 
         self.sync_received(peer_ip);
 
-        // Propagate best-path changes for affected prefixes to all established
-        // peers (`propagate_prefix` applies the split-horizon rules).
-        self.propagate_to_all_peers(&affected);
-        if !affected_v6.is_empty() {
-            self.propagate_to_all_peers_v6(&affected_v6);
+        // Propagate best-path changes to all established peers
+        // (`propagate_prefix` applies the split-horizon rules).
+        self.propagate_to_all_peers(&changed);
+        if !changed_v6.is_empty() {
+            self.propagate_to_all_peers_v6(&changed_v6);
         }
 
         // Notify watchers so the dashboard reflects the updated Loc-RIB and
@@ -535,6 +523,13 @@ impl DaemonState {
     /// Loc-RIB state: `Announced` when a best route exists, `Withdrawn` when
     /// the prefix has been removed.
     pub(super) fn emit_route_events(&self, affected: &[Nlri<Ipv4Addr>]) {
+        // Building an event converts the route to its proto form; with no
+        // `watch_routes` subscriber every one would be discarded. Subscribing
+        // takes the state lock, which the caller holds, so none can appear
+        // between this check and the sends below.
+        if self.route_tx.receiver_count() == 0 {
+            return;
+        }
         for &nlri in affected {
             let event = match self.rib.loc_rib.best(&nlri) {
                 Some(route) => {
@@ -561,6 +556,13 @@ impl DaemonState {
 
     /// IPv6 counterpart of [`emit_route_events`](Self::emit_route_events).
     pub(super) fn emit_route_events_v6(&self, affected: &[Nlri<Ipv6Addr>]) {
+        // Building an event converts the route to its proto form; with no
+        // `watch_routes` subscriber every one would be discarded. Subscribing
+        // takes the state lock, which the caller holds, so none can appear
+        // between this check and the sends below.
+        if self.route_tx.receiver_count() == 0 {
+            return;
+        }
         for &nlri in affected {
             let event = match self.rib.loc_rib_v6.best(&nlri) {
                 Some(route) => {
@@ -1001,6 +1003,19 @@ fn withdraw_all<A: IpAddress>(
 /// Return value of [`process_update`]: what the UPDATE changed in each
 /// family's RIBs (best-path changes and null-route changes), plus the
 /// NOTIFICATION it requires, if any.
+/// The prefixes whose best route changed: the ones RFC 4271 §9.2 requires
+/// to be advertised (or withdrawn) to peers.
+fn best_changed<A: IpAddress>(effects: &RibEffects<A>) -> Vec<Nlri<A>> {
+    effects
+        .best
+        .iter()
+        .filter_map(|change| match change {
+            BestPathChange::Announced(nlri, _) | BestPathChange::Withdrawn(nlri) => Some(*nlri),
+            BestPathChange::Unchanged => None,
+        })
+        .collect()
+}
+
 pub(super) struct UpdateResult {
     pub(super) v4: RibEffects<Ipv4Addr>,
     pub(super) v6: RibEffects<Ipv6Addr>,
@@ -1550,6 +1565,24 @@ pub(super) fn process_update(
 
     // Wrap once; every route in this UPDATE shares the same Arc<AsPath>.
     let shared_as_path = Arc::new(as_path);
+    // Likewise the rare attributes, for IPv4 and IPv6 routes alike: one
+    // allocation per UPDATE instead of one per prefix, kept shared as the
+    // route is copied into the Loc-RIB. ORIGINATOR_ID and CLUSTER_LIST are
+    // stored exactly as received: RFC 4456 §9 best-path step (f), the
+    // CLUSTER_LIST step and RR loop prevention on re-advertisement read them
+    // from the stored route.
+    let shared_rare = pathvector_rib::RareAttrs {
+        communities,
+        large_communities,
+        extended_communities,
+        cluster_list,
+        atomic_aggregate,
+        aggregator,
+        originator_id,
+        otc,
+        unknown,
+    }
+    .into_shared();
 
     let all_announced = msg
         .announced
@@ -1602,37 +1635,7 @@ pub(super) fn process_update(
         if let Some(m) = med {
             builder = builder.med(m);
         }
-        for &c in &communities {
-            builder = builder.community(c);
-        }
-        for &lc in &large_communities {
-            builder = builder.large_community(lc);
-        }
-        for &ec in &extended_communities {
-            builder = builder.extended_community(ec);
-        }
-        if atomic_aggregate {
-            builder = builder.atomic_aggregate();
-        }
-        if let Some(agg) = aggregator {
-            builder = builder.aggregator(agg);
-        }
-        if let Some(asn) = otc {
-            builder = builder.otc(asn);
-        }
-        for attr in &unknown {
-            builder = builder.unknown_attribute(attr.clone());
-        }
-
-        // RFC 4456 §9: best-path step (f) and the CLUSTER_LIST step read
-        // these from the stored route, so they are stored exactly as
-        // received.
-        if let Some(id) = originator_id {
-            builder = builder.originator_id(id);
-        }
-        if !cluster_list.is_empty() {
-            builder = builder.cluster_list(cluster_list.clone());
-        }
+        builder = builder.shared_rare(shared_rare.clone());
 
         let raw = builder.build();
 
@@ -1724,35 +1727,7 @@ pub(super) fn process_update(
         if let Some(m) = med {
             builder = builder.med(m);
         }
-        for &c in &communities {
-            builder = builder.community(c);
-        }
-        for &lc in &large_communities {
-            builder = builder.large_community(lc);
-        }
-        for &ec in &extended_communities {
-            builder = builder.extended_community(ec);
-        }
-        if atomic_aggregate {
-            builder = builder.atomic_aggregate();
-        }
-        if let Some(agg) = aggregator {
-            builder = builder.aggregator(agg);
-        }
-        if let Some(asn) = otc {
-            builder = builder.otc(asn);
-        }
-        for attr in &unknown {
-            builder = builder.unknown_attribute(attr.clone());
-        }
-        // Same as the IPv4 path: RFC 4456 §9 selection and RR loop
-        // prevention on re-advertisement both need these on IPv6 routes too.
-        if let Some(id) = originator_id {
-            builder = builder.originator_id(id);
-        }
-        if !cluster_list.is_empty() {
-            builder = builder.cluster_list(cluster_list.clone());
-        }
+        builder = builder.shared_rare(shared_rare.clone());
 
         let raw = builder.build();
 
