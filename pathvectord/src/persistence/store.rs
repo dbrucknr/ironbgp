@@ -111,7 +111,10 @@ impl DynamicPeerStore {
         format::decode(&text).map(Some).map_err(StoreError::Format)
     }
 
-    fn contents(&self) -> Result<Contents, StoreError> {
+    /// The saved state, without changing the file. What `pathvectord check`
+    /// and the validation before startup read; [`load`](Self::load) is this
+    /// plus [`restrict_access`](Self::restrict_access).
+    pub(crate) fn contents(&self) -> Result<Contents, StoreError> {
         Ok(self
             .read()?
             .map_or_else(Contents::default, |sidecar| sidecar.contents))
@@ -127,6 +130,7 @@ impl DynamicPeerStore {
     /// The file exists but cannot be used. The daemon must not start: it would
     /// run without peers an operator added, or without restrictions an
     /// operator set.
+    #[cfg(test)]
     pub(crate) fn load(&self) -> Result<Contents, StoreError> {
         let contents = self.contents();
         // After the read, so that it can never be the cause of a failed one.
@@ -134,7 +138,9 @@ impl DynamicPeerStore {
         contents
     }
 
-    fn restrict_access(&self) {
+    /// Removes any group and other access from the file. A no-op if it does
+    /// not exist.
+    pub(crate) fn restrict_access(&self) {
         let path = self.path().display();
         match self.file.restrict() {
             Ok(None) => {}

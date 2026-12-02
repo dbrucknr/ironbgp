@@ -374,17 +374,6 @@ fn proto_persistence(class: Persistence) -> i32 {
     }
 }
 
-/// RFC 7607 §2: AS 0 and AS 23456 (AS_TRANS) are invalid in `remote_as`.
-fn validate_remote_as(remote_as: u32) -> Result<(), Status> {
-    match remote_as {
-        0 => Err(Status::invalid_argument("remote_as must not be 0")),
-        23456 => Err(Status::invalid_argument(
-            "remote_as must not be 23456 (AS_TRANS is reserved, RFC 6793)",
-        )),
-        _ => Ok(()),
-    }
-}
-
 #[tonic::async_trait]
 impl PeerService for PeerServiceImpl {
     type WatchPeersStream = PeerEventStream;
@@ -503,8 +492,6 @@ impl PeerService for PeerServiceImpl {
             .parse()
             .map_err(|_| Status::invalid_argument("address must be a valid IP address"))?;
 
-        validate_remote_as(req.remote_as)?;
-
         let port: u16 = if req.port == 0 {
             179
         } else {
@@ -550,6 +537,17 @@ impl PeerService for PeerServiceImpl {
             stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         };
+
+        // The rules the configuration file's peers pass at startup, so that a
+        // peer cannot be added here that the file would be refused for.
+        let context = self.state.read().await.peer_context;
+        let report = crate::validation::validate_peer(&peer, &context);
+        for warning in report.warnings() {
+            tracing::warn!(peer = %addr, "AddPeer: {warning}");
+        }
+        if let Some(refusal) = report.refusal() {
+            return Err(Status::invalid_argument(refusal));
+        }
 
         // Reject the add if the peer is currently being torn down.  The command
         // processor drops AddPeer silently when `pending_removal` contains the
@@ -2410,7 +2408,11 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert!(err.message().contains("remote_as must not be 0"));
+        assert!(
+            err.message().starts_with("remote_as: AS 0 is reserved"),
+            "{}",
+            err.message()
+        );
     }
 
     #[tokio::test]

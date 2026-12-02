@@ -99,6 +99,8 @@ pub struct DaemonConfig {
     /// This speaker's AS number. AS 0 is refused (RFC 7607).
     #[serde(deserialize_with = "speaker_as")]
     pub local_as: u32,
+    /// This speaker's BGP Identifier. 0.0.0.0 is refused (RFC 6286 §2.1).
+    #[serde(deserialize_with = "bgp_identifier")]
     pub bgp_id: Ipv4Addr,
     #[serde(default = "default_hold_time")]
     pub hold_time: u16,
@@ -524,6 +526,16 @@ fn default_management_address() -> IpAddr {
 fn speaker_as<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     SpeakerAsn::try_from(u32::deserialize(d)?)
         .map(SpeakerAsn::as_u32)
+        .map_err(serde::de::Error::custom)
+}
+
+/// A configured BGP Identifier: "a 4-octet, unsigned, non-zero integer"
+/// (RFC 6286 §2.1), so only 0.0.0.0 is refused. The rule is
+/// [`crate::validation::check_bgp_id`].
+fn bgp_identifier<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Ipv4Addr, D::Error> {
+    let id = Ipv4Addr::deserialize(d)?;
+    crate::validation::check_bgp_id(id)
+        .map(|()| id)
         .map_err(serde::de::Error::custom)
 }
 
