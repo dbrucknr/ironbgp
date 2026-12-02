@@ -30,9 +30,10 @@ use std::sync::Arc;
 
 use pathvector_rib::BestPathChange;
 use pathvector_session::message::{
-    Capability, MpReachNlri, MpUnreachNlri, NotificationError, PathAttribute, Prefix,
-    UpdateMessage, UpdateMsgError,
+    Capability, GracefulRestartFamily, MpReachNlri, MpUnreachNlri, NotificationError,
+    PathAttribute, Prefix, UpdateMessage, UpdateMsgError,
 };
+use pathvector_session::transport::TerminationReason;
 use pathvector_types::{AfiSafi, AsPath, Asn, NextHop, Nlri, Origin, PeerType};
 use tokio::sync::mpsc;
 
@@ -526,6 +527,152 @@ fn eligible_announcement_after_a_looped_one_is_installed() {
             assert_eq!(best_source(&state, family), Some(CLIENT_ID), "{case}");
             let to = sent_to(&mut state, &mut rxs, CLIENT_2);
             assert!(to.iter().any(|m| names(m, family, false)), "{case}: {to:?}");
+        }
+    }
+}
+
+// ── Graceful Restart: a looped refresh of a stale route ─────────────────────
+
+/// CLIENT's capabilities with RFC 4724 §3 Graceful Restart for both unicast
+/// families, Forwarding State set, so its routes are kept until End-of-RIB.
+fn gr_caps() -> Vec<Capability> {
+    let mut caps = caps().to_vec();
+    caps.push(Capability::GracefulRestart {
+        restart_flags: 0,
+        restart_time: 120,
+        families: vec![
+            GracefulRestartFamily {
+                afi_safi: AfiSafi::IPV4_UNICAST,
+                forwarding_preserved: true,
+            },
+            GracefulRestartFamily {
+                afi_safi: AfiSafi::IPV6_UNICAST,
+                forwarding_preserved: true,
+            },
+        ],
+    });
+    caps
+}
+
+/// RFC 4724 §2: "For the IPv4 unicast address family, the End-of-RIB marker
+/// is an UPDATE message with the minimum length [BGP-4]. For any other
+/// address family, it is an UPDATE message that contains only the
+/// MP_UNREACH_NLRI attribute [BGP-MP] with no withdrawn routes for that
+/// <AFI, SAFI>." IPv4 unicast carried in MP_REACH_NLRI is still IPv4 unicast,
+/// so its marker is the minimum-length UPDATE.
+fn end_of_rib(family: Family) -> UpdateMessage {
+    let attributes = match family {
+        Family::V4 | Family::V4Mp => vec![],
+        Family::V6 => vec![PathAttribute::MpUnreachNlri(MpUnreachNlri {
+            afi_safi: AfiSafi::IPV6_UNICAST,
+            prefixes: vec![],
+        })],
+    };
+    UpdateMessage {
+        withdrawn: vec![],
+        attributes,
+        announced: vec![],
+    }
+}
+
+/// CLIENT's session drops uncleanly and comes back with Forwarding State set,
+/// so its route is retained and marked stale, awaiting End-of-RIB (RFC 4724
+/// §4.2: "MUST retain the routes ... and MUST mark them as stale"). CLIENT's
+/// first UPDATE for the prefix is looped.
+///
+/// RFC 4724 §4.2: "The Receiving Speaker MUST replace the stale routes by the
+/// routing updates received from the peer." The looped UPDATE is such a
+/// replacement (RFC 4271 §3.1 (b)), and RFC 4456 §8 says to ignore the looped
+/// route, so the stale route leaves service at once, as outside GR: out of the
+/// Adj-RIB-In, the Loc-RIB and the FIB, withdrawn from the other peers.
+///
+/// §4.2 then has End-of-RIB "immediately remove any routes from the peer that
+/// are still marked as stale for that address family". None is left, so the
+/// marker changes nothing: no FIB change and no UPDATE to any peer. (RFC 8538
+/// §4.1 amends §4.2's consecutive-restart and stale-timer sentences, not these
+/// two.)
+#[test]
+fn looped_refresh_of_a_stale_route_withdraws_it_and_end_of_rib_changes_nothing() {
+    for family in FAMILIES {
+        for kind in LOOPS {
+            let case = format!("{family:?} {kind:?}");
+            let (mut state, mut rxs) = rr_setup();
+            let fib = with_recording_fib(&mut state);
+            let client = IpAddr::V4(CLIENT);
+            state.on_established(
+                client,
+                CLIENT_ID,
+                PeerType::Internal,
+                LOCAL_AS,
+                90,
+                &gr_caps(),
+                None,
+            );
+            state.on_route_update(client, announce(family, &[]));
+            state.on_terminated(client, TerminationReason::Unclean, false);
+            assert!(in_adj_rib_in(&state, CLIENT, family), "{case}: retained");
+            assert_eq!(best_source(&state, family), Some(CLIENT_ID), "{case}");
+            state.on_established(
+                client,
+                CLIENT_ID,
+                PeerType::Internal,
+                LOCAL_AS,
+                90,
+                &gr_caps(),
+                None,
+            );
+            let awaiting_end_of_rib = match family {
+                Family::V4 | Family::V4Mp => state
+                    .gr
+                    .stale_nlri
+                    .get(&client)
+                    .is_some_and(|s| s.contains(&n4())),
+                Family::V6 => state
+                    .gr
+                    .stale_nlri_v6
+                    .get(&client)
+                    .is_some_and(|s| s.contains(&n6())),
+            };
+            assert!(awaiting_end_of_rib, "{case}: stale, awaiting End-of-RIB");
+            drain(&mut state, &mut rxs);
+            clear_fib(&fib);
+
+            let looped = announce(family, &[kind.attribute(&state)]);
+            let notification = state.on_route_update(client, looped);
+
+            assert!(notification.is_none(), "{case}: {notification:?}");
+            assert!(!in_adj_rib_in(&state, CLIENT, family), "{case}: Adj-RIB-In");
+            assert_eq!(best_source(&state, family), None, "{case}: Loc-RIB");
+            assert_eq!(
+                fib_changes(&fib, family),
+                vec![(true, false)],
+                "{case}: FIB"
+            );
+            for observer in [CLIENT_2, NON_CLIENT] {
+                let to = sent_to(&mut state, &mut rxs, observer);
+                assert!(
+                    to.iter().any(|m| names(m, family, true))
+                        && !to.iter().any(|m| names(m, family, false)),
+                    "{case}: {observer} must get only a withdrawal, got {to:?}"
+                );
+            }
+            drain(&mut state, &mut rxs);
+            clear_fib(&fib);
+
+            let notification = state.on_route_update(client, end_of_rib(family));
+
+            assert!(notification.is_none(), "{case}: {notification:?}");
+            assert!(fib.v4_changes().is_empty(), "{case}: End-of-RIB, FIB v4");
+            assert!(
+                fib.v6.lock().unwrap().is_empty(),
+                "{case}: End-of-RIB, FIB v6"
+            );
+            for peer in [CLIENT, CLIENT_2, NON_CLIENT] {
+                let to = sent_to(&mut state, &mut rxs, peer);
+                assert!(to.is_empty(), "{case}: End-of-RIB sent {peer} {to:?}");
+            }
+            assert!(!in_adj_rib_in(&state, CLIENT, family), "{case}");
+            assert_eq!(best_source(&state, family), None, "{case}");
         }
     }
 }

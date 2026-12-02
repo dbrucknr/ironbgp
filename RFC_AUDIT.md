@@ -1391,6 +1391,6 @@ loopback TCP (`pathvector-session/tests/error_recovery.rs`).
 | Finding | Confidence | Resolution |
 |---|---|---|
 | A looped UPDATE returned early: the route it replaced stayed in Adj-RIB-In and Loc-RIB and stayed advertised, and its withdrawals were ignored | Confirmed gap (failing-first daemon tests) | Fixed: announcements of a looped UPDATE are treated as withdrawn (`ingress::treat_as_withdraw`), withdrawals are applied |
-| "Ignored" read as treat-as-withdraw (removed from Adj-RIB-In) rather than as an ineligible replacement kept there, which issue #138 chose for an AS_PATH loop | Interpretation | Nothing of a looped route is stored, so it never counts toward max-prefix and never needs a re-evaluation gate. Both readings take the older route out of service |
+| "Ignored" read as treat-as-withdraw (removed from Adj-RIB-In) rather than as an ineligible replacement kept there, which issue #138 chose for an AS_PATH loop | Interpretation | Nothing of a looped route is stored, so it never counts toward max-prefix and never needs a re-evaluation gate. Both readings take the older route out of service. Recorded as `DECISIONS.md` ADR-010 |
 | An UPDATE that announces nothing has no route to ignore | Interpretation | Processed as sent, so RFC 7606 §5.2 still resets the session for a missing ORIGIN |
 | The check runs only on a reflector (`rr_clients` non-empty). §8's ORIGINATOR_ID sentence applies to any "router that recognizes the ORIGINATOR_ID attribute", so a client could check it too | Found while reading | Not changed here |
