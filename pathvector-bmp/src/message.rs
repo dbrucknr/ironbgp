@@ -468,9 +468,11 @@ pub struct Initiation {
 }
 
 impl Initiation {
-    /// The sysDescr TLV. RFC 7854 §4.3 says it "MUST be sent", once; if a
-    /// router repeats it, the first is returned and all remain in
-    /// [`Self::tlvs`]. `None` if the router left it out.
+    /// The sysDescr TLV. RFC 7854 §4.3 says it "MUST be sent", and only the
+    /// String TLV "MAY be included multiple times"; if a router repeats it
+    /// anyway, the first is returned and all remain in [`Self::tlvs`]
+    /// (differing values are reported by the monitor as
+    /// `Anomaly::ConflictingInitiation`). `None` if the router left it out.
     #[must_use]
     pub fn sys_descr(&self) -> Option<String> {
         texts(&self.tlvs, INIT_TLV_SYS_DESCR).next()
@@ -480,6 +482,22 @@ impl Initiation {
     #[must_use]
     pub fn sys_name(&self) -> Option<String> {
         texts(&self.tlvs, INIT_TLV_SYS_NAME).next()
+    }
+
+    /// The TLV types among sysDescr and sysName that this Initiation carries
+    /// more than once with differing values, and those values in order.
+    #[must_use]
+    pub fn conflicting(&self) -> Vec<(u16, Vec<String>)> {
+        [INIT_TLV_SYS_DESCR, INIT_TLV_SYS_NAME]
+            .into_iter()
+            .filter_map(|kind| {
+                let values: Vec<String> = texts(&self.tlvs, kind).collect();
+                values
+                    .iter()
+                    .any(|v| *v != values[0])
+                    .then_some((kind, values))
+            })
+            .collect()
     }
 
     /// Every String TLV, in order: "If multiple strings are included, their

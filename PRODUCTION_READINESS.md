@@ -388,7 +388,16 @@ The following should remain visible without becoming universal release blockers:
 - ECMP/multipath ([#247](https://github.com/dbrucknr/pathvector/issues/247));
 - dynamic neighbors and peer groups;
 - AS-path regular-expression policy;
-- BMP export/monitoring;
+- BMP: the `pathvector-bmp` monitoring station is a receiver for IPv4/IPv6
+  unicast only. It refuses Route Monitoring that uses ADD-PATH
+  ([#330](https://github.com/dbrucknr/pathvector/issues/330),
+  [#331](https://github.com/dbrucknr/pathvector/issues/331)), so GoBGP's Loc-RIB
+  is not shown; it only listens and does not connect out to routers
+  ([#332](https://github.com/dbrucknr/pathvector/issues/332)); its interop
+  evidence is one GoBGP capture
+  ([#334](https://github.com/dbrucknr/pathvector/issues/334) for FRR); a view
+  that may be stale is marked, not repaired (DECISIONS.md ADR-010). `pathvectord`
+  does not send BMP ([#335](https://github.com/dbrucknr/pathvector/issues/335));
 - full confederation-member operation;
 - live interop evidence for legacy two-byte-only peers (RFC 6793 wire handling is
   implemented and tested against hand-derived bytes, but never run against a real OLD speaker);

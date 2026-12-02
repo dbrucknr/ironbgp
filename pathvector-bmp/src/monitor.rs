@@ -26,7 +26,7 @@ use crate::message::{
     BmpMessage, CommonHeader, DecodeError, Initiation, MessageType, MirrorTlv, PeerDownReason,
     PeerType, PeerUp, PerPeerHeader, Stat, Termination,
 };
-use crate::update::{AppliedUpdate, UpdateError, apply_update};
+use crate::update::{AppliedUpdate, UpdateError, UpdateResult, apply_update};
 
 // ── Keys ─────────────────────────────────────────────────────────────────────
 
@@ -133,6 +133,7 @@ pub struct RibView {
     /// IPv6 unicast routes.
     pub v6: AdjRibIn<Ipv6Addr>,
     end_of_rib: HashSet<AfiSafi>,
+    out_of_sync: Option<String>,
 }
 
 impl RibView {
@@ -141,6 +142,7 @@ impl RibView {
             v4: AdjRibIn::new(peer),
             v6: AdjRibIn::new(peer),
             end_of_rib: HashSet::new(),
+            out_of_sync: None,
         }
     }
 
@@ -164,6 +166,21 @@ impl RibView {
     pub fn end_of_rib_received(&self, afi_safi: AfiSafi) -> bool {
         self.end_of_rib.contains(&afi_safi)
     }
+
+    /// Why this view may no longer match the router's RIB, if it may: one of
+    /// its UPDATEs could not be read in full ([`UpdateError::loses_sync`]),
+    /// so a route it announced may be missing or one it withdrew may still
+    /// be here. The first such error is kept.
+    ///
+    /// BMP has no way to ask the router for a RIB again (RFC 7854 has no
+    /// Route Refresh), so the mark stays until the view is replaced: the
+    /// peer goes down and comes back up, or the BMP session reconnects and
+    /// the router sends its initial dump again (§5). A caller that needs a
+    /// trustworthy view can close the session to get one.
+    #[must_use]
+    pub fn out_of_sync(&self) -> Option<&str> {
+        self.out_of_sync.as_deref()
+    }
 }
 
 impl std::fmt::Debug for RibView {
@@ -172,6 +189,7 @@ impl std::fmt::Debug for RibView {
             .field("v4", &self.v4.len())
             .field("v6", &self.v6.len())
             .field("end_of_rib", &self.end_of_rib)
+            .field("out_of_sync", &self.out_of_sync)
             .finish()
     }
 }
@@ -416,6 +434,23 @@ pub enum Event {
         /// The TLVs.
         tlvs: Vec<MirrorTlv>,
     },
+    /// A view became out of sync with the router (see
+    /// [`RibView::out_of_sync`]). Sent once per view, when it first happens;
+    /// the [`Anomaly::Update`] for each error is sent as well.
+    ViewOutOfSync {
+        /// Which peer.
+        peer: PeerKey,
+        /// Which of its RIBs.
+        rib: RibKind,
+        /// The error that caused it.
+        reason: String,
+    },
+    /// Every view of this router may be out of sync with it (see
+    /// [`RouterMonitor::out_of_sync`]). Sent once per session.
+    RouterOutOfSync {
+        /// The message that caused it.
+        reason: String,
+    },
     /// A Termination arrived; the session must now close (RFC 7854 §4.5:
     /// "the monitoring station MUST close the TCP session after receiving a
     /// termination message").
@@ -433,6 +468,16 @@ pub enum Anomaly {
     NotInitiatedFirst {
         /// The type of the first message.
         first: MessageType,
+    },
+    /// An Initiation carried sysDescr or sysName more than once, with
+    /// differing values. RFC 7854 §4.3 lets only the String TLV be "included
+    /// multiple times"; the first value is the one
+    /// [`Initiation::sys_descr`] / [`Initiation::sys_name`] return.
+    ConflictingInitiation {
+        /// The Information TLV type (1 sysDescr, 2 sysName).
+        tlv_type: u16,
+        /// Every value, in the order received.
+        values: Vec<String>,
     },
     /// A message type this crate does not define; ignored (RFC 7854 §4.1).
     UnknownMessageType(u8),
@@ -520,6 +565,7 @@ pub struct RouterMonitor {
     initiation: Option<Initiation>,
     peers: HashMap<PeerKey, MonitoredPeer>,
     messages: u64,
+    out_of_sync: Option<String>,
 }
 
 impl RouterMonitor {
@@ -546,6 +592,16 @@ impl RouterMonitor {
         self.peers.iter()
     }
 
+    /// Why every view of this router may no longer match it, if they may: a
+    /// Peer Up, Peer Down or Route Monitoring message did not decode, so the
+    /// station cannot tell which peer it was for, and that peer's routes
+    /// may be stale or missing. The first such message is kept; the mark
+    /// lasts for the session (see [`RibView::out_of_sync`]).
+    #[must_use]
+    pub fn out_of_sync(&self) -> Option<&str> {
+        self.out_of_sync.as_deref()
+    }
+
     /// Decodes and applies one frame from [`BmpCodec`](crate::codec::BmpCodec).
     ///
     /// A frame whose body does not decode is reported as
@@ -558,6 +614,18 @@ impl RouterMonitor {
                 let message_type = CommonHeader::decode(frame)
                     .map_or(MessageType::Unknown(u8::MAX), |h| h.message_type);
                 self.note_first(message_type, events);
+                if self.out_of_sync.is_none()
+                    && matches!(
+                        message_type,
+                        MessageType::PeerUpNotification
+                            | MessageType::PeerDownNotification
+                            | MessageType::RouteMonitoring
+                    )
+                {
+                    let reason = format!("malformed {message_type:?} message: {error}");
+                    self.out_of_sync = Some(reason.clone());
+                    events.push(Event::RouterOutOfSync { reason });
+                }
                 events.push(Event::Anomaly(Anomaly::Malformed {
                     message_type,
                     error,
@@ -578,7 +646,14 @@ impl RouterMonitor {
         match msg {
             BmpMessage::Initiation(init) => {
                 self.initiation = Some(init.clone());
+                let conflicts = init.conflicting();
                 events.push(Event::Initiated(init));
+                for (tlv_type, values) in conflicts {
+                    events.push(Event::Anomaly(Anomaly::ConflictingInitiation {
+                        tlv_type,
+                        values,
+                    }));
+                }
             }
             BmpMessage::Termination(term) => {
                 events.push(Event::Terminated(term));
@@ -711,18 +786,6 @@ impl RouterMonitor {
         } else {
             AsnWidth::Four
         };
-        let msg = match BgpMessage::decode_with_limit_and_caps(update, MAX_LEN_EXTENDED, asn_width)
-        {
-            Ok(msg) => msg,
-            Err(e) => {
-                events.push(Event::Anomaly(Anomaly::Update {
-                    peer: key,
-                    rib,
-                    error: UpdateError::Undecodable(e.to_string()),
-                }));
-                return;
-            }
-        };
         let bgp_peer_type = state.bgp_peer_type();
         let peer_id = PeerId::new(match key {
             PeerKey::Peer { address, .. } => address,
@@ -732,14 +795,21 @@ impl RouterMonitor {
             .views
             .entry(rib)
             .or_insert_with(|| RibView::new(peer_id));
-        let result = apply_update(
-            update,
-            msg,
-            header,
-            bgp_peer_type,
-            &mut view.v4,
-            &mut view.v6,
-        );
+        let result =
+            match BgpMessage::decode_with_limit_and_caps(update, MAX_LEN_EXTENDED, asn_width) {
+                Ok(msg) => apply_update(
+                    update,
+                    msg,
+                    header,
+                    bgp_peer_type,
+                    &mut view.v4,
+                    &mut view.v6,
+                ),
+                Err(e) => UpdateResult {
+                    error: Some(UpdateError::Undecodable(e.to_string())),
+                    ..UpdateResult::default()
+                },
+            };
         if let Some(afi_safi) = result.end_of_rib {
             view.end_of_rib.insert(afi_safi);
             events.push(Event::EndOfRib {
@@ -750,11 +820,21 @@ impl RouterMonitor {
             return;
         }
         if let Some(error) = result.error {
+            let newly_out_of_sync =
+                (error.loses_sync() && view.out_of_sync.is_none()).then(|| error.to_string());
             events.push(Event::Anomaly(Anomaly::Update {
                 peer: key,
                 rib,
                 error,
             }));
+            if let Some(reason) = newly_out_of_sync {
+                view.out_of_sync = Some(reason.clone());
+                events.push(Event::ViewOutOfSync {
+                    peer: key,
+                    rib,
+                    reason,
+                });
+            }
         }
         if result.applied != AppliedUpdate::default() {
             events.push(Event::RoutesChanged {

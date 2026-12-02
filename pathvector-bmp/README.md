@@ -85,12 +85,26 @@ cargo run -p pathvector-bmp --example bmp_station -- 0.0.0.0:11019
 
 ## Behaviour worth knowing
 
-- **Routes are stored as received.** The station records the router's RIB; it
-  applies no BGP receive-side rule (a `LOCAL_PREF` from an eBGP peer stays in
-  the pre-policy Adj-RIB-In).
+- **Views show what the router reported, decoded.** The station applies no
+  import policy and no rule meant for the router itself (a `LOCAL_PREF` from an
+  eBGP peer stays in the pre-policy Adj-RIB-In). It is not a byte-exact
+  record: the UPDATE goes through the session codec, which applies RFC 7606
+  error handling (malformed attributes discarded, treat-as-withdraw), merges
+  `AS4_PATH` into `AS_PATH`, and treats AS 0 and `AS_SET` as withdraw, before
+  the route is stored. Route Monitoring itself may be state-compressed by the
+  router (RFC 7854 §5); Route Mirroring is the message for exact copies.
 - **ADD-PATH Route Monitoring is refused, not misread.** The session codec cannot
   read Path Identifiers, so UPDATEs in a direction where ADD-PATH is in use are
-  reported as `Anomaly::AddPathUnsupported`. GoBGP's Loc-RIB stream is one.
+  reported as `Anomaly::AddPathUnsupported`. The check is per direction, not
+  per family: ADD-PATH for one family refuses that direction's UPDATEs for all
+  families. GoBGP's Loc-RIB stream is one such case.
+- **A view that may be stale says so.** If an UPDATE cannot be read in full (it
+  does not decode, or has an error a BGP speaker resets the session for), the
+  view may keep a route the router withdrew. `RibView::out_of_sync` reports it
+  and `Event::ViewOutOfSync` is sent once; a malformed Peer Up, Peer Down or
+  Route Monitoring message marks the whole router (`RouterMonitor::out_of_sync`).
+  BMP cannot ask for a RIB again: a new Peer Up for the peer, or reconnecting
+  the session, gives a fresh view.
 - **State lasts as long as the session.** When a router disconnects, its views
   are dropped; on reconnect it re-sends a Peer Up and a full dump for every peer.
 - **Only IPv4 and IPv6 unicast** are stored; other families are counted.

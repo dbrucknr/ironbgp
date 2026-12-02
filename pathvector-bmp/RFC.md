@@ -41,13 +41,17 @@ procedures and has no receiver requirement.
 | §4.3 Initiation MUST be the first message | `monitor.rs` | ⚠️ | `a_session_not_starting_with_initiation_is_flagged_but_processed` — reported as an anomaly, session not closed |
 | §4.3 A later Initiation replaces the earlier | `monitor.rs` | ✅ | `a_later_initiation_replaces_the_earlier` |
 | §4.4 Information TLVs: String (repeatable, order preserved), sysDescr, sysName | `message.rs` | ✅ | `initiation_keeps_sysdescr_sysname_and_string_order`, `interop:gobgp` |
+| §4.3 Only the String TLV "MAY be included multiple times": a repeated sysDescr/sysName with differing values is reported, the first kept | `message.rs`, `monitor.rs` | ✅ | `conflicting_sys_names_are_reported_and_the_first_is_kept`, `a_repeated_identical_sys_descr_is_not_a_conflict` |
 | §4.5 Termination TLVs: String, Reason (codes 0–4) | `message.rs` | ✅ | `termination_reason_and_strings` |
 | §4.5 Station "MUST close the TCP session after receiving a termination message" — even a malformed one | `monitor.rs`, `station.rs` | ✅ | `termination_closes_the_session_even_when_malformed`, `the_station_closes_the_connection_after_termination`, `termination_closes_even_when_the_event_channel_is_full` |
 | §4.5 Session may end with no Termination; a partial trailing message is dropped | `codec.rs` | ✅ | `a_message_cut_off_by_the_close_is_dropped` |
 | §4.6 / §5 Route Monitoring: one BGP UPDATE PDU feeds the peer's view for its L/O flags | `monitor.rs`, `update.rs` | ✅ | `route_monitoring_builds_an_adj_rib_in_per_peer`, `ipv6_routes_and_their_end_of_rib`, `interop:gobgp` |
 | §5 End-of-RIB marks the end of a peer's initial dump (per family), recognized from the UPDATE as sent (RFC 4724 §2: IPv4 is the minimum-length UPDATE; other families an UPDATE with only an empty `MP_UNREACH_NLRI`) | `update.rs` | ✅ | `route_monitoring_builds_an_adj_rib_in_per_peer`, `ipv6_routes_and_their_end_of_rib`, `an_update_left_empty_by_decoding_is_not_end_of_rib`, `an_mp_unreach_with_another_attribute_is_not_end_of_rib`, `an_extended_length_mp_unreach_end_of_rib_is_recognized` |
 | §5 Withdrawals remove routes; §9 "bogus withdraw it can safely ignore" | `update.rs` | ✅ | `withdrawals_remove_routes_and_bogus_withdrawals_are_ignored` |
-| §2 Pre-policy Adj-RIB-In is "unprocessed": attributes stored as received (no receive-side BGP rules) | `update.rs` | ✅ | `local_pref_from_an_ebgp_peer_is_recorded_as_received` |
+| RFC 4271 §4.3: a prefix both withdrawn and announced is treated "as though the WITHDRAWN ROUTES do not contain the address prefix"; applied to the multiprotocol fields too (RFC 4760 §3: "undefined"; RFC 7606 §5.1: receivers "MUST still be prepared to receive these fields in any position or combination") | `update.rs` | ✅ | `a_prefix_withdrawn_and_announced_in_the_classic_fields_is_announced`, `a_prefix_in_both_mp_unreach_and_mp_reach_is_announced` |
+| §2 Pre-policy Adj-RIB-In is "unprocessed": no import policy and no rule meant for the router (RFC 4271 §5.1.5's eBGP `LOCAL_PREF` rule addresses the receiving speaker). Not byte-exact: the session codec's RFC 7606 handling and `AS4_PATH` merge apply, and §5 allows the router to state-compress | `update.rs` | ✅ | `local_pref_from_an_ebgp_peer_is_recorded_as_received` |
+| A view that may no longer match the router is marked (`RibView::out_of_sync`, `Event::ViewOutOfSync`): an UPDATE that does not decode or is not an UPDATE, or has an RFC 7606 session-reset-class error (§3(g), §3(j)) | `update.rs`, `monitor.rs` | ✅ | `an_undecodable_update_marks_the_view_out_of_sync_once`, `an_undecodable_first_update_still_marks_the_view`, `a_session_reset_class_error_marks_the_view_out_of_sync`, `treat_as_withdraw_does_not_mark_the_view`, `a_new_peer_up_replaces_an_out_of_sync_view`, `a_repeated_loc_rib_peer_up_keeps_the_mark` |
+| A malformed Peer Up, Peer Down or Route Monitoring message marks the whole router (`RouterMonitor::out_of_sync`, `Event::RouterOutOfSync`); other message types do not | `monitor.rs` | ✅ | `a_malformed_peer_message_marks_the_whole_router_out_of_sync`, `a_malformed_statistics_report_does_not_mark_the_router` |
 | §4.7 / §6 Route Mirroring TLVs (BGP Message, Errored PDU, Messages Lost); never applied to a view | `message.rs`, `monitor.rs` | ✅ | `route_mirroring_tlvs` |
 | §4.8 Stats Report: counters (32-bit), gauges (64-bit), per-AFI/SAFI gauges | `message.rs` | ✅ | `statistics_counters_gauges_and_per_family_gauges`, `interop:gobgp` |
 | §4.8 "MUST ignore unrecognized stat types ... and ... unexpected data in the Stat Data field" | `message.rs` | ✅ | `unknown_stat_types_and_unexpected_stat_data_are_not_read` |
@@ -55,32 +59,66 @@ procedures and has no receiver requirement.
 | §4.9 "A Peer Down message implicitly withdraws all routes", whatever its data | `monitor.rs` | ✅ | `peer_down_withdraws_every_route_of_every_view`, `peer_down_with_an_unreadable_notification_is_still_a_peer_down`, `peer_down_with_a_malformed_notification_still_withdraws` |
 | §4.10 Peer Up: local address/ports, sent and received OPEN, optional TLVs | `message.rs` | ✅ | `peer_up_splits_the_two_opens_by_their_own_lengths`, `peer_up_without_information_tlvs`, `ipv6_local_address_in_peer_up` |
 | §3.3 Route Monitoring before the peer's Peer Up is not applied | `monitor.rs` | ✅ | `route_monitoring_before_peer_up_is_ignored` |
-| §4.10 Repeated Peer Up without Peer Down (decision: discard earlier routes) | `monitor.rs` | ✅ | `a_repeated_peer_up_discards_the_earlier_sessions_routes` |
+| §4.10 Repeated Peer Up without Peer Down (local policy: an inferred restart, earlier routes discarded) | `monitor.rs` | ✅ | `a_repeated_peer_up_discards_the_earlier_sessions_routes` |
 | §11 Manual configuration of monitored devices (address allowlist) | `station.rs` | ✅ | `a_router_not_in_the_allowlist_is_refused` |
 | §11 Authenticated / confidential transport | — | ❌ | — (RFC suggests IPsec; out of the crate's scope) |
 | Malformed message skipped, session continues (framing intact) | `monitor.rs` | ✅ | `a_malformed_message_is_skipped_and_the_session_continues`, fuzz target `bmp_stream` |
 | §3.2 Connection limits and rate limits | — | — | Router-side requirements |
 
-### Decisions the RFC leaves open
+### Required by an RFC, and local policy
 
-- **Repeated Peer Up.** A Peer Up for a peer already up means its session
-  restarted without a reported Peer Down (RFC 8671 §7.2 and RFC 9069 §6.1.3
-  bounce peers with Peer Down/Peer Up), so the earlier routes are discarded.
-  Loc-RIB peers are the exception (see RFC 9069 below).
-- **Initiation not first.** Reported as `Anomaly::NotInitiatedFirst`; the
-  session is processed anyway, since closing would lose data and gain nothing.
-- **Duplicate sysName/sysDescr.** First wins in the accessors; all TLVs are kept
-  in order in `Initiation::tlvs`.
+Each behaviour below is either what an RFC clause requires of a receiver or a
+policy of this station where the RFCs say nothing; the two are kept apart.
+The durable decisions are recorded in `DECISIONS.md` (ADR-010).
+
+**Required:**
+
+- **A prefix both withdrawn and announced** ends up announced: RFC 4271 §4.3
+  for the classic fields. RFC 4760 §3 leaves the multiprotocol case
+  "undefined"; the same rule is applied so the result does not depend on the
+  encoding.
+- **Identical repeated capabilities** are accepted (RFC 5492 §4: "a BGP
+  speaker MUST be prepared to accept such multiple instances").
+- **Peer Down** withdraws all of the peer's routes even when its NOTIFICATION
+  does not decode (§4.9: "implicitly withdraws all routes").
+
+**Local policy:**
+
+- **Initiation not first.** §4.3 requires the *router* to send it first and
+  says nothing about what a receiver does otherwise. Reported as
+  `Anomaly::NotInitiatedFirst`; the session is processed, and the router's
+  identity stays unknown (`RouterMonitor::initiation` is `None`) until an
+  Initiation arrives.
+- **Route Monitoring before Peer Up** is ignored and reported
+  (`Anomaly::PeerNotUp`): without the Peer Up's OPENs the station cannot tell
+  whether ADD-PATH is in use, so it neither invents a peer nor guesses the
+  encoding (§3.3).
+- **Repeated Peer Up** without a Peer Down is taken as an inferred restart of
+  the peer's session (RFC 8671 §7.2 and RFC 9069 §6.1.3 bounce peers with Peer
+  Down/Peer Up), so the earlier routes are discarded. It is an inference, not
+  proof that the session restarted. Loc-RIB peers are the exception (see RFC
+  9069 below).
 - **UPDATE errors (RFC 7606).** Attribute discard: the attribute is absent.
   Treat-as-withdraw, and a missing `ORIGIN`/`AS_PATH`/`NEXT_HOP` (§3(d)): the
-  announced prefixes are withdrawn. Errors a BGP speaker answers with a session
-  reset are also treated as withdraw, as the station cannot reset anything. An
-  UPDATE that does not decode at all is reported and changes nothing.
-- **Withdrawn and announced in one UPDATE.** No RFC settles the order;
-  withdrawals are applied first, as `pathvectord` does, so the prefix ends up
-  announced.
+  announced prefixes are withdrawn, and the view still matches the router's.
+  RFC 7606 has no recovery for the station's position, so: an error a BGP
+  speaker resets the session for (§3(g), §3(j)) withdraws every prefix the
+  decoder found and **marks the view out of sync**, since the UPDATE may have
+  carried prefixes that cannot be identified; an UPDATE that does not decode
+  changes nothing and **marks the view out of sync**. The station does not
+  close the session itself; a caller that needs a fresh view can.
+- **Duplicate sysName/sysDescr.** First wins in the accessors; all TLVs are kept
+  in order in `Initiation::tlvs`; differing values are reported
+  (`Anomaly::ConflictingInitiation`).
 - **Families.** Views hold IPv4 and IPv6 unicast; other families' prefixes are
-  counted (`AppliedUpdate::other_families`) and not stored.
+  counted (`AppliedUpdate::other_families`) and not stored. A RIB refused
+  for ADD-PATH gets no view, rather than an empty one that would look like a
+  peer with no routes.
+- **Maximum message size** is 1 MiB, a resource limit of this implementation;
+  RFC 7854 sets none.
+- **Event delivery** applies back-pressure: a slow consumer pauses reading from
+  that router, so collection lags rather than losing events. Termination is
+  still honoured first (§4.5).
 
 ### Not implemented
 
@@ -88,9 +126,20 @@ procedures and has no receiver requirement.
 - **ADD-PATH Route Monitoring** (RFC 7911; #331, needing #330): the session codec cannot read Path
   Identifiers, so Route Monitoring in a direction where the Peer Up OPENs show
   ADD-PATH in use is refused (`Anomaly::AddPathUnsupported`), never misread.
+  The check is per direction, not per AFI/SAFI (RFC 7911 negotiates per
+  family): ADD-PATH for one family refuses that direction's UPDATEs for every
+  family, a further loss of coverage until #331. Repeated ADD-PATH
+  capabilities are combined: RFC 7911 §4 asks for "a single instance", RFC
+  5492 §4 requires accepting identical repeats and leaves differing ones to
+  the capability's RFC, which says nothing. Combining them, so that any Send
+  counts, can only cause a refusal, never a misread; it is a refusal
+  detector, not the negotiation rule to keep once Path Identifiers decode.
   Verified by `add_path_inbound_refuses_adj_rib_in_but_not_adj_rib_out`,
   `add_path_advertised_by_one_side_only_is_not_in_use`,
-  `an_add_path_capability_with_an_invalid_send_receive_is_ignored` and
+  `an_add_path_capability_with_an_invalid_send_receive_is_ignored`,
+  `an_identical_repeated_add_path_capability_is_accepted`,
+  `add_path_instances_for_different_families_all_count`,
+  `conflicting_add_path_instances_for_one_family_count_as_in_use` and
   `interop:gobgp` (GoBGP's Loc-RIB carries Path Identifiers).
 
 ---
@@ -120,7 +169,8 @@ procedures and has no receiver requirement.
 | §5.3 Peer Down reason 6 with TLVs | `message.rs` | ✅ | `peer_down_reasons` |
 | §5.4.1 Loc-RIB Route Monitoring is always four-octet ASN | `message.rs` | ✅ | (`is_legacy_as_path` false for type 3) |
 | §5.5 Route Mirroring for Loc-RIB "SHOULD be ignored" | `monitor.rs` | ✅ | (Route Mirroring never changes a view) |
-| §6.1.1 Several emulated peers for one Loc-RIB: repeated Peer Up keeps routes | `monitor.rs` | ✅ | `a_repeated_loc_rib_peer_up_keeps_its_routes` |
+| §6.1.1 Several emulated peers for one Loc-RIB: repeated Peer Up keeps routes (and an out-of-sync mark) | `monitor.rs` | ✅ | `a_repeated_loc_rib_peer_up_keeps_its_routes`, `a_repeated_loc_rib_peer_up_keeps_the_mark` |
+| §6.1.1 Each emulated peer's OPENs describe its own families | `monitor.rs` | ⚠️ | — the latest Peer Up's OPENs are kept and ADD-PATH use is combined across them; per-family OPENs are needed once Path Identifiers decode (#331) |
 
 ---
 

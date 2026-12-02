@@ -691,3 +691,383 @@ fn an_extended_length_mp_unreach_end_of_rib_is_recognized() {
         Event::EndOfRib { afi_safi, .. } if *afi_safi == AfiSafi::IPV6_UNICAST
     )));
 }
+
+// ── A prefix both withdrawn and announced in one UPDATE ──────────────────────
+
+#[test]
+fn a_prefix_withdrawn_and_announced_in_the_classic_fields_is_announced() {
+    // RFC 4271 §4.3: "a BGP speaker MUST be able to process UPDATE messages
+    // in this form. A BGP speaker SHOULD treat an UPDATE message of this
+    // form as though the WITHDRAWN ROUTES do not contain the address
+    // prefix." So the withdrawal is not counted either.
+    let a = Peer::v4([198, 51, 100, 1], 64501);
+    let mut m = up(&[a]);
+    let p = ([203, 0, 113, 0], 24);
+    let attrs = [
+        origin_igp(),
+        as_path4(&[64501, 64600]),
+        next_hop([192, 0, 2, 9]),
+    ]
+    .concat();
+    let both = update(&prefix(&p.0, p.1), &attrs, &prefix(&p.0, p.1));
+    let (events, _) = feed(
+        &mut m,
+        &[
+            route_monitoring(&a, &announce_v4(64501, &[p])),
+            route_monitoring(&a, &both),
+        ],
+    );
+    assert!(anomalies(&events).is_empty(), "{events:?}");
+    let rib = view(&m, &a, RibKind::AdjRibInPre).unwrap();
+    let route = rib.v4.get(&v4("203.0.113.0/24")).expect("announced");
+    assert_eq!(
+        route.as_path.path_length(),
+        2,
+        "the new route replaced the old"
+    );
+    let Some(Event::RoutesChanged { update, .. }) = events.last() else {
+        panic!("{events:?}")
+    };
+    assert_eq!(
+        (update.announced, update.withdrawn, update.withdrawn_unknown),
+        (1, 0, 0)
+    );
+}
+
+#[test]
+fn a_prefix_in_both_mp_unreach_and_mp_reach_is_announced() {
+    // RFC 4760 §3: "The processing of an UPDATE message in this form is
+    // undefined"; RFC 7606 §5.1: a receiver "MUST still be prepared to
+    // receive these fields in any position or combination". The station
+    // applies RFC 4271 §4.3's rule here too, so the result does not depend
+    // on the encoding.
+    let a = Peer::v4([198, 51, 100, 1], 64501);
+    let mut m = up(&[a]);
+    let p6 = prefix(&"2001:db8:1::".parse::<Ipv6Addr>().unwrap().octets(), 48);
+    let attrs = [
+        mp_unreach(2, 1, &p6),
+        mp_reach_v6("2001:db8::9".parse().unwrap(), &p6),
+        origin_igp(),
+        as_path4(&[64501]),
+    ]
+    .concat();
+    let (events, _) = feed(&mut m, &[route_monitoring(&a, &update(&[], &attrs, &[]))]);
+    assert!(anomalies(&events).is_empty(), "{events:?}");
+    assert_eq!(view(&m, &a, RibKind::AdjRibInPre).unwrap().v6.len(), 1);
+}
+
+// ── A view that can no longer be trusted ─────────────────────────────────────
+
+fn out_of_sync_events(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                Event::ViewOutOfSync { .. } | Event::RouterOutOfSync { .. }
+            )
+        })
+        .count()
+}
+
+/// A BGP PDU whose Marker is not all ones (RFC 4271 §4.1), which no decoder
+/// accepts: the station cannot tell what it announced or withdrew.
+fn undecodable_update() -> Vec<u8> {
+    let mut pdu = announce_v4(64501, &[([203, 0, 113, 0], 24)]);
+    pdu[0] = 0;
+    pdu
+}
+
+#[test]
+fn an_undecodable_update_marks_the_view_out_of_sync_once() {
+    // The UPDATE may have withdrawn a route the view still holds; RFC 7854
+    // has no way to ask the router again, so the view says it may be stale.
+    let a = Peer::v4([198, 51, 100, 1], 64501);
+    let mut m = up(&[a]);
+    let (events, _) = feed(
+        &mut m,
+        &[
+            route_monitoring(&a, &announce_v4(64501, &[([203, 0, 113, 0], 24)])),
+            route_monitoring(&a, &undecodable_update()),
+            route_monitoring(&a, &undecodable_update()),
+        ],
+    );
+    assert_eq!(out_of_sync_events(&events), 1, "{events:?}");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ViewOutOfSync {
+            rib: RibKind::AdjRibInPre,
+            ..
+        }
+    )));
+    let rib = view(&m, &a, RibKind::AdjRibInPre).unwrap();
+    assert!(rib.out_of_sync().unwrap().contains("undecodable"));
+    assert_eq!(rib.len(), 1, "what it held is kept, but marked");
+    // Only that view: the peer's post-policy view is untouched.
+    feed(
+        &mut m,
+        &[route_monitoring(
+            &a.flags(FLAG_L),
+            &announce_v4(64501, &[([203, 0, 113, 0], 24)]),
+        )],
+    );
+    assert!(
+        view(&m, &a, RibKind::AdjRibInPost)
+            .unwrap()
+            .out_of_sync()
+            .is_none()
+    );
+}
+
+#[test]
+fn an_undecodable_first_update_still_marks_the_view() {
+    // Nothing was ever applied, but an empty view would otherwise look like
+    // a peer with no routes.
+    let a = Peer::v4([198, 51, 100, 1], 64501);
+    let mut m = up(&[a]);
+    feed(&mut m, &[route_monitoring(&a, &undecodable_update())]);
+    let rib = view(&m, &a, RibKind::AdjRibInPre).unwrap();
+    assert!(rib.is_empty());
+    assert!(rib.out_of_sync().is_some());
+}
+
+#[test]
+fn a_session_reset_class_error_marks_the_view_out_of_sync() {
+    // RFC 7606 §3(g): MP_REACH_NLRI "appears more than once in the UPDATE
+    // message, then a NOTIFICATION message MUST be sent" — a session reset,
+    // which §3(j) also requires when the NLRI cannot be located. The station
+    // has no session to reset and cannot be sure which prefixes the UPDATE
+    // carried, so the view is marked; nothing from it is announced.
+    let a = Peer::v4([198, 51, 100, 1], 64501);
+    let mut m = up(&[a]);
+    let nh: Ipv6Addr = "2001:db8::9".parse().unwrap();
+    let p6 = prefix(&"2001:db8:1::".parse::<Ipv6Addr>().unwrap().octets(), 48);
+    let q6 = prefix(&"2001:db8:2::".parse::<Ipv6Addr>().unwrap().octets(), 48);
+    let attrs = [
+        mp_reach_v6(nh, &p6),
+        mp_reach_v6(nh, &q6),
+        origin_igp(),
+        as_path4(&[64501]),
+    ]
+    .concat();
+    let (events, _) = feed(&mut m, &[route_monitoring(&a, &update(&[], &attrs, &[]))]);
+    assert!(
+        matches!(
+            anomalies(&events)[..],
+            [Anomaly::Update {
+                error: UpdateError::SessionResetError { .. },
+                ..
+            }]
+        ),
+        "{events:?}"
+    );
+    assert_eq!(out_of_sync_events(&events), 1);
+    let rib = view(&m, &a, RibKind::AdjRibInPre).unwrap();
+    assert!(rib.is_empty(), "nothing from the UPDATE is announced");
+    assert!(rib.out_of_sync().is_some());
+}
+
+#[test]
+fn treat_as_withdraw_does_not_mark_the_view() {
+    // RFC 7606 §2: under treat-as-withdraw every prefix the UPDATE carried
+    // is known and withdrawn, so the view still matches the router's, which
+    // did the same.
+    let a = Peer::v4([198, 51, 100, 1], 64501);
+    let mut m = up(&[a]);
+    let p = ([203, 0, 113, 0], 24);
+    let no_origin = update(
+        &[],
+        &[as_path4(&[64501]), next_hop([192, 0, 2, 9])].concat(),
+        &prefix(&p.0, p.1),
+    );
+    let (events, _) = feed(&mut m, &[route_monitoring(&a, &no_origin)]);
+    assert_eq!(out_of_sync_events(&events), 0, "{events:?}");
+    assert!(
+        view(&m, &a, RibKind::AdjRibInPre)
+            .unwrap()
+            .out_of_sync()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_new_peer_up_replaces_an_out_of_sync_view() {
+    // RFC 7854 §4.10 / §5: after a Peer Up the router sends the peer's routes
+    // again, so the new view starts in sync. A Peer Down removes the peer
+    // and its views altogether (§4.9).
+    let a = Peer::v4([198, 51, 100, 1], 64501);
+    let mut m = up(&[a]);
+    feed(&mut m, &[route_monitoring(&a, &undecodable_update())]);
+    assert!(
+        view(&m, &a, RibKind::AdjRibInPre)
+            .unwrap()
+            .out_of_sync()
+            .is_some()
+    );
+    feed(
+        &mut m,
+        &[
+            simple_peer_up(&a),
+            route_monitoring(&a, &announce_v4(64501, &[([203, 0, 113, 0], 24)])),
+        ],
+    );
+    assert!(
+        view(&m, &a, RibKind::AdjRibInPre)
+            .unwrap()
+            .out_of_sync()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_repeated_loc_rib_peer_up_keeps_the_mark() {
+    // RFC 9069 §6.1.1: a second Loc-RIB Peer Up describes the same Loc-RIB
+    // and its routes are kept, so whatever made them doubtful still holds.
+    let mut loc = Peer::v4([0, 0, 0, 0], 65000);
+    loc.peer_type = 3;
+    loc.bgp_id = Ipv4Addr::new(192, 0, 2, 254);
+    let loc_key = PeerKey::LocRib {
+        distinguisher: 0,
+        bgp_id: loc.bgp_id,
+    };
+    let mut m = up(&[loc]);
+    feed(
+        &mut m,
+        &[
+            route_monitoring(&loc, &undecodable_update()),
+            simple_peer_up(&loc),
+        ],
+    );
+    let rib = m.peer(&loc_key).unwrap().view(RibKind::LocRib).unwrap();
+    assert!(rib.out_of_sync().is_some());
+}
+
+#[test]
+fn a_malformed_peer_message_marks_the_whole_router_out_of_sync() {
+    // A Route Monitoring, Peer Up or Peer Down whose BMP body does not
+    // decode cannot be tied to a peer: its routes, or its going down or up,
+    // are lost for some peer of this router.
+    let a = Peer::v4([198, 51, 100, 1], 64501);
+    let mut m = up(&[a]);
+    assert!(m.out_of_sync().is_none());
+    let (events, action) = feed(
+        &mut m,
+        &[
+            bmp(PEER_DOWN, &a.bytes()[..20]),
+            bmp(ROUTE_MONITORING, &a.bytes()[..20]),
+        ],
+    );
+    assert_eq!(action, Action::Continue);
+    assert_eq!(out_of_sync_events(&events), 1, "{events:?}");
+    assert!(m.out_of_sync().unwrap().contains("PeerDown"));
+}
+
+#[test]
+fn a_malformed_statistics_report_does_not_mark_the_router() {
+    // Statistics carry no routes (RFC 7854 §4.8), so losing one loses none.
+    let a = Peer::v4([198, 51, 100, 1], 64501);
+    let mut m = up(&[a]);
+    let (events, _) = feed(&mut m, &[bmp(STATISTICS_REPORT, &a.bytes()[..20])]);
+    assert_eq!(out_of_sync_events(&events), 0, "{events:?}");
+    assert!(m.out_of_sync().is_none());
+}
+
+// ── Repeated Initiation TLVs ─────────────────────────────────────────────────
+
+#[test]
+fn conflicting_sys_names_are_reported_and_the_first_is_kept() {
+    // RFC 7854 §4.3: "The sysDescr and sysName Information TLVs MUST be
+    // sent"; only "The string TLV MAY be included multiple times".
+    let body = [
+        tlv(1, b"Example OS"),
+        tlv(2, b"rtr1"),
+        tlv(2, b"rtr1-other"),
+    ]
+    .concat();
+    let mut m = RouterMonitor::new();
+    let (events, _) = feed(&mut m, &[bmp(INITIATION, &body)]);
+    assert_eq!(
+        anomalies(&events),
+        [&Anomaly::ConflictingInitiation {
+            tlv_type: 2,
+            values: vec!["rtr1".into(), "rtr1-other".into()],
+        }]
+    );
+    assert_eq!(m.initiation().unwrap().sys_name().as_deref(), Some("rtr1"));
+}
+
+#[test]
+fn a_repeated_identical_sys_descr_is_not_a_conflict() {
+    let body = [
+        tlv(1, b"Example OS"),
+        tlv(1, b"Example OS"),
+        tlv(2, b"rtr1"),
+    ]
+    .concat();
+    let mut m = RouterMonitor::new();
+    let (events, _) = feed(&mut m, &[bmp(INITIATION, &body)]);
+    assert!(anomalies(&events).is_empty(), "{events:?}");
+}
+
+// ── Repeated ADD-PATH capabilities ───────────────────────────────────────────
+
+/// Whether ADD-PATH is in use for UPDATEs the router received from `a`,
+/// given the router's (`sent`) and the peer's (`received`) capabilities.
+fn inbound_add_path(sent: &[Vec<u8>], received: &[Vec<u8>]) -> bool {
+    let a = Peer::v4([198, 51, 100, 1], 64501);
+    let mut m = RouterMonitor::new();
+    feed(
+        &mut m,
+        &[
+            initiation("d", "n"),
+            peer_up(
+                &a,
+                "192.0.2.254".parse().unwrap(),
+                &open(65000, Ipv4Addr::new(192, 0, 2, 254), sent),
+                &open(64501, a.bgp_id, received),
+                &[],
+            ),
+        ],
+    );
+    m.peer(&key(&a)).unwrap().add_path().inbound
+}
+
+#[test]
+fn an_identical_repeated_add_path_capability_is_accepted() {
+    // RFC 5492 §4: additional identical instances "do not change the meaning
+    // of the announced capability; thus, a BGP speaker MUST be prepared to
+    // accept such multiple instances". Same result as one instance.
+    let sent = [add_path(&[(1, 1, 1)])];
+    assert!(inbound_add_path(&sent, &[add_path(&[(1, 1, 2)])]));
+    assert!(inbound_add_path(
+        &sent,
+        &[add_path(&[(1, 1, 2)]), add_path(&[(1, 1, 2)])]
+    ));
+}
+
+#[test]
+fn add_path_instances_for_different_families_all_count() {
+    // RFC 7911 §4: several families "MUST" go in "a single instance". A
+    // speaker that splits them anyway still sends Path Identifiers for the
+    // family in its second instance, so ignoring it would misread them.
+    let sent = [add_path(&[(2, 1, 1)])];
+    assert!(inbound_add_path(
+        &sent,
+        &[add_path(&[(1, 1, 2)]), add_path(&[(2, 1, 2)])]
+    ));
+}
+
+#[test]
+fn conflicting_add_path_instances_for_one_family_count_as_in_use() {
+    // RFC 5492 §4 leaves differing instances to the capability's RFC, and
+    // RFC 7911 does not say. Receive in one instance and Send in another
+    // for IPv4 unicast: if the speaker meant Send, its UPDATEs carry Path
+    // Identifiers. Refusing them can lose a view; assuming not would misread
+    // every prefix. So any Send counts (a refusal detector, not a
+    // negotiation rule for when Path Identifiers can be decoded, #331).
+    let sent = [add_path(&[(1, 1, 1)])];
+    assert!(inbound_add_path(
+        &sent,
+        &[add_path(&[(1, 1, 1)]), add_path(&[(1, 1, 2)])]
+    ));
+}

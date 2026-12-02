@@ -1,5 +1,6 @@
 //! Applying the BGP UPDATE of a Route Monitoring message to a RIB view.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -40,6 +41,27 @@ pub enum UpdateError {
         /// What made it so.
         reason: String,
     },
+    /// The UPDATE has an error for which a BGP speaker resets the session
+    /// (RFC 7606 §3(g), a repeated `MP_REACH_NLRI` or `MP_UNREACH_NLRI`;
+    /// §3(j): "If this is not possible", locating the NLRI, the "session
+    /// reset" approach "MUST be followed"). There is no BGP session here to
+    /// reset: every prefix the decoder still found was withdrawn, but the
+    /// UPDATE may have carried others that cannot be identified.
+    SessionResetError {
+        /// What made it so.
+        reason: String,
+    },
+}
+
+impl UpdateError {
+    /// Whether, after this error, the view may differ from the router's RIB
+    /// in a way the station cannot repair: the UPDATE may have announced or
+    /// withdrawn prefixes it could not read. A treat-as-withdraw does not:
+    /// every prefix it carried is known, and withdrawn.
+    #[must_use]
+    pub fn loses_sync(&self) -> bool {
+        !matches!(self, Self::TreatedAsWithdraw { .. })
+    }
 }
 
 impl fmt::Display for UpdateError {
@@ -48,6 +70,9 @@ impl fmt::Display for UpdateError {
             Self::Undecodable(e) => write!(f, "undecodable UPDATE: {e}"),
             Self::NotAnUpdate(t) => write!(f, "BGP message type {t} is not an UPDATE"),
             Self::TreatedAsWithdraw { reason } => write!(f, "treated as withdraw: {reason}"),
+            Self::SessionResetError { reason } => {
+                write!(f, "error a BGP speaker resets the session for: {reason}")
+            }
         }
     }
 }
@@ -118,18 +143,27 @@ struct Nlris {
 ///
 /// Prefixes are applied as a BGP speaker applies an UPDATE to an Adj-RIB-In
 /// (RFC 4271 §9): each withdrawn prefix is removed, then each announced
-/// prefix replaces any route the view holds for it. The order matters only
-/// if one UPDATE both withdraws and announces a prefix, which no RFC
-/// settles; withdrawals first, as `pathvectord` applies them, leaves the
-/// prefix announced.
+/// prefix replaces any route the view holds for it.
+///
+/// A prefix both withdrawn and announced in one UPDATE is announced. RFC
+/// 4271 §4.3: "a BGP speaker MUST be able to process UPDATE messages in this
+/// form. A BGP speaker SHOULD treat an UPDATE message of this form as though
+/// the WITHDRAWN ROUTES do not contain the address prefix." For the
+/// multiprotocol fields RFC 4760 §3 says "The processing of an UPDATE
+/// message in this form is undefined"; the same rule is applied to every
+/// field, so the result does not depend on which encoding the router used.
+/// RFC 7606 §5.1 forbids sending such combinations but requires receiving
+/// them: "an implementation MUST still be prepared to receive these fields
+/// in any position or combination".
 ///
 /// Errors follow RFC 7606, which the router applied before storing the
 /// route: an attribute the codec discarded is simply absent; an UPDATE the
 /// codec marks treat-as-withdraw has its announcements withdrawn (§2); and
 /// one missing `ORIGIN`, `AS_PATH`, or for IPv4 NLRI `NEXT_HOP`, is likewise
 /// treat-as-withdraw (§3(d)). An error a BGP speaker answers with a session
-/// reset cannot reset anything here, so it is treated as withdraw too: the
-/// view stops showing routes the station cannot vouch for.
+/// reset ([`UpdateError::SessionResetError`]) cannot reset anything here:
+/// the prefixes the decoder found are withdrawn, and the error reports that
+/// the view may no longer match the router ([`UpdateError::loses_sync`]).
 pub(crate) fn apply_update(
     pdu: &[u8],
     msg: BgpMessage,
@@ -139,22 +173,27 @@ pub(crate) fn apply_update(
     v6: &mut AdjRibIn<Ipv6Addr>,
 ) -> UpdateResult {
     let mut result = UpdateResult::default();
-    let (msg, mut treat_as_withdraw) = match msg {
+    let (msg, mut failure) = match msg {
         BgpMessage::Update(u) => (u, None),
         BgpMessage::MalformedUpdate(m) => {
-            let reason = if m.session_reset || m.treat_as_withdraw {
-                let details: Vec<String> = m
-                    .errors
+            let reason = || {
+                m.errors
                     .iter()
                     .map(|e| format!("attribute {}: {}", e.type_code, e.detail))
-                    .collect();
-                Some(details.join("; "))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            // RFC 7606 §3(h): the strongest action wins.
+            let failure = if m.session_reset {
+                Some(UpdateError::SessionResetError { reason: reason() })
+            } else if m.treat_as_withdraw {
+                Some(UpdateError::TreatedAsWithdraw { reason: reason() })
             } else {
                 // Attribute discard only: the codec has already dropped
                 // them, the rest of the UPDATE stands.
                 None
             };
-            (m.update, reason)
+            (m.update, failure)
         }
         other => {
             result.error = Some(UpdateError::NotAnUpdate(other.type_code()));
@@ -162,19 +201,27 @@ pub(crate) fn apply_update(
         }
     };
 
-    if treat_as_withdraw.is_none()
+    if failure.is_none()
         && let Some(afi_safi) = end_of_rib(pdu)
     {
         result.end_of_rib = Some(afi_safi);
         return result;
     }
 
-    let nlris = collect_nlris(&msg);
+    let mut nlris = collect_nlris(&msg);
     let has_announcements = !nlris.announced_v4.is_empty() || !nlris.announced_v6.is_empty();
-    if treat_as_withdraw.is_none() && has_announcements {
-        treat_as_withdraw = missing_mandatory(&msg).map(|code| {
-            format!("well-known mandatory attribute {code} is missing (RFC 7606 §3(d))")
+    if failure.is_none() && has_announcements {
+        failure = missing_mandatory(&msg).map(|code| UpdateError::TreatedAsWithdraw {
+            reason: format!("well-known mandatory attribute {code} is missing (RFC 7606 §3(d))"),
         });
+    }
+    if failure.is_none() {
+        // RFC 4271 §4.3: as though the withdrawn routes did not hold a
+        // prefix that is also announced.
+        let v4: HashSet<_> = nlris.announced_v4.iter().map(|(n, _)| *n).collect();
+        nlris.withdrawn_v4.retain(|n| !v4.contains(n));
+        let v6: HashSet<_> = nlris.announced_v6.iter().map(|(n, _)| *n).collect();
+        nlris.withdrawn_v6.retain(|n| !v6.contains(n));
     }
 
     let a = &mut result.applied;
@@ -182,10 +229,10 @@ pub(crate) fn apply_update(
     withdraw_all(v4, nlris.withdrawn_v4, a);
     withdraw_all(v6, nlris.withdrawn_v6, a);
 
-    if let Some(reason) = treat_as_withdraw {
+    if let Some(error) = failure {
         withdraw_all(v4, nlris.announced_v4.into_iter().map(|(n, _)| n), a);
         withdraw_all(v6, nlris.announced_v6.into_iter().map(|(n, _)| n), a);
-        result.error = Some(UpdateError::TreatedAsWithdraw { reason });
+        result.error = Some(error);
         return result;
     }
 
@@ -310,7 +357,7 @@ impl<'a> Attributes<'a> {
         attrs
     }
 
-    /// A route for `nlri`, with every attribute as received.
+    /// A route for `nlri`, with every attribute the codec kept.
     fn route<A: IpAddress>(
         &self,
         nlri: Nlri<A>,
