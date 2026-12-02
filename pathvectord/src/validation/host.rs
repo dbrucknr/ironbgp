@@ -101,7 +101,12 @@ pub(crate) fn check_paths(paths: &Paths<'_>, host: &dyn Host, report: &mut Repor
             // crash.
             Err(why) => report.error(
                 at,
-                format!("{why}, and routes are installed (fib_install = true)"),
+                format!(
+                    "{why}, and no route is installed that cannot be recorded. Make its \
+                     directory writable, set [daemon] fib_journal to a writable path (a \
+                     tmpfs is enough), or set [daemon] fib_install = false to run without \
+                     installing routes"
+                ),
             ),
         }
     }
