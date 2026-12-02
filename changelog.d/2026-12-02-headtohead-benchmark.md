@@ -16,12 +16,15 @@ each daemon needed are documented.
 
 Results, method and caveats are in `pathvector-loadtest/HEADTOHEAD.md`, and a
 summary in the README's Performance section, which also gets current `just mrt`
-figures. In short, on one i9-13900K: BIRD converges fastest from one peer and
-pathvectord from four (with the least CPU there); at eight, GoBGP (using about
-12 cores), pathvectord and BIRD are within a few seconds; BIRD 3 uses the least
-memory at every size. FRR at defaults stalls reading for about 28 s per run
-once its input queue fills; with `bgp input-queue-limit` raised it is reported
-separately. Inbound only: outbound is not compared (issue #281).
+figures. In short, on one i9-13900K with the CPU at its `performance` setting:
+pathvectord converges fastest from one peer, is level with GoBGP at four, and
+uses the least CPU at every size; GoBGP is fastest at eight peers using about
+15 cores; BIRD 3 uses the least memory at every size. Under a balanced power
+profile pathvectord took 2.4 times as long at one peer while BIRD did not
+change (issue #357); the harness reports the CPU governor and EPP with every
+result. FRR at defaults stalls reading for about 28 s per run once its input
+queue fills; with `bgp input-queue-limit` raised it is reported separately.
+Inbound only: outbound is not compared (issue #281).
 
 `pathvector-mrt` gains `read_mrt_peer_views` (with `mrt::parse_peer_views`,
 `peer_entry_counts`, `fullest_peers` and a prefix `Window`), which reads each

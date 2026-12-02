@@ -227,6 +227,8 @@ async fn main() -> ExitCode {
 async fn run(mut args: Args) -> Res<bool> {
     // Read first, before parsing the dump heats anything up.
     let idle_c = package_temp_c();
+    let power = cpu_power_settings();
+    println!("CPU power: {power}");
     match idle_c {
         Some(t) => println!("CPU package idle at {t:.0} °C"),
         None => println!("CPU package temperature unreadable: cool-down is time only"),
@@ -297,6 +299,7 @@ async fn run(mut args: Args) -> Res<bool> {
         min_secs: args.cooldown_secs,
         max_secs: args.cooldown_max_secs,
         idle_c,
+        power,
     };
     let report = render(&results, &failures, args.runs, &cooling);
     println!("\n{report}");
@@ -464,11 +467,39 @@ fn package_temp_c() -> Option<f64> {
         .map(|milli| milli as f64 / 1000.0)
 }
 
-/// How runs were cooled, for the report.
+/// How runs were cooled, and the CPU's power settings, for the report.
 struct Cooling {
     min_secs: u64,
     max_secs: u64,
     idle_c: Option<f64>,
+    power: String,
+}
+
+/// The cpufreq governor and energy/performance preference (EPP) of the CPUs,
+/// e.g. `governor powersave, EPP performance`. They change single-threaded
+/// speed severalfold (pathvectord took 2.6 times as long under EPP
+/// `balance_performance` as under `performance`), so every report names them.
+fn cpu_power_settings() -> String {
+    let distinct = |file: &str| -> String {
+        let mut values: BTreeSet<String> = BTreeSet::new();
+        if let Ok(dir) = std::fs::read_dir("/sys/devices/system/cpu") {
+            for cpu in dir.flatten() {
+                if let Ok(v) = std::fs::read_to_string(cpu.path().join("cpufreq").join(file)) {
+                    values.insert(v.trim().to_string());
+                }
+            }
+        }
+        if values.is_empty() {
+            "unknown".into()
+        } else {
+            values.into_iter().collect::<Vec<_>>().join("/")
+        }
+    };
+    format!(
+        "governor {}, EPP {}",
+        distinct("scaling_governor"),
+        distinct("energy_performance_preference")
+    )
 }
 
 /// Sends every peer's UPDATEs and polls until the daemon's table holds every
@@ -1067,6 +1098,7 @@ fn render(results: &[Outcome], failures: &[Failure], runs: u32, cooling: &Coolin
             med(rs.iter().map(|o| o.cpu_secs).collect()),
         );
     }
+    let _ = writeln!(s, "\nCPU power: {}.", cooling.power);
     match cooling.idle_c {
         Some(idle) => {
             let warm: Vec<String> = results
@@ -1139,11 +1171,14 @@ mod tests {
         }
     }
 
-    const COOLED: Cooling = Cooling {
-        min_secs: 30,
-        max_secs: 300,
-        idle_c: Some(30.0),
-    };
+    fn cooled() -> Cooling {
+        Cooling {
+            min_secs: 30,
+            max_secs: 300,
+            idle_c: Some(30.0),
+            power: "governor powersave, EPP performance".into(),
+        }
+    }
 
     fn failure(daemon: &str, run: u32, error: &str) -> Failure {
         Failure {
@@ -1160,7 +1195,7 @@ mod tests {
     fn a_failed_run_is_listed_and_the_row_counts_only_successes() {
         let results = [outcome("BIRD 3.4.1", 1, 3), outcome("BIRD 3.4.1", 1, 1)];
         let failures = [failure("BIRD 3.4.1", 2, "not converged after 900s")];
-        let report = render(&results, &failures, 3, &COOLED);
+        let report = render(&results, &failures, 3, &cooled());
         let row = report.lines().find(|l| l.starts_with("| BIRD")).unwrap();
         assert!(row.contains("| 2 of 3 |"), "{row}");
         assert!(report.contains("**1 failed run(s)**"), "{report}");
@@ -1178,7 +1213,7 @@ mod tests {
             failure("GoBGP 4.12.0", 1, "docker: Error response\nfrom daemon"),
             failure("GoBGP 4.12.0", 2, "docker: Error response\nfrom daemon"),
         ];
-        let report = render(&[], &failures, 2, &COOLED);
+        let report = render(&[], &failures, 2, &cooled());
         assert!(!report.lines().any(|l| l.starts_with("| GoBGP")));
         assert!(report.contains("**2 failed run(s)**"), "{report}");
         assert!(
@@ -1189,7 +1224,7 @@ mod tests {
 
     #[test]
     fn a_report_without_failures_has_no_failure_section() {
-        let report = render(&[outcome("pathvectord (x)", 4, 2)], &[], 1, &COOLED);
+        let report = render(&[outcome("pathvectord (x)", 4, 2)], &[], 1, &cooled());
         assert!(report.contains("| 1 of 1 |"), "{report}");
         assert!(!report.contains("failed"), "{report}");
     }
@@ -1200,7 +1235,7 @@ mod tests {
     fn the_report_names_runs_that_started_warm() {
         let mut hot = outcome("GoBGP 4.12.0", 8, 30);
         hot.start_temp_c = Some(41.0);
-        let report = render(&[outcome("BIRD 3.4.1", 8, 30), hot], &[], 1, &COOLED);
+        let report = render(&[outcome("BIRD 3.4.1", 8, 30), hot], &[], 1, &cooled());
         assert!(
             report.contains("within 5 °C of its idle 30 °C (at most 300 s)"),
             "{report}"
@@ -1210,12 +1245,16 @@ mod tests {
             "{report}"
         );
 
-        let cool = render(&[outcome("BIRD 3.4.1", 8, 30)], &[], 1, &COOLED);
+        let cool = render(&[outcome("BIRD 3.4.1", 8, 30)], &[], 1, &cooled());
         assert!(cool.contains("Every run started cool."), "{cool}");
+        assert!(
+            cool.contains("CPU power: governor powersave, EPP performance."),
+            "{cool}"
+        );
 
         let unread = Cooling {
             idle_c: None,
-            ..COOLED
+            ..cooled()
         };
         let report = render(&[outcome("BIRD 3.4.1", 8, 30)], &[], 1, &unread);
         assert!(

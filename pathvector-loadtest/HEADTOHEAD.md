@@ -6,24 +6,30 @@ machine, inbound only: how fast each daemon takes in full tables from 1, 4 and
 
 ## Findings
 
-- **One peer: BIRD converges fastest.** 1.41 s for one collector peer's full
-  table against pathvectord's 2.81 s, GoBGP's 4.05 s and FRR's 6.59 s (34.8 s
-  at FRR's defaults, see below), and with the least CPU (1.7 s against
-  pathvectord's 3.2 s).
-- **Four peers: pathvectord converges fastest.** 8.75 s against GoBGP's 10.0 s
-  and BIRD's 11.0 s, with the least CPU (12.6 s against BIRD's 14.8 s).
-- **Eight peers: GoBGP, pathvectord and BIRD are close.** GoBGP 29.2 s,
-  pathvectord 30.0 s, BIRD 32.5 s (its runs ranged 27.6–40.2 s), FRR 35.1 s.
-  GoBGP spends 354 s of CPU (about 12 cores' worth) and 6.4 GB to get there.
-  FRR uses the least CPU (35.2 s), then pathvectord (40.5 s) and BIRD (43.7 s).
-- **BIRD 3 uses the least memory at every size**: 401 MiB, 844 MiB and 1.45 GB,
-  15–36 % less than pathvectord (474 MiB, 1.22 GB, 2.26 GB). FRR and GoBGP use
-  1.8 to 2.8 times pathvectord's.
+- **One peer: pathvectord converges fastest.** 1.15 s for one collector peer's
+  full table against BIRD's 1.49 s, GoBGP's 3.01 s and FRR's 6.50 s (35.6 s at
+  FRR's defaults, see below).
+- **Four peers: GoBGP and pathvectord are level.** 7.94 s and 8.09 s, with
+  overlapping ranges; GoBGP spends 121 s of CPU on it, pathvectord 11.5 s. BIRD
+  takes 10.6 s.
+- **Eight peers: GoBGP converges fastest, by using many cores.** 17.6 s against
+  pathvectord's 22.1 s, BIRD's 35.0 s and FRR's 35.5 s, but with 273 s of CPU
+  (about 15 cores' worth) and 6.5 GB of memory.
+- **pathvectord uses the least CPU at every size** — 1.2 s, 11.5 s and 29.4 s
+  for 1, 4 and 8 peers, against BIRD's 1.7 / 13.9 / 45.2 s.
+- **BIRD 3 uses the least memory at every size**: 401 MiB, 843 MiB and 1.44 GB,
+  15–36 % less than pathvectord (473 MiB, 1.28 GB, 2.26 GB). FRR and GoBGP use
+  1.8 to 2.9 times pathvectord's.
 - **FRR's default input-queue flow control dominates its time.** With the
   default `bgp input-queue-limit` of 10,000 messages, FRR stops reading a peer
   while the queue is full and, in every run here, resumed only about 28 s after
   the queue had drained. With the limit raised, the same build converges in
-  6.6 / 17.8 / 35.1 s instead of 34.8 / 45.5 / 62.9 s. Both are reported.
+  6.5 / 17.7 / 35.5 s instead of 35.6 / 45.9 / 63.2 s. Both are reported.
+- **pathvectord depends on the CPU's power profile far more than BIRD does.**
+  Under a balanced profile (governor `powersave`, EPP `balance_performance`)
+  pathvectord took 2.81 s for one peer, 2.4 times as long, while BIRD's time
+  did not change (1.41 s). These results are with the CPU at `performance`;
+  issue #357 tracks the difference.
 
 The comparison covers taking routes in. It does not measure advertising them:
 pathvectord cannot yet send a full table to a peer (issue #281), so outbound is
@@ -39,21 +45,21 @@ its user plus system time during the run.
 
 | Peers | Daemon | Converge | Peak RSS | CPU |
 |---|---|---|---|---|
-| 1 | pathvectord | 2.81 s (2.71–2.83) | 474 MiB | 3.2 s |
-| 1 | **BIRD 3.4.1** | **1.41 s** (1.38–1.53) | **401 MiB** | **1.7 s** |
-| 1 | FRR 10.7.1, input-queue-limit 1000000 | 6.59 s (6.51–6.65) | 1,033 MiB | 6.8 s |
-| 1 | FRR 10.7.1, defaults | 34.8 s (34.2–35.5) | 1,031 MiB | 7.6 s |
-| 1 | GoBGP 4.12.0 | 4.05 s (3.80–4.05) | 958 MiB | 23.4 s |
-| 4 | **pathvectord** | **8.75 s** (8.21–9.81) | 1,221 MiB | **12.6 s** |
-| 4 | BIRD 3.4.1 | 10.98 s (10.89–14.33) | **844 MiB** | 14.8 s |
-| 4 | FRR 10.7.1, input-queue-limit 1000000 | 17.8 s (17.6–17.8) | 2,307 MiB | 17.7 s |
-| 4 | FRR 10.7.1, defaults | 45.5 s (44.1–45.9) | 2,302 MiB | 21.2 s |
-| 4 | GoBGP 4.12.0 | 10.01 s (9.99–10.17) | 3,233 MiB | 127.4 s |
-| 8 | pathvectord | 30.0 s (29.5–30.6) | 2,256 MiB | 40.5 s |
-| 8 | BIRD 3.4.1 | 32.5 s (27.6–40.2) | **1,445 MiB** | 43.7 s |
-| 8 | FRR 10.7.1, input-queue-limit 1000000 | 35.1 s (35.1–35.6) | 3,988 MiB | **35.2 s** |
-| 8 | FRR 10.7.1, defaults | 62.9 s (62.2–63.5) | 3,982 MiB | 42.7 s |
-| 8 | **GoBGP 4.12.0** | **29.2 s** (29.2–30.2) | 6,386 MiB | 354.3 s |
+| 1 | **pathvectord** | **1.15 s** (1.12–1.19) | 473 MiB | **1.2 s** |
+| 1 | BIRD 3.4.1 | 1.49 s (1.37–1.53) | **401 MiB** | 1.7 s |
+| 1 | FRR 10.7.1, input-queue-limit 1000000 | 6.50 s (6.42–6.51) | 1,033 MiB | 6.7 s |
+| 1 | FRR 10.7.1, defaults | 35.6 s (35.3–35.8) | 1,031 MiB | 7.5 s |
+| 1 | GoBGP 4.12.0 | 3.01 s (2.98–3.08) | 989 MiB | 22.6 s |
+| 4 | pathvectord | 8.09 s (7.66–8.10) | 1,283 MiB | **11.5 s** |
+| 4 | BIRD 3.4.1 | 10.58 s (9.58–11.16) | **843 MiB** | 13.9 s |
+| 4 | FRR 10.7.1, input-queue-limit 1000000 | 17.7 s (17.3–17.8) | 2,309 MiB | 17.8 s |
+| 4 | FRR 10.7.1, defaults | 45.9 s (45.8–46.4) | 2,303 MiB | 21.0 s |
+| 4 | **GoBGP 4.12.0** | **7.94 s** (7.89–8.17) | 3,326 MiB | 121.0 s |
+| 8 | pathvectord | 22.1 s (22.0–22.4) | 2,260 MiB | **29.4 s** |
+| 8 | BIRD 3.4.1 | 35.0 s (29.0–35.5) | **1,444 MiB** | 45.2 s |
+| 8 | FRR 10.7.1, input-queue-limit 1000000 | 35.5 s (35.3–35.6) | 3,989 MiB | 35.6 s |
+| 8 | FRR 10.7.1, defaults | 63.2 s (62.0–63.2) | 3,982 MiB | 41.7 s |
+| 8 | **GoBGP 4.12.0** | **17.6 s** (17.6–17.8) | 6,540 MiB | 272.6 s |
 
 FRR's zebra peaked at 7–8 MiB in every run (BGP routes are not passed to it,
 see below) and is not included.
@@ -97,8 +103,8 @@ order, so once every sentinel is in its table, it has taken in every route.
 **Cool-down.** Before every run the harness waits at least 30 s, then until
 the CPU package temperature (`x86_pkg_temp`) is within 5 °C of the idle
 temperature it read at startup (at most 300 s), so a daemon does not start on
-a CPU still hot from the multi-core run before it. Every run here started at
-26–31 °C, against an idle 29 °C.
+a CPU still hot from the multi-core run before it. Every run here started
+within that margin.
 
 **Completion.** Polled every 100 ms with one exact lookup per sentinel —
 `birdc show route <p>`, `vtysh -c 'show bgp ipv4 unicast <p>'`,
@@ -136,13 +142,15 @@ daemon's log):
   that say so.
 
 **Environment.** Intel Core i9-13900K (32 threads), 125 GiB RAM, Pop!_OS 24.04,
-Linux 7.2.15, Docker 29.10.1. BIRD, FRR and GoBGP run in Docker with host
-networking; pathvectord runs natively. Memory and CPU are read from
-`/proc/<pid>` of the BGP process in each case (`bird`, `bgpd`, `gobgpd`,
-`pathvectord`), so the container adds nothing to them. The process is the one
-the run started — the spawned pathvectord, or the named process descended from
-the run's container — never a same-named process elsewhere on the host. pathvectord is this
-repository at `a866c25` (release build, jemalloc).
+Linux 7.2.15, Docker 29.10.1, system76-power profile Performance (cpufreq
+governor `performance`, EPP `performance`; the harness prints both in its
+report). BIRD, FRR and GoBGP run in Docker with host networking; pathvectord
+runs natively. Memory and CPU are read from `/proc/<pid>` of the BGP process in
+each case (`bird`, `bgpd`, `gobgpd`, `pathvectord`), so the container adds
+nothing to them. The process is the one the run started — the spawned
+pathvectord, or the named process descended from the run's container — never a
+same-named process elsewhere on the host. pathvectord is this repository at
+`a42b6ba` (release build, jemalloc).
 
 **Versions.** The current releases on 2026-12-01: BIRD 3.4.1 built from the
 release tarball (`headtohead/Dockerfile.bird`, default options), FRR 10.7.1
@@ -158,13 +166,12 @@ suite's images are older Debian packages and were not used.
   that are slower to take routes in may be faster at other work (outbound
   dumps, FIB programming, policy).
 - pathvectord's event loop runs on one core; BIRD 3 and GoBGP spread work
-  across threads (GoBGP averaged about 12 cores at eight peers). On a machine
-  with fewer cores, GoBGP's eight-peer time would grow.
-- Each peer replays one real collector peer, so the input is what a router
-  with that many full-table transit sessions would receive. Results depend on
-  it: a mixed sample (each prefix from whichever collector peer the dump lists
-  first) took pathvectord 1.1 s at one peer, against 2.8 s for a single real
-  peer's table, while BIRD's time barely changed.
+  across threads (GoBGP averaged about 15 cores at eight peers). On a machine
+  with fewer cores, GoBGP's lead at eight peers would shrink.
+- The CPU ran at its `performance` setting. Under a power-saving or balanced
+  profile pathvectord is much slower (above, and issue #357); BIRD is not, and
+  GoBGP less so (4.05 s against 3.01 s at one peer). On such a machine the
+  one-peer ranking changes: BIRD 1.41 s, pathvectord 2.81 s.
 - FRR's default result is real out-of-the-box behaviour, but the stall is in
   its read flow control, not its route processing; the tuned rows show the
   latter. Other FRR settings were not explored.
