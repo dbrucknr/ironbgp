@@ -21,6 +21,7 @@ mod local_capabilities;
 mod max_prefix;
 mod missing_mandatory_attributes;
 mod mp_nlri;
+mod mp_nlri_first_on_wire;
 mod mrai_timer;
 mod next_hop_validation;
 mod otc_roles;

@@ -20,8 +20,9 @@ peer.
 > routing. A non-loopback address needs mutual TLS, with writes limited to listed
 > client certificates, or an explicit `allow_insecure = true` that restores
 > unauthenticated remote access — do not use it on a reachable network. The
-> Prometheus `/metrics` endpoint, when enabled, still listens on `0.0.0.0`
-> without authentication. See
+> Prometheus `/metrics` endpoint, when enabled, listens on loopback by default
+> (`metrics_address`); it has no authentication, so restrict any wider address
+> with a firewall. See
 > [Securing the management API](pathvectord/README.md#securing-the-management-api)
 > and [PR-2](#pr-2-secure-the-management-plane) below.
 
@@ -466,6 +467,34 @@ following:
 - dashboards/alerts for peer state, update rate, policy rejection, FIB failure,
   event-loop latency, task health, and resource saturation;
 - known deviations accepted by the operator, with owner and expiry date.
+
+### Interoperability evidence on record
+
+This is evidence for the "interoperability results" item above. It does not
+close a gate. Peer upgrades and a green e2e suite do not establish
+sustained-load, failure-recovery, upgrade, rollback, or deployment
+qualification. Add newer entries above older ones, and keep older ones with the
+versions they were observed with.
+
+**e2e peers GoBGP 4.12.0, BIRD 3.4.1, FRR 10.7.1 (2026-12-02, PR
+[#328](https://github.com/dbrucknr/pathvector/pull/328))**
+
+| Item | Evidence |
+|---|---|
+| Reviewed revision | `71e5fc690a5a871784382d6b6c800da3485bf419` (the PR head when reviewed) |
+| Peers and inputs | GoBGP 4.12.0: release tarball `gobgp_4.12.0_linux_${TARGETARCH}` on `alpine:3.19@sha256:6baf43584bcb78f2e5847d1de515f23499913ac9f12bdf834811a3145eb11ca1`, not checksum-verified. BIRD 3.4.1: built from `bird-3.4.1.tar.gz` from `bird.nic.cz`, not checksum-verified. FRR 10.7.1: `quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2`. Runtime versions: `gobgpd version 4.12.0`, `BIRD version 3.4.1`, `FRRouting 10.7.1_git (e7ec2a3a979c)` |
+| Command | `cargo nextest run -p pathvector-e2e --test-threads 8` (`just e2e`), with nextest's 2 e2e retries (`.config/nextest.toml`) |
+| CI | [Run 46960182718](https://github.com/dbrucknr/pathvector/actions/runs/46960182718) for `71e5fc6`, `ubuntu-26.04` x86_64, Docker 29.4.2: 168/168 passed, 1 flaky (see the subnet qualification below) |
+| Local | Linux x86_64, run twice by the author: 167/168 before the BIRD 3 next-hop parser fix, then 168/168 with 1 test passing on retry. linux/arm64: images built and runtime versions checked by the reviewer; the full suite was not run there |
+| CI evidence versus manual capture | CI shows that the suite's assertions hold against these images. It records no packets. These came from separate by-hand captures, which CI does not repeat: FRR 10.7.1 sends **no** NOTIFICATION on `docker stop`, only a TCP FIN (N bit exchanged, restart time 10 s); and FRR 10.7.1's OPEN shows GR flags `0xc0` (R, N) with IPv4 unicast F=0. The pathvectord log line "session terminated uncleanly" is also written for a notification-triggered GR window, so it does not tell the two apart; the capture does |
+| Gap: RFC 8538 §4 | The non-Hard-Reset NOTIFICATION path is covered by unit and in-process tests only. No e2e peer sends such a NOTIFICATION. Tracked in [#360](https://github.com/dbrucknr/pathvector/issues/360) |
+| Qualification: subnet clash | In both runs of the final code, one test failed its first attempt at `docker network create --subnet` and passed on retry: `bird_peer_state_fields_correct` (`172.31.211.0/24`) in CI, and an FRR GR reconnect test (`172.31.191.0/24`) locally. Per-test subnets can collide across concurrent test processes, and retries hide it. Treat a pass that needed a retry as qualified until [#361](https://github.com/dbrucknr/pathvector/issues/361) is fixed |
+
+Earlier by-hand observations keep their original peer versions until repeated:
+the Forwarding State bit table in [`pathvectord/RFC.md`](pathvectord/RFC.md)
+(GoBGP 4.6.0, FRR 8.4.4, BIRD 2.0.12, observed 2026-11-28),
+[`pathvectord/PERSISTENCE.md`](pathvectord/PERSISTENCE.md), and
+[`pathvectord/tests/fib_table_next_hop/`](pathvectord/tests/fib_table_next_hop/README.md).
 
 No single percentage or test count makes the daemon production ready. Readiness
 is the combination of protocol evidence, a bounded supported envelope, secure

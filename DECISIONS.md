@@ -442,6 +442,47 @@ view had become unreliable.
 
 ---
 
+## ADR-013 — `/metrics` binds loopback by default; other addresses are allowed with a warning
+
+**Date:** 2026-12  
+**Status:** Accepted (issue #307)
+
+### Context
+
+`/metrics` has no authentication or TLS, and its series are labelled by peer address. It
+used to listen on `0.0.0.0` whenever `metrics_port` was set, while the management API and
+the health endpoints already defaulted to loopback. No BGP RFC says where a metrics endpoint
+listens: this is operational policy.
+
+### Decision
+
+- `[daemon] metrics_address` (an IP literal, as `health_address` is) chooses the address;
+  it defaults to `127.0.0.1`. `metrics_port` stays the only switch that enables the
+  endpoint.
+- Any address that is not loopback, wildcards included, is accepted and logged as a
+  warning at startup. The daemon cannot tell whether a firewall restricts it.
+- If the address cannot be bound, the endpoint is not served and health reports it, as
+  before; the daemon does not fall back to another address, the wildcard least of all,
+  and BGP sessions are not torn down for the loss of optional observability.
+
+### Rationale
+
+- Prometheus's security model advises keeping instrumented binaries' HTTP endpoints off
+  public networks; GoBGP's metrics and profiling listener defaults to `localhost`. Not every
+  exporter does (`frr_exporter` listens on `:9342`), so this is a choice, not a convention.
+- A management-network address with a firewall is a sound deployment, and TLS or
+  authentication can be put in front by a proxy, so non-loopback addresses are not refused.
+- An IP literal keeps startup independent of DNS.
+
+### Consequences
+
+- Breaking for deployments scraped from another host or through a published container
+  port: they must set `metrics_address` (`pathvectord/README.md`, "Where `/metrics`
+  listens"). The e2e harness sets `0.0.0.0` for its Docker bridge.
+- `0.0.0.0` covers IPv4 only; whether `::` also accepts IPv4 depends on the platform.
+
+---
+
 ## ADR-014 — A route-reflection loop is withdrawn; an AS_PATH loop is stored ineligible
 
 **Date:** 2026-12-02  

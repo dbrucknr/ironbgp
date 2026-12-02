@@ -72,7 +72,7 @@ async fn frr_list_peers_includes_frr_peer() {
 /// RFC 4724 §3 — When `restarting = true` is set, pathvectord must set the
 /// Restart State (R) bit in its GracefulRestart capability OPEN parameter.
 ///
-/// FRR 8.4.x exposes the received R-bit in `show bgp neighbors <addr> json`
+/// FRR exposes the received R-bit in `show bgp neighbors <addr> json`
 /// as `gracefulRestartInfo.rBit`, making it the most direct external proof
 /// that the R-bit encoding is correct.  (GoBGP's `peer_restarting` field is
 /// only set transiently and is cleared before polling is practical.)
@@ -85,7 +85,7 @@ async fn frr_gr_r_bit_set_in_open_when_restarting() {
     let h = FrrHarness::new_gr_restarting(120).await;
     let pv_ip = h.pathvectord_ip.to_string();
 
-    // FRR 8.4.x: `show bgp neighbors <addr> json`
+    // FRR: `show bgp neighbors <addr> json`
     // gracefulRestartInfo.rBit = true iff peer sent R=1 in its OPEN.
     //
     // pathvectord reporting the session Established doesn't guarantee FRR has

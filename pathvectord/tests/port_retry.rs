@@ -18,13 +18,14 @@ fn hold(address: Ipv4Addr) -> (TcpListener, u16) {
     (listener, port)
 }
 
-/// A port that the daemon's wildcard bind (BGP, metrics) finds taken.
+/// A port that the daemon's wildcard bind (BGP) finds taken.
 fn held() -> (TcpListener, u16) {
     hold(Ipv4Addr::UNSPECIFIED)
 }
 
-/// A port that the management API's loopback bind finds taken. A wildcard
-/// holder would not do: macOS lets a loopback bind succeed beside it.
+/// A port that a loopback bind (the management API, health and, by default,
+/// metrics) finds taken. A wildcard holder would not do: macOS lets a loopback
+/// bind succeed beside it.
 fn held_on_loopback() -> (TcpListener, u16) {
     hold(Ipv4Addr::LOCALHOST)
 }
@@ -61,7 +62,7 @@ async fn a_taken_bgp_port_is_replaced() {
 
 #[tokio::test]
 async fn a_taken_metrics_port_is_replaced() {
-    let (_held, port) = held();
+    let (_held, port) = held_on_loopback();
     let mut site = Site::new("");
     site.choose_metrics_port = true;
     site.offer_first([free_port(), port]);
@@ -85,10 +86,10 @@ async fn a_taken_health_port_is_replaced() {
     TcpStream::connect((Ipv4Addr::LOCALHOST, daemon.health_port)).unwrap();
 }
 
-/// On macOS a daemon's wildcard bind succeeds beside a loopback listener on
-/// the same port (another daemon's management API, say), and a scrape of
-/// `127.0.0.1` reaches that other listener: the harness has to ask the port,
-/// not only the log.
+/// On macOS a daemon's wildcard bind (`metrics_address = "0.0.0.0"`) succeeds
+/// beside a loopback listener on the same port (another daemon's management
+/// API, say), and a scrape of `127.0.0.1` reaches that other listener: the
+/// harness has to ask the port, not only the log.
 #[tokio::test]
 async fn a_metrics_port_that_another_listener_answers_on_is_replaced() {
     let (shadow, port) = held_on_loopback();
@@ -100,6 +101,7 @@ async fn a_metrics_port_that_another_listener_answers_on_is_replaced() {
     });
     let mut site = Site::new("");
     site.choose_metrics_port = true;
+    site.metrics_address = Some(std::net::Ipv4Addr::UNSPECIFIED.into());
     site.offer_first([free_port(), port]);
 
     let daemon = site.start().await;
@@ -151,7 +153,7 @@ async fn a_bgp_port_the_test_chose_that_is_taken_on_both_families_is_reported() 
 async fn several_collisions_in_a_row_are_survived() {
     let (_a, grpc_taken) = held_on_loopback();
     let (_b, bgp_taken) = held();
-    let (_c, metrics_taken) = held();
+    let (_c, metrics_taken) = held_on_loopback();
     let mut site = Site::new("");
     site.choose_bgp_port = true;
     site.choose_metrics_port = true;

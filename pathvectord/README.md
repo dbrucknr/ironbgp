@@ -106,7 +106,8 @@ remote_as = 65001
 | `hold_time` | `u16` | `90` | Proposed hold timer in seconds. Negotiated down to the peer's value if lower |
 | `grpc_port` | `u16` | `50051` | TCP port for the gRPC management API |
 | `management` | table | loopback, plaintext | Where the management API listens and who may use it. See [Securing the management API](#securing-the-management-api) |
-| `metrics_port` | `u16` | — | TCP port for the Prometheus `/metrics` scrape endpoint. Omit to disable. Conventional value: `9179` |
+| `metrics_port` | `u16` | — | TCP port for the Prometheus `/metrics` scrape endpoint. Omit to disable. Conventional value: `9179`. Where it listens is `metrics_address` |
+| `metrics_address` | IP address | `127.0.0.1` | Address the `/metrics` endpoint binds. It has no authentication or TLS, and its series name every peer, so a non-loopback address (a wildcard included) is logged as a warning and needs a firewall. Has no effect without `metrics_port`. See [Where `/metrics` listens](#where-metrics-listens) |
 | `fib_required` | `bool` | `false` | Set to `true` when forwarding depends on the kernel routes the daemon installs: startup then fails without a route writer (always, outside Linux), and the daemon is not ready while kernel integration is failing. See [Health and supervision](#health-and-supervision) |
 | `health_port` | `u16` | — | TCP port for the HTTP `/livez` and `/readyz` endpoints. Omit to disable. The container image expects `9180`. A port that cannot be bound fails startup. See [Health and supervision](#health-and-supervision) |
 | `health_address` | IP address | `127.0.0.1` | Address the health endpoints bind. They are unauthenticated |
@@ -424,8 +425,11 @@ metrics_port = 9179
 On startup you will see:
 
 ```
-INFO pathvectord: Prometheus metrics listening on http://0.0.0.0:9179/metrics
+INFO pathvectord: Prometheus metrics listening on http://127.0.0.1:9179/metrics
 ```
+
+The endpoint listens on loopback unless `metrics_address` says otherwise: a Prometheus server
+on another host needs `metrics_address` set (see [Where `/metrics` listens](#where-metrics-listens)).
 
 ### Metrics reference
 
@@ -553,16 +557,42 @@ rate(pathvectord_bgp_fib_write_failures_total[5m])
 rate(pathvectord_bgp_import_policy_rejected_total[5m])
 ```
 
-### Security note
+### Where `/metrics` listens
 
-The `/metrics` endpoint is unauthenticated. In production, bind pathvectord to a
-management-only interface or use a firewall rule to restrict scrape access to your
-Prometheus server:
+`/metrics` is plain HTTP with no authentication, and its series are labelled by peer
+address, so whoever can reach the port can read the addresses of your peers and how each
+session is doing. Like `health_address` and `[daemon.management] address`, it therefore
+binds loopback by default.
+
+| Setting | Result |
+|---|---|
+| `metrics_port` only | `127.0.0.1:<metrics_port>`: a scraper on the same host (an agent, a sidecar) |
+| `metrics_port` and `metrics_address = "192.0.2.10"` | that address only |
+| `metrics_port` and `metrics_address = "0.0.0.0"` | every IPv4 address of the host |
+| `metrics_port` and `metrics_address = "::"` | every IPv6 address of the host; whether IPv4 connections are accepted too (as IPv4-mapped addresses) depends on the platform's socket defaults, so do not rely on it |
+| `metrics_address` only | nothing is served: `metrics_port` is what enables the endpoint |
+
+`metrics_address` takes one IP address, not a name. Any address that is not loopback, a
+wildcard included, makes the daemon log a warning at startup naming where `/metrics` is
+served. Prefer the address of the interface Prometheus reaches (a management network) to a
+wildcard, and restrict the port to the Prometheus server with a firewall; the daemon does
+not authenticate scrapers:
 
 ```bash
 # Allow only the Prometheus server to scrape
 ufw allow from <prometheus-ip> to any port 9179
 ```
+
+**Upgrading.** Before `metrics_address` existed the endpoint always listened on `0.0.0.0`.
+A deployment that is scraped from another host (or through a published container port)
+must now set `metrics_address`, or its scrapes are refused: Prometheus shows the target as
+down.
+
+**Containers.** A published port (`docker run --publish`, a Kubernetes Service) reaches the
+container's own address, not its loopback, so a container that is scraped from outside
+needs `metrics_address = "0.0.0.0"` (or the container's address), with the publish or
+network policy doing the restricting. Publish it on a host address you mean to scrape from,
+e.g. `--publish 127.0.0.1:9179:9179` for a collector on the host.
 
 ### Cardinality note for dynamic peers
 
@@ -1054,8 +1084,8 @@ sudo ifconfig lo0 alias 127.0.0.2 up
 **Install GoBGP** (requires Go):
 
 ```bash
-go install github.com/osrg/gobgp/v4/cmd/gobgpd@v4.6.0
-go install github.com/osrg/gobgp/v4/cmd/gobgp@v4.6.0
+go install github.com/osrg/gobgp/v4/cmd/gobgpd@v4.12.0
+go install github.com/osrg/gobgp/v4/cmd/gobgp@v4.12.0
 ```
 
 **`gobgp.toml`** — GoBGP as AS 65001, dialling pathvectord:

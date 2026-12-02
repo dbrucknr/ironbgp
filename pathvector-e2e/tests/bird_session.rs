@@ -1,6 +1,6 @@
-//! End-to-end session tests against BIRD 2.
+//! End-to-end session tests against BIRD.
 //!
-//! BIRD 2 is stricter about RFC 4271 compliance than GoBGP — it validates
+//! BIRD is stricter about RFC 4271 compliance than GoBGP — it validates
 //! OPEN capabilities more carefully and rejects attribute errors that GoBGP
 //! silently tolerates.  Passing these tests alongside the GoBGP suite gives
 //! confidence that pathvectord's handshake is broadly correct, not just
@@ -14,9 +14,9 @@ use pathvector_client::{
 };
 use pathvector_e2e::BirdHarness;
 
-/// RFC 4271 §8 — FSM must reach Established with BIRD 2.
+/// RFC 4271 §8 — FSM must reach Established with BIRD.
 ///
-/// BIRD 2 performs stricter capability negotiation than GoBGP; reaching
+/// BIRD performs stricter capability negotiation than GoBGP; reaching
 /// Established here confirms pathvectord's OPEN exchange is RFC-correct.
 #[tokio::test]
 async fn bird_session_reaches_established() {
