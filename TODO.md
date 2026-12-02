@@ -2429,20 +2429,10 @@ RFC 8538 (2026-06-24), RFC 4724 Phase 1+2 (2026-06-22), RFC 7313 (2026-06-18), R
 
 ## pathvector-bmp
 
-The monitoring station (receiver) is implemented (issue #251; see
-`pathvector-bmp/RFC.md`). Open items:
-
-- **ADD-PATH Route Monitoring (RFC 7911)** — refused, not decoded, because the
-  session codec cannot read Path Identifiers. GoBGP's Loc-RIB stream needs it.
-  Depends on ADD-PATH support in `pathvector-session` (RFC 7911 is ❌ there too).
-- **Station as the active party** (RFC 7854 §3.2) — connect out to routers that
-  listen, with exponential backoff (30 s initial, 720 s max suggested).
-- **RFC 8671 §5.2 empty mandatory attributes** in pre-policy Adj-RIB-Out — an
-  empty-length `NEXT_HOP` is treat-as-withdraw by the codec instead of
-  "self-originated".
-- **FRR interop** — validated against a GoBGP 4.12.0 capture only.
-- **BMP export from `pathvectord`** (the router side) — separate scope; would
-  reuse `pathvector-bmp`'s message types once it has an encoder.
+The monitoring station (receiver) is implemented (#251). Follow-ups are tracked
+as GitHub issues: #330 (ADD-PATH in `pathvector-session`), #331 (ADD-PATH
+Route Monitoring), #332 (station as the active party), #333 (RFC 8671 §5.2),
+#334 (FRR interop), #335 (sending BMP from `pathvectord`).
 
 ---
 

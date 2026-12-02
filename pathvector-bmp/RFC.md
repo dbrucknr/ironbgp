@@ -3,7 +3,7 @@
 This crate is a **BMP monitoring station** (receiver): it accepts connections
 from monitored routers, decodes every BMP message, and rebuilds a RIB view per
 monitored peer from Route Monitoring. It does not send BMP; exporting BMP from
-`pathvectord` is a separate scope item (see `TODO.md`).
+`pathvectord` is a separate scope item (#335).
 
 Every row below was checked against the RFC text, fetched from rfc-editor.org,
 not against memory. RFC 7854 is amended by RFC 8671, RFC 9069, RFC 9515 and
@@ -26,7 +26,7 @@ procedures and has no receiver requirement.
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
 | §3.2 Station is passive: listens, never sends a BMP message to the router | `station.rs` | ✅ | `the_station_closes_the_connection_after_termination` (reads 0 bytes) |
-| §3.2 Station as the *active* party, with retry backoff (30 s initial, 720 s max suggested) | — | ❌ | — (passive only; see notes) |
+| §3.2 Station as the *active* party, with retry backoff (30 s initial, 720 s max suggested) | — | ❌ | — (passive only; #332) |
 | §3.3 Session state lives exactly as long as the TCP session (also when the session task is cancelled); a new session re-sends everything | `station.rs`, `monitor.rs` | ✅ | `a_router_session_builds_and_drops_its_adj_rib_in`, `an_aborted_session_leaves_no_state` |
 | §4.1 Common header: version 3, length covering the whole message, type | `message.rs`, `codec.rs` | ✅ | `waits_for_the_whole_message_then_splits_exactly_one`, `a_length_that_disagrees_with_the_bytes_is_refused` |
 | §4.1 Version other than 3 (1, 2 were drafts with a different layout) ends the session | `codec.rs` | ✅ | `a_version_other_than_3_ends_the_stream`, `an_invalid_version_ends_the_session_with_an_error` |
@@ -84,8 +84,8 @@ procedures and has no receiver requirement.
 
 ### Not implemented
 
-- **Station as active party** (§3.2): only the passive listener is provided.
-- **ADD-PATH Route Monitoring** (RFC 7911): the session codec cannot read Path
+- **Station as active party** (§3.2): only the passive listener is provided (#332).
+- **ADD-PATH Route Monitoring** (RFC 7911; #331, needing #330): the session codec cannot read Path
   Identifiers, so Route Monitoring in a direction where the Peer Up OPENs show
   ADD-PATH in use is refused (`Anomaly::AddPathUnsupported`), never misread.
   Verified by `add_path_inbound_refuses_adj_rib_in_but_not_adj_rib_out`,
@@ -101,7 +101,7 @@ procedures and has no receiver requirement.
 |---|---|---|---|
 | §4 O flag: Adj-RIB-Out (1) vs Adj-RIB-In (0); separate views | `monitor.rs` | ✅ | `adj_rib_out_is_not_mixed_into_adj_rib_in` |
 | §5.1/§5.2 L flag selects pre/post-policy Adj-RIB-Out | `monitor.rs` | ✅ | `adj_rib_out_is_not_mixed_into_adj_rib_in`, `add_path_inbound_refuses_adj_rib_in_but_not_adj_rib_out` |
-| §5.2 Pre-policy Adj-RIB-Out with *empty* mandatory attributes ("treat ... as self-originated") | `update.rs` | ⚠️ | — zero-valued attributes decode; an empty-length `NEXT_HOP` is treat-as-withdraw by the codec (RFC 7606 §7.3) |
+| §5.2 Pre-policy Adj-RIB-Out with *empty* mandatory attributes ("treat ... as self-originated") | `update.rs` | ⚠️ | — zero-valued attributes decode; an empty-length `NEXT_HOP` is treat-as-withdraw by the codec (RFC 7606 §7.3); #333 |
 | §6.2 Stat types 14–17 | `message.rs` | ✅ | `statistics_counters_gauges_and_per_family_gauges` |
 | §6.3 O flag ignored in Peer Up/Down | `monitor.rs` | ✅ | (`PeerKey` does not include flags) |
 | §6.3.1 Admin Label TLV (type 4), order preserved | `message.rs` | ✅ | `peer_up_splits_the_two_opens_by_their_own_lengths` |
