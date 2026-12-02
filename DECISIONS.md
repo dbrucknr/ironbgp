@@ -384,7 +384,7 @@ open.
 
 ---
 
-## ADR-010 — Originated routes: eBGP next-hop rewriting stays the default, preservation is explicit
+## ADR-018 — Originated routes: eBGP next-hop rewriting stays the default, preservation is explicit
 
 **Date:** 2026-12-02  
 **Status:** **Accepted; not implemented** (issue #280, also #323, #322)
@@ -484,7 +484,7 @@ they are not evidence of identical semantics for originated routes.
 
 ---
 
-## ADR-011 — Restart of the speaker: a replay hold and a bounded, measured gap
+## ADR-019 — Restart of the speaker: a replay hold and a bounded, measured gap
 
 **Date:** 2026-12-02  
 **Status:** **Accepted; the replay hold exists (#303), the measurements do not** (issue #282, #283)
@@ -574,7 +574,7 @@ Clauses re-read from the RFC texts on 2026-12-02:
 
 ---
 
-## ADR-012 — Outbound overflow and lock holds: sequencing after PR 324
+## ADR-020 — Outbound overflow and lock holds: sequencing after PR 324
 
 **Date:** 2026-12-02  
 **Status:** **Accepted; PR 324 merged 2026-12-02, #281 may proceed** (issues #281, #107)
