@@ -58,7 +58,7 @@ Lab defaults only. Deployment values go in the operator's private copy.
 | Parameter | Lab default | Known from this repository | Operator must answer |
 |---|---|---|---|
 | `session_type` | eBGP, documentation AS numbers | *source*: an eBGP session's default export policy is reject ([RFC 8212]), so a session that carries blocks needs `export_default = "accept"` or an export policy. Next-hop treatment differs by type (see `recognition`) | iBGP or eBGP to each receiver? |
-| `hop_count` | One hop, directly connected | *source*, searched 2026-12-02: no TTL, multihop or GTSM setting in the config, `pathvector-session` or `pathvector-sys`, so the operating system's default applies; multihop and [RFC 5082] GTSM (TTL 255) are untested | Hops between speaker and receiver; does the router require multihop or GTSM? |
+| `hop_count` | One hop, directly connected | *source*, searched 2026-12-02: no TTL, multihop or GTSM setting in the config, `pathvector-session` or `pathvector-sys`, so the operating system's default applies; multihop and [RFC 5082] GTSM (TTL 255) are untested ([#338]) | Hops between speaker and receiver; does the router require multihop or GTSM? |
 | `tcp_md5` | Off | Linux, IPv4 only ([#188]). `tcp_md5_enforcement = "required"` (default) refuses to connect when it cannot be enforced, including for an IPv6 peer ([README](pathvectord/README.md#tcp-md5-authentication-rfc-2385)). The sidecar stores a dynamic peer's password in clear text | Authentication on these sessions? IPv6 sessions? |
 | `timers` | Daemon defaults: hold 90 s, keepalive a third of the negotiated hold, ConnectRetry 120 s. A second, tuned run uses shorter values chosen by the lab, with **no operator basis** | *test* `test_keepalive_interval_is_third_of_hold_time`. `hold_time` and `connect_retry_time` are per peer ([`config.rs`](pathvectord/src/config.rs)). After an Established session ends the peer stays Idle until the ConnectRetry timer fires, 120 s by default, and is refused meanwhile ([#108], open; *observed* there with `pathvector-loadtest`). The 30 s MinRouteAdvertisementInterval (`daemon/mod.rs`) is not configurable (*source*) | Hold, keepalive and ConnectRetry the routers use or accept |
 | `graceful_restart` | Run with it off and on ([#283]); `graceful_restart_time` 0 (default) or 120 | See [the restart evidence](#restart-evidence). Range 0–4095 s, 120–300 recommended in the README | Does the router retain routes across a speaker restart? Its Restart Time? |
@@ -229,6 +229,7 @@ Parameter names above are the keys. The failure form is `failure_policy`.
 [#289]: https://github.com/dbrucknr/pathvector/issues/289
 [#290]: https://github.com/dbrucknr/pathvector/issues/290
 [#291]: https://github.com/dbrucknr/pathvector/issues/291
+[#338]: https://github.com/dbrucknr/pathvector/issues/338
 [#303]: https://github.com/dbrucknr/pathvector/pull/303
 [#307]: https://github.com/dbrucknr/pathvector/issues/307
 [#324]: https://github.com/dbrucknr/pathvector/pull/324
