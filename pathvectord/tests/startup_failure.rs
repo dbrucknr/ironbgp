@@ -116,6 +116,58 @@ fn both_bgp_ports_taken_exits_1() {
     assert_eq!(exit_code(dir.path(), &config, Some(health)), Some(1));
 }
 
+/// `config` with one static peer, at `peer_port` on loopback.
+fn with_peer(config: String, peer_port: u16) -> String {
+    format!("{config}\n[[peers]]\naddress = \"127.0.0.1\"\nremote_as = 65002\nport = {peer_port}\n")
+}
+
+/// Issue #233: a daemon that cannot bind what it must listen on has dialled
+/// nobody. The peer is the test's own listener; a dial by the daemon, however
+/// brief, completes in its backlog, which `accept` then shows.
+fn assert_exits_without_dialling(dir: &Path, config: impl FnOnce(u16) -> String, health: u16) {
+    let (peer, port) = taken_port();
+    peer.set_nonblocking(true).unwrap();
+    assert_eq!(
+        exit_code(dir, &with_peer(config(port), port), Some(health)),
+        Some(1)
+    );
+    assert!(peer.accept().is_err(), "a session was dialled");
+}
+
+#[test]
+fn a_taken_management_port_is_found_before_any_session_dials() {
+    let dir = tempfile::tempdir().unwrap();
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let grpc = taken.local_addr().unwrap().port();
+    let health = free_port();
+    assert_exits_without_dialling(dir.path(), |_| config(grpc, free_port(), health), health);
+}
+
+#[test]
+fn a_taken_health_port_is_found_before_any_session_dials() {
+    let dir = tempfile::tempdir().unwrap();
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let health = taken.local_addr().unwrap().port();
+    assert_exits_without_dialling(
+        dir.path(),
+        |_| config(free_port(), free_port(), health),
+        health,
+    );
+}
+
+#[test]
+fn taken_bgp_ports_are_found_before_any_session_dials() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_v4, bgp) = taken_port();
+    let v6 = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
+    v6.set_only_v6(true).unwrap();
+    v6.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), bgp).into())
+        .unwrap();
+    v6.listen(1).unwrap();
+    let health = free_port();
+    assert_exits_without_dialling(dir.path(), |_| config(free_port(), bgp, health), health);
+}
+
 /// With one peer, which the test listens as, and an unwritable `fib_journal`.
 #[cfg(target_os = "linux")]
 fn journal_config(dir: &Path, peer: u16, health: u16, extra: &str) -> String {

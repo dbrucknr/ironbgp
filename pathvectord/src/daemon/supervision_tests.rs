@@ -12,7 +12,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -65,10 +65,13 @@ struct MockSession {
     events: mpsc::Receiver<SessionEvent>,
     updates: mpsc::Sender<UpdateMessage>,
     commands: mpsc::Sender<SessionCommand>,
+    starts: Arc<AtomicUsize>,
 }
 
 impl SessionHandle for MockSession {
-    async fn start(&self) {}
+    async fn start(&self) {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+    }
     async fn next_event(&mut self) -> Option<SessionEvent> {
         self.events.recv().await
     }
@@ -89,8 +92,21 @@ fn mock_sessions() -> (
     impl Fn(SessionConfig) -> MockSession + Clone + Send + Sync + 'static,
     Sessions,
 ) {
+    let (spawn, sessions, _) = mock_sessions_counting();
+    (spawn, sessions)
+}
+
+/// [`mock_sessions`], and how many times a session has been started, by
+/// `start()` or by `SessionCommand::Start`.
+fn mock_sessions_counting() -> (
+    impl Fn(SessionConfig) -> MockSession + Clone + Send + Sync + 'static,
+    Sessions,
+    Arc<AtomicUsize>,
+) {
     let sessions = Sessions::default();
     let scripts = Arc::clone(&sessions);
+    let starts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&starts);
     let spawn = move |cfg: SessionConfig| {
         assert_ne!(
             cfg.peer_addr.ip().to_string(),
@@ -99,7 +115,15 @@ fn mock_sessions() -> (
         );
         let (event_tx, events) = mpsc::channel(8);
         let (updates, mut update_rx) = mpsc::channel(8);
-        let (commands, _) = mpsc::channel(8);
+        let (commands, mut command_rx) = mpsc::channel(8);
+        let started = Arc::clone(&counted);
+        tokio::spawn(async move {
+            while let Some(command) = command_rx.recv().await {
+                if matches!(command, SessionCommand::Start) {
+                    started.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
         let (script_tx, mut script_rx) = mpsc::channel(8);
         tokio::spawn(async move {
             while let Some(step) = script_rx.recv().await {
@@ -115,9 +139,10 @@ fn mock_sessions() -> (
             events,
             updates,
             commands,
+            starts: Arc::clone(&counted),
         }
     };
-    (spawn, sessions)
+    (spawn, sessions, starts)
 }
 
 fn established() -> SessionEvent {
@@ -309,10 +334,12 @@ struct Daemon {
     health: Health,
     run: JoinHandle<FatalFailure>,
     sessions: Sessions,
+    /// How many sessions the daemon has started.
+    starts: Arc<AtomicUsize>,
 }
 
 fn start_with(cfg: config::Config, kernel: Kernel) -> Daemon {
-    let (spawn, sessions) = mock_sessions();
+    let (spawn, sessions, starts) = mock_sessions_counting();
     let health = Health::new();
     let kernel = std::future::ready(kernel.parts());
     let management =
@@ -323,6 +350,7 @@ fn start_with(cfg: config::Config, kernel: Kernel) -> Daemon {
         health,
         run,
         sessions,
+        starts,
     }
 }
 
@@ -545,13 +573,49 @@ async fn a_started_daemon_is_ready_with_no_established_peer() {
 }
 
 /// Exits, with the reason, having never been ready.
+///
+/// And having started no session: a daemon that fails to start must not have
+/// dialled a peer first (issue #233). Every start failure below goes through
+/// here, so each is checked for it.
 async fn assert_startup_failure(daemon: Daemon, what: Startup) {
+    let starts = Arc::clone(&daemon.starts);
     let (failure, report) = daemon.fatal().await;
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        0,
+        "a session was started by a daemon that then failed to start"
+    );
     assert_eq!(failure.cause, Cause::Startup(what), "{failure}");
     assert!(!report.live, "{report:?}");
     assert!(!report.ready, "{report:?}");
     assert!(unmet(&report, "starting"), "{report:?}");
     assert_eq!(report.failed[0].reason, what.code());
+}
+
+/// The other half of the ordering: once everything is bound, each configured
+/// session is started, once.
+#[tokio::test]
+async fn sessions_start_once_everything_is_bound() {
+    let (daemon, _) = start_free(|_| String::new()).await;
+    daemon.ready().await;
+    // Started by a command to the session task, a moment after readiness.
+    for _ in 0..200 {
+        if daemon.starts.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(daemon.starts.load(Ordering::SeqCst), 1);
+}
+
+/// A daemon asked to hold its sessions for the controller's replay starts none
+/// of them by itself.
+#[tokio::test]
+async fn held_sessions_are_not_started_by_startup() {
+    let (daemon, _) = start_free(|_| "replay_timeout = 600".to_string()).await;
+    daemon.ready().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(daemon.starts.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

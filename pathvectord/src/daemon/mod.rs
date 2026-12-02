@@ -221,7 +221,7 @@ use policy_store::forget_removed_peer;
 #[cfg(test)]
 use crate::fib as crate_fib;
 #[cfg(test)]
-use bootstrap::build_daemon;
+use bootstrap::build_started_daemon as build_daemon;
 #[cfg(test)]
 use capabilities::build_local_capabilities;
 #[cfg(test)]

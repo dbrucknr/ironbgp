@@ -263,6 +263,8 @@ where
         supervisor.watch(Task::CommandProcessor, processor);
     }
 
+    let state_for_start = Arc::clone(&state);
+    let stop_for_start = Arc::clone(&stop_senders);
     supervisor.watch(
         Task::EventLoop,
         tokio::spawn(run_event_loop_with_heartbeat(
@@ -273,6 +275,9 @@ where
             health.heartbeat(),
         )),
     );
+    // Last: everything the daemon must listen on is bound, so a failure above
+    // never follows a first dial.
+    super::replay::start_initial(&state_for_start, &stop_for_start).await;
     health.startup_complete();
     supervisor.run().await
 }
@@ -711,9 +716,11 @@ fn start_bgp_listeners(
 /// Sets up BGP sessions for every configured peer and constructs the initial
 /// [`DaemonState`].
 ///
-/// `spawn_fn` is called once per peer to create a [`SessionHandle`]; `start()`
-/// is then called on each handle so the session task begins the TCP connect /
-/// BGP open exchange.  The returned tuple contains:
+/// `spawn_fn` is called once per peer to create a [`SessionHandle`]. No
+/// session is started: it neither dials nor accepts until
+/// [`start_sessions`](super::replay::start_initial) sends it `Start`, which
+/// `run_with` does once every required listener is bound. The returned tuple
+/// contains:
 ///
 /// - The shared daemon state (pre-populated with per-peer RIBs and policies).
 /// - The event receiver that drains `(peer_ip, SessionEvent)` messages from
@@ -814,13 +821,12 @@ where
             set_listener_key(&md5_passwords, peer.address, auth);
         }
 
+        // Not started here: nothing dials out until everything the daemon
+        // must listen on is bound (see `start_sessions`).
         let handle = spawn_fn(session_cfg);
         handle
             .set_reconnect_capabilities(capabilities.reconnect)
             .await;
-        if !startup_gate.is_holding() {
-            handle.start().await;
-        }
 
         update_senders.insert(peer.address, handle.update_sender());
         stop_senders
@@ -882,4 +888,27 @@ where
         incoming_senders,
         md5_passwords,
     )
+}
+
+/// [`build_daemon`], then the start that `run_with` makes once it has bound
+/// what it listens on, for the suites that drive sessions without it.
+#[cfg(test)]
+pub(crate) async fn build_started_daemon<H, F>(
+    cfg: &config::Config,
+    spawn_fn: F,
+) -> (
+    Arc<RwLock<DaemonState>>,
+    mpsc::Receiver<(IpAddr, SessionEvent)>,
+    mpsc::Sender<(IpAddr, SessionEvent)>,
+    Arc<Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
+    Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
+    Md5Keys,
+)
+where
+    H: SessionHandle,
+    F: Fn(SessionConfig) -> H,
+{
+    let built = build_daemon(cfg, spawn_fn).await;
+    super::replay::start_initial(&built.0, &built.3).await;
+    built
 }
