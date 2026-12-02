@@ -506,8 +506,14 @@ impl FakePeer {
 
     /// A `[[peers]]` table for this peer, with `extra` lines.
     pub fn table(&self, extra: &str) -> String {
+        self.table_as(u32::from(PEER_AS), extra)
+    }
+
+    /// [`FakePeer::table`] for a peer in `remote_as`: the daemon's own AS makes
+    /// it an iBGP peer.
+    pub fn table_as(&self, remote_as: u32, extra: &str) -> String {
         format!(
-            "[[peers]]\naddress = \"{}\"\nport = {}\nremote_as = {PEER_AS}\n{extra}\n",
+            "[[peers]]\naddress = \"{}\"\nport = {}\nremote_as = {remote_as}\n{extra}\n",
             self.0.local_addr().unwrap().ip(),
             self.0.local_addr().unwrap().port()
         )
@@ -515,11 +521,16 @@ impl FakePeer {
 
     /// Accepts the daemon's next connection and completes the handshake.
     pub async fn accept(&self) -> Session {
+        self.accept_as(PEER_AS).await
+    }
+
+    /// [`FakePeer::accept`] for a peer that opens with `my_as`.
+    pub async fn accept_as(&self, my_as: u16) -> Session {
         let (stream, _) = tokio::time::timeout(TIMEOUT, self.0.accept())
             .await
             .expect("the daemon never dialled the peer")
             .unwrap();
-        Session::establish(stream).await
+        Session::establish_as(stream, my_as).await
     }
 
     /// Whether the daemon dials within `wait`, however soon it closes the
@@ -694,6 +705,11 @@ pub struct Session {
 
 impl Session {
     pub async fn establish(stream: TcpStream) -> Self {
+        Self::establish_as(stream, PEER_AS).await
+    }
+
+    /// [`Session::establish`] for a peer that opens with `my_as`.
+    pub async fn establish_as(stream: TcpStream, my_as: u16) -> Self {
         let (r, w) = stream.into_split();
         let mut reader = FramedRead::new(r, BgpCodec::new());
         let mut writer = FramedWrite::new(w, BgpCodec::new());
@@ -706,13 +722,13 @@ impl Session {
         writer
             .send(BgpMessage::Open(OpenMessage {
                 version: 4,
-                my_as: PEER_AS,
+                my_as,
                 hold_time: 90,
                 bgp_id: Ipv4Addr::new(10, 0, 0, 2),
                 capabilities: vec![
                     Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
                     Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
-                    Capability::FourByteAsn(u32::from(PEER_AS)),
+                    Capability::FourByteAsn(u32::from(my_as)),
                     Capability::RouteRefresh,
                     Capability::GracefulRestart {
                         restart_flags: 0,
