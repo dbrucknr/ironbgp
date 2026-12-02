@@ -2,9 +2,11 @@
 //! consumer as [`SessionEvent::RouteRefresh`] only when it is a request it
 //! must answer.
 //!
-//! RFC 2918 §3 wire format: type 5, body `AFI (16) | Res. (8) | SAFI (8)`.
-//! RFC 7313 §3.2 redefines `Res.` as the Message Subtype (0 request, 1 `BoRR`,
-//! 2 `EoRR`). What the daemon sends back is tested in `pathvectord`.
+//! RFC 2918 §3 wire format: type 5, body `AFI (16) | Res. (8) | SAFI (8)`,
+//! where Res. is "ignored by the receiver". RFC 7313 §3 reinterprets that
+//! octet only where Enhanced Route Refresh applies, which it never does here
+//! (not implemented, so neither side's code 70 counts: RFC 5492 §3). What the
+//! daemon sends back is tested in `pathvectord`.
 
 use std::net::Ipv4Addr;
 use std::time::Duration;
@@ -52,14 +54,13 @@ async fn read_frame(s: &mut TcpStream) -> Vec<u8> {
     frame
 }
 
-/// A ROUTE-REFRESH exactly as RFC 2918 §3 lays it out, with the octet RFC 7313
-/// §3.2 calls the Message Subtype.
-fn raw_route_refresh(afi: u16, subtype: u8, safi: u8) -> Vec<u8> {
+/// A ROUTE-REFRESH exactly as RFC 2918 §3 lays it out.
+fn raw_route_refresh(afi: u16, reserved: u8, safi: u8) -> Vec<u8> {
     let mut f = vec![0xFF; 16];
     f.extend_from_slice(&23u16.to_be_bytes());
     f.push(5);
     f.extend_from_slice(&afi.to_be_bytes());
-    f.push(subtype);
+    f.push(reserved);
     f.push(safi);
     f
 }
@@ -103,37 +104,44 @@ async fn established() -> (
     (handle, s)
 }
 
-/// Messages are handled in order, so the first event after the ignored ones
-/// being the request proves they produced no event and no teardown.
+/// Messages are handled in order, so the events arriving in the order sent,
+/// with nothing for the ignored ones in between, proves which produced none.
+/// Neither OPEN carries Enhanced Route Refresh (code 70).
 ///
-/// - RFC 7313 §3.2/§4: `BoRR` (1) and `EoRR` (2) are not requests, and their
-///   procedures apply only with Enhanced Route Refresh, which we did not
-///   advertise.
-/// - RFC 7313 §5: any other non-zero subtype "MUST" be ignored.
+/// - RFC 2918 §3: Res. "ignored by the receiver" — IPv4 unicast requests
+///   with Reserved 1, 2, 3 and 255 are requests like Reserved 0.
 /// - RFC 2918 §4: a request for a family we "didn't advertise ... shall
-///   ignore" (EVPN, AFI 25 / SAFI 70).
-/// - RFC 2918 §4: a normal request for IPv6 unicast, which we advertised, is
-///   passed on.
+///   ignore" (EVPN, AFI 25 / SAFI 70), with Reserved 0 or not.
+/// - RFC 2918 §4: a request for IPv6 unicast, which we advertised, is passed
+///   on.
 #[tokio::test]
-async fn only_a_request_for_an_advertised_family_reaches_the_consumer() {
+async fn every_request_for_an_advertised_family_reaches_the_consumer() {
     let (mut handle, mut s) = established().await;
-    for frame in [
+    let frames = [
         raw_route_refresh(1, 1, 1),
+        raw_route_refresh(25, 0, 70),
         raw_route_refresh(1, 2, 1),
+        raw_route_refresh(25, 1, 70),
         raw_route_refresh(1, 3, 1),
         raw_route_refresh(1, 255, 1),
-        raw_route_refresh(25, 0, 70),
         raw_route_refresh(2, 0, 1),
         raw_route_refresh(1, 0, 1),
-    ] {
+    ];
+    for frame in frames {
         s.write_all(&frame).await.unwrap();
     }
-    assert!(matches!(
-        next_event(&mut handle).await,
-        SessionEvent::RouteRefresh(AfiSafi::IPV6_UNICAST)
-    ));
-    assert!(matches!(
-        next_event(&mut handle).await,
-        SessionEvent::RouteRefresh(AfiSafi::IPV4_UNICAST)
-    ));
+    let expected = [
+        AfiSafi::IPV4_UNICAST,
+        AfiSafi::IPV4_UNICAST,
+        AfiSafi::IPV4_UNICAST,
+        AfiSafi::IPV4_UNICAST,
+        AfiSafi::IPV6_UNICAST,
+        AfiSafi::IPV4_UNICAST,
+    ];
+    for (i, want) in expected.into_iter().enumerate() {
+        match next_event(&mut handle).await {
+            SessionEvent::RouteRefresh(got) => assert_eq!(got, want, "event {i}"),
+            other => panic!("event {i}: expected RouteRefresh({want}), got {other:?}"),
+        }
+    }
 }

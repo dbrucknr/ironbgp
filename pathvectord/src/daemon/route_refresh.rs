@@ -8,17 +8,19 @@ impl DaemonState {
     /// RFC 2918 §4: "the BGP speaker shall re-advertise to that peer the
     /// Adj-RIB-Out of the <AFI, SAFI> carried in the message, based on its
     /// outbound route filtering policy." The session has already ignored a
-    /// request for a family our OPEN did not advertise, and any message that
-    /// is not a request (RFC 7313 subtypes other than 0).
+    /// request for a family our OPEN did not advertise. Every ROUTE-REFRESH
+    /// is a request: its Reserved octet is "ignored by the receiver"
+    /// (RFC 2918 §3), as Enhanced Route Refresh (RFC 7313) is not supported.
     ///
     /// Each route is re-evaluated under the peer's current export policy and
     /// sent through the same coalescing buffer and UPDATE channel as every
     /// other advertisement and the table dump, so a table too large for the
     /// channel stalls the peer exactly as a dump would (#281). No End-of-RIB
-    /// follows: RFC 4724 §2 defines it for the initial update after the
-    /// session is established, and RFC 2918 adds no marker. With Enhanced
-    /// Route Refresh (RFC 7313), which is not advertised, `BoRR` and `EoRR` would
-    /// bracket this.
+    /// follows, because none is required: RFC 2918 defines no completion
+    /// marker, and RFC 4724 §2 defines End-of-RIB for "the initial routing
+    /// update" (it does not forbid one later; we just do not send it). With
+    /// Enhanced Route Refresh (RFC 7313), which is not supported, `BoRR` and
+    /// `EoRR` would bracket this.
     ///
     /// Families without an Adj-RIB-Out here are not answered: IPv6 unicast
     /// when the peer did not negotiate it (we never send it any), and any

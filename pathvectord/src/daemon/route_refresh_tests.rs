@@ -9,9 +9,9 @@
 // based on its outbound route filtering policy."
 //
 // The session (pathvector-session `fsm/route_refresh.rs`) already drops
-// requests for families our OPEN did not advertise and RFC 7313 messages that
-// are not requests; these tests start at `SessionEvent::RouteRefresh` and look
-// at the peer's UPDATE channel, which is what its session writes to the wire.
+// requests for families our OPEN did not advertise; these tests start at
+// `SessionEvent::RouteRefresh` and look at the peer's UPDATE channel, which is
+// what its session writes to the wire.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -19,12 +19,14 @@ use std::sync::{Arc, Mutex};
 
 use pathvector_policy::{CommunityCondition, Reject, Term};
 use pathvector_session::message::{
-    Capability, CeaseError, MpReachNlri, NotificationError, PathAttribute, Prefix, UpdateMessage,
+    Capability, CeaseError, GracefulRestartFamily, MpReachNlri, MpUnreachNlri, NotificationError,
+    PathAttribute, Prefix, UpdateMessage,
 };
 use pathvector_session::transport::{SessionCommand, SessionEvent};
 use pathvector_types::{AfiSafi, AsPath, Asn, Community, NextHop, Nlri, Origin, PeerType};
 use tokio::sync::{RwLock, mpsc};
 
+use super::deferral::SelectionDeferral;
 use super::last_feasible_tests::{
     AS_A, AS_B, FixedOracle, LOCAL_AS, PEER_A, PEER_B, RESOLVABLE_V4, RESOLVABLE_V6, Receivers,
     drain, sent_to,
@@ -100,7 +102,18 @@ fn v6(i: u8) -> UpdateMessage {
 
 /// A (source) and B (observer, eBGP), both established; `b_caps` is B's OPEN.
 fn net(b_caps: &[Capability]) -> (DaemonState, Receivers) {
+    net_with(&unicast(), b_caps, |_| {})
+}
+
+/// [`net`] with A's OPEN given too, and `setup` run before either session is
+/// established.
+fn net_with(
+    a_caps: &[Capability],
+    b_caps: &[Capability],
+    setup: impl FnOnce(&mut DaemonState),
+) -> (DaemonState, Receivers) {
     let (mut state, mut rx) = make_state(LOCAL_AS, &[(a(), AS_A), (b(), AS_B)]);
+    setup(&mut state);
     state.set_oracles(FixedOracle, FixedOracle);
     Arc::make_mut(&mut state.rib).local_ipv6 = Some("2001:db8::ff".parse().unwrap());
     // Export policy for B: routes tagged `TAG` are not advertised to it.
@@ -115,7 +128,7 @@ fn net(b_caps: &[Capability]) -> (DaemonState, Receivers) {
         .get_mut(&b())
         .unwrap()
         .add_term(reject_tag());
-    state.on_established(a(), PEER_A, PeerType::External, AS_A, 90, &unicast(), None);
+    state.on_established(a(), PEER_A, PeerType::External, AS_A, 90, a_caps, None);
     state.on_established(b(), PEER_B, PeerType::External, AS_B, 90, b_caps, None);
     drain(&mut state, &mut rx);
     (state, rx)
@@ -255,6 +268,127 @@ fn request_for_a_family_we_do_not_advertise_sends_nothing() {
 
     state.on_route_refresh(b(), AfiSafi::EVPN);
     assert_eq!(sent_to(&mut state, &mut rx, PEER_B), vec![]);
+}
+
+// ── Requests the daemon ignores by choice ─────────────────────────────────
+//
+// RFC 2918 does not cover these; ignoring them is a local decision, recorded
+// in `pathvector-session/RFC.md`.
+
+/// Unicast plus Graceful Restart for both families, so that each peer blocks
+/// RFC 4724 §4.1 selection deferral until its End-of-RIB.
+fn unicast_gr() -> Vec<Capability> {
+    let mut caps = unicast();
+    caps.push(Capability::GracefulRestart {
+        restart_flags: 0,
+        restart_time: 120,
+        families: [AfiSafi::IPV4_UNICAST, AfiSafi::IPV6_UNICAST]
+            .into_iter()
+            .map(|afi_safi| GracefulRestartFamily {
+                afi_safi,
+                forwarding_preserved: true,
+            })
+            .collect(),
+    });
+    caps
+}
+
+fn is_ipv4_eor(m: &UpdateMessage) -> bool {
+    m.withdrawn.is_empty() && m.attributes.is_empty() && m.announced.is_empty()
+}
+
+fn is_ipv6_eor(m: &UpdateMessage) -> bool {
+    m.withdrawn.is_empty()
+        && m.announced.is_empty()
+        && m.attributes
+            == [PathAttribute::MpUnreachNlri(MpUnreachNlri {
+                afi_safi: AfiSafi::IPV6_UNICAST,
+                prefixes: vec![],
+            })]
+}
+
+/// A refresh while RFC 4724 §4.1 selection deferral holds the family sends
+/// nothing: nothing has been advertised to re-advertise, and the gate-open
+/// dump will send the whole table. When the gate opens, B receives that dump
+/// exactly once — each IPv4 route once, then one End-of-RIB per family — so
+/// the refresh neither leaked routes early nor duplicated the dump. IPv6 is
+/// the empty family: its dump is the End-of-RIB alone. Once released, a
+/// refresh is answered as usual: the IPv4 table again with no End-of-RIB, and
+/// nothing for the empty IPv6 table.
+#[test]
+fn a_refresh_during_selection_deferral_is_covered_by_the_gate_open_dump() {
+    let (mut state, mut rx) = net_with(&unicast_gr(), &unicast_gr(), |state| {
+        state.selection_deferral = SelectionDeferral::new(std::time::Instant::now(), 120);
+    });
+    for i in 1..=2 {
+        assert!(state.on_route_update(a(), v4(i, &[])).is_none());
+    }
+    assert!(state.selection_deferral.v4_deferred(), "precondition");
+    assert!(state.selection_deferral.v6_deferred(), "precondition");
+    assert_eq!(sent_to(&mut state, &mut rx, PEER_B), vec![], "precondition");
+
+    state.on_route_refresh(b(), AfiSafi::IPV4_UNICAST);
+    state.on_route_refresh(b(), AfiSafi::IPV6_UNICAST);
+    assert_eq!(
+        sent_to(&mut state, &mut rx, PEER_B),
+        vec![],
+        "nothing is sent while the families are deferred"
+    );
+
+    state.force_release_selection_deferral();
+    let dump = sent_to(&mut state, &mut rx, PEER_B);
+    assert_eq!(
+        dump.iter().filter(|m| is_ipv4_eor(m)).count(),
+        1,
+        "{dump:?}"
+    );
+    assert_eq!(
+        dump.iter().filter(|m| is_ipv6_eor(m)).count(),
+        1,
+        "{dump:?}"
+    );
+    let routes: Vec<UpdateMessage> = dump
+        .into_iter()
+        .filter(|m| !is_ipv4_eor(m) && !is_ipv6_eor(m))
+        .collect();
+    assert_eq!(
+        announced(&routes).keys().cloned().collect::<Vec<_>>(),
+        vec![p4(1).to_string(), p4(2).to_string()],
+        "each route once"
+    );
+
+    state.on_route_refresh(b(), AfiSafi::IPV6_UNICAST);
+    assert_eq!(
+        sent_to(&mut state, &mut rx, PEER_B),
+        vec![],
+        "empty IPv6 table: nothing, and no End-of-RIB"
+    );
+    state.on_route_refresh(b(), AfiSafi::IPV4_UNICAST);
+    assert_eq!(
+        announced(&sent_to(&mut state, &mut rx, PEER_B)),
+        announced(&routes)
+    );
+}
+
+/// A refresh from a session the daemon has already decided to reset sends
+/// nothing: the reset is the recovery, and the next session gets a full dump.
+#[test]
+fn a_refresh_from_a_closing_session_sends_nothing() {
+    let (mut state, mut rx) = net(&unicast());
+    assert!(state.on_route_update(a(), v4(1, &[])).is_none());
+    assert!(state.on_route_update(a(), v6(1)).is_none());
+    drain(&mut state, &mut rx);
+
+    state.closing.close(b());
+    state.on_route_refresh(b(), AfiSafi::IPV4_UNICAST);
+    state.on_route_refresh(b(), AfiSafi::IPV6_UNICAST);
+    assert_eq!(sent_to(&mut state, &mut rx, PEER_B), vec![]);
+
+    // The closing guard is what held it back: once the session is
+    // forgotten, the same request is answered.
+    state.closing.forget(b());
+    state.on_route_refresh(b(), AfiSafi::IPV4_UNICAST);
+    assert_eq!(announced(&sent_to(&mut state, &mut rx, PEER_B)).len(), 1);
 }
 
 // ── Through `run_event_loop` ──────────────────────────────────────────────

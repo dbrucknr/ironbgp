@@ -1,4 +1,4 @@
-//! A ROUTE-REFRESH received in Established (RFC 2918, RFC 7313).
+//! A ROUTE-REFRESH received in Established (RFC 2918).
 //!
 //! The FSM decides only whether the message is a request it must act on; the
 //! re-advertisement itself is the caller's, which owns the Adj-RIB-Out.
@@ -10,19 +10,23 @@
 //! to that peer the Adj-RIB-Out of the <AFI, SAFI> carried in the message,
 //! based on its outbound route filtering policy."
 //!
-//! RFC 7313 §3.2 updates RFC 2918 by redefining its Reserved octet as the
-//! Message Subtype: "0 - Normal route refresh request", "1 - Demarcation of the
-//! beginning of a route refresh (`BoRR`) operation", "2 - Demarcation of the
-//! ending of a route refresh (`EoRR`) operation". Only subtype 0 is a request.
-//! The Enhanced Route Refresh Capability (code 70) is not advertised, so a
-//! conforming peer never sends `BoRR` or `EoRR` to us (RFC 7313 §4: those
-//! procedures "are applicable only if a BGP speaker has received the 'Enhanced
-//! Route Refresh Capability' from a peer"). If one arrives anyway it is not a
-//! request and there is no stale-route procedure to run, so it is ignored and
-//! logged. Any other subtype is ignored as RFC 7313 §5 requires: "When the BGP
-//! speaker receives a ROUTE-REFRESH message with a 'Message Subtype' field other
-//! than 0, 1, or 2, it MUST ignore the received ROUTE-REFRESH message. It SHOULD
-//! log an error for further analysis."
+//! The octet between AFI and SAFI is RFC 2918 §3's "Res. - Reserved (8 bit)
+//! field. Should be set to 0 by the sender and ignored by the receiver." It is
+//! ignored here: every ROUTE-REFRESH is a request, whatever that octet holds.
+//!
+//! RFC 7313 §3 redefines the octet as a Message Subtype (0 request, 1 `BoRR`,
+//! 2 `EoRR`), but only for a speaker that implements Enhanced Route Refresh:
+//! its §4 procedures "are applicable only if a BGP speaker has received the
+//! 'Enhanced Route Refresh Capability' from a peer", and its §5 error handling
+//! (including "MUST ignore" a subtype other than 0, 1 or 2) likewise "only
+//! when a BGP speaker has received" it. This crate does not implement Enhanced
+//! Route Refresh, and RFC 5492 §3 has a speaker ignore a capability it does
+//! not support, so code 70 in a peer's OPEN changes nothing and the RFC 2918
+//! semantics apply in every session. A nonzero octet is logged and otherwise
+//! ignored.
+//!
+//! When Enhanced Route Refresh is implemented, the subtype is to be
+//! interpreted only on sessions where it applies per RFC 7313 §4/§5.
 
 use pathvector_types::AfiSafi;
 
@@ -35,36 +39,24 @@ impl Fsm {
     /// restarts the `HoldTimer` only for KEEPALIVE and UPDATE.
     pub(super) fn on_route_refresh(&self, request: &RouteRefreshMessage) -> Vec<FsmOutput> {
         let afi_safi = request.afi_safi;
-        match request.subtype {
-            RouteRefreshSubtype::Refresh if self.advertised_family(afi_safi) => {
-                vec![FsmOutput::RouteRefreshRequested(afi_safi)]
-            }
-            RouteRefreshSubtype::Refresh => {
-                tracing::debug!(
-                    %afi_safi,
-                    "ignoring ROUTE-REFRESH for an address family not advertised to the peer \
-                     (RFC 2918 §4)"
-                );
-                vec![]
-            }
-            RouteRefreshSubtype::BeginRefresh | RouteRefreshSubtype::EndRefresh => {
-                tracing::warn!(
-                    %afi_safi,
-                    subtype = ?request.subtype,
-                    "ignoring ROUTE-REFRESH BoRR/EoRR: Enhanced Route Refresh was not \
-                     advertised to the peer (RFC 7313 §4)"
-                );
-                vec![]
-            }
-            RouteRefreshSubtype::Unknown(subtype) => {
-                tracing::error!(
-                    %afi_safi,
-                    subtype,
-                    "ignoring ROUTE-REFRESH with an unknown message subtype (RFC 7313 §5)"
-                );
-                vec![]
-            }
+        if request.subtype != RouteRefreshSubtype::Refresh {
+            // RFC 2918 §3: Reserved is "ignored by the receiver".
+            tracing::debug!(
+                %afi_safi,
+                reserved = ?request.subtype,
+                "ROUTE-REFRESH with a nonzero Reserved octet; ignoring the octet \
+                 (RFC 2918 §3, Enhanced Route Refresh not supported)"
+            );
         }
+        if self.advertised_family(afi_safi) {
+            return vec![FsmOutput::RouteRefreshRequested(afi_safi)];
+        }
+        tracing::debug!(
+            %afi_safi,
+            "ignoring ROUTE-REFRESH for an address family not advertised to the peer \
+             (RFC 2918 §4)"
+        );
+        vec![]
     }
 
     /// Whether our OPEN on this connection advertised `afi_safi`.

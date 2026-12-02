@@ -158,49 +158,69 @@ fn rfc2918_4_a_peer_that_did_not_advertise_the_capability_may_still_request() {
     );
 }
 
-/// RFC 7313 §3.2 redefines RFC 2918's Reserved octet: only "0 - Normal route
-/// refresh request" is a request; 1 (`BoRR`) and 2 (`EoRR`) demarcate the
-/// *sender's* own re-advertisement. RFC 7313 §4: those procedures "are
-/// applicable only if a BGP speaker has received the 'Enhanced Route Refresh
-/// Capability' from a peer", and we do not advertise it, so neither triggers a
-/// re-advertisement nor resets the session.
+/// Every value a Reserved octet can carry other than 0, as the decoder
+/// classifies them.
+const NONZERO_RESERVED: [RouteRefreshSubtype; 5] = [
+    RouteRefreshSubtype::BeginRefresh,
+    RouteRefreshSubtype::EndRefresh,
+    RouteRefreshSubtype::Unknown(3),
+    RouteRefreshSubtype::Unknown(127),
+    RouteRefreshSubtype::Unknown(255),
+];
+
+/// RFC 2918 §3: "Res. - Reserved (8 bit) field. Should be set to 0 by the
+/// sender and ignored by the receiver." With ordinary Route Refresh in both
+/// OPENs and no Enhanced Route Refresh capability (code 70) anywhere, a
+/// request whose Reserved octet is nonzero is still a request: RFC 7313's
+/// subtype rules (§4, §5) apply "only if a BGP speaker has received the
+/// 'Enhanced Route Refresh Capability' from a peer", which has not happened.
 #[test]
-fn rfc7313_3_2_borr_and_eorr_are_not_requests_without_enhanced_route_refresh() {
-    for subtype in [
-        RouteRefreshSubtype::BeginRefresh,
-        RouteRefreshSubtype::EndRefresh,
-    ] {
-        // The peer advertising the capability does not change that: we never
-        // told it we support the subtypes.
-        let mut peer = UNICAST.to_vec();
-        peer.push(Capability::Unknown {
-            code: 70,
-            value: vec![],
-        });
-        let mut fsm = established(UNICAST.to_vec(), peer);
+fn rfc2918_3_a_nonzero_reserved_octet_is_ignored() {
+    for reserved in NONZERO_RESERVED {
+        for family in [AfiSafi::IPV4_UNICAST, AfiSafi::IPV6_UNICAST] {
+            let mut fsm = established(UNICAST.to_vec(), UNICAST.to_vec());
+            assert_eq!(
+                refresh(&mut fsm, family, reserved),
+                vec![FsmOutput::RouteRefreshRequested(family)],
+                "{family}, Reserved {reserved:?}"
+            );
+        }
+    }
+}
+
+/// RFC 2918 §4's family check still applies when the Reserved octet is
+/// nonzero: ignoring the octet does not make a request for a family we "didn't
+/// advertise" one we must answer.
+#[test]
+fn rfc2918_3_4_a_nonzero_reserved_octet_does_not_bypass_the_family_check() {
+    for reserved in NONZERO_RESERVED {
+        let mut fsm = established(UNICAST.to_vec(), UNICAST.to_vec());
         assert_eq!(
-            refresh(&mut fsm, AfiSafi::IPV4_UNICAST, subtype),
+            refresh(&mut fsm, AfiSafi::EVPN, reserved),
             vec![],
-            "{subtype:?}"
+            "Reserved {reserved:?}"
         );
     }
 }
 
-/// RFC 7313 §5: "When the BGP speaker receives a ROUTE-REFRESH message with a
-/// 'Message Subtype' field other than 0, 1, or 2, it MUST ignore the received
-/// ROUTE-REFRESH message."
+/// A peer advertising Enhanced Route Refresh (code 70) does not switch on RFC
+/// 7313's subtype semantics here. RFC 5492 §3: "If a BGP speaker receives
+/// from its peer a capability that it does not itself support or recognize, it
+/// MUST ignore that capability." This crate does not implement Enhanced Route
+/// Refresh, so the octet is RFC 2918 §3's Reserved field on every session.
 #[test]
-fn rfc7313_5_unknown_subtype_is_ignored() {
-    for value in [3, 127, 255] {
-        let mut fsm = established(UNICAST.to_vec(), UNICAST.to_vec());
+fn rfc5492_3_unsupported_enhanced_route_refresh_capability_is_ignored() {
+    let mut peer = UNICAST.to_vec();
+    peer.push(Capability::Unknown {
+        code: 70,
+        value: vec![],
+    });
+    for reserved in NONZERO_RESERVED {
+        let mut fsm = established(UNICAST.to_vec(), peer.clone());
         assert_eq!(
-            refresh(
-                &mut fsm,
-                AfiSafi::IPV4_UNICAST,
-                RouteRefreshSubtype::Unknown(value)
-            ),
-            vec![],
-            "subtype {value}"
+            refresh(&mut fsm, AfiSafi::IPV4_UNICAST, reserved),
+            vec![FsmOutput::RouteRefreshRequested(AfiSafi::IPV4_UNICAST)],
+            "Reserved {reserved:?}"
         );
     }
 }
