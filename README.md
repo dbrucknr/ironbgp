@@ -213,27 +213,28 @@ measure anything else on the machine at the same time.
 ### Head-to-head on a real table — BIRD, FRR, GoBGP
 
 The same full-table workload against current releases of BIRD (3.4.1), FRR
-(10.7.1) and GoBGP (4.12.0): 1, 4 or 8 eBGP peers, each replaying a different
-collector peer's view of the RIPE RIS table, all at once. Medians of 3 runs on
-one machine (i9-13900K), inbound only, no kernel installation. Method, full
-results and caveats: [`pathvector-loadtest/HEADTOHEAD.md`](pathvector-loadtest/HEADTOHEAD.md).
+(10.7.1) and GoBGP (4.12.0): 1, 4 or 8 eBGP peers, each replaying one real
+collector peer's table from the RIPE RIS dump, all at once. Medians of 3 runs on
+one machine (i9-13900K), with a cool-down before each run; inbound only, no
+kernel installation. Method, full results and caveats:
+[`pathvector-loadtest/HEADTOHEAD.md`](pathvector-loadtest/HEADTOHEAD.md).
 
 | Peers | | pathvectord | BIRD 3.4.1 | FRR 10.7.1 | GoBGP 4.12.0 |
 |---|---|---|---|---|---|
-| 1 | converge | **1.10 s** | 1.41 s | 6.29 s | 2.93 s |
-| 1 | peak RSS | 474 MiB | **374 MiB** | 1,039 MiB | 978 MiB |
-| 4 | converge | **8.22 s** | 9.90 s | 18.5 s | 8.37 s |
-| 4 | peak RSS | 1,231 MiB | **843 MiB** | 2,336 MiB | 3,304 MiB |
-| 8 | converge | 22.7 s | 30.1 s | 36.1 s | **17.0 s** |
-| 8 | peak RSS | 2,295 MiB | **1,494 MiB** | 4,025 MiB | 6,547 MiB |
-| 8 | CPU time | **30.8 s** | 39.5 s | 36.2 s | 273 s |
+| 1 | converge | 2.81 s | **1.41 s** | 6.59 s | 4.05 s |
+| 1 | peak RSS | 474 MiB | **401 MiB** | 1,033 MiB | 958 MiB |
+| 4 | converge | **8.75 s** | 10.98 s | 17.8 s | 10.01 s |
+| 4 | peak RSS | 1,221 MiB | **844 MiB** | 2,307 MiB | 3,233 MiB |
+| 8 | converge | 30.0 s | 32.5 s | 35.1 s | **29.2 s** |
+| 8 | peak RSS | 2,256 MiB | **1,445 MiB** | 3,988 MiB | 6,386 MiB |
+| 8 | CPU time | 40.5 s | 43.7 s | **35.2 s** | 354 s |
 
-pathvectord converges fastest up to four peers and uses the least CPU
-throughout, on one event-loop thread; GoBGP is fastest at eight peers by using
-about 16 cores; BIRD uses the least memory throughout. FRR's times are with
-`bgp input-queue-limit` raised; at its default the input queue stalls reading
-for about 28 s per run (35 / 46 / 61 s). Outbound is not compared: pathvectord
-cannot yet send a full table to a peer (issue #281).
+BIRD converges fastest from one peer, and pathvectord from four, with the
+least CPU there; at eight, GoBGP, pathvectord and BIRD are within a few
+seconds, GoBGP using about 12 cores. BIRD uses the least memory throughout.
+FRR's times are with `bgp input-queue-limit` raised; at its default the input
+queue stalls reading for about 28 s per run (35 / 46 / 63 s). Outbound is not
+compared: pathvectord cannot yet send a full table to a peer (issue #281).
 
 ```bash
 just headtohead ./latest-bview.gz --peers 1,4,8 --runs 3

@@ -4,9 +4,11 @@
 //! The evidence that a change (typically a performance change) does not alter
 //! behaviour: run the baseline build and the candidate build through the same
 //! sequence and require identical state. Each loader replays a *different*
-//! collector peer's view of the table from the MRT dump, so best-path
-//! selection works on real differences in AS path, ORIGIN, MED and next hop,
-//! not on identical copies.
+//! collector peer's table from the MRT dump (the fullest ones; routes chosen
+//! by Peer Index, RFC 6396 §4.3.4), so best-path selection works on real
+//! differences in AS path, ORIGIN, MED and next hop, not on identical copies.
+//! With `--skip`/`--limit`, each peer's routes within that window of the
+//! dump's prefixes.
 //!
 //! Phases (each ends at a point the daemon itself reports, never a timer):
 //!
@@ -14,9 +16,10 @@
 //! 2. Loader 0 drops (TCP close, no NOTIFICATION).
 //! 3. Loader 0 reconnects and re-sends its view.
 //! 4. Loader 1 withdraws the first half of its prefixes.
-//! 5. Loader 2 replaces its routes with view `K` (another collector peer's
-//!    attributes for the same prefixes): the "winner changes its own route"
-//!    path.
+//! 5. Loader 2 re-announces with view `K`, another collector peer's routes:
+//!    where both peers have a prefix, the "winner changes its own route"
+//!    path; prefixes only in view `K` are new, and those only in loader 2's
+//!    own view keep their routes.
 //!
 //! After each phase: every Loc-RIB best route (prefix, winning peer, all
 //! attributes the API reports) and every peer's received / accepted /
@@ -68,7 +71,8 @@ use pathvector_loadtest::{
 };
 use pathvector_mrt::{
     mrt::RibEntry,
-    read_mrt_views,
+    mrt::Window,
+    read_mrt_peer_views,
     speaker::{build_update_messages, build_withdraw_messages, end_of_rib_ipv4},
 };
 use tokio::time::sleep;
@@ -92,7 +96,7 @@ struct Args {
     #[arg(long, default_value = "target/release/pathvectord")]
     candidate_bin: PathBuf,
 
-    /// Loaders, each replaying a different collector peer's view (at least 3)
+    /// Loaders, each replaying a different collector peer's table (at least 3)
     #[arg(long, default_value_t = 4)]
     loaders: u8,
 
@@ -161,16 +165,24 @@ async fn run(args: Args) -> Res<bool> {
     }
     let views_wanted = usize::from(args.loaders) + 1;
     println!("Parsing {} …", args.mrt.display());
-    let mut table = read_mrt_views(&args.mrt, views_wanted).map_err(|e| e.to_string())?;
-    table.drain(..args.skip.min(table.len()));
-    if args.limit > 0 {
-        table.truncate(args.limit);
+    let window = Window {
+        skip: args.skip,
+        limit: (args.limit > 0).then_some(args.limit),
+    };
+    let table = read_mrt_peer_views(&args.mrt, views_wanted, window).map_err(|e| e.to_string())?;
+    if table.len() < views_wanted {
+        return Err(format!(
+            "the dump has {} collector peers with IPv4 routes in this window; {views_wanted} needed",
+            table.len()
+        ));
     }
-    let views: Vec<Vec<RibEntry>> = (0..views_wanted)
-        .map(|i| table.iter().filter_map(|v| v.get(i).cloned()).collect())
-        .collect();
-    for (i, v) in views.iter().enumerate() {
-        println!("  view {i}: {} prefixes", v.len());
+    let mut views: Vec<Vec<RibEntry>> = Vec::with_capacity(table.len());
+    for (i, (peer_index, v)) in table.into_iter().enumerate() {
+        println!(
+            "  view {i}: collector peer {peer_index}, {} prefixes",
+            v.len()
+        );
+        views.push(v);
     }
 
     let mut ok = true;

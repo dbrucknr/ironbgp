@@ -2,8 +2,9 @@
 //! FRR and `GoBGP`.
 //!
 //! Every daemon gets the same input: `--peers` simulated eBGP peers, each
-//! replaying a different collector peer's view of an MRT dump (peer `i`
-//! sends RIB entry `i` of every prefix that has one), all at once, followed
+//! replaying a different collector peer's table from an MRT dump (the
+//! fullest ones; peer `i` sends every route whose RIB entry carries the `i`-th
+//! fullest Peer Index, RFC 6396 §4.3.4), all at once, followed
 //! by End-of-RIB and a sentinel route (`198.18.<i>.1/32`, RFC 2544
 //! benchmarking space). The clock starts when the peers start writing
 //! (UPDATEs built beforehand) and stops when a poll of the daemon's own
@@ -19,8 +20,19 @@
 //! 127.0.0.1:1179, host networking, passive sessions, import everything,
 //! export nothing, no kernel route installation, next hops resolvable
 //! through the host's default route. Memory and CPU are read from the BGP
-//! process (`/proc/<pid>`): `bird`, `bgpd` (FRR's zebra is reported too),
-//! `gobgpd`, `pathvectord`.
+//! process this run started (`/proc/<pid>`): the spawned `pathvectord`, or the
+//! `bird`, `bgpd` (FRR's zebra is reported too) or `gobgpd` descended from the
+//! run's container, never a same-named process found elsewhere on the host.
+//!
+//! Before every run the harness waits `--cooldown-secs`, then until the CPU
+//! package temperature (`x86_pkg_temp`) is back within 5 °C of the idle
+//! temperature it read at startup, up to `--cooldown-max-secs`, so a daemon
+//! that runs after a multi-core one does not start on a hot, slower-boosting
+//! CPU.
+//!
+//! A run that fails (a daemon that does not start, a send error, no
+//! convergence by `--timeout-secs`) is listed in the report, and the command
+//! then exits 1.
 //!
 //! Requires Docker and the images named by `--bird-image`, `--frr-image`,
 //! `--gobgp-image`; pathvectord runs from `--pathvectord-bin`. Linux only
@@ -40,11 +52,14 @@ use clap::Parser;
 use pathvector_client::{DaemonClient, PathvectorClient};
 use pathvector_loadtest::peer::PeerHandle;
 use pathvector_mrt::{
-    mrt::RibEntry,
-    read_mrt_views,
+    mrt::{RibEntry, Window},
+    read_mrt_peer_views,
     speaker::{build_update_messages, end_of_rib_ipv4},
 };
-use tokio::{process::Command, time::sleep};
+use tokio::{
+    process::Command,
+    time::{sleep, timeout_at},
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -102,6 +117,15 @@ struct Args {
     /// Configs, logs and results
     #[arg(long, default_value = "target/headtohead")]
     work_dir: PathBuf,
+
+    /// Seconds to wait before every run, at least
+    #[arg(long, default_value_t = 30)]
+    cooldown_secs: u64,
+
+    /// Seconds to wait before a run at most, for the CPU package to return to
+    /// within 5 °C of its idle temperature
+    #[arg(long, default_value_t = 300)]
+    cooldown_max_secs: u64,
 }
 
 type Res<T> = Result<T, String>;
@@ -109,6 +133,11 @@ type Res<T> = Result<T, String>;
 const DAEMON_AS: u32 = 65002;
 const PORT: u16 = 1179;
 const POLL: Duration = Duration::from_millis(100);
+/// The longest one control query (gRPC, `docker exec`) may take.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How far above its idle temperature the CPU package may be when a run
+/// starts.
+const COOLDOWN_MARGIN_C: f64 = 5.0;
 
 fn loader_addr(i: usize) -> Ipv4Addr {
     Ipv4Addr::new(127, 0, 0, 2 + u8::try_from(i).expect("at most 250 peers"))
@@ -146,7 +175,7 @@ impl Kind {
             Self::Gobgp => "h2h-gobgp",
         }
     }
-    /// The BGP process's name, as `pgrep -x` sees it.
+    /// The BGP process's name (`/proc/<pid>/comm`).
     fn process(self) -> &'static str {
         match self {
             Self::Pathvectord => "pathvectord",
@@ -169,12 +198,24 @@ struct Outcome {
     peak_rss_kib: u64,
     cpu_secs: f64,
     extra: String,
+    /// CPU package temperature when the run started, if readable.
+    start_temp_c: Option<f64>,
+}
+
+/// One run that produced no measurement.
+#[derive(Debug, Clone)]
+struct Failure {
+    daemon: String,
+    peers: usize,
+    run: u32,
+    error: String,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     match run(Args::parse()).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::from(2)
@@ -182,7 +223,14 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(mut args: Args) -> Res<()> {
+/// `Ok(false)` if any run failed.
+async fn run(mut args: Args) -> Res<bool> {
+    // Read first, before parsing the dump heats anything up.
+    let idle_c = package_temp_c();
+    match idle_c {
+        Some(t) => println!("CPU package idle at {t:.0} °C"),
+        None => println!("CPU package temperature unreadable: cool-down is time only"),
+    }
     if args.daemon_addr.is_none() {
         args.daemon_addr = Some(host_address().await?);
     }
@@ -196,35 +244,26 @@ async fn run(mut args: Args) -> Res<()> {
         .map(|d| Kind::parse(d))
         .collect::<Res<_>>()?;
     let max_peers = usize::from(*args.peers.iter().max().ok_or("no --peers")?);
-    println!("Parsing {} …", args.mrt.display());
-    let table = read_mrt_views(&args.mrt, max_peers).map_err(|e| e.to_string())?;
-    let views: Vec<Vec<RibEntry>> = (0..max_peers)
-        .map(|i| table.iter().filter_map(|v| v.get(i).cloned()).collect())
-        .collect();
-    drop(table);
-    for (i, v) in views.iter().enumerate() {
-        println!("  view {i}: {} prefixes", v.len());
-    }
-    // Built once: the same bytes for every daemon.
-    let msgs: Vec<Arc<Vec<Vec<u8>>>> = views
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let mut m = build_update_messages(v).messages;
-            m.push(end_of_rib_ipv4());
-            m.extend(sentinel_update(i));
-            Arc::new(m)
-        })
-        .collect();
+    let (views, msgs) = load_workload(&args.mrt, max_peers)?;
 
     std::fs::create_dir_all(&args.work_dir).map_err(|e| e.to_string())?;
     let mut results = Vec::new();
+    let mut failures = Vec::new();
     for &peers in &args.peers {
         let peers = usize::from(peers);
         for &kind in &kinds {
             for r in 0..args.runs {
-                print!("▶ {kind:?} × {peers} peers, run {} … ", r + 1);
-                let o = one_run(&args, kind, peers, &msgs, &views).await;
+                let start_temp_c = cool_down(&args, idle_c).await;
+                print!(
+                    "▶ {kind:?} × {peers} peers, run {}{} … ",
+                    r + 1,
+                    start_temp_c
+                        .map(|t| format!(" (CPU {t:.0} °C)"))
+                        .unwrap_or_default()
+                );
+                let o = one_run(&args, kind, peers, r + 1, &msgs, &views)
+                    .await
+                    .map(|o| Outcome { start_temp_c, ..o });
                 stop(kind).await;
                 match o {
                     Ok(o) => {
@@ -239,33 +278,99 @@ async fn run(mut args: Args) -> Res<()> {
                         );
                         results.push(o);
                     }
-                    Err(e) => println!("FAILED: {e}"),
+                    Err(e) => {
+                        let e = e.trim().to_string();
+                        println!("FAILED: {e}");
+                        failures.push(Failure {
+                            daemon: label(&args, kind),
+                            peers,
+                            run: r + 1,
+                            error: e,
+                        });
+                    }
                 }
             }
         }
     }
 
-    let report = render(&results);
+    let cooling = Cooling {
+        min_secs: args.cooldown_secs,
+        max_secs: args.cooldown_max_secs,
+        idle_c,
+    };
+    let report = render(&results, &failures, args.runs, &cooling);
     println!("\n{report}");
     std::fs::write(args.work_dir.join("results.md"), report).map_err(|e| e.to_string())?;
-    Ok(())
+    if !failures.is_empty() {
+        eprintln!(
+            "error: {} of {} runs failed; see the report",
+            failures.len(),
+            failures.len() + results.len()
+        );
+    }
+    Ok(failures.is_empty())
+}
+
+/// The `max_peers` fullest collector peers' tables, and each one's UPDATEs
+/// (then End-of-RIB and its sentinel), built once so every daemon gets the
+/// same bytes.
+#[allow(clippy::type_complexity)]
+fn load_workload(
+    mrt: &Path,
+    max_peers: usize,
+) -> Res<(Vec<Vec<RibEntry>>, Vec<Arc<Vec<Vec<u8>>>>)> {
+    println!("Parsing {} …", mrt.display());
+    let table = read_mrt_peer_views(mrt, max_peers, Window::ALL).map_err(|e| e.to_string())?;
+    if table.len() < max_peers {
+        return Err(format!(
+            "the dump has {} collector peers with IPv4 routes; --peers asks for {max_peers}",
+            table.len()
+        ));
+    }
+    let mut views: Vec<Vec<RibEntry>> = Vec::with_capacity(max_peers);
+    for (i, (peer_index, v)) in table.into_iter().enumerate() {
+        println!(
+            "  view {i}: collector peer {peer_index}, {} prefixes",
+            v.len()
+        );
+        views.push(v);
+    }
+    // Built once: the same bytes for every daemon.
+    let msgs: Vec<Arc<Vec<Vec<u8>>>> = views
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let mut m = build_update_messages(v).messages;
+            m.push(end_of_rib_ipv4());
+            m.extend(sentinel_update(i));
+            Arc::new(m)
+        })
+        .collect();
+    Ok((views, msgs))
 }
 
 async fn one_run(
     args: &Args,
     kind: Kind,
     peers: usize,
+    run: u32,
     msgs: &[Arc<Vec<Vec<u8>>>],
     views: &[Vec<RibEntry>],
 ) -> Res<Outcome> {
     stop(kind).await;
-    let dir = args.work_dir.join(format!("{kind:?}").to_lowercase());
+    // One directory per run, so a failed run's configs and logs are kept.
+    let dir = args
+        .work_dir
+        .join(format!("{kind:?}-{peers}p-run{run}").to_lowercase());
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     ensure_port_free(args.daemon_addr.unwrap_or(Ipv4Addr::LOCALHOST)).await?;
-    let label = start(args, kind, peers, &dir).await?;
-    let pid = wait_pid(kind).await?;
+    start(args, kind, peers, &dir).await?;
     wait_ready(kind).await?;
+    // Only now: FRR's daemons start with `-d`, and until the control
+    // interface answers, the `bgpd` found may be the parent that forks the
+    // daemon and exits.
+    let pid = wait_pid(kind, kind.process()).await?;
 
     let addr = args.daemon_addr.unwrap_or(Ipv4Addr::LOCALHOST);
     let bgp = SocketAddr::from((addr, PORT));
@@ -277,32 +382,15 @@ async fn one_run(
     let timeout = Duration::from_secs(args.timeout_secs);
 
     let start = Instant::now();
-    let sends: Vec<_> = loaders
-        .iter()
-        .zip(msgs)
-        .map(|(l, m)| l.send_all(Arc::clone(m), timeout))
-        .collect();
-    let send_all = futures::future::join_all(sends);
-    tokio::pin!(send_all);
-    let mut sends_done = None;
-    let converge = loop {
-        tokio::select! {
-            r = &mut send_all, if sends_done.is_none() => {
-                for x in r {
-                    x.map_err(|e| format!("send: {e}"))?;
-                }
-                sends_done = Some(start.elapsed());
-            }
-            () = sleep(POLL) => {
-                if sentinels_present(kind, peers).await? == peers {
-                    break start.elapsed();
-                }
-                if start.elapsed() > timeout {
-                    return Err(format!("not converged after {timeout:?}"));
-                }
-            }
-        }
-    };
+    // One deadline for the whole convergence, sends and queries alike: a
+    // control query that stalls under load is abandoned at the deadline too
+    // (its `docker exec` killed; `stop` then removes the container).
+    let converge = timeout_at(
+        (start + timeout).into(),
+        converge(kind, peers, &loaders, msgs, timeout, start),
+    )
+    .await
+    .map_err(|_| format!("not converged after {timeout:?}"))??;
     if !is_alive(pid) {
         return Err(format!(
             "the {} process (pid {pid}) is gone",
@@ -316,7 +404,7 @@ async fn one_run(
     let best_later = best_routes(kind, peers).await?;
     let mut extra = String::new();
     if kind == Kind::Frr
-        && let Some(z) = pgrep("zebra").await
+        && let Ok(z) = wait_pid(kind, "zebra").await
     {
         let _ = write!(
             extra,
@@ -325,7 +413,7 @@ async fn one_run(
         );
     }
     Ok(Outcome {
-        daemon: label,
+        daemon: label(args, kind),
         peers,
         prefixes_sent: views[..peers].iter().map(|v| v.len() as u64).sum(),
         converge,
@@ -334,13 +422,111 @@ async fn one_run(
         peak_rss_kib: peak,
         cpu_secs: cpu,
         extra,
+        start_temp_c: None,
     })
+}
+
+/// Waits before a run: `--cooldown-secs`, then until the CPU package is within
+/// [`COOLDOWN_MARGIN_C`] of `idle_c`, up to `--cooldown-max-secs` in all.
+/// Returns the temperature the run starts at.
+async fn cool_down(args: &Args, idle_c: Option<f64>) -> Option<f64> {
+    let started = Instant::now();
+    sleep(Duration::from_secs(args.cooldown_secs)).await;
+    let limit = Duration::from_secs(args.cooldown_max_secs.max(args.cooldown_secs));
+    loop {
+        let now = package_temp_c();
+        let cool = match (now, idle_c) {
+            (Some(t), Some(idle)) => is_cool(t, idle),
+            _ => true,
+        };
+        if cool || started.elapsed() >= limit {
+            return now;
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
+fn is_cool(temp_c: f64, idle_c: f64) -> bool {
+    temp_c <= idle_c + COOLDOWN_MARGIN_C
+}
+
+/// The CPU package temperature, from the `x86_pkg_temp` thermal zone.
+#[allow(clippy::cast_precision_loss)]
+fn package_temp_c() -> Option<f64> {
+    std::fs::read_dir("/sys/class/thermal")
+        .ok()?
+        .flatten()
+        .find(|z| {
+            std::fs::read_to_string(z.path().join("type")).is_ok_and(|t| t.trim() == "x86_pkg_temp")
+        })
+        .and_then(|z| std::fs::read_to_string(z.path().join("temp")).ok())
+        .and_then(|t| t.trim().parse::<i64>().ok())
+        .map(|milli| milli as f64 / 1000.0)
+}
+
+/// How runs were cooled, for the report.
+struct Cooling {
+    min_secs: u64,
+    max_secs: u64,
+    idle_c: Option<f64>,
+}
+
+/// Sends every peer's UPDATEs and polls until the daemon's table holds every
+/// sentinel; the time from `start`. The caller bounds the whole of it.
+async fn converge(
+    kind: Kind,
+    peers: usize,
+    loaders: &[PeerHandle],
+    msgs: &[Arc<Vec<Vec<u8>>>],
+    timeout: Duration,
+    start: Instant,
+) -> Res<Duration> {
+    let sends: Vec<_> = loaders
+        .iter()
+        .zip(msgs)
+        .map(|(l, m)| l.send_all(Arc::clone(m), timeout))
+        .collect();
+    let send_all = futures::future::join_all(sends);
+    tokio::pin!(send_all);
+    let mut sends_done = false;
+    loop {
+        tokio::select! {
+            r = &mut send_all, if !sends_done => {
+                for x in r {
+                    x.map_err(|e| format!("send: {e}"))?;
+                }
+                sends_done = true;
+            }
+            () = sleep(POLL) => {
+                if sentinels_present(kind, peers).await? == peers {
+                    return Ok(start.elapsed());
+                }
+            }
+        }
+    }
+}
+
+/// The daemon and version, as the report names it.
+fn label(args: &Args, kind: Kind) -> String {
+    let tag = |image: &str| image.rsplit(':').next().unwrap_or("?").to_string();
+    match kind {
+        Kind::Pathvectord => format!("pathvectord ({})", short_git_rev()),
+        Kind::Bird => format!("BIRD {}", tag(&args.bird_image)),
+        Kind::Frr => format!(
+            "FRR {}{}",
+            tag(&args.frr_image),
+            args.frr_input_queue_limit
+                .map(|n| format!(", input-queue-limit {n}"))
+                .unwrap_or_default()
+        ),
+        Kind::Gobgp => format!("GoBGP {}", tag(&args.gobgp_image)),
+    }
 }
 
 // ── Daemon lifecycle ─────────────────────────────────────────────────────────
 
 #[allow(clippy::too_many_lines)] // one config template per daemon
-async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<String> {
+async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<()> {
     let addr = args.daemon_addr.unwrap_or(Ipv4Addr::LOCALHOST);
     let abs = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
     let docker = |image: &str, mounts: &[(&str, &str)], cmd: &[&str]| {
@@ -388,10 +574,10 @@ async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<String>
                 .stderr(Stdio::from(log))
                 .spawn()
                 .map_err(|e| format!("pathvectord: {e}"))?;
-            // Kept so `stop` can kill *and reap* it: a killed child that is
-            // never waited for stays a zombie that `pgrep` still finds.
+            // Kept so `wait_pid` measures this process and `stop` can kill
+            // *and reap* it.
             *PATHVECTORD.lock().expect("lock") = Some(child);
-            Ok(format!("pathvectord ({})", short_git_rev()))
+            Ok(())
         }
         Kind::Bird => {
             let mut s = String::from(
@@ -417,11 +603,7 @@ async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<String>
                 &[("bird.conf", "/etc/bird/bird.conf")],
                 &[],
             ))
-            .await?;
-            Ok(format!(
-                "BIRD {}",
-                args.bird_image.rsplit(':').next().unwrap_or("?")
-            ))
+            .await
         }
         Kind::Frr => {
             let daemons = "bgpd=yes\nvtysh_enable=yes\nzebra_options=\"  -A 127.0.0.1 -s 90000000\"\n\
@@ -458,14 +640,7 @@ async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<String>
                 ],
                 &[],
             ))
-            .await?;
-            Ok(format!(
-                "FRR {}{}",
-                args.frr_image.rsplit(':').next().unwrap_or("?"),
-                args.frr_input_queue_limit
-                    .map(|n| format!(", input-queue-limit {n}"))
-                    .unwrap_or_default()
-            ))
+            .await
         }
         Kind::Gobgp => {
             let mut s = format!(
@@ -491,11 +666,7 @@ async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<String>
                 &[("gobgpd.conf", "/etc/gobgp/gobgpd.conf")],
                 &[],
             ))
-            .await?;
-            Ok(format!(
-                "GoBGP {}",
-                args.gobgp_image.rsplit(':').next().unwrap_or("?")
-            ))
+            .await
         }
     }
 }
@@ -503,6 +674,8 @@ async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<String>
 /// The pathvectord this harness started, if it is running.
 static PATHVECTORD: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
 
+/// Kills what this run started: the pathvectord child (killed and reaped),
+/// or the container (`docker rm -f` returns once it is gone).
 async fn stop(kind: Kind) {
     if kind == Kind::Pathvectord {
         let child = PATHVECTORD.lock().expect("lock").take();
@@ -515,49 +688,142 @@ async fn stop(kind: Kind) {
             .args(["rm", "-f", kind.container()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .status()
             .await;
     }
-    for _ in 0..100 {
-        if pgrep(kind.process()).await.is_none() {
-            return;
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
 }
 
-async fn wait_pid(kind: Kind) -> Res<u32> {
+/// The PID of the process named `name` that this run started: the spawned
+/// pathvectord, or a live descendant of `kind`'s container's init process.
+/// Never a same-named process elsewhere on the host.
+async fn wait_pid(kind: Kind, name: &str) -> Res<u32> {
+    if kind == Kind::Pathvectord {
+        let pid = PATHVECTORD
+            .lock()
+            .expect("lock")
+            .as_ref()
+            .map(std::process::Child::id)
+            .ok_or("pathvectord was not started")?;
+        return if is_alive(pid) {
+            Ok(pid)
+        } else {
+            Err(format!("pathvectord (pid {pid}) exited at startup"))
+        };
+    }
     for _ in 0..300 {
-        if let Some(pid) = pgrep(kind.process()).await {
+        if let Some(init) = container_pid(kind).await
+            && let Some(pid) = descendant_named(init, name)
+        {
             return Ok(pid);
         }
         sleep(Duration::from_millis(100)).await;
     }
-    Err(format!("no {} process appeared", kind.process()))
+    Err(format!(
+        "no {name} process appeared in {}",
+        kind.container()
+    ))
+}
+
+/// The host PID of the container's init process, while it runs.
+async fn container_pid(kind: Kind) -> Option<u32> {
+    let out = bounded(
+        Command::new("docker")
+            .args(["inspect", "-f", "{{.State.Pid}}", kind.container()])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    (pid != 0).then_some(pid)
+}
+
+/// A live process named `name` among `root` and its descendants.
+fn descendant_named(root: u32, name: &str) -> Option<u32> {
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Some(ppid) = proc_ppid(pid) {
+            children.entry(ppid).or_default().push(pid);
+        }
+    }
+    let mut stack = vec![root];
+    while let Some(pid) = stack.pop() {
+        if is_alive(pid)
+            && std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .is_ok_and(|comm| comm.trim_end() == name)
+        {
+            return Some(pid);
+        }
+        stack.extend(children.get(&pid).into_iter().flatten());
+    }
+    None
+}
+
+fn proc_ppid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat[stat.rfind(')')? + 2..]
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 async fn wait_ready(kind: Kind) -> Res<()> {
-    for _ in 0..300 {
-        if best_routes(kind, 0).await.is_ok() {
-            return Ok(());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last = String::from("no attempt finished");
+    while Instant::now() < deadline {
+        match timeout_at(deadline.into(), best_routes(kind, 0)).await {
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(e)) => last = e,
+            Err(_) => last = "the last attempt was still waiting".into(),
         }
         sleep(Duration::from_millis(100)).await;
     }
-    Err(format!("{kind:?} control interface never answered"))
+    let exited = kind == Kind::Pathvectord
+        && PATHVECTORD
+            .lock()
+            .expect("lock")
+            .as_mut()
+            .is_some_and(|c| !matches!(c.try_wait(), Ok(None)));
+    Err(format!(
+        "{kind:?} control interface never answered within 30 s{}: {}",
+        if exited { " (the process exited)" } else { "" },
+        last.trim()
+    ))
+}
+
+/// `fut`, abandoned after [`QUERY_TIMEOUT`].
+async fn bounded<T>(fut: impl std::future::Future<Output = T>) -> Res<T> {
+    tokio::time::timeout(QUERY_TIMEOUT, fut)
+        .await
+        .map_err(|_| format!("no answer within {QUERY_TIMEOUT:?}"))
 }
 
 async fn connect_retry(i: usize, bgp: SocketAddr) -> Res<PeerHandle> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        match PeerHandle::connect(
-            &format!("loader{i}"),
-            loader_addr(i),
-            bgp,
-            loader_as(i),
-            90,
-            false,
+        match timeout_at(
+            deadline.into(),
+            PeerHandle::connect(
+                &format!("loader{i}"),
+                loader_addr(i),
+                bgp,
+                loader_as(i),
+                90,
+                false,
+            ),
         )
         .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("timed out")))
         {
             Ok(p) => return Ok(p),
             Err(e) if Instant::now() > deadline => return Err(format!("loader{i}: {e}")),
@@ -575,8 +841,8 @@ async fn sentinels_present(kind: Kind, peers: usize) -> Res<usize> {
             PathvectorClient::connect("http://127.0.0.1:51200").map_err(|e| e.to_string())?;
         let mut n = 0;
         for i in 0..peers {
-            if c.get_best_route(&format!("{}/32", sentinel(i)))
-                .await
+            if bounded(c.get_best_route(&format!("{}/32", sentinel(i))))
+                .await?
                 .map_err(|e| e.to_string())?
                 .is_some()
             {
@@ -621,7 +887,7 @@ async fn best_routes(kind: Kind, peers: usize) -> Res<u64> {
         Kind::Pathvectord => {
             let mut c =
                 PathvectorClient::connect("http://127.0.0.1:51200").map_err(|e| e.to_string())?;
-            let ps = c.list_peers().await.map_err(|e| e.to_string())?;
+            let ps = bounded(c.list_peers()).await?.map_err(|e| e.to_string())?;
             let _ = peers;
             Ok(ps.iter().map(|p| u64::from(p.prefixes_accepted)).sum())
         }
@@ -645,14 +911,19 @@ async fn best_routes(kind: Kind, peers: usize) -> Res<u64> {
     }
 }
 
+/// Runs `cmd` in the container, killing the `docker exec` if it does not
+/// finish within [`QUERY_TIMEOUT`] or the caller gives up on it.
 async fn exec(kind: Kind, cmd: &[&str]) -> Res<String> {
-    let out = Command::new("docker")
-        .arg("exec")
-        .arg(kind.container())
-        .args(cmd)
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
+    let out = bounded(
+        Command::new("docker")
+            .arg("exec")
+            .arg(kind.container())
+            .args(cmd)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await?
+    .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned());
     }
@@ -660,26 +931,14 @@ async fn exec(kind: Kind, cmd: &[&str]) -> Res<String> {
 }
 
 async fn run_ok(mut c: Command) -> Res<()> {
-    let out = c.output().await.map_err(|e| e.to_string())?;
+    let out = bounded(c.kill_on_drop(true).output())
+        .await?
+        .map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())
     } else {
         Err(String::from_utf8_lossy(&out.stderr).into_owned())
     }
-}
-
-/// A live (not zombie) process named exactly `name`.
-async fn pgrep(name: &str) -> Option<u32> {
-    let out = Command::new("pgrep")
-        .arg("-x")
-        .arg(name)
-        .output()
-        .await
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .find(|pid| is_alive(*pid))
 }
 
 /// Whether `pid` exists and is not a zombie.
@@ -764,18 +1023,16 @@ fn sentinel_update(i: usize) -> Vec<Vec<u8>> {
 
 // ── Report ───────────────────────────────────────────────────────────────────
 
-fn render(results: &[Outcome]) -> String {
+/// The results table, then every failed run. "Runs" is successful of
+/// requested: a median of fewer runs than asked for says so.
+fn render(results: &[Outcome], failures: &[Failure], runs: u32, cooling: &Cooling) -> String {
     let mut s = String::from(
         "| Daemon | Peers | Prefixes sent | Converge (median) | Runs | Best routes | Peak RSS (median) | CPU (median) |\n\
          |---|---|---|---|---|---|---|---|\n",
     );
-    let mut keys: Vec<(usize, String)> = results
-        .iter()
-        .map(|o| (o.peers, o.daemon.clone()))
-        .collect();
-    keys.dedup();
     let mut seen = BTreeSet::new();
-    for (peers, daemon) in keys {
+    for o in results {
+        let (peers, daemon) = (o.peers, o.daemon.clone());
         if !seen.insert((peers, daemon.clone())) {
             continue;
         }
@@ -790,7 +1047,7 @@ fn render(results: &[Outcome]) -> String {
         #[allow(clippy::cast_precision_loss)]
         let _ = writeln!(
             s,
-            "| {daemon} | {peers} | {} | {:.2} s ({:.2}–{:.2}) | {} | {}{} | {:.0} MiB | {:.1} s |",
+            "| {daemon} | {peers} | {} | {:.2} s ({:.2}–{:.2}) | {} of {runs} | {}{} | {:.0} MiB | {:.1} s |",
             rs[0].prefixes_sent,
             med(rs.iter().map(|o| o.converge.as_secs_f64()).collect()),
             rs.iter()
@@ -810,5 +1067,202 @@ fn render(results: &[Outcome]) -> String {
             med(rs.iter().map(|o| o.cpu_secs).collect()),
         );
     }
+    match cooling.idle_c {
+        Some(idle) => {
+            let warm: Vec<String> = results
+                .iter()
+                .filter(|o| o.start_temp_c.is_some_and(|t| !is_cool(t, idle)))
+                .map(|o| {
+                    format!(
+                        "{} × {} peers ({:.0} °C)",
+                        o.daemon,
+                        o.peers,
+                        o.start_temp_c.unwrap_or_default()
+                    )
+                })
+                .collect();
+            let _ = writeln!(
+                s,
+                "\nCool-down: at least {} s before each run, then until the CPU package was \
+                 within {COOLDOWN_MARGIN_C:.0} °C of its idle {idle:.0} °C (at most {} s). {}",
+                cooling.min_secs,
+                cooling.max_secs,
+                if warm.is_empty() {
+                    "Every run started cool.".to_string()
+                } else {
+                    format!("Started warmer: {}.", warm.join(", "))
+                }
+            );
+        }
+        None => {
+            let _ = writeln!(
+                s,
+                "\nCool-down: {} s before each run (CPU temperature unreadable).",
+                cooling.min_secs
+            );
+        }
+    }
+    if !failures.is_empty() {
+        let _ = writeln!(
+            s,
+            "\n**{} failed run(s)**, not in the table above:\n",
+            failures.len()
+        );
+        for f in failures {
+            let error = f.error.split_whitespace().collect::<Vec<_>>().join(" ");
+            let _ = writeln!(
+                s,
+                "- {} × {} peers, run {}: {error}",
+                f.daemon, f.peers, f.run
+            );
+        }
+    }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome(daemon: &str, peers: usize, secs: u64) -> Outcome {
+        Outcome {
+            daemon: daemon.into(),
+            peers,
+            prefixes_sent: 10,
+            converge: Duration::from_secs(secs),
+            best_routes: 9,
+            stable: true,
+            peak_rss_kib: 2048,
+            cpu_secs: 1.0,
+            extra: String::new(),
+            start_temp_c: Some(31.0),
+        }
+    }
+
+    const COOLED: Cooling = Cooling {
+        min_secs: 30,
+        max_secs: 300,
+        idle_c: Some(30.0),
+    };
+
+    fn failure(daemon: &str, run: u32, error: &str) -> Failure {
+        Failure {
+            daemon: daemon.into(),
+            peers: 1,
+            run,
+            error: error.into(),
+        }
+    }
+
+    /// A run that fails is reported, and the row it belongs to says how
+    /// many of the requested runs its median covers.
+    #[test]
+    fn a_failed_run_is_listed_and_the_row_counts_only_successes() {
+        let results = [outcome("BIRD 3.4.1", 1, 3), outcome("BIRD 3.4.1", 1, 1)];
+        let failures = [failure("BIRD 3.4.1", 2, "not converged after 900s")];
+        let report = render(&results, &failures, 3, &COOLED);
+        let row = report.lines().find(|l| l.starts_with("| BIRD")).unwrap();
+        assert!(row.contains("| 2 of 3 |"), "{row}");
+        assert!(report.contains("**1 failed run(s)**"), "{report}");
+        assert!(
+            report.contains("- BIRD 3.4.1 × 1 peers, run 2: not converged after 900s"),
+            "{report}"
+        );
+    }
+
+    /// Codex's reproduction: every run fails to start. The report must not
+    /// be a bare table header.
+    #[test]
+    fn a_report_with_no_successful_run_still_lists_the_failures() {
+        let failures = [
+            failure("GoBGP 4.12.0", 1, "docker: Error response\nfrom daemon"),
+            failure("GoBGP 4.12.0", 2, "docker: Error response\nfrom daemon"),
+        ];
+        let report = render(&[], &failures, 2, &COOLED);
+        assert!(!report.lines().any(|l| l.starts_with("| GoBGP")));
+        assert!(report.contains("**2 failed run(s)**"), "{report}");
+        assert!(
+            report.contains("- GoBGP 4.12.0 × 1 peers, run 1: docker: Error response from daemon"),
+            "multi-line errors stay on one line: {report}"
+        );
+    }
+
+    #[test]
+    fn a_report_without_failures_has_no_failure_section() {
+        let report = render(&[outcome("pathvectord (x)", 4, 2)], &[], 1, &COOLED);
+        assert!(report.contains("| 1 of 1 |"), "{report}");
+        assert!(!report.contains("failed"), "{report}");
+    }
+
+    /// The report says how runs were cooled and names any run that started
+    /// above the margin (the cool-down gave up at its maximum).
+    #[test]
+    fn the_report_names_runs_that_started_warm() {
+        let mut hot = outcome("GoBGP 4.12.0", 8, 30);
+        hot.start_temp_c = Some(41.0);
+        let report = render(&[outcome("BIRD 3.4.1", 8, 30), hot], &[], 1, &COOLED);
+        assert!(
+            report.contains("within 5 °C of its idle 30 °C (at most 300 s)"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Started warmer: GoBGP 4.12.0 × 8 peers (41 °C)."),
+            "{report}"
+        );
+
+        let cool = render(&[outcome("BIRD 3.4.1", 8, 30)], &[], 1, &COOLED);
+        assert!(cool.contains("Every run started cool."), "{cool}");
+
+        let unread = Cooling {
+            idle_c: None,
+            ..COOLED
+        };
+        let report = render(&[outcome("BIRD 3.4.1", 8, 30)], &[], 1, &unread);
+        assert!(
+            report.contains("30 s before each run (CPU temperature unreadable)"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn is_cool_allows_the_margin_and_no_more() {
+        assert!(is_cool(35.0, 30.0));
+        assert!(!is_cool(35.5, 30.0));
+    }
+
+    /// Two processes with the same name: only the one descended from the
+    /// given root is found, as `wait_pid` relies on to measure the daemon
+    /// this run started rather than another one already on the host.
+    #[test]
+    fn descendant_named_ignores_a_same_named_process_outside_the_tree() {
+        // An unrelated `sleep`: a child of this test process, not of `tree`.
+        let mut outside = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        // A shell whose child is another `sleep`.
+        let mut tree = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & wait"])
+            .spawn()
+            .unwrap();
+        let mut found = None;
+        for _ in 0..50 {
+            found = descendant_named(tree.id(), "sleep");
+            if found.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let found = found.expect("the shell's sleep");
+        assert_ne!(found, outside.id());
+        assert_eq!(proc_ppid(found), Some(tree.id()));
+        assert_eq!(descendant_named(tree.id(), "no-such-process"), None);
+        let _ = std::process::Command::new("kill")
+            .arg(found.to_string())
+            .status();
+        for c in [&mut outside, &mut tree] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
 }

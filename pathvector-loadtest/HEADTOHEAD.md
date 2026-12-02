@@ -1,29 +1,29 @@
 # Head-to-head: pathvectord, BIRD, FRR and GoBGP on a real table
 
-Measured 2026-12-01 with `just headtohead` (`src/bin/headtohead.rs`). One
+Measured 2026-12-02 with `just headtohead` (`src/bin/headtohead.rs`). One
 machine, inbound only: how fast each daemon takes in full tables from 1, 4 and
 8 eBGP peers, and what that costs in memory and CPU.
 
 ## Findings
 
-- **One to four peers: pathvectord converges fastest.** 1.10 s for one full
-  table against BIRD's 1.41 s, GoBGP's 2.93 s and FRR's 6.3 s (35 s at FRR's
-  defaults, see below); 8.2 s for four, just ahead of GoBGP (8.4 s) and BIRD
-  (9.9 s).
-- **Eight peers: GoBGP converges fastest, by using many cores.** 17.0 s against
-  pathvectord's 22.7 s and BIRD's 30.1 s, but with 273 s of CPU (about 16
-  cores' worth) and 6.5 GB of memory.
-- **pathvectord uses the least CPU at every size** — 1.2 s, 12.2 s and 30.8 s
-  for 1, 4 and 8 peers, against BIRD's 1.6 / 13.1 / 39.5 s — on a single
-  event-loop thread.
-- **BIRD 3 uses the least memory at every size**: 374 MiB, 843 MiB and 1.49 GB,
-  about 20–35 % less than pathvectord (474 MiB, 1.23 GB, 2.30 GB). FRR and GoBGP
-  use two to three times pathvectord's.
-- **FRR's default input-queue flow control dominates its time.** FRR reads a
-  full table in about 6 s, but with the default `bgp input-queue-limit` of
-  10,000 messages it stops reading a peer while the queue is full and, in every
-  run here, resumed only about 28 s after the queue had drained. With the limit
-  raised, the same build converges in 6.3 s. Both are reported.
+- **One peer: BIRD converges fastest.** 1.41 s for one collector peer's full
+  table against pathvectord's 2.81 s, GoBGP's 4.05 s and FRR's 6.59 s (34.8 s
+  at FRR's defaults, see below), and with the least CPU (1.7 s against
+  pathvectord's 3.2 s).
+- **Four peers: pathvectord converges fastest.** 8.75 s against GoBGP's 10.0 s
+  and BIRD's 11.0 s, with the least CPU (12.6 s against BIRD's 14.8 s).
+- **Eight peers: GoBGP, pathvectord and BIRD are close.** GoBGP 29.2 s,
+  pathvectord 30.0 s, BIRD 32.5 s (its runs ranged 27.6–40.2 s), FRR 35.1 s.
+  GoBGP spends 354 s of CPU (about 12 cores' worth) and 6.4 GB to get there.
+  FRR uses the least CPU (35.2 s), then pathvectord (40.5 s) and BIRD (43.7 s).
+- **BIRD 3 uses the least memory at every size**: 401 MiB, 844 MiB and 1.45 GB,
+  15–36 % less than pathvectord (474 MiB, 1.22 GB, 2.26 GB). FRR and GoBGP use
+  1.8 to 2.8 times pathvectord's.
+- **FRR's default input-queue flow control dominates its time.** With the
+  default `bgp input-queue-limit` of 10,000 messages, FRR stops reading a peer
+  while the queue is full and, in every run here, resumed only about 28 s after
+  the queue had drained. With the limit raised, the same build converges in
+  6.6 / 17.8 / 35.1 s instead of 34.8 / 45.5 / 62.9 s. Both are reported.
 
 The comparison covers taking routes in. It does not measure advertising them:
 pathvectord cannot yet send a full table to a peer (issue #281), so outbound is
@@ -31,62 +31,74 @@ not compared.
 
 ## Results
 
-Medians of 3 runs (range in brackets). "Converge" is from the first UPDATE
-written until a poll of the daemon's own table shows every peer's sentinel
-route. Memory is the BGP process's peak resident set (`VmHWM`); CPU is its user
-plus system time during the run.
+Medians of 3 runs (range in brackets); every requested run completed, and
+every run started with the CPU cooled (see Method). "Converge" is from the
+first UPDATE written until a poll of the daemon's own table shows every peer's
+sentinel route. Memory is the BGP process's peak resident set (`VmHWM`); CPU is
+its user plus system time during the run.
 
 | Peers | Daemon | Converge | Peak RSS | CPU |
 |---|---|---|---|---|
-| 1 | **pathvectord** | **1.10 s** (1.09–1.12) | 474 MiB | **1.2 s** |
-| 1 | BIRD 3.4.1 | 1.41 s (1.39–1.48) | **374 MiB** | 1.6 s |
-| 1 | FRR 10.7.1, input-queue-limit 1000000 | 6.29 s (6.25–6.34) | 1,039 MiB | 6.5 s |
-| 1 | FRR 10.7.1, defaults | 35.0 s (34.9–35.1) | 1,036 MiB | 7.1 s |
-| 1 | GoBGP 4.12.0 | 2.93 s (2.81–3.00) | 978 MiB | 20.1 s |
-| 4 | **pathvectord** | **8.22 s** (8.06–8.51) | 1,231 MiB | **12.2 s** |
-| 4 | BIRD 3.4.1 | 9.90 s (9.73–10.24) | **843 MiB** | 13.1 s |
-| 4 | FRR 10.7.1, input-queue-limit 1000000 | 18.5 s (18.4–18.7) | 2,336 MiB | 18.6 s |
-| 4 | FRR 10.7.1, defaults | 45.7 s (44.1–45.7) | 2,331 MiB | 21.6 s |
-| 4 | GoBGP 4.12.0 | 8.37 s (8.37–8.37) | 3,304 MiB | 124.7 s |
-| 8 | pathvectord | 22.7 s (22.4–23.8) | 2,295 MiB | **30.8 s** |
-| 8 | BIRD 3.4.1 | 30.1 s (29.4–31.1) | **1,494 MiB** | 39.5 s |
-| 8 | FRR 10.7.1, input-queue-limit 1000000 | 36.1 s (35.9–36.3) | 4,025 MiB | 36.2 s |
-| 8 | FRR 10.7.1, defaults | 60.6 s (60.3–60.7) | 4,021 MiB | 42.9 s |
-| 8 | **GoBGP 4.12.0** | **17.0 s** (16.0–17.5) | 6,547 MiB | 273.0 s |
+| 1 | pathvectord | 2.81 s (2.71–2.83) | 474 MiB | 3.2 s |
+| 1 | **BIRD 3.4.1** | **1.41 s** (1.38–1.53) | **401 MiB** | **1.7 s** |
+| 1 | FRR 10.7.1, input-queue-limit 1000000 | 6.59 s (6.51–6.65) | 1,033 MiB | 6.8 s |
+| 1 | FRR 10.7.1, defaults | 34.8 s (34.2–35.5) | 1,031 MiB | 7.6 s |
+| 1 | GoBGP 4.12.0 | 4.05 s (3.80–4.05) | 958 MiB | 23.4 s |
+| 4 | **pathvectord** | **8.75 s** (8.21–9.81) | 1,221 MiB | **12.6 s** |
+| 4 | BIRD 3.4.1 | 10.98 s (10.89–14.33) | **844 MiB** | 14.8 s |
+| 4 | FRR 10.7.1, input-queue-limit 1000000 | 17.8 s (17.6–17.8) | 2,307 MiB | 17.7 s |
+| 4 | FRR 10.7.1, defaults | 45.5 s (44.1–45.9) | 2,302 MiB | 21.2 s |
+| 4 | GoBGP 4.12.0 | 10.01 s (9.99–10.17) | 3,233 MiB | 127.4 s |
+| 8 | pathvectord | 30.0 s (29.5–30.6) | 2,256 MiB | 40.5 s |
+| 8 | BIRD 3.4.1 | 32.5 s (27.6–40.2) | **1,445 MiB** | 43.7 s |
+| 8 | FRR 10.7.1, input-queue-limit 1000000 | 35.1 s (35.1–35.6) | 3,988 MiB | **35.2 s** |
+| 8 | FRR 10.7.1, defaults | 62.9 s (62.2–63.5) | 3,982 MiB | 42.7 s |
+| 8 | **GoBGP 4.12.0** | **29.2 s** (29.2–30.2) | 6,386 MiB | 354.3 s |
 
-FRR's zebra peaked at 8 MiB in every run (BGP routes are not passed to it,
+FRR's zebra peaked at 7–8 MiB in every run (BGP routes are not passed to it,
 see below) and is not included.
 
 ### Prefixes and best routes
 
-Peers send 1,131,289, 4,398,810 and 8,699,623 prefixes in total for 1, 4 and 8
+Peers send 1,097,777, 4,337,441 and 8,632,596 prefixes in total for 1, 4 and 8
 peers. The daemons do not keep identical tables, because they apply different
-RFC rules to the same input:
+RFC rules to the same input. With one peer:
 
-| | Best routes, 1 peer | AS_SET routes (208) | BLACKHOLE without agreement (88) |
-|---|---|---|---|
-| pathvectord | 1,130,994 | withdrawn (RFC 9774 §3) | not accepted (RFC 7999 §3.3) |
-| BIRD 3.4.1 | 1,131,082 | withdrawn | accepted |
-| FRR 10.7.1 | 1,131,082 | withdrawn | accepted |
-| GoBGP 4.12.0 | 1,131,290 | accepted | accepted |
+| | Best routes, 1 peer | BLACKHOLE without agreement (4 routes) |
+|---|---|---|
+| pathvectord | 1,097,774 | not accepted (RFC 7999 §3.3) |
+| BIRD 3.4.1 | 1,097,779 | accepted |
+| FRR 10.7.1 | 1,097,778 | accepted |
+| GoBGP 4.12.0 | 1,097,778 | accepted |
 
-Each count includes one sentinel per peer. The differences are under 0.03 % of
-the table and do not affect the timings materially.
+Each count includes one sentinel per peer; BIRD's also includes the host's
+default route, which it learns from the kernel to resolve next hops. This
+peer's table has no `AS_SET` routes (which pathvectord, BIRD and FRR withdraw,
+RFC 9774 §3); other peers' tables have a few. The differences are under
+0.01 % of the table and do not affect the timings materially.
 
 ## Method
 
 **Input.** RIPE RIS rrc00 `latest-bview.gz` of 2026-07-12 16:00 UTC (SHA-256
 prefix `fccd1adb0aeff2a0`), 1,131,289 IPv4 prefixes. Peer `i` replays the
-`i`-th RIB entry of every prefix that has one — a different collector peer's
-view each, so best-path selection sees real differences in AS path, ORIGIN,
-MED and next hop. The UPDATEs are built once, before any daemon starts, and the
-same bytes go to every daemon.
+table of the collector peer with the `i`-th most IPv4 routes in the dump: every
+RIB entry carrying that peer's Peer Index (RFC 6396 §4.3.4), and nothing for
+the prefixes that peer has no route for. Each simulated peer is thus one real
+collector peer, and best-path selection sees real differences in AS path,
+ORIGIN, MED and next hop. The UPDATEs are built once, before any daemon
+starts, and the same bytes go to every daemon.
 
 **Peers.** The simulated peers of `pathvector-loadtest`, one TCP session each
 from 127.0.0.2, 127.0.0.3, … (AS 65101, 65102, …), all writing at once, each
 followed by End-of-RIB and a sentinel route `198.18.<i>.1/32` (RFC 2544
 benchmarking space, not in the table). Each daemon applies one peer's UPDATEs in
 order, so once every sentinel is in its table, it has taken in every route.
+
+**Cool-down.** Before every run the harness waits at least 30 s, then until
+the CPU package temperature (`x86_pkg_temp`) is within 5 °C of the idle
+temperature it read at startup (at most 300 s), so a daemon does not start on
+a CPU still hot from the multi-core run before it. Every run here started at
+26–31 °C, against an idle 29 °C.
 
 **Completion.** Polled every 100 ms with one exact lookup per sentinel —
 `birdc show route <p>`, `vtysh -c 'show bgp ipv4 unicast <p>'`,
@@ -98,7 +110,8 @@ were discarded. Resolution is the poll interval plus a `docker exec`, roughly
 0.1–0.2 s.
 
 **Configuration**, matched as far as each daemon allows (the generated configs
-are in `target/headtohead/<daemon>/` after a run):
+are in `target/headtohead/<daemon>-<peers>p-run<n>/` after a run, with each
+daemon's log):
 
 - Listen on the host's primary address, port 1179; peers connect to it from
   their loopback addresses, so traffic stays on the host. Not 127.0.0.1: FRR's
@@ -126,8 +139,10 @@ are in `target/headtohead/<daemon>/` after a run):
 Linux 7.2.15, Docker 29.10.1. BIRD, FRR and GoBGP run in Docker with host
 networking; pathvectord runs natively. Memory and CPU are read from
 `/proc/<pid>` of the BGP process in each case (`bird`, `bgpd`, `gobgpd`,
-`pathvectord`), so the container adds nothing to them. pathvectord is this
-repository at `c32b23f` (release build, jemalloc).
+`pathvectord`), so the container adds nothing to them. The process is the one
+the run started — the spawned pathvectord, or the named process descended from
+the run's container — never a same-named process elsewhere on the host. pathvectord is this
+repository at `a866c25` (release build, jemalloc).
 
 **Versions.** The current releases on 2026-12-01: BIRD 3.4.1 built from the
 release tarball (`headtohead/Dockerfile.bird`, default options), FRR 10.7.1
@@ -143,8 +158,13 @@ suite's images are older Debian packages and were not used.
   that are slower to take routes in may be faster at other work (outbound
   dumps, FIB programming, policy).
 - pathvectord's event loop runs on one core; BIRD 3 and GoBGP spread work
-  across threads (GoBGP used up to ~16 cores here). On a machine with fewer
-  cores, GoBGP's lead at eight peers would shrink.
+  across threads (GoBGP averaged about 12 cores at eight peers). On a machine
+  with fewer cores, GoBGP's eight-peer time would grow.
+- Each peer replays one real collector peer, so the input is what a router
+  with that many full-table transit sessions would receive. Results depend on
+  it: a mixed sample (each prefix from whichever collector peer the dump lists
+  first) took pathvectord 1.1 s at one peer, against 2.8 s for a single real
+  peer's table, while BIRD's time barely changed.
 - FRR's default result is real out-of-the-box behaviour, but the stall is in
   its read flow control, not its route processing; the tuned rows show the
   latter. Other FRR settings were not explored.
@@ -158,4 +178,7 @@ just headtohead ./latest-bview.gz --peers 1,4,8 --runs 3
 just headtohead ./latest-bview.gz --daemons frr --frr-input-queue-limit 1000000
 ```
 
-Results are printed and written to `target/headtohead/results.md`.
+Results are printed and written to `target/headtohead/results.md`. A run that
+fails (a daemon that does not start, a send error, no convergence within
+`--timeout-secs`) is listed there with its error, the "Runs" column counts
+only the successful runs a median covers, and the command exits 1.
