@@ -183,6 +183,9 @@ mod gr_forwarding_state_tests;
 // RFC 4724 §4.1: the Forwarding State bit pathvectord sends.
 #[cfg(test)]
 mod gr_f_bit_tests;
+// Issue #218: a handshake that fails during the restart window.
+#[cfg(test)]
+mod gr_handshake_failure_tests;
 // Sessions the daemon resets on its own authority must reconnect.
 #[cfg(test)]
 mod session_restart_tests;
