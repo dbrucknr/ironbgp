@@ -71,7 +71,7 @@ mod closing;
 mod command;
 mod connection_routes;
 mod deferral;
-mod event_loop;
+pub(in crate::daemon) mod event_loop;
 mod fib;
 mod gr;
 mod gr_local;

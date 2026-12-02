@@ -51,7 +51,10 @@ use crate::blackhole::ScopeFamily;
 pub(crate) enum ImportDecision<A: IpAddress> {
     /// Import policy accepted the route; this is the post-policy form that
     /// becomes the peer's Phase 2 candidate.
-    Accepted(Route<A>),
+    ///
+    /// An `Arc` so that, when policy changed nothing, the Loc-RIB can hold the
+    /// very route the Adj-RIB-In does (see [`import_announcement`]).
+    Accepted(Arc<Route<A>>),
     /// An authorized RFC 7999 blackhole request: program a null route, never
     /// a Loc-RIB candidate, never exported.
     Blackhole(AuthorizedBlackhole<A>),
@@ -130,8 +133,21 @@ impl<A: IpAddress> ImportDecision<A> {
     pub(crate) fn evaluate_policy(policy: &Policy<Route<A>>, raw: &Route<A>) -> Self {
         let mut route = raw.clone();
         match policy.evaluate(&mut route) {
-            Decision::Accept => Self::Accepted(route),
+            Decision::Accept => Self::Accepted(Arc::new(route)),
             Decision::Reject | Decision::Next => Self::Rejected,
+        }
+    }
+
+    /// Policy runs on a copy of `raw`. When it changed nothing (the common
+    /// case), this makes the accepted route `raw` itself, so the Loc-RIB and
+    /// the Adj-RIB-In hold one route instead of two equal ones. Equal means
+    /// equal in every field, so the candidate is exactly what it would have
+    /// been either way.
+    pub(crate) fn share_if_unchanged(&mut self, raw: &Arc<Route<A>>) {
+        if let Self::Accepted(route) = self
+            && **route == **raw
+        {
+            *route = Arc::clone(raw);
         }
     }
 
@@ -271,9 +287,10 @@ impl ImportTally {
 ///    replacement withdraws the peer's older candidate and releases its older
 ///    blackhole claim.
 ///
-/// Costs one clone of `raw` (the Adj-RIB-In keeps the pre-policy route and the
-/// Loc-RIB the post-policy one) and one Loc-RIB update, the same as before for
-/// accepted routes; a blackhole request costs no clone at all.
+/// Policy runs on one clone of `raw`. If it changes nothing, the clone is
+/// dropped and the Adj-RIB-In and the Loc-RIB share `raw`; if it changes
+/// something, the Loc-RIB keeps the post-policy route and the Adj-RIB-In the
+/// pre-policy one. A blackhole request costs no clone at all.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn import_announcement<A: ScopeFamily>(
     peer: PeerId,
@@ -286,7 +303,9 @@ pub(super) fn import_announcement<A: ScopeFamily>(
     tally: &mut ImportTally,
 ) -> ImportEffect<A> {
     let nlri = raw.nlri;
-    let decision = pipeline.classify(&raw);
+    let raw = Arc::new(raw);
+    let mut decision = pipeline.classify(&raw);
+    decision.share_if_unchanged(&raw);
     adj_rib_in.insert(raw);
     tally.record(&decision);
     decision.apply(peer, &nlri, loc_rib, book, oracle)
@@ -389,8 +408,9 @@ pub(crate) fn reapply_import_policy<A: ScopeFamily>(
     let mut tally = ImportTally::default();
     let mut effects = RibEffects::default();
     effects.best.reserve(adj_rib_in.len());
-    for (nlri, raw) in adj_rib_in.routes() {
-        let decision = pipeline.classify_gated(gate, raw);
+    for (nlri, raw) in adj_rib_in.shared_routes() {
+        let mut decision = pipeline.classify_gated(gate, raw);
+        decision.share_if_unchanged(raw);
         tally.record(&decision);
         effects.push(decision.apply(peer, nlri, loc_rib, book, oracle));
     }
@@ -503,7 +523,7 @@ mod tests {
         let p = reject_tagged();
         assert_eq!(
             ImportDecision::evaluate_policy(&p, &route(false)),
-            ImportDecision::Accepted(route(false))
+            ImportDecision::Accepted(Arc::new(route(false)))
         );
         assert_eq!(
             ImportDecision::evaluate_policy(&p, &route(true)),
@@ -528,7 +548,7 @@ mod tests {
     fn apply_rejected_withdraws_peers_selected_candidate() {
         let mut loc_rib = LocRib::new();
         let _ = apply_plain(
-            ImportDecision::Accepted(route(false)),
+            ImportDecision::Accepted(Arc::new(route(false))),
             peer(1),
             &mut loc_rib,
         );
@@ -543,7 +563,7 @@ mod tests {
     fn apply_rejected_without_candidate_is_unchanged() {
         let mut loc_rib = LocRib::new();
         let _ = apply_plain(
-            ImportDecision::Accepted(route(false)),
+            ImportDecision::Accepted(Arc::new(route(false))),
             peer(2),
             &mut loc_rib,
         );
@@ -693,7 +713,7 @@ mod tests {
         let b = agreement.authorize(&bh_route("203.0.113.0/24")).unwrap();
         let mut loc_rib = LocRib::new();
         let mut book = BlackholeBook::default();
-        let _ = ImportDecision::Accepted(route(false)).apply(
+        let _ = ImportDecision::Accepted(Arc::new(route(false))).apply(
             peer(1),
             &nlri(),
             &mut loc_rib,
@@ -730,7 +750,7 @@ mod tests {
             &mut book,
             &AlwaysReachable,
         );
-        let effect = ImportDecision::Accepted(route(false)).apply(
+        let effect = ImportDecision::Accepted(Arc::new(route(false))).apply(
             peer(1),
             &nlri(),
             &mut loc_rib,

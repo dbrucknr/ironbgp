@@ -525,3 +525,111 @@ fn test_reapply_v6_rejects_previously_accepted_route() {
         "route must be withdrawn after policy change"
     );
 }
+
+// ── Adj-RIB-In / Loc-RIB route sharing ────────────────────────────────────
+
+fn one_route_update() -> UpdateMessage {
+    UpdateMessage {
+        withdrawn: vec![],
+        attributes: vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath::new()),
+            PathAttribute::Communities(vec![Community::new(0xFDE9_0001)]),
+        ],
+        announced: vec![nlri("10.0.0.0/8")],
+    }
+}
+
+/// When import policy leaves a route as it was, the Loc-RIB candidate is the
+/// Adj-RIB-In's route itself, stored once — and still equal to what was
+/// received.
+#[test]
+fn unchanged_route_is_stored_once_for_both_tables() {
+    let mut rib = LocRib::new();
+    let mut ari = fresh_ari();
+    handle_update_v4(
+        peer(),
+        one_route_update(),
+        &mut ari,
+        &mut rib,
+        &accept_all(),
+        PeerType::External,
+    );
+
+    let n = nlri("10.0.0.0/8");
+    let in_adj = ari.get(&n).unwrap();
+    let in_loc = rib.best(&n).unwrap();
+    assert!(
+        std::ptr::eq(in_adj, in_loc),
+        "one allocation for both tables"
+    );
+    assert_eq!(
+        in_loc.rare_or_default().communities,
+        vec![Community::new(0xFDE9_0001)]
+    );
+}
+
+/// When import policy changes a route, the two tables hold different routes:
+/// the Adj-RIB-In keeps exactly what was received (RFC 4271 §3.2: the
+/// Adj-RIBs-In hold "unprocessed routing information"), which soft
+/// reconfiguration re-evaluates, and only the Loc-RIB has the change.
+#[test]
+fn policy_change_is_not_shared_with_the_adj_rib_in() {
+    let mut policy: Policy<Route<Ipv4Addr>> = Policy::new(DefaultAction::Reject);
+    policy.add_term(Term::new(
+        AnyCondition,
+        ActionSequence::new()
+            .then(SetLocalPref::new(LP::new(200)))
+            .then(Accept),
+    ));
+    let mut rib = LocRib::new();
+    let mut ari = fresh_ari();
+    handle_update_v4(
+        peer(),
+        one_route_update(),
+        &mut ari,
+        &mut rib,
+        &policy,
+        PeerType::External,
+    );
+
+    let n = nlri("10.0.0.0/8");
+    let in_adj = ari.get(&n).unwrap();
+    let in_loc = rib.best(&n).unwrap();
+    assert!(!std::ptr::eq(in_adj, in_loc));
+    assert_eq!(
+        in_loc.local_pref,
+        Some(LP::new(200)),
+        "post-policy in the Loc-RIB"
+    );
+    assert_eq!(in_adj.local_pref, None, "pre-policy in the Adj-RIB-In");
+}
+
+/// Soft reconfiguration shares too: a route accepted unchanged on
+/// re-evaluation is the Adj-RIB-In's own route, so a policy change does not
+/// double the memory the table takes.
+#[test]
+fn reapplied_unchanged_route_is_stored_once() {
+    let mut rib = LocRib::new();
+    let mut ari = fresh_ari();
+    handle_update_v4(
+        peer(),
+        one_route_update(),
+        &mut ari,
+        &mut rib,
+        &reject_all(),
+        PeerType::External,
+    );
+    assert!(rib.is_empty());
+
+    reapply_without_blackholes(
+        peer(),
+        &ari,
+        &mut rib,
+        &accept_all(),
+        &test_gate(),
+        &AlwaysReachable,
+    );
+    let n = nlri("10.0.0.0/8");
+    assert!(std::ptr::eq(ari.get(&n).unwrap(), rib.best(&n).unwrap()));
+}

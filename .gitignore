@@ -29,3 +29,8 @@ pathvector-fuzz/coverage/
 .cargo-linux-cache/
 book/
 .claude/
+
+# pathvectord's kernel-route journal, written beside its config file
+# (`<config>.fib-journal`) unless [daemon] fib_journal says otherwise — e.g.
+# by local runs against the fixtures in pathvector-e2e/fixtures/.
+*.fib-journal

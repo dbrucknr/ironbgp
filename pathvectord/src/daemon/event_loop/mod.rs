@@ -16,7 +16,7 @@ use tokio::sync::{RwLock, mpsc, watch};
 use super::{DaemonState, MRAI};
 use crate::supervision::health::{HEARTBEAT_INTERVAL, Heartbeat};
 
-mod batch;
+pub(in crate::daemon) mod batch;
 mod forward;
 mod session_control;
 mod timers;
@@ -84,7 +84,7 @@ pub(crate) async fn run_event_loop_with_heartbeat(
         tokio::select! {
             event = event_rx.recv() => {
                 let Some((peer_ip, event)) = event else { break; };
-                batch::on_session_events(peer_ip, event, &mut event_rx, &state, &stop_senders).await;
+                batch::on_session_events(peer_ip, event, &mut event_rx, &state, &stop_senders, batch::MAX_BATCH_HOLD).await;
             }
 
             Ok(()) = fib_changed => timers::on_fib_change(&state, &stop_senders).await,

@@ -3,7 +3,7 @@
 //! Functions for building path attributes, computing per-peer prefix decisions,
 //! and flushing batched UPDATE messages for both IPv4 and IPv6.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use pathvector_policy::{Decision, Policy};
@@ -499,6 +499,10 @@ pub(crate) fn flush_updates(
 ) -> Result<Withheld<Ipv4Addr>, PeerStalled> {
     let mut withdrawals: Vec<Nlri<Ipv4Addr>> = Vec::new();
     let mut announce_groups: Vec<AnnounceGroup> = Vec::new();
+    // Group lookup by encoded attributes. A batch is usually a few groups,
+    // but a full-table dump is one per distinct attribute set (~170k for an
+    // Internet table), where a linear search made the dump quadratic.
+    let mut group_of: HashMap<Vec<u8>, usize> = HashMap::new();
 
     retain_last_per_nlri(&mut decisions);
     for decision in decisions {
@@ -507,13 +511,10 @@ pub(crate) fn flush_updates(
             PrefixDecision::Announce(route) => {
                 let attrs = route_to_attributes(&route, peer_type, peer_four_byte);
                 let attr_bytes = encode_attributes(&attrs);
-                // Linear scan — typically 1-3 distinct attribute groups per batch.
-                if let Some((_, _, nlris)) = announce_groups
-                    .iter_mut()
-                    .find(|(key, _, _)| *key == attr_bytes)
-                {
-                    nlris.push(route.nlri);
+                if let Some(&i) = group_of.get(&attr_bytes) {
+                    announce_groups[i].2.push(route.nlri);
                 } else {
+                    group_of.insert(attr_bytes.clone(), announce_groups.len());
                     announce_groups.push((attr_bytes, attrs, vec![route.nlri]));
                 }
             }
@@ -854,6 +855,8 @@ pub(crate) fn flush_updates_v6(
 
     let mut withdrawals: Vec<Nlri<Ipv6Addr>> = Vec::new();
     let mut announce_groups: Vec<AnnounceGroupV6> = Vec::new();
+    // See `flush_updates`: indexed, not searched, so a full dump is linear.
+    let mut group_of: HashMap<(Vec<u8>, NextHop), usize> = HashMap::new();
 
     retain_last_per_nlri(&mut decisions);
     for decision in decisions {
@@ -864,10 +867,10 @@ pub(crate) fn flush_updates_v6(
                 // RFC 4760 §3: the next hop in MP_REACH_NLRI applies to every
                 // prefix listed in it, so it is part of what makes a group.
                 let key = (encode_attributes(&attrs), mp_reach.next_hop);
-                if let Some((_, _, nlris)) = announce_groups.iter_mut().find(|(k, _, _)| *k == key)
-                {
-                    nlris.push(route.nlri);
+                if let Some(&i) = group_of.get(&key) {
+                    announce_groups[i].2.push(route.nlri);
                 } else {
+                    group_of.insert(key.clone(), announce_groups.len());
                     announce_groups.push((key, attrs, vec![route.nlri]));
                 }
             }
@@ -1240,6 +1243,40 @@ mod flush_updates_tests {
         assert_eq!(first.announced.len(), 1);
         assert_eq!(second.announced.len(), 1);
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Routes are grouped by attribute set however they interleave: each
+    /// set's prefixes go in one UPDATE, sets in the order first seen.
+    #[test]
+    fn test_flush_interleaved_attrs_grouped_in_first_seen_order() {
+        use pathvector_types::NextHop;
+
+        let with_nh = |p: &str| {
+            RouteBuilder::new(nlri(p), Origin::Igp, AsPath::new())
+                .next_hop(NextHop::V4(Ipv4Addr::new(10, 0, 0, 1)))
+                .build()
+        };
+        let decisions = vec![
+            PrefixDecision::Announce(base_route("10.0.0.0/8")),
+            PrefixDecision::Announce(with_nh("192.168.0.0/16")),
+            PrefixDecision::Announce(base_route("172.16.0.0/12")),
+            PrefixDecision::Announce(with_nh("198.51.100.0/24")),
+        ];
+        let (tx, mut rx) = mpsc::channel(16);
+        assert!(
+            flush_updates(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_ok()
+        );
+        let first = rx.try_recv().expect("first UPDATE");
+        let second = rx.try_recv().expect("second UPDATE");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            first.announced,
+            vec![nlri("10.0.0.0/8"), nlri("172.16.0.0/12")]
+        );
+        assert_eq!(
+            second.announced,
+            vec![nlri("192.168.0.0/16"), nlri("198.51.100.0/24")]
+        );
     }
 
     /// A batch too large for MAX_LEN is split across multiple UPDATEs.

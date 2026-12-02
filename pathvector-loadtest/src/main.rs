@@ -87,6 +87,11 @@ struct Args {
     #[arg(long, default_value = "warn")]
     daemon_log: String,
 
+    /// Let the daemon install routes in the kernel (needs `CAP_NET_ADMIN`;
+    /// unprivileged, every install fails with EPERM)
+    #[arg(long)]
+    fib_install: bool,
+
     /// Directory for the generated config and daemon log
     #[arg(long, default_value = "target/loadtest")]
     work_dir: PathBuf,
@@ -117,7 +122,7 @@ async fn main() -> ExitCode {
 /// Returns `Ok(true)` if any window's verdict was a failure.
 #[allow(clippy::too_many_lines)]
 async fn run(args: Args) -> Result<bool, String> {
-    let topo = if args.source_addrs.is_empty() {
+    let mut topo = if args.source_addrs.is_empty() {
         Topology::new(
             parse_prefix(&args.source_prefix)?,
             args.loaders,
@@ -128,6 +133,7 @@ async fn run(args: Args) -> Result<bool, String> {
     } else {
         Topology::from_addrs(&args.source_addrs, args.control_hold)
     };
+    topo.fib_install = args.fib_install;
     preflight(&topo.all_addrs())?;
     if !args.daemon_bin.exists() {
         return Err(format!(
