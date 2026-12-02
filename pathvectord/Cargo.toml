@@ -44,6 +44,15 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 metrics                     = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 tikv-jemallocator  = { workspace = true }
+# Heap profiler, only with `--features dhat-heap` (see the feature below).
+dhat               = { version = "0.3", optional = true }
+
+[features]
+# Heap profiling: replaces jemalloc with dhat's tracking allocator and writes
+# dhat-heap.json in the working directory on SIGINT or SIGTERM. Much slower;
+# never for production. View the file with dh_view.html from valgrind's DHAT,
+# or https://nnethercote.github.io/dh_view/dh_view.html
+dhat-heap = ["dep:dhat"]
 
 [build-dependencies]
 tonic-prost-build = "0.14"

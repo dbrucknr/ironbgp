@@ -80,3 +80,9 @@ pedantic = { level = "warn", priority = -1 }
 #    `async fn` to match the trait signature.
 assert_is_empty          = "allow"
 unused_async_trait_impl  = "allow"
+
+# `cargo build --profile profiling`: release code with line tables, so a
+# sampling profiler (samply, perf) can name inlined functions and lines.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
