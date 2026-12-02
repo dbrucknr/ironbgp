@@ -702,7 +702,7 @@ impl<A: IpAddress> RouteBuilder<A> {
     /// route not at all ([`Route::next_hop_required`]).
     #[must_use]
     pub fn next_hop_required(mut self) -> Self {
-        self.rare.get_or_insert_with(Box::default).next_hop_required = true;
+        self.rare_mut().next_hop_required = true;
         self
     }
 

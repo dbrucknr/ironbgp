@@ -1581,6 +1581,8 @@ pub(super) fn process_update(
         originator_id,
         otc,
         unknown,
+        // Only a route this speaker originated can require its next hop.
+        next_hop_required: false,
     }
     .into_shared();
 
