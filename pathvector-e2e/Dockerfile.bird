@@ -1,21 +1,40 @@
-# BIRD 2 image for pathvector-e2e interoperability tests.
+# BIRD image for pathvector-e2e interoperability tests.
 #
-# BIRD 2 is stricter about RFC 4271 compliance than GoBGP — it validates
+# BIRD is stricter about RFC 4271 compliance than GoBGP — it validates
 # OPEN capabilities more carefully and rejects attribute errors that GoBGP
 # silently tolerates.  Running the same session and route tests against BIRD
 # catches bugs that GoBGP's more permissive parser would hide.
 #
+# Built from the official release tarball so the version is pinned to a
+# current release: Debian bookworm ships only BIRD 2.0.12, and BIRD 3 is the
+# current series. Override BIRD_VERSION to test another release.
+#
 # Config is mounted at /etc/bird/bird.conf by the test harness.
 # birdc connects to BIRD's Unix socket at /run/bird/bird.ctl.
-#
-# Uses Debian bookworm where bird2 is a stable apt package (Alpine 3.21's
-# bird2 package is absent on aarch64 in the stable repos).
+
+FROM debian:bookworm-slim AS build
+
+ARG BIRD_VERSION=3.4.1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       build-essential flex bison libncurses-dev libreadline-dev ca-certificates wget \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN wget -q "https://bird.nic.cz/download/bird-${BIRD_VERSION}.tar.gz" \
+    && tar xf "bird-${BIRD_VERSION}.tar.gz" \
+    && cd "bird-${BIRD_VERSION}" \
+    && ./configure --prefix=/usr --sysconfdir=/etc/bird --runstatedir=/run/bird --disable-libssh \
+    && make -j"$(nproc)" \
+    && make install
 
 FROM debian:bookworm-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends bird2 \
+    && apt-get install -y --no-install-recommends libreadline8 libncurses6 \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /usr/sbin/bird /usr/sbin/birdc /usr/sbin/
 
 # bird creates its control socket here at runtime; mkdir ensures the directory
 # exists before the daemon starts so birdc can connect immediately.

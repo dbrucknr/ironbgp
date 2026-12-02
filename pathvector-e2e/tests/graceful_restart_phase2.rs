@@ -187,7 +187,7 @@ async fn gr_phase2_clean_disconnect_flushes_routes_immediately() {
 /// RFC 8538 §5 — `CEASE/Hard Reset` bypasses the GR window even when both
 /// sides have negotiated the N-bit.
 ///
-/// GoBGP 4.6.0 correctly sends `CEASE/Hard Reset` (subcode 9) on any
+/// GoBGP correctly sends `CEASE/Hard Reset` (subcode 9) on any
 /// shutdown when `notification-enabled = true` is configured — this is the
 /// RFC 8538 §5 "permanent shutdown" signal meaning "do not enter GR for me."
 /// pathvectord must detect the Hard Reset subcode and flush routes immediately
@@ -205,8 +205,8 @@ async fn gr_phase2_clean_disconnect_flushes_routes_immediately() {
 ///    Hard Reset.
 ///
 /// The positive path (non-HardReset CEASE + N-bit → GR window opens) is
-/// verified end-to-end by `gr_phase2_rfc8538_frr_notification_opens_gr_window`
-/// (FRR sends non-HardReset CEASE on `docker stop`).
+/// covered only by the unit tests in `pathvectord`: no e2e peer sends such a
+/// NOTIFICATION on stop. See `gr_phase2_frr_stop_without_notification_opens_gr_window`.
 #[tokio::test]
 async fn gr_phase2_rfc8538_hard_reset_bypasses_gr_window() {
     let mut h = Harness::new_rfc8538_gr(10).await;
@@ -233,40 +233,36 @@ async fn gr_phase2_rfc8538_hard_reset_bypasses_gr_window() {
         );
 }
 
-/// RFC 8538 §4 — end-to-end validation that pathvectord opens a GR window
-/// and holds routes when FRR shuts down with N-bit negotiated on both sides.
+/// RFC 4724 §4.2 with the RFC 8538 "N" bit exchanged — end-to-end check that
+/// pathvectord opens a GR window and holds routes when FRR is stopped.
 ///
-/// FRR 8.x with `neighbor X graceful-restart-notification` configured sends a
-/// non-HardReset CEASE on `docker stop` (Hard Reset is an explicit operator
-/// action in FRR, not the default teardown).  This makes FRR the right peer
-/// for this test: pathvectord must open a GR window and retain routes until
-/// the restart timer expires.
-///
-/// **Coverage note:** this test verifies the observable end-to-end behavior
-/// (route held during the restart window, flushed on expiry) but does not
-/// confirm on the wire whether pathvectord received a `Notification` or an
-/// unclean TCP close — both open a GR window.  The distinction between the
-/// `notification_gr_eligible` and `Unclean` code paths is definitively covered
-/// by the `test_rfc8538` unit-test suite in `pathvectord/src/daemon/mod.rs`,
-/// which injects `NotificationMessage` values directly into `on_terminated`.
+/// FRR 10.7.1 sends **no NOTIFICATION** on `docker stop`: a capture of the
+/// session (2026-12-02) shows only a TCP FIN after the last KEEPALIVE, and
+/// pathvectord logs "session terminated uncleanly". So this test exercises
+/// the TCP-loss path, which retains routes under RFC 4724 alone, with the N
+/// bit negotiated on both sides. It does **not** exercise RFC 8538 §4's
+/// non-Hard-Reset NOTIFICATION path; that is covered by the `test_rfc8538`
+/// unit tests in `pathvectord`, which inject `NotificationMessage` values into
+/// `on_terminated`.
 ///
 /// Sequence:
 /// 1. FRR and pathvectord both have N-bit + restart_time=10 in their OPEN.
 /// 2. FRR announces 203.0.113.4/32.
-/// 3. `docker stop` → FRR tears down the session without Hard Reset.
+/// 3. `docker stop` → FRR closes the TCP connection without a NOTIFICATION.
 ///    pathvectord opens a 10 s GR window and retains the route.
 /// 4. Route must still be present immediately after the stop.
 /// 5. After the window expires the route must be flushed.
 #[tokio::test]
-async fn gr_phase2_rfc8538_frr_notification_opens_gr_window() {
+async fn gr_phase2_frr_stop_without_notification_opens_gr_window() {
     let mut h = FrrHarness::new_rfc8538_gr(&["203.0.113.4/32"], 10).await;
 
     wait_for_route(&mut h.client, "203.0.113.4/32", Duration::from_secs(10))
         .await
         .expect("203.0.113.4/32 did not appear in Loc-RIB within 10 s");
 
-    // docker stop → FRR sends CEASE/Administrative-Shutdown (non-HardReset).
-    // Both sides have N-bit; pathvectord MUST open a 10 s GR window.
+    // docker stop → FRR closes TCP without a NOTIFICATION (captured on
+    // 10.7.1). The session was GR-capable, so pathvectord MUST retain the
+    // route for the 10 s restart time (RFC 4724 §4.2).
     Command::new("docker")
         .args(["stop", &h.frr_id])
         .status()
@@ -276,8 +272,8 @@ async fn gr_phase2_rfc8538_frr_notification_opens_gr_window() {
     wait_for_route(&mut h.client, "203.0.113.4/32", Duration::from_secs(5))
         .await
         .expect(
-            "203.0.113.4/32 was flushed immediately after non-HardReset CEASE; \
-             RFC 8538 §4 requires GR window to open when both sides have N-bit",
+            "203.0.113.4/32 was flushed immediately after FRR stopped; \
+             RFC 4724 §4.2 requires the routes of a GR-capable peer to be retained",
         );
 
     // After the 10 s restart window expires the route must be gone.

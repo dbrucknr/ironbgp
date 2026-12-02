@@ -1054,8 +1054,8 @@ sudo ifconfig lo0 alias 127.0.0.2 up
 **Install GoBGP** (requires Go):
 
 ```bash
-go install github.com/osrg/gobgp/v4/cmd/gobgpd@v4.6.0
-go install github.com/osrg/gobgp/v4/cmd/gobgp@v4.6.0
+go install github.com/osrg/gobgp/v4/cmd/gobgpd@v4.12.0
+go install github.com/osrg/gobgp/v4/cmd/gobgp@v4.12.0
 ```
 
 **`gobgp.toml`** — GoBGP as AS 65001, dialling pathvectord:
