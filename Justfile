@@ -147,7 +147,7 @@ docs-serve:
 # ── End-to-end ────────────────────────────────────────────────────────────────
 
 # GoBGP version embedded in the gobgpd Docker image.
-gobgp-version := "4.6.0"
+gobgp-version := "4.12.0"
 
 # Build the gobgpd test image.
 # GoBGP only ships Linux binaries, so both images are always Linux containers.
@@ -178,7 +178,7 @@ _build-pathvectord-image:
         -t pathvector-e2e:latest \
         .
 
-# Build the BIRD 2 test image (Alpine + bird2 package).
+# Build the BIRD test image (BIRD 3, built from the release tarball).
 _build-bird-image:
     #!/usr/bin/env bash
     set -euo pipefail

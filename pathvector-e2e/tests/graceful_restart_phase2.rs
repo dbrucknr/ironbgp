@@ -187,7 +187,7 @@ async fn gr_phase2_clean_disconnect_flushes_routes_immediately() {
 /// RFC 8538 §5 — `CEASE/Hard Reset` bypasses the GR window even when both
 /// sides have negotiated the N-bit.
 ///
-/// GoBGP 4.6.0 correctly sends `CEASE/Hard Reset` (subcode 9) on any
+/// GoBGP correctly sends `CEASE/Hard Reset` (subcode 9) on any
 /// shutdown when `notification-enabled = true` is configured — this is the
 /// RFC 8538 §5 "permanent shutdown" signal meaning "do not enter GR for me."
 /// pathvectord must detect the Hard Reset subcode and flush routes immediately
@@ -236,7 +236,7 @@ async fn gr_phase2_rfc8538_hard_reset_bypasses_gr_window() {
 /// RFC 8538 §4 — end-to-end validation that pathvectord opens a GR window
 /// and holds routes when FRR shuts down with N-bit negotiated on both sides.
 ///
-/// FRR 8.x with `neighbor X graceful-restart-notification` configured sends a
+/// FRR with `neighbor X graceful-restart-notification` configured sends a
 /// non-HardReset CEASE on `docker stop` (Hard Reset is an explicit operator
 /// action in FRR, not the default teardown).  This makes FRR the right peer
 /// for this test: pathvectord must open a GR window and retain routes until

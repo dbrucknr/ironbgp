@@ -274,9 +274,9 @@ To peer pathvectord with GoBGP in Docker, save this as `Dockerfile.gobgp`:
 ```dockerfile
 FROM alpine
 
-RUN wget -q https://github.com/osrg/gobgp/releases/download/v4.6.0/gobgp_4.6.0_linux_amd64.tar.gz \
-    && tar xf gobgp_4.6.0_linux_amd64.tar.gz \
-    && rm gobgp_4.6.0_linux_amd64.tar.gz
+RUN wget -q https://github.com/osrg/gobgp/releases/download/v4.12.0/gobgp_4.12.0_linux_amd64.tar.gz \
+    && tar xf gobgp_4.12.0_linux_amd64.tar.gz \
+    && rm gobgp_4.12.0_linux_amd64.tar.gz
 
 EXPOSE 179 50051
 

@@ -5311,7 +5311,7 @@ impl RrHarness {
 
 // ── BirdHarness ──────────────────────────────────────────────────────────────
 
-/// BIRD 2 image built by `just e2e-images` from `e2e/Dockerfile.bird`.
+/// BIRD image built by `just e2e-images` from `e2e/Dockerfile.bird`.
 pub const BIRD_IMAGE: &str = "pathvector-bird-test";
 
 /// Derives the per-test BIRD subnet and fixed IPs from `test_id`.
@@ -5343,7 +5343,7 @@ pub fn bird_pathvectord_ip(test_id: u32) -> String {
 /// Uses the standard `bgp_id = "10.0.0.2"` (the router ID, not the interface
 /// address).  The eBGP NEXT_HOP is now set to the TCP session's local address
 /// (the container's 172.31.50.0/24 interface IP) by `prepare_outbound`, so
-/// BIRD 2's RFC 4271 §5.1.3 reachability check passes without conflating the
+/// BIRD's RFC 4271 §5.1.3 reachability check passes without conflating the
 /// router ID with the NEXT_HOP.
 fn write_daemon_config_bird(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
     let mut f = NamedTempFile::new().expect("create temp pathvectord bird config");
@@ -5377,7 +5377,7 @@ export_default = "accept"
     f
 }
 
-/// Writes a BIRD 2 config file.
+/// Writes a BIRD config file.
 ///
 /// - `routes`: prefixes BIRD announces to pathvectord via a `protocol static`
 ///   (blackhole, exported with `next hop self`).  Pass `&[]` for session-only
@@ -5474,8 +5474,10 @@ pub async fn wait_for_bird_rib_entry(
 /// Returns the NEXT_HOP (`via`) address for `prefix` in BIRD's RIB as seen by
 /// the `pathvectord` protocol, or `None` if the route is not present.
 ///
-/// Runs `birdc show route all protocol pathvectord` and parses the
-/// `BGP.next_hop: <IP>` line that BIRD 2 emits in the detailed attribute dump.
+/// Runs `birdc show route all protocol pathvectord` and parses the next-hop
+/// line of the detailed attribute dump: `bgp_next_hop: <IP>` in BIRD 3,
+/// `BGP.next_hop: <IP>` in BIRD 2 (both are accepted, so the image can be
+/// built with either `BIRD_VERSION`).
 /// This is the value BIRD stored from the UPDATE's NEXT_HOP attribute — exactly
 /// what RFC 4271 §5.1.3 requires to be the session's local interface address.
 #[must_use]
@@ -5496,23 +5498,25 @@ pub fn get_bird_next_hop(container_id: &str, prefix: &str) -> Option<std::net::I
 
     let text = String::from_utf8_lossy(&out.stdout);
 
-    // Only look at lines that belong to the target prefix block.
-    // BIRD output groups lines under the prefix header; we scan for
-    // `BGP.next_hop:` after we've seen the prefix header line.
+    // Only look at the lines of the target prefix's block. A block starts with
+    // a route line (`203.0.114.0/24  unicast [pathvectord ...]`) followed by
+    // its attribute lines. Don't rely on indentation to find the block's end:
+    // the attribute lines are not reliably indented across BIRD versions. A
+    // block ends at the next route line, which (for IPv4) starts with a digit;
+    // attribute lines start with a letter.
     let mut in_prefix = false;
     for line in text.lines() {
-        if line.contains(prefix) {
-            in_prefix = true;
-        }
-        // A new non-indented line that doesn't start with whitespace signals
-        // the start of a different prefix block.
-        if in_prefix && !line.starts_with('\t') && !line.starts_with(' ') && !line.contains(prefix)
-        {
-            in_prefix = false;
+        let line = line.trim();
+        if line.starts_with(|c: char| c.is_ascii_digit()) {
+            in_prefix = line.split_whitespace().next() == Some(prefix);
+            continue;
         }
         if in_prefix {
-            // `\tBGP.next_hop: 172.31.50.20`
-            if let Some(rest) = line.trim().strip_prefix("BGP.next_hop:") {
+            // `bgp_next_hop: 172.31.50.20` (BIRD 3) or `BGP.next_hop: ...` (BIRD 2)
+            if let Some(rest) = line
+                .strip_prefix("bgp_next_hop:")
+                .or_else(|| line.strip_prefix("BGP.next_hop:"))
+            {
                 return rest.trim().parse().ok();
             }
         }
@@ -5520,7 +5524,7 @@ pub fn get_bird_next_hop(container_id: &str, prefix: &str) -> Option<std::net::I
     None
 }
 
-/// A fully-wired test environment: isolated Docker network + BIRD 2 container +
+/// A fully-wired test environment: isolated Docker network + BIRD container +
 /// `pathvectord` container + connected [`PathvectorClient`], with the BGP
 /// session already `Established`.
 ///
@@ -5629,7 +5633,7 @@ impl BirdHarness {
         let bird_ip: Ipv4Addr = bird_ip_str.parse().unwrap();
         wait_for_established(&mut client, bird_ip, Duration::from_secs(30))
             .await
-            .expect("BGP session with BIRD 2 did not reach Established within 30 s");
+            .expect("BGP session with BIRD did not reach Established within 30 s");
 
         let container_id = bird.0.clone();
         BirdHarness {
