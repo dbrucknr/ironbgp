@@ -1346,6 +1346,44 @@ Administrative Reset setting, there being nothing that sends it.
 
 ---
 
+## A handshake that fails during the restart window (RFC 4724 §4.2, RFC 8538 §2) (2026-12-02, issue #218)
+
+**Method:** fetched RFC 4724 and RFC 8538 from rfc-editor.org and read RFC 4724
+§4, §4.2 and §5 and RFC 8538 §2–§4.1. The RFC index lists RFC 8538 as the only
+update to RFC 4724; RFC 8538 has none.
+
+* RFC 4724 §4.2: "When the Receiving Speaker detects termination of the TCP
+  session for a BGP session with a peer that has advertised the Graceful Restart
+  Capability, it MUST retain the routes [...]" and "If the session does not get
+  re-established within the "Restart Time" that the peer advertised previously,
+  the Receiving Speaker MUST delete all the stale routes from the peer that it is
+  retaining."
+* RFC 4724 §5, Idle state: "initializes all BGP resources for the peer
+  connection, other than those resources required in order to retain routes
+  according to section "Procedures for the Receiving Speaker"".
+* RFC 8538 §2: new Graceful Restart parameters "apply once the session has
+  transitioned into ESTABLISHED state". RFC 8538 §4.1 changes only the
+  consecutive-restart and stale-timer sentences of RFC 4724 §4.2, not the
+  Restart Time one.
+
+**Where the text is silent:** RFC 4724 §4 ("the normal BGP procedures MUST be
+followed when the TCP session terminates due to the sending or receiving of a
+BGP NOTIFICATION message") and RFC 8538 §3.2 (a Hard Reset terminates "the BGP
+session following the standard procedures in [RFC4271]") speak of a BGP session.
+Neither says what a NOTIFICATION on a connection that never reached Established
+does to routes retained from an earlier session. The RFC 4271 procedures release
+the connection's own resources, and this connection has none. **Interpretation:**
+every handshake failure, Hard Reset included, keeps the retained routes and the
+original deadline; the Restart Time and the stale timer still bound them.
+Recorded as ADR-016 in `DECISIONS.md`.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| A NOTIFICATION or TCP failure in OpenConfirm emitted `SessionTerminated` (with the previous session's reason, which the transport only updates in Established), and the daemon flushed the retained routes | Confirmed gap (reproduced: the three OpenConfirm cases of `daemon::gr_handshake_failure_tests` fail against `main`) | Fixed in the session (no event before Established) and in the daemon (a `Terminated` while a restart window is open and nothing is Established is ignored) |
+| Failures in Connect, Active and OpenSent, and Hold Timer expiry or an FSM Error in OpenConfirm | Confirmed correct (no event was emitted) | Pinned by `no_failure_before_established_reports_a_terminated_session` and the OpenSent real-session tests |
+
+---
+
 ## Restart after a protocol error (RFC 4271 §8.1.1/§8.2.2) (2026-11-30, issue #164)
 
 **Method:** fetched and read RFC 4271 §6, §8.1.1 and §8.2.2, RFC 6608 §3–§4,
