@@ -145,7 +145,7 @@ async fn the_default_never_sends_a_peer_its_own_address() {
 
 /// An exact next hop that an established peer would not be sent is refused,
 /// and nothing is originated: a successful call never means the peer was sent
-/// another next hop.
+/// this route with another next hop.
 #[tokio::test]
 async fn an_exact_next_hop_an_established_peer_would_not_get_is_refused() {
     let peer = FakePeer::bind().await;

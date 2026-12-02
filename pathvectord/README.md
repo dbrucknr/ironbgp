@@ -862,7 +862,10 @@ is originated.
 given to `OriginateRoute` is what this speaker holds the route with. What a peer
 receives depends on the peer and on one per-peer, per-family setting, so **a
 successful call does not by itself mean a peer was sent `next_hop`**
-([ADR-018](../DECISIONS.md), [#280](https://github.com/dbrucknr/pathvector/issues/280)):
+(ADR-018, on [PR #329](https://github.com/dbrucknr/pathvector/pull/329);
+[#280](https://github.com/dbrucknr/pathvector/issues/280)). ADR-018 is partially
+implemented: its item 6, per-peer readback, is not, and is tracked in
+[#359](https://github.com/dbrucknr/pathvector/issues/359).
 
 | Peer | `originated_next_hop_v4/_v6 = "rewrite"` (default) | `"preserve"` |
 |---|---|---|
@@ -892,8 +895,12 @@ successful call does not by itself mean a peer was sent `next_hop`**
   policy lets receive the route would not be sent exactly `next_hop` is refused
   with `FAILED_PRECONDITION` naming the peers, before anything is committed;
   `OriginateRoutes` refuses the whole batch. A peer whose session comes up later,
-  or whose export policy changes later, is never sent a different next hop for
-  an exact route: the route is withheld from it, with a warning in the log.
+  or whose export policy changes later, is never sent this originated route
+  with a different next hop: the route is withheld from it, with a warning in
+  the log. The requirement constrains exports of this locally originated route
+  only. It does not constrain a competing learned route for the same prefix, and
+  it does not require this route to win best-path selection: where a learned
+  route is selected, peers are sent that route, with its own next hop.
   A request that cannot be honoured under any setting (a peer's own address, an
   IPv6 `::` that is no address) is refused too.
 - **What success means.** A successful `OriginateRoute` or `OriginateRoutes`
@@ -902,7 +909,8 @@ successful call does not by itself mean a peer was sent `next_hop`**
   or installed it: a session that is down, export policy, an unresolved next
   hop, a better competing path or MRAI can each keep a peer from having it now.
   For an exact request it also means no established peer export policy admits
-  is, or later will be, sent another next hop. Whether a receiving router
+  is, or later will be, sent this originated route with another next hop (a
+  learned route selected instead is not constrained). Whether a receiving router
   accepts the route (or discards traffic for it) has to be checked there.
 - **What was advertised.** `OriginateRoute` returns `advertised_next_hops`: a
   per-prefix observation of the Adj-RIB-Out as the call returns, the next hop of
@@ -915,8 +923,9 @@ successful call does not by itself mean a peer was sent `next_hop`**
   still queued. A peer that is not listed has no entry: its session is not
   established, export policy rejects the route, the next hop does not resolve,
   an exact route is withheld from it, or nothing has been advertised to it yet.
-  These are not told apart, nor queued from sent (ADR-018 item 6 asks for that
-  per-peer status; not implemented).
+  These are not told apart, nor queued from sent: ADR-018 item 6 asks for that
+  per-peer status; it is not implemented, and is tracked in
+  [#359](https://github.com/dbrucknr/pathvector/issues/359).
 - **Black holes.** Prefer to signal them with the RFC 7999 BLACKHOLE community
   (`65535:666`; see [BLACKHOLE](#blackhole-routes-rfc-7999)) than with a next hop
   that is a discard route on the receiver. Signalling by next hop stays

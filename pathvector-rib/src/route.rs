@@ -246,7 +246,9 @@ pub struct RareAttrs {
     /// Local state, never sent: the caller that originated this route required
     /// its `NEXT_HOP` to be advertised exactly as given. Toward a peer where
     /// that cannot be done, the route is not advertised at all, so a peer is
-    /// never sent a next hop the caller did not ask for. See
+    /// never sent this route with a next hop the caller did not ask for. It
+    /// constrains only this route: a competing route for the same prefix that
+    /// is selected instead is exported as usual. See
     /// [`Route::next_hop_required`].
     pub next_hop_required: bool,
 }

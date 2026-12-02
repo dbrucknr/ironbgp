@@ -242,14 +242,17 @@ impl PathvectorClient {
     /// the next hop you gave, or set
     /// [`NextHopRequirement::Exact`] to have
     /// the call fail instead; with it, success also means no established peer
-    /// export policy admits is, or later will be, sent another next hop.
+    /// export policy admits is, or later will be, sent this originated route
+    /// with another next hop. That does not constrain a competing learned
+    /// route for the same prefix, nor require this route to win best-path
+    /// selection.
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::Rpc`] with `INVALID_ARGUMENT` if the prefix or
     /// next_hop in `params` is malformed, and with `FAILED_PRECONDITION` if
     /// the next hop is required exactly and an established peer would be sent
-    /// another (nothing is originated then). Returns
+    /// this route with another (nothing is originated then). Returns
     /// [`ClientError::Unsupported`], with nothing sent, if the next hop is
     /// required exactly and the daemon is too old to honour that.
     pub async fn originate_route(

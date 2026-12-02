@@ -98,11 +98,17 @@ pub enum NextHopRequirement {
     /// The call's result says which. The default.
     #[default]
     ExportPolicy,
-    /// Every peer that is sent the route must be sent exactly this next hop. A
-    /// request for which that cannot be done is rejected
-    /// (`FAILED_PRECONDITION`), with nothing originated, not weakened. Such a
-    /// route is also never sent later to a peer that would get another next
-    /// hop.
+    /// Every peer that is sent this originated route must be sent exactly
+    /// this next hop. A request for which that cannot be done is rejected
+    /// (`FAILED_PRECONDITION`), with nothing originated, not weakened. This
+    /// route is also never sent later to a peer that would get it with
+    /// another next hop.
+    ///
+    /// The requirement constrains exports of this locally originated route
+    /// only. It does not constrain a competing learned route for the same
+    /// prefix, and it does not require this route to win best-path
+    /// selection: where a learned route is selected instead, peers are sent
+    /// that route, with its own next hop.
     Exact,
 }
 

@@ -263,8 +263,10 @@ Originated with next hop 10.0.0.2.
   given. This goes beyond what RFC 4271 §5.1.3 allows by default toward an external peer, which
   needs the peer to share a subnet with the address; the daemon does not check that.
 - `--exact-next-hop` makes the command fail with `FAILED_PRECONDITION`, originating nothing, when
-  an established peer that export policy lets receive the route would be sent another next hop.
-  A peer that comes up later is never sent another next hop for such a route: it is withheld.
+  an established peer that export policy lets receive the route would be sent it with another
+  next hop. A peer that comes up later is never sent this route with another next hop: it is
+  withheld. This constrains only the originated route: a learned route for the same prefix that
+  wins best-path selection is sent as usual, with its own next hop.
 
 ---
 

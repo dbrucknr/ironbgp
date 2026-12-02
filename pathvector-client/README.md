@@ -176,7 +176,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         local_pref:           None,
         med:                  None,
         // The default. `Exact` fails the call, originating nothing, if an
-        // established peer would be sent another next hop.
+        // established peer would be sent this route with another next hop.
+        // It does not constrain a learned route for the same prefix that
+        // wins best-path selection instead.
         next_hop_requirement: NextHopRequirement::ExportPolicy,
     }).await?;
 

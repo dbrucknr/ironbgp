@@ -108,8 +108,9 @@ message Route {
   /// A peer that is not listed has no entry: its session is not established,
   /// export policy rejects the route, the next hop does not resolve, an EXACT
   /// route is withheld from it, or nothing has been advertised to it yet. The
-  /// list does not tell these apart, nor queued from sent (ADR-018 item 6
-  /// asks for that; not implemented). Compare it with `next_hop` to find a
+  /// list does not tell these apart, nor queued from sent. ADR-018 item 6
+  /// (PR #329) asks for that per-peer readback; it is not implemented, and is
+  /// tracked in issue #359. Compare it with `next_hop` to find a
   /// peer that has something else, which is the case under the default
   /// `rewrite` of an eBGP peer (see OriginateRouteRequest.next_hop).
   repeated AdvertisedNextHop advertised_next_hops = 14;
@@ -691,18 +692,26 @@ message OriginateRouteRequest {
   /// Whether `next_hop` must be what peers are sent. UNSPECIFIED is the
   /// normal export policy.
   ///
-  /// EXACT is checked before anything is committed, against every established
-  /// peer the route would be advertised to (after export policy): if one would
-  /// be sent another address, or nothing because the address is its own, the
-  /// call fails with FAILED_PRECONDITION naming the peers, and no route is
-  /// originated or changed. A successful EXACT call therefore never means
-  /// "advertised with a different next hop".
+  /// EXACT constrains exports of this locally originated route only. It does
+  /// not constrain a competing learned route for the same prefix, and it does
+  /// not require this route to win best-path selection: where a learned route
+  /// is selected instead, that route is exported as usual, with its own next
+  /// hop.
   ///
-  /// After success the route is still never sent with a different next hop: a
-  /// peer whose session comes up later, or whose export policy or settings
-  /// change, and that would be sent another address, is not sent the route at
-  /// all (a warning is logged). Use the response and ListOriginatedRoutes to
-  /// see which peers have it.
+  /// EXACT is checked before anything is committed, against every established
+  /// peer this route would be advertised to (after export policy): if one would
+  /// be sent this route with another address, or could not be sent it because
+  /// the address is its own, the call fails with FAILED_PRECONDITION naming the
+  /// peers, and no route is originated or changed. A successful EXACT call
+  /// therefore never means "this route was advertised with a different next
+  /// hop".
+  ///
+  /// After success this route is still never sent with a different next hop:
+  /// a peer whose session comes up later, or whose export policy or settings
+  /// change, and that would be sent this route with another address, is not
+  /// sent it at all (a warning is logged). Use the response and
+  /// ListOriginatedRoutes to see the next hop in each peer's Adj-RIB-Out for
+  /// the prefix, which may be a learned route's.
   NextHopRequirement next_hop_requirement = 9;
 }
 
@@ -803,10 +812,12 @@ service OriginationService {
   /// not mean any peer has received or installed it. A session that is down,
   /// export policy, an unresolved next hop, a better competing path or MRAI
   /// can each keep a peer from having it now. For EXACT, success also means
-  /// that no established peer export policy admits would be sent another next
-  /// hop as the call is made, and that none ever will be: such a peer is not
-  /// sent the route at all. Whether a receiving router accepts the route, or
-  /// discards traffic for it, has to be checked at that router.
+  /// that no established peer export policy admits would be sent this
+  /// originated route with another next hop as the call is made, and that none
+  /// ever will be: such a peer is not sent this route at all. EXACT does not
+  /// constrain a competing learned route for the same prefix, nor require this
+  /// route to win best-path selection. Whether a receiving router accepts the
+  /// route, or discards traffic for it, has to be checked at that router.
   ///
   /// Status codes:
   ///   INVALID_ARGUMENT — prefix or next_hop is malformed, next_hop cannot be a
@@ -814,8 +825,8 @@ service OriginationService {
   ///                      request names no address, or an extended_community
   ///                      entry is not exactly 8 bytes
   ///   FAILED_PRECONDITION — next_hop_requirement is EXACT and an established
-  ///                      peer would be sent a different next hop; nothing
-  ///                      was originated
+  ///                      peer would be sent this route with a different next
+  ///                      hop; nothing was originated
   rpc OriginateRoute(OriginateRouteRequest) returns (OriginateRouteResponse);
 
   /// Batch variant of OriginateRoute.  All routes are inserted before any

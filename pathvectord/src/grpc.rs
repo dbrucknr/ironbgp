@@ -1444,8 +1444,10 @@ fn refuse_conflicting_duplicates<A: pathvector_types::IpAddress>(
 /// another one toward an established peer.
 ///
 /// Called before anything is committed, so a refused request changes nothing
-/// (ADR-018): a successful call never means "advertised with a different next
-/// hop".
+/// (ADR-018): a successful call never means "this route was advertised with a
+/// different next hop". Each route is judged as if it were selected, so this
+/// does not depend on it winning best-path selection, and it says nothing of a
+/// competing learned route for the same prefix, which is exported as usual.
 fn refuse_unmet(
     state: &DaemonState,
     v4: &[pathvector_rib::Route<Ipv4Addr>],
