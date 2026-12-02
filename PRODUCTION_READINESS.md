@@ -20,8 +20,9 @@ peer.
 > routing. A non-loopback address needs mutual TLS, with writes limited to listed
 > client certificates, or an explicit `allow_insecure = true` that restores
 > unauthenticated remote access — do not use it on a reachable network. The
-> Prometheus `/metrics` endpoint, when enabled, still listens on `0.0.0.0`
-> without authentication. See
+> Prometheus `/metrics` endpoint, when enabled, listens on loopback by default
+> (`metrics_address`); it has no authentication, so restrict any wider address
+> with a firewall. See
 > [Securing the management API](pathvectord/README.md#securing-the-management-api)
 > and [PR-2](#pr-2-secure-the-management-plane) below.
 
