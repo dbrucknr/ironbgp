@@ -68,10 +68,10 @@ fn exact(prefix: &str) -> pathvector_client::types::OriginateRouteParams {
 }
 
 fn status_code(error: &ClientError) -> tonic::Code {
-    match error {
-        ClientError::Rpc(status) => status.code(),
-        other => panic!("expected an RPC status, got {other:?}"),
-    }
+    let ClientError::Rpc(status) = error else {
+        panic!("expected an RPC status, got {error:?}");
+    };
+    status.code()
 }
 
 /// A peer set to `preserve` is sent the next hop the route was originated
