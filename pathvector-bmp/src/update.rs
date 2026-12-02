@@ -6,7 +6,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use pathvector_rib::{AdjRibIn, Route, RouteBuilder};
 use pathvector_session::message::{BgpMessage, PathAttribute, Prefix, UpdateMessage};
 use pathvector_types::{
-    AfiSafi, AsPath, IpAddress, LocalPref, Med, NextHop, Nlri, Origin, PeerType, UnknownAttribute,
+    Afi, AfiSafi, AsPath, IpAddress, LocalPref, Med, NextHop, Nlri, Origin, PeerType, Safi,
+    UnknownAttribute,
 };
 
 use crate::message::PerPeerHeader;
@@ -59,18 +60,48 @@ pub(crate) struct UpdateResult {
     pub(crate) error: Option<UpdateError>,
 }
 
-/// The End-of-RIB marker `msg` is, if it is one (RFC 4724 §2): an UPDATE
-/// with nothing in it for IPv4 unicast, or one holding only an empty
-/// `MP_UNREACH_NLRI` for any other family.
-fn end_of_rib(msg: &UpdateMessage) -> Option<AfiSafi> {
-    if !msg.withdrawn.is_empty() || !msg.announced.is_empty() {
+/// The End-of-RIB marker the UPDATE PDU `pdu` is, if it is one (RFC 4724
+/// §2): "For the IPv4 unicast address family, the End-of-RIB marker is an
+/// UPDATE message with the minimum length", 23 bytes; "For any other address
+/// family, it is an UPDATE message that contains only the `MP_UNREACH_NLRI`
+/// attribute ... with no withdrawn routes for that <AFI, SAFI>".
+///
+/// Read from the bytes as sent, not from the decoded message: decoding
+/// discards and merges attributes (`AS4_PATH` from a four-octet speaker, an
+/// attribute RFC 7606 discards), which could otherwise make an UPDATE that
+/// carried something look empty.
+fn end_of_rib(pdu: &[u8]) -> Option<AfiSafi> {
+    const HEADER: usize = 19;
+    let body = pdu.get(HEADER..)?;
+    if body == [0, 0, 0, 0] {
+        return Some(AfiSafi::IPV4_UNICAST);
+    }
+    // Withdrawn Routes Length 0, then the attributes, then no NLRI.
+    let (&[0, 0, a0, a1], attrs) = body.split_first_chunk::<4>()? else {
+        return None;
+    };
+    if usize::from(u16::from_be_bytes([a0, a1])) != attrs.len() {
         return None;
     }
-    match msg.attributes.as_slice() {
-        [] => Some(AfiSafi::IPV4_UNICAST),
-        [PathAttribute::MpUnreachNlri(mp)] if mp.prefixes.is_empty() => Some(mp.afi_safi),
-        _ => None,
-    }
+    // Exactly one attribute: MP_UNREACH_NLRI (15) holding only AFI + SAFI.
+    let value = match attrs {
+        [flags, 15, len, value @ ..] if flags & 0x10 == 0 && usize::from(*len) == value.len() => {
+            value
+        }
+        [flags, 15, l0, l1, value @ ..]
+            if flags & 0x10 != 0 && usize::from(u16::from_be_bytes([*l0, *l1])) == value.len() =>
+        {
+            value
+        }
+        _ => return None,
+    };
+    let &[afi0, afi1, safi] = value else {
+        return None;
+    };
+    Some(AfiSafi::new(
+        Afi::new(u16::from_be_bytes([afi0, afi1])),
+        Safi::new(safi),
+    ))
 }
 
 /// The prefixes of one UPDATE, by family.
@@ -100,6 +131,7 @@ struct Nlris {
 /// reset cannot reset anything here, so it is treated as withdraw too: the
 /// view stops showing routes the station cannot vouch for.
 pub(crate) fn apply_update(
+    pdu: &[u8],
     msg: BgpMessage,
     header: &PerPeerHeader,
     peer_type: PeerType,
@@ -131,7 +163,7 @@ pub(crate) fn apply_update(
     };
 
     if treat_as_withdraw.is_none()
-        && let Some(afi_safi) = end_of_rib(&msg)
+        && let Some(afi_safi) = end_of_rib(pdu)
     {
         result.end_of_rib = Some(afi_safi);
         return result;

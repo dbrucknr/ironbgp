@@ -637,3 +637,57 @@ fn ipv6_peers_are_keyed_by_their_ipv6_address() {
     };
     assert_eq!(m.peer(&k).unwrap().adj_rib_in().unwrap().len(), 1);
 }
+
+#[test]
+fn an_update_left_empty_by_decoding_is_not_end_of_rib() {
+    // RFC 4724 §2: the IPv4 End-of-RIB is "an UPDATE message with the
+    // minimum length" (23 bytes). This one carries an AS4_PATH (A flag clear,
+    // so the decoder discards it, RFC 6793 §4.1) and is 32 bytes: decoded, it
+    // looks empty, but it is not the marker.
+    let a = Peer::v4([198, 51, 100, 1], 64501);
+    let mut m = up(&[a]);
+    let as4 = attr(0xC0, 17, &[2, 1, 0, 0, 0xFC, 0x01]);
+    let pdu = update(&[], &as4, &[]);
+    assert_eq!(pdu.len(), 32);
+    let (events, _) = feed(&mut m, &[route_monitoring(&a, &pdu)]);
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::EndOfRib { .. })),
+        "{events:?}"
+    );
+    let marked = view(&m, &a, RibKind::AdjRibInPre)
+        .is_some_and(|v| v.end_of_rib_received(AfiSafi::IPV4_UNICAST));
+    assert!(!marked);
+}
+
+#[test]
+fn an_mp_unreach_with_another_attribute_is_not_end_of_rib() {
+    // RFC 4724 §2: for other families the marker "contains only the
+    // MP_UNREACH_NLRI attribute". An attribute the decoder discards does not
+    // make it one.
+    let a = Peer::v4([198, 51, 100, 1], 64501);
+    let mut m = up(&[a]);
+    let attrs = [
+        mp_unreach(2, 1, &[]),
+        attr(0xC0, 17, &[2, 1, 0, 0, 0xFC, 0x01]),
+    ]
+    .concat();
+    let (events, _) = feed(&mut m, &[route_monitoring(&a, &update(&[], &attrs, &[]))]);
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::EndOfRib { .. })),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn an_extended_length_mp_unreach_end_of_rib_is_recognized() {
+    // RFC 4271 §4.3: the Extended Length bit (0x10) gives the attribute a
+    // two-octet length; the marker is the same attribute either way.
+    let a = Peer::v4([198, 51, 100, 1], 64501);
+    let mut m = up(&[a]);
+    let mp = [0x90, 15, 0, 3, 0, 2, 1];
+    let (events, _) = feed(&mut m, &[route_monitoring(&a, &update(&[], &mp, &[]))]);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::EndOfRib { afi_safi, .. } if *afi_safi == AfiSafi::IPV6_UNICAST
+    )));
+}

@@ -732,7 +732,14 @@ impl RouterMonitor {
             .views
             .entry(rib)
             .or_insert_with(|| RibView::new(peer_id));
-        let result = apply_update(msg, header, bgp_peer_type, &mut view.v4, &mut view.v6);
+        let result = apply_update(
+            update,
+            msg,
+            header,
+            bgp_peer_type,
+            &mut view.v4,
+            &mut view.v6,
+        );
         if let Some(afi_safi) = result.end_of_rib {
             view.end_of_rib.insert(afi_safi);
             events.push(Event::EndOfRib {

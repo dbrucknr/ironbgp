@@ -27,7 +27,7 @@ procedures and has no receiver requirement.
 |---|---|---|---|
 | §3.2 Station is passive: listens, never sends a BMP message to the router | `station.rs` | ✅ | `the_station_closes_the_connection_after_termination` (reads 0 bytes) |
 | §3.2 Station as the *active* party, with retry backoff (30 s initial, 720 s max suggested) | — | ❌ | — (passive only; see notes) |
-| §3.3 Session state lives exactly as long as the TCP session; a new session re-sends everything | `station.rs`, `monitor.rs` | ✅ | `a_router_session_builds_and_drops_its_adj_rib_in` |
+| §3.3 Session state lives exactly as long as the TCP session (also when the session task is cancelled); a new session re-sends everything | `station.rs`, `monitor.rs` | ✅ | `a_router_session_builds_and_drops_its_adj_rib_in`, `an_aborted_session_leaves_no_state` |
 | §4.1 Common header: version 3, length covering the whole message, type | `message.rs`, `codec.rs` | ✅ | `waits_for_the_whole_message_then_splits_exactly_one`, `a_length_that_disagrees_with_the_bytes_is_refused` |
 | §4.1 Version other than 3 (1, 2 were drafts with a different layout) ends the session | `codec.rs` | ✅ | `a_version_other_than_3_ends_the_stream`, `an_invalid_version_ends_the_session_with_an_error` |
 | §4.1 "MUST ignore unrecognized message types upon receipt" | `codec.rs`, `monitor.rs` | ✅ | `an_unknown_message_type_is_still_framed`, `unknown_message_and_peer_types_are_ignored` |
@@ -42,10 +42,10 @@ procedures and has no receiver requirement.
 | §4.3 A later Initiation replaces the earlier | `monitor.rs` | ✅ | `a_later_initiation_replaces_the_earlier` |
 | §4.4 Information TLVs: String (repeatable, order preserved), sysDescr, sysName | `message.rs` | ✅ | `initiation_keeps_sysdescr_sysname_and_string_order`, `interop:gobgp` |
 | §4.5 Termination TLVs: String, Reason (codes 0–4) | `message.rs` | ✅ | `termination_reason_and_strings` |
-| §4.5 Station "MUST close the TCP session after receiving a termination message" — even a malformed one | `monitor.rs`, `station.rs` | ✅ | `termination_closes_the_session_even_when_malformed`, `the_station_closes_the_connection_after_termination` |
+| §4.5 Station "MUST close the TCP session after receiving a termination message" — even a malformed one | `monitor.rs`, `station.rs` | ✅ | `termination_closes_the_session_even_when_malformed`, `the_station_closes_the_connection_after_termination`, `termination_closes_even_when_the_event_channel_is_full` |
 | §4.5 Session may end with no Termination; a partial trailing message is dropped | `codec.rs` | ✅ | `a_message_cut_off_by_the_close_is_dropped` |
 | §4.6 / §5 Route Monitoring: one BGP UPDATE PDU feeds the peer's view for its L/O flags | `monitor.rs`, `update.rs` | ✅ | `route_monitoring_builds_an_adj_rib_in_per_peer`, `ipv6_routes_and_their_end_of_rib`, `interop:gobgp` |
-| §5 End-of-RIB marks the end of a peer's initial dump (per family) | `update.rs` | ✅ | `route_monitoring_builds_an_adj_rib_in_per_peer`, `ipv6_routes_and_their_end_of_rib` |
+| §5 End-of-RIB marks the end of a peer's initial dump (per family), recognized from the UPDATE as sent (RFC 4724 §2: IPv4 is the minimum-length UPDATE; other families an UPDATE with only an empty `MP_UNREACH_NLRI`) | `update.rs` | ✅ | `route_monitoring_builds_an_adj_rib_in_per_peer`, `ipv6_routes_and_their_end_of_rib`, `an_update_left_empty_by_decoding_is_not_end_of_rib`, `an_mp_unreach_with_another_attribute_is_not_end_of_rib`, `an_extended_length_mp_unreach_end_of_rib_is_recognized` |
 | §5 Withdrawals remove routes; §9 "bogus withdraw it can safely ignore" | `update.rs` | ✅ | `withdrawals_remove_routes_and_bogus_withdrawals_are_ignored` |
 | §2 Pre-policy Adj-RIB-In is "unprocessed": attributes stored as received (no receive-side BGP rules) | `update.rs` | ✅ | `local_pref_from_an_ebgp_peer_is_recorded_as_received` |
 | §4.7 / §6 Route Mirroring TLVs (BGP Message, Errored PDU, Messages Lost); never applied to a view | `message.rs`, `monitor.rs` | ✅ | `route_mirroring_tlvs` |

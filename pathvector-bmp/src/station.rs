@@ -169,7 +169,10 @@ impl Station {
     /// through [`Self::with_router`] while the session runs and is
     /// discarded when it ends.
     pub async fn run_session<R: AsyncRead + Unpin>(&self, router: SocketAddr, io: R) {
-        self.lock().insert(router, RouterMonitor::new());
+        // Removes the router's state when dropped, so the state goes with the
+        // session however the session ends — including this future being
+        // cancelled or its task aborted.
+        let state = SessionState::open(&self.routers, router);
         self.emit(StationEvent::Connected { router }).await;
 
         let mut frames = FramedRead::new(io, BmpCodec::new(self.config.max_message_len));
@@ -184,20 +187,33 @@ impl Station {
                 Some(monitor) => monitor.handle_frame(&frame, &mut events),
                 None => break None,
             };
-            for event in events.drain(..) {
-                self.emit(StationEvent::Message { router, event }).await;
-            }
             if action == Action::Close {
                 // RFC 7854 §4.5: "the monitoring station MUST close the TCP
-                // session after receiving a termination message" — done by
-                // dropping `frames` below.
-                break None;
+                // session after receiving a termination message". Close it,
+                // and retire the state, before delivering events: a full
+                // event channel must not hold the connection open.
+                drop(frames);
+                drop(state);
+                self.emit_all(router, &mut events).await;
+                self.emit(StationEvent::Disconnected {
+                    router,
+                    error: None,
+                })
+                .await;
+                return;
             }
+            self.emit_all(router, &mut events).await;
         };
         drop(frames);
-        self.lock().remove(&router);
+        drop(state);
         self.emit(StationEvent::Disconnected { router, error })
             .await;
+    }
+
+    async fn emit_all(&self, router: SocketAddr, events: &mut Vec<Event>) {
+        for event in events.drain(..) {
+            self.emit(StationEvent::Message { router, event }).await;
+        }
     }
 
     fn lock(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<SocketAddr, RouterMonitor>> {
@@ -210,5 +226,33 @@ impl Station {
             // its state regardless.
             let _ = tx.send(event).await;
         }
+    }
+}
+
+/// A router's entry in the station, held by its session and removed on drop.
+struct SessionState {
+    routers: Routers,
+    router: SocketAddr,
+}
+
+impl SessionState {
+    fn open(routers: &Routers, router: SocketAddr) -> Self {
+        routers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(router, RouterMonitor::new());
+        Self {
+            routers: Arc::clone(routers),
+            router,
+        }
+    }
+}
+
+impl Drop for SessionState {
+    fn drop(&mut self) {
+        self.routers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.router);
     }
 }

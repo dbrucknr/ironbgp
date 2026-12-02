@@ -156,3 +156,69 @@ async fn an_invalid_version_ends_the_session_with_an_error() {
     };
     assert!(e.contains("version"), "{e}");
 }
+
+#[tokio::test]
+async fn an_aborted_session_leaves_no_state() {
+    // The state lasts exactly as long as the session (RFC 7854 §3.3), also
+    // when the task running it is aborted.
+    let (tx, mut rx) = mpsc::channel(64);
+    let station = Station::with_events(StationConfig::default(), tx);
+    let (mut router, server) = tokio::io::duplex(64 * 1024);
+    let addr: std::net::SocketAddr = "192.0.2.1:50000".parse().unwrap();
+    let running = station.clone();
+    let task = tokio::spawn(async move { running.run_session(addr, server).await });
+
+    let peer = Peer::v4([198, 51, 100, 1], 64501);
+    let mut stream = initiation("Example OS", "rtr1");
+    stream.extend(simple_peer_up(&peer));
+    stream.extend(route_monitoring(
+        &peer,
+        &announce_v4(64501, &[([203, 0, 113, 0], 24)]),
+    ));
+    router.write_all(&stream).await.unwrap();
+    next_matching(&mut rx, |e| {
+        matches!(
+            e,
+            StationEvent::Message {
+                event: Event::RoutesChanged { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    assert_eq!(station.routers(), [addr]);
+
+    task.abort();
+    let _ = task.await;
+    assert!(station.routers().is_empty());
+    assert!(station.with_router(addr, |_| ()).is_none());
+}
+
+#[tokio::test]
+async fn termination_closes_even_when_the_event_channel_is_full() {
+    // RFC 7854 §4.5: the station "MUST close the TCP session after receiving
+    // a termination message" — not once a slow consumer makes room.
+    let (tx, mut rx) = mpsc::channel(1);
+    let station = Station::with_events(StationConfig::default(), tx);
+    let (mut router, server) = tokio::io::duplex(64 * 1024);
+    let addr: std::net::SocketAddr = "192.0.2.1:50000".parse().unwrap();
+    let running = station.clone();
+    tokio::spawn(async move { running.run_session(addr, server).await });
+
+    assert!(matches!(
+        rx.recv().await,
+        Some(StationEvent::Connected { .. })
+    ));
+    // Initiated fills the one slot; nothing is drained after this.
+    let mut stream = initiation("Example OS", "rtr1");
+    stream.extend(termination(0));
+    router.write_all(&stream).await.unwrap();
+
+    let mut buf = [0u8; 1];
+    let n = timeout(WAIT, router.read(&mut buf))
+        .await
+        .expect("closed")
+        .unwrap();
+    assert_eq!(n, 0);
+    assert!(station.routers().is_empty());
+}
