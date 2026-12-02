@@ -201,9 +201,8 @@ Not operator inputs. They fix how a test measures, and are listed so that a dead
 ## Provisional deadlines in the workflow issues
 
 No operator value exists, so **none is confirmed**. Each maps to the parameter below and keeps
-a lab default as its starting point. The issues themselves do not cite these parameters yet
-(checked 2026-12-02: [#277] and [#283] still state bare numbers); editing them to do so is a
-follow-up, and until then this table is the only record of the mapping.
+a lab default as its starting point. The issues cite these parameters by name, with the
+provisional value alongside (edited 2026-12-02); when the two disagree, this table wins.
 
 | Issue | Provisional value | Now refers to | Status |
 |---|---|---|---|
