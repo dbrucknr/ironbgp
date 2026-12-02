@@ -157,22 +157,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```rust,no_run
 use std::net::Ipv4Addr;
-use pathvector_client::{DaemonClient, PathvectorClient, types::OriginateRouteParams};
+use pathvector_client::{
+    DaemonClient, PathvectorClient,
+    types::{NextHopRequirement, Origin, OriginateRouteParams},
+};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut client = PathvectorClient::connect("http://127.0.0.1:50051")?;
 
-    client.originate_route(OriginateRouteParams {
-        prefix:   "203.0.113.0/24".to_owned(),
-        next_hop: "10.0.0.2".to_owned(),
-        med:      None,
+    let advertised = client.originate_route(OriginateRouteParams {
+        prefix:               "203.0.113.0/24".to_owned(),
+        next_hop:             "10.0.0.2".to_owned(),
+        origin:               Origin::Igp,
+        communities:          vec![],
+        large_communities:    vec![],
+        extended_communities: vec![],
+        local_pref:           None,
+        med:                  None,
+        // The default. `Exact` fails the call, originating nothing, if an
+        // established peer would be sent another next hop.
+        next_hop_requirement: NextHopRequirement::ExportPolicy,
     }).await?;
 
-    println!("Route originated.");
+    // The next hop each established peer has for the route. Success does not
+    // mean a peer was sent `10.0.0.2`: an eBGP peer gets this daemon's own
+    // address unless it is set to `OriginatedNextHop::Preserve`.
+    for a in advertised {
+        println!("{} is sent next hop {}", a.peer_address, a.next_hop);
+    }
     Ok(())
 }
 ```
+
+`originate_routes` returns an `OriginateRoutesOutcome` (the count and, per prefix, the same
+list). With `NextHopRequirement::Exact` a refusal is an `FAILED_PRECONDITION` status naming the
+peers. `AddPeerParams::originated_next_hop_v4` / `_v6` (`OriginatedNextHop`) set what a peer is
+sent for an originated route; `PeerState` reports them, and `Route::advertised_next_hops` and
+`Route::next_hop_required` are filled by `originated_routes()`. See
+[the daemon README](../pathvectord/README.md#services).
 
 **Originated routes do not survive a daemon restart**, and a call that times out may or may not
 have taken effect. Keep them right with a loop that compares `originated_routes()` with what you
@@ -192,7 +215,10 @@ remain unaffected.
 
 ```rust,no_run
 use std::net::{IpAddr, Ipv4Addr};
-use pathvector_client::{DaemonClient, PathvectorClient, types::AddPeerParams};
+use pathvector_client::{
+    DaemonClient, PathvectorClient,
+    types::{AddPeerParams, OriginatedNextHop},
+};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -206,6 +232,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         import_default: Some(true),     // accept all routes from this peer
         export_default: Some(true),     // advertise all best routes to this peer
         md5_password:   None,           // no TCP MD5 (see below)
+        // Send this peer originated routes with the next hop they were given.
+        originated_next_hop_v4: OriginatedNextHop::Preserve,
+        originated_next_hop_v6: OriginatedNextHop::Rewrite,
     }).await?;
 
     println!("Peer added.");

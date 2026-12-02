@@ -130,6 +130,8 @@ remote_as = 65001
 | `import_default` | `"accept"` \| `"reject"` | eBGP: `"reject"`, iBGP: `"accept"` | What to do with routes that don't match any import policy term. eBGP defaults to reject per RFC 8212 |
 | `export_default` | `"accept"` \| `"reject"` | eBGP: `"reject"`, iBGP: `"accept"` | What to do with routes that don't match any export policy term |
 | `stale_route_time` | `u16` | `180` | RFC 8538 stale timer: the longest, in seconds, that a route kept by Graceful Restart may stay stale. `0` disables it. Dynamic peers use the default. See [The stale timer](#the-stale-timer-rfc-8538-41) |
+| `originated_next_hop_v4` | `"rewrite"` \| `"preserve"` | `"rewrite"` | The NEXT_HOP of an IPv4 route this daemon originates (`OriginateRoute`) toward this peer. `rewrite`: an eBGP peer is sent the session's local address (RFC 4271 §5.1.3), an iBGP peer the next hop given. `preserve`: the next hop given, to this peer whatever its type. See [What a peer is sent](#services) |
+| `originated_next_hop_v6` | `"rewrite"` \| `"preserve"` | `"rewrite"` | The same for an IPv6 route; `rewrite` toward an eBGP peer sends `[daemon] local_ipv6` |
 | `md5_password` | `string` | — | TCP MD5SIG authentication password (RFC 2385), 1–80 bytes; an empty or longer value is a config error. Both sides must use the same password. Linux only; see note below |
 | `blackhole_authorized_prefixes` | list of IPv4/IPv6 prefixes | — (**denied**) | RFC 7999 BLACKHOLE: setting this **is** the agreement to honor the BLACKHOLE community (65535:666) on this session, and the list is the scope the peer may blackhole (a `/32` or `/128` inside an authorized `/24` or `/48` is covered). Omitted: BLACKHOLE-tagged announcements are ignored — no null route, no Loc-RIB entry, nothing exported. See [BLACKHOLE](#blackhole-routes-rfc-7999) |
 
@@ -852,16 +854,65 @@ Address bits beyond the prefix length are ignored in every request (RFC 4271
 §4.3): originating `10.1.2.3/8` originates `10.0.0.0/8`, any spelling withdraws
 or looks it up, and responses always name the canonical prefix.
 
+**What a peer is sent as the next hop of an originated route.** The `next_hop`
+given to `OriginateRoute` is what this speaker holds the route with. What a peer
+receives depends on the peer and on one per-peer, per-family setting, so **a
+successful call does not by itself mean a peer was sent `next_hop`**
+([ADR-010](../DECISIONS.md), [#280](https://github.com/dbrucknr/pathvector/issues/280)):
+
+| Peer | `originated_next_hop_v4/_v6 = "rewrite"` (default) | `"preserve"` |
+|---|---|---|
+| eBGP | The session's local address (IPv4) or `[daemon] local_ipv6` (IPv6), whatever was asked for. RFC 4271 §5.1.3's conventional behaviour. | The `next_hop` it was given |
+| iBGP, confederation | The `next_hop` it was given, unless `next_hop_self` applies | The same, and `next_hop_self` does not apply to an originated route |
+
+- The rewrite is the default and is not changed by anything else. `preserve` is
+  the setting for an external peer that should be sent a third-party address
+  (a next-hop-only black hole, an anycast service address). It is a configured
+  deviation, **not something RFC 4271 authorises on its own**: §5.1.3 allows a
+  third-party next hop toward an eBGP peer only if that peer "shares a common
+  subnet with this address", and pathvectord does not know the peers' subnets, so
+  it does not check. Setting it is the operator saying so. Preserving the next
+  hop of a route *learned* from an eBGP peer is separate and not covered by this
+  setting.
+- Set it in the config file (below), with `AddPeer`
+  (`originated_next_hop_v4` / `_v6`) or `pathvector peer add
+  --originated-next-hop-v4 preserve`. `GetPeer` and `peer show` report it. A
+  dynamic peer's setting is saved with it. There is no runtime change: edit the
+  config and restart, or remove the dynamic peer and add it again.
+- **Asking for exactly this next hop.** `OriginateRoute` takes a
+  `next_hop_requirement`: `NEXT_HOP_REQUIREMENT_EXPORT_POLICY` (default; the
+  route goes where export policy sends it, with whatever next hop that peer
+  gets) or `NEXT_HOP_REQUIREMENT_EXACT` (`pathvector route originate
+  --exact-next-hop`). An exact request that any **established** peer export
+  policy lets receive the route would not be sent exactly `next_hop` is refused
+  with `FAILED_PRECONDITION` naming the peers, before anything is committed;
+  `OriginateRoutes` refuses the whole batch. A peer whose session comes up later,
+  or whose export policy changes later, is never sent a different next hop for
+  an exact route: the route is withheld from it, with a warning in the log.
+  A request that cannot be honoured under any setting (a peer's own address, an
+  IPv6 `::` that is no address) is refused too.
+- **What was advertised.** `OriginateRoute` returns, for each established peer
+  that has the route, the next hop it was sent (`advertised_next_hops`).
+  `OriginateRoutes` returns them per prefix. `ListOriginatedRoutes` and
+  `pathvector route list-originated` show the next hop each peer has now, and
+  whether the route is exact. A peer that is not listed has no such entry: its
+  session is not established, export policy rejects the route, it does not
+  resolve, or it is held back.
+- **Black holes.** Prefer to signal them with the RFC 7999 BLACKHOLE community
+  (`65535:666`; see [BLACKHOLE](#blackhole-routes-rfc-7999)) than with a next hop
+  that is a discard route on the receiver. Signalling by next hop stays
+  supported, which is what `preserve` and an exact request are for.
+
 **Next hop of an originated IPv6 route.** `""` or `::` means this speaker: every
-peer is sent `[daemon] local_ipv6` (RFC 4271 §5.1.3), and while that is unset the
-route is sent to no peer, because `::` is not a valid next hop. Any other value
-must be an IPv6 address that is not link-local on its own (RFC 2545 §3),
-loopback, multicast or IPv4-mapped, and must resolve for the route to be
+peer is sent `[daemon] local_ipv6` (RFC 4271 §5.1.3, RFC 2545 §3), and while that
+is unset the route is sent to no peer, because `::` is not a valid next hop. Any
+other value must be an IPv6 address that is not link-local on its own (RFC 2545
+§3), loopback, multicast or IPv4-mapped, and must resolve for the route to be
 advertised. iBGP and confederation peers are sent it unless `next_hop_self`
-applies. eBGP peers are sent `local_ipv6` whatever was asked for
-([#280](https://github.com/dbrucknr/pathvector/issues/280)). Originated IPv6
-routes are not installed in the kernel, and one that becomes best removes the
-route the daemon had installed for that prefix.
+applies; an eBGP peer is sent it under `preserve` and `local_ipv6` otherwise. An
+eBGP peer set to `preserve` needs no `local_ipv6`. Originated IPv6 routes are not
+installed in the kernel, and one that becomes best removes the route the daemon
+had installed for that prefix.
 
 **A peer's own address as next hop.** An originated route of either family is
 never sent to a peer with that peer's address as next hop (RFC 4271 §5.1.3).
@@ -869,7 +920,9 @@ That peer is sent the daemon's own address instead: the session's local address
 for IPv4 (the router ID on an IPv6 session), `[daemon] local_ipv6` for IPv6. With
 no `local_ipv6` the route is not sent to it. Nor is it sent when the daemon's own
 address is the peer's too, as when both ends of a session are `127.0.0.1`: toward
-an external peer that means no originated IPv4 route reaches it. Other peers are
+an external peer on the default setting that means no originated IPv4 route
+reaches it. This holds under `preserve` too: a route whose next hop is the
+peer's own address is not sent to it. Other peers are
 unaffected. Only the address the session is with is recognised, so a peer's address in the other
 family or on another interface is sent as given. Routes learned from peers are
 not covered by this rule.
@@ -966,6 +1019,7 @@ daemon. Other sessions are never interrupted.
 | `port` | — | TCP port; defaults to 179 |
 | `import_default` | — | `POLICY_ACTION_ACCEPT` or `POLICY_ACTION_REJECT`; defaults to RFC 8212 (reject for eBGP, accept for iBGP) |
 | `export_default` | — | Same semantics as `import_default` |
+| `originated_next_hop_v4`, `originated_next_hop_v6` | — | `ORIGINATED_NEXT_HOP_MODE_REWRITE` (also when unspecified) or `ORIGINATED_NEXT_HOP_MODE_PRESERVE`; see [what a peer is sent](#services). `GetPeer` returns them |
 | `md5_password` | — | RFC 2385 TCP MD5 authentication key, 1–80 bytes (longer → `INVALID_ARGUMENT`). Empty or omitted means no MD5, because proto3 cannot tell an empty string from an unset one; `pathvector-client` takes an `Md5Password`, which cannot be empty, and the CLI rejects `--md5-password ""` |
 
 `AddPeer` is idempotent — calling it for an already-configured peer is a no-op.
