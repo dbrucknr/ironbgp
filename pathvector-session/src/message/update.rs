@@ -1007,9 +1007,20 @@ pub fn encode_attributes(attrs: &[PathAttribute]) -> Vec<u8> {
 ///   appended, so the true values are never silently lost. An `AS4_PATH`
 ///   with no segments is never written: RFC 6793 §6 calls an `AS4_PATH`
 ///   "too small (i.e., less than 6)" malformed.
+///
+/// `MP_REACH_NLRI` and `MP_UNREACH_NLRI` are written before every other
+/// attribute, whatever their position in `attrs`. RFC 7606 §5.1: "The
+/// `MP_REACH_NLRI` or `MP_UNREACH_NLRI` attribute (if present) SHALL be encoded
+/// as the very first path attribute in an UPDATE message." Doing it here, in
+/// the one encoder every outbound UPDATE passes through, means no caller has
+/// to get the order right. The other attributes keep their relative order.
 fn encode_path_attributes(attrs: &[PathAttribute], asn_width: AsnWidth) -> Vec<u8> {
     let mut out = Writer::new();
-    for attr in attrs {
+    // Two passes over `attrs` instead of a partition into temporary vectors:
+    // the same stable order, without allocating on every UPDATE.
+    let mp = attrs.iter().filter(|a| is_mp_nlri_attribute(a));
+    let rest = attrs.iter().filter(|a| !is_mp_nlri_attribute(a));
+    for attr in mp.chain(rest) {
         let skip = match attr {
             PathAttribute::As4Path(p) => asn_width.is_four() || p.is_empty(),
             PathAttribute::As4Aggregator { .. } => asn_width.is_four(),
@@ -1023,6 +1034,15 @@ fn encode_path_attributes(attrs: &[PathAttribute], asn_width: AsnWidth) -> Vec<u
         append_missing_as4_attributes(&mut out, attrs);
     }
     out.finish()
+}
+
+/// Whether `attr` is `MP_REACH_NLRI` or `MP_UNREACH_NLRI` (RFC 4760 §3, §4),
+/// the attributes RFC 7606 §5.1 requires to be encoded first.
+fn is_mp_nlri_attribute(attr: &PathAttribute) -> bool {
+    matches!(
+        attr,
+        PathAttribute::MpReachNlri(_) | PathAttribute::MpUnreachNlri(_)
+    )
 }
 
 /// RFC 6793 §4.2.2: generate `AS4_PATH` / `AS4_AGGREGATOR` for a two-octet

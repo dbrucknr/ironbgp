@@ -391,17 +391,6 @@ fn proto_persistence(class: Persistence) -> i32 {
     }
 }
 
-/// RFC 7607 §2: AS 0 and AS 23456 (AS_TRANS) are invalid in `remote_as`.
-fn validate_remote_as(remote_as: u32) -> Result<(), Status> {
-    match remote_as {
-        0 => Err(Status::invalid_argument("remote_as must not be 0")),
-        23456 => Err(Status::invalid_argument(
-            "remote_as must not be 23456 (AS_TRANS is reserved, RFC 6793)",
-        )),
-        _ => Ok(()),
-    }
-}
-
 #[tonic::async_trait]
 impl PeerService for PeerServiceImpl {
     type WatchPeersStream = PeerEventStream;
@@ -520,8 +509,6 @@ impl PeerService for PeerServiceImpl {
             .parse()
             .map_err(|_| Status::invalid_argument("address must be a valid IP address"))?;
 
-        validate_remote_as(req.remote_as)?;
-
         let port: u16 = if req.port == 0 {
             179
         } else {
@@ -567,6 +554,17 @@ impl PeerService for PeerServiceImpl {
             stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         };
+
+        // The rules the configuration file's peers pass at startup, so that a
+        // peer cannot be added here that the file would be refused for.
+        let context = self.state.read().await.peer_context;
+        let report = crate::validation::validate_peer(&peer, &context);
+        for warning in report.warnings() {
+            tracing::warn!(peer = %addr, "AddPeer: {warning}");
+        }
+        if let Some(refusal) = report.refusal() {
+            return Err(Status::invalid_argument(refusal));
+        }
 
         // Reject the add if the peer is currently being torn down.  The command
         // processor drops AddPeer silently when `pending_removal` contains the
@@ -1695,7 +1693,7 @@ pub(crate) async fn serve_on(
     };
 
     if let Err(e) = server
-        .layer(AccessGate::new(policy))
+        .layer(AccessGate::new(policy, listener.lifecycle.clone()))
         .add_service(peer_svc)
         .add_service(rib_svc)
         .add_service(policy_svc)
@@ -2429,7 +2427,11 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert!(err.message().contains("remote_as must not be 0"));
+        assert!(
+            err.message().starts_with("remote_as: AS 0 is reserved"),
+            "{}",
+            err.message()
+        );
     }
 
     #[tokio::test]
@@ -2450,6 +2452,59 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert!(err.message().contains("23456"));
+    }
+
+    /// Issue #234: the file and `AddPeer` share one rule set, so a peer the
+    /// file would be refused for is refused here too, with the rule's reason.
+    #[tokio::test]
+    async fn add_peer_applies_the_same_rules_as_the_config_file() {
+        let state = arc_state(65001, &[]);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let svc = PeerServiceImpl {
+            state: Arc::clone(&state),
+            cmd_tx,
+            stop_senders: noop_stop_senders(),
+        };
+        let add = |address: &str, remote_as: u32, md5: &str| {
+            svc.add_peer(Request::new(AddPeerRequest {
+                address: address.into(),
+                remote_as,
+                md5_password: md5.into(),
+                ..Default::default()
+            }))
+        };
+
+        // RFC 5925 §8, tcp_md5_enforcement = "required" (the default): TCP MD5
+        // cannot be applied to an IPv6 peer, so the session could not connect.
+        let err = add("2001:db8::1", 65002, "key").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message().starts_with("md5_password: "),
+            "{}",
+            err.message()
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "a refused add reached the daemon"
+        );
+
+        // Under "best-effort" the same request is a warning, and goes through.
+        state.write().await.peer_context.md5_enforcement =
+            crate::config::TcpMd5EnforcementConfig::BestEffort;
+        add("2001:db8::1", 65002, "key").await.unwrap();
+        assert!(cmd_rx.try_recv().is_ok());
+
+        // A host that cannot be a peer.
+        for address in ["0.0.0.0", "224.0.0.5"] {
+            let err = add(address, 65002, "").await.unwrap_err();
+            assert!(err.message().starts_with("address: "), "{}", err.message());
+        }
+        // RFC 7300 §5: a Last ASN is no protocol error, so it is accepted.
+        add("192.0.2.7", 65535, "").await.unwrap();
+        // All the problems at once, as for the file.
+        let err = add("0.0.0.0", 0, "").await.unwrap_err();
+        assert!(err.message().contains("address: "), "{}", err.message());
+        assert!(err.message().contains("remote_as: "), "{}", err.message());
     }
 
     #[tokio::test]

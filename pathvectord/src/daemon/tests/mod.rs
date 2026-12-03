@@ -3,6 +3,7 @@
 //! This file holds the fixtures the topic modules share.
 
 mod as_path_checks;
+mod atomic_aggregate_propagation;
 mod blackhole_discard;
 mod coalescing;
 mod dynamic_peer_props;
@@ -21,6 +22,7 @@ mod local_capabilities;
 mod max_prefix;
 mod missing_mandatory_attributes;
 mod mp_nlri;
+mod mp_nlri_first_on_wire;
 mod mrai_timer;
 mod next_hop_validation;
 mod otc_roles;
@@ -36,6 +38,7 @@ mod selection_deferral_timer;
 mod session_lifecycle;
 mod stall;
 mod state_props;
+mod withdrawn_and_announced;
 
 use std::net::{IpAddr, Ipv4Addr};
 

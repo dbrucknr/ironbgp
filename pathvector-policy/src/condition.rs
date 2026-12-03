@@ -56,12 +56,16 @@ impl<R: BgpRoute, C: Condition<R>> Condition<R> for Not<C> {
 
 // ── Prefix matching ────────────────────────────────────────────────────────
 
-/// Matches routes whose NLRI falls within a configured [`IpSet`].
+/// Matches routes whose whole prefix lies within a configured [`IpSet`].
 ///
-/// The route's masked network address is checked against the set — if the
-/// address falls within any range in the set, the condition matches. This
-/// is equivalent to "the route's prefix is covered by any prefix in the
-/// prefix-list."
+/// The route's prefix is masked, turned into its full address range (first
+/// to last address), and the condition matches only if the set contains that
+/// entire range. Because an [`IpSet`] is a union of address ranges with no
+/// notion of prefix length, adjacent entries can jointly cover a route that
+/// no single entry covers: `10.0.0.0/25` and `10.0.0.128/25` together match
+/// `10.0.0.0/24`. A route less specific than the set does not match, even
+/// if its network address is in the set. For per-entry length windows, use
+/// [`PrefixMatchCondition`](crate::PrefixMatchCondition).
 ///
 /// Build the [`IpSet`] using [`ipnetx::ipset::IpSetBuilder`] and pass it to
 /// [`PrefixListCondition::new`].
@@ -110,6 +114,21 @@ impl<A: IpAddress + Send + Sync, R: BgpRoute<Addr = A>> Condition<R> for PrefixL
 ///
 /// // Match routes tagged as low-priority by AS 65000
 /// let c = CommunityCondition::new(Community::from_parts(65000, 100));
+/// ```
+///
+/// There is no dedicated BLACKHOLE (RFC 7999) condition; match the
+/// well-known value with this one:
+///
+/// ```
+/// use pathvector_policy::{CommunityCondition, Condition};
+/// use pathvector_policy::testutil::TestRoute;
+/// use pathvector_types::Community;
+///
+/// let blackhole = CommunityCondition::new(Community::BLACKHOLE);
+/// let mut route = TestRoute::new("192.0.2.1/32");
+/// assert!(!blackhole.matches(&route));
+/// route.communities.push(Community::BLACKHOLE);
+/// assert!(blackhole.matches(&route));
 /// ```
 pub struct CommunityCondition {
     community: Community,
@@ -263,7 +282,9 @@ impl<R: BgpRoute> Condition<R> for AsPathLengthCondition {
 /// Matches routes whose `LOCAL_PREF` satisfies a numeric comparison.
 ///
 /// Routes without a `LOCAL_PREF` attribute (typically eBGP-learned routes)
-/// never match this condition.
+/// never match this condition, for every [`CompareOp`] including
+/// `NotEqual`; no default value is substituted. Wrap it in [`Not`] to match
+/// routes that lack the attribute.
 ///
 /// # Examples
 ///
@@ -297,7 +318,8 @@ impl<R: BgpRoute> Condition<R> for LocalPrefCondition {
 
 /// Matches routes whose `MED` satisfies a numeric comparison.
 ///
-/// Routes without a `MED` attribute never match this condition.
+/// Routes without a `MED` attribute never match this condition, for every
+/// [`CompareOp`] including `NotEqual`; no default value is substituted.
 ///
 /// # Examples
 ///

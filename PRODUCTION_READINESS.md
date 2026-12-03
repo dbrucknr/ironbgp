@@ -20,8 +20,9 @@ peer.
 > routing. A non-loopback address needs mutual TLS, with writes limited to listed
 > client certificates, or an explicit `allow_insecure = true` that restores
 > unauthenticated remote access — do not use it on a reachable network. The
-> Prometheus `/metrics` endpoint, when enabled, still listens on `0.0.0.0`
-> without authentication. See
+> Prometheus `/metrics` endpoint, when enabled, listens on loopback by default
+> (`metrics_address`); it has no authentication, so restrict any wider address
+> with a firewall. See
 > [Securing the management API](pathvectord/README.md#securing-the-management-api)
 > and [PR-2](#pr-2-secure-the-management-plane) below.
 
@@ -174,33 +175,53 @@ shorten any lock hold.
 
 ### PR-3: Implement coordinated startup and graceful shutdown
 
-**Status:** Open; not currently tracked as a complete daemon-lifecycle item.
+**Status:** Implemented in issue #233 (PR pending review); see the exit criteria below
+for what is covered and what is not.
 
-`main` awaits `daemon::run()` without handling SIGINT/SIGTERM. A normal service
-stop therefore relies on process termination rather than an orderly sequence.
-Several subsystems are spawned independently, and bind failure in a listener or
-management endpoint can leave a partially useful daemon running.
+SIGINT and SIGTERM stop the daemon in an orderly sequence (`pathvectord/README.md`,
+"Stopping pathvectord"): management changes are refused, every session gets
+Cease / Administrative Shutdown (RFC 4486 §4, with the RFC 9003 reason), outbound and
+inbound work not yet done is discarded, kernel routes are withdrawn or retained by
+`shutdown_mode`, and the process exits 0 inside `shutdown_deadline` (default 5 s), or 1 if
+it could not. No session is started until every required listener is bound.
 
 **Exit criteria:**
 
-- Handle SIGINT and SIGTERM explicitly.
-- Stop accepting management mutations, send the configured administrative
+- [x] Handle SIGINT and SIGTERM explicitly.
+- [x] Stop accepting management mutations, send the configured administrative
   shutdown notification to established peers, drain or discard outbound work by
   documented policy, and close sessions within a bounded deadline.
-- Withdraw or deliberately retain kernel state according to a documented
+- [x] Withdraw or deliberately retain kernel state according to a documented
   shutdown mode.
-- Treat failure of required listeners/services during startup as a startup
-  failure rather than silently running partially initialized.
-- Add real-process tests for SIGTERM during idle operation, convergence, and an
-  active GR window.
+- [x] Treat failure of required listeners/services during startup as a startup
+  failure rather than silently running partially initialized. (No session is
+  started, so nobody is dialled, until the management server, health listener and a
+  BGP listener are bound.)
+- [x] Add real-process tests for SIGTERM during idle operation, convergence, and an
+  active GR window (`pathvectord/tests/shutdown.rs`). They run on macOS and Linux
+  without `CAP_NET_ADMIN`, so that **kernel routes being removed is proved only
+  in-process**, against a recording kernel (`daemon/supervision_tests.rs`,
+  `fib.rs`'s `finishing` tests).
+
+**Not covered, and tracked:** a daemon that exits because a required task was lost (#343), SIGKILL
+and a crash still end abruptly (the journal cleans up at the next start); a Graceful Restart
+peer without the "N" bit flushes on any NOTIFICATION, so `retain` does not keep its routes (#340);
+per-peer `shutdown_message` is not validated like the daemon's (#341); removal of kernel routes
+is not yet proved on a real kernel (#342); and unread data at close could turn the NOTIFICATION
+into a RST (#344). SIGHUP is not handled.
 
 ### PR-4: Add one authoritative startup configuration validation boundary
 
-**Status:** Open; not currently tracked as a production gate.
+**Status:** Implemented (issue #234): `pathvectord check <config>` and every start run
+one validator, `Config::validate()` plus the filesystem checks in
+`pathvectord/src/validation/`, before anything is bound, spawned or written; `AddPeer`
+runs the same peer rules. One criterion is met differently: a peer named in both the
+file and the sidecar stays a warning (the file wins, as documented), not an error;
+DECISIONS.md, ADR-015. Not currently tracked as a production gate.
 
-Dynamic peer RPCs validate selected inputs, but static TOML loading does not
-appear to run an equivalent, comprehensive preflight before sessions and
-background tasks start. Map-based construction also makes duplicate peer
+The problem as first recorded: dynamic peer RPCs validated selected inputs, but static
+TOML loading did not run an equivalent, comprehensive preflight before sessions and
+background tasks started. Map-based construction also makes duplicate peer
 addresses particularly dangerous: one entry can overwrite another subsystem's
 state while more than one session is spawned.
 
@@ -245,9 +266,11 @@ and no session is started. Detection is not self-recovery.
   on a timer.
 - A BGP listener that cannot be rebound after a TCP MD5 key change retries and
   logs, but is not reported as down.
-- Only configuration that does not parse is rejected before startup (PR-4).
-  Corrupt durable state is issue #237.
-- Exiting is abrupt until coordinated shutdown exists (PR-3).
+- Configuration is validated before startup (PR-4, issue #234), but the validator
+  covers only what the file and the sidecar say, not the host (kernel support, bind
+  privileges). Corrupt durable state is issue #237.
+- Exiting because a required task was lost is abrupt: no NOTIFICATION is sent. A stop on
+  SIGINT or SIGTERM is coordinated (PR-3).
 
 **Exit criteria:**
 
@@ -466,6 +489,34 @@ following:
 - dashboards/alerts for peer state, update rate, policy rejection, FIB failure,
   event-loop latency, task health, and resource saturation;
 - known deviations accepted by the operator, with owner and expiry date.
+
+### Interoperability evidence on record
+
+This is evidence for the "interoperability results" item above. It does not
+close a gate. Peer upgrades and a green e2e suite do not establish
+sustained-load, failure-recovery, upgrade, rollback, or deployment
+qualification. Add newer entries above older ones, and keep older ones with the
+versions they were observed with.
+
+**e2e peers GoBGP 4.12.0, BIRD 3.4.1, FRR 10.7.1 (2026-12-02, PR
+[#328](https://github.com/dbrucknr/pathvector/pull/328))**
+
+| Item | Evidence |
+|---|---|
+| Reviewed revision | `71e5fc690a5a871784382d6b6c800da3485bf419` (the PR head when reviewed) |
+| Peers and inputs | GoBGP 4.12.0: release tarball `gobgp_4.12.0_linux_${TARGETARCH}` on `alpine:3.19@sha256:6baf43584bcb78f2e5847d1de515f23499913ac9f12bdf834811a3145eb11ca1`, not checksum-verified. BIRD 3.4.1: built from `bird-3.4.1.tar.gz` from `bird.nic.cz`, not checksum-verified. FRR 10.7.1: `quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2`. Runtime versions: `gobgpd version 4.12.0`, `BIRD version 3.4.1`, `FRRouting 10.7.1_git (e7ec2a3a979c)` |
+| Command | `cargo nextest run -p pathvector-e2e --test-threads 8` (`just e2e`), with nextest's 2 e2e retries (`.config/nextest.toml`) |
+| CI | [Run 46960182718](https://github.com/dbrucknr/pathvector/actions/runs/46960182718) for `71e5fc6`, `ubuntu-26.04` x86_64, Docker 29.4.2: 168/168 passed, 1 flaky (see the subnet qualification below) |
+| Local | Linux x86_64, run twice by the author: 167/168 before the BIRD 3 next-hop parser fix, then 168/168 with 1 test passing on retry. linux/arm64: images built and runtime versions checked by the reviewer; the full suite was not run there |
+| CI evidence versus manual capture | CI shows that the suite's assertions hold against these images. It records no packets. These came from separate by-hand captures, which CI does not repeat: FRR 10.7.1 sends **no** NOTIFICATION on `docker stop`, only a TCP FIN (N bit exchanged, restart time 10 s); and FRR 10.7.1's OPEN shows GR flags `0xc0` (R, N) with IPv4 unicast F=0. The pathvectord log line "session terminated uncleanly" is also written for a notification-triggered GR window, so it does not tell the two apart; the capture does |
+| Gap: RFC 8538 §4 | The non-Hard-Reset NOTIFICATION path is covered by unit and in-process tests only. No e2e peer sends such a NOTIFICATION. Tracked in [#360](https://github.com/dbrucknr/pathvector/issues/360) |
+| Qualification: subnet clash | In both runs of the final code, one test failed its first attempt at `docker network create --subnet` and passed on retry: `bird_peer_state_fields_correct` (`172.31.211.0/24`) in CI, and an FRR GR reconnect test (`172.31.191.0/24`) locally. Per-test subnets can collide across concurrent test processes, and retries hide it. Treat a pass that needed a retry as qualified until [#361](https://github.com/dbrucknr/pathvector/issues/361) is fixed |
+
+Earlier by-hand observations keep their original peer versions until repeated:
+the Forwarding State bit table in [`pathvectord/RFC.md`](pathvectord/RFC.md)
+(GoBGP 4.6.0, FRR 8.4.4, BIRD 2.0.12, observed 2026-11-28),
+[`pathvectord/PERSISTENCE.md`](pathvectord/PERSISTENCE.md), and
+[`pathvectord/tests/fib_table_next_hop/`](pathvectord/tests/fib_table_next_hop/README.md).
 
 No single percentage or test count makes the daemon production ready. Readiness
 is the combination of protocol evidence, a bounded supported envelope, secure

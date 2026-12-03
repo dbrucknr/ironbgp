@@ -80,6 +80,12 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
+/// Where [`OwnerOnlyFile::replace`] writes the new contents before renaming
+/// them over `path`. One left by an interrupted write is removed first.
+pub(crate) fn temporary_path(path: &Path) -> PathBuf {
+    path.with_extension("tmp")
+}
+
 /// A file at a fixed path that other users must not be able to read.
 #[derive(Clone)]
 pub struct OwnerOnlyFile {
@@ -117,7 +123,7 @@ impl OwnerOnlyFile {
     }
 
     fn replace_on(&self, disk: &dyn Disk, contents: &[u8]) -> io::Result<()> {
-        let tmp = self.path.with_extension("tmp");
+        let tmp = temporary_path(&self.path);
         // A `.tmp` left by an interrupted write keeps its own mode and owner
         // if it is reused, and may be a symlink. Always start from a new file.
         match fs::remove_file(&tmp) {

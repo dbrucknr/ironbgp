@@ -83,7 +83,9 @@ INFO pathvectord: session established peer=10.0.0.1 remote_as=65001 hold_time=90
 
 ## Configuration
 
-pathvectord takes a TOML file as its only argument.
+pathvectord takes a TOML file as its only argument. The whole file, and the peers
+saved beside it, are checked before anything is bound, started or written; see
+[Checking a configuration](#checking-a-configuration).
 
 ### Minimal example
 
@@ -102,11 +104,14 @@ remote_as = 65001
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `local_as` | `u32` | **required** | This router's AS number |
-| `bgp_id` | `IPv4` | **required** | Router-ID in dotted-decimal. Must not be a loopback address (`127.0.0.0/8`) — real BGP implementations reject loopback BGP IDs (RFC 6286 §2.1) |
-| `hold_time` | `u16` | `90` | Proposed hold timer in seconds. Negotiated down to the peer's value if lower |
+| `bgp_id` | `IPv4` | **required** | Router-ID in dotted-decimal. Only `0.0.0.0` is refused: RFC 6286 §2.1 makes the BGP Identifier a non-zero 32-bit value, no longer necessarily a host address. Some implementations nonetheless refuse a loopback identifier from a peer (GoBGP did in interoperability testing), so use a non-loopback value when peering with them |
+| `local_ipv6` | IPv6 address | — | This router's IPv6 address. It is the `NEXT_HOP` of every IPv6 route sent to an eBGP peer (RFC 4760), and of an IPv6 route sent with `next_hop_self` or originated with next hop `""` / `::`. **Without it no IPv6 route is sent to eBGP peers** (one already sent is withdrawn); IPv6 routes are still received, and iBGP peers are sent them with the next hop unchanged |
+| `cluster_id` | `u32` | `bgp_id` as a 32-bit number | Route Reflector CLUSTER_ID (RFC 4456), used only when some peer has `is_rr_client = true`. Prepended to `CLUSTER_LIST` on reflected routes; a route from an iBGP peer whose `CLUSTER_LIST` already contains it is treated as withdrawn (RFC 4456 §8). **Reflectors of different clusters in one AS need distinct values**: a reflector drops routes that passed through another cluster with the same ID. Redundant reflectors of one cluster share it |
+| `hold_time` | `u16` | `90` | Proposed hold timer in seconds. Negotiated down to the peer's value if lower. `0` or at least `3` (RFC 4271 §4.2); `1` and `2` are refused |
 | `grpc_port` | `u16` | `50051` | TCP port for the gRPC management API |
 | `management` | table | loopback, plaintext | Where the management API listens and who may use it. See [Securing the management API](#securing-the-management-api) |
-| `metrics_port` | `u16` | — | TCP port for the Prometheus `/metrics` scrape endpoint. Omit to disable. Conventional value: `9179` |
+| `metrics_port` | `u16` | — | TCP port for the Prometheus `/metrics` scrape endpoint. Omit to disable. Conventional value: `9179`. Where it listens is `metrics_address` |
+| `metrics_address` | IP address | `127.0.0.1` | Address the `/metrics` endpoint binds. It has no authentication or TLS, and its series name every peer, so a non-loopback address (a wildcard included) is logged as a warning and needs a firewall. Has no effect without `metrics_port`. See [Where `/metrics` listens](#where-metrics-listens) |
 | `fib_required` | `bool` | `false` | Set to `true` when forwarding depends on the kernel routes the daemon installs: startup then fails without a route writer (always, outside Linux), and the daemon is not ready while kernel integration is failing. See [Health and supervision](#health-and-supervision) |
 | `health_port` | `u16` | — | TCP port for the HTTP `/livez` and `/readyz` endpoints. Omit to disable. The container image expects `9180`. A port that cannot be bound fails startup. See [Health and supervision](#health-and-supervision) |
 | `health_address` | IP address | `127.0.0.1` | Address the health endpoints bind. They are unauthenticated |
@@ -118,6 +123,9 @@ remote_as = 65001
 | `fib_install` | `bool` | `true` | Whether routes are installed into the kernel (Linux). `false` needs no journal, and cannot be combined with `fib_required = true` |
 | `fib_journal` | path | `<config file>.fib-journal` | Record of the kernel routes this daemon added. Must be writable and used by one daemon only. See [Routes the daemon did not add](#routes-the-daemon-did-not-add) |
 | `restarting` | `bool` | `false` | Set to `true` when restarting pathvectord to set the RFC 4724 Restart State (R) bit, so peers do not wait for our End-of-RIB before advertising to us. It does not affect the Forwarding State bit. Remove after restart. Ignored when `graceful_restart_time = 0` |
+| `shutdown_deadline` | `u16` | `5` | Seconds, 1 to 300, that stopping on SIGINT or SIGTERM may take in all. Peers get half of it, the kernel routes the rest. The default is below the ten seconds a container runtime waits. See [Stopping pathvectord](#stopping-pathvectord) |
+| `shutdown_mode` | `"withdraw"` \| `"retain"` | `"withdraw"` | What happens to the routes the daemon installed in the kernel when it stops: removed, or left. Also what a peer that exchanged the RFC 8538 "N" bit is told. See [Stopping pathvectord](#stopping-pathvectord) |
+| `shutdown_message` | string | — | The reason sent to every peer without a `shutdown_message` of its own, at most 128 bytes, no control characters (RFC 9003 §2, §6). Omitted: none is sent |
 | `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux, IPv6 peer). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
 
 ### `[[peers]]` fields
@@ -129,9 +137,72 @@ remote_as = 65001
 | `port` | `u16` | `179` | TCP port to connect to |
 | `import_default` | `"accept"` \| `"reject"` | eBGP: `"reject"`, iBGP: `"accept"` | What to do with routes that don't match any import policy term. eBGP defaults to reject per RFC 8212 |
 | `export_default` | `"accept"` \| `"reject"` | eBGP: `"reject"`, iBGP: `"accept"` | What to do with routes that don't match any export policy term |
+| `shutdown_message` | `string` | the `[daemon]` one | The reason this peer is sent when it is removed or the daemon stops (RFC 9003). Not checked when the file is read: one over 128 bytes is cut at a character boundary, and one with a control character is sent as it is |
+| `is_rr_client` | `bool` | `false` | Make this iBGP peer a Route Reflector client (RFC 4456): its routes are reflected to all other iBGP peers, and other iBGP peers' routes to it, with `ORIGINATOR_ID` and `CLUSTER_LIST` set. Refused on an eBGP peer. See `cluster_id` |
 | `stale_route_time` | `u16` | `180` | RFC 8538 stale timer: the longest, in seconds, that a route kept by Graceful Restart may stay stale. `0` disables it. Dynamic peers use the default. See [The stale timer](#the-stale-timer-rfc-8538-41) |
 | `md5_password` | `string` | — | TCP MD5SIG authentication password (RFC 2385), 1–80 bytes; an empty or longer value is a config error. Both sides must use the same password. Linux only; see note below |
 | `blackhole_authorized_prefixes` | list of IPv4/IPv6 prefixes | — (**denied**) | RFC 7999 BLACKHOLE: setting this **is** the agreement to honor the BLACKHOLE community (65535:666) on this session, and the list is the scope the peer may blackhole (a `/32` or `/128` inside an authorized `/24` or `/48` is covered). Omitted: BLACKHOLE-tagged announcements are ignored — no null route, no Loc-RIB entry, nothing exported. See [BLACKHOLE](#blackhole-routes-rfc-7999) |
+
+### Checking a configuration
+
+```bash
+pathvectord check config.toml
+```
+
+reads what a start would read and decides what a start would decide, and does nothing
+else: it binds no port, starts no task, writes no file, and leaves the sidecar's
+permissions as they are. It is meant for CI and for the step before a deployment.
+
+- Exit status `0`: the configuration may be started. Warnings, if any, are on stderr
+  and counted on the `ok` line on stdout.
+- Exit status `1`: it may not. The errors are on stderr, one line each. Once the file
+  has been decoded, every error found is listed, not just the first; a decoding error
+  is reported alone (see below).
+
+Starting the daemon runs the same check first, as the same code, and exits `1` with the
+same message before any socket is bound, task started, kernel route touched or file
+written. The peers saved in the sidecar are part of what is checked: the daemon runs the
+file's peers and the sidecar's together, so that is what has to hold, and an error on a
+saved peer says which file holds it. A peer added over gRPC (`AddPeer`) goes through the
+same peer rules, so it cannot be added if the file would be refused for it.
+
+Syntax, type, and credential-construction errors stop decoding at the first error: a file
+that is not TOML, a value that is not of its field's type (`local_as = "x"`, `bgp_id =
+"10.0.0"`), or an `md5_password` that is empty or longer than 80 bytes. Once decoding
+succeeds, the check collects the remaining configuration errors together: a value of the
+right type that breaks a rule (`local_as = 0`, `bgp_id = "0.0.0.0"`) is reported with
+every other problem. Invalid MD5 passwords are rejected during decoding, so that a
+password is never held in an unchecked form (ADR-015), and diagnostics never print the
+password.
+
+The journal and the sidecar are written by creating a new file beside them and renaming it
+over the old one, so what must be writable is their directory, not the files themselves: a
+read-only journal in a writable directory is fine.
+
+Errors stop the start. Warnings do not; they say what the daemon will do other than the
+file seems to say.
+
+| Subject | Refused (error) | Accepted with a warning |
+|---|---|---|
+| AS numbers | `local_as`, `confederation_id` and `remote_as` of `0` (RFC 7607 §2) or `23456`, `AS_TRANS` (RFC 6793 §3) | `local_as` of `65535` or `4294967295`, the "Last ASNs" (RFC 7300 §5: "MAY" warn, "SHOULD NOT" treat as an error); `confederation_id` equal to `local_as` |
+| BGP Identifier | `0.0.0.0` (RFC 6286 §2.1) | |
+| Timers | `hold_time` of `1` or `2`, daemon or peer (RFC 4271 §4.2); `connect_retry_time = 0`, which the session would raise to 1 s | `graceful_restart_time` over `4095`, which is clamped (RFC 4724 §3); `restarting = true` without a restart time; `replay_timeout` not shorter than the advertised (clamped) Restart Time |
+| Peers | the same `address` twice; an address no peer can have (`0.0.0.0`, `::`, multicast, broadcast); `port = 0` | `max_prefixes_*` of `0`; `max_prefixes_restart` without a limit; a `shutdown_message` over 128 bytes (cut: RFC 9003 §3 allows 255 only toward a peer known to support it) |
+| TCP MD5 | `md5_password` toward an IPv6 peer with `tcp_md5_enforcement = "required"` (RFC 5925 §8: the session could never connect) | the same under `"best-effort"`: it connects unauthenticated |
+| Role and peer type | `role` on an iBGP peer (RFC 9234 §4); `is_rr_client` on an eBGP peer (RFC 4456 §4); `confederation_member` without a `confederation_id`, or toward the same AS (RFC 5065 §4); a peer that is not a member whose `remote_as` is the `confederation_id` | |
+| Ports | two listeners on one port where their addresses overlap (`bgp_port` takes every address; `metrics_port` is on `0.0.0.0`); a `[daemon.rpki]` port of `0` | a listener port of `0`, which the OS picks and no peer or probe can know |
+| Kernel tables | `fib_table` with no `next_hop_table` where one is required; `fib_required` with `fib_install = false` | `fib_table = 255`, the Linux `local` table |
+| Files | the management TLS files missing, unreadable or inconsistent; with `fib_install = true`, a `fib_journal` that cannot be read or replaced (its directory not writable, or an unwritable `<fib_journal>.new` left by an interrupted write), or that is the config file or sidecar; a sidecar that is damaged or is not a file | a sidecar that could not be replaced (its directory not writable, or a non-file at its `.tmp` path), so changes over gRPC could not be saved |
+
+A peer that the file and the sidecar both name is **not** an error, and is reported as a
+warning: the file wins, as [`PERSISTENCE.md`](PERSISTENCE.md) describes, so it is one
+peer and one session. (DECISIONS.md, ADR-015, says why.)
+
+What `check` cannot know: whether the kernel supports TCP MD5 or route writes, whether a
+port below 1024 may be bound by the user the daemon runs as, and whether a directory is
+writable beyond its permission bits (ACLs, read-only mounts). Those are reported by the
+daemon when it first uses them, as before. A BGP Identifier's uniqueness within the AS
+(RFC 6286 §2.2) depends on what a peer sends and is checked when the session opens.
 
 ### Kernel routing tables
 
@@ -409,6 +480,79 @@ the check only asks whether something listens on gRPC port `51200`, on any
 
 ---
 
+## Stopping pathvectord
+
+SIGTERM and SIGINT are the same request. The daemon does this, in this order, inside
+`shutdown_deadline`:
+
+1. **Health.** `/readyz` answers 503 (`shutting_down`); `/livez` still answers 200.
+2. **The management API refuses changes.** Every RPC that changes anything answers
+   `UNAVAILABLE` ("pathvectord is shutting down"); reads, and the metrics and health
+   listeners, are served until the process exits. A change that was already being
+   applied finishes.
+3. **No more events.** The daemon stops reading what peers send and what its timers say.
+   This is the **outbound and inbound policy: discard, not drain.** Updates not yet
+   sent to a peer, and updates received but not yet applied, are dropped. Nothing is
+   sent to a peer after the NOTIFICATION, so waiting for the queue would only keep it
+   forwarding to a router that is going away; whatever the peer needs it learns again
+   when this daemon, or another speaker, comes back.
+4. **Every session is closed at once** with a NOTIFICATION, and the daemon waits until each
+   session has written it to the connection and closed it, or given up: a peer that does not
+   take it within 5 seconds has its connection reset. Written means handed to the operating
+   system before the close (RFC 4271 §3 assumes TCP then delivers it), not that the peer has
+   read it:
+
+   | `shutdown_mode` | A peer that did **not** exchange the "N" bit | A peer that did |
+   |---|---|---|
+   | `withdraw` (default) | Cease / Administrative Shutdown (6/2) | Cease / Hard Reset (6/9) carrying 6/2 |
+   | `retain` | Cease / Administrative Shutdown (6/2) | Cease / Administrative Shutdown (6/2) |
+
+   The reason (RFC 9003) follows `shutdown_message` of the peer, then of `[daemon]`, and is
+   left out if neither is set. RFC 4486 §4: a Cease with subcode 2 is what to send "when the
+   BGP speaker administratively shuts down its peering"; RFC 8538 §3.1: where "N" is
+   exchanged, "a Hard Reset message is used to indicate to the peer that the session is to
+   be fully terminated", and a NOTIFICATION that is not one leaves the peer to keep what it
+   learned as stale. A peer without "N" flushes either way, as RFC 4724 §4 has it when it
+   receives a NOTIFICATION.
+5. **The kernel routes** (Linux), after the sessions:
+
+   | `shutdown_mode` | Kernel routes |
+   |---|---|
+   | `withdraw` | Every route the daemon installed, including null routes, is removed, and the [journal](#the-route-journal) is emptied. Changes that had not yet been applied are dropped |
+   | `retain` | Changes still waiting are applied (and writes that had failed are tried once more), and the routes stay. A prefix that still is not as last chosen — its write failed, or the journal cannot be written so nothing could be, which leaves the journal as it was — makes the exit status `1`. The next start [removes them](#restarting-pathvectord) as it removes any it finds in the journal, so they forward only while the daemon is down, and are not a Graceful Restart: the Forwarding State bit is still clear |
+
+   `withdraw` is the default because a router that has stopped exchanging routes, and
+   whose peers have just been told so, should not go on attracting traffic with routes it can
+   no longer withdraw. Choose `retain` where the stop is a restart, and a gap in forwarding
+   costs more than a stale route for the seconds that the daemon is away.
+6. The process exits.
+
+**Exit status.** `0` when each step finished within the deadline, or when the stop came
+before any session started (no peer was dialled). `1` when a session had not finished
+closing or could not write its NOTIFICATION, a kernel route could not be removed (`withdraw`)
+or a kernel change could not be applied (`retain`), or time ran out: the log (`ERROR`) says which and
+how many, and what a peer was not told it learns from the connection closing. A **second**
+SIGTERM or SIGINT while the daemon is stopping ends it at once with status `1`.
+
+**A stop during startup** does not start any session: the signal is acted on after every
+required listener is bound and before the first session is started. Nothing is dialled
+by a daemon that is told to stop, or that fails to start.
+
+**In a Graceful Restart window,** whether a peer's routes are being held as stale or the daemon is
+holding its sessions for a replay (`replay_timeout`), a stop does not wait for either timer:
+stale routes are not kept for a session that no longer exists, and a held session has nothing to
+close.
+
+**What this does not cover.** A daemon that exits because a task it cannot run without is lost
+(see [Health and supervision](#health-and-supervision)) stops at once, without a NOTIFICATION,
+and leaves its kernel routes for the next start ([#343](https://github.com/dbrucknr/pathvector/issues/343)). So do SIGKILL and a crash. SIGHUP is not handled.
+
+A peer that negotiated Graceful Restart **without** the "N" bit flushes what it learned on any
+NOTIFICATION (RFC 4724 §4), so `retain` keeps only the kernel routes for it
+([#340](https://github.com/dbrucknr/pathvector/issues/340)).
+
+---
+
 ## Observability
 
 pathvectord exposes a Prometheus-compatible `/metrics` endpoint for monitoring session
@@ -424,8 +568,11 @@ metrics_port = 9179
 On startup you will see:
 
 ```
-INFO pathvectord: Prometheus metrics listening on http://0.0.0.0:9179/metrics
+INFO pathvectord: Prometheus metrics listening on http://127.0.0.1:9179/metrics
 ```
+
+The endpoint listens on loopback unless `metrics_address` says otherwise: a Prometheus server
+on another host needs `metrics_address` set (see [Where `/metrics` listens](#where-metrics-listens)).
 
 ### Metrics reference
 
@@ -553,16 +700,42 @@ rate(pathvectord_bgp_fib_write_failures_total[5m])
 rate(pathvectord_bgp_import_policy_rejected_total[5m])
 ```
 
-### Security note
+### Where `/metrics` listens
 
-The `/metrics` endpoint is unauthenticated. In production, bind pathvectord to a
-management-only interface or use a firewall rule to restrict scrape access to your
-Prometheus server:
+`/metrics` is plain HTTP with no authentication, and its series are labelled by peer
+address, so whoever can reach the port can read the addresses of your peers and how each
+session is doing. Like `health_address` and `[daemon.management] address`, it therefore
+binds loopback by default.
+
+| Setting | Result |
+|---|---|
+| `metrics_port` only | `127.0.0.1:<metrics_port>`: a scraper on the same host (an agent, a sidecar) |
+| `metrics_port` and `metrics_address = "192.0.2.10"` | that address only |
+| `metrics_port` and `metrics_address = "0.0.0.0"` | every IPv4 address of the host |
+| `metrics_port` and `metrics_address = "::"` | every IPv6 address of the host; whether IPv4 connections are accepted too (as IPv4-mapped addresses) depends on the platform's socket defaults, so do not rely on it |
+| `metrics_address` only | nothing is served: `metrics_port` is what enables the endpoint |
+
+`metrics_address` takes one IP address, not a name. Any address that is not loopback, a
+wildcard included, makes the daemon log a warning at startup naming where `/metrics` is
+served. Prefer the address of the interface Prometheus reaches (a management network) to a
+wildcard, and restrict the port to the Prometheus server with a firewall; the daemon does
+not authenticate scrapers:
 
 ```bash
 # Allow only the Prometheus server to scrape
 ufw allow from <prometheus-ip> to any port 9179
 ```
+
+**Upgrading.** Before `metrics_address` existed the endpoint always listened on `0.0.0.0`.
+A deployment that is scraped from another host (or through a published container port)
+must now set `metrics_address`, or its scrapes are refused: Prometheus shows the target as
+down.
+
+**Containers.** A published port (`docker run --publish`, a Kubernetes Service) reaches the
+container's own address, not its loopback, so a container that is scraped from outside
+needs `metrics_address = "0.0.0.0"` (or the container's address), with the publish or
+network policy doing the restricting. Publish it on a host address you mean to scrape from,
+e.g. `--publish 127.0.0.1:9179:9179` for a collector on the host.
 
 ### Cardinality note for dynamic peers
 
@@ -779,17 +952,19 @@ when a client certificate expires.
 
 ##### What a restart interrupts
 
-Plan a rotation like any other restart of the daemon. There is no coordinated
-shutdown yet:
+Plan a rotation like any other restart of the daemon. A stop on SIGTERM is
+[coordinated](#stopping-pathvectord), but a restart still interrupts:
 
-- **Every BGP session drops**, without a NOTIFICATION, and has to re-establish.
+- **Every BGP session drops** (with a Cease NOTIFICATION, when it is stopped on SIGTERM) and has to
+  re-establish.
 - **Peers.** With `graceful_restart_time = 0` they withdraw our routes at once.
   Otherwise they may keep them while we are down, then remove them when the
   session re-establishes and learn them again (see
   [Restarting pathvectord](#restarting-pathvectord)).
 - **Routes learned from peers** are forgotten and learned again.
-- **Kernel routes** (Linux) stay while the daemon is down; startup removes them
-  and they return as routes are learned again.
+- **Kernel routes** (Linux) are removed on SIGTERM by default (`shutdown_mode = "withdraw"`),
+  or stay while the daemon is down with `"retain"`; startup removes any that stayed and they
+  return as routes are learned again.
 - **Originated routes are lost;** a controller must originate them again.
   Peers added with `AddPeer` and `SetImportDefault` / `SetExportDefault`
   changes return from `dynamic_peers.toml` (see
@@ -842,11 +1017,14 @@ The management API used to listen on `0.0.0.0` with reflection on. Now:
 
 | Service | Methods |
 |---|---|
-| `pathvector.v1.PeerService` | `ListPeers`, `GetPeer`, `AddPeer`, `RemovePeer`, `CompleteReplay` |
-| `pathvector.v1.RibService` | `GetBestRoute`, `ListRoutes`, `ListCandidates` |
+| `pathvector.v1.PeerService` | `ListPeers`, `GetPeer`, `WatchPeers` (stream), `AddPeer`, `RemovePeer`, `SoftReset`, `CompleteReplay` |
+| `pathvector.v1.RibService` | `GetBestRoute`, `ListRoutes`, `ListCandidates`, `WatchRoutes` (stream) |
 | `pathvector.v1.PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
 | `pathvector.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `ListOriginatedRoutes` |
-| `pathvector.v1.WatchService` | `WatchRoutes`, `WatchPeers` |
+| `pathvector.v1.RpkiService` | `GetRpkiStatus`, `ValidateRoa` |
+
+There is no separate watch service: the two streams belong to `PeerService` and
+`RibService` (see [`proto/pathvector/v1/management.proto`](../proto/pathvector/v1/management.proto)).
 
 Address bits beyond the prefix length are ignored in every request (RFC 4271
 §4.3): originating `10.1.2.3/8` originates `10.0.0.0/8`, any spelling withdraws
@@ -1054,8 +1232,8 @@ sudo ifconfig lo0 alias 127.0.0.2 up
 **Install GoBGP** (requires Go):
 
 ```bash
-go install github.com/osrg/gobgp/v4/cmd/gobgpd@v4.6.0
-go install github.com/osrg/gobgp/v4/cmd/gobgp@v4.6.0
+go install github.com/osrg/gobgp/v4/cmd/gobgpd@v4.12.0
+go install github.com/osrg/gobgp/v4/cmd/gobgp@v4.12.0
 ```
 
 **`gobgp.toml`** — GoBGP as AS 65001, dialling pathvectord:
@@ -1471,7 +1649,7 @@ warning on each.
 
 | Feature | Status |
 |---|---|
-| RFC 7606 revised error handling | Malformed path attributes reset the session instead of being treated as withdrawals |
+| RFC 7606 revised error handling | Implemented: a malformed path attribute is handled by "treat-as-withdraw" or "attribute discard" as RFC 7606 assigns, not by a session reset. Open gaps: a malformed `MP_REACH_NLRI` / `MP_UNREACH_NLRI` does not always reset the session ([#353](https://github.com/dbrucknr/pathvector/issues/353)), and an attribute length that overruns the Total Attribute Length resets it instead of treat-as-withdraw ([#354](https://github.com/dbrucknr/pathvector/issues/354)). See [`pathvector-session/RFC.md`](../pathvector-session/RFC.md#rfc-7606--revised-error-handling-for-bgp-update-messages) |
 | BGP port binding | Binding port 179 requires root or `CAP_NET_BIND_SERVICE`; use port 1179 in development |
 
 ---
@@ -1518,7 +1696,9 @@ routes immediately on session loss.
 Do **not** rely on graceful restart to carry your routes across a restart of pathvectord:
 
 - On Linux, pathvectord installs kernel routes with protocol tag `RTPROT_BGP`. They survive a
-  crash or a stop and keep forwarding while the daemon is down.
+  crash, and a stop with `shutdown_mode = "retain"`, and keep forwarding while the daemon is
+  down. A stop in the default `"withdraw"` mode removes them first
+  ([Stopping pathvectord](#stopping-pathvectord)).
 - When pathvectord starts again, it removes them before the BGP event loop begins, so that
   nothing stale persists after an unclean shutdown. The cleanup is logged:
 
@@ -1571,8 +1751,9 @@ no connection at all when the peer is removed, nothing can be sent: a peer waiti
 restart keeps our routes until its own timers remove them.
 
 pathvectord has no administrative reset operation, so it never sends Cease / Administrative
-Reset. Stopping the daemon sends no NOTIFICATION, so peers retain its routes as for any lost
-session.
+Reset. Stopping the daemon with SIGTERM or SIGINT sends Cease / Administrative Shutdown (see
+[Stopping pathvectord](#stopping-pathvectord)); only a crash or SIGKILL sends no NOTIFICATION,
+and leaves peers to retain its routes as for any lost session.
 
 Without N, a peer lost again before its End-of-RIB also loses the routes it had not
 re-announced since the previous loss.

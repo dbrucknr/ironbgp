@@ -12,6 +12,7 @@
 
 pub(crate) mod access;
 mod gate;
+pub(crate) mod lifecycle;
 
 #[cfg(test)]
 mod tests;
@@ -33,6 +34,7 @@ use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use crate::config::{ManagementConfig, ManagementTlsConfig};
 use access::{AccessPolicy, PolicyError};
 pub(crate) use gate::AccessGate;
+pub(crate) use lifecycle::Lifecycle;
 
 /// A client that connects and then says nothing must not hold a handshake open.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,6 +52,8 @@ pub(crate) struct ManagementListener {
     pub(crate) reflection: bool,
     /// `None` is plaintext with no authentication.
     pub(crate) tls: Option<MutualTls>,
+    /// Closed by the shutdown sequence: from then on a change is refused.
+    pub(crate) lifecycle: Lifecycle,
 }
 
 /// Why `[daemon.management]` cannot be used. The daemon does not start.
@@ -110,6 +114,7 @@ impl ManagementListener {
             address,
             reflection: config.reflection,
             tls,
+            lifecycle: Lifecycle::default(),
         })
     }
 

@@ -21,7 +21,7 @@ use pathvector_session::message::{
     BgpMessage, NotificationError, NotificationMessage, RouteRefreshMessage,
 };
 use pathvector_session::transport::{
-    SessionCommand, SessionEvent, SessionHandle, TerminationReason,
+    NotificationDelivery, SessionCommand, SessionEvent, SessionHandle, TerminationReason,
 };
 use pathvector_types::AfiSafi;
 use supervision_support::*;
@@ -166,10 +166,20 @@ async fn hold_timer_expires_under_a_flood_of_non_restarting_messages() {
         "HoldTimer serviced only after {} ready messages",
         notification.consumed - before
     );
-    assert!(matches!(
-        events.recv().await,
-        Some(SessionEvent::Terminated(_))
-    ));
+    // Each request read before the timeout is passed on (RFC 2918 §4); the
+    // session then ends.
+    loop {
+        match events.recv().await {
+            Some(SessionEvent::RouteRefresh(AfiSafi::IPV4_UNICAST)) => {}
+            other => {
+                assert!(
+                    matches!(other, Some(SessionEvent::Terminated(_))),
+                    "{other:?}"
+                );
+                break;
+            }
+        }
+    }
 }
 
 // ── Peer stops reading ───────────────────────────────────────────────────────
@@ -410,7 +420,9 @@ async fn permanent_consumer_stall_ends_in_a_bounded_overload_reset() {
         match next_event(&mut handle).await {
             SessionEvent::RouteUpdate(_) => events += 1,
             SessionEvent::Terminated(_) => break,
-            other @ (SessionEvent::Established(_) | SessionEvent::Retired) => {
+            other @ (SessionEvent::Established(_)
+            | SessionEvent::Retired(_)
+            | SessionEvent::RouteRefresh(_)) => {
                 panic!("unexpected {other:?}")
             }
         }
@@ -444,7 +456,7 @@ async fn retiring_behind_a_full_backlog_delivers_every_event() {
     ));
     assert!(matches!(
         next_event(&mut handle).await,
-        SessionEvent::Retired
+        SessionEvent::Retired(NotificationDelivery::NotOwed)
     ));
     assert!(handle.next_event().await.is_none());
 }
@@ -625,4 +637,135 @@ async fn sending_an_update_restarts_the_keepalive_timer() {
     settle().await;
     assert_eq!(peer.keepalive_times().len(), 1);
     assert!(start.elapsed() >= Duration::from_secs(50));
+}
+
+// ── What `Retired` says about the caller's NOTIFICATION (PR #349 review) ─────
+//
+// RFC 4271 §3: "The error notification mechanism used in BGP assumes that TCP
+// supports a 'graceful' close (i.e., that all outstanding data will be
+// delivered before the connection is closed)." A consumer that ends the
+// process on `Retired` (the daemon's shutdown) relies on the NOTIFICATION
+// having left the session by then, and on being told when it did not.
+
+fn administrative_shutdown() -> NotificationMessage {
+    NotificationMessage {
+        error: NotificationError::Cease(
+            pathvector_session::message::CeaseError::AdministrativeShutdown,
+        ),
+        data: vec![],
+    }
+}
+
+fn notifications(peer: &mut MockPeer) -> usize {
+    peer.sent()
+        .iter()
+        .filter(|s| matches!(s.msg, BgpMessage::Notification(_)))
+        .count()
+}
+
+/// `Retired` is not seen while the NOTIFICATION is still in the session's
+/// buffer, and says it was written once it has been.
+#[tokio::test(start_paused = true)]
+async fn retired_waits_for_the_notification_to_be_written() {
+    let (mut handle, mut peer) = established(config(90)).await;
+    peer.clear_sent();
+    peer.set_reading(false);
+    let commands = handle.stop_sender();
+    commands
+        .send(SessionCommand::HardStop(administrative_shutdown()))
+        .await
+        .unwrap();
+    commands.send(SessionCommand::Retire).await.unwrap();
+    settle().await;
+
+    assert!(matches!(
+        next_event(&mut handle).await,
+        SessionEvent::Terminated(TerminationReason::OperatorStop)
+    ));
+    assert_eq!(notifications(&mut peer), 0, "the peer is not reading");
+    assert!(
+        futures::FutureExt::now_or_never(handle.next_event()).is_none(),
+        "Retired was seen before the NOTIFICATION was written"
+    );
+
+    peer.set_reading(true);
+    settle().await;
+    assert_eq!(notifications(&mut peer), 1);
+    assert!(matches!(
+        next_event(&mut handle).await,
+        SessionEvent::Retired(NotificationDelivery::Written)
+    ));
+    assert!(handle.next_event().await.is_none());
+    assert!(!peer.aborted());
+}
+
+/// A NOTIFICATION the peer never takes is given up on after the close flush
+/// timeout, and `Retired` says so rather than reporting success.
+#[tokio::test(start_paused = true)]
+async fn a_notification_never_taken_is_reported_not_written() {
+    let (mut handle, mut peer) = established(config(90)).await;
+    peer.clear_sent();
+    peer.set_reading(false);
+    let commands = handle.stop_sender();
+    commands
+        .send(SessionCommand::HardStop(administrative_shutdown()))
+        .await
+        .unwrap();
+    commands.send(SessionCommand::Retire).await.unwrap();
+    settle().await;
+    assert!(matches!(
+        next_event(&mut handle).await,
+        SessionEvent::Terminated(_)
+    ));
+
+    tokio::time::advance(Duration::from_secs(6)).await;
+    settle().await;
+    assert!(matches!(
+        next_event(&mut handle).await,
+        SessionEvent::Retired(NotificationDelivery::NotWritten)
+    ));
+    assert!(peer.aborted(), "the connection was not reset");
+    assert_eq!(notifications(&mut peer), 0);
+}
+
+/// A write that fails is not a NOTIFICATION written.
+#[tokio::test(start_paused = true)]
+async fn a_notification_whose_write_fails_is_reported_not_written() {
+    let (mut handle, mut peer) = established(config(90)).await;
+    peer.clear_sent();
+    peer.break_writes();
+    let commands = handle.stop_sender();
+    commands
+        .send(SessionCommand::Notification(administrative_shutdown()))
+        .await
+        .unwrap();
+    commands.send(SessionCommand::Retire).await.unwrap();
+    settle().await;
+
+    let mut retired = None;
+    while let Some(event) = futures::FutureExt::now_or_never(handle.next_event()).flatten() {
+        if let SessionEvent::Retired(delivery) = event {
+            retired = Some(delivery);
+        }
+    }
+    assert_eq!(retired, Some(NotificationDelivery::NotWritten));
+    assert_eq!(notifications(&mut peer), 0);
+}
+
+/// Asked for while there is no connection, the NOTIFICATION is owed to
+/// nobody: that is not a failure.
+#[tokio::test(start_paused = true)]
+async fn a_notification_without_a_connection_is_not_owed() {
+    let (transport, _peer) = mock();
+    let mut handle = pathvector_session::transport::spawn_with(config(90), transport);
+    let commands = handle.stop_sender();
+    commands
+        .send(SessionCommand::HardStop(administrative_shutdown()))
+        .await
+        .unwrap();
+    commands.send(SessionCommand::Retire).await.unwrap();
+    assert!(matches!(
+        next_event(&mut handle).await,
+        SessionEvent::Retired(NotificationDelivery::NotOwed)
+    ));
 }

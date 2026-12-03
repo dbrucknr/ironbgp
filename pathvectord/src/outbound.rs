@@ -1006,11 +1006,18 @@ fn send_mp_reach_v6(
     prefixes: Vec<Prefix>,
     update_tx: &mpsc::Sender<UpdateMessage>,
 ) -> bool {
-    attributes.push(PathAttribute::MpReachNlri(MpReachNlri {
-        afi_safi: AfiSafi::IPV6_UNICAST,
-        next_hop,
-        prefixes,
-    }));
+    // RFC 7606 §5.1: MP_REACH_NLRI "SHALL be encoded as the very first path
+    // attribute in an UPDATE message". The session encoder enforces that on
+    // the wire whatever the order here; putting it first here as well keeps
+    // the message the daemon hands over in wire order (issue #310).
+    attributes.insert(
+        0,
+        PathAttribute::MpReachNlri(MpReachNlri {
+            afi_safi: AfiSafi::IPV6_UNICAST,
+            next_hop,
+            prefixes,
+        }),
+    );
     let sent = update_tx
         .try_send(UpdateMessage {
             withdrawn: vec![],

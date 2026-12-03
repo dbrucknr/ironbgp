@@ -442,6 +442,293 @@ view had become unreliable.
 
 ---
 
+## ADR-013 — `/metrics` binds loopback by default; other addresses are allowed with a warning
+
+**Date:** 2026-12  
+**Status:** Accepted (issue #307)
+
+### Context
+
+`/metrics` has no authentication or TLS, and its series are labelled by peer address. It
+used to listen on `0.0.0.0` whenever `metrics_port` was set, while the management API and
+the health endpoints already defaulted to loopback. No BGP RFC says where a metrics endpoint
+listens: this is operational policy.
+
+### Decision
+
+- `[daemon] metrics_address` (an IP literal, as `health_address` is) chooses the address;
+  it defaults to `127.0.0.1`. `metrics_port` stays the only switch that enables the
+  endpoint.
+- Any address that is not loopback, wildcards included, is accepted and logged as a
+  warning at startup. The daemon cannot tell whether a firewall restricts it.
+- If the address cannot be bound, the endpoint is not served and health reports it, as
+  before; the daemon does not fall back to another address, the wildcard least of all,
+  and BGP sessions are not torn down for the loss of optional observability.
+
+### Rationale
+
+- Prometheus's security model advises keeping instrumented binaries' HTTP endpoints off
+  public networks; GoBGP's metrics and profiling listener defaults to `localhost`. Not every
+  exporter does (`frr_exporter` listens on `:9342`), so this is a choice, not a convention.
+- A management-network address with a firewall is a sound deployment, and TLS or
+  authentication can be put in front by a proxy, so non-loopback addresses are not refused.
+- An IP literal keeps startup independent of DNS.
+
+### Consequences
+
+- Breaking for deployments scraped from another host or through a published container
+  port: they must set `metrics_address` (`pathvectord/README.md`, "Where `/metrics`
+  listens"). The e2e harness sets `0.0.0.0` for its Docker bridge.
+- `0.0.0.0` covers IPv4 only; whether `::` also accepts IPv4 depends on the platform.
+
+---
+
+## ADR-014 — A route-reflection loop is withdrawn; an AS_PATH loop is stored ineligible
+
+**Date:** 2026-12-02  
+**Status:** Accepted (issue #308, PR #346)
+
+### Context
+
+Both kinds of loop must keep the looped route out of selection and take the peer's
+older route for the same NLRI out of service: a replacement withdraws it (RFC 4271
+§3.1 (b), §9). Neither RFC says how the looped route itself is kept.
+
+- AS_PATH loop (RFC 4271 §9.1.2: "should be excluded from the Phase 2 decision
+  function"; issue #138): the route **is stored** in the Adj-RIB-In as an ineligible
+  replacement (`import::import_ineligible`).
+- Route-reflection loop, our BGP Identifier as ORIGINATOR_ID or our CLUSTER_ID in
+  CLUSTER_LIST (RFC 4456 §8: "SHOULD be ignored"; issue #308): the announcements are
+  **treated as withdrawn** (`ingress::treat_as_withdraw`), so the older route is removed
+  and nothing of the looped route is stored.
+
+### Decision
+
+Keep the two different on purpose.
+
+The reflection case reuses the withdrawal path that RFC 7606 §2 treat-as-withdraw
+also uses (`import::withdraw_route`). That is a choice of mechanism, not an RFC 7606
+error case: the looped UPDATE is well formed, and RFC 7606 does not revise RFC 4456 §8
+(§7.9 / §7.10 cover only an external neighbor and a wrong length).
+
+### Rationale
+
+- Redundant reflectors in one cluster reflect each other's routes back as a matter of
+  course. Storing those copies would count them toward the peer's max-prefix limit
+  (RFC 4486) and the received-prefix count, and every soft reconfiguration would have to
+  re-check them for the loop.
+- The loop depends only on the received attributes and this router's BGP Identifier
+  and CLUSTER_ID, not on import policy, so a policy change gives soft reconfiguration
+  nothing to re-evaluate.
+- Under Graceful Restart a looped refresh of a stale route removes it at once, and the
+  End-of-RIB sweep that follows finds nothing left (RFC 4724 §4.2;
+  `rr_loop_tests::looped_refresh_of_a_stale_route_withdraws_it_and_end_of_rib_changes_nothing`).
+
+### Consequences
+
+- A reflection-looped route is not in the Adj-RIB-In: it does not count toward
+  max-prefix or `prefixes_received`, and it does not appear anywhere the retained
+  Adj-RIB-In is shown, so it is **absent from rejected-route diagnostics**, unlike an
+  AS_PATH-looped route. The only trace is a `debug`-level log line per UPDATE.
+- An AS_PATH-looped route stays in the Adj-RIB-In, ineligible, counted toward
+  max-prefix, and re-judged on soft reconfiguration.
+- Aligning the two, in either direction, would be a separate decision.
+- The check runs only on a reflector; applying the ORIGINATOR_ID check on other iBGP
+  speakers is issue #356.
+
+---
+
+## ADR-015 — One configuration validator, and a peer in both the file and the sidecar is not an error
+
+**Date:** 2026-12-02  
+**Status:** Accepted (2026-12-02, after review on PR #345). Point 2 departs from the
+wording of issue #234 and was accepted explicitly: the static file wins, with a warning,
+and the saved entry and its stored policy restrictions are preserved. Point 4 (MD5
+passwords checked while decoding) was accepted in the same review.
+
+### Context
+
+Static TOML got no comprehensive check before sessions started, and the checks that
+existed lived in `main` (fib tables, management) or in the gRPC handler (`remote_as`
+0 and 23456). The same input was judged differently by the file and by `AddPeer`.
+Issue #234 asks for one validator, run before any side effect, used by startup and by
+gRPC, with a dry-run command, and for duplicate peers "across static and persisted
+dynamic config" to be rejected.
+
+### Decision
+
+1. **One validator.** `Config::validate()` (pure) and `check_paths` (behind the `Host`
+   port) in `pathvectord/src/validation/`, driven by `preflight::prepare`, which both
+   `pathvectord <config>` and `pathvectord check <config>` call. `AddPeer` calls the
+   per-peer part (`validate_peer`) with the daemon's AS, confederation and MD5 policy.
+2. **A peer in the file and the sidecar stays one peer and a warning.**
+   `persistence::restore` merges the two before validation, the file's entry wins, and
+   `validate()` rejects a duplicate in the merged list, so two sessions to one address
+   cannot start. A name in both is reported, not refused.
+3. **RFC "SHOULD NOT" is a warning.** RFC 7300 §5 says Last ASNs should not be treated
+   as errors, so `local_as = 65535` warns. AS 0 (RFC 7607) and AS_TRANS (RFC 6793) are
+   refused. A graceful restart time that does not fit 12 bits stays clamped, with a
+   warning, because that behaviour is documented and tested.
+4. **An invalid MD5 password stops decoding; it is not collected with the other
+   errors.** Errors are collected once the file has decoded. Syntax errors, values of
+   the wrong type and values that cannot be constructed, which includes an empty
+   `md5_password` or one over 80 bytes, stop at the first one. Diagnostics never print
+   the password.
+
+### Rationale
+
+Point 2: `PERSISTENCE.md` has promised since the sidecar was added that "the config file
+wins" and that the saved entry takes effect again if the peer is later removed from the
+file. Promoting a runtime peer into the file is the natural way to adopt it; refusing to
+start because an operator did so would turn a tidy-up into an outage, and the hazard the
+issue names (two sessions, shared state) cannot occur once the merge has picked one.
+Rejecting would be a one-line change in `preflight::restore_notes` if wanted.
+
+The saved entry stays in the sidecar, untouched, and its stored policy restrictions keep
+applying; if the peer is later removed from the file, the saved entry takes effect again
+(`preflight::tests::a_saved_peer_promoted_into_the_file_and_removed_again_is_restored`).
+This is a local rule about which source owns a peer across restarts, not a duplicate
+policy any RFC prescribes.
+
+Point 4: `Md5Password` (`pathvector-credentials`) cannot hold an invalid key and never
+shows the secret in `Debug` or in its errors. It is shared by the configuration, the
+sidecar, the CLI and gRPC. Checking it in `validate()` instead would mean carrying an
+unchecked secret through runtime state and the sidecar format, which costs more than one
+extra round of fixing a file. An unusable key must still fail before any session
+changes. RFC 5925 §8: "When an endpoint is configured to require TCP MD5 for a
+connection, it must be added to all outgoing segments and validated on all incoming
+segments", and treating a bad key as no key would break that. If errors are to be
+collected across this boundary later, add a separate input type at the parse boundary
+that holds the raw string, collect its errors, and convert it to `Md5Password` only
+afterwards. Runtime types stay validated.
+
+### Consequences
+
+- Settings the daemon used to log a warning for and ignore are now errors: `role` on an
+  iBGP peer, `is_rr_client` on an eBGP peer, `confederation_member` without a
+  confederation. A configuration that started before may now be refused; `check` names
+  each. The runtime warnings remain for configurations built without the validator.
+- The validator reads, never writes. What only the host can say (kernel TCP MD5 support,
+  bind privilege, ACLs) is still reported by the daemon when it first needs it.
+
+---
+
+## ADR-016 — A handshake that fails during a Graceful Restart window keeps the retained routes
+
+**Date:** 2026-12-02  
+**Status:** Accepted (issue #218, PR #348). An interpretation where the RFCs are silent.
+
+### Context
+
+While a Graceful Restart peer's routes are retained (RFC 4724 §4.2), the session keeps
+dialling. A new connection can fail before Established: TCP fails, or the peer sends a
+NOTIFICATION, possibly a Hard Reset (RFC 8538 §3), in OpenSent or OpenConfirm. Before
+issue #218, a failure in OpenConfirm was reported as `SessionTerminated` and the daemon
+flushed the retained routes.
+
+What the RFCs say:
+
+- RFC 4724 §4.2: "If the session does not get re-established within the "Restart Time"
+  that the peer advertised previously, the Receiving Speaker MUST delete all the stale
+  routes from the peer that it is retaining."
+- RFC 8538 §2: new Graceful Restart parameters "apply once the session has transitioned
+  into ESTABLISHED state."
+- RFC 4724 §4: "the normal BGP procedures MUST be followed when the TCP session terminates
+  due to the sending or receiving of a BGP NOTIFICATION message."
+- RFC 8538 §3.2: "Whenever a BGP speaker receives a Hard Reset, the speaker MUST terminate
+  the BGP session following the standard procedures in [RFC4271]."
+
+None of these says whether a NOTIFICATION, Hard Reset included, on a connection that
+never reached Established ends routing state retained from an earlier session. The RFCs
+do not exempt that case, and they do not make the Restart Time the only way retained
+routes end (the RFC 8538 §4.1 stale timer and removing the peer also end them).
+
+### Decision
+
+Every failure before Established, Hard Reset included, keeps the retained routes and the
+deadline the original loss set. The session emits no `SessionTerminated` before
+Established. The daemon ignores a `Terminated` that arrives while a restart window is open
+and no session has been Established since. Removing the peer still flushes, through
+`Retired`.
+
+### Rationale
+
+- A failed handshake re-establishes nothing, so under RFC 4724 §4.2 it neither ends nor
+  renews the Restart Time. Under RFC 8538 §2 the failed OPEN's parameters never apply.
+- The connection carried no UPDATE. The RFC 4271 procedures release the connection's own
+  resources, and it has none.
+- Retention stays bounded by the Restart Time the peer advertised previously and by the
+  stale timer.
+- The review of PR #348 cites BIRD as separating the two cases the same way at source
+  level: `bgp_conn_enter_close_state` and `bgp_conn_enter_idle_state` call
+  `bgp_conn_leave_established_state` only when the previous state was Established. This
+  supports the reading but is not an interoperability result.
+
+**Rejected:** flushing on a pre-Established Hard Reset, by reading RFC 8538 §3.1 ("the
+session is to be fully terminated") as covering routes retained from an earlier session.
+That reading is defensible. Choose it if an operator needs a Hard Reset sent during the
+handshake to clear retained state at once.
+
+### Consequences
+
+- A peer that keeps failing its handshakes keeps its stale routes until the Restart Time
+  or the stale timer ends them, not sooner.
+- `SessionTerminated` means what its documentation says ("after being Established").
+  Handshake attempts do not count as session losses in metrics. Diagnostics for failed
+  attempts, if needed, must come from somewhere else and must not reintroduce this event.
+- Tests: `pathvectord` `daemon::gr_handshake_failure_tests` and `pathvector-session`
+  `fsm::tests::no_failure_before_established_reports_a_terminated_session`.
+
+---
+
+## ADR-017 — What a coordinated shutdown tells peers, and when it counts as clean
+
+**Date:** 2026-12-02  
+**Status:** Accepted (issue #233, PR #349); follow-ups #340–#344
+
+### Context
+
+On SIGTERM or SIGINT the daemon closes every session with a NOTIFICATION, then withdraws
+or keeps its kernel routes (`shutdown_mode`), within `shutdown_deadline`, and exits 0 or 1.
+A service manager reads the exit status as whether the stop was clean.
+
+### Decision
+
+- **Default `withdraw`**: Cease / Administrative Shutdown (RFC 4486 §4), inside a Hard
+  Reset where the RFC 8538 "N" bit was exchanged (§3.1, §5.2); every kernel route the
+  daemon holds, null routes included, is removed. **Opt-in `retain`**: the plain Cease, so
+  an N peer keeps our routes as stale (RFC 8538 §4), and the kernel routes stay.
+  RFC 8538 §5.1 leaves when to send a Hard Reset to the implementation and suggests it for
+  Administrative Shutdown; this is policy, not an RFC mandate for one mode.
+- **Work in flight is discarded**, not drained, once producers are quiesced: UPDATEs not
+  yet sent and changes not yet applied (with `withdraw`) are dropped.
+- **Clean means verified.** The exit is 0 only if every session reported its NOTIFICATION
+  written to the connection before it closed (or had no connection to write it to), and
+  the kernel step finished: no route left that could not be removed (`withdraw`), no
+  prefix left not as the Loc-RIB last chose (`retain`). Anything unknown counts as not
+  done.
+- "Written" is what a sender can know: handed to the operating system before the close,
+  which RFC 4271 §3 assumes TCP then delivers. It is not proof of receipt (#344).
+
+### Rationale
+
+A peer that does not receive the NOTIFICATION sees a lost connection and, if it is a
+Graceful Restart helper, keeps our routes for its restart window (RFC 4724 §4.2) toward a
+router whose kernel routes may just have been removed. Reporting such a stop as clean hid
+exactly the case operators need to see. The 5-second default and the half-and-half split
+of the deadline are operational choices, configurable, and not RFC requirements.
+
+### Consequences
+
+- `SessionEvent::Retired` carries a `NotificationDelivery`, and is emitted only after the
+  closing connection has written its NOTIFICATION or given up.
+- Retain without N cannot preserve the peer's routes (RFC 4724 §4: a NOTIFICATION means the
+  normal procedures); a close without NOTIFICATION for that case is #340.
+- Real-kernel evidence (IPv4, IPv6, blackholes, retain and restart cleanup, failed writes,
+  journal contents) remains a deployment gate in `PRODUCTION_READINESS.md`.
+
+---
+
 ## ADR-018 — Originated routes: eBGP next-hop rewriting stays the default, preservation is explicit
 
 **Date:** 2026-12-02  

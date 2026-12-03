@@ -136,7 +136,11 @@ jobs:
     # runs are cancelled by the workflow-level concurrency group, which keeps
     # re-sync pushes cheap.
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 30, not 20: a change to Cargo.lock invalidates the cached dependency
+    # layer of the pathvectord image, which then builds in ~11.5 min instead
+    # of ~6, and the job (tests ~5.5 min, setup and post steps ~3) ran past
+    # 20 (#326).
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -167,7 +171,7 @@ jobs:
           tags: pathvector-gobgpd-test:latest
           build-args: |
             TARGETARCH=amd64
-            GOBGP_VERSION=4.6.0
+            GOBGP_VERSION=4.12.0
           cache-from: type=gha,scope=gobgpd
           cache-to: type=gha,mode=max,scope=gobgpd
 

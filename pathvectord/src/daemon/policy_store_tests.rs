@@ -250,7 +250,9 @@ impl SessionHandle for NoSession {
         while let Some(command) = commands.recv().await {
             if matches!(command, SessionCommand::Retire) {
                 self.2 = None;
-                return Some(SessionEvent::Retired);
+                return Some(SessionEvent::Retired(
+                    pathvector_session::transport::NotificationDelivery::NotOwed,
+                ));
             }
         }
         None

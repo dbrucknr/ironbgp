@@ -398,9 +398,9 @@ To peer pathvectord with GoBGP in Docker, save this as `Dockerfile.gobgp`:
 ```dockerfile
 FROM alpine
 
-RUN wget -q https://github.com/osrg/gobgp/releases/download/v4.6.0/gobgp_4.6.0_linux_amd64.tar.gz \
-    && tar xf gobgp_4.6.0_linux_amd64.tar.gz \
-    && rm gobgp_4.6.0_linux_amd64.tar.gz
+RUN wget -q https://github.com/osrg/gobgp/releases/download/v4.12.0/gobgp_4.12.0_linux_amd64.tar.gz \
+    && tar xf gobgp_4.12.0_linux_amd64.tar.gz \
+    && rm gobgp_4.12.0_linux_amd64.tar.gz
 
 EXPOSE 179 50051
 
@@ -425,7 +425,8 @@ services:
     cap_add:
       - NET_ADMIN       # required for kernel route installation (RTPROT_BGP)
     networks:
-      - bgp
+      bgp:
+        ipv4_address: 172.30.0.11
     depends_on:
       - gobgp
 
@@ -436,11 +437,18 @@ services:
     volumes:
       - ./gobgp.conf:/gobgp.conf:ro
     networks:
-      - bgp
+      bgp:
+        ipv4_address: 172.30.0.10
 
+# Fixed addresses, because both configurations name their peer by IP address:
+# pathvectord does not resolve host names, and exits with "invalid IP address
+# syntax" if given one.
 networks:
   bgp:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
 ```
 
 With a minimal `gobgp.conf`:
@@ -452,7 +460,7 @@ With a minimal `gobgp.conf`:
 
 [[neighbors]]
   [neighbors.config]
-    neighbor-address = "pathvectord"   # Docker DNS resolves the service name
+    neighbor-address = "172.30.0.11"   # pathvectord's fixed address
     peer-as          = 65002
   [neighbors.transport.config]
     passive-mode = true
@@ -471,7 +479,7 @@ grpc_port = 51200
 management = { address = "0.0.0.0", allow_insecure = true }
 
 [[peers]]
-address        = "gobgp"   # Docker DNS resolves the service name
+address        = "172.30.0.10"   # GoBGP's fixed address; an IP address, not a host name
 remote_as      = 65001
 import_default = "accept"
 export_default = "accept"

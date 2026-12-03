@@ -19,6 +19,10 @@
 This document covers the local development workflow, CI requirements, and known
 pain points. Read it before your first pull request.
 
+Read [Engineering principles](ENGINEERING_PRINCIPLES.md) for the contracts and
+evidence expected in implementation and review. Protocol changes must also
+follow the RFC discipline in [AGENTS.md](AGENTS.md).
+
 ---
 
 ## Prerequisites

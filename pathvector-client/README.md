@@ -10,8 +10,10 @@ all without shelling out to the `pathvector` CLI.
 
 ## What does this crate do?
 
-`pathvectord` exposes three gRPC services (Peer, RIB, Policy, Origination, Watch). This
-crate wraps those services in a typed, async Rust API so you never have to write Protobuf
+`pathvectord` exposes five gRPC services in `proto/pathvector/v1/management.proto`:
+`PeerService`, `RibService`, `PolicyService`, `OriginationService` and `RpkiService`.
+There is no separate watch service: `WatchPeers` and `WatchRoutes` are streaming calls of
+the Peer and RIB services. This crate wraps those services in a typed, async Rust API so you never have to write Protobuf
 or gRPC boilerplate. It also provides:
 
 - **`DaemonClient` trait** — the abstract interface. Write code against the trait; inject
@@ -36,9 +38,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{} — {:?}", peer.address, peer.session_state);
     }
 
-    // Get all best routes
-    for route in client.list_routes(None).await? {
-        println!("{} via {}", route.prefix, route.next_hop);
+    // Get all best routes, a page at a time
+    for route in client.list_all_routes(None).await? {
+        // `next_hop` is `None` when the route has no NEXT_HOP.
+        println!("{} via {:?}", route.prefix, route.next_hop);
     }
 
     Ok(())
@@ -74,8 +77,9 @@ certificates for tests.
 
 ## `DaemonClient` trait
 
-All methods are `async`. The trait is `Send + 'static` so implementations work across
-thread and task boundaries.
+Every method returns a future that is `Send`, so calls can be spawned on a
+multi-threaded Tokio runtime. The trait itself has no supertraits: it does not require
+the implementing type to be `Send` or `'static`.
 
 ```rust,no_run
 use std::net::IpAddr;
@@ -112,14 +116,40 @@ async fn list_peers(client: &mut impl DaemonClient) -> Result<Vec<PeerState>, Cl
 | `watch_peers()` | Stream live peer state changes |
 | `add_peer(params)` | Add a peer at runtime without restarting the daemon |
 | `remove_peer(addr)` | Remove a peer and withdraw all its routes from the Loc-RIB |
+| `soft_reset(addr, afi_safi)` | Send a ROUTE-REFRESH (RFC 2918) for `"ipv4"` or `"ipv6"` |
+| `complete_replay(instance)` | Tell a daemon started with `replay_timeout` that every originated route is in |
+| `get_rpki_status()` | RTR session status and ROA cache statistics |
+| `validate_roa(prefix, origin_as)` | Validate one `(prefix, origin AS)` pair against the live ROA cache |
+
+Peer arguments accept IPv4 and IPv6 addresses (the `&str` ones parse either).
+
+### What a `Route` carries
+
+`Route` is the management API's view of a route, not the whole UPDATE. It has the
+prefix, the peer, NEXT_HOP, AS_PATH, ORIGIN, LOCAL_PREF, MED, standard, large and
+extended communities, ATOMIC_AGGREGATE and AGGREGATOR. It does not carry
+ORIGINATOR_ID, CLUSTER_LIST, OTC or unrecognized attributes, which the daemon keeps.
+For an IPv6 next hop sent with a link-local address as well, `next_hop` is the global
+address only.
 
 ---
 
 ## Streaming with `watch_routes`
 
 `watch_routes` returns a `BoxStream` of `RouteEvent` values. The stream opens with a
-snapshot of the current RIB (`Current` events), then signals `EndInitial`, then streams
-`Announced` and `Withdrawn` events as the RIB changes.
+snapshot of the current best routes (`Current` events), then signals `EndInitial`, then
+streams `Announced` and `Withdrawn` events as the Loc-RIB changes.
+
+- **The peer filter applies to the snapshot only.** `watch_routes(Some(peer))` limits the
+  `Current` events to routes that peer won (`"local"` selects originated routes); the
+  live deltas after `EndInitial` are for every peer. Filter them yourself.
+- **Deltas can repeat the snapshot.** The daemon subscribes to changes before it takes
+  the snapshot, so a change made in between appears in both.
+- **A slow reader is cut off.** The daemon keeps the last 1024 changes for its
+  subscribers. A reader that falls further behind gets one `ClientError::Rpc` with code
+  `DATA_LOSS`, and the stream ends. Open a new stream to get a fresh snapshot.
+- **A stream is not a durable log.** It cannot be resumed: after a reconnect or a daemon
+  restart, start again from the new snapshot. `watch_peers` behaves the same way.
 
 ```rust,no_run
 use futures::StreamExt;
@@ -135,7 +165,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         match event.event_type {
             RouteEventType::Current | RouteEventType::Announced => {
                 if let Some(route) = event.route {
-                    println!("+ {} via {}", route.prefix, route.next_hop);
+                    println!("+ {} via {:?}", route.prefix, route.next_hop);
                 }
             }
             RouteEventType::Withdrawn => {
@@ -156,17 +186,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Originating routes
 
 ```rust,no_run
-use std::net::Ipv4Addr;
-use pathvector_client::{DaemonClient, PathvectorClient, types::OriginateRouteParams};
+use pathvector_client::{
+    DaemonClient, PathvectorClient,
+    types::{OriginateRouteParams, Origin},
+};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut client = PathvectorClient::connect("http://127.0.0.1:50051")?;
 
     client.originate_route(OriginateRouteParams {
-        prefix:   "203.0.113.0/24".to_owned(),
-        next_hop: "10.0.0.2".to_owned(),
-        med:      None,
+        prefix:               "203.0.113.0/24".to_owned(),
+        next_hop:             "10.0.0.2".to_owned(),
+        origin:               Origin::Igp,
+        communities:          vec![],
+        large_communities:    vec![],
+        extended_communities: vec![],
+        local_pref:           None,
+        med:                  None,
     }).await?;
 
     println!("Route originated.");
@@ -302,9 +339,13 @@ documented in TODO.md.
 
 ## Testing with `DaemonClient`
 
-Write your application code against `impl DaemonClient`. In tests, inject a
-`MockDaemonClient` from `pathvector/src/client_trait.rs` (or write your own) instead of
-connecting to a live daemon.
+Write your application code against `impl DaemonClient`. In tests, pass your own
+implementation of the trait instead of connecting to a live daemon. The crate does not
+export a mock: the [`DaemonClient` rustdoc](src/client_trait.rs) has a complete stub
+that implements every method, which you can copy and change.
+
+The outline below is **pseudocode**: `FakeClient` stands for such a stub, and `..`
+stands for the remaining `PeerState` fields. It is not compiled.
 
 ```rust,ignore
 // Application code
@@ -320,12 +361,12 @@ async fn show_established_peers(client: &mut impl DaemonClient) -> Vec<String> {
 // Test — no daemon, no network
 #[tokio::test]
 async fn only_established_peers_are_shown() {
-    let mut mock = MockDaemonClient::new();
-    mock.peers = vec![
-        PeerState { address: "10.0.0.1".to_owned(), session_state: SessionState::Established, .. },
-        PeerState { address: "10.0.0.2".to_owned(), session_state: SessionState::Idle, .. },
+    let mut fake = FakeClient::default();
+    fake.peers = vec![
+        PeerState { address: "10.0.0.1".parse().unwrap(), session_state: SessionState::Established, .. },
+        PeerState { address: "10.0.0.2".parse().unwrap(), session_state: SessionState::Idle, .. },
     ];
-    let result = show_established_peers(&mut mock).await;
+    let result = show_established_peers(&mut fake).await;
     assert_eq!(result, ["10.0.0.1"]);
 }
 ```
@@ -347,11 +388,33 @@ connection failure (the gRPC channel is lazy).
 
 ---
 
+## Limits and requirements
+
+- **Building needs `protoc`.** `build.rs` generates the gRPC code with
+  `tonic-prost-build`, which runs the Protocol Buffers compiler (`protoc` ≥ 3 on
+  `PATH`, or set `PROTOC`).
+- **Construct the client inside a Tokio runtime.** `connect` and `connect_tls` do not
+  open a connection (the channel is lazy), but they start a background task, and they
+  panic if no Tokio runtime is running. `#[tokio::main]` or `Runtime::enter` is enough.
+- **Response size.** The client accepts responses up to gRPC's default 4 MiB, and 8 MiB
+  from the Origination service. `list_routes(peer)` asks for the whole table in one
+  response, which fails with `RESOURCE_EXHAUSTED` for a large table; `list_all_routes`
+  asks for 5000 routes at a time. Each stream event is a separate message.
+- **Pages are not a snapshot.** `list_all_routes` reads each page from the table as it is
+  then, ordered by prefix: a route that changes during the listing may be missed or
+  shown in its later state, and a daemon restart between pages is not detected.
+  `originated_routes` does detect a restart (it compares `daemon_instance_id` across
+  pages and starts again), but changes made while it reads may or may not be included.
+- **Serde.** With the `serde` feature, every type in `types` except `ReplayOutcome`
+  implements `Serialize` and `Deserialize`.
+
 ## Running tests
 
 ```bash
 cargo test -p pathvector-client
 ```
+
+The README's Rust examples are compiled by `cargo test --doc -p pathvector-client`.
 
 ---
 

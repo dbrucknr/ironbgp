@@ -760,6 +760,10 @@ export_default = "accept"
 
 /// Writes a pathvectord config with `metrics_port` set, for
 /// [`MetricsHarness`]. Otherwise identical to [`write_daemon_config`].
+///
+/// `metrics_address` is the wildcard: the endpoint is scraped through a
+/// published port, which Docker forwards to the container's own address, not
+/// to its loopback, where the default would leave it.
 fn write_daemon_config_with_metrics(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
     let mut f = NamedTempFile::new().expect("create temp pathvectord config");
     write!(
@@ -772,6 +776,7 @@ hold_time    = 9
 grpc_port    = {PATHVECTORD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 metrics_port = {PATHVECTORD_METRICS_PORT}
+metrics_address = "0.0.0.0"
 "#
     )
     .expect("write pathvectord config header");
@@ -4163,37 +4168,185 @@ pub async fn wait_for_gobgp_rib_entry_v6(
     }
 }
 
-/// Polls `gobgp global rib` until `prefix` is absent (withdrawn from the RIB).
+/// Reads one `gobgp [-a FAMILY] global rib -j` observation: whether `prefix`
+/// is in GoBGP's global RIB.
+///
+/// Only a successful run that printed a JSON object counts as an observation
+/// (`cmd/gobgp/neighbor.go` in GoBGP 4.6.0 and in 4.12.0, the version CI
+/// runs, prints `map[prefix]Destination`, so an empty RIB is `{}`). A failed
+/// `docker exec` or `gobgp` run, or output that is not that object, is an
+/// error: losing the observer is not evidence that a route was withdrawn.
 ///
 /// # Errors
 ///
-/// Returns `Err(String)` if `timeout` expires before the prefix disappears.
+/// Returns `Err(String)` when `success` is false or `stdout` is not a JSON
+/// object.
+pub fn gobgp_rib_holds(
+    success: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+    prefix: &str,
+) -> Result<bool, String> {
+    if !success {
+        return Err(format!(
+            "`gobgp global rib` failed; stderr: {}",
+            String::from_utf8_lossy(stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(stdout);
+    match serde_json::from_str::<serde_json::Value>(text.trim()) {
+        Ok(serde_json::Value::Object(rib)) => Ok(rib.contains_key(prefix)),
+        Ok(_) | Err(_) => Err(format!(
+            "`gobgp global rib -j` printed no RIB object: {:?}",
+            text.trim()
+        )),
+    }
+}
+
+/// The command [`wait_for_gobgp_rib_withdrawn`] and its variants run to reach
+/// GoBGP, before the `exec CONTAINER gobgp ...` arguments. Tests of the
+/// deadline contract put a shell script in its place.
+const DOCKER: &[&str] = &["docker"];
+
+/// Runs `gobgp global rib -j` (with `-a ipv6` for IPv6) in `container_id`
+/// once, through `command` (normally [`DOCKER`]), and says whether `prefix`
+/// is there ([`gobgp_rib_holds`]).
+///
+/// The run is given `budget`. If it has not finished by then, it is killed and
+/// reaped, and the observation is an error: an observer that cannot answer in
+/// time says nothing about the route.
+async fn observe_gobgp_rib(
+    command: &[&str],
+    container_id: &str,
+    prefix: &str,
+    ipv6: bool,
+    budget: Duration,
+) -> Result<bool, String> {
+    use tokio::io::AsyncReadExt as _;
+
+    let (program, leading) = command.split_first().expect("a command to run");
+    let mut args = leading.to_vec();
+    args.extend(["exec", container_id, "gobgp", "global", "rib", "-j"]);
+    if ipv6 {
+        args.extend(["-a", "ipv6"]);
+    }
+    let mut child = tokio::process::Command::new(program)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Should this future itself be dropped mid-run.
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("could not run docker exec in {container_id}: {e}"))?;
+    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        unreachable!("both are piped");
+    };
+    let run = async {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (read_out, read_err, status) = tokio::join!(
+            stdout.read_to_end(&mut out),
+            stderr.read_to_end(&mut err),
+            child.wait(),
+        );
+        read_out
+            .and(read_err)
+            .and(status)
+            .map(|status| (status, out, err))
+    };
+    let finished = tokio::time::timeout(budget, run).await;
+    let Ok(finished) = finished else {
+        // Kill and reap; the run's own outcome no longer matters.
+        let _ = child.kill().await;
+        return Err(format!(
+            "observing {prefix} in {container_id}: `docker exec gobgp global rib` did not \
+             finish within the {budget:?} left before the deadline; killed it"
+        ));
+    };
+    let (status, out, err) =
+        finished.map_err(|e| format!("could not run docker exec in {container_id}: {e}"))?;
+    gobgp_rib_holds(status.success(), &out, &err, prefix)
+        .map_err(|e| format!("observing {prefix} in {container_id}: {e}"))
+}
+
+/// Polls through `command` until an observation shows `prefix` absent.
+///
+/// Absence counts only from an observation that both started and finished
+/// by `deadline`: GoBGP's answer then describes its RIB no later than the
+/// deadline. One that finishes later proves nothing about the deadline (a
+/// withdrawal could have come from the RFC 4724 §4.2 Restart Time expiring
+/// instead), so it is an error, as is a deadline that passes before an
+/// observation can start. Each run is killed if it is still going at the
+/// deadline.
+async fn wait_for_absent(
+    command: &[&str],
+    container_id: &str,
+    prefix: &str,
+    ipv6: bool,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    let mut seen_present = false;
+    loop {
+        let started = tokio::time::Instant::now();
+        if started >= deadline {
+            return Err(if seen_present {
+                format!("prefix {prefix} was still in GoBGP's global RIB at the deadline")
+            } else {
+                format!("the deadline passed before {prefix} could be observed in GoBGP's RIB")
+            });
+        }
+        let present =
+            observe_gobgp_rib(command, container_id, prefix, ipv6, deadline - started).await?;
+        let finished = tokio::time::Instant::now();
+        if finished > deadline {
+            return Err(format!(
+                "the observation of {prefix} in GoBGP's RIB finished {:?} after the \
+                 deadline; it cannot show the state at the deadline",
+                finished - deadline
+            ));
+        }
+        if !present {
+            return Ok(());
+        }
+        seen_present = true;
+        tokio::time::sleep(Duration::from_millis(500).min(deadline - finished)).await;
+    }
+}
+
+/// Polls `gobgp global rib` until `prefix` is absent (withdrawn from the RIB).
+///
+/// Absence counts only from a successful observation ([`gobgp_rib_holds`])
+/// that started and finished before `timeout` ran out; a later one is an
+/// error, not a success.
+///
+/// # Errors
+///
+/// Returns `Err(String)` if `timeout` expires with the prefix still present,
+/// if an observation is still running or finishes after it (the run is
+/// killed at the deadline), or as soon as the RIB cannot be observed (Docker
+/// cannot be run, the container or `gobgp` fails, or the output cannot be
+/// read).
 pub async fn wait_for_gobgp_rib_withdrawn(
     container_id: &str,
     prefix: &str,
     timeout: Duration,
 ) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        if tokio::time::Instant::now() > deadline {
-            return Err(format!(
-                "timed out waiting for prefix {prefix} to be withdrawn from GoBGP global RIB"
-            ));
-        }
-        let out = Command::new("docker")
-            .args(["exec", container_id, "gobgp", "global", "rib"])
-            .output();
-        match out {
-            Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if !text.contains(prefix) {
-                    return Ok(());
-                }
-            }
-            Err(_) => return Ok(()), // container gone — route is certainly absent
-        }
-    }
+    wait_for_gobgp_rib_withdrawn_by(container_id, prefix, tokio::time::Instant::now() + timeout)
+        .await
+}
+
+/// [`wait_for_gobgp_rib_withdrawn`] with a deadline fixed by the caller, so
+/// that it can be measured from the event the withdrawal must follow.
+///
+/// # Errors
+///
+/// As [`wait_for_gobgp_rib_withdrawn`].
+pub async fn wait_for_gobgp_rib_withdrawn_by(
+    container_id: &str,
+    prefix: &str,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    wait_for_absent(DOCKER, container_id, prefix, false, deadline).await
 }
 
 /// Polls `gobgp global rib -a ipv6` until `prefix` is absent (withdrawn).
@@ -4202,32 +4355,65 @@ pub async fn wait_for_gobgp_rib_withdrawn(
 ///
 /// # Errors
 ///
-/// Returns `Err(String)` if `timeout` expires before the prefix disappears.
+/// As [`wait_for_gobgp_rib_withdrawn`].
 pub async fn wait_for_gobgp_rib_withdrawn_v6(
     container_id: &str,
     prefix: &str,
     timeout: Duration,
 ) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        if tokio::time::Instant::now() > deadline {
-            return Err(format!(
-                "timed out waiting for IPv6 prefix {prefix} to be withdrawn from GoBGP global RIB"
-            ));
-        }
-        let out = Command::new("docker")
-            .args(["exec", container_id, "gobgp", "global", "rib", "-a", "ipv6"])
-            .output();
-        match out {
-            Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if !text.contains(prefix) {
-                    return Ok(());
-                }
-            }
-            Err(_) => return Ok(()), // container gone — route is certainly absent
-        }
+    wait_for_absent(
+        DOCKER,
+        container_id,
+        prefix,
+        true,
+        tokio::time::Instant::now() + timeout,
+    )
+    .await
+}
+
+/// Checks `gobgp neighbor ADDR -j` output for a negotiated Graceful Restart
+/// in which GoBGP is the Receiving Speaker for IPv4 unicast: GoBGP advertised
+/// the capability itself, and received it from the neighbor with IPv4 unicast
+/// among its families. RFC 4724 §4.2: "When the Receiving Speaker detects
+/// termination of the TCP session for a BGP session with a peer that has
+/// advertised the Graceful Restart Capability, it MUST retain the routes
+/// received from the peer for all the address families that were previously
+/// received in the Graceful Restart Capability".
+///
+/// GoBGP 4.6.0 and 4.12.0 (the version CI runs) print the `api.Peer` with
+/// `encoding/json`, so a capability is
+/// `{"Cap":{"GracefulRestart":{"time":..,"tuples":[{"family":{"afi":1,"safi":1}}]}}}`
+/// under `state.remote_cap` / `state.local_cap`.
+///
+/// # Errors
+///
+/// Returns `Err(String)` if the JSON cannot be read or the capability is not
+/// on both sides.
+pub fn gobgp_gr_negotiated_for_ipv4_unicast(json: &str) -> Result<(), String> {
+    let peer: serde_json::Value = serde_json::from_str(json.trim())
+        .map_err(|e| format!("`gobgp neighbor -j` output is not JSON ({e}): {json:?}"))?;
+    let graceful_restart = |side: &str| -> Vec<serde_json::Value> {
+        peer["state"][side]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|cap| cap["Cap"].get("GracefulRestart").cloned())
+            .collect()
+    };
+    if graceful_restart("local_cap").is_empty() {
+        return Err(format!("GoBGP did not advertise Graceful Restart: {json}"));
+    }
+    let ipv4_unicast = graceful_restart("remote_cap").iter().any(|gr| {
+        gr["tuples"].as_array().into_iter().flatten().any(|t| {
+            t["family"]["afi"].as_u64() == Some(1) && t["family"]["safi"].as_u64() == Some(1)
+        })
+    });
+    if ipv4_unicast {
+        Ok(())
+    } else {
+        Err(format!(
+            "GoBGP did not receive Graceful Restart for IPv4 unicast from the neighbor: {json}"
+        ))
     }
 }
 
@@ -5311,7 +5497,7 @@ impl RrHarness {
 
 // ── BirdHarness ──────────────────────────────────────────────────────────────
 
-/// BIRD 2 image built by `just e2e-images` from `e2e/Dockerfile.bird`.
+/// BIRD image built by `just e2e-images` from `e2e/Dockerfile.bird`.
 pub const BIRD_IMAGE: &str = "pathvector-bird-test";
 
 /// Derives the per-test BIRD subnet and fixed IPs from `test_id`.
@@ -5343,7 +5529,7 @@ pub fn bird_pathvectord_ip(test_id: u32) -> String {
 /// Uses the standard `bgp_id = "10.0.0.2"` (the router ID, not the interface
 /// address).  The eBGP NEXT_HOP is now set to the TCP session's local address
 /// (the container's 172.31.50.0/24 interface IP) by `prepare_outbound`, so
-/// BIRD 2's RFC 4271 §5.1.3 reachability check passes without conflating the
+/// BIRD's RFC 4271 §5.1.3 reachability check passes without conflating the
 /// router ID with the NEXT_HOP.
 fn write_daemon_config_bird(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
     let mut f = NamedTempFile::new().expect("create temp pathvectord bird config");
@@ -5377,7 +5563,7 @@ export_default = "accept"
     f
 }
 
-/// Writes a BIRD 2 config file.
+/// Writes a BIRD config file.
 ///
 /// - `routes`: prefixes BIRD announces to pathvectord via a `protocol static`
 ///   (blackhole, exported with `next hop self`).  Pass `&[]` for session-only
@@ -5474,8 +5660,10 @@ pub async fn wait_for_bird_rib_entry(
 /// Returns the NEXT_HOP (`via`) address for `prefix` in BIRD's RIB as seen by
 /// the `pathvectord` protocol, or `None` if the route is not present.
 ///
-/// Runs `birdc show route all protocol pathvectord` and parses the
-/// `BGP.next_hop: <IP>` line that BIRD 2 emits in the detailed attribute dump.
+/// Runs `birdc show route all protocol pathvectord` and parses the next-hop
+/// line of the detailed attribute dump: `bgp_next_hop: <IP>` in BIRD 3,
+/// `BGP.next_hop: <IP>` in BIRD 2 (both are accepted, so the image can be
+/// built with either `BIRD_VERSION`).
 /// This is the value BIRD stored from the UPDATE's NEXT_HOP attribute — exactly
 /// what RFC 4271 §5.1.3 requires to be the session's local interface address.
 #[must_use]
@@ -5496,23 +5684,25 @@ pub fn get_bird_next_hop(container_id: &str, prefix: &str) -> Option<std::net::I
 
     let text = String::from_utf8_lossy(&out.stdout);
 
-    // Only look at lines that belong to the target prefix block.
-    // BIRD output groups lines under the prefix header; we scan for
-    // `BGP.next_hop:` after we've seen the prefix header line.
+    // Only look at the lines of the target prefix's block. A block starts with
+    // a route line (`203.0.114.0/24  unicast [pathvectord ...]`) followed by
+    // its attribute lines. Don't rely on indentation to find the block's end:
+    // the attribute lines are not reliably indented across BIRD versions. A
+    // block ends at the next route line, which (for IPv4) starts with a digit;
+    // attribute lines start with a letter.
     let mut in_prefix = false;
     for line in text.lines() {
-        if line.contains(prefix) {
-            in_prefix = true;
-        }
-        // A new non-indented line that doesn't start with whitespace signals
-        // the start of a different prefix block.
-        if in_prefix && !line.starts_with('\t') && !line.starts_with(' ') && !line.contains(prefix)
-        {
-            in_prefix = false;
+        let line = line.trim();
+        if line.starts_with(|c: char| c.is_ascii_digit()) {
+            in_prefix = line.split_whitespace().next() == Some(prefix);
+            continue;
         }
         if in_prefix {
-            // `\tBGP.next_hop: 172.31.50.20`
-            if let Some(rest) = line.trim().strip_prefix("BGP.next_hop:") {
+            // `bgp_next_hop: 172.31.50.20` (BIRD 3) or `BGP.next_hop: ...` (BIRD 2)
+            if let Some(rest) = line
+                .strip_prefix("bgp_next_hop:")
+                .or_else(|| line.strip_prefix("BGP.next_hop:"))
+            {
                 return rest.trim().parse().ok();
             }
         }
@@ -5520,7 +5710,7 @@ pub fn get_bird_next_hop(container_id: &str, prefix: &str) -> Option<std::net::I
     None
 }
 
-/// A fully-wired test environment: isolated Docker network + BIRD 2 container +
+/// A fully-wired test environment: isolated Docker network + BIRD container +
 /// `pathvectord` container + connected [`PathvectorClient`], with the BGP
 /// session already `Established`.
 ///
@@ -5629,7 +5819,7 @@ impl BirdHarness {
         let bird_ip: Ipv4Addr = bird_ip_str.parse().unwrap();
         wait_for_established(&mut client, bird_ip, Duration::from_secs(30))
             .await
-            .expect("BGP session with BIRD 2 did not reach Established within 30 s");
+            .expect("BGP session with BIRD did not reach Established within 30 s");
 
         let container_id = bird.0.clone();
         BirdHarness {
@@ -5963,7 +6153,6 @@ router bgp 65001
  neighbor {pathvectord_ip} remote-as 65002
  neighbor {pathvectord_ip} passive
  neighbor {pathvectord_ip} graceful-restart
- neighbor {pathvectord_ip} graceful-restart-notification
  !
  address-family ipv4 unicast
   neighbor {pathvectord_ip} activate
@@ -6091,7 +6280,9 @@ impl FrrHarness {
     /// Both FRR and pathvectord configured with N-bit and `restart_time` for
     /// RFC 8538 notification-mode testing.
     ///
-    /// FRR uses `neighbor X graceful-restart-notification` (RFC 8538 N-bit).
+    /// FRR 10.7.1 advertises the N bit by default once graceful restart is
+    /// on (it rejects `neighbor X graceful-restart-notification` as an
+    /// unknown command, so the config no longer carries it).
     /// pathvectord uses `graceful_restart_time = restart_secs` (sets N-bit too).
     ///
     /// # Panics
@@ -8283,7 +8474,245 @@ exit
 
 #[cfg(test)]
 mod tests {
-    use super::{daemon_binary, target_dir, workspace_root};
+    use super::{
+        daemon_binary, gobgp_gr_negotiated_for_ipv4_unicast, gobgp_rib_holds, target_dir,
+        workspace_root,
+    };
+
+    const PREFIX: &str = "192.0.2.0/24";
+
+    /// A failed `docker exec` (container gone, `gobgp` cannot reach `gobgpd`)
+    /// prints nothing on stdout. That is not an empty RIB.
+    #[test]
+    fn a_failed_rib_observation_is_an_error_not_an_absence() {
+        let err = gobgp_rib_holds(false, b"", b"Error: No such container: abc", PREFIX)
+            .expect_err("a failed exec must not read as withdrawn");
+        assert!(err.contains("No such container"), "{err}");
+        // Even with output that would otherwise say "absent".
+        assert!(gobgp_rib_holds(false, b"{}", b"", PREFIX).is_err());
+    }
+
+    #[test]
+    fn malformed_rib_output_is_an_error() {
+        for stdout in [
+            &b""[..],
+            b"Network not in table",
+            b"[]",
+            b"null",
+            b"{\"192.0.2",
+        ] {
+            assert!(
+                gobgp_rib_holds(true, stdout, b"", PREFIX).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(stdout)
+            );
+        }
+    }
+
+    #[test]
+    fn a_route_still_present_is_seen() {
+        let stdout = br#"{"192.0.2.0/24":[{"nlri":{"prefix":"192.0.2.0/24"}}]}"#;
+        assert_eq!(gobgp_rib_holds(true, stdout, b"", PREFIX), Ok(true));
+    }
+
+    /// The prefix is matched as a whole key, not as a substring.
+    #[test]
+    fn only_a_successful_observation_without_the_prefix_is_absence() {
+        assert_eq!(gobgp_rib_holds(true, b"{}\n", b"", PREFIX), Ok(false));
+        let other = br#"{"192.0.2.0/25":[{}],"10.192.0.2/32":[{}]}"#;
+        assert_eq!(gobgp_rib_holds(true, other, b"", PREFIX), Ok(false));
+    }
+
+    fn neighbor(local: &str, remote: &str) -> String {
+        format!(
+            r#"{{"conf":{{"peer_asn":65002}},"state":{{"session_state":6,"local_cap":[{local}],"remote_cap":[{remote}]}}}}"#
+        )
+    }
+
+    const MP: &str = r#"{"Cap":{"MultiProtocol":{"family":{"afi":1,"safi":1}}}}"#;
+    const GR_V4: &str = r#"{"Cap":{"GracefulRestart":{"flags":4,"time":30,"tuples":[{"family":{"afi":1,"safi":1}}]}}}"#;
+    const GR_V6_ONLY: &str =
+        r#"{"Cap":{"GracefulRestart":{"time":30,"tuples":[{"family":{"afi":2,"safi":1}}]}}}"#;
+
+    #[test]
+    fn gr_is_negotiated_when_both_sides_advertise_it_for_ipv4_unicast() {
+        let json = neighbor(&format!("{MP},{GR_V4}"), &format!("{MP},{GR_V4}"));
+        assert_eq!(gobgp_gr_negotiated_for_ipv4_unicast(&json), Ok(()));
+    }
+
+    #[test]
+    fn gr_is_not_negotiated_without_both_sides_and_the_family() {
+        // The neighbor did not advertise it.
+        assert!(gobgp_gr_negotiated_for_ipv4_unicast(&neighbor(GR_V4, MP)).is_err());
+        // GoBGP did not.
+        assert!(gobgp_gr_negotiated_for_ipv4_unicast(&neighbor(MP, GR_V4)).is_err());
+        // Not for IPv4 unicast (RFC 4724 §4.2 retains only listed families).
+        assert!(gobgp_gr_negotiated_for_ipv4_unicast(&neighbor(GR_V4, GR_V6_ONLY)).is_err());
+        // No state, or not JSON at all.
+        assert!(gobgp_gr_negotiated_for_ipv4_unicast("{}").is_err());
+        assert!(gobgp_gr_negotiated_for_ipv4_unicast("").is_err());
+    }
+
+    /// The deadline contract of `wait_for_absent`, which the SIGTERM test
+    /// relies on: absence must be seen by the deadline, because a withdrawal
+    /// seen later could be RFC 4724 §4.2 ("If the session does not get
+    /// re-established within the 'Restart Time' ... the Receiving Speaker MUST
+    /// delete all the stale routes") rather than the NOTIFICATION's
+    /// immediate termination (RFC 8538 §3.2). GoBGP is replaced by
+    /// `sh -c SCRIPT`, given the `exec CONTAINER gobgp ...` arguments, so these
+    /// run without Docker and touch no shared state but their own temp dir.
+    mod withdrawal_deadline {
+        use std::path::Path;
+        use std::time::Duration;
+
+        use tokio::time::Instant;
+
+        use super::super::wait_for_absent;
+
+        const PREFIX: &str = "192.0.2.0/24";
+        const PRESENT: &str = r#"{"192.0.2.0/24":[{}]}"#;
+
+        async fn wait(script: &str, deadline: Instant) -> Result<(), String> {
+            wait_for_absent(
+                &["sh", "-c", script, "fake-docker"],
+                "gobgpd",
+                PREFIX,
+                false,
+                deadline,
+            )
+            .await
+        }
+
+        /// Prints the RIB with the prefix while `flag` does not exist, and an
+        /// empty one once it does.
+        fn present_until(flag: &Path) -> String {
+            format!(
+                "if [ -e '{}' ]; then echo '{{}}'; else echo '{PRESENT}'; fi",
+                flag.display()
+            )
+        }
+
+        /// Creates `flag` at `at`, on a thread of its own, so that it happens
+        /// on time even while the test's runtime is busy.
+        fn withdraw_at(flag: &Path, at: Instant) -> std::thread::JoinHandle<()> {
+            let flag = flag.to_owned();
+            let at = at.into_std();
+            std::thread::spawn(move || {
+                std::thread::sleep(at.saturating_duration_since(std::time::Instant::now()));
+                std::fs::write(flag, b"").unwrap();
+            })
+        }
+
+        #[tokio::test]
+        async fn an_expired_deadline_fails_without_observing() {
+            let dir = tempfile::tempdir().unwrap();
+            let ran = dir.path().join("ran");
+            let script = format!("touch '{}'; echo '{{}}'", ran.display());
+            let err = wait(&script, Instant::now() - Duration::from_millis(1))
+                .await
+                .expect_err("no observation, no evidence of a withdrawal");
+            assert!(err.contains("deadline passed before"), "{err}");
+            assert!(
+                !ran.exists(),
+                "an observation was started after the deadline"
+            );
+        }
+
+        /// The reviewer's reproduction: an observer that answers "absent" only
+        /// after the deadline.
+        #[tokio::test]
+        async fn a_slow_observation_of_absence_is_not_on_time() {
+            let start = Instant::now();
+            let err = wait("sleep 2; echo '{}'", start + Duration::from_millis(100))
+                .await
+                .expect_err("absence seen after the deadline is not on time");
+            assert!(err.contains("did not finish"), "{err}");
+            assert!(
+                start.elapsed() < Duration::from_millis(1500),
+                "the run was not cut off"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_route_that_goes_only_after_the_deadline_is_a_failure() {
+            let dir = tempfile::tempdir().unwrap();
+            let flag = dir.path().join("withdrawn");
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(800);
+            let withdraw = withdraw_at(&flag, deadline + Duration::from_millis(200));
+            // Each observation takes 300 ms, so one may be under way when the
+            // deadline passes and see the route gone only afterwards.
+            let script = format!("sleep 0.3; {}", present_until(&flag));
+            let err = wait(&script, deadline)
+                .await
+                .expect_err("the route was still there at the deadline");
+            assert!(
+                err.contains("still in GoBGP's global RIB at the deadline"),
+                "{err}"
+            );
+            withdraw.join().unwrap();
+        }
+
+        #[tokio::test]
+        async fn absence_seen_before_the_deadline_is_success() {
+            assert_eq!(
+                wait("echo '{}'", Instant::now() + Duration::from_secs(10)).await,
+                Ok(())
+            );
+
+            // Present at first, gone well before the deadline.
+            let dir = tempfile::tempdir().unwrap();
+            let flag = dir.path().join("withdrawn");
+            let withdraw = withdraw_at(&flag, Instant::now() + Duration::from_millis(300));
+            assert_eq!(
+                wait(
+                    &present_until(&flag),
+                    Instant::now() + Duration::from_secs(10)
+                )
+                .await,
+                Ok(())
+            );
+            withdraw.join().unwrap();
+        }
+
+        /// An observer that never answers is killed and reaped at the
+        /// deadline, and the wait fails then rather than blocking.
+        #[tokio::test]
+        async fn a_hung_observer_is_killed_at_the_deadline() {
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("pid");
+            let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+            let start = Instant::now();
+            let err = wait(&script, start + Duration::from_millis(500))
+                .await
+                .expect_err("a hung observer is no observation");
+            assert!(err.contains("killed"), "{err}");
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "{:?}",
+                start.elapsed()
+            );
+            let pid = std::fs::read_to_string(&pid_file).unwrap();
+            if cfg!(target_os = "linux") {
+                assert!(
+                    !Path::new("/proc").join(pid.trim()).exists(),
+                    "the observer process {} is still there",
+                    pid.trim()
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_failed_observation_is_an_error() {
+            let err = wait(
+                "echo 'No such container' >&2; exit 1",
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await
+            .expect_err("a failed exec is not a withdrawal");
+            assert!(err.contains("No such container"), "{err}");
+        }
+    }
 
     /// `workspace_root()` resolves `env!("CARGO_MANIFEST_DIR").parent()`, which
     /// must be the directory that owns the workspace `Cargo.toml`.

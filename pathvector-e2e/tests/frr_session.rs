@@ -72,7 +72,7 @@ async fn frr_list_peers_includes_frr_peer() {
 /// RFC 4724 §3 — When `restarting = true` is set, pathvectord must set the
 /// Restart State (R) bit in its GracefulRestart capability OPEN parameter.
 ///
-/// FRR 8.4.x exposes the received R-bit in `show bgp neighbors <addr> json`
+/// FRR exposes the received R-bit in `show bgp neighbors <addr> json`
 /// as `gracefulRestartInfo.rBit`, making it the most direct external proof
 /// that the R-bit encoding is correct.  (GoBGP's `peer_restarting` field is
 /// only set transiently and is cleared before polling is practical.)
@@ -85,7 +85,7 @@ async fn frr_gr_r_bit_set_in_open_when_restarting() {
     let h = FrrHarness::new_gr_restarting(120).await;
     let pv_ip = h.pathvectord_ip.to_string();
 
-    // FRR 8.4.x: `show bgp neighbors <addr> json`
+    // FRR: `show bgp neighbors <addr> json`
     // gracefulRestartInfo.rBit = true iff peer sent R=1 in its OPEN.
     //
     // pathvectord reporting the session Established doesn't guarantee FRR has
@@ -108,15 +108,18 @@ async fn frr_gr_r_bit_set_in_open_when_restarting() {
 /// see R=0 — advertising R=1 past the window is incorrect and would cause peers
 /// to defer stale-route cleanup indefinitely.
 ///
-/// Mechanism under test: `SetCapabilities` is pushed on `SessionEvent::Terminated`
-/// before `ConnectRetry` fires.  The fresh capabilities are built with
-/// `restarting=false` (window expired), so the next OPEN carries R=0.
+/// Mechanism under test: when it spawns the session, pathvectord also gives it
+/// a second capability set (`SessionHandle::set_reconnect_capabilities`), which
+/// the session sends in every OPEN after it has first been Established. That
+/// set always has R=0 (`LocalRestartBits::RE_ESTABLISHING`; RFC 4724 §4.2), so
+/// the reconnect OPEN carries R=0. Waiting past the window is not what clears
+/// it: any reconnect after the first Established session would.
 ///
 /// Sequence:
 /// 1. Start with `restarting=true`, `graceful_restart_time=5` — FRR sees rBit=true.
 /// 2. Wait 7 s — window expires.
 /// 3. FRR resets the session via `clear bgp <addr>` (sends NOTIFICATION+CEASE).
-/// 4. pathvectord: Terminated → SetCapabilities(R=0) → ConnectRetry → reconnect.
+/// 4. pathvectord: Terminated → ConnectRetry → reconnect with the reconnect set (R=0).
 /// 5. Assert FRR sees rBit=false on the new session.
 #[tokio::test]
 async fn frr_gr_r_bit_cleared_after_restart_window_expires() {
@@ -144,7 +147,8 @@ async fn frr_gr_r_bit_cleared_after_restart_window_expires() {
     tokio::time::sleep(Duration::from_secs(7)).await;
 
     // Phase 3: reset the session from FRR's side.  FRR sends NOTIFICATION+CEASE;
-    // pathvectord receives it, fires Terminated, pushes SetCapabilities(R=0).
+    // pathvectord receives it and fires Terminated; its next OPEN uses the
+    // reconnect capability set (R=0).
     Command::new("docker")
         .args([
             "exec",
@@ -180,7 +184,7 @@ async fn frr_gr_r_bit_cleared_after_restart_window_expires() {
     let json = String::from_utf8_lossy(&out.stdout);
     assert!(
         !json.contains(r#""rBit": true"#) && !json.contains(r#""rBit":true"#),
-        "rBit must be false after restart window expired — SetCapabilities must have \
-         cleared R before the reconnect OPEN was sent;\nactual:\n{json}"
+        "rBit must be false after restart window expired — the reconnect \
+         capability set must have cleared R in the reconnect OPEN;\nactual:\n{json}"
     );
 }
