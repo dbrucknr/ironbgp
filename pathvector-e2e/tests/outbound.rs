@@ -110,6 +110,7 @@ async fn originated_v6_route_propagates_to_gobgp() {
             extended_communities: vec![],
             local_pref: None,
             med: None,
+            next_hop_requirement: pathvector_client::types::NextHopRequirement::default(),
         })
         .await
         .expect("originate_route RPC failed");

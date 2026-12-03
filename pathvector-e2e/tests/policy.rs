@@ -266,6 +266,7 @@ async fn export_default_reject_blocks_ipv6_propagation_to_peer() {
             extended_communities: vec![],
             local_pref: None,
             med: None,
+            next_hop_requirement: pathvector_client::types::NextHopRequirement::default(),
         })
         .await
         .expect("originate_route RPC failed");

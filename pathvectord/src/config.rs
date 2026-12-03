@@ -6,6 +6,7 @@ use std::{
 };
 
 use pathvector_policy::DefaultAction;
+pub use pathvector_rib::next_hop::OriginatedNextHop;
 use pathvector_session::transport::tcp_md5::Md5Enforcement;
 use serde::{Deserialize, Serialize};
 
@@ -805,6 +806,27 @@ impl From<StaleRouteTime> for u16 {
     }
 }
 
+/// TOML spelling of [`OriginatedNextHop`]: `"rewrite"` or `"preserve"`.
+mod originated_next_hop_text {
+    use pathvector_rib::next_hop::OriginatedNextHop;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(
+        mode: &OriginatedNextHop,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(mode.as_str())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<OriginatedNextHop, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(D::Error::custom)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct PeerConfig {
     /// The peer's address — either IPv4 or IPv6. Determines which TCP
@@ -902,6 +924,42 @@ pub struct PeerConfig {
     /// ```
     #[serde(default)]
     pub next_hop_self: bool,
+    /// What this session does with the `NEXT_HOP` of an IPv4 route that this
+    /// speaker originates (`OriginateRoute`): `"rewrite"` (the default) or
+    /// `"preserve"`.
+    ///
+    /// The default is the conventional behaviour of RFC 4271 §5.1.3: toward an
+    /// eBGP peer the route carries this speaker's own address on the session,
+    /// whatever next hop it was originated with. `"preserve"` sends the next
+    /// hop the route was originated with, to this peer, whatever its type and
+    /// `next_hop_self`. Learned routes are never affected.
+    ///
+    /// `"preserve"` is a **configured deviation** from the §5.1.3 default
+    /// toward an external peer, not something the RFC authorises: a "third
+    /// party" next hop is allowed there only "provided that peer X shares a
+    /// common subnet with this address", and the daemon does not check that.
+    /// Use it when the peer is meant to receive the address the controller
+    /// chose, for example a discard address. The `SHALL NOT` of §5.1.3 still
+    /// applies: a route is never sent to a peer with that peer's own address
+    /// as its next hop.
+    ///
+    /// ```toml
+    /// [[peers]]
+    /// address               = "198.51.100.1"
+    /// remote_as             = 64496
+    /// originated_next_hop_v4 = "preserve"
+    /// ```
+    #[serde(default, with = "originated_next_hop_text")]
+    pub originated_next_hop_v4: OriginatedNextHop,
+    /// The same for an IPv6 route that this speaker originates. The address
+    /// families are independent: a peer may preserve one and rewrite the other.
+    ///
+    /// For IPv6 the preserved next hop is the global address the route was
+    /// originated with (RFC 2545 §3); a route originated "from this speaker"
+    /// (`next_hop` empty or `::`) has none to preserve and is sent
+    /// `daemon.local_ipv6`, whatever this setting is.
+    #[serde(default, with = "originated_next_hop_text")]
+    pub originated_next_hop_v6: OriginatedNextHop,
     /// Per-peer BGP hold time in seconds, overriding `daemon.hold_time`.
     ///
     /// When omitted the peer inherits the daemon-level `hold_time` (default 90 s).
@@ -1784,5 +1842,54 @@ mod as_zero_tests {
         assert_eq!(time("stale_route_time = 65535").unwrap(), secs(65535));
         assert!(time("stale_route_time = 65536").is_err());
         assert!(time("stale_route_time = -1").is_err());
+    }
+}
+
+#[cfg(test)]
+mod originated_next_hop_tests {
+    use super::*;
+
+    fn peer(settings: &str) -> Result<PeerConfig, String> {
+        let text = format!(
+            "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n\n\
+             [[peers]]\naddress = \"10.0.0.2\"\nremote_as = 65002\n{settings}\n"
+        );
+        toml::from_str::<Config>(&text)
+            .map(|mut c| c.peers.remove(0))
+            .map_err(|e| describe_toml_error(&e, Some(&text)))
+    }
+
+    /// ADR-018 point 1: the rewrite stays the default.
+    #[test]
+    fn omitted_is_rewrite_for_both_families() {
+        let p = peer("").unwrap();
+        assert_eq!(p.originated_next_hop_v4, OriginatedNextHop::Rewrite);
+        assert_eq!(p.originated_next_hop_v6, OriginatedNextHop::Rewrite);
+    }
+
+    #[test]
+    fn each_family_is_set_on_its_own() {
+        let p = peer("originated_next_hop_v6 = \"preserve\"").unwrap();
+        assert_eq!(p.originated_next_hop_v4, OriginatedNextHop::Rewrite);
+        assert_eq!(p.originated_next_hop_v6, OriginatedNextHop::Preserve);
+        let p = peer("originated_next_hop_v4 = \"preserve\"\noriginated_next_hop_v6 = \"rewrite\"")
+            .unwrap();
+        assert_eq!(p.originated_next_hop_v4, OriginatedNextHop::Preserve);
+        assert_eq!(p.originated_next_hop_v6, OriginatedNextHop::Rewrite);
+    }
+
+    /// A bool or a misspelling is not accepted as a spelling of the setting.
+    #[test]
+    fn anything_else_is_a_config_error_naming_the_choices() {
+        for bad in ["true", "\"keep\"", "\"Preserve\"", "\"\"", "1"] {
+            assert!(
+                peer(&format!("originated_next_hop_v4 = {bad}")).is_err(),
+                "{bad} must not be accepted"
+            );
+        }
+        let Err(error) = peer("originated_next_hop_v4 = \"keep\"") else {
+            panic!("keep must not be accepted")
+        };
+        assert!(error.contains("\"rewrite\" or \"preserve\""), "{error}");
     }
 }

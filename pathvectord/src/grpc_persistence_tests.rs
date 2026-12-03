@@ -223,6 +223,7 @@ async fn the_inventory_returns_originated_routes_faithfully_in_pages() {
         extended_communities: vec![vec![0, 2, 0, 1, 0, 0, 0, 7]],
         local_pref: Some(200),
         med: Some(30),
+        next_hop_requirement: Default::default(),
     };
     let prefixes = [
         "198.51.100.0/24",
@@ -458,6 +459,7 @@ fn with_communities(prefix: String, count: u32) -> pathvector_client::types::Ori
         extended_communities: vec![],
         local_pref: None,
         med: None,
+        next_hop_requirement: Default::default(),
     }
 }
 

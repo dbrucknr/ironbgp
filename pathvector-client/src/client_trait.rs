@@ -42,11 +42,11 @@
 //!     fn clear_stored_policy(&mut self, _: IpAddr, _: pathvector_client::types::PolicyDirection) -> impl Future<Output = Result<(), ClientError>> + Send {
 //!         async { Ok(()) }
 //!     }
-//!     fn originate_route(&mut self, _: OriginateRouteParams) -> impl Future<Output = Result<(), ClientError>> + Send {
-//!         async { Ok(()) }
+//!     fn originate_route(&mut self, _: OriginateRouteParams) -> impl Future<Output = Result<Vec<pathvector_client::types::AdvertisedNextHop>, ClientError>> + Send {
+//!         async { Ok(vec![]) }
 //!     }
-//!     fn originate_routes(&mut self, _: Vec<OriginateRouteParams>) -> impl Future<Output = Result<u32, ClientError>> + Send {
-//!         async { Ok(0) }
+//!     fn originate_routes(&mut self, _: Vec<OriginateRouteParams>) -> impl Future<Output = Result<pathvector_client::types::OriginateRoutesOutcome, ClientError>> + Send {
+//!         async { Ok(pathvector_client::types::OriginateRoutesOutcome { count: 0, results: vec![] }) }
 //!     }
 //!     fn withdraw_originated_route(&mut self, _: &str) -> impl Future<Output = Result<(), ClientError>> + Send {
 //!         async { Ok(()) }
@@ -98,18 +98,17 @@ use crate::{
     BoxStream, PathvectorClient,
     error::ClientError,
     proto::{
-        AddPeerRequest, ClearStoredPolicyRequest, CompleteReplayRequest, GetBestRouteRequest,
-        GetPeerRequest, GetRpkiStatusRequest, ListCandidatesRequest, ListPeersRequest,
-        ListRoutesRequest, ListStoredPoliciesRequest, OriginateRouteRequest,
-        OriginateRoutesRequest, PolicyAction, PolicyDirection as ProtoPolicyDirection,
+        ClearStoredPolicyRequest, CompleteReplayRequest, GetBestRouteRequest, GetPeerRequest,
+        GetRpkiStatusRequest, ListCandidatesRequest, ListPeersRequest, ListRoutesRequest,
+        ListStoredPoliciesRequest, PolicyAction, PolicyDirection as ProtoPolicyDirection,
         RemovePeerRequest, SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest,
         ValidateRoaRequest, WatchPeersRequest, WatchRoutesRequest, WithdrawOriginatedRouteRequest,
         WithdrawOriginatedRoutesRequest,
     },
     types::{
-        AddPeerParams, DaemonInstanceId, OriginateRouteParams, OriginatedRoutes, PeerEvent,
-        PeerState, PolicyDirection, ReplayOutcome, RoaValidity, Route, RouteEvent, RpkiStatus,
-        StoredPolicy,
+        AddPeerParams, AdvertisedNextHop, DaemonInstanceId, OriginateRouteParams,
+        OriginateRoutesOutcome, OriginatedRoutes, PeerEvent, PeerState, PolicyDirection,
+        ReplayOutcome, RoaValidity, Route, RouteEvent, RpkiStatus, StoredPolicy,
     },
 };
 
@@ -207,17 +206,19 @@ pub trait DaemonClient {
     ) -> impl Future<Output = Result<(), ClientError>> + Send;
 
     /// Inject a single locally originated route into the daemon's Loc-RIB.
+    /// Returns the next hop each established peer has for it; see
+    /// [`PathvectorClient::originate_route`].
     fn originate_route(
         &mut self,
         params: OriginateRouteParams,
-    ) -> impl Future<Output = Result<(), ClientError>> + Send;
+    ) -> impl Future<Output = Result<Vec<AdvertisedNextHop>, ClientError>> + Send;
 
     /// Batch-inject routes into the daemon's Loc-RIB.  Returns the number of
-    /// routes accepted.
+    /// routes accepted and what the peers have for each.
     fn originate_routes(
         &mut self,
         routes: Vec<OriginateRouteParams>,
-    ) -> impl Future<Output = Result<u32, ClientError>> + Send;
+    ) -> impl Future<Output = Result<OriginateRoutesOutcome, ClientError>> + Send;
 
     /// Withdraw a single locally originated route.  No-op if not previously
     /// originated.
@@ -617,28 +618,18 @@ impl DaemonClient for PathvectorClient {
         Ok(())
     }
 
-    async fn originate_route(&mut self, params: OriginateRouteParams) -> Result<(), ClientError> {
-        self.origination
-            .originate_route(OriginateRouteRequest::from(params))
-            .await?;
-        Ok(())
+    async fn originate_route(
+        &mut self,
+        params: OriginateRouteParams,
+    ) -> Result<Vec<AdvertisedNextHop>, ClientError> {
+        PathvectorClient::originate_route(self, params).await
     }
 
     async fn originate_routes(
         &mut self,
         routes: Vec<OriginateRouteParams>,
-    ) -> Result<u32, ClientError> {
-        let resp = self
-            .origination
-            .originate_routes(OriginateRoutesRequest {
-                routes: routes
-                    .into_iter()
-                    .map(OriginateRouteRequest::from)
-                    .collect(),
-            })
-            .await?
-            .into_inner();
-        Ok(resp.count)
+    ) -> Result<OriginateRoutesOutcome, ClientError> {
+        PathvectorClient::originate_routes(self, routes).await
     }
 
     async fn withdraw_originated_route(&mut self, prefix: &str) -> Result<(), ClientError> {
@@ -716,8 +707,7 @@ impl DaemonClient for PathvectorClient {
     }
 
     async fn add_peer(&mut self, params: AddPeerParams) -> Result<(), ClientError> {
-        self.peers.add_peer(AddPeerRequest::from(params)).await?;
-        Ok(())
+        PathvectorClient::add_peer(self, params).await
     }
 
     async fn remove_peer(&mut self, address: IpAddr) -> Result<(), ClientError> {
@@ -846,15 +836,21 @@ mod tests {
             Ok(())
         }
 
-        async fn originate_route(&mut self, _: OriginateRouteParams) -> Result<(), ClientError> {
-            Ok(())
+        async fn originate_route(
+            &mut self,
+            _: OriginateRouteParams,
+        ) -> Result<Vec<AdvertisedNextHop>, ClientError> {
+            Ok(Vec::new())
         }
 
         async fn originate_routes(
             &mut self,
             routes: Vec<OriginateRouteParams>,
-        ) -> Result<u32, ClientError> {
-            Ok(u32::try_from(routes.len()).unwrap_or(u32::MAX))
+        ) -> Result<OriginateRoutesOutcome, ClientError> {
+            Ok(OriginateRoutesOutcome {
+                count: u32::try_from(routes.len()).unwrap_or(u32::MAX),
+                results: Vec::new(),
+            })
         }
 
         async fn withdraw_originated_route(&mut self, _: &str) -> Result<(), ClientError> {
@@ -938,6 +934,7 @@ mod tests {
             extended_communities: vec![],
             local_pref: None,
             med: None,
+            next_hop_requirement: Default::default(),
         }
     }
 
@@ -963,7 +960,8 @@ mod tests {
         assert_eq!(
             c.originate_routes(vec![make_params(), make_params()])
                 .await
-                .unwrap(),
+                .unwrap()
+                .count,
             2
         );
         assert!(c.withdraw_originated_route("1.2.3.4/32").await.is_ok());
@@ -985,6 +983,8 @@ mod tests {
                 import_default: None,
                 export_default: None,
                 md5_password: None,
+                originated_next_hop_v4: Default::default(),
+                originated_next_hop_v6: Default::default(),
             })
             .await
             .is_ok()
@@ -1102,6 +1102,8 @@ mod tests {
                 import_default: None,
                 export_default: None,
                 md5_password: None,
+                originated_next_hop_v4: Default::default(),
+                originated_next_hop_v6: Default::default(),
             })
             .await,
             Err(ClientError::Rpc(_))
@@ -1185,14 +1187,17 @@ mod tests {
             async fn originate_route(
                 &mut self,
                 _: OriginateRouteParams,
-            ) -> Result<(), ClientError> {
-                Ok(())
+            ) -> Result<Vec<AdvertisedNextHop>, ClientError> {
+                Ok(Vec::new())
             }
             async fn originate_routes(
                 &mut self,
                 r: Vec<OriginateRouteParams>,
-            ) -> Result<u32, ClientError> {
-                Ok(u32::try_from(r.len()).unwrap_or(u32::MAX))
+            ) -> Result<OriginateRoutesOutcome, ClientError> {
+                Ok(OriginateRoutesOutcome {
+                    count: u32::try_from(r.len()).unwrap_or(u32::MAX),
+                    results: Vec::new(),
+                })
             }
             async fn withdraw_originated_route(&mut self, _: &str) -> Result<(), ClientError> {
                 Ok(())
@@ -1300,7 +1305,8 @@ mod tests {
             client
                 .originate_routes(vec![make_params(), make_params()])
                 .await
-                .unwrap(),
+                .unwrap()
+                .count,
             2
         );
         assert!(client.withdraw_originated_route("1.2.3.4/32").await.is_ok());
@@ -1323,6 +1329,8 @@ mod tests {
                     import_default: None,
                     export_default: None,
                     md5_password: None,
+                    originated_next_hop_v4: Default::default(),
+                    originated_next_hop_v6: Default::default(),
                 })
                 .await
                 .is_ok()

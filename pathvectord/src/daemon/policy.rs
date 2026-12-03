@@ -268,7 +268,7 @@ impl DaemonState {
                 IpAddr::V6(_) => None,
             })
             .unwrap_or(self.rib.local_bgp_id);
-        let next_hop_self = self.rib.next_hop_self_peers.contains(&peer_ip);
+        let next_hop_treatment = self.rib.next_hop_treatment_v4(&peer_ip);
         let v4_deferred = self.selection_deferral.v4_deferred();
         let v6_deferred = self.selection_deferral.v6_deferred();
 
@@ -290,7 +290,7 @@ impl DaemonState {
                         local_as,
                         public_as,
                         local_next_hop,
-                        next_hop_self,
+                        next_hop_treatment,
                         v4_deferred,
                     )
                 })
@@ -302,6 +302,7 @@ impl DaemonState {
             let nlris_v6: Vec<Nlri<Ipv6Addr>> =
                 self.rib.loc_rib_v6.best_routes().map(|(n, _)| n).collect();
             let local_ipv6 = self.rib.local_ipv6;
+            let next_hop_treatment_v6 = self.rib.next_hop_treatment_v6(&peer_ip);
             if let (Some(export_policy_v6), Some(adj_rib_out_v6), true) = (
                 self.export_policies_v6.get(&peer_ip),
                 self.adj_ribs_out_v6.get_mut(&peer_ip),
@@ -320,7 +321,7 @@ impl DaemonState {
                             local_as,
                             public_as,
                             local_ipv6,
-                            next_hop_self,
+                            next_hop_treatment_v6,
                             v6_deferred,
                         )
                     })

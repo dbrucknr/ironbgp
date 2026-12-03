@@ -34,6 +34,8 @@ fn full_peer() -> PeerConfig {
         md5_password: Some("s3cr3t".parse().unwrap()),
         is_rr_client: true,
         next_hop_self: true,
+        originated_next_hop_v4: Default::default(),
+        originated_next_hop_v6: Default::default(),
         hold_time: Some(60),
         shutdown_message: Some("maintenance".to_owned()),
         connect_retry_time: Some(15),

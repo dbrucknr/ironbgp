@@ -122,6 +122,8 @@ fn peer_config(address: IpAddr, md5: Option<&str>) -> config::PeerConfig {
         md5_password: md5.map(|k| k.parse().unwrap()),
         is_rr_client: false,
         next_hop_self: false,
+        originated_next_hop_v4: Default::default(),
+        originated_next_hop_v6: Default::default(),
         hold_time: None,
         shutdown_message: None,
         connect_retry_time: None,

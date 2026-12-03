@@ -31,6 +31,7 @@ fn basic_params(prefix: &str) -> OriginateRouteParams {
         extended_communities: vec![],
         local_pref: None,
         med: None,
+        next_hop_requirement: pathvector_client::types::NextHopRequirement::default(),
     }
 }
 
@@ -253,6 +254,7 @@ async fn originated_route_has_correct_attributes() {
         extended_communities: vec![],
         local_pref: Some(150),
         med: Some(100),
+        next_hop_requirement: pathvector_client::types::NextHopRequirement::default(),
     };
     h.client
         .originate_route(params)
@@ -394,6 +396,7 @@ async fn originated_route_with_blackhole_community_propagates() {
         extended_communities: vec![],
         local_pref: None,
         med: None,
+        next_hop_requirement: pathvector_client::types::NextHopRequirement::default(),
     };
     h.client
         .originate_route(params)

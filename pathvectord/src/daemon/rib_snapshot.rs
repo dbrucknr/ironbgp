@@ -5,7 +5,10 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
-use pathvector_rib::LocRib;
+use pathvector_rib::{
+    LocRib,
+    next_hop::{NextHopTreatment, OriginatedNextHop},
+};
 use pathvector_types::{Nlri, PeerType, Role};
 
 /// Immutable-ish snapshot of the read-heavy routing state.
@@ -62,6 +65,10 @@ pub(crate) struct RibSnapshot {
     /// session address before the route is forwarded, even for iBGP peers.
     /// Immutable after startup.
     pub(crate) next_hop_self_peers: HashSet<IpAddr>,
+    /// Peers whose originated-route next hop setting is not the default
+    /// (`rewrite` for both families), per address family. Peers that keep the
+    /// default are absent. Set when the peer is added, removed with it.
+    pub(crate) originated_next_hop: HashMap<IpAddr, OriginatedNextHops>,
     /// Set of configured Route Reflector clients (RFC 4456).
     ///
     /// Empty when this daemon is not acting as a Route Reflector.
@@ -130,7 +137,43 @@ pub(crate) struct RibSnapshot {
     pub(crate) negotiated_roles: HashMap<IpAddr, Role>,
 }
 
+/// A peer's [`OriginatedNextHop`] setting for each address family.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OriginatedNextHops {
+    pub(crate) v4: OriginatedNextHop,
+    pub(crate) v6: OriginatedNextHop,
+}
+
+/// The peer's originated-route settings, or `None` when both are the default.
+pub(super) fn originated_next_hops(peer: &crate::config::PeerConfig) -> Option<OriginatedNextHops> {
+    let settings = OriginatedNextHops {
+        v4: peer.originated_next_hop_v4,
+        v6: peer.originated_next_hop_v6,
+    };
+    (settings != OriginatedNextHops::default()).then_some(settings)
+}
+
 impl RibSnapshot {
+    /// How `peer`'s session treats the `NEXT_HOP` of an IPv4 route.
+    pub(crate) fn next_hop_treatment_v4(&self, peer: &IpAddr) -> NextHopTreatment {
+        NextHopTreatment::new(
+            self.next_hop_self_peers.contains(peer),
+            self.originated_next_hop
+                .get(peer)
+                .map_or_else(OriginatedNextHop::default, |o| o.v4),
+        )
+    }
+
+    /// How `peer`'s session treats the `NEXT_HOP` of an IPv6 route.
+    pub(crate) fn next_hop_treatment_v6(&self, peer: &IpAddr) -> NextHopTreatment {
+        NextHopTreatment::new(
+            self.next_hop_self_peers.contains(peer),
+            self.originated_next_hop
+                .get(peer)
+                .map_or_else(OriginatedNextHop::default, |o| o.v6),
+        )
+    }
+
     /// The `CLUSTER_ID` to reflect routes with, or `None` when this speaker is
     /// not a route reflector (RFC 4456).
     pub(super) fn reflector_cluster_id(&self) -> Option<u32> {
