@@ -65,6 +65,9 @@ pub(in crate::daemon) async fn on_session_events(
                     peer = %peer_ip,
                     "held down after max-prefix — rejecting session"
                 );
+                // Queued before anything else may command the session
+                // (`unqueued_stops.rs`).
+                let _queued = s.unqueued_stops.begin(peer_ip);
                 drop(s);
                 send_to_session(
                     stop_senders,
@@ -137,8 +140,12 @@ pub(in crate::daemon) async fn on_session_events(
                 // Flush pending decisions for other peers before
                 // tearing this one down so they don't starve.
                 s.flush_pending();
+                // A maximum-prefix Cease keeps the session down: no `StartPeer`
+                // may queue its start ahead of it (`unqueued_stops.rs`).
+                let queued = s.unqueued_stops.begin(peer_ip);
                 drop(s);
                 send_to_session(stop_senders, peer_ip, route_reset(err)).await;
+                drop(queued);
                 return;
             }
         }
@@ -250,6 +257,14 @@ async fn drain_and_flush(
         s.rib.loc_rib_v6.len(),
         &s.rib.prefixes_advertised,
     );
+    // The hold-down stops below must be queued before anything else may
+    // command their sessions (`unqueued_stops.rs`).
+    let _queued: Vec<_> = notification
+        .iter()
+        .map(|(peer, _)| *peer)
+        .chain(idle_hold_rejected.iter().copied())
+        .map(|peer| s.unqueued_stops.begin(peer))
+        .collect();
     drop(s);
 
     if let Some((peer, err)) = notification {

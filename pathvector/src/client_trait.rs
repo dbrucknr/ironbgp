@@ -326,6 +326,16 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        async fn start_peer(
+            &mut self,
+            _address: std::net::IpAddr,
+        ) -> Result<(), pathvector_client::error::ClientError> {
+            if let Some(e) = self.check_error() {
+                return Err(e);
+            }
+            Ok(())
+        }
+
         async fn get_rpki_status(
             &mut self,
         ) -> Result<pathvector_client::types::RpkiStatus, pathvector_client::error::ClientError>

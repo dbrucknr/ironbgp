@@ -1,9 +1,10 @@
 //! Which teardowns start the session again.
 //!
 //! RFC 4271 §8.2.2 leaves each of them in Idle with the `ConnectRetryTimer` at
-//! zero; starting again is local policy (§8.1.1 `AllowAutomaticStart`). The
-//! policy: everything the caller did not ask for is retried, except where an
-//! RFC says not to. The wire behaviour is in `tests/error_recovery.rs`.
+//! zero; starting again is local policy (§8.1.1 `AllowAutomaticStart`), here
+//! after the `IdleHoldTimer`. The policy: everything the caller did not ask for
+//! is retried, except where an RFC says not to. The wire behaviour is in
+//! `tests/error_recovery.rs`.
 
 use std::net::Ipv4Addr;
 
@@ -61,7 +62,7 @@ fn drive(config: FsmConfig, state: State) -> Fsm {
 fn schedules_restart(outputs: &[FsmOutput]) -> bool {
     outputs
         .iter()
-        .any(|o| matches!(o, FsmOutput::StartConnectRetryTimer(_)))
+        .any(|o| matches!(o, FsmOutput::StartIdleHoldTimer))
 }
 
 fn notification(outputs: &[FsmOutput]) -> Option<(NotificationError, Vec<u8>)> {
@@ -81,17 +82,15 @@ fn assert_retries(fsm: &mut Fsm, outputs: &[FsmOutput], label: &str) {
     let last_timer_action = outputs.iter().rfind(|o| {
         matches!(
             o,
-            FsmOutput::StartConnectRetryTimer(_) | FsmOutput::StopConnectRetryTimer
+            FsmOutput::StartIdleHoldTimer | FsmOutput::StopIdleHoldTimer
         )
     });
-    assert!(
-        matches!(
-            last_timer_action,
-            Some(FsmOutput::StartConnectRetryTimer(_))
-        ),
+    assert_eq!(
+        last_timer_action,
+        Some(&FsmOutput::StartIdleHoldTimer),
         "{label}: {outputs:?}"
     );
-    let redial = fsm.process(FsmInput::ConnectRetryTimerExpired);
+    let redial = fsm.process(FsmInput::IdleHoldTimerExpired);
     assert_eq!(fsm.state(), State::Connect, "{label}");
     assert!(redial.contains(&FsmOutput::InitiateTcpConnect), "{label}");
 }
@@ -237,7 +236,7 @@ fn stop_and_notification_cancel_the_retry_left_by_an_error() {
         ));
         assert_eq!(
             fsm.process(stop.clone()),
-            vec![FsmOutput::StopConnectRetryTimer],
+            vec![FsmOutput::StopIdleHoldTimer],
             "{stop:?}"
         );
         assert_eq!(fsm.state(), State::Idle);
