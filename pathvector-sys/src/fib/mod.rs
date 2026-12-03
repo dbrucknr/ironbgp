@@ -208,6 +208,14 @@ pub trait FibWrite {
         std::future::ready(Ok(Vec::new()))
     }
 
+    /// Every prefix the writer holds a route for, or may still have to remove
+    /// one for (a [failed removal](Self::unfinished)), null routes included.
+    ///
+    /// A writer that does not track what it installs returns none.
+    fn held_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        Vec::new()
+    }
+
     /// Install or replace an IPv4 prefix route via `next_hop`.
     fn install_v4(
         &self,

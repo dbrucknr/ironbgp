@@ -430,6 +430,8 @@ mod tests {
             peer_gr_restart_time: 0,
             configured_role: None,
             negotiated_role: None,
+            originated_next_hop_v6: pathvector_client::types::OriginatedNextHop::default(),
+            originated_next_hop_v4: pathvector_client::types::OriginatedNextHop::default(),
         }
     }
 
@@ -451,6 +453,8 @@ mod tests {
             extended_communities: vec![],
             atomic_aggregate: false,
             aggregator: None,
+            next_hop_required: false,
+            advertised_next_hops: Vec::new(),
         }
     }
 

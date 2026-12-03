@@ -58,6 +58,7 @@ async fn pathvectord_originated_route_reaches_frr() {
             extended_communities: vec![],
             local_pref: None,
             med: None,
+            next_hop_requirement: pathvector_client::types::NextHopRequirement::default(),
         })
         .await
         .expect("originate_route failed");
@@ -88,6 +89,7 @@ async fn pathvectord_ebgp_next_hop_is_session_local_addr_not_router_id() {
             extended_communities: vec![],
             local_pref: None,
             med: None,
+            next_hop_requirement: pathvector_client::types::NextHopRequirement::default(),
         })
         .await
         .expect("originate_route failed");

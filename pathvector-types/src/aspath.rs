@@ -211,6 +211,9 @@ impl AsPath {
     /// `AS_SEQUENCE` segment. The ASNs should be ordered most-recent first
     /// (the originating AS is last).
     ///
+    /// No validation: the vector may hold more than 255 ASNs (one wire
+    /// segment's limit) or AS 0. An empty vector gives an empty path.
+    ///
     /// # Examples
     ///
     /// ```
@@ -376,6 +379,17 @@ impl AsPath {
     /// - Any other final segment type (`AS_SET`): `None`, RFC 6811's
     ///   distinguished "NONE" value — no VRP can ever match it.
     ///
+    /// # Choosing `local_as`
+    ///
+    /// This helper only applies the rule; it cannot check that the caller
+    /// passed the right AS. RFC 8481 §4 says a route redistributed into BGP
+    /// uses "the AS of the router's BGP configuration", and that a
+    /// confederation or AS-migration setup must let the operator say which AS
+    /// that is. RFC 8893 (§1, §3) adds that egress validation uses the *effective*
+    /// origin AS — the path as it will be sent, after outbound policy,
+    /// private-AS removal or confederation handling. Each call site is
+    /// responsible for passing the AS (and the path) that fits its context.
+    ///
     /// # Examples
     ///
     /// ```
@@ -404,8 +418,15 @@ impl AsPath {
     /// that sent us the route. Used for RFC 4271 §9.1.2.2 step 6: MED is only
     /// compared between routes received from the same neighboring AS.
     ///
-    /// Returns `None` for locally originated routes (empty path) or paths that
-    /// begin with a `Set` or confederation segment.
+    /// Searches past any leading `Set` or confederation segments and returns
+    /// the first ASN of the first non-empty `Sequence`. Returns `None` only
+    /// when there is no such `Sequence` (an empty path, or one made only of
+    /// sets and confederation segments).
+    ///
+    /// This is a structural lookup, not a decision on which AS is the
+    /// "neighbor" for MED comparison in every case (for example for a path
+    /// that starts with an `AS_SET`, or across a confederation). That
+    /// protocol question is tracked in issue #70.
     ///
     /// # Examples
     ///
@@ -461,6 +482,13 @@ impl AsPath {
     /// a sequence followed by a set — the shape of historical aggregated
     /// routes, which RFC 9774 no longer lets a live speaker advertise or
     /// accept (see [`Self::contains_as_set`]).
+    ///
+    /// No validation: segments may be empty, longer than the 255 ASNs one
+    /// wire segment can carry, deprecated set types, or hold AS 0. These raw
+    /// shapes are kept so decoded and historical data can be represented.
+    /// `pathvector-session`'s encoder splits an over-long segment into
+    /// consecutive segments of the same type and skips empty ones; RFC 9774
+    /// and RFC 7607 are enforced by `pathvector-session` and `pathvectord`.
     ///
     /// # Examples
     ///

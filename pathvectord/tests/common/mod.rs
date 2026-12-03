@@ -27,8 +27,8 @@ use pathvector_client::{
 use pathvector_session::{
     framing::BgpCodec,
     message::{
-        BgpMessage, Capability, GracefulRestartFamily, OpenMessage, PathAttribute, Prefix,
-        UpdateMessage,
+        BgpMessage, Capability, GracefulRestartFamily, NotificationMessage, OpenMessage,
+        PathAttribute, Prefix, UpdateMessage,
     },
 };
 use pathvector_types::{AfiSafi, AsPath, Asn};
@@ -449,6 +449,34 @@ impl Daemon {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
+    /// Sends the process `signal` (`TERM` or `INT`), as an operator or a
+    /// service manager would. The tests cannot call `kill(2)`: the crate
+    /// forbids `unsafe`.
+    pub fn signal(&self, signal: &str) {
+        let status = Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(self.child.id().to_string())
+            .status()
+            .unwrap();
+        assert!(status.success(), "kill -{signal} failed");
+    }
+
+    /// Waits for the daemon to exit, and panics if it has not within `within`.
+    pub async fn exit_status(&mut self, within: Duration) -> std::process::ExitStatus {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the daemon was still running {within:?} after it was told to stop:\n{}",
+                self.log_text()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// SIGKILL: the daemon gets no chance to write anything on the way out.
     pub fn kill(mut self) {
         self.child.kill().unwrap();
@@ -520,8 +548,14 @@ impl FakePeer {
 
     /// A `[[peers]]` table for this peer, with `extra` lines.
     pub fn table(&self, extra: &str) -> String {
+        self.table_as(u32::from(PEER_AS), extra)
+    }
+
+    /// [`FakePeer::table`] for a peer in `remote_as`: the daemon's own AS makes
+    /// it an iBGP peer.
+    pub fn table_as(&self, remote_as: u32, extra: &str) -> String {
         format!(
-            "[[peers]]\naddress = \"{}\"\nport = {}\nremote_as = {PEER_AS}\n{extra}\n",
+            "[[peers]]\naddress = \"{}\"\nport = {}\nremote_as = {remote_as}\n{extra}\n",
             self.0.local_addr().unwrap().ip(),
             self.0.local_addr().unwrap().port()
         )
@@ -529,11 +563,28 @@ impl FakePeer {
 
     /// Accepts the daemon's next connection and completes the handshake.
     pub async fn accept(&self) -> Session {
+        self.accept_as_with(PEER_AS, 0).await
+    }
+
+    /// [`FakePeer::accept`] for a peer that opens with `my_as`.
+    pub async fn accept_as(&self, my_as: u16) -> Session {
+        self.accept_as_with(my_as, 0).await
+    }
+
+    /// [`FakePeer::accept`], with these Restart Flags in the peer's Graceful
+    /// Restart capability ([`Session::establish_with`]).
+    pub async fn accept_with(&self, restart_flags: u8) -> Session {
+        self.accept_as_with(PEER_AS, restart_flags).await
+    }
+
+    /// [`FakePeer::accept`] for a peer that opens with `my_as` and these
+    /// Restart Flags ([`Session::establish_as_with`]).
+    pub async fn accept_as_with(&self, my_as: u16, restart_flags: u8) -> Session {
         let (stream, _) = tokio::time::timeout(TIMEOUT, self.0.accept())
             .await
             .expect("the daemon never dialled the peer")
             .unwrap();
-        Session::establish(stream).await
+        Session::establish_as_with(stream, my_as, restart_flags).await
     }
 
     /// Whether the daemon dials within `wait`, however soon it closes the
@@ -709,6 +760,23 @@ pub struct Session {
 
 impl Session {
     pub async fn establish(stream: TcpStream) -> Self {
+        Self::establish_as_with(stream, PEER_AS, 0).await
+    }
+
+    /// [`Session::establish`] for a peer that opens with `my_as`.
+    pub async fn establish_as(stream: TcpStream, my_as: u16) -> Self {
+        Self::establish_as_with(stream, my_as, 0).await
+    }
+
+    /// [`Session::establish`], with these Restart Flags in the peer's Graceful
+    /// Restart capability: `0b0100` is RFC 8538's "N" bit.
+    pub async fn establish_with(stream: TcpStream, restart_flags: u8) -> Self {
+        Self::establish_as_with(stream, PEER_AS, restart_flags).await
+    }
+
+    /// [`Session::establish`] for a peer that opens with `my_as` and these
+    /// Restart Flags in its Graceful Restart capability.
+    pub async fn establish_as_with(stream: TcpStream, my_as: u16, restart_flags: u8) -> Self {
         let (r, w) = stream.into_split();
         let mut reader = FramedRead::new(r, BgpCodec::new());
         let mut writer = FramedWrite::new(w, BgpCodec::new());
@@ -721,16 +789,16 @@ impl Session {
         writer
             .send(BgpMessage::Open(OpenMessage {
                 version: 4,
-                my_as: PEER_AS,
+                my_as,
                 hold_time: 90,
                 bgp_id: Ipv4Addr::new(10, 0, 0, 2),
                 capabilities: vec![
                     Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
                     Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
-                    Capability::FourByteAsn(u32::from(PEER_AS)),
+                    Capability::FourByteAsn(u32::from(my_as)),
                     Capability::RouteRefresh,
                     Capability::GracefulRestart {
-                        restart_flags: 0,
+                        restart_flags,
                         restart_time: 120,
                         families: families
                             .into_iter()
@@ -760,6 +828,29 @@ impl Session {
             .expect("timed out waiting for the daemon")
             .expect("the daemon closed the connection")
             .expect("decode error")
+    }
+
+    /// Reads until the daemon's NOTIFICATION, skipping what it sends before.
+    pub async fn notification(&mut self) -> NotificationMessage {
+        loop {
+            match self.recv().await {
+                BgpMessage::Notification(notification) => return notification,
+                BgpMessage::Update(_) | BgpMessage::Keepalive | BgpMessage::RouteRefresh(_) => {}
+                other => panic!("expected a NOTIFICATION, got {other:?}"),
+            }
+        }
+    }
+
+    /// Whether the daemon has closed the connection, after anything it had
+    /// left to send.
+    pub async fn closed_by_daemon(&mut self) -> bool {
+        loop {
+            match tokio::time::timeout(TIMEOUT, self.reader.next()).await {
+                Err(_) => return false,
+                Ok(None | Some(Err(_))) => return true,
+                Ok(Some(Ok(_))) => {}
+            }
+        }
     }
 
     pub async fn next_update(&mut self) -> UpdateMessage {
@@ -894,6 +985,7 @@ pub fn route(prefix: &str) -> OriginateRouteParams {
         extended_communities: vec![],
         local_pref: None,
         med: None,
+        next_hop_requirement: Default::default(),
     }
 }
 
@@ -909,6 +1001,8 @@ pub fn dynamic_peer(address: &str, remote_as: u32) -> AddPeerParams {
         import_default: None,
         export_default: None,
         md5_password: None,
+        originated_next_hop_v4: Default::default(),
+        originated_next_hop_v6: Default::default(),
     }
 }
 

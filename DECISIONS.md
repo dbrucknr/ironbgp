@@ -678,3 +678,334 @@ handshake to clear retained state at once.
   attempts, if needed, must come from somewhere else and must not reintroduce this event.
 - Tests: `pathvectord` `daemon::gr_handshake_failure_tests` and `pathvector-session`
   `fsm::tests::no_failure_before_established_reports_a_terminated_session`.
+
+---
+
+## ADR-017 — What a coordinated shutdown tells peers, and when it counts as clean
+
+**Date:** 2026-12-02  
+**Status:** Accepted (issue #233, PR #349); follow-ups #340–#344
+
+### Context
+
+On SIGTERM or SIGINT the daemon closes every session with a NOTIFICATION, then withdraws
+or keeps its kernel routes (`shutdown_mode`), within `shutdown_deadline`, and exits 0 or 1.
+A service manager reads the exit status as whether the stop was clean.
+
+### Decision
+
+- **Default `withdraw`**: Cease / Administrative Shutdown (RFC 4486 §4), inside a Hard
+  Reset where the RFC 8538 "N" bit was exchanged (§3.1, §5.2); every kernel route the
+  daemon holds, null routes included, is removed. **Opt-in `retain`**: the plain Cease, so
+  an N peer keeps our routes as stale (RFC 8538 §4), and the kernel routes stay.
+  RFC 8538 §5.1 leaves when to send a Hard Reset to the implementation and suggests it for
+  Administrative Shutdown; this is policy, not an RFC mandate for one mode.
+- **Work in flight is discarded**, not drained, once producers are quiesced: UPDATEs not
+  yet sent and changes not yet applied (with `withdraw`) are dropped.
+- **Clean means verified.** The exit is 0 only if every session reported its NOTIFICATION
+  written to the connection before it closed (or had no connection to write it to), and
+  the kernel step finished: no route left that could not be removed (`withdraw`), no
+  prefix left not as the Loc-RIB last chose (`retain`). Anything unknown counts as not
+  done.
+- "Written" is what a sender can know: handed to the operating system before the close,
+  which RFC 4271 §3 assumes TCP then delivers. It is not proof of receipt (#344).
+
+### Rationale
+
+A peer that does not receive the NOTIFICATION sees a lost connection and, if it is a
+Graceful Restart helper, keeps our routes for its restart window (RFC 4724 §4.2) toward a
+router whose kernel routes may just have been removed. Reporting such a stop as clean hid
+exactly the case operators need to see. The 5-second default and the half-and-half split
+of the deadline are operational choices, configurable, and not RFC requirements.
+
+### Consequences
+
+- `SessionEvent::Retired` carries a `NotificationDelivery`, and is emitted only after the
+  closing connection has written its NOTIFICATION or given up.
+- Retain without N cannot preserve the peer's routes (RFC 4724 §4: a NOTIFICATION means the
+  normal procedures); a close without NOTIFICATION for that case is #340.
+- Real-kernel evidence (IPv4, IPv6, blackholes, retain and restart cleanup, failed writes,
+  journal contents) remains a deployment gate in `PRODUCTION_READINESS.md`.
+
+---
+
+## ADR-018 — Originated routes: eBGP next-hop rewriting stays the default, preservation is explicit
+
+**Date:** 2026-12-02  
+**Status:** **Accepted; partially implemented.** PR #352 implements items 1-5 and item 6
+except its per-peer readback. The per-peer readback in item 6 (eligible, queued, sent,
+suppressed, with a disconnected peer shown as pending) is **not yet implemented**, tracked
+by #359. (Issue #280, also #323, #322.)
+
+### Context
+
+`OriginateRoute` takes a `next_hop`, documented as the forwarding next hop. Toward an eBGP
+peer the daemon replaces it with the session's own address (`prepare_outbound`), with no
+error or log; for IPv6 the supplied next hop was ignored altogether (see the comments on
+#280). A controller that signals a black hole through a discard next hop gets a successful
+RPC and the router receives a different next hop.
+
+### Decision
+
+1. The conventional default stays: toward an eBGP peer the next hop is rewritten.
+2. Add a **per-peer, per-address-family** setting that preserves the next hop of an
+   originated route.
+3. The API distinguishes "use the normal export policy" from "this exact next hop is
+   required". An exact next hop that cannot be honoured toward some peer is **rejected
+   before it is committed**, so a successful RPC never means "advertised with a different
+   next hop".
+4. Expose the next hop that was actually advertised, so a controller can reconcile what
+   happened.
+5. For black-hole signalling, prefer an agreed community (RFC 7999) with the receiving
+   router applying the discard policy, where the operator controls that router.
+   Next-hop-based operation stays available for existing deployments.
+6. The exact-next-hop contract, to be specified with #280:
+   - it names the peers and address families it applies to, and which of them are
+     eligible under export policy;
+   - validation runs before any mutation, under the same state and configuration
+     generation that commits the route;
+   - the exactness constraint is stored with the route, so a later peer addition, policy
+     change or reconnect cannot silently rewrite it: an incompatible configuration is
+     rejected, or the affected export is suppressed or withdrawn with an observable reason;
+   - a disconnected peer is reported as pending, not treated as making an otherwise valid
+     request impossible (**not yet implemented**, #359);
+   - RPC success acknowledges local acceptance only; per-peer readback distinguishes
+     eligible, queued, sent and suppressed (**not yet implemented**, #359). Acceptance or
+     discard at the receiving router still needs an independent check there.
+
+### Rationale
+
+Clauses re-read from the RFC texts on 2026-12-02:
+
+- RFC 4271 §5.1.3: toward a one-hop external peer a locally originated route may carry a
+  "third party" next hop only as an interface address of the router through which the
+  network is reachable, "provided that peer X shares a common subnet with this address". A
+  discard address that is on no shared subnet is not covered by that clause. The defaults
+  in §5.1.3 are `SHOULD`, so an explicit configuration that departs from them is a
+  **configured deviation from a default, not a `MUST` violation**, and is documented as
+  that rather than as something the RFC authorises.
+- RFC 4271 §5.1.3, multihop: the speaker "MAY be configured to propagate the NEXT_HOP
+  attribute" applies when advertising "a route that the speaker learned from one of its
+  peers". It says nothing about originated routes and is **not** a basis for preserving an
+  originated route's next hop.
+- RFC 4271 §5.1.3: "A route originated by a BGP speaker SHALL NOT be advertised to a peer
+  using an address of that peer as NEXT_HOP." This is the one `SHALL NOT` in the area and
+  binds the preserved path as well as the default path (#306 does this for the default).
+- RFC 2545 §§2-3 (IPv6): the next hop is a global address, with the link-local address
+  included if and only if the speaker shares a common subnet with the entity it names and
+  with the peer; address scope must be respected. `::` is not usable (BIRD 2.0.12 rejects
+  it, #280).
+- RFC 7999 (Informational): use of the BLACKHOLE community in a bilateral relationship
+  "MUST be agreed upon by the two networks before advertising it" (§3.1); a receiver must
+  honour it only for a prefix the neighbour may advertise and on a session where it agreed
+  (§3.3); a network element "SHOULD NOT discard" without explicit configuration (§4);
+  receivers SHOULD add `NO_ADVERTISE` or `NO_EXPORT` (§3.2). On origin validation §3.3 is
+  qualified, not a blanket exemption: "An operator MUST ensure that origin validation
+  techniques (such as the one described in [RFC6811]) do not inadvertently block
+  **legitimate** announcements carrying the BLACKHOLE community", alongside the two
+  acceptance conditions (a covering prefix the neighbour is authorised to advertise, and
+  agreement on that session), and §6 says the receiver "SHOULD verify by applying strict
+  filtering ... that the peer announcing the prefix is authorized to do so. If not, the BGP
+  announcement should be filtered." The community alone therefore never bypasses origin
+  validation. This daemon's receive side already scopes it that way:
+  `blackhole_authorized_prefixes` per session, default denied, and only an authorised
+  request is judged by the agreement instead of ROV (`blackhole_tests.rs`:
+  `authorized_blackholes_are_exempt_from_origin_validation`,
+  `blackholes_outside_the_authorized_scope_are_denied`, `agreement_is_per_session`).
+  Honouring it at a downstream router is that router's policy choice, so this speaker can
+  only attach it; attaching it confers no guarantee of discard.
+- Amendments: the RFCs that update RFC 4271 (4724, 6286, 6608, 6793, 7606, 7607, 7705,
+  8212, 8654, 9072, 9687, 9774) were checked by subject; none concerns NEXT_HOP
+  construction. RFC 2545 and RFC 7999 have no updates. RFC 8950 (IPv4 NLRI with an IPv6
+  next hop) is out of scope here.
+
+BIRD's `next hop keep` and FRR's `attribute-unchanged next-hop` were cited in review as
+existing configuration controls for explicit preservation. They show such a control exists;
+they are not evidence of identical semantics for originated routes.
+
+### Consequences
+
+- The implementation of #280 follows this record; its acceptance criteria stand. PR #352
+  implements it except the per-peer readback of item 6, which stays open in #359. Until
+  #359 lands, readback remains a controller and deployment gate wherever automated
+  enforcement depends on it (#278).
+- The preservation setting and the exact-next-hop request need their own RFC-derived tests
+  for IPv4 and IPv6, including the `SHALL NOT` case, and an assertion at a receiving router.
+- #323 (an originated IPv4 route passed to the FIB) and #322 are decided separately.
+
+---
+
+## ADR-019 — Restart of the speaker: a replay hold and a bounded, measured gap
+
+**Date:** 2026-12-02  
+**Status:** **Accepted; the replay hold exists (#303), the measurements do not** (issue #282, #283).
+The removed-peer question raised in PR #329 is resolved: an accepted limitation, decision 8.
+
+### Context
+
+Originated routes are held in memory only. After a restart they are absent until the
+controller sends them again, so downstream blocks are lifted for that window. PR 303 added
+an optional hold: with `replay_timeout` set, BGP sessions are not opened or accepted until
+the controller signals that its replay is complete, or the timeout passes.
+
+### Decision
+
+1. The controller stays the authoritative owner of dynamic originated routes; they are not
+   persisted by the daemon (consistent with the #237 contract).
+2. The replay hold is enabled for controller-managed deployments and stays optional for
+   general routing deployments.
+3. The contract is: **sessions start after a complete replay, or after the documented
+   timeout, which may expose partial state.** Replay completion and timeout are observable
+   separately from daemon readiness.
+4. **No uninterrupted blocking across a restart is claimed.** The supported contract is a
+   withdrawal and re-announcement gap that is measured at a receiving router (#283).
+5. Automatic persistence is not added to imply continuity.
+6. The Forwarding State bit is not set because the controller's replay completed. Replay
+   completion is not preserved forwarding state (RFC 4724 §4.1, below).
+7. Release on timeout is the chosen recovery policy for a partial replay: sessions start
+   with whatever the controller has sent. The hold bounds the **startup delay**, not the
+   **missing-block interval**: if the controller never completes its replay, routes it has
+   not sent stay missing after the timeout, and `replay_timeout` does not bound that.
+8. **A peer removed during the replay hold** (resolved in the PR #329 review): During
+   replay hold, removing a peer prevents its session from starting, including after
+   release. No connection is created to notify a removed peer. The operation does not
+   acknowledge that the receiving router has flushed retained routes. Any retained routes
+   remain subject to the Restart Time this speaker previously advertised and applicable
+   receiver-side retention limits. Deployments requiring earlier revocation must arrange
+   and verify removal at the receiving router.
+   - Why the RFC 4486 §4 `SHOULD` is not met here: it asks for a NOTIFICATION, and during
+     the hold there is no BGP connection to carry one. Keeping the peer stopped is the
+     Idle-state behaviour of RFC 4271 §8.2.2. Opening a connection only to send Cease is
+     not done: it would need its own protocol design (the old peer and authentication
+     state, failure handling, receiver evidence), and even a delivered NOTIFICATION would
+     not prove that the receiver removed the routes.
+   - For a **live** session the policy is the one RFC 4486 §4 and RFC 8538 describe: a
+     Cease, sent inside a Hard Reset when the "N" bit was exchanged (RFC 8538 §§3.1, 4,
+     5.1). `RemovePeer` already sends its Cease as a Hard Reset when the "N" bit was
+     exchanged (`SessionCommand::HardStop`), but with the subcode Administrative Shutdown
+     (2), which carries the RFC 9003 shutdown message, rather than Peer De-configured (3).
+     That subcode choice is outside this decision.
+   - For #278 this is acceptable only where the deployment's permitted stale-block
+     duration covers that retention window. Where immediate removal is required, the
+     operator flushes or disables the neighbour with the receiving router's own management
+     and verifies its RIB and FIB; changing pathvectord's configuration or closing TCP
+     cannot provide that. #283 measures the removed-peer case. If such a requirement
+     arises, a future issue should specify **bounded, receiver-observed revocation**, not
+     assume that sending a Cease is a complete solution.
+
+### Rationale
+
+Clauses re-read from the RFC texts on 2026-12-02:
+
+- RFC 4724 §4.2: once the session is re-established, if the Forwarding State bit for a
+  family is not set (or the family or capability is absent), the Receiving Speaker "MUST
+  immediately remove all the stale routes from the peer that it is retaining for that
+  address family". The bit is read from the OPEN, before any End-of-RIB, so delaying
+  End-of-RIB cannot prevent the flush.
+- RFC 4724 §4.1: the Forwarding State bit "can be set only if the forwarding state has
+  indeed been preserved" (unless allowed by configuration). A restarted daemon has not
+  preserved forwarding state for routes it has not yet been given, so the bit must stay
+  clear for them.
+- RFC 4724 §4.2, Procedures for the Receiving Speaker: "If the session does not get
+  re-established within the "Restart Time" that the peer advertised previously, the
+  Receiving Speaker MUST delete all the stale routes from the peer that it is retaining."
+  In this scenario pathvectord is the Restarting Speaker and the downstream router is the
+  Receiving Speaker, so the governing value is **the Restart Time pathvectord advertised
+  before it restarted** (`graceful_restart_time` of the previous run), not the Restart Time
+  the downstream router advertises; that one governs the opposite direction. Example: if
+  pathvectord advertised 30 s and the router advertised 120 s, a 60 s hold outlasts the
+  router's retention even though it is under 120 s. The budget is downtime before the
+  process starts, plus the hold, plus reconnection, all within that previously advertised
+  value and any lower limit the receiving router applies locally. Holding sessions does not
+  extend that time; it consumes it, and a hold that outlasts it only loses the retained
+  routes sooner. With `graceful_restart_time = 0` no family is listed and peers retain
+  nothing, so there is nothing to budget.
+- Restart Time is a **reconnection deadline, not a cap on total retention**. It bounds how
+  long the receiver keeps stale routes while the session is down. Once the session is
+  re-established it no longer applies, and §4.2 decides what happens next: with the
+  Forwarding State bit clear the receiver removes the stale routes at once; with it set,
+  "The Receiving Speaker MUST replace the stale routes by the routing updates received
+  from the peer. Once the End-of-RIB marker for an address family is received from the
+  peer, it MUST immediately remove any routes from the peer that are still marked as
+  stale", subject to the receiver's stale timer (next bullet). After a process restart
+  pathvectord's first OPEN to each peer has the bit clear (decision 6), so in this ADR's
+  scenario a receiver following §4.2 keeps stale routes until the earliest of the session
+  returning, the Restart Time pathvectord advertised running out, or a receiver-side limit.
+  A session that drops and returns within one process may carry the bit set, and then
+  retention can outlast the Restart Time until updates, End-of-RIB or the stale timer end
+  it.
+- RFC 8538 §4.1 (updates RFC 4724) makes a stale timer mandatory ("an implementation MUST
+  support a (configurable) timer, called the "stale timer"", suggested default 180 s); that
+  is the receiver's own upper bound on stale retention, before and after reconnection, and
+  does not change which side's Restart Time applies. §4 repeats that when the Forwarding
+  State bit is not set "the relevant routes will be flushed" under RFC 4724 §4.2; it does
+  not remove the rule.
+- Persistence alone restores routes that may be obsolete, and does not stop the receiver's
+  flush at reconnect.
+- RFC 4486 §4, on decision 8: "If a BGP speaker decides to de-configure a peer, then the
+  speaker SHOULD send a NOTIFICATION message with the Error Code Cease and the Error
+  Subcode "Peer De-configured"." RFC 9003 updates RFC 4486 only to add a shutdown
+  message to Administrative Shutdown and Administrative Reset; it does not change this
+  clause. RFC 4271 §8.2.2, Idle state: "BGP FSM refuses all incoming BGP connections for
+  this peer."
+- RFC 8538 (updates RFC 4724), on decision 8: when the "N" bit has been exchanged a Cease
+  other than Hard Reset is "Graceful", and §4.1 has the receiver retain routes after it, so
+  a plain Cease no longer ends retention. §3.1: "When the "N" bit has been exchanged, a
+  Hard Reset message is used to indicate to the peer that the session is to be fully
+  terminated", encapsulating the original Cease. §4: "A BGP speaker SHOULD NOT send a Hard
+  Reset to a peer from which it has not received the "N" bit", so without it the ordinary
+  Cease is used. §5.1 suggests Hard Reset for subcode 3, Peer De-configured, and calls its
+  table "suggestions, not requirements".
+
+### Consequences
+
+- A requirement that blocks **survive** a speaker restart needs more than this record:
+  redundant speakers that receive the same durable controller state, with the receiving
+  router shown to keep enforcing through either speaker's restart (#285), or genuine
+  forwarding-state preservation, which is a separate design with its own evidence.
+- The operator decision in #278 is unavoidable: how long an obsolete block may remain, and
+  how long a required block may be missing. RFC compliance permits more than one policy.
+- The operator values in #278 are required deployment inputs with no daemon default: no
+  RFC or default supplies the acceptable stale-block and missing-block durations. Where a
+  gap from a single speaker is unacceptable, redundancy must be demonstrated independently
+  (#285).
+- Continuity and latency claims belong in `PRODUCTION_READINESS.md`, qualified by the
+  evidence from #283 and #285.
+- Accepted limitation (decision 8, from the comment on #282 and the PR #329 review): a
+  peer removed while sessions are held receives no NOTIFICATION. If it retained our
+  routes, the peer may keep them until the Restart Time pathvectord advertised before the
+  restart expires, or an applicable receiver-side retention limit removes them earlier.
+  The removal is not observed by that peer; this is documented rather than remedied.
+- To do: document that `replay_timeout` is budgeted against the Restart Time pathvectord
+  itself advertised before the restart (`graceful_restart_time`), less downtime and
+  reconnection time, and against any lower limit at the receiving routers.
+
+---
+
+## ADR-020 — Outbound overflow and lock holds: sequencing after PR 324
+
+**Date:** 2026-12-02  
+**Status:** **Accepted; PR 324 merged 2026-12-02, #281 may proceed** (issues #281, #107)
+
+### Decision
+
+PR 324 lands first. Paced, resumable outbound delivery (#281) follows it. Neither gate is
+treated as closed by the other:
+
+- Faster enqueueing does not fix overflow: PR 324 reproduces the overflow on a live session
+  (the peer received 19 of about 170,000 UPDATEs before the reset) and does not fix it.
+- Its coalescing budget is not a maximum lock-hold guarantee, so #107 and PR-1 stay open.
+
+### Consequences
+
+- #281 was not started before PR 324 merged, to avoid rewriting the same code twice. PR
+  324 has merged, so #281 can proceed.
+- A change for #281 must provide bounded per-peer work and memory; must not wait for queue
+  capacity while holding the daemon write lock; must reconcile announcements and
+  withdrawals that arrive during a paced dump; must invalidate an in-progress dump when the
+  session changes; and must send End-of-RIB only after the initial export is complete.
+- Its evidence must show, at a receiving peer, that a healthy peer is not reset by a table
+  with more distinct attribute sets than the channel capacity, with a stopped peer present
+  alongside it and still bounded; and it must include a deliberate stale-dump violation
+  that makes the test oracle fail.
+- #107 and PR-1 stay open until their own timing criteria are demonstrated.

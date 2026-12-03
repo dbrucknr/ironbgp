@@ -4,8 +4,8 @@
 //! side-effects beyond printing) so they are easy to unit-test.
 
 use pathvector_client::types::{
-    AsSegment, AsSegmentType, PeerEvent, PeerEventType, PeerState, PolicyDirection, Route,
-    RouteEvent, RouteEventType, SessionState, StoredPolicy,
+    AdvertisedNextHop, AsSegment, AsSegmentType, PeerEvent, PeerEventType, PeerState,
+    PolicyDirection, Route, RouteEvent, RouteEventType, SessionState, StoredPolicy,
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -129,6 +129,10 @@ pub fn print_peer_detail(peer: &PeerState) {
     if let Some(role) = &peer.negotiated_role {
         println!("            {role} (negotiated)");
     }
+    println!(
+        "Originated next hop: IPv4 {}, IPv6 {}",
+        peer.originated_next_hop_v4, peer.originated_next_hop_v6
+    );
 }
 
 // ── Route output ──────────────────────────────────────────────────────────────
@@ -198,6 +202,58 @@ pub fn print_route_table(routes: &[Route]) {
     }
 }
 
+/// What each established peer was sent as `NEXT_HOP`, one line per peer, with a
+/// pointer to the cause when it is not what was asked for.
+///
+/// `requested` is the next hop given to `route originate`. A successful call
+/// does not mean every peer was sent it: toward an eBGP peer the daemon sends
+/// its own address unless the peer is set to `preserve`.
+fn originated_lines(requested: &str, advertised: &[AdvertisedNextHop]) -> Vec<String> {
+    let mut lines: Vec<String> = advertised
+        .iter()
+        .map(|a| {
+            // `::` asks for the daemon's own address, so nothing differs.
+            let differs = requested
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|asked| !asked.is_unspecified() && asked != a.next_hop);
+            format!(
+                "  peer {} is sent next hop {}{}",
+                a.peer_address,
+                a.next_hop,
+                if differs {
+                    " (not the one requested)"
+                } else {
+                    ""
+                }
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push("  no established peer has the route yet".to_owned());
+    }
+    lines
+}
+
+/// Print the outcome of `route originate`.
+pub fn print_originated(requested: &str, advertised: &[AdvertisedNextHop]) {
+    println!("Originated with next hop {requested}.");
+    for line in originated_lines(requested, advertised) {
+        println!("{line}");
+    }
+}
+
+/// Print `route list-originated`: the table, then what each peer has for the
+/// routes that any peer has.
+pub fn print_originated_routes(routes: &[Route]) {
+    print_route_table(routes);
+    for r in routes.iter().filter(|r| !r.advertised_next_hops.is_empty()) {
+        println!("{} advertised as:", r.prefix);
+        for a in &r.advertised_next_hops {
+            println!("  peer {} has next hop {}", a.peer_address, a.next_hop);
+        }
+    }
+}
+
 /// Print a detailed key-value view of a single route.
 pub fn print_route_detail(route: &Route) {
     let next_hop = route
@@ -249,6 +305,16 @@ pub fn print_route_detail(route: &Route) {
 
     if let Some(agg) = &route.aggregator {
         println!("Aggregator: AS{} {}", agg.asn, agg.address);
+    }
+
+    if route.next_hop_required {
+        println!("Next-hop required: exact");
+    }
+    for a in &route.advertised_next_hops {
+        println!(
+            "Advertised: peer {} has next hop {}",
+            a.peer_address, a.next_hop
+        );
     }
 }
 
@@ -393,6 +459,43 @@ mod tests {
         PeerState, PeerType, Route, RouteEvent, RouteEventType, SessionState,
     };
 
+    // ── Originated next hop ───────────────────────────────────────────────────
+
+    fn advertised(peer: &str, next_hop: &str) -> AdvertisedNextHop {
+        AdvertisedNextHop {
+            peer_address: peer.parse().unwrap(),
+            next_hop: next_hop.parse().unwrap(),
+        }
+    }
+
+    /// RFC 4271 section 5.1.3: the daemon's own address replaces the one given
+    /// toward an eBGP peer, so a successful call must say so, not stay silent.
+    #[test]
+    fn originated_output_flags_a_peer_sent_another_next_hop() {
+        let lines = originated_lines(
+            "192.0.2.1",
+            &[
+                advertised("10.0.0.1", "10.0.0.254"),
+                advertised("10.0.0.2", "192.0.2.1"),
+            ],
+        );
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("10.0.0.254") && lines[0].contains("not the one requested"));
+        assert!(lines[1].contains("192.0.2.1") && !lines[1].contains("not the one requested"));
+    }
+
+    #[test]
+    fn originated_output_does_not_flag_the_daemon_address_asked_for_with_unspecified() {
+        let lines = originated_lines("::", &[advertised("2001:db8::1", "2001:db8::ff")]);
+        assert!(!lines[0].contains("not the one requested"), "{lines:?}");
+    }
+
+    #[test]
+    fn originated_output_says_when_no_peer_has_the_route() {
+        let lines = originated_lines("192.0.2.1", &[]);
+        assert_eq!(lines, vec!["  no established peer has the route yet"]);
+    }
+
     // ── Scalar helpers ────────────────────────────────────────────────────────
 
     #[test]
@@ -489,6 +592,8 @@ mod tests {
             peer_gr_restart_time: 0,
             configured_role: None,
             negotiated_role: None,
+            originated_next_hop_v6: pathvector_client::types::OriginatedNextHop::default(),
+            originated_next_hop_v4: pathvector_client::types::OriginatedNextHop::default(),
         }
     }
 
@@ -555,6 +660,8 @@ mod tests {
             extended_communities: vec![],
             atomic_aggregate: false,
             aggregator: None,
+            next_hop_required: false,
+            advertised_next_hops: Vec::new(),
         }
     }
 
@@ -583,6 +690,8 @@ mod tests {
                 asn: 65001,
                 address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             }),
+            next_hop_required: false,
+            advertised_next_hops: Vec::new(),
         }
     }
 

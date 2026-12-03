@@ -37,6 +37,16 @@ impl FibFailures {
         (count > 0).then(|| format!("{count} prefixes not applied to the kernel"))
     }
 
+    /// The prefixes whose latest kernel write failed.
+    pub(crate) fn prefixes(&self) -> Vec<(IpAddr, u8)> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect()
+    }
+
     fn record(&self, dst: IpAddr, prefix_len: u8, wanted: Wanted, result: &io::Result<()>) {
         let mut failed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if result.is_err() {
@@ -59,6 +69,10 @@ impl FibFailures {
 }
 
 /// A [`FibWrite`] that records the outcome of every call to another.
+///
+/// Every method of the trait is forwarded, those with a default included: one
+/// left to its default answers for the wrapped writer, wrongly (the daemon
+/// always writes through this wrapper).
 pub(crate) struct ObservedFibWriter<W> {
     pub(crate) writer: W,
     pub(crate) failures: FibFailures,
@@ -95,6 +109,10 @@ impl<W: FibWrite + Send + Sync> FibWrite for ObservedFibWriter<W> {
         Ok(cleared)
     }
 
+    fn held_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        self.writer.held_prefixes()
+    }
+
     observed!(Route, install_v4(Ipv4Addr, next_hop: ImmediateNextHop));
     observed!(Nothing, withdraw_v4(Ipv4Addr));
     observed!(Route, install_v6(Ipv6Addr, next_hop: ImmediateNextHop));
@@ -108,6 +126,73 @@ impl<W: FibWrite + Send + Sync> FibWrite for ObservedFibWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A writer that overrides every defaulted method of [`FibWrite`], so a
+    /// wrapper that leaves one to its default is caught.
+    struct Answers;
+
+    impl FibWrite for Answers {
+        fn prepare(&self, _: &[Change]) -> io::Result<()> {
+            Err(io::Error::other("prepare"))
+        }
+        fn recover(&self) -> io::Result<()> {
+            Err(io::Error::other("recover"))
+        }
+        fn unfinished(&self) -> bool {
+            true
+        }
+        async fn cleanup(&self) -> io::Result<Vec<(IpAddr, u8)>> {
+            Ok(vec![(IpAddr::from([10, 9, 0, 0]), 16)])
+        }
+        fn held_prefixes(&self) -> Vec<(IpAddr, u8)> {
+            vec![(IpAddr::from([192, 0, 2, 0]), 24)]
+        }
+        async fn install_v4(&self, _: Ipv4Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
+            Ok(())
+        }
+        async fn withdraw_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+            Ok(())
+        }
+        async fn install_v6(&self, _: Ipv6Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
+            Ok(())
+        }
+        async fn withdraw_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+            Ok(())
+        }
+        async fn install_blackhole_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+            Ok(())
+        }
+        async fn withdraw_blackhole_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+            Ok(())
+        }
+        async fn install_blackhole_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+            Ok(())
+        }
+        async fn withdraw_blackhole_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// PR #349 review: the wrapper inherited `held_prefixes`' empty default,
+    /// so shutdown could not see the null routes the writer held.
+    #[tokio::test]
+    async fn every_defaulted_method_reaches_the_wrapped_writer() {
+        let observed = ObservedFibWriter {
+            writer: Answers,
+            failures: FibFailures::default(),
+        };
+        assert_eq!(
+            observed.held_prefixes(),
+            vec![(IpAddr::from([192, 0, 2, 0]), 24)]
+        );
+        assert!(observed.prepare(&[]).is_err());
+        assert!(observed.recover().is_err());
+        assert!(observed.unfinished());
+        assert_eq!(
+            observed.cleanup().await.unwrap(),
+            vec![(IpAddr::from([10, 9, 0, 0]), 16)]
+        );
+    }
 
     #[test]
     fn a_failed_prefix_is_outstanding_until_a_later_write_succeeds() {

@@ -8,7 +8,7 @@ use std::{ffi::OsStr, path::PathBuf};
 use clap::builder::TypedValueParser;
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
-use pathvector_client::types::Md5Password;
+use pathvector_client::types::{Md5Password, OriginatedNextHop};
 
 /// BGP origin attribute for an originated route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
@@ -184,6 +184,23 @@ pub enum PeerCommands {
         /// without authentication.
         #[arg(long, value_name = "PASSWORD", value_parser = Md5PasswordParser)]
         md5_password: Option<Md5Password>,
+
+        /// What an IPv4 route this daemon originates carries as `NEXT_HOP` toward
+        /// this peer: `rewrite` (default) or `preserve`.
+        ///
+        /// `rewrite` is RFC 4271 section 5.1.3's conventional behaviour: an
+        /// eBGP peer is sent the daemon's own address on the session whatever
+        /// next hop the route was originated with. `preserve` sends the next
+        /// hop it was originated with, which section 5.1.3 allows toward an
+        /// external peer only when that peer shares a subnet with the address:
+        /// the daemon does not check that. A peer is never sent its own
+        /// address either way.
+        #[arg(long, value_name = "rewrite|preserve")]
+        originated_next_hop_v4: Option<OriginatedNextHop>,
+
+        /// The same for an IPv6 route this daemon originates.
+        #[arg(long, value_name = "rewrite|preserve")]
+        originated_next_hop_v6: Option<OriginatedNextHop>,
     },
 
     /// Remove a BGP peer at runtime without restarting the daemon.
@@ -272,6 +289,13 @@ pub enum RouteCommands {
     ///
     /// Idempotent: re-originating the same prefix replaces the existing route.
     /// Export policy still applies; the route is advertised to all eligible peers.
+    ///
+    /// By default an eBGP peer is sent the daemon's own address, not
+    /// --next-hop (RFC 4271 section 5.1.3), and a peer that is sent something
+    /// else is listed in the output. A peer can be set to keep --next-hop with
+    /// `peer add --originated-next-hop-v4 preserve` (v6 likewise); pass
+    /// --exact-next-hop to have the command fail, originating nothing, when an
+    /// established peer would be sent a different one.
     Originate {
         /// Prefix in CIDR notation, e.g. 192.0.2.0/24 or 198.51.100.1/32.
         prefix: String,
@@ -297,6 +321,11 @@ pub enum RouteCommands {
         /// Multi-exit discriminator.
         #[arg(long, value_name = "N")]
         med: Option<u32>,
+
+        /// Fail, originating nothing, unless every established peer that
+        /// export policy lets receive the route is sent exactly --next-hop.
+        #[arg(long)]
+        exact_next_hop: bool,
     },
 
     /// Withdraw a locally originated route from the Loc-RIB.
@@ -456,12 +485,18 @@ mod tests {
                     import_default,
                     export_default,
                     md5_password,
+                    originated_next_hop_v4,
+                    originated_next_hop_v6,
                 },
         } = cli.command
         {
             assert_eq!(peer, "10.0.0.3");
             assert_eq!(remote_as, 65003);
             assert!(port.is_none());
+            assert!(
+                originated_next_hop_v4.is_none() && originated_next_hop_v6.is_none(),
+                "omitted means the daemon's default, which is rewrite"
+            );
             assert!(
                 import_default.is_none(),
                 "omitted import_default must be None (RFC 8212)"
@@ -493,6 +528,10 @@ mod tests {
             "reject",
             "--md5-password",
             "s3cr3t",
+            "--originated-next-hop-v4",
+            "preserve",
+            "--originated-next-hop-v6",
+            "rewrite",
         ]);
         if let Commands::Peer {
             command:
@@ -503,9 +542,13 @@ mod tests {
                     import_default,
                     export_default,
                     md5_password,
+                    originated_next_hop_v4,
+                    originated_next_hop_v6,
                 },
         } = cli.command
         {
+            assert_eq!(originated_next_hop_v4, Some(OriginatedNextHop::Preserve));
+            assert_eq!(originated_next_hop_v6, Some(OriginatedNextHop::Rewrite));
             assert_eq!(peer, "10.0.0.3");
             assert_eq!(remote_as, 65003);
             assert_eq!(port, Some(1179));
@@ -830,6 +873,7 @@ mod tests {
                     communities,
                     local_pref,
                     med,
+                    exact_next_hop,
                     ..
                 },
         } = cli.command
@@ -838,6 +882,7 @@ mod tests {
             assert!(communities.is_empty());
             assert!(local_pref.is_none());
             assert!(med.is_none());
+            assert!(!exact_next_hop, "the default is normal export policy");
         } else {
             panic!("expected Originate");
         }
@@ -860,6 +905,7 @@ mod tests {
             "200",
             "--med",
             "50",
+            "--exact-next-hop",
         ]);
         if let Commands::Route {
             command:
@@ -870,9 +916,11 @@ mod tests {
                     communities,
                     local_pref,
                     med,
+                    exact_next_hop,
                 },
         } = cli.command
         {
+            assert!(exact_next_hop);
             assert_eq!(prefix, "198.51.100.1/32");
             assert_eq!(next_hop, "10.0.0.1");
             assert_eq!(origin, OriginArg::Incomplete);
@@ -941,5 +989,21 @@ mod tests {
                 command: WatchCommands::Peers
             }
         ));
+    }
+
+    #[test]
+    fn peer_add_rejects_an_unknown_originated_next_hop() {
+        let err = Cli::try_parse_from([
+            "pathvector",
+            "peer",
+            "add",
+            "10.0.0.3",
+            "--remote-as",
+            "65003",
+            "--originated-next-hop-v4",
+            "keep",
+        ])
+        .expect_err("only rewrite and preserve exist");
+        assert!(err.to_string().contains("keep"), "{err}");
     }
 }

@@ -137,6 +137,7 @@ pathvector peer add 10.0.0.3 --remote-as 65003 \
 | `--import-default` | — | `accept` or `reject`. Omit for RFC 8212 default. |
 | `--export-default` | — | `accept` or `reject`. Omit for RFC 8212 default. |
 | `--md5-password` | — | RFC 2385 TCP MD5 authentication password, 1–80 bytes |
+| `--originated-next-hop-v4`, `--originated-next-hop-v6` | — | `rewrite` (default) or `preserve`: the NEXT_HOP of an IPv4 or IPv6 route this daemon originates, toward this peer. See [`route originate`](#route-originate-prefix---next-hop-address---med-n---exact-next-hop) |
 
 The peer is a positional argument because `--address` is the daemon's endpoint
 URL on every subcommand (see [Global options](#global-options)). `peer add --address 10.0.0.3`,
@@ -238,7 +239,7 @@ Output format is the same table as `route list`.
 
 ---
 
-### `route originate <PREFIX> --next-hop <ADDRESS> [--med <N>]`
+### `route originate <PREFIX> --next-hop <ADDRESS> [--med <N>] [--exact-next-hop]`
 
 Inject a route into the Loc-RIB from this daemon (not received from a peer). The route
 is immediately advertised to all peers whose export policy accepts it.
@@ -249,6 +250,28 @@ pathvector route originate 198.51.100.0/24 --next-hop 10.0.0.2 --med 100
 # IPv6, with the daemon itself (its `local_ipv6`) as the next hop:
 pathvector route originate 2001:db8:1::/48 --next-hop ::
 ```
+
+**A peer is not necessarily sent `--next-hop`.** By default an eBGP peer is sent this daemon's own
+address on the session (RFC 4271 §5.1.3), an iBGP peer the next hop given. Success means the
+daemon accepted the route, not that a peer has received or installed it. The command prints the
+next hop in each peer's Adj-RIB-Out entry for the prefix as it returns, and says when it is not the
+one asked for. That entry is an observation, not a delivery receipt: it can be a better learned
+path for the prefix, or an earlier advertisement while a newer one is held back (MRAI) or queued:
+
+```text
+Originated with next hop 10.0.0.2.
+  peer 192.0.2.1 is sent next hop 192.0.2.254 (not the one requested)
+  peer 192.0.2.7 is sent next hop 10.0.0.2
+```
+
+- `peer add --originated-next-hop-v4 preserve` (and `-v6`) makes that peer be sent the next hop
+  given. This goes beyond what RFC 4271 §5.1.3 allows by default toward an external peer, which
+  needs the peer to share a subnet with the address; the daemon does not check that.
+- `--exact-next-hop` makes the command fail with `FAILED_PRECONDITION`, originating nothing, when
+  an established peer that export policy lets receive the route would be sent it with another
+  next hop. A peer that comes up later is never sent this route with another next hop: it is
+  withheld. This constrains only the originated route: a learned route for the same prefix that
+  wins best-path selection is sent as usual, with its own next hop.
 
 ---
 

@@ -243,6 +243,14 @@ pub struct RareAttrs {
     /// ever stored here — unrecognized non-transitive attributes are
     /// quietly dropped at ingest, per the same RFC clause.
     pub unknown: Vec<UnknownAttribute>,
+    /// Local state, never sent: the caller that originated this route required
+    /// its `NEXT_HOP` to be advertised exactly as given. Toward a peer where
+    /// that cannot be done, the route is not advertised at all, so a peer is
+    /// never sent this route with a next hop the caller did not ask for. It
+    /// constrains only this route: a competing route for the same prefix that
+    /// is selected instead is exported as usual. See
+    /// [`Route::next_hop_required`].
+    pub next_hop_required: bool,
 }
 
 impl RareAttrs {
@@ -345,6 +353,14 @@ impl<A: IpAddress> Route<A> {
         self.rare.as_deref().and_then(|r| r.originator_id)
     }
 
+    /// Whether the origination of this route required its `NEXT_HOP` to be
+    /// advertised exactly as given. Local state: it is never encoded.
+    #[must_use]
+    #[inline]
+    pub fn next_hop_required(&self) -> bool {
+        self.rare.as_deref().is_some_and(|r| r.next_hop_required)
+    }
+
     /// The number of cluster IDs in this route's `CLUSTER_LIST`.
     ///
     /// RFC 4456 §9: "The `CLUSTER_LIST` length is zero if a route does not
@@ -394,6 +410,7 @@ static RARE_DEFAULT: RareAttrs = RareAttrs {
     originator_id: None,
     otc: None,
     unknown: Vec::new(),
+    next_hop_required: false,
 };
 
 impl<A: IpAddress> BgpRoute for Route<A> {
@@ -680,6 +697,14 @@ impl<A: IpAddress> RouteBuilder<A> {
     #[must_use]
     pub fn unknown_attribute(mut self, attr: UnknownAttribute) -> Self {
         self.rare_mut().unknown.push(attr);
+        self
+    }
+
+    /// Requires the route's `NEXT_HOP` to be advertised exactly as set, or the
+    /// route not at all ([`Route::next_hop_required`]).
+    #[must_use]
+    pub fn next_hop_required(mut self) -> Self {
+        self.rare_mut().next_hop_required = true;
         self
     }
 

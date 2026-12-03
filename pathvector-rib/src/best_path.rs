@@ -95,15 +95,32 @@ pub fn select_best<A: IpAddress, S: std::hash::BuildHasher>(
     select_best_with_oracle(candidates, &AlwaysReachable)
 }
 
+/// `address` as an [`IpAddr`].
+fn ip_addr<A: IpAddress>(address: A) -> IpAddr {
+    let bits = address.to_u128();
+    if A::BITS == 32 {
+        // IpAddress::to_u128 puts an IPv4 address in the low 32 bits.
+        IpAddr::V4(Ipv4Addr::from(u32::try_from(bits).unwrap_or_default()))
+    } else {
+        IpAddr::V6(Ipv6Addr::from(bits))
+    }
+}
+
 /// Like [`select_best`] but honours steps 1 and 8 via `oracle`: `NEXT_HOP`
 /// resolvability (RFC 4271 §9.1.2) and interior cost (§9.1.2.2 (e)).
 ///
-/// Step 1: routes whose `NEXT_HOP` the oracle marks unreachable are excluded
-/// from the candidate set before comparison begins.
+/// Step 1: routes whose `NEXT_HOP` the oracle marks unresolvable for their
+/// own prefix ([`NextHopOracle::is_resolvable_for`]) are excluded from the
+/// candidate set before comparison begins. A route with no `NEXT_HOP` is not
+/// checked and stays in the set; nor are AS loops or a peer's `LOCAL_PREF`
+/// checked here. Those are the caller's (see "Caller contract" in the crate
+/// documentation).
 ///
 /// Step 8: when all higher-priority criteria tie, the route whose `NEXT_HOP`
-/// has the lower IGP metric (as reported by the oracle) is preferred. If the
-/// oracle returns `None` for either route the step is skipped.
+/// has the lower IGP metric (as reported by the oracle) is preferred. If any
+/// route still under consideration has no metric (the oracle returns `None`,
+/// or the route has no `NEXT_HOP`), the step is skipped for all of them
+/// (RFC 4271 §9.1.2.2 (e)).
 ///
 /// Passing [`AlwaysReachable`] produces identical results to [`select_best`].
 ///
@@ -127,17 +144,6 @@ pub fn select_best<A: IpAddress, S: std::hash::BuildHasher>(
 /// // With AlwaysReachable the route is kept.
 /// assert!(select_best_with_oracle(&candidates, &AlwaysReachable).is_some());
 /// ```
-/// `address` as an [`IpAddr`].
-fn ip_addr<A: IpAddress>(address: A) -> IpAddr {
-    let bits = address.to_u128();
-    if A::BITS == 32 {
-        // IpAddress::to_u128 puts an IPv4 address in the low 32 bits.
-        IpAddr::V4(Ipv4Addr::from(u32::try_from(bits).unwrap_or_default()))
-    } else {
-        IpAddr::V6(Ipv6Addr::from(bits))
-    }
-}
-
 #[must_use]
 pub fn select_best_with_oracle<'a, A: IpAddress, S: std::hash::BuildHasher>(
     candidates: &'a HashMap<PeerId, Route<A>, S>,

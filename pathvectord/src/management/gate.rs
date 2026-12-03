@@ -16,16 +16,19 @@ use tonic::{
 use tower_layer::Layer;
 use tower_service::Service;
 
-use super::access::{AccessPolicy, ClientIdentity, Denial, required_access};
+use super::{
+    Lifecycle,
+    access::{AccessPolicy, ClientIdentity, Denial, RpcAccess, required_access},
+};
 
 /// `None` lets every request through: the plaintext listener, which is only
 /// reachable from this host unless the operator opted out.
 #[derive(Clone)]
-pub(crate) struct AccessGate(Option<Arc<AccessPolicy>>);
+pub(crate) struct AccessGate(Option<Arc<AccessPolicy>>, Lifecycle);
 
 impl AccessGate {
-    pub(crate) fn new(policy: Option<Arc<AccessPolicy>>) -> Self {
-        Self(policy)
+    pub(crate) fn new(policy: Option<Arc<AccessPolicy>>, lifecycle: Lifecycle) -> Self {
+        Self(policy, lifecycle)
     }
 }
 
@@ -59,6 +62,15 @@ where
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        // Before who is asking: a daemon that is stopping takes no change from
+        // anyone, and says why, rather than leaving a caller to guess from a
+        // dropped connection.
+        if self.gate.1.refuses_changes()
+            && required_access(request.uri().path()) == RpcAccess::Write
+        {
+            let status = Status::unavailable("pathvectord is shutting down; no change is accepted");
+            return Either::Right(ready(Ok(status.into_http())));
+        }
         let Some(policy) = &self.gate.0 else {
             return Either::Left(self.inner.call(request));
         };

@@ -16,6 +16,8 @@ impl std::fmt::Debug for AddPeerRequest {
             import_default,
             export_default,
             md5_password,
+            originated_next_hop_v4,
+            originated_next_hop_v6,
         } = self;
         let md5_password = if md5_password.is_empty() {
             "<unset>"
@@ -28,6 +30,8 @@ impl std::fmt::Debug for AddPeerRequest {
             .field("port", port)
             .field("import_default", import_default)
             .field("export_default", export_default)
+            .field("originated_next_hop_v4", originated_next_hop_v4)
+            .field("originated_next_hop_v6", originated_next_hop_v6)
             .field("md5_password", &format_args!("{md5_password}"))
             .finish()
     }

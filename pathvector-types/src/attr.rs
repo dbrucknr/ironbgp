@@ -135,6 +135,8 @@ pub struct LocalPref(u32);
 
 impl LocalPref {
     /// The conventional default `LOCAL_PREF` value used by most implementations.
+    /// RFC 4271 does not define a default; `pathvector-rib` uses this value
+    /// for a route that carries no `LOCAL_PREF`.
     ///
     /// Routes without an explicit `LOCAL_PREF` are typically treated as if they
     /// carry this value. Setting routes above 100 makes them preferred; below
@@ -312,6 +314,11 @@ pub enum NextHop {
     /// An IPv6 next-hop with both a global unicast address and a link-local
     /// address (RFC 4760). The link-local is used for directly connected
     /// peers where the global next-hop is not directly reachable.
+    ///
+    /// Not validated: nothing checks that `link_local` is in `fe80::/10` or
+    /// that `global` is not, and `V6`/`V6WithLinkLocal` can be paired with an
+    /// IPv4 NLRI. Address-family and scope checks belong to the decoder and
+    /// the daemon, which know the NLRI and the session.
     V6WithLinkLocal {
         /// The global unicast next-hop address.
         global: Ipv6Addr,

@@ -6,10 +6,12 @@ use std::{
 };
 
 use pathvector_policy::DefaultAction;
+pub use pathvector_rib::next_hop::OriginatedNextHop;
 use pathvector_session::transport::tcp_md5::Md5Enforcement;
 use serde::{Deserialize, Serialize};
 
 use crate::management::access::ClientIdentity;
+use crate::shutdown::{ShutdownDeadline, ShutdownMessage, ShutdownMode};
 
 /// Top-level daemon configuration.
 ///
@@ -454,6 +456,57 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub tcp_md5_enforcement: TcpMd5EnforcementConfig,
+    /// How long, in seconds, a stop requested by SIGINT or SIGTERM may take,
+    /// from the signal to the exit: 1 to 300, default 5.
+    ///
+    /// The whole sequence is bounded by it. Sessions are closed within the
+    /// first half; the rest is for removing kernel routes
+    /// (`shutdown_mode = "withdraw"`), which takes time in proportion to how
+    /// many there are. Routes not removed in time stay named in `fib_journal`
+    /// and are removed at the next start. Keep it below the time a service
+    /// manager or container runtime allows before it kills the process.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as          = 65001
+    /// bgp_id            = "10.0.0.1"
+    /// shutdown_deadline = 20
+    /// ```
+    #[serde(default)]
+    pub shutdown_deadline: ShutdownDeadline,
+    /// What a requested stop does to the routes the daemon installed in the
+    /// kernel, and what peers are told:
+    ///
+    /// - `"withdraw"` (default): every installed route is removed, and peers
+    ///   are told to drop ours too.
+    /// - `"retain"`: for a planned restart. The routes stay, so traffic keeps
+    ///   being forwarded while the daemon is down, and a peer that negotiated
+    ///   RFC 8538 keeps ours. The next start removes what is left.
+    ///
+    /// Every established peer is sent a Cease NOTIFICATION, "Administrative
+    /// Shutdown" (RFC 4486 §4), in either mode. See the README for what a
+    /// peer does with it.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as      = 65001
+    /// bgp_id        = "10.0.0.1"
+    /// shutdown_mode = "retain"
+    /// ```
+    #[serde(default)]
+    pub shutdown_mode: ShutdownMode,
+    /// The reason sent to every peer that has no `shutdown_message` of its own
+    /// (RFC 9003): at most 128 bytes, with no control characters. Omit it to
+    /// send none.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as         = 65001
+    /// bgp_id           = "10.0.0.1"
+    /// shutdown_message = "software upgrade; back in 10 minutes"
+    /// ```
+    #[serde(default)]
+    pub shutdown_message: Option<ShutdownMessage>,
 }
 
 /// `[daemon.management]`: the gRPC management API's exposure and access control.
@@ -753,6 +806,27 @@ impl From<StaleRouteTime> for u16 {
     }
 }
 
+/// TOML spelling of [`OriginatedNextHop`]: `"rewrite"` or `"preserve"`.
+mod originated_next_hop_text {
+    use pathvector_rib::next_hop::OriginatedNextHop;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(
+        mode: &OriginatedNextHop,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(mode.as_str())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<OriginatedNextHop, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(D::Error::custom)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct PeerConfig {
     /// The peer's address — either IPv4 or IPv6. Determines which TCP
@@ -850,6 +924,42 @@ pub struct PeerConfig {
     /// ```
     #[serde(default)]
     pub next_hop_self: bool,
+    /// What this session does with the `NEXT_HOP` of an IPv4 route that this
+    /// speaker originates (`OriginateRoute`): `"rewrite"` (the default) or
+    /// `"preserve"`.
+    ///
+    /// The default is the conventional behaviour of RFC 4271 §5.1.3: toward an
+    /// eBGP peer the route carries this speaker's own address on the session,
+    /// whatever next hop it was originated with. `"preserve"` sends the next
+    /// hop the route was originated with, to this peer, whatever its type and
+    /// `next_hop_self`. Learned routes are never affected.
+    ///
+    /// `"preserve"` is a **configured deviation** from the §5.1.3 default
+    /// toward an external peer, not something the RFC authorises: a "third
+    /// party" next hop is allowed there only "provided that peer X shares a
+    /// common subnet with this address", and the daemon does not check that.
+    /// Use it when the peer is meant to receive the address the controller
+    /// chose, for example a discard address. The `SHALL NOT` of §5.1.3 still
+    /// applies: a route is never sent to a peer with that peer's own address
+    /// as its next hop.
+    ///
+    /// ```toml
+    /// [[peers]]
+    /// address               = "198.51.100.1"
+    /// remote_as             = 64496
+    /// originated_next_hop_v4 = "preserve"
+    /// ```
+    #[serde(default, with = "originated_next_hop_text")]
+    pub originated_next_hop_v4: OriginatedNextHop,
+    /// The same for an IPv6 route that this speaker originates. The address
+    /// families are independent: a peer may preserve one and rewrite the other.
+    ///
+    /// For IPv6 the preserved next hop is the global address the route was
+    /// originated with (RFC 2545 §3); a route originated "from this speaker"
+    /// (`next_hop` empty or `::`) has none to preserve and is sent
+    /// `daemon.local_ipv6`, whatever this setting is.
+    #[serde(default, with = "originated_next_hop_text")]
+    pub originated_next_hop_v6: OriginatedNextHop,
     /// Per-peer BGP hold time in seconds, overriding `daemon.hold_time`.
     ///
     /// When omitted the peer inherits the daemon-level `hold_time` (default 90 s).
@@ -1107,6 +1217,40 @@ mod tests {
         let toml = format!("[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n{settings}");
         let cfg: Config = toml::from_str(&toml).unwrap();
         cfg.daemon.fib_tables()
+    }
+
+    fn daemon(settings: &str) -> Result<DaemonConfig, toml::de::Error> {
+        let toml = format!("[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n{settings}");
+        toml::from_str::<Config>(&toml).map(|cfg| cfg.daemon)
+    }
+
+    /// Issue #233: what a stop does is decided by the operator, and a value
+    /// that could not work is refused when the file is read.
+    #[test]
+    fn shutdown_settings_default_and_refuse_what_cannot_work() {
+        let default = daemon("").unwrap();
+        assert_eq!(default.shutdown_deadline, ShutdownDeadline::default());
+        assert_eq!(default.shutdown_mode, ShutdownMode::Withdraw);
+        assert!(default.shutdown_message.is_none());
+
+        let set = daemon(
+            "shutdown_deadline = 20\nshutdown_mode = \"retain\"\nshutdown_message = \"upgrade\"",
+        )
+        .unwrap();
+        assert_eq!(
+            set.shutdown_deadline,
+            ShutdownDeadline::try_from(20).unwrap()
+        );
+        assert_eq!(set.shutdown_mode, ShutdownMode::Retain);
+        assert_eq!(set.shutdown_message.unwrap().as_str(), "upgrade");
+
+        // No time to say anything, more than a service manager would wait.
+        assert!(daemon("shutdown_deadline = 0").is_err());
+        assert!(daemon("shutdown_deadline = 301").is_err());
+        assert!(daemon("shutdown_mode = \"leave\"").is_err());
+        // RFC 9003 §3: no more than 128 octets; §6: no line breaks.
+        assert!(daemon(&format!("shutdown_message = \"{}\"", "x".repeat(129))).is_err());
+        assert!(daemon("shutdown_message = \"a\\nb\"").is_err());
     }
 
     /// Issue #300. RFC 4271 §3.2 resolves next hops with the Routing Table;
@@ -1698,5 +1842,54 @@ mod as_zero_tests {
         assert_eq!(time("stale_route_time = 65535").unwrap(), secs(65535));
         assert!(time("stale_route_time = 65536").is_err());
         assert!(time("stale_route_time = -1").is_err());
+    }
+}
+
+#[cfg(test)]
+mod originated_next_hop_tests {
+    use super::*;
+
+    fn peer(settings: &str) -> Result<PeerConfig, String> {
+        let text = format!(
+            "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n\n\
+             [[peers]]\naddress = \"10.0.0.2\"\nremote_as = 65002\n{settings}\n"
+        );
+        toml::from_str::<Config>(&text)
+            .map(|mut c| c.peers.remove(0))
+            .map_err(|e| describe_toml_error(&e, Some(&text)))
+    }
+
+    /// ADR-018 point 1: the rewrite stays the default.
+    #[test]
+    fn omitted_is_rewrite_for_both_families() {
+        let p = peer("").unwrap();
+        assert_eq!(p.originated_next_hop_v4, OriginatedNextHop::Rewrite);
+        assert_eq!(p.originated_next_hop_v6, OriginatedNextHop::Rewrite);
+    }
+
+    #[test]
+    fn each_family_is_set_on_its_own() {
+        let p = peer("originated_next_hop_v6 = \"preserve\"").unwrap();
+        assert_eq!(p.originated_next_hop_v4, OriginatedNextHop::Rewrite);
+        assert_eq!(p.originated_next_hop_v6, OriginatedNextHop::Preserve);
+        let p = peer("originated_next_hop_v4 = \"preserve\"\noriginated_next_hop_v6 = \"rewrite\"")
+            .unwrap();
+        assert_eq!(p.originated_next_hop_v4, OriginatedNextHop::Preserve);
+        assert_eq!(p.originated_next_hop_v6, OriginatedNextHop::Rewrite);
+    }
+
+    /// A bool or a misspelling is not accepted as a spelling of the setting.
+    #[test]
+    fn anything_else_is_a_config_error_naming_the_choices() {
+        for bad in ["true", "\"keep\"", "\"Preserve\"", "\"\"", "1"] {
+            assert!(
+                peer(&format!("originated_next_hop_v4 = {bad}")).is_err(),
+                "{bad} must not be accepted"
+            );
+        }
+        let Err(error) = peer("originated_next_hop_v4 = \"keep\"") else {
+            panic!("keep must not be accepted")
+        };
+        assert!(error.contains("\"rewrite\" or \"preserve\""), "{error}");
     }
 }

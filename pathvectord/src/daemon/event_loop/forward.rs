@@ -17,12 +17,19 @@ pub(in crate::daemon) async fn forward_events<H: SessionHandle>(
 ) {
     let mut retired = false;
     while let Some(event) = handle.next_event().await {
-        retired |= matches!(event, SessionEvent::Retired);
+        retired |= matches!(event, SessionEvent::Retired(_));
         if event_tx.send((peer_ip, event)).await.is_err() {
             return;
         }
     }
     if !retired {
-        let _ = event_tx.send((peer_ip, SessionEvent::Retired)).await;
+        let _ = event_tx
+            .send((
+                peer_ip,
+                SessionEvent::Retired(
+                    pathvector_session::transport::NotificationDelivery::NotWritten,
+                ),
+            ))
+            .await;
     }
 }
