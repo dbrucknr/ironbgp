@@ -90,6 +90,7 @@ mod rib_snapshot;
 mod route;
 mod route_refresh;
 mod rpki_feed;
+mod shutdown;
 mod stale_timer;
 mod startup_gate;
 mod state;
@@ -200,7 +201,7 @@ mod session_restart_tests;
 #[cfg(test)]
 mod session_retire_tests;
 
-pub(crate) use bootstrap::run;
+pub(crate) use bootstrap::{Exit, run};
 pub(crate) use command::DaemonCommand;
 pub(crate) use peering::policy_defaults;
 pub(crate) use policy_store::{
@@ -231,7 +232,7 @@ use policy_store::forget_removed_peer;
 #[cfg(test)]
 use crate::fib as crate_fib;
 #[cfg(test)]
-use bootstrap::build_daemon;
+use bootstrap::build_started_daemon as build_daemon;
 #[cfg(test)]
 use capabilities::build_local_capabilities;
 #[cfg(test)]

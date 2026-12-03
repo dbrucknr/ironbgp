@@ -678,3 +678,51 @@ handshake to clear retained state at once.
   attempts, if needed, must come from somewhere else and must not reintroduce this event.
 - Tests: `pathvectord` `daemon::gr_handshake_failure_tests` and `pathvector-session`
   `fsm::tests::no_failure_before_established_reports_a_terminated_session`.
+
+---
+
+## ADR-017 — What a coordinated shutdown tells peers, and when it counts as clean
+
+**Date:** 2026-12-02  
+**Status:** Accepted (issue #233, PR #349); follow-ups #340–#344
+
+### Context
+
+On SIGTERM or SIGINT the daemon closes every session with a NOTIFICATION, then withdraws
+or keeps its kernel routes (`shutdown_mode`), within `shutdown_deadline`, and exits 0 or 1.
+A service manager reads the exit status as whether the stop was clean.
+
+### Decision
+
+- **Default `withdraw`**: Cease / Administrative Shutdown (RFC 4486 §4), inside a Hard
+  Reset where the RFC 8538 "N" bit was exchanged (§3.1, §5.2); every kernel route the
+  daemon holds, null routes included, is removed. **Opt-in `retain`**: the plain Cease, so
+  an N peer keeps our routes as stale (RFC 8538 §4), and the kernel routes stay.
+  RFC 8538 §5.1 leaves when to send a Hard Reset to the implementation and suggests it for
+  Administrative Shutdown; this is policy, not an RFC mandate for one mode.
+- **Work in flight is discarded**, not drained, once producers are quiesced: UPDATEs not
+  yet sent and changes not yet applied (with `withdraw`) are dropped.
+- **Clean means verified.** The exit is 0 only if every session reported its NOTIFICATION
+  written to the connection before it closed (or had no connection to write it to), and
+  the kernel step finished: no route left that could not be removed (`withdraw`), no
+  prefix left not as the Loc-RIB last chose (`retain`). Anything unknown counts as not
+  done.
+- "Written" is what a sender can know: handed to the operating system before the close,
+  which RFC 4271 §3 assumes TCP then delivers. It is not proof of receipt (#344).
+
+### Rationale
+
+A peer that does not receive the NOTIFICATION sees a lost connection and, if it is a
+Graceful Restart helper, keeps our routes for its restart window (RFC 4724 §4.2) toward a
+router whose kernel routes may just have been removed. Reporting such a stop as clean hid
+exactly the case operators need to see. The 5-second default and the half-and-half split
+of the deadline are operational choices, configurable, and not RFC requirements.
+
+### Consequences
+
+- `SessionEvent::Retired` carries a `NotificationDelivery`, and is emitted only after the
+  closing connection has written its NOTIFICATION or given up.
+- Retain without N cannot preserve the peer's routes (RFC 4724 §4: a NOTIFICATION means the
+  normal procedures); a close without NOTIFICATION for that case is #340.
+- Real-kernel evidence (IPv4, IPv6, blackholes, retain and restart cleanup, failed writes,
+  journal contents) remains a deployment gate in `PRODUCTION_READINESS.md`.

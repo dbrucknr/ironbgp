@@ -19,8 +19,8 @@ use pathvector_session::message::{
     BgpMessage, Capability, CeaseError, NotificationError, NotificationMessage, OpenMessage,
 };
 use pathvector_session::transport::{
-    SessionCommand, SessionConfig, SessionEvent, SessionHandle, SpawnedSessionHandle,
-    TerminationReason, spawn,
+    NotificationDelivery, SessionCommand, SessionConfig, SessionEvent, SessionHandle,
+    SpawnedSessionHandle, TerminationReason, spawn,
 };
 
 const CONNECT_RETRY: Duration = Duration::from_millis(100);
@@ -327,7 +327,7 @@ async fn retired_session_reports_its_termination_and_ends() {
             events[..],
             [
                 SessionEvent::Terminated(TerminationReason::OperatorStop),
-                SessionEvent::Retired
+                SessionEvent::Retired(NotificationDelivery::NotOwed)
             ]
         ),
         "{events:?}"
@@ -361,7 +361,10 @@ async fn retiring_after_a_notification_sends_only_that_notification() {
     assert!(
         matches!(
             events[..],
-            [SessionEvent::Terminated(_), SessionEvent::Retired]
+            [
+                SessionEvent::Terminated(_),
+                SessionEvent::Retired(NotificationDelivery::Written)
+            ]
         ),
         "{events:?}"
     );
@@ -377,5 +380,11 @@ async fn retiring_an_idle_session_reports_only_retired() {
         .await
         .unwrap();
     let events = remaining_events(&mut handle).await;
-    assert!(matches!(events[..], [SessionEvent::Retired]), "{events:?}");
+    assert!(
+        matches!(
+            events[..],
+            [SessionEvent::Retired(NotificationDelivery::NotOwed)]
+        ),
+        "{events:?}"
+    );
 }

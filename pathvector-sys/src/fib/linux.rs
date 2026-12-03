@@ -183,6 +183,18 @@ impl FibWrite for FibWriter {
         self.own.cleanup(&self.kernel).await
     }
 
+    fn held_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        let mut prefixes: Vec<(IpAddr, u8)> = self
+            .own
+            .held_routes()
+            .into_iter()
+            .map(|route| (route.destination, route.prefix_len))
+            .collect();
+        prefixes.sort_unstable();
+        prefixes.dedup();
+        prefixes
+    }
+
     async fn install_v4(
         &self,
         dst: Ipv4Addr,

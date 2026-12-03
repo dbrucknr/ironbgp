@@ -10,6 +10,7 @@ use pathvector_session::transport::tcp_md5::Md5Enforcement;
 use serde::{Deserialize, Serialize};
 
 use crate::management::access::ClientIdentity;
+use crate::shutdown::{ShutdownDeadline, ShutdownMessage, ShutdownMode};
 
 /// Top-level daemon configuration.
 ///
@@ -454,6 +455,57 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub tcp_md5_enforcement: TcpMd5EnforcementConfig,
+    /// How long, in seconds, a stop requested by SIGINT or SIGTERM may take,
+    /// from the signal to the exit: 1 to 300, default 5.
+    ///
+    /// The whole sequence is bounded by it. Sessions are closed within the
+    /// first half; the rest is for removing kernel routes
+    /// (`shutdown_mode = "withdraw"`), which takes time in proportion to how
+    /// many there are. Routes not removed in time stay named in `fib_journal`
+    /// and are removed at the next start. Keep it below the time a service
+    /// manager or container runtime allows before it kills the process.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as          = 65001
+    /// bgp_id            = "10.0.0.1"
+    /// shutdown_deadline = 20
+    /// ```
+    #[serde(default)]
+    pub shutdown_deadline: ShutdownDeadline,
+    /// What a requested stop does to the routes the daemon installed in the
+    /// kernel, and what peers are told:
+    ///
+    /// - `"withdraw"` (default): every installed route is removed, and peers
+    ///   are told to drop ours too.
+    /// - `"retain"`: for a planned restart. The routes stay, so traffic keeps
+    ///   being forwarded while the daemon is down, and a peer that negotiated
+    ///   RFC 8538 keeps ours. The next start removes what is left.
+    ///
+    /// Every established peer is sent a Cease NOTIFICATION, "Administrative
+    /// Shutdown" (RFC 4486 §4), in either mode. See the README for what a
+    /// peer does with it.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as      = 65001
+    /// bgp_id        = "10.0.0.1"
+    /// shutdown_mode = "retain"
+    /// ```
+    #[serde(default)]
+    pub shutdown_mode: ShutdownMode,
+    /// The reason sent to every peer that has no `shutdown_message` of its own
+    /// (RFC 9003): at most 128 bytes, with no control characters. Omit it to
+    /// send none.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as         = 65001
+    /// bgp_id           = "10.0.0.1"
+    /// shutdown_message = "software upgrade; back in 10 minutes"
+    /// ```
+    #[serde(default)]
+    pub shutdown_message: Option<ShutdownMessage>,
 }
 
 /// `[daemon.management]`: the gRPC management API's exposure and access control.
@@ -1107,6 +1159,40 @@ mod tests {
         let toml = format!("[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n{settings}");
         let cfg: Config = toml::from_str(&toml).unwrap();
         cfg.daemon.fib_tables()
+    }
+
+    fn daemon(settings: &str) -> Result<DaemonConfig, toml::de::Error> {
+        let toml = format!("[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n{settings}");
+        toml::from_str::<Config>(&toml).map(|cfg| cfg.daemon)
+    }
+
+    /// Issue #233: what a stop does is decided by the operator, and a value
+    /// that could not work is refused when the file is read.
+    #[test]
+    fn shutdown_settings_default_and_refuse_what_cannot_work() {
+        let default = daemon("").unwrap();
+        assert_eq!(default.shutdown_deadline, ShutdownDeadline::default());
+        assert_eq!(default.shutdown_mode, ShutdownMode::Withdraw);
+        assert!(default.shutdown_message.is_none());
+
+        let set = daemon(
+            "shutdown_deadline = 20\nshutdown_mode = \"retain\"\nshutdown_message = \"upgrade\"",
+        )
+        .unwrap();
+        assert_eq!(
+            set.shutdown_deadline,
+            ShutdownDeadline::try_from(20).unwrap()
+        );
+        assert_eq!(set.shutdown_mode, ShutdownMode::Retain);
+        assert_eq!(set.shutdown_message.unwrap().as_str(), "upgrade");
+
+        // No time to say anything, more than a service manager would wait.
+        assert!(daemon("shutdown_deadline = 0").is_err());
+        assert!(daemon("shutdown_deadline = 301").is_err());
+        assert!(daemon("shutdown_mode = \"leave\"").is_err());
+        // RFC 9003 §3: no more than 128 octets; §6: no line breaks.
+        assert!(daemon(&format!("shutdown_message = \"{}\"", "x".repeat(129))).is_err());
+        assert!(daemon("shutdown_message = \"a\\nb\"").is_err());
     }
 
     /// Issue #300. RFC 4271 §3.2 resolves next hops with the Routing Table;

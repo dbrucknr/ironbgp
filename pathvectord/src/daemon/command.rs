@@ -24,4 +24,8 @@ pub(crate) enum DaemonCommand {
     /// holding. Queued behind earlier peer changes, so those are applied
     /// first.
     CompleteReplay(oneshot::Sender<ReplayOutcome>),
+    /// The daemon is shutting down: finish the command in hand, say so, and
+    /// take no more. Queued behind earlier commands, so none is half applied
+    /// when the answer arrives.
+    Quiesce(oneshot::Sender<()>),
 }

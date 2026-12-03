@@ -123,6 +123,9 @@ remote_as = 65001
 | `fib_install` | `bool` | `true` | Whether routes are installed into the kernel (Linux). `false` needs no journal, and cannot be combined with `fib_required = true` |
 | `fib_journal` | path | `<config file>.fib-journal` | Record of the kernel routes this daemon added. Must be writable and used by one daemon only. See [Routes the daemon did not add](#routes-the-daemon-did-not-add) |
 | `restarting` | `bool` | `false` | Set to `true` when restarting pathvectord to set the RFC 4724 Restart State (R) bit, so peers do not wait for our End-of-RIB before advertising to us. It does not affect the Forwarding State bit. Remove after restart. Ignored when `graceful_restart_time = 0` |
+| `shutdown_deadline` | `u16` | `5` | Seconds, 1 to 300, that stopping on SIGINT or SIGTERM may take in all. Peers get half of it, the kernel routes the rest. The default is below the ten seconds a container runtime waits. See [Stopping pathvectord](#stopping-pathvectord) |
+| `shutdown_mode` | `"withdraw"` \| `"retain"` | `"withdraw"` | What happens to the routes the daemon installed in the kernel when it stops: removed, or left. Also what a peer that exchanged the RFC 8538 "N" bit is told. See [Stopping pathvectord](#stopping-pathvectord) |
+| `shutdown_message` | string | — | The reason sent to every peer without a `shutdown_message` of its own, at most 128 bytes, no control characters (RFC 9003 §2, §6). Omitted: none is sent |
 | `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux, IPv6 peer). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
 
 ### `[[peers]]` fields
@@ -134,6 +137,7 @@ remote_as = 65001
 | `port` | `u16` | `179` | TCP port to connect to |
 | `import_default` | `"accept"` \| `"reject"` | eBGP: `"reject"`, iBGP: `"accept"` | What to do with routes that don't match any import policy term. eBGP defaults to reject per RFC 8212 |
 | `export_default` | `"accept"` \| `"reject"` | eBGP: `"reject"`, iBGP: `"accept"` | What to do with routes that don't match any export policy term |
+| `shutdown_message` | `string` | the `[daemon]` one | The reason this peer is sent when it is removed or the daemon stops (RFC 9003). Not checked when the file is read: one over 128 bytes is cut at a character boundary, and one with a control character is sent as it is |
 | `is_rr_client` | `bool` | `false` | Make this iBGP peer a Route Reflector client (RFC 4456): its routes are reflected to all other iBGP peers, and other iBGP peers' routes to it, with `ORIGINATOR_ID` and `CLUSTER_LIST` set. Refused on an eBGP peer. See `cluster_id` |
 | `stale_route_time` | `u16` | `180` | RFC 8538 stale timer: the longest, in seconds, that a route kept by Graceful Restart may stay stale. `0` disables it. Dynamic peers use the default. See [The stale timer](#the-stale-timer-rfc-8538-41) |
 | `md5_password` | `string` | — | TCP MD5SIG authentication password (RFC 2385), 1–80 bytes; an empty or longer value is a config error. Both sides must use the same password. Linux only; see note below |
@@ -473,6 +477,79 @@ health listener is bound to, so `health_address` may be any address of the conta
 wildcard (`0.0.0.0`, `::`) is asked over loopback. With no health listener on that port,
 the check only asks whether something listens on gRPC port `51200`, on any
 `[daemon.management]` address, which shows only that the port is open.
+
+---
+
+## Stopping pathvectord
+
+SIGTERM and SIGINT are the same request. The daemon does this, in this order, inside
+`shutdown_deadline`:
+
+1. **Health.** `/readyz` answers 503 (`shutting_down`); `/livez` still answers 200.
+2. **The management API refuses changes.** Every RPC that changes anything answers
+   `UNAVAILABLE` ("pathvectord is shutting down"); reads, and the metrics and health
+   listeners, are served until the process exits. A change that was already being
+   applied finishes.
+3. **No more events.** The daemon stops reading what peers send and what its timers say.
+   This is the **outbound and inbound policy: discard, not drain.** Updates not yet
+   sent to a peer, and updates received but not yet applied, are dropped. Nothing is
+   sent to a peer after the NOTIFICATION, so waiting for the queue would only keep it
+   forwarding to a router that is going away; whatever the peer needs it learns again
+   when this daemon, or another speaker, comes back.
+4. **Every session is closed at once** with a NOTIFICATION, and the daemon waits until each
+   session has written it to the connection and closed it, or given up: a peer that does not
+   take it within 5 seconds has its connection reset. Written means handed to the operating
+   system before the close (RFC 4271 §3 assumes TCP then delivers it), not that the peer has
+   read it:
+
+   | `shutdown_mode` | A peer that did **not** exchange the "N" bit | A peer that did |
+   |---|---|---|
+   | `withdraw` (default) | Cease / Administrative Shutdown (6/2) | Cease / Hard Reset (6/9) carrying 6/2 |
+   | `retain` | Cease / Administrative Shutdown (6/2) | Cease / Administrative Shutdown (6/2) |
+
+   The reason (RFC 9003) follows `shutdown_message` of the peer, then of `[daemon]`, and is
+   left out if neither is set. RFC 4486 §4: a Cease with subcode 2 is what to send "when the
+   BGP speaker administratively shuts down its peering"; RFC 8538 §3.1: where "N" is
+   exchanged, "a Hard Reset message is used to indicate to the peer that the session is to
+   be fully terminated", and a NOTIFICATION that is not one leaves the peer to keep what it
+   learned as stale. A peer without "N" flushes either way, as RFC 4724 §4 has it when it
+   receives a NOTIFICATION.
+5. **The kernel routes** (Linux), after the sessions:
+
+   | `shutdown_mode` | Kernel routes |
+   |---|---|
+   | `withdraw` | Every route the daemon installed, including null routes, is removed, and the [journal](#the-route-journal) is emptied. Changes that had not yet been applied are dropped |
+   | `retain` | Changes still waiting are applied (and writes that had failed are tried once more), and the routes stay. A prefix that still is not as last chosen — its write failed, or the journal cannot be written so nothing could be, which leaves the journal as it was — makes the exit status `1`. The next start [removes them](#restarting-pathvectord) as it removes any it finds in the journal, so they forward only while the daemon is down, and are not a Graceful Restart: the Forwarding State bit is still clear |
+
+   `withdraw` is the default because a router that has stopped exchanging routes, and
+   whose peers have just been told so, should not go on attracting traffic with routes it can
+   no longer withdraw. Choose `retain` where the stop is a restart, and a gap in forwarding
+   costs more than a stale route for the seconds that the daemon is away.
+6. The process exits.
+
+**Exit status.** `0` when each step finished within the deadline, or when the stop came
+before any session started (no peer was dialled). `1` when a session had not finished
+closing or could not write its NOTIFICATION, a kernel route could not be removed (`withdraw`)
+or a kernel change could not be applied (`retain`), or time ran out: the log (`ERROR`) says which and
+how many, and what a peer was not told it learns from the connection closing. A **second**
+SIGTERM or SIGINT while the daemon is stopping ends it at once with status `1`.
+
+**A stop during startup** does not start any session: the signal is acted on after every
+required listener is bound and before the first session is started. Nothing is dialled
+by a daemon that is told to stop, or that fails to start.
+
+**In a Graceful Restart window,** whether a peer's routes are being held as stale or the daemon is
+holding its sessions for a replay (`replay_timeout`), a stop does not wait for either timer:
+stale routes are not kept for a session that no longer exists, and a held session has nothing to
+close.
+
+**What this does not cover.** A daemon that exits because a task it cannot run without is lost
+(see [Health and supervision](#health-and-supervision)) stops at once, without a NOTIFICATION,
+and leaves its kernel routes for the next start ([#343](https://github.com/dbrucknr/pathvector/issues/343)). So do SIGKILL and a crash. SIGHUP is not handled.
+
+A peer that negotiated Graceful Restart **without** the "N" bit flushes what it learned on any
+NOTIFICATION (RFC 4724 §4), so `retain` keeps only the kernel routes for it
+([#340](https://github.com/dbrucknr/pathvector/issues/340)).
 
 ---
 
@@ -875,17 +952,19 @@ when a client certificate expires.
 
 ##### What a restart interrupts
 
-Plan a rotation like any other restart of the daemon. There is no coordinated
-shutdown yet:
+Plan a rotation like any other restart of the daemon. A stop on SIGTERM is
+[coordinated](#stopping-pathvectord), but a restart still interrupts:
 
-- **Every BGP session drops**, without a NOTIFICATION, and has to re-establish.
+- **Every BGP session drops** (with a Cease NOTIFICATION, when it is stopped on SIGTERM) and has to
+  re-establish.
 - **Peers.** With `graceful_restart_time = 0` they withdraw our routes at once.
   Otherwise they may keep them while we are down, then remove them when the
   session re-establishes and learn them again (see
   [Restarting pathvectord](#restarting-pathvectord)).
 - **Routes learned from peers** are forgotten and learned again.
-- **Kernel routes** (Linux) stay while the daemon is down; startup removes them
-  and they return as routes are learned again.
+- **Kernel routes** (Linux) are removed on SIGTERM by default (`shutdown_mode = "withdraw"`),
+  or stay while the daemon is down with `"retain"`; startup removes any that stayed and they
+  return as routes are learned again.
 - **Originated routes are lost;** a controller must originate them again.
   Peers added with `AddPeer` and `SetImportDefault` / `SetExportDefault`
   changes return from `dynamic_peers.toml` (see
@@ -1617,7 +1696,9 @@ routes immediately on session loss.
 Do **not** rely on graceful restart to carry your routes across a restart of pathvectord:
 
 - On Linux, pathvectord installs kernel routes with protocol tag `RTPROT_BGP`. They survive a
-  crash or a stop and keep forwarding while the daemon is down.
+  crash, and a stop with `shutdown_mode = "retain"`, and keep forwarding while the daemon is
+  down. A stop in the default `"withdraw"` mode removes them first
+  ([Stopping pathvectord](#stopping-pathvectord)).
 - When pathvectord starts again, it removes them before the BGP event loop begins, so that
   nothing stale persists after an unclean shutdown. The cleanup is logged:
 
@@ -1670,8 +1751,9 @@ no connection at all when the peer is removed, nothing can be sent: a peer waiti
 restart keeps our routes until its own timers remove them.
 
 pathvectord has no administrative reset operation, so it never sends Cease / Administrative
-Reset. Stopping the daemon sends no NOTIFICATION, so peers retain its routes as for any lost
-session.
+Reset. Stopping the daemon with SIGTERM or SIGINT sends Cease / Administrative Shutdown (see
+[Stopping pathvectord](#stopping-pathvectord)); only a crash or SIGKILL sends no NOTIFICATION,
+and leaves peers to retain its routes as for any lost session.
 
 Without N, a peer lost again before its End-of-RIB also loses the routes it had not
 re-announced since the previous loss.

@@ -175,25 +175,40 @@ shorten any lock hold.
 
 ### PR-3: Implement coordinated startup and graceful shutdown
 
-**Status:** Open; not currently tracked as a complete daemon-lifecycle item.
+**Status:** Implemented in issue #233 (PR pending review); see the exit criteria below
+for what is covered and what is not.
 
-`main` awaits `daemon::run()` without handling SIGINT/SIGTERM. A normal service
-stop therefore relies on process termination rather than an orderly sequence.
-Several subsystems are spawned independently, and bind failure in a listener or
-management endpoint can leave a partially useful daemon running.
+SIGINT and SIGTERM stop the daemon in an orderly sequence (`pathvectord/README.md`,
+"Stopping pathvectord"): management changes are refused, every session gets
+Cease / Administrative Shutdown (RFC 4486 §4, with the RFC 9003 reason), outbound and
+inbound work not yet done is discarded, kernel routes are withdrawn or retained by
+`shutdown_mode`, and the process exits 0 inside `shutdown_deadline` (default 5 s), or 1 if
+it could not. No session is started until every required listener is bound.
 
 **Exit criteria:**
 
-- Handle SIGINT and SIGTERM explicitly.
-- Stop accepting management mutations, send the configured administrative
+- [x] Handle SIGINT and SIGTERM explicitly.
+- [x] Stop accepting management mutations, send the configured administrative
   shutdown notification to established peers, drain or discard outbound work by
   documented policy, and close sessions within a bounded deadline.
-- Withdraw or deliberately retain kernel state according to a documented
+- [x] Withdraw or deliberately retain kernel state according to a documented
   shutdown mode.
-- Treat failure of required listeners/services during startup as a startup
-  failure rather than silently running partially initialized.
-- Add real-process tests for SIGTERM during idle operation, convergence, and an
-  active GR window.
+- [x] Treat failure of required listeners/services during startup as a startup
+  failure rather than silently running partially initialized. (No session is
+  started, so nobody is dialled, until the management server, health listener and a
+  BGP listener are bound.)
+- [x] Add real-process tests for SIGTERM during idle operation, convergence, and an
+  active GR window (`pathvectord/tests/shutdown.rs`). They run on macOS and Linux
+  without `CAP_NET_ADMIN`, so that **kernel routes being removed is proved only
+  in-process**, against a recording kernel (`daemon/supervision_tests.rs`,
+  `fib.rs`'s `finishing` tests).
+
+**Not covered, and tracked:** a daemon that exits because a required task was lost (#343), SIGKILL
+and a crash still end abruptly (the journal cleans up at the next start); a Graceful Restart
+peer without the "N" bit flushes on any NOTIFICATION, so `retain` does not keep its routes (#340);
+per-peer `shutdown_message` is not validated like the daemon's (#341); removal of kernel routes
+is not yet proved on a real kernel (#342); and unread data at close could turn the NOTIFICATION
+into a RST (#344). SIGHUP is not handled.
 
 ### PR-4: Add one authoritative startup configuration validation boundary
 
@@ -254,7 +269,8 @@ and no session is started. Detection is not self-recovery.
 - Configuration is validated before startup (PR-4, issue #234), but the validator
   covers only what the file and the sidecar say, not the host (kernel support, bind
   privileges). Corrupt durable state is issue #237.
-- Exiting is abrupt until coordinated shutdown exists (PR-3).
+- Exiting because a required task was lost is abrupt: no NOTIFICATION is sent. A stop on
+  SIGINT or SIGTERM is coordinated (PR-3).
 
 **Exit criteria:**
 

@@ -138,6 +138,8 @@ type Probe = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 #[derive(Default)]
 struct Inner {
     started: bool,
+    /// A requested stop is under way.
+    stopping: bool,
     requirements: Requirements,
     listeners: BTreeSet<ListenerFamily>,
     failed: BTreeMap<&'static str, String>,
@@ -176,6 +178,12 @@ impl Health {
     /// Everything has been started; what is not ready now is a fault.
     pub(crate) fn startup_complete(&self) {
         lock(&self.inner).started = true;
+    }
+
+    /// A stop has been requested. The process is alive but is not to be sent
+    /// traffic or routes: it is not ready.
+    pub(crate) fn stopping(&self) {
+        lock(&self.inner).stopping = true;
     }
 
     pub(crate) fn listener_bound(&self, family: ListenerFamily) {
@@ -253,10 +261,11 @@ impl Health {
     }
 
     pub(crate) fn report(&self) -> Report {
-        let (started, failed, mut degraded, probes) = {
+        let (started, stopping, failed, mut degraded, probes) = {
             let inner = lock(&self.inner);
             (
                 inner.started,
+                inner.stopping,
                 inner.failed.clone(),
                 inner.degraded.clone(),
                 inner.probes.clone(),
@@ -287,6 +296,9 @@ impl Health {
             _ => not_ready.push(Reason::new("starting", None)),
         }
         not_ready.extend(reasons(unmet));
+        if stopping {
+            not_ready.push(Reason::new("shutting_down", None));
+        }
 
         let failed: Vec<Reason> = failed
             .into_iter()
@@ -405,6 +417,19 @@ mod tests {
         assert_eq!(health.report().not_ready_codes(), ["starting"]);
         health.heartbeat().beat();
         assert!(health.report().ready);
+    }
+
+    /// Issue #233: a daemon being stopped is still alive, so it is not
+    /// restarted for failing a liveness probe, but takes no new traffic.
+    #[test]
+    fn a_requested_stop_is_live_and_not_ready() {
+        let health = ready();
+        health.stopping();
+        let report = health.report();
+        assert!(report.live);
+        assert!(!report.ready);
+        assert_eq!(report.status, Status::NotReady);
+        assert_eq!(report.not_ready_codes(), ["shutting_down"]);
     }
 
     #[test]

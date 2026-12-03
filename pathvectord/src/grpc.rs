@@ -1693,7 +1693,7 @@ pub(crate) async fn serve_on(
     };
 
     if let Err(e) = server
-        .layer(AccessGate::new(policy))
+        .layer(AccessGate::new(policy, listener.lifecycle.clone()))
         .add_service(peer_svc)
         .add_service(rib_svc)
         .add_service(policy_svc)
