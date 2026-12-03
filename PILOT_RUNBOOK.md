@@ -175,6 +175,58 @@ Before [PR #379], a full outbound queue also resets a session, and recovery then
 removing that reset, leaving the SendHoldTimer as the only close for a peer that stops reading;
 check what the piloted build contains.
 
+**Timing after a loss.** A lost session dials again after `idle_hold_time` (1 s by default),
+whatever `connect_retry_time` is (*test* `lost_session_redials_after_the_idle_hold_with_default_timers`,
+`pathvector-session/tests/reconnect_timing.rs`, run with the 120 s default). A peer that keeps
+failing has the wait doubled up to `max_idle_hold_time` (*test* `a_peer_that_keeps_failing_is_damped`,
+`repeated_failures_double_the_hold_up_to_the_maximum`). A redial from the router during the wait
+is refused at once (*test* `a_redial_during_the_idle_hold_is_refused_promptly`). Design: *ADR*
+ADR-023.
+
+**Pilot recommendation 1: `automatic_retry_limit = 0`.** With one null-routing peer per daemon,
+the [RFC 4486] §4 bound can stop the only session: after 10 consecutive refusals (for example a
+router answering every OPEN with Cease / Administrative Shutdown during maintenance) the session
+stays down until `StartPeer` (*test* `rfc4486_4_refused_sessions_stop_at_the_retry_bound_until_started`),
+and blocks stop reaching the router. With `0` the session keeps retrying (*test* `no_limit_never_stops`;
+`zero_restarts_without_bound` for `max_prefixes_restart`; the mapping of `0` to no bound is
+*source*, `PeerConfig::automatic_retry_limit` in `pathvectord/src/config.rs`). Damping still holds
+retries to at most one per `max_idle_hold_time` (60 s) while the router keeps refusing, which
+costs the router one TCP connection and one OPEN a minute.
+
+- **This departs from RFC 4486 §4**, as operator policy: *RFC* "An implementation SHOULD impose
+  an upper bound on the number of consecutive automatic retries. Once this bound is reached, the
+  implementation would stop re-trying any BGP connections until some administrative
+  intervention". The pilot trades that SHOULD for not needing an operator to restore blocks
+  after router maintenance.
+- **Pair it with a session-down alert** (`pathvectord_bgp_session_up == 0` for longer than a
+  maintenance window; see [Alerts](#alerts)): without the bound, nothing else stops a peer that
+  refuses for ever from going unnoticed.
+- **Alternative:** keep the default `10` and alert on
+  `increase(pathvector_session_automatic_restarts_stopped_total[10m]) > 0`, then call `StartPeer`
+  once the router accepts sessions again. The metric is emitted when the bound is reached
+  (*source*, `start_idle_hold_timer` in `pathvector-session/src/transport/mod.rs`); a stopped
+  peer is **not** shown as such in `ListPeers` or `WatchPeers` (`TODO.md`), so the alert is the
+  only signal besides the error log.
+
+**Pilot recommendation 2: `connect_retry_time` of 5 to 10 s,** instead of the 120 s that
+[RFC 4271] §10 suggests. It only paces dials that fail: if the first dial after the idle hold
+fails (the router still rebooting, a link not yet up), the next waits `connect_retry_time` in
+Active, so with 120 s the blocks can be missing for two more minutes unless the router dials
+first.
+
+- *RFC* §8.2.2: "The exact value of the ConnectRetryTimer is a local matter, but it SHOULD be
+  sufficiently large to allow TCP initialization." When the timer expires in Connect the dial
+  in flight is abandoned and a new one started (*test* `connect_retry_abandons_the_previous_dial`),
+  so the value is how long one TCP handshake may take. [RFC 6298] §2.1: "Until a round-trip time
+  (RTT) measurement has been made ..., the sender SHOULD set RTO <- 1 second", doubling on each
+  retransmission (§5.5). A 5 s timer leaves room for the SYN and two retransmissions (at about 1 s
+  and 3 s); 10 s for a third. On the one-hop link to the router a handshake that needs more is
+  better retried from scratch.
+- The session never uses less than 1 s (*test* `zero_retry_time_does_not_spin_on_a_rejected_open`).
+- *RFC* §10: "jitter SHOULD be applied to the timers associated with ... ConnectRetryTimer".
+  **Jitter is not implemented** (`TODO.md`); with one peer per daemon there are no peaks to
+  spread, but two daemons restarted together dial in step.
+
 ### Shutdown
 
 | Setting | Meaning | Default |
@@ -220,6 +272,8 @@ remote_as              = 64513
 export_default         = "accept"           # RFC 8212: eBGP exports nothing otherwise
 originated_next_hop_v4 = "rewrite"          # or "preserve" for next-hop signalling
 idle_hold_time         = 1                  # under graceful_restart_time (RFC 4724 §4.2)
+connect_retry_time     = 5                  # pilot: 5-10 s, see "Timing after a loss"
+automatic_retry_limit  = 0                  # pilot: departs from RFC 4486 §4; alert on session down
 max_prefixes_v4        = 100                # what this peer may send us, if anything
 ```
 
@@ -479,6 +533,7 @@ record; measured windows at a real router; and confirmation of each router-side 
 [RFC 4486]: https://www.rfc-editor.org/rfc/rfc4486.html
 [RFC 4724]: https://www.rfc-editor.org/rfc/rfc4724.html
 [RFC 5737]: https://www.rfc-editor.org/rfc/rfc5737.html
+[RFC 6298]: https://www.rfc-editor.org/rfc/rfc6298.html
 [RFC 7999]: https://www.rfc-editor.org/rfc/rfc7999.html
 [RFC 8212]: https://www.rfc-editor.org/rfc/rfc8212.html
 [RFC 8538]: https://www.rfc-editor.org/rfc/rfc8538.html

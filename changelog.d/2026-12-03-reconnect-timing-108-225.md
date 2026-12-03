@@ -39,3 +39,7 @@ previous code. `fsm::idle_hold_tests` covers every Idle-bound teardown and
 `rfc4271_8_2_2_idle_ignores_connect_retry_expiry`.
 `daemon::prefix_restart_tests` covers the maximum-prefix bound (fails with the
 bound removed) and `StartPeer`.
+
+`PILOT_RUNBOOK.md` recommends, for the pilot, `automatic_retry_limit = 0`
+(a stated departure from RFC 4486 §4's SHOULD, paired with a session-down
+alert) and a `connect_retry_time` of 5 to 10 s.
