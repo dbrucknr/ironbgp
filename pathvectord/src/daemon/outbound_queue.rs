@@ -32,9 +32,27 @@
 //! - **End-of-RIB.** Once per session and family (RFC 4724 §2: "the completion
 //!   of the initial routing update after the session is established"), after
 //!   every prefix of the initial dump has been sent ([`EndOfRib::Due`]), and
-//!   before any change marked after the dump: §4 has it sent "once it
-//!   completes the initial routing update", so later changes wait for it
-//!   ([`FamilyQueue::initial_update_before`]) rather than hold it back.
+//!   then at once (§4: it "MUST be sent ... once it completes the initial
+//!   routing update"): it is the family's next UPDATE, ahead of any later
+//!   change still pending, or the session's next once there is room.
+//! - **Later changes are not held back by the dump.** While End-of-RIB is
+//!   owed, a change marked after the dump does not wait for the whole initial
+//!   update (some 11 s for 3M routes): the initial update and later changes
+//!   share the session's queue ([`Work`]). While both are pending, every
+//!   [`INITIAL_RUN`] (3) initial-update UPDATEs, of either family, are
+//!   followed by one of later changes ([`PeerQueue::initial_run`]); while only
+//!   one is pending it gets all the room, and the first later change after a
+//!   quiet spell goes next. So a later change reaches the session's queue
+//!   behind at most 3 initial-update UPDATEs per later-change UPDATE ahead of
+//!   it, while the dump keeps at least three quarters of the room: it is
+//!   slowed by at most a third, and only while later changes are pending.
+//!   A blocking controller's changes are a few prefixes each, so they cost
+//!   the dump little and do not wait for it. The share is counted in UPDATEs,
+//!   across pumps, so it holds however little room each pump finds. A prefix
+//!   has one entry: a prefix of the initial update changed before it is sent
+//!   is sent once, in the initial update, as the Adj-RIB-Out then holds it;
+//!   one changed after it is sent is a later change. No prefix is sent twice
+//!   for one change, or out of order.
 //! - **Bounded.** A set holds at most one entry per prefix of the table and of
 //!   the Adj-RIB-Out, and its order list at most a constant factor more
 //!   ([`DirtySet::compact`]).
@@ -191,16 +209,23 @@ impl<A: IpAddress> DirtySet<A> {
     /// pending.
     #[cfg(test)]
     pub(crate) fn window(&mut self, n: usize) -> Vec<(Nlri<A>, Entry)> {
-        self.window_before(n, None)
+        self.window_range(n, 0, None)
     }
 
     /// Up to `n` pending prefixes, oldest first, with their entries, of those
-    /// marked before `before` if given. The order is by `seq`, so these are a
-    /// prefix of it. They stay pending.
-    pub(crate) fn window_before(&mut self, n: usize, before: Option<u64>) -> Vec<(Nlri<A>, Entry)> {
+    /// marked from `from` on and, if `before` is given, before it. The order
+    /// is by `seq`, so these are a run of it, found by binary search. They
+    /// stay pending.
+    pub(crate) fn window_range(
+        &mut self,
+        n: usize,
+        from: u64,
+        before: Option<u64>,
+    ) -> Vec<(Nlri<A>, Entry)> {
         self.trim_front();
+        let start = self.order.partition_point(|&(seq, _)| seq < from);
         self.order
-            .iter()
+            .range(start..)
             .take_while(|&&(seq, _)| before.is_none_or(|before| seq < before))
             .filter_map(|&(seq, nlri)| {
                 self.entries
@@ -243,6 +268,18 @@ pub(crate) enum EndOfRib {
     Sent,
 }
 
+/// Which of a family's pending prefixes: while End-of-RIB is owed, those the
+/// initial dump marked and those marked after it are served in turn
+/// ([`PeerQueue::initial_run`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Work {
+    /// The initial update: what the dump marked, while End-of-RIB is owed.
+    Initial,
+    /// Everything else: changes marked after the dump, and, once End-of-RIB
+    /// is no longer owed, all that is pending.
+    Later,
+}
+
 /// One family's share of a [`PeerQueue`].
 #[derive(Debug)]
 pub(crate) struct FamilyQueue<A: IpAddress> {
@@ -250,6 +287,9 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     pub(crate) end_of_rib: EndOfRib,
     /// Prefixes per UPDATE in the last pump, to size the next one's window.
     pub(crate) prefixes_per_update: usize,
+    /// While End-of-RIB is owed: every prefix marked after the dump with a
+    /// lower `seq` than this has been sent. Saves scanning them again.
+    later_from: u64,
 }
 
 impl<A: IpAddress> Default for FamilyQueue<A> {
@@ -258,6 +298,7 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             dirty: DirtySet::default(),
             end_of_rib: EndOfRib::NotDue,
             prefixes_per_update: 1,
+            later_from: 0,
         }
     }
 }
@@ -282,15 +323,31 @@ impl<A: IpAddress> FamilyQueue<A> {
         }
     }
 
-    /// While End-of-RIB is owed, the `seq` that bounds the initial update:
-    /// prefixes marked from it on are later changes, which wait until the
-    /// marker has gone (RFC 4724 §4: it follows the initial update, which
-    /// nothing later may hold back).
-    pub(crate) fn initial_update_before(&self) -> Option<u64> {
-        match self.end_of_rib {
-            EndOfRib::Due { after } => Some(after),
-            EndOfRib::NotDue | EndOfRib::Sent => None,
+    /// Up to `n` pending prefixes of `work`, oldest first. They stay pending.
+    ///
+    /// A prefix has one entry, so it is in one of the two however often it
+    /// changes: a prefix of the initial update changed before it is sent is
+    /// sent once, in the initial update, as it is then.
+    pub(crate) fn window(&mut self, work: Work, n: usize) -> Vec<(Nlri<A>, Entry)> {
+        match (work, self.end_of_rib) {
+            (Work::Initial, EndOfRib::Due { after }) => self.dirty.window_range(n, 0, Some(after)),
+            (Work::Initial, EndOfRib::NotDue | EndOfRib::Sent) => Vec::new(),
+            (Work::Later, EndOfRib::Due { after }) => {
+                let window = self.dirty.window_range(n, self.later_from.max(after), None);
+                // Every item before the first pending one is stale for good:
+                // a `seq` is never given out twice.
+                self.later_from = window
+                    .first()
+                    .map_or_else(|| self.dirty.next_seq(), |(_, e)| e.seq);
+                window
+            }
+            (Work::Later, EndOfRib::NotDue | EndOfRib::Sent) => self.dirty.window_range(n, 0, None),
         }
+    }
+
+    /// Whether any prefix of `work` is pending.
+    pub(crate) fn has(&mut self, work: Work) -> bool {
+        !self.window(work, 1).is_empty()
     }
 
     /// Whether anything is owed: a prefix, or End-of-RIB.
@@ -298,6 +355,10 @@ impl<A: IpAddress> FamilyQueue<A> {
         !self.dirty.is_empty() || matches!(self.end_of_rib, EndOfRib::Due { .. })
     }
 }
+
+/// While both are pending, how many initial-update UPDATEs a session is sent
+/// for each UPDATE of later changes. See [`PeerQueue::initial_run`].
+pub(crate) const INITIAL_RUN: usize = 3;
 
 /// What one Established session still owes its peer. See the module
 /// documentation.
@@ -312,9 +373,14 @@ pub(crate) struct PeerQueue {
     /// A wait for room in the session's queue is registered with the event
     /// loop and has not fired yet.
     pub(crate) waiting: bool,
-    /// Which family the next pump serves first, alternating so that neither
-    /// waits for the other's whole table.
+    /// Which family is served first next, alternating so that neither waits
+    /// for the other's whole table.
     pub(crate) v6_first: bool,
+    /// Initial-update UPDATEs sent, across both families, since the last
+    /// UPDATE of later changes. While both are pending, later changes get the
+    /// next UPDATE once this reaches [`INITIAL_RUN`]; while none are pending
+    /// it stays there, so the first change after a quiet spell goes next.
+    pub(crate) initial_run: usize,
     /// The session's queue was found closed: the session is over, and what it
     /// was owed has been dropped.
     pub(crate) closed: bool,
@@ -329,6 +395,7 @@ impl PeerQueue {
             v6: FamilyQueue::default(),
             waiting: false,
             v6_first: false,
+            initial_run: INITIAL_RUN,
             closed: false,
         }
     }
@@ -415,6 +482,38 @@ mod tests {
         family.initial_dump_marked();
         assert_eq!(family.end_of_rib, EndOfRib::Sent, "only once per session");
         assert!(!family.end_of_rib_ready());
+    }
+
+    /// Each pending prefix is in one of the two windows, never both: one of
+    /// the initial update changed before it is sent stays in it (sent once,
+    /// as it is then); one sent and changed again is a later change.
+    #[test]
+    fn a_prefix_is_initial_or_later_never_both() {
+        let names =
+            |w: Vec<(Nlri<Ipv4Addr>, Entry)>| w.into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        let mut family = FamilyQueue::<Ipv4Addr>::default();
+        for i in 1..=3 {
+            family.dirty.mark(p(i), false);
+        }
+        family.initial_dump_marked();
+        family.dirty.mark(p(2), true); // changed before it was sent
+        family.dirty.mark(p(9), true); // a new prefix
+        family.dirty.remove(&p(1)); // sent
+        family.dirty.mark(p(1), true); // and changed again
+        assert_eq!(names(family.window(Work::Initial, 10)), vec![p(2), p(3)]);
+        assert_eq!(names(family.window(Work::Later, 10)), vec![p(9), p(1)]);
+        family.dirty.remove(&p(9));
+        assert_eq!(names(family.window(Work::Later, 10)), vec![p(1)]);
+        family.dirty.remove(&p(1));
+        assert!(!family.has(Work::Later));
+        family.dirty.mark(p(9), true);
+        assert_eq!(names(family.window(Work::Later, 10)), vec![p(9)]);
+        family.dirty.remove(&p(2));
+        family.dirty.remove(&p(3));
+        assert!(family.end_of_rib_ready());
+        family.end_of_rib = EndOfRib::Sent;
+        assert!(!family.has(Work::Initial));
+        assert_eq!(names(family.window(Work::Later, 10)), vec![p(9)]);
     }
 
     #[test]

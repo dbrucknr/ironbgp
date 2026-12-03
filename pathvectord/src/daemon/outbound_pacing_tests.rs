@@ -540,6 +540,51 @@ async fn churn_during_the_dump_reaches_the_peer_as_the_latest_version() {
     );
 }
 
+// ── (c2) A change during the dump is not held back by it ─────────────────
+
+/// What a blocking controller needs after a restart or reset: a route
+/// originated while a long dump is under way, with the session's queue full
+/// of it, reaches the peer long before the dump ends, not after its
+/// End-of-RIB. It waits for what is already queued and buffered, and a few
+/// more of the dump's UPDATEs (see `outbound_queue`'s state contract).
+#[tokio::test]
+async fn a_change_during_the_dump_reaches_the_peer_before_the_dump_ends() {
+    // Twice the usual dump, so that what the connection's buffers hold
+    // (up to a few megabytes, depending on the host) is well under half.
+    const DUMP: u32 = 2 * LONG_DUMP;
+    let daemon = Daemon::start(&[FIRST_PEER], |_| {}).await;
+    let initial = distinct_routes(DUMP);
+    daemon.originate_large(&initial).await;
+    let mut peer = daemon.accept(0).await;
+
+    // The queue fills while the peer does not read.
+    drop(daemon.while_owed(FIRST_PEER, prefix(DUMP - 1)).await);
+    for _ in 0..50 {
+        peer.next_update().await;
+    }
+    let block = prefix(DUMP);
+    daemon.originate(&BTreeMap::from([(block, 7)])).await;
+    let mut read = 0_u32;
+    while !peer.table.contains_key(&block) {
+        peer.next_update().await;
+        read += 1;
+    }
+    assert_eq!(peer.end_of_ribs, 0, "the change waited for the whole dump");
+    assert!(
+        read < DUMP / 2,
+        "the change was message {read} after it was made, of a {DUMP}-route dump"
+    );
+
+    let mut expected = initial;
+    expected.insert(block, 7);
+    peer.read_initial_update().await;
+    peer.read_until(&expected).await;
+    peer.read_until_quiet(Duration::from_millis(500)).await;
+    assert_eq!(peer.table, expected);
+    assert_eq!(peer.end_of_ribs, 1);
+    assert_eq!(times_announced(&peer, block), 1);
+}
+
 // ── (d) ROUTE-REFRESH during the dump ────────────────────────────────────
 
 /// RFC 2918 §4: on a ROUTE-REFRESH "the BGP speaker shall re-advertise to

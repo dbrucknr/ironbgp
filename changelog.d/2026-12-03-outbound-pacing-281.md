@@ -31,8 +31,16 @@ were sent on the session that replaced it.
   queue never ends a session. The RFC 9687 SendHoldTimer remains what closes
   a session to a peer that reads nothing. The Out of Resources path is gone.
 - **End-of-RIB.** It is sent once per session and family, the moment every
-  prefix of the initial dump has gone (RFC 4724 §2, §4). Changes made after
-  the dump wait until it has gone, so a stream of them cannot hold it back.
+  prefix of the initial dump has gone, ahead of anything else (RFC 4724 §2,
+  §4).
+- **Changes during the dump.** A change made while the initial update is
+  still going out does not wait for it. While both are pending, every three
+  initial-update UPDATEs are followed by one of later changes. A new block or
+  unblock after a restart or reset reaches the peer within a few UPDATEs of
+  what is already queued, and the dump keeps at least three quarters of the
+  room, so a stream of changes cannot hold back End-of-RIB either. A prefix
+  that is in the initial update and changes before it is sent goes out once,
+  as it is then.
 
 The dump still marks the whole table in one pass under the write lock. A
 paced walk is later work.
@@ -51,14 +59,20 @@ paced walk is later work.
   announce, replace, withdraw, room of 0–3 messages, ROUTE-REFRESH, export
   flips and reconnects. At quiescence the peer must hold export(Loc-RIB), with
   End-of-RIB once, the session never closed, and pending work no larger than
-  the table. A mutant that sends the route as it was when marked fails this
-  test.
+  the table. It also checks that End-of-RIB comes after every prefix of the
+  initial update and is the next message once they are out, and that no
+  prefix is sent more often than it changed. A mutant that sends the route
+  as it was when marked fails this test, and so do the earlier orderings: one
+  that let later changes starve End-of-RIB, and one that held them back until
+  it had gone.
 - **Daemon and loopback peers.** These run the real daemon against
   hand-driven peers over loopback:
   - 300 distinct attribute sets reach a reading peer (this fails on the
     previous code with Cease / Out of Resources);
   - a slow reader;
   - churn during the dump, including a withdrawal of a prefix not yet sent;
+  - a change made during a long dump, which reaches the peer before the dump
+    ends;
   - ROUTE-REFRESH during the dump;
   - a stuck peer closed by the SendHoldTimer while a healthy peer is
     unaffected;

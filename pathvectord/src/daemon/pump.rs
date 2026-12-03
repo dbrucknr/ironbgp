@@ -5,11 +5,12 @@
 //!
 //! - it puts as many UPDATEs on the session's queue as there is room for,
 //!   building each from the Adj-RIB-Out at that moment (see
-//!   `outbound_queue`), in this order: each family's initial update, its
-//!   End-of-RIB the moment the last of that is accepted, then later changes.
-//!   Later changes wait while End-of-RIB is owed, so they can neither overtake
-//!   it nor take the room it needs, and one family's later changes never hold
-//!   back the other family's initial update or End-of-RIB;
+//!   `outbound_queue`). While a family's End-of-RIB is owed, its initial update
+//!   and changes made after the dump take turns: every
+//!   [`INITIAL_RUN`] initial-update UPDATEs, of either family, are followed
+//!   by one of later changes, so neither waits for the other to run out. Each
+//!   End-of-RIB goes the moment the last of its initial update is accepted,
+//!   before anything else. The families alternate within each;
 //! - if work is left, the queue is full: it asks the event loop, through
 //!   [`RoomRequests`], to wait for room ([`RoomRequest::wait`]) and pump again.
 //!   The event loop owns those waits, so they end with it (shutdown discards
@@ -36,7 +37,7 @@ use pathvector_types::{Nlri, PeerType};
 use tokio::sync::{Notify, mpsc, mpsc::error::TrySendError};
 
 use super::DaemonState;
-use super::outbound_queue::{EndOfRib, FamilyQueue, PeerQueue};
+use super::outbound_queue::{EndOfRib, FamilyQueue, INITIAL_RUN, PeerQueue, Work};
 use crate::outbound::{
     OutboundDecision, PackedUpdate, PrefixDecision, PrefixDecisionV6, UpdatePacker, UpdatePackerV4,
     UpdatePackerV6, eor_ipv4, eor_ipv6,
@@ -113,6 +114,8 @@ struct SessionGone;
 struct Pumped {
     /// A route did not fit one UPDATE and was taken out of the Adj-RIB-Out.
     withheld: bool,
+    /// UPDATEs of prefixes sent (End-of-RIB not counted).
+    sent: usize,
 }
 
 /// How a family's decisions are made and packed.
@@ -272,16 +275,10 @@ impl DaemonState {
         };
 
         let mut room = sender.capacity();
-        let v6_first = queue.v6_first;
-        queue.v6_first = !v6_first;
         let established_at = queue.established_at;
         let mut withheld = false;
-        let mut gone = false;
-        // Each family's initial update and End-of-RIB first, then later
-        // changes: so one family's later changes never hold back the other's
-        // End-of-RIB (RFC 4724 §4).
-        'pump: for stage in [Stage::InitialUpdate, Stage::All] {
-            for serve_v6 in [v6_first, !v6_first] {
+        let mut serve =
+            |serve_v6: bool, queue: &mut PeerQueue, room: &mut usize, work: Work, limit: usize| {
                 let pumped = if serve_v6 {
                     pump_family(
                         peer_ip,
@@ -289,9 +286,10 @@ impl DaemonState {
                         &mut queue.v6,
                         adj_v6,
                         sender,
-                        &mut room,
+                        room,
                         established_at,
-                        stage,
+                        work,
+                        limit,
                     )
                 } else {
                     pump_family(
@@ -300,19 +298,59 @@ impl DaemonState {
                         &mut queue.v4,
                         adj_v4,
                         sender,
-                        &mut room,
+                        room,
                         established_at,
-                        stage,
+                        work,
+                        limit,
                     )
-                };
-                if let Ok(p) = pumped {
-                    withheld |= p.withheld;
-                } else {
-                    gone = true;
-                    break 'pump;
+                }?;
+                withheld |= pumped.withheld;
+                Ok::<usize, SessionGone>(pumped.sent)
+            };
+        // One turn per pass: the initial update's or later changes', each
+        // shared by the families (see the module documentation).
+        let gone = 'pump: loop {
+            // RFC 4724 §4: an End-of-RIB whose initial update is out goes
+            // before anything else (a limit of 0 sends only that).
+            for serve_v6 in [false, true] {
+                if serve(serve_v6, queue, &mut room, Work::Initial, 0).is_err() {
+                    break 'pump true;
                 }
             }
-        }
+            if room == 0 {
+                break false;
+            }
+            let initial = queue.v4.has(Work::Initial) || queue.v6.has(Work::Initial);
+            let later = queue.v4.has(Work::Later) || queue.v6.has(Work::Later);
+            if !later {
+                queue.initial_run = INITIAL_RUN;
+            }
+            let (work, limit) = match (initial, later) {
+                (false, false) => break false,
+                (true, false) => (Work::Initial, usize::MAX),
+                (false, true) => (Work::Later, usize::MAX),
+                (true, true) if queue.initial_run < INITIAL_RUN => {
+                    (Work::Initial, INITIAL_RUN - queue.initial_run)
+                }
+                (true, true) => (Work::Later, 1),
+            };
+            let first_v6 = queue.v6_first;
+            queue.v6_first = !first_v6;
+            let mut sent = 0;
+            for serve_v6 in [first_v6, !first_v6] {
+                if sent >= limit || room == 0 {
+                    break;
+                }
+                match serve(serve_v6, queue, &mut room, work, limit - sent) {
+                    Ok(n) => sent += n,
+                    Err(SessionGone) => break 'pump true,
+                }
+            }
+            queue.initial_run = match work {
+                Work::Initial => queue.initial_run.saturating_add(sent),
+                Work::Later => 0,
+            };
+        };
 
         if gone {
             // Its `Terminated` is on the way; the next session starts over.
@@ -333,21 +371,12 @@ impl DaemonState {
     }
 }
 
-/// Which of a family's work a pass of [`pump_family`] may send.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage {
-    /// The initial update and its End-of-RIB only.
-    InitialUpdate,
-    /// Everything, End-of-RIB still first.
-    All,
-}
-
-/// Sends what one family owes, while there is `room`, in this order: the
-/// initial update (the prefixes the dump marked), End-of-RIB the moment the
-/// last of them is accepted, then later changes. While End-of-RIB is owed,
-/// later changes wait, so they can neither go out ahead of it nor take the
-/// room it needs (RFC 4724 §4: "The End-of-RIB marker MUST be sent ... once
-/// it completes the initial routing update").
+/// Sends up to `limit` UPDATEs of one family's `work`, while there is `room`,
+/// building them from the Adj-RIB-Out at that moment. Before each, if the
+/// family's initial update is out, its End-of-RIB (not counted in `limit`):
+/// RFC 4724 §4, "The End-of-RIB marker MUST be sent ... once it completes the
+/// initial routing update". So it follows the last initial-update UPDATE at
+/// once, ahead of the family's later changes.
 #[allow(clippy::too_many_arguments)]
 fn pump_family<D, G>(
     peer_ip: IpAddr,
@@ -357,22 +386,23 @@ fn pump_family<D, G>(
     sender: &mpsc::Sender<UpdateMessage>,
     room: &mut usize,
     established_at: Instant,
-    stage: Stage,
+    work: Work,
+    limit: usize,
 ) -> Result<Pumped, SessionGone>
 where
     D: OutboundDecision,
     UpdatePacker<D, G>: Iterator<Item = PackedUpdate<D::Addr>>,
 {
     let mut pumped = Pumped::default();
-    let (mut updates, mut prefixes) = (0_usize, 0_usize);
-    // Enough prefixes to fill the room at the last pump's packing density,
-    // doubled each time a window leaves room: the prefixes left unsent in a
-    // window are at most what was sent, so the work stays proportional to
-    // what goes out.
-    let mut window = room.saturating_mul(queue.prefixes_per_update).max(1);
-    if stage == Stage::InitialUpdate && queue.initial_update_before().is_none() {
-        return Ok(pumped);
-    }
+    let mut prefixes = 0_usize;
+    // Enough prefixes to fill what may be sent at the last pump's packing
+    // density, doubled each time a window leaves room: the prefixes left
+    // unsent in a window are at most what was sent, so the work stays
+    // proportional to what goes out.
+    let mut window = limit
+        .min(*room)
+        .saturating_mul(queue.prefixes_per_update)
+        .max(1);
     while *room > 0 {
         // RFC 4724 §2, §4: once, as soon as the initial update is out.
         if queue.end_of_rib_ready() {
@@ -389,14 +419,12 @@ where
                 Err(TrySendError::Full(_)) => *room = 0,
                 Err(TrySendError::Closed(_)) => return Err(SessionGone),
             }
-            if stage == Stage::InitialUpdate {
-                break;
-            }
             continue;
         }
-        let batch = queue
-            .dirty
-            .window_before(window, queue.initial_update_before());
+        if pumped.sent >= limit {
+            break;
+        }
+        let batch = queue.window(work, window);
         if batch.is_empty() {
             break;
         }
@@ -420,7 +448,7 @@ where
                             queue.dirty.remove(nlri);
                         }
                         *room -= 1;
-                        updates += 1;
+                        pumped.sent += 1;
                         prefixes += update.prefixes.len();
                         crate::metrics::on_update_sent(peer_ip);
                     }
@@ -429,7 +457,7 @@ where
                     Err(TrySendError::Full(_)) => *room = 0,
                     Err(TrySendError::Closed(_)) => return Err(SessionGone),
                 }
-                if *room == 0 {
+                if *room == 0 || pumped.sent >= limit {
                     break;
                 }
             }
@@ -444,7 +472,7 @@ where
         }
         window = window.saturating_mul(2);
     }
-    if let Some(density) = prefixes.checked_div(updates) {
+    if let Some(density) = prefixes.checked_div(pumped.sent) {
         queue.prefixes_per_update = density.max(1);
     }
 

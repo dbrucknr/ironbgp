@@ -10,10 +10,15 @@
 //   which here is export(Loc-RIB): the originated routes if the export policy
 //   accepts, nothing if it rejects.
 // - RFC 4724 §2: one End-of-RIB per session (IPv4 only here), after the initial
-//   update; never more. §4: it "MUST be sent by a BGP speaker to its peer once
-//   it completes the initial routing update". So once the initial update is
-//   out, nothing else may hold the marker back: before it, the peer is sent
-//   only the initial update, each prefix of it once (`initial`, below).
+//   update; never more. So when it comes, every prefix of the initial update
+//   (`initial`, below) not changed since has been sent. §4: it "MUST be sent
+//   by a BGP speaker to its peer once it completes the initial routing
+//   update". So once every prefix of the initial update has been sent, the
+//   next message is End-of-RIB. Changes made after the dump may go out before
+//   it, between initial-update UPDATEs.
+// - RFC 4271 §3.1, §9.2: an UPDATE carries a change; a prefix is sent at most
+//   once per change to it (the initial update counts as one), so the two
+//   queues never both send it.
 // - RFC 2918 §4: a ROUTE-REFRESH re-advertises the Adj-RIB-Out; it must not
 //   change what the peer ends up holding.
 //
@@ -100,11 +105,15 @@ struct ModelPeer {
     end_of_ribs: usize,
     /// The initial update: the prefixes exported when the session began.
     initial: BTreeSet<Nlri<Ipv4Addr>>,
-    /// Those of them the session has carried an UPDATE for.
+    /// Those of them the session carried an UPDATE for before End-of-RIB.
     sent_initial: BTreeSet<Nlri<Ipv4Addr>>,
-    /// Set when an UPDATE before End-of-RIB was not part of the initial
-    /// update: a prefix outside it, or one of it a second time.
-    overtook_end_of_rib: Option<String>,
+    /// Per prefix, how many changes were made to it after the session began
+    /// (a ROUTE-REFRESH or an export policy change counts for every prefix),
+    /// and how many UPDATEs carried it.
+    changes: HashMap<Nlri<Ipv4Addr>, usize>,
+    sends: HashMap<Nlri<Ipv4Addr>, usize>,
+    /// The first broken guarantee seen, if any.
+    violation: Option<String>,
 }
 
 impl ModelPeer {
@@ -115,8 +124,23 @@ impl ModelPeer {
             end_of_ribs: 0,
             initial: initial.keys().copied().collect(),
             sent_initial: BTreeSet::new(),
-            overtook_end_of_rib: None,
+            changes: HashMap::new(),
+            sends: HashMap::new(),
+            violation: None,
         }
+    }
+
+    /// A change to `prefix` made after the session began.
+    fn changed(&mut self, prefix: Nlri<Ipv4Addr>) {
+        *self.changes.entry(prefix).or_default() += 1;
+    }
+
+    fn unchanged(&self, prefix: &Nlri<Ipv4Addr>) -> bool {
+        !self.changes.contains_key(prefix)
+    }
+
+    fn violated(&mut self, what: impl FnOnce() -> String) {
+        self.violation.get_or_insert_with(what);
     }
 }
 
@@ -133,16 +157,35 @@ impl ModelPeer {
                 && update.attributes.is_empty()
                 && update.announced.is_empty()
             {
+                // (i) After every prefix of the initial update: those changed
+                // since may have been withdrawn before they were sent.
+                if let Some(p) = self
+                    .initial
+                    .iter()
+                    .find(|p| !self.sent_initial.contains(p) && self.unchanged(p))
+                {
+                    let p = *p;
+                    self.violated(|| format!("End-of-RIB went before {p}, of the initial update"));
+                }
                 self.end_of_ribs += 1;
                 continue;
             }
-            if self.end_of_ribs == 0 {
-                for p in update.withdrawn.iter().chain(&update.announced) {
-                    if !self.initial.contains(p) || !self.sent_initial.insert(*p) {
-                        self.overtook_end_of_rib.get_or_insert_with(|| {
-                            format!("{p} went out before End-of-RIB, after the initial update")
-                        });
-                    }
+            if self.end_of_ribs == 0 && self.sent_initial.len() == self.initial.len() {
+                // (ii) The whole initial update was out: End-of-RIB is next.
+                self.violated(|| "an UPDATE went between the initial update and End-of-RIB".into());
+            }
+            for p in update.withdrawn.iter().chain(&update.announced) {
+                if self.end_of_ribs == 0 && self.initial.contains(p) {
+                    self.sent_initial.insert(*p);
+                }
+                // (iii) Once per change.
+                let sends = self.sends.entry(*p).or_default();
+                *sends += 1;
+                let sends = *sends;
+                let owed = self.changes.get(p).copied().unwrap_or_default()
+                    + usize::from(self.initial.contains(p));
+                if sends > owed {
+                    self.violated(|| format!("{p} sent {sends} times for {owed} changes"));
                 }
             }
             for p in &update.withdrawn {
@@ -173,6 +216,8 @@ struct World {
     queue: usize,
     /// What is originated, by the steps alone.
     originated: Table,
+    /// Every prefix ever originated.
+    known: BTreeSet<Nlri<Ipv4Addr>>,
     exporting: bool,
 }
 
@@ -204,7 +249,15 @@ impl World {
             peer: ModelPeer::new(rx, initial),
             queue,
             originated: initial.clone(),
+            known: initial.keys().copied().collect(),
             exporting: true,
+        }
+    }
+
+    /// A change to every prefix (a ROUTE-REFRESH re-advertises them all).
+    fn change_all(&mut self) {
+        for &p in &self.known {
+            self.peer.changed(p);
         }
     }
 
@@ -218,10 +271,13 @@ impl World {
     fn apply(&mut self, step: &Step) {
         match *step {
             Step::Announce(i, med) => {
+                self.peer.changed(prefix(i));
+                self.known.insert(prefix(i));
                 self.state.originate_routes(vec![route(i, med)]);
                 self.originated.insert(prefix(i), med);
             }
             Step::Withdraw(i) => {
+                self.peer.changed(prefix(i));
                 self.state.withdraw_originated_routes(&[prefix(i)]);
                 self.originated.remove(&prefix(i));
             }
@@ -229,8 +285,12 @@ impl World {
                 self.peer.read(n);
                 self.room();
             }
-            Step::Refresh => self.state.on_route_refresh(PEER, AfiSafi::IPV4_UNICAST),
+            Step::Refresh => {
+                self.change_all();
+                self.state.on_route_refresh(PEER, AfiSafi::IPV4_UNICAST);
+            }
             Step::FlipExport => {
+                self.change_all();
                 self.exporting = !self.exporting;
                 let action = if self.exporting {
                     DefaultAction::Accept
@@ -277,9 +337,9 @@ impl World {
     fn check_step(&self) -> Result<(), TestCaseError> {
         prop_assert!(self.peer.end_of_ribs <= 1, "End-of-RIB more than once");
         prop_assert!(
-            self.peer.overtook_end_of_rib.is_none(),
+            self.peer.violation.is_none(),
             "{}",
-            self.peer.overtook_end_of_rib.as_deref().unwrap_or_default()
+            self.peer.violation.as_deref().unwrap_or_default()
         );
         prop_assert!(
             !self.state.closing.is_closing(PEER),
@@ -310,8 +370,9 @@ proptest! {
 
     /// At quiescence the peer holds export(Loc-RIB), with one End-of-RIB, and
     /// nothing in between closed the session, let the work owed grow past the
-    /// prefixes there are, or went out ahead of End-of-RIB that was not part
-    /// of the initial update (RFC 4724 §4).
+    /// prefixes there are, sent End-of-RIB before the initial update or not
+    /// at once after it (RFC 4724 §2, §4), or sent a prefix more often than
+    /// it changed.
     #[test]
     fn at_quiescence_the_peer_holds_the_export_of_the_loc_rib(
         initial in prop::collection::btree_map(0..PREFIXES, 1..1000u32, 0..usize::from(PREFIXES)),
@@ -334,9 +395,12 @@ proptest! {
 /// routing update". A peer that reads one message at a time, while a change
 /// is made after the dump at every step, keeps the queue full of later work.
 /// End-of-RIB must still follow the initial update at once, not wait for the
-/// later work to run out (it never does here).
+/// later work to run out (it never does here). Later changes take turns with
+/// the initial update, one UPDATE per `INITIAL_RUN` of it.
 #[test]
 fn end_of_rib_is_not_starved_by_changes_made_after_the_dump() {
+    use super::outbound_queue::INITIAL_RUN;
+
     const DUMP: u8 = 5;
     let initial: Table = (0..DUMP)
         .map(|i| (prefix(i), 1000 + u32::from(i)))
@@ -352,24 +416,76 @@ fn end_of_rib_is_not_starved_by_changes_made_after_the_dump() {
         if world.peer.end_of_ribs == 1 && end_of_rib_at.is_none() {
             end_of_rib_at = Some(read);
         }
+        assert_eq!(world.peer.violation, None);
     }
-    // The dump's UPDATEs, then End-of-RIB: the next message read after them.
-    let next = usize::from(DUMP) + 1;
+    // The dump's UPDATEs, a later change's after each `INITIAL_RUN` of them
+    // (and one first, as none was waiting), then End-of-RIB.
+    let dump = usize::from(DUMP);
+    let next = dump + dump.div_ceil(INITIAL_RUN) + 1;
     match end_of_rib_at {
         Some(at) => assert!(at <= next, "End-of-RIB was message {at}, not {next}"),
         None => panic!("End-of-RIB never sent in {read} messages"),
     }
+}
+
+/// What a blocking controller needs after a restart or reset: a change made
+/// while a long initial update is under way reaches the peer within a few
+/// messages, not after the whole dump and its End-of-RIB.
+#[test]
+fn a_change_made_during_a_long_dump_is_not_held_back_by_it() {
+    use super::outbound_queue::INITIAL_RUN;
+
+    const DUMP: u8 = 200;
+    let initial: Table = (0..DUMP)
+        .map(|i| (prefix(i), 1000 + u32::from(i)))
+        .collect();
+    let mut world = World::new(QUEUE, &initial);
+    // The dump is under way: some of it read, most of it still owed.
+    for _ in 0..10 {
+        world.peer.read(1);
+        world.room();
+    }
+    assert_eq!(world.peer.end_of_ribs, 0);
+    let read_before = world.peer.table.len();
+
+    // A new block, in a prefix of its own.
+    let block = Nlri::new(Ipv4Addr::new(192, 0, 2, 0), 24).unwrap();
+    world.peer.changed(block);
+    world.state.originate_routes(vec![route_for(block, 7)]);
+    world.state.flush_pending();
+
+    let mut read = 0;
+    while !world.peer.table.contains_key(&block) {
+        assert!(read < 1000, "the change never arrived");
+        read += world.peer.read(1);
+        world.room();
+    }
+    assert_eq!(world.peer.violation, None);
+    // What was already queued, then at most `INITIAL_RUN` more of the dump.
+    let bound = QUEUE + INITIAL_RUN + 1;
     assert!(
-        world.peer.overtook_end_of_rib.is_none(),
-        "{:?}",
-        world.peer.overtook_end_of_rib
+        read <= bound,
+        "the change was message {read} after it was made, not within {bound}"
     );
+    assert_eq!(world.peer.end_of_ribs, 0, "well before the dump ends");
+    assert!(
+        world.peer.table.len() - read_before < usize::from(DUMP) / 2,
+        "well before the dump ends"
+    );
+
+    world.quiesce();
+    assert_eq!(world.peer.violation, None);
+    let mut expected = initial;
+    expected.insert(block, 7);
+    assert_eq!(world.peer.table, expected);
+    assert_eq!(world.peer.end_of_ribs, 1);
 }
 
 /// The same across families (RFC 4724 §4, per address family): a stream of
 /// later IPv4 changes, read one message at a time, must not hold back the
 /// IPv6 End-of-RIB once the IPv6 initial update is out, nor the IPv6
-/// initial update itself.
+/// initial update itself beyond its share; and the IPv6 initial update must
+/// not hold back the IPv4 changes.
 #[test]
 fn one_familys_later_changes_do_not_hold_back_the_other_familys_end_of_rib() {
     use pathvector_session::message::{Capability, PathAttribute};
@@ -443,10 +559,17 @@ fn one_familys_later_changes_do_not_hold_back_the_other_familys_end_of_rib() {
         .iter()
         .position(is_v6_end_of_rib)
         .unwrap_or_else(|| panic!("no IPv6 End-of-RIB in {} messages", received.len()));
-    // The IPv6 initial update (one UPDATE per route), the IPv4 End-of-RIB
-    // (the IPv4 table was empty), the IPv6 End-of-RIB: nothing else first.
+    // The IPv4 End-of-RIB (the IPv4 table was empty), the IPv6 initial
+    // update (one UPDATE per route) with a later IPv4 change after each
+    // `INITIAL_RUN` of it (and one first), then the IPv6 End-of-RIB.
+    let dump = usize::from(DUMP);
+    let later_v4 = received[..v6_eor]
+        .iter()
+        .filter(|u| !u.announced.is_empty())
+        .count();
+    assert_eq!(later_v4, dump.div_ceil(super::outbound_queue::INITIAL_RUN));
     assert!(
-        v6_eor <= usize::from(DUMP) + 1,
+        v6_eor <= 1 + dump + later_v4,
         "IPv6 End-of-RIB was message {}, after {} later IPv4 changes",
         v6_eor + 1,
         received[..v6_eor]
