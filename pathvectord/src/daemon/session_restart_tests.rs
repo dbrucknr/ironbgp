@@ -36,7 +36,8 @@ use pathvector_session::message::{
     PathAttribute, RouteRefreshMessage, UpdateMessage, UpdateMsgError,
 };
 use pathvector_session::transport::{
-    self, SessionCommand, SessionConfig, SessionEvent, SessionHandle, SpawnedSessionHandle,
+    self, NotificationDelivery, SessionCommand, SessionConfig, SessionEvent, SessionHandle,
+    SpawnedSessionHandle,
 };
 use pathvector_types::{AsPath, Asn, Nlri, Origin};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -299,6 +300,8 @@ impl Daemon {
             md5_password: None,
             is_rr_client: false,
             next_hop_self: false,
+            originated_next_hop_v4: Default::default(),
+            originated_next_hop_v6: Default::default(),
             hold_time: None,
             shutdown_message: None,
             connect_retry_time: None,
@@ -337,6 +340,9 @@ impl Daemon {
                 replay_timeout: 0,
                 rpki: None,
                 tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
+                shutdown_deadline: Default::default(),
+                shutdown_mode: Default::default(),
+                shutdown_message: None,
             },
             peers: vec![peer_cfg.clone()],
             sidecar_path: None,
@@ -425,7 +431,7 @@ impl Daemon {
         let mut dead = self.state.read().await.dead_sessions.subscribe();
         assert!(!dead.borrow().contains(&MARKER), "marker already used");
         self.event_tx
-            .send((MARKER, SessionEvent::Retired))
+            .send((MARKER, SessionEvent::Retired(NotificationDelivery::NotOwed)))
             .await
             .unwrap();
         tokio::time::timeout(TIMEOUT, dead.wait_for(|dead| dead.contains(&MARKER)))

@@ -59,6 +59,7 @@ async fn originate(h: &mut FibHarness, prefix: &str) {
             extended_communities: vec![],
             local_pref: None,
             med: None,
+            next_hop_requirement: pathvector_client::types::NextHopRequirement::default(),
         })
         .await
         .unwrap_or_else(|e| panic!("originating {prefix}: {e}"));

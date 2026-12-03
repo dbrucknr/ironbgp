@@ -383,6 +383,7 @@ pathvector-credentials
 | Contribute code | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Understand the test strategy | [TESTING.md](TESTING.md) |
 | Assess production deployment readiness | [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) |
+| Describe a route-origination (blackhole) deployment and its failure policy | [ROUTE_ORIGINATION_PROFILE.md](ROUTE_ORIGINATION_PROFILE.md) |
 | Review known gaps and planned work | [TODO.md](TODO.md) |
 
 ---
@@ -425,7 +426,8 @@ services:
     cap_add:
       - NET_ADMIN       # required for kernel route installation (RTPROT_BGP)
     networks:
-      - bgp
+      bgp:
+        ipv4_address: 172.30.0.11
     depends_on:
       - gobgp
 
@@ -436,11 +438,18 @@ services:
     volumes:
       - ./gobgp.conf:/gobgp.conf:ro
     networks:
-      - bgp
+      bgp:
+        ipv4_address: 172.30.0.10
 
+# Fixed addresses, because both configurations name their peer by IP address:
+# pathvectord does not resolve host names, and exits with "invalid IP address
+# syntax" if given one.
 networks:
   bgp:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
 ```
 
 With a minimal `gobgp.conf`:
@@ -452,7 +461,7 @@ With a minimal `gobgp.conf`:
 
 [[neighbors]]
   [neighbors.config]
-    neighbor-address = "pathvectord"   # Docker DNS resolves the service name
+    neighbor-address = "172.30.0.11"   # pathvectord's fixed address
     peer-as          = 65002
   [neighbors.transport.config]
     passive-mode = true
@@ -471,7 +480,7 @@ grpc_port = 51200
 management = { address = "0.0.0.0", allow_insecure = true }
 
 [[peers]]
-address        = "gobgp"   # Docker DNS resolves the service name
+address        = "172.30.0.10"   # GoBGP's fixed address; an IP address, not a host name
 remote_as      = 65001
 import_default = "accept"
 export_default = "accept"

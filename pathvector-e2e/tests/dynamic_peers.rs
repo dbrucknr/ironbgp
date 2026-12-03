@@ -32,6 +32,8 @@ fn gobgp_peer_params(gobgp_ip: std::net::Ipv4Addr) -> AddPeerParams {
         import_default: Some(true),
         export_default: Some(true),
         md5_password: None,
+        originated_next_hop_v4: pathvector_client::types::OriginatedNextHop::default(),
+        originated_next_hop_v6: pathvector_client::types::OriginatedNextHop::default(),
     }
 }
 

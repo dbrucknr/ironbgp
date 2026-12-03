@@ -49,6 +49,25 @@ async fn start(sessions: Vec<Held>) {
     }
 }
 
+/// Starts the sessions of a daemon that is not holding them: the last step of
+/// startup, after everything the daemon must listen on is bound, so that no
+/// connection is attempted by a daemon that then fails to start.
+pub(super) async fn start_initial(state: &RwLock<DaemonState>, stop_senders: &StopSenders) {
+    let sessions = {
+        let s = state.read().await;
+        if s.startup_gate.is_holding() {
+            // The command processor starts them: `CompleteReplay` or the timeout.
+            return;
+        }
+        let senders = stop_senders.lock().unwrap();
+        s.peers_to_start()
+            .into_iter()
+            .filter_map(|peer| Some((peer, senders.get(&peer)?.clone())))
+            .collect()
+    };
+    start(sessions).await;
+}
+
 /// Starts the replay timeout of a daemon that is holding its sessions.
 pub(super) async fn begin_holding(state: &RwLock<DaemonState>) -> Option<tokio::time::Instant> {
     let mut s = state.write().await;

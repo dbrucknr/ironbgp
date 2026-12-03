@@ -23,6 +23,7 @@ fn basic_originate_params(prefix: &str) -> OriginateRouteParams {
         extended_communities: vec![],
         local_pref: None,
         med: None,
+        next_hop_requirement: pathvector_client::types::NextHopRequirement::default(),
     }
 }
 

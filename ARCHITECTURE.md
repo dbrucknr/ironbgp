@@ -321,6 +321,31 @@ restarts it on failure.
 
 ---
 
+## Shutdown
+
+`pathvectord/src/shutdown/` is the coordinator and `daemon/shutdown.rs` its adapters.
+SIGINT and SIGTERM (`signals`) reach `daemon::bootstrap::run_until`, which stops
+supervising (every task from here ends on purpose) and runs `coordinator::shut_down`
+over three ports, each with its own part of the deadline (`policy::ShutdownDeadline`):
+
+| Step | Port | What the daemon does |
+|---|---|---|
+| refuse changes | `Management` | the `Lifecycle` flag, read by the management `AccessGate`, turns every write RPC into `UNAVAILABLE`; health reports `shutting_down` |
+| close sessions | `Sessions` | the command processor and the event loop hand over their channels (`Quiesce`), then each session is sent `[HardStop or Notification, Retire]` (`policy::closing_commands`) and the daemon waits for each `SessionEvent::Retired`, which a session sends once the closing connection has written the NOTIFICATION or given up, and which says which (`NotificationDelivery`); one not written counts against a clean exit. Everything else the sessions say is discarded |
+| kernel | `Kernel` | `FibManager::finish` has the writer task, which owns all kernel writes, withdraw everything it holds (`withdraw` mode: pending changes dropped, journal emptied) or apply what is pending and leave it (`retain`) |
+
+The order matters: sessions first, so a peer is told before it stops receiving; the kernel
+last, so routes forward until the peers know. The sequence is plain data and ports, so it
+is tested with paused time (`coordinator.rs`) and, with the real daemon over mock sessions
+and a recording kernel, in `daemon/supervision_tests.rs`. A second request while it runs
+abandons it (exit 1). Startup uses the same signals: `boot` checks for a pending request
+after the listeners are bound and before `replay::start_initial` starts the first session.
+
+The policy, exit codes and what is not covered are in `pathvectord/README.md`,
+"Stopping pathvectord".
+
+---
+
 ## The `BgpTransport` trait seam
 
 `Session<T: BgpTransport>` is generic over its I/O layer, which splits into the

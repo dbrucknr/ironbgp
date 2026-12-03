@@ -52,6 +52,7 @@ pub(crate) const RPC_ACCESS: &[(&str, RpcAccess)] = {
         ),
         ("/pathvector.v1.RpkiService/GetRpkiStatus", Read),
         ("/pathvector.v1.RpkiService/ValidateRoa", Read),
+        ("/pathvector.v1.DaemonService/GetFeatures", Read),
         // Only served when `reflection = true`. Describes the API, not state.
         (
             "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",

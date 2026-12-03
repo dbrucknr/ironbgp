@@ -64,6 +64,7 @@ use crate::persistence::{DynamicPeerStore, report_unsaved_change};
 use crate::{config, grpc, proto};
 
 // Production modules. The layer each belongs to is in the table above.
+mod advertised_next_hop;
 mod blackhole;
 mod bootstrap;
 mod capabilities;
@@ -90,6 +91,7 @@ mod rib_snapshot;
 mod route;
 mod route_refresh;
 mod rpki_feed;
+mod shutdown;
 mod stale_timer;
 mod startup_gate;
 mod state;
@@ -119,6 +121,8 @@ mod listener_md5_tests;
 mod mrai_flush_tests;
 #[cfg(test)]
 mod originate_next_hop_v6_tests;
+#[cfg(test)]
+mod originated_next_hop_setting_tests;
 #[cfg(test)]
 mod originated_peer_next_hop_tests;
 // Issue #160: session loss must withdraw or replace routes in both families.
@@ -200,13 +204,15 @@ mod session_restart_tests;
 #[cfg(test)]
 mod session_retire_tests;
 
-pub(crate) use bootstrap::run;
+pub(crate) use advertised_next_hop::{Unmet, UnmetNextHop};
+pub(crate) use bootstrap::{Exit, run};
 pub(crate) use command::DaemonCommand;
 pub(crate) use peering::policy_defaults;
 pub(crate) use policy_store::{
     PolicyChange, PolicyChangeError, change_policy, list_stored_policies,
 };
-pub(crate) use rib_snapshot::RibSnapshot;
+use rib_snapshot::originated_next_hops;
+pub(crate) use rib_snapshot::{OriginatedNextHops, RibSnapshot};
 pub(crate) use state::DaemonState;
 
 // Re-exports so that sibling submodules using `use super::*` can call
@@ -231,7 +237,7 @@ use policy_store::forget_removed_peer;
 #[cfg(test)]
 use crate::fib as crate_fib;
 #[cfg(test)]
-use bootstrap::build_daemon;
+use bootstrap::build_started_daemon as build_daemon;
 #[cfg(test)]
 use capabilities::build_local_capabilities;
 #[cfg(test)]

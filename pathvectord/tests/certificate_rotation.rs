@@ -3,7 +3,7 @@
 //!
 //! Each step does what the README says: change files, restart where it says
 //! to, then check which credentials work and which are refused. The process is
-//! killed to restart it; the daemon has no coordinated shutdown.
+//! killed to restart it, which is the abrupt stop; a stop on SIGTERM is tested in `shutdown.rs`.
 
 use std::{
     net::{TcpListener, TcpStream},
@@ -150,6 +150,7 @@ fn route(prefix: &str) -> OriginateRouteParams {
         extended_communities: vec![],
         local_pref: None,
         med: None,
+        next_hop_requirement: Default::default(),
     }
 }
 
@@ -160,6 +161,7 @@ async fn originate(client: &mut PathvectorClient, prefix: &str) -> Result<(), Cl
     )
     .await
     .expect("the call returns")
+    .map(|_| ())
 }
 
 /// Which of [`ALLOWED`] and [`FORBIDDEN`] the daemon holds a route for.

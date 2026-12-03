@@ -139,6 +139,7 @@ impl Originated {
             extended_communities: vec![],
             local_pref: Some(self.local_pref),
             med: Some(self.med),
+            next_hop_requirement: Default::default(),
         }
     }
 
