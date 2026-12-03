@@ -30,8 +30,9 @@ were sent on the session that replaced it.
   discards it (ADR-017), and the heartbeat pumps again as a fallback. A full
   queue never ends a session. The RFC 9687 SendHoldTimer remains what closes
   a session to a peer that reads nothing. The Out of Resources path is gone.
-- **End-of-RIB.** It is sent once per session and family, once every prefix
-  of the initial dump has gone (RFC 4724 §2).
+- **End-of-RIB.** It is sent once per session and family, the moment every
+  prefix of the initial dump has gone (RFC 4724 §2, §4). Changes made after
+  the dump wait until it has gone, so a stream of them cannot hold it back.
 
 The dump still marks the whole table in one pass under the write lock. A
 paced walk is later work.

@@ -31,8 +31,10 @@
 //!   session, no End-of-RIB state and no wake-up, outlives it.
 //! - **End-of-RIB.** Once per session and family (RFC 4724 §2: "the completion
 //!   of the initial routing update after the session is established"), after
-//!   every prefix of the initial dump has been sent ([`EndOfRib::Due`]).
-//!   Changes marked after the dump may go before or after it.
+//!   every prefix of the initial dump has been sent ([`EndOfRib::Due`]), and
+//!   before any change marked after the dump: §4 has it sent "once it
+//!   completes the initial routing update", so later changes wait for it
+//!   ([`FamilyQueue::initial_update_before`]) rather than hold it back.
 //! - **Bounded.** A set holds at most one entry per prefix of the table and of
 //!   the Adj-RIB-Out, and its order list at most a constant factor more
 //!   ([`DirtySet::compact`]).
@@ -187,10 +189,19 @@ impl<A: IpAddress> DirtySet<A> {
 
     /// Up to `n` pending prefixes, oldest first, with their entries. They stay
     /// pending.
+    #[cfg(test)]
     pub(crate) fn window(&mut self, n: usize) -> Vec<(Nlri<A>, Entry)> {
+        self.window_before(n, None)
+    }
+
+    /// Up to `n` pending prefixes, oldest first, with their entries, of those
+    /// marked before `before` if given. The order is by `seq`, so these are a
+    /// prefix of it. They stay pending.
+    pub(crate) fn window_before(&mut self, n: usize, before: Option<u64>) -> Vec<(Nlri<A>, Entry)> {
         self.trim_front();
         self.order
             .iter()
+            .take_while(|&&(seq, _)| before.is_none_or(|before| seq < before))
             .filter_map(|&(seq, nlri)| {
                 self.entries
                     .get(&nlri)
@@ -268,6 +279,17 @@ impl<A: IpAddress> FamilyQueue<A> {
         match self.end_of_rib {
             EndOfRib::Due { after } => self.dirty.oldest_seq().is_none_or(|seq| seq >= after),
             EndOfRib::NotDue | EndOfRib::Sent => false,
+        }
+    }
+
+    /// While End-of-RIB is owed, the `seq` that bounds the initial update:
+    /// prefixes marked from it on are later changes, which wait until the
+    /// marker has gone (RFC 4724 §4: it follows the initial update, which
+    /// nothing later may hold back).
+    pub(crate) fn initial_update_before(&self) -> Option<u64> {
+        match self.end_of_rib {
+            EndOfRib::Due { after } => Some(after),
+            EndOfRib::NotDue | EndOfRib::Sent => None,
         }
     }
 

@@ -5,7 +5,11 @@
 //!
 //! - it puts as many UPDATEs on the session's queue as there is room for,
 //!   building each from the Adj-RIB-Out at that moment (see
-//!   `outbound_queue`), and End-of-RIB once it is due;
+//!   `outbound_queue`), in this order: each family's initial update, its
+//!   End-of-RIB the moment the last of that is accepted, then later changes.
+//!   Later changes wait while End-of-RIB is owed, so they can neither overtake
+//!   it nor take the room it needs, and one family's later changes never hold
+//!   back the other family's initial update or End-of-RIB;
 //! - if work is left, the queue is full: it asks the event loop, through
 //!   [`RoomRequests`], to wait for room ([`RoomRequest::wait`]) and pump again.
 //!   The event loop owns those waits, so they end with it (shutdown discards
@@ -273,33 +277,40 @@ impl DaemonState {
         let established_at = queue.established_at;
         let mut withheld = false;
         let mut gone = false;
-        for serve_v6 in [v6_first, !v6_first] {
-            let pumped = if serve_v6 {
-                pump_family(
-                    peer_ip,
-                    &v6,
-                    &mut queue.v6,
-                    adj_v6,
-                    sender,
-                    &mut room,
-                    established_at,
-                )
-            } else {
-                pump_family(
-                    peer_ip,
-                    &v4,
-                    &mut queue.v4,
-                    adj_v4,
-                    sender,
-                    &mut room,
-                    established_at,
-                )
-            };
-            if let Ok(p) = pumped {
-                withheld |= p.withheld;
-            } else {
-                gone = true;
-                break;
+        // Each family's initial update and End-of-RIB first, then later
+        // changes: so one family's later changes never hold back the other's
+        // End-of-RIB (RFC 4724 §4).
+        'pump: for stage in [Stage::InitialUpdate, Stage::All] {
+            for serve_v6 in [v6_first, !v6_first] {
+                let pumped = if serve_v6 {
+                    pump_family(
+                        peer_ip,
+                        &v6,
+                        &mut queue.v6,
+                        adj_v6,
+                        sender,
+                        &mut room,
+                        established_at,
+                        stage,
+                    )
+                } else {
+                    pump_family(
+                        peer_ip,
+                        &v4,
+                        &mut queue.v4,
+                        adj_v4,
+                        sender,
+                        &mut room,
+                        established_at,
+                        stage,
+                    )
+                };
+                if let Ok(p) = pumped {
+                    withheld |= p.withheld;
+                } else {
+                    gone = true;
+                    break 'pump;
+                }
             }
         }
 
@@ -322,7 +333,22 @@ impl DaemonState {
     }
 }
 
-/// Sends what one family owes, while there is `room`.
+/// Which of a family's work a pass of [`pump_family`] may send.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// The initial update and its End-of-RIB only.
+    InitialUpdate,
+    /// Everything, End-of-RIB still first.
+    All,
+}
+
+/// Sends what one family owes, while there is `room`, in this order: the
+/// initial update (the prefixes the dump marked), End-of-RIB the moment the
+/// last of them is accepted, then later changes. While End-of-RIB is owed,
+/// later changes wait, so they can neither go out ahead of it nor take the
+/// room it needs (RFC 4724 §4: "The End-of-RIB marker MUST be sent ... once
+/// it completes the initial routing update").
+#[allow(clippy::too_many_arguments)]
 fn pump_family<D, G>(
     peer_ip: IpAddr,
     family: &Family<D, G>,
@@ -331,6 +357,7 @@ fn pump_family<D, G>(
     sender: &mpsc::Sender<UpdateMessage>,
     room: &mut usize,
     established_at: Instant,
+    stage: Stage,
 ) -> Result<Pumped, SessionGone>
 where
     D: OutboundDecision,
@@ -343,8 +370,33 @@ where
     // window are at most what was sent, so the work stays proportional to
     // what goes out.
     let mut window = room.saturating_mul(queue.prefixes_per_update).max(1);
+    if stage == Stage::InitialUpdate && queue.initial_update_before().is_none() {
+        return Ok(pumped);
+    }
     while *room > 0 {
-        let batch = queue.dirty.window(window);
+        // RFC 4724 §2, §4: once, as soon as the initial update is out.
+        if queue.end_of_rib_ready() {
+            match sender.try_send((family.end_of_rib)()) {
+                Ok(()) => {
+                    *room -= 1;
+                    queue.end_of_rib = EndOfRib::Sent;
+                    crate::metrics::on_initial_export_complete(
+                        peer_ip,
+                        family.afi,
+                        established_at.elapsed(),
+                    );
+                }
+                Err(TrySendError::Full(_)) => *room = 0,
+                Err(TrySendError::Closed(_)) => return Err(SessionGone),
+            }
+            if stage == Stage::InitialUpdate {
+                break;
+            }
+            continue;
+        }
+        let batch = queue
+            .dirty
+            .window_before(window, queue.initial_update_before());
         if batch.is_empty() {
             break;
         }
@@ -396,22 +448,6 @@ where
         queue.prefixes_per_update = density.max(1);
     }
 
-    // RFC 4724 §2, §4: once, after the initial update.
-    if *room > 0 && queue.end_of_rib_ready() {
-        match sender.try_send((family.end_of_rib)()) {
-            Ok(()) => {
-                *room -= 1;
-                queue.end_of_rib = EndOfRib::Sent;
-                crate::metrics::on_initial_export_complete(
-                    peer_ip,
-                    family.afi,
-                    established_at.elapsed(),
-                );
-            }
-            Err(TrySendError::Full(_)) => *room = 0,
-            Err(TrySendError::Closed(_)) => return Err(SessionGone),
-        }
-    }
     Ok(pumped)
 }
 
