@@ -199,6 +199,9 @@ mod session_restart_tests;
 // RemovePeer must end the peer's session and forwarding tasks.
 #[cfg(test)]
 mod session_retire_tests;
+// A new session is sent nothing built for the one it replaced (#281).
+#[cfg(test)]
+mod session_isolation_tests;
 
 pub(crate) use bootstrap::run;
 pub(crate) use command::DaemonCommand;
