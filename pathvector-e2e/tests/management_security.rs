@@ -21,9 +21,9 @@ use pathvector_client::{
 };
 use pathvector_e2e::{
     ContainerGuard, DockerNetwork, GOBGPD_IMAGE, PATHVECTORD_GRPC_PORT, PATHVECTORD_IMAGE,
-    alloc_grpc_port, alloc_test_id, container_network_ip, docker_start, wait_container_healthy,
-    wait_for_established, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn,
-    write_gobgp_config,
+    SubnetPool, alloc_grpc_port, alloc_test_id, container_network_ip, docker_start,
+    wait_container_healthy, wait_for_established, wait_for_gobgp_rib_entry,
+    wait_for_gobgp_rib_withdrawn, write_gobgp_config,
 };
 use tempfile::{NamedTempFile, TempDir};
 
@@ -77,8 +77,7 @@ impl Setup {
         let test_id = alloc_test_id();
         let port = alloc_grpc_port();
         let network_name = format!("pathvector-mgmt-test-{test_id}");
-        let subnet = format!("10.{}.{}.0/24", (test_id >> 8) & 0xff, test_id & 0xff);
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         let gobgpd_config = write_gobgp_config();
         let gobgpd = docker_start(
