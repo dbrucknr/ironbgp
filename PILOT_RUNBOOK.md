@@ -233,7 +233,7 @@ first.
 |---|---|---|
 | `shutdown_mode` | `"withdraw"`: kernel routes removed, and a peer that exchanged "N" is sent a Hard Reset, so it flushes our routes at once. `"retain"`: kernel routes kept, plain Cease, so an "N" peer keeps our routes as stale ([RFC 8538] §4). A peer **without** "N" flushes on either Cease ([RFC 4724] §4: "the normal BGP procedures MUST be followed when the TCP session terminates due to the sending or receiving of a BGP NOTIFICATION message"; [#340]) | `"withdraw"` |
 | `shutdown_deadline` | Seconds, 1–300, for the whole stop | `5` |
-| `shutdown_message` | [RFC 9003] reason sent to peers | none |
+| `shutdown_message` | [RFC 9003] reason sent to peers when the daemon stops; `RemovePeer` sends Cease / Peer De-configured with no reason (ADR-024) | none |
 
 *Test* `pathvectord/tests/shutdown.rs`
 (`withdraw_mode_sends_a_hard_reset_to_a_peer_that_exchanged_the_n_bit`,

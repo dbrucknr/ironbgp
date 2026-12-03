@@ -10,7 +10,7 @@ This crate implements the session layer of a BGP router: the TCP transport, the 
 
 A BGP session is a persistent TCP connection between two BGP speakers, established on port 179. It is the channel through which two routers exchange their entire view of the routing table — and keep it in sync as prefixes are advertised, withdrawn, and updated over the lifetime of the peering relationship.
 
-Unlike most client-server protocols, BGP is symmetric: both peers attempt to connect to each other simultaneously. The FSM handles this **connection collision** deterministically — the router with the higher BGP identifier (router-id) wins and its outbound TCP connection is kept.
+Unlike most client-server protocols, BGP is symmetric: both peers attempt to connect to each other simultaneously. The FSM handles this **connection collision** deterministically — the router with the higher BGP identifier (router-id) wins and its outbound TCP connection is kept (RFC 4271 §6.8). Two eBGP routers may share an identifier (RFC 6286 §2.2); then the router with the larger AS number wins (RFC 6286 §2.3).
 
 Sessions are either **iBGP** (internal — both routers are in the same AS) or **eBGP** (external — the routers are in different ASes). The distinction changes several rules about which attributes are preserved, which are stripped, and which routes may be re-advertised. See [iBGP vs eBGP](#ibgp-vs-ebgp) below.
 
