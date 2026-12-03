@@ -86,22 +86,29 @@ fn processes_starting_together_get_distinct_subnets() {
 }
 
 /// A network holds its subnet until it is removed: another network asked for
-/// the same subnet is put on the next one, and once the first is removed its
+/// the same subnet is put on another one, and once the first is removed its
 /// subnet can be had again.
+///
+/// Every check is made against the subnet a network was actually given, not
+/// the candidate it was started on: another test or a network left from an
+/// earlier run can hold any candidate. To make sure of that, the first network
+/// is always started on a candidate that a blocking network holds.
 #[test]
 fn a_subnet_is_held_until_its_network_is_removed() {
     let name = |what: &str| format!("pathvector-subnet-{what}-{}", alloc_test_id());
-    let start = subnet::first_index();
     let pool = SubnetPool::ULA;
+    let index = |network: &DockerNetwork| pool.index_of(network.subnet()).unwrap();
 
+    let blocker = DockerNetwork::create_in(name("blocker"), pool);
     let first_name = name("first");
-    let first = DockerNetwork::create_in_from(first_name.clone(), pool, start);
+    let first = DockerNetwork::create_in_from(first_name.clone(), pool, index(&blocker));
     let taken = first.subnet();
-    assert_eq!(taken, pool.get(start), "another network had the subnet");
+    assert_ne!(taken, blocker.subnet(), "two networks on one subnet");
 
-    let second = DockerNetwork::create_in_from(name("second"), pool, start);
-    assert_ne!(second.subnet(), taken);
+    let second = DockerNetwork::create_in_from(name("second"), pool, index(&first));
+    assert_ne!(second.subnet(), taken, "the subnet was not held");
 
+    let start = index(&first);
     drop(first);
     assert!(!network_exists(&first_name), "the network was left");
     let third = DockerNetwork::create_in_from(name("third"), pool, start);

@@ -79,6 +79,22 @@ impl SubnetPool {
         }
     }
 
+    /// The index of `subnet` in the pool, the inverse of [`SubnetPool::get`];
+    /// `None` if it is not one of the pool's.
+    #[must_use]
+    pub fn index_of(self, subnet: Subnet) -> Option<u32> {
+        match (self, subnet) {
+            (Self::Octet3 { a, b }, Subnet::V4([x, y, c])) if (x, y) == (a, b) => {
+                Some(u32::from(c))
+            }
+            (Self::Octets23 { a }, Subnet::V4([x, hi, lo])) if x == a => {
+                Some(u32::from(u16::from_be_bytes([hi, lo])))
+            }
+            (Self::Ula48, Subnet::V6(x)) => Some(u32::from(x)),
+            _ => None,
+        }
+    }
+
     /// Whether the pool is IPv6.
     #[must_use]
     pub const fn is_ipv6(self) -> bool {
@@ -219,6 +235,17 @@ mod tests {
             SubnetPool::ULA.get(0x12).host_v6(0x10).to_string(),
             "fd00:12::10"
         );
+    }
+
+    #[test]
+    fn index_of_inverts_get() {
+        for pool in [SubnetPool::MD5, SubnetPool::TEN, SubnetPool::ULA] {
+            for i in [0, 1, 255, pool.len() - 1] {
+                assert_eq!(pool.index_of(pool.get(i)), Some(i), "{pool:?} {i}");
+            }
+        }
+        assert_eq!(SubnetPool::MD5.index_of(SubnetPool::FIB.get(3)), None);
+        assert_eq!(SubnetPool::TEN.index_of(SubnetPool::ULA.get(3)), None);
     }
 
     #[test]
