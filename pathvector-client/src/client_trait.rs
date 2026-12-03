@@ -316,8 +316,10 @@ pub trait DaemonClient {
 
     /// Remove a BGP peer at runtime.
     ///
-    /// Sends a Cease NOTIFICATION to the peer, withdraws all routes received
-    /// from it, and removes it from the daemon's configuration.
+    /// Sends a Cease / Peer De-configured NOTIFICATION to the peer (RFC 4486
+    /// §4; inside a Hard Reset when both speakers set the RFC 8538 "N" bit),
+    /// withdraws all routes received from it, and removes it from the daemon's
+    /// configuration. The peer's `shutdown_message` is not sent.
     ///
     /// # Errors
     ///

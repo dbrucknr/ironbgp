@@ -1,7 +1,14 @@
-// daemon/remove_peer_hard_reset_tests.rs — issue #217: what a peer is told when
-// it is removed.
+// daemon/remove_peer_hard_reset_tests.rs — issues #217 and #226: what a peer is
+// told when it is removed.
 //
 // `RemovePeer` deletes the peer's routes and keeps it down.
+//
+// RFC 4486 §4: "If a BGP speaker decides to de-configure a peer, then the
+// speaker SHOULD send a NOTIFICATION message with the Error Code Cease and the
+// Error Subcode "Peer De-configured"." (subcode 3, §3). RFC 9003 §2, which
+// updates RFC 4486, allows a Shutdown Communication only with "2
+// ("Administrative Shutdown") or 4 ("Administrative Reset")", so a configured
+// shutdown message is not sent on removal (ADR-024).
 //
 // RFC 8538 §4: with the "N" bit exchanged, a NOTIFICATION other than a Hard
 // Reset makes the peer "follow the rules for the Receiving Speaker", that is,
@@ -15,11 +22,8 @@
 // RFC 8538 §4: "A BGP speaker SHOULD NOT send a Hard Reset to a peer from which
 // it has not received the "N" bit."
 //
-// RFC 8538 §5.1 suggests a Hard Reset for Cease subcodes 2 (Administrative
-// Shutdown) and 3 (Peer De-configured). §5.2: with a shutdown communication,
-// "the subcode of the outermost Cease MUST be Hard Reset, with the
-// Administrative Shutdown or Administrative Reset subcodes encapsulated
-// within."
+// RFC 8538 §5.1 suggests a Hard Reset for Cease subcode 3 (Peer
+// De-configured).
 //
 // RFC 8538 §2: "If a BGP speaker that previously advertised a given set of
 // Graceful Restart parameters opens a new session with a different set of
@@ -45,8 +49,8 @@ const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const PREFIX: [u8; 4] = [192, 0, 2, 0];
 const MESSAGE: &str = "going down for maintenance";
 
-/// Cease, "Administrative Shutdown" (RFC 4486 §3), as sent today.
-const ADMIN_SHUTDOWN: u8 = 2;
+/// Cease, "Peer De-configured" (RFC 4486 §3).
+const PEER_DECONFIGURED: u8 = 3;
 
 fn capabilities(peer_gr: Option<(u8, u16)>) -> Vec<Capability> {
     let mut capabilities = vec![Capability::FourByteAsn(PEER_AS)];
@@ -63,27 +67,19 @@ fn capabilities(peer_gr: Option<(u8, u16)>) -> Vec<Capability> {
 const N: Option<(u8, u16)> = Some((0x04, 120));
 const NO_N: Option<(u8, u16)> = Some((0, 120));
 
-/// The RFC 9003 §2 data field: a length octet and the message.
-fn communication(message: &str) -> Vec<u8> {
-    let mut data = vec![u8::try_from(message.len()).unwrap()];
-    data.extend_from_slice(message.as_bytes());
-    data
-}
-
-/// The NOTIFICATION owed to a removed peer.
-fn expected(hard_reset: bool, message: Option<&str>) -> NotificationMessage {
-    let data = message.map(communication).unwrap_or_default();
+/// The NOTIFICATION owed to a removed peer, whether or not it has a shutdown
+/// message: Cease / Peer De-configured with no data, inside a Hard Reset (RFC
+/// 8538 §3.1: ErrCode, Subcode, Data) when `hard_reset`.
+fn expected(hard_reset: bool) -> NotificationMessage {
     if hard_reset {
-        let mut encapsulated = vec![6, ADMIN_SHUTDOWN];
-        encapsulated.extend(data);
         NotificationMessage {
             error: NotificationError::Cease(CeaseError::HardReset),
-            data: encapsulated,
+            data: vec![6, PEER_DECONFIGURED],
         }
     } else {
         NotificationMessage {
-            error: NotificationError::Cease(CeaseError::AdministrativeShutdown),
-            data,
+            error: NotificationError::Cease(CeaseError::PeerDeconfigured),
+            data: vec![],
         }
     }
 }
@@ -142,7 +138,9 @@ async fn assert_routes_deleted(daemon: &Daemon) {
 
 /// Both ends with and without the bit, with and without a shutdown message. The
 /// routes are deleted here in every case; the peer is told to delete ours too
-/// exactly when it would otherwise keep them.
+/// exactly when it would otherwise keep them. The subcode is Peer De-configured
+/// either way, and a configured shutdown message is not sent (RFC 4486 §4, RFC
+/// 9003 §2).
 #[tokio::test]
 async fn removal_is_a_hard_reset_exactly_when_the_n_bit_was_exchanged() {
     let cases = [
@@ -164,7 +162,7 @@ async fn removal_is_a_hard_reset_exactly_when_the_n_bit_was_exchanged() {
 
             assert_eq!(
                 conn.notification().await,
-                expected(hard_reset, message),
+                expected(hard_reset),
                 "ours={ours} peer={peers:?} message={message:?}"
             );
             assert_routes_deleted(&daemon).await;
@@ -210,7 +208,7 @@ async fn removal_during_reconnection_goes_by_the_last_established_session() {
 
             assert_eq!(
                 conn.notification().await,
-                expected(hard_reset, Some(MESSAGE)),
+                expected(hard_reset),
                 "{stage:?} peer={peers:?}"
             );
             assert_routes_deleted(&daemon).await;
@@ -229,7 +227,7 @@ async fn a_later_session_without_the_n_bit_is_not_hard_reset() {
 
     daemon.remove_peer().await;
 
-    assert_eq!(conn.notification().await, expected(false, None));
+    assert_eq!(conn.notification().await, expected(false));
 }
 
 /// No session was ever established, so no parameters apply and the peer holds
@@ -251,5 +249,5 @@ async fn removal_before_any_session_is_established_is_not_hard_reset() {
 
     daemon.remove_peer().await;
 
-    assert_eq!(conn.notification().await, expected(false, None));
+    assert_eq!(conn.notification().await, expected(false));
 }

@@ -1604,11 +1604,13 @@ async fn add_peer_while_pending_removal_is_dropped() {
     );
 }
 
-// ── RFC 9003 — shutdown message dispatch ─────────────────────────────────
+// ── RFC 4486 §4 / RFC 9003 — the Cease `RemovePeer` sends ─────────────────
 
-/// `RemovePeer` must send `SessionCommand::HardStop` with a bare
-/// Cease/AdministrativeShutdown when the peer has no configured
-/// `shutdown_message`.
+/// RFC 4486 §4: "If a BGP speaker decides to de-configure a peer, then the
+/// speaker SHOULD send a NOTIFICATION message with the Error Code Cease and the
+/// Error Subcode "Peer De-configured"." `RemovePeer` sends
+/// `SessionCommand::HardStop` with a bare Cease / Peer De-configured (issue
+/// #226).
 #[tokio::test]
 async fn remove_peer_without_shutdown_message_sends_a_bare_cease() {
     struct NeverSpawned;
@@ -1679,19 +1681,19 @@ async fn remove_peer_without_shutdown_message_sends_a_bare_cease() {
         matches!(
             &cmd,
             SessionCommand::HardStop(msg)
-                if msg.error == NotificationError::Cease(CeaseError::AdministrativeShutdown)
+                if msg.error == NotificationError::Cease(CeaseError::PeerDeconfigured)
                     && msg.data.is_empty()
         ),
-        "expected a bare HardStop when no shutdown_message configured, got {cmd:?}"
+        "expected a bare Cease / Peer De-configured (RFC 4486 §4), got {cmd:?}"
     );
 }
 
-/// `RemovePeer` must send `SessionCommand::HardStop` with a
-/// `Cease/AdministrativeShutdown` payload when `shutdown_message` is set.
-/// The payload must be a valid RFC 9003 encoded string.
+/// A peer with a `shutdown_message` is still sent Cease / Peer De-configured
+/// (RFC 4486 §4), without the message: RFC 9003 §2, "The Error Subcode value
+/// MUST be one of the following values: 2 ("Administrative Shutdown") or 4
+/// ("Administrative Reset")" (ADR-024, issue #226).
 #[tokio::test]
-async fn remove_peer_with_shutdown_message_sends_rfc9003_notification() {
-    use pathvector_session::message::decode_shutdown_message;
+async fn remove_peer_with_shutdown_message_sends_peer_deconfigured_without_it() {
     struct NeverSpawned;
     impl SessionHandle for NeverSpawned {
         async fn start(&self) {}
@@ -1793,19 +1795,15 @@ async fn remove_peer_with_shutdown_message_sends_rfc9003_notification() {
 
     match cmd {
         SessionCommand::HardStop(msg) => {
-            assert!(
-                matches!(
-                    msg.error,
-                    NotificationError::Cease(CeaseError::AdministrativeShutdown)
-                ),
-                "expected Cease/AdministrativeShutdown, got {:?}",
-                msg.error
-            );
-            let reason = decode_shutdown_message(&msg.data)
-                .expect("RFC 9003 payload must decode to a UTF-8 string");
             assert_eq!(
-                reason, "planned maintenance",
-                "decoded shutdown reason must match configured message"
+                msg.error,
+                NotificationError::Cease(CeaseError::PeerDeconfigured),
+                "RFC 4486 §4: a de-configured peer is sent Peer De-configured"
+            );
+            assert!(
+                msg.data.is_empty(),
+                "RFC 9003 §2: no Shutdown Communication with subcode 3, got {:?}",
+                msg.data
             );
         }
         other => panic!("expected HardStop, got {other:?}"),

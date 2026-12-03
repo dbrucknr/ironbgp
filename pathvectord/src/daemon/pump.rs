@@ -14,7 +14,8 @@
 //!   of walked prefixes, of either family, are followed by one of later
 //!   changes, so neither waits for the other to run out. Each End-of-RIB goes
 //!   the moment the last prefix of its initial walk is accepted, before
-//!   anything else. The families alternate within each;
+//!   anything else. Within each kind of turn the families take turns
+//!   ([`PeerQueue::next_first`]);
 //! - it stops once its hold has done what [`HoldLimits`] allows (a time and
 //!   a prefix count), or the session's queue is full. If work is left, it asks
 //!   the event loop, through [`RoomRequests`], to wait for room
@@ -408,10 +409,9 @@ impl DaemonState {
             (true, true) if queue.walk_run < WALK_RUN => (Work::Walk, WALK_RUN - queue.walk_run),
             (true, true) => (Work::Later, 1),
         };
-        let rotation = &mut queue.v6_first[work as usize];
-        let first_v6 = *rotation;
-        *rotation = !first_v6;
+        let first_v6 = queue.v6_first(work);
         let mut sent = 0;
+        let mut last_v6 = None;
         for v6 in [first_v6, !first_v6] {
             if sent >= limit || *room == 0 || budget.spent() {
                 break;
@@ -419,12 +419,16 @@ impl DaemonState {
             match self.pump_family(peer_ip, v6, sender, room, budget, work, limit - sent) {
                 Ok(pumped) => {
                     *withheld |= pumped.withheld;
-                    sent += pumped.sent;
+                    if pumped.sent > 0 {
+                        sent += pumped.sent;
+                        last_v6 = Some(v6);
+                    }
                 }
                 Err(SessionGone) => return Turn::Gone,
             }
         }
         if let Some(queue) = self.outbound.get_mut(&peer_ip) {
+            queue.next_first(work, last_v6);
             queue.walk_run = match work {
                 Work::Walk => queue.walk_run.saturating_add(sent),
                 Work::Later => 0,

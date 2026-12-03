@@ -32,6 +32,17 @@
 //!   (`pathvector_session::transport::UpdateSender`): it is made when the
 //!   session is Established and dropped when it ends. Nothing marked for one
 //!   session, no walk, no End-of-RIB state and no wake-up, outlives it.
+//! - **Both families get their turns.** Each kind of work (walked prefixes,
+//!   later changes) keeps its own rotation between the families
+//!   ([`PeerQueue::next_first`]): a turn starts with the family that was not
+//!   served last in a turn of that kind. A later turn sends one UPDATE, so
+//!   while both families have later changes pending they get every other
+//!   later-change UPDATE, whichever family is walking: a family's later
+//!   changes wait at most one later-change UPDATE of the other's, so at most
+//!   2 × 4 UPDATEs. Nothing else steers the rotation: it moves only when a
+//!   family is served, never by turn or pump, so neither the room each pump
+//!   finds nor the order of the turns can lock one family out. The rotation
+//!   and the share are per session.
 //!
 //! # Table walks
 //!
@@ -716,13 +727,10 @@ pub(crate) struct PeerQueue {
     /// hold's budget ran out, is registered with the event loop and has not
     /// fired yet.
     pub(crate) waiting: bool,
-    /// Per [`Work`] (walked prefixes, later changes): which family that kind
-    /// of work serves first next, alternating so that neither waits for the
-    /// other's whole table. One rotation per kind, not one shared: a shared
-    /// one, flipped by every turn, can phase-lock with the 3:1 share so that
-    /// one family's later changes always come second and starve behind the
-    /// other's.
-    pub(crate) v6_first: [bool; 2],
+    /// Per [`Work`] kind, whether its next turn serves IPv6 first: the
+    /// family that was not served last in a turn of that kind. See
+    /// [`PeerQueue::next_first`].
+    v6_first: [bool; 2],
     /// UPDATEs of walked prefixes sent, across both families, since the last
     /// UPDATE of later changes. While both are pending, later changes get the
     /// next UPDATE once this reaches [`WALK_RUN`]; while none are pending it
@@ -744,6 +752,24 @@ impl PeerQueue {
             v6_first: [false; 2],
             walk_run: WALK_RUN,
             closed: false,
+        }
+    }
+
+    /// Whether a turn of `work` serves IPv6 first.
+    pub(crate) fn v6_first(&self, work: Work) -> bool {
+        self.v6_first[work as usize]
+    }
+
+    /// A turn of `work` ended; `last_v6` is the family it sent an UPDATE of
+    /// last, if any. The next turn of that kind serves the other family
+    /// first, so while both have work of that kind pending they take turns.
+    /// Each kind keeps its own rotation: with one rotation for both, turns
+    /// of the two kinds alternate it in step, and one family could be first
+    /// in every turn of one kind, and so, with one UPDATE per later turn,
+    /// take every later slot.
+    pub(crate) fn next_first(&mut self, work: Work, last_v6: Option<bool>) {
+        if let Some(last_v6) = last_v6 {
+            self.v6_first[work as usize] = !last_v6;
         }
     }
 

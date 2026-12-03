@@ -63,7 +63,9 @@ The controlled route origination profile has no stated parameters of its own yet
 (families, enforcement, session, scale, block lifecycle, failure policy, latency targets), with
 what this repository already knows about each. Its pass/fail limits come from that profile, not
 from this table; readiness work for it is tracked in
-[#275](https://github.com/dbrucknr/pathvector/issues/275).
+[#275](https://github.com/dbrucknr/pathvector/issues/275). The pilot procedure for it, with
+a rollback to the incumbent speaker that has **not yet been rehearsed**, is
+[`PILOT_RUNBOOK.md`](PILOT_RUNBOOK.md) ([#288](https://github.com/dbrucknr/pathvector/issues/288)).
 
 "Suitable" here is not a warranty. Operators must still validate their exact
 peer mix, policy, kernel, route scale, and failure model.
@@ -429,6 +431,9 @@ on-host kernel state across upgrades.
 tests using the previous released config and sidecar formats; state protobuf
 field-evolution rules; and publish an operator runbook for rolling upgrade,
 failed upgrade, and rollback while peers are active.
+
+[`PILOT_RUNBOOK.md`](PILOT_RUNBOOK.md) covers rolling a route-origination pilot back to
+the speaker it replaces, not version compatibility, so it does not meet this criterion.
 
 ### PR-9: Harden release artifacts and runtime packaging
 

@@ -384,6 +384,7 @@ pathvector-credentials
 | Understand the test strategy | [TESTING.md](TESTING.md) |
 | Assess production deployment readiness | [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) |
 | Describe a route-origination (blackhole) deployment and its failure policy | [ROUTE_ORIGINATION_PROFILE.md](ROUTE_ORIGINATION_PROFILE.md) |
+| Pilot a route-origination deployment and roll it back | [PILOT_RUNBOOK.md](PILOT_RUNBOOK.md) |
 | Review known gaps and planned work | [TODO.md](TODO.md) |
 
 ---
