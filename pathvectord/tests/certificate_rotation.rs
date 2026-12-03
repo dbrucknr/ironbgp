@@ -5,9 +5,11 @@
 //! to, then check which credentials work and which are refused. The process is
 //! killed to restart it, which is the abrupt stop; a stop on SIGTERM is tested in `shutdown.rs`.
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::{
-    net::{TcpListener, TcpStream},
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     time::{Duration, Instant},
 };
 
@@ -29,10 +31,7 @@ struct Daemon {
 
 impl Daemon {
     fn new() -> Self {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("a free port")
-            .port();
+        let port = ports::free_port();
         Self {
             dir: tempfile::tempdir().expect("config dir"),
             port,
@@ -87,25 +86,60 @@ write_clients = [{names}]
         }
     }
 
+    /// Starts the daemon again on its files and waits until it says that it
+    /// listens.
+    ///
+    /// The management port was released for the daemon to bind, and another
+    /// process can take it first, before the first start or while the daemon
+    /// is stopped. A start the daemon reports that for is repeated on another
+    /// port; only the port differs.
     fn restart(&mut self) {
+        const ATTEMPTS: usize = 3;
         self.stop();
-        let process = Command::new(env!("CARGO_BIN_EXE_pathvectord"))
-            .arg(self.dir.path().join("pathvectord.toml"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start pathvectord");
-        self.process = Some(process);
+        let log = self.dir.path().join("pathvectord.log");
+        for attempt in 1..=ATTEMPTS {
+            let out = std::fs::File::create(&log).expect("daemon log");
+            let process = Command::new(env!("CARGO_BIN_EXE_pathvectord"))
+                .arg(self.dir.path().join("pathvectord.toml"))
+                .env("RUST_LOG", "info")
+                .stdout(out.try_clone().expect("daemon log"))
+                .stderr(out)
+                .spawn()
+                .expect("start pathvectord");
+            self.process = Some(process);
 
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(("127.0.0.1", self.port)).is_err() {
-            let exited = self
-                .process
-                .as_mut()
-                .and_then(|p| p.try_wait().expect("poll pathvectord"));
-            assert!(exited.is_none(), "pathvectord exited: {exited:?}");
-            assert!(Instant::now() < deadline, "pathvectord never listened");
-            std::thread::sleep(Duration::from_millis(20));
+            // Only a daemon that says it listens is the one that answers.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let exited = loop {
+                let said = std::fs::read_to_string(&log).unwrap_or_default();
+                let exited = self
+                    .process
+                    .as_mut()
+                    .and_then(|p| p.try_wait().expect("poll pathvectord"));
+                if exited.is_none() && said.contains("gRPC management API listening") {
+                    return;
+                }
+                if exited.is_some() {
+                    break said;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "pathvectord never listened:\n{said}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            self.process = None;
+            assert!(
+                exited.contains("Address already in use") && attempt < ATTEMPTS,
+                "pathvectord exited (start {attempt}):\n{exited}"
+            );
+            let config = self.dir.path().join("pathvectord.toml");
+            let text = std::fs::read_to_string(&config).expect("config");
+            let old = format!("grpc_port = {}\n", self.port);
+            assert!(text.contains(&old), "{text}");
+            self.port = ports::free_port();
+            let new = format!("grpc_port = {}\n", self.port);
+            std::fs::write(&config, text.replace(&old, &new)).expect("config");
         }
     }
 
