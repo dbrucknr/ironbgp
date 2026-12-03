@@ -671,8 +671,9 @@ impl RoutePeer {
                 // Take a connection only once the daemon sends its OPEN on it.
                 // It closes one it will not have yet. One that arrives before
                 // it has noticed the drop above it holds as a collision
-                // candidate (RFC 4271 §6.8), silent until the peer's OPEN, so
-                // silence is given up on quickly and the peer dials again.
+                // candidate (RFC 4271 §6.8) and sends its OPEN on it at once; it
+                // adopts that candidate once the dropped connection fails.
+                // Silence is given up on quickly and the peer dials again.
                 let first = tokio::time::timeout(SILENCE, stream.peek(&mut [0])).await;
                 if matches!(first, Ok(Ok(1..))) {
                     break stream;
