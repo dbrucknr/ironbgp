@@ -154,8 +154,10 @@ pub(crate) struct DaemonState {
     /// RFC 9003 shutdown reason strings, keyed by peer address.
     ///
     /// Populated when a peer is added (static or dynamic) and has a
-    /// `shutdown_message` configured. Used by `RemovePeer` to send a
-    /// CEASE/AdministrativeShutdown NOTIFICATION with the reason attached.
+    /// `shutdown_message` configured. Used by the coordinated shutdown, whose
+    /// CEASE/AdministrativeShutdown NOTIFICATION carries the reason. Not used
+    /// by `RemovePeer`, which sends CEASE/PeerDeconfigured, a subcode RFC 9003
+    /// §2 gives no Shutdown Communication (ADR-024).
     pub(crate) shutdown_messages: HashMap<IpAddr, String>,
     /// Per-peer IPv4 prefix limit for RFC 4486 §4 enforcement.
     ///

@@ -42,7 +42,7 @@ use pathvector_session::{
     message::{
         Capability, CeaseError, GracefulRestartFamily, MessageSizeLimit, MpReachNlri,
         MpUnreachNlri, NotificationError, NotificationMessage, PathAttribute, Prefix,
-        UpdateMessage, UpdateMsgError, encode_shutdown_message,
+        UpdateMessage, UpdateMsgError,
     },
     transport::{
         DEFAULT_CONNECT_RETRY_TIME, SendHoldTime, SessionCommand, SessionConfig, SessionEvent,

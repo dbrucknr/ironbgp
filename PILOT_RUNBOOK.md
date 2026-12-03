@@ -1,0 +1,515 @@
+# Pilot runbook: route origination beside the incumbent daemon
+
+Part of [#288]. This is the procedure for piloting `pathvectord` as the route-origination
+speaker of the profile in [`ROUTE_ORIGINATION_PROFILE.md`](ROUTE_ORIGINATION_PROFILE.md): a
+**blocking controller** pushes block and unblock routes over the management API, and the
+**null-routing peer(s)** (receiving routers) discard traffic for them. The pilot replaces an
+**incumbent daemon** (GoBGP) and must be removable quickly, without losing blocks.
+
+**It is not a qualification.** Nothing here closes a gate. Gate status lives in
+[`PRODUCTION_READINESS.md`](PRODUCTION_READINESS.md), which wins wherever the two disagree.
+**The rollback in this document has not been rehearsed**: [#288] asks for a rehearsal in the lab,
+under load, before the pilot, and that has not been done. Every step says whether anything
+backs it.
+
+Contents: [conventions](#conventions) · [1. go/no-go](#1-preconditions-and-gono-go) ·
+[2. configuration review](#2-configuration-review) · [3. rollout](#3-rollout) ·
+[4. rollback](#4-rollback-to-the-incumbent-daemon) ·
+[5. planned restart and upgrade](#5-planned-restart-and-upgrade) ·
+[6. open questions](#6-open-questions-for-the-operators-network-team) ·
+[7. what this does not prove](#7-what-this-runbook-does-not-prove)
+
+## Conventions
+
+- **Evidence tags**, as in the profile: *test* names a test that exists; *source* means read from
+  the code, not run; *RFC* quotes the clause; *ADR* cites [`DECISIONS.md`](DECISIONS.md).
+  **unverified** means no source in this repository backs the statement.
+- **Step status**: **verified by** *test X* means a test exercises that behaviour of
+  `pathvectord` (not the whole step, and not against the target router);
+  **NOT yet rehearsed** means nobody has run the step as written.
+- **Terms**: *block*, *missing block*, *obsolete block* and *recovery window* are defined in the
+  profile's [failure policy](ROUTE_ORIGINATION_PROFILE.md#failure-policy). *Beside* means
+  `pathvectord` has its own session to each null-routing peer while the incumbent keeps its own;
+  *in place* means `pathvectord` takes over the incumbent's address and neighbour configuration.
+- **Examples** use documentation addresses ([RFC 5737], [RFC 3849]) and private-use AS numbers.
+  Real values belong in the operator's private copy of the profile, never in this repository.
+
+| Example role | Value |
+|---|---|
+| `pathvectord` (AS 64512) | `198.51.100.10` |
+| Incumbent daemon (AS 64512) | `198.51.100.11` |
+| Null-routing peer (AS 64513) | `198.51.100.1` |
+| Blocking controller | `192.0.2.20` |
+| Monitoring host | `192.0.2.30` |
+| Discard next hop | `192.0.2.1` |
+| Block community | `64512:666` |
+| Block | `203.0.113.10/32` |
+
+---
+
+## 1. Preconditions and go/no-go
+
+The profile's deployment row in
+[`PRODUCTION_READINESS.md`](PRODUCTION_READINESS.md#deployment-profiles) is "pilot-ready" only
+with "management-plane isolation, max-prefix limits, monitoring, tested rollback". The last of
+these does not exist yet (section 4). The items below are what the pilot depends on; read their
+current state in the linked gate or issue, not here.
+
+| Item | Why the pilot depends on it | Where its status lives |
+|---|---|---|
+| Profile values ([#278], [PR #337]) | Every pass/fail limit below (abort thresholds, the allowed gap) is a profile value. [#288] consumes `speakers`, `failure_policy`, `block_latency`, `management_exposure`, `router_software`. All are `unknown` until the operator fills in a private copy | [`ROUTE_ORIGINATION_PROFILE.md`](ROUTE_ORIGINATION_PROFILE.md) |
+| Full-table outbound, PR-1 ([#281]) | A dump larger than the per-peer outbound queue resets the session on `main` before PR #379 (*source*, [README](pathvectord/README.md#outbound-queue-overflow-and-recovery)). The profile records the observed thresholds (`attribute_sets_per_batch`). [PR #379] is part 2 of the fix and says it does not clear the gate | [PR-1](PRODUCTION_READINESS.md#pr-1-bound-control-plane-stalls-under-production-load), [#281], [PR #379] |
+| Next hop toward eBGP ([#280], ADR-018) | Decides whether the router sees the next hop the controller chose or this speaker's address. The per-peer `originated_next_hop_v4/_v6` setting exists; runs against an established receiving router and per-peer readback ([#359]) do not | [#280], [#359] |
+| Target-router qualification ([#287]) | Nothing in this repository has been run against the vendor router (profile, `router_software`) | [#287] |
+| Block and unblock through a router ([#277]) | The first end-to-end proof that a block is enforced | [#277] |
+| Restart behaviour ([#282], [#283]) | ADR-019: "No uninterrupted blocking across a restart is claimed"; the gap is to be measured at a router, and has not been | [PR-7](PRODUCTION_READINESS.md#pr-7-define-persistence-and-restart-semantics-for-operator-mutations), [#282], [#283] |
+| Two speakers, several routers ([#285]) | The rollback in section 4 relies on a block staying while either speaker advertises it | [#285] |
+| Comparison with the incumbent ([#284]) | Shadow comparison (section 3) is a manual version of it | [#284] |
+| Capacity and soak ([#286], PR-6) | The 24-hour soak is outstanding | [PR-6](PRODUCTION_READINESS.md#pr-6-produce-sustained-churn-and-soak-evidence), [#286] |
+| Management plane, PR-2 ([#232]) | Implemented, with accepted limits (certificates read only at startup, no CRL) | [PR-2](PRODUCTION_READINESS.md#pr-2-secure-the-management-plane) |
+| Coordinated shutdown, PR-3 ([#233]) | Section 4 and 5 rely on it. Not covered: [#340], [#342], [#343], [#344] | [PR-3](PRODUCTION_READINESS.md#pr-3-implement-coordinated-startup-and-graceful-shutdown) |
+| Readiness, PR-5 ([#235]) | A dead session task is detected, not recovered ([#223]) | [PR-5](PRODUCTION_READINESS.md#pr-5-supervise-required-background-tasks-and-expose-meaningful-readiness) |
+| Advertise only what is forwarded, PR-12 ([#317]) | Relevant only with `fib_install = true` (section 2) | [PR-12](PRODUCTION_READINESS.md#pr-12-do-not-advertise-what-the-host-does-not-forward) |
+| Upgrade and rollback contracts, PR-8 ([#238]) | Section 5. This runbook does not satisfy PR-8's "operator runbook" criterion: it covers a pilot rollback, not version compatibility | [PR-8](PRODUCTION_READINESS.md#pr-8-define-compatibility-upgrade-and-rollback-contracts), [#238] |
+
+**Go/no-go.** Go only when each box is ticked, and record who ticked it and when:
+
+- [ ] The profile is filled in privately, at least `speakers`, `failure_policy` (speaker and
+      router rows), `block_latency`, `unblock_latency`, `management_exposure`, `router_software`
+      and `routes`.
+- [ ] Each open item in the table above is either closed or accepted in writing by the operator,
+      with an owner and an expiry date (the last item of the
+      [evidence checklist](PRODUCTION_READINESS.md#production-candidate-evidence-checklist)).
+- [ ] The peak block count is below the outbound threshold that applies to the build being
+      piloted (before or after [PR #379]), with headroom the operator chose.
+- [ ] The rollback in section 4 has been rehearsed in a lab, under load, with the results kept
+      (see [Rehearsal record](#rehearsal-record)). **Not done.**
+- [ ] `pathvectord check <config>` exits `0` on the pilot host with the pilot configuration
+      (*test* `pathvectord/tests/check_command.rs`).
+- [ ] The section 6 questions are answered.
+
+---
+
+## 2. Configuration review
+
+Review each setting below explicitly, even where the default is kept. "Default" is the
+daemon's; it is a starting point, not a recommendation for this site.
+
+### `fib_install` and `fib_required`
+
+| | |
+|---|---|
+| Meaning | Whether routes are written into the host's kernel (Linux). `fib_required = true` makes kernel integration a readiness requirement; it cannot be combined with `fib_install = false` (*source*, `config.rs`) |
+| Default | `fib_install = true`, `fib_required = false` |
+| What matters here | Originated IPv4 routes are passed to the kernel like any selected route (*source*, `program_fib_v4` in [`daemon/fib.rs`](pathvectord/src/daemon/fib.rs)); originated IPv6 routes are not. With `true`, each IPv4 block is also a route **on the speaker host** toward the block's next hop, the route journal must be writable, `/readyz` fails while it cannot be written, startup removes journaled routes, and `shutdown_mode` applies to them ([README](pathvectord/README.md#health-and-supervision)). With `false`, nothing is written and no journal is needed. In both cases an originated route's next hop must **resolve** in `next_hop_table`, or it is held but not advertised ([README](pathvectord/README.md#kernel-routing-tables); *test* `pathvector-e2e/tests/next_hop_eligibility.rs`) |
+| Question for the site | Does the speaker host forward any traffic? If not, is `fib_install = false` wanted? Either way, what resolves the next hop blocks are originated with (a connected route to the discard address, a static route, a default route)? A `blackhole` route on the host makes it unresolvable |
+
+### Export and next-hop policy
+
+| | |
+|---|---|
+| Meaning | An eBGP session's default export is reject ([RFC 8212]), so the session to a null-routing peer needs `export_default = "accept"`. `originated_next_hop_v4/_v6` decide whether that peer gets the next hop the controller chose (`"preserve"`) or the session's local address (`"rewrite"`). A route with `NO_EXPORT` is not sent to an eBGP peer (*test* `test_propagate_prefix_no_export_suppresses_ebgp_but_allows_ibgp`) |
+| Default | eBGP: `export_default = "reject"`, `import_default = "reject"`; `originated_next_hop_v4/_v6 = "rewrite"` |
+| What matters here | ADR-018 prefers an agreed community ([RFC 7999]) with the router applying the discard; next-hop signalling stays supported. `"preserve"` toward eBGP is a configured deviation from [RFC 4271] §5.1.3, which allows a third-party next hop only where the peer "shares a common subnet with this address"; the daemon does not check that ([#351]). A **replacement** of a route already sent to an eBGP peer can be held up to about 45 s by the 30 s MinRouteAdvertisementInterval and its 15 s release tick; first announcements and withdrawals are not held (profile, `block_latency`; *source*, `MRAI` in `daemon/mod.rs`) |
+| Question for the site | Community, next hop, or both? If next hop, is the discard address on the shared subnet? Do the incumbent's announcements carry exactly the same next hop and communities (section 3 compares them)? Does changing a block in place count against `block_latency`? |
+
+Router-side guard rails ([#288] scope), configured on the null-routing peer, not here:
+a **maximum-prefix limit** on the `pathvectord` neighbour, sized from the profile's peak `routes`
+plus headroom, and an **import filter** that accepts only the agreed block scope, prefix lengths
+and community. Their exact form and behaviour on the target router is **unverified** ([#287]).
+
+### Graceful Restart and stale-route timers
+
+| Setting | Meaning | Default | Question for the site |
+|---|---|---|---|
+| `graceful_restart_time` (`[daemon]`) | The Restart Time this speaker advertises. At the router it is a **reconnection deadline**, not a cap on retention: "If the session does not get re-established within the "Restart Time" that the peer advertised previously, the Receiving Speaker MUST delete all the stale routes" ([RFC 4724] §4.2). Above 0, `pathvectord` also sets the [RFC 8538] "N" bit (*source*, [`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#what-it-costs)) | `0`: no family listed, so peers withdraw our routes at once on session loss. The README suggests 120–300 for blackhole use | How long may blocks be held stale at the router while this speaker is away? Does the router accept the value? |
+| The router's own stale timer | What bounds the router's retention of **our** routes overall, before and after reconnection: [RFC 8538] §4.1 makes it mandatory, "A suggested default value for the stale timer is 180 seconds". It is configured on the router, not here | the router's | Its value for this session (section 6) |
+| `stale_route_time` (`[[peers]]`) | `pathvectord`'s own RFC 8538 §4.1 stale timer, for routes **it learned from that peer**. It does not affect how long the router keeps our routes ([README](pathvectord/README.md#the-stale-timer-rfc-8538-41)) | `180`; `AddPeer` peers always get the default | Does the null-routing peer send routes to this speaker at all? If not, it has no effect |
+| `restarting` | Sets the Restart State bit after a restart; does not affect the Forwarding State bit | `false` | Leave `false` unless the router needs it |
+
+Two consequences for this pilot, both from ADR-019 and the profile's
+[restart evidence](ROUTE_ORIGINATION_PROFILE.md#restart-evidence):
+
+- After a **process restart**, the first OPEN has the Forwarding State bit clear, so a router
+  following RFC 4724 §4.2 "MUST immediately remove all the stale routes" when the session
+  returns (*test* `forwarding_state_clear_removes_stale_routes_at_reestablishment`,
+  `pathvector-e2e/tests/graceful_restart_reconnect.rs`). Graceful Restart bridges the downtime,
+  not the replay.
+- After a **lost session within one process**, the bit is set, and the router keeps stale routes
+  until updates, End-of-RIB or its stale timer replace them (*test*
+  `forwarding_state_set_keeps_stale_routes_until_end_of_rib`). A block withdrawn meanwhile can
+  stay enforced until then.
+
+### Replay and startup deferral
+
+| Setting | Meaning | Default | Question for the site |
+|---|---|---|---|
+| `replay_timeout` | Hold every BGP session at startup until the controller calls `CompleteReplay`, or this many seconds pass (*test* `pathvectord/tests/replay_gate.rs`). ADR-019 enables it for controller-managed deployments. Blocks survive at the router only if *time down + time held + time to establish* < the `graceful_restart_time` the stopped process advertised, and the router's stale timer ([`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)). A timeout releases with whatever was replayed | `0` (off) | How long does a full replay take at peak `routes`? Can the controller call `CompleteReplay`? |
+| `selection_deferral_time` | Defers outbound advertisement after start until GR peers send End-of-RIB or the timer expires. It starts when held sessions start, so it lengthens the post-restart gap | `0` (off) | Is there a reason to defer on an origination-only speaker? |
+
+`/readyz` answers 200 while sessions are held; do not make readiness wait for the replay, or a
+controller that waits for a ready daemon never replays (*source*, `PERSISTENCE.md`).
+
+### Management API, metrics and health exposure
+
+| | |
+|---|---|
+| Meaning | `[daemon.management] address` (gRPC, port `grpc_port`); a non-loopback address needs `[daemon.management.tls]` (mutual TLS, `write_clients` and `read_clients` by certificate name) or `allow_insecure = true`. `metrics_address` and `health_address` bind the unauthenticated `/metrics`, `/livez`, `/readyz` |
+| Default | All three on `127.0.0.1`; plaintext, no authentication, reflection off. `/metrics` and the health endpoints are off unless `metrics_port` / `health_port` are set |
+| What matters here | Loopback plaintext trusts every local process. Certificates and client lists are read only at startup, so rotating or revoking one is a **restart**, which loses originated routes (PR-2 accepted limits; section 5). *Test* `pathvector-e2e/tests/management_security.rs`, `pathvectord/tests/certificate_rotation.rs`, `pathvectord/tests/metrics_bind.rs` |
+| Question for the site | Does the controller run on the speaker host (loopback) or elsewhere (mutual TLS plus a firewall)? Which identities may write, and which only read? Who scrapes `/metrics` and probes `/readyz`, from where? |
+
+### Hold, keepalive, ConnectRetry and SendHoldTimer
+
+| Setting | Meaning | Default | Question for the site |
+|---|---|---|---|
+| `hold_time` (`[daemon]`, per-peer override) | Proposed Hold Time; the negotiated value is the lower of the two sides. `0` or at least 3 ([RFC 4271] §4.2) | `90`, the RFC's "suggested default value for the HoldTime" (§10) | The router's hold time; what silent-loss detection time is acceptable (profile, link-failure row)? |
+| Keepalive | A third of the negotiated Hold Time; not configurable separately (*test* `test_keepalive_interval_is_third_of_hold_time`; [RFC 4271] §4.4) | 30 s at hold 90 | Does the router require a specific keepalive? |
+| `connect_retry_time` (per peer) | After a failed connection, and after an Established session ends, the peer stays Idle until this timer fires and **refuses inbound connections** meanwhile ([#108], open; profile, `timers`). Automatic-reconnect control is [#225], open | `120`, the RFC's suggested default (§10) | How long after a router restart or a session reset may blocks be missing? This timer is part of that window |
+| SendHoldTimer ([RFC 9687]) | Closes a session to a peer that has not taken any message for that long | Not configurable ([#205]): "the greater of: 8 minutes or 2 times the negotiated HoldTime" (§6; *source*, `SendHoldTime::RECOMMENDED` in `daemon/peer.rs`, `daemon/bootstrap.rs`) | Is up to 8 minutes acceptable before a stuck router session is closed? |
+
+Before [PR #379], a full outbound queue also resets a session, and recovery then waits for
+`connect_retry_time` ([README](pathvectord/README.md#how-long-recovery-takes)). PR #379 describes
+removing that reset, leaving the SendHoldTimer as the only close for a peer that stops reading;
+check what the piloted build contains.
+
+### Shutdown
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `shutdown_mode` | `"withdraw"`: kernel routes removed, and a peer that exchanged "N" is sent a Hard Reset, so it flushes our routes at once. `"retain"`: kernel routes kept, plain Cease, so an "N" peer keeps our routes as stale ([RFC 8538] §4). A peer **without** "N" flushes on either Cease ([RFC 4724] §4: "the normal BGP procedures MUST be followed when the TCP session terminates due to the sending or receiving of a BGP NOTIFICATION message"; [#340]) | `"withdraw"` |
+| `shutdown_deadline` | Seconds, 1–300, for the whole stop | `5` |
+| `shutdown_message` | [RFC 9003] reason sent to peers when the daemon stops; `RemovePeer` sends Cease / Peer De-configured with no reason (ADR-024) | none |
+
+*Test* `pathvectord/tests/shutdown.rs`
+(`withdraw_mode_sends_a_hard_reset_to_a_peer_that_exchanged_the_n_bit`,
+`retain_mode_sends_no_hard_reset_to_a_peer_that_exchanged_the_n_bit`).
+
+### Example
+
+```toml
+[daemon]
+local_as              = 64512
+bgp_id                = "198.51.100.10"
+hold_time             = 90
+graceful_restart_time = 120     # reconnection deadline at the router (RFC 4724 §4.2)
+replay_timeout        = 30      # well below graceful_restart_time minus expected downtime
+fib_install           = false   # only if the host forwards nothing (section 2)
+health_port           = 9180
+metrics_port          = 9179
+metrics_address       = "198.51.100.10"   # firewall to the monitoring host
+shutdown_mode         = "withdraw"
+shutdown_deadline     = 20
+shutdown_message      = "pathvectord pilot: planned stop"
+
+[daemon.management]
+address = "198.51.100.10"
+
+[daemon.management.tls]
+certificate   = "tls/server.pem"
+private_key   = "tls/server.key"
+client_ca     = "tls/client-ca.pem"
+write_clients = ["dns:controller.example"]
+read_clients  = ["dns:monitor.example"]
+
+[[peers]]
+address                = "198.51.100.1"     # null-routing peer
+remote_as              = 64513
+export_default         = "accept"           # RFC 8212: eBGP exports nothing otherwise
+originated_next_hop_v4 = "rewrite"          # or "preserve" for next-hop signalling
+connect_retry_time     = 120                # review: see #108
+max_prefixes_v4        = 100                # what this peer may send us, if anything
+```
+
+Every value is illustrative. Run `pathvectord check` on it before use.
+
+---
+
+## 3. Rollout
+
+### Beside or in place
+
+| | Beside (recommended for the pilot) | In place |
+|---|---|---|
+| Router configuration | A second neighbour for `pathvectord`; the incumbent's stays | The incumbent's neighbour, address and AS reused |
+| Two speakers advertise at once | Yes. The router selects among the routes it holds for a prefix ([RFC 4271] §9.1), so **a block stays while either speaker advertises it** (profile, `speakers`; [#285]) | No |
+| Rollback | Stop `pathvectord`; the incumbent's routes remain (section 4A) | Stop `pathvectord`, start the incumbent, replay: a gap (section 4B) |
+| What it requires | The controller writes both speakers, and withdrawals reach both (profile, `speakers`); the router accepts two sessions from the same AS. **unverified** for the target router | Nothing extra |
+| Risk | A block one speaker withdraws stays enforced through the other: an **obsolete block** until both withdraw. Next hops or communities that differ between the two make the router's choice matter | The switch itself is a missing-block window |
+
+### Phases
+
+[#288] asks for entry and exit criteria, duration, owner and abort thresholds per phase. The
+durations and thresholds are operator values; none exists yet, so each cell names the profile
+parameter that sets it.
+
+| Phase | Entry | What runs | Exit | Abort when |
+|---|---|---|---|---|
+| 0. Lab rehearsal | Section 1 table reviewed | The full rollback (section 4) against a lab router, under load from the profile's `routes` and `update_rate` | Rehearsal record kept; the router's enforced set equalled the desired set throughout, apart from a window no longer than `recovery_window` (speaker rows of `failure_policy`) | Any window exceeds `recovery_window`, or any block is missing unexplained |
+| 1. Shadow | Phase 0 passed; go/no-go ticked | `pathvectord` beside the incumbent; the controller writes both; the router **receives but does not enforce** `pathvectord`'s routes (an import policy that keeps them without the discard action; its form on the target router is **unverified**) | Inventories match (below) for the operator's chosen duration, through at least one controller restart and one planned `pathvectord` restart | Any unexplained inventory difference; any alert below |
+| 2. Limited | Shadow exit | Enforcement enabled for `pathvectord`'s routes on one router or for a limited prefix scope, the incumbent still advertising everything | Blocks enforced within `block_latency`, unblocks within `unblock_latency`, for the operator's duration | A missing or obsolete block longer than the `failure_policy` limits; latency over target |
+| 3. Wider | Limited exit | All routers, all blocks; the incumbent kept ready (section 4) | Operator decision | As phase 2 |
+
+The owner of each phase is the operator. This repository has no owner to name.
+
+### Checks, each phase
+
+**Sessions.** `pathvectord_bgp_session_up{peer}` is `1`; `GetPeer`/`ListPeers` show
+`Established` with a rising `uptime_seconds`. Compare uptime or
+`pathvectord_bgp_sessions_established_total`, not state alone: a poll can miss a short outage
+([README](pathvectord/README.md#what-to-watch)).
+
+**Inventory, three ways.** Compare prefix, next hop and every community:
+
+1. The controller's desired set against `ListOriginatedRoutes` (both families), by the
+   [reconcile loop](pathvectord/PERSISTENCE.md#reconciling-originated-routes) (*test*
+   `pathvectord/tests/reconcile.rs`).
+2. The same desired set against the incumbent's RIB.
+3. What the router holds from each neighbour. This is the only one that shows delivery: a
+   successful call and the inventory are "not evidence that a peer has the routes" (*source*,
+   `PERSISTENCE.md`), and `pathvectord_bgp_adj_rib_out_prefixes` counts what was put in the
+   Adj-RIB-Out, not what was sent.
+
+`pathvectord_bgp_originated_routes{afi}` should equal the desired count per family. `/readyz`
+does **not** wait for sessions or the replay ([README](pathvectord/README.md#health-and-supervision)),
+so it is not a delivery check.
+
+**Readiness and health.** `/readyz` 200; `pathvectord_health_ready == 1`;
+`pathvectord_health_unmet_requirement` and `pathvectord_health_degraded` say why when not.
+
+**After [PR #379]**, if the piloted build contains it (metric names as that PR describes them,
+**unverified** until it merges): `pathvectord_bgp_outbound_pending_prefixes{peer,afi}` and
+`pathvectord_bgp_outbound_oldest_pending_seconds{peer,afi}` return to 0 after each change;
+`pathvectord_bgp_initial_export_seconds{peer,afi}` gives Established-to-End-of-RIB per session;
+`pathvectord_bgp_outbound_queue_full_total{peer}` counts waits for room. **Before PR #379**, the
+only overflow-specific signal is the log line `closing session: outbound UPDATE channel
+overflowed`, with `sessions_terminated_total{reason="notification_sent"}`.
+
+### Alerts
+
+The categories are [#288]'s. Thresholds are operator values.
+
+| Category | Signal | Source |
+|---|---|---|
+| Session state | `pathvectord_bgp_session_up == 0`; `increase(pathvectord_bgp_sessions_terminated_total[10m]) > 0` by `reason`; the same on the router for both neighbours | [Metrics reference](pathvectord/README.md#metrics-reference) |
+| Inventory difference | The controller's reconcile pass finds work to do on more than one pass in a row, or the three-way comparison above differs; `pathvectord_bgp_originated_routes` differs from the desired count | the controller; not a `pathvectord` metric |
+| Replay | `pathvectord_sessions_held == 1` longer than expected; `increase(pathvectord_replay_timeouts_total[1h]) > 0` | [`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed) |
+| Enforcement latency | Probe-measured time from RPC to traffic dropped (and restored) against `block_latency` / `unblock_latency`. `pathvectord` has no metric for it. After #379: `outbound_oldest_pending_seconds` as a leading indicator | profile; [#277] |
+| Memory | Host or cgroup RSS of the process. `pathvectord` exports no process-memory metric (*source*, metric names in `pathvectord/src/metrics.rs`) | the host |
+| Task health | `increase(pathvectord_task_failures_total[10m]) > 0`; `pathvectord_health_ready == 0`; the process exit status (a lost required task ends the process) | [Health and supervision](pathvectord/README.md#health-and-supervision) |
+| Event loop | `pathvectord_state_lock_hold_seconds`, `pathvectord_event_loop_batch_events`, `pathvector_session_keepalive_lateness_seconds` | PR-1 |
+| Kernel (with `fib_install = true`) | `pathvectord_bgp_fib_journal_failing == 1`; `pathvectord_bgp_fib_routes_uninstalled > 0`; `increase(pathvectord_bgp_fib_write_failures_total[10m]) > 0` | PR-12 |
+| Persistence | `increase(pathvectord_sidecar_write_failures_total[1h]) > 0` (dynamic peers) | [`PERSISTENCE.md`](pathvectord/PERSISTENCE.md) |
+
+---
+
+## 4. Rollback to the incumbent daemon
+
+**Every sequence below is NOT yet rehearsed.** The individual `pathvectord` behaviours cited are
+tested; the sequence, the incumbent's behaviour, and the router's behaviour are not.
+
+### 4A. Beside: stop `pathvectord`, the incumbent carries the blocks
+
+Order matters because a block stays while either speaker advertises it. Make the incumbent
+complete **first**, then remove `pathvectord`.
+
+| # | Step | Status |
+|---|---|---|
+| 1 | Freeze changes in the controller, or make sure it writes the incumbent as well | NOT yet rehearsed |
+| 2 | Replay the full desired set to the incumbent and read its RIB back; it must equal the desired set | NOT yet rehearsed |
+| 3 | At the router, confirm the incumbent's neighbour holds every block (prefix, next hop, communities), and that those routes are the ones enforced, or would be if `pathvectord`'s were gone | NOT yet rehearsed; router side **unverified** ([#287]) |
+| 4 | Stop the controller writing to `pathvectord` | NOT yet rehearsed |
+| 5 | `systemctl stop` (SIGTERM) with `shutdown_mode = "withdraw"`: sessions closed with Cease / Administrative Shutdown, inside a Hard Reset where "N" was exchanged, so a router following [RFC 8538] §3.1 flushes `pathvectord`'s routes at once (a router without "N" flushes on the Cease, [RFC 4724] §4); kernel routes removed; exit `0` if clean | verified by *test* `pathvectord/tests/shutdown.rs` (against a test peer, not the router) |
+| 6 | At the router, `pathvectord`'s neighbour is down and holds nothing; every block is still enforced through the incumbent | NOT yet rehearsed |
+| 7 | Remove `pathvectord`'s neighbour from the router, or leave it down. Disable the unit so it does not start again | NOT yet rehearsed |
+
+**What happens to blocks.** With step 3 done, each block is held from the incumbent while
+`pathvectord`'s copy is flushed, so none should go missing: by [RFC 4271] §9.1 the router selects
+from the routes it still holds. That is the expected outcome, **unverified**: no run has
+measured whether the router's forwarding changes transiently as it switches paths. A block that
+only `pathvectord` advertised (a divergence missed in step 2) **goes missing** at step 5.
+
+**Why `withdraw` here.** With `retain` and "N", the router keeps `pathvectord`'s routes as stale
+until `graceful_restart_time` or its stale timer, so a block the controller withdraws from both
+speakers in that time stays enforced: an obsolete block (profile, link-failure row; [RFC 8538]
+§4.1).
+
+**Verify.** Router: `pathvectord`'s neighbour down with zero prefixes; the incumbent's neighbour
+holds the desired set; a probe to a blocked target is dropped and one to a control target is not
+(profile, `probe_rate`). Controller: its next reconcile against the incumbent finds nothing to do.
+
+### 4B. In place: swap the incumbent back in
+
+There is a gap. Its length depends on what the router keeps while the speaker changes.
+
+| # | Step | Status |
+|---|---|---|
+| 1 | Have the incumbent's configuration and the controller's replay ready | NOT yet rehearsed |
+| 2 | Stop `pathvectord` (SIGTERM). Choose the mode: `withdraw` flushes at once at every router (Hard Reset with "N"; Cease without); `retain` with "N" keeps the blocks stale at the router | verified by *test* `pathvectord/tests/shutdown.rs` (test peer) |
+| 3 | Start the incumbent on the same address | NOT yet rehearsed |
+| 4 | Replay the desired set to the incumbent | NOT yet rehearsed |
+| 5 | Verify as in 4A | NOT yet rehearsed |
+
+**What happens to blocks.**
+
+- `withdraw`, or a router without "N": every block is **missing** from step 2 until the router
+  has the incumbent's replayed routes: the incumbent's start, its session establishment (the
+  router's reconnect timing applies), the replay, and UPDATE processing. No bound exists; it is
+  measured by the rehearsal.
+- `retain` with "N" exchanged: the router keeps the blocks as stale until the session returns,
+  `graceful_restart_time` expires, or its stale timer fires, whichever is first. When the
+  incumbent's session comes up, whether the router flushes depends on the Forwarding State bit
+  **the incumbent** sends ([RFC 4724] §4.2). What the incumbent sends after a fresh start, and
+  whether the router treats it as the same peer, is **unverified**. If it flushes, the gap runs
+  from then until the replayed routes arrive.
+
+Prefer 4A for the pilot.
+
+### Rehearsal record
+
+What a rehearsal keeps, so that phase 0 can pass ([#291] defines evidence records): the
+`pathvectord` commit and config; the incumbent's version and config; the router's software and
+relevant configuration; block count and update rate during the run; for each step, its start
+and end times; per (router, prefix), the first and last time a block was missing or obsolete,
+taken from probe and router timestamps rather than when someone looked; whether "N" was
+exchanged on each session; and `pathvectord`'s exit status and log. Pass when every window is
+within `recovery_window`.
+
+---
+
+## 5. Planned restart and upgrade
+
+### Restarting `pathvectord`
+
+Originated routes are not saved: after a restart they are absent until the controller replays
+(*test* `originated_routes_are_lost_and_the_instance_id_changes`, `pathvectord/tests/restart.rs`;
+[#282]; ADR-019, "No uninterrupted blocking across a restart is claimed").
+
+| # | Step | Status |
+|---|---|---|
+| 1 | Confirm the controller can replay and call `CompleteReplay`; confirm `replay_timeout` fits the budget in section 2 | NOT yet rehearsed |
+| 2 | `pathvectord check` the new config (with the new binary, for an upgrade) | verified by *test* `pathvectord/tests/check_command.rs` |
+| 3 | SIGTERM. `/readyz` turns 503, writes are refused with `UNAVAILABLE`, sessions get a Cease, unsent UPDATEs are **discarded, not drained** (ADR-017) | the NOTIFICATIONs verified by *test* `pathvectord/tests/shutdown.rs`; readiness and the refusal in-process, `daemon/supervision_tests.rs` |
+| 4 | Start. With `replay_timeout`, no session is dialled or accepted until `CompleteReplay` or the timeout | verified by *test* `while_the_controller_is_absent_the_peer_is_not_dialled`, `a_held_peer_that_dials_in_is_refused` |
+| 5 | The controller reconciles against the new `daemon_instance_id`, then calls `CompleteReplay`; the first UPDATE carries the replayed set | verified by *test* `completing_the_replay_sends_it_in_the_first_update`; `pathvectord/tests/reconcile.rs` |
+| 6 | At the router: the session returns; check the enforced set against the desired set | NOT yet rehearsed |
+
+**What the router does.** With `retain` and "N", the router keeps the blocks while the process is
+down and held; as the session returns, the Forwarding State bit is clear, so a router following
+[RFC 4724] §4.2 removes them and the first UPDATE brings back what was replayed: a gap "as short as
+the first update takes, not as long as the replay" ([`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#what-it-does-for-a-graceful-restart-peer); BIRD observed by hand, GoBGP kept them until End-of-RIB, FRR and hardware not observed).
+Without "N", any Cease makes the router flush at step 3, so `retain` keeps only kernel routes
+([#340]). With `withdraw`, the Hard Reset flushes them at step 3. **The gap at the target router
+has not been measured** ([#283]).
+
+**Where no gap is acceptable**, restart one speaker at a time while another advertises the same
+blocks (the incumbent during the pilot, or a second `pathvectord`; [#285]), as in 4A.
+
+### Upgrades
+
+- There is no compatibility contract for the config, the sidecar, the protobuf API or kernel state
+  across versions (PR-8, [#238]). Rolling back to an earlier release drops stored policy (PR-7).
+  Read the changelog fragments between the two versions for breaking changes.
+- `pathvector-client` checks `GetFeatures` before sending newer request fields; a controller
+  using another client must not assume an older daemon honours them (changelog,
+  `2026-12-02-originate-next-hop-280`).
+- An upgrade is a restart: everything above applies. Back up the sidecar first
+  ([`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#back-up-and-restore)).
+- A certificate rotation or client revocation is also a restart (PR-2).
+
+### Known gaps
+
+- [#282]: originated routes are lost on restart, and routers drop them at reconnect.
+- [#340]: a planned stop flushes blocks at a router that did not exchange "N", whatever
+  `shutdown_mode` says.
+- [#342]: kernel route removal and retention on a real kernel are proved only in-process.
+- [#343]: an exit after losing a required task sends no NOTIFICATION; so do SIGKILL and a crash,
+  after which the router retains our routes as for any lost session.
+- [#223]: a dead session task is reported, not recovered.
+
+---
+
+## 6. Open questions for the operator's network team
+
+Only the operator's network team can answer these. Record the answers in the private profile,
+not here.
+
+- [ ] Does the null-routing peer negotiate Extended Messages ([RFC 8654])? It changes the outbound
+      threshold the profile records (`attribute_sets_per_batch`).
+- [ ] Does it advertise and accept the [RFC 8538] "N" bit? What is its stale timer for this
+      session? (Sections 2, 4, 5.)
+- [ ] Does it accept our Restart Time, and does it read the Forwarding State bit on reconnect?
+- [ ] How does it recognise a block: community, next hop, or both? Is the discard address on the
+      shared subnet ([RFC 4271] §5.1.3)?
+- [ ] Will it run a second neighbour from the same AS beside the incumbent (section 3)? Can it hold
+      `pathvectord`'s routes without enforcing them for the shadow phase?
+- [ ] Maximum-prefix limit and import filter on the `pathvectord` neighbour: values and the action
+      on exceeding.
+- [ ] Hold time, keepalive and reconnect behaviour it uses; does it require multihop, GTSM or TCP
+      MD5 (MD5 is IPv4 only here, [#188])?
+- [ ] `fib_install`: does the speaker host forward traffic, and what resolves the block next hop
+      on it?
+- [ ] Management API exposure: controller on the same host (loopback) or remote (mutual TLS,
+      firewall)? Which identities write and which read? Who reaches `/metrics` and `/readyz`?
+- [ ] Static `[[peers]]` in the TOML file, or `AddPeer` at run time? `AddPeer` carries only
+      address, AS, port, import and export defaults, the originated-next-hop modes and an MD5
+      password: no hold time, ConnectRetry, prefix limits or stale timer
+      ([README](pathvectord/README.md#dynamic-peer-management)), and its response comes before
+      the sidecar is written ([#182]).
+- [ ] Can the controller write two speakers at once, and does a withdrawal reach both?
+- [ ] The `failure_policy` windows, `block_latency`, `unblock_latency`, `routes` and
+      `update_rate` values from the profile.
+
+---
+
+## 7. What this runbook does not prove
+
+From [#288]: it limits the cost of being wrong. It does not replace the evidence of the gates in
+section 1, and a quiet pilot does not prove behaviour under faults that did not occur. Pilot
+results are retained by the operator, not in this repository.
+
+**Not done here, and still owed by [#288]:** the lab rehearsal of section 4 under load, with its
+record; measured windows at a real router; and confirmation of each router-side behaviour marked
+**unverified**.
+
+[RFC 3849]: https://www.rfc-editor.org/rfc/rfc3849.html
+[RFC 4271]: https://www.rfc-editor.org/rfc/rfc4271.html
+[RFC 4724]: https://www.rfc-editor.org/rfc/rfc4724.html
+[RFC 5737]: https://www.rfc-editor.org/rfc/rfc5737.html
+[RFC 7999]: https://www.rfc-editor.org/rfc/rfc7999.html
+[RFC 8212]: https://www.rfc-editor.org/rfc/rfc8212.html
+[RFC 8538]: https://www.rfc-editor.org/rfc/rfc8538.html
+[RFC 8654]: https://www.rfc-editor.org/rfc/rfc8654.html
+[RFC 9003]: https://www.rfc-editor.org/rfc/rfc9003.html
+[RFC 9687]: https://www.rfc-editor.org/rfc/rfc9687.html#section-6
+[#108]: https://github.com/dbrucknr/pathvector/issues/108
+[#182]: https://github.com/dbrucknr/pathvector/issues/182
+[#188]: https://github.com/dbrucknr/pathvector/issues/188
+[#205]: https://github.com/dbrucknr/pathvector/issues/205
+[#223]: https://github.com/dbrucknr/pathvector/issues/223
+[#225]: https://github.com/dbrucknr/pathvector/issues/225
+[#232]: https://github.com/dbrucknr/pathvector/issues/232
+[#233]: https://github.com/dbrucknr/pathvector/issues/233
+[#235]: https://github.com/dbrucknr/pathvector/issues/235
+[#238]: https://github.com/dbrucknr/pathvector/issues/238
+[#277]: https://github.com/dbrucknr/pathvector/issues/277
+[#278]: https://github.com/dbrucknr/pathvector/issues/278
+[#280]: https://github.com/dbrucknr/pathvector/issues/280
+[#281]: https://github.com/dbrucknr/pathvector/issues/281
+[#282]: https://github.com/dbrucknr/pathvector/issues/282
+[#283]: https://github.com/dbrucknr/pathvector/issues/283
+[#284]: https://github.com/dbrucknr/pathvector/issues/284
+[#285]: https://github.com/dbrucknr/pathvector/issues/285
+[#286]: https://github.com/dbrucknr/pathvector/issues/286
+[#287]: https://github.com/dbrucknr/pathvector/issues/287
+[#288]: https://github.com/dbrucknr/pathvector/issues/288
+[#291]: https://github.com/dbrucknr/pathvector/issues/291
+[#317]: https://github.com/dbrucknr/pathvector/issues/317
+[#340]: https://github.com/dbrucknr/pathvector/issues/340
+[#342]: https://github.com/dbrucknr/pathvector/issues/342
+[#343]: https://github.com/dbrucknr/pathvector/issues/343
+[#344]: https://github.com/dbrucknr/pathvector/issues/344
+[#351]: https://github.com/dbrucknr/pathvector/issues/351
+[#359]: https://github.com/dbrucknr/pathvector/issues/359
+[PR #337]: https://github.com/dbrucknr/pathvector/pull/337
+[PR #379]: https://github.com/dbrucknr/pathvector/pull/379

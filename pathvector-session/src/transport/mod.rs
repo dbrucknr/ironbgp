@@ -1961,7 +1961,10 @@ impl<T: BgpTransport> Session<T> {
             State::OpenConfirm if purpose == CollisionPurpose::Collision => {
                 match self.fsm.peer_bgp_id() {
                     Some(existing_id) if existing_id == open.bgp_id => {
-                        if candidate_wins_collision(origin, self.config.local_bgp_id, open.bgp_id) {
+                        let (local_as, remote_as) = self.fsm.collision_as_numbers(open);
+                        let local = (self.config.local_bgp_id, local_as);
+                        let remote = (open.bgp_id, remote_as);
+                        if candidate_wins_collision(origin, local, remote) {
                             Ok(())
                         } else {
                             Err(collision_lost())
@@ -2284,20 +2287,34 @@ impl<T: BgpTransport> Session<T> {
 
 /// Whether a validated collision candidate replaces the existing connection.
 ///
+/// Each speaker is given as its (BGP Identifier, AS number) pair, the AS from
+/// [`Fsm::collision_as_numbers`](crate::fsm::Fsm::collision_as_numbers).
+///
 /// RFC 4271 §6.8: "The convention is to compare the BGP Identifiers of the
 /// peers involved in the collision and to retain only the connection
 /// initiated by the BGP speaker with the higher-valued BGP Identifier."
 /// Comparison is "done by converting them to host byte order and treating
 /// them as 4-octet unsigned integers", which is `Ipv4Addr`'s ordering.
 ///
+/// RFC 6286 §2.3 extends it to equal identifiers, which §2.2 allows only
+/// between external peers: "If the BGP Identifiers of the peers involved in
+/// the connection collision are identical, then the connection initiated by
+/// the BGP speaker with the larger AS number is preserved." Both rules
+/// together order the pairs lexicographically, identifier first.
+///
 /// The numbered steps 2 and 3 of §6.8 are written for the usual case, where
 /// the new connection is "the BGP connection initiated by the remote system";
 /// for an inbound candidate this is step 2, adopt when local < remote. A
 /// candidate can also be this session's own late dial (issue #364), which the
 /// local system initiated, so the convention keeps it when local > remote.
-/// Equal identifiers keep the existing connection (the RFC 6286 §2.3 AS-number
-/// tie-break is not implemented).
-fn candidate_wins_collision(origin: ConnectionOrigin, local: Ipv4Addr, remote: Ipv4Addr) -> bool {
+/// Equal pairs (the same identifier and AS, which `validate_open` refuses as
+/// an internal peer's duplicate identifier) keep the existing connection, as
+/// §6.8 step 3 ("Otherwise") does.
+fn candidate_wins_collision(
+    origin: ConnectionOrigin,
+    local: (Ipv4Addr, u32),
+    remote: (Ipv4Addr, u32),
+) -> bool {
     match origin {
         ConnectionOrigin::Inbound => local < remote,
         ConnectionOrigin::Outbound => local > remote,

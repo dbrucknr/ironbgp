@@ -975,7 +975,10 @@ pub struct PeerConfig {
     #[serde(default)]
     pub hold_time: Option<u16>,
     /// UTF-8 reason string sent in the CEASE/AdministrativeShutdown NOTIFICATION
-    /// when this peer is administratively removed (RFC 9003).
+    /// when the daemon stops (RFC 9003). Not sent when the peer is removed:
+    /// that sends CEASE/PeerDeconfigured (RFC 4486 §4), and RFC 9003 §2 allows
+    /// a Shutdown Communication only with Administrative Shutdown or
+    /// Administrative Reset (ADR-024).
     ///
     /// At the wire layer, a longer string is cut to the whole characters that
     /// fit in 128 bytes: RFC 9003 §3 allows up to 255 only toward a peer known
