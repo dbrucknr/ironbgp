@@ -88,6 +88,7 @@ mod policy_store;
 mod replay;
 mod rib_snapshot;
 mod route;
+mod route_refresh;
 mod rpki_feed;
 mod stale_timer;
 mod startup_gate;
@@ -153,6 +154,9 @@ mod rr_split_horizon_tests;
 // Issue #159: UPDATEs sent to a peer, applied in order, match its Adj-RIB-Out.
 #[cfg(test)]
 mod outbound_order_tests;
+
+#[cfg(test)]
+mod route_refresh_tests;
 // Issue #203: which session losses retain routes, by RFC 8538 "N" bit.
 #[cfg(test)]
 mod gr_notification_tests;
