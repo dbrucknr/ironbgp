@@ -43,6 +43,12 @@ pub mod types;
 pub use client_trait::DaemonClient;
 pub use tls::ClientTls;
 
+/// Compiles the README's Rust examples as doctests, so that they keep up with
+/// the API. Exists only under `cargo test --doc`.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
+
 use std::pin::Pin;
 
 use futures::Stream;
@@ -107,6 +113,11 @@ impl PathvectorClient {
     ///
     /// Returns [`ConnectError::InvalidEndpoint`] if the endpoint URI cannot be
     /// parsed.
+    ///
+    /// # Panics
+    ///
+    /// If called outside a Tokio runtime: the lazy channel starts a background
+    /// task. The same holds for [`connect_tls`](Self::connect_tls).
     pub fn connect(addr: impl Into<String>) -> Result<Self, ConnectError> {
         Ok(Self::over(endpoint(addr.into())?.connect_lazy()))
     }

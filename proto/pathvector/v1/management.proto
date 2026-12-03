@@ -60,19 +60,22 @@ message Aggregator {
   string address = 2;
 }
 
-/// A single BGP route with all path attributes intact.
+/// A BGP route as the management API reports it: the attributes below and no
+/// others (ORIGINATOR_ID, CLUSTER_LIST, OTC and unrecognized attributes are not
+/// included).
 ///
 /// Peer address is included so callers can correlate routes to sessions without
 /// a separate lookup.
 message Route {
   /// Advertised prefix in CIDR notation, e.g. "10.0.0.0/8".
   string prefix = 1;
-  /// Dotted-decimal address of the peer that sent this route.
+  /// Address (IPv4 or IPv6) of the peer that sent this route.
   /// "local" for routes injected via OriginationService.
   string peer_address = 2;
   /// Whether the peer is iBGP or eBGP.
   PeerType peer_type = 3;
-  /// Forwarding next-hop address in dotted-decimal; empty string if absent.
+  /// Forwarding next-hop address (IPv4 or IPv6); empty string if absent. For
+  /// an IPv6 next hop that also carries a link-local address, the global address.
   string next_hop = 4;
   /// AS_PATH segments in order; empty for locally originated routes.
   repeated AsSegment as_path = 5;
@@ -222,9 +225,11 @@ message PeerState {
   bool eor_ipv6_received = 12;
   /// The peer's advertised RFC 4724 GracefulRestart `restart_time` in seconds.
   ///
-  /// Non-zero means the peer supports the GR restart window and will hold
-  /// our routes for this many seconds after an unclean session loss.
-  /// Zero means the peer either did not advertise GracefulRestart or advertised
+  /// This is the peer's estimate of how long it takes to re-establish the
+  /// session after it restarts (RFC 4724 §3). When it is non-zero and the
+  /// session ends in a way that allows graceful restart, pathvectord keeps the
+  /// peer's routes, marked stale, for up to this long (RFC 4724 §4.2). It says
+  /// nothing about how long the peer keeps our routes. Zero means the peer either did not advertise GracefulRestart or advertised
   /// `restart_time = 0` (EOR-only mode, no stale-route window).
   uint32 peer_gr_restart_time = 13;
   /// This peer's configured RFC 9234 BGP Role (`"provider"`, `"rs"`,

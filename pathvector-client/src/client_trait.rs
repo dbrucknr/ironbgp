@@ -268,7 +268,13 @@ pub trait DaemonClient {
     /// [`RouteEventType::EndInitial`] sentinel, then live
     /// [`RouteEventType::Announced`] / [`RouteEventType::Withdrawn`] deltas.
     ///
-    /// Pass `peer` to filter the initial snapshot to routes from a specific peer.
+    /// Pass `peer` (an IP address, or `"local"` for originated routes) to
+    /// filter the initial snapshot to routes that peer won. The live deltas
+    /// are not filtered.
+    ///
+    /// If the reader falls too far behind, the stream yields one
+    /// [`ClientError::Rpc`] with `DATA_LOSS` and ends; open a new stream for a
+    /// fresh snapshot. The stream cannot be resumed.
     ///
     /// [`RouteEventType::Current`]: crate::types::RouteEventType::Current
     /// [`RouteEventType::EndInitial`]: crate::types::RouteEventType::EndInitial
@@ -537,7 +543,7 @@ impl DaemonClient for PathvectorClient {
     /// # Errors
     ///
     /// Returns [`ClientError::Rpc`] with status `INVALID_ARGUMENT` if `peer`
-    /// is not a valid IPv4 address, `NOT_FOUND` if it is not a configured peer.
+    /// is not a valid IP address, `NOT_FOUND` if it is not a configured peer.
     async fn set_import_default(&mut self, peer: &str, accept: bool) -> Result<(), ClientError> {
         let action = if accept {
             PolicyAction::Accept as i32
@@ -564,7 +570,7 @@ impl DaemonClient for PathvectorClient {
     /// # Errors
     ///
     /// Returns [`ClientError::Rpc`] with status `INVALID_ARGUMENT` if `peer`
-    /// is not a valid IPv4 address, `NOT_FOUND` if it is not a configured peer.
+    /// is not a valid IP address, `NOT_FOUND` if it is not a configured peer.
     async fn set_export_default(&mut self, peer: &str, accept: bool) -> Result<(), ClientError> {
         let action = if accept {
             PolicyAction::Accept as i32

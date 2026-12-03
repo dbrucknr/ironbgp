@@ -2660,8 +2660,6 @@ resolved 2026-06-19 — see CHANGELOG.md.
 
 ### Remaining
 
-- `serde` feature: `Serialize`/`Deserialize` derives are gated but not yet
-  implemented on the domain types (blocked on deciding JSON schema conventions)
 - Policy introspection RPC (`ListTerms`, `EvalRoute`) — `reapply_import_policy` is now wired to export propagation (done 2026-06-09); the RPC itself is not yet implemented
 
 ---

@@ -137,11 +137,16 @@ pub struct PeerState {
     /// True once we have received the peer's End-of-RIB marker for IPv6 unicast
     /// (RFC 4724 §2).
     pub eor_ipv6_received: bool,
-    /// The peer's advertised RFC 4724 GracefulRestart `restart_time` in seconds.
+    /// The Restart Time, in seconds, from the peer's RFC 4724 Graceful Restart
+    /// capability: the peer's estimate of how long it takes to re-establish the
+    /// session after it restarts (RFC 4724 §3).
     ///
-    /// Non-zero means the peer will hold our routes for this many seconds after
-    /// an unclean session loss. Zero means the peer either did not advertise
-    /// GracefulRestart or advertised `restart_time = 0` (EOR-only, no GR window).
+    /// When a non-zero value is set and the session ends in a way that allows
+    /// graceful restart, this daemon keeps the routes received from the peer,
+    /// marked stale, for up to this long (RFC 4724 §4.2). The value says
+    /// nothing about how long the peer keeps the routes we sent it. Zero means
+    /// the peer either did not advertise Graceful Restart or advertised
+    /// `restart_time = 0` (EOR-only, no stale-route window).
     pub peer_gr_restart_time: u32,
     /// This peer's configured RFC 9234 BGP Role (`"provider"`, `"rs"`,
     /// `"rs_client"`, `"customer"`, or `"peer"`). [`None`] when no role is
@@ -153,7 +158,10 @@ pub struct PeerState {
     pub negotiated_role: Option<String>,
 }
 
-/// A single BGP route with all path attributes.
+/// A BGP route as the management API reports it.
+///
+/// It carries the attributes below and no others: ORIGINATOR_ID,
+/// CLUSTER_LIST, OTC and unrecognized attributes are not included.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Route {
@@ -164,7 +172,8 @@ pub struct Route {
     pub peer_address: Option<IpAddr>,
     /// Whether the peer is iBGP or eBGP.
     pub peer_type: PeerType,
-    /// Forwarding next-hop; [`None`] if the attribute was absent.
+    /// Forwarding next-hop; [`None`] if the attribute was absent. For an IPv6
+    /// next hop that also carries a link-local address, the global address.
     pub next_hop: Option<IpAddr>,
     /// `AS_PATH` segments in order; empty for locally originated routes.
     pub as_path: Vec<AsSegment>,
