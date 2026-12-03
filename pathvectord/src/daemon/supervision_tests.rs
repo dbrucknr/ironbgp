@@ -376,24 +376,22 @@ struct Ports {
     rtr: u16,
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("0.0.0.0:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-/// Ports nothing is listening on now. They are not held, so another process
-/// can take one before the daemon binds it: use [`start_free`], which starts
-/// the daemon again on other ports when that happens.
+/// Ports nothing is listening on now, and distinct: each is held until all are
+/// chosen, since two separate requests for a free port can be given the same
+/// one. They are then released, so another process can take one before the
+/// daemon binds it: use [`start_free`], which starts the daemon again on other
+/// ports when that happens.
 fn ports() -> Ports {
+    let held: Vec<TcpListener> = (0..5)
+        .map(|_| TcpListener::bind("0.0.0.0:0").unwrap())
+        .collect();
+    let port = |i: usize| held[i].local_addr().unwrap().port();
     Ports {
-        grpc: free_port(),
-        bgp: free_port(),
-        health: free_port(),
-        metrics: free_port(),
-        rtr: free_port(),
+        grpc: port(0),
+        bgp: port(1),
+        health: port(2),
+        metrics: port(3),
+        rtr: port(4),
     }
 }
 
@@ -1036,10 +1034,10 @@ async fn start_with_metrics() -> Daemon {
     let first = std::env::var(TAKEN_MANAGEMENT_PORT)
         .ok()
         .map(|port| port.parse().unwrap());
-    let ports = Ports {
-        grpc: first.unwrap_or_else(free_port),
-        ..ports()
-    };
+    let mut ports = ports();
+    if let Some(taken) = first {
+        ports.grpc = taken;
+    }
     let lines = |p: &Ports| format!("metrics_port = {}", p.metrics);
     match start_once(ports, &lines, Kernel::healthy()).await {
         Ok((daemon, _)) => daemon,

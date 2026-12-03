@@ -12,13 +12,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn free_port() -> u16 {
-    TcpListener::bind("0.0.0.0:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+#[path = "common/ports.rs"]
+mod ports;
+
+use ports::free_ports;
 
 /// A port that stays taken while the listener lives.
 fn taken_port() -> (TcpListener, u16) {
@@ -87,8 +84,8 @@ fn a_taken_management_port_exits_1() {
     // The management API's default address; see `supervision_tests.rs`.
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let grpc = taken.local_addr().unwrap().port();
-    let health = free_port();
-    let config = config(grpc, free_port(), health);
+    let [bgp, health] = free_ports();
+    let config = config(grpc, bgp, health);
     assert_eq!(exit_code(dir.path(), &config, Some(health)), Some(1));
 }
 
@@ -97,7 +94,8 @@ fn a_taken_health_port_exits_1() {
     let dir = tempfile::tempdir().unwrap();
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let health = taken.local_addr().unwrap().port();
-    let config = config(free_port(), free_port(), health);
+    let [grpc, bgp] = free_ports();
+    let config = config(grpc, bgp, health);
     // Whatever holds the port is not the daemon, so it is not asked.
     assert_eq!(exit_code(dir.path(), &config, None), Some(1));
 }
@@ -111,8 +109,8 @@ fn both_bgp_ports_taken_exits_1() {
     v6.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), bgp).into())
         .unwrap();
     v6.listen(1).unwrap();
-    let health = free_port();
-    let config = config(free_port(), bgp, health);
+    let [grpc, health] = free_ports();
+    let config = config(grpc, bgp, health);
     assert_eq!(exit_code(dir.path(), &config, Some(health)), Some(1));
 }
 
@@ -139,8 +137,8 @@ fn a_taken_management_port_is_found_before_any_session_dials() {
     let dir = tempfile::tempdir().unwrap();
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let grpc = taken.local_addr().unwrap().port();
-    let health = free_port();
-    assert_exits_without_dialling(dir.path(), |_| config(grpc, free_port(), health), health);
+    let [bgp, health] = free_ports();
+    assert_exits_without_dialling(dir.path(), |_| config(grpc, bgp, health), health);
 }
 
 #[test]
@@ -148,11 +146,8 @@ fn a_taken_health_port_is_found_before_any_session_dials() {
     let dir = tempfile::tempdir().unwrap();
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let health = taken.local_addr().unwrap().port();
-    assert_exits_without_dialling(
-        dir.path(),
-        |_| config(free_port(), free_port(), health),
-        health,
-    );
+    let [grpc, bgp] = free_ports();
+    assert_exits_without_dialling(dir.path(), |_| config(grpc, bgp, health), health);
 }
 
 #[test]
@@ -164,17 +159,18 @@ fn taken_bgp_ports_are_found_before_any_session_dials() {
     v6.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), bgp).into())
         .unwrap();
     v6.listen(1).unwrap();
-    let health = free_port();
-    assert_exits_without_dialling(dir.path(), |_| config(free_port(), bgp, health), health);
+    let [grpc, health] = free_ports();
+    assert_exits_without_dialling(dir.path(), |_| config(grpc, bgp, health), health);
 }
 
 /// With one peer, which the test listens as, and an unwritable `fib_journal`.
+/// `ports` are the gRPC, BGP and health ports.
 #[cfg(target_os = "linux")]
-fn journal_config(dir: &Path, peer: u16, health: u16, extra: &str) -> String {
+fn journal_config(dir: &Path, peer: u16, [grpc, bgp, health]: [u16; 3], extra: &str) -> String {
     format!(
         "{}fib_journal = \"{}\"\n{extra}\n[[peers]]\naddress = \"127.0.0.1\"\n\
          remote_as = 65002\nport = {peer}\n",
-        config(free_port(), free_port(), health),
+        config(grpc, bgp, health),
         dir.join("no-such-directory/journal").display(),
     )
 }
@@ -187,9 +183,8 @@ fn an_unwritable_route_journal_stops_startup_before_any_session() {
     let dir = tempfile::tempdir().unwrap();
     let (peer, port) = taken_port();
     peer.set_nonblocking(true).unwrap();
-    let health = free_port();
     let path = dir.path().join("pathvectord.toml");
-    std::fs::write(&path, journal_config(dir.path(), port, health, "")).unwrap();
+    std::fs::write(&path, journal_config(dir.path(), port, free_ports(), "")).unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_pathvectord"))
         .arg(&path)
@@ -215,36 +210,52 @@ fn an_unwritable_route_journal_stops_startup_before_any_session() {
 #[cfg(target_os = "linux")]
 #[test]
 fn without_route_installation_no_journal_is_needed() {
+    // The ports are released for the daemon to bind, and another process can
+    // take one first. Only a start the daemon reports that for is repeated.
+    const ATTEMPTS: usize = 3;
     let dir = tempfile::tempdir().unwrap();
     let (_peer, port) = taken_port();
-    let health = free_port();
     let path = dir.path().join("pathvectord.toml");
-    let config = journal_config(dir.path(), port, health, "fib_install = false");
-    std::fs::write(&path, config).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pathvectord"))
-        .arg(&path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let log = dir.path().join("pathvectord.log");
+    for attempt in 1..=ATTEMPTS {
+        let ports @ [_, _, health] = free_ports();
+        let config = journal_config(dir.path(), port, ports, "fib_install = false");
+        std::fs::write(&path, config).unwrap();
+        let out = std::fs::File::create(&log).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pathvectord"))
+            .arg(&path)
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .spawn()
+            .unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut ready = false;
-    while !ready && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
-        ready = answers_ready(health);
-        std::thread::sleep(Duration::from_millis(20));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ready = false;
+        while !ready && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+            ready = answers_ready(health);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        if ready {
+            return;
+        }
+        let said = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            said.contains("Address already in use") && attempt < ATTEMPTS,
+            "the daemon did not become ready (start {attempt}):\n{said}"
+        );
+        eprintln!("start {attempt}: a port was taken; trying others");
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    assert!(ready, "the daemon did not become ready");
 }
 
 #[test]
 fn requiring_the_fib_without_installing_routes_is_refused() {
     let dir = tempfile::tempdir().unwrap();
+    let [grpc, bgp, health] = free_ports();
     let config = format!(
         "{}fib_required = true\nfib_install = false\n",
-        config(free_port(), free_port(), free_port())
+        config(grpc, bgp, health)
     );
     assert_eq!(exit_code(dir.path(), &config, None), Some(1));
 }

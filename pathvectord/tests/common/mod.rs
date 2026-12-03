@@ -16,6 +16,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -52,16 +53,12 @@ pub const ROUTE_PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 /// could not bind the one it was given.
 const START_ATTEMPTS: usize = 8;
 
+mod ports;
 /// A port nothing is listening on now. Another process can take it before the
 /// daemon binds it, so [`Site::start`] chooses the daemon's ports itself and
 /// tries others when the daemon reports that it could not bind them.
-pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+#[allow(unused_imports)]
+pub use ports::{free_port, free_ports};
 
 // ── The daemon under test ────────────────────────────────────────────────────
 
@@ -155,9 +152,18 @@ impl Site {
         self.offers.lock().unwrap().extend(ports);
     }
 
-    fn choose_port(&self) -> u16 {
+    /// The next offered port, or a free one that is not in `chosen`: the
+    /// ports of one start are chosen one at a time, and two requests for a
+    /// free port can be given the same one.
+    fn choose_port(&self, chosen: &mut Vec<u16>) -> u16 {
         let offered = self.offers.lock().unwrap().pop_front();
-        offered.unwrap_or_else(free_port)
+        let port = offered.unwrap_or_else(|| {
+            std::iter::repeat_with(free_port)
+                .find(|p| !chosen.contains(p))
+                .unwrap()
+        });
+        chosen.push(port);
+        port
     }
 
     pub fn config(&self) -> PathBuf {
@@ -259,14 +265,19 @@ impl Site {
 
     /// One start. `Err` says which port the daemon could not bind.
     async fn try_start(&self, call_api: bool) -> Result<Daemon, String> {
-        let grpc_port = self.choose_port();
+        let mut chosen = vec![self.bgp_port];
+        let grpc_port = self.choose_port(&mut chosen);
         let bgp_port = if self.choose_bgp_port {
-            self.choose_port()
+            self.choose_port(&mut chosen)
         } else {
             self.bgp_port
         };
-        let metrics_port = self.choose_metrics_port.then(|| self.choose_port());
-        let health_port = self.choose_health_port.then(|| self.choose_port());
+        let metrics_port = self
+            .choose_metrics_port
+            .then(|| self.choose_port(&mut chosen));
+        let health_port = self
+            .choose_health_port
+            .then(|| self.choose_port(&mut chosen));
         self.write_config_with(grpc_port, bgp_port, metrics_port, health_port);
         let log = self.dir.path().join("daemon.log");
         let out = std::fs::File::create(&log).unwrap();
@@ -633,9 +644,13 @@ fn discard_connections_to(tables: &str) {
 /// the daemon cannot choose its source address, so only a connection the peer
 /// dials from [`ROUTE_PEER`] to [`LOOPBACK`] has two addresses.
 pub struct RoutePeer {
-    /// Where the daemon dials. Closed while [`RoutePeer::take_over`] runs, so
-    /// that a retry by the daemon cannot collide with the peer's connection.
-    listener: Mutex<Option<TcpListener>>,
+    /// Where the daemon dials. It listens for as long as the peer lives, so
+    /// that no other socket can be given its port; while
+    /// [`RoutePeer::take_over`] runs, what the daemon dials is closed at once
+    /// instead (#327).
+    listener: Arc<TcpListener>,
+    /// Held by whatever is accepting on `listener`.
+    accepting: Mutex<()>,
     port: u16,
 }
 
@@ -651,7 +666,8 @@ impl RoutePeer {
             });
         Self {
             port: listener.local_addr().unwrap().port(),
-            listener: Mutex::new(Some(listener)),
+            listener: Arc::new(listener),
+            accepting: Mutex::new(()),
         }
     }
 
@@ -683,9 +699,9 @@ impl RoutePeer {
     }
 
     pub async fn assert_not_dialled(&self) {
-        let listener = self.listener.lock().await;
+        let _accepting = self.accepting.lock().await;
         assert!(
-            tokio::time::timeout(QUIET, listener.as_ref().unwrap().accept())
+            tokio::time::timeout(QUIET, self.listener.accept())
                 .await
                 .is_err(),
             "the daemon dialled a held peer"
@@ -694,8 +710,8 @@ impl RoutePeer {
 
     /// Waits for the daemon to dial.
     pub async fn dialled(&self) -> TcpStream {
-        let listener = self.listener.lock().await;
-        tokio::time::timeout(TIMEOUT, listener.as_ref().unwrap().accept())
+        let _accepting = self.accepting.lock().await;
+        tokio::time::timeout(TIMEOUT, self.listener.accept())
             .await
             .expect("the daemon never dialled the peer")
             .unwrap()
@@ -705,26 +721,49 @@ impl RoutePeer {
     /// Drops the daemon's connection and completes the handshake on one the
     /// peer dials to `daemon` instead.
     pub async fn take_over(&self, dialled: TcpStream, daemon: &Daemon) -> Session {
-        let mut listener = self.listener.lock().await;
-        *listener = None;
+        self.take_over_with(dialled, daemon, || {}).await
+    }
+
+    /// [`RoutePeer::take_over`], calling `meanwhile` once the daemon's
+    /// connection is dropped and before the peer dials: a test of this
+    /// harness takes the peer's port there.
+    pub async fn take_over_with(
+        &self,
+        dialled: TcpStream,
+        daemon: &Daemon,
+        meanwhile: impl FnOnce(),
+    ) -> Session {
+        let _accepting = self.accepting.lock().await;
+        // The daemon's dials are closed as they arrive, so that it cannot keep
+        // one open beside the peer's own connection. The listener itself stays
+        // open: closing it and binding the port again afterwards let another
+        // socket take the port in between, and the peer could not listen for
+        // the daemon's next start (#327).
+        let refuser = tokio::spawn({
+            let listener = Arc::clone(&self.listener);
+            async move {
+                loop {
+                    if let Ok((stream, _)) = listener.accept().await {
+                        drop(stream);
+                    }
+                }
+            }
+        });
         drop(dialled);
+        meanwhile();
 
         let to = SocketAddr::from((Ipv4Addr::LOCALHOST, daemon.bgp_port));
         let deadline = Instant::now() + TIMEOUT;
         let stream = loop {
             let socket = TcpSocket::new_v4().unwrap();
             socket.bind((ROUTE_PEER, 0).into()).unwrap();
-            // Not the port the listener comes back on, or it could not.
-            if socket.local_addr().unwrap().port() == self.port {
-                continue;
-            }
             if let Ok(stream) = socket.connect(to).await {
                 // Take a connection only once the daemon sends its OPEN on it.
-                // It closes one it will not have yet. One that arrives before
-                // it has noticed the drop above it holds as a collision
-                // candidate (RFC 4271 §6.8) and sends its OPEN on it at once; it
-                // adopts that candidate once the dropped connection fails.
-                // Silence is given up on quickly and the peer dials again.
+                // It closes one it will not have yet. One that arrives while
+                // its own dial is still open it holds as a collision candidate
+                // (RFC 4271 §6.8) and sends its OPEN on it at once; it adopts
+                // that candidate once its dial is closed above. Silence is
+                // given up on quickly and the peer dials again.
                 let first = tokio::time::timeout(SILENCE, stream.peek(&mut [0])).await;
                 if matches!(first, Ok(Ok(1..))) {
                     break stream;
@@ -737,8 +776,10 @@ impl RoutePeer {
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
         let session = Session::establish(stream).await;
-        // For the daemon's next start.
-        *listener = Some(TcpListener::bind((ROUTE_PEER, self.port)).await.unwrap());
+        refuser.abort();
+        // A dial the refuser accepted as it was stopped has been dropped with
+        // it; any later one waits for the next `dialled`.
+        let _ = refuser.await;
         session
     }
 

@@ -51,6 +51,8 @@ struct GoBgp {
     /// The pathvectord `bgp_port` it dials.
     daemon_port: u16,
     api_port: u16,
+    /// Where the daemon dials `GoBGP`, which does not listen there.
+    peer_port: u16,
     dir: tempfile::TempDir,
 }
 
@@ -72,14 +74,15 @@ impl GoBgp {
                  On macOS add it first: sudo ifconfig lo0 alias {ROUTE_PEER} up"
             )
         });
-        let daemon_port = free_port();
+        // Distinct: chosen together. The daemon's port is fixed in `GoBGP`'s
+        // config, so it cannot be replaced if another process takes it.
+        let [daemon_port, api_port, peer_port] = free_ports();
         let transport = format!(
             "local-address = \"{ROUTE_PEER}\"\nremote-port = {daemon_port}\n\
              [neighbors.timers.config]\nconnect-retry = 1\n\
              idle-hold-time-after-reset = 1\n"
         );
         let dir = tempfile::tempdir().unwrap();
-        let api_port = free_port();
         let family = |name: &str| {
             format!(
                 "[[neighbors.afi-safis]]\n\
@@ -114,6 +117,7 @@ impl GoBgp {
             child,
             daemon_port,
             api_port,
+            peer_port,
             dir,
         }
     }
@@ -160,7 +164,7 @@ impl GoBgp {
         let mut site = Site::new(format!(
             "[[peers]]\naddress = \"{ROUTE_PEER}\"\nport = {}\nremote_as = {PEER_AS}\n\
              export_default = \"accept\"\nconnect_retry_time = 1\n",
-            free_port()
+            self.peer_port
         ));
         site.bgp_port = self.daemon_port;
         site

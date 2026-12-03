@@ -362,9 +362,16 @@ proptest! {
     }
 
     /// Large UPDATE rejected by default codec but accepted once the receive limit is raised.
+    ///
+    /// Every generated case is over the 4096-byte limit, so none is discarded:
+    /// with a range that half fit, `prop_assume!` threw away so many cases
+    /// that a large `PROPTEST_CASES` aborted with "Too many global rejects"
+    /// (#253). The UPDATE is a 19-byte header, two 2-byte length fields, a
+    /// 4-byte ORIGIN attribute and 4 bytes per /24, so `27 + 4 * n` bytes: over
+    /// 4096 from n = 1018, and 8027 at n = 2000.
     #[test]
     fn prop_large_update_rejected_without_extended_message(
-        nlri_count in 200usize..=2000usize,
+        nlri_count in 1018usize..=2000usize,
     ) {
         let nlris: Vec<Nlri<Ipv4Addr>> = (0..nlri_count)
             .map(|i| {
@@ -381,8 +388,10 @@ proptest! {
         });
         let encoded = msg.encode();
 
-        // Skip test cases that happen to fit in 4096 bytes.
-        prop_assume!(encoded.len() > 4096 && encoded.len() <= 65535);
+        // The generator's range is chosen so that this always holds; a failure
+        // here is a wrong size calculation, not a case to skip.
+        prop_assert_eq!(encoded.len(), 27 + 4 * nlri_count);
+        prop_assert!(encoded.len() > 4096 && encoded.len() <= 65535);
 
         // Default codec rejects.
         let mut default_codec = BgpCodec::new();

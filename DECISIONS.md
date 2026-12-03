@@ -1009,3 +1009,41 @@ treated as closed by the other:
   alongside it and still bounded; and it must include a deliberate stale-dump violation
   that makes the test oracle fail.
 - #107 and PR-1 stay open until their own timing criteria are demonstrated.
+
+---
+
+## ADR-021 — Subnets of end-to-end test networks: Docker's refusal is the lock
+
+**Date:** 2026-12-03  
+**Status:** Accepted (issue #361)
+
+### Context
+
+End-to-end tests give containers fixed addresses, so a test needs its Docker network's
+subnet before its containers start. nextest runs each test in its own process. The
+subnets used to be derived from a hash of the process ID, modulo 256 in most harnesses, so
+two concurrent tests could ask for the same subnet; Docker refused the second, the test
+panicked without Docker's message, and nextest's e2e retries reported it as flaky.
+
+### Decision
+
+One module, `pathvector-e2e/src/subnet.rs`, owns allocation. A subnet is reserved by
+creating the network on it (`DockerNetwork::create_in`). Docker refuses a subnet that
+overlaps another network's, whichever process or run created that one, so its refusal is
+the cross-process lock and nothing is held in memory. Only that refusal ("Pool overlaps
+with other one on this address space") moves on to the next subnet of the pool, at most
+32 times, starting from a random one. Any other error fails at once with Docker's message.
+The subnet is released by the network's removal in `Drop`, which reports a failed removal
+instead of ignoring it.
+
+Rejected: letting Docker choose the subnet and reading it back. It needs every harness to
+write its peer configs after the network exists, and Docker's default pools are shared
+with every other network on the host; the fixed pools keep test networks apart from them.
+
+### Consequences
+
+- The per-family `*_test_subnet(test_id)` helpers are gone; addresses come from
+  `DockerNetwork::subnet()`.
+- A network left behind by a killed test keeps its subnet; later tests pass over it.
+- Whole-test retries are not a remedy for setup collisions. The e2e retry in
+  `.config/nextest.toml` stays for the host-port race it documents.

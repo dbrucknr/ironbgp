@@ -557,6 +557,21 @@ pub fn spawn(config: SessionConfig) -> SpawnedSessionHandle {
 /// behavior against this module's real-TCP collision tests badly enough to
 /// deadlock outright (not just flake) rather than actually simulate elapsed
 /// time correctly alongside real socket I/O.
+/// Test-only variant of [`spawn`] that also returns a receiver told each time
+/// a collision candidate's OPEN has been validated and the candidate kept
+/// pending.
+#[cfg(test)]
+fn spawn_observing_candidates(
+    config: SessionConfig,
+) -> (SpawnedSessionHandle, mpsc::UnboundedReceiver<()>) {
+    let (mut session, handle) = Session::<FramedBgpTransport>::new(config);
+    session.connect_factory = Some(Box::new(FramedBgpTransport::from_stream));
+    let (validated, rx) = mpsc::unbounded_channel();
+    session.test_candidate_validated = Some(validated);
+    tokio::spawn(session.run());
+    (handle, rx)
+}
+
 #[cfg(test)]
 fn spawn_with_collision_timeout(
     config: SessionConfig,
@@ -641,6 +656,11 @@ struct Session<T: BgpTransport> {
     // ends relative to an inbound connection.
     #[cfg(test)]
     test_dials: Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<io::Result<TcpStream>>>>,
+    // Test-only: told each time a collision candidate's OPEN passes validation
+    // and the candidate is kept pending, so a test can wait for that instead
+    // of sleeping.
+    #[cfg(test)]
+    test_candidate_validated: Option<mpsc::UnboundedSender<()>>,
     // Constructs a T from a freshly connected TcpStream. None in injected-transport
     // (test) mode — any reconnect attempt is treated as TcpFailed instead.
     connect_factory: Option<Box<dyn Fn(TcpStream) -> T + Send>>,
@@ -741,6 +761,8 @@ impl<T: BgpTransport> Session<T> {
             connect_task: None,
             #[cfg(test)]
             test_dials: None,
+            #[cfg(test)]
+            test_candidate_validated: None,
             connect_factory: None,
             local_addr: None,
             transport_identity: None,
@@ -1741,6 +1763,10 @@ impl<T: BgpTransport> Session<T> {
 
         candidate.open = Some(open);
         self.pending_collision_candidate = Some(candidate);
+        #[cfg(test)]
+        if let Some(validated) = &self.test_candidate_validated {
+            let _ = validated.send(());
+        }
         self.try_resolve_pending_candidate();
     }
 
@@ -2469,8 +2495,8 @@ mod tests {
         BgpReader, BgpTransport, BgpWriter, COLLISION_CANDIDATE_OPEN_TIMEOUT, ConnectionIdentity,
         ConnectionOrigin, DEFAULT_CONNECT_RETRY_TIME, FramedBgpTransport, Link,
         MIN_CONNECT_RETRY_TIME, MessagesWritten, Session, SessionCommand, SessionConfig,
-        SessionEvent, SessionHandle, SpawnedSessionHandle, TerminationReason, spawn, spawn_with,
-        spawn_with_collision_timeout,
+        SessionEvent, SessionHandle, SpawnedSessionHandle, TerminationReason, spawn,
+        spawn_observing_candidates, spawn_with, spawn_with_collision_timeout,
     };
     use crate::framing::FramingError;
     use pathvector_types::Nlri;
@@ -4548,7 +4574,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = test_config();
         config.peer_addr = listener.local_addr().unwrap();
-        let mut handle = spawn(config);
+        let (mut handle, mut validated) = spawn_observing_candidates(config);
         handle.start().await;
 
         let (stream, _) = listener.accept().await.unwrap();
@@ -4578,8 +4604,13 @@ mod tests {
         }
         candidate_peer.send(candidate_open).await.unwrap();
 
-        // Real socket I/O: give the session time to read and validate it.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Wait until the session has read and validated it (#253: a fixed
+        // sleep let a slow run stop the session before that, and the test
+        // then covered an unvalidated candidate instead).
+        tokio::time::timeout(Duration::from_secs(5), validated.recv())
+            .await
+            .expect("timed out waiting for the candidate's OPEN to be validated")
+            .expect("session gone");
 
         // The operator stops the session while the candidate is still
         // deferred (validated, but held pending the primary's own identity).
