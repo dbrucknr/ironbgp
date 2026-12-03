@@ -377,7 +377,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Side-by-side summary ──────────────────────────────────────────────────
     println!();
-    println!("── Side-by-side: convergence time ──────────────────────────────────");
+    println!("── Side-by-side: time to add routes ────────────────────────────────");
     println!(
         "{:<8}  {:>14}  {:>14}  {:>10}",
         "Phase", "pathvectord", "GoBGP", "Ratio (pv/go)",

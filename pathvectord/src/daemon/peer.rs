@@ -646,7 +646,7 @@ impl DaemonState {
                 gr_v4,
                 gr_v6,
                 "session terminated uncleanly — entering GR helper mode, \
-                 stale routes retained for up to {gr_restart_time} s"
+                 stale routes deleted unless the peer reconnects within {gr_restart_time} s"
             );
 
             // RFC 4724 §4.2 MUST: mark retained routes as stale. Staleness
@@ -866,6 +866,13 @@ pub(super) async fn run_command_processor<H, F, P>(
             else => break,
         };
         match cmd {
+            DaemonCommand::Quiesce(reply) => {
+                // No peer changes after this: shutdown closes the sessions
+                // that exist, so none may be added behind it.
+                let _ = reply.send(());
+                break;
+            }
+
             DaemonCommand::CompleteReplay(reply) => {
                 let outcome = replay::complete_replay(&state, &stop_senders).await;
                 if outcome == ReplayOutcome::Released {
@@ -1045,7 +1052,14 @@ pub(super) async fn run_command_processor<H, F, P>(
                 } else {
                     // Nothing more is coming from the session: complete the
                     // removal from here, or the address would stay taken.
-                    let _ = event_tx.send((peer_ip, SessionEvent::Retired)).await;
+                    let _ = event_tx
+                        .send((
+                            peer_ip,
+                            SessionEvent::Retired(
+                                pathvector_session::transport::NotificationDelivery::NotWritten,
+                            ),
+                        ))
+                        .await;
                 }
                 // stop_senders entry is cleaned up when the event loop completes
                 // the removal.

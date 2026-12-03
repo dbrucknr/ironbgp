@@ -10,7 +10,7 @@
 //! Commands:
 //!   peer list                                              List all configured peers
 //!   peer get <ADDRESS>                                     Show detailed state for one peer
-//!   peer add --address <IP> --remote-as <ASN> [opts]       Add a peer at runtime (no restart)
+//!   peer add <ADDRESS> --remote-as <ASN> [opts]            Add a peer at runtime (no restart)
 //!   peer remove <ADDRESS>                                  Remove a peer at runtime
 //!   route list [--peer <ADDRESS>]                          List all best routes (optional peer filter)
 //!   route best <PREFIX>                                    Best route for a CIDR prefix
@@ -175,7 +175,7 @@ where
                     output::print_peer_detail(&peer_state);
                 }
                 PeerCommands::Add {
-                    address,
+                    peer,
                     remote_as,
                     port,
                     import_default,
@@ -184,9 +184,9 @@ where
                     originated_next_hop_v4,
                     originated_next_hop_v6,
                 } => {
-                    let ip: IpAddr = address.parse().map_err(|_| {
+                    let ip: IpAddr = peer.parse().map_err(|_| {
                         pathvector_client::error::ClientError::Rpc(tonic::Status::invalid_argument(
-                            format!("'{address}' is not a valid IP address"),
+                            format!("'{peer}' is not a valid IP address"),
                         ))
                     })?;
                     client
@@ -204,10 +204,10 @@ where
                     println!("Peer {ip} added.");
                     eprintln!("{SAVED_UNLESS_STATIC}");
                 }
-                PeerCommands::Remove { address } => {
-                    let ip: IpAddr = address.parse().map_err(|_| {
+                PeerCommands::Remove { peer } => {
+                    let ip: IpAddr = peer.parse().map_err(|_| {
                         pathvector_client::error::ClientError::Rpc(tonic::Status::invalid_argument(
-                            format!("'{address}' is not a valid IP address"),
+                            format!("'{peer}' is not a valid IP address"),
                         ))
                     })?;
                     client.remove_peer(ip).await?;
@@ -543,15 +543,7 @@ mod tests {
     #[tokio::test]
     async fn peer_add_minimal() {
         run_cmd(
-            &[
-                "pv",
-                "peer",
-                "add",
-                "--address",
-                "10.0.0.3",
-                "--remote-as",
-                "65003",
-            ],
+            &["pv", "peer", "add", "10.0.0.3", "--remote-as", "65003"],
             MockDaemonClient::new(),
         )
         .await
@@ -565,7 +557,6 @@ mod tests {
                 "pv",
                 "peer",
                 "add",
-                "--address",
                 "10.0.0.3",
                 "--remote-as",
                 "65003",
@@ -587,7 +578,6 @@ mod tests {
                 "pv",
                 "peer",
                 "add",
-                "--address",
                 "10.0.0.3",
                 "--remote-as",
                 "65003",
@@ -606,18 +596,56 @@ mod tests {
         .unwrap();
     }
 
+    /// The mock ignores where it is told to connect, which is how `peer add
+    /// --address <PEER>` once passed these tests while dialling the peer.
     #[tokio::test]
-    async fn peer_add_invalid_address() {
-        let err = run_cmd(
-            &[
+    async fn peer_add_and_remove_connect_to_the_daemon_not_the_peer() {
+        for args in [
+            vec!["pv", "peer", "add", "10.0.0.3", "--remote-as", "65003"],
+            vec!["pv", "peer", "remove", "10.0.0.3"],
+            vec![
                 "pv",
+                "--address",
+                "http://192.0.2.200:50051",
                 "peer",
                 "add",
-                "--address",
-                "not-an-ip",
+                "10.0.0.3",
                 "--remote-as",
                 "65003",
             ],
+            vec![
+                "pv",
+                "peer",
+                "remove",
+                "10.0.0.3",
+                "--address",
+                "http://192.0.2.200:50051",
+            ],
+        ] {
+            let expected = if args.contains(&"--address") {
+                "http://192.0.2.200:50051"
+            } else {
+                "http://127.0.0.1:50051"
+            };
+            let mut dialled = None;
+            run_with(
+                Cli::parse_from(&args),
+                |addr| {
+                    dialled = Some(addr.to_owned());
+                    Ok(MockDaemonClient::new())
+                },
+                |_addr| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+            assert_eq!(dialled.as_deref(), Some(expected), "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_add_invalid_address() {
+        let err = run_cmd(
+            &["pv", "peer", "add", "not-an-ip", "--remote-as", "65003"],
             MockDaemonClient::new(),
         )
         .await
@@ -632,15 +660,7 @@ mod tests {
             tonic::Status::unavailable("no daemon"),
         ));
         let err = run_cmd(
-            &[
-                "pv",
-                "peer",
-                "add",
-                "--address",
-                "10.0.0.3",
-                "--remote-as",
-                "65003",
-            ],
+            &["pv", "peer", "add", "10.0.0.3", "--remote-as", "65003"],
             mock,
         )
         .await

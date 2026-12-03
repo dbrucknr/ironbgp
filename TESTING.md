@@ -683,11 +683,16 @@ the `pathvectord` container. Routes are injected via `docker exec <id> gobgp glo
 
 | Image | Built from | Purpose |
 |---|---|---|
-| `pathvector-gobgpd-test:latest` | `pathvector-e2e/Dockerfile` | GoBGP 4.6.0 on Alpine; includes `gobgp` CLI |
+| `pathvector-gobgpd-test:latest` | `pathvector-e2e/Dockerfile` | GoBGP 4.12.0 on Alpine; includes `gobgp` CLI |
+| `pathvector-bird-test:latest` | `pathvector-e2e/Dockerfile.bird` | BIRD 3.4.1, built from the release tarball; includes `birdc` |
+| `pathvector-frr-test:latest` | `pathvector-e2e/Dockerfile.frr` | FRR 10.7.1, FRR's official image with `bgpd` enabled; includes `vtysh` |
 | `pathvector-e2e:latest` | `pathvector-e2e/Dockerfile.pathvectord` | Multi-stage Rust build; debian:bookworm-slim runtime |
 
-Both are Linux/arm64 on Apple Silicon and Linux/amd64 on x86 CI runners. The GoBGP
-version is pinned in the `Justfile` (`gobgp-version := "4.6.0"`).
+All are Linux/arm64 on Apple Silicon and Linux/amd64 on x86 CI runners. The GoBGP
+version is pinned in the `Justfile` (`gobgp-version := "4.12.0"`) and in
+`.github/workflows/ci.yml`. The BIRD and FRR versions are the `BIRD_VERSION` and
+`FRR_VERSION` build arguments in their Dockerfiles; override one to run the suite
+against another release.
 
 > **After changing pathvectord source code, always rebuild the image before running
 > e2e tests.** The image embeds the compiled binary; `just e2e` does this automatically.

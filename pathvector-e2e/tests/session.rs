@@ -19,8 +19,9 @@ use pathvector_client::{
     types::{Origin, OriginateRouteParams, PeerType, SessionState},
 };
 use pathvector_e2e::{
-    Harness, wait_for_established, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn,
-    wait_for_route, wait_for_route_withdrawn,
+    Harness, gobgp_gr_negotiated_for_ipv4_unicast, wait_for_established, wait_for_gobgp_rib_entry,
+    wait_for_gobgp_rib_withdrawn, wait_for_gobgp_rib_withdrawn_by, wait_for_route,
+    wait_for_route_withdrawn,
 };
 
 fn gr_blackhole_params(prefix: &str) -> OriginateRouteParams {
@@ -336,10 +337,15 @@ async fn gr_capability_negotiated_peer_gr_restart_time_reflects_config() {
 ///
 /// Sequence:
 /// 1. pathvectord originates 192.0.2.0/24 and GoBGP learns it.
-/// 2. pathvectord container is stopped (SIGTERM — simulates crash/restart).
-/// 3. Immediately after stop, GoBGP's RIB is polled — the route must still be
-///    present as a stale entry.
+/// 2. pathvectord container is killed (SIGKILL — a crash: no NOTIFICATION).
+/// 3. Immediately after the kill, GoBGP's RIB is polled — the route must still
+///    be present as a stale entry.
 /// 4. After the restart window expires (30 s), the route must be gone.
+///
+/// SIGKILL, not SIGTERM: since issue #233 SIGTERM is a coordinated shutdown
+/// that sends a Cease NOTIFICATION, after which "the normal BGP procedures
+/// MUST be followed" (RFC 4724 §4) — see
+/// [`sigterm_shutdown_has_a_gr_helper_drop_our_routes_at_once`].
 #[tokio::test]
 async fn gr_helper_gobgp_holds_routes_during_restart_window() {
     let h = Harness::new_gr(30).await;
@@ -356,13 +362,12 @@ async fn gr_helper_gobgp_holds_routes_during_restart_window() {
         .await
         .expect("GoBGP did not receive 192.0.2.0/24 from pathvectord within 15 s");
 
-    // Stop pathvectord — Docker sends SIGTERM, container exits.
-    // This simulates an unclean session loss from GoBGP's perspective (TCP FIN
-    // without a BGP NOTIFICATION).
+    // Kill pathvectord — `docker kill` sends SIGKILL, so no BGP NOTIFICATION
+    // is sent: an unclean session loss from GoBGP's perspective.
     Command::new("docker")
-        .args(["stop", "--time=1", &h.pathvectord_id])
+        .args(["kill", &h.pathvectord_id])
         .status()
-        .expect("docker stop pathvectord");
+        .expect("docker kill pathvectord");
 
     // Poll GoBGP's RIB for up to 20 s — the route must remain present throughout
     // the restart window.  We check repeatedly rather than sleeping once so the
@@ -394,6 +399,81 @@ async fn gr_helper_gobgp_holds_routes_during_restart_window() {
     wait_for_gobgp_rib_withdrawn(&h.gobgpd_id, "192.0.2.0/24", Duration::from_secs(45))
         .await
         .expect("GoBGP must withdraw 192.0.2.0/24 after the 30 s GR restart window expires");
+}
+
+/// Issue #233 / PR #349 — SIGTERM is a coordinated shutdown: pathvectord
+/// sends Cease / Administrative Shutdown (RFC 4486 §4), inside a Hard Reset
+/// when the RFC 8538 "N" bit was exchanged, before it closes the connection.
+///
+/// RFC 4724 §4: "the normal BGP procedures MUST be followed when the TCP
+/// session terminates due to the sending or receiving of a BGP NOTIFICATION
+/// message", and RFC 8538 §3.2: on a Hard Reset "the speaker MUST terminate
+/// the BGP session following the standard procedures in [RFC4271]". Either
+/// way the GR helper deletes our routes at once instead of keeping them stale
+/// for the 30 s restart window — which it can only do if the NOTIFICATION
+/// reached it before the process exited.
+#[tokio::test]
+async fn sigterm_shutdown_has_a_gr_helper_drop_our_routes_at_once() {
+    let h = Harness::new_gr(30).await;
+
+    h.client
+        .clone()
+        .originate_route(gr_blackhole_params("192.0.2.0/24"))
+        .await
+        .expect("originate 192.0.2.0/24");
+    wait_for_gobgp_rib_entry(&h.gobgpd_id, "192.0.2.0/24", Duration::from_secs(15))
+        .await
+        .expect("GoBGP did not receive 192.0.2.0/24 from pathvectord within 15 s");
+
+    // Without a negotiated Graceful Restart GoBGP would drop the route on any
+    // connection loss, and its withdrawal would prove nothing about the
+    // NOTIFICATION. RFC 4724 §4.2: the Receiving Speaker "MUST retain the
+    // routes received from the peer for all the address families that were
+    // previously received in the Graceful Restart Capability".
+    let neighbor = Command::new("docker")
+        .args([
+            "exec",
+            &h.gobgpd_id,
+            "gobgp",
+            "neighbor",
+            &h.pathvectord_ip.to_string(),
+            "-j",
+        ])
+        .output()
+        .expect("docker exec gobgp neighbor -j");
+    assert!(
+        neighbor.status.success(),
+        "gobgp neighbor -j failed: {}",
+        String::from_utf8_lossy(&neighbor.stderr)
+    );
+    gobgp_gr_negotiated_for_ipv4_unicast(&String::from_utf8_lossy(&neighbor.stdout))
+        .expect("Graceful Restart must be negotiated for this test to mean anything");
+
+    // SIGTERM, with more time than the default 5 s shutdown deadline. The
+    // withdrawal is timed from here, not from when `docker stop` returns.
+    let trigger = tokio::time::Instant::now();
+    let stopped = Command::new("docker")
+        .args(["stop", "--time=10", &h.pathvectord_id])
+        .status()
+        .expect("docker stop pathvectord");
+    assert!(
+        stopped.success(),
+        "docker stop pathvectord failed: {stopped}"
+    );
+
+    // Half the 30 s restart window from the SIGTERM: GoBGP's stale-route
+    // timer cannot explain it, only the NOTIFICATION. GoBGP must stay
+    // observable throughout; a failed observation fails the test.
+    wait_for_gobgp_rib_withdrawn_by(
+        &h.gobgpd_id,
+        "192.0.2.0/24",
+        trigger + Duration::from_secs(15),
+    )
+    .await
+    .expect(
+        "GoBGP kept 192.0.2.0/24 for 15 s after a SIGTERM shutdown, or could not be \
+         observed; the Cease NOTIFICATION did not reach it before pathvectord exited",
+    );
 }
 
 /// RFC 4724 §3 — Without `graceful_restart_time` (default 0), GoBGP must

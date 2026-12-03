@@ -323,24 +323,51 @@ impl DaemonState {
     /// mirrors the defensive `let ... else` guards `on_established` used
     /// inline before this was extracted.
     pub(super) fn dump_family_v4(&mut self, peer_ip: IpAddr) -> bool {
-        let Some(peer_type) = self.rib.peer_types.get(&peer_ip).copied() else {
-            return false;
-        };
-        if !self.negotiated_max_len.contains_key(&peer_ip) {
-            return false;
-        }
         let Some(update_tx) = self.update_senders.get(&peer_ip).cloned() else {
             return false;
         };
-        let Some(export_policy) = self.export_policies.get(&peer_ip) else {
-            return false;
-        };
-        let Some(adj_rib_out) = self.adj_ribs_out.get_mut(&peer_ip) else {
+        let Some(decisions) = self.table_decisions_v4(peer_ip) else {
             return false;
         };
 
-        let all_nlris: Vec<Nlri<Ipv4Addr>> =
-            self.rib.loc_rib.best_routes().map(|(n, _)| n).collect();
+        let mut stalled = !self.send_decisions(peer_ip, decisions);
+        if !stalled && !send_eor_ipv4(&update_tx) {
+            self.closing.stall(peer_ip);
+            stalled = true;
+        }
+        self.sync_advertised(peer_ip);
+        stalled
+    }
+
+    /// The decisions that advertise `peer_ip`'s whole IPv4 Adj-RIB-Out:
+    /// every Loc-RIB best route under the peer's current export policy, plus
+    /// a withdrawal for anything the Adj-RIB-Out holds that no longer
+    /// qualifies. A route already in the Adj-RIB-Out is announced again
+    /// rather than skipped as unchanged.
+    ///
+    /// On a fresh Adj-RIB-Out (the table dump) that is the whole table; on a
+    /// populated one it is the RFC 2918 §4 re-advertisement. `None` if any
+    /// per-peer state is missing.
+    pub(super) fn table_decisions_v4(&mut self, peer_ip: IpAddr) -> Option<Vec<PrefixDecision>> {
+        let peer_type = self.rib.peer_types.get(&peer_ip).copied()?;
+        if !self.negotiated_max_len.contains_key(&peer_ip)
+            || !self.update_senders.contains_key(&peer_ip)
+        {
+            return None;
+        }
+        let export_policy = self.export_policies.get(&peer_ip)?;
+        let adj_rib_out = self.adj_ribs_out.get_mut(&peer_ip)?;
+
+        let loc_rib = &self.rib.loc_rib;
+        let mut all_nlris: Vec<Nlri<Ipv4Addr>> = loc_rib.best_routes().map(|(n, _)| n).collect();
+        // Advertised before but without a best route now: only a withdrawal
+        // can bring the peer back in line.
+        all_nlris.extend(
+            adj_rib_out
+                .routes()
+                .map(|(n, _)| *n)
+                .filter(|n| loc_rib.best(n).is_none()),
+        );
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
         let local_bgp_id = self.rib.local_bgp_id;
@@ -355,12 +382,11 @@ impl DaemonState {
             .unwrap_or(local_bgp_id);
         let next_hop_treatment = self.rib.next_hop_treatment_v4(&peer_ip);
         let rr_clients = &self.rib.rr_clients;
-        let loc_rib = &self.rib.loc_rib;
 
-        let decisions: Vec<PrefixDecision> = all_nlris
+        let decisions = all_nlris
             .into_iter()
-            .map(|nlri| {
-                propagate_prefix(
+            .filter_map(|nlri| {
+                match propagate_prefix(
                     nlri,
                     loc_rib,
                     adj_rib_out,
@@ -373,17 +399,17 @@ impl DaemonState {
                     next_hop_treatment,
                     false, // never deferred inside the dump itself — the
                            // caller only invokes this once the gate is open.
-                )
+                ) {
+                    // Unchanged: the route stored is the one to send again.
+                    PrefixDecision::NoChange => adj_rib_out
+                        .get(&nlri)
+                        .cloned()
+                        .map(PrefixDecision::Announce),
+                    decision => Some(decision),
+                }
             })
             .collect();
-
-        let mut stalled = !self.send_decisions(peer_ip, decisions);
-        if !stalled && !send_eor_ipv4(&update_tx) {
-            self.closing.stall(peer_ip);
-            stalled = true;
-        }
-        self.sync_advertised(peer_ip);
-        stalled
+        Some(decisions)
     }
 
     /// IPv6 counterpart of [`dump_family_v4`](Self::dump_family_v4). No-op
@@ -391,9 +417,9 @@ impl DaemonState {
     /// IPv6 unicast Multi-Protocol capability. Still sends End-of-RIB (RFC
     /// 4724 §2) even when the IPv6 table is currently empty.
     pub(super) fn dump_family_v6(&mut self, peer_ip: IpAddr) -> bool {
-        let Some(peer_type) = self.rib.peer_types.get(&peer_ip).copied() else {
+        if !self.rib.peer_types.contains_key(&peer_ip) {
             return false;
-        };
+        }
         if !self.ipv6_capable_peers.contains(&peer_ip) {
             return false;
         }
@@ -404,9 +430,12 @@ impl DaemonState {
             return false;
         };
 
-        let all_nlris_v6: Vec<Nlri<Ipv6Addr>> =
-            self.rib.loc_rib_v6.best_routes().map(|(n, _)| n).collect();
-        if all_nlris_v6.is_empty() {
+        let table_empty = self.rib.loc_rib_v6.best_routes().next().is_none()
+            && self
+                .adj_ribs_out_v6
+                .get(&peer_ip)
+                .is_none_or(AdjRibOut::is_empty);
+        if table_empty {
             let stalled = !send_eor_ipv6(&update_tx);
             if stalled {
                 self.closing.stall(peer_ip);
@@ -414,24 +443,51 @@ impl DaemonState {
             return stalled;
         }
 
-        let Some(export_policy_v6) = self.export_policies_v6.get(&peer_ip) else {
-            return false;
-        };
-        let Some(adj_rib_out_v6) = self.adj_ribs_out_v6.get_mut(&peer_ip) else {
+        let Some(decisions_v6) = self.table_decisions_v6(peer_ip) else {
             return false;
         };
 
+        let mut stalled = !self.send_decisions_v6(peer_ip, decisions_v6);
+        if !stalled && !send_eor_ipv6(&update_tx) {
+            self.closing.stall(peer_ip);
+            stalled = true;
+        }
+        self.sync_advertised(peer_ip);
+        stalled
+    }
+
+    /// IPv6 counterpart of [`table_decisions_v4`](Self::table_decisions_v4).
+    /// `None` also for a peer that did not negotiate IPv6 unicast.
+    pub(super) fn table_decisions_v6(&mut self, peer_ip: IpAddr) -> Option<Vec<PrefixDecisionV6>> {
+        let peer_type = self.rib.peer_types.get(&peer_ip).copied()?;
+        if !self.ipv6_capable_peers.contains(&peer_ip)
+            || !self.negotiated_max_len.contains_key(&peer_ip)
+            || !self.update_senders.contains_key(&peer_ip)
+        {
+            return None;
+        }
+        let export_policy_v6 = self.export_policies_v6.get(&peer_ip)?;
+        let adj_rib_out_v6 = self.adj_ribs_out_v6.get_mut(&peer_ip)?;
+
+        let loc_rib_v6 = &self.rib.loc_rib_v6;
+        let mut all_nlris_v6: Vec<Nlri<Ipv6Addr>> =
+            loc_rib_v6.best_routes().map(|(n, _)| n).collect();
+        all_nlris_v6.extend(
+            adj_rib_out_v6
+                .routes()
+                .map(|(n, _)| *n)
+                .filter(|n| loc_rib_v6.best(n).is_none()),
+        );
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
         let local_ipv6 = self.rib.local_ipv6;
         let next_hop_treatment = self.rib.next_hop_treatment_v6(&peer_ip);
         let rr_clients = &self.rib.rr_clients;
-        let loc_rib_v6 = &self.rib.loc_rib_v6;
 
-        let decisions_v6: Vec<PrefixDecisionV6> = all_nlris_v6
+        let decisions_v6 = all_nlris_v6
             .into_iter()
-            .map(|nlri| {
-                propagate_prefix_v6(
+            .filter_map(|nlri| {
+                match propagate_prefix_v6(
                     nlri,
                     loc_rib_v6,
                     adj_rib_out_v6,
@@ -443,17 +499,16 @@ impl DaemonState {
                     local_ipv6,
                     next_hop_treatment,
                     false,
-                )
+                ) {
+                    PrefixDecisionV6::NoChange => adj_rib_out_v6
+                        .get(&nlri)
+                        .cloned()
+                        .map(PrefixDecisionV6::Announce),
+                    decision => Some(decision),
+                }
             })
             .collect();
-
-        let mut stalled = !self.send_decisions_v6(peer_ip, decisions_v6);
-        if !stalled && !send_eor_ipv6(&update_tx) {
-            self.closing.stall(peer_ip);
-            stalled = true;
-        }
-        self.sync_advertised(peer_ip);
-        stalled
+        Some(decisions_v6)
     }
 }
 

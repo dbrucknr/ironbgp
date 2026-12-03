@@ -1,4 +1,4 @@
-//! End-to-end route exchange tests against BIRD 2.
+//! End-to-end route exchange tests against BIRD.
 //!
 //! Two directions tested:
 //!  - BIRD → pathvectord: static routes pre-configured in BIRD appear in the
@@ -73,7 +73,7 @@ async fn pathvectord_originated_route_reaches_bird() {
 /// to BIRD must be the TCP session's local interface address, not the BGP
 /// router ID (`bgp_id = "10.0.0.2"`).
 ///
-/// BIRD 2 validates §5.1.3 and would silently discard the route if the
+/// BIRD validates §5.1.3 and would silently discard the route if the
 /// NEXT_HOP is unreachable on the session interface.  This test goes one step
 /// further than `pathvectord_originated_route_reaches_bird`: it parses the
 /// `BGP.next_hop` attribute from `birdc show route all` and asserts the exact

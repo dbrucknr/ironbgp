@@ -212,9 +212,16 @@ fn decode_peer(entry: toml::Value) -> Result<PeerConfig, (Option<IpAddr>, String
     if let Some(key) = table.keys().find(|k| !PEER_KEYS.contains(&k.as_str())) {
         return Err((address, format!("unknown key `{key}`")));
     }
-    toml::Value::Table(table)
+    let peer: PeerConfig = toml::Value::Table(table)
         .try_into()
-        .map_err(|e| (address, describe_toml_error(&e, None)))
+        .map_err(|e| (address, describe_toml_error(&e, None)))?;
+    // No writer saves AS 0 (RFC 7607 §2), so an entry with it was damaged or
+    // edited by hand. `sidecar check` and `sidecar restore` refuse such a file,
+    // as they did when the config parser held the rule; every other rule is
+    // left to `Config::validate`, which names the sidecar.
+    pathvector_types::SpeakerAsn::try_from(peer.remote_as)
+        .map_err(|e| (address, format!("remote_as: {e}")))?;
+    Ok(peer)
 }
 
 /// The current format's text for `contents`.

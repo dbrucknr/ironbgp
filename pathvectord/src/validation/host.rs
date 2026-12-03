@@ -1,0 +1,509 @@
+//! What validation needs to know about the filesystem, behind a port.
+//!
+//! The rules in [`check_paths`] are pure functions of what a [`Host`] says
+//! about each path, so tests supply a fake and need no real directories. The
+//! one real adapter is [`OsHost`], which only reads metadata and never creates,
+//! writes or removes anything: `pathvectord check` must leave the host as it
+//! found it.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use super::{Report, Subject};
+
+/// What is at a path, as far as the daemon's use of it is concerned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PathState {
+    /// Nothing is there (or an ancestor does not exist).
+    Missing,
+    /// A regular file, and whether it can be opened for reading and for
+    /// appending.
+    File { readable: bool, writable: bool },
+    /// A directory, and whether files can be created in it.
+    Directory { writable: bool },
+    /// Something else: a socket, a device, a dangling link.
+    Other,
+    /// It cannot be inspected: the reason.
+    Unreadable(String),
+}
+
+/// The filesystem, as validation sees it.
+pub(crate) trait Host {
+    fn state(&self, path: &Path) -> PathState;
+}
+
+/// The real filesystem.
+///
+/// Whether a directory is writable is read from its permission bits, which
+/// cannot see ACLs, a read-only mount, or what `root` may do. The check can
+/// therefore pass where the daemon's own open still fails (the daemon's open
+/// is authoritative and reports it), but it does not fail where the daemon
+/// would succeed unless every write bit is clear.
+pub(crate) struct OsHost;
+
+impl Host for OsHost {
+    fn state(&self, path: &Path) -> PathState {
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PathState::Missing,
+            Err(e) => return PathState::Unreadable(e.to_string()),
+        };
+        if meta.is_dir() {
+            PathState::Directory {
+                writable: !meta.permissions().readonly(),
+            }
+        } else if meta.is_file() {
+            // Neither open truncates, creates or changes anything.
+            PathState::File {
+                readable: fs::File::open(path).is_ok(),
+                writable: fs::OpenOptions::new().append(true).open(path).is_ok(),
+            }
+        } else {
+            PathState::Other
+        }
+    }
+}
+
+/// The files the daemon will use that validation can check.
+pub(crate) struct Paths<'a> {
+    pub(crate) config_file: &'a Path,
+    /// The dynamic-peer sidecar.
+    pub(crate) sidecar: Replaced<'a>,
+    /// The FIB journal, where routes are to be installed (and so recorded).
+    pub(crate) fib_journal: Option<Replaced<'a>>,
+}
+
+/// A file the daemon reads and then replaces: it writes the new contents to
+/// `temporary`, beside it, and renames that over it. Whether the file itself
+/// can be written therefore does not matter; its directory, and anything left
+/// at `temporary`, do.
+pub(crate) struct Replaced<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) temporary: PathBuf,
+    /// What is done with a file an interrupted write left at `temporary`.
+    pub(crate) leftover: Leftover,
+}
+
+/// What is done with a file already at a [`Replaced`] file's temporary path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Leftover {
+    /// It is opened for writing and truncated, so it must be writable.
+    Truncated,
+    /// It is removed first, which only its directory decides.
+    Removed,
+}
+
+impl<'a> Replaced<'a> {
+    /// The FIB journal, as `FibJournal::open` replaces it.
+    pub(crate) fn fib_journal(path: &'a Path) -> Self {
+        Self {
+            path,
+            temporary: crate::fib::journal::temporary_path(path),
+            leftover: Leftover::Truncated,
+        }
+    }
+
+    /// The sidecar, as `OwnerOnlyFile::replace` replaces it.
+    pub(crate) fn sidecar(path: &'a Path) -> Self {
+        Self {
+            path,
+            temporary: crate::owner_only_file::temporary_path(path),
+            leftover: Leftover::Removed,
+        }
+    }
+}
+
+/// The directory a new file at `path` would be created in.
+fn parent_of(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
+        _ => PathBuf::from("."),
+    }
+}
+
+fn subject(what: &str, path: &Path) -> Subject {
+    Subject::Other(format!("{what} {}", path.display()))
+}
+
+pub(crate) fn check_paths(paths: &Paths<'_>, host: &dyn Host, report: &mut Report) {
+    if let Some(journal) = &paths.fib_journal {
+        let at = subject("the FIB journal", journal.path);
+        if journal.path == paths.config_file || journal.path == paths.sidecar.path {
+            report.error(
+                at.clone(),
+                "is also the configuration file or the sidecar; each needs a file of its own",
+            );
+        }
+        // `FibJournal::open` reads what a previous run recorded, then
+        // replaces the file.
+        match readable(journal.path, host).and_then(|()| replaceable(journal, host)) {
+            Ok(()) => {}
+            // The daemon asked to install routes does not run without a
+            // journal: a route it cannot record it could not remove after a
+            // crash.
+            Err(why) => report.error(
+                at,
+                format!(
+                    "{why}, and no route is installed that cannot be recorded. Make its \
+                     directory writable, set [daemon] fib_journal to a writable path (a \
+                     tmpfs is enough), or set [daemon] fib_install = false to run without \
+                     installing routes"
+                ),
+            ),
+        }
+    }
+
+    let at = subject("the sidecar", paths.sidecar.path);
+    match host.state(paths.sidecar.path) {
+        PathState::Directory { .. } | PathState::Other => {
+            report.error(at, "exists but is not a file; remove it or move it aside");
+        }
+        PathState::Unreadable(why) => {
+            report.error(at, format!("cannot be inspected: {why}"));
+        }
+        // A sidecar that cannot be read is reported by the read itself. Peers
+        // added at run time are saved here, and the daemon runs without it,
+        // so one that cannot be replaced is a warning.
+        _ => {
+            if let Err(why) = replaceable(&paths.sidecar, host) {
+                report.warning(
+                    at,
+                    format!("{why}; peers and policy changes made over gRPC could not be saved"),
+                );
+            }
+        }
+    }
+}
+
+/// Whether what is at `path`, if anything, can be read.
+fn readable(path: &Path, host: &dyn Host) -> Result<(), String> {
+    match host.state(path) {
+        PathState::Missing | PathState::File { readable: true, .. } => Ok(()),
+        PathState::File {
+            readable: false, ..
+        } => Err("cannot be read".to_owned()),
+        PathState::Directory { .. } | PathState::Other => Err("is not a file".to_owned()),
+        PathState::Unreadable(why) => Err(format!("cannot be inspected: {why}")),
+    }
+}
+
+/// Whether the daemon could replace `file`, creating it if need be: a new
+/// file at its temporary path, renamed over it.
+fn replaceable(file: &Replaced<'_>, host: &dyn Host) -> Result<(), String> {
+    let dir = parent_of(file.path);
+    match host.state(&dir) {
+        PathState::Directory { writable: true } => {}
+        PathState::Directory { writable: false } => {
+            return Err(format!(
+                "cannot be written: {} is not writable (the file is replaced by renaming \
+                 a new one over it)",
+                dir.display()
+            ));
+        }
+        PathState::Missing => {
+            return Err(format!(
+                "cannot be written: the directory {} does not exist",
+                dir.display()
+            ));
+        }
+        PathState::File { .. } | PathState::Other => {
+            return Err(format!(
+                "cannot be written: {} is not a directory",
+                dir.display()
+            ));
+        }
+        PathState::Unreadable(why) => {
+            return Err(format!("cannot be written: {} {why}", dir.display()));
+        }
+    }
+    let temporary = file.temporary.display();
+    match host.state(&file.temporary) {
+        PathState::Missing => Ok(()),
+        PathState::File { writable, .. } if writable || file.leftover == Leftover::Removed => {
+            Ok(())
+        }
+        PathState::File { .. } => Err(format!(
+            "cannot be written: {temporary}, left by an interrupted write, is not writable; \
+             remove it"
+        )),
+        PathState::Directory { .. } | PathState::Other => Err(format!(
+            "cannot be written: {temporary} is in the way and is not a file; remove it"
+        )),
+        PathState::Unreadable(why) => Err(format!("cannot be written: {temporary} {why}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    /// A filesystem described by the test.
+    #[derive(Default)]
+    struct Fake(HashMap<PathBuf, PathState>);
+
+    impl Fake {
+        fn with(mut self, path: &str, state: PathState) -> Self {
+            self.0.insert(PathBuf::from(path), state);
+            self
+        }
+    }
+
+    impl Host for Fake {
+        fn state(&self, path: &Path) -> PathState {
+            self.0.get(path).cloned().unwrap_or(PathState::Missing)
+        }
+    }
+
+    const DIR_OK: PathState = PathState::Directory { writable: true };
+    const DIR_READ_ONLY: PathState = PathState::Directory { writable: false };
+    const FILE_OK: PathState = PathState::File {
+        readable: true,
+        writable: true,
+    };
+    const FILE_READ_ONLY: PathState = PathState::File {
+        readable: true,
+        writable: false,
+    };
+    const FILE_WRITE_ONLY: PathState = PathState::File {
+        readable: false,
+        writable: true,
+    };
+
+    const JOURNAL: &str = "/var/lib/pv/journal";
+
+    fn run(fake: &Fake, journal: Option<&str>) -> Report {
+        let mut report = Report::default();
+        check_paths(
+            &Paths {
+                config_file: Path::new("/etc/pv/config.toml"),
+                sidecar: Replaced::sidecar(Path::new("/etc/pv/dynamic_peers.toml")),
+                fib_journal: journal.map(|j| Replaced::fib_journal(Path::new(j))),
+            },
+            fake,
+            &mut report,
+        );
+        report
+    }
+
+    fn base() -> Fake {
+        Fake::default().with("/etc/pv", DIR_OK)
+    }
+
+    #[test]
+    fn a_journal_that_can_be_created_or_replaced_is_fine() {
+        let fake = base().with("/var/lib/pv", DIR_OK);
+        assert!(run(&fake, Some(JOURNAL)).issues().next().is_none());
+        let existing = fake.with(JOURNAL, FILE_OK);
+        assert!(run(&existing, Some(JOURNAL)).issues().next().is_none());
+    }
+
+    /// The journal is read, then replaced by renaming a new file over it, so a
+    /// read-only journal in a writable directory is usable.
+    #[test]
+    fn a_read_only_journal_in_a_writable_directory_is_fine() {
+        let fake = base()
+            .with("/var/lib/pv", DIR_OK)
+            .with(JOURNAL, FILE_READ_ONLY);
+        let report = run(&fake, Some(JOURNAL));
+        assert!(report.issues().next().is_none(), "{report}");
+    }
+
+    #[test]
+    fn a_journal_the_daemon_could_not_write_is_an_error() {
+        let cases = [
+            // Appendable, but the replacement cannot be created beside it.
+            (
+                base()
+                    .with("/var/lib/pv", DIR_READ_ONLY)
+                    .with(JOURNAL, FILE_OK),
+                "/var/lib/pv is not writable",
+            ),
+            (
+                base()
+                    .with("/var/lib/pv", DIR_OK)
+                    .with(JOURNAL, FILE_WRITE_ONLY),
+                "cannot be read",
+            ),
+            (
+                base().with("/var/lib/pv", DIR_OK).with(JOURNAL, DIR_OK),
+                "is not a file",
+            ),
+            (base(), "the directory /var/lib/pv does not exist"),
+            (
+                base().with("/var/lib/pv", DIR_READ_ONLY),
+                "/var/lib/pv is not writable",
+            ),
+            (
+                base().with("/var/lib/pv", FILE_OK),
+                "/var/lib/pv is not a directory",
+            ),
+            // `rewrite` truncates a leftover `.new`, so it must be writable.
+            (
+                base()
+                    .with("/var/lib/pv", DIR_OK)
+                    .with("/var/lib/pv/journal.new", FILE_READ_ONLY),
+                "journal.new, left by an interrupted write, is not writable",
+            ),
+            (
+                base()
+                    .with("/var/lib/pv", DIR_OK)
+                    .with("/var/lib/pv/journal.new", DIR_OK),
+                "journal.new is in the way",
+            ),
+        ];
+        for (fake, expected) in cases {
+            let report = run(&fake, Some(JOURNAL));
+            let errors = report.error_lines();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].contains(expected), "{errors:?} / {expected}");
+        }
+    }
+
+    #[test]
+    fn a_writable_leftover_journal_replacement_is_fine() {
+        let fake = base()
+            .with("/var/lib/pv", DIR_OK)
+            .with("/var/lib/pv/journal.new", FILE_OK);
+        assert!(run(&fake, Some(JOURNAL)).is_valid());
+    }
+
+    #[test]
+    fn no_journal_is_checked_when_routes_are_not_installed() {
+        assert!(run(&base(), None).is_valid());
+    }
+
+    #[test]
+    fn the_journal_may_not_be_another_file_of_the_daemon() {
+        for shared in ["/etc/pv/config.toml", "/etc/pv/dynamic_peers.toml"] {
+            let report = run(&base(), Some(shared));
+            assert!(
+                report
+                    .error_lines()
+                    .iter()
+                    .any(|e| e.contains("a file of its own")),
+                "{shared}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sidecar_that_cannot_be_saved_is_only_a_warning() {
+        let cases = [
+            Fake::default().with("/etc/pv", DIR_READ_ONLY),
+            // Appendable is not enough: the replacement is made beside it.
+            Fake::default()
+                .with("/etc/pv", DIR_READ_ONLY)
+                .with("/etc/pv/dynamic_peers.toml", FILE_OK),
+            base().with("/etc/pv/dynamic_peers.tmp", DIR_OK),
+        ];
+        for fake in cases {
+            let report = run(&fake, None);
+            assert!(report.is_valid(), "{report}");
+            assert_eq!(report.warning_count(), 1, "{report}");
+            assert!(report.warning_lines()[0].contains("could not be saved"));
+        }
+    }
+
+    /// `OwnerOnlyFile::replace` writes a new file and renames it, and removes
+    /// a leftover `.tmp` first: neither needs the old files to be writable.
+    #[test]
+    fn a_read_only_sidecar_or_leftover_in_a_writable_directory_can_be_saved() {
+        let fake = base()
+            .with("/etc/pv/dynamic_peers.toml", FILE_READ_ONLY)
+            .with("/etc/pv/dynamic_peers.tmp", FILE_READ_ONLY);
+        let report = run(&fake, None);
+        assert!(report.issues().next().is_none(), "{report}");
+    }
+
+    #[test]
+    fn a_sidecar_that_is_a_directory_is_an_error() {
+        let fake = base().with("/etc/pv/dynamic_peers.toml", DIR_OK);
+        assert!(!run(&fake, None).is_valid());
+    }
+
+    /// On the real filesystem, the check agrees with what `FibJournal::open`
+    /// and `OwnerOnlyFile::replace` actually do.
+    #[cfg(unix)]
+    mod real {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+
+        use super::super::*;
+        use crate::{fib::journal::FibJournal, owner_only_file::OwnerOnlyFile};
+
+        fn mode(path: &Path, mode: u32) {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        fn check(config_dir: &Path, journal: &Path) -> Report {
+            let config = config_dir.join("config.toml");
+            let sidecar = config_dir.join("dynamic_peers.toml");
+            let mut report = Report::default();
+            check_paths(
+                &Paths {
+                    config_file: &config,
+                    sidecar: Replaced::sidecar(&sidecar),
+                    fib_journal: Some(Replaced::fib_journal(journal)),
+                },
+                &OsHost,
+                &mut report,
+            );
+            report
+        }
+
+        /// Whether permission bits bind this process (they do not bind root).
+        fn bits_bind(dir: &Path) -> bool {
+            let probe = dir.join("probe");
+            mode(dir, 0o500);
+            let binds = fs::write(&probe, "").is_err();
+            mode(dir, 0o700);
+            let _ = fs::remove_file(probe);
+            binds
+        }
+
+        #[test]
+        fn a_read_only_journal_is_accepted_and_opens() {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = dir.path().join("journal");
+            fs::write(&journal, "").unwrap();
+            mode(&journal, 0o400);
+            let report = check(dir.path(), &journal);
+            assert!(report.issues().next().is_none(), "{report}");
+            FibJournal::open(&journal, "test").expect("the daemon can use it");
+        }
+
+        #[test]
+        fn an_appendable_journal_in_a_read_only_directory_is_refused_and_fails() {
+            let dir = tempfile::tempdir().unwrap();
+            if !bits_bind(dir.path()) {
+                return;
+            }
+            let journal = dir.path().join("journal");
+            fs::write(&journal, "").unwrap();
+            mode(dir.path(), 0o500);
+            let report = check(dir.path(), &journal);
+            let opened = FibJournal::open(&journal, "test");
+            let saved = OwnerOnlyFile::new(dir.path().join("dynamic_peers.toml")).replace(b"");
+            mode(dir.path(), 0o700);
+            assert!(opened.is_err(), "FibJournal::open succeeded");
+            assert!(saved.is_err(), "OwnerOnlyFile::replace succeeded");
+            assert!(
+                report
+                    .error_lines()
+                    .iter()
+                    .any(|e| e.contains("is not writable")),
+                "{report}"
+            );
+            assert!(
+                report
+                    .warning_lines()
+                    .iter()
+                    .any(|w| w.contains("could not be saved")),
+                "{report}"
+            );
+        }
+    }
+}

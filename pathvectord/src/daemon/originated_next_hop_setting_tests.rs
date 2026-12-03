@@ -906,7 +906,7 @@ async fn exact_ipv6_with_a_peers_own_session_address_is_refused() {
 //
 // RFC 4271 §9.1.1: "If the route is learned from an internal peer, either the
 // value of the LOCAL_PREF attribute is taken as the degree of preference ...".
-// §9.1.2.1: the speaker "identifies the route that has: a) the highest degree
+// §9.1.2: the speaker "identifies the route that has: a) the highest degree
 // of preference of any route to the same set of destinations". The locally
 // originated route (LOCAL_PREF 100 by default) has no claim to win against an
 // iBGP-learned one with LOCAL_PREF 200, whatever its next-hop requirement.
@@ -1095,7 +1095,7 @@ async fn exact_binds_only_the_originated_candidate(
     assert_eq!(ip(&route.next_hop), ip(required), "stored as originated");
     assert!(route.next_hop_required, "stored with the EXACT requirement");
 
-    // 1. The learned route stays selected (§9.1.2.1 a: LOCAL_PREF 200 > 100),
+    // 1. The learned route stays selected (§9.1.2 a: LOCAL_PREF 200 > 100),
     // and no peer is sent the originated route, even once MRAI has run out:
     // the preserving peer keeps the learned one, IBGP (split horizon) none.
     assert_eq!(selected_from(&state, prefix).await, Some(IBGP));
@@ -1130,7 +1130,7 @@ async fn exact_binds_only_the_originated_candidate(
     );
 
     // 4. With the learned route withdrawn, the originated one is selected
-    // (§9.1.2.1 b: "the only route to that destination"), and EXACT binds:
+    // (§9.1.2 b: "the only route to that destination"), and EXACT binds:
     // compatible peers are sent exactly `required`, the rewriting peer is
     // sent no route at all (its learned one is withdrawn, not replaced).
     withdraw_from_ibgp(&state, prefix).await;

@@ -1,4 +1,4 @@
-## 2026-12-02 (pathvectord, pathvector-rib, pathvector-client, pathvector: the next hop given to OriginateRoute — issue #280, ADR-018 on PR #329)
+## 2026-12-02 (pathvectord, pathvector-rib, pathvector-client, pathvector: the next hop given to OriginateRoute — issue #280, ADR-018 in DECISIONS.md)
 
 `OriginateRoute` took a `next_hop` and the daemon replaced it with its own address toward every
 eBGP peer, as RFC 4271 §5.1.3 says to by default, while the call returned success and nothing said

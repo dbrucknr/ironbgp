@@ -18,7 +18,7 @@ use pathvector_session::{
 use pathvector_sys::{FibWrite, SnapshotHealth};
 use tokio::{
     net::TcpListener,
-    sync::{RwLock, mpsc, watch},
+    sync::{RwLock, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -29,7 +29,7 @@ use super::{
         warn_if_md5_best_effort,
     },
     deferral::SelectionDeferral,
-    event_loop::{forward_events, run_event_loop_with_heartbeat},
+    event_loop::{forward_events, run_event_loop_quiescable},
     gr_local::{LocalRestartBits, SessionHistory},
     peer::{bind_bgp_listener, run_command_processor, serve_bgp_listener},
     peering::{
@@ -37,23 +37,53 @@ use super::{
         policy_defaults,
     },
     rpki_feed::install_rpki,
+    shutdown::{DaemonSessions, KernelRoutes},
     startup_gate::StartupGate,
 };
+use crate::metrics_endpoint::MetricsEndpoint;
 use crate::persistence::{DynamicPeerStore, PeerPersistence};
 use crate::{
     config, fib as crate_fib, grpc,
     management::ManagementListener,
+    shutdown::{self, ShutdownDeadline, ShutdownMessage, ShutdownMode, Signal, StopRequests},
     supervision::{
         FatalFailure, Startup, Supervisor, Task,
-        fib::{FibFailures, ObservedFibWriter},
         health::{Condition, Health, ListenerFamily, Need, Requirements},
         http, startup_failed, task_failed,
     },
 };
 
-/// Runs the daemon. Returns only if startup fails or something it cannot run
-/// without is lost; the caller exits the process.
-pub(crate) async fn run(cfg: config::Config, management: ManagementListener) -> FatalFailure {
+/// Why the daemon returned.
+pub(crate) enum Exit {
+    /// Startup failed or something required was lost.
+    Failed(FatalFailure),
+    /// A signal asked it to stop, and it did.
+    Stopped(Stopped),
+}
+
+/// A requested stop, carried out.
+pub(crate) struct Stopped {
+    pub(crate) signal: Signal,
+    pub(crate) outcome: StopOutcome,
+}
+
+/// How far a requested stop got.
+pub(crate) enum StopOutcome {
+    /// Asked during startup, before any session started: nothing to undo.
+    BeforeStart,
+    /// The shutdown sequence ran.
+    Done(shutdown::coordinator::Report),
+    /// A second request cut it short.
+    Abandoned,
+}
+
+/// Runs the daemon until a failure or a SIGINT or SIGTERM, and returns why.
+/// The caller exits the process.
+pub(crate) async fn run(
+    cfg: config::Config,
+    management: ManagementListener,
+    stop: StopRequests,
+) -> Exit {
     let kernel = open_kernel_fib(
         cfg.daemon
             .fib_tables()
@@ -62,7 +92,53 @@ pub(crate) async fn run(cfg: config::Config, management: ManagementListener) -> 
         RouteInstall::configured(&cfg.daemon),
         requirements(&cfg).fib,
     );
-    run_with(cfg, management, transport::spawn, Health::new(), kernel).await
+    run_until(
+        cfg,
+        management,
+        transport::spawn,
+        Health::new(),
+        kernel,
+        stop,
+    )
+    .await
+}
+
+impl Stopped {
+    /// 0 if everything was done within the deadline, which a service manager
+    /// takes for a clean stop; 1 if not, so that an incomplete shutdown is
+    /// seen as one.
+    pub(crate) fn exit_code(&self) -> i32 {
+        match &self.outcome {
+            StopOutcome::BeforeStart => {
+                tracing::info!(signal = %self.signal, "stopped before starting any session");
+                0
+            }
+            StopOutcome::Abandoned => {
+                tracing::error!(signal = %self.signal, "shutdown abandoned by a second request");
+                1
+            }
+            StopOutcome::Done(report) if report.complete() => {
+                tracing::info!(
+                    signal = %self.signal,
+                    sessions = ?report.sessions,
+                    kernel = ?report.kernel,
+                    elapsed_ms = report.elapsed.as_millis(),
+                    "pathvectord stopped"
+                );
+                0
+            }
+            StopOutcome::Done(report) => {
+                tracing::error!(
+                    signal = %self.signal,
+                    sessions = ?report.sessions,
+                    kernel = ?report.kernel,
+                    elapsed_ms = report.elapsed.as_millis(),
+                    "pathvectord stopped without finishing within the deadline"
+                );
+                1
+            }
+        }
+    }
 }
 
 /// What the configuration makes necessary for readiness.
@@ -82,21 +158,105 @@ fn requirements(cfg: &config::Config) -> Requirements {
 
 /// [`run`] with the session factory, health record and kernel supplied by the
 /// caller. `kernel` is not polled before the health listener is up.
-pub(super) async fn run_with<H, F, W>(
+///
+/// Startup binds everything the daemon must listen on before it starts a
+/// session, so a failure at any of them leaves nobody dialled. A request to
+/// stop that arrives meanwhile is answered before any session starts.
+pub(super) async fn run_until<H, F, W>(
     cfg: config::Config,
     management: ManagementListener,
     spawn_fn: F,
     health: Health,
     kernel: impl Future<Output = KernelFibParts<W>>,
-) -> FatalFailure
+    mut stop: StopRequests,
+) -> Exit
 where
     H: SessionHandle + 'static,
     F: Fn(SessionConfig) -> H + Clone + Send + Sync + 'static,
     W: FibWrite + Send + Sync + 'static,
 {
+    let policy = ShutdownPolicy {
+        deadline: cfg.daemon.shutdown_deadline,
+        mode: cfg.daemon.shutdown_mode,
+        message: cfg.daemon.shutdown_message.clone(),
+    };
+    let booted = match boot(cfg, management, spawn_fn, &health, kernel, &mut stop).await {
+        Ok(booted) => booted,
+        Err(exit) => return exit,
+    };
+    let Booted {
+        supervisor,
+        lifecycle,
+        sessions,
+        kernel,
+    } = booted;
+
+    let signal = tokio::select! {
+        failure = supervisor.run() => return Exit::Failed(failure),
+        signal = stop.next() => signal,
+    };
+    // Supervision ends with the selection above: from here every task is
+    // stopped on purpose.
+    tracing::info!(
+        %signal,
+        mode = %policy.mode,
+        deadline_secs = policy.deadline.total().as_secs(),
+        "stop requested: shutting down"
+    );
+    health.stopping();
+
+    // A second request is an operator who will not wait.
+    let outcome = tokio::select! {
+        report = shutdown::coordinator::shut_down(
+            policy.deadline,
+            policy.mode,
+            policy.message.as_ref(),
+            &lifecycle,
+            &sessions,
+            &kernel,
+        ) => StopOutcome::Done(report),
+        again = stop.next() => {
+            tracing::error!(%again, "second request to stop: exiting now");
+            StopOutcome::Abandoned
+        }
+    };
+    Exit::Stopped(Stopped { signal, outcome })
+}
+
+/// What the daemon says about how it is to be stopped, kept from the config.
+struct ShutdownPolicy {
+    deadline: ShutdownDeadline,
+    mode: ShutdownMode,
+    message: Option<ShutdownMessage>,
+}
+
+/// A started daemon: what watches it, and what stops it.
+struct Booted {
+    supervisor: Supervisor,
+    lifecycle: crate::management::Lifecycle,
+    sessions: DaemonSessions,
+    kernel: KernelRoutes,
+}
+
+/// Starts everything, and the sessions last.
+async fn boot<H, F, W>(
+    cfg: config::Config,
+    management: ManagementListener,
+    spawn_fn: F,
+    health: &Health,
+    kernel: impl Future<Output = KernelFibParts<W>>,
+    stop: &mut StopRequests,
+) -> Result<Booted, Exit>
+where
+    H: SessionHandle + 'static,
+    F: Fn(SessionConfig) -> H + Clone + Send + Sync + 'static,
+    W: FibWrite + Send + Sync + 'static,
+{
+    let health = health.clone();
+    let lifecycle = management.lifecycle.clone();
     let daemon_start = std::time::Instant::now();
     let bgp_port = cfg.daemon.bgp_port;
-    let metrics_port = cfg.daemon.metrics_port;
+    let metrics = cfg.daemon.metrics_endpoint();
     let local_as = cfg.daemon.local_as;
     let local_bgp_id = cfg.daemon.bgp_id;
     let hold_time = cfg.daemon.hold_time;
@@ -108,11 +268,11 @@ where
     if let Some(port) = cfg.daemon.health_port {
         let addr = SocketAddr::new(cfg.daemon.health_address, port);
         if let Err(failure) = start_health_listener(addr, &health, &mut supervisor).await {
-            return failure;
+            return Err(Exit::Failed(failure));
         }
     }
     // Before any session exists, so none of its events go unrecorded.
-    start_metrics(metrics_port, &cfg.peers, &health, &mut supervisor);
+    start_metrics(metrics, &cfg.peers, &health, &mut supervisor);
 
     // Also before any session exists: a required FIB that cannot be had stops
     // startup with nothing dialled.
@@ -120,7 +280,11 @@ where
     // Routes that cannot be recorded are not installed, and a daemon asked to
     // install them does not run without.
     if let Some(why) = kernel.journal_unusable {
-        return startup_failed(&health, Startup::FibJournal, why);
+        return Err(Exit::Failed(startup_failed(
+            &health,
+            Startup::FibJournal,
+            why,
+        )));
     }
     if let Some(failure) = kernel.journal_failure {
         health.probe(
@@ -136,7 +300,11 @@ where
         }
         Ok(writer) => Some(writer),
         Err(e) if needs.fib == Need::Required => {
-            return startup_failed(&health, Startup::FibWriter, e.to_string());
+            return Err(Exit::Failed(startup_failed(
+                &health,
+                Startup::FibWriter,
+                e.to_string(),
+            )));
         }
         Err(e) => {
             tracing::warn!(
@@ -161,6 +329,8 @@ where
     // that actually failed.
     let _event_tx = event_tx.clone();
 
+    // What shutdown finishes: the kernel routes' only writer.
+    let mut fib_manager = None;
     // Wire the live oracle and FIB writer into the daemon state now that
     // KernelFib is initialised.  No session event has been handled yet, so no
     // best-path recomputes are in flight — the update is safe.
@@ -170,14 +340,14 @@ where
             guard.set_oracles(v4, v6);
         }
         if let Some(writer) = fib_writer {
-            install_fib_writer(
+            fib_manager = Some(install_fib_writer(
                 writer,
                 kernel.resolver,
                 needs.fib,
                 &mut guard,
                 &health,
                 &mut supervisor,
-            );
+            ));
         }
         // Read without the state lock when health is reported.
         let dead_sessions = guard.dead_sessions.subscribe();
@@ -203,6 +373,8 @@ where
     let grpc_state = Arc::clone(&state);
     let grpc_stop_senders = Arc::clone(&stop_senders);
     let _cmd_tx = cmd_tx.clone(); // See `_event_tx` above.
+    let cmd_tx_for_shutdown = cmd_tx.clone();
+    let (quiesce_loop, loop_quiesce) = oneshot::channel();
     let mut server = Box::pin(async move {
         grpc::serve(grpc_state, management, cmd_tx, grpc_stop_senders).await;
     });
@@ -210,7 +382,11 @@ where
     // one poll tells whether it could, before anything can call the daemon ready.
     if futures::poll!(server.as_mut()).is_ready() {
         let detail = format!("cannot serve on {management_address}; see the gRPC server's error");
-        return startup_failed(&health, Startup::ManagementServer, detail);
+        return Err(Exit::Failed(startup_failed(
+            &health,
+            Startup::ManagementServer,
+            detail,
+        )));
     }
     supervisor.watch(Task::ManagementApi, tokio::spawn(server));
 
@@ -229,7 +405,7 @@ where
         &health,
         &mut supervisor,
     ) {
-        return failure;
+        return Err(Exit::Failed(failure));
     }
 
     // Spawn the command processor that handles AddPeer / RemovePeer at runtime.
@@ -263,21 +439,50 @@ where
         supervisor.watch(Task::CommandProcessor, processor);
     }
 
+    let sessions = DaemonSessions {
+        state: Arc::clone(&state),
+        sessions: Arc::clone(&stop_senders),
+        incoming: Arc::clone(&incoming_senders),
+        commands: cmd_tx_for_shutdown,
+        event_loop: Mutex::new(Some(quiesce_loop)),
+        events: tokio::sync::Mutex::new(None),
+    };
+    let state_for_start = Arc::clone(&state);
+    let stop_for_start = Arc::clone(&stop_senders);
     supervisor.watch(
         Task::EventLoop,
-        tokio::spawn(run_event_loop_with_heartbeat(
+        tokio::spawn(run_event_loop_quiescable(
             event_rx,
             state,
             stop_senders,
             Some(fib_change_rx),
             health.heartbeat(),
+            Some(loop_quiesce),
         )),
     );
+    // Asked to stop while starting: nothing has been dialled, so nothing is
+    // owed to a peer and no route has been installed.
+    if let Some(signal) = stop.pending() {
+        tracing::info!(%signal, "stop requested during startup: exiting before any session starts");
+        return Err(Exit::Stopped(Stopped {
+            signal,
+            outcome: StopOutcome::BeforeStart,
+        }));
+    }
+    // Last: everything the daemon must listen on is bound, so a failure above
+    // never follows a first dial.
+    super::replay::start_initial(&state_for_start, &stop_for_start).await;
     health.startup_complete();
-    supervisor.run().await
+    Ok(Booted {
+        supervisor,
+        lifecycle,
+        sessions,
+        kernel: KernelRoutes(fib_manager),
+    })
 }
 
 /// Starts the FIB writer task under supervision and hands `state` its input.
+/// The manager is also returned, for shutdown to finish.
 pub(super) fn install_fib_writer<W>(
     writer: W,
     resolver: Option<crate_fib::KernelResolver>,
@@ -285,20 +490,19 @@ pub(super) fn install_fib_writer<W>(
     state: &mut DaemonState,
     health: &Health,
     supervisor: &mut Supervisor,
-) where
+) -> Arc<crate_fib::FibManager>
+where
     W: FibWrite + Send + Sync + 'static,
 {
-    let failures = FibFailures::default();
-    let observed = ObservedFibWriter {
-        writer,
-        failures: failures.clone(),
-    };
-    let (manager, task) = crate_fib::FibManager::spawn(observed, resolver);
+    let (manager, task) = crate_fib::FibManager::spawn(writer, resolver);
+    let failures = manager.failures();
     supervisor.watch(Task::FibWriter, task);
     health.probe(Condition::KernelFibRoutesNotApplied, need, move || {
         failures.describe()
     });
-    state.fib_manager = Some(Arc::new(manager));
+    let manager = Arc::new(manager);
+    state.fib_manager = Some(Arc::clone(&manager) as _);
+    manager
 }
 
 /// Binds and serves `/livez` and `/readyz`. Failing to is a startup failure:
@@ -518,7 +722,7 @@ async fn open_kernel_fib(
 /// Starts the Prometheus endpoint when a port is configured, and publishes
 /// the series that must exist before any event has happened.
 fn start_metrics(
-    metrics_port: Option<u16>,
+    metrics: Option<MetricsEndpoint>,
     peers: &[config::PeerConfig],
     health: &Health,
     supervisor: &mut Supervisor,
@@ -527,8 +731,8 @@ fn start_metrics(
     // (e.g. port already in use) degrades observability only — BGP session
     // management and route propagation do not depend on it — so the daemon
     // continues, degraded.
-    if let Some(port) = metrics_port {
-        match crate::metrics::install(port) {
+    if let Some(endpoint) = metrics {
+        match crate::metrics::install(endpoint) {
             Ok(exporter) => {
                 supervisor.watch(
                     Task::MetricsExporter,
@@ -562,7 +766,10 @@ fn start_metrics(
                 task_failed(
                     health,
                     Task::MetricsExporter,
-                    &format!("metrics endpoint on port {port} unavailable: {e}"),
+                    &format!(
+                        "metrics endpoint on port {} unavailable: {e}",
+                        endpoint.port()
+                    ),
                 );
             }
         }
@@ -711,9 +918,11 @@ fn start_bgp_listeners(
 /// Sets up BGP sessions for every configured peer and constructs the initial
 /// [`DaemonState`].
 ///
-/// `spawn_fn` is called once per peer to create a [`SessionHandle`]; `start()`
-/// is then called on each handle so the session task begins the TCP connect /
-/// BGP open exchange.  The returned tuple contains:
+/// `spawn_fn` is called once per peer to create a [`SessionHandle`]. No
+/// session is started: it neither dials nor accepts until
+/// [`start_sessions`](super::replay::start_initial) sends it `Start`, which
+/// `run_with` does once every required listener is bound. The returned tuple
+/// contains:
 ///
 /// - The shared daemon state (pre-populated with per-peer RIBs and policies).
 /// - The event receiver that drains `(peer_ip, SessionEvent)` messages from
@@ -814,13 +1023,12 @@ where
             set_listener_key(&md5_passwords, peer.address, auth);
         }
 
+        // Not started here: nothing dials out until everything the daemon
+        // must listen on is bound (see `start_sessions`).
         let handle = spawn_fn(session_cfg);
         handle
             .set_reconnect_capabilities(capabilities.reconnect)
             .await;
-        if !startup_gate.is_holding() {
-            handle.start().await;
-        }
 
         update_senders.insert(peer.address, handle.update_sender());
         stop_senders
@@ -858,6 +1066,7 @@ where
         config_capabilities,
     );
     state.startup_gate = startup_gate;
+    state.peer_context = crate::validation::PeerContext::of(&cfg.daemon);
     if let Some(path) = &cfg.sidecar_path {
         state.sidecar = Some(DynamicPeerStore::new(path.clone()));
         state.peer_persistence =
@@ -882,4 +1091,27 @@ where
         incoming_senders,
         md5_passwords,
     )
+}
+
+/// [`build_daemon`], then the start that `run_with` makes once it has bound
+/// what it listens on, for the suites that drive sessions without it.
+#[cfg(test)]
+pub(crate) async fn build_started_daemon<H, F>(
+    cfg: &config::Config,
+    spawn_fn: F,
+) -> (
+    Arc<RwLock<DaemonState>>,
+    mpsc::Receiver<(IpAddr, SessionEvent)>,
+    mpsc::Sender<(IpAddr, SessionEvent)>,
+    Arc<Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
+    Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
+    Md5Keys,
+)
+where
+    H: SessionHandle,
+    F: Fn(SessionConfig) -> H,
+{
+    let built = build_daemon(cfg, spawn_fn).await;
+    super::replay::start_initial(&built.0, &built.3).await;
+    built
 }

@@ -43,8 +43,10 @@ use pathvector_types::NextHop;
 pub trait NextHopOracle {
     /// Returns `true` if `next_hop` is reachable in the local FIB.
     ///
-    /// Routes for which this returns `false` are excluded from best-path
-    /// selection (RFC 4271 §9.1.2.1 step 1).
+    /// Selection calls [`is_resolvable_for`](Self::is_resolvable_for), whose
+    /// default delegates here: routes for which this returns `false` are
+    /// excluded from best-path selection (RFC 4271 §9.1.2, step 1). A route
+    /// without a `NEXT_HOP` is never passed to the oracle and is not excluded.
     fn is_reachable(&self, next_hop: &NextHop) -> bool;
 
     /// Returns `true` if `next_hop` is reachable and would stay so with a route

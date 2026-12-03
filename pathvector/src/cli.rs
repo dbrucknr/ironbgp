@@ -39,7 +39,8 @@ pub struct Cli {
         global = true,
         env = "PATHVECTOR_ADDRESS",
         default_value = "http://127.0.0.1:50051",
-        value_name = "URL"
+        value_name = "URL",
+        value_parser = parse_daemon_url
     )]
     pub address: String,
 
@@ -149,10 +150,13 @@ pub enum PeerCommands {
     ///
     /// Import and export policy default to RFC 8212 behaviour when omitted:
     /// reject-by-default for eBGP peers, accept-by-default for iBGP peers.
+    ///
+    /// The peer's address is positional because `--address` already names the
+    /// daemon's endpoint on every subcommand.
     Add {
         /// Peer IPv4 or IPv6 address.
-        #[arg(long, value_name = "ADDRESS")]
-        address: String,
+        #[arg(value_name = "ADDRESS")]
+        peer: String,
 
         /// Remote AS number. AS 0 and AS 23456 (`AS_TRANS`) are rejected.
         #[arg(long, value_name = "ASN")]
@@ -206,8 +210,31 @@ pub enum PeerCommands {
     Remove {
         /// Peer IPv4 or IPv6 address.
         #[arg(value_name = "ADDRESS")]
-        address: String,
+        peer: String,
     },
+}
+
+/// Parses the global `--address`: the daemon's endpoint, a URL with a scheme.
+///
+/// Without a scheme the endpoint can never be reached, and the failure
+/// surfaces as an opaque `transport error` on the first RPC. A bare IP address
+/// is the likely mistake: a peer's address given to `--address` (which every
+/// subcommand accepts, `peer add` included) instead of as the peer.
+fn parse_daemon_url(value: &str) -> Result<String, String> {
+    if value.contains("://") {
+        return Ok(value.to_owned());
+    }
+    let hint = if value.parse::<std::net::IpAddr>().is_ok() {
+        format!(
+            "; to name a peer, give its address as an argument, e.g. \
+             `pathvector peer add {value} --remote-as <ASN>`"
+        )
+    } else {
+        String::new()
+    };
+    Err(format!(
+        "--address is the daemon's endpoint URL, e.g. http://127.0.0.1:50051{hint}"
+    ))
 }
 
 /// Parses `--md5-password` without ever echoing it. clap's own error for a
@@ -445,7 +472,6 @@ mod tests {
             "pathvector",
             "peer",
             "add",
-            "--address",
             "10.0.0.3",
             "--remote-as",
             "65003",
@@ -453,7 +479,7 @@ mod tests {
         if let Commands::Peer {
             command:
                 PeerCommands::Add {
-                    address,
+                    peer,
                     remote_as,
                     port,
                     import_default,
@@ -464,7 +490,7 @@ mod tests {
                 },
         } = cli.command
         {
-            assert_eq!(address, "10.0.0.3");
+            assert_eq!(peer, "10.0.0.3");
             assert_eq!(remote_as, 65003);
             assert!(port.is_none());
             assert!(
@@ -491,7 +517,6 @@ mod tests {
             "pathvector",
             "peer",
             "add",
-            "--address",
             "10.0.0.3",
             "--remote-as",
             "65003",
@@ -511,7 +536,7 @@ mod tests {
         if let Commands::Peer {
             command:
                 PeerCommands::Add {
-                    address,
+                    peer,
                     remote_as,
                     port,
                     import_default,
@@ -524,7 +549,7 @@ mod tests {
         {
             assert_eq!(originated_next_hop_v4, Some(OriginatedNextHop::Preserve));
             assert_eq!(originated_next_hop_v6, Some(OriginatedNextHop::Rewrite));
-            assert_eq!(address, "10.0.0.3");
+            assert_eq!(peer, "10.0.0.3");
             assert_eq!(remote_as, 65003);
             assert_eq!(port, Some(1179));
             assert_eq!(import_default, Some(Decision::Accept));
@@ -546,7 +571,6 @@ mod tests {
             "pathvector",
             "peer",
             "add",
-            "--address",
             "10.0.0.3",
             "--remote-as",
             "65003",
@@ -562,7 +586,6 @@ mod tests {
             "pathvector",
             "peer",
             "add",
-            "--address",
             "10.0.0.3",
             "--remote-as",
             "65003",
@@ -597,7 +620,6 @@ mod tests {
             "pathvector",
             "peer",
             "add",
-            "--address",
             "10.0.0.3",
             "--remote-as",
             "65003",
@@ -624,13 +646,214 @@ mod tests {
     fn peer_remove_parses() {
         let cli = Cli::parse_from(["pathvector", "peer", "remove", "10.0.0.3"]);
         if let Commands::Peer {
-            command: PeerCommands::Remove { address },
+            command: PeerCommands::Remove { peer },
         } = cli.command
         {
-            assert_eq!(address, "10.0.0.3");
+            assert_eq!(peer, "10.0.0.3");
         } else {
             panic!("expected peer remove");
         }
+    }
+
+    // ── the peer's address is not the daemon's (issue #316) ──────────────────
+    //
+    // `--address` is global: every subcommand accepts it, and it names the
+    // daemon's endpoint. A subcommand argument with the same id used to
+    // replace it, so `peer add --address <PEER>` dialled the peer's IP as the
+    // daemon and failed with `transport error`.
+
+    const DAEMON: &str = "http://192.0.2.200:50051";
+
+    /// The daemon endpoint and the peer address a command line parsed to.
+    fn endpoint_and_peer(args: &[&str]) -> (String, String) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let peer = match cli.command {
+            Commands::Peer {
+                command: PeerCommands::Add { peer, .. } | PeerCommands::Remove { peer },
+            } => peer,
+            other => panic!("expected peer add or remove, got {other:?}"),
+        };
+        (cli.address, peer)
+    }
+
+    #[test]
+    fn peer_add_keeps_the_daemon_endpoint_separate_from_the_peer() {
+        for (args, daemon) in [
+            // Without a global --address: the default endpoint.
+            (
+                vec![
+                    "pathvector",
+                    "peer",
+                    "add",
+                    "10.0.0.3",
+                    "--remote-as",
+                    "65003",
+                ],
+                "http://127.0.0.1:50051",
+            ),
+            // Before the subcommand, where the README puts it.
+            (
+                vec![
+                    "pathvector",
+                    "--address",
+                    DAEMON,
+                    "peer",
+                    "add",
+                    "10.0.0.3",
+                    "--remote-as",
+                    "65003",
+                ],
+                DAEMON,
+            ),
+            // After it: a global argument is accepted anywhere.
+            (
+                vec![
+                    "pathvector",
+                    "peer",
+                    "add",
+                    "10.0.0.3",
+                    "--remote-as",
+                    "65003",
+                    "--address",
+                    DAEMON,
+                ],
+                DAEMON,
+            ),
+        ] {
+            assert_eq!(
+                endpoint_and_peer(&args),
+                (daemon.to_owned(), "10.0.0.3".to_owned()),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_remove_keeps_the_daemon_endpoint_separate_from_the_peer() {
+        for (args, daemon) in [
+            (
+                vec!["pathvector", "peer", "remove", "10.0.0.9"],
+                "http://127.0.0.1:50051",
+            ),
+            (
+                vec![
+                    "pathvector",
+                    "--address",
+                    DAEMON,
+                    "peer",
+                    "remove",
+                    "10.0.0.9",
+                ],
+                DAEMON,
+            ),
+            (
+                vec![
+                    "pathvector",
+                    "peer",
+                    "remove",
+                    "10.0.0.9",
+                    "--address",
+                    DAEMON,
+                ],
+                DAEMON,
+            ),
+        ] {
+            assert_eq!(
+                endpoint_and_peer(&args),
+                (daemon.to_owned(), "10.0.0.9".to_owned()),
+                "{args:?}"
+            );
+        }
+    }
+
+    /// The spelling the README used to document. `--address` is the daemon's
+    /// endpoint, so a bare IP address there is refused, with what to write.
+    #[test]
+    fn the_old_peer_add_spelling_is_refused_with_what_to_use() {
+        let err = Cli::try_parse_from([
+            "pathvector",
+            "peer",
+            "add",
+            "--address",
+            "10.0.0.3",
+            "--remote-as",
+            "65003",
+        ])
+        .expect_err("a bare IP is not an endpoint");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        let shown = err.to_string();
+        assert!(shown.contains("daemon's endpoint URL"), "{shown}");
+        assert!(shown.contains("peer add 10.0.0.3 --remote-as"), "{shown}");
+
+        // Before the subcommand it is the same value for the same option; the
+        // peer is still missing, which clap reports first.
+        let err = Cli::try_parse_from([
+            "pathvector",
+            "--address",
+            "10.0.0.3",
+            "peer",
+            "add",
+            "--remote-as",
+            "65003",
+        ])
+        .expect_err("no peer was named");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    /// Any endpoint without a scheme fails at the first RPC with an opaque
+    /// `transport error`: it is refused at parse time instead.
+    #[test]
+    fn a_daemon_endpoint_needs_a_scheme() {
+        for bad in [
+            "127.0.0.1:50051",
+            "localhost:50051",
+            "[::1]:50051",
+            "daemon",
+        ] {
+            let err = Cli::try_parse_from(["pathvector", "--address", bad, "peer", "list"])
+                .expect_err(bad);
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
+        }
+        for good in [
+            "http://127.0.0.1:50051",
+            "https://[::1]:50051",
+            "http://daemon:1",
+        ] {
+            let cli =
+                Cli::try_parse_from(["pathvector", "--address", good, "peer", "list"]).expect(good);
+            assert_eq!(cli.address, good);
+        }
+    }
+
+    /// No subcommand may declare an argument with the id of a global one: clap
+    /// would let it replace the global value (here, the daemon's endpoint) for
+    /// that subcommand. `Command::debug_assert` does not catch it.
+    #[test]
+    fn no_subcommand_argument_shadows_a_global_argument() {
+        fn walk(cmd: &clap::Command, globals: &[String], path: &str, clashes: &mut Vec<String>) {
+            for arg in cmd.get_arguments() {
+                let id = arg.get_id().as_str();
+                if !arg.is_global_set() && globals.iter().any(|g| g == id) {
+                    clashes.push(format!("{path} `{id}`"));
+                }
+            }
+            for sub in cmd.get_subcommands() {
+                walk(sub, globals, &format!("{path} {}", sub.get_name()), clashes);
+            }
+        }
+
+        let root = Cli::command();
+        let globals: Vec<String> = root
+            .get_arguments()
+            .filter(|a| a.is_global_set())
+            .map(|a| a.get_id().to_string())
+            .collect();
+        assert!(globals.contains(&"address".to_owned()), "{globals:?}");
+        let mut clashes = Vec::new();
+        for sub in root.get_subcommands() {
+            walk(sub, &globals, sub.get_name(), &mut clashes);
+        }
+        assert!(clashes.is_empty(), "shadow a global argument: {clashes:?}");
     }
 
     #[test]

@@ -1353,7 +1353,10 @@ async fn retired_removes_a_peer_pending_removal() {
         .await
         .unwrap();
     event_tx
-        .send((peer_ip, SessionEvent::Retired))
+        .send((
+            peer_ip,
+            SessionEvent::Retired(pathvector_session::transport::NotificationDelivery::NotOwed),
+        ))
         .await
         .unwrap();
     drop(event_tx);
@@ -1509,7 +1512,10 @@ async fn retired_without_pending_removal_keeps_peer_state() {
 
     let (event_tx, event_rx) = mpsc::channel(4);
     event_tx
-        .send((peer_ip, SessionEvent::Retired))
+        .send((
+            peer_ip,
+            SessionEvent::Retired(pathvector_session::transport::NotificationDelivery::NotOwed),
+        ))
         .await
         .unwrap();
     drop(event_tx);
@@ -2135,7 +2141,10 @@ async fn removal_broadcasts_one_removed_event_with_correct_fields() {
         .await
         .unwrap();
     event_tx
-        .send((peer_ip, SessionEvent::Retired))
+        .send((
+            peer_ip,
+            SessionEvent::Retired(pathvector_session::transport::NotificationDelivery::NotOwed),
+        ))
         .await
         .unwrap();
     drop(event_tx);
@@ -2251,7 +2260,7 @@ async fn removing_an_established_peer_tears_it_down_once() {
         REMOVED,
         vec![
             SessionEvent::Terminated(TerminationReason::OperatorStop),
-            SessionEvent::Retired,
+            SessionEvent::Retired(pathvector_session::transport::NotificationDelivery::NotOwed),
         ],
     )
     .await;
@@ -2284,7 +2293,7 @@ async fn retired_withdraws_routes_learned_after_the_removed_peers_terminated() {
             SessionEvent::Terminated(TerminationReason::Unclean),
             SessionEvent::Established(established_info(65099)),
             SessionEvent::RouteUpdate(announcement("192.0.2.0/24")),
-            SessionEvent::Retired,
+            SessionEvent::Retired(pathvector_session::transport::NotificationDelivery::NotOwed),
         ],
     )
     .await;
@@ -2303,7 +2312,15 @@ async fn retired_alone_withdraws_an_established_peers_routes() {
         s.pending_removal.insert(REMOVED);
     }
 
-    run_events(&state, &stop_senders, REMOVED, vec![SessionEvent::Retired]).await;
+    run_events(
+        &state,
+        &stop_senders,
+        REMOVED,
+        vec![SessionEvent::Retired(
+            pathvector_session::transport::NotificationDelivery::NotOwed,
+        )],
+    )
+    .await;
 
     assert_eq!(state.read().await.rib.loc_rib.len(), 0);
 }
@@ -2346,7 +2363,7 @@ async fn retired_withdraws_routes_retained_for_graceful_restart() {
         REMOVED,
         vec![
             SessionEvent::Terminated(TerminationReason::OperatorStop),
-            SessionEvent::Retired,
+            SessionEvent::Retired(pathvector_session::transport::NotificationDelivery::NotOwed),
         ],
     )
     .await;
@@ -2368,7 +2385,15 @@ async fn retired_withdraws_routes_retained_for_graceful_restart() {
         s.pending_removal.insert(REMOVED);
     }
 
-    run_events(&state, &stop_senders, REMOVED, vec![SessionEvent::Retired]).await;
+    run_events(
+        &state,
+        &stop_senders,
+        REMOVED,
+        vec![SessionEvent::Retired(
+            pathvector_session::transport::NotificationDelivery::NotOwed,
+        )],
+    )
+    .await;
 
     assert_eq!(state.read().await.rib.loc_rib.len(), 0);
 }

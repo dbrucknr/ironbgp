@@ -24,7 +24,8 @@ pathvector-credentials    (secret newtypes, no required deps — leaf)
 pathvector-client  pathvector-sys  pathvectord
 
 pathvector-client         (gRPC client library — only the leaf above)
-pathvector-bmp            (future BMP receiver — not yet started)
+pathvector-bmp            (BMP monitoring station — uses pathvector-session's codec
+                           and pathvector-rib's AdjRibIn; nothing depends on it)
 ```
 
 **`pathvector-client` depends on no BGP implementation crate.** Its one internal
@@ -207,6 +208,19 @@ blocks waiting on slow gRPC clients.
 
 ---
 
+## Configuration validation
+
+`pathvectord/src/validation/` holds every rule about what an operator may configure:
+`Config::validate()` and `validate_peer()` are pure functions of the configuration, and
+the filesystem checks run against a `Host` port (`OsHost` only inspects metadata).
+`pathvectord/src/preflight.rs` is the one place that reads the config file and the
+sidecar, merges them, runs the rules and decides. `pathvectord <config>` calls it before
+binding, spawning or writing anything, `pathvectord check <config>` calls it and stops,
+and `AddPeer` calls `validate_peer` with the daemon's context, so the three cannot drift.
+See `pathvectord/README.md`, "Checking a configuration", and ADR-015.
+
+---
+
 ## Supervision and health
 
 `pathvectord/src/supervision/` classifies failures and watches every long-lived task.
@@ -304,6 +318,31 @@ close, and apply Graceful Restart if negotiated), and installed kernel routes st
 the next start removes them. A startup failure found after the peers have been
 configured can likewise follow the first dials. Run the daemon under something that
 restarts it on failure.
+
+---
+
+## Shutdown
+
+`pathvectord/src/shutdown/` is the coordinator and `daemon/shutdown.rs` its adapters.
+SIGINT and SIGTERM (`signals`) reach `daemon::bootstrap::run_until`, which stops
+supervising (every task from here ends on purpose) and runs `coordinator::shut_down`
+over three ports, each with its own part of the deadline (`policy::ShutdownDeadline`):
+
+| Step | Port | What the daemon does |
+|---|---|---|
+| refuse changes | `Management` | the `Lifecycle` flag, read by the management `AccessGate`, turns every write RPC into `UNAVAILABLE`; health reports `shutting_down` |
+| close sessions | `Sessions` | the command processor and the event loop hand over their channels (`Quiesce`), then each session is sent `[HardStop or Notification, Retire]` (`policy::closing_commands`) and the daemon waits for each `SessionEvent::Retired`, which a session sends once the closing connection has written the NOTIFICATION or given up, and which says which (`NotificationDelivery`); one not written counts against a clean exit. Everything else the sessions say is discarded |
+| kernel | `Kernel` | `FibManager::finish` has the writer task, which owns all kernel writes, withdraw everything it holds (`withdraw` mode: pending changes dropped, journal emptied) or apply what is pending and leave it (`retain`) |
+
+The order matters: sessions first, so a peer is told before it stops receiving; the kernel
+last, so routes forward until the peers know. The sequence is plain data and ports, so it
+is tested with paused time (`coordinator.rs`) and, with the real daemon over mock sessions
+and a recording kernel, in `daemon/supervision_tests.rs`. A second request while it runs
+abandons it (exit 1). Startup uses the same signals: `boot` checks for a pending request
+after the listeners are bound and before `replay::start_initial` starts the first session.
+
+The policy, exit codes and what is not covered are in `pathvectord/README.md`,
+"Stopping pathvectord".
 
 ---
 

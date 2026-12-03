@@ -3,7 +3,7 @@
 //!
 //! Each step does what the README says: change files, restart where it says
 //! to, then check which credentials work and which are refused. The process is
-//! killed to restart it; the daemon has no coordinated shutdown.
+//! killed to restart it, which is the abrupt stop; a stop on SIGTERM is tested in `shutdown.rs`.
 
 use std::{
     net::{TcpListener, TcpStream},

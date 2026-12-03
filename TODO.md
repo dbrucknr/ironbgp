@@ -102,8 +102,8 @@ follow-ups from that work:
   BMP streams every raw UPDATE/RIB-in/RIB-out event to a monitoring station for
   route-level introspection and incident forensics, while Prometheus exposes
   aggregate health signals (session up/down, counts, rates) for dashboards and
-  alerting. Both are useful; BMP is still not started (`pathvector-bmp` crate is a
-  stub).
+  alerting. Both are useful. `pathvector-bmp` now receives BMP (issue #251);
+  `pathvectord` does not yet send it.
 
 **Capability negotiation retry (RFC 5492)**
 If a peer sends `Unsupported Capability` NOTIFICATION, pathvectord does not
@@ -2435,6 +2435,7 @@ What remains as optional future work:
 
 - Timer jitter (RFC 4271 §10 SHOULD): multiply the KeepaliveTimer and ConnectRetryTimer by a fresh random factor in 0.75–1.0 each time they are set (issue #102 audit)
 - A staged collision candidate that is waiting when the primary connection ends in Idle is installed as the session's connection although the FSM ignores `TcpConnected` there. It gets nothing and stays open until the next redial replaces it (up to `connect_retry_time`). RFC 4271 §8.2.2 Idle refuses connections, so it should be dropped (`try_resolve_pending_candidate`; related to #108; found with #164)
+- Untested: `close_candidate` keeps the closing slot for a connection still flushing the caller's NOTIFICATION (`farewell == Pending`) and resets the candidate instead, so `Retired` cannot report a candidate's flush as that NOTIFICATION's delivery. Reaching it needs a restart and a §6.8 collision inside the 5 s close-flush window (`CLOSE_FLUSH_TIMEOUT`); a test would have to hold both connections' send buffers full (added in the #349 sync with #365)
 - An OPEN whose version is not 4 is dropped without the NOTIFICATION RFC 4271 §6.2 requires (Unsupported Version Number): the decoder rejects it before the FSM's version check, and `header_error_notification` has no mapping for it (found with #164)
 - `pathvectord` has no `send_hold_time` setting; sessions use the RFC 9687 default. RFC 9687 §6 allows a per-peer value, and `SendHoldTime::from_secs` already validates one
 - RFC 9687 has not been exercised against GoBGP, FRR or BIRD
@@ -2457,11 +2458,10 @@ RFC 8538 (2026-06-24), RFC 4724 Phase 1+2 (2026-06-22), RFC 7313 (2026-06-18), R
 
 ## pathvector-bmp
 
-Not yet started. Key work items:
-
-- BMP receiver (RFC 7854): Route Monitoring, Stats Reports, Peer Up/Down messages
-- Route Monitoring NLRI → `Route<A>` → `AdjRibIn` pipeline
-- Per-peer RIB view reconstruction from BMP stream
+The monitoring station (receiver) is implemented (#251). Follow-ups are tracked
+as GitHub issues: #330 (ADD-PATH in `pathvector-session`), #331 (ADD-PATH
+Route Monitoring), #332 (station as the active party), #333 (RFC 8671 §5.2),
+#334 (FRR interop), #335 (sending BMP from `pathvectord`).
 
 ---
 
@@ -2516,10 +2516,6 @@ If we do coerce: the fix is a small fallback in `parse_nlri` / `parse_nlri_v6` i
   ([#104](https://github.com/dbrucknr/pathvector/issues/104)).
 - *The stale timer cannot be set over gRPC.* `AddPeer` does not carry `stale_route_time`, so a
   dynamic peer has the 180 s default. The setting is not shown by `ListPeers` either.
-- *A handshake that fails during the restart window flushes the retained routes.* The FSM emits
-  `SessionTerminated` from `OpenConfirm` too, with the previous session's reason, and
-  `on_terminated` then finds no GR capability and flushes. The daemon half is reproduced with a
-  temporary test; the session half is read from `fsm/mod.rs`.
 - *A received NOTIFICATION can be missed.* If a write fails before the NOTIFICATION is read, the
   reason is `Unclean` (read from the `select!` order in `transport/mod.rs`, not reproduced).
   Likewise a NOTIFICATION too short to decode.
@@ -2587,6 +2583,12 @@ CHANGELOG.md. Added a v6 re-propagation loop mirroring
 export-policy-aware, gated on `ipv6_capable_peers`.
 
 ### Remaining
+
+- **LOCAL_PREF is not always sent to internal peers** (RFC 4271 §5.1.5: it "SHALL be included
+  in all UPDATE messages that a given BGP speaker sends to other internal peers"). A route with
+  no `local_pref` (from an external peer with no import policy setting one, or originated
+  without one) goes out without it ([#369](https://github.com/dbrucknr/pathvector/issues/369)). Found resolving issue #231; see the §9.1.1 row in
+  `RFC_AUDIT.md`.
 
 **RFC 7999 BLACKHOLE follow-ups (from issues #81/#82, 2026-11-24)**
 
@@ -2665,8 +2667,6 @@ resolved 2026-06-19 — see CHANGELOG.md.
 
 ### Remaining
 
-- `serde` feature: `Serialize`/`Deserialize` derives are gated but not yet
-  implemented on the domain types (blocked on deciding JSON schema conventions)
 - Policy introspection RPC (`ListTerms`, `EvalRoute`) — `reapply_import_policy` is now wired to export propagation (done 2026-06-09); the RPC itself is not yet implemented
 
 ---

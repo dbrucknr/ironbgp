@@ -1,0 +1,466 @@
+//! Each test states the clause that makes its input right or wrong. The
+//! expectations come from the RFC text, not from what the rules return.
+
+use super::*;
+use crate::config::Config;
+
+const BASE: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n";
+
+/// A configuration from `[daemon]` extras and `[[peers]]` bodies. Each peer
+/// gets `address` and `remote_as` unless it sets them.
+fn config(daemon: &str, peers: &[&str]) -> Config {
+    let mut text = format!("{BASE}{daemon}\n");
+    for body in peers {
+        text.push_str("[[peers]]\n");
+        if !body.contains("address") {
+            text.push_str("address = \"192.0.2.1\"\n");
+        }
+        if !body.contains("remote_as") {
+            text.push_str("remote_as = 65002\n");
+        }
+        text.push_str(body);
+        text.push('\n');
+    }
+    toml::from_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+}
+
+fn errors(daemon: &str, peers: &[&str]) -> Vec<String> {
+    config(daemon, peers).validate().error_lines()
+}
+
+fn warnings(daemon: &str, peers: &[&str]) -> Vec<String> {
+    config(daemon, peers).validate().warning_lines()
+}
+
+fn mentions(lines: &[String], needle: &str) -> bool {
+    lines.iter().any(|l| l.contains(needle))
+}
+
+#[track_caller]
+fn assert_one_error(daemon: &str, peers: &[&str], needle: &str) {
+    let found = errors(daemon, peers);
+    assert!(
+        found.len() == 1 && found[0].contains(needle),
+        "expected exactly one error containing {needle:?}, got {found:?}"
+    );
+}
+
+#[test]
+fn a_plain_configuration_has_nothing_to_report() {
+    let report = config("", &["", "address = \"2001:db8::1\"\nremote_as = 65001"]).validate();
+    assert_eq!(report.issues().count(), 0, "{report}");
+}
+
+/// The point of the module: one run names every problem.
+#[test]
+fn every_problem_is_reported_together() {
+    let mut cfg = config(
+        "hold_time = 2\nconfederation_id = 23456",
+        &[
+            "role = \"customer\"\nremote_as = 65001",
+            "address = \"192.0.2.2\"\nremote_as = 23456\nport = 0",
+            "address = \"192.0.2.2\"",
+        ],
+    );
+    cfg.daemon.bgp_id = std::net::Ipv4Addr::UNSPECIFIED;
+    let report = cfg.validate();
+    let found = report.error_lines();
+    for needle in [
+        "[daemon] hold_time",
+        "[daemon] confederation_id",
+        "[daemon] bgp_id",
+        "192.0.2.1 role",
+        "192.0.2.2 remote_as",
+        "192.0.2.2 port",
+        "192.0.2.2 address: defined more than once",
+    ] {
+        assert!(
+            mentions(&found, needle),
+            "{needle:?} missing from {found:?}"
+        );
+    }
+    assert!(!report.is_valid());
+}
+
+// ── AS numbers ──────────────────────────────────────────────────────────────
+
+/// RFC 7607 §2 (AS 0) and RFC 6793 §3 (AS_TRANS) are refused for the local
+/// AS and for a peer's, by the same rule.
+#[test]
+fn as_zero_and_as_trans_identify_no_speaker() {
+    let mut cfg = config("", &[""]);
+    cfg.daemon.local_as = 0;
+    cfg.peers[0].remote_as = 0;
+    let found = cfg.validate().error_lines();
+    assert!(
+        mentions(&found, "[daemon] local_as: AS 0 is reserved"),
+        "{found:?}"
+    );
+    assert!(mentions(&found, "remote_as: AS 0 is reserved"), "{found:?}");
+
+    assert_one_error(
+        "",
+        &["remote_as = 23456"],
+        "remote_as: AS 23456 is AS_TRANS",
+    );
+    let mut cfg = config("", &[]);
+    cfg.daemon.local_as = 23456;
+    assert!(mentions(
+        &cfg.validate().error_lines(),
+        "[daemon] local_as: AS 23456"
+    ));
+}
+
+/// RFC 7300 §5: Last ASNs "SHOULD NOT" be treated "as any type of protocol
+/// error", but a warning is allowed when one is the local AS.
+#[test]
+fn a_last_asn_is_a_warning_for_the_local_as_and_nothing_for_a_peer() {
+    for last in [65535_u32, 4_294_967_295] {
+        let mut cfg = config("", &[&format!("remote_as = {last}")]);
+        assert!(cfg.validate().is_valid(), "peer AS {last}");
+        assert_eq!(cfg.validate().warning_count(), 0, "peer AS {last}");
+        cfg.daemon.local_as = last;
+        let report = cfg.validate();
+        assert!(report.is_valid(), "local AS {last}");
+        assert!(
+            mentions(&report.warning_lines(), "Last ASN"),
+            "local AS {last}"
+        );
+    }
+}
+
+/// RFC 6996 private-use and RFC 5398 documentation numbers are ordinary.
+#[test]
+fn private_and_documentation_as_numbers_are_accepted() {
+    for asn in [64496_u32, 64512, 65534, 65536, 4_200_000_000] {
+        let report = config("", &[&format!("remote_as = {asn}")]).validate();
+        assert_eq!(report.issues().count(), 0, "AS {asn}: {report}");
+    }
+}
+
+// ── BGP Identifier ───────────────────────────────────────────────────────────
+
+/// RFC 6286 §2.1: "The BGP Identifier is a 4-octet, unsigned, non-zero
+/// integer", relaxing RFC 4271 §4.2's "set ... to an IP address that is
+/// assigned to that BGP speaker". Non-zero is the only requirement, so a
+/// loopback or other non-host value is acceptable.
+#[test]
+fn only_a_zero_bgp_identifier_is_invalid() {
+    let toml = |id: &str| format!("[daemon]\nlocal_as = 65001\nbgp_id = \"{id}\"\n");
+    // Zero is a well-formed identifier that breaks a rule: it parses, and the
+    // rule refuses it, so that it is reported with every other problem.
+    let zero: Config = toml::from_str(&toml("0.0.0.0")).unwrap();
+    let errors = zero.validate().error_lines();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(mentions(&errors, "[daemon] bgp_id"), "{errors:?}");
+    for id in ["127.0.0.2", "0.0.0.1", "239.1.1.1", "255.255.255.255"] {
+        let cfg: Config = toml::from_str(&toml(id)).unwrap();
+        assert!(cfg.validate().is_valid(), "{id}");
+    }
+    // Only a value that is not an IPv4 address at all stops the parse.
+    for not_an_id in ["0", "10.0.0", "::1"] {
+        assert!(
+            toml::from_str::<Config>(&toml(not_an_id)).is_err(),
+            "{not_an_id}"
+        );
+    }
+}
+
+// ── timers ───────────────────────────────────────────────────────────────────
+
+/// RFC 4271 §4.2: "The Hold Time MUST be either zero or at least three
+/// seconds." Same rule for the daemon default and a peer's own.
+#[test]
+fn hold_time_is_zero_or_at_least_three_everywhere() {
+    for ok in [0, 3, 90] {
+        assert!(
+            errors(
+                &format!("hold_time = {ok}"),
+                &[&format!("hold_time = {ok}")]
+            )
+            .is_empty()
+        );
+    }
+    for bad in [1, 2] {
+        assert_one_error(&format!("hold_time = {bad}"), &[], "[daemon] hold_time");
+        assert_one_error("", &[&format!("hold_time = {bad}")], "192.0.2.1 hold_time");
+    }
+}
+
+/// RFC 4271 §8.2.2: the ConnectRetryTimer value "SHOULD be sufficiently
+/// large to allow TCP initialization". The session raises 0 to one second, so
+/// the configured value would not be the one in force.
+#[test]
+fn connect_retry_time_of_zero_is_refused() {
+    assert_one_error("", &["connect_retry_time = 0"], "connect_retry_time");
+    assert!(errors("", &["connect_retry_time = 1"]).is_empty());
+}
+
+/// RFC 4724 §3: Restart Time is 12 bits. The value is clamped, as it always
+/// has been, so this is a warning.
+#[test]
+fn a_restart_time_that_does_not_fit_twelve_bits_is_a_warning() {
+    assert!(warnings("graceful_restart_time = 4095", &[]).is_empty());
+    let found = warnings("graceful_restart_time = 4096", &[]);
+    assert!(mentions(&found, "12-bit"), "{found:?}");
+}
+
+#[test]
+fn timers_that_defeat_each_other_are_warnings() {
+    // `restarting` is documented as ignored without a Restart Time.
+    assert!(mentions(&warnings("restarting = true", &[]), "restarting"));
+    assert!(warnings("restarting = true\ngraceful_restart_time = 120", &[]).is_empty());
+    // PERSISTENCE.md: the hold must be well under the Restart Time (RFC 4724
+    // §4.2 is how long peers keep the routes).
+    let found = warnings("graceful_restart_time = 60\nreplay_timeout = 60", &[]);
+    assert!(mentions(&found, "replay_timeout"), "{found:?}");
+    assert!(warnings("graceful_restart_time = 300\nreplay_timeout = 60", &[]).is_empty());
+    assert!(warnings("replay_timeout = 60", &[]).is_empty());
+}
+
+/// RFC 4724 §3: the Restart Time field is 12 bits, so a configured 5000 is
+/// advertised as 4095, and 4095 seconds is all peers wait. A replay_timeout of
+/// 4500 outlasts that, though it is below the configured value.
+#[test]
+fn the_replay_hold_is_compared_with_the_advertised_restart_time() {
+    let found = warnings("graceful_restart_time = 5000\nreplay_timeout = 4500", &[]);
+    assert!(mentions(&found, "replay_timeout"), "{found:?}");
+    assert!(mentions(&found, "(4095)"), "{found:?}");
+    let found = warnings("graceful_restart_time = 5000\nreplay_timeout = 4000", &[]);
+    assert!(!mentions(&found, "replay_timeout"), "{found:?}");
+}
+
+// ── TCP MD5 ──────────────────────────────────────────────────────────────────
+
+/// RFC 5925 §8: an endpoint configured to require TCP MD5 must sign and
+/// validate every segment. The host cannot toward an IPv6 peer, so under
+/// `required` the session can never connect.
+#[test]
+fn md5_toward_an_ipv6_peer_cannot_be_enforced() {
+    let v6 = "address = \"2001:db8::1\"\nmd5_password = \"s3cret\"";
+    assert_one_error("", &[v6], "tcp_md5_enforcement is \"required\"");
+    let found = warnings("tcp_md5_enforcement = \"best-effort\"", &[v6]);
+    assert!(mentions(&found, "WITHOUT authentication"), "{found:?}");
+    assert!(errors("tcp_md5_enforcement = \"best-effort\"", &[v6]).is_empty());
+    // An IPv4 peer, and an IPv6 peer without a key, are untouched.
+    assert!(config("", &["md5_password = \"k\""]).validate().is_valid());
+    assert!(
+        config("", &["address = \"2001:db8::1\""])
+            .validate()
+            .is_valid()
+    );
+}
+
+// ── role and peer type ──────────────────────────────────────────────────────
+
+/// RFC 9234 §4: Roles are for eBGP sessions.
+#[test]
+fn a_role_on_an_ibgp_peer_conflicts() {
+    assert_one_error("", &["role = \"peer\"\nremote_as = 65001"], "role");
+    assert!(errors("", &["role = \"peer\"\nremote_as = 65002"]).is_empty());
+}
+
+/// RFC 4456 §4: reflection is among IBGP peers.
+#[test]
+fn a_route_reflector_client_must_be_internal() {
+    assert_one_error(
+        "",
+        &["is_rr_client = true\nremote_as = 65002"],
+        "is_rr_client",
+    );
+    assert!(errors("", &["is_rr_client = true\nremote_as = 65001"]).is_empty());
+}
+
+/// RFC 5065 §4: the Member-AS Number is used toward members, the
+/// Confederation Identifier toward everyone else.
+#[test]
+fn confederation_settings_must_agree_with_each_other() {
+    let member = "confederation_member = true";
+    // No confederation to be a member of.
+    assert_one_error("", &[member], "no [daemon] confederation_id");
+    // Same Member-AS: not another member.
+    assert_one_error(
+        "confederation_id = 64500",
+        &["confederation_member = true\nremote_as = 65001"],
+        "same Member-AS",
+    );
+    // A peer that is not a member cannot carry the identifier we present.
+    assert_one_error(
+        "confederation_id = 64500",
+        &["remote_as = 64500"],
+        "equals this speaker's confederation_id",
+    );
+    // The valid shapes.
+    assert!(errors("confederation_id = 64500", &[member]).is_empty());
+    assert!(errors("confederation_id = 64500", &["remote_as = 65010"]).is_empty());
+    assert!(
+        errors(
+            "confederation_id = 64500",
+            &["remote_as = 64500\nconfederation_member = true"]
+        )
+        .is_empty()
+    );
+}
+
+// ── addresses, ports, tables ────────────────────────────────────────────────
+
+#[test]
+fn a_peer_address_must_be_a_host_that_could_answer() {
+    for address in ["0.0.0.0", "::", "224.0.0.5", "ff02::1", "255.255.255.255"] {
+        assert_one_error("", &[&format!("address = \"{address}\"")], "address");
+    }
+    for address in ["127.0.0.1", "192.0.2.9", "fe80::1", "2001:db8::1"] {
+        assert!(
+            errors("", &[&format!("address = \"{address}\"")]).is_empty(),
+            "{address}"
+        );
+    }
+}
+
+#[test]
+fn a_peer_address_may_appear_only_once() {
+    let found = errors("", &["", "remote_as = 65003", "address = \"192.0.2.9\""]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("entries 1 and 2"), "{found:?}");
+    // The same host written two ways is the same peer.
+    let twice = [
+        "address = \"2001:db8::1\"",
+        "address = \"2001:0db8:0:0:0:0:0:1\"",
+    ];
+    assert_eq!(errors("", &twice).len(), 1);
+}
+
+#[test]
+fn a_peer_port_is_dialled_so_it_cannot_be_zero() {
+    assert_one_error("", &["port = 0"], "port");
+    assert!(errors("", &["port = 1"]).is_empty());
+    assert!(errors("", &["port = 65535"]).is_empty());
+}
+
+#[test]
+fn two_listeners_cannot_share_a_port_where_their_addresses_overlap() {
+    // The BGP listener takes every address.
+    assert_one_error("bgp_port = 50051", &[], "also bgp_port's");
+    // Metrics and health both default to 127.0.0.1: the same socket.
+    assert_one_error(
+        "metrics_port = 9180\nhealth_port = 9180",
+        &[],
+        "also metrics_port's",
+    );
+    // Different families do not collide.
+    let v6 = "health_address = \"::1\"\nhealth_port = 9179\nmetrics_port = 9179";
+    assert!(errors(v6, &[]).is_empty());
+    // Distinct ports are fine.
+    assert!(errors("metrics_port = 9179\nhealth_port = 9180", &[]).is_empty());
+}
+
+/// The metrics listener is modelled at `metrics_address`, where startup binds
+/// it (`DaemonConfig::metrics_endpoint`), not at a fixed wildcard.
+#[test]
+fn the_metrics_listener_is_checked_at_its_configured_address() {
+    let same_port = "metrics_port = 19179\nhealth_port = 19179\n";
+    // Both ask for [::1]:19179, the same socket.
+    assert_one_error(
+        &format!("{same_port}metrics_address = \"::1\"\nhealth_address = \"::1\""),
+        &[],
+        "also metrics_port's",
+    );
+    // [::1] and 127.0.0.1 are distinct loopback endpoints in different families.
+    assert!(
+        errors(
+            &format!("{same_port}metrics_address = \"::1\"\nhealth_address = \"127.0.0.1\""),
+            &[]
+        )
+        .is_empty()
+    );
+    // A wildcard metrics address covers the loopback health address of its family.
+    assert_one_error(
+        &format!("{same_port}metrics_address = \"0.0.0.0\""),
+        &[],
+        "also metrics_port's",
+    );
+    // A specific non-loopback address is distinct from the loopback health address.
+    assert!(errors(&format!("{same_port}metrics_address = \"192.0.2.10\""), &[]).is_empty());
+}
+
+#[test]
+fn port_zero_is_allowed_but_not_useful() {
+    let found = warnings("bgp_port = 0\ngrpc_port = 0", &[]);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(errors("bgp_port = 0\ngrpc_port = 0", &[]).is_empty());
+}
+
+#[test]
+fn kernel_table_settings_are_checked() {
+    // fib_table other than 254/0 needs its next_hop_table (existing rule).
+    assert_one_error("fib_table = 100", &[], "next_hop_table");
+    assert!(errors("fib_table = 100\nnext_hop_table = 254", &[]).is_empty());
+    assert_one_error(
+        "fib_required = true\nfib_install = false",
+        &[],
+        "fib_install = false",
+    );
+    assert!(mentions(
+        &warnings("fib_table = 255\nnext_hop_table = 254", &[]),
+        "`local` table"
+    ));
+    assert!(
+        warnings(
+            "fib_table = 255\nnext_hop_table = 254\nfib_install = false",
+            &[]
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn limits_that_do_nothing_or_everything_are_warnings() {
+    assert!(mentions(
+        &warnings("", &["max_prefixes_v4 = 0"]),
+        "max_prefixes_v4"
+    ));
+    assert!(mentions(
+        &warnings("", &["max_prefixes_restart = 30"]),
+        "no limit to restart"
+    ));
+    assert!(warnings("", &["max_prefixes_v4 = 10\nmax_prefixes_restart = 30"]).is_empty());
+    let long = "x".repeat(129);
+    assert!(mentions(
+        &warnings("", &[&format!("shutdown_message = \"{long}\"")]),
+        "RFC 9003"
+    ));
+}
+
+#[test]
+fn an_rpki_server_needs_a_host_and_a_port() {
+    assert_one_error("[daemon.rpki]\nhost = \"\"", &[], "host");
+    assert_one_error(
+        "[daemon.rpki]\nhost = \"rtr.example\"\nport = 0",
+        &[],
+        "port",
+    );
+    assert!(errors("[daemon.rpki]\nhost = \"rtr.example\"", &[]).is_empty());
+}
+
+// ── the rules a request to add a peer runs ──────────────────────────────────
+
+/// `AddPeer` and the file run one function, so a peer valid in one is valid
+/// in the other.
+#[test]
+fn a_peer_is_judged_the_same_alone_as_in_a_file() {
+    let cfg = config(
+        "",
+        &[
+            "remote_as = 23456",
+            "address = \"2001:db8::1\"\nmd5_password = \"k\"",
+        ],
+    );
+    let context = PeerContext::of(&cfg.daemon);
+    let alone: Vec<String> = cfg
+        .peers
+        .iter()
+        .flat_map(|p| validate_peer(p, &context).error_lines())
+        .collect();
+    assert_eq!(alone, cfg.validate().error_lines());
+    assert_eq!(alone.len(), 2, "{alone:?}");
+}

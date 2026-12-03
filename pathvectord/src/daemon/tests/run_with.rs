@@ -64,8 +64,6 @@ impl SessionHandle for MockSessionHandle {
 struct MockPeer {
     /// Send events into the forwarding task that `build_daemon` spawned.
     event_tx: mpsc::Sender<SessionEvent>,
-    /// `true` after `start()` has been called on the handle.
-    started: Arc<AtomicBool>,
 }
 
 /// Returns a `spawn_fn` compatible with [`build_daemon`] together with a
@@ -81,10 +79,7 @@ fn make_mock_spawn() -> (
         let (update_tx, _update_rx) = mpsc::channel(8);
         let (stop_tx, _stop_rx) = mpsc::channel(8);
         let started = Arc::new(AtomicBool::new(false));
-        peers_clone.lock().unwrap().push(MockPeer {
-            event_tx,
-            started: Arc::clone(&started),
-        });
+        peers_clone.lock().unwrap().push(MockPeer { event_tx });
         MockSessionHandle {
             event_rx,
             update_tx,
@@ -106,6 +101,7 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
             management: config::ManagementConfig::default(),
             bgp_port: 0, // 0 = OS assigns; listener will fail to bind but tests don't need it
             metrics_port: None,
+            metrics_address: std::net::Ipv4Addr::LOCALHOST.into(),
             fib_required: false,
             health_port: None,
             health_address: std::net::Ipv4Addr::LOCALHOST.into(),
@@ -123,6 +119,9 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
             replay_timeout: 0,
             rpki: None,
             tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
+            shutdown_deadline: Default::default(),
+            shutdown_mode: Default::default(),
+            shutdown_message: None,
         },
         peers: peer_ips
             .iter()
@@ -347,17 +346,37 @@ async fn build_daemon_calls_spawn_once_per_peer() {
     assert_eq!(peers.lock().unwrap().len(), 2);
 }
 
-/// `build_daemon` calls `start()` on every handle it spawns.
+/// `build_daemon` starts none of the sessions it spawns. `run_with` does that
+/// once everything it must listen on is bound, so that a daemon that then
+/// fails to start has dialled nobody (issue #233).
 #[tokio::test]
-async fn build_daemon_starts_each_session() {
-    let (spawn_fn, peers) = make_mock_spawn();
+async fn build_daemon_starts_no_session() {
+    let (spawn_fn, peers) = make_mock_spawn_capturing_stop();
+    let cfg = make_config(&[
+        (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 65002),
+        (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 65003),
+    ]);
+    let _ = crate::daemon::bootstrap::build_daemon(&cfg, spawn_fn).await;
+    let mut peers = peers.lock().unwrap();
+    assert_eq!(peers.len(), 2);
+    for peer in peers.iter_mut() {
+        assert!(peer.stop_rx.try_recv().is_err(), "a session was started");
+    }
+}
+
+/// `start_initial` then starts every session it spawned, once.
+#[tokio::test]
+async fn start_initial_starts_each_session() {
+    let (spawn_fn, peers) = make_mock_spawn_capturing_stop();
     let cfg = make_config(&[
         (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 65002),
         (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 65003),
     ]);
     let _ = build_daemon(&cfg, spawn_fn).await;
-    for peer in peers.lock().unwrap().iter() {
-        assert!(peer.started.load(Ordering::SeqCst), "start() not called");
+    let mut peers = peers.lock().unwrap();
+    for peer in peers.iter_mut() {
+        assert!(matches!(peer.stop_rx.try_recv(), Ok(SessionCommand::Start)));
+        assert!(peer.stop_rx.try_recv().is_err(), "started twice");
     }
 }
 
@@ -706,6 +725,8 @@ async fn malformed_update_missing_origin_no_notification_route_not_installed() {
         let p = guard.pop().expect("one peer spawned");
         (p.event_tx, p.stop_rx, p.update_rx)
     };
+    // The start `build_daemon` stands in for is not what is being asked about.
+    assert!(matches!(stop_rx.try_recv(), Ok(SessionCommand::Start)));
 
     // Establish the session so the daemon has peer state.
     event_tx
@@ -868,18 +889,18 @@ async fn dynamic_peer_from_sidecar_is_loaded_on_restart() {
     cfg.sidecar_path = Some(sidecar_path);
 
     // Build daemon — the sidecar peer must be treated as a static peer.
-    let (spawn_fn, spawned_peers) = make_mock_spawn();
+    let (spawn_fn, spawned_peers) = make_mock_spawn_capturing_stop();
     let _ = build_daemon(&cfg, spawn_fn).await;
 
-    let peers = spawned_peers.lock().unwrap();
+    let mut peers = spawned_peers.lock().unwrap();
     assert_eq!(
         peers.len(),
         1,
         "exactly one session must be spawned for the sidecar peer"
     );
     assert!(
-        peers[0].started.load(Ordering::SeqCst),
-        "sidecar peer session must have start() called"
+        matches!(peers[0].stop_rx.try_recv(), Ok(SessionCommand::Start)),
+        "sidecar peer session must be started"
     );
 }
 
