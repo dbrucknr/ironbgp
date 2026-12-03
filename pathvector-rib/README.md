@@ -127,6 +127,65 @@ routes least preferred, is not implemented.
 
 ---
 
+## Caller contract
+
+The RIB selects among the routes it is given. It does **not** validate them:
+it has no session, configuration or wire context (no local AS, no peer
+UPDATE). RFC 4271 gives the receiving speaker several checks that therefore
+belong to the caller. An embedded user must do them before calling
+`LocRib::insert`; `pathvectord` does each one.
+
+| Requirement | What this crate does | Where `pathvectord` does it |
+|---|---|---|
+| `ORIGIN`, `AS_PATH` and `NEXT_HOP` are well-known mandatory (RFC 4271 §5); an UPDATE missing one is treat-as-withdraw (RFC 7606 §3 (d)) | `Route` always has an `origin` and an `as_path`. `next_hop` is an `Option`, and a missing one is not an error here (next row) | `daemon/route.rs`; tests in `daemon/tests/missing_mandatory_attributes.rs` |
+| "If the `NEXT_HOP` attribute of a BGP route depicts an address that is not resolvable ... the BGP route MUST be excluded" (RFC 4271 §9.1.2) | Asks the `NextHopOracle` about each candidate that **has** a `NEXT_HOP`. A route with `next_hop: None` is never checked and is always feasible. While it is still in contention it also makes step 8 (interior cost) skip for the whole set, since it has no cost | Peer-learned routes always carry one: traditional NLRI without `NEXT_HOP` is treat-as-withdraw (row above), and an `MP_REACH_NLRI` next hop is not optional in `daemon/route.rs` |
+| "If the `AS_PATH` attribute of a BGP route contains an AS loop, the BGP route should be excluded" (RFC 4271 §9.1.2) | Nothing: the local AS is not known here | `IngressGate::check_as_path` (`daemon/ingress.rs`); tests in `daemon/tests/as_path_checks.rs` |
+| `LOCAL_PREF` received from an external peer "MUST be ignored" (RFC 4271 §5.1.5); the degree of preference of an external route comes from local policy (§9.1.1) | Step 2 reads `Route::local_pref` as given; an absent value counts as 100 | `test_local_pref_ignored_from_ebgp_peer` (`daemon/tests/handle_update_basics.rs`) |
+| `peer_type` says how the route was learned | Read by steps 3/7 and by `AdjRibOut`'s split horizon. `RouteBuilder` defaults it to `PeerType::External` | Set from the session's classification |
+| The MED step's neighboring AS is the local AS for a route with an empty or confederation-only `AS_PATH` (RFC 4271 §9.1.2.2 (c), RFC 5065 §5.3) | Known gap (#70): MED is not compared for such routes | — |
+
+Leaving these checks to the caller is deliberate. Locally originated routes
+and partial representations built by embedded users (no `NEXT_HOP`, an empty
+`AS_PATH`) are legitimate inputs, and the RIB does not turn them into protocol
+errors. The example shows the consequence: a route without a `NEXT_HOP` is
+selected even when the oracle reports every next hop unresolvable, and a path
+containing the local AS is not filtered.
+
+```rust
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
+use pathvector_rib::{PeerId, RouteBuilder, best_path::select_best_with_oracle};
+use pathvector_rib::oracle::NextHopOracle;
+use pathvector_types::{AsPath, Asn, NextHop, Nlri, Origin};
+
+/// An oracle for which no next hop resolves.
+struct NothingResolves;
+impl NextHopOracle for NothingResolves {
+    fn is_reachable(&self, _: &NextHop) -> bool { false }
+    fn igp_metric(&self, _: &NextHop) -> Option<u32> { None }
+}
+
+let nlri: Nlri<Ipv4Addr> = "192.0.2.0/24".parse().unwrap();
+let peer_a = PeerId::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+let peer_b = PeerId::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+let local_as = Asn::new(64500);
+
+let mut candidates = HashMap::new();
+// Has a NEXT_HOP, which the oracle rejects: excluded (step 1).
+candidates.insert(peer_a, RouteBuilder::new(nlri, Origin::Igp, AsPath::new())
+    .next_hop(NextHop::V4(Ipv4Addr::new(198, 51, 100, 1)))
+    .build());
+// No NEXT_HOP, and an AS_PATH that contains the local AS: neither is checked.
+candidates.insert(peer_b, RouteBuilder::new(nlri, Origin::Igp,
+        AsPath::from_sequence(vec![Asn::new(64501), local_as]))
+    .build());
+
+let (winner, _) = select_best_with_oracle(&candidates, &NothingResolves).unwrap();
+assert_eq!(winner, peer_b);
+```
+
+---
+
 ## Types
 
 | Type | Description |
