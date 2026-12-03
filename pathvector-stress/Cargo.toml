@@ -19,8 +19,15 @@ path = "src/main.rs"
 # workspace-wide test run indefinitely.
 test = false
 
+[[bin]]
+name = "capacity"
+path = "src/bin/capacity.rs"
+# Spawns daemons and containers regardless of argv; see `stress` above.
+test = false
+
 [dependencies]
 pathvector-client = { workspace = true }
+clap         = { workspace = true }
 tokio        = { workspace = true, features = ["process"] }
 tokio-stream = "0.1"
 tonic        = { workspace = true }

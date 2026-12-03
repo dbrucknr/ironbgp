@@ -130,6 +130,46 @@ faster.
 
 ---
 
+## `capacity`: origination capacity with receiving peers
+
+A second binary, `capacity`, sizes a daemon used as a large route-origination
+speaker. It originates N IPv4 prefixes through each daemon's API
+(pathvectord `OriginateRoutes`, GoBGP `AddPathStream`), almost all of them
+/32 host routes and one in 32 a /24, every one with the same attributes, and
+advertises them over eBGP to one or two BIRD receivers. Each verdict is read
+from the receivers' own tables (`birdc show protocols all`), never from the
+daemon under test.
+
+Linux and Docker only. It needs the `h2h-bird:3.4.1` and `h2h-gobgp:4.12.0`
+images built for `headtohead` (see `pathvector-loadtest/HEADTOHEAD.md`).
+
+| Phase | Measures |
+|---|---|
+| originate | API wall time until the daemon's own table holds N (GoBGP answers `AddPathStream` before applying it); RSS, peak (`VmHWM`), CPU |
+| advertise | receivers start; Established until each holds exactly N; UPDATEs sent and NLRI per UPDATE (daemon counters) |
+| burst | on the full table, announce then withdraw K extra prefixes; time until every receiver holds N+K, then N |
+| reset | receiver 0 restarts its session; time from the new session to N; receiver 1 must keep its session, its N routes and see no withdrawal |
+| replay | pathvectord only: SIGTERM, restart with `replay_timeout`, stream the set back, `CompleteReplay`; time from process start to every receiver holding N, and the lowest count each receiver showed |
+
+A receiver that does not reach its exact count by `--timeout-secs`, a session
+that drops when it should not, or `MemAvailable` falling below
+`--min-available-gib` (the harness then kills the daemon) fails the run, with
+the same criteria for both daemons. `--expect-extra 1` is a negative control:
+every run must then fail at the deadline. `--sessions-first` brings the
+receivers up on an empty table so routes go out as they are originated
+instead of in a table dump. `--extended-messages` makes the receivers offer
+RFC 8654 Extended Messages.
+
+```bash
+just capacity --scales 1000000,3000000 --runs 2
+just capacity --receivers 1 --extended-messages --daemons pathvectord
+```
+
+Results go to `target/capacity/results.md`; each run's directory holds the
+generated configs, daemon and BIRD logs, and every receiver reading
+(`receiver-r<i>.tsv`). Receivers are polled every 200 ms through
+`docker exec`, so times under about 0.3 s are at the resolution of the poll.
+
 ## Baseline results (2026-06-17, Apple M2 Max, release binary)
 
 Historical figures. The [root README](../README.md#performance) has later ones,
@@ -157,6 +197,12 @@ pathvectord uses ~3× more memory than GoBGP at 500k routes (~2.6 KB/route vs
 ~0.9 KB/route).  The gap is attributed to per-route attribute cloning rather
 than attribute interning — every route stores its own copy of next-hop, local-
 pref, and origin even when thousands of routes share the same values.
+
+This no longer holds. The `capacity` harness (above) measured about 0.56 KB
+per originated route for pathvectord and 0.87–0.92 KB for GoBGP 4.12 at 1–4M
+routes (Linux, 2026-12). The GoBGP times in this table also stop when
+`AddPathStream` returns, which GoBGP does before it has applied the paths, and
+this harness never checks GoBGP's table; `capacity` waits for the table.
 
 ---
 

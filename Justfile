@@ -510,3 +510,11 @@ fuzz-message corpus="pathvector-fuzz/corpus/session_message":
 fuzz-rtr-pdu corpus="pathvector-fuzz/corpus/rtr_pdu":
     mkdir -p {{corpus}}
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz rtr_pdu {{corpus}}
+
+# Origination capacity: pathvectord vs GoBGP originating up to millions of
+# prefixes through their APIs and advertising them to BIRD receivers (Docker).
+# See pathvector-stress/README.md. Extra arguments go to the harness, e.g.
+#   just capacity --scales 3000000 --receivers 1 --extended-messages
+capacity *ARGS:
+    cargo build --release -p pathvectord -p pathvector-stress
+    ./target/release/capacity {{ARGS}}
