@@ -5103,3 +5103,201 @@ mod v4_size_tests {
         }
     }
 }
+
+/// The Adj-RIB-Out shares one `Arc<AsPath>` between stored routes with equal
+/// paths. That is storage only: the UPDATEs built from what it stores must be
+/// the bytes they were before the sharing.
+#[cfg(test)]
+mod shared_as_path_wire_tests {
+    use std::collections::HashSet;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+
+    use pathvector_policy::{DefaultAction, Policy};
+    use pathvector_rib::{AdjRibOut, LocRib, PeerId, Route, RouteBuilder, oracle::AlwaysReachable};
+    use pathvector_session::message::{AsnWidth, BgpMessage, MAX_LEN};
+    use pathvector_types::{AsPath, AsPathSegment, Asn, NextHop, Nlri, Origin, PeerType};
+
+    use super::{PrefixDecision, pack_updates, propagate_prefix};
+
+    const LOCAL_AS: u32 = 65001;
+    const DEST: &str = "192.0.2.2";
+    const LOCAL_NEXT_HOP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+
+    /// The UPDATEs this fixed export produced before `AdjRibOut` shared
+    /// `AS_PATH`s: recorded from `main` at 5e34e4f, each message hex-encoded,
+    /// sorted (the packer's message order is not part of the contract).
+    ///
+    /// Read against RFC 4271 §4.3, each is: marker, length, type 2, no
+    /// withdrawn routes, then `ORIGIN` IGP (`40 01 01 00`), `AS_PATH` with one
+    /// `AS_SEQUENCE` of four-octet ASNs starting with 65001 (`fde9`), and
+    /// `NEXT_HOP` 192.0.2.1 (`40 03 04 c0000201`); no `LOCAL_PREF` toward an
+    /// external peer (§5.1.5). The NLRI are 198.18.0.0/15 on 65001 65003, its
+    /// confederation segment gone (RFC 5065 §4.1 (c)(1)); 100.64.0.0/10 on
+    /// 65001 65004 65005; and the three prefixes on 65001 65002 in one UPDATE.
+    const BEFORE: &[&str] = &[
+        "ffffffffffffffffffffffffffffffff003202000000184001010040020a02020000fde90000fdeb400304c00002010fc612",
+        "ffffffffffffffffffffffffffffffff0036020000001c4001010040020e02030000fde90000fdec0000fded400304c00002010a6440",
+        "ffffffffffffffffffffffffffffffff003c02000000184001010040020a02020000fde90000fdea400304c000020118cb007118cb007219cb007300",
+    ];
+
+    fn nlri(s: &str) -> Nlri<Ipv4Addr> {
+        s.parse().unwrap()
+    }
+
+    fn learned(n: &str, path: Arc<AsPath>, from: PeerType, next_hop: [u8; 4]) -> Route<Ipv4Addr> {
+        RouteBuilder::with_shared_as_path(nlri(n), Origin::Igp, path)
+            .next_hop(NextHop::V4(Ipv4Addr::from(next_hop)))
+            .peer_type(from)
+            .build()
+    }
+
+    /// One eBGP export of a small table: three prefixes on one shared path, one
+    /// learned from a confederation peer with an `AS_CONFED_SEQUENCE`, and one on
+    /// another path. Returns the hex of every UPDATE built from the routes the
+    /// Adj-RIB-Out stores, as the pump builds them, sorted; and the table.
+    fn export() -> (Vec<String>, AdjRibOut<Ipv4Addr>, Vec<Nlri<Ipv4Addr>>) {
+        let ebgp = PeerId::from("198.51.100.1".parse::<Ipv4Addr>().unwrap());
+        let confed = PeerId::from("10.1.1.1".parse::<Ipv4Addr>().unwrap());
+        let one = Arc::new(AsPath::from_sequence(vec![Asn::new(65002)]));
+        let routes = [
+            (
+                ebgp,
+                learned(
+                    "203.0.113.0/24",
+                    Arc::clone(&one),
+                    PeerType::External,
+                    [198, 51, 100, 1],
+                ),
+            ),
+            (
+                ebgp,
+                learned(
+                    "203.0.114.0/24",
+                    Arc::clone(&one),
+                    PeerType::External,
+                    [198, 51, 100, 1],
+                ),
+            ),
+            (
+                ebgp,
+                learned(
+                    "203.0.115.0/25",
+                    Arc::clone(&one),
+                    PeerType::External,
+                    [198, 51, 100, 1],
+                ),
+            ),
+            (
+                confed,
+                learned(
+                    "198.18.0.0/15",
+                    Arc::new(AsPath::from_segments(vec![
+                        AsPathSegment::ConfedSequence(vec![Asn::new(65100)]),
+                        AsPathSegment::Sequence(vec![Asn::new(65003)]),
+                    ])),
+                    PeerType::ConfedMember,
+                    [10, 1, 1, 1],
+                ),
+            ),
+            (
+                ebgp,
+                learned(
+                    "100.64.0.0/10",
+                    Arc::new(AsPath::from_sequence(vec![
+                        Asn::new(65004),
+                        Asn::new(65005),
+                    ])),
+                    PeerType::External,
+                    [198, 51, 100, 1],
+                ),
+            ),
+        ];
+        let mut loc_rib: LocRib<Ipv4Addr> = LocRib::new();
+        let mut order = Vec::new();
+        for (from, route) in routes {
+            order.push(route.nlri);
+            loc_rib.insert(from, route, &AlwaysReachable);
+        }
+        let dest = PeerId::from(DEST.parse::<Ipv4Addr>().unwrap());
+        let mut adj = AdjRibOut::new(dest, PeerType::External);
+        let policy = Policy::new(DefaultAction::Accept);
+        for n in &order {
+            let decision = propagate_prefix(
+                *n,
+                &loc_rib,
+                &mut adj,
+                &HashSet::new(),
+                &policy,
+                PeerType::External,
+                LOCAL_AS,
+                LOCAL_AS,
+                LOCAL_NEXT_HOP,
+                false,
+                false,
+            );
+            assert!(
+                matches!(decision, PrefixDecision::Announce(_)),
+                "{n}: {decision:?}"
+            );
+        }
+        // As `daemon::pump` does: announce what the Adj-RIB-Out stores.
+        let decisions = order
+            .iter()
+            .map(|n| PrefixDecision::Announce(adj.get(n).unwrap().clone()))
+            .collect();
+        let packed = pack_updates(
+            DEST.parse::<IpAddr>().unwrap(),
+            decisions,
+            MAX_LEN,
+            PeerType::External,
+            true,
+            None,
+        );
+        assert!(packed.withheld.0.is_empty());
+        let mut hex: Vec<String> = packed
+            .updates
+            .into_iter()
+            .map(|u| {
+                use std::fmt::Write as _;
+                let bytes = BgpMessage::Update(u.message).encode_with(AsnWidth::Four);
+                bytes.iter().fold(String::new(), |mut hex, b| {
+                    write!(hex, "{b:02x}").unwrap();
+                    hex
+                })
+            })
+            .collect();
+        hex.sort();
+        (hex, adj, order)
+    }
+
+    #[test]
+    fn updates_from_shared_paths_are_the_bytes_sent_before_sharing() {
+        let (hex, _, _) = export();
+        assert_eq!(hex, BEFORE);
+    }
+
+    /// The same export, read from storage: the prefixes on one path share one
+    /// allocation, and RFC 5065 §4.1 (c)(1) and §5 still hold for the one
+    /// learned with a confederation segment.
+    #[test]
+    fn equal_exported_paths_share_one_allocation() {
+        let (_, adj, order) = export();
+        let path = |i: usize| Arc::clone(&adj.get(&order[i]).unwrap().as_path);
+        assert!(Arc::ptr_eq(&path(0), &path(1)));
+        assert!(Arc::ptr_eq(&path(0), &path(2)));
+        assert_eq!(
+            *path(0),
+            AsPath::from_sequence(vec![Asn::new(LOCAL_AS), Asn::new(65002)])
+        );
+        assert_eq!(
+            *path(3),
+            AsPath::from_sequence(vec![Asn::new(LOCAL_AS), Asn::new(65003)]),
+            "RFC 5065 §5: no AS_CONFED_SEQUENCE toward a peer outside the confederation"
+        );
+        assert_eq!(
+            *path(4),
+            AsPath::from_sequence(vec![Asn::new(LOCAL_AS), Asn::new(65004), Asn::new(65005)])
+        );
+    }
+}
