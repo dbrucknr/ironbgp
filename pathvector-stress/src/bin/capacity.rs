@@ -1711,6 +1711,55 @@ fn cpu_power_settings() -> String {
     )
 }
 
+/// What a later run needs to be comparable with this one: the source commit
+/// and the host. Deliberately omits the host name and any user or path.
+fn run_context(args: &Args) -> String {
+    let cmd = |prog: &str, argv: &[&str]| {
+        std::process::Command::new(prog)
+            .args(argv)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let file = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let field = |text: &str, key: &str| {
+        text.lines().find_map(|l| l.strip_prefix(key)).map(|v| {
+            v.trim_start_matches([' ', '\t', ':', '='])
+                .trim()
+                .trim_matches('"')
+                .to_string()
+        })
+    };
+    let unknown = || "not recorded".to_string();
+    let commit = cmd("git", &["rev-parse", "HEAD"]).map_or_else(unknown, |sha| {
+        let dirty = cmd("git", &["status", "--porcelain", "--untracked-files=no"]).is_some();
+        if dirty {
+            format!("{sha} (with uncommitted changes)")
+        } else {
+            sha
+        }
+    });
+    let cpu = field(&file("/proc/cpuinfo"), "model name").unwrap_or_else(unknown);
+    let threads =
+        std::thread::available_parallelism().map_or_else(|_| unknown(), |n| n.to_string());
+    let mem = field(&file("/proc/meminfo"), "MemTotal")
+        .and_then(|v| v.split_whitespace().next()?.parse::<f64>().ok())
+        .map_or_else(unknown, |kib| format!("{:.1} GiB", kib / 1_048_576.0));
+    let kernel = Some(file("/proc/sys/kernel/osrelease").trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(unknown);
+    let os = field(&file("/etc/os-release"), "PRETTY_NAME").unwrap_or_else(unknown);
+    let docker =
+        cmd("docker", &["version", "--format", "{{.Server.Version}}"]).unwrap_or_else(unknown);
+    format!(
+        "Run context: commit {commit}; CPU {cpu}, {threads} threads; RAM {mem}; \
+         kernel {kernel}; OS {os}; Docker {docker}; GoBGP image {}; BIRD image {}.",
+        args.gobgp_image, args.bird_image,
+    )
+}
+
 fn median_range(v: &mut [f64]) -> (f64, f64, f64) {
     v.sort_by(f64::total_cmp);
     let n = v.len();
@@ -1722,9 +1771,10 @@ fn median_range(v: &mut [f64]) -> (f64, f64, f64) {
     (med, v[0], v[n - 1])
 }
 
-fn render(outcomes: &[RunOutcome], args: &Args, power: &str) -> String {
+fn render(outcomes: &[RunOutcome], args: &Args, power: &str, context: &str) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "# capacity results\n");
+    let _ = writeln!(s, "{context}\n");
     let _ = writeln!(
         s,
         "CPU: {power}. Receivers: {} x BIRD ({}), extended messages {}. Batch {}. Sessions first: {}.\n",
@@ -1785,6 +1835,8 @@ async fn main() -> std::process::ExitCode {
     RECEIVER_COUNT.store(usize::from(args.receivers), Ordering::Relaxed);
     let power = cpu_power_settings();
     println!("CPU power: {power}");
+    let context = run_context(&args);
+    println!("{context}");
     std::fs::create_dir_all(&args.work_dir).expect("work dir");
     let guard = Guard::start(args.min_available_gib);
     // Leftovers from an aborted run would hold the ports.
@@ -1833,12 +1885,12 @@ async fn main() -> std::process::ExitCode {
                     metrics,
                     error: res.err(),
                 });
-                let report = render(&outcomes, &args, &power);
+                let report = render(&outcomes, &args, &power, &context);
                 let _ = std::fs::write(args.work_dir.join("results.md"), &report);
             }
         }
     }
-    let report = render(&outcomes, &args, &power);
+    let report = render(&outcomes, &args, &power, &context);
     println!("\n{report}");
     if outcomes.iter().any(|o| o.error.is_some()) {
         std::process::ExitCode::FAILURE

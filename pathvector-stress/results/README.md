@@ -1,0 +1,71 @@
+# Capacity results
+
+Recorded runs of the [`capacity` harness](../README.md#capacity-origination-capacity-with-receiving-peers),
+kept so that a later run (for example after a fix to
+[#281](https://github.com/dbrucknr/pathvector/issues/281)) can be compared
+with an earlier one on the same terms.
+
+| File | Contents |
+|---|---|
+| `YYYY-MM-DD-<slug>.md` | One report per run: context, commands, settings, results, failures and limits |
+| [`capacity.csv`](capacity.csv) | One row per (run, scenario, daemon, route count), for comparison across runs |
+
+Runs so far:
+
+- [2026-12-02-capacity-3m.md](2026-12-02-capacity-3m.md): 100k–4M routes,
+  pathvectord against GoBGP 4.12, 1 and 2 BIRD receivers.
+
+## Adding a run
+
+1. Run the harness (`just capacity ...`). It prints a `Run context:` line and
+   writes it at the top of `results.md` in the work directory.
+2. Add `YYYY-MM-DD-<slug>.md` here. Use the date of the run. Copy numbers
+   from the harness output as printed; don't round them again.
+3. Append one row per scenario to `capacity.csv`. Don't edit earlier rows. If
+   you need a new column, add it at the end and leave it empty in older rows.
+4. Don't commit the raw work directory (daemon logs, receiver traces, dhat
+   profiles). Summarise what they show in the report.
+
+Keep host names, user names and local paths out of these files: the
+repository is public.
+
+## Context every run must record
+
+A number without its context can't be compared. Each report states, and
+writes "not recorded" for anything it lacks:
+
+- the pathvectord commit the daemon was built from, and the harness commit if
+  it differs, with any uncommitted changes;
+- the build: profile, allocator, features (e.g. `dhat-heap`), rustc version;
+- the GoBGP and BIRD versions (image tags);
+- the host: CPU model and thread count, RAM, CPU frequency governor and EPP,
+  kernel, OS, Docker version;
+- the exact harness commands and flags;
+- the settings that change the result: route counts, number of receivers,
+  4,096-byte messages or RFC 8654 Extended Messages, `--sessions-first`,
+  batch size, `connect_retry_time`, `graceful_restart_time`, `replay_timeout`;
+- runs per point, and whether figures are medians;
+- every failed run, with the issue it belongs to.
+
+## CSV columns
+
+Times are seconds, memory is MiB (`VmRSS`; peaks are `VmHWM`), and values are
+the median over `runs`. An empty cell means the metric was not reached or not
+measured.
+
+| Column | Meaning |
+|---|---|
+| `date`, `daemon_commit`, `harness_commit`, `host` | Run context; the report has the rest |
+| `scenario` | The matrix label used in the run's report |
+| `tool` | `pathvectord` or `gobgp` |
+| `routes`, `peers`, `extended_messages`, `sessions_first`, `runs` | Settings |
+| `originate_wall_s`, `originate_cpu_s` | API start until the daemon's own table holds N; daemon CPU |
+| `rss_originated_mib`, `bytes_per_route_originated` | After origination; bytes per route exclude the empty-process baseline |
+| `dump_s`, `dump_cpu_s` | Established until every receiver holds exactly N (with `sessions_first`: origination start until full) |
+| `updates_per_peer`, `nlri_per_update` | From the daemon's counters, End-of-RIB excluded |
+| `rss_after_dump_mib`, `peak_after_dump_mib`, `final_peak_mib` | RSS and peak after the dump; peak of the last process at the end of the run |
+| `reset_s` | Receiver 0 restarts its session: new Established until N |
+| `burst100k_announce_s`, `burst100k_withdraw_s` | On the full table, first API call until every receiver reflects 100k extra routes |
+| `replay_until_full_s`, `replay_short_s`, `replay_min_count` | pathvectord restart: process start until every receiver is full; how long a receiver held fewer than N (worst receiver); its lowest count |
+| `outcome` | `pass`, `fail`, `partial` (some phases failed) or `control-ok` (a negative control failed as required) |
+| `notes` | Why a row failed, with its issue |

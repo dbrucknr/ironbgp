@@ -9,4 +9,10 @@ peer checked for disturbance, and (pathvectord) restart and replay through
 count that does not reach its target, an unexpected session drop or low host
 memory fails the run. First results: a pathvectord table dump that needs more
 than 256 UPDATEs resets the session (issue #281), which with 4,096-byte
-messages is any table above about 210,000 such routes.
+messages is any table above about 208,000 such routes.
+
+Each report opens with the run's context (commit, CPU, RAM, kernel, OS,
+Docker version, image tags). Recorded runs are kept in
+`pathvector-stress/results/`: one report per run, with its context, commands
+and limits, and `capacity.csv` with one row per scenario so later runs can be
+compared; the first is the 2026-12-02 run at 100k–4M routes.

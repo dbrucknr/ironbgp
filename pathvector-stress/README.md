@@ -169,6 +169,13 @@ Results go to `target/capacity/results.md`; each run's directory holds the
 generated configs, daemon and BIRD logs, and every receiver reading
 (`receiver-r<i>.tsv`). Receivers are polled every 200 ms through
 `docker exec`, so times under about 0.3 s are at the resolution of the poll.
+The report starts with a `Run context:` line (commit, CPU, RAM, kernel, OS,
+Docker, image tags) so runs on different commits or hosts can be compared.
+
+Recorded runs, with their full context, are in [`results/`](results/README.md):
+one report per run and a [`capacity.csv`](results/capacity.csv) to compare
+them. The first, [2026-12-02](results/2026-12-02-capacity-3m.md), covers
+100k–4M routes and found the table-dump overflow in #281.
 
 ## Baseline results (2026-06-17, Apple M2 Max, release binary)
 
