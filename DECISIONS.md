@@ -882,9 +882,9 @@ the controller signals that its replay is complete, or the timeout passes.
    - For a **live** session the policy is the one RFC 4486 §4 and RFC 8538 describe: a
      Cease, sent inside a Hard Reset when the "N" bit was exchanged (RFC 8538 §§3.1, 4,
      5.1). `RemovePeer` already sends its Cease as a Hard Reset when the "N" bit was
-     exchanged (`SessionCommand::HardStop`), but with the subcode Administrative Shutdown
-     (2), which carries the RFC 9003 shutdown message, rather than Peer De-configured (3).
-     That subcode choice is outside this decision.
+     exchanged (`SessionCommand::HardStop`). Its subcode was Administrative Shutdown (2),
+     which carried the RFC 9003 shutdown message; it is Peer De-configured (3) since
+     ADR-024.
    - For #278 this is acceptable only where the deployment's permitted stale-block
      duration covers that retention window. Where immediate removal is required, the
      operator flushes or disables the neighbour with the receiving router's own management
@@ -1047,3 +1047,54 @@ with every other network on the host; the fixed pools keep test networks apart f
 - A network left behind by a killed test keeps its subnet; later tests pass over it.
 - Whole-test retries are not a remedy for setup collisions. The e2e retry in
   `.config/nextest.toml` stays for the host-port race it documents.
+
+---
+
+## ADR-024 — `RemovePeer` sends Cease / Peer De-configured, without the shutdown message
+
+**Date:** 2026-12-03  
+**Status:** Accepted (issue #226)
+
+### Decision
+
+`RemovePeer` sends Cease / Peer De-configured (subcode 3) with no data, inside a Cease /
+Hard Reset when the RFC 8538 "N" bit was exchanged, as before. A peer's configured
+`shutdown_message` is **not** sent on removal. It is still sent, with Administrative
+Shutdown (2), when the daemon stops.
+
+### Context
+
+Until now `RemovePeer` sent Administrative Shutdown carrying the peer's `shutdown_message`.
+The two RFCs pull in different directions when a message is configured:
+
+- RFC 4486 §4: "If a BGP speaker decides to de-configure a peer, then the speaker SHOULD
+  send a NOTIFICATION message with the Error Code Cease and the Error Subcode "Peer
+  De-configured"."
+- RFC 9003 §2 (updates RFC 4486): "The Error Subcode value MUST be one of the following
+  values: 2 ("Administrative Shutdown") or 4 ("Administrative Reset")." A message cannot go
+  with subcode 3.
+- RFC 8538 §5.1 suggests a Hard Reset for subcode 3 as for 2, so the Hard Reset behaviour
+  of ADR-019 decision 8 and issue #217 is unchanged. §5.2 (a Shutdown Communication inside
+  a Hard Reset) no longer applies to removal.
+
+### Options
+
+1. **Subcode 3, never a message** (chosen). Meets the RFC 4486 SHOULD in every case and
+   cannot break RFC 9003 §2. The peer learns the session is gone for good, which RFC 4486
+   §4 lets it act on (DampPeerOscillations for subcode 3). Removal is permanent, so a
+   maintenance-style message ("back in 2 hours", RFC 9003 §3's example) would mislead.
+2. Subcode 2 with the message when one is configured, subcode 3 otherwise. Keeps the
+   message, but departs from the SHOULD exactly when the operator configured something,
+   and the peer cannot tell a removal from a shutdown.
+3. Subcode 3 with the message as data. Violates RFC 9003 §2's MUST; a receiver would treat
+   it as an error.
+
+### Consequences
+
+- `shutdown_message` now means the reason sent when the daemon stops (the coordinated
+  shutdown, ADR-017). The README, `PeerConfig` docs, both `management.proto` copies and the
+  `pathvector-client` docs say so.
+- An operator who wants to tell a peer why it is being removed has to do so out of band.
+  Should that be needed, a per-call reason on `RemovePeer` would have to choose option 2
+  for that call; nothing asks for it yet.
+

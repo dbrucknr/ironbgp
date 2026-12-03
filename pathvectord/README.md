@@ -137,7 +137,7 @@ remote_as = 65001
 | `port` | `u16` | `179` | TCP port to connect to |
 | `import_default` | `"accept"` \| `"reject"` | eBGP: `"reject"`, iBGP: `"accept"` | What to do with routes that don't match any import policy term. eBGP defaults to reject per RFC 8212 |
 | `export_default` | `"accept"` \| `"reject"` | eBGP: `"reject"`, iBGP: `"accept"` | What to do with routes that don't match any export policy term |
-| `shutdown_message` | `string` | the `[daemon]` one | The reason this peer is sent when it is removed or the daemon stops (RFC 9003). Not checked when the file is read: one over 128 bytes is cut at a character boundary, and one with a control character is sent as it is |
+| `shutdown_message` | `string` | the `[daemon]` one | The reason this peer is sent when the daemon stops (RFC 9003). Not sent when the peer is removed: `RemovePeer` sends Cease / Peer De-configured, which RFC 9003 §2 gives no message (ADR-024). Not checked when the file is read: one over 128 bytes is cut at a character boundary, and one with a control character is sent as it is |
 | `is_rr_client` | `bool` | `false` | Make this iBGP peer a Route Reflector client (RFC 4456): its routes are reflected to all other iBGP peers, and other iBGP peers' routes to it, with `ORIGINATOR_ID` and `CLUSTER_LIST` set. Refused on an eBGP peer. See `cluster_id` |
 | `stale_route_time` | `u16` | `180` | RFC 8538 stale timer: the longest, in seconds, that a route kept by Graceful Restart may stay stale. `0` disables it. Dynamic peers use the default. See [The stale timer](#the-stale-timer-rfc-8538-41) |
 | `originated_next_hop_v4` | `"rewrite"` \| `"preserve"` | `"rewrite"` | The NEXT_HOP of an IPv4 route this daemon originates (`OriginateRoute`) toward this peer. `rewrite`: an eBGP peer is sent the session's local address (RFC 4271 §5.1.3), an iBGP peer the next hop given. `preserve`: the next hop given, to this peer whatever its type. See [What a peer is sent](#services) |
@@ -1824,7 +1824,7 @@ the two cases where pathvectord deletes a peer's routes and keeps it down send o
 
 | Why | NOTIFICATION without N | With N on both sides |
 |---|---|---|
-| `RemovePeer` | Cease / Administrative Shutdown (6/2), with `shutdown_message` if set | Cease / Hard Reset (6/9) carrying 6/2 and the same message (RFC 8538 §3.1, §5.2) |
+| `RemovePeer` | Cease / Peer De-configured (6/3, RFC 4486 §4), without `shutdown_message` (RFC 9003 §2 allows one only with 6/2 or 6/4) | Cease / Hard Reset (6/9) carrying 6/3 (RFC 8538 §3.1, §5.1) |
 | Maximum prefixes | Cease / Maximum Number of Prefixes Reached (6/1) | Cease / Hard Reset carrying 6/1 |
 
 "Both sides set N" means on the last session with the peer that reached Established (RFC 8538

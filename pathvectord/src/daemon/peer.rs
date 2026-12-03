@@ -1002,15 +1002,10 @@ pub(super) async fn run_command_processor<H, F, P>(
                 let marked = {
                     let mut s = state.write().await;
                     (s.adj_ribs_in.contains_key(&peer_ip) && s.pending_removal.insert(peer_ip))
-                        .then(|| {
-                            (
-                                stop_senders.lock().unwrap().get(&peer_ip).cloned(),
-                                s.shutdown_messages.get(&peer_ip).cloned(),
-                            )
-                        })
+                        .then(|| stop_senders.lock().unwrap().get(&peer_ip).cloned())
                 };
 
-                let Some((stop_tx, shutdown_reason)) = marked else {
+                let Some(stop_tx) = marked else {
                     tracing::debug!(
                         peer = %peer_ip,
                         "RemovePeer: not configured or already being removed, skipping"
@@ -1025,8 +1020,12 @@ pub(super) async fn run_command_processor<H, F, P>(
                 incoming_senders.write().await.remove(&peer_ip);
                 remove_listener_key(&listener_keys, peer_ip);
 
-                // Send Cease NOTIFICATION: "Administrative Shutdown", carrying
-                // the peer's shutdown_message (RFC 9003) if it has one.
+                // Send Cease NOTIFICATION "Peer De-configured" (ADR-024). RFC
+                // 4486 §4: "If a BGP speaker decides to de-configure a peer,
+                // then the speaker SHOULD send a NOTIFICATION message with the
+                // Error Code Cease and the Error Subcode "Peer De-configured"."
+                // The peer's shutdown_message is not sent: RFC 9003 §2 allows a
+                // Shutdown Communication only with subcode 2 or 4.
                 //
                 // `HardStop`: the peer's routes are deleted here, so the peer
                 // must not retain ours. With the RFC 8538 "N" bit exchanged the
@@ -1039,11 +1038,8 @@ pub(super) async fn run_command_processor<H, F, P>(
                 // removal whatever state the session was in.
                 if let Some(tx) = stop_tx {
                     let cease = NotificationMessage {
-                        error: NotificationError::Cease(CeaseError::AdministrativeShutdown),
-                        data: shutdown_reason
-                            .as_deref()
-                            .map(encode_shutdown_message)
-                            .unwrap_or_default(),
+                        error: NotificationError::Cease(CeaseError::PeerDeconfigured),
+                        data: vec![],
                     };
                     let _ = tx.send(SessionCommand::HardStop(cease)).await;
                     // A closed channel means the session task has died; its
