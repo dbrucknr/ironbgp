@@ -553,7 +553,8 @@ Qualifications:
   link-local next hop; BIRD shows one address). RFC 2545 §3 says "the link-local address shall be
   included in the Next Hop field if and only if the BGP speaker shares a common subnet with the
   entity identified by the global IPv6 address ... and the peer", which holds here. The checklist
-  does not ask for it and the tests do not assert it; see the issue linked from the PR.
+  does not ask for it and the tests do not assert it: tracked in
+  [#384](https://github.com/dbrucknr/pathvector/issues/384).
 - Without a harness wait, 5 of 8 IPv6 runs had one FRR session that did not establish: FRR resets
   an IPv6 session that arrives before its interface has a link-local address, and pathvectord redials only after
   ConnectRetry (120 s). The harness now waits for the routers' link-local addresses; the counts
