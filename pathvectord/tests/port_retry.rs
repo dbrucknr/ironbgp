@@ -115,13 +115,21 @@ async fn a_metrics_port_that_another_listener_answers_on_is_replaced() {
 /// before its management API listens.
 #[tokio::test]
 async fn a_bgp_port_taken_on_both_families_is_replaced() {
-    let v6 = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
-    v6.set_only_v6(true).unwrap();
-    v6.bind(&std::net::SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), 0).into())
-        .unwrap();
-    v6.listen(1).unwrap();
-    let port = v6.local_addr().unwrap().as_socket().unwrap().port();
-    let _v4 = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap();
+    // Held on IPv4 from the moment it is chosen, and then on IPv6 if that is
+    // free there too; otherwise another port. Never released in between.
+    let (_v4, _v6, port) = std::iter::repeat_with(|| {
+        let (v4, port) = held();
+        let v6 = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
+        v6.set_only_v6(true).unwrap();
+        v6.bind(&std::net::SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), port).into())
+            .ok()?;
+        v6.listen(1).unwrap();
+        Some((v4, v6, port))
+    })
+    .take(64)
+    .flatten()
+    .next()
+    .expect("a port free on both families");
     let mut site = Site::new("");
     site.choose_bgp_port = true;
     site.offer_first([free_port(), port]);
@@ -136,13 +144,21 @@ async fn a_bgp_port_taken_on_both_families_is_replaced() {
 #[tokio::test]
 #[should_panic(expected = "could not bind the BGP port")]
 async fn a_bgp_port_the_test_chose_that_is_taken_on_both_families_is_reported() {
-    let v6 = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
-    v6.set_only_v6(true).unwrap();
-    v6.bind(&std::net::SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), 0).into())
-        .unwrap();
-    v6.listen(1).unwrap();
-    let port = v6.local_addr().unwrap().as_socket().unwrap().port();
-    let _v4 = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap();
+    // Held on IPv4 from the moment it is chosen, and then on IPv6 if that is
+    // free there too; otherwise another port. Never released in between.
+    let (_v4, _v6, port) = std::iter::repeat_with(|| {
+        let (v4, port) = held();
+        let v6 = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
+        v6.set_only_v6(true).unwrap();
+        v6.bind(&std::net::SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), port).into())
+            .ok()?;
+        v6.listen(1).unwrap();
+        Some((v4, v6, port))
+    })
+    .take(64)
+    .flatten()
+    .next()
+    .expect("a port free on both families");
     let mut site = Site::new("");
     site.bgp_port = port;
     let _daemon = site.start().await;
@@ -159,18 +175,10 @@ async fn several_collisions_in_a_row_are_survived() {
     site.choose_metrics_port = true;
     // Management, BGP and metrics ports of each start. The first cannot bind
     // its management port, the second its BGP port, the third its metrics
-    // port; the fourth takes free ports.
-    site.offer_first([
-        grpc_taken,
-        free_port(),
-        free_port(),
-        free_port(),
-        bgp_taken,
-        free_port(),
-        free_port(),
-        free_port(),
-        metrics_taken,
-    ]);
+    // port; the fourth takes free ports. Chosen together, so that no two
+    // offers repeat a port and fail a start for another reason.
+    let [b1, m1, g2, m2, g3, b3] = free_ports();
+    site.offer_first([grpc_taken, b1, m1, g2, bgp_taken, m2, g3, b3, metrics_taken]);
 
     let mut daemon = site.start().await;
 
@@ -220,18 +228,19 @@ async fn a_dial_that_is_closed_at_once_is_still_a_dial() {
 /// the one that finds it taken.
 #[tokio::test]
 async fn a_bgp_port_taken_on_ipv6_alone_is_replaced() {
-    let port = free_port();
+    // Held on IPv6 from the moment it is chosen: a port chosen free and then
+    // bound here could be taken in between.
     let v6 = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
     v6.set_only_v6(true).unwrap();
-    v6.bind(&std::net::SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), port).into())
+    v6.bind(&std::net::SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), 0).into())
         .unwrap();
     v6.listen(1).unwrap();
-    // `free_port` asks for an IPv4 port, and `port` is held on IPv6 only, so
-    // the kernel can hand `port` back as the gRPC port. The daemon would then
-    // reject a config whose gRPC and BGP ports are equal.
-    let grpc_port = std::iter::repeat_with(free_port)
-        .find(|&p| p != port)
-        .unwrap();
+    let port = v6.local_addr().unwrap().as_socket().unwrap().port();
+    // `free_port` passes over a port held on IPv6, so it cannot hand `port`
+    // back as the gRPC port (the daemon would reject equal gRPC and BGP
+    // ports). Checked here too, since that is what this test depends on.
+    let grpc_port = free_port();
+    assert_ne!(grpc_port, port);
     let mut site = Site::new("");
     site.choose_bgp_port = true;
     site.offer_first([grpc_port, port]);

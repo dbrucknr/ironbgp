@@ -7,7 +7,7 @@ mod common;
 
 use std::{
     io::{Read as _, Write as _},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpStream},
     process::{Child, Stdio},
     time::{Duration, Instant},
 };
@@ -30,14 +30,6 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 /// also the floor a session applies (#164).
 const NO_REDIAL: Duration = Duration::from_millis(3500);
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// The status code of one health request, or `None` if nothing answered.
 fn readyz(port: u16) -> Option<u16> {
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -55,8 +47,9 @@ fn readyz(port: u16) -> Option<u16> {
 struct Unattended(Child);
 
 impl Unattended {
-    fn start(site: &Site) -> Self {
-        site.write_config(free_port());
+    /// `grpc_port` must not be the site's health port: chosen with it.
+    fn start(site: &Site, grpc_port: u16) -> Self {
+        site.write_config(grpc_port);
         Self(
             site.command()
                 .stdout(Stdio::null())
@@ -106,12 +99,13 @@ async fn bad_stored_state_exits_1_without_ever_being_ready() {
     ];
     for text in cases {
         let peer = FakePeer::bind().await;
-        let health = free_port();
+        // Distinct: a config giving both listeners one port is refused too.
+        let [grpc, health] = free_ports();
         let mut site = Site::new(peer.table("connect_retry_time = 1"));
         site.daemon_lines = format!("health_port = {health}");
         std::fs::write(site.sidecar(), text).unwrap();
 
-        let mut daemon = Unattended::start(&site);
+        let mut daemon = Unattended::start(&site, grpc);
         let deadline = Instant::now() + TIMEOUT;
         let status = loop {
             assert_ne!(readyz(health), Some(200), "{text:?}: ready");

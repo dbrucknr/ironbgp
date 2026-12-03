@@ -19,7 +19,10 @@ pub const ATTEMPTS: u32 = 3;
 #[derive(Debug)]
 pub struct Reservation {
     pub ports: Ports,
-    _held: Vec<TcpListener>,
+    /// In the order bgp, grpc, metrics, health. Only held, except by the
+    /// tests' stand-in for the daemon.
+    #[cfg_attr(not(test), allow(dead_code))]
+    held: Vec<TcpListener>,
 }
 
 fn hold(port: u16) -> std::io::Result<TcpListener> {
@@ -49,7 +52,7 @@ impl Reservation {
             metrics: port(2)?,
             health: port(3)?,
         };
-        Ok(Self { ports, _held: held })
+        Ok(Self { ports, held })
     }
 
     /// The same ports again, while no daemon has them.
@@ -62,7 +65,7 @@ impl Reservation {
             .into_iter()
             .map(hold)
             .collect::<Result<_, _>>()?;
-        Ok(Self { ports, _held: held })
+        Ok(Self { ports, held })
     }
 }
 
@@ -115,6 +118,14 @@ pub fn collision(log: &str, ports: Ports) -> Option<Collision> {
 /// What [`start`] drives, apart from the daemon so that the rule can be
 /// tested without one.
 pub(crate) trait Launch {
+    /// Gives up the reservation of the ports the next [`Launch::launch`] is
+    /// given, immediately before it. The daemon can only bind a port that is
+    /// free, so it is released; a stand-in that binds in this process can
+    /// keep the sockets instead, with no moment at which another process can
+    /// take one.
+    fn hand_over(&mut self, reserved: Option<Reservation>) {
+        drop(reserved);
+    }
     /// Starts the daemon on `ports` and waits for it to be ready.
     async fn launch(&mut self, ports: Ports) -> Result<(), String>;
     /// What this attempt has logged.
@@ -142,7 +153,7 @@ pub(crate) async fn start<L: Launch>(
     let mut attempt = 1;
     loop {
         // The handoff: released immediately before the daemon is started.
-        drop(reserved.take());
+        launcher.hand_over(reserved.take());
         let ready = launcher.launch(ports).await;
         let Some(found) = collision(&launcher.daemon_log(), ports) else {
             return ready;
@@ -189,6 +200,20 @@ mod tests {
         /// Whatever holds the ports: the daemon's and the intruder's.
         daemon: Vec<TcpListener>,
         intruder: Vec<TcpListener>,
+        /// The sockets of the reservation handed over for the next launch.
+        handed_over: Vec<(u16, TcpListener)>,
+    }
+
+    impl StandIn {
+        /// The socket for `port`: the one handed over if there is one, so that
+        /// no other process can take the port between the handoff and this
+        /// bind (#253), or else a new bind.
+        fn bind(&mut self, port: u16) -> std::io::Result<TcpListener> {
+            match self.handed_over.iter().position(|&(p, _)| p == port) {
+                Some(i) => Ok(self.handed_over.swap_remove(i).1),
+                None => hold(port),
+            }
+        }
     }
 
     fn metrics(p: Ports) -> u16 {
@@ -200,13 +225,27 @@ mod tests {
     }
 
     impl Launch for StandIn {
+        fn hand_over(&mut self, reserved: Option<Reservation>) {
+            let Some(reserved) = reserved else { return };
+            let p = reserved.ports;
+            let order = [p.bgp, p.grpc, p.metrics, p.health];
+            self.handed_over = order.into_iter().zip(reserved.held).collect();
+        }
+
         async fn launch(&mut self, ports: Ports) -> Result<(), String> {
             self.launches.push(ports);
             self.log.clear();
             let attempt = u32::try_from(self.launches.len()).unwrap();
-            // Succeeds only if the reservation has been released.
-            for (_, port) in self.taken.iter().filter(|&&(n, _)| n == attempt) {
-                self.intruder.push(hold(port(ports)).unwrap());
+            // Something else takes these ports at the handoff.
+            let taken: Vec<u16> = self
+                .taken
+                .iter()
+                .filter(|&&(n, _)| n == attempt)
+                .map(|(_, port)| port(ports))
+                .collect();
+            for port in taken {
+                let socket = self.bind(port).unwrap();
+                self.intruder.push(socket);
             }
             if let Some(why) = self.broken {
                 self.log = format!("ERROR pathvectord: startup failed detail={why}\n");
@@ -219,7 +258,7 @@ mod tests {
                 (ports.metrics, true),
                 (ports.health, false),
             ] {
-                match hold(port) {
+                match self.bind(port) {
                     Ok(l) => self.daemon.push(l),
                     Err(e) => {
                         writeln!(self.log, "ERROR cannot bind 0.0.0.0:{port}: {e}").unwrap();
@@ -229,6 +268,7 @@ mod tests {
                     }
                 }
             }
+            self.handed_over.clear();
             ready
         }
 
@@ -263,10 +303,31 @@ mod tests {
             let e = hold(port).expect_err("held");
             assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
         }
-        drop(reserved);
-        let again = Reservation::of(p).expect("released, so they can be held again");
-        assert!(hold(p.metrics).is_err());
-        drop(again);
+    }
+
+    /// Dropping a reservation releases its ports. Another process can take
+    /// one of them between the release and the test's bind (seen in 7 of
+    /// 2,000 runs with other processes binding free ports), so only that
+    /// failure is tried again, on new ports; a reservation that kept its ports
+    /// fails every try.
+    #[test]
+    fn a_dropped_reservation_releases_its_ports() {
+        const TRIES: usize = 5;
+        let mut taken = Vec::new();
+        for _ in 0..TRIES {
+            let reserved = Reservation::new().unwrap();
+            let p = reserved.ports;
+            drop(reserved);
+            match Reservation::of(p) {
+                Ok(_again) => {
+                    assert!(hold(p.metrics).is_err());
+                    return;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => taken.push(p),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        panic!("not released in {TRIES} tries: {taken:?}");
     }
 
     #[tokio::test]

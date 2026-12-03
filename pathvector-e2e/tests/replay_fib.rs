@@ -37,7 +37,8 @@ use pathvector_client::{
 };
 use pathvector_e2e::{
     ContainerGuard, DockerNetwork, GOBGPD_IMAGE, PATHVECTORD_GRPC_PORT, PATHVECTORD_IMAGE,
-    alloc_grpc_port, alloc_test_id, docker_output, docker_start, wait_container_healthy,
+    SubnetPool, alloc_grpc_port, alloc_test_id, docker_output, docker_start,
+    wait_container_healthy,
 };
 use serde_json::Value;
 use tempfile::NamedTempFile;
@@ -151,14 +152,10 @@ impl Site {
     /// would reach them at once.
     fn start() -> Self {
         let id = alloc_test_id();
-        let third = id % 256;
-        let ip = |host: u8| format!("10.231.{third}.{host}");
-        let (daemon_ip, dialled_ip, dialling_ip) = (ip(2), ip(3), ip(4));
         let network_name = format!("pathvector-replay-fib-{id}");
-        let network = DockerNetwork::create_with_subnet(
-            network_name.clone(),
-            &format!("10.231.{third}.0/24"),
-        );
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
+        let ip = |host: u8| network.subnet().host_str(host);
+        let (daemon_ip, dialled_ip, dialling_ip) = (ip(2), ip(3), ip(4));
 
         let configs = vec![
             gobgp_config("1.0.0.3", &daemon_ip, true),

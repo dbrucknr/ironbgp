@@ -754,14 +754,17 @@ async fn event_loop_drain_coalesces_rapid_burst() {
             .unwrap();
     }
 
-    // Yield long enough for the event loop to drain all 10 events and flush.
-    // 100ms >> any realistic scheduler latency; MRAI timer fires every 15s
-    // so it will not interfere.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
+    // Read until all 10 prefixes have arrived, however long the loop takes to
+    // run (#253): what is counted is the messages they came in, not what had
+    // arrived by some time. The timeout only bounds a loop that never sends
+    // them; the MRAI timer fires every 15 s, so it does not interfere.
     let mut total_messages = 0usize;
     let mut total_prefixes = 0usize;
-    while let Ok(msg) = rx_b.try_recv() {
+    while total_prefixes < 10 {
+        let msg = tokio::time::timeout(Duration::from_secs(10), rx_b.recv())
+            .await
+            .unwrap_or_else(|_| panic!("only {total_prefixes} of 10 prefixes arrived at peer_b"))
+            .expect("peer_b's channel closed");
         total_messages += 1;
         total_prefixes += msg.announced.len();
     }
