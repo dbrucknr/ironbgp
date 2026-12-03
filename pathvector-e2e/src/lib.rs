@@ -221,6 +221,7 @@ pub fn daemon_binary() -> PathBuf {
 
 // ── Docker network management ─────────────────────────────────────────────────
 
+pub mod receiving_next_hop;
 pub mod subnet;
 
 pub use subnet::{Subnet, SubnetPool};

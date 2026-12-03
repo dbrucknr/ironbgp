@@ -20,6 +20,7 @@ futures            = { workspace = true }
 tempfile           = "3"
 testcontainers     = "0.28"
 serde_json         = "1"
+tonic              = { workspace = true }
 
 # Both binaries run as long-lived servers inside test-fixture Docker
 # containers (see Dockerfile.mock-rtr / Dockerfile.mock-bgp-peer) — they are
