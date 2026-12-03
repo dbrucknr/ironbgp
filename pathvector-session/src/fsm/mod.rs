@@ -273,6 +273,37 @@ pub struct SessionInfo {
     /// Carries the full address family (v4 or v6, matching the session's own
     /// transport) — the daemon decides how to use it per address family.
     pub local_addr: Option<IpAddr>,
+    /// Where to queue the UPDATEs to send on this session, and only this one.
+    ///
+    /// Set by the transport layer, like `local_addr`; `None` from the FSM
+    /// itself and from test doubles that have no queue. See [`UpdateSender`].
+    pub updates: Option<UpdateSender>,
+}
+
+/// The sending end of one session's outbound UPDATE queue.
+///
+/// Each time a session reaches Established the transport layer makes a new
+/// queue and hands its sender out with [`SessionInfo`]. It closes the queue
+/// when that session leaves Established, discarding what was still queued.
+/// So an UPDATE built for one session is never written on another (RFC 4271
+/// §3.1: closing the connection "implicitly removes all routes the pair of
+/// speakers had advertised to each other from service", so what the next
+/// session's peer holds starts from nothing), and a sender can tell the two
+/// ways a send can fail apart:
+///
+/// - [`TrySendError::Full`](tokio::sync::mpsc::error::TrySendError::Full): the
+///   session is up and its queue has no room yet. Wait for room.
+/// - [`TrySendError::Closed`](tokio::sync::mpsc::error::TrySendError::Closed):
+///   the session has ended. Whatever was meant for it is moot.
+///
+/// Compares equal to another sender of the same queue.
+#[derive(Debug, Clone)]
+pub struct UpdateSender(pub tokio::sync::mpsc::Sender<UpdateMessage>);
+
+impl PartialEq for UpdateSender {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
 }
 
 // ── States ────────────────────────────────────────────────────────────────────
@@ -1213,6 +1244,7 @@ impl Fsm {
             peer_capabilities: peer.capabilities.clone(),
             peer_type,
             local_addr: None,
+            updates: None,
         })
     }
 }

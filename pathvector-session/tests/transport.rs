@@ -1601,10 +1601,10 @@ async fn updates_to_a_legacy_peer_are_encoded_with_two_octet_asns() {
 
     let mut handle = spawn(local_config(addr));
     handle.start().await;
-    assert!(matches!(
-        next_event(&mut handle).await,
-        SessionEvent::Established(_)
-    ));
+    let SessionEvent::Established(info) = next_event(&mut handle).await else {
+        panic!("not Established");
+    };
+    let updates = info.updates.expect("a spawned session has a queue").0;
 
     let msg = UpdateMessage {
         withdrawn: vec![],
@@ -1618,7 +1618,7 @@ async fn updates_to_a_legacy_peer_are_encoded_with_two_octet_asns() {
         ],
         announced: vec![pathvector_types::Nlri::new(Ipv4Addr::new(198, 51, 100, 0), 24).unwrap()],
     };
-    handle.update_sender().send(msg).await.unwrap();
+    updates.send(msg).await.unwrap();
 
     let frame = tokio::time::timeout(Duration::from_secs(5), frame_rx)
         .await
@@ -1666,10 +1666,10 @@ async fn four_octet_peer_keeps_four_octet_as_path_and_as4_path_is_discarded() {
 
     let mut handle = spawn(local_config(addr));
     handle.start().await;
-    assert!(matches!(
-        next_event(&mut handle).await,
-        SessionEvent::Established(_)
-    ));
+    let SessionEvent::Established(info) = next_event(&mut handle).await else {
+        panic!("not Established");
+    };
+    let updates = info.updates.expect("a spawned session has a queue").0;
 
     let got = expect_route_update(next_event(&mut handle).await);
     assert!(got.withdrawn.is_empty());
@@ -1692,7 +1692,7 @@ async fn four_octet_peer_keeps_four_octet_as_path_and_as4_path_is_discarded() {
         ],
         announced: vec![pathvector_types::Nlri::new(Ipv4Addr::new(198, 51, 100, 0), 24).unwrap()],
     };
-    handle.update_sender().send(msg).await.unwrap();
+    updates.send(msg).await.unwrap();
     let frame = tokio::time::timeout(Duration::from_secs(5), frame_rx)
         .await
         .expect("timed out waiting for the UPDATE")

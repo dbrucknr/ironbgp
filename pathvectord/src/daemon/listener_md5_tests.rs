@@ -51,9 +51,6 @@ impl SessionHandle for ProbeHandle {
     async fn next_event(&mut self) -> Option<SessionEvent> {
         std::future::pending().await
     }
-    fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
-        mpsc::channel(1).0
-    }
     fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
         mpsc::channel(1).0
     }

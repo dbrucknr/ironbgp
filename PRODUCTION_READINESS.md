@@ -101,17 +101,32 @@ coalescing budget, and a single large event — a full-table peer teardown
 (about 2.3 s), a session's initial dump — still holds the lock for its whole
 duration.
 
-**Full-table outbound is not qualified (issue #281).** A full-table dump to
-one peer — the initial dump to a peer whose export policy accepts a full
-table, or an export policy changed to accept — overflows the 256-message
-outbound queue after a few UPDATEs and resets the session. Closing this
-needs paced, resumable per-peer dumps with bounded work and memory (no
-waiting for queue capacity under the write lock; a change during a dump must
-not be overwritten by an older snapshot entry; End-of-RIB after the dump;
-disconnect, removal, policy change and cancellation invalidate it), tested
-for initial dumps, export reject→accept, route refresh, slow and non-reading
-peers, concurrent churn and reconnect, with peer-observed checks and a
-stale-dump negative control. Teardown, GR recovery, route refresh, RPKI cache replacement and export
+**Full-table outbound is not qualified (issue #281).** Until 2026-12-03 a
+full-table dump to one peer overflowed the 256-message outbound queue and
+reset the session. This happened on the initial dump to a peer whose export
+policy accepts a full table, and when an export policy was changed to accept.
+Delivery is now paced (#281 part 2): each session has its own queue (#373),
+the daemon keeps the prefixes owed to it and builds each UPDATE from the
+Adj-RIB-Out when it is sent, and a full queue waits for room instead of
+resetting the session. End-of-RIB follows the dump once.
+
+What is shown, with peer-observed checks:
+
+- by tests, for initial dumps, export changes, route refresh, slow and
+  non-reading peers (the latter closed only by the RFC 9687 SendHoldTimer),
+  churn during the dump and reconnect, with a stale-snapshot negative control;
+- by the capacity harness, against BIRD receivers at 4,096-octet messages
+  (see the PR for the numbers).
+
+Still open:
+
+- the initial dump still marks the whole table in one pass under the write
+  lock, so a full-table dump holds the lock for that pass (a paced walk is
+  the next part of #281);
+- work and memory are bounded by the table, not by a fixed budget;
+- no deployment-scale soak has been run.
+
+Teardown, GR recovery, route refresh, RPKI cache replacement and export
 re-evaluation have not been rerun at more than one loader.
 
 All peer events currently converge on one daemon event loop and a broad
@@ -304,7 +319,7 @@ Its passing runs are not readiness evidence.
 |---|---|
 | Harness implemented | yes |
 | Smoke and bounded runs | smoke and 5- and 15-minute long runs pass against `main` at `d07b3d1c` with formerly expected failures required. Earlier passes stay invalid for the re-advertisement check and did not check some message lengths or the RSS peak after the cycles. Remaining known failures are reported as expected failures and preserved as fixtures |
-| Combined candidate verified, expected failures required | partly: recovery after protocol errors (#164), the reset of a stalled peer, a persisted import restriction (#237) and next-hop resolution apart from `fib_table` (#300, by fixture) are required. #281 is open; TLS and RIB/FIB are not exercised |
+| Combined candidate verified, expected failures required | partly: recovery after protocol errors (#164), the reset of a stalled peer, a persisted import restriction (#237) and next-hop resolution apart from `fib_table` (#300, by fixture) are required. Since #281 part 2 a full queue no longer resets a peer, so the stalled-peer hook (`overflow-from-management-changes-acted-on`), which expects that reset, has to be revised before the next run. #281 is open; TLS and RIB/FIB are not exercised |
 | **Release gate:** uninterrupted soak of at least 24 hours, and a longer one, run by hand on a dedicated machine, results retained | **outstanding** |
 
 No CI workflow runs the harness yet (one with a pull-request smoke run and

@@ -141,15 +141,6 @@ pub(super) fn route_reset(notification: NotificationMessage) -> SessionCommand {
     }
 }
 
-/// A reset of a session that should come back by itself
-/// ([`SessionCommand::AutomaticStop`]), with a Cease of the given subcode.
-pub(super) fn automatic_stop(subcode: CeaseError) -> SessionCommand {
-    SessionCommand::AutomaticStop(NotificationMessage {
-        error: NotificationError::Cease(subcode),
-        data: vec![],
-    })
-}
-
 /// Sends `command` to `peer`'s session, if it still has one.
 ///
 /// The stop-sender lock is released before the send is awaited.

@@ -301,25 +301,27 @@ fn overflow_a(state: &mut DaemonState) -> (UpdateMessage, mpsc::Receiver<UpdateM
     (from_b, full_rx)
 }
 
-/// RFC 4271 §8.2.2 AutomaticStop: a peer whose outbound channel overflowed is
-/// reset with Cease/Out of Resources, so once that reset is issued its queued
-/// UPDATEs are refused too.
+/// #281: a full UPDATE queue toward A is back-pressure, not a reason to close
+/// A's session (only RFC 9687's SendHoldTimer closes one whose peer reads
+/// nothing). A stays open, and what it sends next is still applied.
 #[test]
-fn updates_queued_behind_a_stalled_peers_reset_change_nothing() {
+fn a_full_queue_does_not_close_the_session() {
     let (mut state, mut receivers, fib) = limited(None);
     let (from_b, _full) = overflow_a(&mut state);
     assert!(state.on_route_update(b(), from_b).is_none());
     state.flush_pending();
-    // What the event loop does before it sends the reset.
-    assert_eq!(state.take_stalled_peers(), vec![a()]);
+    assert!(!state.closing.is_closing(a()));
+    assert!(!state.room.take().is_empty(), "the pump waits for room");
     drain(&mut state, &mut receivers);
     let before = tables(&state, &fib);
-
-    for (what, msg) in late_updates() {
-        assert!(state.on_route_update(a(), msg).is_none(), "{what}");
-        assert_eq!(tables(&state, &fib), before, "after {what}");
-    }
-    assert!(state.take_stalled_peers().is_empty(), "no second reset");
+    let (what, msg) = late_updates().into_iter().next().unwrap();
+    assert!(state.on_route_update(a(), msg).is_none(), "{what}");
+    state.flush_pending();
+    assert_ne!(
+        tables(&state, &fib),
+        before,
+        "A's UPDATE was refused: {what}"
+    );
 }
 
 /// RFC 4271 §8.2.2 ManualStop: a peer being removed is sent its stop at once;
@@ -459,29 +461,16 @@ async fn event_loop_refuses_updates_queued_behind_the_cease() {
     }
 }
 
+/// #281, through the event loop: filling A's queue sends A no NOTIFICATION.
 #[tokio::test]
-async fn event_loop_refuses_updates_queued_behind_a_stalled_peers_reset() {
-    let (mut state, _receivers, fib) = limited(None);
+async fn event_loop_does_not_reset_a_peer_whose_queue_is_full() {
+    let (mut state, _receivers, _fib) = limited(None);
     let (overflow, _full) = overflow_a(&mut state);
     let mut daemon = Loop::new(state);
     daemon
         .run(vec![(b(), SessionEvent::RouteUpdate(overflow))])
         .await;
-    let before = tables(&*daemon.state.read().await, &fib);
-
-    for (what, msg) in late_updates() {
-        daemon.run(vec![from_a(msg)]).await;
-        assert_eq!(tables(&*daemon.state.read().await, &fib), before, "{what}");
-    }
-    assert_eq!(
-        daemon
-            .a_notifications()
-            .iter()
-            .map(|n| &n.error)
-            .collect::<Vec<_>>(),
-        vec![&NotificationError::Cease(CeaseError::OutOfResources)],
-        "one reset"
-    );
+    assert!(daemon.a_notifications().is_empty(), "a full queue reset A");
 }
 
 // ── Interleavings ─────────────────────────────────────────────────────────
@@ -565,6 +554,7 @@ fn a_established() -> (IpAddr, SessionEvent) {
             peer_capabilities: vec![Capability::FourByteAsn(AS_A)],
             peer_type: PeerType::External,
             local_addr: None,
+            updates: None,
         }),
     )
 }
