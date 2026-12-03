@@ -89,6 +89,13 @@ pub(in crate::daemon) fn handle_session_terminated(
     peer_ip: IpAddr,
     termination_reason: TerminationReason,
 ) {
+    // RFC 4486 §4 bounds *consecutive* restarts after a max-prefix CEASE. A
+    // session that ended for another reason breaks the run. The limit's own
+    // stop, and the stop of a session held down after it, are the daemon's
+    // NOTIFICATION, reported as `OperatorStop`.
+    if termination_reason != TerminationReason::OperatorStop && !s.is_max_prefix_held(peer_ip) {
+        s.prefix_restarts.clear(peer_ip);
+    }
     // Issue #218. While a restart window is open, no session has been
     // Established since the one that opened it (`on_established` closes it), so
     // a `Terminated` now can only come from a connection that failed on the way

@@ -254,8 +254,9 @@ fn rfc4271_8_2_2_connect_and_active_drop_to_idle_on_update_and_every_malformed_o
             assert_eq!(
                 out,
                 vec![
+                    FsmOutput::StopConnectRetryTimer,
                     FsmOutput::CloseTcpConnection,
-                    FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+                    FsmOutput::StartIdleHoldTimer,
                 ],
                 "{state:?} / {label}"
             );
@@ -288,7 +289,7 @@ fn rfc4271_8_2_2_open_sent_sends_fsm_error_for_update_and_every_malformed_outcom
                 fsm_error_notification(NotificationError::FsmErrorOpenSent),
                 FsmOutput::StopHoldTimer,
                 FsmOutput::CloseTcpConnection,
-                FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+                FsmOutput::StartIdleHoldTimer,
             ],
             "{label}"
         );
@@ -315,7 +316,7 @@ fn rfc4271_8_2_2_open_confirm_sends_fsm_error_for_update_and_every_malformed_out
                 FsmOutput::StopHoldTimer,
                 FsmOutput::StopKeepaliveTimer,
                 FsmOutput::CloseTcpConnection,
-                FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+                FsmOutput::StartIdleHoldTimer,
             ],
             "{label}"
         );
@@ -402,7 +403,7 @@ fn rfc4271_8_2_2_established_session_reset_sends_exact_update_error_and_reconnec
             FsmOutput::SendMessage(BgpMessage::Notification(notif)),
             FsmOutput::CloseTcpConnection,
             FsmOutput::SessionTerminated,
-            FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+            FsmOutput::StartIdleHoldTimer,
         ]
     );
 }
@@ -428,7 +429,7 @@ fn rfc7606_5_2_missing_nlri_escalates_to_malformed_attribute_list_reset() {
             })),
             FsmOutput::CloseTcpConnection,
             FsmOutput::SessionTerminated,
-            FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+            FsmOutput::StartIdleHoldTimer,
         ]
     );
 }

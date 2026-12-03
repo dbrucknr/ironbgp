@@ -308,6 +308,11 @@ impl Daemon {
             max_prefixes_v4,
             max_prefixes_v6: None,
             max_prefixes_restart,
+            idle_hold_time: None,
+            // Reconnections here are timed against other timers; damping
+            // (`pathvector_session::fsm::IdleHoldPolicy`) is tested on its own.
+            max_idle_hold_time: Some(1),
+            automatic_retry_limit: None,
             role: None,
             confederation_member: false,
             stale_route_time,

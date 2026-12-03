@@ -196,6 +196,41 @@ fn connect_retry_time_of_zero_is_refused() {
     assert!(errors("", &["connect_retry_time = 1"]).is_empty());
 }
 
+/// RFC 4271 §8.1.1 `IdleHoldTime`: a zero hold would be raised to the
+/// session's floor, so it is refused, as is a maximum below the initial wait.
+#[test]
+fn idle_hold_times_of_zero_or_inverted_are_refused() {
+    assert_one_error("", &["idle_hold_time = 0"], "idle_hold_time");
+    assert_one_error("", &["max_idle_hold_time = 0"], "max_idle_hold_time");
+    assert_one_error(
+        "",
+        &["idle_hold_time = 30\nmax_idle_hold_time = 10"],
+        "max_idle_hold_time",
+    );
+    assert!(errors("", &["idle_hold_time = 5\nmax_idle_hold_time = 5"]).is_empty());
+}
+
+/// RFC 4724 §4.2: "If the session does not get re-established within the
+/// "Restart Time" that the peer advertised previously, the Receiving Speaker
+/// MUST delete all the stale routes". The first restart must come before it.
+#[test]
+fn rfc4724_4_2_idle_hold_must_be_under_the_restart_time() {
+    assert_one_error(
+        "graceful_restart_time = 120",
+        &["idle_hold_time = 120"],
+        "idle_hold_time",
+    );
+    assert!(errors("graceful_restart_time = 120", &["idle_hold_time = 119"]).is_empty());
+    assert!(
+        errors("graceful_restart_time = 120", &[""]).is_empty(),
+        "the default"
+    );
+    assert!(
+        errors("", &["idle_hold_time = 600"]).is_empty(),
+        "no Restart Time, nothing kept to lose"
+    );
+}
+
 /// RFC 4724 §3: Restart Time is 12 bits. The value is clamped, as it always
 /// has been, so this is a warning.
 #[test]

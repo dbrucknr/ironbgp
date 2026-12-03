@@ -63,9 +63,10 @@ use proto::{
     PeerEventType, PeerState, PolicyAction, RemovePeerRequest, RemovePeerResponse, Route,
     RouteEvent, RouteEventType, RouteResponse, SetExportDefaultRequest, SetExportDefaultResponse,
     SetImportDefaultRequest, SetImportDefaultResponse, SoftResetRequest, SoftResetResponse,
-    ValidateRoaRequest, ValidateRoaResponse, WatchPeersRequest, WatchRoutesRequest,
-    WithdrawOriginatedRouteRequest, WithdrawOriginatedRouteResponse,
-    WithdrawOriginatedRoutesRequest, WithdrawOriginatedRoutesResponse,
+    StartPeerRequest, StartPeerResponse, ValidateRoaRequest, ValidateRoaResponse,
+    WatchPeersRequest, WatchRoutesRequest, WithdrawOriginatedRouteRequest,
+    WithdrawOriginatedRouteResponse, WithdrawOriginatedRoutesRequest,
+    WithdrawOriginatedRoutesResponse,
     daemon_service_server::{DaemonService, DaemonServiceServer},
     origination_service_server::{OriginationService, OriginationServiceServer},
     peer_service_server::{PeerService, PeerServiceServer},
@@ -590,6 +591,9 @@ impl PeerService for PeerServiceImpl {
             max_prefixes_v4: None,
             max_prefixes_v6: None,
             max_prefixes_restart: None,
+            idle_hold_time: None,
+            max_idle_hold_time: None,
+            automatic_retry_limit: None,
             role: None,
             // TODO(RFC 5065): the AddPeer RPC does not yet expose a
             // confederation_member field; dynamically-added peers cannot be
@@ -730,6 +734,41 @@ impl PeerService for PeerServiceImpl {
 
         Ok(Response::new(SoftResetResponse {
             persistence: proto_persistence(Persistence::NoState),
+        }))
+    }
+
+    async fn start_peer(
+        &self,
+        request: Request<StartPeerRequest>,
+    ) -> Result<Response<StartPeerResponse>, Status> {
+        use crate::daemon::StartPeerError;
+
+        let addr: IpAddr = request
+            .into_inner()
+            .address
+            .parse()
+            .map_err(|_| Status::invalid_argument("address must be a valid IP address"))?;
+        let session = self.stop_senders.lock().unwrap().get(&addr).cloned();
+        let mut s = self.state.write().await;
+        s.start_peer(addr, session.as_ref()).map_err(|e| match e {
+            StartPeerError::NotConfigured => {
+                Status::not_found(format!("peer {addr} is not configured"))
+            }
+            StartPeerError::Removing => {
+                Status::failed_precondition(format!("peer {addr} is being removed"))
+            }
+            StartPeerError::StartupHeld => {
+                Status::failed_precondition("the daemon holds every session until CompleteReplay")
+            }
+            StartPeerError::NoSession => Status::failed_precondition(format!(
+                "peer {addr} has no session task; it needs RemovePeer"
+            )),
+            StartPeerError::Busy => {
+                Status::unavailable(format!("peer {addr}'s session is busy; retry"))
+            }
+        })?;
+        Ok(Response::new(StartPeerResponse {
+            persistence: proto_persistence(Persistence::Ephemeral),
         }))
     }
 
@@ -2115,6 +2154,9 @@ mod tests {
                 max_prefixes_v4: None,
                 max_prefixes_v6: None,
                 max_prefixes_restart: None,
+                idle_hold_time: None,
+                max_idle_hold_time: None,
+                automatic_retry_limit: None,
                 role: None,
                 confederation_member: false,
                 stale_route_time: Default::default(),
@@ -3101,6 +3143,54 @@ mod tests {
             cmd_rx.try_recv().is_err(),
             "no DaemonCommand must be sent when FAILED_PRECONDITION is returned"
         );
+    }
+
+    // ── start_peer: RFC 4486 §4 administrative intervention ─────────────────
+
+    /// `StartPeer` sends the session a `ManualStart` and releases a
+    /// maximum-prefix hold-down; each refusal has its status code.
+    #[tokio::test]
+    async fn start_peer_starts_the_session_and_maps_refusals() {
+        let peer_ip: Ipv4Addr = "10.9.0.7".parse().unwrap();
+        let peer = IpAddr::V4(peer_ip);
+        let state = arc_state(65001, &[(peer_ip, 65002)]);
+        state.write().await.max_prefix_latched.insert(peer);
+        let (tx, mut rx) = mpsc::channel(1);
+        let stop_senders = noop_stop_senders();
+        stop_senders.lock().unwrap().insert(peer, tx);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let svc = PeerServiceImpl {
+            state: Arc::clone(&state),
+            cmd_tx,
+            stop_senders,
+        };
+        let start = |address: &str| {
+            Request::new(proto::StartPeerRequest {
+                address: address.into(),
+            })
+        };
+
+        let response = svc.start_peer(start("10.9.0.7")).await.unwrap();
+        assert_eq!(
+            response.into_inner().persistence,
+            proto::Persistence::Ephemeral as i32
+        );
+        assert!(matches!(rx.try_recv(), Ok(SessionCommand::Start)));
+        assert!(!state.read().await.max_prefix_latched.contains(&peer));
+
+        // The queue holds one command: a second Start fills it, a third
+        // finds it full and changes nothing.
+        svc.start_peer(start("10.9.0.7")).await.unwrap();
+        let busy = svc.start_peer(start("10.9.0.7")).await.unwrap_err();
+        assert_eq!(busy.code(), tonic::Code::Unavailable);
+
+        let invalid = svc.start_peer(start("nope")).await.unwrap_err();
+        assert_eq!(invalid.code(), tonic::Code::InvalidArgument);
+        let unknown = svc.start_peer(start("10.9.0.8")).await.unwrap_err();
+        assert_eq!(unknown.code(), tonic::Code::NotFound);
+        state.write().await.pending_removal.insert(peer);
+        let removing = svc.start_peer(start("10.9.0.7")).await.unwrap_err();
+        assert_eq!(removing.code(), tonic::Code::FailedPrecondition);
     }
 
     // ── soft_reset: RFC 2918 capability guard ────────────────────────────────

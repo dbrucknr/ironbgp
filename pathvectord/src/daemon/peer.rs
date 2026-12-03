@@ -66,6 +66,7 @@ impl DaemonState {
         if let Some(restart) = peer.max_prefixes_restart.filter(|&r| r > 0) {
             self.peer_max_prefixes_restart.insert(peer.address, restart);
         }
+        self.prefix_restarts.configure(peer);
         let rib = Arc::make_mut(&mut self.rib);
         rib.peer_remote_as.insert(peer.address, peer.remote_as);
         if peer.next_hop_self {
@@ -143,6 +144,7 @@ impl DaemonState {
         self.peer_max_prefixes_restart.remove(&peer_ip);
         self.max_prefix_idle.remove(&peer_ip);
         self.max_prefix_latched.remove(&peer_ip);
+        self.prefix_restarts.remove(peer_ip);
         self.closing.forget(peer_ip);
         let rib = Arc::make_mut(&mut self.rib);
         rib.peer_remote_as.remove(&peer_ip);
@@ -943,6 +945,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                         .map_or(DEFAULT_CONNECT_RETRY_TIME, |s| {
                             std::time::Duration::from_secs(u64::from(s))
                         }),
+                    idle_hold: peer.idle_hold_policy(),
                     // RFC 9687 §6 RECOMMENDS enabling it without configuration.
                     send_hold_time: SendHoldTime::RECOMMENDED,
                 };

@@ -46,7 +46,7 @@ fn peer_open() -> FsmInput {
 fn connect(fsm: &mut Fsm) -> Vec<Capability> {
     match fsm.state() {
         State::Idle if fsm.has_been_established => {
-            fsm.process(FsmInput::ConnectRetryTimerExpired);
+            fsm.process(FsmInput::IdleHoldTimerExpired);
         }
         State::Idle => {
             fsm.process(FsmInput::ManualStart);

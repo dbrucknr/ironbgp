@@ -628,8 +628,8 @@ mod real_session {
     /// its route a stale time after the first loss.
     #[tokio::test]
     async fn repeated_restarts_do_not_keep_a_stale_route() {
-        // Each reconnection takes the session's one-second floor on the
-        // `ConnectRetry` interval, so the limit has to span several of them.
+        // Each reconnection waits the one-second `IdleHoldTime` (the harness
+        // turns damping off), so the limit has to span several of them.
         let limit = Duration::from_secs(4);
         let daemon = Daemon::start_with_stale_route_time(StaleRouteTime::from(4)).await;
         let prefix: Nlri<Ipv4Addr> = "192.0.2.0/24".parse().unwrap();

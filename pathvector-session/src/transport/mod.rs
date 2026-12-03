@@ -47,6 +47,9 @@ use crate::message::{
     NotificationError, NotificationMessage, OpenMessage, OpenMsgError, UpdateMessage,
 };
 
+use crate::fsm::{Damping, refuses_retry};
+pub use crate::fsm::{IdleHoldPolicy, MIN_IDLE_HOLD_TIME};
+
 pub use link::{BgpReader, BgpTransport, BgpWriter, MessagesWritten};
 use link::{FramedBgpTransport, Link, Outbound, ready_now};
 use outbox::Outbox;
@@ -273,9 +276,16 @@ pub struct SessionConfig {
     pub hold_time: u16,
     /// RFC 4271 §8.1 `ConnectRetry` timer interval.  Use
     /// [`DEFAULT_CONNECT_RETRY_TIME`] for the RFC-recommended 120 s default.
-    /// Set lower in tests or latency-sensitive deployments. A value below
+    /// It paces dials in Connect and Active only: a session in Idle starts
+    /// again on the `IdleHoldTimer` (`idle_hold`). A value below
     /// [`MIN_CONNECT_RETRY_TIME`] is raised to it.
     pub connect_retry_time: std::time::Duration,
+    /// How long the session stays in Idle before it starts again by itself
+    /// after a failure (RFC 4271 §8.1.1 `IdleHoldTime`, with
+    /// `DampPeerOscillations`), and RFC 4486 §4's bound on consecutive
+    /// retries. [`IdleHoldPolicy::default`] restarts after 1 s, doubling for a
+    /// peer that keeps failing, up to 60 s.
+    pub idle_hold: IdleHoldPolicy,
     /// RFC 9687 `SendHoldTime`: how long the session stays up when no BGP
     /// message can be sent to the peer. [`SendHoldTime::default`] is the
     /// RFC-recommended greater of 8 minutes and twice the negotiated hold
@@ -630,6 +640,11 @@ struct Session<T: BgpTransport> {
     deadlines: Deadlines,
     turns: Turns,
     hold_grace: HoldGrace,
+    // The `IdleHoldTime` of each automatic restart (`fsm::idle_hold`).
+    damping: Damping,
+    // Whether the input being processed is a NOTIFICATION from the peer that
+    // RFC 4486 §4 bounds retries after (`refuses_retry`).
+    refused_by_peer: bool,
     write_batch: WriteBatch,
     event_backlog_limit: EventBacklogLimit,
     // The interval the FSM last armed the KeepaliveTimer with, so that sending
@@ -750,6 +765,7 @@ impl<T: BgpTransport> Session<T> {
         }
 
         let session = Self {
+            damping: Damping::new(config.idle_hold),
             config,
             fsm,
             cmd_rx,
@@ -757,6 +773,7 @@ impl<T: BgpTransport> Session<T> {
             deadlines: Deadlines::default(),
             turns: Turns::default(),
             hold_grace: HoldGrace::new(HoldGrace::DEFAULT_LIMIT),
+            refused_by_peer: false,
             write_batch: WriteBatch::DEFAULT,
             event_backlog_limit: EventBacklogLimit::DEFAULT,
             keepalive_interval: None,
@@ -850,6 +867,10 @@ impl<T: BgpTransport> Session<T> {
                     Farewell::Settled(NotificationDelivery::NotOwed)
                 };
             }
+            self.refused_by_peer = matches!(
+                &input,
+                FsmInput::MessageReceived(BgpMessage::Notification(n)) if refuses_retry(n)
+            );
             let outputs = self.fsm.process(input);
             // Set before `execute`, which puts it in the event.
             if let Some(reason) = reason_from_input {
@@ -863,6 +884,7 @@ impl<T: BgpTransport> Session<T> {
                 let recovery = self.fsm.process(FsmInput::TcpFailed);
                 let _ = self.execute(recovery);
             }
+            self.refused_by_peer = false;
             // Cheap no-op unless a collision candidate is both staged and
             // already holding a validated OPEN (see `CollisionCandidate`).
             // Whatever `input` just did to `self.fsm`'s state — reaching
@@ -1067,7 +1089,15 @@ impl<T: BgpTransport> Session<T> {
     /// Apply one command. `None` means the command channel is closed.
     fn handle_command(&mut self, cmd: Option<SessionCommand>) -> Option<FsmInput> {
         match cmd {
-            Some(SessionCommand::Start) => Some(FsmInput::ManualStart),
+            Some(SessionCommand::Start) => {
+                // The administrative intervention that ends RFC 4486 §4's
+                // retry bound. Outside Idle the start is ignored, and so is
+                // the session's history.
+                if self.fsm.state() == crate::fsm::State::Idle {
+                    self.damping.manual_start();
+                }
+                Some(FsmInput::ManualStart)
+            }
             Some(SessionCommand::Stop) => Some(FsmInput::ManualStop),
             // Handle dropped → treat as operator stop, then end the task.
             None => {
@@ -1245,6 +1275,10 @@ impl<T: BgpTransport> Session<T> {
             Timer::ConnectRetry => {
                 self.deadlines.cancel(Timer::ConnectRetry);
                 Some(FsmInput::ConnectRetryTimerExpired)
+            }
+            Timer::IdleHold => {
+                self.deadlines.cancel(Timer::IdleHold);
+                Some(FsmInput::IdleHoldTimerExpired)
             }
             Timer::CandidateOpen => {
                 tracing::debug!(
@@ -2124,7 +2158,12 @@ impl<T: BgpTransport> Session<T> {
                 FsmOutput::StopConnectRetryTimer => {
                     self.deadlines.cancel(Timer::ConnectRetry);
                 }
+                FsmOutput::StartIdleHoldTimer => self.start_idle_hold_timer(),
+                FsmOutput::StopIdleHoldTimer => {
+                    self.deadlines.cancel(Timer::IdleHold);
+                }
                 FsmOutput::SessionEstablished(mut info) => {
+                    self.damping.established(Instant::now());
                     // What the OPEN on this connection said, which is not
                     // necessarily what the session was configured with.
                     let local = self.fsm.local_capabilities();
@@ -2164,6 +2203,34 @@ impl<T: BgpTransport> Session<T> {
             }
         }
         all_sent
+    }
+
+    /// Arm the `IdleHoldTimer` for the next automatic restart, or leave the
+    /// session in Idle if RFC 4486 §4's bound on consecutive retries is
+    /// reached.
+    fn start_idle_hold_timer(&mut self) {
+        let now = Instant::now();
+        if let Some(hold) = self.damping.idle_hold(now, self.refused_by_peer) {
+            tracing::debug!(
+                peer = %self.config.peer_addr,
+                idle_hold = ?hold,
+                "session is Idle; restarting after the IdleHoldTime"
+            );
+            self.deadlines.arm(Timer::IdleHold, now + hold);
+        } else {
+            self.deadlines.cancel(Timer::IdleHold);
+            tracing::error!(
+                peer = %self.config.peer_addr,
+                limit = ?self.config.idle_hold.cease_retry_limit,
+                "the peer keeps refusing the session with a Cease; no more automatic \
+                 restarts until the session is started again (RFC 4486 §4)"
+            );
+            metrics::counter!(
+                "pathvector_session_automatic_restarts_stopped_total",
+                "peer" => self.config.peer_addr.ip().to_string()
+            )
+            .increment(1);
+        }
     }
 
     /// Turns one decoded (or failed-to-decode) message from the primary
@@ -2683,6 +2750,7 @@ mod tests {
             // peer_addr is unused when a transport is injected via spawn_with.
             peer_addr: "127.0.0.1:0".parse().unwrap(),
             tcp_md5: None,
+            idle_hold: crate::fsm::IdleHoldPolicy::default(),
             connect_retry_time: DEFAULT_CONNECT_RETRY_TIME,
             send_hold_time: crate::fsm::SendHoldTime::default(),
         }
@@ -5439,6 +5507,7 @@ mod command_flood_tests {
             public_as: 65001,
             peer_addr: "127.0.0.1:0".parse().unwrap(),
             tcp_md5: None,
+            idle_hold: crate::fsm::IdleHoldPolicy::default(),
             connect_retry_time: Duration::from_secs(1),
             send_hold_time: crate::fsm::SendHoldTime::default(),
         };

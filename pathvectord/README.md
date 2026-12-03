@@ -140,6 +140,9 @@ remote_as = 65001
 | `shutdown_message` | `string` | the `[daemon]` one | The reason this peer is sent when it is removed or the daemon stops (RFC 9003). Not checked when the file is read: one over 128 bytes is cut at a character boundary, and one with a control character is sent as it is |
 | `is_rr_client` | `bool` | `false` | Make this iBGP peer a Route Reflector client (RFC 4456): its routes are reflected to all other iBGP peers, and other iBGP peers' routes to it, with `ORIGINATOR_ID` and `CLUSTER_LIST` set. Refused on an eBGP peer. See `cluster_id` |
 | `stale_route_time` | `u16` | `180` | RFC 8538 stale timer: the longest, in seconds, that a route kept by Graceful Restart may stay stale. `0` disables it. Dynamic peers use the default. See [The stale timer](#the-stale-timer-rfc-8538-41) |
+| `idle_hold_time` | `u16` | `1` | Seconds the session waits before it starts again by itself after it ends or fails to establish (RFC 4271 §8.1.1 `IdleHoldTime`). Each restart after a session that lasted under a minute, or never established, doubles the wait up to `max_idle_hold_time` (`DampPeerOscillations`). A dial that then fails waits `connect_retry_time` (default 120 s) for the next one, unless the peer connects first. With `graceful_restart_time` set it must be under it (RFC 4724 §4.2). See [Automatic restarts](#automatic-restarts) |
+| `max_idle_hold_time` | `u16` | `60` | The longest the damped wait grows to, in seconds. At least `idle_hold_time` |
+| `automatic_retry_limit` | `u16` | `10` | RFC 4486 §4's bound on consecutive automatic restarts: after the peer refuses the session that many times in a row with a Cease (Administrative Shutdown, Peer De-configured, Connection Rejected or Out of Resources), or exceeds its prefix limit after that many `max_prefixes_restart` restarts, the session stays down until `StartPeer`. `0`: no bound. See [Automatic restarts](#automatic-restarts) |
 | `originated_next_hop_v4` | `"rewrite"` \| `"preserve"` | `"rewrite"` | The NEXT_HOP of an IPv4 route this daemon originates (`OriginateRoute`) toward this peer. `rewrite`: an eBGP peer is sent the session's local address (RFC 4271 §5.1.3), an iBGP peer the next hop given. `preserve`: the next hop given, to this peer whatever its type. See [What a peer is sent](#services) |
 | `originated_next_hop_v6` | `"rewrite"` \| `"preserve"` | `"rewrite"` | The same for an IPv6 route; `rewrite` toward an eBGP peer sends `[daemon] local_ipv6` |
 | `md5_password` | `string` | — | TCP MD5SIG authentication password (RFC 2385), 1–80 bytes; an empty or longer value is a config error. Both sides must use the same password. Linux only; see note below |
@@ -188,7 +191,7 @@ file seems to say.
 |---|---|---|
 | AS numbers | `local_as`, `confederation_id` and `remote_as` of `0` (RFC 7607 §2) or `23456`, `AS_TRANS` (RFC 6793 §3) | `local_as` of `65535` or `4294967295`, the "Last ASNs" (RFC 7300 §5: "MAY" warn, "SHOULD NOT" treat as an error); `confederation_id` equal to `local_as` |
 | BGP Identifier | `0.0.0.0` (RFC 6286 §2.1) | |
-| Timers | `hold_time` of `1` or `2`, daemon or peer (RFC 4271 §4.2); `connect_retry_time = 0`, which the session would raise to 1 s | `graceful_restart_time` over `4095`, which is clamped (RFC 4724 §3); `restarting = true` without a restart time; `replay_timeout` not shorter than the advertised (clamped) Restart Time |
+| Timers | `hold_time` of `1` or `2`, daemon or peer (RFC 4271 §4.2); `connect_retry_time`, `idle_hold_time` or `max_idle_hold_time` of `0`, which the session would raise to 1 s; `max_idle_hold_time` below `idle_hold_time`; `idle_hold_time` not under `graceful_restart_time` (RFC 4724 §4.2) | `graceful_restart_time` over `4095`, which is clamped (RFC 4724 §3); `restarting = true` without a restart time; `replay_timeout` not shorter than the advertised (clamped) Restart Time |
 | Peers | the same `address` twice; an address no peer can have (`0.0.0.0`, `::`, multicast, broadcast); `port = 0` | `max_prefixes_*` of `0`; `max_prefixes_restart` without a limit; a `shutdown_message` over 128 bytes (cut: RFC 9003 §3 allows 255 only toward a peer known to support it) |
 | TCP MD5 | `md5_password` toward an IPv6 peer with `tcp_md5_enforcement = "required"` (RFC 5925 §8: the session could never connect) | the same under `"best-effort"`: it connects unauthenticated |
 | Role and peer type | `role` on an iBGP peer (RFC 9234 §4); `is_rr_client` on an eBGP peer (RFC 4456 §4); `confederation_member` without a `confederation_id`, or toward the same AS (RFC 5065 §4); a peer that is not a member whose `remote_as` is the `confederation_id` | |
@@ -861,7 +864,7 @@ included. If a certificate carries several names, it gets the most any of them
 grants. Use a CA dedicated to the management API: whoever can issue a
 certificate from it can issue any listed name.
 
-**Read and write.** Writes are `AddPeer`, `RemovePeer`, `SoftReset`,
+**Read and write.** Writes are `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`,
 `CompleteReplay`, `SetImportDefault`, `SetExportDefault`, `ClearStoredPolicy`,
 `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute` and
 `WithdrawOriginatedRoutes`.
@@ -1019,7 +1022,7 @@ The management API used to listen on `0.0.0.0` with reflection on. Now:
 
 | Service | Methods |
 |---|---|
-| `pathvector.v1.PeerService` | `ListPeers`, `GetPeer`, `WatchPeers` (stream), `AddPeer`, `RemovePeer`, `SoftReset`, `CompleteReplay` |
+| `pathvector.v1.PeerService` | `ListPeers`, `GetPeer`, `WatchPeers` (stream), `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`, `CompleteReplay` |
 | `pathvector.v1.RibService` | `GetBestRoute`, `ListRoutes`, `ListCandidates`, `WatchRoutes` (stream) |
 | `pathvector.v1.PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
 | `pathvector.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `ListOriginatedRoutes` |
@@ -1736,6 +1739,37 @@ warning on each.
 
 ---
 
+## Automatic restarts
+
+When a session ends without being stopped on purpose (the peer closes it, sends a NOTIFICATION,
+the hold timer expires, an OPEN is rejected), the session waits in Idle for `idle_hold_time`
+(1 s by default) and then dials the peer again (RFC 4271 §8.1.1 `IdleHoldTime`). It refuses the
+peer's own connections while it waits (§8.2.2). A dial that fails is retried every
+`connect_retry_time` (120 s by default), and a connection from the peer is accepted meanwhile.
+
+The wait is damped (`DampPeerOscillations`): each restart after a session that lasted under a
+minute, or never established, doubles it, up to `max_idle_hold_time` (60 s). A session that stays
+up for a minute brings it back to `idle_hold_time`.
+
+Two kinds of restart are bounded by `automatic_retry_limit` (10 by default), as RFC 4486 §4
+recommends:
+
+- a peer that ends the session with a Cease of subcode Administrative Shutdown, Peer
+  De-configured, Connection Rejected or Out of Resources, that many times in a row with no
+  session established in between;
+- a peer that exceeds `max_prefixes_v4` or `max_prefixes_v6` after that many
+  `max_prefixes_restart` restarts in a row (a session ending for another reason starts the count
+  again).
+
+Past the bound the session stays down, neither dialling nor accepting, and an error is logged
+(`pathvector_session_automatic_restarts_stopped_total` counts the first case). `StartPeer` starts
+it again with its settings unchanged, as does restarting the daemon. `automatic_retry_limit = 0`
+retries without bound.
+
+With Graceful Restart, a peer keeps our routes for our `graceful_restart_time` after a loss (RFC
+4724 §4.2), so `idle_hold_time` must be well under it; `pathvectord check` refuses one that is
+not under it at all.
+
 ## Graceful Restart (RFC 4724)
 
 ### What pathvectord asks of its peers
@@ -1902,10 +1936,10 @@ changed, whether or not the peers have been sent the change.
 | The overflow is noticed | At once, as part of making the change. |
 | The reset is issued | When the event loop is next free: after the session events already queued have been handled. It does not depend on further traffic or timers. There is no wall-clock limit for a loop that is busy. |
 | The old connection closes | The Cease is queued behind data already being written. After 5 s the connection is dropped whether or not it was sent. This does not delay the next step. |
-| pathvectord reconnects | After the peer's `connect_retry_time`, **120 s by default** and never less than 1 s. Connections from the peer are refused until then, so the peer cannot shorten the wait. |
+| pathvectord reconnects | After the peer's `idle_hold_time`, **1 s by default**, doubling up to `max_idle_hold_time` (60 s) while resets keep coming within a minute of each other. Connections from the peer are refused until then. If the dial then fails, the next waits `connect_retry_time` (120 s by default) unless the peer connects first. |
 | The table is correct again | When the new session's table dump has arrived. |
 
-So a peer that is reading again is correct after about `connect_retry_time` plus
+So a peer that is reading again is correct after about `idle_hold_time` plus
 the time to open the session and send the table.
 
 There is **no bound** if the table itself cannot be sent without filling the
@@ -1940,7 +1974,8 @@ an overflow and the reset it includes changes that were dropped.
 | `NOTIFICATION Code 2 Subcode 3` | `bgp_id` is in `127.0.0.0/8` | Use a non-loopback address, e.g. `10.0.0.2` |
 | Session drops on first UPDATE | 4-byte ASN capability mismatch | Already enabled by default; do not remove `FourByteAsn` |
 | GoBGP floods NOTIFICATIONs on startup | GoBGP without `passive-mode = true` dials itself | Add `passive-mode = true` to the GoBGP neighbor transport config |
-| Peer stuck in Idle/Active after start | pathvectord started before the peer was listening | Wait for the 120s `ConnectRetry` timer, or restart pathvectord after the peer is up |
+| Peer stuck in Active after start | pathvectord started before the peer was listening | Wait for the `connect_retry_time` timer (120 s by default), lower it, or restart pathvectord after the peer is up |
+| Peer stuck in Idle, log says the peer "keeps refusing the session" | The peer sent `automatic_retry_limit` Ceases in a row (RFC 4486 §4) | Fix the peer, then call `StartPeer` |
 | `unknown service pathvector.v1.PeerService` | CLI is hitting GoBGP's gRPC (port 50051) | Pass `--address http://127.0.0.1:50052` |
 | `tcp connect error` from a remote host | The management API listens on loopback by default | See [Securing the management API](#securing-the-management-api) |
 | `invalid [daemon.management]` at startup | A non-loopback address without mutual TLS, or an unusable certificate, key or list | Follow the message |

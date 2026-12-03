@@ -78,6 +78,9 @@
 //!     fn soft_reset(&mut self, _: IpAddr, _: &str) -> impl Future<Output = Result<(), ClientError>> + Send {
 //!         async { Ok(()) }
 //!     }
+//!     fn start_peer(&mut self, _: IpAddr) -> impl Future<Output = Result<(), ClientError>> + Send {
+//!         async { Ok(()) }
+//!     }
 //!     fn get_rpki_status(&mut self) -> impl Future<Output = Result<pathvector_client::types::RpkiStatus, ClientError>> + Send {
 //!         async { Ok(pathvector_client::types::RpkiStatus {
 //!             enabled: false, connected: false, rtr_version: String::new(),
@@ -102,8 +105,8 @@ use crate::{
         GetRpkiStatusRequest, ListCandidatesRequest, ListPeersRequest, ListRoutesRequest,
         ListStoredPoliciesRequest, PolicyAction, PolicyDirection as ProtoPolicyDirection,
         RemovePeerRequest, SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest,
-        ValidateRoaRequest, WatchPeersRequest, WatchRoutesRequest, WithdrawOriginatedRouteRequest,
-        WithdrawOriginatedRoutesRequest,
+        StartPeerRequest, ValidateRoaRequest, WatchPeersRequest, WatchRoutesRequest,
+        WithdrawOriginatedRouteRequest, WithdrawOriginatedRoutesRequest,
     },
     types::{
         AddPeerParams, AdvertisedNextHop, DaemonInstanceId, OriginateRouteParams,
@@ -341,6 +344,23 @@ pub trait DaemonClient {
         &mut self,
         address: IpAddr,
         afi_safi: &str,
+    ) -> impl Future<Output = Result<(), ClientError>> + Send;
+
+    /// Start a peer's session that the daemon is holding down, keeping the
+    /// peer's settings (RFC 4271 §8.1.2 `ManualStart`): after a
+    /// maximum-prefix limit, or once RFC 4486 §4's bound on consecutive
+    /// automatic restarts is reached. A session that is not held down is
+    /// unaffected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Rpc`] with `NOT_FOUND` if the peer is not
+    /// configured, `FAILED_PRECONDITION` if it is being removed, has no
+    /// session, or the daemon holds every session until `CompleteReplay`, and
+    /// `UNAVAILABLE` if the session is busy (retry).
+    fn start_peer(
+        &mut self,
+        address: IpAddr,
     ) -> impl Future<Output = Result<(), ClientError>> + Send;
 
     /// Return RTR session status and ROA cache statistics.
@@ -729,6 +749,15 @@ impl DaemonClient for PathvectorClient {
         Ok(())
     }
 
+    async fn start_peer(&mut self, address: IpAddr) -> Result<(), ClientError> {
+        self.peers
+            .start_peer(StartPeerRequest {
+                address: address.to_string(),
+            })
+            .await?;
+        Ok(())
+    }
+
     /// Return RTR session status and ROA cache statistics.
     ///
     /// # Errors
@@ -902,6 +931,10 @@ mod tests {
         }
 
         async fn soft_reset(&mut self, _: IpAddr, _: &str) -> Result<(), ClientError> {
+            Ok(())
+        }
+
+        async fn start_peer(&mut self, _: IpAddr) -> Result<(), ClientError> {
             Ok(())
         }
 
@@ -1241,6 +1274,9 @@ mod tests {
                 Ok(())
             }
             async fn soft_reset(&mut self, _: IpAddr, _: &str) -> Result<(), ClientError> {
+                Ok(())
+            }
+            async fn start_peer(&mut self, _: IpAddr) -> Result<(), ClientError> {
                 Ok(())
             }
             async fn get_rpki_status(&mut self) -> Result<RpkiStatus, ClientError> {

@@ -147,6 +147,7 @@ fn config(peer_addr: std::net::SocketAddr, hold_time: u16, retry: Duration) -> S
         public_as: 65001,
         peer_addr,
         tcp_md5: None,
+        idle_hold: pathvector_session::transport::IdleHoldPolicy::default(),
         connect_retry_time: retry,
         send_hold_time: pathvector_session::fsm::SendHoldTime::default(),
     }

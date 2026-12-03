@@ -143,6 +143,9 @@ fn make_state() -> DaemonState {
         max_prefixes_v4: None,
         max_prefixes_v6: None,
         max_prefixes_restart: None,
+        idle_hold_time: None,
+        max_idle_hold_time: None,
+        automatic_retry_limit: None,
         role: None,
         confederation_member: false,
         stale_route_time: Default::default(),
@@ -244,6 +247,7 @@ async fn lose(loss: Loss, n_bit: bool) -> Routes {
         local_as: LOCAL_AS,
         local_bgp_id: LOCAL_ID,
         hold_time: if loss == Loss::HoldTimerExpiry { 3 } else { 90 },
+        idle_hold: pathvector_session::transport::IdleHoldPolicy::default(),
         connect_retry_time: Duration::from_secs(60),
         send_hold_time: pathvector_session::fsm::SendHoldTime::RECOMMENDED,
         capabilities: build_local_capabilities(

@@ -178,11 +178,16 @@ pub(crate) struct DaemonState {
     /// The session stays stopped until the deadline, when the event loop sends
     /// it [`SessionCommand::Start`](pathvector_session::transport::SessionCommand::Start) (RFC 4271 §8.1.3 `IdleHoldTimer_Expires`).
     pub(crate) max_prefix_idle: HashMap<IpAddr, Instant>,
-    /// Peers stopped by a max-prefix CEASE with no `max_prefixes_restart`.
+    /// Peers stopped by a max-prefix CEASE with no `max_prefixes_restart`, or
+    /// past their `automatic_retry_limit` (see `prefix_restarts`).
     ///
-    /// Nothing starts these sessions again; only removing the peer (or
-    /// restarting the daemon) clears the entry. Held in memory only.
+    /// Nothing starts these sessions again by itself; `StartPeer`, removing
+    /// the peer or restarting the daemon clears the entry. Held in memory
+    /// only.
     pub(crate) max_prefix_latched: HashSet<IpAddr>,
+    /// RFC 4486 §4: consecutive restarts after a max-prefix CEASE, and their
+    /// bound.
+    pub(crate) prefix_restarts: super::prefix_restarts::PrefixRestarts,
     /// Broadcast channel for Loc-RIB events (announced / withdrawn).
     ///
     /// `WatchRoutes` gRPC handlers subscribe at call time. Slow subscribers
@@ -462,6 +467,7 @@ impl DaemonState {
             peer_max_prefixes_restart,
             max_prefix_idle: HashMap::new(),
             max_prefix_latched: HashSet::new(),
+            prefix_restarts: super::prefix_restarts::PrefixRestarts::new(peers),
             route_tx,
             peer_tx,
             peer_persistence: PeerPersistence::default(),
@@ -481,6 +487,7 @@ impl DaemonState {
                 local_as,
                 confederation_id,
                 md5_enforcement: crate::config::TcpMd5EnforcementConfig::default(),
+                graceful_restart_time: 0,
             },
         }
     }

@@ -153,6 +153,13 @@ impl PeerService for CapturingPeer {
     ) -> Result<Response<proto::SoftResetResponse>, Status> {
         Err(Status::unimplemented("not used"))
     }
+
+    async fn start_peer(
+        &self,
+        _: Request<proto::StartPeerRequest>,
+    ) -> Result<Response<proto::StartPeerResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
 }
 
 async fn capturing_server() -> (PathvectorClient, mpsc::UnboundedReceiver<String>) {

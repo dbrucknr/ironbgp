@@ -281,6 +281,7 @@ pub fn config(hold_time: u16) -> SessionConfig {
         public_as: 65001,
         peer_addr: "127.0.0.1:0".parse().unwrap(),
         tcp_md5: None,
+        idle_hold: pathvector_session::transport::IdleHoldPolicy::default(),
         connect_retry_time: DEFAULT_CONNECT_RETRY_TIME,
         send_hold_time: pathvector_session::fsm::SendHoldTime::default(),
     }

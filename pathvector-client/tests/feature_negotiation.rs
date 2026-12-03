@@ -147,6 +147,13 @@ impl PeerService for Received {
     ) -> Result<Response<proto::SoftResetResponse>, Status> {
         Err(Status::unimplemented("not used"))
     }
+
+    async fn start_peer(
+        &self,
+        _: Request<proto::StartPeerRequest>,
+    ) -> Result<Response<proto::StartPeerResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
 }
 
 /// What `GetFeatures` answers.

@@ -9,11 +9,19 @@
 //!
 //! RFC 4271 §8.2.2 leaves a failed session in Idle. §8.1.1
 //! (`AllowAutomaticStart`) leaves starting it again to local logic, and here
-//! that logic is: **every teardown the caller did not ask for starts the
-//! `ConnectRetryTimer`.** That covers a rejected OPEN, a Finite State Machine
-//! Error, an UPDATE error, a received NOTIFICATION, a failed connection and an
-//! expired hold or send-hold timer. The session owns this retry; nothing above
-//! it needs to send `ManualStart` to recover from a protocol failure.
+//! that logic is: **every teardown that ends in Idle and that the caller did
+//! not ask for starts the `IdleHoldTimer`** ([`FsmOutput::StartIdleHoldTimer`]),
+//! and its expiry ([`FsmInput::IdleHoldTimerExpired`], §8.1.3 Event 13) is an
+//! `AutomaticStart` (Event 3) into Connect. That covers a rejected OPEN, a
+//! Finite State Machine Error, an UPDATE error, a received NOTIFICATION, a
+//! failed connection and an expired hold or send-hold timer. The session owns
+//! this restart; nothing above it needs to send `ManualStart` to recover from a
+//! protocol failure.
+//!
+//! The `ConnectRetryTimer` keeps its §8 role: it paces TCP connection attempts
+//! in Connect and Active, and is never running in Idle. §8.2.2 Idle lists
+//! `ConnectRetryTimer_Expires` (Event 9) among the events that do "not cause
+//! change in the state of the local system".
 //!
 //! Three things stay down until [`FsmInput::ManualStart`]:
 //!
@@ -27,8 +35,12 @@
 //! A local identity of AS 0 is refused before any OPEN (RFC 7607 §2) and is not
 //! retried either.
 //!
-//! The interval is fixed: no backoff, retry limit or peer oscillation damping.
-//! The transport never waits less than
+//! The FSM does not choose the `IdleHoldTime`. The transport does, with
+//! `DampPeerOscillations` and RFC 4486 §4's bound on consecutive retries (see
+//! [`IdleHoldPolicy`]); when that bound is reached the session stays in Idle
+//! until [`FsmInput::ManualStart`]. Connection attempts in Connect and Active
+//! wait [`SessionConfig::connect_retry_time`](crate::transport::SessionConfig),
+//! never less than
 //! [`MIN_CONNECT_RETRY_TIME`](crate::transport::MIN_CONNECT_RETRY_TIME).
 
 use std::net::{IpAddr, Ipv4Addr};
@@ -36,12 +48,17 @@ use std::time::Duration;
 
 use pathvector_types::{AfiSafi, PeerType, ReservedAsZero, SpeakerAsn};
 
+mod idle_hold;
+#[cfg(test)]
+mod idle_hold_tests;
 #[cfg(test)]
 mod open_as_zero_tests;
 mod recovery;
 mod route_refresh;
 mod send_hold;
 
+pub(crate) use idle_hold::Damping;
+pub use idle_hold::{DAMPING_RESET_AFTER, IdleHoldPolicy, MIN_IDLE_HOLD_TIME, refuses_retry};
 use recovery::Outcome;
 pub use recovery::UpdateRecovery;
 #[cfg(test)]
@@ -139,6 +156,10 @@ pub enum FsmInput {
     ManualStop,
     /// The connect-retry timer fired.
     ConnectRetryTimerExpired,
+    /// The `IdleHoldTimer` fired (RFC 4271 §8.1.3 Event 13,
+    /// `IdleHoldTimer_Expires`): the session has waited out its back-off in
+    /// Idle and starts again, as on `AutomaticStart` (Event 3).
+    IdleHoldTimerExpired,
     /// The hold timer fired.
     HoldTimerExpired,
     /// The keepalive timer fired.
@@ -171,15 +192,15 @@ pub enum FsmInput {
     NotificationToSend(crate::message::NotificationMessage),
     /// The local system tears down an Established session by its own logic:
     /// send the given NOTIFICATION, close, and reconnect after the
-    /// `ConnectRetry` interval.
+    /// `IdleHoldTimer`.
     ///
     /// This covers an RFC 4271 §8.1.2 Event 8 (`AutomaticStop`) that should be
     /// retried, such as running out of room to send to the peer, and an UPDATE
     /// error the caller detects (§8.2.2 Established, Event 28), such as RFC
     /// 7606 §5.2's session reset. §8.2.2 leaves the session in Idle in both
     /// cases; when it is started again is local policy (§8.1.1
-    /// `AllowAutomaticStart`), and this FSM does it with the connect-retry
-    /// timer. A stop the FSM must not undo on its own, such as a
+    /// `AllowAutomaticStart`), and this FSM does it with the
+    /// `IdleHoldTimer`. A stop the FSM must not undo on its own, such as a
     /// maximum-prefix limit, is [`FsmInput::NotificationToSend`].
     ///
     /// The full [`NotificationMessage`] is carried so the data field is
@@ -223,6 +244,13 @@ pub enum FsmOutput {
     StartConnectRetryTimer(Duration),
     /// Cancel the connect-retry timer.
     StopConnectRetryTimer,
+    /// The session went to Idle and is to start again by itself: start the
+    /// `IdleHoldTimer` (RFC 4271 §8.1.1). The transport picks the
+    /// `IdleHoldTime`, damping peer oscillations, and may instead keep the
+    /// session in Idle until a `ManualStart` (RFC 4486 §4).
+    StartIdleHoldTimer,
+    /// Cancel the `IdleHoldTimer`.
+    StopIdleHoldTimer,
     /// (Re)start the hold timer. Replaces any running hold timer.
     StartHoldTimer(Duration),
     /// Cancel the hold timer.
@@ -468,7 +496,14 @@ impl Fsm {
 
     fn on_idle(&mut self, input: &FsmInput) -> Vec<FsmOutput> {
         match input {
-            FsmInput::ManualStart | FsmInput::ConnectRetryTimerExpired => {
+            // RFC 4271 §8.2.2 Idle: "In response to a ManualStart event (Event
+            // 1) or an AutomaticStart event (Event 3), the local system: ...
+            // starts the ConnectRetryTimer with the initial value, initiates
+            // a TCP connection to the other BGP peer, listens for a
+            // connection that may be initiated by the remote BGP peer, and
+            // changes its state to Connect." `IdleHoldTimer_Expires` (Event
+            // 13) ends the hold that delayed the AutomaticStart.
+            FsmInput::ManualStart | FsmInput::IdleHoldTimerExpired => {
                 // RFC 7607 §2: "A router MUST NOT initiate a connection
                 // claiming to be AS 0."
                 if let Err(e) = local_speaker_as(&self.config) {
@@ -477,17 +512,20 @@ impl Fsm {
                 }
                 self.state = State::Connect;
                 vec![
+                    FsmOutput::StopIdleHoldTimer,
                     FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
                     FsmOutput::InitiateTcpConnect,
                 ]
             }
-            // An automatic restart may be pending here (the connect-retry
-            // timer started on the way into Idle). An operator stop cancels
-            // it: RFC 4271 §8.2.2 has `ManualStop` leave the session in Idle
-            // with the ConnectRetryTimer at zero.
+            // An automatic restart may be pending here (the IdleHoldTimer
+            // started on the way into Idle). An operator stop cancels it:
+            // only `ManualStart` brings the session back.
             FsmInput::ManualStop | FsmInput::NotificationToSend(_) => {
-                vec![FsmOutput::StopConnectRetryTimer]
+                vec![FsmOutput::StopIdleHoldTimer]
             }
+            // Including `ConnectRetryTimerExpired` (Event 9): "Any other
+            // event (Events 9-12, 15-28) received in the Idle state does not
+            // cause change in the state of the local system."
             _ => vec![],
         }
     }
@@ -560,7 +598,7 @@ impl Fsm {
                             FsmOutput::CloseTcpConnection,
                         ];
                         if restart {
-                            out.push(FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL));
+                            out.push(FsmOutput::StartIdleHoldTimer);
                         }
                         out
                     }
@@ -572,7 +610,7 @@ impl Fsm {
                 vec![
                     FsmOutput::StopHoldTimer,
                     FsmOutput::CloseTcpConnection,
-                    FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+                    FsmOutput::StartIdleHoldTimer,
                 ]
             }
             FsmInput::TcpFailed => {
@@ -590,7 +628,7 @@ impl Fsm {
                         data: vec![],
                     })),
                     FsmOutput::CloseTcpConnection,
-                    FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+                    FsmOutput::StartIdleHoldTimer,
                 ]
             }
             FsmInput::ManualStop => {
@@ -645,7 +683,7 @@ impl Fsm {
                     fsm_error(NotificationError::FsmErrorOpenSent, &unexpected),
                     FsmOutput::StopHoldTimer,
                     FsmOutput::CloseTcpConnection,
-                    FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+                    FsmOutput::StartIdleHoldTimer,
                 ]
             }
             _ => vec![],
@@ -666,7 +704,7 @@ impl Fsm {
                         FsmOutput::StopHoldTimer,
                         FsmOutput::StopKeepaliveTimer,
                         FsmOutput::CloseTcpConnection,
-                        FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+                        FsmOutput::StartIdleHoldTimer,
                     ];
                 };
                 self.state = State::Established;
@@ -707,7 +745,7 @@ impl Fsm {
                     FsmOutput::StopHoldTimer,
                     FsmOutput::StopKeepaliveTimer,
                     FsmOutput::CloseTcpConnection,
-                    FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+                    FsmOutput::StartIdleHoldTimer,
                 ]
             }
             FsmInput::KeepaliveTimerExpired => {
@@ -728,7 +766,7 @@ impl Fsm {
                     })),
                     FsmOutput::StopKeepaliveTimer,
                     FsmOutput::CloseTcpConnection,
-                    FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+                    FsmOutput::StartIdleHoldTimer,
                 ]
             }
             FsmInput::ManualStop => {
@@ -787,7 +825,7 @@ impl Fsm {
                     FsmOutput::StopHoldTimer,
                     FsmOutput::StopKeepaliveTimer,
                     FsmOutput::CloseTcpConnection,
-                    FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+                    FsmOutput::StartIdleHoldTimer,
                 ]
             }
             _ => vec![],
@@ -819,7 +857,7 @@ impl Fsm {
                     FsmOutput::StopKeepaliveTimer,
                     FsmOutput::CloseTcpConnection,
                     FsmOutput::SessionTerminated,
-                    FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+                    FsmOutput::StartIdleHoldTimer,
                 ]
             }
             FsmInput::KeepaliveTimerExpired => {
@@ -841,7 +879,7 @@ impl Fsm {
                     FsmOutput::StopKeepaliveTimer,
                     FsmOutput::CloseTcpConnection,
                     FsmOutput::SessionTerminated,
-                    FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+                    FsmOutput::StartIdleHoldTimer,
                 ]
             }
             // RFC 9687 §4.3, Established/Event 29: optionally send the
@@ -884,7 +922,7 @@ impl Fsm {
                     FsmOutput::StopKeepaliveTimer,
                     FsmOutput::CloseTcpConnection,
                     FsmOutput::SessionTerminated,
-                    FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+                    FsmOutput::StartIdleHoldTimer,
                 ]
             }
             // RFC 4724 §4.2 (modifies RFC 4271 §8.2.2 Established): when the
@@ -949,7 +987,7 @@ impl Fsm {
     /// NOTIFICATION message with an Update error, ... deletes all routes
     /// associated with this connection, ... drops the TCP connection, ...
     /// changes its state to Idle." `AutomaticStop` (Event 8) does the same with
-    /// a Cease. The connect-retry timer started here is this implementation's
+    /// a Cease. The `IdleHoldTimer` started here is this implementation's
     /// automatic restart; the RFC leaves its timing to local policy.
     fn notify_and_restart(&mut self, notif: NotificationMessage) -> Vec<FsmOutput> {
         self.state = State::Idle;
@@ -959,7 +997,7 @@ impl Fsm {
             FsmOutput::SendMessage(BgpMessage::Notification(notif)),
             FsmOutput::CloseTcpConnection,
             FsmOutput::SessionTerminated,
-            FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+            FsmOutput::StartIdleHoldTimer,
         ]
     }
 
@@ -988,13 +1026,16 @@ impl Fsm {
         ]
     }
 
-    /// RFC 4271 §8.2.2 Connect and Active, "any other events": drop the TCP
-    /// connection, go to Idle, and start again later.
+    /// RFC 4271 §8.2.2 Connect and Active, "any other events": "if the
+    /// `ConnectRetryTimer` is running, stops and resets the `ConnectRetryTimer`
+    /// (sets to zero)", drop the TCP connection, go to Idle, and start again
+    /// after the `IdleHoldTimer`.
     fn drop_and_restart_pre_open(&mut self) -> Vec<FsmOutput> {
         self.state = State::Idle;
         vec![
+            FsmOutput::StopConnectRetryTimer,
             FsmOutput::CloseTcpConnection,
-            FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+            FsmOutput::StartIdleHoldTimer,
         ]
     }
 
@@ -1847,8 +1888,8 @@ mod tests {
         assert!(has_output(&out, |o| *o == FsmOutput::CloseTcpConnection));
         assert!(
             out.iter()
-                .any(|o| matches!(o, FsmOutput::StartConnectRetryTimer(_))),
-            "must schedule ConnectRetryTimer for automatic reconnect"
+                .any(|o| matches!(o, FsmOutput::StartIdleHoldTimer)),
+            "must schedule the IdleHoldTimer for automatic reconnect"
         );
     }
 
@@ -1867,8 +1908,8 @@ mod tests {
         assert!(has_output(&out, |o| *o == FsmOutput::SessionTerminated));
         assert!(
             out.iter()
-                .any(|o| matches!(o, FsmOutput::StartConnectRetryTimer(_))),
-            "must schedule ConnectRetryTimer for automatic reconnect — a peer that goes \
+                .any(|o| matches!(o, FsmOutput::StartIdleHoldTimer)),
+            "must schedule the IdleHoldTimer for automatic reconnect — a peer that goes \
              silent (detected via hold-timer expiry, not a TCP-level error) must not leave \
              the session stuck forever with no further reconnect attempts"
         );
@@ -1981,7 +2022,7 @@ mod tests {
         let mut fsm = Fsm::new(default_config());
         let out = fsm.process(FsmInput::ManualStop);
         assert_eq!(fsm.state(), State::Idle);
-        assert_eq!(out, vec![FsmOutput::StopConnectRetryTimer]);
+        assert_eq!(out, vec![FsmOutput::StopIdleHoldTimer]);
     }
 
     #[test]
@@ -2398,7 +2439,10 @@ mod tests {
                 "{case}: {out:?}"
             );
             assert!(
-                has_output(&out, |o| matches!(o, FsmOutput::StartConnectRetryTimer(_))),
+                has_output(&out, |o| matches!(
+                    o,
+                    FsmOutput::StartConnectRetryTimer(_) | FsmOutput::StartIdleHoldTimer
+                )),
                 "{case}: no retry in {out:?}"
             );
         }
@@ -2419,8 +2463,8 @@ mod tests {
         assert!(has_output(&out, |o| *o == FsmOutput::StopKeepaliveTimer));
         assert!(
             out.iter()
-                .any(|o| matches!(o, FsmOutput::StartConnectRetryTimer(_))),
-            "must schedule ConnectRetryTimer for automatic reconnect"
+                .any(|o| matches!(o, FsmOutput::StartIdleHoldTimer)),
+            "must schedule the IdleHoldTimer for automatic reconnect"
         );
     }
 
@@ -3216,8 +3260,8 @@ mod tests {
         );
         assert!(
             out.iter()
-                .any(|o| matches!(o, FsmOutput::StartConnectRetryTimer(_))),
-            "must schedule ConnectRetryTimer for automatic reconnect"
+                .any(|o| matches!(o, FsmOutput::StartIdleHoldTimer)),
+            "must schedule the IdleHoldTimer for automatic reconnect"
         );
     }
 
@@ -3234,8 +3278,8 @@ mod tests {
         assert_eq!(fsm.state(), State::Idle);
         assert!(
             out.iter()
-                .any(|o| matches!(o, FsmOutput::StartConnectRetryTimer(_))),
-            "must schedule ConnectRetryTimer for automatic reconnect"
+                .any(|o| matches!(o, FsmOutput::StartIdleHoldTimer)),
+            "must schedule the IdleHoldTimer for automatic reconnect"
         );
     }
 
@@ -3274,8 +3318,8 @@ mod tests {
         );
         assert!(
             out.iter()
-                .any(|o| matches!(o, FsmOutput::StartConnectRetryTimer(_))),
-            "must schedule ConnectRetryTimer for automatic reconnect — unlike \
+                .any(|o| matches!(o, FsmOutput::StartIdleHoldTimer)),
+            "must schedule the IdleHoldTimer for automatic reconnect — unlike \
              NotificationToSend, a reset the local system decided on must not \
              leave the peer stuck in Idle indefinitely"
         );
@@ -3289,7 +3333,7 @@ mod tests {
     fn test_idle_ignores_automatic_stop() {
         let mut fsm = Fsm::new(default_config());
         reach_established(&mut fsm);
-        fsm.process(FsmInput::TcpFailed); // → Idle with ConnectRetryTimer
+        fsm.process(FsmInput::TcpFailed); // → Idle with IdleHoldTimer
 
         let out = fsm.process(FsmInput::AutomaticStop(NotificationMessage {
             error: NotificationError::Cease(CeaseError::OutOfResources),
@@ -3305,14 +3349,14 @@ mod tests {
     fn test_idle_notification_to_send_cancels_pending_restart() {
         let mut fsm = Fsm::new(default_config());
         reach_established(&mut fsm);
-        fsm.process(FsmInput::TcpFailed); // → Idle with ConnectRetryTimer
+        fsm.process(FsmInput::TcpFailed); // → Idle with IdleHoldTimer
 
         let out = fsm.process(FsmInput::NotificationToSend(NotificationMessage {
             error: NotificationError::Cease(CeaseError::AdministrativeShutdown),
             data: vec![],
         }));
         assert_eq!(fsm.state(), State::Idle);
-        assert_eq!(out, vec![FsmOutput::StopConnectRetryTimer]);
+        assert_eq!(out, vec![FsmOutput::StopIdleHoldTimer]);
     }
 
     /// `NotificationToSend` stops the session from every state, not only
@@ -3376,12 +3420,12 @@ mod tests {
     }
 
     #[test]
-    fn test_idle_connect_retry_timer_restarts_connect() {
+    fn test_idle_hold_timer_restarts_connect() {
         let mut fsm = Fsm::new(default_config());
         reach_established(&mut fsm);
-        fsm.process(FsmInput::TcpFailed); // → Idle with ConnectRetryTimer
+        fsm.process(FsmInput::TcpFailed); // → Idle with IdleHoldTimer
 
-        let out = fsm.process(FsmInput::ConnectRetryTimerExpired);
+        let out = fsm.process(FsmInput::IdleHoldTimerExpired);
         assert_eq!(fsm.state(), State::Connect);
         assert!(
             out.contains(&FsmOutput::InitiateTcpConnect),
