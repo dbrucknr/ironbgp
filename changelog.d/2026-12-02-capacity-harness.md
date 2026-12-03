@@ -30,4 +30,7 @@ after the deadline; setup and counter queries are bounded too. Fixed-time unit t
 one through the real polling path with an observer that answers after the
 deadline. The daemon under test is owned by a guard from the moment it is
 started, so a failed setup step kills and reaps pathvectord, or removes the
-GoBGP container, instead of leaving it running for the next run.
+GoBGP container, instead of leaving it running for the next run. After a
+reset or restart, BIRD's update counter is read before the action, so the
+resend check no longer depends on polling catching the old session. A
+memory-guard trip or daemon exit after the last wait now fails the run.

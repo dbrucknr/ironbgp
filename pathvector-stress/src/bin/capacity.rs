@@ -561,10 +561,6 @@ impl Monitor {
             .collect()
     }
 
-    fn latest(&self, i: usize) -> Option<Sample> {
-        self.samples[i].lock().expect("lock").last().cloned()
-    }
-
     async fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
         for t in std::mem::take(&mut self.tasks) {
@@ -684,6 +680,14 @@ enum DutHandle {
 }
 
 impl DutHandle {
+    /// Whether the daemon has exited (or its container's process is gone).
+    fn exited(&mut self) -> bool {
+        match self {
+            DutHandle::Pathvectord { child, .. } => !matches!(child.0.try_wait(), Ok(None)),
+            DutHandle::Gobgp { pid, .. } => !Path::new(&format!("/proc/{pid}")).exists(),
+        }
+    }
+
     fn pid(&self) -> u32 {
         match self {
             DutHandle::Pathvectord { child, .. } => child.0.id(),
@@ -1155,7 +1159,7 @@ const OBSERVER_GRACE: Duration = Duration::from_secs(15);
 /// What happened at one receiver while waiting for `target` routes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Reached {
-    /// First Established reading (of a new session, if `old_since`).
+    /// First Established reading (of a new session, if `old`).
     established: Option<Instant>,
     /// Launch time of the first reading holding exactly `target`: the time
     /// reported for the phase.
@@ -1173,16 +1177,50 @@ enum Verdict<T> {
     Failed(String),
 }
 
+/// A receiver's session and counters, read before the action (a reset or a
+/// restart) that a verdict follows, so the verdict never depends on a reading
+/// of the old session happening to fall inside its own window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Baseline {
+    since: String,
+    /// BIRD's "Import updates" received. The counter is cumulative across a
+    /// Graceful Restart, while BIRD keeps the stale routes, and starts again
+    /// from 0 when BIRD flushes the routes (the 2026-12-02 traces show both).
+    updates: u64,
+    withdraws: u64,
+}
+
+impl Baseline {
+    fn of(s: &Sample) -> Self {
+        Self {
+            since: s.since.clone(),
+            updates: s.updates_received,
+            withdraws: s.withdraws_received,
+        }
+    }
+}
+
+/// Whether a fresh session's reading `s` proves that `target` announcements
+/// were received again since `base` was read. Either the counter grew by
+/// `target` over the baseline (it kept counting across a Graceful Restart),
+/// or it was seen below the baseline (`zeroed`: BIRD flushed the routes and
+/// restarted the counter) and has since reached `target`. If neither is
+/// shown, the routes held may be retained stale ones, so it is not proof.
+fn resent(s: &Sample, base: u64, zeroed: bool, target: u64) -> bool {
+    s.updates_received >= base.saturating_add(target) || (zeroed && s.updates_received >= target)
+}
+
 /// What `judge_wait` checks.
 struct WaitSpec<'a> {
     target: u64,
     from: Instant,
     deadline: Duration,
-    /// Each receiver must first show a session whose "since" differs from
-    /// `old_since[i]` (it reconnected), and counts only from then; routes it
-    /// retained (Graceful Restart) do not count until that session has sent
-    /// `target` announcements again.
-    old_since: Option<&'a [String]>,
+    /// Readings of each receiver taken before the reset or restart that
+    /// this wait follows (see `Baseline`). Each receiver must first show a
+    /// session whose "since" differs from `old[i].since` (it reconnected), and
+    /// counts only from then; routes it retained (Graceful Restart) do not
+    /// count until that session has sent `target` announcements again.
+    old: Option<&'a [Baseline]>,
     /// Allow a session to drop or change before the receiver is full (replay).
     allow_drop: bool,
 }
@@ -1195,7 +1233,7 @@ fn offset(s: &Sample, from: Instant) -> f64 {
 /// time order) held exactly `spec.target` routes together by the deadline.
 ///
 /// - A receiver's completion is its first reading holding `target` on an
-///   Established (fresh, if `old_since`) session. A first such reading taken
+///   Established (fresh, if `old`) session. A first such reading taken
 ///   after `from + deadline` fails, however soon it is inspected; one taken in
 ///   time passes, however late it is inspected.
 /// - Once complete, a receiver must keep holding `target` on that same
@@ -1217,24 +1255,18 @@ fn judge_wait(hist: &[(usize, Vec<Sample>)], spec: &WaitSpec) -> Verdict<Vec<Rea
         let i = *i;
         let mut r = Reached::default();
         let mut up_since: Option<&str> = None;
-        // Announcements received before the fresh session.
-        let mut base_updates: Option<u64> = None;
-        let mut last_updates = 0;
+        // The counter seen below its baseline: BIRD restarted it.
+        let mut zeroed = false;
         let mut full = None;
         for (j, s) in samples.iter().enumerate() {
             if s.at < spec.from || s.state == "?" {
                 continue;
             }
-            let fresh = spec.old_since.is_none_or(|old| s.since != old[i]);
-            if s.established() && fresh && base_updates.is_none() {
-                base_updates = Some(last_updates);
-            }
-            last_updates = s.updates_received;
-            let resent = spec.old_since.is_none()
-                || base_updates.is_some_and(|b| {
-                    s.updates_received >= b + target
-                        || (s.updates_received < b && s.updates_received >= target)
-                });
+            let fresh = spec.old.is_none_or(|old| s.since != old[i].since);
+            let resent = spec.old.is_none_or(|old| {
+                zeroed |= s.updates_received < old[i].updates;
+                resent(s, old[i].updates, zeroed, target)
+            });
             if s.established() && fresh {
                 match up_since {
                     None => {
@@ -1387,7 +1419,7 @@ async fn wait_receivers(
     target: u64,
     from: Instant,
     deadline: Duration,
-    old_since: Option<&[String]>,
+    old: Option<&[Baseline]>,
     allow_drop: bool,
     dut_pid: u32,
 ) -> Res<Vec<Reached>> {
@@ -1395,7 +1427,7 @@ async fn wait_receivers(
         target,
         from,
         deadline,
-        old_since,
+        old,
         allow_drop,
     };
     wait_judged(mon, which, &spec, || {
@@ -1503,6 +1535,42 @@ fn judge_undisturbed(
     Verdict::Done(())
 }
 
+/// Takes a baseline of every receiver from a reading launched after this call,
+/// before the caller acts. A failed reading is an observer failure, not a
+/// baseline.
+async fn take_baselines(mon: &Monitor) -> Res<Vec<Baseline>> {
+    let t = Instant::now();
+    let mut out = Vec::new();
+    for i in 0..mon.samples.len() {
+        loop {
+            let s = mon.samples[i]
+                .lock()
+                .expect("lock")
+                .iter()
+                .find(|s| s.at >= t)
+                .cloned();
+            match s {
+                Some(s) if s.state == "?" => {
+                    return Err(format!(
+                        "receiver {i}: reading failed while taking a baseline"
+                    ));
+                }
+                Some(s) => {
+                    out.push(Baseline::of(&s));
+                    break;
+                }
+                None if t.elapsed() > OBSERVER_GRACE => {
+                    return Err(format!(
+                        "receiver {i}: no reading within {OBSERVER_GRACE:?} for a baseline"
+                    ));
+                }
+                None => sleep(POLL / 4).await,
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Receivers in `which` must stay undisturbed over `[from, to]`; see
 /// `judge_undisturbed`. Waits up to `OBSERVER_GRACE` for a reading at or
 /// after `to`.
@@ -1510,8 +1578,7 @@ async fn check_undisturbed(
     mon: &Monitor,
     which: &[usize],
     count: u64,
-    since: &[String],
-    withdraws: &[u64],
+    base: &[Baseline],
     from: Instant,
     to: Instant,
 ) -> Res<()> {
@@ -1519,7 +1586,15 @@ async fn check_undisturbed(
     for &i in which {
         loop {
             let samples = mon.samples[i].lock().expect("lock").clone();
-            match judge_undisturbed(i, &samples, count, &since[i], withdraws[i], from, to) {
+            match judge_undisturbed(
+                i,
+                &samples,
+                count,
+                &base[i].since,
+                base[i].withdraws,
+                from,
+                to,
+            ) {
                 Verdict::Done(()) => break,
                 Verdict::Failed(e) => return Err(e),
                 Verdict::Pending if start.elapsed() > OBSERVER_GRACE => {
@@ -1750,9 +1825,10 @@ async fn one_run(
             for &k in &args.bursts {
                 let extra: Vec<(Ipv4Addr, u8)> = (0..k).map(burst_prefix).collect();
                 for rep in 1..=args.burst_reps {
-                    let since: Vec<String> = (0..receivers())
-                        .map(|i| mon.latest(i).expect("sampled").since)
-                        .collect();
+                    // Read before the burst, not found in the wait's window.
+                    let base = take_baselines(&mon)
+                        .await
+                        .map_err(|e| format!("burst {k}: {e}"))?;
                     for (withdraw, target, label) in
                         [(false, n + u64::from(k), "announce"), (true, n, "withdraw")]
                     {
@@ -1783,9 +1859,15 @@ async fn one_run(
                         m.insert(format!("{key}.rep{rep}.api_secs"), secs(api));
                         m.insert(format!("{key}.rep{rep}.cpu_secs"), st.cpu());
                         // The sessions must not have been reset by the burst.
-                        for (i, s) in since.iter().enumerate() {
-                            let l = mon.latest(i).expect("sampled");
-                            if &l.since != s {
+                        // The sessions must not have been reset by the burst:
+                        // "since" changes with every state change, so a
+                        // reading after the wait with the baseline's "since"
+                        // shows the session held throughout.
+                        let after = take_baselines(&mon)
+                            .await
+                            .map_err(|e| format!("burst {k} {label}: {e}"))?;
+                        for (i, (b, a)) in base.iter().zip(&after).enumerate() {
+                            if a.since != b.since {
                                 return Err(format!(
                                     "burst {k} {label}: receiver {i} session reset"
                                 ));
@@ -1803,11 +1885,10 @@ async fn one_run(
 
         // ── 4. Reset receiver 0 ─────────────────────────────────────────────
         if args.phases.contains(&Phase::Reset) {
-            let before: Vec<Sample> = (0..receivers())
-                .map(|i| mon.latest(i).expect("sampled"))
-                .collect();
-            let since: Vec<String> = before.iter().map(|s| s.since.clone()).collect();
-            let wd: Vec<u64> = before.iter().map(|s| s.withdraws_received).collect();
+            // Read before the restart, not found in the wait's window.
+            let base = take_baselines(&mon)
+                .await
+                .map_err(|e| format!("reset: {e}"))?;
             let st = Stats::begin(pid);
             let u0 = updates_sent(dut, 0).await.unwrap_or(0);
             let t0 = Instant::now();
@@ -1816,7 +1897,7 @@ async fn one_run(
                 Duration::from_secs(30),
             )
             .await?;
-            let r = wait_receivers(&mon, guard, &[0], n, t0, deadline, Some(&since), false, pid)
+            let r = wait_receivers(&mon, guard, &[0], n, t0, deadline, Some(&base), false, pid)
                 .await
                 .map_err(|e| format!("reset: {e}"))?;
             let est = r[0].established.expect("est");
@@ -1824,10 +1905,14 @@ async fn one_run(
             let full_done = r[0].full_done.expect("full");
             m.insert("reset.secs".into(), secs(full - est));
             m.insert("reset.cpu_secs".into(), st.cpu());
+            // Both counters are cumulative across the session reset (a
+            // process-lifetime Prometheus counter; GoBGP's peer counter, whose
+            // recorded deltas are the resend, not ~0), so the difference is
+            // what was sent to the new session.
             if let Some(u) = updates_sent(dut, 0).await {
                 m.insert("reset.updates".into(), u.saturating_sub(u0) as f64);
             }
-            check_undisturbed(&mon, &all_receivers()[1..], n, &since, &wd, t0, full_done)
+            check_undisturbed(&mon, &all_receivers()[1..], n, &base, t0, full_done)
                 .await
                 .map_err(|e| format!("reset: other peer: {e}"))?;
             println!(
@@ -1846,15 +1931,16 @@ async fn one_run(
             && args.replay_scales.contains(&scale)
             && dut_kind == Dut::Pathvectord
         {
-            let since: Vec<String> = (0..receivers())
-                .map(|i| mon.latest(i).expect("sampled").since)
-                .collect();
+            // Read before the restart, not found in the wait's window.
+            let base = take_baselines(&mon)
+                .await
+                .map_err(|e| format!("replay: {e}"))?;
             let t_kill = Instant::now();
             // SIGTERM, as a service manager would stop it.
             let _ = std::process::Command::new("kill")
                 .args(["-TERM", &pid.to_string()])
                 .status();
-            Ok::<_, String>(Some((t_kill, since)))
+            Ok::<_, String>(Some((t_kill, base)))
         } else {
             Ok(None)
         }
@@ -1871,9 +1957,9 @@ async fn one_run(
     };
 
     let res = match replay_from {
-        Some((t_kill, since)) => {
+        Some((t_kill, base)) => {
             replay(
-                args, dir, guard, m, dut_slot, &mon, n, &prefixes, t_kill, &since,
+                args, dir, guard, m, dut_slot, &mon, n, &prefixes, t_kill, &base,
             )
             .await
         }
@@ -1967,7 +2053,7 @@ async fn replay(
     n: u64,
     prefixes: &[(Ipv4Addr, u8)],
     t_kill: Instant,
-    old_since: &[String],
+    old: &[Baseline],
 ) -> Res<()> {
     let deadline = Duration::from_secs(args.timeout_secs);
     // Reap the old process.
@@ -2006,7 +2092,7 @@ async fn replay(
         n,
         t_start,
         deadline,
-        Some(old_since),
+        Some(old),
         true,
         pid,
     )
@@ -2072,6 +2158,25 @@ async fn cleanup_all(dir: &Path, dut: Option<DutHandle>) {
         }
     }
     stop_dut(dut, dir).await;
+}
+
+/// The run's result once every phase has returned: failures latched while
+/// it ran (the memory guard, which kills the daemon; the daemon exiting) fail
+/// it even if no later wait noticed them, whichever path the run took.
+fn run_verdict(res: Res<()>, guard_tripped: bool, daemon_exited: bool) -> Res<()> {
+    let latched = if guard_tripped {
+        Some("memory guard tripped: MemAvailable fell below the limit")
+    } else if daemon_exited {
+        Some("the daemon under test exited before the run ended")
+    } else {
+        None
+    };
+    match (res, latched) {
+        (Ok(()), None) => Ok(()),
+        (Ok(()), Some(l)) => Err(l.to_string()),
+        (Err(e), Some(l)) => Err(format!("{l}; {e}")),
+        (Err(e), None) => Err(e),
+    }
 }
 
 fn cpu_power_settings() -> String {
@@ -2248,7 +2353,11 @@ async fn main() -> std::process::ExitCode {
                     "host.min_available_gib".into(),
                     f64::from(guard.min_avail_kib.load(Ordering::Relaxed)) / 1_048_576.0,
                 );
+                // Disarm the guard, then take the run's final verdict on every
+                // path: no trip can land after it is read.
                 guard.dut_pid.store(0, Ordering::Relaxed);
+                let exited = slot.as_mut().is_some_and(DutHandle::exited);
+                let res = run_verdict(res, guard.tripped.load(Ordering::Relaxed), exited);
                 cleanup_all(&dir, slot).await;
                 if let Err(e) = &res {
                     println!("  FAILED: {e}");
@@ -2338,7 +2447,7 @@ mod tests {
             target: N,
             from: t0,
             deadline: Duration::from_millis(deadline_ms),
-            old_since: None,
+            old: None,
             allow_drop: false,
         }
     }
@@ -2523,9 +2632,13 @@ mod tests {
     #[test]
     fn wait_with_old_since_counts_only_the_new_session_resending() {
         let t0 = Instant::now();
-        let old = vec!["t1".to_string()];
+        let old = vec![Baseline {
+            since: "t1".into(),
+            updates: N,
+            withdraws: 0,
+        }];
         let s = WaitSpec {
-            old_since: Some(&old),
+            old: Some(&old),
             allow_drop: true,
             ..spec(t0, 5000)
         };
@@ -2807,5 +2920,98 @@ mod tests {
         let done = r.expect("in time");
         assert!(done <= from + Duration::from_secs(2));
         assert_eq!(calls, 3);
+    }
+
+    // ── Resend proof from an explicit baseline ──────────────────────────────
+
+    fn restart_spec(t0: Instant, old: &[Baseline]) -> WaitSpec<'_> {
+        WaitSpec {
+            old: Some(old),
+            allow_drop: true,
+            ..spec(t0, 5000)
+        }
+    }
+
+    fn new_session(t0: Instant, ms: u64, imported: u64, updates: u64) -> Sample {
+        Sample {
+            updates_received: updates,
+            ..up(t0, ms, "t2", imported)
+        }
+    }
+
+    #[test]
+    fn wait_without_an_old_session_reading_needs_the_baseline_to_prove_a_resend() {
+        // Codex's case: the first reading in the window already shows the new
+        // session with N routes and 1,500 cumulative updates. The old session
+        // had received N (the baseline, read before the restart), so only
+        // 500 can be new: the N held may be retained stale routes.
+        let t0 = Instant::now();
+        let old = [Baseline {
+            since: "t1".into(),
+            updates: N,
+            withdraws: 0,
+        }];
+        let r0 = vec![new_session(t0, 200, N, N + N / 2)];
+        assert_eq!(
+            judge_wait(&[(0, r0)], &restart_spec(t0, &old)),
+            Verdict::Pending
+        );
+    }
+
+    #[test]
+    fn wait_accepts_a_resend_counted_on_from_the_baseline() {
+        // Graceful Restart: the counter kept counting, N + N.
+        let t0 = Instant::now();
+        let old = [Baseline {
+            since: "t1".into(),
+            updates: N,
+            withdraws: 0,
+        }];
+        let r0 = vec![new_session(t0, 200, N, 2 * N)];
+        assert!(matches!(
+            judge_wait(&[(0, r0)], &restart_spec(t0, &old)),
+            Verdict::Done(_)
+        ));
+    }
+
+    #[test]
+    fn wait_accepts_a_resend_after_the_counter_restarted() {
+        // The routes were flushed and the counter restarted from 0: seen
+        // below the baseline, then at N on the new session.
+        let t0 = Instant::now();
+        let old = [Baseline {
+            since: "t1".into(),
+            updates: 3 * N,
+            withdraws: 0,
+        }];
+        let r0 = vec![
+            new_session(t0, 200, N / 2, N / 2),
+            new_session(t0, 400, N, N),
+        ];
+        assert!(matches!(
+            judge_wait(&[(0, r0)], &restart_spec(t0, &old)),
+            Verdict::Done(_)
+        ));
+    }
+
+    // ── The run's final verdict ─────────────────────────────────────────────
+
+    #[test]
+    fn a_tripped_memory_guard_fails_a_run_whose_phases_passed() {
+        assert!(run_verdict(Ok(()), true, false).is_err());
+        // The guard kills the daemon, so both are latched.
+        assert!(run_verdict(Ok(()), true, true).is_err());
+    }
+
+    #[test]
+    fn a_daemon_that_exited_fails_a_run_whose_phases_passed() {
+        assert!(run_verdict(Ok(()), false, true).is_err());
+    }
+
+    #[test]
+    fn a_run_passes_only_with_nothing_latched() {
+        assert_eq!(run_verdict(Ok(()), false, false), Ok(()));
+        let e = run_verdict(Err("phase".into()), true, false).expect_err("failed");
+        assert!(e.contains("memory guard") && e.contains("phase"), "{e}");
     }
 }

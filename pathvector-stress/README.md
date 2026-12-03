@@ -160,7 +160,11 @@ whose `birdc` call returned after the deadline fails, even if it was launched
 before it. A receiver that is full must keep its count
 and its session until every receiver is full, and a reset may only pass if the
 other receiver was read successfully throughout, with no gap over 1 s; a
-failed or missing reading is not evidence that nothing changed. These rules
+failed or missing reading is not evidence that nothing changed. After a
+reset or restart, the routes count only once the new session has sent them
+again, measured against BIRD's update counter as read before the reset or
+restart. A memory-guard trip or a daemon exit fails the run even when
+it happens after the last wait. These rules
 are pure functions with fixed-time unit tests (`cargo test -p
 pathvector-stress`). `--expect-extra 1` is a negative control:
 every run must then fail at the deadline. `--sessions-first` brings the
