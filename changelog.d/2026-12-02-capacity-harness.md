@@ -21,5 +21,11 @@ The receiver verdicts are judged from the recorded time of each reading: a
 first full reading after the deadline fails, a receiver that is full must
 keep its count and session until every receiver is full, and the reset
 phase's isolation check fails on failed or missing readings of the other
-receiver instead of passing. Fixed-time unit tests cover each case and run in
-`cargo test`.
+receiver instead of passing. Each reading is stamped with when it was
+launched and when it returned: deadlines use the return time, coverage gaps
+run from one return to the next launch, and reported times stay on the launch
+time. Fixed-time unit tests cover each case and run in `cargo test`, including
+one through the real polling path with an observer that answers after the
+deadline. The daemon under test is owned by a guard from the moment it is
+started, so a failed setup step kills and reaps pathvectord, or removes the
+GoBGP container, instead of leaving it running for the next run.

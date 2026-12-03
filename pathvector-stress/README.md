@@ -156,7 +156,8 @@ that drops when it should not, or `MemAvailable` falling below
 `--min-available-gib` (the harness then kills the daemon) fails the run, with
 the same criteria for both daemons. The verdicts are judged from the time each
 reading was taken, not when the harness inspects it: a first full reading
-taken after the deadline fails. A receiver that is full must keep its count
+whose `birdc` call returned after the deadline fails, even if it was launched
+before it. A receiver that is full must keep its count
 and its session until every receiver is full, and a reset may only pass if the
 other receiver was read successfully throughout, with no gap over 1 s; a
 failed or missing reading is not evidence that nothing changed. These rules

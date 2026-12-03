@@ -416,7 +416,12 @@ async fn start_receiver(args: &Args, i: usize, dir: &Path) -> Res<()> {
 /// One reading of a receiver's `dut` protocol.
 #[derive(Clone, Debug)]
 struct Sample {
+    /// When the reading was launched; the state it shows was read no earlier.
     at: Instant,
+    /// When the reading returned; the state it shows was read no later.
+    /// Verdicts that need an observation to be early (a deadline) use this;
+    /// those that need it late (covering a moment) use `at`.
+    done: Instant,
     /// BGP state, e.g. "Established", "Active", "Idle"; "?" if unread.
     state: String,
     /// The "Since" column: changes whenever the protocol changes state.
@@ -433,9 +438,10 @@ impl Sample {
     }
 }
 
-fn parse_bird(out: &str, at: Instant) -> Sample {
+fn parse_bird(out: &str, at: Instant, done: Instant) -> Sample {
     let mut s = Sample {
         at,
+        done,
         state: "?".into(),
         since: String::new(),
         imported: 0,
@@ -472,6 +478,32 @@ fn parse_bird(out: &str, at: Instant) -> Sample {
     s
 }
 
+/// Reads receiver `i`'s `dut` protocol, returning BIRD's output, or `""`
+/// if the read failed (parsed as state `?`).
+type Observer =
+    Arc<dyn Fn(usize) -> std::pin::Pin<Box<dyn Future<Output = String> + Send>> + Send + Sync>;
+
+fn birdc_observer() -> Observer {
+    Arc::new(|i| {
+        Box::pin(async move {
+            run_cmd(
+                docker(&[
+                    "exec",
+                    &receiver_container(i),
+                    "birdc",
+                    "show",
+                    "protocols",
+                    "all",
+                    "dut",
+                ]),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap_or_default()
+        })
+    })
+}
+
 /// Polls every receiver until `stop`; samples accumulate per receiver.
 struct Monitor {
     samples: Vec<Arc<Mutex<Vec<Sample>>>>,
@@ -481,24 +513,26 @@ struct Monitor {
 
 impl Monitor {
     fn start() -> Self {
+        Self::start_with(receivers(), &birdc_observer())
+    }
+
+    /// Polls `count` receivers through `observe`. Each reading is stamped
+    /// with when it was launched and when it returned.
+    fn start_with(count: usize, observe: &Observer) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let mut samples = Vec::new();
         let mut tasks = Vec::new();
-        for i in 0..receivers() {
+        for i in 0..count {
             let buf = Arc::new(Mutex::new(Vec::new()));
             samples.push(Arc::clone(&buf));
             let stop = Arc::clone(&stop);
+            let observe = Arc::clone(observe);
             tasks.push(tokio::spawn(async move {
-                let name = receiver_container(i);
                 while !stop.load(Ordering::Relaxed) {
                     let at = Instant::now();
-                    let out = run_cmd(
-                        docker(&["exec", &name, "birdc", "show", "protocols", "all", "dut"]),
-                        Duration::from_secs(10),
-                    )
-                    .await
-                    .unwrap_or_default();
-                    buf.lock().expect("lock").push(parse_bird(&out, at));
+                    let out = observe(i).await;
+                    let done = Instant::now();
+                    buf.lock().expect("lock").push(parse_bird(&out, at, done));
                     let spent = at.elapsed();
                     if spent < POLL {
                         sleep(POLL.saturating_sub(spent)).await;
@@ -604,13 +638,43 @@ impl Guard {
 // ── Daemon under test ─────────────────────────────────────────────────────────
 
 #[allow(clippy::large_enum_variant)]
+/// Owns a pathvectord process: dropping it kills and reaps the process, so no
+/// early return or `?` can leave a daemon running that holds the ports and
+/// answers the next run. Dropping a bare `std::process::Child` does neither.
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Owns a container by name: dropping it removes the container.
+struct ContainerGuard(&'static str);
+
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("docker")
+            .args(["rm", "-f", self.0])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// The daemon under test. Dropping it stops the daemon (see the guards).
+/// One exists at a time, so the variants' size difference does not matter.
+#[allow(clippy::large_enum_variant)]
 enum DutHandle {
     Pathvectord {
-        child: std::process::Child,
+        child: ChildGuard,
         client: PathvectorClient,
     },
     Gobgp {
         pid: u32,
+        _container: ContainerGuard,
         client: GoBgpServiceClient<Channel>,
     },
 }
@@ -618,7 +682,7 @@ enum DutHandle {
 impl DutHandle {
     fn pid(&self) -> u32 {
         match self {
-            DutHandle::Pathvectord { child, .. } => child.id(),
+            DutHandle::Pathvectord { child, .. } => child.0.id(),
             DutHandle::Gobgp { pid, .. } => *pid,
         }
     }
@@ -673,15 +737,17 @@ async fn start_dut(args: &Args, dut: Dut, dir: &Path, log_name: &str) -> Res<Dut
             let conf = dir.join("pathvectord.toml");
             std::fs::write(&conf, pathvectord_config()).map_err(|e| e.to_string())?;
             let log = std::fs::File::create(dir.join(log_name)).map_err(|e| e.to_string())?;
-            let child = std::process::Command::new(&args.pathvectord_bin)
-                .arg(&conf)
-                .env("RUST_LOG", &args.daemon_log)
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?))
-                .stderr(Stdio::from(log))
-                .spawn()
-                .map_err(|e| format!("pathvectord: {e}"))?;
-            let pid = child.id();
+            let child = ChildGuard(
+                std::process::Command::new(&args.pathvectord_bin)
+                    .arg(&conf)
+                    .env("RUST_LOG", &args.daemon_log)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?))
+                    .stderr(Stdio::from(log))
+                    .spawn()
+                    .map_err(|e| format!("pathvectord: {e}"))?,
+            );
+            let pid = child.0.id();
             let endpoint = format!("http://127.0.0.1:{PV_GRPC_PORT}");
             for _ in 0..150 {
                 if !Path::new(&format!("/proc/{pid}")).exists() {
@@ -694,9 +760,7 @@ async fn start_dut(args: &Args, dut: Dut, dir: &Path, log_name: &str) -> Res<Dut
                 }
                 sleep(Duration::from_millis(100)).await;
             }
-            let mut child = child;
-            let _ = child.kill();
-            let _ = child.wait();
+            // Dropping `child` kills and reaps it.
             Err("pathvectord did not answer gRPC within 15 s".into())
         }
         Dut::Gobgp => {
@@ -705,6 +769,9 @@ async fn start_dut(args: &Args, dut: Dut, dir: &Path, log_name: &str) -> Res<Dut
             let conf = std::fs::canonicalize(conf).map_err(|e| e.to_string())?;
             let mount = format!("{}:/etc/gobgp/gobgpd.conf:ro", conf.display());
             let api = format!("127.0.0.1:{GO_GRPC_PORT}");
+            // Owned before `docker run`, which can create the container and
+            // still fail or time out.
+            let container = ContainerGuard(GOBGP_CONTAINER);
             run_cmd(
                 docker(&[
                     "run",
@@ -739,7 +806,11 @@ async fn start_dut(args: &Args, dut: Dut, dir: &Path, log_name: &str) -> Res<Dut
                     .max_decoding_message_size(64 << 20)
                     .max_encoding_message_size(64 << 20);
                 if gobgp_rib_count(&mut c).await.is_ok() {
-                    return Ok(DutHandle::Gobgp { pid, client: c });
+                    return Ok(DutHandle::Gobgp {
+                        pid,
+                        _container: container,
+                        client: c,
+                    });
                 }
                 sleep(Duration::from_millis(100)).await;
             }
@@ -748,24 +819,14 @@ async fn start_dut(args: &Args, dut: Dut, dir: &Path, log_name: &str) -> Res<Dut
     }
 }
 
+/// Keeps `GoBGP`'s log, then drops the handle, which stops the daemon.
 async fn stop_dut(dut: Option<DutHandle>, dir: &Path) {
-    match dut {
-        Some(DutHandle::Pathvectord { mut child, .. }) => {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        Some(DutHandle::Gobgp { .. }) => {
-            if let Ok(out) =
-                run_cmd(docker(&["logs", GOBGP_CONTAINER]), Duration::from_secs(30)).await
-            {
-                let _ = std::fs::write(dir.join("gobgpd.log"), out);
-            }
-            if let Err(e) = remove_container(GOBGP_CONTAINER).await {
-                eprintln!("{e}");
-            }
-        }
-        None => {}
+    if let Some(DutHandle::Gobgp { .. }) = &dut
+        && let Ok(out) = run_cmd(docker(&["logs", GOBGP_CONTAINER]), Duration::from_secs(30)).await
+    {
+        let _ = std::fs::write(dir.join("gobgpd.log"), out);
     }
+    drop(dut);
 }
 
 async fn gobgp_rib_count(c: &mut GoBgpServiceClient<Channel>) -> Res<u64> {
@@ -1031,8 +1092,11 @@ const OBSERVER_GRACE: Duration = Duration::from_secs(15);
 struct Reached {
     /// First Established reading (of a new session, if `old_since`).
     established: Option<Instant>,
-    /// First reading holding exactly `target`, no later than the deadline.
+    /// Launch time of the first reading holding exactly `target`: the time
+    /// reported for the phase.
     full: Option<Instant>,
+    /// When that reading returned; it must be no later than the deadline.
+    full_done: Option<Instant>,
 }
 
 /// The outcome of judging the readings recorded so far.
@@ -1130,20 +1194,23 @@ fn judge_wait(hist: &[(usize, Vec<Sample>)], spec: &WaitSpec) -> Verdict<Vec<Rea
             }
             if r.established.is_some() && s.established() && fresh && resent && s.imported == target
             {
-                if s.at > end {
+                // The reading may have seen the table as late as it returned.
+                if s.done > end {
                     return Verdict::Failed(format!(
-                        "deadline {:?}: receiver {i} first held {target} routes {:.2} s after \
-                         the start",
+                        "deadline {:?}: receiver {i} first held {target} routes in a reading \
+                         that returned {:.2} s after the start",
                         spec.deadline,
-                        offset(s, spec.from)
+                        secs(s.done.saturating_duration_since(spec.from))
                     ));
                 }
                 r.full = Some(s.at);
+                r.full_done = Some(s.done);
                 full = Some(j);
                 break;
             }
         }
         if full.is_none() && samples.last().is_some_and(|s| s.at > end) {
+            // A reading launched after the deadline found the target missed.
             late.push(i);
         }
         full_at.push(full);
@@ -1152,8 +1219,8 @@ fn judge_wait(hist: &[(usize, Vec<Sample>)], spec: &WaitSpec) -> Verdict<Vec<Rea
     if !late.is_empty() {
         return Verdict::Failed(missed_deadline(hist, spec));
     }
-    // The moment the last receiver completed, once all have.
-    let all_full = out.iter().map(|r| r.full).collect::<Option<Vec<_>>>();
+    // The latest moment the last receiver can have completed, once all have.
+    let all_full = out.iter().map(|r| r.full_done).collect::<Option<Vec<_>>>();
     let common = all_full.as_ref().and_then(|f| f.iter().max().copied());
     let mut confirmed = true;
     for ((i, samples), full) in hist.iter().zip(&full_at) {
@@ -1193,24 +1260,25 @@ fn missed_deadline(hist: &[(usize, Vec<Sample>)], spec: &WaitSpec) -> String {
 }
 
 /// `held[0]` is receiver `i`'s completing reading. Every later reading up to
-/// the first at or after `common` (all of them while `common` is unknown) must
-/// succeed, be at most `MAX_GAP` after the one before, and still show `target`
-/// routes on the same Established session. `Pending` until a reading at or
-/// after `common` exists.
+/// the first launched at or after `common` (all of them while `common` is
+/// unknown) must succeed, be launched at most `MAX_GAP` after the one before
+/// returned, and still show `target` routes on the same Established session.
+/// `Pending` until a reading launched at or after `common` exists, unless
+/// `held[0]` is the reading that set `common`.
 fn judge_held(i: usize, held: &[Sample], spec: &WaitSpec, common: Option<Instant>) -> Verdict<()> {
     let target = spec.target;
     let first = &held[0];
     let mut prev = first;
-    let mut reached_common = common.is_some_and(|c| first.at >= c);
+    let mut reached_common = common.is_some_and(|c| first.at >= c || first.done == c);
     for s in &held[1..] {
         if reached_common {
             break;
         }
-        if s.at.saturating_duration_since(prev.at) > MAX_GAP {
+        if s.at.saturating_duration_since(prev.done) > MAX_GAP {
             return Verdict::Failed(format!(
                 "receiver {i}: no reading between +{:.2} s and +{:.2} s, after it held \
                  {target} routes and before every receiver did",
-                offset(prev, spec.from),
+                secs(prev.done.saturating_duration_since(spec.from)),
                 offset(s, spec.from)
             ));
         }
@@ -1264,22 +1332,41 @@ async fn wait_receivers(
         old_since,
         allow_drop,
     };
-    loop {
+    wait_judged(mon, which, &spec, || {
         guard.check()?;
-        if !Path::new(&format!("/proc/{dut_pid}")).exists() {
-            return Err("the daemon under test exited".into());
+        if Path::new(&format!("/proc/{dut_pid}")).exists() {
+            Ok(())
+        } else {
+            Err("the daemon under test exited".into())
         }
-        let hist: Vec<(usize, Vec<Sample>)> =
-            which.iter().map(|&i| (i, mon.since(i, from))).collect();
-        match judge_wait(&hist, &spec) {
+    })
+    .await
+}
+
+/// Judges `mon`'s readings with `judge_wait` every poll until decided.
+/// `alive` fails the wait early (memory guard, daemon exit).
+async fn wait_judged(
+    mon: &Monitor,
+    which: &[usize],
+    spec: &WaitSpec<'_>,
+    alive: impl Fn() -> Res<()>,
+) -> Res<Vec<Reached>> {
+    loop {
+        alive()?;
+        let hist: Vec<(usize, Vec<Sample>)> = which
+            .iter()
+            .map(|&i| (i, mon.since(i, spec.from)))
+            .collect();
+        match judge_wait(&hist, spec) {
             Verdict::Done(r) => return Ok(r),
             Verdict::Failed(e) => return Err(e),
             Verdict::Pending => {}
         }
-        if from.elapsed() > deadline + OBSERVER_GRACE {
+        if spec.from.elapsed() > spec.deadline + OBSERVER_GRACE {
             return Err(format!(
-                "deadline {deadline:?}: no receiver reading reached the deadline within \
-                 {OBSERVER_GRACE:?} after it (observer stalled)"
+                "deadline {:?}: no receiver reading reached the deadline within \
+                 {OBSERVER_GRACE:?} after it (observer stalled)",
+                spec.deadline
             ));
         }
         sleep(POLL).await;
@@ -1288,10 +1375,11 @@ async fn wait_receivers(
 
 /// Judges whether receiver `i` stayed Established in the session it had
 /// (`since`), with exactly `count` routes and `withdraws` withdrawals
-/// received, from its last reading at or before `from` to its first reading
-/// at or after `to`. Every reading in that span must succeed and be at most
-/// `MAX_GAP` apart: missing evidence is not evidence of an undisturbed
-/// session. `Pending` until a reading at or after `to` exists.
+/// received, from its last reading that returned at or before `from` to its
+/// first reading launched at or after `to`. Every reading in that span must
+/// succeed, and each must be launched at most `MAX_GAP` after the one before
+/// returned: missing evidence is not evidence of an undisturbed session.
+/// `Pending` until a reading launched at or after `to` exists.
 fn judge_undisturbed(
     i: usize,
     samples: &[Sample],
@@ -1301,7 +1389,7 @@ fn judge_undisturbed(
     from: Instant,
     to: Instant,
 ) -> Verdict<()> {
-    let Some(first) = samples.iter().rposition(|s| s.at <= from) else {
+    let Some(first) = samples.iter().rposition(|s| s.done <= from) else {
         return Verdict::Failed(format!(
             "receiver {i}: no reading at or before the start of the checked interval"
         ));
@@ -1312,11 +1400,11 @@ fn judge_undisturbed(
     let mut prev: Option<&Sample> = None;
     for s in &samples[first..=last] {
         if let Some(p) = prev
-            && s.at.saturating_duration_since(p.at) > MAX_GAP
+            && s.at.saturating_duration_since(p.done) > MAX_GAP
         {
             return Verdict::Failed(format!(
                 "receiver {i}: no reading between +{:.2} s and +{:.2} s",
-                offset(p, from),
+                secs(p.done.saturating_duration_since(from)),
                 offset(s, from)
             ));
         }
@@ -1403,7 +1491,9 @@ async fn one_run(
     let n = u64::from(scale);
 
     // ── 1. Originate ─────────────────────────────────────────────────────────
-    let mut dut = start_dut(args, dut_kind, dir, "daemon.log").await?;
+    // Cleanup owns the daemon from here on, whatever fails next.
+    *dut_slot = Some(start_dut(args, dut_kind, dir, "daemon.log").await?);
+    let dut = dut_slot.as_mut().expect("just set");
     let pid = dut.pid();
     guard.dut_pid.store(pid, Ordering::Relaxed);
     sleep(Duration::from_secs(1)).await;
@@ -1436,14 +1526,11 @@ async fn one_run(
     };
     let mut upd0 = Vec::new();
     for i in 0..receivers() {
-        upd0.push(updates_sent(&mut dut, i).await.unwrap_or(0));
+        upd0.push(updates_sent(dut, i).await.unwrap_or(0));
     }
     let st = Stats::begin(pid);
-    let push_res =
-        tokio::time::timeout(deadline, push(&mut dut, &prefixes, false, args.batch)).await;
+    let push_res = tokio::time::timeout(deadline, push(dut, &prefixes, false, args.batch)).await;
     let api_time = st.t0.elapsed();
-    *dut_slot = Some(dut);
-    let dut = dut_slot.as_mut().expect("just set");
     push_res.map_err(|_| format!("origination exceeded {deadline:?}"))??;
     // GoBGP answers AddPathStream before it has applied the paths, so the
     // time counts until the daemon's own table holds them all.
@@ -1665,12 +1752,13 @@ async fn one_run(
                 .map_err(|e| format!("reset: {e}"))?;
             let est = r[0].established.expect("est");
             let full = r[0].full.expect("full");
+            let full_done = r[0].full_done.expect("full");
             m.insert("reset.secs".into(), secs(full - est));
             m.insert("reset.cpu_secs".into(), st.cpu());
             if let Some(u) = updates_sent(dut, 0).await {
                 m.insert("reset.updates".into(), u.saturating_sub(u0) as f64);
             }
-            check_undisturbed(&mon, &all_receivers()[1..], n, &since, &wd, t0, full)
+            check_undisturbed(&mon, &all_receivers()[1..], n, &since, &wd, t0, full_done)
                 .await
                 .map_err(|e| format!("reset: other peer: {e}"))?;
             println!(
@@ -1811,7 +1899,7 @@ async fn replay(
     if let Some(DutHandle::Pathvectord { mut child, .. }) = dut_slot.take() {
         let waited = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                if let Ok(Some(_)) = child.try_wait() {
+                if let Ok(Some(_)) = child.0.try_wait() {
                     return;
                 }
                 sleep(Duration::from_millis(50)).await;
@@ -1819,22 +1907,20 @@ async fn replay(
         })
         .await;
         if waited.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
             m.insert("replay.sigterm_ignored".into(), 1.0);
         }
+        // Dropping `child` kills it if SIGTERM was ignored, and reaps it.
+        drop(child);
     }
     let stopped = t_kill.elapsed();
     let t_start = Instant::now();
-    let mut dut = start_dut(args, Dut::Pathvectord, dir, "daemon-replay.log").await?;
+    *dut_slot = Some(start_dut(args, Dut::Pathvectord, dir, "daemon-replay.log").await?);
+    let dut = dut_slot.as_mut().expect("just set");
     let pid = dut.pid();
     guard.dut_pid.store(pid, Ordering::Relaxed);
     let st = Stats::begin(pid);
-    let push_res =
-        tokio::time::timeout(deadline, push(&mut dut, prefixes, false, args.batch)).await;
-    *dut_slot = Some(dut);
+    let push_res = tokio::time::timeout(deadline, push(dut, prefixes, false, args.batch)).await;
     push_res.map_err(|_| "replay: origination exceeded the deadline".to_string())??;
-    let dut = dut_slot.as_mut().expect("just set");
     wait_table(dut, n, t_start, deadline, guard).await?;
     let pushed = t_start.elapsed();
     complete_replay().await?;
@@ -2125,6 +2211,8 @@ mod tests {
     use super::*;
 
     const N: u64 = 1000;
+    /// How long each fixed reading's `docker exec` took.
+    const EXEC_MS: u64 = 20;
 
     fn at(t0: Instant, ms: u64) -> Instant {
         t0 + Duration::from_millis(ms)
@@ -2133,6 +2221,7 @@ mod tests {
     fn up(t0: Instant, ms: u64, since: &str, imported: u64) -> Sample {
         Sample {
             at: at(t0, ms),
+            done: at(t0, ms + EXEC_MS),
             state: "Established".into(),
             since: since.into(),
             imported,
@@ -2144,6 +2233,7 @@ mod tests {
     fn down(t0: Instant, ms: u64, state: &str) -> Sample {
         Sample {
             at: at(t0, ms),
+            done: at(t0, ms + EXEC_MS),
             state: state.into(),
             since: "t9".into(),
             imported: 0,
@@ -2155,6 +2245,7 @@ mod tests {
     fn unread(t0: Instant, ms: u64) -> Sample {
         Sample {
             at: at(t0, ms),
+            done: at(t0, ms + EXEC_MS),
             state: "?".into(),
             since: String::new(),
             imported: 0,
@@ -2463,5 +2554,90 @@ mod tests {
             s
         });
         assert!(failed(&undisturbed(&withdrawn, t0)));
+    }
+
+    // ── The real polling path, with an injected observer ────────────────────
+
+    /// BIRD's answer for an Established session holding `routes`.
+    fn bird_full(routes: u64) -> String {
+        format!(
+            "dut        BGP        ---        up     12:00:00.000  Established\n\
+             \x20 BGP state:          Established\n\
+             \x20   Routes:         {routes} imported, 0 exported, 0 preferred\n\
+             \x20   Import updates:          {routes}          0          0          0 \
+             {routes}\n\
+             \x20   Import withdraws:           0          0        ---          0          0\n"
+        )
+    }
+
+    /// An observer whose every read takes `delay`, then shows a full table.
+    fn slow_full_observer(delay: Duration) -> Observer {
+        Arc::new(move |_| {
+            Box::pin(async move {
+                sleep(delay).await;
+                bird_full(N)
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn a_read_launched_before_the_deadline_that_returns_after_it_fails() {
+        // The first read starts at once but sees the table only after 300 ms;
+        // the deadline is 100 ms. Nothing shows the table was full in time.
+        let from = Instant::now();
+        let mon = Monitor::start_with(1, &slow_full_observer(Duration::from_millis(300)));
+        let spec = WaitSpec {
+            deadline: Duration::from_millis(100),
+            ..spec(from, 0)
+        };
+        let r = wait_judged(&mon, &[0], &spec, || Ok(())).await;
+        mon.stop().await;
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_read_that_returns_before_the_deadline_passes() {
+        let from = Instant::now();
+        let mon = Monitor::start_with(1, &slow_full_observer(Duration::from_millis(10)));
+        let spec = WaitSpec {
+            deadline: Duration::from_secs(2),
+            ..spec(from, 0)
+        };
+        let r = wait_judged(&mon, &[0], &spec, || Ok(())).await;
+        mon.stop().await;
+        let r = r.expect("full in time");
+        assert!(r[0].full_done.expect("full") <= from + Duration::from_secs(2));
+    }
+
+    // ── Daemon ownership ────────────────────────────────────────────────────
+
+    fn running(pid: u32) -> bool {
+        // A reaped process has no /proc entry; an unreaped zombie still does.
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    /// Spawns a stand-in daemon into `slot`, then fails, as a setup step
+    /// after `start_dut` would.
+    fn spawn_then_fail(slot: &mut Option<ChildGuard>) -> Res<u32> {
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        *slot = Some(ChildGuard(child));
+        Err(format!("injected setup error after spawning {pid}"))
+    }
+
+    #[test]
+    fn a_daemon_is_killed_and_reaped_when_setup_fails() {
+        let mut slot = None;
+        let err = spawn_then_fail(&mut slot).expect_err("injected");
+        let pid = slot.as_ref().map(|c| c.0.id()).expect("owned");
+        assert!(running(pid), "{err}");
+        drop(slot);
+        assert!(
+            !running(pid),
+            "pid {pid} still has a /proc entry after drop"
+        );
     }
 }
