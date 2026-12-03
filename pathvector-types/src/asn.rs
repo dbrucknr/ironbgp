@@ -17,7 +17,7 @@ use std::num::NonZeroU32;
 /// | Constant | Value | Meaning |
 /// |---|---|---|
 /// | [`Asn::TRANS`] | 23456 | Placeholder for 4-byte ASNs in 2-byte contexts |
-/// | [`Asn::PUBLIC_MAX`] | 64511 | Last public 2-byte ASN |
+/// | [`Asn::PUBLIC_MAX`] | 64511 | Last 2-byte ASN below the private range (not an allocation check) |
 /// | [`Asn::PRIVATE_2B_START`] | 64512 | First private 2-byte ASN |
 /// | [`Asn::PRIVATE_2B_END`] | 65534 | Last private 2-byte ASN |
 /// | [`Asn::PRIVATE_4B_START`] | 4200000000 | First private 4-byte ASN |
@@ -52,8 +52,13 @@ impl Asn {
     /// `AS4_PATH` attribute.
     pub const TRANS: Self = Self(23456);
 
-    /// Last publicly assignable 2-byte ASN. Values above this in the 2-byte
-    /// range are reserved or private.
+    /// The 2-byte ASN just below the private range (64512–65534): values
+    /// above it in the 2-byte space are private or reserved.
+    ///
+    /// This is a threshold, not an allocation check. Values at or below it
+    /// are not all publicly assignable: 64496–64511 are reserved for
+    /// documentation (RFC 5398 §4), 23456 is `AS_TRANS` (RFC 6793), and 0 is
+    /// reserved (RFC 7607). This crate has no allocation-status check.
     pub const PUBLIC_MAX: Self = Self(64511);
 
     /// First ASN in the 2-byte private range (64512–65534, RFC 1930).
