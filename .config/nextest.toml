@@ -15,5 +15,8 @@ retries = 0
 # with "port is already allocated" — a transient infra race, not a logic bug.
 # A couple of retries lets the harness re-roll a fresh port and self-heal
 # without masking a genuine regression (which would fail on every retry too).
+# The retries are for that port race only: a Docker network's subnet is
+# allocated collision-free inside the harness (DECISIONS.md, ADR-021), and a
+# failure to create one is not a reason to retry.
 filter = "package(pathvector-e2e)"
 retries = 2

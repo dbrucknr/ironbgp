@@ -135,9 +135,9 @@ const MANAGEMENT_OVER_MAPPED_PORT: &str =
 
 // ── Port / ID allocation ──────────────────────────────────────────────────────
 
-/// Per-test unique ID — used to name Docker networks and containers, and to
-/// derive per-test subnets (see `fib_test_subnet` and friends below), so
-/// concurrent (or back-to-back) tests never collide.
+/// Per-test unique ID — used to name Docker networks and containers, so
+/// concurrent (or back-to-back) tests do not collide on a name. Subnets are
+/// not derived from it: see [`subnet`].
 ///
 /// This is a per-*process* counter, which matters: nextest runs many test
 /// binaries concurrently as separate OS processes (unlike `cargo test`,
@@ -154,9 +154,7 @@ pub fn alloc_test_id() -> u32 {
     // this host) so different *processes* get disjoint id sequences instead
     // of every process starting at the same 0, 1, 2, ... Multiplying by a
     // large odd constant before XOR-ing spreads the PID across the full u32
-    // range, so callers that mask down to 8 or 16 bits (fib_test_subnet's
-    // `% 256`, the IPv6 subnet's `& 0xffff`) still see good separation
-    // between processes, not just the low few bits of a raw PID. XOR with a
+    // range. XOR with a
     // fixed per-process value is a bijection, so sequential counter values
     // within one process (0, 1, 2, ...) still map to distinct ids — only
     // the mapping is process-specific, not the guarantee of within-process
@@ -223,94 +221,111 @@ pub fn daemon_binary() -> PathBuf {
 
 // ── Docker network management ─────────────────────────────────────────────────
 
+pub mod subnet;
+
+pub use subnet::{Subnet, SubnetPool};
+
 /// A Docker bridge network that is removed on drop.
 ///
 /// Placed **last** in [`Harness`] so it is dropped after the containers that
 /// use it.
 pub struct DockerNetwork {
     name: String,
+    subnet: Option<Subnet>,
+}
+
+/// Runs `docker network create` with `args` and then `name`; `Err` is what
+/// Docker said.
+fn docker_network_create(args: &[&str], name: &str) -> Result<(), String> {
+    let output = Command::new("docker")
+        .args(["network", "create"])
+        .args(args)
+        .arg(name)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run docker: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} ({})",
+            String::from_utf8_lossy(&output.stderr).trim(),
+            output.status
+        ))
+    }
 }
 
 impl DockerNetwork {
-    /// Create a new Docker bridge network with the given name.
+    /// Create a new Docker bridge network with the given name, on a subnet
+    /// Docker chooses.
     ///
     /// # Panics
     ///
-    /// Panics if `docker network create` fails.
+    /// Panics with Docker's message if `docker network create` fails.
     #[must_use]
     pub fn create(name: String) -> Self {
-        let status = Command::new("docker")
-            .args(["network", "create", &name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("docker network create");
-        assert!(
-            status.success(),
-            "docker network create {name} failed: {status}"
-        );
-        Self { name }
+        docker_network_create(&[], &name)
+            .unwrap_or_else(|e| panic!("docker network create {name} failed: {e}"));
+        Self { name, subnet: None }
     }
 
-    /// Create a Docker bridge network with both IPv4 and IPv6 enabled.
+    /// Create a Docker bridge network on a subnet of `pool` that no other
+    /// network has, so that container addresses can be chosen in it
+    /// ([`DockerNetwork::subnet`]) before the containers start. An IPv6 pool
+    /// makes an `--ipv6` network: its containers also get link-local
+    /// (`fe80::`) addresses, which the IPv6 next-hop tests need.
     ///
-    /// Uses the supplied ULA prefix as the IPv6 subnet.  Containers on this
-    /// network receive link-local (`fe80::`) addresses automatically, which is
-    /// required for IPv6 BGP next-hop tests.
+    /// Docker refuses a subnet that overlaps another network's, from this
+    /// process or any other, and only that refusal is answered by trying
+    /// another subnet (see [`subnet`]).
     ///
     /// # Panics
     ///
-    /// Panics if `docker network create` fails.
+    /// Panics with Docker's message if `docker network create` fails for any
+    /// other reason, or if every subnet tried overlaps.
     #[must_use]
-    pub fn create_with_ipv6(name: String, ipv6_subnet: &str) -> Self {
-        let status = Command::new("docker")
-            .args([
-                "network",
-                "create",
-                "--ipv6",
-                "--subnet",
-                ipv6_subnet,
-                &name,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("docker network create --ipv6");
-        assert!(
-            status.success(),
-            "docker network create --ipv6 {name} failed: {status}"
-        );
-        Self { name }
+    pub fn create_in(name: String, pool: SubnetPool) -> Self {
+        Self::create_in_from(name, pool, subnet::first_index())
     }
 
-    /// Create a new Docker bridge network with a specific subnet.
-    ///
-    /// Useful when container IPs must be known before the containers start
-    /// (e.g. TCP MD5SIG tests where each side is pre-configured with the
-    /// other's IP).
+    /// [`DockerNetwork::create_in`], trying the pool's subnet at index `start`
+    /// first.
     ///
     /// # Panics
     ///
-    /// Panics if `docker network create` fails.
+    /// As [`DockerNetwork::create_in`].
     #[must_use]
-    pub fn create_with_subnet(name: String, subnet: &str) -> Self {
-        let status = Command::new("docker")
-            .args(["network", "create", "--subnet", subnet, &name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("docker network create --subnet");
-        assert!(
-            status.success(),
-            "docker network create {name} --subnet {subnet} failed: {status}"
-        );
-        Self { name }
+    pub fn create_in_from(name: String, pool: SubnetPool, start: u32) -> Self {
+        let (subnet, ()) = subnet::allocate(pool, start, |subnet| {
+            let cidr = subnet.cidr();
+            let mut args = vec!["--subnet", &cidr];
+            if pool.is_ipv6() {
+                args.insert(0, "--ipv6");
+            }
+            docker_network_create(&args, &name)
+        })
+        .unwrap_or_else(|e| panic!("docker network create {name} failed: {e}"));
+        Self {
+            name,
+            subnet: Some(subnet),
+        }
     }
 
     /// The network name — pass to `docker run --network`.
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The subnet the network was created on.
+    ///
+    /// # Panics
+    ///
+    /// If Docker chose it ([`DockerNetwork::create`]).
+    #[must_use]
+    pub fn subnet(&self) -> Subnet {
+        self.subnet
+            .unwrap_or_else(|| panic!("network {} was given no subnet", self.name))
     }
 }
 
@@ -336,13 +351,33 @@ impl Drop for ContainerGuard {
 }
 
 impl Drop for DockerNetwork {
+    /// Removes the network, and with it the hold on its subnet.
+    ///
+    /// A container started through testcontainers is removed in the
+    /// background when it is dropped, so the network can still have it
+    /// attached for a moment: that refusal is tried again, briefly. Any
+    /// failure is reported, since the network left behind keeps its subnet.
     fn drop(&mut self) {
-        Command::new("docker")
-            .args(["network", "rm", &self.name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .ok();
+        const TRIES: u32 = 20;
+        for attempt in 1..=TRIES {
+            let output = Command::new("docker")
+                .args(["network", "rm", &self.name])
+                .stdin(Stdio::null())
+                .output();
+            let said = match output {
+                Ok(output) if output.status.success() => return,
+                Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+                Err(e) => format!("cannot run docker: {e}"),
+            };
+            if !said.contains("active endpoints") || attempt == TRIES {
+                eprintln!(
+                    "docker network rm {} failed; the network and its subnet are left: {said}",
+                    self.name
+                );
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
 }
 
@@ -375,8 +410,8 @@ pub fn container_network_ip(container_id: &str, network: &str) -> Ipv4Addr {
 /// Returns the global-scope IPv6 address assigned to `container_id` on
 /// `network`.
 ///
-/// Only meaningful for a network created with [`DockerNetwork::create_with_ipv6`]
-/// and an explicit `--subnet`: Docker assigns a routable address in that
+/// Only meaningful for a network created with [`DockerNetwork::create_in`]
+/// on an IPv6 pool ([`SubnetPool::ULA`]): Docker assigns a routable address in that
 /// subnet (`GlobalIPv6Address`) in addition to the kernel-autoconfigured
 /// `fe80::` link-local address that every container on an `--ipv6` bridge
 /// gets regardless of subnet config (see [`Harness::gobgp_link_local_v6`]).
@@ -1776,31 +1811,17 @@ pub fn wait_container_healthy(container_id: &str, timeout: Duration) {
 
 // ── Md5Harness ────────────────────────────────────────────────────────────────
 
-/// Per-test subnet and fixed container IPs for TCP MD5SIG tests, keyed by
-/// `test_id` — both IPs must be known before either container starts (a
-/// prerequisite for pre-configuring `TCP_MD5SIG` on both sides), but they
-/// still need to vary per test/process the same way `bird_test_subnet` and
-/// `fib_test_subnet` do. A shared, un-keyed constant here meant any two
-/// concurrently-running MD5 tests (or an MD5 test overlapping with another
-/// family sharing the same subnet range) would collide creating the Docker
-/// network. Uses its own `172.29.x.x` range, distinct from `fib_test_subnet`
-/// (172.30) and `bird_test_subnet` (172.31).
+/// Fixed container IPs for TCP MD5SIG tests, in the network's subnet
+/// ([`SubnetPool::MD5`]): both must be known before either container starts,
+/// a prerequisite for configuring `TCP_MD5SIG` on both sides.
 #[must_use]
-pub fn md5_test_subnet(test_id: u32) -> String {
-    let third = test_id % 256;
-    format!("172.29.{third}.0/24")
+pub fn md5_gobgp_ip(subnet: Subnet) -> String {
+    subnet.host_str(10)
 }
 
 #[must_use]
-pub fn md5_gobgp_ip(test_id: u32) -> String {
-    let third = test_id % 256;
-    format!("172.29.{third}.10")
-}
-
-#[must_use]
-pub fn md5_pathvectord_ip(test_id: u32) -> String {
-    let third = test_id % 256;
-    format!("172.29.{third}.20")
+pub fn md5_pathvectord_ip(subnet: Subnet) -> String {
+    subnet.host_str(20)
 }
 
 /// A test environment for RFC 2385 TCP MD5 authentication tests.
@@ -1836,11 +1857,9 @@ impl Md5Harness {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
         let network_name = format!("pathvector-md5-test-{test_id}");
-        let subnet = md5_test_subnet(test_id);
-        let gobgp_ip_str = md5_gobgp_ip(test_id);
-        let pathvectord_ip_str = md5_pathvectord_ip(test_id);
-
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::MD5);
+        let gobgp_ip_str = md5_gobgp_ip(network.subnet());
+        let pathvectord_ip_str = md5_pathvectord_ip(network.subnet());
 
         // Both IPs are known before either container starts — write configs now.
         let gobgpd_config = write_gobgp_config_md5(&pathvectord_ip_str, key);
@@ -2014,12 +2033,10 @@ impl Md5InboundHarness {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
         let network_name = format!("pathvector-md5-inbound-test-{test_id}");
-        let subnet = md5_test_subnet(test_id);
-        let gobgp_ip_str = md5_gobgp_ip(test_id);
-        let pathvectord_ip_str = md5_pathvectord_ip(test_id);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::MD5);
+        let gobgp_ip_str = md5_gobgp_ip(network.subnet());
+        let pathvectord_ip_str = md5_pathvectord_ip(network.subnet());
         let gobgp_ip: Ipv4Addr = gobgp_ip_str.parse().unwrap();
-
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
 
         let pathvectord_config = write_daemon_config_md5_inbound_only(gobgp_ip, pathvectord_key);
         let pathvectord_config_path = pathvectord_config.path().to_str().unwrap().to_owned();
@@ -2067,24 +2084,16 @@ impl Md5InboundHarness {
 
 // ── FibHarness ───────────────────────────────────────────────────────────────
 
-/// Per-test subnet for FIB integration tests. Uses the third octet to avoid
-/// subnet collisions when tests run in parallel.
+/// Fixed container IPs for FIB integration tests, in the network's subnet
+/// ([`SubnetPool::FIB`]).
 #[must_use]
-pub fn fib_test_subnet(test_id: u32) -> String {
-    let third = test_id % 256;
-    format!("172.30.{third}.0/24")
+pub fn fib_pathvectord_ip(subnet: Subnet) -> String {
+    subnet.host_str(2)
 }
 
 #[must_use]
-pub fn fib_pathvectord_ip(test_id: u32) -> String {
-    let third = test_id % 256;
-    format!("172.30.{third}.2")
-}
-
-#[must_use]
-pub fn fib_gobgp_ip(test_id: u32) -> String {
-    let third = test_id % 256;
-    format!("172.30.{third}.3")
+pub fn fib_gobgp_ip(subnet: Subnet) -> String {
+    subnet.host_str(3)
 }
 
 /// Test harness for FIB integration tests.
@@ -2170,11 +2179,9 @@ impl FibHarness {
         let tag = if metrics { "fib-metrics" } else { "fib" };
         let network_name = format!("pathvector-{tag}-test-{test_id}");
 
-        let subnet = fib_test_subnet(test_id);
-        let gobgp_ip_str = fib_gobgp_ip(test_id);
-        let pathvectord_ip_str = fib_pathvectord_ip(test_id);
-
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::FIB);
+        let gobgp_ip_str = fib_gobgp_ip(network.subnet());
+        let pathvectord_ip_str = fib_pathvectord_ip(network.subnet());
 
         let gobgp_ip: Ipv4Addr = gobgp_ip_str.parse().unwrap();
 
@@ -2562,8 +2569,7 @@ impl RpkiHarness {
         let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("pathvector-rpki-test-{test_id}");
-        let subnet = format!("10.{}.{}.0/24", (test_id >> 8) & 0xff, test_id & 0xff);
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         let gobgpd_config = write_gobgp_config();
         let gobgpd_config_path = gobgpd_config.path().to_str().unwrap().to_owned();
@@ -2674,8 +2680,7 @@ impl RoleHarness {
         let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("pathvector-role-test-{test_id}");
-        let subnet = format!("10.{}.{}.0/24", (test_id >> 8) & 0xff, test_id & 0xff);
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         let mock_peer = GenericImage::new(MOCK_BGP_PEER_IMAGE, "latest")
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
@@ -2814,8 +2819,7 @@ impl FaultInjectionHarness {
         let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("pathvector-fault-injection-test-{test_id}");
-        let subnet = format!("10.{}.{}.0/24", (test_id >> 8) & 0xff, test_id & 0xff);
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         let gobgpd_config = make_gobgp_cfg();
         let gobgpd_config_path = gobgpd_config.path().to_str().unwrap().to_owned();
@@ -2921,8 +2925,7 @@ impl CollisionHarness {
         let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("pathvector-collision-test-{test_id}");
-        let subnet = format!("10.{}.{}.0/24", (test_id >> 8) & 0xff, test_id & 0xff);
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         // Both names are needed before either container starts: the mock's
         // argv names pathvectord (to dial back into), and pathvectord's
@@ -3815,8 +3818,7 @@ impl Harness {
         // `docker network connect --ip` works (Docker requires a user-configured
         // subnet for static IP assignment).
         let network_name = format!("pathvector-test-{test_id}");
-        let subnet = format!("10.{}.{}.0/24", (test_id >> 8) & 0xff, test_id & 0xff);
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         // Write gobgpd config.
         let gobgpd_config = gobgpd_cfg_fn();
@@ -3913,8 +3915,7 @@ impl Harness {
 
         let network_name = format!("pathvector-test-{test_id}");
         // Use a per-test ULA prefix so parallel tests don't collide.
-        let ipv6_subnet = format!("fd00:{:x}::/48", test_id & 0xffff);
-        let network = DockerNetwork::create_with_ipv6(network_name.clone(), &ipv6_subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::ULA);
 
         let gobgpd_config = write_gobgp_config();
         let gobgpd_config_path = gobgpd_config
@@ -4969,8 +4970,7 @@ impl GrIpv6ObserverHarness {
         let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("pathvector-gr-v6-obs-test-{test_id}");
-        let ipv6_subnet = format!("fd00:{:x}::/48", test_id & 0xffff);
-        let network = DockerNetwork::create_with_ipv6(network_name.clone(), &ipv6_subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::ULA);
 
         // ── GoBGP-source (GR-capable, will be killed) ────────────────────────
         let source_config = write_gobgp_config_with_restart_time(restart_secs);
@@ -5112,8 +5112,7 @@ impl Ipv6TransportHarness {
 
         let network_name = format!("pathvector-v6-transport-test-{test_id}");
         // Use a per-test ULA prefix so parallel tests don't collide.
-        let ipv6_subnet = format!("fd00:{:x}::/48", test_id & 0xffff);
-        let network = DockerNetwork::create_with_ipv6(network_name.clone(), &ipv6_subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::ULA);
 
         let gobgpd_config = write_gobgp_config();
         let gobgpd_config_path = gobgpd_config
@@ -5260,16 +5259,10 @@ impl Ipv6AcceptHarness {
         let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("pathvector-v6-accept-test-{test_id}");
-        let subnet_prefix = format!("fd00:{:x}", test_id & 0xffff);
-        let ipv6_subnet = format!("{subnet_prefix}::/48");
-        let network = DockerNetwork::create_with_ipv6(network_name.clone(), &ipv6_subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::ULA);
 
-        let pathvectord_addr: Ipv6Addr = format!("{subnet_prefix}::10")
-            .parse()
-            .expect("valid IPv6 address");
-        let dialer_addr: Ipv6Addr = format!("{subnet_prefix}::20")
-            .parse()
-            .expect("valid IPv6 address");
+        let pathvectord_addr = network.subnet().host_v6(0x10);
+        let dialer_addr = network.subnet().host_v6(0x20);
 
         let pathvectord_config = write_daemon_config_v6_accept(dialer_addr, 65099);
         let pathvectord_config_path = pathvectord_config
@@ -5500,28 +5493,16 @@ impl RrHarness {
 /// BIRD image built by `just e2e-images` from `e2e/Dockerfile.bird`.
 pub const BIRD_IMAGE: &str = "pathvector-bird-test";
 
-/// Derives the per-test BIRD subnet and fixed IPs from `test_id`.
-///
-/// Each test gets an isolated /24 in `172.31.{id}.0/24` so multiple
-/// BIRD tests can run concurrently without Docker rejecting duplicate
-/// subnets.  The low octet assignments (`.10` / `.20`) are arbitrary but
-/// must stay within the /24.
+/// Fixed container IPs for the BIRD harness, in the network's subnet
+/// ([`SubnetPool::INTEROP`]). The host numbers are arbitrary.
 #[must_use]
-pub fn bird_test_subnet(test_id: u32) -> String {
-    let third = test_id % 256;
-    format!("172.31.{third}.0/24")
+pub fn bird_ip(subnet: Subnet) -> String {
+    subnet.host_str(10)
 }
 
 #[must_use]
-pub fn bird_ip(test_id: u32) -> String {
-    let third = test_id % 256;
-    format!("172.31.{third}.10")
-}
-
-#[must_use]
-pub fn bird_pathvectord_ip(test_id: u32) -> String {
-    let third = test_id % 256;
-    format!("172.31.{third}.20")
+pub fn bird_pathvectord_ip(subnet: Subnet) -> String {
+    subnet.host_str(20)
 }
 
 /// Writes the pathvectord config for the BIRD interop harness.
@@ -5768,11 +5749,9 @@ impl BirdHarness {
 
         // Per-test IPs derived from test_id so concurrent tests get
         // non-overlapping subnets (Docker rejects duplicate subnets).
-        let subnet = bird_test_subnet(test_id);
-        let bird_ip_str = bird_ip(test_id);
-        let pv_ip_str = bird_pathvectord_ip(test_id);
-
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::INTEROP);
+        let bird_ip_str = bird_ip(network.subnet());
+        let pv_ip_str = bird_pathvectord_ip(network.subnet());
 
         // Write BIRD config — pathvectord's IP is known (fixed) before either
         // container starts, so we can set `neighbor <pv_ip>` now.
@@ -5841,26 +5820,16 @@ impl BirdHarness {
 /// FRRouting image built by `just e2e-images` from `e2e/Dockerfile.frr`.
 pub const FRR_IMAGE: &str = "pathvector-frr-test";
 
-/// Derives the per-test FRR subnet and fixed IPs from `test_id`.
-///
-/// Uses `172.31.{id % 256}.0/24` offset by 128 to avoid colliding with BIRD
-/// test subnets when both harnesses run concurrently.
+/// Fixed container IPs for the FRR harnesses, in the network's subnet
+/// ([`SubnetPool::INTEROP`]).
 #[must_use]
-pub fn frr_test_subnet(test_id: u32) -> String {
-    let third = (test_id + 128) % 256;
-    format!("172.31.{third}.0/24")
+pub fn frr_peer_ip(subnet: Subnet) -> String {
+    subnet.host_str(10)
 }
 
 #[must_use]
-pub fn frr_peer_ip(test_id: u32) -> String {
-    let third = (test_id + 128) % 256;
-    format!("172.31.{third}.10")
-}
-
-#[must_use]
-pub fn frr_pathvectord_ip(test_id: u32) -> String {
-    let third = (test_id + 128) % 256;
-    format!("172.31.{third}.20")
+pub fn frr_pathvectord_ip(subnet: Subnet) -> String {
+    subnet.host_str(20)
 }
 
 /// Writes a minimal FRR bgpd config with Graceful Restart enabled.
@@ -6293,11 +6262,9 @@ impl FrrHarness {
         let grpc_host_port = alloc_grpc_port();
         let network_name = format!("pathvector-frr-rfc8538-{test_id}");
 
-        let subnet = frr_test_subnet(test_id);
-        let frr_ip_str = frr_peer_ip(test_id);
-        let pv_ip_str = frr_pathvectord_ip(test_id);
-
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::INTEROP);
+        let frr_ip_str = frr_peer_ip(network.subnet());
+        let pv_ip_str = frr_pathvectord_ip(network.subnet());
 
         let frr_config = write_frr_config_gr_notification(routes, &pv_ip_str, restart_secs);
         let frr_config_path = frr_config.path().to_str().unwrap().to_owned();
@@ -6375,11 +6342,9 @@ impl FrrHarness {
         let grpc_host_port = alloc_grpc_port();
         let network_name = format!("pathvector-frr-gr-test-{test_id}");
 
-        let subnet = frr_test_subnet(test_id);
-        let frr_ip_str = frr_peer_ip(test_id);
-        let pv_ip_str = frr_pathvectord_ip(test_id);
-
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::INTEROP);
+        let frr_ip_str = frr_peer_ip(network.subnet());
+        let pv_ip_str = frr_pathvectord_ip(network.subnet());
 
         let frr_config = write_frr_config_gr(&pv_ip_str);
         let frr_config_path = frr_config.path().to_str().unwrap().to_owned();
@@ -6455,11 +6420,9 @@ impl FrrHarness {
         let grpc_host_port = alloc_grpc_port();
         let network_name = format!("pathvector-frr-test-{test_id}");
 
-        let subnet = frr_test_subnet(test_id);
-        let frr_ip_str = frr_peer_ip(test_id);
-        let pv_ip_str = frr_pathvectord_ip(test_id);
-
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::INTEROP);
+        let frr_ip_str = frr_peer_ip(network.subnet());
+        let pv_ip_str = frr_pathvectord_ip(network.subnet());
 
         let frr_config = write_frr_config(routes, &pv_ip_str);
         let frr_config_path = frr_config.path().to_str().unwrap().to_owned();
@@ -6521,34 +6484,21 @@ impl FrrHarness {
 
 // ── ConfederationHarness (RFC 5065 real interop) ───────────────────────────────
 
-/// Derives the per-test confederation subnet and fixed IPs from `test_id`.
-///
-/// `172.32.{id % 256}.0/24` — a dedicated second octet, distinct from
-/// `md5_test_subnet` (172.29), `fib_test_subnet` (172.30), `bird_test_subnet`
-/// (172.31), and `frr_test_subnet` (172.31, offset +128), so this harness's
-/// three-container topology can run concurrently with any of them.
+/// Fixed container IPs for the confederation harness, in the network's
+/// subnet ([`SubnetPool::CONFEDERATION`]).
 #[must_use]
-pub fn confederation_test_subnet(test_id: u32) -> String {
-    let third = test_id % 256;
-    format!("172.32.{third}.0/24")
+pub fn confederation_frr_ip(subnet: Subnet) -> String {
+    subnet.host_str(10)
 }
 
 #[must_use]
-pub fn confederation_frr_ip(test_id: u32) -> String {
-    let third = test_id % 256;
-    format!("172.32.{third}.10")
+pub fn confederation_pathvectord_ip(subnet: Subnet) -> String {
+    subnet.host_str(20)
 }
 
 #[must_use]
-pub fn confederation_pathvectord_ip(test_id: u32) -> String {
-    let third = test_id % 256;
-    format!("172.32.{third}.20")
-}
-
-#[must_use]
-pub fn confederation_external_ip(test_id: u32) -> String {
-    let third = test_id % 256;
-    format!("172.32.{third}.30")
+pub fn confederation_external_ip(subnet: Subnet) -> String {
+    subnet.host_str(30)
 }
 
 /// AS Confederation Identifier (the "public" AS advertised to genuinely
@@ -6804,12 +6754,10 @@ impl ConfederationHarness {
         let grpc_host_port = alloc_grpc_port();
         let network_name = format!("pathvector-confederation-test-{test_id}");
 
-        let subnet = confederation_test_subnet(test_id);
-        let frr_ip_str = confederation_frr_ip(test_id);
-        let pv_ip_str = confederation_pathvectord_ip(test_id);
-        let external_ip_str = confederation_external_ip(test_id);
-
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::CONFEDERATION);
+        let frr_ip_str = confederation_frr_ip(network.subnet());
+        let pv_ip_str = confederation_pathvectord_ip(network.subnet());
+        let external_ip_str = confederation_external_ip(network.subnet());
 
         // ── FRR (fellow Member-AS) ────────────────────────────────────────
         let frr_config = write_frr_config_confederation(&pv_ip_str);
@@ -7128,8 +7076,7 @@ impl SelectionDeferralHarness {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
         let network_name = format!("pathvector-selection-deferral-test-{test_id}");
-        let subnet = format!("10.{}.{}.0/24", (test_id >> 8) & 0xff, test_id & 0xff);
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         // ── GR-capable mock source peer ───────────────────────────────────
         let source = GenericImage::new(MOCK_BGP_GR_PEER_IMAGE, "latest")
@@ -7367,8 +7314,7 @@ impl TwoSourceSelectionDeferralHarness {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
         let network_name = format!("pathvector-selection-deferral-2src-test-{test_id}");
-        let subnet = format!("10.{}.{}.0/24", (test_id >> 8) & 0xff, test_id & 0xff);
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         // ── Two GR-capable mock source peers ──────────────────────────────
         let source_first = GenericImage::new(MOCK_BGP_GR_PEER_IMAGE, "latest")
@@ -7556,8 +7502,7 @@ impl UnknownTransitiveAttrHarness {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
         let network_name = format!("pathvector-unknown-transitive-attr-test-{test_id}");
-        let subnet = format!("10.{}.{}.0/24", (test_id >> 8) & 0xff, test_id & 0xff);
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         // ── source mock (injects the unrecognized attributes) ─────────────
         let source = GenericImage::new(MOCK_BGP_ATTR_PEER_IMAGE, "latest")
@@ -7721,8 +7666,7 @@ impl As4PathConfedHarness {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
         let network_name = format!("pathvector-as4path-confed-test-{test_id}");
-        let subnet = format!("10.{}.{}.0/24", (test_id >> 8) & 0xff, test_id & 0xff);
-        let network = DockerNetwork::create_with_subnet(network_name.clone(), &subnet);
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         // ── confed-source (four-byte-ASN-capable) ─────────────────────────
         let source = GenericImage::new(MOCK_BGP_AS4PATH_PEER_IMAGE, "latest")
@@ -8203,12 +8147,12 @@ impl GrReconnectHarness {
     /// As [`Self::scripted`].
     pub async fn restartable_frr(preserve_forwarding: bool) -> Self {
         let test_id = alloc_test_id();
-        let network = DockerNetwork::create_with_subnet(
+        let network = DockerNetwork::create_in(
             format!("pathvector-gr-reconnect-frr-{test_id}"),
-            &frr_test_subnet(test_id),
+            SubnetPool::INTEROP,
         );
-        let frr_ip = frr_peer_ip(test_id);
-        let pathvectord_ip = frr_pathvectord_ip(test_id);
+        let frr_ip = frr_peer_ip(network.subnet());
+        let pathvectord_ip = frr_pathvectord_ip(network.subnet());
         let config = write_frr_config_gr_restart(&pathvectord_ip, preserve_forwarding);
         let frr = docker_start_with_caps(
             &format!("gr-reconnect-frr-{test_id}"),
@@ -8241,10 +8185,9 @@ impl GrReconnectHarness {
 
     fn network() -> (DockerNetwork, u32) {
         let test_id = alloc_test_id();
-        let subnet = format!("10.{}.{}.0/24", (test_id >> 8) & 0xff, test_id & 0xff);
-        let network = DockerNetwork::create_with_subnet(
+        let network = DockerNetwork::create_in(
             format!("pathvector-gr-reconnect-test-{test_id}"),
-            &subnet,
+            SubnetPool::TEN,
         );
         (network, test_id)
     }

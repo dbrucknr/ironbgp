@@ -15,13 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+#[path = "common/ports.rs"]
+mod ports;
+
+use ports::free_ports;
 
 struct Site {
     dir: tempfile::TempDir,
@@ -99,15 +96,12 @@ fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// Free ports for the three listeners, so a start of a *valid* config is not
-/// mistaken for a refusal because the default ports are taken.
+/// Free, distinct ports for the three listeners, so a start of a *valid*
+/// config is not mistaken for a refusal because the default ports are taken,
+/// and no config is refused for giving two listeners one port.
 fn ports() -> String {
-    format!(
-        "grpc_port = {}\nbgp_port = {}\nhealth_port = {}\n",
-        free_port(),
-        free_port(),
-        free_port()
-    )
+    let [grpc, bgp, health] = free_ports();
+    format!("grpc_port = {grpc}\nbgp_port = {bgp}\nhealth_port = {health}\n")
 }
 
 const BASE: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n";
@@ -207,22 +201,33 @@ fn a_start_refuses_what_check_refuses_and_binds_and_writes_nothing() {
     assert_eq!(before, site.files(), "a refused start wrote a file");
 }
 
-/// The listener ports in the config were free when it was written; if the
-/// refused start had bound any, this connects.
+/// The test holds the listener ports while the refused start runs: had it
+/// tried to bind any, it would have said that the address was in use.
+///
+/// Checking afterwards that the ports can be bound proved little, since an
+/// exited process holds no socket, and failed whenever another process took
+/// one of them in between.
 #[test]
 fn a_refused_start_binds_no_port() {
-    let (grpc, bgp, health) = (free_port(), free_port(), free_port());
+    // Held on the wildcard, which a bind on loopback or on the wildcard
+    // conflicts with (on Linux; BSD lets a specific address share a port with
+    // it). Bound here and kept, so no other process can have them.
+    let held: Vec<TcpListener> = (0..3)
+        .map(|_| TcpListener::bind("0.0.0.0:0").unwrap())
+        .collect();
+    let port = |i: usize| held[i].local_addr().unwrap().port();
+    let (grpc, bgp, health) = (port(0), port(1), port(2));
     let site = Site::new(&format!(
         "{BASE}grpc_port = {grpc}\nbgp_port = {bgp}\nhealth_port = {health}\nhold_time = 1\n"
     ));
     let started = site.start(Duration::from_secs(30)).expect("exits");
     assert_eq!(started.status.code(), Some(1));
-    for port in [grpc, bgp, health] {
-        assert!(
-            TcpListener::bind(("127.0.0.1", port)).is_ok(),
-            "port {port} is held after a refused start"
-        );
-    }
+    // The daemon logs to stdout.
+    let said = format!("{}{}", stdout(&started), stderr(&started));
+    assert!(
+        !said.contains("Address already in use"),
+        "a refused start tried to bind a port:\n{said}"
+    );
 }
 
 #[test]
@@ -288,11 +293,23 @@ fn check_wants_exactly_one_file() {
 }
 
 /// A valid configuration still starts: the preflight is not a new way to fail.
+///
+/// The ports are released for the daemon to bind, and another process can
+/// take one first. Only an exit the daemon says that caused is repeated.
 #[test]
 fn a_valid_configuration_starts_and_keeps_running() {
-    let site = Site::new(&format!("{BASE}{}fib_install = false\n", ports()));
-    assert!(
-        site.start(Duration::from_secs(2)).is_none(),
-        "the daemon exited on a valid configuration"
-    );
+    const ATTEMPTS: usize = 3;
+    for attempt in 1..=ATTEMPTS {
+        let site = Site::new(&format!("{BASE}{}fib_install = false\n", ports()));
+        let Some(exited) = site.start(Duration::from_secs(2)) else {
+            return;
+        };
+        // The daemon logs to stdout.
+        let said = format!("{}{}", stdout(&exited), stderr(&exited));
+        assert!(
+            said.contains("Address already in use") && attempt < ATTEMPTS,
+            "the daemon exited on a valid configuration ({:?}):\n{said}",
+            exited.status
+        );
+    }
 }
