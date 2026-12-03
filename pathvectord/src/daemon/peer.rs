@@ -1029,8 +1029,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                 //
                 // `HardStop`: the peer's routes are deleted here, so the peer
                 // must not retain ours. With the RFC 8538 "N" bit exchanged the
-                // session sends the Cease inside a Hard Reset (§3.1, §5.1,
-                // §5.2).
+                // session sends the Cease inside a Hard Reset (§3.1, §5.1).
                 //
                 // Then retire the session, which ends its task and with it the
                 // forwarding task. It first delivers the NOTIFICATION and any
