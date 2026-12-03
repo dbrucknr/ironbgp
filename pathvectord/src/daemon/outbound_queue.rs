@@ -145,11 +145,18 @@
 //!   `select!`), for no gain a caller would see.
 //! - **K = [`HOLD_PREFIXES`] (4,096).** A backstop for the clock: time is read
 //!   every [`TIME_CHECK`] prefixes, and K bounds what one hold can do even if
-//!   a step is unexpectedly slow per prefix. At the measured cost of a walked
-//!   and sent prefix (well under 1 µs in a release build), 4,096 prefixes
-//!   take well under T, so T is the bound that normally applies.
+//!   a step is unexpectedly slow per prefix. Measured in a release build
+//!   (200,000 routes of 200 communities each, 10 per UPDATE, to a loopback
+//!   peer), a prefix walked and sent costs about 1.1 µs, so 4,096 take some
+//!   4 ms and T is the bound that applies; the longest hold was 2.05 ms. For
+//!   lighter routes the two meet.
 //!
 //! Both are internal constants: nothing yet shows a deployment needs others.
+//!
+//! One cost is not per prefix: a hash table that grows moves every entry in
+//! one hold. The Adj-RIB-Out is therefore sized for the table when the
+//! initial walk starts, while it is still empty (`deferral.rs`); a
+//! re-evaluation that grows a non-empty one still pays for that once.
 //!
 //! # Bounded memory
 //!

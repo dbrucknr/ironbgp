@@ -1050,6 +1050,64 @@ with every other network on the host; the fixed pools keep test networks apart f
 
 ---
 
+## ADR-022 — Whole-table outbound work is a paced walk in prefix order, with bounded lock holds
+
+**Date:** 2026-12-03  
+**Status:** Accepted (issue #281, part 3)
+
+### Context
+
+After #281 part 2, a session's initial update, an export-policy change and a ROUTE-REFRESH
+were paced on the wire but still evaluated export policy for the whole table in one pass
+under the `DaemonState` write lock: 2.5–5 s at 3M routes, during which every other peer's
+events and every management request waited (PR-1, ADR-020).
+
+### Decision
+
+- **A walk per (session, family).** Each whole-table producer starts a walk with a mode
+  (initial, re-evaluate, refresh), a cursor (the last prefix visited) and an end (the last
+  prefix of the Loc-RIB when it began). The pump steps it only as far as the walk's next
+  share of the session's room can carry. Export policy and the Adj-RIB-Out are updated at
+  step time. There is no snapshot of the table.
+- **Order: the `Nlri` order (address, then length).** It comes from a sorted index of the
+  Loc-RIB's prefixes with a best route, maintained at the one point where a prefix's
+  winner changes. It resumes after any prefix in O(log n), whatever was added or removed
+  meanwhile, and it is shared by every session. The prefix tree (`routemap`) has no seek,
+  so resuming it means iterating again from the start. A per-walk copy of the prefixes
+  would cost memory proportional to the table for each session.
+- **Changes against the cursor.** During the initial walk, a change ahead of the cursor
+  is not marked: the peer holds nothing there, and the walk sends the prefix as it then
+  is. A change behind the cursor is a later change. Re-evaluation and refresh start once
+  the Adj-RIB-Out is what the peer holds, so they mark every change. Withdrawals are
+  covered by the change that removes the prefix from the Loc-RIB: the Adj-RIB-Out is a
+  subset of the Loc-RIB at every lock release, and the model test checks that.
+- **End-of-RIB** (RFC 4724 §4: "MUST be sent ... once it completes the initial routing
+  update"). It is owed when the initial walk passes its end, after what the walk marked,
+  and is then the family's next UPDATE. Prefixes added beyond the end are later changes,
+  so a stream of additions cannot postpone it.
+- **Follow-ups** (RFC 2918 §4: "re-advertise to that peer the Adj-RIB-Out"). A refresh or
+  policy change during a pass is a fresh pass from the start once the current one ends,
+  never a resumption at the cursor. Several coalesce, and a refresh covers a
+  re-evaluation.
+- **Bounded holds.** A pump stops after `HOLD_PREFIXES` (4,096) prefixes walked or sent,
+  or after `HOLD_TIME` (2 ms), whichever comes first. If work is left, it asks for another
+  turn through the event loop's existing room wake-up: no spawned task, no wait under the
+  lock. Tokio's `RwLock` is FIFO-fair, so a queued writer or reader gets the lock between
+  two holds. Both bounds are internal constants, justified in `outbound_queue.rs`'s state
+  contract.
+
+### Consequences
+
+- A management request waits for at most one hold, not a table pass. A change made during
+  a dump reaches the peer behind the queue and a few walk UPDATEs, not behind the rest of
+  the dump.
+- The Loc-RIB keeps one more index entry per prefix with a best route.
+- Other whole-table work under the lock is not walked yet: peer teardown propagation, GR
+  stale marking, RPKI re-evaluation and dropping an Adj-RIB-Out. These remain PR-1 work
+  (#281 part 4, #107).
+
+---
+
 ## ADR-024 — `RemovePeer` sends Cease / Peer De-configured, without the shutdown message
 
 **Date:** 2026-12-03  

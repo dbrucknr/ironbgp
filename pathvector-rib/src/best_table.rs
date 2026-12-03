@@ -78,18 +78,15 @@ impl<A: IpAddress> BestTable<A> {
         if let Some(old) = previous {
             self.decrement(old);
         }
-        match winner {
-            Some(new) => {
-                self.winners.insert(key.prefix(), new);
-                *self.wins.entry(new).or_insert(0) += 1;
-                if previous.is_none() {
-                    self.order.insert(key);
-                }
+        if let Some(new) = winner {
+            self.winners.insert(key.prefix(), new);
+            *self.wins.entry(new).or_insert(0) += 1;
+            if previous.is_none() {
+                self.order.insert(key);
             }
-            None => {
-                self.winners.remove(key.prefix());
-                self.order.remove(&key);
-            }
+        } else {
+            self.winners.remove(key.prefix());
+            self.order.remove(&key);
         }
     }
 

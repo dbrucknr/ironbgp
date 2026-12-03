@@ -194,6 +194,14 @@ impl<A: IpAddress> AdjRibOut<A> {
             .map(|(key, route)| (key.as_nlri(), route))
     }
 
+    /// Makes room for at least `additional` more prefixes without growing
+    /// the table again. Growing it moves every entry, so a caller about to
+    /// add many prefixes a few at a time (a paced table walk) reserves first:
+    /// while the table is empty that costs one allocation, not a copy.
+    pub fn reserve(&mut self, additional: usize) {
+        self.routes.reserve(additional);
+    }
+
     /// Returns the number of prefixes currently being advertised.
     #[must_use]
     pub fn len(&self) -> usize {

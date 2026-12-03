@@ -250,7 +250,13 @@ struct World {
     /// Every prefix ever originated.
     known: BTreeSet<Nlri<Ipv4Addr>>,
     /// The prefixes the last ROUTE-REFRESH has been counted as a change to.
+    /// Prefixes whose send by the refresh pass now under way (or about to
+    /// start) is already counted as a change, and the same for the follow-up
+    /// refresh pass queued behind it: each pass sends a prefix at most once.
     refresh_counted: BTreeSet<Nlri<Ipv4Addr>>,
+    follow_up_counted: BTreeSet<Nlri<Ipv4Addr>>,
+    /// A follow-up refresh pass was queued when last looked at.
+    follow_up_seen: bool,
     exporting: bool,
 }
 
@@ -295,6 +301,8 @@ impl World {
             originated: initial.clone(),
             known: initial.keys().copied().collect(),
             refresh_counted: BTreeSet::new(),
+            follow_up_counted: BTreeSet::new(),
+            follow_up_seen: false,
             exporting: true,
         }
     }
@@ -313,16 +321,34 @@ impl World {
 
     /// Whether a refresh pass asked for earlier will still visit `p`: one is
     /// queued to follow the current pass, or under way and yet to reach `p`.
-    fn refresh_will_visit(&self, p: Nlri<Ipv4Addr>) -> bool {
-        let Some(queue) = self.state.outbound.get(&PEER) else {
-            return false;
-        };
-        queue.v4.follow_up == Some(WalkMode::Refresh)
-            || queue.v4.walk.is_some_and(|w| {
+    fn follow_up_refresh(&self) -> bool {
+        self.state
+            .outbound
+            .get(&PEER)
+            .is_some_and(|q| q.v4.follow_up == Some(WalkMode::Refresh))
+    }
+
+    /// Whether the refresh pass under way has yet to reach `p`.
+    fn refresh_ahead(&self, p: Nlri<Ipv4Addr>) -> bool {
+        self.state
+            .outbound
+            .get(&PEER)
+            .and_then(|q| q.v4.walk)
+            .is_some_and(|w| {
                 w.mode == WalkMode::Refresh
                     && w.cursor.is_none_or(|c| p > c)
                     && w.end.is_some_and(|e| p <= e)
             })
+    }
+
+    /// A queued follow-up refresh that has since started is the pass under
+    /// way: what was counted for it moves with it.
+    fn sync_passes(&mut self) {
+        let queued = self.follow_up_refresh();
+        if self.follow_up_seen && !queued {
+            self.refresh_counted = std::mem::take(&mut self.follow_up_counted);
+        }
+        self.follow_up_seen = queued;
     }
 
     /// A change to `p` is about to be made, after which the peer is to hold
@@ -341,7 +367,13 @@ impl World {
         } else {
             self.peer.changed(p);
         }
-        if self.refresh_will_visit(p) && self.refresh_counted.insert(p) {
+        // Each refresh pass that has yet to reach `p` sends it once more: the
+        // one under way, if it is ahead of the cursor, and a follow-up.
+        self.sync_passes();
+        if self.refresh_ahead(p) && self.refresh_counted.insert(p) {
+            self.peer.changed(p);
+        }
+        if self.follow_up_refresh() && self.follow_up_counted.insert(p) {
             self.peer.changed(p);
         }
     }
@@ -357,8 +389,25 @@ impl World {
     /// [`World::change`], to one added before the pass answering it reaches
     /// it.
     fn refresh(&mut self) {
-        self.change_all();
-        self.refresh_counted = self.known.clone();
+        self.sync_passes();
+        let under_way = self.state.outbound.get(&PEER).is_some_and(|q| q.v4.walk.is_some());
+        if !under_way {
+            // It starts now, over everything.
+            self.change_all();
+            self.refresh_counted = self.known.clone();
+        } else {
+            // It is a follow-up pass, once the one under way ends; requests
+            // queued behind the same pass are one follow-up.
+            let known: Vec<_> = self.known.iter().copied().collect();
+            for p in known {
+                if self.follow_up_counted.insert(p) {
+                    self.peer.changed(p);
+                }
+            }
+            // Queued by the request below; if it starts before the step
+            // ends, `sync_passes` after the step sees it go.
+            self.follow_up_seen = true;
+        }
         self.peer.refreshed = Some(BTreeSet::new());
     }
 
@@ -414,10 +463,13 @@ impl World {
                 self.state.update_senders.insert(PEER, tx);
                 self.peer = ModelPeer::new(rx, &self.expected());
                 self.refresh_counted.clear();
+                self.follow_up_counted.clear();
+                self.follow_up_seen = false;
                 establish(&mut self.state);
             }
         }
         self.state.flush_pending();
+        self.sync_passes();
     }
 
     /// Room until nothing is owed and the peer has read everything.

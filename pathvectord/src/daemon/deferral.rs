@@ -328,6 +328,15 @@ impl DaemonState {
             return;
         }
         let end = self.rib.loc_rib.last_best_prefix();
+        // The walk adds the table to the Adj-RIB-Out a few prefixes per hold.
+        // Each time a hash table grows it moves every entry, in one hold:
+        // 9 ms at 115,000 routes, some 200 ms at 3M. Reserved now, while the
+        // Adj-RIB-Out is empty (it is cleared at Established), that is one
+        // allocation.
+        let table = self.rib.loc_rib.best_len();
+        if let Some(adj) = self.adj_ribs_out.get_mut(&peer_ip) {
+            adj.reserve(table);
+        }
         if let Some(queue) = self.peer_queue(peer_ip) {
             queue.v4.start_initial_walk(end);
         }
@@ -344,6 +353,15 @@ impl DaemonState {
             return;
         }
         let end = self.rib.loc_rib_v6.last_best_prefix();
+        // The walk adds the table to the Adj-RIB-Out a few prefixes per hold.
+        // Each time a hash table grows it moves every entry, in one hold:
+        // 9 ms at 115,000 routes, some 200 ms at 3M. Reserved now, while the
+        // Adj-RIB-Out is empty (it is cleared at Established), that is one
+        // allocation.
+        let table = self.rib.loc_rib_v6.best_len();
+        if let Some(adj) = self.adj_ribs_out_v6.get_mut(&peer_ip) {
+            adj.reserve(table);
+        }
         if let Some(queue) = self.peer_queue(peer_ip) {
             queue.v6.start_initial_walk(end);
         }

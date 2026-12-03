@@ -16,7 +16,7 @@
 //!   the moment the last prefix of its initial walk is accepted, before
 //!   anything else. Within each kind of turn the families take turns
 //!   ([`PeerQueue::next_first`]);
-//! - it stops once its hold has done what [`HoldLimits`] allows (a time and
+//! - it stops once its hold has done what [`HoldLimits`](super::outbound_queue::HoldLimits) allows (a time and
 //!   a prefix count), or the session's queue is full. If work is left, it asks
 //!   the event loop, through [`RoomRequests`], to wait for room
 //!   ([`RoomRequest::wait`], at once if there is room already) and pump again,

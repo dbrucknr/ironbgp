@@ -990,10 +990,15 @@ async fn large_dump() -> LargeDump {
         .flat_map(|(kind, v)| v.iter().map(move |&s| (s, kind.clone())))
         .fold((0.0, String::new()), |a, b| if b.0 > a.0 { b } else { a });
     eprintln!(
-        "holds per kind (count, max s): {:?}",
+        "holds per kind (count, max s, total s): {:?}",
         holds
             .iter()
-            .map(|(k, v)| (k, v.len(), v.iter().copied().fold(0.0, f64::max)))
+            .map(|(k, v)| (
+                k,
+                v.len(),
+                v.iter().copied().fold(0.0, f64::max),
+                v.iter().sum::<f64>()
+            ))
             .collect::<Vec<_>>()
     );
     LargeDump {
