@@ -226,9 +226,15 @@ async fn a_bgp_port_taken_on_ipv6_alone_is_replaced() {
     v6.bind(&std::net::SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), port).into())
         .unwrap();
     v6.listen(1).unwrap();
+    // `free_port` asks for an IPv4 port, and `port` is held on IPv6 only, so
+    // the kernel can hand `port` back as the gRPC port. The daemon would then
+    // reject a config whose gRPC and BGP ports are equal.
+    let grpc_port = std::iter::repeat_with(free_port)
+        .find(|&p| p != port)
+        .unwrap();
     let mut site = Site::new("");
     site.choose_bgp_port = true;
-    site.offer_first([free_port(), port]);
+    site.offer_first([grpc_port, port]);
 
     let daemon = site.start().await;
 
