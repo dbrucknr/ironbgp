@@ -32,29 +32,37 @@ that sentence (RFC 7911 adds a Path Identifier, which this project does not impl
 
 ## RFC 4271 §9.1 — Decision Process (Best-Path Selection)
 
-**Owns:** All 10 steps of the BGP decision process applied to competing routes in Loc-RIB.  
+**Owns:** The comparison of competing routes in Loc-RIB: §9.1.2 resolvability through a
+`NextHopOracle`, and the §9.1.2.2 tie-breakers (a)–(g). The step numbers below are this
+crate's own (see the table on `best_path::select_best`); the RFC clause is given in each row.  
 **Boundary:** Path attribute type definitions live in `pathvector-types`. Import policy
-that filters routes before they enter Adj-RIB-In lives in `pathvector-policy`.  
+lives in `pathvector-policy` and is applied by the caller. §9.1.1's degree of preference for
+routes from external peers, §9.1.2's AS-loop exclusion, mandatory-attribute checks and the
+RFC 4271 §5.1.5 rule to ignore `LOCAL_PREF` from external peers are the caller's job too —
+see "Caller contract" in `README.md`; `pathvectord` does them.  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc4271#section-9.1
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
-| Step 1: Reject routes with unreachable NEXT_HOP | `src/best_path.rs` | ✅ | `test_oracle_unreachable_next_hop_excluded`, `test_oracle_all_unreachable_returns_none`; daemon integration: `test_on_fib_change_withdraws_when_next_hop_goes_down` |
-| Step 2: Prefer route with highest LOCAL_PREF; default 100 when absent | `src/best_path.rs` | ✅ | `test_select_best_prefers_higher_local_pref`, `test_select_best_missing_local_pref_treated_as_100`, proptest: `prop_select_best_winner_has_highest_local_pref` |
-| Step 3: Prefer locally originated routes (PeerType::Local beats eBGP beats iBGP) | `src/best_path.rs` | ✅ | `test_locally_originated_beats_ebgp`, `test_locally_originated_beats_ibgp`, `test_local_pref_still_overrides_local_origin`, proptest: `prop_select_best_locally_originated_beats_peer_learned` |
-| Step 4: Prefer route with shortest AS_PATH length (confed segments count as 0) | `src/best_path.rs` | ✅ | `test_select_best_prefers_shorter_as_path`, proptest: `prop_select_best_winner_has_shortest_as_path` |
-| Step 5: Prefer lowest ORIGIN (IGP < EGP < INCOMPLETE) | `src/best_path.rs` | ✅ | `test_select_best_prefers_lower_origin`, proptest: `prop_select_best_winner_has_lowest_origin` |
-| Step 6: Prefer lowest MED; same neighboring AS only (RFC 4271 §9.1.2.2) | `src/best_path.rs` | ✅ | `test_select_best_prefers_lower_med`, `test_med_compared_within_same_neighboring_as`, `test_med_ignored_for_different_neighboring_as`, proptest: `prop_select_best_winner_has_lowest_med` |
-| Step 7: Prefer eBGP over iBGP (combined with step 3 via PeerType::Ord) | `src/best_path.rs` | ✅ | `test_select_best_prefers_ebgp_over_ibgp` |
-| Step 8: Prefer route with lowest IGP metric to next-hop | `src/best_path.rs` | ✅ | `test_oracle_lower_igp_metric_preferred`, `test_oracle_igp_metric_skipped_when_none`; daemon integration: `test_on_fib_change_reannounces_when_next_hop_recovers` |
-| Step 9: Prefer oldest eBGP route (received_at: Instant, only when both are eBGP) | `src/best_path.rs` | ✅ | `test_select_best_prefers_older_ebgp_route`, `test_step9_only_applies_to_ebgp` |
+| Step 1 (§9.1.2): exclude a route whose `NEXT_HOP` "is not resolvable, or ... would become unresolvable if the route was installed" — asked of the oracle per candidate prefix (`NextHopOracle::is_resolvable_for`). A route with no `NEXT_HOP` is not checked (caller contract, `README.md`) | `src/best_path.rs` (`select_best_among`), `src/oracle.rs` | ✅ | `oracle_tests::{test_unreachable_next_hop_excluded_from_selection, test_all_unreachable_returns_none, test_selection_asks_the_oracle_about_the_candidates_own_prefix}`; daemon integration: `test_on_fib_change_withdraws_when_next_hop_goes_down` |
+| Step 2 (§9.1.1, §9.1.2): prefer the highest degree of preference, read from `Route::local_pref`. An absent value counts as 100 (`LocalPref::DEFAULT`), a common convention, not an RFC rule. For routes from external peers the RFC has the degree computed by local policy (§9.1.1), so the caller sets the field | `src/best_path.rs` | ✅ | `test_select_best_prefers_higher_local_pref`, `test_select_best_missing_local_pref_treated_as_100`, proptests: `prop_select_best_winner_has_highest_local_pref`, `prop_select_best_missing_local_pref_treated_as_100` |
+| Step 3: prefer locally originated routes (`PeerType::Local` beats eBGP beats iBGP). Local policy, not an RFC 4271 step | `src/best_path.rs` | ✅ | `test_locally_originated_beats_ebgp`, `test_locally_originated_beats_ibgp`, `test_local_pref_still_overrides_local_origin`, proptest: `prop_select_best_locally_originated_beats_peer_learned` |
+| Step 4 (§9.1.2.2 (a)): shortest AS_PATH; an AS_SET counts as 1, confederation segments as 0 (`AsPath::path_length` in `pathvector-types`) | `src/best_path.rs` | ✅ | `test_select_best_prefers_shorter_as_path`, proptest: `prop_select_best_winner_has_shortest_as_path`; counting: `pathvector-types` `test_aspath_path_length_confed_counts_as_zero` |
+| Step 5 (§9.1.2.2 (b)): lowest ORIGIN (IGP < EGP < INCOMPLETE) | `src/best_path.rs` | ✅ | `test_select_best_prefers_lower_origin`, proptest: `prop_select_best_winner_has_lowest_origin` |
+| Step 6 (§9.1.2.2 (c)): lowest MED, compared only within one neighboring AS; a missing MED counts as 0 | `src/best_path.rs` | ⚠️ | `test_select_best_prefers_lower_med`, `test_select_best_missing_med_treated_as_zero`, `test_med_compared_within_same_neighboring_as`, `test_med_ignored_for_different_neighboring_as`, proptest: `prop_select_best_winner_has_lowest_med`. **Gap (#70):** the neighboring AS is the first AS of an `AS_SEQUENCE`; for an empty or confederation-only AS_PATH it is unknown and MED is never compared, where §9.1.2.2 (c) and RFC 5065 §5.3 say to use the local AS |
+| Step 7 (§9.1.2.2 (d)): prefer eBGP over iBGP; a confederation member ties with iBGP (RFC 5065 §5.3). Ranked together with step 3 by `peer_type_rank` | `src/best_path.rs` | ✅ | `test_select_best_prefers_ebgp_over_ibgp`, `test_two_ebgp_routes_fall_through_to_tiebreak`, proptest: `prop_select_best_ebgp_beats_ibgp` |
+| Step 8 (§9.1.2.2 (e)): lowest interior cost to `NEXT_HOP`, from the oracle; skipped for the whole set when any route still under consideration has no known cost | `src/best_path.rs` | ✅ | `oracle_tests::{test_step8_lower_igp_metric_preferred, test_step8_skipped_when_oracle_returns_none}`, `cost_step_tests::{unknown_cost_among_contenders_skips_the_cost_step_for_all, unknown_cost_of_an_eliminated_route_does_not_skip_the_cost_step, known_costs_still_decide_at_step_8, prop_selection_is_order_independent_with_mixed_costs}`; daemon integration: `test_on_fib_change_reannounces_when_next_hop_recovers` |
+| Step 9: prefer the oldest route when both are eBGP (`received_at`, Unix seconds as `u32`). **Not an RFC 4271 step**: §9.1.2.2 goes from (e) to (f). RFC 5004 §3, the nearest standard, keeps the *current* best path instead (#73) | `src/best_path.rs` | ⚠️ | `test_select_best_prefers_older_ebgp_route`, `test_step9_only_applies_to_ebgp` |
 | Step 10: (f) Prefer route from peer with lowest BGP Identifier (router-id), compared as unsigned 32-bit integers (§6.8); `ORIGINATOR_ID` substitutes on reflected routes (RFC 4456 §9, see below); an unknown identifier ranks after every known one (keeps the order transitive) | `src/best_path.rs`, `src/route.rs` (`EffectiveRouterId`) | ✅ | `test_select_best_bgp_identifier_overrides_peer_ip_tiebreak`, `test_select_best_falls_back_to_peer_ip_when_bgp_identifier_unknown`, `test_select_best_known_bgp_identifier_beats_unknown`, `reflection_tests::unknown_identifier_ranks_after_every_known_identifier_transitively`, `route::tests::effective_router_id_orders_as_unsigned_32_bit_integers`, proptests: `prop_select_best_lower_bgp_identifier_wins_on_full_tie`, `prop_prefer_is_a_strict_total_order` |
 | Step 11: (g) Prefer route from peer with lowest peer address (final tie-breaker) | `src/best_path.rs` | ✅ | `test_select_best_tiebreak_lower_peer_ip`, proptest: `prop_select_best_lower_peer_ip_wins_on_full_tie` |
 
-**Platform note:** Steps 1 and 8 are active on Linux via `DaemonOracle` wrapping
-`KernelFib`. On macOS (development builds) `AlwaysReachable` is used — step 1 never
-filters, step 8 is skipped. This is intentional: an empty snapshot on macOS would mark
-every next-hop unreachable and drop all peer routes from best-path selection.
+**Platform note:** This crate supplies only `NextHopOracle` and the no-op
+`AlwaysReachable`. In `pathvectord`, steps 1 and 8 are active on Linux, where
+`daemon/bootstrap.rs` replaces the default with `DaemonOracle` (`pathvectord/src/fib.rs`,
+wrapping the `pathvector-sys` kernel oracle over the `KernelFib` snapshot). Elsewhere
+(macOS development builds) `AlwaysReachable` stays — step 1 never filters, step 8 is
+skipped. This is intentional: an empty snapshot there would mark every next-hop
+unreachable and drop all peer routes from best-path selection.
 
 ---
 
@@ -68,11 +76,11 @@ messages lives in `pathvectord`. Export policy filtering lives in `pathvector-po
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
-| Adj-RIB-In: per-peer table of routes received before import policy | `src/rib.rs` | ✅ | `test_adj_rib_in_insert_and_lookup` |
-| Loc-RIB: best-path selected route per prefix | `src/rib.rs` | ✅ | `test_loc_rib_insert_selects_best_path` |
-| Adj-RIB-Out: per-peer table of routes after export policy | `src/adj_rib_out.rs` | ✅ | `test_adj_rib_out_insert_and_remove` |
-| Withdrawal propagated to all peers' Adj-RIB-Out when best path changes | `src/rib.rs` | ✅ | `test_loc_rib_withdrawal_propagates` |
-| `RibSnapshot` captures a consistent point-in-time read of Loc-RIB | `src/snapshot.rs` | ✅ | `test_rib_snapshot_consistency` |
+| Adj-RIB-In: per-peer table of the routes the caller stores for that peer (`pathvectord` stores them before import policy) | `src/adj_rib_in.rs` | ✅ | `adj_rib_in::tests::{test_adj_rib_in_insert_and_get, test_adj_rib_in_insert_returns_old, test_adj_rib_in_withdraw}` |
+| Loc-RIB: every candidate per prefix, one per peer, and the selected best | `src/loc_rib.rs` | ✅ | `loc_rib::tests::{test_loc_rib_best_path_selects_higher_local_pref, test_loc_rib_best_updated_on_insert, test_loc_rib_same_peer_update_replaces_candidate, test_loc_rib_withdraw_peer_promotes_remaining_candidate}` |
+| Adj-RIB-Out: per-peer table of routes after export policy (export policy itself is applied by the caller); iBGP split horizon and confederation stripping on insert | `src/adj_rib_out.rs` | ✅ | `adj_rib_out::tests::{test_adj_rib_out_insert_and_get, test_adj_rib_out_withdraw, test_ibgp_route_not_advertised_to_ibgp_peer, test_ibgp_split_horizon_evicts_previously_stored_route}` |
+| A change of best path is reported as a `BestPathChange` (`Announced` / `Withdrawn` / `Unchanged`). Applying it to each peer's Adj-RIB-Out and sending UPDATEs is `pathvectord`'s job | `src/loc_rib.rs` | ✅ | `loc_rib::tests::{test_withdraw_sole_candidate_is_withdrawn, test_withdraw_winning_candidate_announces_new_best, test_withdraw_peer_returns_withdrawn_for_sole_owner}`, proptest: `prop_loc_rib_change_stream_replays_to_best_table` |
+| A consistent point-in-time copy of the RIBs: `LocRib` and `AdjRibIn` are `Clone`, and routes are shared copy-on-write, so later changes do not show through a held clone (there is no separate snapshot type) | `src/loc_rib.rs`, `src/adj_rib_in.rs` | ✅ | `adj_rib_in::tests::a_held_clone_is_unchanged_by_later_mutations` |
 | §9.1.2 "Unresolvable routes SHALL be removed from the Loc-RIB and the routing table" — including when a replacement UPDATE (§9 implicit withdrawal) makes the last feasible candidate unresolvable: `BestPathChange::Withdrawn` | `src/loc_rib.rs` (`BestTransition`) | ✅ | `test_insert_replacing_sole_best_with_unresolvable_next_hop_is_withdrawn` (+ `_v6`), `test_insert_last_feasible_of_several_candidates_is_withdrawn`, `test_insert_all_candidates_become_infeasible_one_by_one`, `test_best_transition_truth_table`; daemon: `daemon::last_feasible_tests` (FIB + WITHDRAWN ROUTES / MP_UNREACH_NLRI, both families) |
 | §9.1.2 "unresolvable routes SHOULD be kept in the Adj-RIBs-In (in case they become resolvable)" — kept as Loc-RIB candidates, excluded from selection | `src/loc_rib.rs` | ✅ | `test_insert_unresolvable_replacement_is_kept_as_candidate`, `unresolvable_replacement_of_sole_best_withdraws_from_fib_and_peers_v4` |
 | §9.2 "newly unfeasible routes for which there is no replacement route SHALL be advertised": `Withdrawn` only when a best existed and none remains; a feasible alternative yields `Announced`; a never-selected prefix yields `Unchanged` | `src/loc_rib.rs` | ✅ | `test_insert_unresolvable_replacement_promotes_feasible_alternative`, `test_insert_infeasible_into_prefix_without_best_is_unchanged`, `test_withdraw_infeasible_candidate_when_no_best_is_unchanged`, proptest: `prop_loc_rib_change_stream_replays_to_best_table` |
@@ -89,8 +97,8 @@ and `strip_confed_segments()` helper live in `pathvector-types`.
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
-| Confederation segments (type 3, 4) count as 0 in AS path length for step 4 | `src/best_path.rs` | ✅ | `test_aspath_length_excludes_confed_segments` |
-| Confederation segments stripped from AS_PATH before advertising to eBGP peers (§4.1(c)(1)) | `src/adj_rib_out.rs`, `src/outbound.rs` | ✅ | `test_adj_rib_out_strips_confed_segments_for_ebgp`, `test_external_strips_confed_before_prepending_public_as` |
+| Confederation segments (type 3, 4) count as 0 in AS path length for step 4 | `src/best_path.rs` (via `pathvector-types` `AsPath::path_length`) | ✅ | `pathvector-types` `test_aspath_path_length_confed_counts_as_zero`; no `pathvector-rib` test compares two routes that differ only in confederation segments |
+| Confederation segments stripped from AS_PATH before advertising to eBGP peers (§4.1(c)(1)) | `src/adj_rib_out.rs`, `src/outbound.rs` | ✅ | `adj_rib_out::tests::{test_confed_segments_stripped_for_ebgp_peer, test_all_confed_path_stripped_to_empty_for_ebgp_peer}`, `test_external_strips_confed_before_prepending_public_as` |
 | §4.1(c)(2)-(4): after stripping, prepend the Confederation Identifier into the now-external `AS_SEQUENCE` | `src/outbound.rs` | ✅ | `test_external_prepends_public_as_not_local_as`, `test_external_strips_confed_before_prepending_public_as` (also fixes a strip-then-prepend ordering bug found during implementation — see `CHANGELOG.md`) |
 | §4.1(b): originate/relay as an actual confederation member (prepend Member-AS Number into `AS_CONFED_SEQUENCE` toward fellow members) | `src/outbound.rs`, `pathvector-types::AsPath::prepend_confed` | ✅ | `test_confed_member_prepends_into_confed_sequence`, `test_confed_member_v6_prepends_into_confed_sequence` |
 | §5.3: ConfedMember peer ties with Internal for best-path preference (not eBGP's step 7 win) | `src/best_path.rs` | ✅ | `test_confed_member_ties_with_internal_falls_through_to_tiebreak`, `test_confed_member_beaten_by_external`, `test_confed_member_beaten_by_local` |
@@ -153,13 +161,6 @@ treated as less preferred than any other route that is not also least preferred"
 Capability". pathvectord never advertises it, so a received `LLGR_STALE` community has no
 selection effect here (policy may still match on it, §3.2). `Staleness` is `#[non_exhaustive]`
 so an LLGR variant can be added alongside its negotiation, timer and propagation rules.
-
----|---|---|---|
-| Mark routes stale when peer session resets during graceful restart | — | ❌ | — |
-| Remove stale routes when restart-time expires | — | ❌ | — |
-
-**Deferred:** Requires coordination with `pathvector-session` (detecting graceful restart
-event) and a per-route stale flag. Deferred until graceful restart FSM is implemented.
 
 ---
 
