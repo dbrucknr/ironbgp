@@ -120,7 +120,7 @@ The policy engine uses a **hybrid dispatch** model that keeps the common-case fa
 | [`LocalPrefCondition`] | `LOCAL_PREF` satisfies a comparison |
 | [`MedCondition`] | `MED` satisfies a comparison |
 | [`OriginCondition`] | `ORIGIN` equals a specific value |
-| [`RoaValidityCondition<A>`](RoaValidityCondition) | The RFC 6811 origin validation state (`Valid`, `Invalid`, `NotFound`) equals a target |
+| [`RoaValidityCondition<A>`] | The RFC 6811 origin validation state (`Valid`, `Invalid`, `NotFound`) equals a target |
 | [`OtcLeakCondition`] | RFC 9234 ingress: the route is a leak given the session's role and its OTC |
 | [`OtcPropagationCondition`] | RFC 9234 egress: the route already carries OTC |
 
