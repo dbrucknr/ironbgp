@@ -578,3 +578,234 @@ fn one_familys_later_changes_do_not_hold_back_the_other_familys_end_of_rib() {
             .count()
     );
 }
+
+// ── Both families' later changes during a dump ──────────────────────────────
+
+/// What an UPDATE on a two-family session carries, told by its
+/// MULTI_EXIT_DISC (see [`two_families`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Initial { v6: bool },
+    Later { v6: bool },
+    EndOfRib,
+}
+
+const V4_INITIAL: u32 = 10_000;
+const V4_LATER: u32 = 20_000;
+const V6_INITIAL: u32 = 30_000;
+const V6_LATER: u32 = 40_000;
+
+fn kind(update: &UpdateMessage) -> Kind {
+    use pathvector_session::message::PathAttribute;
+    let Some(med) = update.attributes.iter().find_map(|a| match a {
+        PathAttribute::Med(m) => Some(*m),
+        _ => None,
+    }) else {
+        return Kind::EndOfRib;
+    };
+    match med / 10_000 {
+        1 => Kind::Initial { v6: false },
+        2 => Kind::Later { v6: false },
+        3 => Kind::Initial { v6: true },
+        4 => Kind::Later { v6: true },
+        _ => panic!("unexpected MULTI_EXIT_DISC {med}"),
+    }
+}
+
+/// An IPv4 route, `/24` number `i`, with MULTI_EXIT_DISC `base + i`: its
+/// own attributes, so its own UPDATE.
+fn v4_route(base: u32, i: u16) -> pathvector_rib::Route<Ipv4Addr> {
+    let [hi, lo] = i.to_be_bytes();
+    let octet = u8::try_from(base / 10_000).unwrap();
+    route_for(
+        Nlri::new(Ipv4Addr::new(10 + octet, hi, lo, 0), 24).unwrap(),
+        base + u32::from(i),
+    )
+}
+
+/// The same for IPv6, a `/48`.
+fn v6_route(base: u32, i: u16) -> pathvector_rib::Route<std::net::Ipv6Addr> {
+    let net = u16::try_from(base / 10_000).unwrap();
+    RouteBuilder::new(
+        Nlri::new(
+            std::net::Ipv6Addr::new(0x2001, 0xdb8, net, i, 0, 0, 0, 0),
+            64,
+        )
+        .unwrap(),
+        Origin::Igp,
+        AsPath::from_sequence(vec![]),
+    )
+    .next_hop(NextHop::V6("2001:db8::99".parse().unwrap()))
+    .med((base + u32::from(i)).into())
+    .peer_type(PeerType::Local)
+    .build()
+}
+
+/// A session negotiating IPv4 and IPv6 unicast, with a queue of `queue`
+/// messages, Established once `v4_dump` IPv4 and `v6_dump` IPv6 routes are
+/// originated: its initial update. Every UPDATE carries one route.
+fn two_families(
+    queue: usize,
+    v4_dump: u16,
+    v6_dump: u16,
+) -> (DaemonState, mpsc::Receiver<UpdateMessage>) {
+    use pathvector_session::message::Capability;
+
+    let cfg: config::Config = toml::from_str(&format!(
+        "[daemon]\nlocal_as = {LOCAL_AS}\nbgp_id = \"{LOCAL_ID}\"\n\
+         [[peers]]\naddress = \"{PEER}\"\nremote_as = {LOCAL_AS}\n\
+         import_default = \"accept\"\nexport_default = \"accept\"\n"
+    ))
+    .unwrap();
+    let (tx, rx) = mpsc::channel(queue);
+    let mut state = DaemonState::new(
+        LOCAL_AS,
+        LOCAL_ID,
+        None,
+        None,
+        None,
+        &cfg.peers,
+        HashMap::from([(PEER, tx)]),
+        vec![],
+    );
+    std::sync::Arc::make_mut(&mut state.rib).local_ipv6 = Some("2001:db8::1".parse().unwrap());
+    state.originate_routes((0..v4_dump).map(|i| v4_route(V4_INITIAL, i)).collect());
+    state.originate_routes_v6((0..v6_dump).map(|i| v6_route(V6_INITIAL, i)).collect());
+    state.on_established(
+        PEER,
+        Ipv4Addr::new(10, 0, 0, 2),
+        PeerType::Internal,
+        LOCAL_AS,
+        90,
+        &[
+            Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+            Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+        ],
+        None,
+    );
+    (state, rx)
+}
+
+/// Originates `v4` and `v6` later changes, each its own UPDATE.
+fn later_changes(state: &mut DaemonState, v4: u16, v6: u16) {
+    state.originate_routes((0..v4).map(|i| v4_route(V4_LATER, i)).collect());
+    state.originate_routes_v6((0..v6).map(|i| v6_route(V6_LATER, i)).collect());
+    state.flush_pending();
+}
+
+/// Reads `reads[k]` messages at the `k`th step (cycling), telling the event
+/// loop there is room after each, until nothing is owed. Returns what was
+/// read, in order.
+fn drain(
+    state: &mut DaemonState,
+    rx: &mut mpsc::Receiver<UpdateMessage>,
+    reads: &[usize],
+) -> Vec<Kind> {
+    let mut kinds = Vec::new();
+    for step in 0..100_000 {
+        for _ in 0..reads[step % reads.len()] {
+            match rx.try_recv() {
+                Ok(update) => kinds.push(kind(&update)),
+                Err(_) => break,
+            }
+        }
+        for request in state.room.take() {
+            state.on_room(request.peer, request.generation);
+        }
+        if !state.has_outbound_work() && rx.is_empty() {
+            return kinds;
+        }
+    }
+    panic!("never quiescent");
+}
+
+/// The first place, while the initial update is still going out and both
+/// families have later changes pending, where one family's later changes
+/// were sent twice in a row: the other's waited a whole later slot more
+/// than its turn. `None` if there is none.
+fn later_turn_skipped(kinds: &[Kind], v4_later: usize, v6_later: usize) -> Option<usize> {
+    let last_initial = kinds
+        .iter()
+        .rposition(|k| matches!(k, Kind::Initial { .. }))?;
+    let (mut sent_v4, mut sent_v6) = (0, 0);
+    let mut previous = None;
+    for (at, k) in kinds[..last_initial].iter().enumerate() {
+        let Kind::Later { v6 } = *k else {
+            continue;
+        };
+        if sent_v4 < v4_later && sent_v6 < v6_later && previous == Some(v6) {
+            return Some(at);
+        }
+        if v6 {
+            sent_v6 += 1;
+        } else {
+            sent_v4 += 1;
+        }
+        previous = Some(v6);
+    }
+    None
+}
+
+/// Codex's case on #379: a 200-UPDATE IPv6 dump, both families with later
+/// changes pending, and room for 4 at each wake-up. Each family's later
+/// changes must get every other later slot during the dump; with one
+/// rotation for both kinds of turn, IPv4 took all of them and IPv6's waited
+/// for End-of-RIB.
+#[test]
+fn both_familys_later_changes_take_turns_during_a_dump() {
+    let (mut state, mut rx) = two_families(4, 0, 200);
+    later_changes(&mut state, 100, 100);
+    let kinds = drain(&mut state, &mut rx, &[4]);
+
+    let v6_end = kinds
+        .iter()
+        .rposition(|k| *k == Kind::EndOfRib)
+        .expect("End-of-RIB");
+    let count = |want: Kind| kinds[..v6_end].iter().filter(|&&k| k == want).count();
+    let (v4, v6) = (
+        count(Kind::Later { v6: false }),
+        count(Kind::Later { v6: true }),
+    );
+    assert!(
+        v6 > 0 && v4.abs_diff(v6) <= 1,
+        "during the IPv6 dump: {v4} later IPv4 UPDATEs, {v6} later IPv6"
+    );
+    assert_eq!(later_turn_skipped(&kinds, 100, 100), None);
+    assert_eq!(count(Kind::Initial { v6: true }), 200);
+    assert_eq!(kinds.iter().filter(|&&k| k == Kind::EndOfRib).count(), 2);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Whichever family dumps, whatever the queue and the room at each
+    /// wake-up (multiples of the 4-UPDATE share cycle included): while the
+    /// initial update is going out and both families have later changes
+    /// pending, they take turns, so each waits at most one later-change
+    /// UPDATE of the other. And every route is sent once.
+    #[test]
+    fn later_changes_of_both_families_take_turns_whatever_the_room(
+        queue in 1..=8usize,
+        reads in prop::collection::vec(1..=8usize, 1..6),
+        v4_dump in 0..40u16,
+        v6_dump in 0..40u16,
+        v4_later in 1..20u16,
+        v6_later in 1..20u16,
+    ) {
+        let (mut state, mut rx) = two_families(queue, v4_dump, v6_dump);
+        later_changes(&mut state, v4_later, v6_later);
+        let kinds = drain(&mut state, &mut rx, &reads);
+        prop_assert_eq!(
+            later_turn_skipped(&kinds, usize::from(v4_later), usize::from(v6_later)),
+            None,
+            "{:?}",
+            kinds
+        );
+        let count = |want: Kind| kinds.iter().filter(|&&k| k == want).count();
+        prop_assert_eq!(count(Kind::Initial { v6: false }), usize::from(v4_dump));
+        prop_assert_eq!(count(Kind::Initial { v6: true }), usize::from(v6_dump));
+        prop_assert_eq!(count(Kind::Later { v6: false }), usize::from(v4_later));
+        prop_assert_eq!(count(Kind::Later { v6: true }), usize::from(v6_later));
+        prop_assert_eq!(count(Kind::EndOfRib), 2);
+    }
+}

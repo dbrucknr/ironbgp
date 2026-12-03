@@ -41,6 +41,9 @@ were sent on the session that replaced it.
   room, so a stream of changes cannot hold back End-of-RIB either. A prefix
   that is in the initial update and changes before it is sent goes out once,
   as it is then.
+  Each kind of turn rotates between IPv4 and IPv6 on its own, starting with
+  the family not served last. So while both families have later changes
+  pending they take every other later slot, whichever family is dumping.
 
 The dump still marks the whole table in one pass under the write lock. A
 paced walk is later work.
@@ -65,6 +68,11 @@ paced walk is later work.
   as it was when marked fails this test, and so do the earlier orderings: one
   that let later changes starve End-of-RIB, and one that held them back until
   it had gone.
+- **Two families.** A second proptest, over random queue sizes and room
+  (multiples of the share cycle included), dumps either or both families
+  with later changes pending in both. While the dump goes out, neither
+  family's later changes may get two later slots in a row while the other's
+  wait. A single rotation shared by both kinds of turn fails it.
 - **Daemon and loopback peers.** These run the real daemon against
   hand-driven peers over loopback:
   - 300 distinct attribute sets reach a reading peer (this fails on the

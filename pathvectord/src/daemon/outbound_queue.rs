@@ -53,6 +53,16 @@
 //!   is sent once, in the initial update, as the Adj-RIB-Out then holds it;
 //!   one changed after it is sent is a later change. No prefix is sent twice
 //!   for one change, or out of order.
+//! - **Both families get their turns.** Each kind of work keeps its own
+//!   rotation between the families ([`PeerQueue::next_first`]): a turn starts
+//!   with the family that was not served last in a turn of that kind. A later
+//!   turn sends one UPDATE, so while both families have later changes pending
+//!   they get every other later-change UPDATE, whichever family is dumping:
+//!   a family's later changes wait at most one later-change UPDATE of the
+//!   other's, so at most 2 × 4 UPDATEs. Nothing else steers the rotation: it
+//!   moves only when a family is served, never by turn or pump, so neither
+//!   the room each pump finds nor the order of the turns can lock one family
+//!   out. The rotation and the share are per session.
 //! - **Bounded.** A set holds at most one entry per prefix of the table and of
 //!   the Adj-RIB-Out, and its order list at most a constant factor more
 //!   ([`DirtySet::compact`]).
@@ -373,9 +383,10 @@ pub(crate) struct PeerQueue {
     /// A wait for room in the session's queue is registered with the event
     /// loop and has not fired yet.
     pub(crate) waiting: bool,
-    /// Which family is served first next, alternating so that neither waits
-    /// for the other's whole table.
-    pub(crate) v6_first: bool,
+    /// Per [`Work`] kind, whether its next turn serves IPv6 first: the
+    /// family that was not served last in a turn of that kind. See
+    /// [`PeerQueue::next_first`].
+    v6_first: [bool; 2],
     /// Initial-update UPDATEs sent, across both families, since the last
     /// UPDATE of later changes. While both are pending, later changes get the
     /// next UPDATE once this reaches [`INITIAL_RUN`]; while none are pending
@@ -394,9 +405,27 @@ impl PeerQueue {
             v4: FamilyQueue::default(),
             v6: FamilyQueue::default(),
             waiting: false,
-            v6_first: false,
+            v6_first: [false; 2],
             initial_run: INITIAL_RUN,
             closed: false,
+        }
+    }
+
+    /// Whether a turn of `work` serves IPv6 first.
+    pub(crate) fn v6_first(&self, work: Work) -> bool {
+        self.v6_first[work as usize]
+    }
+
+    /// A turn of `work` ended; `last_v6` is the family it sent an UPDATE of
+    /// last, if any. The next turn of that kind serves the other family
+    /// first, so while both have work of that kind pending they take turns.
+    /// Each kind keeps its own rotation: with one rotation for both, turns
+    /// of the two kinds alternate it in step, and one family could be first
+    /// in every turn of one kind, and so, with one UPDATE per later turn,
+    /// take every later slot.
+    pub(crate) fn next_first(&mut self, work: Work, last_v6: Option<bool>) {
+        if let Some(last_v6) = last_v6 {
+            self.v6_first[work as usize] = !last_v6;
         }
     }
 

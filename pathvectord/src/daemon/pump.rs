@@ -10,7 +10,8 @@
 //!   [`INITIAL_RUN`] initial-update UPDATEs, of either family, are followed
 //!   by one of later changes, so neither waits for the other to run out. Each
 //!   End-of-RIB goes the moment the last of its initial update is accepted,
-//!   before anything else. The families alternate within each;
+//!   before anything else. Within each kind of turn the families take turns
+//!   ([`PeerQueue::next_first`]);
 //! - if work is left, the queue is full: it asks the event loop, through
 //!   [`RoomRequests`], to wait for room ([`RoomRequest::wait`]) and pump again.
 //!   The event loop owns those waits, so they end with it (shutdown discards
@@ -334,18 +335,23 @@ impl DaemonState {
                 }
                 (true, true) => (Work::Later, 1),
             };
-            let first_v6 = queue.v6_first;
-            queue.v6_first = !first_v6;
+            let first_v6 = queue.v6_first(work);
             let mut sent = 0;
+            let mut last_v6 = None;
             for serve_v6 in [first_v6, !first_v6] {
                 if sent >= limit || room == 0 {
                     break;
                 }
                 match serve(serve_v6, queue, &mut room, work, limit - sent) {
-                    Ok(n) => sent += n,
+                    Ok(0) => {}
+                    Ok(n) => {
+                        sent += n;
+                        last_v6 = Some(serve_v6);
+                    }
                     Err(SessionGone) => break 'pump true,
                 }
             }
+            queue.next_first(work, last_v6);
             queue.initial_run = match work {
                 Work::Initial => queue.initial_run.saturating_add(sent),
                 Work::Later => 0,
