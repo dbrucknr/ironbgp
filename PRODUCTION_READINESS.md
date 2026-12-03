@@ -511,7 +511,8 @@ qualification. Add newer entries above older ones, and keep older ones with the
 versions they were observed with.
 
 **Originated-route NEXT_HOP at receiving FRR 10.7.1 and BIRD 3.4.1, IPv4 and IPv6 (2026-12-03,
-acceptance gate of [#280](https://github.com/dbrucknr/pathvector/issues/280))**
+acceptance gate of [#280](https://github.com/dbrucknr/pathvector/issues/280), PR
+[#385](https://github.com/dbrucknr/pathvector/pull/385))**
 
 The receiving-router checks that #280's acceptance comment requires before it closes. #352
 implemented the behaviour; this records what two receiving implementations stored.
