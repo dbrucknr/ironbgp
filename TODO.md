@@ -102,8 +102,8 @@ follow-ups from that work:
   BMP streams every raw UPDATE/RIB-in/RIB-out event to a monitoring station for
   route-level introspection and incident forensics, while Prometheus exposes
   aggregate health signals (session up/down, counts, rates) for dashboards and
-  alerting. Both are useful; BMP is still not started (`pathvector-bmp` crate is a
-  stub).
+  alerting. Both are useful. `pathvector-bmp` now receives BMP (issue #251);
+  `pathvectord` does not yet send it.
 
 **Capability negotiation retry (RFC 5492)**
 If a peer sends `Unsupported Capability` NOTIFICATION, pathvectord does not
@@ -2457,11 +2457,10 @@ RFC 8538 (2026-06-24), RFC 4724 Phase 1+2 (2026-06-22), RFC 7313 (2026-06-18), R
 
 ## pathvector-bmp
 
-Not yet started. Key work items:
-
-- BMP receiver (RFC 7854): Route Monitoring, Stats Reports, Peer Up/Down messages
-- Route Monitoring NLRI → `Route<A>` → `AdjRibIn` pipeline
-- Per-peer RIB view reconstruction from BMP stream
+The monitoring station (receiver) is implemented (#251). Follow-ups are tracked
+as GitHub issues: #330 (ADD-PATH in `pathvector-session`), #331 (ADD-PATH
+Route Monitoring), #332 (station as the active party), #333 (RFC 8671 §5.2),
+#334 (FRR interop), #335 (sending BMP from `pathvectord`).
 
 ---
 
@@ -2516,10 +2515,6 @@ If we do coerce: the fix is a small fallback in `parse_nlri` / `parse_nlri_v6` i
   ([#104](https://github.com/dbrucknr/pathvector/issues/104)).
 - *The stale timer cannot be set over gRPC.* `AddPeer` does not carry `stale_route_time`, so a
   dynamic peer has the 180 s default. The setting is not shown by `ListPeers` either.
-- *A handshake that fails during the restart window flushes the retained routes.* The FSM emits
-  `SessionTerminated` from `OpenConfirm` too, with the previous session's reason, and
-  `on_terminated` then finds no GR capability and flushes. The daemon half is reproduced with a
-  temporary test; the session half is read from `fsm/mod.rs`.
 - *A received NOTIFICATION can be missed.* If a write fails before the NOTIFICATION is read, the
   reason is `Unclean` (read from the `select!` order in `transport/mod.rs`, not reproduced).
   Likewise a NOTIFICATION too short to decode.

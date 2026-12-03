@@ -674,6 +674,13 @@ impl Fsm {
                 }
                 out
             }
+            // No `SessionTerminated`: this connection never reached
+            // Established, so no BGP session ended, as with every other
+            // failure before Established. Routes a consumer retains from an
+            // earlier session for Graceful Restart are bounded by RFC 4724
+            // §4.2's "If the session does not get re-established within the
+            // "Restart Time"", and a failed handshake re-establishes nothing
+            // (issue #218).
             FsmInput::MessageReceived(BgpMessage::Notification(_)) | FsmInput::TcpFailed => {
                 self.peer_open = None;
                 self.negotiated_hold_time = 0;
@@ -682,7 +689,6 @@ impl Fsm {
                     FsmOutput::StopHoldTimer,
                     FsmOutput::StopKeepaliveTimer,
                     FsmOutput::CloseTcpConnection,
-                    FsmOutput::SessionTerminated,
                     FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
                 ]
             }
@@ -2260,8 +2266,15 @@ mod tests {
         )));
     }
 
+    // Issue #218. These two tests used to require `SessionTerminated` here,
+    // though the connection never reached Established. RFC 4724 §4.2: "If the
+    // session does not get re-established within the "Restart Time" that the
+    // peer advertised previously, the Receiving Speaker MUST delete all the
+    // stale routes" — a failed handshake is not a session that ended, and the
+    // consumer must not be told one did.
+
     #[test]
-    fn test_notification_in_open_confirm_terminates() {
+    fn test_notification_in_open_confirm_drops_the_connection_without_terminating_a_session() {
         let mut fsm = enter_open_confirm();
         let out = fsm.process(FsmInput::MessageReceived(BgpMessage::Notification(
             NotificationMessage {
@@ -2273,15 +2286,104 @@ mod tests {
         assert!(has_output(&out, |o| *o == FsmOutput::StopHoldTimer));
         assert!(has_output(&out, |o| *o == FsmOutput::StopKeepaliveTimer));
         assert!(has_output(&out, |o| *o == FsmOutput::CloseTcpConnection));
-        assert!(has_output(&out, |o| *o == FsmOutput::SessionTerminated));
+        assert!(!has_output(&out, |o| *o == FsmOutput::SessionTerminated));
     }
 
     #[test]
-    fn test_tcp_failed_in_open_confirm_terminates() {
+    fn test_tcp_failed_in_open_confirm_drops_the_connection_without_terminating_a_session() {
         let mut fsm = enter_open_confirm();
         let out = fsm.process(FsmInput::TcpFailed);
         assert_eq!(fsm.state(), State::Idle);
-        assert!(has_output(&out, |o| *o == FsmOutput::SessionTerminated));
+        assert!(!has_output(&out, |o| *o == FsmOutput::SessionTerminated));
+    }
+
+    /// Issue #218: no failure before Established reports a session as ended,
+    /// whichever state it happens in, and each one still retries.
+    ///
+    /// RFC 4724 §4.2 bounds a Graceful Restart peer's retained routes by "If
+    /// the session does not get re-established within the "Restart Time" that
+    /// the peer advertised previously", and RFC 8538 §2 applies a new OPEN's
+    /// Graceful Restart parameters "once the session has transitioned into
+    /// ESTABLISHED state". A connection that dies on the way there ended no
+    /// BGP session, so it must look the same to the consumer in `Connect`,
+    /// `Active`, `OpenSent` and `OpenConfirm`: no `SessionTerminated`.
+    #[test]
+    fn no_failure_before_established_reports_a_terminated_session() {
+        let notification = || {
+            FsmInput::MessageReceived(BgpMessage::Notification(NotificationMessage {
+                error: NotificationError::Cease(CeaseError::HardReset),
+                data: vec![6, 2],
+            }))
+        };
+        let connect = || {
+            let mut fsm = Fsm::new(default_config());
+            fsm.process(FsmInput::ManualStart);
+            assert_eq!(fsm.state(), State::Connect);
+            fsm
+        };
+        let active = || {
+            let mut fsm = connect();
+            fsm.process(FsmInput::TcpFailed);
+            assert_eq!(fsm.state(), State::Active);
+            fsm
+        };
+        let open_sent = || {
+            let mut fsm = connect();
+            fsm.process(FsmInput::TcpConnected);
+            assert_eq!(fsm.state(), State::OpenSent);
+            fsm
+        };
+        let cases: Vec<(&str, Fsm, FsmInput)> = vec![
+            ("Connect, TCP failure", connect(), FsmInput::TcpFailed),
+            (
+                "Active, connect retry expiry",
+                active(),
+                FsmInput::ConnectRetryTimerExpired,
+            ),
+            ("OpenSent, TCP failure", open_sent(), FsmInput::TcpFailed),
+            ("OpenSent, NOTIFICATION", open_sent(), notification()),
+            (
+                "OpenSent, Hold Timer",
+                open_sent(),
+                FsmInput::HoldTimerExpired,
+            ),
+            (
+                "OpenSent, unexpected KEEPALIVE",
+                open_sent(),
+                FsmInput::MessageReceived(BgpMessage::Keepalive),
+            ),
+            (
+                "OpenConfirm, TCP failure",
+                enter_open_confirm(),
+                FsmInput::TcpFailed,
+            ),
+            (
+                "OpenConfirm, NOTIFICATION",
+                enter_open_confirm(),
+                notification(),
+            ),
+            (
+                "OpenConfirm, Hold Timer",
+                enter_open_confirm(),
+                FsmInput::HoldTimerExpired,
+            ),
+            (
+                "OpenConfirm, unexpected OPEN",
+                enter_open_confirm(),
+                FsmInput::MessageReceived(peer_open(65002, 90)),
+            ),
+        ];
+        for (case, mut fsm, input) in cases {
+            let out = fsm.process(input);
+            assert!(
+                !has_output(&out, |o| *o == FsmOutput::SessionTerminated),
+                "{case}: {out:?}"
+            );
+            assert!(
+                has_output(&out, |o| matches!(o, FsmOutput::StartConnectRetryTimer(_))),
+                "{case}: no retry in {out:?}"
+            );
+        }
     }
 
     #[test]

@@ -218,8 +218,51 @@ proptest! {
             .into_iter()
             .filter(|a| seen.insert(a.type_code()))
             .collect();
-        let msg = BgpMessage::Update(UpdateMessage { withdrawn, attributes, announced });
-        prop_assert_eq!(BgpMessage::decode(&msg.encode()).unwrap(), msg);
+        // RFC 7606 §5.1: MP_REACH_NLRI "SHALL be encoded as the very first
+        // path attribute", so it comes back first; the rest keep their order.
+        let (mut expected, rest): (Vec<_>, Vec<_>) = attributes
+            .iter()
+            .cloned()
+            .partition(|a| matches!(a, PathAttribute::MpReachNlri(_)));
+        expected.extend(rest);
+        let msg = BgpMessage::Update(UpdateMessage {
+            withdrawn: withdrawn.clone(),
+            attributes,
+            announced: announced.clone(),
+        });
+        let want = BgpMessage::Update(UpdateMessage { withdrawn, attributes: expected, announced });
+        prop_assert_eq!(BgpMessage::decode(&msg.encode()).unwrap(), want);
+    }
+
+    /// RFC 7606 §5.1, at either ASN width: whenever an UPDATE carries
+    /// MP_REACH_NLRI, it is the first path attribute on the wire, whatever
+    /// its position in the attribute list.
+    #[test]
+    fn prop_mp_reach_is_the_first_attribute_on_the_wire(
+        attributes in prop::collection::vec(arb_path_attribute(), 0..6),
+        two_octet in any::<bool>(),
+    ) {
+        let mut seen = std::collections::HashSet::new();
+        let attributes: Vec<_> = attributes
+            .into_iter()
+            .filter(|a| seen.insert(a.type_code()))
+            .collect();
+        let has_mp = attributes.iter().any(|a| matches!(a, PathAttribute::MpReachNlri(_)));
+        let width = if two_octet { AsnWidth::Two } else { AsnWidth::Four };
+        let wire = BgpMessage::Update(UpdateMessage {
+            withdrawn: vec![],
+            attributes,
+            announced: vec![],
+        })
+        .encode_with(width);
+        // Header (19) + Withdrawn Routes Length (2, zero) + Total Path
+        // Attribute Length (2): the first attribute's type code is at 24.
+        let attrs_len = u16::from_be_bytes([wire[21], wire[22]]);
+        if has_mp {
+            prop_assert_eq!(wire[24], 14);
+        } else if attrs_len > 0 {
+            prop_assert!(wire[24] != 14 && wire[24] != 15);
+        }
     }
 
     /// Decode must never panic on arbitrary input — only return Ok or Err.

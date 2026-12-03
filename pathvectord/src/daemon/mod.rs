@@ -145,6 +145,9 @@ mod rr_tie_break_tests;
 // Issues #177 / #135: RFC 4456 §8 attributes are added on reflection.
 #[cfg(test)]
 mod rr_reflection_tests;
+
+#[cfg(test)]
+mod rr_loop_tests;
 // Issue #168: RFC 4456 §6 non-client split-horizon on every send path.
 #[cfg(test)]
 mod rr_split_horizon_tests;
@@ -187,6 +190,9 @@ mod gr_forwarding_state_tests;
 // RFC 4724 §4.1: the Forwarding State bit pathvectord sends.
 #[cfg(test)]
 mod gr_f_bit_tests;
+// Issue #218: a handshake that fails during the restart window.
+#[cfg(test)]
+mod gr_handshake_failure_tests;
 // Sessions the daemon resets on its own authority must reconnect.
 #[cfg(test)]
 mod session_restart_tests;
@@ -213,7 +219,7 @@ use import::{
     ImportPipeline, ImportTally, RibEffects, import_announcement, import_ineligible,
     reapply_import_policy, retire_routes, withdraw_route,
 };
-use ingress::{Disposition, IngressDrop, IngressGate};
+use ingress::{Disposition, IngressDrop, IngressGate, ReflectionLoop, treat_as_withdraw};
 use max_prefix_cease::max_prefix_cease;
 use peering::{
     config_peer_type, effective_confederation_member, effective_role, effective_session_as,

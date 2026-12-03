@@ -98,10 +98,10 @@ gRPC API, and GoBGP/BIRD interop guide.
 
 Each section names the machine it was measured on. The full-table figures cover
 **inbound** processing only: one machine, one workload, kernel route installation
-off. They do not establish production readiness and do not compare pathvectord
-with other daemons over BGP sessions. Full-table outbound is not qualified yet
-([#281](https://github.com/dbrucknr/pathvector/issues/281)). See
-[PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) for the remaining gates.
+off. They do not establish production readiness. The head-to-head below compares
+pathvectord with BIRD, FRR and GoBGP on the same kind of workload. Full-table
+outbound is not qualified yet ([#281](https://github.com/dbrucknr/pathvector/issues/281)).
+See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) for the remaining gates.
 
 ### Full-table inbound processing: real internet table
 
@@ -110,6 +110,9 @@ with other daemons over BGP sessions. Full-table outbound is not qualified yet
 storage and the inbound path. Setup:
 
 - Intel i9-13900K (32 threads), Linux, release build, `fib_install = false`.
+- CPU at its `performance` setting (cpufreq governor and EPP `performance`). The
+  *After* figure was re-checked on 2026-12-02: 1.08–1.14 s there, 2.7–3.1 s
+  under a balanced profile (issue #357).
 - RIPE RIS rrc00 RIB dump of 2026-07-12 16:00 UTC (`bview.20260712.1600.gz`,
   SHA-256 `fccd1adb0aeff2a0b352ceba234c6dc5330eabb08f8bad3cab902474ec8ec0d8`).
 - 1,131,289 IPv4 prefixes per peer. IPv6 is not replayed.
@@ -192,7 +195,8 @@ behind the figures above, so you can check them or rerun them:
 - **Kernel FIB programming**, which is disabled for these runs.
 - **Other hardware.** The figures come from one machine, and nobody else has
   reproduced them yet. Reports from other hardware are welcome.
-- **Other daemons.** No other daemon has been run through this replay.
+- **Other daemons.** See the [head-to-head](#head-to-head-on-a-real-table--bird-frr-gobgp)
+  below for BIRD, FRR and GoBGP on the same kind of workload.
 
 #### Reproducing
 
@@ -208,6 +212,38 @@ just equivalence ./bview.20260712.1600.gz main       # same results as main?
 
 To compare against a baseline, check it out and run the same commands. Don't
 measure anything else on the machine at the same time.
+
+### Head-to-head on a real table — BIRD, FRR, GoBGP
+
+The same full-table workload against current releases of BIRD (3.4.1), FRR
+(10.7.1) and GoBGP (4.12.0): 1, 4 or 8 eBGP peers, each replaying one real
+collector peer's table from the RIPE RIS dump, all at once. Medians of 3 runs on
+one machine (i9-13900K, CPU at its `performance` setting), with a cool-down
+before each run; inbound only, no kernel installation. Method, full results and caveats:
+[`pathvector-loadtest/HEADTOHEAD.md`](pathvector-loadtest/HEADTOHEAD.md).
+
+| Peers | | pathvectord | BIRD 3.4.1 | FRR 10.7.1 | GoBGP 4.12.0 |
+|---|---|---|---|---|---|
+| 1 | converge | **1.15 s** | 1.49 s | 6.50 s | 3.01 s |
+| 1 | peak RSS | 473 MiB | **401 MiB** | 1,033 MiB | 989 MiB |
+| 4 | converge | 8.09 s | 10.58 s | 17.7 s | **7.94 s** |
+| 4 | peak RSS | 1,283 MiB | **843 MiB** | 2,309 MiB | 3,326 MiB |
+| 8 | converge | 22.1 s | 35.0 s | 35.5 s | **17.6 s** |
+| 8 | peak RSS | 2,260 MiB | **1,444 MiB** | 3,989 MiB | 6,540 MiB |
+| 8 | CPU time | **29.4 s** | 45.2 s | 35.6 s | 273 s |
+
+pathvectord converges fastest from one peer, is level with GoBGP at four, and
+uses the least CPU throughout, on one event-loop thread; GoBGP is fastest at
+eight peers by using about 15 cores; BIRD uses the least memory throughout.
+FRR's times are with `bgp input-queue-limit` raised; at its default the input
+queue stalls reading for about 28 s per run (36 / 46 / 63 s). Measured with the
+CPU at its `performance` setting: under a balanced power profile pathvectord
+took 2.81 s for one peer and BIRD 1.41 s (issue #357). Outbound is not
+compared: pathvectord cannot yet send a full table to a peer (issue #281).
+
+```bash
+just headtohead ./latest-bview.gz --peers 1,4,8 --runs 3
+```
 
 ### Head-to-head vs GoBGP — synthetic stress test
 
@@ -306,7 +342,7 @@ None of them is on crates.io yet.
 | [`pathvector-rib`](pathvector-rib) | Adj-RIB-In, Loc-RIB, Adj-RIB-Out, best-path selection | Understand route decision logic |
 | [`pathvector-session`](pathvector-session) | BGP FSM, TCP transport, message codec | Embed BGP session handling in an app |
 | [`pathvector-sys`](pathvector-sys) | Linux FIB (rtnetlink) and TCP MD5SIG | Understand kernel integration |
-| [`pathvector-bmp`](pathvector-bmp) | BMP receiver (RFC 7854) — **planned** | Monitor a router's routing table passively |
+| [`pathvector-bmp`](pathvector-bmp) | BMP monitoring station (RFC 7854) | Monitor a router's routing table passively |
 | [`pathvector-client`](pathvector-client) | Typed async Rust client for the gRPC management API | Control the daemon from Rust code |
 | [`pathvectord`](pathvectord) | BGP daemon: TOML config, gRPC management API | Run a BGP router |
 | [`pathvector`](pathvector) | CLI management tool (`peer`, `route`, `policy`, `dashboard`) | Inspect a running daemon |
@@ -362,9 +398,9 @@ To peer pathvectord with GoBGP in Docker, save this as `Dockerfile.gobgp`:
 ```dockerfile
 FROM alpine
 
-RUN wget -q https://github.com/osrg/gobgp/releases/download/v4.6.0/gobgp_4.6.0_linux_amd64.tar.gz \
-    && tar xf gobgp_4.6.0_linux_amd64.tar.gz \
-    && rm gobgp_4.6.0_linux_amd64.tar.gz
+RUN wget -q https://github.com/osrg/gobgp/releases/download/v4.12.0/gobgp_4.12.0_linux_amd64.tar.gz \
+    && tar xf gobgp_4.12.0_linux_amd64.tar.gz \
+    && rm gobgp_4.12.0_linux_amd64.tar.gz
 
 EXPOSE 179 50051
 
@@ -473,7 +509,7 @@ providers or route reflectors.
 into an application. Useful for load balancers advertising VIPs, or Kubernetes nodes
 announcing pod CIDRs.
 
-**BGP monitoring** — deploy `pathvector-bmp` (planned) as a standalone BMP collector to
+**BGP monitoring** — embed `pathvector-bmp` as a standalone BMP collector to
 receive and inspect route updates from existing routers without participating in routing.
 
 **Policy testing** — use `pathvector-policy` in isolation to validate and unit-test BGP
@@ -505,7 +541,7 @@ Active development. Crates are not yet published to crates.io.
 | `pathvector-client` | Stable | Typed async Rust client wrapping all gRPC services |
 | `pathvectord` | Active | Full BGP speaker; gRPC management API; dynamic peer add/remove; GoBGP-validated |
 | `pathvector` | Active | CLI: peer/route/policy/origination subcommands; live ratatui dashboard |
-| `pathvector-bmp` | Planned | BMP receiver for passive route monitoring |
+| `pathvector-bmp` | Active | BMP monitoring station: all 7 message types; per-peer Adj-RIB-In/-Out and Loc-RIB views; GoBGP-validated |
 
 ---
 

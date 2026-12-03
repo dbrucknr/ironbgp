@@ -22,9 +22,11 @@
 //!
 //! | peer | F bit on reconnect | covered by |
 //! |---|---|---|
-//! | GoBGP 4.6.0 | clear | relayed GoBGP test |
-//! | FRR 8.4.4 | clear | FRR restart test |
-//! | FRR 8.4.4, `preserve-fw-state` | set | `graceful_restart_phase2.rs` |
+//! | GoBGP 4.12.0 | clear | relayed GoBGP test |
+//! | FRR 10.7.1 | clear | FRR restart test |
+//! | FRR 10.7.1, `preserve-fw-state` | set | `graceful_restart_phase2.rs` |
+//!
+//! (GoBGP 4.6.0 and FRR 8.4.4, the e2e peers before, behaved the same.)
 //!
 //! A scripted mock peer covers each condition of the quoted sentence, and
 //! holds End-of-RIB back so that "immediately" and "until End-of-RIB" can be
@@ -150,7 +152,7 @@ async fn forwarding_state_set_keeps_stale_routes_until_end_of_rib() {
 /// Real GoBGP, neither speaker restarting: the relay drops the TCP session and
 /// lets pathvectord reconnect.
 ///
-/// GoBGP 4.6.0 lists the family with the F bit **clear**, so the stale routes
+/// GoBGP lists the family with the F bit **clear**, so the stale routes
 /// go at re-establishment, and what it still has comes back by ordinary
 /// UPDATEs.
 #[tokio::test]
