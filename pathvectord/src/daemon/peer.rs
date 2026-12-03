@@ -642,7 +642,7 @@ impl DaemonState {
                 gr_v4,
                 gr_v6,
                 "session terminated uncleanly — entering GR helper mode, \
-                 stale routes retained for up to {gr_restart_time} s"
+                 stale routes deleted unless the peer reconnects within {gr_restart_time} s"
             );
 
             // RFC 4724 §4.2 MUST: mark retained routes as stale. Staleness

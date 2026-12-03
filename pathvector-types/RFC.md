@@ -11,24 +11,32 @@ the workspace depends on it; it depends on nothing within the workspace.
 
 ## RFC 4271 §5 — Path Attribute Types
 
-**Owns:** The Rust structs for each well-known and optional BGP path attribute. Semantic
-invariants (e.g. ordering, default values) are enforced here.  
-**Boundary:** Wire encoding/decoding lives in `pathvector-session`. Best-path comparison
-logic that uses these types lives in `pathvector-rib`.  
+**Owns:** The Rust structs for each well-known and optional BGP path attribute, their
+ordering (`Origin`, `LocalPref`, `Med`) and named constants.  
+**Not owned — raw representations:** the constructors do not validate. `AsPath` accepts
+empty segments, segments longer than 255 ASNs and AS 0; `NextHop` accepts any address
+pairing; `Asn` accepts any `u32`. Context-dependent rules (local AS, peer type, negotiated
+capabilities) are checked by the consumers named in each boundary below; the README's
+"Representations, not validators" section lists them.  
+**Boundary:** Wire encoding/decoding and attribute length/flag checks live in
+`pathvector-session` — tests cited below as *session* are in
+`pathvector-session/src/message/update.rs`. Best-path comparison logic that uses these
+types lives in `pathvector-rib`.  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc4271#section-5
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
 | ORIGIN (type 1): IGP=0, EGP=1, INCOMPLETE=2 | `src/attr.rs` | ✅ | `test_origin_values`, `test_origin_from_u8`, `test_origin_ordering` |
-| AS_PATH (type 2): AS_SET and AS_SEQUENCE segments; path length | `src/aspath.rs` | ✅ | `test_aspath_from_sequence`, `test_aspath_display_mixed`, `test_as_path_with_set_roundtrip` |
+| AS_PATH (type 2): AS_SET and AS_SEQUENCE segments; path length | `src/aspath.rs` | ✅ | `test_aspath_from_sequence`, `test_aspath_display_mixed`; session `test_as_path_with_set_roundtrip` |
+| §4.3: a segment's length field is one octet (at most 255 ASNs) and a zero-length segment is malformed (RFC 7606 §7.2) | `src/aspath.rs` | ⚠️ | Not enforced by `AsPath::from_segments` / `from_sequence`, which accept both shapes. The session encoder splits an over-long segment and skips an empty one (`encode_as_path_segments`; `pathvector-session` `oversized_sequence_splits_into_255_asn_segments_at_both_widths`, `exactly_255_is_unsplit_and_empty_segments_are_skipped`, `prop_long_sequences_split_at_255_and_roundtrip`); the decoder rejects a zero-length segment. |
 | AS_PATH prepend inserts own ASN at front of first AS_SEQUENCE | `src/aspath.rs` | ✅ | `test_aspath_prepend_to_sequence` |
 | AS_PATH prepend creates new AS_SEQUENCE when first segment is AS_SET | `src/aspath.rs` | ✅ | `test_aspath_prepend_to_set_creates_new_segment` |
 | AS_PATH prepend creates new AS_SEQUENCE when existing sequence is full (255 entries) | `src/aspath.rs` | ✅ | `test_aspath_prepend_overflow_creates_new_segment` |
-| NEXT_HOP (type 3): IPv4 and IPv6 variants | `src/attr.rs` | ✅ | `test_next_hop_v4`, `test_next_hop_too_short_is_error` |
-| MULTI_EXIT_DISC / MED (type 4): optional non-transitive u32 | `src/attr.rs` | ✅ | `test_med_ordering`, `test_med_too_short_is_error` |
-| LOCAL_PREF (type 5): iBGP only; default 100 when absent | `src/attr.rs` | ✅ | `test_local_pref_ordering`, `test_local_pref_default`, `test_local_pref_too_short_is_error` |
-| ATOMIC_AGGREGATE (type 6): flag-only attribute | `src/attr.rs` | ✅ | `test_atomic_aggregate_display`, `test_atomic_aggregate_and_aggregator_roundtrip` |
-| AGGREGATOR (type 7): optional transitive ASN + IPv4 router-id | `src/attr.rs` | ✅ | `test_aggregator_new`, `test_aggregator_display`, `test_aggregator_too_short_is_error` |
+| NEXT_HOP (type 3): IPv4 and IPv6 variants | `src/attr.rs` | ✅ | `test_next_hop_v4`, `test_next_hop_v6`; session `test_next_hop_too_short_is_treat_as_withdraw` |
+| MULTI_EXIT_DISC / MED (type 4): optional non-transitive u32 | `src/attr.rs` | ✅ | `test_med_ordering`; session `test_med_too_short_is_attribute_discard` |
+| LOCAL_PREF (type 5): higher preferred (§5.1.5). `LocalPref::DEFAULT` = 100 is a convention, not an RFC 4271 value; `pathvector-rib` applies it to a route without the attribute | `src/attr.rs` | ✅ | `test_local_pref_ordering`, `test_local_pref_default`; session `test_local_pref_too_short_is_treat_as_withdraw`; `pathvector-rib` `test_select_best_missing_local_pref_treated_as_100` |
+| ATOMIC_AGGREGATE (type 6): flag-only attribute | `src/attr.rs` | ✅ | `test_atomic_aggregate_display`; session `test_atomic_aggregate_and_aggregator_roundtrip` |
+| AGGREGATOR (type 7): optional transitive ASN + IPv4 router-id | `src/attr.rs` | ✅ | `test_aggregator_new`, `test_aggregator_display`; session `test_aggregator_too_short_is_attribute_discard` |
 | `UnknownAttribute { type_code, value }`: opaque storage shape for an unrecognized transitive optional attribute, so `pathvector-rib` can preserve one without depending on `pathvector-session`'s wire-level `PathAttribute` type | `src/attr.rs` | ✅ | Fixed 2026-08-03 (`feature/rfc4271-unrecognized-transitive-attribute-storage`). `test_unknown_attribute_new`, `test_unknown_attribute_equality` |
 
 ---
@@ -69,7 +77,9 @@ and `SpeakerAsn`, the non-zero AS number a BGP speaker may claim or accept.
 `AsPath::contains_as_set`.  
 **Boundary:** `Set` and `ConfedSet` remain representable so historical data and
 offending messages can be decoded and inspected. The rule is enforced by
-`pathvector-session` (receive) and `pathvectord` (receive gate, send).  
+`pathvector-session` (receive) and `pathvectord` (receive gate, send). RFC 9774 §3
+makes both rules a default — "Unless explicitly configured by a network operator to do
+otherwise" — and pathvector has no such override, so they always apply.  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc9774
 
 | Requirement | File | Status | Verified by |
@@ -78,14 +88,27 @@ offending messages can be decoded and inspected. The rule is enforced by
 
 ---
 
-## RFC 1930 — AS Number Guidelines (Private Range, 2-Byte)
+## RFC 1930 / RFC 6996 / RFC 7300 — Private Range, 2-Byte
 
 **Owns:** Recognition of the 2-byte private ASN range.  
-**Datatracker:** https://datatracker.ietf.org/doc/html/rfc1930
+**Note:** RFC 1930 named 64512–65535. RFC 6996 §5 gives the current range,
+64512–65534, and RFC 7300 reserves 65535 separately.  
+**Datatracker:** https://datatracker.ietf.org/doc/html/rfc6996
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
 | 2-byte private ASN range 64512–65534 recognised by `is_private()` | `src/asn.rs` | ✅ | `test_asn_is_private` |
+
+---
+
+## RFC 5398 — AS Numbers for Documentation
+
+**Owns:** Nothing yet.  
+**Datatracker:** https://datatracker.ietf.org/doc/html/rfc5398
+
+| Requirement | File | Status | Verified by |
+|---|---|---|---|
+| §4: 64496–64511 and 65536–65551 are reserved for documentation | `src/asn.rs` | ❌ | Not recognised. `Asn::PUBLIC_MAX` (64511) is only the threshold below the private range, not "the last publicly assignable ASN"; this crate has no allocation-status check. |
 
 ---
 
@@ -138,6 +161,7 @@ halves of this work.
 | Well-known community NO_ADVERTISE (0xFFFFFF02) — value + `is_no_advertise()` predicate | `src/community.rs` | ✅ | `test_community_well_known_no_advertise` |
 | Well-known community NO_EXPORT_SUBCONFED (0xFFFFFF03) — value + predicate | `src/community.rs` | ✅ | `test_community_well_known_no_export_subconfed` |
 | Operator-assigned values do not collide with well-known range | `src/community.rs` | ✅ | `test_community_operator_not_well_known` |
+| `is_well_known()` = membership of the reserved `0xFFFF0000`–`0xFFFFFFFF` range only. It is `true` for values the IANA registry lists as unassigned and for assigned values pathvector does not act on (e.g. `GRACEFUL_SHUTDOWN`, `NOPEER`); the other reserved range, `0x00000000`–`0x0000FFFF`, is not covered | `src/community.rs` | ⚠️ | `prop_community_is_well_known_iff_high_is_ffff` (proves the range test, nothing more) |
 | **RFC 1997's mandated behavior** for these three values — "MUST NOT be advertised outside a BGP confederation boundary" (NO_EXPORT), "MUST NOT be advertised to other BGP peers" (NO_ADVERTISE), "MUST NOT be advertised to external BGP peers" (NO_EXPORT_SUBCONFED) | `pathvectord/src/outbound.rs`, `pathvector-rib/src/outbound.rs` | ✅ | Fixed 2026-07-30 (`fix/rfc1997-well-known-community-enforcement`). `pathvector_rib::outbound::is_export_suppressed()` gates `propagate_prefix`/`propagate_prefix_v6` in `pathvectord`; see that crate's `RFC.md` for the full writeup. |
 
 **Resolved gap (found 2026-07-16 by `RFC_AUDIT.md`, fixed 2026-07-30):** this
@@ -157,9 +181,27 @@ Target / Route Origin subtype constructors.
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
 | EXTENDED_COMMUNITIES (type 16): list of 8-byte typed communities | `src/community.rs` | ✅ | `test_extended_community_bytes_roundtrip`, `test_extended_community_display` |
-| Type byte encodes IANA authority (high bit) and transitivity (bit 6) | `src/community.rs` | ✅ | `test_extended_community_non_transitive` |
+| §2: transitivity is the T bit (bit 6) of the type byte | `src/community.rs` | ✅ | `test_extended_community_non_transitive` |
+| §2: the I bit (bit 7) selects an IANA allocation policy; it does not mean "private use" | `src/community.rs` | ✅ | Documentation only — no accessor interprets the I bit. |
+| §2 / RFC 7153 §1: regular types have no sub-type and a 7-byte value; extended types have a sub-type and a 6-byte value | `src/community.rs` | ⚠️ | All 8 bytes are stored losslessly (`test_extended_community_bytes_roundtrip`), but `type_low()` and `value()` assume the extended layout; there is no class-aware accessor. |
 | Route Target subtype (type 0x00/0x01/0x02, subtype 0x02) byte layout | `src/community.rs` | ✅ | `test_extended_community_route_target_as2`, `test_extended_community_route_target_as4` |
 | Route Origin subtype byte layout | `src/community.rs` | ✅ | `test_extended_community_route_origin_as2` |
+
+---
+
+## RFC 6811 / RFC 8481 / RFC 8893 — Route Origin ASN
+
+**Owns:** `AsPath::origin_as(local_as)`, the RFC 6811 §2 Route Origin ASN of a path.  
+**Boundary:** Choosing `local_as` and the path is the caller's job: RFC 8481 §4 requires
+the configured AS (operator-selectable under confederation or AS migration) for
+redistributed routes, and RFC 8893 requires the *effective* origin AS of the path as it
+will be sent for egress validation. Validation itself lives in `pathvector-rpki` and
+`pathvectord`. This helper's tests do not show that each call site passes the right AS.  
+**Datatracker:** https://datatracker.ietf.org/doc/html/rfc6811
+
+| Requirement | File | Status | Verified by |
+|---|---|---|---|
+| §2: origin from the final segment — rightmost ASN of an `AS_SEQUENCE`; the local AS for a confederation-final or empty path; NONE for an `AS_SET` | `src/aspath.rs` | ✅ | `test_aspath_origin_as`, `test_aspath_origin_as_confed_sequence_final_substitutes_local_as`, `test_aspath_origin_as_confed_set_final_substitutes_local_as`, `test_aspath_origin_as_set_final_is_none` |
 
 ---
 
