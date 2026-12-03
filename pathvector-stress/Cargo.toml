@@ -22,8 +22,10 @@ test = false
 [[bin]]
 name = "capacity"
 path = "src/bin/capacity.rs"
-# Spawns daemons and containers regardless of argv; see `stress` above.
-test = false
+# Unlike `stress`, built with the libtest harness: `cargo test` runs the
+# fixed-time unit tests of its receiver verdicts, and `main` (which spawns
+# daemons and containers) is not part of the test binary.
+test = true
 
 [dependencies]
 pathvector-client = { workspace = true }

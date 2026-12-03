@@ -20,7 +20,9 @@
 //!
 //! Any receiver that does not reach its exact target by the deadline, a
 //! session that drops when it should not, or memory falling below the guard
-//! fails the run; the same criteria apply to both daemons.
+//! fails the run; the same criteria apply to both daemons. The verdicts are
+//! pure functions of the recorded readings (`judge_wait`, `judge_undisturbed`),
+//! judged by when each reading was taken.
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Prometheus values arrive as floats.
 
@@ -40,7 +42,7 @@ use std::{
 use clap::{Parser, ValueEnum};
 use pathvector_client::{
     DaemonClient, PathvectorClient,
-    types::{Origin, OriginateRouteParams},
+    types::{NextHopRequirement, Origin, OriginateRouteParams},
 };
 use tokio::{io::AsyncReadExt, io::AsyncWriteExt, process::Command, time::sleep};
 use tonic::transport::Channel;
@@ -819,6 +821,8 @@ fn pv_route(p: (Ipv4Addr, u8)) -> OriginateRouteParams {
         extended_communities: vec![],
         local_pref: None,
         med: None,
+        // Rewritten to self toward eBGP, as GoBGP does.
+        next_hop_requirement: NextHopRequirement::ExportPolicy,
     }
 }
 
@@ -845,6 +849,7 @@ async fn push(
                     let n = client
                         .originate_routes(chunk.iter().map(|p| pv_route(*p)).collect())
                         .await
+                        .map(|o| o.count)
                         .map_err(|e| format!("OriginateRoutes: {e}"))?;
                     if n as usize != chunk.len() {
                         return Err(format!("accepted {n} of {}", chunk.len()));
@@ -1006,24 +1011,240 @@ fn record_mem(m: &mut RunMetrics, pid: u32, prefix: &str) {
 }
 
 // ── Waiting on receivers ──────────────────────────────────────────────────────
+//
+// The verdicts are pure functions of the recorded readings (`judge_wait`,
+// `judge_undisturbed`), judged by when each reading was taken, not by when the
+// harness looks at them. The async wrappers only fetch readings and decide how
+// long to keep waiting for more.
+
+/// Longest interval between two readings of one receiver that still counts as
+/// continuous observation. Readings are `POLL` apart plus the `docker exec`
+/// time (0.2 s apart in the 2026-12-02 traces); five polls allows a slow exec.
+const MAX_GAP: Duration = Duration::from_secs(1);
+
+/// How long past a deadline to wait for readings that reach it, before
+/// treating the observer itself as failed (`docker exec` times out at 10 s).
+const OBSERVER_GRACE: Duration = Duration::from_secs(15);
 
 /// What happened at one receiver while waiting for `target` routes.
-#[derive(Default, Debug)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Reached {
-    /// First Established sample (of a new session, if `new_session`).
+    /// First Established reading (of a new session, if `old_since`).
     established: Option<Instant>,
-    /// First sample holding exactly `target`.
+    /// First reading holding exactly `target`, no later than the deadline.
     full: Option<Instant>,
-    /// Lowest count seen.
-    min_count: u64,
 }
 
-/// Waits until every receiver in `which` holds exactly `target` routes.
+/// The outcome of judging the readings recorded so far.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict<T> {
+    Done(T),
+    /// Not decided yet: the readings needed have not been taken.
+    Pending,
+    Failed(String),
+}
+
+/// What `judge_wait` checks.
+struct WaitSpec<'a> {
+    target: u64,
+    from: Instant,
+    deadline: Duration,
+    /// Each receiver must first show a session whose "since" differs from
+    /// `old_since[i]` (it reconnected), and counts only from then; routes it
+    /// retained (Graceful Restart) do not count until that session has sent
+    /// `target` announcements again.
+    old_since: Option<&'a [String]>,
+    /// Allow a session to drop or change before the receiver is full (replay).
+    allow_drop: bool,
+}
+
+fn offset(s: &Sample, from: Instant) -> f64 {
+    secs(s.at.saturating_duration_since(from))
+}
+
+/// Judges whether every receiver in `hist` (receiver index, its readings in
+/// time order) held exactly `spec.target` routes together by the deadline.
 ///
-/// `new_session`: the receiver must first show a session whose "since" differs
-/// from `old_since[i]` (it reconnected), and counts only from then.
-/// Fails on the deadline, on the guard, or if a session that was Established
-/// during the wait drops (`allow_drop` false).
+/// - A receiver's completion is its first reading holding `target` on an
+///   Established (fresh, if `old_since`) session. A first such reading taken
+///   after `from + deadline` fails, however soon it is inspected; one taken in
+///   time passes, however late it is inspected.
+/// - Once complete, a receiver must keep holding `target` on that same
+///   session, with no failed reading and no gap over `MAX_GAP`, up to its
+///   first reading at or after the moment the last receiver completed. Until
+///   that reading exists the verdict is `Pending`.
+/// - Unless `allow_drop`, a session that was Established during the wait must
+///   not drop or be replaced (a changed "since") before the receiver is full.
+/// - Before completion, failed readings (`?`) are skipped: a receiver that is
+///   still starting cannot be read, and completion needs a positive reading.
+fn judge_wait(hist: &[(usize, Vec<Sample>)], spec: &WaitSpec) -> Verdict<Vec<Reached>> {
+    let target = spec.target;
+    let end = spec.from + spec.deadline;
+    let mut out = Vec::with_capacity(hist.len());
+    // Index of each receiver's completing reading.
+    let mut full_at: Vec<Option<usize>> = Vec::with_capacity(hist.len());
+    let mut late: Vec<usize> = Vec::new();
+    for (i, samples) in hist {
+        let i = *i;
+        let mut r = Reached::default();
+        let mut up_since: Option<&str> = None;
+        // Announcements received before the fresh session.
+        let mut base_updates: Option<u64> = None;
+        let mut last_updates = 0;
+        let mut full = None;
+        for (j, s) in samples.iter().enumerate() {
+            if s.at < spec.from || s.state == "?" {
+                continue;
+            }
+            let fresh = spec.old_since.is_none_or(|old| s.since != old[i]);
+            if s.established() && fresh && base_updates.is_none() {
+                base_updates = Some(last_updates);
+            }
+            last_updates = s.updates_received;
+            let resent = spec.old_since.is_none()
+                || base_updates.is_some_and(|b| {
+                    s.updates_received >= b + target
+                        || (s.updates_received < b && s.updates_received >= target)
+                });
+            if s.established() && fresh {
+                match up_since {
+                    None => {
+                        r.established = Some(s.at);
+                        up_since = Some(&s.since);
+                    }
+                    Some(u) if u != s.since && !spec.allow_drop => {
+                        return Verdict::Failed(format!(
+                            "receiver {i}: session dropped (re-established since {}) while \
+                             waiting for {target} routes, holding {} at that reading",
+                            s.since, s.imported
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            } else if up_since.is_some() && !spec.allow_drop && !s.established() {
+                return Verdict::Failed(format!(
+                    "receiver {i}: session dropped ({}) while waiting for {target} routes, \
+                     holding {} at that reading",
+                    s.state, s.imported
+                ));
+            }
+            if r.established.is_some() && s.established() && fresh && resent && s.imported == target
+            {
+                if s.at > end {
+                    return Verdict::Failed(format!(
+                        "deadline {:?}: receiver {i} first held {target} routes {:.2} s after \
+                         the start",
+                        spec.deadline,
+                        offset(s, spec.from)
+                    ));
+                }
+                r.full = Some(s.at);
+                full = Some(j);
+                break;
+            }
+        }
+        if full.is_none() && samples.last().is_some_and(|s| s.at > end) {
+            late.push(i);
+        }
+        full_at.push(full);
+        out.push(r);
+    }
+    if !late.is_empty() {
+        return Verdict::Failed(missed_deadline(hist, spec));
+    }
+    // The moment the last receiver completed, once all have.
+    let all_full = out.iter().map(|r| r.full).collect::<Option<Vec<_>>>();
+    let common = all_full.as_ref().and_then(|f| f.iter().max().copied());
+    let mut confirmed = true;
+    for ((i, samples), full) in hist.iter().zip(&full_at) {
+        let Some(j) = *full else { continue };
+        match judge_held(*i, &samples[j..], spec, common) {
+            Verdict::Done(()) => {}
+            Verdict::Pending => confirmed = false,
+            Verdict::Failed(e) => return Verdict::Failed(e),
+        }
+    }
+    if all_full.is_some() && confirmed {
+        Verdict::Done(out)
+    } else {
+        Verdict::Pending
+    }
+}
+
+/// The failure for a wait whose deadline passed, with each receiver's last reading.
+fn missed_deadline(hist: &[(usize, Vec<Sample>)], spec: &WaitSpec) -> String {
+    let detail: Vec<String> = hist
+        .iter()
+        .map(|(i, samples)| {
+            let l = samples.last();
+            format!(
+                "receiver {i}: {} with {} routes",
+                l.map_or("?", |s| s.state.as_str()),
+                l.map_or(0, |s| s.imported)
+            )
+        })
+        .collect();
+    format!(
+        "deadline {:?}: not every receiver reached {} routes ({})",
+        spec.deadline,
+        spec.target,
+        detail.join("; ")
+    )
+}
+
+/// `held[0]` is receiver `i`'s completing reading. Every later reading up to
+/// the first at or after `common` (all of them while `common` is unknown) must
+/// succeed, be at most `MAX_GAP` after the one before, and still show `target`
+/// routes on the same Established session. `Pending` until a reading at or
+/// after `common` exists.
+fn judge_held(i: usize, held: &[Sample], spec: &WaitSpec, common: Option<Instant>) -> Verdict<()> {
+    let target = spec.target;
+    let first = &held[0];
+    let mut prev = first;
+    let mut reached_common = common.is_some_and(|c| first.at >= c);
+    for s in &held[1..] {
+        if reached_common {
+            break;
+        }
+        if s.at.saturating_duration_since(prev.at) > MAX_GAP {
+            return Verdict::Failed(format!(
+                "receiver {i}: no reading between +{:.2} s and +{:.2} s, after it held \
+                 {target} routes and before every receiver did",
+                offset(prev, spec.from),
+                offset(s, spec.from)
+            ));
+        }
+        if s.state == "?" {
+            return Verdict::Failed(format!(
+                "receiver {i}: reading failed at +{:.2} s, after it held {target} routes \
+                 and before every receiver did",
+                offset(s, spec.from)
+            ));
+        }
+        if !s.established() || s.since != first.since || s.imported != target {
+            return Verdict::Failed(format!(
+                "receiver {i}: held {target} routes at +{:.2} s, then {} (since {}) with {} \
+                 at +{:.2} s, before every receiver held them",
+                offset(first, spec.from),
+                s.state,
+                s.since,
+                s.imported,
+                offset(s, spec.from)
+            ));
+        }
+        prev = s;
+        reached_common = common.is_some_and(|c| s.at >= c);
+    }
+    if reached_common {
+        Verdict::Done(())
+    } else {
+        Verdict::Pending
+    }
+}
+
+/// Waits until every receiver in `which` holds exactly `target` routes; see
+/// `judge_wait`. Also fails on the memory guard, if the daemon exits, or if
+/// the readings stop reaching the deadline (`OBSERVER_GRACE`).
 #[allow(clippy::too_many_arguments)]
 async fn wait_receivers(
     mon: &Monitor,
@@ -1036,101 +1257,102 @@ async fn wait_receivers(
     allow_drop: bool,
     dut_pid: u32,
 ) -> Res<Vec<Reached>> {
-    let mut out: Vec<Reached> = which
-        .iter()
-        .map(|_| Reached {
-            min_count: u64::MAX,
-            ..Default::default()
-        })
-        .collect();
+    let spec = WaitSpec {
+        target,
+        from,
+        deadline,
+        old_since,
+        allow_drop,
+    };
     loop {
         guard.check()?;
         if !Path::new(&format!("/proc/{dut_pid}")).exists() {
             return Err("the daemon under test exited".into());
         }
-        let mut done = true;
-        for (k, &i) in which.iter().enumerate() {
-            let r = &mut out[k];
-            r.established = None;
-            r.full = None;
-            r.min_count = u64::MAX;
-            let mut was_up = false;
-            // Announcements received before the fresh session: with
-            // `old_since`, routes a receiver retained (Graceful Restart) do
-            // not count until the new session has sent `target` again.
-            let mut base_updates: Option<u64> = None;
-            let mut last_updates = 0;
-            for s in mon.since(i, from) {
-                if s.state == "?" {
-                    continue;
-                }
-                r.min_count = r.min_count.min(s.imported);
-                // With `old_since`, only a session that came up after `from`
-                // counts: its "Since" differs from the one before.
-                let fresh = old_since.is_none_or(|old| s.since != old[i]);
-                if s.established() && fresh && base_updates.is_none() {
-                    base_updates = Some(last_updates);
-                }
-                last_updates = s.updates_received;
-                let resent = old_since.is_none()
-                    || base_updates.is_some_and(|b| {
-                        s.updates_received >= b + target
-                            || (s.updates_received < b && s.updates_received >= target)
-                    });
-                if s.established() && fresh {
-                    if r.established.is_none() {
-                        r.established = Some(s.at);
-                    }
-                    was_up = true;
-                } else if was_up && !allow_drop && !s.established() {
-                    return Err(format!(
-                        "receiver {i}: session dropped ({}) while waiting for {target} routes, \
-                         holding {} at that reading",
-                        s.state, s.imported
-                    ));
-                }
-                if r.established.is_some()
-                    && s.established()
-                    && fresh
-                    && resent
-                    && s.imported == target
-                {
-                    r.full = Some(s.at);
-                    break;
-                }
-            }
-            if r.full.is_none() {
-                done = false;
-            }
+        let hist: Vec<(usize, Vec<Sample>)> =
+            which.iter().map(|&i| (i, mon.since(i, from))).collect();
+        match judge_wait(&hist, &spec) {
+            Verdict::Done(r) => return Ok(r),
+            Verdict::Failed(e) => return Err(e),
+            Verdict::Pending => {}
         }
-        if done {
-            return Ok(out);
-        }
-        if from.elapsed() > deadline {
-            let detail: Vec<String> = which
-                .iter()
-                .map(|&i| {
-                    let l = mon.latest(i);
-                    format!(
-                        "receiver {i}: {} with {} routes",
-                        l.as_ref().map_or("?", |s| s.state.as_str()),
-                        l.as_ref().map_or(0, |s| s.imported)
-                    )
-                })
-                .collect();
+        if from.elapsed() > deadline + OBSERVER_GRACE {
             return Err(format!(
-                "deadline {deadline:?}: not every receiver reached {target} routes ({})",
-                detail.join("; ")
+                "deadline {deadline:?}: no receiver reading reached the deadline within \
+                 {OBSERVER_GRACE:?} after it (observer stalled)"
             ));
         }
         sleep(POLL).await;
     }
 }
 
-/// Receivers in `which` must stay Established in the session they had, with
-/// exactly `count` routes and no withdrawal received, for every sample in
-/// `[from, to]`.
-fn check_undisturbed(
+/// Judges whether receiver `i` stayed Established in the session it had
+/// (`since`), with exactly `count` routes and `withdraws` withdrawals
+/// received, from its last reading at or before `from` to its first reading
+/// at or after `to`. Every reading in that span must succeed and be at most
+/// `MAX_GAP` apart: missing evidence is not evidence of an undisturbed
+/// session. `Pending` until a reading at or after `to` exists.
+fn judge_undisturbed(
+    i: usize,
+    samples: &[Sample],
+    count: u64,
+    since: &str,
+    withdraws: u64,
+    from: Instant,
+    to: Instant,
+) -> Verdict<()> {
+    let Some(first) = samples.iter().rposition(|s| s.at <= from) else {
+        return Verdict::Failed(format!(
+            "receiver {i}: no reading at or before the start of the checked interval"
+        ));
+    };
+    let Some(last) = samples.iter().position(|s| s.at >= to) else {
+        return Verdict::Pending;
+    };
+    let mut prev: Option<&Sample> = None;
+    for s in &samples[first..=last] {
+        if let Some(p) = prev
+            && s.at.saturating_duration_since(p.at) > MAX_GAP
+        {
+            return Verdict::Failed(format!(
+                "receiver {i}: no reading between +{:.2} s and +{:.2} s",
+                offset(p, from),
+                offset(s, from)
+            ));
+        }
+        prev = Some(s);
+        if s.state == "?" {
+            return Verdict::Failed(format!(
+                "receiver {i}: reading failed at +{:.2} s",
+                offset(s, from)
+            ));
+        }
+        if !s.established() || s.since != since {
+            return Verdict::Failed(format!(
+                "receiver {i}: session disturbed ({} since {})",
+                s.state, s.since
+            ));
+        }
+        if s.imported != count {
+            return Verdict::Failed(format!(
+                "receiver {i}: held {} routes, expected {count}",
+                s.imported
+            ));
+        }
+        if s.withdraws_received != withdraws {
+            return Verdict::Failed(format!(
+                "receiver {i}: received {} withdrawals",
+                s.withdraws_received.saturating_sub(withdraws)
+            ));
+        }
+    }
+    Verdict::Done(())
+}
+
+/// Receivers in `which` must stay undisturbed over `[from, to]`; see
+/// `judge_undisturbed`. Waits up to `OBSERVER_GRACE` for a reading at or
+/// after `to`.
+async fn check_undisturbed(
     mon: &Monitor,
     which: &[usize],
     count: u64,
@@ -1139,28 +1361,20 @@ fn check_undisturbed(
     from: Instant,
     to: Instant,
 ) -> Res<()> {
+    let start = Instant::now();
     for &i in which {
-        for s in mon.since(i, from).into_iter().filter(|s| s.at <= to) {
-            if s.state == "?" {
-                continue;
-            }
-            if !s.established() || s.since != since[i] {
-                return Err(format!(
-                    "receiver {i}: session disturbed ({} since {})",
-                    s.state, s.since
-                ));
-            }
-            if s.imported != count {
-                return Err(format!(
-                    "receiver {i}: held {} routes, expected {count}",
-                    s.imported
-                ));
-            }
-            if s.withdraws_received != withdraws[i] {
-                return Err(format!(
-                    "receiver {i}: received {} withdrawals",
-                    s.withdraws_received - withdraws[i]
-                ));
+        loop {
+            let samples = mon.samples[i].lock().expect("lock").clone();
+            match judge_undisturbed(i, &samples, count, &since[i], withdraws[i], from, to) {
+                Verdict::Done(()) => break,
+                Verdict::Failed(e) => return Err(e),
+                Verdict::Pending if start.elapsed() > OBSERVER_GRACE => {
+                    return Err(format!(
+                        "receiver {i}: no reading within {OBSERVER_GRACE:?} after the checked \
+                         interval (observer stalled)"
+                    ));
+                }
+                Verdict::Pending => sleep(POLL).await,
             }
         }
     }
@@ -1457,6 +1671,7 @@ async fn one_run(
                 m.insert("reset.updates".into(), u.saturating_sub(u0) as f64);
             }
             check_undisturbed(&mon, &all_receivers()[1..], n, &since, &wd, t0, full)
+                .await
                 .map_err(|e| format!("reset: other peer: {e}"))?;
             println!(
                 "  reset receiver 0: re-advertised in {:.2} s{}",
@@ -1896,5 +2111,357 @@ async fn main() -> std::process::ExitCode {
         std::process::ExitCode::FAILURE
     } else {
         std::process::ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Fixed-time histories for the receiver verdicts. Each expected outcome
+    //! follows from what the readings show, not from the implementation: a
+    //! wait passes only if every receiver was seen holding the target on one
+    //! session, all of them together, by the deadline; an isolation check
+    //! passes only if the other receiver was seen throughout and unchanged.
+
+    use super::*;
+
+    const N: u64 = 1000;
+
+    fn at(t0: Instant, ms: u64) -> Instant {
+        t0 + Duration::from_millis(ms)
+    }
+
+    fn up(t0: Instant, ms: u64, since: &str, imported: u64) -> Sample {
+        Sample {
+            at: at(t0, ms),
+            state: "Established".into(),
+            since: since.into(),
+            imported,
+            withdraws_received: 0,
+            updates_received: imported,
+        }
+    }
+
+    fn down(t0: Instant, ms: u64, state: &str) -> Sample {
+        Sample {
+            at: at(t0, ms),
+            state: state.into(),
+            since: "t9".into(),
+            imported: 0,
+            withdraws_received: 0,
+            updates_received: 0,
+        }
+    }
+
+    fn unread(t0: Instant, ms: u64) -> Sample {
+        Sample {
+            at: at(t0, ms),
+            state: "?".into(),
+            since: String::new(),
+            imported: 0,
+            withdraws_received: 0,
+            updates_received: 0,
+        }
+    }
+
+    /// Readings every 200 ms over `[from_ms, to_ms]`, each made by `f`.
+    fn every(from_ms: u64, to_ms: u64, mut f: impl FnMut(u64) -> Sample) -> Vec<Sample> {
+        (from_ms..=to_ms).step_by(200).map(&mut f).collect()
+    }
+
+    fn spec(t0: Instant, deadline_ms: u64) -> WaitSpec<'static> {
+        WaitSpec {
+            target: N,
+            from: t0,
+            deadline: Duration::from_millis(deadline_ms),
+            old_since: None,
+            allow_drop: false,
+        }
+    }
+
+    fn failed<T: std::fmt::Debug>(v: &Verdict<T>) -> bool {
+        matches!(v, Verdict::Failed(_))
+    }
+
+    // ── judge_wait ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn wait_passes_when_both_hold_together() {
+        let t0 = Instant::now();
+        // r0 Established at 0.2 s, full from 1.0 s; r1 full from 3.0 s.
+        let r0 = every(200, 3400, |ms| {
+            up(t0, ms, "t1", if ms < 1000 { 0 } else { N })
+        });
+        let r1 = every(200, 3400, |ms| {
+            up(t0, ms, "t2", if ms < 3000 { 0 } else { N })
+        });
+        let v = judge_wait(&[(0, r0), (1, r1)], &spec(t0, 5000));
+        let Verdict::Done(r) = v else {
+            panic!("expected Done, got {v:?}")
+        };
+        assert_eq!(r[0].established, Some(at(t0, 200)));
+        assert_eq!(r[0].full, Some(at(t0, 1000)));
+        assert_eq!(r[1].full, Some(at(t0, 3000)));
+    }
+
+    #[test]
+    fn wait_fails_when_a_full_receiver_drops_while_the_other_converges() {
+        let t0 = Instant::now();
+        // r0 full at 1.0 s, Idle with 0 at 2.0 s, back (new session) at
+        // 2.4 s; r1 full only at 3.0 s. They never held N together on the
+        // sessions they started with.
+        let mut r0 = every(200, 1800, |ms| {
+            up(t0, ms, "t1", if ms < 1000 { 0 } else { N })
+        });
+        r0.push(down(t0, 2000, "Idle"));
+        r0.push(down(t0, 2200, "Active"));
+        r0.extend(every(2400, 3400, |ms| up(t0, ms, "t3", N)));
+        let r1 = every(200, 3400, |ms| {
+            up(t0, ms, "t2", if ms < 3000 { 0 } else { N })
+        });
+        let v = judge_wait(&[(0, r0), (1, r1)], &spec(t0, 5000));
+        assert!(failed(&v), "{v:?}");
+    }
+
+    #[test]
+    fn wait_fails_when_a_full_receiver_loses_routes_before_the_other_is_full() {
+        let t0 = Instant::now();
+        let r0 = every(200, 3400, |ms| {
+            up(
+                t0,
+                ms,
+                "t1",
+                if (1000..2000).contains(&ms) { N } else { N - 1 },
+            )
+        });
+        let r1 = every(200, 3400, |ms| {
+            up(t0, ms, "t2", if ms < 3000 { 0 } else { N })
+        });
+        let v = judge_wait(&[(0, r0), (1, r1)], &spec(t0, 5000));
+        assert!(failed(&v), "{v:?}");
+    }
+
+    #[test]
+    fn wait_rejects_a_first_full_reading_taken_after_the_deadline() {
+        let t0 = Instant::now();
+        // Deadline 5 s; first full reading at 9 s, inspected at once.
+        let r0 = every(200, 9000, |ms| {
+            up(t0, ms, "t1", if ms < 9000 { 0 } else { N })
+        });
+        let v = judge_wait(&[(0, r0)], &spec(t0, 5000));
+        assert!(failed(&v), "{v:?}");
+    }
+
+    #[test]
+    fn wait_accepts_an_on_time_full_reading_inspected_late() {
+        let t0 = Instant::now();
+        // Full from 4 s; the readings run on to 9 s before being judged.
+        let r0 = every(200, 9000, |ms| {
+            up(t0, ms, "t1", if ms < 4000 { 0 } else { N })
+        });
+        let v = judge_wait(&[(0, r0)], &spec(t0, 5000));
+        let Verdict::Done(r) = v else {
+            panic!("expected Done, got {v:?}")
+        };
+        assert_eq!(r[0].full, Some(at(t0, 4000)));
+    }
+
+    #[test]
+    fn wait_fails_when_readings_pass_the_deadline_without_a_full_one() {
+        let t0 = Instant::now();
+        let r0 = every(200, 5200, |ms| up(t0, ms, "t1", N - 1));
+        let v = judge_wait(&[(0, r0)], &spec(t0, 5000));
+        assert!(failed(&v), "{v:?}");
+    }
+
+    #[test]
+    fn wait_is_pending_before_the_deadline_without_a_full_reading() {
+        let t0 = Instant::now();
+        let r0 = every(200, 3000, |ms| up(t0, ms, "t1", N - 1));
+        assert_eq!(judge_wait(&[(0, r0)], &spec(t0, 5000)), Verdict::Pending);
+    }
+
+    #[test]
+    fn wait_is_pending_until_an_early_receiver_is_seen_at_the_common_time() {
+        let t0 = Instant::now();
+        // r0 full at 1 s but its last reading is at 2.8 s; r1 full at 3 s.
+        let r0 = every(200, 2800, |ms| {
+            up(t0, ms, "t1", if ms < 1000 { 0 } else { N })
+        });
+        let r1 = every(200, 3000, |ms| {
+            up(t0, ms, "t2", if ms < 3000 { 0 } else { N })
+        });
+        assert_eq!(
+            judge_wait(&[(0, r0), (1, r1)], &spec(t0, 5000)),
+            Verdict::Pending
+        );
+    }
+
+    #[test]
+    fn wait_fails_on_a_failed_reading_after_a_receiver_is_full() {
+        let t0 = Instant::now();
+        let mut r0 = every(200, 1800, |ms| {
+            up(t0, ms, "t1", if ms < 1000 { 0 } else { N })
+        });
+        r0.push(unread(t0, 2000));
+        r0.extend(every(2200, 3400, |ms| up(t0, ms, "t1", N)));
+        let r1 = every(200, 3400, |ms| {
+            up(t0, ms, "t2", if ms < 3000 { 0 } else { N })
+        });
+        let v = judge_wait(&[(0, r0), (1, r1)], &spec(t0, 5000));
+        assert!(failed(&v), "{v:?}");
+    }
+
+    #[test]
+    fn wait_fails_on_a_gap_in_readings_after_a_receiver_is_full() {
+        let t0 = Instant::now();
+        let mut r0 = every(200, 1000, |ms| {
+            up(t0, ms, "t1", if ms < 1000 { 0 } else { N })
+        });
+        r0.extend(every(2600, 3400, |ms| up(t0, ms, "t1", N)));
+        let r1 = every(200, 3400, |ms| {
+            up(t0, ms, "t2", if ms < 3000 { 0 } else { N })
+        });
+        let v = judge_wait(&[(0, r0), (1, r1)], &spec(t0, 5000));
+        assert!(failed(&v), "{v:?}");
+    }
+
+    #[test]
+    fn wait_fails_on_a_session_replaced_between_readings_before_full() {
+        let t0 = Instant::now();
+        // The "since" changes while Established: the session dropped and came
+        // back between two readings.
+        let r0 = every(200, 2000, |ms| {
+            up(
+                t0,
+                ms,
+                if ms < 1000 { "t1" } else { "t3" },
+                if ms < 1600 { 0 } else { N },
+            )
+        });
+        let v = judge_wait(&[(0, r0)], &spec(t0, 5000));
+        assert!(failed(&v), "{v:?}");
+    }
+
+    #[test]
+    fn wait_skips_failed_readings_while_a_receiver_starts() {
+        let t0 = Instant::now();
+        let mut r0 = vec![unread(t0, 0), unread(t0, 200), down(t0, 400, "Active")];
+        r0.extend(every(600, 1400, |ms| {
+            up(t0, ms, "t1", if ms < 1000 { 0 } else { N })
+        }));
+        assert!(matches!(
+            judge_wait(&[(0, r0)], &spec(t0, 5000)),
+            Verdict::Done(_)
+        ));
+    }
+
+    #[test]
+    fn wait_with_old_since_counts_only_the_new_session_resending() {
+        let t0 = Instant::now();
+        let old = vec!["t1".to_string()];
+        let s = WaitSpec {
+            old_since: Some(&old),
+            allow_drop: true,
+            ..spec(t0, 5000)
+        };
+        // Retained N on the old session, then a new session that has
+        // received only half the announcements but still shows N (stale).
+        let mut r0 = every(0, 400, |ms| up(t0, ms, "t1", N));
+        let mut gone = down(t0, 600, "Active");
+        (gone.imported, gone.updates_received) = (N, N);
+        r0.push(gone);
+        r0.extend(every(800, 1600, |ms| {
+            let mut x = up(t0, ms, "t2", N);
+            x.updates_received = N + N / 2;
+            x
+        }));
+        assert_eq!(judge_wait(&[(0, r0.clone())], &s), Verdict::Pending);
+        // Once the new session has resent N, it is full.
+        r0.extend(every(1800, 2000, |ms| {
+            let mut x = up(t0, ms, "t2", N);
+            x.updates_received = 2 * N;
+            x
+        }));
+        let Verdict::Done(r) = judge_wait(&[(0, r0)], &s) else {
+            panic!("expected Done")
+        };
+        assert_eq!(r[0].full, Some(at(t0, 1800)));
+    }
+
+    // ── judge_undisturbed ───────────────────────────────────────────────────
+
+    fn undisturbed(samples: &[Sample], t0: Instant) -> Verdict<()> {
+        judge_undisturbed(1, samples, N, "t2", 0, at(t0, 1000), at(t0, 3000))
+    }
+
+    #[test]
+    fn isolation_passes_when_observed_throughout() {
+        let t0 = Instant::now();
+        let r1 = every(0, 3400, |ms| up(t0, ms, "t2", N));
+        assert_eq!(undisturbed(&r1, t0), Verdict::Done(()));
+    }
+
+    #[test]
+    fn isolation_fails_when_every_reading_failed() {
+        let t0 = Instant::now();
+        let r1 = every(0, 3400, |ms| unread(t0, ms));
+        assert!(failed(&undisturbed(&r1, t0)));
+    }
+
+    #[test]
+    fn isolation_fails_with_no_readings() {
+        let t0 = Instant::now();
+        assert!(failed(&undisturbed(&[], t0)));
+    }
+
+    #[test]
+    fn isolation_fails_with_no_reading_inside_the_interval() {
+        let t0 = Instant::now();
+        // One reading before the interval and one well after it.
+        let r1 = vec![up(t0, 800, "t2", N), up(t0, 5000, "t2", N)];
+        assert!(failed(&undisturbed(&r1, t0)));
+    }
+
+    #[test]
+    fn isolation_fails_on_a_gap_in_coverage() {
+        let t0 = Instant::now();
+        let mut r1 = every(0, 1400, |ms| up(t0, ms, "t2", N));
+        r1.extend(every(2600, 3400, |ms| up(t0, ms, "t2", N)));
+        assert!(failed(&undisturbed(&r1, t0)));
+    }
+
+    #[test]
+    fn isolation_fails_on_one_failed_reading() {
+        let t0 = Instant::now();
+        let mut r1 = every(0, 1800, |ms| up(t0, ms, "t2", N));
+        r1.push(unread(t0, 2000));
+        r1.extend(every(2200, 3400, |ms| up(t0, ms, "t2", N)));
+        assert!(failed(&undisturbed(&r1, t0)));
+    }
+
+    #[test]
+    fn isolation_is_pending_until_a_reading_reaches_the_end() {
+        let t0 = Instant::now();
+        let r1 = every(0, 2800, |ms| up(t0, ms, "t2", N));
+        assert_eq!(undisturbed(&r1, t0), Verdict::Pending);
+    }
+
+    #[test]
+    fn isolation_fails_on_a_reset_a_lost_route_or_a_withdrawal() {
+        let t0 = Instant::now();
+        let reset = every(0, 3400, |ms| {
+            up(t0, ms, if ms < 2000 { "t2" } else { "t4" }, N)
+        });
+        assert!(failed(&undisturbed(&reset, t0)));
+        let lost = every(0, 3400, |ms| {
+            up(t0, ms, "t2", if ms == 2000 { N - 1 } else { N })
+        });
+        assert!(failed(&undisturbed(&lost, t0)));
+        let withdrawn = every(0, 3400, |ms| {
+            let mut s = up(t0, ms, "t2", N);
+            s.withdraws_received = u64::from(ms >= 2000);
+            s
+        });
+        assert!(failed(&undisturbed(&withdrawn, t0)));
     }
 }

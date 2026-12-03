@@ -47,6 +47,17 @@ writes "not recorded" for anything it lacks:
 - runs per point, and whether figures are medians;
 - every failed run, with the issue it belongs to.
 
+## Comparing runs
+
+Check what changed between the two commits before reading a difference as a
+daemon change. Two such changes so far:
+
+- The 2026-12-02 run predates the corrected receiver verdicts (see
+  [its re-check](2026-12-02-capacity-3m.md#verdicts-re-checked-after-the-oracle-fix));
+  later runs are judged more strictly.
+- Since #352, `OriginateRoutes` returns a result per route, so later
+  origination times include building and sending that answer.
+
 ## CSV columns
 
 Times are seconds, memory is MiB (`VmRSS`; peaks are `VmHWM`), and values are

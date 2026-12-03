@@ -154,7 +154,14 @@ images built for `headtohead` (see `pathvector-loadtest/HEADTOHEAD.md`).
 A receiver that does not reach its exact count by `--timeout-secs`, a session
 that drops when it should not, or `MemAvailable` falling below
 `--min-available-gib` (the harness then kills the daemon) fails the run, with
-the same criteria for both daemons. `--expect-extra 1` is a negative control:
+the same criteria for both daemons. The verdicts are judged from the time each
+reading was taken, not when the harness inspects it: a first full reading
+taken after the deadline fails. A receiver that is full must keep its count
+and its session until every receiver is full, and a reset may only pass if the
+other receiver was read successfully throughout, with no gap over 1 s; a
+failed or missing reading is not evidence that nothing changed. These rules
+are pure functions with fixed-time unit tests (`cargo test -p
+pathvector-stress`). `--expect-extra 1` is a negative control:
 every run must then fail at the deadline. `--sessions-first` brings the
 receivers up on an empty table so routes go out as they are originated
 instead of in a table dump. `--extended-messages` makes the receivers offer

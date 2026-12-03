@@ -16,3 +16,10 @@ Docker version, image tags). Recorded runs are kept in
 `pathvector-stress/results/`: one report per run, with its context, commands
 and limits, and `capacity.csv` with one row per scenario so later runs can be
 compared; the first is the 2026-12-02 run at 100k–4M routes.
+
+The receiver verdicts are judged from the recorded time of each reading: a
+first full reading after the deadline fails, a receiver that is full must
+keep its count and session until every receiver is full, and the reset
+phase's isolation check fails on failed or missing readings of the other
+receiver instead of passing. Fixed-time unit tests cover each case and run in
+`cargo test`.
