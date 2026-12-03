@@ -12,6 +12,7 @@ libfuzzer-sys      = "0.4"
 pathvector-session = { path = "../pathvector-session" }
 pathvector-rpki    = { path = "../pathvector-rpki", features = ["test-util"] }
 pathvector-bmp     = { path = "../pathvector-bmp" }
+pathvector-client  = { path = "../pathvector-client" }
 bytes              = "1"
 tokio-util         = { version = "0.7", features = ["codec"] }
 
@@ -39,6 +40,13 @@ doc = false
 [[bin]]
 name = "bmp_stream"
 path = "fuzz_targets/bmp_stream.rs"
+test = false
+doc = false
+
+# pathvector-client response conversion target (daemon responses are untrusted)
+[[bin]]
+name = "client_convert"
+path = "fuzz_targets/client_convert.rs"
 test = false
 doc = false
 

@@ -16,8 +16,8 @@ use futures::{
     channel::mpsc::{TryRecvError, UnboundedReceiver},
 };
 use netlink_packet_core::{
-    NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_REPLACE,
-    NLM_F_REQUEST, NetlinkMessage, NetlinkPayload, Nla,
+    ErrorMessage, NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_EXCL,
+    NLM_F_REPLACE, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload, Nla,
 };
 use netlink_packet_route::{
     AddressFamily, RouteNetlinkMessage,
@@ -342,12 +342,7 @@ impl RouteFeed for NetlinkFeed {
         &mut self,
         family: Family,
     ) -> impl Future<Output = Result<DumpReport, DumpError>> + Send + 'static {
-        let request = match family {
-            Family::V4 => RouteMessageBuilder::<Ipv4Addr>::new().build(),
-            Family::V6 => RouteMessageBuilder::<Ipv6Addr>::new().build(),
-        };
-        let mut request = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(request));
-        request.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
+        let request = dump_request(family);
         // The request is queued now; `request` fails only when the
         // connection task has finished.
         let replies = self.handle.request(request);
@@ -375,9 +370,7 @@ impl RouteFeed for NetlinkFeed {
         filter: RereadFilter,
         slots: HashSet<RouteSlotV6>,
     ) -> impl Future<Output = Result<Vec<Vec<KernelRouteV6>>, DumpError>> + Send + 'static {
-        let mut request =
-            NetlinkMessage::from(RouteNetlinkMessage::GetRoute(reread_request(filter)));
-        request.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
+        let request = get_dump(reread_request(filter));
         async move {
             let (mut conn, mut handle, _) =
                 rtnetlink::new_connection().map_err(DumpError::Failed)?;
@@ -418,6 +411,21 @@ impl RouteFeed for NetlinkFeed {
 // So the re-read is a dump filtered by table and by the device of the
 // inferred route (`fib6_info_uses_dev` matches a set through any sibling),
 // and the wanted sets are picked out by slot.
+
+/// The full dump of one family's routes that the snapshot starts from.
+fn dump_request(family: Family) -> NetlinkMessage<RouteNetlinkMessage> {
+    get_dump(match family {
+        Family::V4 => RouteMessageBuilder::<Ipv4Addr>::new().build(),
+        Family::V6 => RouteMessageBuilder::<Ipv6Addr>::new().build(),
+    })
+}
+
+/// `RTM_GETROUTE` with `NLM_F_DUMP`: every route `header` selects.
+fn get_dump(header: RouteMessage) -> NetlinkMessage<RouteNetlinkMessage> {
+    let mut request = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(header));
+    request.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
+    request
+}
 
 /// An `RTM_GETROUTE` dump request for the IPv6 routes `filter` selects. The
 /// header obeys `ip_valid_fib_dump_req`: zero prefix lengths, TOS and scope,
@@ -578,24 +586,29 @@ async fn dump_bgp_v4(handle: &rtnetlink::Handle, table: u32) -> io::Result<Vec<(
         .get(RouteMessageBuilder::<Ipv4Addr>::new().build())
         .execute();
     while let Some(msg) = stream.try_next().await.map_err(io::Error::other)? {
-        if !is_bgp_route(&msg) || !in_table(&msg, table) {
-            continue;
-        }
-        let prefix_len = msg.header.destination_prefix_length;
-        let network = msg
-            .attributes
-            .iter()
-            .find_map(|a| {
-                if let RouteAttribute::Destination(RouteAddress::Inet(v4)) = a {
-                    Some(*v4)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(Ipv4Addr::UNSPECIFIED);
-        out.push((network, prefix_len));
+        out.extend(bgp_route_v4(&msg, table));
     }
     Ok(out)
+}
+
+/// `(network, prefix_len)` of a dumped route, if it is `RTPROT_BGP` and in
+/// `table`.
+fn bgp_route_v4(msg: &RouteMessage, table: u32) -> Option<(Ipv4Addr, u8)> {
+    if !is_bgp_route(msg) || !in_table(msg, table) {
+        return None;
+    }
+    let network = msg
+        .attributes
+        .iter()
+        .find_map(|a| {
+            if let RouteAttribute::Destination(RouteAddress::Inet(v4)) = a {
+                Some(*v4)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(Ipv4Addr::UNSPECIFIED);
+    Some((network, msg.header.destination_prefix_length))
 }
 
 /// Returns `(network, prefix_len)` for every `RTPROT_BGP` IPv6 route in `table`.
@@ -606,24 +619,29 @@ async fn dump_bgp_v6(handle: &rtnetlink::Handle, table: u32) -> io::Result<Vec<(
         .get(RouteMessageBuilder::<Ipv6Addr>::new().build())
         .execute();
     while let Some(msg) = stream.try_next().await.map_err(io::Error::other)? {
-        if !is_bgp_route(&msg) || !in_table(&msg, table) {
-            continue;
-        }
-        let prefix_len = msg.header.destination_prefix_length;
-        let network = msg
-            .attributes
-            .iter()
-            .find_map(|a| {
-                if let RouteAttribute::Destination(RouteAddress::Inet6(v6)) = a {
-                    Some(*v6)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(Ipv6Addr::UNSPECIFIED);
-        out.push((network, prefix_len));
+        out.extend(bgp_route_v6(&msg, table));
     }
     Ok(out)
+}
+
+/// `(network, prefix_len)` of a dumped route, if it is `RTPROT_BGP` and in
+/// `table`.
+fn bgp_route_v6(msg: &RouteMessage, table: u32) -> Option<(Ipv6Addr, u8)> {
+    if !is_bgp_route(msg) || !in_table(msg, table) {
+        return None;
+    }
+    let network = msg
+        .attributes
+        .iter()
+        .find_map(|a| {
+            if let RouteAttribute::Destination(RouteAddress::Inet6(v6)) = a {
+                Some(*v6)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(Ipv6Addr::UNSPECIFIED);
+    Some((network, msg.header.destination_prefix_length))
 }
 
 // ── Route parsing helpers ─────────────────────────────────────────────────────
@@ -1028,52 +1046,65 @@ impl RouteOps for NetlinkRoutes {
     }
 
     async fn delete(&self, route: &OwnedRoute) -> io::Result<bool> {
-        match self
-            .handle
-            .route()
-            .del(route_message(route)?)
-            .execute()
-            .await
-        {
+        match self.request(delete_request(route)?).await? {
             Ok(()) => Ok(true),
             // ESRCH: nothing matches every attribute.
-            Err(e) if errno(&e) == Some(ESRCH) => Ok(false),
-            Err(e) => Err(io::Error::other(e)),
+            Err(e) if e.code.map(std::num::NonZeroI32::get) == Some(-ESRCH) => Ok(false),
+            Err(e) => Err(io::Error::other(rtnetlink::Error::NetlinkError(e))),
         }
     }
 }
 
 impl NetlinkRoutes {
-    /// `RTM_NEWROUTE` with `NLM_F_CREATE` and `mode`. `rtnetlink`'s builder
-    /// offers only exclusive creation and replacement.
+    /// `RTM_NEWROUTE` with `NLM_F_CREATE` and `mode`.
     async fn new_route(&self, route: &OwnedRoute, mode: u16) -> io::Result<()> {
-        let mut request =
-            NetlinkMessage::from(RouteNetlinkMessage::NewRoute(route_message(route)?));
-        request.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | mode;
+        match self.request(new_route_request(route, mode)?).await? {
+            Ok(()) => Ok(()),
+            Err(e) if e.code.map(std::num::NonZeroI32::get) == Some(-EEXIST) => {
+                Err(io::ErrorKind::AlreadyExists.into())
+            }
+            Err(e) => Err(io::Error::other(rtnetlink::Error::NetlinkError(e))),
+        }
+    }
+
+    /// Sends `request` and reads its replies: the outer error is the
+    /// connection's, the inner one the kernel's error reply.
+    async fn request(
+        &self,
+        request: NetlinkMessage<RouteNetlinkMessage>,
+    ) -> io::Result<Result<(), ErrorMessage>> {
         let mut handle = self.handle.clone();
         let mut replies = handle.request(request).map_err(io::Error::other)?;
         while let Some(reply) = replies.next().await {
             if let NetlinkPayload::Error(e) = reply.payload {
-                return Err(match e.code.map(std::num::NonZeroI32::get) {
-                    Some(code) if code == -EEXIST => io::ErrorKind::AlreadyExists.into(),
-                    _ => io::Error::other(rtnetlink::Error::NetlinkError(e)),
-                });
+                return Ok(Err(e));
             }
         }
-        Ok(())
+        Ok(Ok(()))
     }
+}
+
+/// `RTM_NEWROUTE` for `route`, with `NLM_F_CREATE` and `mode`
+/// (`NLM_F_EXCL` or `NLM_F_APPEND`). `rtnetlink`'s builder offers only
+/// exclusive creation and replacement.
+fn new_route_request(
+    route: &OwnedRoute,
+    mode: u16,
+) -> io::Result<NetlinkMessage<RouteNetlinkMessage>> {
+    let mut request = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(route_message(route)?));
+    request.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | mode;
+    Ok(request)
+}
+
+/// `RTM_DELROUTE` for exactly `route`.
+fn delete_request(route: &OwnedRoute) -> io::Result<NetlinkMessage<RouteNetlinkMessage>> {
+    let mut request = NetlinkMessage::from(RouteNetlinkMessage::DelRoute(route_message(route)?));
+    request.header.flags = NLM_F_REQUEST | NLM_F_ACK;
+    Ok(request)
 }
 
 const ESRCH: i32 = 3;
 const EEXIST: i32 = 17;
-
-/// The positive errno of a netlink error reply.
-fn errno(e: &rtnetlink::Error) -> Option<i32> {
-    match e {
-        rtnetlink::Error::NetlinkError(e) => e.code.map(|c| -c.get()),
-        _ => None,
-    }
-}
 
 /// The message naming `route` in full, for adding it or removing exactly it.
 ///
@@ -1203,7 +1234,114 @@ mod tests {
         assert!(!is_bgp_route(&igp_v4_msg("10.0.0.0", 8, 100, 254)));
     }
 
-    // ── route_message ────────────────────────────────────────────────────────
+    // ── Request wire format ─────────────────────────────────────────────────
+    //
+    // These tests serialize the requests the production builders make and
+    // read the bytes with the layouts and values of the kernel UAPI headers,
+    // not with netlink-packet-route, so a builder (or a library default)
+    // that changes what reaches the kernel fails here.
+    //
+    // <linux/netlink.h>: struct nlmsghdr { __u32 nlmsg_len; __u16 nlmsg_type;
+    //   __u16 nlmsg_flags; __u32 nlmsg_seq; __u32 nlmsg_pid; } (16 bytes);
+    //   NLM_F_REQUEST 0x01, NLM_F_ACK 0x04, NLM_F_EXCL 0x200,
+    //   NLM_F_CREATE 0x400, NLM_F_APPEND 0x800, NLM_F_DUMP 0x300.
+    // <linux/rtnetlink.h>: RTM_NEWROUTE 24, RTM_DELROUTE 25, RTM_GETROUTE 26;
+    //   struct rtmsg { rtm_family, rtm_dst_len, rtm_src_len, rtm_tos,
+    //   rtm_table, rtm_protocol, rtm_scope, rtm_type (one byte each);
+    //   unsigned rtm_flags; } (12 bytes); struct rtattr { unsigned short
+    //   rta_len; unsigned short rta_type; } padded to 4 bytes (RTA_ALIGN);
+    //   RTA_DST 1, RTA_OIF 4, RTA_GATEWAY 5, RTA_PRIORITY 6, RTA_TABLE 15,
+    //   RTA_VIA 18 (struct rtvia { __kernel_sa_family_t rtvia_family;
+    //   __u8 rtvia_addr[]; }); RTN_UNICAST 1, RTN_BLACKHOLE 6; RTPROT_BGP
+    //   186; RT_SCOPE_UNIVERSE 0; RT_TABLE_MAIN 254; RTNH_F_ONLINK 4.
+    // Netlink is in host byte order.
+
+    const RTM_NEWROUTE: u16 = 24;
+    const RTM_DELROUTE: u16 = 25;
+    const RTM_GETROUTE: u16 = 26;
+    const F_REQUEST: u16 = 0x01;
+    const F_ACK: u16 = 0x04;
+    const F_EXCL: u16 = 0x200;
+    const F_CREATE: u16 = 0x400;
+    const F_APPEND: u16 = 0x800;
+    const F_DUMP: u16 = 0x300;
+    const RTA_DST: u16 = 1;
+    const RTA_OIF: u16 = 4;
+    const RTA_GATEWAY: u16 = 5;
+    const RTA_PRIORITY: u16 = 6;
+    const RTA_TABLE: u16 = 15;
+    const RTA_VIA: u16 = 18;
+    const RTN_UNICAST: u8 = 1;
+    const RTN_BLACKHOLE: u8 = 6;
+    const RTPROT_BGP: u8 = 186;
+    const RTNH_F_ONLINK: u32 = 4;
+    // <linux/socket.h> (via libc, which does not use netlink-packet-route).
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    const AF_INET: u8 = libc::AF_INET as u8;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    const AF_INET6: u8 = libc::AF_INET6 as u8;
+
+    /// A request as the kernel reads it.
+    #[derive(Debug)]
+    struct Wire {
+        kind: u16,
+        flags: u16,
+        /// `struct rtmsg`'s eight one-byte fields, in order.
+        rtm: [u8; 8],
+        rtm_flags: u32,
+        /// `(rta_type, payload)`, sorted by type.
+        attributes: Vec<(u16, Vec<u8>)>,
+    }
+
+    impl Wire {
+        /// The table the kernel uses: `RTA_TABLE` if present, else
+        /// `rtm_table` (`rtm_to_fib_config` in `net/ipv4/fib_frontend.c`,
+        /// `rtm_to_fib6_config` in `net/ipv6/route.c`).
+        fn table(&self) -> u32 {
+            self.attributes
+                .iter()
+                .find(|(kind, _)| *kind == RTA_TABLE)
+                .map_or(u32::from(self.rtm[4]), |(_, v)| {
+                    u32::from_ne_bytes(v[..].try_into().unwrap())
+                })
+        }
+
+        fn attribute_types(&self) -> Vec<u16> {
+            self.attributes.iter().map(|(kind, _)| *kind).collect()
+        }
+
+        fn attribute(&self, kind: u16) -> Option<&[u8]> {
+            self.attributes
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .map(|(_, v)| &v[..])
+        }
+    }
+
+    fn wire(mut message: NetlinkMessage<RouteNetlinkMessage>) -> Wire {
+        message.finalize();
+        let mut bytes = vec![0; message.buffer_len()];
+        message.serialize(&mut bytes);
+        let u16_at = |at: usize| u16::from_ne_bytes([bytes[at], bytes[at + 1]]);
+        let len = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
+        assert_eq!(len as usize, bytes.len(), "nlmsg_len");
+        let mut attributes = Vec::new();
+        let mut at = 16 + 12;
+        while at < bytes.len() {
+            let rta_len = usize::from(u16_at(at));
+            assert!(rta_len >= 4 && at + rta_len <= bytes.len(), "rta_len");
+            attributes.push((u16_at(at + 2), bytes[at + 4..at + rta_len].to_vec()));
+            at += rta_len.next_multiple_of(4);
+        }
+        attributes.sort();
+        Wire {
+            kind: u16_at(4),
+            flags: u16_at(6),
+            rtm: bytes[16..24].try_into().unwrap(),
+            rtm_flags: u32::from_ne_bytes(bytes[24..28].try_into().unwrap()),
+            attributes,
+        }
+    }
 
     fn owned(destination: &str, forwarding: Forwarding) -> OwnedRoute {
         let destination: IpAddr = destination.parse().unwrap();
@@ -1216,35 +1354,192 @@ mod tests {
         }
     }
 
-    /// A delete matches only what it names, so everything that tells the
-    /// writer's route apart is named: protocol, metric, type, gateway and
-    /// interface.
-    #[test]
-    fn a_route_message_names_everything_that_identifies_the_route() {
-        for (destination, gateway) in [("192.0.2.0", "10.0.0.1"), ("2001:db8::", "fd00::1")] {
-            let via = Forwarding::Via(ImmediateNextHop {
-                gateway: gateway.parse().unwrap(),
-                interface: crate::fib::InterfaceIndex::new(3),
-                onlink: false,
-            });
-            let message = route_message(&owned(destination, via)).unwrap();
-            assert_eq!(message.header.protocol, RouteProtocol::Bgp);
-            assert_eq!(message.header.kind, RouteType::Unicast);
-            let has = |wanted: fn(&RouteAttribute) -> bool| message.attributes.iter().any(wanted);
-            assert!(has(|a| matches!(a, RouteAttribute::Priority(20))));
-            assert!(has(|a| matches!(a, RouteAttribute::Gateway(_))));
-            assert!(has(|a| matches!(a, RouteAttribute::Oif(3))));
+    fn via(gateway: &str, interface: u32, onlink: bool) -> Forwarding {
+        Forwarding::Via(ImmediateNextHop {
+            gateway: gateway.parse().unwrap(),
+            interface: crate::fib::InterfaceIndex::new(interface),
+            onlink,
+        })
+    }
 
-            let null = route_message(&owned(destination, Forwarding::Blackhole)).unwrap();
-            assert_eq!(null.header.protocol, RouteProtocol::Bgp);
-            assert_eq!(null.header.kind, RouteType::BlackHole);
-            assert!(
-                !null
-                    .attributes
-                    .iter()
-                    .any(|a| matches!(a, RouteAttribute::Gateway(_) | RouteAttribute::Oif(_)))
+    /// An add is `RTM_NEWROUTE` with `NLM_F_CREATE | NLM_F_EXCL` (fails if
+    /// the slot holds anything: owned.rs), and an append replaces
+    /// `NLM_F_EXCL` with `NLM_F_APPEND`. Both ask for an acknowledgement, so
+    /// a failure is reported.
+    #[test]
+    fn route_adds_and_appends_carry_their_netlink_flags() {
+        let route = owned("192.0.2.0", via("10.0.0.1", 3, false));
+        let add = wire(new_route_request(&route, NLM_F_EXCL).unwrap());
+        assert_eq!(add.kind, RTM_NEWROUTE);
+        assert_eq!(add.flags, F_REQUEST | F_ACK | F_CREATE | F_EXCL);
+        let append = wire(new_route_request(&route, NLM_F_APPEND).unwrap());
+        assert_eq!(append.kind, RTM_NEWROUTE);
+        assert_eq!(append.flags, F_REQUEST | F_ACK | F_CREATE | F_APPEND);
+    }
+
+    /// An IPv4 route through an IPv4 gateway names, besides its prefix,
+    /// everything a delete matches on (`fib_table_delete` in
+    /// `net/ipv4/fib_trie.c`: type, scope, protocol, priority and the next hop
+    /// through `fib_nh_match`), and nothing else.
+    #[test]
+    fn an_ipv4_route_request_names_the_route_in_full() {
+        let request = wire(
+            new_route_request(&owned("192.0.2.0", via("10.0.0.1", 3, false)), NLM_F_EXCL).unwrap(),
+        );
+        // family, dst_len, src_len, tos, table, protocol, scope, type
+        assert_eq!(
+            request.rtm,
+            [AF_INET, 24, 0, 0, 254, RTPROT_BGP, 0, RTN_UNICAST]
+        );
+        assert_eq!(request.rtm_flags, 0);
+        assert_eq!(request.table(), 254);
+        assert_eq!(
+            request.attributes,
+            [
+                (RTA_DST, vec![192, 0, 2, 0]),
+                (RTA_OIF, 3u32.to_ne_bytes().to_vec()),
+                (RTA_GATEWAY, vec![10, 0, 0, 1]),
+                (RTA_PRIORITY, 20u32.to_ne_bytes().to_vec()),
+            ]
+        );
+    }
+
+    /// The IPv6 route of the same shape, here in a table above 255, which
+    /// only `RTA_TABLE` can name, and on-link (`RTNH_F_ONLINK` in
+    /// `rtm_flags`, which `rtm_to_fib6_config` copies into `fc_flags`).
+    #[test]
+    fn an_ipv6_route_request_names_the_route_in_full() {
+        let route = OwnedRoute {
+            table: 1000,
+            metric: 7,
+            prefix_len: 48,
+            ..owned("2001:db8::", via("fe80::1", 9, true))
+        };
+        let request = wire(new_route_request(&route, NLM_F_EXCL).unwrap());
+        assert_eq!(request.rtm[..4], [AF_INET6, 48, 0, 0]);
+        assert_eq!(request.rtm[5..], [RTPROT_BGP, 0, RTN_UNICAST]);
+        assert_eq!(request.rtm_flags, RTNH_F_ONLINK);
+        assert_eq!(request.table(), 1000);
+        let fe80_1: Ipv6Addr = "fe80::1".parse().unwrap();
+        let db8: Ipv6Addr = "2001:db8::".parse().unwrap();
+        assert_eq!(
+            request.attributes,
+            [
+                (RTA_DST, db8.octets().to_vec()),
+                (RTA_OIF, 9u32.to_ne_bytes().to_vec()),
+                (RTA_GATEWAY, fe80_1.octets().to_vec()),
+                (RTA_PRIORITY, 7u32.to_ne_bytes().to_vec()),
+                (RTA_TABLE, 1000u32.to_ne_bytes().to_vec()),
+            ]
+        );
+    }
+
+    /// RFC 5549 next hop: an IPv4 route through an IPv6 gateway uses
+    /// `RTA_VIA` (`struct rtvia`: family, then the address), not
+    /// `RTA_GATEWAY`, which for an IPv4 route holds an IPv4 address
+    /// (`rtm_to_fib_config` rejects both together).
+    #[test]
+    fn an_ipv4_route_through_an_ipv6_gateway_uses_rta_via() {
+        let request = wire(
+            new_route_request(&owned("192.0.2.0", via("fe80::1", 3, false)), NLM_F_EXCL).unwrap(),
+        );
+        assert_eq!(request.rtm[0], AF_INET);
+        assert_eq!(request.attribute(RTA_GATEWAY), None);
+        let mut rtvia = u16::from(AF_INET6).to_ne_bytes().to_vec();
+        rtvia.extend("fe80::1".parse::<Ipv6Addr>().unwrap().octets());
+        assert_eq!(request.attribute(RTA_VIA), Some(&rtvia[..]));
+    }
+
+    /// A null route is `RTN_BLACKHOLE` with no next hop, still tagged
+    /// `RTPROT_BGP` at the writer's metric.
+    #[test]
+    fn a_null_route_request_is_a_blackhole_without_a_next_hop() {
+        for (destination, family, dst) in [
+            ("192.0.2.0", AF_INET, vec![192, 0, 2, 0]),
+            (
+                "2001:db8::",
+                AF_INET6,
+                "2001:db8::".parse::<Ipv6Addr>().unwrap().octets().to_vec(),
+            ),
+        ] {
+            let route = owned(destination, Forwarding::Blackhole);
+            let request = wire(new_route_request(&route, NLM_F_EXCL).unwrap());
+            assert_eq!(
+                request.rtm,
+                [family, 24, 0, 0, 254, RTPROT_BGP, 0, RTN_BLACKHOLE]
+            );
+            assert_eq!(
+                request.attributes,
+                [(RTA_DST, dst), (RTA_PRIORITY, 20u32.to_ne_bytes().to_vec())]
             );
         }
+    }
+
+    /// A delete is `RTM_DELROUTE` with an acknowledgement and no other
+    /// flag, and names the route exactly as its add did, so it matches only
+    /// that route (`fib_table_delete`; `ip6_route_del` in
+    /// `net/ipv6/route.c`).
+    #[test]
+    fn a_delete_request_names_exactly_what_the_add_named() {
+        for route in [
+            owned("192.0.2.0", via("10.0.0.1", 3, true)),
+            owned("192.0.2.0", via("fe80::1", 3, false)),
+            owned("2001:db8::", via("fe80::1", 4, false)),
+            OwnedRoute {
+                table: 1000,
+                ..owned("192.0.2.0", Forwarding::Blackhole)
+            },
+        ] {
+            let add = wire(new_route_request(&route, NLM_F_EXCL).unwrap());
+            let delete = wire(delete_request(&route).unwrap());
+            assert_eq!(delete.kind, RTM_DELROUTE);
+            assert_eq!(delete.flags, F_REQUEST | F_ACK, "{route:?}");
+            assert_eq!(
+                (delete.rtm, delete.rtm_flags, &delete.attributes),
+                (add.rtm, add.rtm_flags, &add.attributes),
+                "{route:?}"
+            );
+            assert_eq!(delete.table(), route.table);
+        }
+    }
+
+    /// An IPv6 route with an IPv4 gateway is refused before any request.
+    #[test]
+    fn an_ipv6_route_with_an_ipv4_gateway_is_not_sent() {
+        let route = owned("2001:db8::", via("10.0.0.1", 3, false));
+        let error = new_route_request(&route, NLM_F_EXCL).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(delete_request(&route).is_err());
+    }
+
+    /// The snapshot's full dumps are `RTM_GETROUTE` with `NLM_F_DUMP` for
+    /// one family, and do not set `RTM_F_CLONED`, which would ask for the
+    /// route cache instead of the FIB (`inet_dump_fib`).
+    #[test]
+    fn full_dump_requests_ask_for_every_route_of_their_family() {
+        for (family, expected) in [(Family::V4, AF_INET), (Family::V6, AF_INET6)] {
+            let request = wire(dump_request(family));
+            assert_eq!(request.kind, RTM_GETROUTE);
+            assert_eq!(request.flags, F_REQUEST | F_DUMP);
+            assert_eq!(request.rtm[0], expected);
+            assert_eq!(request.rtm_flags, 0);
+        }
+    }
+
+    /// The re-read is a dump (see `reread_request_obeys_the_strict_dump_rules`
+    /// for its header) with only the table and device filters.
+    #[test]
+    fn the_reread_request_is_a_filtered_ipv6_dump() {
+        let request = wire(get_dump(reread_request(RereadFilter {
+            table: TableId::new(300).unwrap(),
+            oif: NonZeroU32::new(7),
+        })));
+        assert_eq!(request.kind, RTM_GETROUTE);
+        assert_eq!(request.flags, F_REQUEST | F_DUMP);
+        assert_eq!(request.rtm, [AF_INET6, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(request.attribute_types(), [RTA_OIF, RTA_TABLE]);
+        assert_eq!(request.table(), 300);
+        assert_eq!(request.attribute(RTA_OIF), Some(&7u32.to_ne_bytes()[..]));
     }
 
     // ── Fixtures for the identity tests ──────────────────────────────────────
@@ -2674,40 +2969,31 @@ mod tests {
         ));
     }
 
-    // ── dump_stale_bgp filter logic ───────────────────────────────────────────
+    // ── Stale BGP routes in a writer's dump ─────────────────────────────────
     //
-    // dump_stale_bgp_v4/v6 call is_bgp_route() + in_table() to decide whether
-    // to include each route. We test those predicates directly here (the live
-    // netlink dump is integration-only and requires a real Linux kernel).
+    // `FibWriter::bgp_routes` reports the routes in its table tagged
+    // RTPROT_BGP (186 in <linux/rtnetlink.h>); RTPROT_OSPF (188) is not.
 
     #[test]
-    fn dump_stale_v4_includes_bgp_route_in_matching_table() {
-        let msg = bgp_v4_msg("10.0.0.0", 8, 254);
-        assert!(is_bgp_route(&msg) && in_table(&msg, 254));
-    }
-
-    #[test]
-    fn dump_stale_v4_excludes_igp_route() {
-        let msg = igp_v4_msg("10.0.0.0", 8, 100, 254);
-        assert!(!is_bgp_route(&msg));
-    }
-
-    #[test]
-    fn dump_stale_v4_excludes_bgp_route_in_wrong_table() {
-        let msg = bgp_v4_msg("10.0.0.0", 8, 200);
-        assert!(is_bgp_route(&msg) && !in_table(&msg, 254));
-    }
-
-    #[test]
-    fn dump_stale_v6_includes_bgp_route_in_matching_table() {
-        let msg = bgp_v6_msg("2001:db8::", 32, 254);
-        assert!(is_bgp_route(&msg) && in_table(&msg, 254));
-    }
-
-    #[test]
-    fn dump_stale_v6_excludes_igp_route() {
-        let msg = igp_v6_msg("2001:db8::", 32, 100, 254);
-        assert!(!is_bgp_route(&msg));
+    fn a_dump_reports_bgp_routes_of_the_writers_table_only() {
+        let v4 = |protocol: u8, table| {
+            let mut msg = igp_v4_msg("10.0.0.0", 8, 20, table);
+            msg.header.protocol = RouteProtocol::from(protocol);
+            msg
+        };
+        let v6 = |protocol: u8, table| {
+            let mut msg = igp_v6_msg("2001:db8::", 32, 20, table);
+            msg.header.protocol = RouteProtocol::from(protocol);
+            msg
+        };
+        let ten: Ipv4Addr = "10.0.0.0".parse().unwrap();
+        let db8: Ipv6Addr = "2001:db8::".parse().unwrap();
+        assert_eq!(bgp_route_v4(&v4(186, 254), 254), Some((ten, 8)));
+        assert_eq!(bgp_route_v4(&v4(188, 254), 254), None);
+        assert_eq!(bgp_route_v4(&v4(186, 200), 254), None);
+        assert_eq!(bgp_route_v6(&v6(186, 254), 254), Some((db8, 32)));
+        assert_eq!(bgp_route_v6(&v6(188, 254), 254), None);
+        assert_eq!(bgp_route_v6(&v6(186, 200), 254), None);
     }
 
     // ── Snapshot supervisor port (issue #59) ─────────────────────────────────
