@@ -581,8 +581,8 @@ async fn test_open_with_wrong_peer_as_does_not_establish() {
 /// is staged and the session sends its OPEN unprompted right away, per RFC
 /// 4271 §8.2.2's Connect-state `TcpConnectionConfirmed` action). For a
 /// connection that collides with an existing `OpenSent`/`OpenConfirm`
-/// connection, the session stages it and waits to read *its* OPEN first
-/// before sending anything — use
+/// connection, the session stages it, sends its OPEN, and decides nothing
+/// until it has read *this* connection's OPEN — use
 /// [`peer_handshake_on_stream_peer_speaks_first`] for those cases.
 async fn peer_handshake_on_stream(
     stream: tokio::net::TcpStream,
@@ -625,14 +625,14 @@ async fn peer_handshake_on_stream(
 /// Same as [`peer_handshake_on_stream`], but with the **peer sending its OPEN
 /// first, unprompted** — required for a connection that collides with an
 /// existing `OpenSent`/`OpenConfirm` connection. The session under test
-/// stages such a connection and, per RFC 4271 §6.8's own precondition
-/// (comparing "the BGP Identifier of the remote system as specified in the
-/// OPEN message"), waits to read that OPEN before deciding anything —
-/// including sending its own OPEN on this connection. A real, RFC-compliant
-/// peer would send its OPEN immediately upon TCP connecting regardless of
-/// whether it has heard from us (RFC 4271 §8.2.2's own Connect-state
-/// behavior), so this matches realistic peer behavior, not just this
-/// codebase's internals.
+/// stages such a connection and sends its own OPEN on it at once (RFC 4271
+/// §8.2.2, Event 16/17), but per RFC 4271 §6.8's own precondition (comparing
+/// "the BGP Identifier of the remote system as specified in the OPEN
+/// message") decides nothing until it has read that OPEN. A real,
+/// RFC-compliant peer would send its OPEN immediately upon TCP connecting
+/// regardless of whether it has heard from us (RFC 4271 §8.2.2's own
+/// Connect-state behavior), so this matches realistic peer behavior, not just
+/// this codebase's internals.
 async fn peer_handshake_on_stream_peer_speaks_first(
     stream: tokio::net::TcpStream,
     peer_as: u32,
@@ -657,8 +657,8 @@ async fn peer_handshake_on_stream_peer_speaks_first(
         .await
         .unwrap();
 
-    // Now receive the session's OPEN, sent once it has validated ours and
-    // decided to adopt this connection.
+    // Now receive the session's OPEN. For a staged connection it was sent
+    // when the connection was staged, and is not sent again on adoption.
     let msg = reader.next().await.unwrap().unwrap();
     assert!(matches!(msg, BgpMessage::Open(_)), "expected OPEN");
 
@@ -734,7 +734,8 @@ async fn test_collision_local_id_lower_closes_outbound_adopts_incoming() {
 
     // Simulate the peer dialling US: connect to a listener we control. This
     // candidate collides with the existing OpenConfirm connection, so the
-    // session stages it and waits for its OPEN before sending anything.
+    // session stages it, sends its OPEN, and waits for the peer's OPEN
+    // before deciding anything.
     let incoming_peer = tokio::spawn(async move {
         let stream = tokio::net::TcpStream::connect(incoming_addr).await.unwrap();
         // Complete the handshake on this new connection.
@@ -1026,7 +1027,7 @@ async fn test_incoming_connection_unknown_peer_id_defers_then_resolves_on_match(
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // This candidate collides with the existing OpenSent connection, so the
-    // session stages it and waits for its OPEN before sending anything —
+    // session stages it, sends its OPEN, and waits for the peer's OPEN —
     // and since the primary's own identity isn't known yet, the decision
     // defers rather than resolving immediately.
     let (incoming_listener, incoming_addr) = loopback_listener().await;
