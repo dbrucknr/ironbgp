@@ -157,9 +157,11 @@ fn peer_up_without_information_tlvs() {
 fn peer_down_reasons() {
     // RFC 7854 §4.9 reasons 1–5, RFC 9069 §5.3 reason 6.
     let peer = Peer::v4([198, 51, 100, 7], 64512);
-    let reason = |r: u8, data: &[u8]| match decode(&peer_down(&peer, r, data)) {
-        BmpMessage::PeerDown { reason, .. } => reason,
-        _ => panic!(),
+    let reason = |r: u8, data: &[u8]| {
+        let BmpMessage::PeerDown { reason, .. } = decode(&peer_down(&peer, r, data)) else {
+            panic!()
+        };
+        reason
     };
 
     // 1: "Following the Reason is a BGP PDU containing a BGP NOTIFICATION".

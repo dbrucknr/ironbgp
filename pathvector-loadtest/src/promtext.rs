@@ -297,7 +297,10 @@ pathvectord_state_lock_hold_seconds_count{kind="mrai"} 2
             h.labels.get("kind").map(String::as_str),
             Some("event_batch")
         );
-        assert_eq!(h.count, 5.0);
+        // The scrape says `_count ... 5`. A whole number below 2^53 parses to
+        // exactly 5.0, so this is exact; the tolerance only satisfies
+        // `clippy::float_cmp`, which Linux clippy 1.88 applies here.
+        assert!((h.count - 5.0).abs() < f64::EPSILON, "count {}", h.count);
         assert!((h.sum - 0.05).abs() < 1e-12);
         let les: Vec<f64> = h.buckets.iter().map(|b| b.0).collect();
         assert_eq!(les, vec![0.001, 0.1, f64::INFINITY]);
