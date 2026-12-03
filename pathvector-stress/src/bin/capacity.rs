@@ -296,12 +296,16 @@ fn descendant_named(root: u32, name: &str) -> Option<u32> {
 }
 
 async fn container_pid(name: &str) -> Option<u32> {
-    let out = Command::new("docker")
-        .args(["inspect", "-f", "{{.State.Pid}}", name])
-        .kill_on_drop(true)
-        .output()
-        .await
-        .ok()?;
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new("docker")
+            .args(["inspect", "-f", "{{.State.Pid}}", name])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
     (pid != 0).then_some(pid)
 }
@@ -754,7 +758,8 @@ async fn start_dut(args: &Args, dut: Dut, dir: &Path, log_name: &str) -> Res<Dut
                     break;
                 }
                 if let Ok(mut c) = PathvectorClient::connect(endpoint.clone())
-                    && c.list_peers().await.is_ok()
+                    && let Ok(Ok(_)) =
+                        tokio::time::timeout(Duration::from_secs(2), c.list_peers()).await
                 {
                     return Ok(DutHandle::Pathvectord { child, client: c });
                 }
@@ -805,7 +810,9 @@ async fn start_dut(args: &Args, dut: Dut, dir: &Path, log_name: &str) -> Res<Dut
                 let mut c = GoBgpServiceClient::new(ch)
                     .max_decoding_message_size(64 << 20)
                     .max_encoding_message_size(64 << 20);
-                if gobgp_rib_count(&mut c).await.is_ok() {
+                if let Ok(Ok(_)) =
+                    tokio::time::timeout(Duration::from_secs(2), gobgp_rib_count(&mut c)).await
+                {
                     return Ok(DutHandle::Gobgp {
                         pid,
                         _container: container,
@@ -950,23 +957,64 @@ async fn dut_table_size(dut: &mut DutHandle) -> Res<u64> {
     }
 }
 
-/// Polls the daemon's own table until it holds exactly `n` routes.
+/// Polls the daemon's own table until it holds exactly `n` routes, no later
+/// than `from + deadline`; returns when the answer that showed `n` arrived.
 async fn wait_table(
     dut: &mut DutHandle,
     n: u64,
     from: Instant,
     deadline: Duration,
     guard: &Guard,
-) -> Res<()> {
+) -> Res<Instant> {
+    wait_count(
+        async || dut_table_size(dut).await,
+        n,
+        from,
+        deadline,
+        || guard.check(),
+    )
+    .await
+}
+
+/// Polls `query` until it answers exactly `n`. Each query is bounded by the
+/// time left, and an answer of `n` that arrives after `from + deadline` fails
+/// (the count may have been reached only then), as the receiver waits judge
+/// a reading by when it returned. Returns when the matching answer arrived.
+async fn wait_count(
+    mut query: impl AsyncFnMut() -> Res<u64>,
+    n: u64,
+    from: Instant,
+    deadline: Duration,
+    alive: impl Fn() -> Res<()>,
+) -> Res<Instant> {
+    let end = from + deadline;
+    let mut last = None;
+    let missed = |last: Option<u64>| match last {
+        Some(have) => format!("daemon table holds {have} of {n} at the deadline {deadline:?}"),
+        None => format!("daemon table not read by the deadline {deadline:?}"),
+    };
     loop {
-        guard.check()?;
-        let have = dut_table_size(dut).await?;
+        alive()?;
+        let Some(left) = end.checked_duration_since(Instant::now()) else {
+            return Err(missed(last));
+        };
+        let Ok(have) = tokio::time::timeout(left, query()).await else {
+            return Err(missed(last));
+        };
+        let have = have?;
+        let done = Instant::now();
         if have == n {
-            return Ok(());
+            return if done > end {
+                Err(format!(
+                    "daemon table held {n} only in an answer that arrived {:.2} s after the \
+                     start, past the deadline {deadline:?}",
+                    secs(done - from)
+                ))
+            } else {
+                Ok(done)
+            };
         }
-        if from.elapsed() > deadline {
-            return Err(format!("daemon table holds {have} of {n} at the deadline"));
-        }
+        last = Some(have);
         sleep(Duration::from_millis(50)).await;
     }
 }
@@ -987,16 +1035,22 @@ async fn updates_sent(dut: &mut DutHandle, i: usize) -> Option<u64> {
             .or(Some(0))
         }
         DutHandle::Gobgp { client, .. } => {
-            let mut stream = client
-                .list_peer(ListPeerRequest {
-                    address: receiver_addr(i).to_string(),
-                    enable_advertised: false,
-                })
+            let read = async {
+                let mut stream = client
+                    .list_peer(ListPeerRequest {
+                        address: receiver_addr(i).to_string(),
+                        enable_advertised: false,
+                    })
+                    .await
+                    .ok()?
+                    .into_inner();
+                let peer = stream.message().await.ok()??.peer?;
+                Some(peer.state?.messages?.sent?.update)
+            };
+            tokio::time::timeout(Duration::from_secs(30), read)
                 .await
-                .ok()?
-                .into_inner();
-            let peer = stream.message().await.ok()??.peer?;
-            Some(peer.state?.messages?.sent?.update)
+                .ok()
+                .flatten()
         }
     }
 }
@@ -1078,10 +1132,21 @@ fn record_mem(m: &mut RunMetrics, pid: u32, prefix: &str) {
 // harness looks at them. The async wrappers only fetch readings and decide how
 // long to keep waiting for more.
 
-/// Longest interval between two readings of one receiver that still counts as
-/// continuous observation. Readings are `POLL` apart plus the `docker exec`
-/// time (0.2 s apart in the 2026-12-02 traces); five polls allows a slow exec.
+/// Longest span between two consecutive readings of one receiver, measured by
+/// `unobserved`, that still counts as continuous observation. Readings start
+/// `POLL` apart and take one `docker exec` (0.2 s apart in total in the
+/// 2026-12-02 traces), so five polls allows a slow exec.
 const MAX_GAP: Duration = Duration::from_secs(1);
+
+/// The longest the receiver can have gone unobserved between `prev` and
+/// `next`. A reading shows the state at some unknown moment between its
+/// launch and its return, so `prev` may have seen it as early as `prev.at`
+/// and `next` as late as `next.done`. Measuring only the idle time between
+/// calls (`next.at - prev.done`) would leave each call's own duration out:
+/// one slow reading would cover any span, however long.
+fn unobserved(prev: &Sample, next: &Sample) -> Duration {
+    next.done.saturating_duration_since(prev.at)
+}
 
 /// How long past a deadline to wait for readings that reach it, before
 /// treating the observer itself as failed (`docker exec` times out at 10 s).
@@ -1261,8 +1326,9 @@ fn missed_deadline(hist: &[(usize, Vec<Sample>)], spec: &WaitSpec) -> String {
 
 /// `held[0]` is receiver `i`'s completing reading. Every later reading up to
 /// the first launched at or after `common` (all of them while `common` is
-/// unknown) must succeed, be launched at most `MAX_GAP` after the one before
-/// returned, and still show `target` routes on the same Established session.
+/// unknown) must succeed, leave at most `MAX_GAP` unobserved since the one
+/// before (`unobserved`), and still show `target` routes on the same
+/// Established session.
 /// `Pending` until a reading launched at or after `common` exists, unless
 /// `held[0]` is the reading that set `common`.
 fn judge_held(i: usize, held: &[Sample], spec: &WaitSpec, common: Option<Instant>) -> Verdict<()> {
@@ -1274,12 +1340,12 @@ fn judge_held(i: usize, held: &[Sample], spec: &WaitSpec, common: Option<Instant
         if reached_common {
             break;
         }
-        if s.at.saturating_duration_since(prev.done) > MAX_GAP {
+        if unobserved(prev, s) > MAX_GAP {
             return Verdict::Failed(format!(
-                "receiver {i}: no reading between +{:.2} s and +{:.2} s, after it held \
+                "receiver {i}: unobserved from +{:.2} s to +{:.2} s, after it held \
                  {target} routes and before every receiver did",
-                secs(prev.done.saturating_duration_since(spec.from)),
-                offset(s, spec.from)
+                offset(prev, spec.from),
+                secs(s.done.saturating_duration_since(spec.from))
             ));
         }
         if s.state == "?" {
@@ -1377,8 +1443,8 @@ async fn wait_judged(
 /// (`since`), with exactly `count` routes and `withdraws` withdrawals
 /// received, from its last reading that returned at or before `from` to its
 /// first reading launched at or after `to`. Every reading in that span must
-/// succeed, and each must be launched at most `MAX_GAP` after the one before
-/// returned: missing evidence is not evidence of an undisturbed session.
+/// succeed and leave at most `MAX_GAP` unobserved since the one before
+/// (`unobserved`): missing evidence is not evidence of an undisturbed session.
 /// `Pending` until a reading launched at or after `to` exists.
 fn judge_undisturbed(
     i: usize,
@@ -1400,12 +1466,12 @@ fn judge_undisturbed(
     let mut prev: Option<&Sample> = None;
     for s in &samples[first..=last] {
         if let Some(p) = prev
-            && s.at.saturating_duration_since(p.done) > MAX_GAP
+            && unobserved(p, s) > MAX_GAP
         {
             return Verdict::Failed(format!(
-                "receiver {i}: no reading between +{:.2} s and +{:.2} s",
-                secs(p.done.saturating_duration_since(from)),
-                offset(s, from)
+                "receiver {i}: unobserved from +{:.2} s to +{:.2} s",
+                offset(p, from),
+                secs(s.done.saturating_duration_since(from))
             ));
         }
         prev = Some(s);
@@ -1534,8 +1600,7 @@ async fn one_run(
     push_res.map_err(|_| format!("origination exceeded {deadline:?}"))??;
     // GoBGP answers AddPathStream before it has applied the paths, so the
     // time counts until the daemon's own table holds them all.
-    wait_table(dut, n, st.t0, deadline, guard).await?;
-    let originate_time = st.t0.elapsed();
+    let originate_time = wait_table(dut, n, st.t0, deadline, guard).await? - st.t0;
     m.insert("originate.api_secs".into(), secs(api_time));
     m.insert("originate.secs".into(), secs(originate_time));
     m.insert("originate.cpu_secs".into(), st.cpu());
@@ -1693,7 +1758,11 @@ async fn one_run(
                     {
                         let st = Stats::begin(pid);
                         let t0 = Instant::now();
-                        push(dut, &extra, withdraw, args.batch).await?;
+                        tokio::time::timeout(deadline, push(dut, &extra, withdraw, args.batch))
+                            .await
+                            .map_err(|_| {
+                                format!("burst {k} {label}: API exceeded {deadline:?}")
+                            })??;
                         let api = t0.elapsed();
                         let r = wait_receivers(
                             &mon,
@@ -1842,6 +1911,12 @@ fn dump_samples(mon: &Monitor, dir: &Path) {
 
 /// Reads the daemon instance id with a one-route page and calls `CompleteReplay`.
 async fn complete_replay() -> Res<()> {
+    tokio::time::timeout(Duration::from_secs(30), complete_replay_unbounded())
+        .await
+        .map_err(|_| "CompleteReplay: no answer within 30 s".to_string())?
+}
+
+async fn complete_replay_unbounded() -> Res<()> {
     let endpoint = format!("http://127.0.0.1:{PV_GRPC_PORT}");
     let ch = Channel::from_shared(endpoint)
         .map_err(|e| e.to_string())?
@@ -1921,8 +1996,7 @@ async fn replay(
     let st = Stats::begin(pid);
     let push_res = tokio::time::timeout(deadline, push(dut, prefixes, false, args.batch)).await;
     push_res.map_err(|_| "replay: origination exceeded the deadline".to_string())??;
-    wait_table(dut, n, t_start, deadline, guard).await?;
-    let pushed = t_start.elapsed();
+    let pushed = wait_table(dut, n, t_start, deadline, guard).await? - t_start;
     complete_replay().await?;
     let released = t_start.elapsed();
     let r = wait_receivers(
@@ -2639,5 +2713,99 @@ mod tests {
             !running(pid),
             "pid {pid} still has a /proc entry after drop"
         );
+    }
+
+    // ── Observation latency in coverage ─────────────────────────────────────
+
+    /// A reading launched at `at_ms` that returned at `done_ms`.
+    fn timed(t0: Instant, at_ms: u64, done_ms: u64, since: &str, imported: u64) -> Sample {
+        Sample {
+            done: at(t0, done_ms),
+            ..up(t0, at_ms, since, imported)
+        }
+    }
+
+    #[test]
+    fn isolation_fails_when_one_slow_reading_spans_the_interval() {
+        // Codex's example: (0, 20), (200, 9200), (9201, 9221) ms around an
+        // interval of 100–9000 ms. The middle reading saw the receiver at
+        // some unknown moment in 200–9200 ms; nothing bounds the rest.
+        let t0 = Instant::now();
+        let r1 = vec![
+            timed(t0, 0, 20, "t2", N),
+            timed(t0, 200, 9200, "t2", N),
+            timed(t0, 9201, 9221, "t2", N),
+        ];
+        let v = judge_undisturbed(1, &r1, N, "t2", 0, at(t0, 100), at(t0, 9000));
+        assert!(failed(&v), "{v:?}");
+    }
+
+    #[test]
+    fn isolation_passes_with_slow_but_frequent_readings() {
+        // Each read takes 300 ms and they start 400 ms apart: no more than
+        // 700 ms can pass between two observations.
+        let t0 = Instant::now();
+        let r1: Vec<Sample> = (0..=25)
+            .map(|k| timed(t0, k * 400, k * 400 + 300, "t2", N))
+            .collect();
+        let v = judge_undisturbed(1, &r1, N, "t2", 0, at(t0, 1000), at(t0, 9000));
+        assert_eq!(v, Verdict::Done(()));
+    }
+
+    #[test]
+    fn wait_fails_when_one_slow_reading_spans_a_full_receiver_s_hold() {
+        // r0 is full at 1.0 s; its next reading starts at 1.2 s but returns
+        // only at 9.2 s, so it cannot show r0 held N until r1 was full at 9 s.
+        let t0 = Instant::now();
+        let mut r0 = every(200, 800, |ms| up(t0, ms, "t1", 0));
+        r0.push(timed(t0, 1000, 1020, "t1", N));
+        r0.push(timed(t0, 1200, 9200, "t1", N));
+        r0.push(timed(t0, 9201, 9221, "t1", N));
+        let r1 = every(200, 9400, |ms| {
+            up(t0, ms, "t2", if ms < 9000 { 0 } else { N })
+        });
+        let v = judge_wait(&[(0, r0), (1, r1)], &spec(t0, 20_000));
+        assert!(failed(&v), "{v:?}");
+    }
+
+    // ── The daemon's own table, through the real wait ───────────────────────
+
+    #[tokio::test]
+    async fn a_table_count_that_arrives_after_the_deadline_fails() {
+        // The query sees N, but only after 300 ms; the deadline is 100 ms.
+        let from = Instant::now();
+        let r = wait_count(
+            async || {
+                sleep(Duration::from_millis(300)).await;
+                Ok(N)
+            },
+            N,
+            from,
+            Duration::from_millis(100),
+            || Ok(()),
+        )
+        .await;
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_table_count_reached_in_time_passes() {
+        let from = Instant::now();
+        let mut calls = 0;
+        let r = wait_count(
+            async || {
+                calls += 1;
+                sleep(Duration::from_millis(10)).await;
+                Ok(if calls < 3 { N - 1 } else { N })
+            },
+            N,
+            from,
+            Duration::from_secs(2),
+            || Ok(()),
+        )
+        .await;
+        let done = r.expect("in time");
+        assert!(done <= from + Duration::from_secs(2));
+        assert_eq!(calls, 3);
     }
 }

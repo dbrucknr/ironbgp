@@ -22,9 +22,11 @@ first full reading after the deadline fails, a receiver that is full must
 keep its count and session until every receiver is full, and the reset
 phase's isolation check fails on failed or missing readings of the other
 receiver instead of passing. Each reading is stamped with when it was
-launched and when it returned: deadlines use the return time, coverage gaps
-run from one return to the next launch, and reported times stay on the launch
-time. Fixed-time unit tests cover each case and run in `cargo test`, including
+launched and when it returned: deadlines use the return time, a coverage
+gap runs from one reading's launch to the next one's return, and reported
+times stay on the launch time. The origination wait bounds each query of the
+daemon's table by the time left and fails on a matching answer that arrives
+after the deadline; setup and counter queries are bounded too. Fixed-time unit tests cover each case and run in `cargo test`, including
 one through the real polling path with an observer that answers after the
 deadline. The daemon under test is owned by a guard from the moment it is
 started, so a failed setup step kills and reaps pathvectord, or removes the
