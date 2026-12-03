@@ -292,8 +292,8 @@ async fn accept(listener: &TcpListener) -> tokio::net::TcpStream {
     stream
 }
 
-const ADMIN_SHUTDOWN: NotificationError =
-    NotificationError::Cease(CeaseError::AdministrativeShutdown);
+/// RFC 4486 §4: a de-configured peer is sent Cease / "Peer De-configured".
+const PEER_DECONFIGURED: NotificationError = NotificationError::Cease(CeaseError::PeerDeconfigured);
 
 #[tokio::test]
 async fn removing_an_established_peer_ends_its_tasks() {
@@ -304,7 +304,7 @@ async fn removing_an_established_peer_ends_its_tasks() {
 
     daemon.remove().await;
 
-    assert_eq!(conn.notification().await.error, ADMIN_SHUTDOWN);
+    assert_eq!(conn.notification().await.error, PEER_DECONFIGURED);
     daemon.assert_tasks_end(0).await;
 }
 
@@ -325,7 +325,7 @@ async fn removing_a_peer_in_open_sent_completes_and_ends_its_tasks() {
     let Some(Ok(BgpMessage::Notification(n))) = conn.next().await else {
         panic!("no NOTIFICATION before the connection closed");
     };
-    assert_eq!(n.error, ADMIN_SHUTDOWN);
+    assert_eq!(n.error, PEER_DECONFIGURED);
     daemon.assert_tasks_end(0).await;
 }
 

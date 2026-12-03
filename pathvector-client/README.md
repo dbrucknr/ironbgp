@@ -336,6 +336,11 @@ API; and it is not zeroed from memory.
 `remove_peer` is not a lightweight call. Understanding what the daemon does on removal
 is important for operators running it in production.
 
+**What the peer is told:** a NOTIFICATION Cease / Peer De-configured (RFC 4486 §4),
+inside a Cease / Hard Reset when both speakers set the RFC 8538 "N" bit. The peer's
+`shutdown_message` is not sent: RFC 9003 §2 allows a shutdown message only with
+Administrative Shutdown or Administrative Reset. It is sent when the daemon stops.
+
 **RIB changes — happen synchronously before `remove_peer` returns:**
 
 1. **Adj-RIB-In cleared** — all routes learned from this peer are removed from the

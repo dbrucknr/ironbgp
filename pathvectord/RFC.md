@@ -386,7 +386,7 @@ GR window.
 | §4 NOTIFICATION from peer without N-bit → flush immediately (RFC 4724 §4.2 preserved) | `src/daemon/peer.rs` — `on_terminated` | ✅ | `notification_without_peer_n_bit_flushes` |
 | §4 WE must have N-bit for notification mode to engage; otherwise flush immediately | `src/daemon/peer.rs` — `on_terminated` | ✅ | `notification_flushes_when_local_daemon_has_no_gr` |
 | §4 "generating": Hold Timer expiry, header / FSM / UPDATE errors and automatic resets open a GR window with the N bit and flush without it — **fixed 2026-11-27 (issue #203)** | `pathvector-session/src/transport/mod.rs` (`local_reason`), `src/daemon/peer.rs` | ✅ | `daemon::gr_notification_tests::{hold_timer_expiry,message_header_error,unexpected_message,update_error_reset,automatic_reset}_retains_only_with_the_n_bit` |
-| §4 "generating" / §3.1 / §5.1 / §5.2: peer removal, which deletes the peer's routes and keeps it down, sends its Cease "Administrative Shutdown" inside a Hard Reset when both speakers set the N bit, the shutdown communication inside the encapsulated NOTIFICATION; unchanged without the bit — **fixed 2026-11-30 (issue #217)** | `src/daemon/peer.rs` (`SessionCommand::HardStop`), `pathvector-session/src/fsm/mod.rs` (`hard_reset_if_negotiated`) | ✅ | `daemon::remove_peer_hard_reset_tests` (real session, both N-bit states, with and without a message), e2e: `gr_phase2_rfc8538_remove_peer_makes_gobgp_drop_our_route` |
+| §4 "generating" / §3.1 / §5.1: peer removal, which deletes the peer's routes and keeps it down, sends its Cease inside a Hard Reset when both speakers set the N bit; unchanged without the bit — **fixed 2026-11-30 (issue #217)**. The encapsulated Cease is "Peer De-configured" (RFC 4486 §4) with no data since 2026-12-03 (issue #226); it was "Administrative Shutdown" with the shutdown communication | `src/daemon/peer.rs` (`SessionCommand::HardStop`), `pathvector-session/src/fsm/mod.rs` (`hard_reset_if_negotiated`) | ✅ | `daemon::remove_peer_hard_reset_tests` (real session, both N-bit states, with and without a message), e2e: `gr_phase2_rfc8538_remove_peer_makes_gobgp_drop_our_route` |
 | §2 the parameters of the last Established session apply to a NOTIFICATION sent before the next one is established | `pathvector-session/src/fsm/mod.rs` | ✅ | `removal_during_reconnection_goes_by_the_last_established_session`, `fsm::hard_reset_tests::the_last_established_session_decides` |
 | §5.1 "Provide user control" for Cease / Administrative Reset (a suggestion) | — | n/a | pathvectord has no operation that sends Administrative Reset |
 | §3.1/§4/§5.1 the maximum-prefix Cease, whose routes are deleted, is sent inside a Hard Reset when both speakers set the N bit (whatever Restart Time the peer gave), and plain otherwise | `src/daemon/max_prefix_cease.rs`, `src/daemon/gr.rs` (`n_bit_exchanged`) | ✅ | `the_cease_is_a_hard_reset_exactly_when_the_n_bit_was_exchanged`, `the_n_bit_of_an_earlier_session_does_not_count`, `max_prefix_hard_reset_stays_down` (real session) |
@@ -631,7 +631,9 @@ Route struct fields for carrying the attributes live in `pathvector-rib`.
 ## RFC 9003 — Extended BGP Administrative Shutdown Communication (Daemon Integration)
 
 **Owns:** Reading `shutdown_message: Option<String>` from `PeerConfig`; sending the encoded
-payload in `Cease/AdministrativeShutdown` NOTIFICATION during `RemovePeer`.  
+payload in the `Cease/AdministrativeShutdown` NOTIFICATION of the coordinated shutdown
+(`src/shutdown/policy.rs`). `RemovePeer` sends `Cease/PeerDeconfigured` without it
+(ADR-024).  
 **Boundary:** Wire encoding of the payload (1-byte length + UTF-8, max 128 bytes) lives in
 `pathvector-session::message::notification::encode_shutdown_message`.  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc9003
@@ -639,8 +641,7 @@ payload in `Cease/AdministrativeShutdown` NOTIFICATION during `RemovePeer`.
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
 | `shutdown_message: Option<String>` in `PeerConfig` | `src/config.rs` | ✅ | `test_sidecar_round_trips_all_fields` |
-| `RemovePeer` sends `Cease/AdministrativeShutdown` with encoded reason when configured; with the RFC 8538 N bit, encapsulated in a Hard Reset (§5.2) | `src/daemon/peer.rs` | ✅ | `remove_peer_with_shutdown_message_sends_rfc9003_notification`, `removal_is_a_hard_reset_exactly_when_the_n_bit_was_exchanged` |
-| `RemovePeer` sends a bare `Cease/AdministrativeShutdown` when no message is configured | `src/daemon/peer.rs` | ✅ | `remove_peer_without_shutdown_message_sends_a_bare_cease` |
+| §2 "The Error Subcode value MUST be one of the following values: 2 ("Administrative Shutdown") or 4 ("Administrative Reset")": `RemovePeer` sends `Cease/PeerDeconfigured` (RFC 4486 §4), so a configured message is not sent with it, with or without the RFC 8538 N bit — **changed 2026-12-03 (issue #226, ADR-024)**; it used to send `Cease/AdministrativeShutdown` with the message | `src/daemon/peer.rs` | ✅ | `remove_peer_with_shutdown_message_sends_peer_deconfigured_without_it`, `remove_peer_without_shutdown_message_sends_a_bare_cease`, `removal_is_a_hard_reset_exactly_when_the_n_bit_was_exchanged` |
 
 ---
 
@@ -654,9 +655,29 @@ to the `pathvector-session` transport layer via `SessionHandle`.
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
 | Detect when both the local and remote side open a connection to each other: an inbound connection arriving in OpenSent/OpenConfirm, or the session's own dial completing after an inbound connection was adopted, is staged as a candidate, sent our OPEN at once (RFC 4271 §8.2.1/§8.2.2, so §6.8 can always run), and resolved once its OPEN is read; its BGP Identifier must equal the existing connection's peer | `pathvector-session/src/transport/mod.rs` (`handle_incoming_connection`, `try_resolve_pending_candidate`) | ✅ | `test_collision_candidate_mismatched_bgp_id_rejected_existing_survives`, `test_collision_candidate_deferred_in_open_sent_rejected_once_primary_id_known`, `two_sessions_that_adopt_inbound_first_both_establish`, `two_sessions_whose_dials_complete_first_both_establish` (in `pathvector-session`; issues #364, #366) |
-| Keep the connection initiated by the router with higher BGP Identifier (RFC 4271 §6.8 rules 2 and 3) | `pathvector-session/src/transport/mod.rs` (`try_resolve_pending_candidate`) | ✅ | Fixed 2026-07-16 (`RFC_AUDIT.md` §6.8; the comparison used to be inverted). The rule depends on who initiated the candidate (`candidate_wins_collision`): an inbound candidate wins when `local_bgp_id < open.bgp_id`, and the session's own late dial wins when `local_bgp_id > open.bgp_id`. `test_collision_candidate_matching_id_lower_local_adopts_incoming_end_to_end`, `test_collision_candidate_matching_id_higher_local_keeps_existing_rejects_candidate`, `late_dial_loses_the_collision_to_a_higher_id_peer`, `late_dial_wins_the_collision_against_a_lower_id_peer` (in `pathvector-session`) |
+| Keep the connection initiated by the router with higher BGP Identifier (RFC 4271 §6.8 rules 2 and 3); with equal identifiers, the router with the larger AS number (RFC 6286 §2.3, fixed 2026-12-03, issues #99, #367: see `pathvector-session/RFC.md`) | `pathvector-session/src/transport/mod.rs` (`try_resolve_pending_candidate`) | ✅ | Fixed 2026-07-16 (`RFC_AUDIT.md` §6.8; the comparison used to be inverted). The rule depends on who initiated the candidate (`candidate_wins_collision`): an inbound candidate wins when `local_bgp_id < open.bgp_id`, and the session's own late dial wins when `local_bgp_id > open.bgp_id`. `test_collision_candidate_matching_id_lower_local_adopts_incoming_end_to_end`, `test_collision_candidate_matching_id_higher_local_keeps_existing_rejects_candidate`, `late_dial_loses_the_collision_to_a_higher_id_peer`, `late_dial_wins_the_collision_against_a_lower_id_peer` (in `pathvector-session`) |
 | Send NOTIFICATION Cease / Connection Collision Resolution on the connection closed by collision resolution | `pathvector-session/src/fsm/mod.rs` (`CollisionDetected` in `on_open_sent`, `on_open_confirm`) | ✅ | Fixed (`RFC_AUDIT.md` §6.8). Whichever connection loses the comparison gets Cease subcode 7. Since #365 every candidate has been sent our OPEN, so a losing candidate also gets it; a candidate that turns out not to be a collision with this session (a different BGP Identifier, or the wrong direction) gets Cease / Connection Rejected (RFC 4486 §4) instead. A dial that completes while Established is closed with nothing sent, since no OPEN went out on it (§8.1.1 `SendNOTIFICATIONwithoutOPEN` is not supported). `test_collision_detected_in_open_sent_resets_to_active`, `test_collision_detected_in_open_confirm_resets_to_active`; end to end `test_collision_candidate_matching_id_lower_local_adopts_incoming_end_to_end`, `test_collision_candidate_matching_id_higher_local_keeps_existing_rejects_candidate` (subcode 7), `test_collision_candidate_mismatched_bgp_id_rejected_existing_survives` (Connection Rejected), `late_dial_success_in_established_is_closed` (in `pathvector-session`) |
 | RFC 4724 §5: when GR capability (≥1 AFI/SAFI) was negotiated for an Established session, a new incoming connection (Event 16/17) must be treated as peer restart — retain routes, drop the *old* connection, move to Connect — not rejected as an ordinary collision | `pathvector-session/src/transport/mod.rs` | ✅ | Fixed 2026-07-16 (`fix/rfc4271-collision-resolution`, `TODO.md` #17). `handle_incoming_connection`'s `State::Established` arm now checks GR-negotiated status and retains routes/drops the old connection/moves to Connect for GR peers instead of rejecting. See `RFC_AUDIT.md`'s RFC 4724 §5 entry. `test_incoming_connection_while_established_with_gr_matching_id_closes_old_no_notification`, `test_incoming_connection_while_established_with_gr_mismatched_id_rejected` (in `pathvector-session`) |
+
+---
+
+## RFC 4486 §4 — The Cease Subcode for Each Teardown (Daemon Integration)
+
+**Owns:** Which Cease subcode each teardown the daemon starts sends. The full audit of
+every send site, with the clauses, is in `RFC_AUDIT.md` ("Cease subcodes the daemon
+sends", 2026-12-03).  
+**Datatracker:** https://datatracker.ietf.org/doc/html/rfc4486#section-4  
+**Amendments checked (2026-12-03):** RFC 4486 is updated by RFC 8203 and RFC 9003 (which
+obsoletes RFC 8203); both only add the Shutdown Communication to subcodes 2 and 4.
+
+| Requirement | File | Status | Verified by |
+|---|---|---|---|
+| "If a BGP speaker decides to de-configure a peer, then the speaker SHOULD send ... "Peer De-configured"": `RemovePeer` sends subcode 3, inside a Hard Reset with the RFC 8538 N bit — **fixed 2026-12-03 (issue #226)**; it sent Administrative Shutdown | `src/daemon/peer.rs` | ✅ | `remove_peer_without_shutdown_message_sends_a_bare_cease`, `remove_peer_with_shutdown_message_sends_peer_deconfigured_without_it`, `removal_is_a_hard_reset_exactly_when_the_n_bit_was_exchanged`, `removing_an_established_peer_ends_its_tasks`, `removing_a_peer_in_open_sent_completes_and_ends_its_tasks` |
+| "administratively shut down": the coordinated shutdown (SIGTERM, SIGINT) sends subcode 2 with the RFC 9003 message | `src/shutdown/policy.rs` | ✅ | `the_notification_is_an_administrative_shutdown_with_the_reason`, `tests/shutdown.rs` |
+| "Connection Rejected" after accepting a transport connection: a held-down peer's session that reaches Established | `src/daemon/event_loop/batch.rs` | ✅ | `event_loop_idle_hold_blocks_reconnect` |
+| "Out of Resources" (MAY): an overflowed outbound channel or an unconsumed event backlog | `src/daemon/event_loop/`, `pathvector-session/src/transport/mod.rs` | ✅ | `event_loop_sends_stop_to_stalled_peer` |
+| "Connection Rejected" for a connection from an address that is not a configured peer ("e.g., the peer is not configured locally") | `src/daemon/peer.rs` (`route_inbound`) | ⚠️ | Not sent (SHOULD): the connection is closed before any OPEN, and RFC 4271 §8.1.1 `SendNOTIFICATIONwithoutOPEN` is not supported. Deliberate |
+| "Administrative Reset" (4) and "Other Configuration Change" (6) | — | n/a | No operation resets a session administratively or for a configuration change |
 
 ---
 
@@ -1000,7 +1021,7 @@ peer is added. The wire behaviour each rule protects is in `pathvector-session`.
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
 | RFC 6286 §2.1: the BGP Identifier is a 4-octet **non-zero** integer, so only `0.0.0.0` is refused (RFC 4271 §4.2's "valid IP host address" is relaxed) | `src/validation/daemon.rs` | ✅ | `only_a_zero_bgp_identifier_is_invalid` |
-| RFC 6286 §2.2: equality with a peer's identifier is known only from its OPEN | `pathvector-session` | n/a here | issue #99 |
+| RFC 6286 §2.2: equality with a peer's identifier is known only from its OPEN | `pathvector-session` (`validate_open`) | n/a here | Checked on each OPEN (issue #99): see `pathvector-session/RFC.md` |
 | RFC 4271 §4.2: "Hold Time MUST be either zero or at least three seconds", for the daemon default and each peer | `src/validation/daemon.rs` | ✅ | `hold_time_is_zero_or_at_least_three_everywhere` |
 | RFC 4271 §8.2.2: ConnectRetryTimer "SHOULD be sufficiently large to allow TCP initialization"; a configured 0 is refused because the session would raise it | `src/validation/peer.rs` | ✅ | `connect_retry_time_of_zero_is_refused` |
 | RFC 6793 §3: AS_TRANS (23456) is a placeholder, not an identity | `src/validation/asn.rs` | ✅ | `as_zero_and_as_trans_identify_no_speaker` |

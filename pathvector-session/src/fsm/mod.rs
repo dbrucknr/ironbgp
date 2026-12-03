@@ -383,6 +383,33 @@ impl Fsm {
         self.peer_open.as_ref().map(|o| o.bgp_id)
     }
 
+    /// The AS numbers, ours and the peer's, that RFC 6286 §2.3 compares when a
+    /// collision is between equal BGP Identifiers: "the connection initiated by
+    /// the BGP speaker with the larger AS number is preserved." §2.3: "This
+    /// extension covers cases in which the 4-octet AS numbers are involved".
+    ///
+    /// Each side's AS is the one its OPEN on this session carries, so both
+    /// speakers compare the same pair. RFC 6793 §4.1: when both OPENs carry the
+    /// four-octet AS capability, a speaker "MUST use the AS number encoded in
+    /// the Capability Value field ... in lieu of the "My Autonomous System"
+    /// field". Otherwise both `my_as` fields are compared; §4.2.1 allows such
+    /// a peering "only if the NEW BGP speaker has a two-octet AS number".
+    ///
+    /// Of several four-octet AS capabilities in `peer`, the first counts: the
+    /// one [`Fsm::validate_open`] checked against the expected peer AS.
+    pub(crate) fn collision_as_numbers(&self, peer: &OpenMessage) -> (u32, u32) {
+        match (
+            four_octet_as(&self.config.capabilities),
+            four_octet_as(&peer.capabilities),
+        ) {
+            (Some(ours), Some(theirs)) => (ours, theirs),
+            _ => (
+                u32::from(u16::try_from(self.config.public_as).unwrap_or(AS_TRANS)),
+                u32::from(peer.my_as),
+            ),
+        }
+    }
+
     /// The form `notification` takes when it ends the session for good: a
     /// Cease / Hard Reset carrying it if both speakers set the RFC 8538 "N" bit
     /// on the last established session, and unchanged otherwise.
@@ -1048,12 +1075,15 @@ impl Fsm {
             ));
         }
 
-        // RFC 4271 §6.2: BGP Identifier must be a valid unicast IPv4 address.
-        // Multicast (224.0.0.0/4) and broadcast (255.255.255.255) are not unicast.
-        // Unspecified (0.0.0.0) is explicitly prohibited by §4.2.
-        let bgp_id = peer.bgp_id;
-        if bgp_id == Ipv4Addr::UNSPECIFIED || bgp_id.is_multicast() || bgp_id == Ipv4Addr::BROADCAST
-        {
+        // RFC 6286 §2.2 replaces RFC 4271 §6.2's "valid unicast IP host
+        // address" rule: "If the BGP Identifier field of the OPEN message is
+        // zero, or if it is the same as the BGP Identifier of the local BGP
+        // speaker and the message is from an internal peer, then the Error
+        // Subcode is set to "Bad BGP Identifier"." §2.1 makes the identifier
+        // "a 4-octet, unsigned, non-zero integer", so a value that looks like
+        // a multicast or broadcast address is valid. The internal-peer half is
+        // below, once the peer's AS is known.
+        if peer.bgp_id == Ipv4Addr::UNSPECIFIED {
             return Err((
                 NotificationError::OpenMessage(OpenMsgError::BadBgpIdentifier),
                 vec![],
@@ -1070,10 +1100,13 @@ impl Fsm {
         };
         let peer_as = peer_speaker_as(peer).map_err(|_| bad_peer_as())?.as_u32();
 
-        // RFC 6286: BGP Identifier must be unique within the AS. An iBGP peer
-        // with the same BGP ID as the local speaker indicates a routing loop or
-        // misconfiguration — reject with BadBgpIdentifier.
-        if peer_as == self.config.local_as && peer.bgp_id == self.config.local_bgp_id {
+        // RFC 6286 §2.2, the internal-peer half (quoted above). §3: "In case of
+        // BGP Confederation, the whole confederation is considered as one AS
+        // for the purpose of supporting the AS-wide Unique BGP Identifier", so
+        // a fellow Member-AS counts as internal here. An external peer may
+        // share our identifier; §2.3 breaks the collision tie by AS number.
+        let internal = peer_as == self.config.local_as || self.config.confederation_member;
+        if internal && peer.bgp_id == self.config.local_bgp_id {
             return Err((
                 NotificationError::OpenMessage(OpenMsgError::BadBgpIdentifier),
                 vec![],
@@ -1222,16 +1255,16 @@ fn encode_unsupported_capabilities(caps: &[&Capability]) -> Vec<u8> {
 /// Prefers [`Capability::FourByteAsn`] (RFC 6793) over the two-byte `my_as`
 /// field, which may carry `AS_TRANS` when the real ASN exceeds 16 bits.
 fn resolve_as(open: &OpenMessage) -> u32 {
-    open.capabilities
-        .iter()
-        .find_map(|cap| {
-            if let Capability::FourByteAsn(n) = cap {
-                Some(*n)
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| u32::from(open.my_as))
+    four_octet_as(&open.capabilities).unwrap_or_else(|| u32::from(open.my_as))
+}
+
+/// The first [`Capability::FourByteAsn`] value among `capabilities`, the one
+/// [`resolve_as`] uses.
+fn four_octet_as(capabilities: &[Capability]) -> Option<u32> {
+    capabilities.iter().find_map(|cap| match cap {
+        Capability::FourByteAsn(n) => Some(*n),
+        _ => None,
+    })
 }
 
 /// The AS number the peer's OPEN claims, refusing AS 0 (RFC 7607 §2).
@@ -1782,50 +1815,38 @@ mod tests {
         assert!(matches!(find_send(&out), Some(BgpMessage::Keepalive)));
     }
 
+    /// RFC 6286 §2.1: "The BGP Identifier is a 4-octet, unsigned, non-zero
+    /// integer". §2.2 replaces RFC 4271 §6.2's "valid unicast IP host address"
+    /// rule: only zero, or our own identifier from an internal peer, is "Bad
+    /// BGP Identifier". So identifiers that read as multicast or broadcast
+    /// addresses are accepted (issue #99). These tests used to assert the
+    /// RFC 4271-only rejection.
     #[test]
-    fn test_multicast_bgp_id_rejected() {
-        let mut fsm = Fsm::new(default_config());
-        fsm.process(FsmInput::ManualStart);
-        fsm.process(FsmInput::TcpConnected);
-        let bad_open = BgpMessage::Open(OpenMessage {
-            version: 4,
-            my_as: 65002,
-            hold_time: 90,
-            bgp_id: Ipv4Addr::new(224, 0, 0, 1), // multicast — RFC 4271 §6.2
-            capabilities: vec![Capability::FourByteAsn(65002)],
-        });
-        let out = fsm.process(FsmInput::MessageReceived(bad_open));
-        assert_eq!(fsm.state(), State::Idle);
-        assert!(matches!(
-            find_send(&out),
-            Some(BgpMessage::Notification(NotificationMessage {
-                error: NotificationError::OpenMessage(OpenMsgError::BadBgpIdentifier),
-                ..
-            }))
-        ));
-    }
-
-    #[test]
-    fn test_broadcast_bgp_id_rejected() {
-        let mut fsm = Fsm::new(default_config());
-        fsm.process(FsmInput::ManualStart);
-        fsm.process(FsmInput::TcpConnected);
-        let bad_open = BgpMessage::Open(OpenMessage {
-            version: 4,
-            my_as: 65002,
-            hold_time: 90,
-            bgp_id: Ipv4Addr::BROADCAST, // 255.255.255.255 — RFC 4271 §6.2
-            capabilities: vec![Capability::FourByteAsn(65002)],
-        });
-        let out = fsm.process(FsmInput::MessageReceived(bad_open));
-        assert_eq!(fsm.state(), State::Idle);
-        assert!(matches!(
-            find_send(&out),
-            Some(BgpMessage::Notification(NotificationMessage {
-                error: NotificationError::OpenMessage(OpenMsgError::BadBgpIdentifier),
-                ..
-            }))
-        ));
+    fn test_multicast_and_broadcast_shaped_bgp_ids_are_accepted() {
+        for bgp_id in [
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::new(239, 255, 255, 255),
+            Ipv4Addr::new(240, 0, 0, 1),
+            Ipv4Addr::BROADCAST,
+        ] {
+            let mut fsm = Fsm::new(default_config());
+            fsm.process(FsmInput::ManualStart);
+            fsm.process(FsmInput::TcpConnected);
+            let open = BgpMessage::Open(OpenMessage {
+                version: 4,
+                my_as: 65002,
+                hold_time: 90,
+                bgp_id,
+                capabilities: vec![Capability::FourByteAsn(65002)],
+            });
+            let out = fsm.process(FsmInput::MessageReceived(open));
+            assert_eq!(
+                fsm.state(),
+                State::OpenConfirm,
+                "RFC 6286 §2.1: {bgp_id} is a non-zero identifier"
+            );
+            assert!(matches!(find_send(&out), Some(BgpMessage::Keepalive)));
+        }
     }
 
     // ── Hold timer expiry ─────────────────────────────────────────────────────
@@ -2688,6 +2709,107 @@ mod tests {
             n.error,
             NotificationError::OpenMessage(OpenMsgError::BadBgpIdentifier)
         );
+    }
+
+    /// RFC 6286 §3: "In case of BGP Confederation, the whole confederation is
+    /// considered as one AS for the purpose of supporting the AS-wide Unique
+    /// BGP Identifier." A fellow Member-AS is in our AS for §2.2, so our own
+    /// identifier in its OPEN is "Bad BGP Identifier", although its Member-AS
+    /// number differs from ours.
+    #[test]
+    fn test_confederation_member_with_same_bgp_id_is_rejected() {
+        let config = FsmConfig {
+            local_as: 65001,
+            peer_as: Some(65002),
+            confederation_member: true,
+            ..default_config()
+        };
+        let mut fsm = Fsm::new(config);
+        fsm.process(FsmInput::ManualStart);
+        fsm.process(FsmInput::TcpConnected);
+
+        let out = fsm.process(FsmInput::MessageReceived(BgpMessage::Open(OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 90,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 1), // our local_bgp_id
+            capabilities: vec![Capability::FourByteAsn(65002)],
+        })));
+
+        assert_eq!(fsm.state(), State::Idle);
+        let n = find_notification(&out).expect("expected BadBgpIdentifier NOTIFICATION");
+        assert_eq!(
+            n.error,
+            NotificationError::OpenMessage(OpenMsgError::BadBgpIdentifier)
+        );
+    }
+
+    /// RFC 6286 §2.3: "This extension covers cases in which the 4-octet AS
+    /// numbers are involved". RFC 6793 §4.1: with the capability on both sides
+    /// the speaker "MUST use the AS number encoded in the Capability Value
+    /// field ... in lieu of the "My Autonomous System" field", which for these
+    /// two ASes is `AS_TRANS` on both sides and could not break a tie.
+    #[test]
+    fn collision_as_numbers_are_the_four_octet_ones_when_both_sides_have_them() {
+        let fsm = Fsm::new(FsmConfig {
+            local_as: 4_200_000_002,
+            public_as: 4_200_000_002,
+            capabilities: vec![Capability::FourByteAsn(4_200_000_002)],
+            peer_as: Some(4_200_000_001),
+            ..default_config()
+        });
+        let peer = OpenMessage {
+            version: 4,
+            my_as: AS_TRANS,
+            hold_time: 90,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 1),
+            capabilities: vec![Capability::FourByteAsn(4_200_000_001)],
+        };
+        assert_eq!(
+            fsm.collision_as_numbers(&peer),
+            (4_200_000_002, 4_200_000_001)
+        );
+    }
+
+    /// Without the capability from the peer, the four-octet AS is not
+    /// negotiated and the peer only knows our `my_as` (RFC 6793 §4.2.1); both
+    /// speakers compare the two `my_as` fields.
+    #[test]
+    fn collision_as_numbers_are_the_two_octet_ones_without_the_capability() {
+        let fsm = Fsm::new(default_config()); // 65001, FourByteAsn(65001)
+        let peer = OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 90,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 1),
+            capabilities: vec![],
+        };
+        assert_eq!(fsm.collision_as_numbers(&peer), (65001, 65002));
+    }
+
+    /// AGENTS.md rule 4: the four-octet AS capability can repeat with
+    /// conflicting values, and neither RFC 6793 nor RFC 6286 says which counts.
+    /// The tie-break uses the first, the instance the expected peer AS was
+    /// checked against, so it cannot rank the peer by an AS it was not
+    /// validated as.
+    #[test]
+    fn collision_as_numbers_use_the_validated_instance_of_a_repeated_capability() {
+        let mut fsm = Fsm::new(default_config()); // expects peer AS 65002
+        fsm.process(FsmInput::ManualStart);
+        fsm.process(FsmInput::TcpConnected);
+        let peer = OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 90,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 1),
+            capabilities: vec![
+                Capability::FourByteAsn(65002),
+                Capability::FourByteAsn(64999),
+            ],
+        };
+        fsm.process(FsmInput::MessageReceived(BgpMessage::Open(peer.clone())));
+        assert_eq!(fsm.state(), State::OpenConfirm, "validated as AS 65002");
+        assert_eq!(fsm.collision_as_numbers(&peer), (65001, 65002));
     }
 
     #[test]

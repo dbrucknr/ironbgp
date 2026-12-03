@@ -181,9 +181,10 @@ service PeerService {
 
   /// Removes a BGP peer at runtime.
   ///
-  /// The session is torn down with a NOTIFICATION (Cease/Administrative
-  /// Shutdown; inside a Cease/Hard Reset if both speakers set the RFC 8538 "N"
-  /// bit), all routes received from the peer are withdrawn, and best-path
+  /// The session is torn down with a NOTIFICATION (Cease/Peer De-configured,
+  /// RFC 4486 §4, without the peer's shutdown_message; inside a
+  /// Cease/Hard Reset if both speakers set the RFC 8538 "N" bit), all routes
+  /// received from the peer are withdrawn, and best-path
   /// is recomputed for every affected prefix.  Remaining peers receive the
   /// resulting UPDATE messages before the peer entry is removed.
   ///

@@ -165,7 +165,7 @@ confirmed correct; the self-next-hop row is a confirmed gap, open as #318.
 | Unsupported Version Number → NOTIFICATION with Data = fallback version | **Confirmed gap — already tracked, not new** | `open.rs:39-43` returns `CodecError::UnsupportedVersion(version)` at decode time (below the header layer), which falls into the *already-documented* deferred bucket from the §6.1 work: "`CodecError` variants below the header layer... are not yet mapped to a NOTIFICATION; the connection is dropped silently" (`pathvector-session/RFC.md`'s §6.1 section). Not filing a new TODO item — this is the same gap, just confirmed to also cover this specific clause. | See the existing deferred note under §6.1 in `pathvector-session/RFC.md` |
 | Bad Peer AS → NOTIFICATION(OPEN Error, Bad Peer AS) | Confirmed correct | `fsm/mod.rs:670-677` checks `resolve_as(peer) != expected` | `test_bad_peer_as_sends_notification` (per `pathvector-session/RFC.md`) |
 | Unacceptable Hold Time (1 or 2 seconds) → NOTIFICATION | Confirmed correct | Already verified in the §4.2 pass above | `test_unacceptable_hold_time_sends_notification` |
-| Bad BGP Identifier: syntactically incorrect (not a valid unicast host address) → NOTIFICATION | Confirmed correct | `fsm/mod.rs:651-655` rejects `Ipv4Addr::UNSPECIFIED`, multicast, and `BROADCAST` *before* the separate same-as-us collision check at line 663 — confirmed by tracing `test_bad_bgp_id_sends_notification`'s test peer (`my_as: 65002`) against `default_config()`'s `local_as: 65001`: they differ, so the test is genuinely exercising the syntactic-validity branch, not accidentally passing through the collision branch | `test_bad_bgp_id_sends_notification` |
+| Bad BGP Identifier: syntactically incorrect (not a valid unicast host address) → NOTIFICATION | ~~Confirmed correct~~ **Superseded: RFC 6286 §2.2 replaces this clause; fixed 2026-12-03 (issue #99)**. Only zero, or our own identifier from an internal peer, is now Bad BGP Identifier; multicast- and broadcast-shaped identifiers are accepted. See "RFC 6286 — the BGP Identifier" below. Original note: | `fsm/mod.rs:651-655` rejects `Ipv4Addr::UNSPECIFIED`, multicast, and `BROADCAST` *before* the separate same-as-us collision check at line 663 — confirmed by tracing `test_bad_bgp_id_sends_notification`'s test peer (`my_as: 65002`) against `default_config()`'s `local_as: 65001`: they differ, so the test is genuinely exercising the syntactic-validity branch, not accidentally passing through the collision branch | `test_bad_bgp_id_sends_notification` |
 | Unrecognized Optional Parameter (parameter type, not capability code) → NOTIFICATION(OPEN Error, Unsupported Optional Parameters) | **Confirmed gap. Fixed 2026-07-31 — see TODO.md #14** (`fix/rfc4271-unrecognized-optional-parameter-and-attribute`). | `decode_capabilities` now returns `CodecError::UnsupportedOptionalParameter { param_type }` for any Parameter Type other than 2, mapped to NOTIFICATION(OPEN Error, `OpenMsgError::UnsupportedOptionalParameter`) in `header_error_notification`. Confirmed via direct RFC 5492 read that it doesn't revise this clause — it only adds the separate, finer-grained Unsupported Capability subcode for an individual capability inside an already-recognized Capabilities parameter. | `test_unknown_opt_param_type_is_rejected`, `test_authentication_opt_param_type_1_is_rejected`, `test_unrecognized_opt_param_after_valid_capabilities_still_rejected`, `test_unsupported_optional_parameter_sends_open_message_notification` |
 | Recognized-but-malformed Optional Parameter → subcode 0 (Unspecific) | ~~Needs investigation~~ **Confirmed gap, open — tracked by [#101](https://github.com/dbrucknr/pathvector/issues/101)** (resolved 2026-12-02, issue #231) | RFC 4271 §6.2: "If one of the Optional Parameters in the OPEN message is recognized, but is malformed, then the Error Subcode MUST be set to 0 (Unspecific)." RFC 5492 and RFC 9072 add other subcodes but do not revise this one. A Capabilities parameter (type 2) whose capability is too short fails in `decode_capability` with `CodecError::InvalidCapability`; one whose capability length overruns the parameter fails in `decode_capabilities` with `Truncated`. Neither is mapped by `header_error_notification` (`transport/mod.rs`, catch-all `_ => return None`), so the connection is dropped with no NOTIFICATION at all — the same unmapped-body-error bucket as Unsupported Version above. Read from source; the decoder errors are proven by `open.rs`'s `InvalidCapability` tests | [#101](https://github.com/dbrucknr/pathvector/issues/101): map it to OPEN Message Error / subcode 0 and test it on the wire |
 
@@ -1352,7 +1352,9 @@ RFC 8203, the reference RFC 8538 §5.2 names).
   subcodes encapsulated within."
 
 **Choices:** removal keeps the subcode it already sent (2) rather than RFC 4486's
-"Peer De-configured" ([#226](https://github.com/dbrucknr/pathvector/issues/226));
+"Peer De-configured" ([#226](https://github.com/dbrucknr/pathvector/issues/226);
+**changed 2026-12-03**: removal now sends subcode 3, see "Cease subcodes the
+daemon sends" below);
 the session task decides, so no daemon bookkeeping can lag the wire; no
 Administrative Reset setting, there being nothing that sends it.
 
@@ -1450,3 +1452,83 @@ loopback TCP (`pathvector-session/tests/error_recovery.rs`).
 | "Ignored" read as treat-as-withdraw (removed from Adj-RIB-In) rather than as an ineligible replacement kept there, which issue #138 chose for an AS_PATH loop | Interpretation | Nothing of a looped route is stored, so it never counts toward max-prefix and never needs a re-evaluation gate. Both readings take the older route out of service. Recorded as `DECISIONS.md` ADR-014 |
 | An UPDATE that announces nothing has no route to ignore | Interpretation | Processed as sent, so RFC 7606 §5.2 still resets the session for a missing ORIGIN |
 | The check runs only on a reflector (`rr_clients` non-empty). §8's ORIGINATOR_ID sentence applies to any "router that recognizes the ORIGINATOR_ID attribute", so a client could check it too | Found while reading | Not changed here |
+
+## Cease subcodes the daemon sends (RFC 4486 §4, RFC 9003 §2, RFC 8538) (2026-12-03, issue #226)
+
+**Method:** fetched RFC 4486, RFC 9003, RFC 8203, RFC 8538 and RFC 4271 from
+rfc-editor.org. The RFC index lists RFC 4486 as updated by RFC 8203 and RFC
+9003 (RFC 9003 obsoletes RFC 8203) and nothing else; RFC 8538 updates RFC 4724
+and is not updated. Every production site that builds a Cease was listed with
+`grep CeaseError::` and read.
+
+* RFC 4486 §4: "If a BGP speaker decides to administratively shut down its
+  peering with a neighbor, then the speaker SHOULD send a NOTIFICATION message
+  with the Error Code Cease and the Error Subcode "Administrative Shutdown"."
+  "If a BGP speaker decides to de-configure a peer, then the speaker SHOULD
+  send a NOTIFICATION message with the Error Code Cease and the Error Subcode
+  "Peer De-configured"." "If a BGP speaker decides to disallow a BGP
+  connection (e.g., the peer is not configured locally) after the speaker
+  accepts a transport protocol connection, then the BGP speaker SHOULD send
+  ... "Connection Rejected"." Collision resolution: "the subcode SHOULD be set
+  to "Connection Collision Resolution"." "If a BGP speaker runs out of
+  resources (e.g., memory) and decides to reset a session, then the speaker
+  MAY send ... "Out of Resources"." Maximum prefixes: "MUST send ... "Maximum
+  Number of Prefixes Reached"."
+* RFC 9003 §2: "Subcode: The Error Subcode value MUST be one of the following
+  values: 2 ("Administrative Shutdown") or 4 ("Administrative Reset")."
+* RFC 8538 §3.1: "When the "N" bit has been exchanged, a Hard Reset message is
+  used to indicate to the peer that the session is to be fully terminated",
+  encapsulating the original ErrCode, Subcode and Data. §5.1 suggests Hard
+  Reset for subcodes 1-3 and "Provide user control" for 4 ("suggestions, not
+  requirements"). §5.2: with a shutdown communication "the subcode of the
+  outermost Cease MUST be Hard Reset, with the Administrative Shutdown or
+  Administrative Reset subcodes encapsulated within."
+
+| Send site | Situation | Subcode before | Subcode now | Clause |
+|---|---|---|---|---|
+| `pathvectord` `RemovePeer` (`daemon/peer.rs`) | Peer removed at runtime | 2 Administrative Shutdown, with `shutdown_message` | **3 Peer De-configured, no data**; inside Hard Reset (9) with the N bit | RFC 4486 §4; RFC 9003 §2 (no message with 3); RFC 8538 §3.1, §5.1 |
+| `pathvectord` coordinated shutdown (`shutdown/policy.rs`) | SIGTERM / SIGINT | 2, with `shutdown_message` | 2, unchanged; Hard Reset in `withdraw` mode | RFC 4486 §4 "administratively shut down"; RFC 9003 §2; RFC 8538 §5.2 |
+| `pathvectord` max-prefix (`max_prefix_cease.rs`) | Prefix limit exceeded | 1 | 1, unchanged; inside Hard Reset with the N bit | RFC 4486 §4 (MUST); RFC 8538 §5.1 |
+| `pathvectord` held-down peer reaching Established (`event_loop/batch.rs`, `hold_down`) | Connection from a peer held down after max-prefix | 5 Connection Rejected | 5, unchanged | RFC 4486 §4 "disallow a BGP connection ... after the speaker accepts a transport protocol connection" |
+| `pathvectord` outbound overflow, stalled consumer (`event_loop/batch.rs`, `timers.rs`, `automatic_stop`) | Outbound UPDATE channel overflowed | 8 Out of Resources | 8, unchanged | RFC 4486 §4 "runs out of resources ... MAY" |
+| `pathvector-session` event backlog (`transport/mod.rs`) | Session events not consumed | 8 | 8, unchanged | RFC 4486 §4 |
+| `pathvector-session` `ManualStop` (`fsm/mod.rs`, OpenSent/OpenConfirm/Established; `transport/mod.rs` for a staged candidate) | `SessionHandle::stop`, an operator stop | 2 | 2, unchanged | RFC 4486 §4 "administratively shut down" |
+| `pathvector-session` `CollisionDetected` (`fsm/mod.rs`) and losing candidates (`transport/mod.rs`) | RFC 4271 §6.8 loser | 7 | 7, unchanged | RFC 4486 §4; RFC 4271 §6.8 |
+| `pathvector-session` candidate that is not a collision (`transport/mod.rs`) | Wrong direction or another identifier | 5 | 5, unchanged | RFC 4486 §4 |
+| Inbound connection from an unconfigured address (`daemon/peer.rs`, `route_inbound`) | Not a configured peer | none (closed) | none, unchanged | RFC 4486 §4 SHOULD not met: no OPEN was sent and RFC 4271 §8.1.1 `SendNOTIFICATIONwithoutOPEN` is not supported; recorded in `pathvectord/RFC.md` |
+| — | Administrative Reset (4), Other Configuration Change (6) | never sent | never sent | No operation resets a session administratively or for a configuration change |
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| `RemovePeer` sent Administrative Shutdown (2), plain and inside a Hard Reset | Confirmed gap (failing-first daemon tests) | Fixed: Peer De-configured (3). `removal_is_a_hard_reset_exactly_when_the_n_bit_was_exchanged`, `remove_peer_with_shutdown_message_sends_peer_deconfigured_without_it` and two `session_retire_tests` asserted subcode 2 and were corrected |
+| A configured `shutdown_message` cannot go with subcode 3 (RFC 9003 §2) | Interpretation | Not sent on removal; still sent by the coordinated shutdown. `DECISIONS.md` ADR-024 |
+
+## RFC 6286 — the BGP Identifier (2026-12-03, issues #99, #367)
+
+**Method:** fetched RFC 6286, RFC 4271 (§4.2, §6.2, §6.8), RFC 6793 §4 and RFC
+5065 from rfc-editor.org. RFC 6286 updates RFC 4271 and is not itself updated.
+
+* RFC 6286 §2.1: "The BGP Identifier is a 4-octet, unsigned, non-zero integer
+  that should be unique within an AS."
+* §2.2: "If the BGP Identifier field of the OPEN message is zero, or if it is
+  the same as the BGP Identifier of the local BGP speaker and the message is
+  from an internal peer, then the Error Subcode is set to "Bad BGP
+  Identifier"." This replaces RFC 4271 §6.2: "Syntactic correctness means that
+  the BGP Identifier field represents a valid unicast IP host address."
+* §2.3: "If the BGP Identifiers of the peers involved in the connection
+  collision are identical, then the connection initiated by the BGP speaker
+  with the larger AS number is preserved." "This extension covers cases in
+  which the 4-octet AS numbers are involved".
+* §3: "In case of BGP Confederation, the whole confederation is considered as
+  one AS for the purpose of supporting the AS-wide Unique BGP Identifier."
+* RFC 6793 §4.1: a NEW speaker "MUST use the AS number encoded in the
+  Capability Value field ... in lieu of the "My Autonomous System" field".
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| `validate_open` refused multicast- and broadcast-shaped identifiers, the superseded RFC 4271 §6.2 rule; `test_multicast_bgp_id_rejected` and `test_broadcast_bgp_id_rejected` asserted it | Confirmed gap (failing-first test) | Fixed: only zero is refused on its own. The two tests were replaced by `test_multicast_and_broadcast_shaped_bgp_ids_are_accepted` |
+| A confederation Member-AS peer with our identifier was accepted (only `peer_as == local_as` counted as internal) | Confirmed gap (failing-first test) | Fixed: a confederation member counts as internal (§3). `test_confederation_member_with_same_bgp_id_is_rejected` |
+| Equal identifiers kept the existing connection in a collision; two real speakers with equal identifiers each closed the other's connection and neither reached Established | Confirmed gap (failing-first two-session tests) | Fixed: `candidate_wins_collision` orders (identifier, AS) pairs; the AS is the four-octet one when both OPENs carry the capability, otherwise `my_as`. Four `equal_identifiers_*` two-session tests (both arrival orders, two- and four-octet ASes) |
+| The four-octet AS capability may repeat with different values; neither RFC says which counts | Interpretation (AGENTS.md rule 4) | The tie-break uses the first, the instance validated against the expected peer AS. `collision_as_numbers_use_the_validated_instance_of_a_repeated_capability` |
+| Two other internal peers sharing an identifier ("should be unique within an AS") | Found while reading | Not detected: §2.2 only requires comparing with our own identifier |
+
