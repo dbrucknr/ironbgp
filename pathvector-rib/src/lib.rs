@@ -6,6 +6,7 @@ pub mod best_path;
 mod best_table;
 mod canonical;
 pub mod loc_rib;
+pub mod next_hop;
 pub mod oracle;
 pub mod outbound;
 

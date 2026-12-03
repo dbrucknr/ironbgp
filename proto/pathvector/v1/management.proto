@@ -96,6 +96,41 @@ message Route {
   bool atomic_aggregate = 12;
   /// AGGREGATOR attribute (RFC 4271 §5.1.7); absent if not set.
   optional Aggregator aggregator = 13;
+  /// Locally originated routes only (ListOriginatedRoutes); empty for every
+  /// other route. A per-prefix observation of the daemon's Adj-RIB-Out at the
+  /// moment of the read: for each peer that has an entry for this prefix, the
+  /// NEXT_HOP of that entry. Diagnostic state, not a delivery receipt:
+  ///   - The entry is for whichever path is selected for the prefix toward
+  ///     that peer. That can be a better learned route rather than this
+  ///     originated one, and then the next hop is that route's.
+  ///   - It can be the previous advertisement while a newer one is held back
+  ///     by MRAI (RFC 4271 section 9.2.1.1), or a decision that is queued and
+  ///     not yet written to the session.
+  ///   - Neither its presence nor its value says the peer received, accepted
+  ///     or installed the route. Check that at the receiving router.
+  /// A peer that is not listed has no entry: its session is not established,
+  /// export policy rejects the route, the next hop does not resolve, an EXACT
+  /// route is withheld from it, or nothing has been advertised to it yet. The
+  /// list does not tell these apart, nor queued from sent. ADR-018 item 6
+  /// (DECISIONS.md) asks for that per-peer readback; it is not implemented, and is
+  /// tracked in issue #359. Compare it with `next_hop` to find a
+  /// peer that has something else, which is the case under the default
+  /// `rewrite` of an eBGP peer (see OriginateRouteRequest.next_hop).
+  repeated AdvertisedNextHop advertised_next_hops = 14;
+  /// Locally originated routes only: true if the route was originated with
+  /// NEXT_HOP_REQUIREMENT_EXACT.
+  bool next_hop_required = 15;
+}
+
+/// The NEXT_HOP of one peer's Adj-RIB-Out entry for a prefix. See
+/// Route.advertised_next_hops for what it does and does not mean.
+message AdvertisedNextHop {
+  /// IPv4 or IPv6 address of the peer.
+  string peer_address = 1;
+  /// The NEXT_HOP, in the notation of the prefix's family. For an IPv6 next hop
+  /// that also carries a link-local address (RFC 2545 section 3), the global
+  /// address.
+  string next_hop = 2;
 }
 
 /// What a pathvectord restart does to the change a mutating RPC makes.
@@ -248,6 +283,11 @@ message PeerState {
   /// capability in OPEN. Empty string if the session is not established or
   /// the peer did not advertise a Role capability.
   string negotiated_role = 15;
+  /// The configured treatment of an originated IPv4 route's next hop: REWRITE
+  /// or PRESERVE, never UNSPECIFIED.
+  OriginatedNextHopMode originated_next_hop_v4 = 16;
+  /// The same for an originated IPv6 route.
+  OriginatedNextHopMode originated_next_hop_v6 = 17;
 }
 
 /// Event type for WatchPeers stream.
@@ -276,6 +316,28 @@ message PeerEvent {
 
 message WatchPeersRequest {}
 
+/// What a session does with the NEXT_HOP of a route this speaker originated
+/// (OriginationService), for one address family.
+///
+/// REWRITE is the conventional behaviour of RFC 4271 section 5.1.3: toward an
+/// eBGP peer the route carries the daemon's own address on the session,
+/// whatever next hop it was originated with. PRESERVE sends the next hop it
+/// was originated with, to this peer, whatever the peer's type and
+/// `next_hop_self`.
+///
+/// PRESERVE is a configured deviation from the section 5.1.3 default toward an
+/// external peer, not something the RFC authorises: a "third party" next hop
+/// is allowed there only "provided that peer X shares a common subnet with
+/// this address", which the daemon does not check. The SHALL NOT of the same
+/// section still holds: a peer is never sent its own address as the next hop of
+/// a route this speaker originated. Learned routes are never affected.
+enum OriginatedNextHopMode {
+  /// On AddPeer, the default: REWRITE.
+  ORIGINATED_NEXT_HOP_MODE_UNSPECIFIED = 0;
+  ORIGINATED_NEXT_HOP_MODE_REWRITE     = 1;
+  ORIGINATED_NEXT_HOP_MODE_PRESERVE    = 2;
+}
+
 message AddPeerRequest {
   /// IPv4 or IPv6 address of the new peer.
   string address = 1;
@@ -291,6 +353,11 @@ message AddPeerRequest {
   PolicyAction export_default = 5;
   /// RFC 2385 TCP MD5 authentication key.  Empty string means no MD5.
   string md5_password = 6;
+  /// What this session does with the next hop of an originated IPv4 route.
+  /// UNSPECIFIED means REWRITE. See OriginatedNextHopMode.
+  OriginatedNextHopMode originated_next_hop_v4 = 7;
+  /// The same for an originated IPv6 route. The two families are independent.
+  OriginatedNextHopMode originated_next_hop_v6 = 8;
 }
 
 message AddPeerResponse {
@@ -573,26 +640,54 @@ message ClearStoredPolicyResponse {
 
 // ── Origination service ───────────────────────────────────────────────────────
 
+/// Whether a caller depends on the next hop it gave. See
+/// OriginateRouteRequest.next_hop_requirement.
+enum NextHopRequirement {
+  /// The same as NEXT_HOP_REQUIREMENT_EXPORT_POLICY.
+  NEXT_HOP_REQUIREMENT_UNSPECIFIED   = 0;
+  /// The next hop is a starting point: each peer is sent what its session
+  /// settings and the export policy produce, which may be another address. The
+  /// response says which.
+  NEXT_HOP_REQUIREMENT_EXPORT_POLICY = 1;
+  /// Every peer that is sent the route must be sent exactly this next hop.
+  /// A request for which that cannot be done is rejected, not weakened.
+  NEXT_HOP_REQUIREMENT_EXACT         = 2;
+}
+
 /// Parameters for a single locally originated route.
 message OriginateRouteRequest {
   /// Prefix in CIDR notation, e.g. "1.2.3.4/32".
   string prefix   = 1;
   /// Forwarding next-hop, an address of the prefix's family.
   ///
-  /// A peer is never sent its own address as next hop: the peer whose session
-  /// address this is gets the daemon's own address instead (RFC 4271 section
-  /// 5.1.3), or no route if the daemon has none for the family.
+  /// What a peer is sent depends on the peer, unless `next_hop_requirement` is
+  /// EXACT (then it is this address, or the RPC fails):
+  ///
+  ///   eBGP peer         the daemon's own address on the session (RFC 4271
+  ///                     section 5.1.3), whatever this field says, unless the
+  ///                     peer's originated_next_hop mode for the family is
+  ///                     PRESERVE: then this address.
+  ///   iBGP/confederation  this address; the daemon's own address where the
+  ///                     peer has next_hop_self, unless PRESERVE.
+  ///
+  /// A peer is never sent its own address as next hop (RFC 4271 section
+  /// 5.1.3: "SHALL NOT be advertised to a peer using an address of that
+  /// peer as NEXT_HOP"). If this is the session address of a peer, that peer
+  /// is sent the daemon's own address instead, or no route if the daemon has
+  /// none for the family, and an EXACT request is rejected.
+  ///
+  /// The response and ListOriginatedRoutes report the next hop in each peer's
+  /// Adj-RIB-Out entry for the prefix (see Route.advertised_next_hops); the
+  /// success of this call does not by itself say any peer has this address.
   ///
   /// IPv4 prefix: required, in dotted-decimal notation, not "0.0.0.0".
   ///
   /// IPv6 prefix: "" or "::" means this speaker. Every peer is then sent the
-  /// daemon's `local_ipv6`, and no peer is sent the route while that is unset.
-  /// Any other value must be an IPv6 address that is not link-local, loopback,
-  /// multicast or IPv4-mapped. It must resolve for the route to be advertised.
-  /// iBGP and confederation peers are sent it (`local_ipv6` where
-  /// next_hop_self applies); eBGP peers are sent `local_ipv6`, and nothing
-  /// while that is unset. An originated IPv6 route is not installed in the
-  /// kernel.
+  /// daemon's `local_ipv6`, and no peer is sent the route while that is unset;
+  /// an EXACT request must name an address. Any other value must be an IPv6
+  /// address that is not link-local, loopback, multicast or IPv4-mapped
+  /// (RFC 2545 section 3: the global address). It must resolve for the route to
+  /// be advertised. An originated IPv6 route is not installed in the kernel.
   string next_hop = 2;
   /// ORIGIN attribute.
   Origin origin   = 3;
@@ -606,11 +701,40 @@ message OriginateRouteRequest {
   optional uint32 local_pref = 7;
   /// MULTI_EXIT_DISC; absent means unset.
   optional uint32 med        = 8;
+  /// Whether `next_hop` must be what peers are sent. UNSPECIFIED is the
+  /// normal export policy.
+  ///
+  /// EXACT constrains exports of this locally originated route only. It does
+  /// not constrain a competing learned route for the same prefix, and it does
+  /// not require this route to win best-path selection: where a learned route
+  /// is selected instead, that route is exported as usual, with its own next
+  /// hop.
+  ///
+  /// EXACT is checked before anything is committed, against every established
+  /// peer this route would be advertised to (after export policy): if one would
+  /// be sent this route with another address, or could not be sent it because
+  /// the address is its own, the call fails with FAILED_PRECONDITION naming the
+  /// peers, and no route is originated or changed. A successful EXACT call
+  /// therefore never means "this route was advertised with a different next
+  /// hop".
+  ///
+  /// After success this route is still never sent with a different next hop:
+  /// a peer whose session comes up later, or whose export policy or settings
+  /// change, and that would be sent this route with another address, is not
+  /// sent it at all (a warning is logged). Use the response and
+  /// ListOriginatedRoutes to see the next hop in each peer's Adj-RIB-Out for
+  /// the prefix, which may be a learned route's.
+  NextHopRequirement next_hop_requirement = 9;
 }
 
 message OriginateRouteResponse {
   /// Always EPHEMERAL.
   Persistence persistence = 1;
+  /// The next hop in each peer's Adj-RIB-Out entry for the prefix as this
+  /// call returns: an observation, not a delivery receipt, and possibly a
+  /// better learned path's or an earlier advertisement's (see
+  /// Route.advertised_next_hops). Sorted by peer address.
+  repeated AdvertisedNextHop advertised_next_hops = 2;
 }
 
 /// Parameters for a batch origination call.
@@ -623,6 +747,17 @@ message OriginateRoutesResponse {
   uint32 count = 1;
   /// Always EPHEMERAL.
   Persistence persistence = 2;
+  /// One entry per request entry, in order: the Adj-RIB-Out observation for
+  /// its prefix (see Route.advertised_next_hops).
+  repeated OriginatedRouteResult results = 3;
+}
+
+/// The Adj-RIB-Out observation for one originated prefix.
+message OriginatedRouteResult {
+  /// The prefix in canonical form (host bits cleared).
+  string prefix = 1;
+  /// See OriginateRouteResponse.advertised_next_hops.
+  repeated AdvertisedNextHop advertised_next_hops = 2;
 }
 
 message WithdrawOriginatedRouteRequest {
@@ -666,7 +801,8 @@ message ListOriginatedRoutesResponse {
   /// Originated routes of both address families, IPv4 first. Each is the route
   /// as originated, with peer_address = "local", whether or not it is the best
   /// path. An IPv6 route requested with next_hop "" or "::" (this speaker) has
-  /// no next_hop here.
+  /// no next_hop here. `advertised_next_hops` is the Adj-RIB-Out observation
+  /// for each (see Route.advertised_next_hops).
   repeated Route routes = 1;
   /// Identifies the daemon process that answered: a new value after every
   /// restart, the same for the life of the process. Compare it only for
@@ -683,19 +819,41 @@ service OriginationService {
   /// established peers via export policy.  Idempotent: re-originating the same
   /// prefix replaces the previous route.
   ///
+  /// Success acknowledges local acceptance only: the route is held by this
+  /// daemon and is subject to best-path selection and export policy. It does
+  /// not mean any peer has received or installed it. A session that is down,
+  /// export policy, an unresolved next hop, a better competing path or MRAI
+  /// can each keep a peer from having it now. For EXACT, success also means
+  /// that no established peer export policy admits would be sent this
+  /// originated route with another next hop as the call is made, and that none
+  /// ever will be: such a peer is not sent this route at all. EXACT does not
+  /// constrain a competing learned route for the same prefix, nor require this
+  /// route to win best-path selection. Whether a receiving router accepts the
+  /// route, or discards traffic for it, has to be checked at that router.
+  ///
   /// Status codes:
   ///   INVALID_ARGUMENT — prefix or next_hop is malformed, next_hop cannot be a
-  ///                      next hop (see OriginateRouteRequest), or an
-  ///                      extended_community entry is not exactly 8 bytes
+  ///                      next hop (see OriginateRouteRequest), an EXACT
+  ///                      request names no address, or an extended_community
+  ///                      entry is not exactly 8 bytes
+  ///   FAILED_PRECONDITION — next_hop_requirement is EXACT and an established
+  ///                      peer would be sent this route with a different next
+  ///                      hop; nothing was originated
   rpc OriginateRoute(OriginateRouteRequest) returns (OriginateRouteResponse);
 
   /// Batch variant of OriginateRoute.  All routes are inserted before any
   /// outbound advertisement is computed, so a single propagation pass is
-  /// performed regardless of batch size.
+  /// performed regardless of batch size. Success means local acceptance of
+  /// every entry, as for OriginateRoute.
   ///
   /// Status codes:
   ///   INVALID_ARGUMENT — any entry has a malformed prefix, next_hop, or
-  ///                      extended_community
+  ///                      extended_community, or two entries name the same
+  ///                      prefix (host bits ignored) with different routes;
+  ///                      identical repeats are accepted as one route. No
+  ///                      entry of the batch was originated
+  ///   FAILED_PRECONDITION — any EXACT entry cannot be honoured (see
+  ///                      OriginateRoute); no entry of the batch was originated
   rpc OriginateRoutes(OriginateRoutesRequest) returns (OriginateRoutesResponse);
 
   /// Withdraws a single locally originated route.  No-op if the prefix was
@@ -772,4 +930,34 @@ service RpkiService {
   ///   FAILED_PRECONDITION — RPKI is not configured on this daemon
   ///   INVALID_ARGUMENT    — prefix is not valid CIDR notation
   rpc ValidateRoa(ValidateRoaRequest) returns (ValidateRoaResponse);
+}
+
+// ── Daemon ───────────────────────────────────────────────────────────────────
+
+/// A request behaviour a daemon may or may not implement.
+///
+/// proto3 lets a server ignore a field it does not know, so a daemon that
+/// predates a field would ignore a request's demand and report success. A
+/// client asks GetFeatures first and refuses to send such a demand to a daemon
+/// that does not list the feature. A daemon too old to have GetFeatures returns
+/// UNIMPLEMENTED for it, which means it has none of these.
+enum Feature {
+  FEATURE_UNSPECIFIED = 0;
+  /// OriginateRoute(s) honours next_hop_requirement = EXACT.
+  FEATURE_ORIGINATE_EXACT_NEXT_HOP = 1;
+  /// AddPeer honours originated_next_hop_v4/_v6 = PRESERVE.
+  FEATURE_PEER_ORIGINATED_NEXT_HOP = 2;
+}
+
+message GetFeaturesRequest {}
+
+message GetFeaturesResponse {
+  /// Every feature this daemon implements. A client reads values it does not
+  /// know as "not needed".
+  repeated Feature features = 1;
+}
+
+service DaemonService {
+  /// Lists the request behaviours this daemon implements. Read-only.
+  rpc GetFeatures(GetFeaturesRequest) returns (GetFeaturesResponse);
 }

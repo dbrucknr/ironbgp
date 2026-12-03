@@ -107,7 +107,7 @@ pub(in crate::daemon) async fn on_session_events(
             // in Terminated path).
             return;
         }
-        SessionEvent::Retired => {
+        SessionEvent::Retired(_) => {
             handle_session_retired(&mut s, peer_ip, stop_senders);
             crate::metrics::update_rib_sizes(
                 s.rib.loc_rib.len(),
@@ -225,7 +225,7 @@ async fn drain_and_flush(
             SessionEvent::Terminated(termination_reason) => {
                 handle_session_terminated(&mut s, extra_ip, termination_reason);
             }
-            SessionEvent::Retired => {
+            SessionEvent::Retired(_) => {
                 handle_session_retired(&mut s, extra_ip, stop_senders);
             }
             SessionEvent::RouteRefresh(afi_safi) => s.on_route_refresh(extra_ip, afi_safi),

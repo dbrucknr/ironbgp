@@ -119,6 +119,7 @@ fn request(prefix: &str, next_hop: &str) -> OriginateRouteRequest {
         extended_communities: vec![],
         local_pref: None,
         med: None,
+        next_hop_requirement: Default::default(),
     }
 }
 

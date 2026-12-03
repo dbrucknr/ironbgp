@@ -387,6 +387,44 @@ async fn late_dial_failure_in_established_is_ignored() {
     stop_and_expect_cease_on(&mut handle, &mut inbound).await;
 }
 
+/// A coordinated shutdown (issue #233: `HardStop`, then `Retire`) while a late
+/// dial is staged. The candidate had our OPEN, so it is a connection in
+/// `OpenSent` of its own, and §8.2.2 `OpenSent`, Event 2 applies to it as to
+/// the session's connection: the local system "sends the NOTIFICATION with a
+/// Cease". Both connections get the shutdown's Cease, and only then does the
+/// session report `Retired`, with the NOTIFICATION written.
+#[tokio::test]
+async fn shutdown_closes_a_staged_late_dial_with_the_cease_before_retiring() {
+    let (mut handle, dial, mut inbound) =
+        adopt_inbound_while_dialling(super::COLLISION_CANDIDATE_OPEN_TIMEOUT).await;
+    let (outbound, mut late) = pair().await;
+    finish_dial(dial, Ok(outbound)).await;
+    expect_our_open(&mut late).await;
+
+    let commands = handle.stop_sender();
+    commands
+        .send(SessionCommand::HardStop(super::cease(
+            CeaseError::AdministrativeShutdown,
+        )))
+        .await
+        .unwrap();
+    commands.send(SessionCommand::Retire).await.unwrap();
+
+    let shutdown = NotificationError::Cease(CeaseError::AdministrativeShutdown);
+    expect_closed_with(&mut late, shutdown.clone()).await;
+    expect_closed_with(&mut inbound, shutdown).await;
+    let retired = loop {
+        if let SessionEvent::Retired(delivery) = next_event(&mut handle).await {
+            break delivery;
+        }
+    };
+    assert_eq!(retired, super::NotificationDelivery::Written);
+    let after = tokio::time::timeout(STEP, handle.next_event())
+        .await
+        .expect("the event stream must end after Retired");
+    assert!(after.is_none(), "nothing follows Retired, got {after:?}");
+}
+
 /// RFC 4271 §8.2.2 Connect, Event 9: the local system "drops the TCP
 /// connection" and "initiates a TCP connection". The previous dial is
 /// abandoned when the new one starts, not left to complete unobserved.

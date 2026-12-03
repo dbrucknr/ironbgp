@@ -49,6 +49,8 @@ const PEER_KEYS: &[&str] = &[
     "md5_password",
     "is_rr_client",
     "next_hop_self",
+    "originated_next_hop_v4",
+    "originated_next_hop_v6",
     "hold_time",
     "shutdown_message",
     "connect_retry_time",

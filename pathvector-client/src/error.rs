@@ -39,6 +39,10 @@ pub enum ClientError {
     Rpc(tonic::Status),
     /// The server returned data that could not be converted into domain types.
     Convert(ConvertError),
+    /// The request asks for something the daemon does not implement, so it
+    /// was not sent: an older daemon would ignore the field that asks for it
+    /// and report success. Names what was asked for.
+    Unsupported(&'static str),
 }
 
 impl std::fmt::Display for ClientError {
@@ -46,6 +50,10 @@ impl std::fmt::Display for ClientError {
         match self {
             Self::Rpc(s) => write!(f, "gRPC error {}: {}", s.code(), s.message()),
             Self::Convert(e) => write!(f, "convert error: {e}"),
+            Self::Unsupported(what) => write!(
+                f,
+                "the daemon does not support {what}; nothing was sent (upgrade pathvectord)"
+            ),
         }
     }
 }
@@ -55,6 +63,7 @@ impl std::error::Error for ClientError {
         match self {
             Self::Rpc(s) => Some(s),
             Self::Convert(e) => Some(e),
+            Self::Unsupported(_) => None,
         }
     }
 }

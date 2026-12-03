@@ -434,7 +434,7 @@ impl DaemonState {
                     IpAddr::V6(_) => None,
                 })
                 .unwrap_or(local_bgp_id);
-            let other_next_hop_self = self.rib.next_hop_self_peers.contains(&other_ip);
+            let other_next_hop_treatment = self.rib.next_hop_treatment_v4(&other_ip);
             let decisions: Vec<PrefixDecision> = affected
                 .iter()
                 .map(|&nlri| {
@@ -448,7 +448,7 @@ impl DaemonState {
                         local_as,
                         public_as,
                         local_next_hop,
-                        other_next_hop_self,
+                        other_next_hop_treatment,
                         v4_deferred,
                     )
                 })
@@ -494,7 +494,7 @@ impl DaemonState {
             if !self.update_senders.contains_key(&other_ip) {
                 continue;
             }
-            let other_next_hop_self = self.rib.next_hop_self_peers.contains(&other_ip);
+            let other_next_hop_treatment = self.rib.next_hop_treatment_v6(&other_ip);
             let decisions_v6: Vec<PrefixDecisionV6> = affected
                 .iter()
                 .map(|&nlri| {
@@ -508,7 +508,7 @@ impl DaemonState {
                         local_as,
                         public_as,
                         local_ipv6,
-                        other_next_hop_self,
+                        other_next_hop_treatment,
                         v6_deferred,
                     )
                 })
@@ -599,7 +599,7 @@ impl DaemonState {
                     IpAddr::V6(_) => None,
                 })
                 .unwrap_or(local_bgp_id);
-            let other_next_hop_self = self.rib.next_hop_self_peers.contains(&other_ip);
+            let other_next_hop_treatment = self.rib.next_hop_treatment_v4(&other_ip);
             let decisions: Vec<PrefixDecision> = stale
                 .iter()
                 .map(|&nlri| {
@@ -613,7 +613,7 @@ impl DaemonState {
                         local_as,
                         public_as,
                         local_next_hop,
-                        other_next_hop_self,
+                        other_next_hop_treatment,
                         v4_deferred,
                     )
                 })
@@ -666,7 +666,7 @@ impl DaemonState {
             if !self.update_senders.contains_key(&other_ip) {
                 continue;
             }
-            let other_next_hop_self = self.rib.next_hop_self_peers.contains(&other_ip);
+            let other_next_hop_treatment = self.rib.next_hop_treatment_v6(&other_ip);
             let decisions_v6: Vec<PrefixDecisionV6> = stale
                 .iter()
                 .map(|&nlri| {
@@ -680,7 +680,7 @@ impl DaemonState {
                         local_as,
                         public_as,
                         local_ipv6,
-                        other_next_hop_self,
+                        other_next_hop_treatment,
                         v6_deferred,
                     )
                 })
@@ -775,7 +775,7 @@ impl DaemonState {
             if !self.update_senders.contains_key(&other_ip) {
                 continue;
             }
-            let other_next_hop_self = self.rib.next_hop_self_peers.contains(&other_ip);
+            let other_next_hop_treatment = self.rib.next_hop_treatment_v4(&other_ip);
             let local_next_hop = self
                 .rib
                 .local_addrs
@@ -798,7 +798,7 @@ impl DaemonState {
                         local_as,
                         public_as,
                         local_next_hop,
-                        other_next_hop_self,
+                        other_next_hop_treatment,
                         v4_deferred,
                     )
                 })
@@ -840,7 +840,7 @@ impl DaemonState {
             if !self.update_senders.contains_key(&other_ip) {
                 continue;
             }
-            let other_next_hop_self = self.rib.next_hop_self_peers.contains(&other_ip);
+            let other_next_hop_treatment = self.rib.next_hop_treatment_v6(&other_ip);
             let decisions_v6: Vec<PrefixDecisionV6> = prev_prefixes_v6
                 .iter()
                 .map(|&nlri| {
@@ -854,7 +854,7 @@ impl DaemonState {
                         local_as,
                         public_as,
                         local_ipv6,
-                        other_next_hop_self,
+                        other_next_hop_treatment,
                         v6_deferred,
                     )
                 })

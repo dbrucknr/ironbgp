@@ -96,6 +96,7 @@ impl OriginSpec {
             extended_communities: self.extended_communities.clone(),
             local_pref: self.local_pref,
             med: self.med,
+            next_hop_requirement: pathvector_client::types::NextHopRequirement::default(),
         }
     }
 

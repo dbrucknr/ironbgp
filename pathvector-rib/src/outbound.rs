@@ -5,7 +5,7 @@ use std::{
 
 use pathvector_types::{Asn, Community, NextHop, PeerType};
 
-use crate::{Route, Staleness};
+use crate::{Route, Staleness, next_hop::NextHopTreatment};
 
 /// Returns `true` if `communities` carries an RFC 1997 well-known community
 /// that forbids advertising the route to a peer of `peer_type`.
@@ -37,8 +37,10 @@ pub fn is_export_suppressed(communities: &[Community], peer_type: PeerType) -> b
 /// - `External`: strip confederation segments (RFC 5065 §4.1(c) — before
 ///   prepending, not after; see the `ConfedMember` branch's doc comment for
 ///   why this order matters), then prepend `public_as` to `AS_PATH` (RFC
-///   4271 §9.2.1.2). Rewrite `NEXT_HOP` to `local_next_hop`. Strip
-///   `LOCAL_PREF` (RFC 4271 §5.1.5 — must not be sent to eBGP peers).
+///   4271 §9.2.1.2). Rewrite `NEXT_HOP` to `local_next_hop`, except for a
+///   route this speaker originated toward a session whose
+///   [`OriginatedNextHop`](crate::next_hop::OriginatedNextHop) is `Preserve`.
+///   Strip `LOCAL_PREF` (RFC 4271 §5.1.5 — must not be sent to eBGP peers).
 /// - `ConfedMember` (RFC 5065 §4.1(b)): prepend `local_as` (the Member-AS
 ///   Number, not `public_as`) into a `ConfedSequence` segment instead of
 ///   `AS_PATH`'s public `Sequence`. `NEXT_HOP` is left unchanged by default
@@ -48,6 +50,13 @@ pub fn is_export_suppressed(communities: &[Community], peer_type: PeerType) -> b
 ///   `local_next_hop` when `next_hop_self` is true — required when a route
 ///   reflector sits between iBGP clients that cannot reach the original
 ///   eBGP next-hop directly.
+///
+/// `treatment` carries `next_hop_self` and the originated-route setting
+/// ([`NextHopTreatment`]); a bare `bool` means `next_hop_self` alone. A route
+/// originated here under `Preserve` keeps its `NEXT_HOP` for every `peer_type`,
+/// `next_hop_self` included. RFC 4271 §5.1.3's `SHALL NOT` (a peer's own
+/// address as the next hop of an originated route) is not applied here: the
+/// caller applies it to what this returns.
 ///
 /// For every `peer_type`, [`Route::staleness`] is reset to
 /// [`Staleness::Fresh`]: staleness is local Graceful Restart state, not a
@@ -70,24 +79,28 @@ pub fn prepare_outbound(
     local_as: u32,
     public_as: u32,
     local_next_hop: Ipv4Addr,
-    next_hop_self: bool,
+    treatment: impl Into<NextHopTreatment>,
 ) -> Route<Ipv4Addr> {
+    let treatment = treatment.into();
+    let keeps_next_hop = treatment.keeps_next_hop(route.peer_type) && route.next_hop.is_some();
     route.staleness = Staleness::Fresh;
     match peer_type {
         PeerType::External => {
             route.as_path = Arc::new(route.as_path.strip_confed_segments());
             Arc::make_mut(&mut route.as_path).prepend(Asn::new(public_as));
-            route.next_hop = Some(NextHop::V4(local_next_hop));
+            if !keeps_next_hop {
+                route.next_hop = Some(NextHop::V4(local_next_hop));
+            }
             route.local_pref = None;
         }
         PeerType::ConfedMember => {
             Arc::make_mut(&mut route.as_path).prepend_confed(Asn::new(local_as));
-            if next_hop_self {
+            if treatment.next_hop_self() && !keeps_next_hop {
                 route.next_hop = Some(NextHop::V4(local_next_hop));
             }
         }
         PeerType::Internal | PeerType::Local => {
-            if next_hop_self {
+            if treatment.next_hop_self() && !keeps_next_hop {
                 route.next_hop = Some(NextHop::V4(local_next_hop));
             }
         }
@@ -114,28 +127,30 @@ pub fn prepare_outbound_v6(
     local_as: u32,
     public_as: u32,
     local_ipv6: Option<Ipv6Addr>,
-    next_hop_self: bool,
+    treatment: impl Into<NextHopTreatment>,
 ) -> Route<Ipv6Addr> {
+    let treatment = treatment.into();
+    let keeps_next_hop = treatment.keeps_next_hop(route.peer_type) && route.next_hop.is_some();
     route.staleness = Staleness::Fresh;
     match peer_type {
         PeerType::External => {
             route.as_path = Arc::new(route.as_path.strip_confed_segments());
             Arc::make_mut(&mut route.as_path).prepend(Asn::new(public_as));
-            if let Some(addr) = local_ipv6 {
+            if !keeps_next_hop && let Some(addr) = local_ipv6 {
                 route.next_hop = Some(NextHop::V6(addr));
             }
             route.local_pref = None;
         }
         PeerType::ConfedMember => {
             Arc::make_mut(&mut route.as_path).prepend_confed(Asn::new(local_as));
-            if (next_hop_self || route.next_hop.is_none())
+            if ((treatment.next_hop_self() && !keeps_next_hop) || route.next_hop.is_none())
                 && let Some(addr) = local_ipv6
             {
                 route.next_hop = Some(NextHop::V6(addr));
             }
         }
         PeerType::Internal | PeerType::Local => {
-            if (next_hop_self || route.next_hop.is_none())
+            if ((treatment.next_hop_self() && !keeps_next_hop) || route.next_hop.is_none())
                 && let Some(addr) = local_ipv6
             {
                 route.next_hop = Some(NextHop::V6(addr));
@@ -630,5 +645,169 @@ mod tests {
                 assert_eq!(out_stale6, out_fresh6, "{peer_type:?}");
             }
         }
+    }
+
+    // ── Originated routes under `OriginatedNextHop::Preserve` ────────────────
+    //
+    // RFC 4271 §5.1.3, external peer one hop away: "By default (if none of the
+    // above conditions apply), the BGP speaker SHOULD use the IP address of the
+    // interface that the speaker uses to establish the BGP connection to peer
+    // X". That is a SHOULD, so keeping the given next hop is a configured
+    // deviation, and these tests pin that it happens only when configured.
+
+    use crate::next_hop::{NextHopTreatment, OriginatedNextHop};
+
+    const GIVEN_V4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 99);
+
+    fn originated_v4() -> Route<Ipv4Addr> {
+        RouteBuilder::new(nlri("203.0.113.0/24"), Origin::Igp, AsPath::new())
+            .next_hop(NextHop::V4(GIVEN_V4))
+            .peer_type(PeerType::Local)
+            .build()
+    }
+
+    fn originated_v6() -> Route<Ipv6Addr> {
+        RouteBuilder::new(nlri6("2001:db8:1::/48"), Origin::Igp, AsPath::new())
+            .next_hop(NextHop::V6("2001:db8:ffff::99".parse().unwrap()))
+            .peer_type(PeerType::Local)
+            .build()
+    }
+
+    #[test]
+    fn default_rewrites_an_originated_route_toward_ebgp() {
+        let own = Ipv4Addr::new(198, 51, 100, 2);
+        let out = prepare_outbound(
+            originated_v4(),
+            PeerType::External,
+            65001,
+            65001,
+            own,
+            NextHopTreatment::DEFAULT,
+        );
+        assert_eq!(out.next_hop, Some(NextHop::V4(own)));
+    }
+
+    #[test]
+    fn preserve_keeps_an_originated_next_hop_for_every_peer_type() {
+        let own = Ipv4Addr::new(198, 51, 100, 2);
+        for peer_type in [
+            PeerType::External,
+            PeerType::Internal,
+            PeerType::ConfedMember,
+        ] {
+            for next_hop_self in [false, true] {
+                let out = prepare_outbound(
+                    originated_v4(),
+                    peer_type,
+                    65001,
+                    65001,
+                    own,
+                    NextHopTreatment::new(next_hop_self, OriginatedNextHop::Preserve),
+                );
+                assert_eq!(
+                    out.next_hop,
+                    Some(NextHop::V4(GIVEN_V4)),
+                    "{peer_type:?} next_hop_self={next_hop_self}"
+                );
+            }
+        }
+    }
+
+    /// The setting is about originated routes only: a route learned from
+    /// another speaker is still rewritten toward an eBGP peer (§5.1.3's
+    /// default), and `next_hop_self` still applies to it.
+    #[test]
+    fn preserve_does_not_touch_learned_routes() {
+        let own = Ipv4Addr::new(198, 51, 100, 2);
+        let preserve = NextHopTreatment::new(true, OriginatedNextHop::Preserve);
+        for source in [PeerType::External, PeerType::Internal] {
+            let learned = RouteBuilder::new(nlri("203.0.113.0/24"), Origin::Igp, AsPath::new())
+                .next_hop(NextHop::V4(GIVEN_V4))
+                .peer_type(source)
+                .build();
+            for peer_type in [PeerType::External, PeerType::Internal] {
+                let out = prepare_outbound(learned.clone(), peer_type, 65001, 65001, own, preserve);
+                assert_eq!(
+                    out.next_hop,
+                    Some(NextHop::V4(own)),
+                    "{source:?}->{peer_type:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preserve_still_does_the_other_ebgp_transforms() {
+        let out = prepare_outbound(
+            RouteBuilder::new(nlri("203.0.113.0/24"), Origin::Igp, AsPath::new())
+                .next_hop(NextHop::V4(GIVEN_V4))
+                .local_pref(LocalPref::new(100))
+                .peer_type(PeerType::Local)
+                .build(),
+            PeerType::External,
+            65001,
+            64500,
+            Ipv4Addr::new(198, 51, 100, 2),
+            NextHopTreatment::new(false, OriginatedNextHop::Preserve),
+        );
+        assert_eq!(out.as_path.path_length(), 1, "AS_PATH is still prepended");
+        assert!(out.local_pref.is_none(), "LOCAL_PREF is still stripped");
+    }
+
+    #[test]
+    fn v6_preserve_keeps_an_originated_next_hop_and_needs_no_local_address() {
+        let given = originated_v6().next_hop;
+        let own: Ipv6Addr = "2001:db8::2".parse().unwrap();
+        for local in [Some(own), None] {
+            for peer_type in [
+                PeerType::External,
+                PeerType::Internal,
+                PeerType::ConfedMember,
+            ] {
+                let out = prepare_outbound_v6(
+                    originated_v6(),
+                    peer_type,
+                    65001,
+                    65001,
+                    local,
+                    NextHopTreatment::new(true, OriginatedNextHop::Preserve),
+                );
+                assert_eq!(out.next_hop, given, "{peer_type:?} local={local:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn v6_default_rewrites_an_originated_route_toward_ebgp() {
+        let own: Ipv6Addr = "2001:db8::2".parse().unwrap();
+        let out = prepare_outbound_v6(
+            originated_v6(),
+            PeerType::External,
+            65001,
+            65001,
+            Some(own),
+            NextHopTreatment::DEFAULT,
+        );
+        assert_eq!(out.next_hop, Some(NextHop::V6(own)));
+    }
+
+    /// An originated route "from this speaker" has no next hop of its own, so
+    /// `preserve` has nothing to keep: it is sent the speaker's address
+    /// (RFC 4271 §5.1.3, "SHOULD use its own IP address").
+    #[test]
+    fn v6_preserve_with_no_next_hop_still_uses_the_speakers_address() {
+        let own: Ipv6Addr = "2001:db8::2".parse().unwrap();
+        let bare = RouteBuilder::new(nlri6("2001:db8:1::/48"), Origin::Igp, AsPath::new())
+            .peer_type(PeerType::Local)
+            .build();
+        let out = prepare_outbound_v6(
+            bare,
+            PeerType::External,
+            65001,
+            65001,
+            Some(own),
+            NextHopTreatment::new(false, OriginatedNextHop::Preserve),
+        );
+        assert_eq!(out.next_hop, Some(NextHop::V6(own)));
     }
 }

@@ -439,7 +439,42 @@ pub enum SessionEvent {
     /// and emitted from any state: a session that never reached Established
     /// emits it without a [`Self::Terminated`]. Its command senders already
     /// report [`closed`](mpsc::Sender::is_closed).
-    Retired,
+    ///
+    /// Emitted only once the connection being closed has written what it
+    /// still held or has given up ([`NotificationDelivery`]), so a consumer
+    /// that ends the process on seeing it does not cut the NOTIFICATION off.
+    Retired(NotificationDelivery),
+}
+
+/// What became of the NOTIFICATION the caller last asked a session to send
+/// ([`SessionCommand::Notification`] or [`SessionCommand::HardStop`]), as
+/// reported by [`SessionEvent::Retired`].
+///
+/// RFC 4271 §3: "The error notification mechanism used in BGP assumes that TCP
+/// supports a 'graceful' close (i.e., that all outstanding data will be
+/// delivered before the connection is closed)." [`Self::Written`] is the most
+/// a sender can know: the bytes were handed to the operating system before the
+/// connection was closed. It is not proof that the peer received them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationDelivery {
+    /// None was owed: none was asked for, or there was no connection to send
+    /// it on when it was.
+    NotOwed,
+    /// Every byte queued on the connection, the NOTIFICATION last, was
+    /// written before it was closed.
+    Written,
+    /// It could not be written in full: the write failed, the connection was
+    /// lost, or the close flush timed out and the connection was reset. Also
+    /// what is reported when the session cannot tell.
+    NotWritten,
+}
+
+/// [`NotificationDelivery`] while the session is still working on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Farewell {
+    Settled(NotificationDelivery),
+    /// Queued on a connection that is still closing.
+    Pending,
 }
 
 /// Caller-facing handle returned by [`spawn`].
@@ -653,6 +688,9 @@ struct Session<T: BgpTransport> {
     header_error: Option<NotificationMessage>,
     // Set once the task is to end, after the stop that goes with it.
     exit: Option<Exit>,
+    // What became of the NOTIFICATION the caller last asked for, for
+    // `SessionEvent::Retired`.
+    farewell: Farewell,
 }
 
 /// Why a session task is ending.
@@ -721,6 +759,7 @@ impl<T: BgpTransport> Session<T> {
             termination_reason: TerminationReason::Unclean,
             header_error: None,
             exit: None,
+            farewell: Farewell::Settled(NotificationDelivery::NotOwed),
         };
         let handle = SpawnedSessionHandle {
             cmd_tx,
@@ -780,6 +819,15 @@ impl<T: BgpTransport> Session<T> {
             // RFC 9687 §4.3: send the NOTIFICATION only if that does not
             // delay dropping the connection.
             self.abort_on_close = matches!(input, FsmInput::SendHoldTimerExpired);
+            // The caller's NOTIFICATION goes on the connection there is now,
+            // if any; what became of an earlier one no longer matters.
+            if matches!(input, FsmInput::NotificationToSend(_)) {
+                self.farewell = if self.link.is_some() {
+                    Farewell::Pending
+                } else {
+                    Farewell::Settled(NotificationDelivery::NotOwed)
+                };
+            }
             let outputs = self.fsm.process(input);
             // Set before `execute`, which puts it in the event.
             if let Some(reason) = reason_from_input {
@@ -813,24 +861,53 @@ impl<T: BgpTransport> Session<T> {
     /// [`CLOSE_FLUSH_TIMEOUT`]. A retired session also hands over every event,
     /// which takes as long as the consumer does; dropping the handle ends the
     /// wait.
+    ///
+    /// `Retired` follows the flush, and says how it went: seen any earlier, it
+    /// could let the consumer end the process while the NOTIFICATION is still
+    /// in this task's buffer.
     async fn finish(mut self, exit: Exit) {
         // Before `Retired` can be seen, so that its receiver can tell this
         // session's senders from those of a replacement.
         self.cmd_rx.close();
-        if matches!(exit, Exit::Retired) {
-            self.events.push(SessionEvent::Retired);
-        }
         let closing = self.closing.take();
         let flush = async {
-            if let Some(mut link) = closing
-                && tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, link.out.drain())
-                    .await
-                    .is_err()
-            {
+            let mut link = closing?;
+            let written = matches!(
+                tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, link.out.drain()).await,
+                Ok(Ok(()))
+            );
+            if !written {
                 link.out.abort();
             }
+            Some(written)
         };
-        tokio::join!(flush, self.events.drain());
+        // Events already queued go meanwhile: the consumer need not wait for
+        // the flush to take them, nor the flush for the consumer.
+        let (flushed, ()) = tokio::join!(flush, self.events.drain());
+        if let Some(written) = flushed {
+            self.closed(written);
+        }
+        if matches!(exit, Exit::Retired) {
+            let delivery = match self.farewell {
+                Farewell::Settled(delivery) => delivery,
+                // Nothing says it was written.
+                Farewell::Pending => NotificationDelivery::NotWritten,
+            };
+            self.events.push(SessionEvent::Retired(delivery));
+            self.events.drain().await;
+        }
+    }
+
+    /// The connection the caller's NOTIFICATION was queued on has closed,
+    /// having written everything (`true`) or not.
+    fn closed(&mut self, written: bool) {
+        if self.farewell == Farewell::Pending {
+            self.farewell = Farewell::Settled(if written {
+                NotificationDelivery::Written
+            } else {
+                NotificationDelivery::NotWritten
+            });
+        }
     }
 
     /// Block until the next [`FsmInput`] arrives from any source.
@@ -907,7 +984,8 @@ impl<T: BgpTransport> Session<T> {
                     }
                 }
 
-                _ = drain_pending(closing) => {
+                result = drain_pending(closing) => {
+                    self.closed(result.is_ok());
                     self.closing = None;
                     self.deadlines.cancel(Timer::CloseFlush);
                 }
@@ -1168,6 +1246,7 @@ impl<T: BgpTransport> Session<T> {
             Timer::CloseFlush => {
                 if let Some(mut link) = self.closing.take() {
                     link.out.abort();
+                    self.closed(false);
                 }
                 self.deadlines.cancel(Timer::CloseFlush);
                 None
@@ -2110,18 +2189,27 @@ impl<T: BgpTransport> Session<T> {
     /// background for at most [`CLOSE_FLUSH_TIMEOUT`], unless this teardown
     /// must not wait (`abort_on_close`).
     fn close_connection(&mut self) {
-        if let Some(mut link) = self.link.take()
-            && link.out.is_flushing()
-            && link.out.try_flush().is_none()
-        {
-            if self.abort_on_close {
-                link.out.abort();
+        if let Some(mut link) = self.link.take() {
+            let flushed = if link.out.is_flushing() {
+                link.out.try_flush()
             } else {
-                if let Some(mut older) = self.closing.replace(link) {
-                    older.out.abort();
+                Some(Ok(()))
+            };
+            match flushed {
+                Some(result) => self.closed(result.is_ok()),
+                None if self.abort_on_close => {
+                    link.out.abort();
+                    self.closed(false);
                 }
-                self.deadlines
-                    .arm(Timer::CloseFlush, Instant::now() + CLOSE_FLUSH_TIMEOUT);
+                None => {
+                    // Whatever the older one was closing for, this one's
+                    // NOTIFICATION is the latest.
+                    if let Some(mut older) = self.closing.replace(link) {
+                        older.out.abort();
+                    }
+                    self.deadlines
+                        .arm(Timer::CloseFlush, Instant::now() + CLOSE_FLUSH_TIMEOUT);
+                }
             }
         }
         self.drop_connection();
@@ -2156,6 +2244,14 @@ impl<T: BgpTransport> Session<T> {
             return;
         }
         if link.out.try_flush().is_none() {
+            // A connection still closing with the caller's NOTIFICATION on it
+            // keeps its flush: `Retired` reports what became of that one, and
+            // cutting it off for the candidate's Cease would let a later
+            // flush of the candidate be reported as its delivery.
+            if self.farewell == Farewell::Pending && self.closing.is_some() {
+                link.out.abort();
+                return;
+            }
             if let Some(mut older) = self.closing.replace(link) {
                 older.out.abort();
             }
@@ -2166,6 +2262,10 @@ impl<T: BgpTransport> Session<T> {
 
     /// Drop the connection (if still held) and any dial in progress.
     fn drop_connection(&mut self) {
+        if self.link.is_some() {
+            // Not closed by this side: whatever it held was not written.
+            self.closed(false);
+        }
         self.link = None;
         self.transport_identity = None;
         if let Some(t) = self.connect_task.take() {

@@ -180,6 +180,7 @@ fn params(prefix: &str) -> OriginateRouteParams {
         extended_communities: vec![],
         local_pref: None,
         med: None,
+        next_hop_requirement: pathvector_client::types::NextHopRequirement::default(),
     }
 }
 
@@ -201,6 +202,8 @@ async fn every_mutation_fails(
         import_default: None,
         export_default: None,
         md5_password: None,
+        originated_next_hop_v4: pathvector_client::types::OriginatedNextHop::default(),
+        originated_next_hop_v6: pathvector_client::types::OriginatedNextHop::default(),
     };
     let outcomes = [
         (

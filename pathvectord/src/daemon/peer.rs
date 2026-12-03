@@ -71,6 +71,9 @@ impl DaemonState {
         if peer.next_hop_self {
             rib.next_hop_self_peers.insert(peer.address);
         }
+        if let Some(settings) = originated_next_hops(peer) {
+            rib.originated_next_hop.insert(peer.address, settings);
+        }
         if let Some(role) = resolved_role {
             rib.peer_roles.insert(peer.address, role);
         }
@@ -151,6 +154,7 @@ impl DaemonState {
         rib.local_addrs.remove(&peer_ip);
         rib.peer_bgp_ids.remove(&peer_ip);
         rib.next_hop_self_peers.remove(&peer_ip);
+        rib.originated_next_hop.remove(&peer_ip);
         rib.peer_roles.remove(&peer_ip);
         rib.negotiated_roles.remove(&peer_ip);
         // RFC 4724 §4.1: a permanently-removed peer can no longer block
@@ -862,6 +866,13 @@ pub(super) async fn run_command_processor<H, F, P>(
             else => break,
         };
         match cmd {
+            DaemonCommand::Quiesce(reply) => {
+                // No peer changes after this: shutdown closes the sessions
+                // that exist, so none may be added behind it.
+                let _ = reply.send(());
+                break;
+            }
+
             DaemonCommand::CompleteReplay(reply) => {
                 let outcome = replay::complete_replay(&state, &stop_senders).await;
                 if outcome == ReplayOutcome::Released {
@@ -1041,7 +1052,14 @@ pub(super) async fn run_command_processor<H, F, P>(
                 } else {
                     // Nothing more is coming from the session: complete the
                     // removal from here, or the address would stay taken.
-                    let _ = event_tx.send((peer_ip, SessionEvent::Retired)).await;
+                    let _ = event_tx
+                        .send((
+                            peer_ip,
+                            SessionEvent::Retired(
+                                pathvector_session::transport::NotificationDelivery::NotWritten,
+                            ),
+                        ))
+                        .await;
                 }
                 // stop_senders entry is cleaned up when the event loop completes
                 // the removal.

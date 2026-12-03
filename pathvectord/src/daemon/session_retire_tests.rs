@@ -103,6 +103,8 @@ fn peer_config(port: u16) -> config::PeerConfig {
         md5_password: None,
         is_rr_client: false,
         next_hop_self: false,
+        originated_next_hop_v4: Default::default(),
+        originated_next_hop_v6: Default::default(),
         hold_time: None,
         shutdown_message: None,
         connect_retry_time: Some(1),
@@ -167,6 +169,9 @@ fn config_with(static_peers: Vec<config::PeerConfig>) -> config::Config {
             replay_timeout: 0,
             rpki: None,
             tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
+            shutdown_deadline: Default::default(),
+            shutdown_mode: Default::default(),
+            shutdown_message: None,
         },
         peers: static_peers,
         sidecar_path: None,
@@ -485,7 +490,10 @@ async fn address_stays_taken_until_the_removed_session_is_retired() {
     p.task.await.expect("AddPeer was not ignored");
 
     event_tx
-        .send((PEER_IP, SessionEvent::Retired))
+        .send((
+            PEER_IP,
+            SessionEvent::Retired(pathvector_session::transport::NotificationDelivery::NotOwed),
+        ))
         .await
         .unwrap();
     wait_until(&state, |s| {
@@ -624,7 +632,10 @@ async fn dead_session_is_retired_after_the_events_it_left_behind() {
         next(&mut event_rx).await,
         SessionEvent::Terminated(_)
     ));
-    assert!(matches!(next(&mut event_rx).await, SessionEvent::Retired));
+    assert!(matches!(
+        next(&mut event_rx).await,
+        SessionEvent::Retired(_)
+    ));
 }
 
 /// The session task died some time before `RemovePeer`, and all it emitted has

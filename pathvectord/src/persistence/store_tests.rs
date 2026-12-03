@@ -18,6 +18,8 @@ fn peer(octet: u8, remote_as: u32) -> PeerConfig {
         md5_password: None,
         is_rr_client: false,
         next_hop_self: false,
+        originated_next_hop_v4: Default::default(),
+        originated_next_hop_v6: Default::default(),
         hold_time: None,
         shutdown_message: None,
         connect_retry_time: None,
@@ -325,6 +327,8 @@ async fn sidecar_round_trips_all_fields() {
         md5_password: Some("s3cr3t".parse().unwrap()),
         is_rr_client: true,
         next_hop_self: false,
+        originated_next_hop_v4: crate::config::OriginatedNextHop::Preserve,
+        originated_next_hop_v6: crate::config::OriginatedNextHop::Rewrite,
         hold_time: Some(60),
         shutdown_message: Some("planned maintenance".into()),
         connect_retry_time: Some(5),
@@ -348,6 +352,14 @@ async fn sidecar_round_trips_all_fields() {
     assert!(matches!(got.export_default, Some(ExportDefault::Accept)));
     assert_eq!(got.md5_password, Some("s3cr3t".parse().unwrap()));
     assert!(got.is_rr_client);
+    assert_eq!(
+        (got.originated_next_hop_v4, got.originated_next_hop_v6),
+        (
+            crate::config::OriginatedNextHop::Preserve,
+            crate::config::OriginatedNextHop::Rewrite
+        ),
+        "the originated next-hop settings must round-trip, per family"
+    );
     assert_eq!(got.hold_time, Some(60));
     assert_eq!(got.shutdown_message.as_deref(), Some("planned maintenance"));
     assert_eq!(
