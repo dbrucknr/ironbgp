@@ -331,6 +331,11 @@ jobs:
       - name: Install just
         uses: extractions/setup-just@v2
 
+      # The client_convert target builds pathvector-client, whose build
+      # script compiles the management proto.
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
 
