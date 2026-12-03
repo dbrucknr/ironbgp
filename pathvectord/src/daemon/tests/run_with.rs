@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use pathvector_session::message::{PathAttribute, UpdateMessage};
 use pathvector_session::transport::{
-    SessionCommand, SessionConfig, SessionEvent, SessionHandle, TerminationReason,
+    SessionCommand, SessionConfig, SessionEvent, SessionHandle, TerminationReason, UpdateSender,
 };
 use pathvector_types::{AsPath, Asn, Origin, PeerType};
 use tokio::sync::mpsc;
@@ -36,12 +36,15 @@ impl SessionHandle for MockSessionHandle {
         self.started.store(true, Ordering::SeqCst);
     }
 
+    /// Like a real session, attaches the session's UPDATE queue to
+    /// `Established`.
     async fn next_event(&mut self) -> Option<SessionEvent> {
-        self.event_rx.recv().await
-    }
-
-    fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
-        self.update_tx.clone()
+        let mut event = self.event_rx.recv().await?;
+        if let SessionEvent::Established(info) = &mut event {
+            info.updates
+                .get_or_insert_with(|| UpdateSender(self.update_tx.clone()));
+        }
+        Some(event)
     }
 
     fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
@@ -697,6 +700,7 @@ fn established_info_for_peer(peer_as: u32) -> SessionEvent {
         peer_capabilities: vec![Capability::FourByteAsn(peer_as)],
         peer_type: PeerType::External,
         local_addr: None,
+        updates: None,
     })
 }
 

@@ -5,7 +5,7 @@
 //! | Layer | Modules |
 //! |---|---|
 //! | Domain rules (no I/O) | `peering`, `ingress`, `blackhole`, `closing`, `gr_rules`, `stale_timer` |
-//! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `policy_store`, `origination`, `gr`, `deferral`, `startup_gate`, `replay` |
+//! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `policy_store`, `origination`, `gr`, `deferral`, `startup_gate`, `replay`, `outbound_queue`, `pump` |
 //! | Driving adapters | `event_loop` (sessions and timers), `command` (management port), `rpki_feed` |
 //! | Composition root | `bootstrap` |
 //!
@@ -40,7 +40,7 @@ use pathvector_rib::{
 };
 use pathvector_session::{
     message::{
-        Capability, CeaseError, GracefulRestartFamily, MAX_LEN, MessageSizeLimit, MpReachNlri,
+        Capability, CeaseError, GracefulRestartFamily, MessageSizeLimit, MpReachNlri,
         MpUnreachNlri, NotificationError, NotificationMessage, PathAttribute, Prefix,
         UpdateMessage, UpdateMsgError,
     },
@@ -56,10 +56,7 @@ use pathvector_types::{
 };
 use tokio::sync::{RwLock, mpsc};
 
-use crate::outbound::{
-    PrefixDecision, PrefixDecisionV6, Withheld, flush_updates, flush_updates_v6, propagate_prefix,
-    propagate_prefix_v6, send_eor_ipv4, send_eor_ipv6,
-};
+use crate::outbound::{PrefixDecision, PrefixDecisionV6, propagate_prefix, propagate_prefix_v6};
 use crate::persistence::{DynamicPeerStore, report_unsaved_change};
 use crate::{config, grpc, proto};
 
@@ -81,6 +78,7 @@ mod import;
 mod ingress;
 mod max_prefix_cease;
 mod origination;
+mod outbound_queue;
 mod peer;
 mod peer_stats;
 mod peering;
@@ -89,6 +87,7 @@ mod policy_store;
 #[cfg(test)]
 mod prefix_restart_tests;
 mod prefix_restarts;
+mod pump;
 mod replay;
 mod rib_snapshot;
 mod route;
@@ -176,7 +175,7 @@ mod gr_consecutive_restart_tests;
 // Issue #171: nothing from a session the daemon is ending changes state.
 #[cfg(test)]
 mod closing_session_tests;
-// A stalled peer is reset without waiting for another event.
+// A peer whose queue is full gets the change once there is room, unreset (#281).
 #[cfg(test)]
 mod stalled_peer_tests;
 // A session over its prefix limit leaves nothing behind.
@@ -212,6 +211,11 @@ mod session_retire_tests;
 // A new session is sent nothing built for the one it replaced (#281).
 #[cfg(test)]
 mod session_isolation_tests;
+// Peers get the whole, latest table whatever the queue holds (#281).
+#[cfg(test)]
+mod outbound_model_tests;
+#[cfg(test)]
+mod outbound_pacing_tests;
 
 pub(crate) use advertised_next_hop::{Unmet, UnmetNextHop};
 pub(crate) use bootstrap::{Exit, run};

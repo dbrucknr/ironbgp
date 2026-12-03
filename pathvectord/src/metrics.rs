@@ -14,16 +14,22 @@
 //     pathvectord_bgp_fib_routes_uninstalled{afi}                   — selected routes the kernel does not hold
 //     pathvectord_bgp_fib_routes_blocked{afi}                       — of those, ones another source's route stands in the way of
 //     pathvectord_bgp_fib_journal_failing                           — 1 while the route journal cannot be written
+//     pathvectord_bgp_outbound_pending_prefixes{peer, afi}           — prefixes owed to the Established session, not yet
+//                                                                      handed to its UPDATE queue (#281)
+//     pathvectord_bgp_outbound_oldest_pending_seconds{peer, afi}     — how long the oldest of them has waited (0 if none);
+//                                                                      refreshed at each pump and heartbeat
 //
 //   Histograms (control-plane stall instrumentation — PRODUCTION_READINESS.md PR-1)
 //     pathvectord_state_lock_wait_seconds{kind}                     — time queued for the DaemonState write lock
 //     pathvectord_state_lock_hold_seconds{kind}                     — time the write guard was held; kind names the call site
 //                                                                      (event_batch|rpki_reeval|rpki_install|fib_change|gr_deadline|
-//                                                                       selection_deferral|max_prefix_idle|mrai|reset_owed|grpc_*)
+//                                                                       selection_deferral|max_prefix_idle|mrai|outbound_pump|grpc_*)
 //     pathvectord_event_loop_batch_events                           — events coalesced under one `event_batch` lock hold
 //     pathvector_session_event_send_blocked_seconds{peer}           — time a session task was parked on a full event channel
 //                                                                      (count = times blocked; absent while never blocked)
 //     pathvector_session_keepalive_lateness_seconds{peer}           — how long past due the keepalive timer was serviced
+//     pathvectord_bgp_initial_export_seconds{peer, afi}              — Established to End-of-RIB sent: the initial dump
+//                                                                      (RFC 4724 §2), deferral included (§4.1)
 //
 //   Health (see `supervision`)
 //     pathvectord_health_ready                       — gauge, 1 while `/readyz` would pass
@@ -35,7 +41,10 @@
 //     pathvectord_bgp_sessions_established_total{peer}
 //     pathvectord_bgp_sessions_terminated_total{peer, reason}       — reason: clean|notification|operator_stop|unclean
 //     pathvectord_bgp_updates_received_total{peer}
-//     pathvectord_bgp_updates_sent_total{peer}
+//     pathvectord_bgp_updates_sent_total{peer}                       — UPDATEs handed to the session, End-of-RIB excluded:
+//                                                                      the send progress of a dump
+//     pathvectord_bgp_outbound_queue_full_total{peer}                — times work was left waiting for room in the session's
+//                                                                      UPDATE queue (back-pressure, not an error)
 //     pathvectord_bgp_fib_write_failures_total{afi, op}             — op: install|blackhole|withdraw|withdraw_blackhole
 //     pathvectord_bgp_import_policy_rejected_total{peer}            — routes rejected by import policy (excludes RFC 7999 BLACKHOLE)
 //     pathvectord_sidecar_write_failures_total                      — AddPeer/RemovePeer changes that were not saved
@@ -74,6 +83,12 @@ use crate::supervision::{
 /// Bucket upper bounds (seconds) for every `*_seconds` histogram.
 const LATENCY_BUCKETS: &[f64] = &[
     0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+
+/// Bucket upper bounds (seconds) for the time to send an initial table: from
+/// an empty table to millions of routes to a slow peer.
+const EXPORT_BUCKETS: &[f64] = &[
+    0.01, 0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
 ];
 
 /// Bucket upper bounds for the event-loop batch-size histogram (events
@@ -115,6 +130,11 @@ fn build(bind: SocketAddr) -> Result<(PrometheusRecorder, ExporterFuture), Build
         .set_buckets_for_metric(
             Matcher::Full("pathvectord_event_loop_batch_events".to_string()),
             BATCH_BUCKETS,
+        )?
+        // A full match wins over the `_seconds` suffix above.
+        .set_buckets_for_metric(
+            Matcher::Full("pathvectord_bgp_initial_export_seconds".to_string()),
+            EXPORT_BUCKETS,
         )?
         .build()
 }
@@ -184,6 +204,41 @@ pub fn on_sidecar_write_failure() {
 pub fn on_update_sent(peer: IpAddr) {
     metrics::counter!("pathvectord_bgp_updates_sent_total", "peer" => peer.to_string())
         .increment(1);
+}
+
+/// What `peer`'s session is still owed in `afi`: `pending` prefixes, the
+/// oldest of them marked `oldest_seconds` ago.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_outbound_pending(peer: IpAddr, afi: &'static str, pending: usize, oldest_seconds: f64) {
+    let p = peer.to_string();
+    metrics::gauge!("pathvectord_bgp_outbound_pending_prefixes", "peer" => p.clone(), "afi" => afi)
+        .set(pending as f64);
+    metrics::gauge!("pathvectord_bgp_outbound_oldest_pending_seconds", "peer" => p, "afi" => afi)
+        .set(oldest_seconds);
+}
+
+/// `peer`'s session owes nothing: it has ended, or has just begun.
+pub fn clear_outbound(peer: IpAddr) {
+    for afi in ["ipv4", "ipv6"] {
+        set_outbound_pending(peer, afi, 0, 0.0);
+    }
+}
+
+/// Work for `peer` was left waiting for room in its session's UPDATE queue.
+pub fn on_outbound_queue_full(peer: IpAddr) {
+    metrics::counter!("pathvectord_bgp_outbound_queue_full_total", "peer" => peer.to_string())
+        .increment(1);
+}
+
+/// `peer`'s session was sent End-of-RIB for `afi`, `elapsed` after it was
+/// Established.
+pub fn on_initial_export_complete(peer: IpAddr, afi: &'static str, elapsed: std::time::Duration) {
+    metrics::histogram!(
+        "pathvectord_bgp_initial_export_seconds",
+        "peer" => peer.to_string(),
+        "afi" => afi
+    )
+    .record(elapsed.as_secs_f64());
 }
 
 pub fn on_session_established(peer: IpAddr) {

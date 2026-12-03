@@ -73,9 +73,6 @@ impl SessionHandle for Tracked {
         }
         event
     }
-    fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
-        self.inner.update_sender()
-    }
     fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
         self.inner.stop_sender()
     }
@@ -561,9 +558,6 @@ impl SessionHandle for Scripted {
     async fn start(&self) {}
     async fn next_event(&mut self) -> Option<SessionEvent> {
         self.events.recv().await
-    }
-    fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
-        mpsc::channel(1).0
     }
     fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
         self.commands.clone()

@@ -927,8 +927,8 @@ fn start_bgp_listeners(
 /// - The shared daemon state (pre-populated with per-peer RIBs and policies).
 /// - The event receiver that drains `(peer_ip, SessionEvent)` messages from
 ///   the per-peer forwarding tasks, and a sender for it.
-/// - The stop-sender map so the event loop can close a session whose outbound
-///   channel overflowed.
+/// - The stop-sender map, through which the event loop and the command
+///   processor stop or reset sessions.
 /// - The incoming-sender map the BGP listeners use to hand inbound
 ///   connections to sessions.
 /// - The TCP MD5 key table for inbound connections, holding every static
@@ -1031,7 +1031,7 @@ where
             .set_reconnect_capabilities(capabilities.reconnect)
             .await;
 
-        update_senders.insert(peer.address, handle.update_sender());
+        update_senders.insert(peer.address, super::pump::no_session_queue());
         stop_senders
             .lock()
             .unwrap()

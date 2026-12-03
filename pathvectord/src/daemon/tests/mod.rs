@@ -53,8 +53,9 @@ use pathvector_types::{
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 use super::*;
-use crate::outbound::{propagate_prefix, propagate_prefix_v6, route_to_attributes};
+use crate::outbound::{flush_updates, propagate_prefix, propagate_prefix_v6, route_to_attributes};
 use pathvector_rib::{RibView, outbound::prepare_outbound};
+use pathvector_session::message::MAX_LEN;
 
 /// `(metric_name, sorted_labels) -> DebugValue`, as returned by `capture`.
 type MetricsSnapshot = std::collections::HashMap<(String, Vec<(String, String)>), DebugValue>;

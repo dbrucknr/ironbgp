@@ -187,9 +187,9 @@ async fn hold_timer_expires_under_a_flood_of_non_restarting_messages() {
 /// A blocked write must not stop the `HoldTimer`.
 #[tokio::test(start_paused = true)]
 async fn hold_timer_runs_while_a_write_is_blocked() {
-    let (mut handle, peer) = established(config(90)).await;
+    let (mut handle, peer, updates) = established_with_updates(config(90)).await;
     peer.set_reading(false);
-    handle.update_sender().send(update(1)).await.unwrap();
+    updates.send(update(1)).await.unwrap();
     settle().await;
 
     let start = Instant::now();
@@ -207,9 +207,9 @@ async fn hold_timer_runs_while_a_write_is_blocked() {
 /// KEEPALIVEs would go unprocessed.
 #[tokio::test(start_paused = true)]
 async fn inbound_messages_are_processed_while_a_write_is_blocked() {
-    let (mut handle, peer) = established(config(90)).await;
+    let (mut handle, peer, updates) = established_with_updates(config(90)).await;
     peer.set_reading(false);
-    handle.update_sender().send(update(1)).await.unwrap();
+    updates.send(update(1)).await.unwrap();
     settle().await;
 
     peer.push(update_msg(7));
@@ -220,9 +220,9 @@ async fn inbound_messages_are_processed_while_a_write_is_blocked() {
 /// Shutdown under write pressure: `Stop` takes effect at once.
 #[tokio::test(start_paused = true)]
 async fn stop_takes_effect_while_a_write_is_blocked() {
-    let (mut handle, peer) = established(config(90)).await;
+    let (mut handle, peer, updates) = established_with_updates(config(90)).await;
     peer.set_reading(false);
-    handle.update_sender().send(update(1)).await.unwrap();
+    updates.send(update(1)).await.unwrap();
     settle().await;
 
     handle
@@ -246,11 +246,11 @@ async fn stop_takes_effect_while_a_write_is_blocked() {
 /// outbound queue stays bounded meanwhile.
 #[tokio::test(start_paused = true)]
 async fn outbound_updates_are_bounded_and_ordered_across_a_write_stall() {
-    let (mut handle, mut peer) = established(config(90)).await;
+    let (mut handle, mut peer, updates) = established_with_updates(config(90)).await;
     peer.clear_sent();
     peer.set_reading(false);
 
-    let tx = handle.update_sender();
+    let tx = updates.clone();
     let mut accepted = 0u32;
     for _ in 0..10 {
         while tx.try_send(update(accepted)).is_ok() {
@@ -536,8 +536,8 @@ async fn stop_takes_effect_while_the_event_channel_is_full() {
 /// Dropping the handle ends the session task rather than leaving it running.
 #[tokio::test(start_paused = true)]
 async fn session_task_exits_when_its_handle_is_dropped() {
-    let (handle, peer) = established(config(90)).await;
-    let tx = handle.update_sender();
+    let (handle, peer, updates) = established_with_updates(config(90)).await;
+    let tx = updates.clone();
     drop(handle);
 
     tokio::time::timeout(Duration::from_secs(30), tx.closed())
@@ -569,10 +569,10 @@ async fn terminated_is_emitted_when_the_notification_cannot_be_written() {
 /// if it reads before the close deadline.
 #[tokio::test(start_paused = true)]
 async fn notification_follows_queued_data_to_a_peer_that_resumes_reading() {
-    let (mut handle, mut peer) = established(config(90)).await;
+    let (mut handle, mut peer, updates) = established_with_updates(config(90)).await;
     peer.clear_sent();
     peer.set_reading(false);
-    handle.update_sender().send(update(1)).await.unwrap();
+    updates.send(update(1)).await.unwrap();
     settle().await;
     handle
         .stop_sender()
@@ -620,12 +620,12 @@ async fn keepalives_do_not_pile_up_behind_a_blocked_write() {
 /// message, it restarts its `KeepaliveTimer`".
 #[tokio::test(start_paused = true)]
 async fn sending_an_update_restarts_the_keepalive_timer() {
-    let (handle, mut peer) = established(config(90)).await;
+    let (_handle, mut peer, updates) = established_with_updates(config(90)).await;
     peer.clear_sent();
     let start = Instant::now();
 
     tokio::time::advance(Duration::from_secs(20)).await;
-    handle.update_sender().send(update(1)).await.unwrap();
+    updates.send(update(1)).await.unwrap();
     settle().await;
     tokio::time::advance(Duration::from_secs(29)).await;
     settle().await;

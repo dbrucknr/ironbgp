@@ -549,6 +549,7 @@ impl Loop {
             peer_capabilities: a_capabilities(0, LONGEST_RESTART_TIME),
             peer_type: PeerType::External,
             local_addr: None,
+            updates: None,
         }))
         .await;
     }

@@ -366,6 +366,7 @@ fn peer_established_info(peer_as: u32) -> SessionInfo {
         peer_capabilities: vec![],
         peer_type: PeerType::External,
         local_addr: None,
+        updates: None,
     }
 }
 

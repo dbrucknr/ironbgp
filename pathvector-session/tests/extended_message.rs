@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 
 use pathvector_session::message::{
     BgpMessage, Capability, CeaseError, NotificationError, NotificationMessage, OpenMessage,
@@ -89,16 +90,19 @@ async fn finish_handshake(s: &mut TcpStream, extended: bool) {
     s.write_all(&BgpMessage::Keepalive.encode()).await.unwrap();
 }
 
-/// A session Established with a raw peer.
-async fn establish(local_extended: bool, peer_extended: bool) -> (SpawnedSessionHandle, TcpStream) {
+/// A session Established with a raw peer, and the session's UPDATE queue.
+async fn establish(
+    local_extended: bool,
+    peer_extended: bool,
+) -> (SpawnedSessionHandle, TcpStream, mpsc::Sender<UpdateMessage>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut handle = spawn(config(listener.local_addr().unwrap(), local_extended));
     handle.start().await;
     let (mut s, _) = listener.accept().await.unwrap();
     assert_eq!(read_frame(&mut s).await.unwrap()[18], 1, "local OPEN");
     finish_handshake(&mut s, peer_extended).await;
-    expect_established(&mut handle).await;
-    (handle, s)
+    let updates = expect_established(&mut handle).await;
+    (handle, s, updates)
 }
 
 async fn next_event(handle: &mut SpawnedSessionHandle) -> SessionEvent {
@@ -108,9 +112,12 @@ async fn next_event(handle: &mut SpawnedSessionHandle) -> SessionEvent {
         .expect("session exited")
 }
 
-async fn expect_established(handle: &mut SpawnedSessionHandle) {
+async fn expect_established(handle: &mut SpawnedSessionHandle) -> mpsc::Sender<UpdateMessage> {
     let event = next_event(handle).await;
-    assert!(matches!(event, SessionEvent::Established(_)), "{event:?}");
+    let SessionEvent::Established(info) = event else {
+        panic!("expected Established, got {event:?}");
+    };
+    info.updates.expect("a spawned session has a queue").0
 }
 
 /// A well-formed UPDATE of exactly `total` octets from AS 65002, padded with an
@@ -161,7 +168,7 @@ async fn assert_refused(s: &mut TcpStream, length: u16) {
 #[tokio::test]
 async fn what_is_accepted_follows_only_our_own_advertisement() {
     for (local, peer) in COMBINATIONS {
-        let (mut handle, mut s) = establish(local, peer).await;
+        let (mut handle, mut s, _) = establish(local, peer).await;
         s.write_all(&raw_update(5000)).await.unwrap();
         if local {
             let event = next_event(&mut handle).await;
@@ -178,8 +185,8 @@ async fn what_is_accepted_follows_only_our_own_advertisement() {
 #[tokio::test]
 async fn what_is_sent_follows_only_the_peer_advertisement() {
     for (local, peer) in COMBINATIONS {
-        let (mut handle, mut s) = establish(local, peer).await;
-        handle.update_sender().send(update(5000)).await.unwrap();
+        let (mut handle, mut s, updates) = establish(local, peer).await;
+        updates.send(update(5000)).await.unwrap();
         if peer {
             let frame = read_non_keepalive(&mut s).await.expect("the UPDATE");
             assert_eq!((frame[18], frame.len()), (2, 5000), "local={local}");
@@ -199,7 +206,7 @@ async fn what_is_sent_follows_only_the_peer_advertisement() {
 #[tokio::test]
 async fn an_oversized_notification_is_cut_to_what_the_peer_accepts() {
     for (peer, length) in [(false, 4096), (true, 5021)] {
-        let (handle, mut s) = establish(true, peer).await;
+        let (handle, mut s, _) = establish(true, peer).await;
         handle
             .stop_sender()
             .send(SessionCommand::Notification(NotificationMessage {

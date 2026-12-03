@@ -11,6 +11,9 @@
 //!   withdrawn or advertised on account of what happens next;
 //! - UPDATEs the event loop had already handed to a session may still be
 //!   written ahead of the NOTIFICATION, and none are produced after it;
+//! - prefixes still owed to a session (`daemon::pump`) stay owed: the waits
+//!   for room in its queue belong to the event loop and stop with it, so a
+//!   dump in progress is abandoned, not finished;
 //! - what peers send meanwhile is read and discarded;
 //! - changes waiting for the kernel are discarded when withdrawing and applied
 //!   when retaining (`fib::FibManager::finish`).

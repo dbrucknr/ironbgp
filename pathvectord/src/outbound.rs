@@ -19,6 +19,7 @@ use pathvector_session::message::{
 use pathvector_types::{
     AfiSafi, Aggregator, As4Path, IpAddress, NextHop, Nlri, PeerType, UnknownAttribute,
 };
+#[cfg(test)]
 use tokio::sync::mpsc;
 
 use crate::egress;
@@ -457,7 +458,7 @@ pub(crate) enum PrefixDecision {
 /// attribute transforms (and, on a route reflector, adds the reflection
 /// attributes), and calls `AdjRibOut::insert` to record the change.
 /// Returns what should be sent without transmitting anything — callers batch
-/// decisions and flush via [`flush_updates`].
+/// decisions, and the outbound pump (`daemon::pump`) sends them.
 ///
 /// Every send path decides through this function (or [`propagate_prefix_v6`]),
 /// so the rules for excluding a route from a peer's Adj-RIB-Out belong here. An
@@ -552,8 +553,9 @@ pub(crate) fn propagate_prefix(
     }
 }
 
-/// The peer's outbound channel had no room (or is gone). What the peer has been
-/// told is then unknown, and only a session reset restores it.
+/// The channel had no room, or is closed: [`send_updates`] stopped there. For
+/// tests; the daemon sends through `daemon::pump`, which waits for room.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PeerStalled;
 
@@ -609,10 +611,7 @@ pub(crate) struct PackedUpdate<A: IpAddress> {
 }
 
 /// What [`pack_updates`] or [`pack_updates_v6`] made of a batch of decisions.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "for paced delivery (#281); tested now")
-)]
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct Packed<D: OutboundDecision> {
     /// The UPDATEs, in the order they are to be sent.
@@ -654,7 +653,11 @@ pub(crate) struct V4Group {
     base: usize,
     attrs: Vec<PathAttribute>,
     /// One of the group's routes, to give its other prefixes back as
-    /// decisions (see [`Packed::remainder`]): they differ only in NLRI.
+    /// decisions (see `Packed::remainder`, test-only): they differ only in NLRI.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the test-only `pack_updates`")
+    )]
     template: Route<Ipv4Addr>,
 }
 
@@ -685,10 +688,7 @@ impl<D: OutboundDecision, G> UpdatePacker<D, G> {
 
     /// `updates`, taken from this packer, and what it has not packed yet as
     /// decisions, in packing order.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for paced delivery (#281); tested now")
-    )]
+    #[cfg(test)]
     fn finish(
         self,
         updates: Vec<PackedUpdate<D::Addr>>,
@@ -711,6 +711,7 @@ impl<D: OutboundDecision, G> UpdatePacker<D, G> {
 }
 
 /// `template` for another prefix.
+#[cfg(test)]
 fn with_nlri<A: IpAddress>(template: &Route<A>, nlri: Nlri<A>) -> Route<A> {
     let mut route = template.clone();
     route.nlri = nlri;
@@ -807,8 +808,9 @@ impl Iterator for UpdatePackerV4 {
 ///
 /// # Errors
 ///
-/// [`PeerStalled`] on the first channel-full error — the caller must schedule a
-/// session reset to restore a consistent peer view.
+/// [`PeerStalled`] on the first channel-full error. Test-only: the daemon
+/// sends through `daemon::pump`, which waits for room instead.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn flush_updates(
     peer_ip: IpAddr,
@@ -830,6 +832,7 @@ pub(crate) fn flush_updates(
 ///
 /// [`PeerStalled`] on the first that does not fit (or if the channel is
 /// closed); those before it have been sent, and none after it.
+#[cfg(test)]
 pub(crate) fn send_updates<A: IpAddress>(
     peer_ip: IpAddr,
     updates: impl IntoIterator<Item = PackedUpdate<A>>,
@@ -851,10 +854,7 @@ pub(crate) fn send_updates<A: IpAddress>(
 /// The rest is returned as [`Packed::remainder`]; packing the remainder gives
 /// the UPDATEs an unlimited packing would have built after those. Apart from
 /// logging withheld routes, nothing outside the return value is touched.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "for paced delivery (#281); tested now")
-)]
+#[cfg(test)]
 pub(crate) fn pack_updates(
     peer_ip: IpAddr,
     decisions: Vec<PrefixDecision>,
@@ -1185,6 +1185,7 @@ pub(crate) fn propagate_prefix_v6(
 /// # Errors
 ///
 /// [`PeerStalled`] on the first channel-full error.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn flush_updates_v6(
     peer_ip: IpAddr,
@@ -1206,6 +1207,10 @@ pub(crate) struct V6Group {
     next_hop: NextHop,
     attrs: Vec<PathAttribute>,
     /// As for [`V4Group::template`].
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the test-only `pack_updates_v6`")
+    )]
     template: Route<Ipv6Addr>,
 }
 
@@ -1276,10 +1281,7 @@ impl Iterator for UpdatePackerV6 {
 
 /// IPv6 equivalent of [`pack_updates`]: at most `limit` UPDATEs from an
 /// [`UpdatePackerV6`], and the rest as decisions.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "for paced delivery (#281); tested now")
-)]
+#[cfg(test)]
 pub(crate) fn pack_updates_v6(
     peer_ip: IpAddr,
     decisions: Vec<PrefixDecisionV6>,
@@ -1478,13 +1480,6 @@ pub(crate) fn eor_ipv4() -> UpdateMessage {
     }
 }
 
-/// Sends [`eor_ipv4`] to `update_tx`.
-///
-/// Returns `false` if the channel is full (peer stalled).
-pub(crate) fn send_eor_ipv4(update_tx: &mpsc::Sender<UpdateMessage>) -> bool {
-    update_tx.try_send(eor_ipv4()).is_ok()
-}
-
 /// The IPv6 unicast End-of-RIB marker.
 ///
 /// RFC 4724 §2: for address families other than IPv4 unicast, the EOR is an
@@ -1494,13 +1489,6 @@ pub(crate) fn send_eor_ipv4(update_tx: &mpsc::Sender<UpdateMessage>) -> bool {
 /// any peer that negotiated the IPv6 unicast Multi-Protocol capability.
 pub(crate) fn eor_ipv6() -> UpdateMessage {
     mp_unreach_v6(&[])
-}
-
-/// Sends [`eor_ipv6`] to `update_tx`.
-///
-/// Returns `false` if the channel is full (peer stalled).
-pub(crate) fn send_eor_ipv6(update_tx: &mpsc::Sender<UpdateMessage>) -> bool {
-    update_tx.try_send(eor_ipv6()).is_ok()
 }
 
 /// Builds the path-attribute list for an outbound IPv6 route.

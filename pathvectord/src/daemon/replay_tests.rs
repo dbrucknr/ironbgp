@@ -16,7 +16,7 @@ use std::{
 };
 
 use pathvector_session::{
-    message::{Capability, RouteRefreshMessage, UpdateMessage},
+    message::{Capability, RouteRefreshMessage},
     transport::{SessionCommand, SessionConfig, SessionEvent, SessionHandle},
 };
 use tokio::sync::{RwLock, mpsc, oneshot};
@@ -65,9 +65,6 @@ impl SessionHandle for Recording {
     }
     async fn next_event(&mut self) -> Option<SessionEvent> {
         std::future::pending().await
-    }
-    fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
-        mpsc::channel(1).0
     }
     fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
         self.commands.clone()

@@ -204,9 +204,6 @@ impl SessionHandle for HoldEstablished {
         }
         event
     }
-    fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
-        self.inner.update_sender()
-    }
     fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
         self.inner.stop_sender()
     }
@@ -677,77 +674,6 @@ async fn removing_a_peer_cancels_its_pending_restart() {
     daemon.remove_peer().await;
 
     daemon.assert_no_dial(QUIET).await;
-}
-
-fn over_limit_event() -> (IpAddr, SessionEvent) {
-    let BgpMessage::Update(update) = two_prefixes() else {
-        unreachable!()
-    };
-    (PEER_IP, SessionEvent::RouteUpdate(update))
-}
-
-/// The same peer is also marked stalled in the batch that exceeds its limit, so
-/// the daemon queues a reconnecting reset behind the Cease. It must not undo
-/// the latch. `earlier` is handled first, which puts the over-limit UPDATE on
-/// the drain-loop path.
-async fn assert_stays_down_with_stalled_reset(earlier: Option<BgpMessage>, n_bit: bool) {
-    let daemon = Daemon::start_with(Some(1), None, CONNECT_RETRY, n_bit).await;
-    let mut conn = daemon.accept().await;
-    daemon.wait_until_registered().await;
-
-    {
-        // Held so that both events are queued before the loop handles either.
-        let mut state = daemon.state.write().await;
-        state.closing.stall(PEER_IP);
-        if let Some(BgpMessage::Update(update)) = earlier {
-            daemon
-                .event_tx
-                .send((PEER_IP, SessionEvent::RouteUpdate(update)))
-                .await
-                .unwrap();
-        }
-        daemon.event_tx.send(over_limit_event()).await.unwrap();
-    }
-
-    assert_eq!(conn.notification().await, max_prefix_cease(n_bit));
-    daemon.assert_no_dial(QUIET).await;
-}
-
-#[tokio::test]
-async fn stalled_reset_does_not_undo_the_latch_first_event_path() {
-    for n_bit in [false, true] {
-        assert_stays_down_with_stalled_reset(None, n_bit).await;
-    }
-}
-
-#[tokio::test]
-async fn stalled_reset_does_not_undo_the_latch_drain_loop_path() {
-    for n_bit in [false, true] {
-        assert_stays_down_with_stalled_reset(Some(announce(&[[192, 0, 2, 0]])), n_bit).await;
-    }
-}
-
-#[tokio::test]
-async fn session_reconnects_after_stalled_outbound_reset() {
-    let daemon = Daemon::start(None, None).await;
-    let mut conn = daemon.accept().await;
-    daemon.wait_until_registered().await;
-
-    // Mark the peer as stalled, as a full outbound channel would, then send an
-    // UPDATE so the event loop runs and drains the list.
-    daemon.state.write().await.closing.stall(PEER_IP);
-    conn.send(announce(&[[192, 0, 2, 0]])).await;
-
-    // RFC 4486 §4: a speaker that "runs out of resources ... and decides to
-    // reset a session" MAY send "Out of Resources".
-    assert_eq!(
-        conn.notification().await.error,
-        NotificationError::Cease(CeaseError::OutOfResources),
-    );
-    drop(conn);
-
-    let _conn = daemon.accept().await;
-    daemon.wait_until_registered().await;
 }
 
 #[tokio::test]
