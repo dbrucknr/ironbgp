@@ -2435,6 +2435,7 @@ What remains as optional future work:
 
 - Timer jitter (RFC 4271 §10 SHOULD): multiply the KeepaliveTimer and ConnectRetryTimer by a fresh random factor in 0.75–1.0 each time they are set (issue #102 audit)
 - A staged collision candidate that is waiting when the primary connection ends in Idle is installed as the session's connection although the FSM ignores `TcpConnected` there. It gets nothing and stays open until the next redial replaces it (up to `connect_retry_time`). RFC 4271 §8.2.2 Idle refuses connections, so it should be dropped (`try_resolve_pending_candidate`; related to #108; found with #164)
+- Untested: `close_candidate` keeps the closing slot for a connection still flushing the caller's NOTIFICATION (`farewell == Pending`) and resets the candidate instead, so `Retired` cannot report a candidate's flush as that NOTIFICATION's delivery. Reaching it needs a restart and a §6.8 collision inside the 5 s close-flush window (`CLOSE_FLUSH_TIMEOUT`); a test would have to hold both connections' send buffers full (added in the #349 sync with #365)
 - An OPEN whose version is not 4 is dropped without the NOTIFICATION RFC 4271 §6.2 requires (Unsupported Version Number): the decoder rejects it before the FSM's version check, and `header_error_notification` has no mapping for it (found with #164)
 - `pathvectord` has no `send_hold_time` setting; sessions use the RFC 9687 default. RFC 9687 §6 allows a per-peer value, and `SendHoldTime::from_secs` already validates one
 - RFC 9687 has not been exercised against GoBGP, FRR or BIRD

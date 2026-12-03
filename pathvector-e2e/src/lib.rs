@@ -4203,50 +4203,129 @@ pub fn gobgp_rib_holds(
     }
 }
 
+/// The command [`wait_for_gobgp_rib_withdrawn`] and its variants run to reach
+/// GoBGP, before the `exec CONTAINER gobgp ...` arguments. Tests of the
+/// deadline contract put a shell script in its place.
+const DOCKER: &[&str] = &["docker"];
+
 /// Runs `gobgp global rib -j` (with `-a ipv6` for IPv6) in `container_id`
-/// once, and says whether `prefix` is there ([`gobgp_rib_holds`]).
-fn observe_gobgp_rib(container_id: &str, prefix: &str, ipv6: bool) -> Result<bool, String> {
-    let mut args = vec!["exec", container_id, "gobgp", "global", "rib", "-j"];
+/// once, through `command` (normally [`DOCKER`]), and says whether `prefix`
+/// is there ([`gobgp_rib_holds`]).
+///
+/// The run is given `budget`. If it has not finished by then, it is killed and
+/// reaped, and the observation is an error: an observer that cannot answer in
+/// time says nothing about the route.
+async fn observe_gobgp_rib(
+    command: &[&str],
+    container_id: &str,
+    prefix: &str,
+    ipv6: bool,
+    budget: Duration,
+) -> Result<bool, String> {
+    use tokio::io::AsyncReadExt as _;
+
+    let (program, leading) = command.split_first().expect("a command to run");
+    let mut args = leading.to_vec();
+    args.extend(["exec", container_id, "gobgp", "global", "rib", "-j"]);
     if ipv6 {
         args.extend(["-a", "ipv6"]);
     }
-    let out = Command::new("docker")
+    let mut child = tokio::process::Command::new(program)
         .args(&args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Should this future itself be dropped mid-run.
+        .kill_on_drop(true)
+        .spawn()
         .map_err(|e| format!("could not run docker exec in {container_id}: {e}"))?;
-    gobgp_rib_holds(out.status.success(), &out.stdout, &out.stderr, prefix)
+    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        unreachable!("both are piped");
+    };
+    let run = async {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (read_out, read_err, status) = tokio::join!(
+            stdout.read_to_end(&mut out),
+            stderr.read_to_end(&mut err),
+            child.wait(),
+        );
+        read_out
+            .and(read_err)
+            .and(status)
+            .map(|status| (status, out, err))
+    };
+    let finished = tokio::time::timeout(budget, run).await;
+    let Ok(finished) = finished else {
+        // Kill and reap; the run's own outcome no longer matters.
+        let _ = child.kill().await;
+        return Err(format!(
+            "observing {prefix} in {container_id}: `docker exec gobgp global rib` did not \
+             finish within the {budget:?} left before the deadline; killed it"
+        ));
+    };
+    let (status, out, err) =
+        finished.map_err(|e| format!("could not run docker exec in {container_id}: {e}"))?;
+    gobgp_rib_holds(status.success(), &out, &err, prefix)
         .map_err(|e| format!("observing {prefix} in {container_id}: {e}"))
 }
 
+/// Polls through `command` until an observation shows `prefix` absent.
+///
+/// Absence counts only from an observation that both started and finished
+/// by `deadline`: GoBGP's answer then describes its RIB no later than the
+/// deadline. One that finishes later proves nothing about the deadline (a
+/// withdrawal could have come from the RFC 4724 §4.2 Restart Time expiring
+/// instead), so it is an error, as is a deadline that passes before an
+/// observation can start. Each run is killed if it is still going at the
+/// deadline.
 async fn wait_for_absent(
+    command: &[&str],
     container_id: &str,
     prefix: &str,
     ipv6: bool,
     deadline: tokio::time::Instant,
 ) -> Result<(), String> {
+    let mut seen_present = false;
     loop {
-        if !observe_gobgp_rib(container_id, prefix, ipv6)? {
-            return Ok(());
+        let started = tokio::time::Instant::now();
+        if started >= deadline {
+            return Err(if seen_present {
+                format!("prefix {prefix} was still in GoBGP's global RIB at the deadline")
+            } else {
+                format!("the deadline passed before {prefix} could be observed in GoBGP's RIB")
+            });
         }
-        if tokio::time::Instant::now() >= deadline {
+        let present =
+            observe_gobgp_rib(command, container_id, prefix, ipv6, deadline - started).await?;
+        let finished = tokio::time::Instant::now();
+        if finished > deadline {
             return Err(format!(
-                "prefix {prefix} was still in GoBGP's global RIB at the deadline"
+                "the observation of {prefix} in GoBGP's RIB finished {:?} after the \
+                 deadline; it cannot show the state at the deadline",
+                finished - deadline
             ));
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        if !present {
+            return Ok(());
+        }
+        seen_present = true;
+        tokio::time::sleep(Duration::from_millis(500).min(deadline - finished)).await;
     }
 }
 
 /// Polls `gobgp global rib` until `prefix` is absent (withdrawn from the RIB).
 ///
-/// Absence counts only from a successful observation; see
-/// [`gobgp_rib_holds`].
+/// Absence counts only from a successful observation ([`gobgp_rib_holds`])
+/// that started and finished before `timeout` ran out; a later one is an
+/// error, not a success.
 ///
 /// # Errors
 ///
 /// Returns `Err(String)` if `timeout` expires with the prefix still present,
-/// or as soon as the RIB cannot be observed (Docker cannot be run, the
-/// container or `gobgp` fails, or the output cannot be read).
+/// if an observation is still running or finishes after it (the run is
+/// killed at the deadline), or as soon as the RIB cannot be observed (Docker
+/// cannot be run, the container or `gobgp` fails, or the output cannot be
+/// read).
 pub async fn wait_for_gobgp_rib_withdrawn(
     container_id: &str,
     prefix: &str,
@@ -4267,7 +4346,7 @@ pub async fn wait_for_gobgp_rib_withdrawn_by(
     prefix: &str,
     deadline: tokio::time::Instant,
 ) -> Result<(), String> {
-    wait_for_absent(container_id, prefix, false, deadline).await
+    wait_for_absent(DOCKER, container_id, prefix, false, deadline).await
 }
 
 /// Polls `gobgp global rib -a ipv6` until `prefix` is absent (withdrawn).
@@ -4283,6 +4362,7 @@ pub async fn wait_for_gobgp_rib_withdrawn_v6(
     timeout: Duration,
 ) -> Result<(), String> {
     wait_for_absent(
+        DOCKER,
         container_id,
         prefix,
         true,
@@ -8471,6 +8551,167 @@ mod tests {
         // No state, or not JSON at all.
         assert!(gobgp_gr_negotiated_for_ipv4_unicast("{}").is_err());
         assert!(gobgp_gr_negotiated_for_ipv4_unicast("").is_err());
+    }
+
+    /// The deadline contract of `wait_for_absent`, which the SIGTERM test
+    /// relies on: absence must be seen by the deadline, because a withdrawal
+    /// seen later could be RFC 4724 §4.2 ("If the session does not get
+    /// re-established within the 'Restart Time' ... the Receiving Speaker MUST
+    /// delete all the stale routes") rather than the NOTIFICATION's
+    /// immediate termination (RFC 8538 §3.2). GoBGP is replaced by
+    /// `sh -c SCRIPT`, given the `exec CONTAINER gobgp ...` arguments, so these
+    /// run without Docker and touch no shared state but their own temp dir.
+    mod withdrawal_deadline {
+        use std::path::Path;
+        use std::time::Duration;
+
+        use tokio::time::Instant;
+
+        use super::super::wait_for_absent;
+
+        const PREFIX: &str = "192.0.2.0/24";
+        const PRESENT: &str = r#"{"192.0.2.0/24":[{}]}"#;
+
+        async fn wait(script: &str, deadline: Instant) -> Result<(), String> {
+            wait_for_absent(
+                &["sh", "-c", script, "fake-docker"],
+                "gobgpd",
+                PREFIX,
+                false,
+                deadline,
+            )
+            .await
+        }
+
+        /// Prints the RIB with the prefix while `flag` does not exist, and an
+        /// empty one once it does.
+        fn present_until(flag: &Path) -> String {
+            format!(
+                "if [ -e '{}' ]; then echo '{{}}'; else echo '{PRESENT}'; fi",
+                flag.display()
+            )
+        }
+
+        /// Creates `flag` at `at`, on a thread of its own, so that it happens
+        /// on time even while the test's runtime is busy.
+        fn withdraw_at(flag: &Path, at: Instant) -> std::thread::JoinHandle<()> {
+            let flag = flag.to_owned();
+            let at = at.into_std();
+            std::thread::spawn(move || {
+                std::thread::sleep(at.saturating_duration_since(std::time::Instant::now()));
+                std::fs::write(flag, b"").unwrap();
+            })
+        }
+
+        #[tokio::test]
+        async fn an_expired_deadline_fails_without_observing() {
+            let dir = tempfile::tempdir().unwrap();
+            let ran = dir.path().join("ran");
+            let script = format!("touch '{}'; echo '{{}}'", ran.display());
+            let err = wait(&script, Instant::now() - Duration::from_millis(1))
+                .await
+                .expect_err("no observation, no evidence of a withdrawal");
+            assert!(err.contains("deadline passed before"), "{err}");
+            assert!(
+                !ran.exists(),
+                "an observation was started after the deadline"
+            );
+        }
+
+        /// The reviewer's reproduction: an observer that answers "absent" only
+        /// after the deadline.
+        #[tokio::test]
+        async fn a_slow_observation_of_absence_is_not_on_time() {
+            let start = Instant::now();
+            let err = wait("sleep 2; echo '{}'", start + Duration::from_millis(100))
+                .await
+                .expect_err("absence seen after the deadline is not on time");
+            assert!(err.contains("did not finish"), "{err}");
+            assert!(
+                start.elapsed() < Duration::from_millis(1500),
+                "the run was not cut off"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_route_that_goes_only_after_the_deadline_is_a_failure() {
+            let dir = tempfile::tempdir().unwrap();
+            let flag = dir.path().join("withdrawn");
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(800);
+            let withdraw = withdraw_at(&flag, deadline + Duration::from_millis(200));
+            // Each observation takes 300 ms, so one may be under way when the
+            // deadline passes and see the route gone only afterwards.
+            let script = format!("sleep 0.3; {}", present_until(&flag));
+            let err = wait(&script, deadline)
+                .await
+                .expect_err("the route was still there at the deadline");
+            assert!(
+                err.contains("still in GoBGP's global RIB at the deadline"),
+                "{err}"
+            );
+            withdraw.join().unwrap();
+        }
+
+        #[tokio::test]
+        async fn absence_seen_before_the_deadline_is_success() {
+            assert_eq!(
+                wait("echo '{}'", Instant::now() + Duration::from_secs(10)).await,
+                Ok(())
+            );
+
+            // Present at first, gone well before the deadline.
+            let dir = tempfile::tempdir().unwrap();
+            let flag = dir.path().join("withdrawn");
+            let withdraw = withdraw_at(&flag, Instant::now() + Duration::from_millis(300));
+            assert_eq!(
+                wait(
+                    &present_until(&flag),
+                    Instant::now() + Duration::from_secs(10)
+                )
+                .await,
+                Ok(())
+            );
+            withdraw.join().unwrap();
+        }
+
+        /// An observer that never answers is killed and reaped at the
+        /// deadline, and the wait fails then rather than blocking.
+        #[tokio::test]
+        async fn a_hung_observer_is_killed_at_the_deadline() {
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("pid");
+            let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+            let start = Instant::now();
+            let err = wait(&script, start + Duration::from_millis(500))
+                .await
+                .expect_err("a hung observer is no observation");
+            assert!(err.contains("killed"), "{err}");
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "{:?}",
+                start.elapsed()
+            );
+            let pid = std::fs::read_to_string(&pid_file).unwrap();
+            if cfg!(target_os = "linux") {
+                assert!(
+                    !Path::new("/proc").join(pid.trim()).exists(),
+                    "the observer process {} is still there",
+                    pid.trim()
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_failed_observation_is_an_error() {
+            let err = wait(
+                "echo 'No such container' >&2; exit 1",
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await
+            .expect_err("a failed exec is not a withdrawal");
+            assert!(err.contains("No such container"), "{err}");
+        }
     }
 
     /// `workspace_root()` resolves `env!("CARGO_MANIFEST_DIR").parent()`, which

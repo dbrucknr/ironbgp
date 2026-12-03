@@ -13,7 +13,7 @@ publish = false
 pathvector-client  = { workspace = true, features = ["test-util"] }
 pathvector-session = { workspace = true }
 pathvector-types   = { workspace = true }
-tokio              = { workspace = true, features = ["io-util"] }
+tokio              = { workspace = true, features = ["io-util", "process"] }
 tokio-stream       = { workspace = true }
 tokio-util         = { workspace = true }
 futures            = { workspace = true }
