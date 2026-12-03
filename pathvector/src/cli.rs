@@ -997,7 +997,6 @@ mod tests {
             "pathvector",
             "peer",
             "add",
-            "--address",
             "10.0.0.3",
             "--remote-as",
             "65003",
