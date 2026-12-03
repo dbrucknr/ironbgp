@@ -1044,3 +1044,146 @@ fn cease_when_v6_limit_exceeded() {
         "IPv4 Adj-RIB-In must be empty when only IPv6 prefixes were sent"
     );
 }
+
+// ── StartPeer between a hold-down stop's decision and its send ───────────
+
+/// Where the event loop decides a stop that keeps the session down.
+#[derive(Debug, Clone, Copy)]
+enum HoldDownStop {
+    /// The batch's first event is an UPDATE over the limit.
+    FirstEventOverLimit,
+    /// An UPDATE over the limit is coalesced into the batch.
+    CoalescedOverLimit,
+    /// A held-down peer's session reaches Established, coalesced.
+    CoalescedHeldEstablished,
+}
+
+/// Codex review of #383. The event loop decides a hold-down stop under the
+/// state lock and sends it after releasing the lock. A `StartPeer` in that
+/// gap used to queue its `Start` first: the still-Established session ignores
+/// it (RFC 4271 §8.2.2, ManualStart is handled only in Idle), then takes the
+/// stop and stays in Idle with nothing to restart it, and the hold-down that
+/// `StartPeer` released is gone, so `StartPeer` reported success for a peer
+/// that stays down.
+///
+/// A thread holds the stop-sender lock, so the loop is held in the gap: the
+/// stop is decided (visible under a read lock) and not yet queued. Whatever
+/// `StartPeer` answers there, the peer's last `Start` must be queued after
+/// the stop, so that the session ends up started.
+///
+/// Negative control: before the fix the `Start` was queued ahead of the stop.
+async fn start_peer_in_the_stop_gap(case: HoldDownStop) {
+    let peer = IpAddr::V4(PEER_IP);
+    let (state, stop_senders, mut stop_rx) = make_state_for_loop(peer, PEER_AS, 1, 0);
+    let session = stop_senders.lock().unwrap()[&peer].clone();
+    let (event_tx, mut event_rx) = mpsc::channel(4);
+    let first = match case {
+        HoldDownStop::FirstEventOverLimit => {
+            state.write().await.on_established(
+                peer,
+                PEER_IP,
+                PeerType::External,
+                PEER_AS,
+                90,
+                &[],
+                None,
+            );
+            SessionEvent::RouteUpdate(announce(&["10.0.0.0/8", "192.168.0.0/24"]))
+        }
+        HoldDownStop::CoalescedOverLimit => {
+            state.write().await.on_established(
+                peer,
+                PEER_IP,
+                PeerType::External,
+                PEER_AS,
+                90,
+                &[],
+                None,
+            );
+            let over = SessionEvent::RouteUpdate(announce(&["192.168.0.0/24"]));
+            event_tx.send((peer, over)).await.unwrap();
+            SessionEvent::RouteUpdate(announce(&["10.0.0.0/8"]))
+        }
+        HoldDownStop::CoalescedHeldEstablished => {
+            state.write().await.max_prefix_latched.insert(peer);
+            let established = SessionEvent::Established(peer_established_info(PEER_AS));
+            event_tx.send((peer, established)).await.unwrap();
+            // Ignored: the held-down peer's session is not registered.
+            SessionEvent::RouteUpdate(announce(&["10.0.0.0/8"]))
+        }
+    };
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let senders = Arc::clone(&stop_senders);
+    let holder = std::thread::spawn(move || {
+        let _held = senders.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+
+    let batch = tokio::spawn({
+        let state = Arc::clone(&state);
+        let stop_senders = Arc::clone(&stop_senders);
+        async move {
+            crate::daemon::event_loop::batch::on_session_events(
+                peer,
+                first,
+                &mut event_rx,
+                &state,
+                &stop_senders,
+                crate::daemon::event_loop::batch::MAX_BATCH_HOLD,
+            )
+            .await;
+        }
+    });
+    // The stop is decided once the batch has taken every event and the hold
+    // is set, both under the write lock; a read lock then also means the batch
+    // has released it. It cannot get further: the sender lock is held.
+    while !(event_tx.capacity() == event_tx.max_capacity()
+        && state.read().await.is_max_prefix_held(peer))
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert!(stop_rx.try_recv().is_err(), "the stop was queued already");
+
+    let in_gap = state.write().await.start_peer(peer, Some(&session));
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    batch.await.unwrap();
+    if in_gap.is_err() {
+        assert_eq!(state.write().await.start_peer(peer, Some(&session)), Ok(()));
+    }
+
+    let mut commands = vec![];
+    while let Ok(command) = stop_rx.try_recv() {
+        commands.push(command);
+    }
+    let stop = commands
+        .iter()
+        .position(|c| matches!(c, SessionCommand::Notification(_)));
+    let start = commands
+        .iter()
+        .rposition(|c| matches!(c, SessionCommand::Start));
+    assert!(
+        stop.is_some() && start.is_some() && stop < start,
+        "{case:?}: the Start must follow the stop: {commands:?}"
+    );
+    assert!(!state.read().await.is_max_prefix_held(peer), "{case:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_peer_is_ordered_after_a_first_event_max_prefix_stop() {
+    start_peer_in_the_stop_gap(HoldDownStop::FirstEventOverLimit).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_peer_is_ordered_after_a_coalesced_max_prefix_stop() {
+    start_peer_in_the_stop_gap(HoldDownStop::CoalescedOverLimit).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_peer_is_ordered_after_rejecting_a_held_down_session() {
+    start_peer_in_the_stop_gap(HoldDownStop::CoalescedHeldEstablished).await;
+}

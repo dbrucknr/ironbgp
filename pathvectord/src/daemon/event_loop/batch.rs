@@ -66,6 +66,9 @@ pub(in crate::daemon) async fn on_session_events(
                     peer = %peer_ip,
                     "held down after max-prefix — rejecting session"
                 );
+                // Queued before anything else may command the session
+                // (`unqueued_stops.rs`).
+                let _queued = s.unqueued_stops.begin(peer_ip);
                 drop(s);
                 send_to_session(
                     stop_senders,
@@ -139,8 +142,12 @@ pub(in crate::daemon) async fn on_session_events(
                 // tearing this one down so they don't starve.
                 s.flush_pending();
                 let stalled = s.take_stalled_peers();
+                // A maximum-prefix Cease keeps the session down: no `StartPeer`
+                // may queue its start ahead of it (`unqueued_stops.rs`).
+                let queued = s.unqueued_stops.begin(peer_ip);
                 drop(s);
                 send_to_session(stop_senders, peer_ip, route_reset(err)).await;
+                drop(queued);
                 // Process any stalled peers before next iteration.
                 for peer in stalled {
                     send_to_session(
@@ -264,6 +271,16 @@ async fn drain_and_flush(
     // Collect any peers whose outbound channel overflowed.  Drain
     // outside the write-lock so we don't hold it across async sends.
     let stalled = s.take_stalled_peers();
+    // The hold-down stops below must be queued before anything else may
+    // command their sessions (`unqueued_stops.rs`). The stalled peers'
+    // `AutomaticStop` restarts its session by itself, so a start ahead of it
+    // changes nothing.
+    let _queued: Vec<_> = notification
+        .iter()
+        .map(|(peer, _)| *peer)
+        .chain(idle_hold_rejected.iter().copied())
+        .map(|peer| s.unqueued_stops.begin(peer))
+        .collect();
     drop(s);
 
     // Before the other resets, so a session that is also stalled

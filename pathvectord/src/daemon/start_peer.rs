@@ -27,6 +27,10 @@ pub(crate) enum StartPeerError {
     StartupHeld,
     /// The peer has no running session task (GH #223: it needs `RemovePeer`).
     NoSession,
+    /// The daemon has decided to stop the session (a maximum-prefix Cease, or
+    /// rejecting a held-down session) and the stop is not queued yet. A start
+    /// queued now would be taken first and ignored; retry.
+    StopPending,
     /// The session's command queue is full; nothing was changed.
     Busy,
 }
@@ -39,6 +43,13 @@ impl DaemonState {
     /// between the checks and the command, and the hold-down is released in
     /// the same step: an `Established` the start leads to cannot be handled
     /// before it.
+    ///
+    /// Ordering: the start is queued behind every stop the daemon has already
+    /// decided for the session. A stop is decided under the same lock and sent
+    /// after it is released; until it is queued it is registered in
+    /// `unqueued_stops`, and the start is refused (`StopPending`). Were the
+    /// start queued first, the still-Established session would ignore it and
+    /// then take the stop and stay down, with the hold-down released.
     pub(crate) fn start_peer(
         &mut self,
         peer: IpAddr,
@@ -54,6 +65,9 @@ impl DaemonState {
             return Err(StartPeerError::StartupHeld);
         }
         let session = session.ok_or(StartPeerError::NoSession)?;
+        if self.unqueued_stops.is_pending(peer) {
+            return Err(StartPeerError::StopPending);
+        }
         match session.try_send(SessionCommand::Start) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => return Err(StartPeerError::Busy),

@@ -1082,7 +1082,11 @@ the number of consecutive automatic retries" after a refusing Cease.
   bound: they are the losses the blocking controller must recover from.
 - The daemon applies the same knob (`automatic_retry_limit`) to `max_prefixes_restart`.
 - `StartPeer` is the administrative intervention: `ManualStart` plus release of a
-  maximum-prefix hold-down, keeping the peer's settings.
+  maximum-prefix hold-down, keeping the peer's settings. Its `Start` must reach the
+  session after any hold-down stop the event loop has already decided, which it sends
+  after releasing the state lock: such a stop is registered (`UnqueuedStops`) under the
+  lock until its send returns, and `StartPeer` returns `UNAVAILABLE` meanwhile. Queued
+  first, the `Start` would be ignored by the still-Established session.
 
 Rejected: retrying immediately (no hold): a peer that rejects every OPEN would be dialled
 in a loop. Unbounded retries after a refusing Cease: contrary to RFC 4486 §4's SHOULD.

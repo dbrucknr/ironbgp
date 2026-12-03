@@ -226,7 +226,8 @@ service PeerService {
   ///   FAILED_PRECONDITION — the peer is being removed, the daemon is holding
   ///                         every session until CompleteReplay, or the peer
   ///                         has no session task (it needs RemovePeer)
-  ///   UNAVAILABLE         — the session is busy; nothing changed, retry
+  ///   UNAVAILABLE         — the session is busy, or a stop the daemon decided
+  ///                         for it is not yet queued; nothing changed, retry
   rpc StartPeer(StartPeerRequest) returns (StartPeerResponse);
 
   /// Starts the BGP sessions that a daemon configured with `replay_timeout`

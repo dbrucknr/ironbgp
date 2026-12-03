@@ -766,6 +766,9 @@ impl PeerService for PeerServiceImpl {
             StartPeerError::Busy => {
                 Status::unavailable(format!("peer {addr}'s session is busy; retry"))
             }
+            StartPeerError::StopPending => Status::unavailable(format!(
+                "peer {addr}'s session is being stopped; retry once the stop is queued"
+            )),
         })?;
         Ok(Response::new(StartPeerResponse {
             persistence: proto_persistence(Persistence::Ephemeral),

@@ -99,6 +99,7 @@ mod stale_timer;
 mod start_peer;
 mod startup_gate;
 mod state;
+mod unqueued_stops;
 
 pub(crate) use start_peer::StartPeerError;
 pub(crate) use startup_gate::ReplayOutcome;

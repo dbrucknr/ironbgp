@@ -30,7 +30,9 @@ New per-peer settings: `idle_hold_time` (1), `max_idle_hold_time` (60) and
 zero, an inverted pair, and an `idle_hold_time` that is not under
 `graceful_restart_time` (RFC 4724 §4.2). New write RPC `StartPeer`: the
 "administrative intervention" that starts a held-down session and releases a
-maximum-prefix hold-down, keeping the peer's settings.
+maximum-prefix hold-down, keeping the peer's settings. Its `Start` is
+queued after any hold-down stop the daemon has already decided for the
+session; until that stop is queued it answers `UNAVAILABLE`.
 
 Tests: `tests/reconnect_timing.rs` (real TCP, default 120 s ConnectRetry)
 checks the 1 s redial, the prompt refusal of a redial during the hold, the

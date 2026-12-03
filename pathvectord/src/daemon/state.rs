@@ -102,6 +102,9 @@ pub(crate) struct DaemonState {
     ///
     /// [`take_stalled_peers`]: DaemonState::take_stalled_peers
     pub(super) closing: ClosingSessions,
+    /// Hold-down stops decided but not yet queued to their session; see
+    /// `unqueued_stops.rs` for the ordering contract `StartPeer` relies on.
+    pub(crate) unqueued_stops: super::unqueued_stops::UnqueuedStops,
     /// Per-peer coalescing buffers for outbound IPv4 prefix decisions, in the
     /// order the decisions were made.
     ///
@@ -453,6 +456,7 @@ impl DaemonState {
             mrai: MraiTracker::new(),
             mrai_v6: MraiTracker::new(),
             closing: ClosingSessions::default(),
+            unqueued_stops: Default::default(),
             pending_decisions: HashMap::new(),
             pending_decisions_v6: HashMap::new(),
             pending_removal: HashSet::new(),
