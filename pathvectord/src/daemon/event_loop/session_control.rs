@@ -89,6 +89,24 @@ pub(in crate::daemon) fn handle_session_terminated(
     peer_ip: IpAddr,
     termination_reason: TerminationReason,
 ) {
+    // Issue #218. While a restart window is open, no session has been
+    // Established since the one that opened it (`on_established` closes it), so
+    // a `Terminated` now can only come from a connection that failed on the way
+    // there. It ends no BGP session and must leave the retained routes and the
+    // original deadline alone. RFC 4724 §4.2: "If the session does not get
+    // re-established within the "Restart Time" that the peer advertised
+    // previously, the Receiving Speaker MUST delete all the stale routes";
+    // RFC 8538 §2: a new OPEN's parameters "apply once the session has
+    // transitioned into ESTABLISHED state". The session no longer emits this
+    // event before Established; this keeps the decision here as well.
+    if s.gr.deadlines.contains_key(&peer_ip) && !s.rib.peer_types.contains_key(&peer_ip) {
+        tracing::debug!(
+            peer = %peer_ip,
+            reason = ?termination_reason,
+            "connection failed during the Graceful Restart window; retained routes kept"
+        );
+        return;
+    }
     // Recorded before `on_terminated` consumes the reason.
     crate::metrics::on_session_terminated(peer_ip, &termination_reason);
     // A peer being removed stays marked until its session's `Retired`: no

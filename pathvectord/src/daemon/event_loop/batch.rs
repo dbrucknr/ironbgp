@@ -116,6 +116,9 @@ pub(in crate::daemon) async fn on_session_events(
             );
             return;
         }
+        // RFC 2918 §4. The UPDATEs go into the peer's channel now; an
+        // overflow is acted on with the other stalls after the batch.
+        SessionEvent::RouteRefresh(afi_safi) => s.on_route_refresh(peer_ip, afi_safi),
         SessionEvent::RouteUpdate(msg) => {
             let notify_err = s.on_route_update(peer_ip, msg);
             let adj_in = s.rib.prefixes_received.get(&peer_ip).copied().unwrap_or(0);
@@ -225,6 +228,7 @@ async fn drain_and_flush(
             SessionEvent::Retired(_) => {
                 handle_session_retired(&mut s, extra_ip, stop_senders);
             }
+            SessionEvent::RouteRefresh(afi_safi) => s.on_route_refresh(extra_ip, afi_safi),
             SessionEvent::RouteUpdate(msg) => {
                 // See the primary RouteUpdate arm above: this only
                 // fires for the session-reset-worthy conditions RFC

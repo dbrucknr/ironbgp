@@ -5,26 +5,18 @@
 # exercises NEXT_HOP validation, attribute error handling, and AS_PATH
 # enforcement that GoBGP silently accepts.
 #
-# Only bgpd is enabled; zebra is required by bgpd as a routing manager.
-# Config is mounted at /etc/frr/ by the test harness.
-# vtysh connects to bgpd's Unix socket for RIB inspection.
+# Built on FRR's official image so the version is pinned to a current release
+# (Debian bookworm ships 8.4). Override FRR_VERSION to test another release.
+# The image is multi-arch (amd64 and arm64 among others).
 #
-# Uses Debian bookworm where frr is a stable apt package.
+# Only bgpd is enabled; zebra, which bgpd needs, always runs.
+# Config is mounted at /etc/frr/frr.conf by the test harness.
+# vtysh connects to bgpd's Unix socket for RIB inspection.
 
-FROM debian:bookworm-slim
+ARG FRR_VERSION=10.7.1
+FROM quay.io/frrouting/frr:${FRR_VERSION}
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends frr \
-    && rm -rf /var/lib/apt/lists/*
-
-# Enable bgpd and zebra; disable everything else.
-RUN sed -i \
-    -e 's/^bgpd=no/bgpd=yes/' \
-    -e 's/^zebra=no/zebra=yes/' \
-    /etc/frr/daemons
-
-# FRR writes its PIDs and sockets here.
-RUN mkdir -p /run/frr && chown frr:frr /run/frr
+RUN sed -i -e 's/^bgpd=no/bgpd=yes/' /etc/frr/daemons
 
 # 179 — BGP (container-to-container, never mapped to host)
 EXPOSE 179
@@ -33,7 +25,5 @@ EXPOSE 179
 HEALTHCHECK --interval=1s --timeout=3s --retries=60 \
     CMD vtysh -c "show bgp summary" >/dev/null 2>&1 || exit 1
 
-# frrinit.sh starts zebra + bgpd as background daemons and exits.
-# We need PID 1 to stay alive, so we start frr then tail the log to block.
-# Running as root inside the container avoids capability issues with netlink.
-CMD ["/bin/sh", "-c", "/usr/lib/frr/frrinit.sh start && tail -f /var/log/frr/frr.log 2>/dev/null || sleep infinity"]
+# The base image's entrypoint (tini running /usr/lib/frr/docker-start) starts
+# watchfrr, which starts the daemons enabled above and stays in the foreground.

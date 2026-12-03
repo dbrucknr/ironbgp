@@ -1,0 +1,298 @@
+//! Issue #234: `pathvectord check <config>` and the start it previews, driven
+//! as real processes.
+//!
+//! The rules themselves are tested next to their code
+//! (`src/validation/tests.rs`, `src/preflight.rs`). What only a real process
+//! shows is the exit status, what reaches stderr and stdout, that a refused
+//! start leaves every port unbound and every file as it was, and that `check`
+//! and a start agree.
+
+use std::{
+    fs,
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+struct Site {
+    dir: tempfile::TempDir,
+}
+
+impl Site {
+    fn new(config: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("pathvectord.toml"), config).unwrap();
+        Self { dir }
+    }
+
+    fn config(&self) -> PathBuf {
+        self.dir.path().join("pathvectord.toml")
+    }
+
+    fn with_sidecar(self, text: &str) -> Self {
+        fs::write(self.dir.path().join("dynamic_peers.toml"), text).unwrap();
+        self
+    }
+
+    /// Every file in the directory with its contents, to see what a run changed.
+    fn files(&self) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(self.dir.path())
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn check(&self) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_pathvectord"))
+            .arg("check")
+            .arg(self.config())
+            .output()
+            .unwrap()
+    }
+
+    /// Starts the daemon on the config and returns how it ended: its exit
+    /// code and stderr, or `None` if it was still running after `wait`.
+    fn start(&self, wait: Duration) -> Option<Output> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pathvectord"))
+            .arg(self.config())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + wait;
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                return Some(child.wait_with_output().unwrap());
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Free ports for the three listeners, so a start of a *valid* config is not
+/// mistaken for a refusal because the default ports are taken.
+fn ports() -> String {
+    format!(
+        "grpc_port = {}\nbgp_port = {}\nhealth_port = {}\n",
+        free_port(),
+        free_port(),
+        free_port()
+    )
+}
+
+const BASE: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n";
+
+fn peer(address: &str, remote_as: u32, extra: &str) -> String {
+    format!("\n[[peers]]\naddress = \"{address}\"\nremote_as = {remote_as}\n{extra}")
+}
+
+/// A configuration with several unrelated faults, each from a different rule.
+fn broken() -> String {
+    format!(
+        "{BASE}hold_time = 2\nconfederation_id = 23456\n{}{}{}{}",
+        ports(),
+        peer("192.0.2.1", 65001, "role = \"customer\"\n"),
+        peer("192.0.2.2", 23456, ""),
+        peer("192.0.2.2", 65002, "port = 0\n"),
+    )
+}
+
+#[test]
+fn check_accepts_a_good_configuration_and_changes_nothing() {
+    let site = Site::new(&format!(
+        "{BASE}{}{}",
+        ports(),
+        peer("192.0.2.1", 65002, "")
+    ));
+    let before = site.files();
+    let output = site.check();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("ok (1 peer, 0 warnings)"),
+        "{}",
+        stdout(&output)
+    );
+    assert_eq!(before, site.files(), "check created or changed a file");
+}
+
+#[test]
+fn check_reports_every_error_at_once_and_exits_1() {
+    let site = Site::new(&broken());
+    let before = site.files();
+    let output = site.check();
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    // One rule each: RFC 4271 §4.2 (hold time), RFC 6793 §3 (the confederation
+    // identifier and the peer's AS), RFC 9234 §4 (role on an iBGP peer), the
+    // peer port, the repeated address, and RFC 5065 §4 (the fixture's peer AS
+    // 23456 is also its confederation_id): 7 in all.
+    for expected in [
+        "[daemon] hold_time",
+        "[daemon] confederation_id",
+        "[[peers]] 192.0.2.1 role",
+        "[[peers]] 192.0.2.2 remote_as",
+        "[[peers]] 192.0.2.2 port",
+        "defined more than once",
+    ] {
+        assert!(err.contains(expected), "{expected:?} missing from:\n{err}");
+    }
+    assert!(err.contains("7 errors"), "{err}");
+    assert_eq!(before, site.files());
+}
+
+/// A zero BGP Identifier (RFC 6286 §2.1) is well-formed TOML that breaks a
+/// rule, so `check` lists it with the file's other errors instead of stopping
+/// at it as if the file could not be read.
+#[test]
+fn check_reports_a_zero_bgp_identifier_with_the_other_errors() {
+    let site = Site::new(&format!(
+        "[daemon]\nlocal_as = 65001\nbgp_id = \"0.0.0.0\"\nhold_time = 1\n\
+         fib_required = true\nfib_install = false\n{}",
+        ports()
+    ));
+    let output = site.check();
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(!err.contains("failed to parse"), "{err}");
+    for expected in [
+        "[daemon] bgp_id",
+        "[daemon] hold_time",
+        "[daemon] fib_required",
+    ] {
+        assert!(err.contains(expected), "{expected:?} missing from:\n{err}");
+    }
+    assert!(err.contains("3 errors"), "{err}");
+}
+
+#[test]
+fn a_start_refuses_what_check_refuses_and_binds_and_writes_nothing() {
+    let site = Site::new(&broken());
+    let before = site.files();
+    let checked = stderr(&site.check());
+    let started = site
+        .start(Duration::from_secs(30))
+        .expect("a refused start must exit, not run");
+    assert_eq!(started.status.code(), Some(1));
+    assert_eq!(stderr(&started), checked, "check and start disagree");
+    assert_eq!(before, site.files(), "a refused start wrote a file");
+}
+
+/// The listener ports in the config were free when it was written; if the
+/// refused start had bound any, this connects.
+#[test]
+fn a_refused_start_binds_no_port() {
+    let (grpc, bgp, health) = (free_port(), free_port(), free_port());
+    let site = Site::new(&format!(
+        "{BASE}grpc_port = {grpc}\nbgp_port = {bgp}\nhealth_port = {health}\nhold_time = 1\n"
+    ));
+    let started = site.start(Duration::from_secs(30)).expect("exits");
+    assert_eq!(started.status.code(), Some(1));
+    for port in [grpc, bgp, health] {
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "port {port} is held after a refused start"
+        );
+    }
+}
+
+#[test]
+fn a_saved_peer_that_breaks_a_rule_is_refused_by_both() {
+    let site = Site::new(&format!("{BASE}{}", ports()))
+        .with_sidecar("version = 1\n[[peers]]\naddress = \"192.0.2.9\"\nremote_as = 23456\n");
+    let output = site.check();
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(err.contains("192.0.2.9 remote_as"), "{err}");
+    assert!(err.contains("from the sidecar"), "{err}");
+    let started = site.start(Duration::from_secs(30)).expect("exits");
+    assert_eq!(started.status.code(), Some(1));
+}
+
+/// PERSISTENCE.md: where the file and the sidecar both name a peer, the file
+/// wins. It is not an error, and `check` says so.
+#[test]
+fn a_peer_in_both_is_a_warning_not_an_error() {
+    let site = Site::new(&format!(
+        "{BASE}{}{}",
+        ports(),
+        peer("192.0.2.1", 65002, "")
+    ))
+    .with_sidecar("version = 1\n[[peers]]\naddress = \"192.0.2.1\"\nremote_as = 64999\n");
+    let output = site.check();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("has no effect"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stdout(&output).contains("1 warning"), "{}", stdout(&output));
+}
+
+#[cfg(unix)]
+#[test]
+fn check_does_not_tighten_the_sidecars_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let site = Site::new(&format!("{BASE}{}", ports()))
+        .with_sidecar("version = 1\n[[peers]]\naddress = \"192.0.2.9\"\nremote_as = 65009\n");
+    let sidecar = site.dir.path().join("dynamic_peers.toml");
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(site.check().status.code(), Some(0));
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&sidecar), 0o644);
+}
+
+#[test]
+fn check_wants_exactly_one_file() {
+    let none = Command::new(env!("CARGO_BIN_EXE_pathvectord"))
+        .arg("check")
+        .output()
+        .unwrap();
+    assert_eq!(none.status.code(), Some(1));
+    assert!(stderr(&none).contains("usage:"));
+    let missing = Command::new(env!("CARGO_BIN_EXE_pathvectord"))
+        .args(["check", "/nonexistent/pathvectord.toml"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stderr(&missing).contains("failed to read"));
+}
+
+/// A valid configuration still starts: the preflight is not a new way to fail.
+#[test]
+fn a_valid_configuration_starts_and_keeps_running() {
+    let site = Site::new(&format!("{BASE}{}fib_install = false\n", ports()));
+    assert!(
+        site.start(Duration::from_secs(2)).is_none(),
+        "the daemon exited on a valid configuration"
+    );
+}

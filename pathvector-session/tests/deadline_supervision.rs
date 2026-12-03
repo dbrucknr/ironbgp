@@ -166,10 +166,20 @@ async fn hold_timer_expires_under_a_flood_of_non_restarting_messages() {
         "HoldTimer serviced only after {} ready messages",
         notification.consumed - before
     );
-    assert!(matches!(
-        events.recv().await,
-        Some(SessionEvent::Terminated(_))
-    ));
+    // Each request read before the timeout is passed on (RFC 2918 §4); the
+    // session then ends.
+    loop {
+        match events.recv().await {
+            Some(SessionEvent::RouteRefresh(AfiSafi::IPV4_UNICAST)) => {}
+            other => {
+                assert!(
+                    matches!(other, Some(SessionEvent::Terminated(_))),
+                    "{other:?}"
+                );
+                break;
+            }
+        }
+    }
 }
 
 // ── Peer stops reading ───────────────────────────────────────────────────────
@@ -410,7 +420,9 @@ async fn permanent_consumer_stall_ends_in_a_bounded_overload_reset() {
         match next_event(&mut handle).await {
             SessionEvent::RouteUpdate(_) => events += 1,
             SessionEvent::Terminated(_) => break,
-            other @ (SessionEvent::Established(_) | SessionEvent::Retired(_)) => {
+            other @ (SessionEvent::Established(_)
+            | SessionEvent::Retired(_)
+            | SessionEvent::RouteRefresh(_)) => {
                 panic!("unexpected {other:?}")
             }
         }

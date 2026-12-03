@@ -1,6 +1,7 @@
 // pathvectord/src/metrics.rs — Prometheus instrumentation.
 //
-// Metrics exposed at `GET /metrics` on the configured port:
+// Metrics exposed at `GET /metrics` on `[daemon] metrics_address:metrics_port`
+// (loopback unless configured; see `metrics_endpoint`):
 //
 //   Gauges
 //     pathvectord_bgp_session_up{peer}                              — 1 while established
@@ -54,13 +55,17 @@
 // dashboard. `register_peer` (below) pre-creates the peer-state gauges at
 // zero so a configured-but-never-established peer is still visible.
 
-use std::{collections::HashMap, net::IpAddr};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+};
 
 use metrics_exporter_prometheus::{
     BuildError, ExporterFuture, Matcher, PrometheusBuilder, PrometheusRecorder,
 };
 use pathvector_session::transport::TerminationReason;
 
+use crate::metrics_endpoint::MetricsEndpoint;
 use crate::supervision::{
     Task,
     health::{Condition, Reason, Report},
@@ -88,21 +93,19 @@ const BATCH_BUCKETS: &[f64] = &[
 /// # Errors
 ///
 /// Returns an error if the recorder has already been installed (only one
-/// recorder may be installed per process) or if binding to `port` fails
-/// (e.g. already in use, or insufficient privilege for a low port number).
-pub fn install(port: u16) -> Result<ExporterFuture, BuildError> {
-    let (recorder, exporter) = build(port)?;
+/// recorder may be installed per process) or if binding to the endpoint's
+/// address fails (e.g. already in use, or insufficient privilege for a low
+/// port number).
+pub(crate) fn install(endpoint: MetricsEndpoint) -> Result<ExporterFuture, BuildError> {
+    let (recorder, exporter) = build(endpoint.bind())?;
     metrics::set_global_recorder(recorder)?;
-    tracing::info!(
-        port,
-        "Prometheus metrics listening on http://0.0.0.0:{port}/metrics"
-    );
+    endpoint.announce();
     Ok(exporter)
 }
 
-fn build(port: u16) -> Result<(PrometheusRecorder, ExporterFuture), BuildError> {
+fn build(bind: SocketAddr) -> Result<(PrometheusRecorder, ExporterFuture), BuildError> {
     PrometheusBuilder::new()
-        .with_http_listener(([0, 0, 0, 0], port))
+        .with_http_listener(bind)
         // Without explicit buckets the exporter renders histograms as
         // summaries (client-side quantiles), which cannot be aggregated across
         // peers or scrapes. The PR-1 latency histograms need real buckets so

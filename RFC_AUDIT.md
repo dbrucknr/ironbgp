@@ -247,11 +247,16 @@ given how surprising and consequential it is.**
 | Send NOTIFICATION(Cease, ConnectionCollisionResolution) on the connection closed as a result of collision resolution | **Confirmed gap** | Both `on_open_sent`'s and `on_open_confirm`'s `CollisionDetected` FSM arms (`fsm/mod.rs:354-358`, `446-454`) only emit `StopHoldTimer`/`StopKeepaliveTimer`/`CloseTcpConnection` — no `SendMessage` at all, let alone the `Cease`/`ConnectionCollisionResolution` NOTIFICATION (which does already exist as a codec-level type, `CeaseError::ConnectionCollisionResolution`, RFC 4486 subcode 7 — it's just never constructed anywhere outside tests/round-trip code). The existing `pathvectord/RFC.md` row claiming this was ✅ had `—` (no test) in its "Verified by" column, which should have been a signal — corrected to ❌ as part of this pass. | A test asserting `CollisionDetected` produces a `SendMessage(Notification(Cease/ConnectionCollisionResolution))` output before `CloseTcpConnection`, then wire up the missing `FsmOutput` in both arms |
 | Connection collision cannot be detected with connections in Idle, Connect, or Active states | Confirmed correct | Already covered above (first row) | — |
 | A collision with an existing `Established` connection causes the new connection to be closed (absent config otherwise) | Confirmed correct | `handle_incoming_connection`'s `State::Established` arm (line 666-673) unconditionally rejects the incoming connection — no config toggle exists to change this, which matches the RFC's default ("unless allowed via configuration") without needing to implement the optional override | — |
+| A dial of ours that completes after an inbound connection was adopted in Connect is a second connection, "tracked per Connection Collision processing (Section 6.8) until an OPEN message is received" (§8.2.2 `OpenSent`, Events 16/17), resolved by the initiator's BGP Identifier, and closed in Established | **Confirmed gap — fixed 2026-12-02 (issue #364).** | The `recv_connect` arm of the session loop set `link` to the late dial unconditionally, silently dropping the adopted inbound connection that already carried our OPEN (the peer saw an OPEN, then a close with no NOTIFICATION), and turned a late dial *failure* into `TcpFailed` for the live connection. Found from a `replay_gate` flake (14/40 under load). `handle_dial_result` now stages the late dial as a §6.8 candidate (`OpenSent`/`OpenConfirm`), closes it (Established), or ignores its failure; `candidate_wins_collision` keeps the connection initiated by the higher BGP Identifier whichever side initiated the candidate. | `pathvector-session/src/transport/late_dial_tests.rs` |
+| §6.8 resolves a collision "Upon receipt of an OPEN message"; §8.2.1 instantiates an FSM "for each incoming connection", which sends our OPEN on Event 16/17 (§8.2.2 Connect/Active). So a staged collision candidate must be sent our OPEN, not held silent until adopted | **Confirmed gap — fixed 2026-12-02 (issue #366, Codex review of #365).** | Staged candidates (inbound, and since #364 our own late dial) were sent nothing until adopted. Two pathvector speakers that each held the other's connection as a candidate — both adopting inbound first, or both adopting their own dial first — each waited for an OPEN only the other's adoption would send, until the 240 s `OpenSent` hold timer. Codex reproduced it with two real sessions; the existing tests sent both OPENs by hand and so could not see it. `stage_collision_candidate` now sends the primary's OPEN (`Fsm::current_open`) on every §6.8 candidate, adoption withholds the duplicate, and a candidate that is not kept gets the NOTIFICATION it is now owed (§6.8 Cease / Connection Collision Resolution, RFC 4486 Connection Rejected, Hold Timer Expired, or the stop's). GR-reconnect candidates (RFC 4724 §4.2) are unchanged. | `two_sessions_that_adopt_inbound_first_both_establish`, `two_sessions_whose_dials_complete_first_both_establish` (`pathvector-session/src/transport/late_dial_tests.rs`) |
 
 **§6.8 summary:** 4 clauses reviewed — 2 confirmed correct, 2 confirmed gaps
 (one of which — the inverted BGP-ID comparison — is the most severe and
 highest-confidence finding of this audit so far, corrected in both
 `pathvectord/RFC.md` and the aggregate `RFC_REQUIREMENTS.md` §8 row).
+A fifth clause, the late outbound dial, was added 2026-12-02 (issue #364):
+a confirmed gap, fixed. A sixth, that a staged candidate is sent our OPEN,
+was added the same day (issue #366): a confirmed gap, fixed.
 
 ## §7 — BGP Version Negotiation
 
@@ -1346,6 +1351,44 @@ Administrative Reset setting, there being nothing that sends it.
 
 ---
 
+## A handshake that fails during the restart window (RFC 4724 §4.2, RFC 8538 §2) (2026-12-02, issue #218)
+
+**Method:** fetched RFC 4724 and RFC 8538 from rfc-editor.org and read RFC 4724
+§4, §4.2 and §5 and RFC 8538 §2–§4.1. The RFC index lists RFC 8538 as the only
+update to RFC 4724; RFC 8538 has none.
+
+* RFC 4724 §4.2: "When the Receiving Speaker detects termination of the TCP
+  session for a BGP session with a peer that has advertised the Graceful Restart
+  Capability, it MUST retain the routes [...]" and "If the session does not get
+  re-established within the "Restart Time" that the peer advertised previously,
+  the Receiving Speaker MUST delete all the stale routes from the peer that it is
+  retaining."
+* RFC 4724 §5, Idle state: "initializes all BGP resources for the peer
+  connection, other than those resources required in order to retain routes
+  according to section "Procedures for the Receiving Speaker"".
+* RFC 8538 §2: new Graceful Restart parameters "apply once the session has
+  transitioned into ESTABLISHED state". RFC 8538 §4.1 changes only the
+  consecutive-restart and stale-timer sentences of RFC 4724 §4.2, not the
+  Restart Time one.
+
+**Where the text is silent:** RFC 4724 §4 ("the normal BGP procedures MUST be
+followed when the TCP session terminates due to the sending or receiving of a
+BGP NOTIFICATION message") and RFC 8538 §3.2 (a Hard Reset terminates "the BGP
+session following the standard procedures in [RFC4271]") speak of a BGP session.
+Neither says what a NOTIFICATION on a connection that never reached Established
+does to routes retained from an earlier session. The RFC 4271 procedures release
+the connection's own resources, and this connection has none. **Interpretation:**
+every handshake failure, Hard Reset included, keeps the retained routes and the
+original deadline; the Restart Time and the stale timer still bound them.
+Recorded as ADR-016 in `DECISIONS.md`.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| A NOTIFICATION or TCP failure in OpenConfirm emitted `SessionTerminated` (with the previous session's reason, which the transport only updates in Established), and the daemon flushed the retained routes | Confirmed gap (reproduced: the three OpenConfirm cases of `daemon::gr_handshake_failure_tests` fail against `main`) | Fixed in the session (no event before Established) and in the daemon (a `Terminated` while a restart window is open and nothing is Established is ignored) |
+| Failures in Connect, Active and OpenSent, and Hold Timer expiry or an FSM Error in OpenConfirm | Confirmed correct (no event was emitted) | Pinned by `no_failure_before_established_reports_a_terminated_session` and the OpenSent real-session tests |
+
+---
+
 ## Restart after a protocol error (RFC 4271 §8.1.1/§8.2.2) (2026-11-30, issue #164)
 
 **Method:** fetched and read RFC 4271 §6, §8.1.1 and §8.2.2, RFC 6608 §3–§4,
@@ -1369,3 +1412,28 @@ loopback TCP (`pathvector-session/tests/error_recovery.rs`).
 | Header errors and undecodable OPENs | Confirmed correct (retried, via `TcpFailed`) | Regression tests added |
 | A version-3 OPEN gets no NOTIFICATION (§6.2 MUST) | Confirmed gap (reproduced) | Open, see `TODO.md` |
 | A staged collision candidate is installed on a session that has gone to Idle | Confirmed gap (read from code) | Open, see `TODO.md`; it does not block the redial |
+
+---
+
+## RFC 4456 §8 — a route-reflection loop and the route it replaces (2026-12-02, issue #308)
+
+**Method:** fetched and read RFC 4456 §8, RFC 4271 §1.1, §3.1 and §9, and RFC
+7606 §2, §3(g), §5.2, §7.9 and §7.10 from rfc-editor.org.
+
+* RFC 4456 §8: "A router that recognizes the ORIGINATOR_ID attribute SHOULD
+  ignore a route received with its BGP Identifier as the ORIGINATOR_ID." And:
+  "If the local CLUSTER_ID is found in the CLUSTER_LIST, the advertisement
+  received SHOULD be ignored."
+* RFC 4271 §3.1: a route is withdrawn from service by "(b) a replacement route
+  with the same NLRI". §9: withdrawn routes "SHALL be removed from the
+  Adj-RIB-In", independent of the UPDATE's attributes.
+* RFC 7606 does not revise the §8 loop rule. §7.9 / §7.10 discard the two
+  attributes from an external neighbor and treat a wrong length from an
+  internal one as malformed; §3(g) keeps only the first of a repeated attribute.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| A looped UPDATE returned early: the route it replaced stayed in Adj-RIB-In and Loc-RIB and stayed advertised, and its withdrawals were ignored | Confirmed gap (failing-first daemon tests) | Fixed: announcements of a looped UPDATE are treated as withdrawn (`ingress::treat_as_withdraw`), withdrawals are applied |
+| "Ignored" read as treat-as-withdraw (removed from Adj-RIB-In) rather than as an ineligible replacement kept there, which issue #138 chose for an AS_PATH loop | Interpretation | Nothing of a looped route is stored, so it never counts toward max-prefix and never needs a re-evaluation gate. Both readings take the older route out of service. Recorded as `DECISIONS.md` ADR-014 |
+| An UPDATE that announces nothing has no route to ignore | Interpretation | Processed as sent, so RFC 7606 §5.2 still resets the session for a missing ORIGIN |
+| The check runs only on a reflector (`rr_clients` non-empty). §8's ORIGINATOR_ID sentence applies to any "router that recognizes the ORIGINATOR_ID attribute", so a client could check it too | Found while reading | Not changed here |

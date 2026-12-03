@@ -83,7 +83,9 @@ INFO pathvectord: session established peer=10.0.0.1 remote_as=65001 hold_time=90
 
 ## Configuration
 
-pathvectord takes a TOML file as its only argument.
+pathvectord takes a TOML file as its only argument. The whole file, and the peers
+saved beside it, are checked before anything is bound, started or written; see
+[Checking a configuration](#checking-a-configuration).
 
 ### Minimal example
 
@@ -102,11 +104,12 @@ remote_as = 65001
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `local_as` | `u32` | **required** | This router's AS number |
-| `bgp_id` | `IPv4` | **required** | Router-ID in dotted-decimal. Must not be a loopback address (`127.0.0.0/8`) — real BGP implementations reject loopback BGP IDs (RFC 6286 §2.1) |
-| `hold_time` | `u16` | `90` | Proposed hold timer in seconds. Negotiated down to the peer's value if lower |
+| `bgp_id` | `IPv4` | **required** | Router-ID in dotted-decimal. Only `0.0.0.0` is refused: RFC 6286 §2.1 makes the BGP Identifier a non-zero 32-bit value, no longer necessarily a host address. Some implementations nonetheless refuse a loopback identifier from a peer (GoBGP did in interoperability testing), so use a non-loopback value when peering with them |
+| `hold_time` | `u16` | `90` | Proposed hold timer in seconds. Negotiated down to the peer's value if lower. `0` or at least `3` (RFC 4271 §4.2); `1` and `2` are refused |
 | `grpc_port` | `u16` | `50051` | TCP port for the gRPC management API |
 | `management` | table | loopback, plaintext | Where the management API listens and who may use it. See [Securing the management API](#securing-the-management-api) |
-| `metrics_port` | `u16` | — | TCP port for the Prometheus `/metrics` scrape endpoint. Omit to disable. Conventional value: `9179` |
+| `metrics_port` | `u16` | — | TCP port for the Prometheus `/metrics` scrape endpoint. Omit to disable. Conventional value: `9179`. Where it listens is `metrics_address` |
+| `metrics_address` | IP address | `127.0.0.1` | Address the `/metrics` endpoint binds. It has no authentication or TLS, and its series name every peer, so a non-loopback address (a wildcard included) is logged as a warning and needs a firewall. Has no effect without `metrics_port`. See [Where `/metrics` listens](#where-metrics-listens) |
 | `fib_required` | `bool` | `false` | Set to `true` when forwarding depends on the kernel routes the daemon installs: startup then fails without a route writer (always, outside Linux), and the daemon is not ready while kernel integration is failing. See [Health and supervision](#health-and-supervision) |
 | `health_port` | `u16` | — | TCP port for the HTTP `/livez` and `/readyz` endpoints. Omit to disable. The container image expects `9180`. A port that cannot be bound fails startup. See [Health and supervision](#health-and-supervision) |
 | `health_address` | IP address | `127.0.0.1` | Address the health endpoints bind. They are unauthenticated |
@@ -136,6 +139,67 @@ remote_as = 65001
 | `stale_route_time` | `u16` | `180` | RFC 8538 stale timer: the longest, in seconds, that a route kept by Graceful Restart may stay stale. `0` disables it. Dynamic peers use the default. See [The stale timer](#the-stale-timer-rfc-8538-41) |
 | `md5_password` | `string` | — | TCP MD5SIG authentication password (RFC 2385), 1–80 bytes; an empty or longer value is a config error. Both sides must use the same password. Linux only; see note below |
 | `blackhole_authorized_prefixes` | list of IPv4/IPv6 prefixes | — (**denied**) | RFC 7999 BLACKHOLE: setting this **is** the agreement to honor the BLACKHOLE community (65535:666) on this session, and the list is the scope the peer may blackhole (a `/32` or `/128` inside an authorized `/24` or `/48` is covered). Omitted: BLACKHOLE-tagged announcements are ignored — no null route, no Loc-RIB entry, nothing exported. See [BLACKHOLE](#blackhole-routes-rfc-7999) |
+
+### Checking a configuration
+
+```bash
+pathvectord check config.toml
+```
+
+reads what a start would read and decides what a start would decide, and does nothing
+else: it binds no port, starts no task, writes no file, and leaves the sidecar's
+permissions as they are. It is meant for CI and for the step before a deployment.
+
+- Exit status `0`: the configuration may be started. Warnings, if any, are on stderr
+  and counted on the `ok` line on stdout.
+- Exit status `1`: it may not. The errors are on stderr, one line each. Once the file
+  has been decoded, every error found is listed, not just the first; a decoding error
+  is reported alone (see below).
+
+Starting the daemon runs the same check first, as the same code, and exits `1` with the
+same message before any socket is bound, task started, kernel route touched or file
+written. The peers saved in the sidecar are part of what is checked: the daemon runs the
+file's peers and the sidecar's together, so that is what has to hold, and an error on a
+saved peer says which file holds it. A peer added over gRPC (`AddPeer`) goes through the
+same peer rules, so it cannot be added if the file would be refused for it.
+
+Syntax, type, and credential-construction errors stop decoding at the first error: a file
+that is not TOML, a value that is not of its field's type (`local_as = "x"`, `bgp_id =
+"10.0.0"`), or an `md5_password` that is empty or longer than 80 bytes. Once decoding
+succeeds, the check collects the remaining configuration errors together: a value of the
+right type that breaks a rule (`local_as = 0`, `bgp_id = "0.0.0.0"`) is reported with
+every other problem. Invalid MD5 passwords are rejected during decoding, so that a
+password is never held in an unchecked form (ADR-015), and diagnostics never print the
+password.
+
+The journal and the sidecar are written by creating a new file beside them and renaming it
+over the old one, so what must be writable is their directory, not the files themselves: a
+read-only journal in a writable directory is fine.
+
+Errors stop the start. Warnings do not; they say what the daemon will do other than the
+file seems to say.
+
+| Subject | Refused (error) | Accepted with a warning |
+|---|---|---|
+| AS numbers | `local_as`, `confederation_id` and `remote_as` of `0` (RFC 7607 §2) or `23456`, `AS_TRANS` (RFC 6793 §3) | `local_as` of `65535` or `4294967295`, the "Last ASNs" (RFC 7300 §5: "MAY" warn, "SHOULD NOT" treat as an error); `confederation_id` equal to `local_as` |
+| BGP Identifier | `0.0.0.0` (RFC 6286 §2.1) | |
+| Timers | `hold_time` of `1` or `2`, daemon or peer (RFC 4271 §4.2); `connect_retry_time = 0`, which the session would raise to 1 s | `graceful_restart_time` over `4095`, which is clamped (RFC 4724 §3); `restarting = true` without a restart time; `replay_timeout` not shorter than the advertised (clamped) Restart Time |
+| Peers | the same `address` twice; an address no peer can have (`0.0.0.0`, `::`, multicast, broadcast); `port = 0` | `max_prefixes_*` of `0`; `max_prefixes_restart` without a limit; a `shutdown_message` over 128 bytes (cut: RFC 9003 §3 allows 255 only toward a peer known to support it) |
+| TCP MD5 | `md5_password` toward an IPv6 peer with `tcp_md5_enforcement = "required"` (RFC 5925 §8: the session could never connect) | the same under `"best-effort"`: it connects unauthenticated |
+| Role and peer type | `role` on an iBGP peer (RFC 9234 §4); `is_rr_client` on an eBGP peer (RFC 4456 §4); `confederation_member` without a `confederation_id`, or toward the same AS (RFC 5065 §4); a peer that is not a member whose `remote_as` is the `confederation_id` | |
+| Ports | two listeners on one port where their addresses overlap (`bgp_port` takes every address; `metrics_port` is on `0.0.0.0`); a `[daemon.rpki]` port of `0` | a listener port of `0`, which the OS picks and no peer or probe can know |
+| Kernel tables | `fib_table` with no `next_hop_table` where one is required; `fib_required` with `fib_install = false` | `fib_table = 255`, the Linux `local` table |
+| Files | the management TLS files missing, unreadable or inconsistent; with `fib_install = true`, a `fib_journal` that cannot be read or replaced (its directory not writable, or an unwritable `<fib_journal>.new` left by an interrupted write), or that is the config file or sidecar; a sidecar that is damaged or is not a file | a sidecar that could not be replaced (its directory not writable, or a non-file at its `.tmp` path), so changes over gRPC could not be saved |
+
+A peer that the file and the sidecar both name is **not** an error, and is reported as a
+warning: the file wins, as [`PERSISTENCE.md`](PERSISTENCE.md) describes, so it is one
+peer and one session. (DECISIONS.md, ADR-015, says why.)
+
+What `check` cannot know: whether the kernel supports TCP MD5 or route writes, whether a
+port below 1024 may be bound by the user the daemon runs as, and whether a directory is
+writable beyond its permission bits (ACLs, read-only mounts). Those are reported by the
+daemon when it first uses them, as before. A BGP Identifier's uniqueness within the AS
+(RFC 6286 §2.2) depends on what a peer sends and is checked when the session opens.
 
 ### Kernel routing tables
 
@@ -501,8 +565,11 @@ metrics_port = 9179
 On startup you will see:
 
 ```
-INFO pathvectord: Prometheus metrics listening on http://0.0.0.0:9179/metrics
+INFO pathvectord: Prometheus metrics listening on http://127.0.0.1:9179/metrics
 ```
+
+The endpoint listens on loopback unless `metrics_address` says otherwise: a Prometheus server
+on another host needs `metrics_address` set (see [Where `/metrics` listens](#where-metrics-listens)).
 
 ### Metrics reference
 
@@ -630,16 +697,42 @@ rate(pathvectord_bgp_fib_write_failures_total[5m])
 rate(pathvectord_bgp_import_policy_rejected_total[5m])
 ```
 
-### Security note
+### Where `/metrics` listens
 
-The `/metrics` endpoint is unauthenticated. In production, bind pathvectord to a
-management-only interface or use a firewall rule to restrict scrape access to your
-Prometheus server:
+`/metrics` is plain HTTP with no authentication, and its series are labelled by peer
+address, so whoever can reach the port can read the addresses of your peers and how each
+session is doing. Like `health_address` and `[daemon.management] address`, it therefore
+binds loopback by default.
+
+| Setting | Result |
+|---|---|
+| `metrics_port` only | `127.0.0.1:<metrics_port>`: a scraper on the same host (an agent, a sidecar) |
+| `metrics_port` and `metrics_address = "192.0.2.10"` | that address only |
+| `metrics_port` and `metrics_address = "0.0.0.0"` | every IPv4 address of the host |
+| `metrics_port` and `metrics_address = "::"` | every IPv6 address of the host; whether IPv4 connections are accepted too (as IPv4-mapped addresses) depends on the platform's socket defaults, so do not rely on it |
+| `metrics_address` only | nothing is served: `metrics_port` is what enables the endpoint |
+
+`metrics_address` takes one IP address, not a name. Any address that is not loopback, a
+wildcard included, makes the daemon log a warning at startup naming where `/metrics` is
+served. Prefer the address of the interface Prometheus reaches (a management network) to a
+wildcard, and restrict the port to the Prometheus server with a firewall; the daemon does
+not authenticate scrapers:
 
 ```bash
 # Allow only the Prometheus server to scrape
 ufw allow from <prometheus-ip> to any port 9179
 ```
+
+**Upgrading.** Before `metrics_address` existed the endpoint always listened on `0.0.0.0`.
+A deployment that is scraped from another host (or through a published container port)
+must now set `metrics_address`, or its scrapes are refused: Prometheus shows the target as
+down.
+
+**Containers.** A published port (`docker run --publish`, a Kubernetes Service) reaches the
+container's own address, not its loopback, so a container that is scraped from outside
+needs `metrics_address = "0.0.0.0"` (or the container's address), with the publish or
+network policy doing the restricting. Publish it on a host address you mean to scrape from,
+e.g. `--publish 127.0.0.1:9179:9179` for a collector on the host.
 
 ### Cardinality note for dynamic peers
 
@@ -1133,8 +1226,8 @@ sudo ifconfig lo0 alias 127.0.0.2 up
 **Install GoBGP** (requires Go):
 
 ```bash
-go install github.com/osrg/gobgp/v4/cmd/gobgpd@v4.6.0
-go install github.com/osrg/gobgp/v4/cmd/gobgp@v4.6.0
+go install github.com/osrg/gobgp/v4/cmd/gobgpd@v4.12.0
+go install github.com/osrg/gobgp/v4/cmd/gobgp@v4.12.0
 ```
 
 **`gobgp.toml`** — GoBGP as AS 65001, dialling pathvectord:

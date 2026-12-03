@@ -1,5 +1,42 @@
 # Project instructions
 
+## Engineering principles
+
+Read [ENGINEERING_PRINCIPLES.md](ENGINEERING_PRINCIPLES.md) before planning
+changes. Apply its guidance on state ownership, recovery, independent test
+oracles, and evidence. Keep deployment claims and remaining gates in
+`PRODUCTION_READINESS.md`; record durable design decisions in `DECISIONS.md`.
+
+## When to open an issue
+
+Reviews and fixes keep finding work that's out of scope. Put each finding in
+the first place below that fits:
+
+1. **Fix it in the current PR** if it is small and within the PR's scope,
+   including a finding from that PR's own review.
+2. **Comment on an existing issue** if one already covers it. Search open and
+   recently closed issues first (`gh issue list --search ...`).
+3. **Open a new issue** only for:
+   - a defect in current behavior;
+   - an RFC violation in behavior the project supports;
+   - a gate or blocker listed in `PRODUCTION_READINESS.md` or the deployment
+     profile.
+
+   State which of these it is in the issue body, and give it a priority.
+4. **Otherwise, don't open an issue.** Record the idea in the PR description,
+   or in `TODO.md` if it should outlive the PR.
+
+When a PR closes an issue, also close or update the issues it makes obsolete.
+Don't open an issue only to note that a follow-up is possible.
+
+## Changelog entries go in `changelog.d/`
+
+Never add an entry to `CHANGELOG.md` directly. Create a new file,
+`changelog.d/YYYY-MM-DD-short-slug.md`, starting with its `## ` heading — see
+`changelog.d/README.md`. Direct edits make open PRs conflict with each other
+and re-run CI. If a branch already edits `CHANGELOG.md`, move its entry into a
+fragment the next time it syncs with `main`.
+
 ## RFC-governed behavior: implementation and testing discipline
 
 This project implements BGP and related protocols across many RFCs

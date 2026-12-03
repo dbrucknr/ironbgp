@@ -7,7 +7,6 @@ use std::{
 
 use pathvector_policy::DefaultAction;
 use pathvector_session::transport::tcp_md5::Md5Enforcement;
-use pathvector_types::SpeakerAsn;
 use serde::{Deserialize, Serialize};
 
 use crate::management::access::ClientIdentity;
@@ -23,6 +22,7 @@ use crate::shutdown::{ShutdownDeadline, ShutdownMessage, ShutdownMode};
 /// grpc_port    = 50051       # optional, default 50051; see [daemon.management]
 /// bgp_port     = 179         # optional, default 179 (use 1179+ without CAP_NET_BIND_SERVICE)
 /// metrics_port = 9179        # optional; omit to disable Prometheus scrape endpoint
+/// metrics_address = "127.0.0.1"  # optional; where it listens (default loopback)
 /// health_port  = 9180        # optional; omit to disable /livez and /readyz
 /// fib_required = false       # optional; true if forwarding depends on kernel routes
 ///
@@ -97,9 +97,12 @@ impl DaemonConfig {
 
 #[derive(Deserialize)]
 pub struct DaemonConfig {
-    /// This speaker's AS number. AS 0 is refused (RFC 7607).
-    #[serde(deserialize_with = "speaker_as")]
+    /// This speaker's AS number. AS 0 and AS_TRANS are refused by
+    /// [`Config::validate`] (RFC 7607 §2, RFC 6793 §3), not when the file is
+    /// read, so that they are reported with every other problem.
     pub local_as: u32,
+    /// This speaker's BGP Identifier. 0.0.0.0 is refused by
+    /// [`Config::validate`] (RFC 6286 §2.1), not when the file is read.
     pub bgp_id: Ipv4Addr,
     #[serde(default = "default_hold_time")]
     pub hold_time: u16,
@@ -115,7 +118,7 @@ pub struct DaemonConfig {
     pub management: ManagementConfig,
     /// TCP port for the Prometheus `/metrics` scrape endpoint.
     ///
-    /// When set, pathvectord binds an HTTP listener on `0.0.0.0:<metrics_port>`
+    /// When set, pathvectord binds an HTTP listener on `metrics_address:<metrics_port>`
     /// that serves standard Prometheus text format.  Omit (or set to `None`) to
     /// disable the endpoint entirely.
     ///
@@ -129,6 +132,12 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub metrics_port: Option<u16>,
+    /// Address the `/metrics` endpoint binds. Defaults to `127.0.0.1`: the
+    /// endpoint has no authentication or TLS and its series name every peer,
+    /// so widen this only for a scraper that cannot use loopback, and
+    /// firewall the port. It has no effect without `metrics_port`.
+    #[serde(default = "default_metrics_address")]
+    pub metrics_address: IpAddr,
     /// Whether this deployment forwards traffic through the kernel routes the
     /// daemon installs. When `true`, startup fails if the route writer cannot
     /// be opened, and the daemon is not ready while kernel integration is
@@ -226,7 +235,7 @@ pub struct DaemonConfig {
     /// bgp_id           = "10.0.0.1"
     /// confederation_id = 64500    # AS number advertised to the outside world
     /// ```
-    #[serde(default, deserialize_with = "optional_speaker_as")]
+    #[serde(default)]
     pub confederation_id: Option<u32>,
     /// Linux routing table into which BGP routes are installed (default: 254 = main).
     /// It does not say what next hops are resolved against; see
@@ -571,19 +580,6 @@ fn default_management_address() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
 }
 
-/// A configured AS number that identifies a BGP speaker: AS 0 is refused
-/// (RFC 7607 §2, via [`SpeakerAsn`]), since no session could use it.
-fn speaker_as<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
-    SpeakerAsn::try_from(u32::deserialize(d)?)
-        .map(SpeakerAsn::as_u32)
-        .map_err(serde::de::Error::custom)
-}
-
-/// [`speaker_as`] for an optional field.
-fn optional_speaker_as<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
-    speaker_as(d).map(Some)
-}
-
 /// RTR server connection settings for RPKI Route Origin Validation.
 #[derive(Deserialize, Clone)]
 pub struct RpkiConfig {
@@ -629,6 +625,10 @@ fn default_hold_time() -> u16 {
 
 fn default_health_address() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
+fn default_metrics_address() -> IpAddr {
+    crate::metrics_endpoint::DEFAULT_ADDRESS
 }
 
 fn default_grpc_port() -> u16 {
@@ -814,7 +814,8 @@ pub struct PeerConfig {
     pub address: IpAddr,
     #[serde(default = "default_bgp_port")]
     pub port: u16,
-    #[serde(deserialize_with = "speaker_as")]
+    /// AS 0 and AS_TRANS are refused by [`Config::validate`], not when the
+    /// file is read.
     pub remote_as: u32,
     /// Default action when no import policy term matches for IPv4 routes.
     ///
@@ -919,7 +920,8 @@ pub struct PeerConfig {
     /// when this peer is administratively removed (RFC 9003).
     ///
     /// At the wire layer, a longer string is cut to the whole characters that
-    /// fit in 128 bytes (RFC 9003 §2, §3).
+    /// fit in 128 bytes: RFC 9003 §3 allows up to 255 only toward a peer known
+    /// to support it, which cannot be known.
     /// When omitted the CEASE carries no diagnostic payload.
     ///
     /// ```toml
@@ -1710,42 +1712,58 @@ remote_as = 65001
 
 /// RFC 7607 §2: "A router MUST NOT initiate a connection claiming to be AS 0",
 /// and AS 0 as a peer AS is Bad Peer AS — so AS 0 in a configuration could
-/// never produce a session. It is refused when the file is read (issue #111).
+/// never produce a session (issue #111). It is refused by [`Config::validate`],
+/// not by the parser, so that it is reported together with every other
+/// problem in the file.
 #[cfg(test)]
 mod as_zero_tests {
     use super::*;
 
-    fn parse(daemon: &str, peer: &str) -> Result<(), String> {
+    fn parse(daemon: &str, peer: &str) -> Result<Config, String> {
         let text = format!(
             "[daemon]\nbgp_id = \"10.0.0.1\"\n{daemon}\n\n[[peers]]\naddress = \"10.0.0.2\"\n{peer}\n"
         );
-        toml::from_str::<Config>(&text)
-            .map(|_| ())
-            .map_err(|e| describe_toml_error(&e, Some(&text)))
+        toml::from_str::<Config>(&text).map_err(|e| describe_toml_error(&e, Some(&text)))
     }
 
     #[test]
     fn as_zero_is_refused_in_every_identity_field() {
-        for (daemon, peer) in [
-            ("local_as = 0", "remote_as = 65002"),
+        for (daemon, peer, field) in [
+            ("local_as = 0", "remote_as = 65002", "local_as"),
             (
                 "local_as = 65001\nconfederation_id = 0",
                 "remote_as = 65002",
+                "confederation_id",
             ),
-            ("local_as = 65001", "remote_as = 0"),
+            ("local_as = 65001", "remote_as = 0", "remote_as"),
         ] {
-            let err = parse(daemon, peer).expect_err(daemon);
-            assert!(err.contains("AS 0"), "{err}");
+            let cfg = parse(daemon, peer).expect("AS 0 is a well-formed number");
+            let errors = cfg.validate().error_lines();
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains(field) && e.contains("AS 0")),
+                "{field}: {errors:?}"
+            );
         }
     }
 
     #[test]
     fn non_zero_identities_parse() {
-        parse(
+        let cfg = parse(
             "local_as = 4294967295\nconfederation_id = 1",
             "remote_as = 131072",
         )
         .unwrap();
+        assert!(cfg.validate().is_valid());
+    }
+
+    /// Only a value that is not an AS number at all stops the parse.
+    #[test]
+    fn a_value_that_is_not_an_as_number_does_not_parse() {
+        for daemon in ["local_as = -1", "local_as = 4294967296", "local_as = \"x\""] {
+            assert!(parse(daemon, "remote_as = 65002").is_err(), "{daemon}");
+        }
     }
 
     /// RFC 8538 §4.1: the stale timer is configurable, and disabling it "MUST

@@ -109,34 +109,39 @@ Exits with an error if the address is not a configured peer.
 
 ---
 
-### `peer add --address <IP> --remote-as <ASN> [opts]`
+### `peer add <ADDRESS> --remote-as <ASN> [opts]`
 
 Add a new BGP peer at runtime. The session starts immediately; other established
 sessions are unaffected. Calling `peer add` for an already-configured peer is a no-op.
 
 ```bash
 # Minimal — import/export policy defaults to RFC 8212 (reject for eBGP, accept for iBGP)
-pathvector peer add --address 10.0.0.3 --remote-as 65003
+pathvector peer add 10.0.0.3 --remote-as 65003
 
 # Explicit policy overrides
-pathvector peer add --address 10.0.0.3 --remote-as 65003 \
+pathvector peer add 10.0.0.3 --remote-as 65003 \
     --import-default accept \
     --export-default accept
 
 # Non-standard port and TCP MD5 authentication (RFC 2385)
-pathvector peer add --address 10.0.0.3 --remote-as 65003 \
+pathvector peer add 10.0.0.3 --remote-as 65003 \
     --port 1179 \
     --md5-password "s3cr3t"
 ```
 
-| Flag | Required | Description |
+| Argument | Required | Description |
 |---|---|---|
-| `--address` | ✓ | Peer IPv4 address |
+| `<ADDRESS>` | ✓ | Peer IPv4 or IPv6 address |
 | `--remote-as` | ✓ | Remote AS number. AS 0 and AS 23456 (`AS_TRANS`) are rejected. |
 | `--port` | — | TCP port (default: 179) |
 | `--import-default` | — | `accept` or `reject`. Omit for RFC 8212 default. |
 | `--export-default` | — | `accept` or `reject`. Omit for RFC 8212 default. |
 | `--md5-password` | — | RFC 2385 TCP MD5 authentication password, 1–80 bytes |
+
+The peer is a positional argument because `--address` is the daemon's endpoint
+URL on every subcommand (see [Global options](#global-options)). `peer add --address 10.0.0.3`,
+the form earlier releases documented, is refused: `--address` takes a URL, and
+the error says to give the peer as `peer add 10.0.0.3`.
 
 An invalid `--md5-password` is reported without quoting it. A value passed on
 the command line is still visible in shell history and the process list, and

@@ -276,6 +276,14 @@ fn read(path: &Path, header: &str) -> io::Result<HashSet<OwnedRoute>> {
     }
 }
 
+/// Where [`rewrite`] writes the new journal before renaming it over `path`.
+/// One left by an interrupted rewrite is opened for writing and truncated.
+pub(crate) fn temporary_path(path: &Path) -> PathBuf {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".new");
+    PathBuf::from(temporary)
+}
+
 /// Writes a new journal holding `routes`, atomically and synced, and opens it
 /// for appending.
 fn rewrite<'a>(
@@ -288,9 +296,7 @@ fn rewrite<'a>(
         // Writing to a String does not fail.
         let _ = writeln!(text, "+ {}", encode(route));
     }
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".new");
-    let temporary = PathBuf::from(temporary);
+    let temporary = temporary_path(path);
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
