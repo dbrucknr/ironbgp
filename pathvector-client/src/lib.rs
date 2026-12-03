@@ -34,6 +34,8 @@
 mod client_trait;
 mod convert;
 pub mod error;
+#[doc(hidden)]
+pub mod fuzzing;
 mod proto;
 #[cfg(feature = "test-util")]
 pub mod test_pki;

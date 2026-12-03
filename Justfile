@@ -106,8 +106,16 @@ lint:
 # warnings invisible on macOS. Requires Docker.
 #
 # Two named volumes are kept across runs:
-#   pathvector-linux-cargo  — crate registry (downloaded once, stays on Linux FS)
-#   pathvector-linux-target — compiled artifacts (incremental builds, Linux FS)
+#   pathvector-linux-cargo         — crate registry (downloaded once, shared;
+#                                    Cargo locks it, so concurrent runs are safe)
+#   pathvector-linux-target-<hash> — compiled artifacts (incremental builds,
+#                                    Linux FS), one per checkout
+#
+# The target volume is keyed by a SHA-256 of this checkout's absolute path.
+# Every checkout is mounted at the same /workspace, so a shared target volume
+# would let parallel worktrees reuse or clobber each other's builds. Each
+# worktree's first run is therefore a cold build. `docker volume ls --filter
+# name=pathvector-linux-target-` lists them; remove ones you no longer need.
 #
 # Source is mounted read-only; CARGO_TARGET_DIR redirects build output to the
 # named volume, keeping Docker Desktop's slow macOS-FS I/O out of the hot path.
@@ -119,7 +127,7 @@ lint-linux:
         --platform linux/amd64 \
         -v "{{justfile_directory()}}:/workspace:ro" \
         -v pathvector-linux-cargo:/usr/local/cargo/registry \
-        -v pathvector-linux-target:/target \
+        -v "pathvector-linux-target-{{sha256(justfile_directory())}}:/target" \
         -w /workspace \
         -e CARGO_TARGET_DIR=/target \
         rust:1.88-slim \
@@ -490,11 +498,12 @@ fuzz-build:
 # Corpus dirs aren't committed (see .gitignore) — cargo-fuzz errors if the
 # target directory doesn't exist, so create it on a fresh clone / cache miss.
 fuzz-smoke: fuzz-build
-    mkdir -p pathvector-fuzz/corpus/session_framing pathvector-fuzz/corpus/session_message pathvector-fuzz/corpus/rtr_pdu pathvector-fuzz/corpus/bmp_stream
+    mkdir -p pathvector-fuzz/corpus/session_framing pathvector-fuzz/corpus/session_message pathvector-fuzz/corpus/rtr_pdu pathvector-fuzz/corpus/bmp_stream pathvector-fuzz/corpus/client_convert
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz session_framing pathvector-fuzz/corpus/session_framing -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz session_message pathvector-fuzz/corpus/session_message -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz rtr_pdu pathvector-fuzz/corpus/rtr_pdu -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz bmp_stream pathvector-fuzz/corpus/bmp_stream -- -max_total_time=60
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz client_convert pathvector-fuzz/corpus/client_convert -- -max_total_time=60
 
 # Extended fuzzing of the framing decode path — runs until Ctrl-C, grows corpus
 fuzz-framing corpus="pathvector-fuzz/corpus/session_framing":

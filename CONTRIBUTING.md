@@ -148,8 +148,8 @@ just lint-linux
 ```
 
 This runs `cargo clippy --workspace --exclude pathvector-e2e --all-targets -- -D warnings` inside a
-`rust:latest` Docker container pinned to `linux/amd64` — the same environment
-as CI. `pathvector-e2e` is excluded here for the same reason it's excluded
+`rust:1.88-slim` (the MSRV) Docker container pinned to `linux/amd64`. CI lints
+with a newer pinned toolchain, so code must pass both. `pathvector-e2e` is excluded here for the same reason it's excluded
 from `just test`/`just msrv`: it pulls in `testcontainers`, a heavy
 compile-time dependency, for no benefit in this recipe. It's still linted —
 `just e2e` runs `cargo clippy -p pathvector-e2e` before the test suite,
@@ -159,9 +159,14 @@ where the Docker/compile cost is already being paid.
 - Docker pulls the `linux/amd64` image (once)
 - Every crate compiles from scratch under Rosetta 2 x86 emulation (once)
 
-Subsequent runs are fast because `.cargo-linux-cache/` at the workspace root
-persists the compiled dependency cache between container invocations. Only crates
-you actually changed are recompiled.
+Subsequent runs are fast because two Docker volumes persist between container
+invocations: `pathvector-linux-cargo` holds the crate registry (shared by every
+checkout), and `pathvector-linux-target-<hash>` holds the build output. The
+`<hash>` is the SHA-256 of the checkout's absolute path, so each clone or
+worktree gets its own target volume and parallel worktrees never reuse or
+overwrite each other's builds. A new worktree's first run is therefore a cold
+build. List the volumes with `docker volume ls --filter
+name=pathvector-linux-target-` and remove the ones for worktrees you deleted.
 
 **Rule of thumb:** run `just lint-linux` whenever you touch Linux-gated code.
 For all other changes, `just ci` is sufficient.

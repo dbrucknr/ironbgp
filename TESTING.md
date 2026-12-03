@@ -439,6 +439,7 @@ so that is what the fuzz targets exercise.
 |---|---|
 | `session_framing` | Feeds raw `&[u8]` into `BgpCodec::decode`. If the framing layer accepts a frame, the round-trip encode → decode is also exercised. |
 | `session_message` | Patches the 2-byte length field to match input length, then calls `BgpMessage::decode` directly. Drives body-parsing for all five message types regardless of framing. |
+| `client_convert` | Decodes the bytes as every daemon response `pathvector-client` converts and runs each conversion (`pathvector_client::fuzzing`). A faulty or compromised daemon is untrusted input to the client. Beyond not panicking, an accepted value must be declared in the `.proto` schema and map to the variant of the same name, an extended community must be 8 octets (RFC 4360 §2) and arrive unchanged, and an address must be the one `str::parse` reads from the wire string. |
 
 Targets live in `fuzz/fuzz_targets/` at the workspace root. The seed corpus in
 `fuzz/corpus/` pre-populates one valid example of each message type so the fuzzer
