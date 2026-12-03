@@ -2583,6 +2583,12 @@ export-policy-aware, gated on `ipv6_capable_peers`.
 
 ### Remaining
 
+- **LOCAL_PREF is not always sent to internal peers** (RFC 4271 §5.1.5: it "SHALL be included
+  in all UPDATE messages that a given BGP speaker sends to other internal peers"). A route with
+  no `local_pref` (from an external peer with no import policy setting one, or originated
+  without one) goes out without it. Found resolving issue #231; see the §9.1.1 row in
+  `RFC_AUDIT.md`.
+
 **RFC 7999 BLACKHOLE follow-ups (from issues #81/#82, 2026-11-24)**
 
 - *Runtime reload / gRPC.* The agreement (`blackhole_authorized_prefixes`) is fixed when a peer is
