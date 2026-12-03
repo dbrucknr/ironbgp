@@ -58,6 +58,7 @@ fn established_info(peer_as: u32) -> SessionInfo {
         peer_capabilities: vec![Capability::FourByteAsn(peer_as)],
         peer_type: PeerType::External,
         local_addr: None,
+        updates: None,
     }
 }
 
@@ -902,7 +903,7 @@ async fn event_loop_dispatches_route_update() {
 // ── Stalled peer → stop command ───────────────────────────────────────────
 
 #[tokio::test]
-async fn event_loop_sends_stop_to_stalled_peer() {
+async fn event_loop_does_not_stop_a_peer_whose_queue_is_full() {
     let peer_a: Ipv4Addr = "10.0.0.2".parse().unwrap();
     let peer_b: Ipv4Addr = "10.0.0.3".parse().unwrap();
 
@@ -1039,17 +1040,17 @@ async fn event_loop_sends_stop_to_stalled_peer() {
 
     run_event_loop(event_rx, Arc::clone(&state), stop_senders, None).await;
 
-    // The event loop must have reset peer_b.
-    let cmd = cmd_rx_b
-        .try_recv()
-        .expect("event loop must reset stalled peer_b");
+    // #281: a full queue is not a reason to reset peer_b. The route is still
+    // owed to it, to go out once there is room.
     assert!(
-        matches!(
-            &cmd,
-            SessionCommand::AutomaticStop(n)
-                if n.error == NotificationError::Cease(CeaseError::OutOfResources)
-        ),
-        "expected AutomaticStop(Out of Resources), got {cmd:?}"
+        cmd_rx_b.try_recv().is_err(),
+        "a full queue must not reset peer_b"
+    );
+    assert!(
+        state.read().await.outbound[&IpAddr::V4(peer_b)]
+            .v4
+            .dirty
+            .contains(&nlri("10.0.0.0/8"))
     );
 }
 
@@ -1392,9 +1393,6 @@ async fn remove_peer_synthesizes_retired_when_no_stop_sender() {
         async fn next_event(&mut self) -> Option<SessionEvent> {
             None
         }
-        fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
-            mpsc::channel(1).0
-        }
         fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
             mpsc::channel(1).0
         }
@@ -1538,9 +1536,6 @@ async fn add_peer_while_pending_removal_is_dropped() {
         async fn next_event(&mut self) -> Option<SessionEvent> {
             None
         }
-        fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
-            mpsc::channel(1).0
-        }
         fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
             mpsc::channel(1).0
         }
@@ -1610,11 +1605,13 @@ async fn add_peer_while_pending_removal_is_dropped() {
     );
 }
 
-// ── RFC 9003 — shutdown message dispatch ─────────────────────────────────
+// ── RFC 4486 §4 / RFC 9003 — the Cease `RemovePeer` sends ─────────────────
 
-/// `RemovePeer` must send `SessionCommand::HardStop` with a bare
-/// Cease/AdministrativeShutdown when the peer has no configured
-/// `shutdown_message`.
+/// RFC 4486 §4: "If a BGP speaker decides to de-configure a peer, then the
+/// speaker SHOULD send a NOTIFICATION message with the Error Code Cease and the
+/// Error Subcode "Peer De-configured"." `RemovePeer` sends
+/// `SessionCommand::HardStop` with a bare Cease / Peer De-configured (issue
+/// #226).
 #[tokio::test]
 async fn remove_peer_without_shutdown_message_sends_a_bare_cease() {
     struct NeverSpawned;
@@ -1622,9 +1619,6 @@ async fn remove_peer_without_shutdown_message_sends_a_bare_cease() {
         async fn start(&self) {}
         async fn next_event(&mut self) -> Option<SessionEvent> {
             None
-        }
-        fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
-            mpsc::channel(1).0
         }
         fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
             mpsc::channel(1).0
@@ -1688,27 +1682,24 @@ async fn remove_peer_without_shutdown_message_sends_a_bare_cease() {
         matches!(
             &cmd,
             SessionCommand::HardStop(msg)
-                if msg.error == NotificationError::Cease(CeaseError::AdministrativeShutdown)
+                if msg.error == NotificationError::Cease(CeaseError::PeerDeconfigured)
                     && msg.data.is_empty()
         ),
-        "expected a bare HardStop when no shutdown_message configured, got {cmd:?}"
+        "expected a bare Cease / Peer De-configured (RFC 4486 §4), got {cmd:?}"
     );
 }
 
-/// `RemovePeer` must send `SessionCommand::HardStop` with a
-/// `Cease/AdministrativeShutdown` payload when `shutdown_message` is set.
-/// The payload must be a valid RFC 9003 encoded string.
+/// A peer with a `shutdown_message` is still sent Cease / Peer De-configured
+/// (RFC 4486 §4), without the message: RFC 9003 §2, "The Error Subcode value
+/// MUST be one of the following values: 2 ("Administrative Shutdown") or 4
+/// ("Administrative Reset")" (ADR-024, issue #226).
 #[tokio::test]
-async fn remove_peer_with_shutdown_message_sends_rfc9003_notification() {
-    use pathvector_session::message::decode_shutdown_message;
+async fn remove_peer_with_shutdown_message_sends_peer_deconfigured_without_it() {
     struct NeverSpawned;
     impl SessionHandle for NeverSpawned {
         async fn start(&self) {}
         async fn next_event(&mut self) -> Option<SessionEvent> {
             None
-        }
-        fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
-            mpsc::channel(1).0
         }
         fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
             mpsc::channel(1).0
@@ -1805,19 +1796,15 @@ async fn remove_peer_with_shutdown_message_sends_rfc9003_notification() {
 
     match cmd {
         SessionCommand::HardStop(msg) => {
-            assert!(
-                matches!(
-                    msg.error,
-                    NotificationError::Cease(CeaseError::AdministrativeShutdown)
-                ),
-                "expected Cease/AdministrativeShutdown, got {:?}",
-                msg.error
-            );
-            let reason = decode_shutdown_message(&msg.data)
-                .expect("RFC 9003 payload must decode to a UTF-8 string");
             assert_eq!(
-                reason, "planned maintenance",
-                "decoded shutdown reason must match configured message"
+                msg.error,
+                NotificationError::Cease(CeaseError::PeerDeconfigured),
+                "RFC 4486 §4: a de-configured peer is sent Peer De-configured"
+            );
+            assert!(
+                msg.data.is_empty(),
+                "RFC 9003 §2: no Shutdown Communication with subcode 3, got {:?}",
+                msg.data
             );
         }
         other => panic!("expected HardStop, got {other:?}"),
@@ -1849,6 +1836,7 @@ async fn on_established_tracks_route_refresh_when_both_sides_negotiated() {
         peer_capabilities: vec![Capability::FourByteAsn(65020), Capability::RouteRefresh],
         peer_type: PeerType::External,
         local_addr: None,
+        updates: None,
     };
 
     event_tx
@@ -1887,6 +1875,7 @@ async fn on_established_does_not_track_route_refresh_when_peer_omits_capability(
         peer_capabilities: vec![Capability::FourByteAsn(65021)],
         peer_type: PeerType::External,
         local_addr: None,
+        updates: None,
     };
 
     event_tx
@@ -1923,6 +1912,7 @@ async fn on_terminated_clears_route_refresh_peers() {
         peer_capabilities: vec![Capability::FourByteAsn(65022), Capability::RouteRefresh],
         peer_type: PeerType::External,
         local_addr: None,
+        updates: None,
     };
 
     event_tx
@@ -2013,9 +2003,6 @@ async fn add_peer_wires_per_peer_hold_time_into_session_config() {
         async fn start(&self) {}
         async fn next_event(&mut self) -> Option<SessionEvent> {
             None
-        }
-        fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
-            mpsc::channel(1).0
         }
         fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
             mpsc::channel(1).0
@@ -2508,9 +2495,6 @@ async fn remove_peer_clears_incoming_senders() {
         async fn start(&self) {}
         async fn next_event(&mut self) -> Option<SessionEvent> {
             None
-        }
-        fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
-            mpsc::channel(1).0
         }
         fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
             mpsc::channel(1).0

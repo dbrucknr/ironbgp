@@ -16,8 +16,7 @@ use tokio::sync::{RwLock, mpsc};
 use super::{
     StopSenders,
     session_control::{
-        automatic_stop, handle_session_retired, handle_session_terminated, hold_down, route_reset,
-        send_to_session,
+        handle_session_retired, handle_session_terminated, hold_down, route_reset, send_to_session,
     },
 };
 use crate::daemon::DaemonState;
@@ -75,6 +74,7 @@ pub(in crate::daemon) async fn on_session_events(
                 .await;
                 return;
             }
+            s.adopt_update_queue(peer_ip, info.updates);
             s.on_established(
                 peer_ip,
                 info.peer_bgp_id,
@@ -116,8 +116,7 @@ pub(in crate::daemon) async fn on_session_events(
             );
             return;
         }
-        // RFC 2918 §4. The UPDATEs go into the peer's channel now; an
-        // overflow is acted on with the other stalls after the batch.
+        // RFC 2918 §4. Marked owed to the session and pumped now.
         SessionEvent::RouteRefresh(afi_safi) => s.on_route_refresh(peer_ip, afi_safi),
         SessionEvent::RouteUpdate(msg) => {
             let notify_err = s.on_route_update(peer_ip, msg);
@@ -138,18 +137,8 @@ pub(in crate::daemon) async fn on_session_events(
                 // Flush pending decisions for other peers before
                 // tearing this one down so they don't starve.
                 s.flush_pending();
-                let stalled = s.take_stalled_peers();
                 drop(s);
                 send_to_session(stop_senders, peer_ip, route_reset(err)).await;
-                // Process any stalled peers before next iteration.
-                for peer in stalled {
-                    send_to_session(
-                        stop_senders,
-                        peer,
-                        automatic_stop(CeaseError::OutOfResources),
-                    )
-                    .await;
-                }
                 return;
             }
         }
@@ -181,9 +170,8 @@ async fn drain_and_flush(
     // code drops commands the batch has already promised.
     //
     // Peers that reconnected while held down after a max-prefix
-    // CEASE; their stop is sent after the drain loop alongside the
-    // stalled peers' resets
-    // to avoid dropping and re-acquiring the write lock mid-iteration.
+    // CEASE; their stop is sent after the drain loop, to avoid
+    // dropping and re-acquiring the write lock mid-iteration.
     let mut idle_hold_rejected: Vec<IpAddr> = Vec::new();
     // Set when a coalesced UPDATE ends the batch early.
     let mut notification: Option<(IpAddr, NotificationMessage)> = None;
@@ -209,6 +197,7 @@ async fn drain_and_flush(
                     idle_hold_rejected.push(extra_ip);
                     continue;
                 }
+                s.adopt_update_queue(extra_ip, info.updates);
                 s.on_established(
                     extra_ip,
                     info.peer_bgp_id,
@@ -261,29 +250,10 @@ async fn drain_and_flush(
         s.rib.loc_rib_v6.len(),
         &s.rib.prefixes_advertised,
     );
-    // Collect any peers whose outbound channel overflowed.  Drain
-    // outside the write-lock so we don't hold it across async sends.
-    let stalled = s.take_stalled_peers();
     drop(s);
 
-    // Before the other resets, so a session that is also stalled
-    // still reports why it is being reset.
     if let Some((peer, err)) = notification {
         send_to_session(stop_senders, peer, route_reset(err)).await;
-    }
-
-    for peer in stalled {
-        tracing::error!(
-            peer = %peer,
-            "closing session: outbound UPDATE channel overflowed; \
-             session will re-establish and perform a fresh full-table dump"
-        );
-        send_to_session(
-            stop_senders,
-            peer,
-            automatic_stop(CeaseError::OutOfResources),
-        )
-        .await;
     }
 
     for peer in idle_hold_rejected {

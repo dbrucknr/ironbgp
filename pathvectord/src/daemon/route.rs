@@ -696,111 +696,32 @@ impl DaemonState {
 
     /// Sends IPv4 `decisions` to `peer_ip` now, after (and together with)
     /// anything already buffered for that peer. For callers that cannot wait
-    /// for [`flush_pending`](Self::flush_pending). Returns `false` if the peer
-    /// stalled.
-    pub(super) fn send_decisions(
-        &mut self,
-        peer_ip: IpAddr,
-        decisions: Vec<PrefixDecision>,
-    ) -> bool {
+    /// for [`flush_pending`](Self::flush_pending).
+    pub(super) fn send_decisions(&mut self, peer_ip: IpAddr, decisions: Vec<PrefixDecision>) {
         buffer_decisions(&mut self.pending_decisions, peer_ip, decisions);
-        self.flush_peer(peer_ip)
+        self.flush_peer(peer_ip);
     }
 
     /// IPv6 counterpart of [`send_decisions`](Self::send_decisions).
-    pub(super) fn send_decisions_v6(
-        &mut self,
-        peer_ip: IpAddr,
-        decisions: Vec<PrefixDecisionV6>,
-    ) -> bool {
+    pub(super) fn send_decisions_v6(&mut self, peer_ip: IpAddr, decisions: Vec<PrefixDecisionV6>) {
         buffer_decisions(&mut self.pending_decisions_v6, peer_ip, decisions);
-        self.flush_peer(peer_ip)
+        self.flush_peer(peer_ip);
     }
 
-    /// Drains `peer_ip`'s coalescing buffers onto the wire.
-    ///
-    /// The only caller of `flush_updates` / `flush_updates_v6`: a decision
-    /// sent around the buffer would reach the peer before older ones still in
-    /// it, and those would then undo it.
-    ///
-    /// Returns `false` if the peer's channel overflowed; it is then also
-    /// noted as stalled.
-    fn flush_peer(&mut self, peer_ip: IpAddr) -> bool {
+    /// Drains `peer_ip`'s coalescing buffers into what its session is owed,
+    /// and pumps (see `pump`). Nothing is sent around the buffers, so no
+    /// decision overtakes an older one; and what is sent is built from the
+    /// Adj-RIB-Out when it is sent, which each decision has already updated.
+    fn flush_peer(&mut self, peer_ip: IpAddr) {
         let decisions = self.pending_decisions.remove(&peer_ip).unwrap_or_default();
         let decisions_v6 = self
             .pending_decisions_v6
             .remove(&peer_ip)
             .unwrap_or_default();
-
         if decisions.is_empty() && decisions_v6.is_empty() {
-            return true;
-        }
-
-        let Some(update_tx) = self.update_senders.get(&peer_ip) else {
-            return true;
-        };
-        let peer_type = self
-            .rib
-            .peer_types
-            .get(&peer_ip)
-            .copied()
-            .unwrap_or(PeerType::External);
-        let max_len = self
-            .negotiated_max_len
-            .get(&peer_ip)
-            .copied()
-            .unwrap_or(MAX_LEN);
-        let peer_four_byte = self.four_byte_peers.contains(&peer_ip);
-
-        let flushed = flush_updates(
-            peer_ip,
-            decisions,
-            max_len,
-            update_tx,
-            peer_type,
-            peer_four_byte,
-        )
-        .and_then(|v4| {
-            flush_updates_v6(
-                peer_ip,
-                decisions_v6,
-                max_len,
-                update_tx,
-                peer_type,
-                peer_four_byte,
-            )
-            .map(|v6| (v4, v6))
-        });
-        let Ok((withheld, withheld_v6)) = flushed else {
-            self.closing.stall(peer_ip);
-            return false;
-        };
-        self.forget_withheld(peer_ip, &withheld, &withheld_v6);
-        true
-    }
-
-    /// Removes from `peer_ip`'s Adj-RIB-Out the routes that did not fit one
-    /// UPDATE, so that it lists only what the peer was sent.
-    fn forget_withheld(
-        &mut self,
-        peer_ip: IpAddr,
-        v4: &Withheld<Ipv4Addr>,
-        v6: &Withheld<Ipv6Addr>,
-    ) {
-        if v4.0.is_empty() && v6.0.is_empty() {
             return;
         }
-        if let Some(adj_rib_out) = self.adj_ribs_out.get_mut(&peer_ip) {
-            for nlri in &v4.0 {
-                adj_rib_out.withdraw(nlri);
-            }
-        }
-        if let Some(adj_rib_out) = self.adj_ribs_out_v6.get_mut(&peer_ip) {
-            for nlri in &v6.0 {
-                adj_rib_out.withdraw(nlri);
-            }
-        }
-        self.sync_advertised(peer_ip);
+        self.mark_and_pump(peer_ip, &decisions, &decisions_v6);
     }
 }
 

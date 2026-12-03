@@ -137,6 +137,7 @@ impl DaemonState {
         self.mrai_v6.remove_peer(peer_ip);
         self.pending_decisions.remove(&peer_ip);
         self.pending_decisions_v6.remove(&peer_ip);
+        self.end_peer_queue(peer_ip);
         self.shutdown_messages.remove(&peer_ip);
         self.peer_max_prefixes_v4.remove(&peer_ip);
         self.peer_max_prefixes_v6.remove(&peer_ip);
@@ -202,14 +203,22 @@ impl DaemonState {
         self.max_prefix_idle.contains_key(&peer_ip) || self.max_prefix_latched.contains(&peer_ip)
     }
 
-    /// Drains and returns the list of peers whose outbound UPDATE channel
-    /// overflowed during the most recent event, closing their sessions.
-    ///
-    /// The event loop calls this after each event and resets each returned
-    /// peer's session ([`SessionCommand::AutomaticStop`]) so it re-establishes
-    /// and performs a fresh full-table dump.
-    pub(super) fn take_stalled_peers(&mut self) -> Vec<IpAddr> {
-        self.closing.take_stalled()
+    /// Makes `updates` the queue for `peer_ip`'s UPDATEs: that of the session
+    /// whose `Established` is being handled, and of no other (see
+    /// [`UpdateSender`](pathvector_session::transport::UpdateSender)). Until
+    /// then, the queue of the session before it, which is closed once that
+    /// session has ended, so nothing meant for it reaches its replacement
+    /// (#373). `None` (a test double with no queue) keeps the queue in place.
+    pub(crate) fn adopt_update_queue(
+        &mut self,
+        peer_ip: IpAddr,
+        updates: Option<pathvector_session::transport::UpdateSender>,
+    ) {
+        if let Some(updates) = updates
+            && let Some(slot) = self.update_senders.get_mut(&peer_ip)
+        {
+            *slot = updates.0;
+        }
     }
 
     /// Called when a BGP session reaches Established.
@@ -276,6 +285,8 @@ impl DaemonState {
         if let Some(aro) = self.adj_ribs_out.get_mut(&peer_ip) {
             *aro = new_aro;
         }
+        // What this session is owed starts empty, as its peer's table does.
+        self.start_peer_queue(peer_ip);
         // Reset v6 AdjRibIn only when NOT holding stale v6 routes for this peer.
         // In GR re-establishment with v6, the stale routes stay until EOR prune.
         if gr_verdict.is_none_or(|v| v.ipv6_unicast == StaleRoutes::Remove) {
@@ -593,6 +604,8 @@ impl DaemonState {
         self.mrai_v6.remove_peer(peer_ip);
         self.pending_decisions.remove(&peer_ip);
         self.pending_decisions_v6.remove(&peer_ip);
+        // What the session was still owed is moot (RFC 4271 §3.1).
+        self.end_peer_queue(peer_ip);
         // What was awaiting this session's End-of-RIB; the next one starts over.
         self.gr.stale_nlri.remove(&peer_ip);
         self.gr.stale_nlri_v6.remove(&peer_ip);
@@ -961,7 +974,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                     handle.start().await;
                 }
 
-                let update_sender = handle.update_sender();
+                let update_sender = super::pump::no_session_queue();
                 stop_senders
                     .lock()
                     .unwrap()
@@ -1002,15 +1015,10 @@ pub(super) async fn run_command_processor<H, F, P>(
                 let marked = {
                     let mut s = state.write().await;
                     (s.adj_ribs_in.contains_key(&peer_ip) && s.pending_removal.insert(peer_ip))
-                        .then(|| {
-                            (
-                                stop_senders.lock().unwrap().get(&peer_ip).cloned(),
-                                s.shutdown_messages.get(&peer_ip).cloned(),
-                            )
-                        })
+                        .then(|| stop_senders.lock().unwrap().get(&peer_ip).cloned())
                 };
 
-                let Some((stop_tx, shutdown_reason)) = marked else {
+                let Some(stop_tx) = marked else {
                     tracing::debug!(
                         peer = %peer_ip,
                         "RemovePeer: not configured or already being removed, skipping"
@@ -1025,13 +1033,16 @@ pub(super) async fn run_command_processor<H, F, P>(
                 incoming_senders.write().await.remove(&peer_ip);
                 remove_listener_key(&listener_keys, peer_ip);
 
-                // Send Cease NOTIFICATION: "Administrative Shutdown", carrying
-                // the peer's shutdown_message (RFC 9003) if it has one.
+                // Send Cease NOTIFICATION "Peer De-configured" (ADR-024). RFC
+                // 4486 §4: "If a BGP speaker decides to de-configure a peer,
+                // then the speaker SHOULD send a NOTIFICATION message with the
+                // Error Code Cease and the Error Subcode "Peer De-configured"."
+                // The peer's shutdown_message is not sent: RFC 9003 §2 allows a
+                // Shutdown Communication only with subcode 2 or 4.
                 //
                 // `HardStop`: the peer's routes are deleted here, so the peer
                 // must not retain ours. With the RFC 8538 "N" bit exchanged the
-                // session sends the Cease inside a Hard Reset (§3.1, §5.1,
-                // §5.2).
+                // session sends the Cease inside a Hard Reset (§3.1, §5.1).
                 //
                 // Then retire the session, which ends its task and with it the
                 // forwarding task. It first delivers the NOTIFICATION and any
@@ -1039,11 +1050,8 @@ pub(super) async fn run_command_processor<H, F, P>(
                 // removal whatever state the session was in.
                 if let Some(tx) = stop_tx {
                     let cease = NotificationMessage {
-                        error: NotificationError::Cease(CeaseError::AdministrativeShutdown),
-                        data: shutdown_reason
-                            .as_deref()
-                            .map(encode_shutdown_message)
-                            .unwrap_or_default(),
+                        error: NotificationError::Cease(CeaseError::PeerDeconfigured),
+                        data: vec![],
                     };
                     let _ = tx.send(SessionCommand::HardStop(cease)).await;
                     // A closed channel means the session task has died; its

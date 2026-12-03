@@ -237,7 +237,6 @@ async fn clearing_returns_to_the_definition() {
 // ── With AddPeer and RemovePeer ─────────────────────────────────────────────
 
 struct NoSession(
-    mpsc::Sender<UpdateMessage>,
     mpsc::Sender<SessionCommand>,
     Option<mpsc::Receiver<SessionCommand>>,
 );
@@ -246,10 +245,10 @@ impl SessionHandle for NoSession {
     async fn start(&self) {}
     async fn next_event(&mut self) -> Option<SessionEvent> {
         // Ends when the processor retires the session.
-        let commands = self.2.as_mut()?;
+        let commands = self.1.as_mut()?;
         while let Some(command) = commands.recv().await {
             if matches!(command, SessionCommand::Retire) {
-                self.2 = None;
+                self.1 = None;
                 return Some(SessionEvent::Retired(
                     pathvector_session::transport::NotificationDelivery::NotOwed,
                 ));
@@ -257,14 +256,11 @@ impl SessionHandle for NoSession {
         }
         None
     }
-    fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
+    fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
         self.0.clone()
     }
-    fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
-        self.1.clone()
-    }
     fn incoming_sender(&self) -> mpsc::Sender<SessionCommand> {
-        self.1.clone()
+        self.0.clone()
     }
     async fn send_route_refresh(&self, _: pathvector_session::message::RouteRefreshMessage) {}
     async fn set_reconnect_capabilities(&self, _: Vec<Capability>) {}
@@ -272,7 +268,7 @@ impl SessionHandle for NoSession {
 
 fn no_session(_: SessionConfig) -> NoSession {
     let (commands, receiver) = mpsc::channel(8);
-    NoSession(mpsc::channel(8).0, commands, Some(receiver))
+    NoSession(commands, Some(receiver))
 }
 
 /// Runs the command processor over `state` until `commands` have been applied.

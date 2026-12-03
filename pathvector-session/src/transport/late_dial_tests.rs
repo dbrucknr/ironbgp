@@ -451,11 +451,13 @@ async fn connect_retry_abandons_the_previous_dial() {
 
 /// RFC 4271 §6.8: "retain only the connection initiated by the BGP speaker
 /// with the higher-valued BGP Identifier", compared as host-order unsigned
-/// integers.
+/// integers. The AS numbers do not matter while the identifiers differ.
 #[test]
 fn collision_keeps_the_connection_initiated_by_the_higher_id() {
     let low = Ipv4Addr::new(9, 255, 255, 255);
     let high = Ipv4Addr::new(10, 0, 0, 0);
+    // The lower identifier is given the larger AS, which must not count.
+    let (low, high) = ((low, 65002), (high, 65001));
     // An inbound candidate was initiated by the remote speaker (§6.8 step 2).
     assert!(candidate_wins_collision(
         ConnectionOrigin::Inbound,
@@ -478,17 +480,48 @@ fn collision_keeps_the_connection_initiated_by_the_higher_id() {
         low,
         high
     ));
-    // Equal identifiers: the existing connection is kept.
+}
+
+/// RFC 6286 §2.3: "If the BGP Identifiers of the peers involved in the
+/// connection collision are identical, then the connection initiated by the
+/// BGP speaker with the larger AS number is preserved." Issue #367: a higher
+/// and a lower local AS, for inbound and outbound candidates. These cases kept
+/// the existing connection before the tie-break was implemented.
+#[test]
+fn equal_identifiers_keep_the_connection_initiated_by_the_larger_as() {
+    let id = Ipv4Addr::new(10, 0, 0, 1);
+    let (smaller, larger) = ((id, 65001), (id, 4_200_000_000));
+    // Inbound: the remote speaker initiated the candidate.
+    assert!(candidate_wins_collision(
+        ConnectionOrigin::Inbound,
+        smaller,
+        larger
+    ));
     assert!(!candidate_wins_collision(
         ConnectionOrigin::Inbound,
-        low,
-        low
+        larger,
+        smaller
+    ));
+    // Outbound: we initiated the candidate.
+    assert!(candidate_wins_collision(
+        ConnectionOrigin::Outbound,
+        larger,
+        smaller
     ));
     assert!(!candidate_wins_collision(
         ConnectionOrigin::Outbound,
-        low,
-        low
+        smaller,
+        larger
     ));
+    // Identical identifier and AS: RFC 6286 §2.2 has `validate_open` refuse
+    // the peer as internal, so this is never reached; §6.8 step 3
+    // ("Otherwise") keeps the existing connection.
+    for origin in [ConnectionOrigin::Inbound, ConnectionOrigin::Outbound] {
+        assert!(
+            !candidate_wins_collision(origin, smaller, smaller),
+            "{origin:?}"
+        );
+    }
 }
 
 // ── Two sessions against each other (issue #364 review, issue #366) ─────────
@@ -574,29 +607,30 @@ async fn established(handle: &mut SpawnedSessionHandle, who: &str) {
 /// Both sessions are Established. RFC 4271 §6.8: "In the event of connection
 /// collision, one of the connections MUST be closed", and the one kept is
 /// "the connection initiated by the BGP speaker with the higher-valued BGP
-/// Identifier" — B's dial. A stop on A then reaches B over it, which shows
-/// both sessions hold that same connection.
-async fn expect_only_bs_connection_survives(
-    mut a: SpawnedSessionHandle,
-    mut b: SpawnedSessionHandle,
-    initiated_by_a: tokio::task::JoinHandle<()>,
-    initiated_by_b: tokio::task::JoinHandle<()>,
+/// Identifier" (or, with equal identifiers, the larger AS number: RFC 6286
+/// §2.3) — the winner's dial. A stop on the loser then reaches the winner over
+/// it, which shows both sessions hold that same connection.
+async fn expect_only_the_winners_connection_survives(
+    mut loser: SpawnedSessionHandle,
+    mut winner: SpawnedSessionHandle,
+    initiated_by_loser: tokio::task::JoinHandle<()>,
+    initiated_by_winner: tokio::task::JoinHandle<()>,
 ) {
-    established(&mut a, "speaker A").await;
-    established(&mut b, "speaker B").await;
+    established(&mut loser, "the losing speaker").await;
+    established(&mut winner, "the winning speaker").await;
 
-    tokio::time::timeout(STEP, initiated_by_a)
+    tokio::time::timeout(STEP, initiated_by_loser)
         .await
-        .expect("§6.8: the connection A initiated (lower BGP Identifier) must be closed")
+        .expect("the connection the losing speaker initiated must be closed")
         .unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
-        !initiated_by_b.is_finished(),
-        "§6.8: the connection B initiated (higher BGP Identifier) must be kept"
+        !initiated_by_winner.is_finished(),
+        "the connection the winning speaker initiated must be kept"
     );
 
-    a.stop().await;
-    let event = next_event(&mut b).await;
+    loser.stop().await;
+    let event = next_event(&mut winner).await;
     assert!(
         matches!(
             event,
@@ -605,15 +639,23 @@ async fn expect_only_bs_connection_survives(
                 ..
             }))
         ),
-        "A's stop must reach B over the connection both kept, got {event:?}"
+        "the loser's stop must reach the winner over the connection both kept, got {event:?}"
     );
 }
 
 /// Starts A and B with their dials held, and returns each one's dial.
 async fn start_both() -> (SpawnedSessionHandle, Dial, SpawnedSessionHandle, Dial) {
+    start_pair(config(), speaker_b_config()).await
+}
+
+/// Starts the two sessions with their dials held, and returns each one's dial.
+async fn start_pair(
+    a_config: SessionConfig,
+    b_config: SessionConfig,
+) -> (SpawnedSessionHandle, Dial, SpawnedSessionHandle, Dial) {
     let timeout = super::COLLISION_CANDIDATE_OPEN_TIMEOUT;
-    let (a, mut a_dials) = spawn_held_dials(config(), timeout);
-    let (b, mut b_dials) = spawn_held_dials(speaker_b_config(), timeout);
+    let (a, mut a_dials) = spawn_held_dials(a_config, timeout);
+    let (b, mut b_dials) = spawn_held_dials(b_config, timeout);
     a.start().await;
     b.start().await;
     let a_dial = tokio::time::timeout(STEP, a_dials.recv())
@@ -655,7 +697,7 @@ async fn two_sessions_that_adopt_inbound_first_both_establish() {
     a_dial.send(Ok(by_a.initiator)).unwrap();
     b_dial.send(Ok(by_b.initiator)).unwrap();
 
-    expect_only_bs_connection_survives(a, b, by_a.relay, by_b.relay).await;
+    expect_only_the_winners_connection_survives(a, b, by_a.relay, by_b.relay).await;
 }
 
 /// Issue #366, the mirror case: both speakers' dials complete first and
@@ -677,5 +719,103 @@ async fn two_sessions_whose_dials_complete_first_both_establish() {
     hand_over(&a, by_b.acceptor).await;
     hand_over(&b, by_a.acceptor).await;
 
-    expect_only_bs_connection_survives(a, b, by_a.relay, by_b.relay).await;
+    expect_only_the_winners_connection_survives(a, b, by_a.relay, by_b.relay).await;
+}
+
+// ── RFC 6286 §2.3: equal identifiers (issues #99, #367) ─────────────────────
+//
+// RFC 6286 §2.2 lets external peers share a BGP Identifier, and §2.3: "If the
+// BGP Identifiers of the peers involved in the connection collision are
+// identical, then the connection initiated by the BGP speaker with the larger
+// AS number is preserved. This extension covers cases in which the 4-octet AS
+// numbers are involved." Both speakers below have identifier 10.0.0.1. Each
+// pair runs in both arrival orders, so each speaker resolves one inbound and
+// one outbound candidate; the two must agree on one connection.
+
+/// A speaker with identifier [`LOCAL_ID`] in `asn`, peering with `peer_asn`.
+fn equal_id_config(asn: u32, peer_asn: u32) -> SessionConfig {
+    SessionConfig {
+        local_as: asn,
+        local_bgp_id: LOCAL_ID,
+        capabilities: vec![Capability::FourByteAsn(asn)],
+        peer_as: Some(peer_asn),
+        public_as: asn,
+        ..config()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Arrival {
+    /// Each adopts the other's connection, then its own dial completes.
+    InboundFirst,
+    /// Each one's dial completes, then it accepts the other's connection.
+    DialFirst,
+}
+
+/// Runs the collision between `winner` and `loser` (equal identifiers) and
+/// expects only the connection `winner` initiated to survive.
+async fn equal_id_collision(winner: SessionConfig, loser: SessionConfig, arrival: Arrival) {
+    let (w, w_dial, l, l_dial) = start_pair(winner, loser).await;
+    let by_w = crossed().await;
+    let by_l = crossed().await;
+    match arrival {
+        Arrival::InboundFirst => {
+            hand_over(&w, by_l.acceptor).await;
+            hand_over(&l, by_w.acceptor).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            w_dial.send(Ok(by_w.initiator)).unwrap();
+            l_dial.send(Ok(by_l.initiator)).unwrap();
+        }
+        Arrival::DialFirst => {
+            w_dial.send(Ok(by_w.initiator)).unwrap();
+            l_dial.send(Ok(by_l.initiator)).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            hand_over(&w, by_l.acceptor).await;
+            hand_over(&l, by_w.acceptor).await;
+        }
+    }
+    expect_only_the_winners_connection_survives(l, w, by_l.relay, by_w.relay).await;
+}
+
+/// Two-octet ASes 65002 > 65001: AS 65002's connection is kept.
+#[tokio::test]
+async fn equal_identifiers_keep_the_larger_as_connection_inbound_first() {
+    equal_id_collision(
+        equal_id_config(65002, 65001),
+        equal_id_config(65001, 65002),
+        Arrival::InboundFirst,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn equal_identifiers_keep_the_larger_as_connection_dial_first() {
+    equal_id_collision(
+        equal_id_config(65002, 65001),
+        equal_id_config(65001, 65002),
+        Arrival::DialFirst,
+    )
+    .await;
+}
+
+/// Four-octet ASes, both sent as `AS_TRANS` in `my_as`: only the capability
+/// values (RFC 6793 §4.1) can break the tie. 4200000002 > 4200000001.
+#[tokio::test]
+async fn equal_identifiers_compare_four_octet_ases_inbound_first() {
+    equal_id_collision(
+        equal_id_config(4_200_000_002, 4_200_000_001),
+        equal_id_config(4_200_000_001, 4_200_000_002),
+        Arrival::InboundFirst,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn equal_identifiers_compare_four_octet_ases_dial_first() {
+    equal_id_collision(
+        equal_id_config(4_200_000_002, 4_200_000_001),
+        equal_id_config(4_200_000_001, 4_200_000_002),
+        Arrival::DialFirst,
+    )
+    .await;
 }

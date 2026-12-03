@@ -41,9 +41,9 @@ async fn send_hold_expiry_logs_an_error_naming_the_error_code() {
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    let (mut handle, peer) = established(config(90)).await;
+    let (mut handle, peer, updates) = established_with_updates(config(90)).await;
     peer.set_reading(false);
-    handle.update_sender().send(update(1)).await.unwrap();
+    updates.send(update(1)).await.unwrap();
     // The peer stays alive, so that only the `SendHoldTimer` can end this.
     let expired = async {
         loop {

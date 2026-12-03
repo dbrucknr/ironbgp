@@ -19,7 +19,7 @@ use std::{
 
 use pathvector_client::{DaemonClient, PathvectorClient, types::AddPeerParams};
 use pathvector_session::{
-    fsm::SessionInfo,
+    fsm::{SessionInfo, UpdateSender},
     message::{
         Capability, CeaseError, NotificationError, NotificationMessage, PathAttribute,
         RouteRefreshMessage, UpdateMessage, decode_shutdown_message,
@@ -85,11 +85,15 @@ impl SessionHandle for MockSession {
     async fn start(&self) {
         self.starts.fetch_add(1, Ordering::SeqCst);
     }
+    /// Like a real session, attaches the session's UPDATE queue to
+    /// `Established`.
     async fn next_event(&mut self) -> Option<SessionEvent> {
-        self.events.recv().await
-    }
-    fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
-        self.updates.clone()
+        let mut event = self.events.recv().await?;
+        if let SessionEvent::Established(info) = &mut event {
+            info.updates
+                .get_or_insert_with(|| UpdateSender(self.updates.clone()));
+        }
+        Some(event)
     }
     fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
         self.commands.clone()
@@ -217,6 +221,7 @@ fn established() -> SessionEvent {
         peer_capabilities: vec![Capability::FourByteAsn(65002)],
         peer_type: PeerType::External,
         local_addr: None,
+        updates: None,
     })
 }
 

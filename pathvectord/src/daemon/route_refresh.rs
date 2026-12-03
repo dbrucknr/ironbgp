@@ -12,15 +12,17 @@ impl DaemonState {
     /// is a request: its Reserved octet is "ignored by the receiver"
     /// (RFC 2918 §3), as Enhanced Route Refresh (RFC 7313) is not supported.
     ///
-    /// Each route is re-evaluated under the peer's current export policy and
-    /// sent through the same coalescing buffer and UPDATE channel as every
-    /// other advertisement and the table dump, so a table too large for the
-    /// channel stalls the peer exactly as a dump would (#281). No End-of-RIB
-    /// follows, because none is required: RFC 2918 defines no completion
-    /// marker, and RFC 4724 §2 defines End-of-RIB for "the initial routing
-    /// update" (it does not forbid one later; we just do not send it). With
-    /// Enhanced Route Refresh (RFC 7313), which is not supported, `BoRR` and
-    /// `EoRR` would bracket this.
+    /// Each route is re-evaluated under the peer's current export policy, and
+    /// the whole Adj-RIB-Out of the family is marked owed to the session, as a
+    /// follow-up full pass (#281): a prefix already pending stays where it is,
+    /// and every other one, including those sent before the request, is sent
+    /// again, built from the Adj-RIB-Out when it goes. So a request during the
+    /// initial dump re-advertises what the dump already sent too, not only
+    /// the rest. No End-of-RIB follows, because none is required: RFC 2918
+    /// defines no completion marker, and RFC 4724 §2 defines End-of-RIB for
+    /// "the initial routing update" (it does not forbid one later; we just do
+    /// not send it). With Enhanced Route Refresh (RFC 7313), which is not
+    /// supported, `BoRR` and `EoRR` would bracket this (RFC 7313 §4).
     ///
     /// Families without an Adj-RIB-Out here are not answered: IPv6 unicast
     /// when the peer did not negotiate it (we never send it any), and any
@@ -35,39 +37,37 @@ impl DaemonState {
             tracing::debug!(peer = %peer_ip, %afi_safi, "ROUTE-REFRESH from a closing session — ignoring");
             return;
         }
-        let sent = match afi_safi {
+        let marked = match afi_safi {
             AfiSafi::IPV4_UNICAST => {
                 // RFC 4724 §4.1 deferral: nothing has been advertised yet,
                 // and the gate-open dump sends the whole table.
                 if self.selection_deferral.v4_deferred() {
                     return;
                 }
-                self.table_decisions_v4(peer_ip)
-                    .map(|d| self.send_decisions(peer_ip, d))
+                self.mark_table_v4(peer_ip)
             }
             AfiSafi::IPV6_UNICAST => {
                 if self.selection_deferral.v6_deferred() {
                     return;
                 }
-                self.table_decisions_v6(peer_ip)
-                    .map(|d| self.send_decisions_v6(peer_ip, d))
+                self.mark_table_v6(peer_ip)
             }
-            _ => None,
+            _ => false,
         };
-        let Some(sent) = sent else {
+        if !marked {
             tracing::debug!(
                 peer = %peer_ip,
                 %afi_safi,
                 "ROUTE-REFRESH for a family with no Adj-RIB-Out for this peer — nothing to send"
             );
             return;
-        };
+        }
+        self.pump_peer(peer_ip);
         self.sync_advertised(peer_ip);
         tracing::info!(
             peer = %peer_ip,
             %afi_safi,
-            stalled = !sent,
-            "re-advertised Adj-RIB-Out on ROUTE-REFRESH (RFC 2918 §4)"
+            "re-advertising Adj-RIB-Out on ROUTE-REFRESH (RFC 2918 §4)"
         );
     }
 }

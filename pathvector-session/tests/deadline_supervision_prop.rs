@@ -50,9 +50,8 @@ fn arb_op() -> impl Strategy<Value = Op> {
 
 #[allow(clippy::too_many_lines)] // one scenario: drive, resume, check
 async fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
-    let (mut handle, mut peer) = established(config(HOLD)).await;
+    let (mut handle, mut peer, updates) = established_with_updates(config(HOLD)).await;
     peer.clear_sent();
-    let updates = handle.update_sender();
 
     let (consume_tx, mut consume_rx) = watch::channel(true);
     let delivered: Arc<Mutex<Vec<SessionEvent>>> = Arc::default();

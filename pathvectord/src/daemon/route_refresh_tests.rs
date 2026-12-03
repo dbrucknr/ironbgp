@@ -19,10 +19,10 @@ use std::sync::{Arc, Mutex};
 
 use pathvector_policy::{CommunityCondition, Reject, Term};
 use pathvector_session::message::{
-    Capability, CeaseError, GracefulRestartFamily, MpReachNlri, MpUnreachNlri, NotificationError,
-    PathAttribute, Prefix, UpdateMessage,
+    Capability, GracefulRestartFamily, MpReachNlri, MpUnreachNlri, PathAttribute, Prefix,
+    UpdateMessage,
 };
-use pathvector_session::transport::{SessionCommand, SessionEvent};
+use pathvector_session::transport::SessionEvent;
 use pathvector_types::{AfiSafi, AsPath, Asn, Community, NextHop, Nlri, Origin, PeerType};
 use tokio::sync::{RwLock, mpsc};
 
@@ -393,11 +393,9 @@ fn a_refresh_from_a_closing_session_sends_nothing() {
 
 // ── Through `run_event_loop` ──────────────────────────────────────────────
 
-/// The re-advertisement uses the peer's ordinary UPDATE channel, with the
-/// same overflow handling as the table dump (#281): a refresh that does not
-/// fit stalls B, and the event loop resets it with Cease / Out of Resources
-/// (RFC 4486 §4 subcode 8), the same as for any other overflow. No bypass:
-/// nothing beyond the channel's capacity is queued.
+/// The re-advertisement goes through the session's ordinary UPDATE queue,
+/// paced like the table dump (#281): what does not fit stays owed, and B is
+/// not reset for it. No bypass: nothing beyond the queue's capacity is queued.
 #[tokio::test]
 async fn a_refresh_larger_than_the_channel_is_bounded_like_a_table_dump() {
     let (mut state, mut rx) = net(&unicast());
@@ -425,13 +423,12 @@ async fn a_refresh_larger_than_the_channel_is_bounded_like_a_table_dump() {
     let b_rx = rx.get_mut(&b()).unwrap();
     let queued = std::iter::from_fn(|| b_rx.try_recv().ok()).count();
     assert_eq!(queued, capacity, "the channel, and nothing past it");
-    match b_commands.try_recv() {
-        Ok(SessionCommand::AutomaticStop(n)) => assert_eq!(
-            n.error,
-            NotificationError::Cease(CeaseError::OutOfResources)
-        ),
-        other => panic!("expected AutomaticStop, got {other:?}"),
-    }
+    assert!(b_commands.try_recv().is_err(), "B was sent a command");
+    assert_eq!(
+        state.read().await.outbound[&b()].v4.dirty.len(),
+        usize::from(routes) - capacity,
+        "the rest is owed"
+    );
 }
 
 /// The same path with room to spare: through the event loop, B receives its
