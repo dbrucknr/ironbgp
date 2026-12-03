@@ -19,8 +19,17 @@ path = "src/main.rs"
 # workspace-wide test run indefinitely.
 test = false
 
+[[bin]]
+name = "capacity"
+path = "src/bin/capacity.rs"
+# Unlike `stress`, built with the libtest harness: `cargo test` runs the
+# fixed-time unit tests of its receiver verdicts, and `main` (which spawns
+# daemons and containers) is not part of the test binary.
+test = true
+
 [dependencies]
 pathvector-client = { workspace = true }
+clap         = { workspace = true }
 tokio        = { workspace = true, features = ["process"] }
 tokio-stream = "0.1"
 tonic        = { workspace = true }

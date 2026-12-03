@@ -16,5 +16,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &[proto_dir],
         )?;
 
+    // pathvectord's management API, for the `capacity` binary's paged
+    // `ListOriginatedRoutes` and `CompleteReplay` (pathvector-client keeps its
+    // generated types private).
+    let pv_proto = std::path::Path::new(&manifest)
+        .parent()
+        .expect("crate lives inside the workspace")
+        .join("proto");
+    tonic_prost_build::configure()
+        .build_server(false)
+        .compile_protos(
+            &[pv_proto.join("pathvector/v1/management.proto")],
+            &[pv_proto],
+        )?;
+
     Ok(())
 }
