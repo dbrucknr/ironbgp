@@ -52,7 +52,8 @@ use pathvector_session::message::{
     BgpMessage, Capability, OpenMessage, RouteRefreshMessage, UpdateMessage,
 };
 use pathvector_session::transport::{
-    self, SessionCommand, SessionConfig, SessionEvent, SessionHandle, SpawnedSessionHandle,
+    self, NotificationDelivery, SessionCommand, SessionConfig, SessionEvent, SessionHandle,
+    SpawnedSessionHandle,
 };
 use pathvector_types::{AsPath, NextHop, Nlri, Origin, PeerType};
 use tokio::net::{TcpListener, TcpStream};
@@ -116,7 +117,7 @@ fn kind(event: &SessionEvent) -> &'static str {
         SessionEvent::Terminated(_) => "Terminated",
         SessionEvent::RouteUpdate(_) => "RouteUpdate",
         SessionEvent::RouteRefresh(_) => "RouteRefresh",
-        SessionEvent::Retired => "Retired",
+        SessionEvent::Retired(_) => "Retired",
     }
 }
 
@@ -310,7 +311,10 @@ impl Daemon {
         const MARKER_PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 255));
         let mut dead = self.state.read().await.dead_sessions.subscribe();
         self.event_tx
-            .send((MARKER_PEER, SessionEvent::Retired))
+            .send((
+                MARKER_PEER,
+                SessionEvent::Retired(NotificationDelivery::NotOwed),
+            ))
             .await
             .unwrap();
         tokio::time::timeout(TIMEOUT, dead.wait_for(|dead| dead.contains(&MARKER_PEER)))
