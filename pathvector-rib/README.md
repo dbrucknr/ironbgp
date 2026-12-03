@@ -87,22 +87,27 @@ independent of any specific policy configuration.
 
 When Loc-RIB has multiple candidates for the same prefix (one from each peer
 that announced it), it must choose one best route. The algorithm follows
-RFC 4271 §9.1. The steps implemented in this crate:
+RFC 4271 §9.1. The step numbers are this crate's own, in the order applied;
+`best_path::select_best` maps each to its RFC clause.
 
 | Step | Criterion | Winner |
 |---|---|---|
-| 2 | `LOCAL_PREF` | higher (missing → treated as 100) |
-| 3/7 | Route source | locally originated > eBGP > iBGP |
-| 4 | AS path length | shorter (confederation segments count as 0) |
+| 1 | `NEXT_HOP` resolvable, per the `NextHopOracle` (RFC 4271 §9.1.2) | unresolvable routes are excluded |
+| 2 | `LOCAL_PREF` | higher (missing → treated as 100, a convention) |
+| 4 | AS path length | shorter (an `AS_SET` counts as 1, confederation segments as 0) |
 | 5 | `ORIGIN` | lower (IGP=0 best, then EGP=1, then INCOMPLETE=2) |
-| 6 | `MED` | lower (missing → treated as 0) |
-| 9 | Route age | oldest eBGP route (only when both candidates are eBGP) |
+| 6 | `MED`, within one neighboring AS | lower (missing → treated as 0) |
+| 3/7 | Route source | locally originated > eBGP > iBGP = confederation member |
+| 8 | IGP cost to `NEXT_HOP`, per the oracle (RFC 4271 §9.1.2.2 (e)) | lower; skipped for the whole set if any remaining route's cost is unknown |
+| 9 | Route age (not an RFC 4271 step; see `RFC.md`) | oldest eBGP route (only when both candidates are eBGP) |
 | 10 | BGP Identifier, or `ORIGINATOR_ID` if the route carries one (RFC 4456 §9) | lower (unknown ranks after every known identifier) |
 | 10a | `CLUSTER_LIST` length (RFC 4456 §9; absent counts as 0) | shorter |
 | 11 | Peer IP address | lower (final tie-breaker) |
 
-Steps 1 (next-hop reachability) and 8 (IGP metric to next-hop) require IGP/FIB
-integration and are deferred. See `TODO.md` for details.
+Steps 1 and 8 need next-hop information from outside the RIB. `LocRib`
+takes it from the `NextHopOracle` passed to each mutation; `select_best` uses
+`AlwaysReachable`, which makes step 1 a no-op and skips step 8. `pathvectord`
+passes an oracle backed by the kernel routing table on Linux.
 
 **Route reflection.** RFC 4456 §9 amends the tie-breakers. If a route carries
 `ORIGINATOR_ID`, that identifier "SHOULD be treated as the BGP Identifier of the
