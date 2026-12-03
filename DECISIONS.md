@@ -1075,15 +1075,20 @@ events and every management request waited (PR-1, ADR-020).
   meanwhile, and it is shared by every session. The prefix tree (`routemap`) has no seek,
   so resuming it means iterating again from the start. A per-walk copy of the prefixes
   would cost memory proportional to the table for each session.
-- **Changes against the cursor.** During the initial walk, a change ahead of the cursor
-  is not marked: the peer holds nothing there, and the walk sends the prefix as it then
-  is. A change behind the cursor is a later change. Re-evaluation and refresh start once
-  the Adj-RIB-Out is what the peer holds, so they mark every change. Withdrawals are
-  covered by the change that removes the prefix from the Loc-RIB: the Adj-RIB-Out is a
-  subset of the Loc-RIB at every lock release, and the model test checks that.
+- **Changes against the cursor.** Every change during a walk is marked and sent as a
+  later change, whether the walk has reached the prefix or not: a block made during a dump
+  sorts anywhere in the table, and left to the walk it waited most of a dump (2.6 s at 1M
+  routes in the capacity harness). During the initial walk, a change ahead of the cursor
+  is also recorded, so the walk does not send the prefix again. When the walk reaches
+  it, a still-pending UPDATE moves to the walk's set and goes before End-of-RIB; one
+  already sent is skipped. Re-evaluation and refresh passes start once the Adj-RIB-Out
+  is what the peer holds. Withdrawals are covered by the change that removes the prefix
+  from the Loc-RIB: the Adj-RIB-Out is a subset of the Loc-RIB at every lock release,
+  and the model test checks that.
 - **End-of-RIB** (RFC 4724 §4: "MUST be sent ... once it completes the initial routing
-  update"). It is owed when the initial walk passes its end, after what the walk marked,
-  and is then the family's next UPDATE. Prefixes added beyond the end are later changes,
+  update"). The initial routing update is complete when the initial walk has passed its
+  end and every UPDATE it marked has been accepted. End-of-RIB is then the family's next
+  UPDATE. Prefixes added beyond the end are later changes,
   so a stream of additions cannot postpone it.
 - **Follow-ups** (RFC 2918 §4: "re-advertise to that peer the Adj-RIB-Out"). A refresh or
   policy change during a pass is a fresh pass from the start once the current one ends,

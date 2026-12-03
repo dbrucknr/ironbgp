@@ -18,12 +18,13 @@ or unblock made at that moment waited for the whole pass.
   4,096 prefixes or 2 ms, whichever comes first. It then asks the event loop
   for another turn through the existing room wake-up. Tokio's `RwLock` is
   first-in, first-out, so anyone already queued for the lock goes in between.
-- **Changes during a walk.** During the initial walk, a change ahead of the
-  cursor is left for the walk to send as it then is. A change behind the
-  cursor is a later change, as before. Re-evaluation and refresh passes mark
-  every change, withdrawals included.
+- **Changes during a walk.** Every change is sent as a later change, whether
+  or not the walk has reached the prefix. A block made during a dump does not
+  wait for the walk. During the initial walk, a changed prefix the walk had
+  yet to reach is remembered, so the walk does not send it again. If its
+  UPDATE is still pending when the walk arrives, it goes before End-of-RIB.
 - **End-of-RIB.** It goes once the initial walk has visited the last prefix
-  the table had when the walk began, and every prefix it marked has been
+  the table had when the walk began, and every UPDATE it marked has been
   accepted (RFC 4724 §2, §4). Prefixes added beyond that point are later
   changes, so they cannot hold it back.
 - **Follow-up passes.** A ROUTE-REFRESH or policy change during a pass is a
@@ -52,11 +53,14 @@ Also:
   - a refresh oracle (everything held is re-advertised after the refresh).
 
   Two mutants fail it: one that leaves a change behind the cursor unmarked,
-  and one where a refresh joins the current walk at its cursor.
+  and one where a refresh joins the current walk at its cursor. End-of-RIB
+  is checked on the daemon's side: no other UPDATE goes once it is ready.
 - **200,000-route dump against a loopback peer.** No hold exceeds the bound
   plus a stated tolerance, and a writer on another thread never waits longer
-  than that. A block and unblock made mid-dump reach the peer before
-  End-of-RIB. The same check fails when a walk step visits the whole table in
-  one hold, as before.
+  than that. A block of a prefix the walk had yet to reach, and its unblock,
+  reach the peer before End-of-RIB, behind what the connection had buffered.
+  Two mutants fail these checks: one where a walk step visits the whole
+  table in one hold, as before, and one where a change ahead of the cursor
+  is left to the walk.
 - **Both families.** A test checks that both families' later changes are
   served during a walk, at room sizes that are multiples of the share cycle.

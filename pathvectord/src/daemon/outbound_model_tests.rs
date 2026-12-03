@@ -13,16 +13,20 @@
 //   update; never more. So when it comes, every prefix of the initial update
 //   (`initial`, below) not changed since has been sent. §4: it "MUST be sent
 //   by a BGP speaker to its peer once it completes the initial routing
-//   update". So once every prefix of the initial update has been sent, the
-//   next message is End-of-RIB. Changes made after the dump may go out before
-//   it, between initial-update UPDATEs.
+//   update". The initial routing update is complete once the initial walk
+//   (below) has visited its last prefix and every UPDATE it marked has been
+//   accepted; from then on, End-of-RIB is the next UPDATE. That is checked
+//   on the daemon's side, at each UPDATE it sends: a peer cannot tell when
+//   the walk has finished. Changes made after the dump may go out before it,
+//   between initial-update UPDATEs.
 // - The initial update is a walk over the table (#281, `outbound_queue`): it
-//   carries each prefix as the table has it when the walk reaches it. So a
-//   change to a prefix the walk has yet to reach is part of the initial
-//   update, not a change after it: the prefix joins it, or leaves it, and is
-//   sent at most once for both. Where the walk is (its cursor and end) is read
-//   from the daemon's state; what "ahead" means is computed here from those
-//   two fields, not by the daemon's own test.
+//   carries each prefix the table has when the walk reaches it. A change to
+//   a prefix the walk has yet to reach is a change like any other: it must
+//   not wait for the walk (a block made during a dump), nor be sent again by
+//   it. A prefix withdrawn before the walk reached it, and never sent, is not
+//   part of the initial update. Where the walk is (its cursor and end) is
+//   read from the daemon's state; what "ahead" means is computed here from
+//   those two fields, not by the daemon's own test.
 // - RFC 2918 §4: after a ROUTE-REFRESH "the BGP speaker shall re-advertise to
 //   that peer the Adj-RIB-Out". So at quiescence every prefix the peer holds
 //   was sent again after the last refresh of the session, even one the
@@ -198,10 +202,6 @@ impl ModelPeer {
                 self.end_of_ribs += 1;
                 continue;
             }
-            if self.end_of_ribs == 0 && self.sent_initial.len() == self.initial.len() {
-                // (ii) The whole initial update was out: End-of-RIB is next.
-                self.violated(|| "an UPDATE went between the initial update and End-of-RIB".into());
-            }
             for p in update.withdrawn.iter().chain(&update.announced) {
                 if self.end_of_ribs == 0 && self.initial.contains(p) {
                     self.sent_initial.insert(*p);
@@ -358,15 +358,14 @@ impl World {
     /// added after the request, before the pass that answers it gets there,
     /// may be sent for the change and again for the refresh.
     fn change(&mut self, p: Nlri<Ipv4Addr>, exported: bool) {
-        if self.ahead_of_initial_walk(p) {
-            if exported {
-                self.peer.initial.insert(p);
-            } else {
-                self.peer.initial.remove(&p);
-            }
-        } else {
-            self.peer.changed(p);
+        // A change ahead of the initial walk is a change like any other: it
+        // must not wait for the walk, nor be sent again by it. A prefix
+        // withdrawn before the walk reached it, and not sent, is not part
+        // of the initial update.
+        if self.ahead_of_initial_walk(p) && !exported && !self.peer.sends.contains_key(&p) {
+            self.peer.initial.remove(&p);
         }
+        self.peer.changed(p);
         // Each refresh pass that has yet to reach `p` sends it once more: the
         // one under way, if it is ahead of the cursor, and a follow-up.
         self.sync_passes();
@@ -390,12 +389,12 @@ impl World {
     /// it.
     fn refresh(&mut self) {
         self.sync_passes();
-        let under_way = self.state.outbound.get(&PEER).is_some_and(|q| q.v4.walk.is_some());
-        if !under_way {
-            // It starts now, over everything.
-            self.change_all();
-            self.refresh_counted = self.known.clone();
-        } else {
+        let under_way = self
+            .state
+            .outbound
+            .get(&PEER)
+            .is_some_and(|q| q.v4.walk.is_some());
+        if under_way {
             // It is a follow-up pass, once the one under way ends; requests
             // queued behind the same pass are one follow-up.
             let known: Vec<_> = self.known.iter().copied().collect();
@@ -407,6 +406,10 @@ impl World {
             // Queued by the request below; if it starts before the step
             // ends, `sync_passes` after the step sees it go.
             self.follow_up_seen = true;
+        } else {
+            // It starts now, over everything.
+            self.change_all();
+            self.refresh_counted = self.known.clone();
         }
         self.peer.refreshed = Some(BTreeSet::new());
     }
@@ -503,6 +506,19 @@ impl World {
         prop_assert!(
             !self.state.closing.is_closing(PEER),
             "the session was closed"
+        );
+        // (ii) End-of-RIB is the next UPDATE once it is ready: the initial
+        // walk has visited its last prefix and every UPDATE of what it
+        // marked has been accepted. (Not "once every prefix of the initial
+        // update is out": the walk may still have prefixes ahead to visit
+        // that changes already sent.)
+        prop_assert!(
+            !self
+                .state
+                .outbound
+                .get(&PEER)
+                .is_some_and(|q| q.v4.end_of_rib_overtaken),
+            "an UPDATE went ahead of a ready End-of-RIB"
         );
         let loc_rib = &self.state.rib.loc_rib;
         if let Some(stray) = self.state.adj_ribs_out[&PEER]

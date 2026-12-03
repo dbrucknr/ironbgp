@@ -7,14 +7,17 @@ use std::cell::Cell;
 /// A defect a negative control can switch on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mutant {
-    /// Every change during the initial walk is treated as ahead of its
-    /// cursor, so a change to a prefix the walk has already sent is never
-    /// marked.
+    /// A change during the initial walk to a prefix the walk has already
+    /// passed is left to the walk, as one ahead of it would be once: never
+    /// marked, so never sent.
     NothingBehindTheCursor,
     /// A ROUTE-REFRESH during a walk joins it at its cursor instead of being
     /// a follow-up pass from the start: the rest of the walk answers it (a
     /// re-evaluation becomes a refresh from there on).
     RefreshJoinsTheWalk,
+    /// A change ahead of the initial walk's cursor is left to the walk, which
+    /// sends it when it gets there: a block made during a dump waits for it.
+    ChangesAheadWaitForTheWalk,
     /// A walk step visits the whole table in one hold, as the one-pass mark
     /// before #281 part 3 did.
     WholeTableInOneStep,

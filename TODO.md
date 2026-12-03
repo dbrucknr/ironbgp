@@ -2801,16 +2801,12 @@ prefixes to every peer, a per-(prefix, peer) Loc-RIB table whose resize held
 the lock for up to 1 s, per-prefix `RareAttrs` copies, and quadratic UPDATE
 grouping in full dumps. Still open, in rough order of size:
 
-- **A full-table dump to a peer cannot complete (issue #281)** — tracked as a
-  production gate under PR-1, with the design requirements recorded there
-  (paced, resumable, bounded per-peer dumps). About 170k
-  UPDATEs against the 256-message outbound channel: the peer receives 19 and is
-  reset with Cease / Out of Resources, then re-dumped on reconnect. This hits
-  `set_export_default` to accept and, through `dump_family_v4`, the initial dump
-  to any newly established peer whose export policy accepts a full table.
-  Reproduce: `loadtest --loaders 2 --scenarios converge,teardown,reconverge,export`
-  (the `export` window reports `MISMATCH`, the daemon log "outbound UPDATE
-  channel overflowed").
+- **Full-table dumps (issue #281).** Fixed in parts: PR #379 made delivery
+  paced per session, so a full queue waits for room instead of resetting the
+  session; part 3 walks the table with bounded state-lock holds (ADR-022).
+  What remains is PR-1's: other whole-table work under the lock (peer
+  teardown propagation, GR stale marking, RPKI re-evaluation), and a
+  deployment-scale soak.
 - **Next-hop resolution per candidate.** `select_best_among` asks the oracle
   whether each candidate's `NEXT_HOP` is resolvable on every recompute, and
   `FibSnapshot::select` answers by scanning every tracked kernel route (plus a

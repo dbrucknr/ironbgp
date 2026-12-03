@@ -180,9 +180,18 @@ fn step<A: IpAddress>(
             stepped.finished = true;
             break;
         };
-        // The peer holds nothing the initial walk has yet to visit (changes
-        // ahead of its cursor are not sent). After it, the Adj-RIB-Out is
-        // what the peer holds or has pending.
+        // The peer holds nothing the initial walk has yet to visit but what
+        // changes sent (dealt with above). After it, the Adj-RIB-Out is what
+        // the peer holds or has pending.
+        if walk.mode == WalkMode::Initial && queue.reach_changed_ahead(nlri) {
+            // Its change has sent it, or will before End-of-RIB; the
+            // Adj-RIB-Out has been up to date since.
+            walk.cursor = Some(nlri);
+            walk.walked += 1;
+            stepped.visited += 1;
+            budget.spend(1);
+            continue;
+        }
         let held = walk.mode != WalkMode::Initial && adj.get(&nlri).is_some();
         let kind = evaluate(nlri, adj);
         let owed = match walk.mode {

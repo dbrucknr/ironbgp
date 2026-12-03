@@ -591,6 +591,12 @@ where
         if !decisions.is_empty() {
             let mut packer = (family.pack)(decisions);
             for update in packer.by_ref() {
+                // RFC 4724 §4: End-of-RIB, once ready, is the next UPDATE
+                // (the loop above sends it before anything else).
+                #[cfg(test)]
+                if queue.end_of_rib_ready() {
+                    queue.end_of_rib_overtaken = true;
+                }
                 match sender.try_send(update.message) {
                     Ok(()) => {
                         for nlri in &update.prefixes {

@@ -868,6 +868,11 @@ struct LargeDump {
     unblock: (Duration, Duration),
     /// End-of-RIB had not yet come when the block reached the peer.
     block_mid_dump: bool,
+    /// The initial walk had yet to reach the block's prefix when it was made.
+    block_ahead: bool,
+    /// The longest the walk's pending list (its order list, stale items
+    /// included) was: what one window search looks through.
+    walked_peak: usize,
     /// Prefixes of the dump the peer had received when the block was made,
     /// and when it arrived.
     block_received: (usize, usize),
@@ -955,12 +960,21 @@ async fn large_dump() -> LargeDump {
     while peer.table.len() < LARGE_DUMP as usize / 10 {
         peer.next_update().await;
     }
-    let blocked = Nlri::new(Ipv4Addr::new(192, 0, 2, 0), 24).unwrap();
+    // A new prefix inside the dump's range, which the walk has yet to reach:
+    // the case of a block made during a dump, whose prefix sorts anywhere.
+    let blocked = Nlri::new(Ipv4Addr::new(10, 3, 0, 0), 24).unwrap();
     let received_before = peer.table.len();
     let at = Instant::now();
-    crate::lock_timing::write_timed(&daemon.state, "grpc_originate")
-        .await
-        .originate_routes(vec![route(blocked, 7)]);
+    let ahead = {
+        let mut state = crate::lock_timing::write_timed(&daemon.state, "grpc_originate").await;
+        let ahead = state.outbound.values().any(|q| {
+            q.v4.walk.is_some_and(|w| {
+                w.mode == super::outbound_queue::WalkMode::Initial && w.is_ahead(blocked)
+            })
+        });
+        state.originate_routes(vec![route(blocked, 7)]);
+        ahead
+    };
     let call = at.elapsed();
     while !peer.table.contains_key(&blocked) {
         peer.next_update().await;
@@ -980,6 +994,15 @@ async fn large_dump() -> LargeDump {
 
     peer.read_initial_update().await;
     assert_eq!(peer.table.len(), LARGE_DUMP as usize, "table at End-of-RIB");
+    let walked_peak = daemon
+        .state
+        .read()
+        .await
+        .outbound
+        .values()
+        .map(|q| q.v4.walked.peak_order)
+        .max()
+        .unwrap_or_default();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let longest_wait = manager.join().unwrap().as_secs_f64();
 
@@ -1007,6 +1030,8 @@ async fn large_dump() -> LargeDump {
         block,
         unblock,
         block_mid_dump,
+        block_ahead: ahead,
+        walked_peak,
         block_received,
     }
 }
@@ -1048,6 +1073,20 @@ async fn no_hold_of_the_state_lock_during_a_large_dump_outlasts_its_bound() {
     // Not held back by the dump: it arrives before End-of-RIB, behind what
     // the connection had buffered and a few of the walk's UPDATEs, not
     // behind the rest of the dump.
+    // The work of a window search is bounded by a hold's worth, not by the
+    // table: the walk's pending list never held more than a few holds of
+    // prefixes (here a table of 200,000). With #379's one dirty set for the
+    // whole dump, it held the table.
+    let bound = 2 * super::outbound_queue::HOLD_PREFIXES + 64;
+    assert!(
+        dump.walked_peak <= bound,
+        "the walk's pending list reached {} items; bound {bound}",
+        dump.walked_peak
+    );
+    assert!(
+        dump.block_ahead,
+        "precondition: the walk had yet to reach the block"
+    );
     assert!(dump.block_mid_dump, "the block waited for the whole dump");
     let (before, arrived) = dump.block_received;
     assert!(
@@ -1067,4 +1106,26 @@ async fn the_hold_bound_check_fails_against_a_one_pass_mark() {
     let (hold, kind) = &dump.longest_hold;
     eprintln!("one pass: a {hold} s hold, at {kind}");
     assert!(*hold > bound, "the check missed a {hold} s hold at {kind}");
+}
+
+/// Negative control: with a change ahead of the initial walk left to the
+/// walk, the block waits for the walk to reach its prefix, near the end of
+/// the dump, and the latency check fails.
+#[tokio::test]
+async fn the_latency_check_fails_when_changes_ahead_wait_for_the_walk() {
+    let _on = super::mutants::activate(super::mutants::Mutant::ChangesAheadWaitForTheWalk);
+    let dump = large_dump().await;
+    let (before, arrived) = dump.block_received;
+    eprintln!(
+        "ahead left to the walk: {} dump prefixes went out before the block",
+        arrived - before
+    );
+    assert!(
+        dump.block_ahead,
+        "precondition: the walk had yet to reach the block"
+    );
+    assert!(
+        arrived - before >= LARGE_DUMP as usize / 2,
+        "the check missed a block that waited for the walk"
+    );
 }
