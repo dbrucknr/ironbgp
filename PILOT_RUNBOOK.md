@@ -58,7 +58,7 @@ current state in the linked gate or issue, not here.
 | Item | Why the pilot depends on it | Where its status lives |
 |---|---|---|
 | Profile values ([#278], [PR #337]) | Every pass/fail limit below (abort thresholds, the allowed gap) is a profile value. [#288] consumes `speakers`, `failure_policy`, `block_latency`, `management_exposure`, `router_software`. All are `unknown` until the operator fills in a private copy | [`ROUTE_ORIGINATION_PROFILE.md`](ROUTE_ORIGINATION_PROFILE.md) |
-| Full-table outbound, PR-1 ([#281]) | A dump larger than the per-peer outbound queue resets the session on `main` before PR #379 (*source*, [README](pathvectord/README.md#outbound-queue-overflow-and-recovery)). The profile records the observed thresholds (`attribute_sets_per_batch`). [PR #379] is part 2 of the fix and says it does not clear the gate | [PR-1](PRODUCTION_READINESS.md#pr-1-bound-control-plane-stalls-under-production-load), [#281], [PR #379] |
+| Full-table outbound, PR-1 ([#281]) | Before [PR #379] (merged 2026-12-03), a dump larger than the per-peer outbound queue reset the session; builds that contain it pace the dump and wait for room instead (*source*, [README](pathvectord/README.md#outbound-queue-overflow-and-recovery)). The profile records the thresholds observed before it (`attribute_sets_per_batch`). PR #379 is part 2 of the fix; part 3 (a paced table walk with bounded lock holds) follows. Neither clears the gate | [PR-1](PRODUCTION_READINESS.md#pr-1-bound-control-plane-stalls-under-production-load), [#281], [PR #379] |
 | Next hop toward eBGP ([#280], ADR-018) | Decides whether the router sees the next hop the controller chose or this speaker's address. The per-peer `originated_next_hop_v4/_v6` setting exists; runs against an established receiving router and per-peer readback ([#359]) do not | [#280], [#359] |
 | Target-router qualification ([#287]) | Nothing in this repository has been run against the vendor router (profile, `router_software`) | [#287] |
 | Block and unblock through a router ([#277]) | The first end-to-end proof that a block is enforced | [#277] |
@@ -81,7 +81,7 @@ current state in the linked gate or issue, not here.
       with an owner and an expiry date (the last item of the
       [evidence checklist](PRODUCTION_READINESS.md#production-candidate-evidence-checklist)).
 - [ ] The peak block count is below the outbound threshold that applies to the build being
-      piloted (before or after [PR #379]), with headroom the operator chose.
+      piloted (built before or after [PR #379]), with headroom the operator chose.
 - [ ] The rollback in section 4 has been rehearsed in a lab, under load, with the results kept
       (see [Rehearsal record](#rehearsal-record)). **Not done.**
 - [ ] `pathvectord check <config>` exits `0` on the pilot host with the pilot configuration
@@ -168,10 +168,10 @@ controller that waits for a ready daemon never replays (*source*, `PERSISTENCE.m
 | `connect_retry_time` (per peer) | After a failed connection, and after an Established session ends, the peer stays Idle until this timer fires and **refuses inbound connections** meanwhile ([#108], open; profile, `timers`). Automatic-reconnect control is [#225], open | `120`, the RFC's suggested default (§10) | How long after a router restart or a session reset may blocks be missing? This timer is part of that window |
 | SendHoldTimer ([RFC 9687]) | Closes a session to a peer that has not taken any message for that long | Not configurable ([#205]): "the greater of: 8 minutes or 2 times the negotiated HoldTime" (§6; *source*, `SendHoldTime::RECOMMENDED` in `daemon/peer.rs`, `daemon/bootstrap.rs`) | Is up to 8 minutes acceptable before a stuck router session is closed? |
 
-Before [PR #379], a full outbound queue also resets a session, and recovery then waits for
-`connect_retry_time` ([README](pathvectord/README.md#how-long-recovery-takes)). PR #379 describes
-removing that reset, leaving the SendHoldTimer as the only close for a peer that stops reading;
-check what the piloted build contains.
+In a build before [PR #379] (merged 2026-12-03), a full outbound queue also resets a session, and
+recovery then waits for `connect_retry_time` ([README](pathvectord/README.md#how-long-recovery-takes)).
+PR #379 removed that reset, leaving the SendHoldTimer as the only close for a peer that stops
+reading; check that the piloted build contains it.
 
 ### Shutdown
 
@@ -277,11 +277,11 @@ so it is not a delivery check.
 **Readiness and health.** `/readyz` 200; `pathvectord_health_ready == 1`;
 `pathvectord_health_unmet_requirement` and `pathvectord_health_degraded` say why when not.
 
-**After [PR #379]**, if the piloted build contains it (metric names as that PR describes them,
-**unverified** until it merges): `pathvectord_bgp_outbound_pending_prefixes{peer,afi}` and
+**With [PR #379]** (merged 2026-12-03), if the piloted build contains it:
+`pathvectord_bgp_outbound_pending_prefixes{peer,afi}` and
 `pathvectord_bgp_outbound_oldest_pending_seconds{peer,afi}` return to 0 after each change;
 `pathvectord_bgp_initial_export_seconds{peer,afi}` gives Established-to-End-of-RIB per session;
-`pathvectord_bgp_outbound_queue_full_total{peer}` counts waits for room. **Before PR #379**, the
+`pathvectord_bgp_outbound_queue_full_total{peer}` counts waits for room. **In a build before PR #379**, the
 only overflow-specific signal is the log line `closing session: outbound UPDATE channel
 overflowed`, with `sessions_terminated_total{reason="notification_sent"}`.
 
@@ -294,7 +294,7 @@ The categories are [#288]'s. Thresholds are operator values.
 | Session state | `pathvectord_bgp_session_up == 0`; `increase(pathvectord_bgp_sessions_terminated_total[10m]) > 0` by `reason`; the same on the router for both neighbours | [Metrics reference](pathvectord/README.md#metrics-reference) |
 | Inventory difference | The controller's reconcile pass finds work to do on more than one pass in a row, or the three-way comparison above differs; `pathvectord_bgp_originated_routes` differs from the desired count | the controller; not a `pathvectord` metric |
 | Replay | `pathvectord_sessions_held == 1` longer than expected; `increase(pathvectord_replay_timeouts_total[1h]) > 0` | [`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed) |
-| Enforcement latency | Probe-measured time from RPC to traffic dropped (and restored) against `block_latency` / `unblock_latency`. `pathvectord` has no metric for it. After #379: `outbound_oldest_pending_seconds` as a leading indicator | profile; [#277] |
+| Enforcement latency | Probe-measured time from RPC to traffic dropped (and restored) against `block_latency` / `unblock_latency`. `pathvectord` has no metric for it. With #379 (merged): `outbound_oldest_pending_seconds` as a leading indicator | profile; [#277] |
 | Memory | Host or cgroup RSS of the process. `pathvectord` exports no process-memory metric (*source*, metric names in `pathvectord/src/metrics.rs`) | the host |
 | Task health | `increase(pathvectord_task_failures_total[10m]) > 0`; `pathvectord_health_ready == 0`; the process exit status (a lost required task ends the process) | [Health and supervision](pathvectord/README.md#health-and-supervision) |
 | Event loop | `pathvectord_state_lock_hold_seconds`, `pathvectord_event_loop_batch_events`, `pathvector_session_keepalive_lateness_seconds` | PR-1 |
