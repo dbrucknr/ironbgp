@@ -410,8 +410,8 @@ pub fn container_network_ip(container_id: &str, network: &str) -> Ipv4Addr {
 /// Returns the global-scope IPv6 address assigned to `container_id` on
 /// `network`.
 ///
-/// Only meaningful for a network created with [`DockerNetwork::create_with_ipv6`]
-/// and an explicit `--subnet`: Docker assigns a routable address in that
+/// Only meaningful for a network created with [`DockerNetwork::create_in`]
+/// on an IPv6 pool ([`SubnetPool::ULA`]): Docker assigns a routable address in that
 /// subnet (`GlobalIPv6Address`) in addition to the kernel-autoconfigured
 /// `fe80::` link-local address that every container on an `--ipv6` bridge
 /// gets regardless of subnet config (see [`Harness::gobgp_link_local_v6`]).
