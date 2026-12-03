@@ -271,20 +271,19 @@ assert!(!v6.is_default_route());
 
 **Concept:** BGP routes carry path attributes that describe their properties and drive the **best-path selection algorithm** — the process a router uses to pick one route when it has received the same prefix from multiple peers.
 
-The decision process runs through these steps in order until one route wins ([RFC 4271 §9.1](https://www.rfc-editor.org/rfc/rfc4271#section-9.1)):
+[RFC 4271 §9.1](https://www.rfc-editor.org/rfc/rfc4271#section-9.1) defines the decision process: routes whose `NEXT_HOP` is unresolvable are excluded (§9.1.2), the highest degree of preference — `LOCAL_PREF` for a route learned over iBGP — wins (§9.1.1), and ties are broken in the fixed order of §9.1.2.2:
 
-| Step | Criterion | Winner | Notes |
+| §9.1.2.2 | Criterion | Winner | Attribute type here |
 |---|---|---|---|
-| 1 | Next-hop reachability | — | Requires FIB integration; partially implemented |
-| 2 | `LOCAL_PREF` | **higher** | iBGP only — stripped before sending to eBGP peers |
-| 3 | Locally originated | — | Routes originated by this router beat learned routes |
-| 4 | AS path length | **shorter** | Counts segments, not raw ASNs |
-| 5 | `ORIGIN` | **lower** | IGP(0) < EGP(1) < INCOMPLETE(2) |
-| 6 | `MED` | **lower** | Only compared within the same neighbouring AS |
-| 7 | Peer type | eBGP > iBGP | External routes preferred over internal |
-| 8 | IGP metric to next-hop | **lower** | Requires IGP integration; deferred |
-| 9 | Route age | — | Oldest eBGP route when both candidates are eBGP |
-| 10 | Router-ID | **lower** | Final tie-breaker |
+| (a) | AS path length (an `AS_SET` counts as 1) | **shorter** | `AsPath::path_length` |
+| (b) | `ORIGIN` | **lower** | `Origin` |
+| (c) | `MED`, only between routes from the same neighboring AS | **lower** | `Med`, `AsPath::neighboring_as` |
+| (d) | eBGP over iBGP | eBGP | `PeerType` |
+| (e) | Interior cost to `NEXT_HOP` | **lower** | — |
+| (f) | BGP Identifier of the advertising speaker | **lower** | — |
+| (g) | Peer address | **lower** | — |
+
+This crate only supplies the attribute types. The comparison lives in `pathvector-rib` — see the step table on `pathvector_rib::best_path::select_best` for what is implemented and where it departs from or adds to the RFC (locally originated routes first, a route-age step that RFC 4271 does not have — issue #73 — and the RFC 4456 tie-breakers). Steps that need the routing table — next-hop resolvability and (e) — are applied there when a `NextHopOracle` is supplied; on Linux, `pathvectord` supplies one backed by the kernel FIB (elsewhere every next hop counts as reachable).
 
 **`ORIGIN`** — how the route was born. `Igp` means injected from an interior routing protocol; `Incomplete` means redistributed from something else (static routes, etc.). Rarely changes the outcome in practice since `LOCAL_PREF` dominates.
 
