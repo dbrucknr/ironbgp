@@ -2593,6 +2593,7 @@ dependencies = [
 name = "pathvector-stress"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "pathvector-client",
  "prost",
  "prost-types",
