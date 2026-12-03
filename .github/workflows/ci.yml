@@ -81,6 +81,12 @@ jobs:
       # instead, where the Docker/compile cost is already being paid.
       - run: cargo clippy --workspace --exclude pathvector-e2e --all-targets -- -D warnings -A clippy::similar_names
       - run: cargo fmt --check
+      # pathvector-fuzz is outside the workspace, so no PR job reads its
+      # lockfile, and the fuzz job (main only) rewrites it silently. Fail here
+      # when it no longer matches the manifests (issue #193). Dependency
+      # resolution only, no compilation.
+      - name: Fuzz lockfile is current
+        run: cargo metadata --locked --format-version 1 --manifest-path pathvector-fuzz/Cargo.toml > /dev/null
 
   # ── MSRV ────────────────────────────────────────────────────────────────────
   msrv:
