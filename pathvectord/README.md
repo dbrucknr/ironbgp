@@ -105,6 +105,8 @@ remote_as = 65001
 |---|---|---|---|
 | `local_as` | `u32` | **required** | This router's AS number |
 | `bgp_id` | `IPv4` | **required** | Router-ID in dotted-decimal. Only `0.0.0.0` is refused: RFC 6286 §2.1 makes the BGP Identifier a non-zero 32-bit value, no longer necessarily a host address. Some implementations nonetheless refuse a loopback identifier from a peer (GoBGP did in interoperability testing), so use a non-loopback value when peering with them |
+| `local_ipv6` | IPv6 address | — | This router's IPv6 address. It is the `NEXT_HOP` of every IPv6 route sent to an eBGP peer (RFC 4760), and of an IPv6 route sent with `next_hop_self` or originated with next hop `""` / `::`. **Without it no IPv6 route is sent to eBGP peers** (one already sent is withdrawn); IPv6 routes are still received, and iBGP peers are sent them with the next hop unchanged |
+| `cluster_id` | `u32` | `bgp_id` as a 32-bit number | Route Reflector CLUSTER_ID (RFC 4456), used only when some peer has `is_rr_client = true`. Prepended to `CLUSTER_LIST` on reflected routes; a route from an iBGP peer whose `CLUSTER_LIST` already contains it is treated as withdrawn (RFC 4456 §8). **Reflectors of different clusters in one AS need distinct values**: a reflector drops routes that passed through another cluster with the same ID. Redundant reflectors of one cluster share it |
 | `hold_time` | `u16` | `90` | Proposed hold timer in seconds. Negotiated down to the peer's value if lower. `0` or at least `3` (RFC 4271 §4.2); `1` and `2` are refused |
 | `grpc_port` | `u16` | `50051` | TCP port for the gRPC management API |
 | `management` | table | loopback, plaintext | Where the management API listens and who may use it. See [Securing the management API](#securing-the-management-api) |
@@ -136,6 +138,7 @@ remote_as = 65001
 | `import_default` | `"accept"` \| `"reject"` | eBGP: `"reject"`, iBGP: `"accept"` | What to do with routes that don't match any import policy term. eBGP defaults to reject per RFC 8212 |
 | `export_default` | `"accept"` \| `"reject"` | eBGP: `"reject"`, iBGP: `"accept"` | What to do with routes that don't match any export policy term |
 | `shutdown_message` | `string` | the `[daemon]` one | The reason this peer is sent when it is removed or the daemon stops (RFC 9003). Not checked when the file is read: one over 128 bytes is cut at a character boundary, and one with a control character is sent as it is |
+| `is_rr_client` | `bool` | `false` | Make this iBGP peer a Route Reflector client (RFC 4456): its routes are reflected to all other iBGP peers, and other iBGP peers' routes to it, with `ORIGINATOR_ID` and `CLUSTER_LIST` set. Refused on an eBGP peer. See `cluster_id` |
 | `stale_route_time` | `u16` | `180` | RFC 8538 stale timer: the longest, in seconds, that a route kept by Graceful Restart may stay stale. `0` disables it. Dynamic peers use the default. See [The stale timer](#the-stale-timer-rfc-8538-41) |
 | `md5_password` | `string` | — | TCP MD5SIG authentication password (RFC 2385), 1–80 bytes; an empty or longer value is a config error. Both sides must use the same password. Linux only; see note below |
 | `blackhole_authorized_prefixes` | list of IPv4/IPv6 prefixes | — (**denied**) | RFC 7999 BLACKHOLE: setting this **is** the agreement to honor the BLACKHOLE community (65535:666) on this session, and the list is the scope the peer may blackhole (a `/32` or `/128` inside an authorized `/24` or `/48` is covered). Omitted: BLACKHOLE-tagged announcements are ignored — no null route, no Loc-RIB entry, nothing exported. See [BLACKHOLE](#blackhole-routes-rfc-7999) |
@@ -1014,11 +1017,14 @@ The management API used to listen on `0.0.0.0` with reflection on. Now:
 
 | Service | Methods |
 |---|---|
-| `pathvector.v1.PeerService` | `ListPeers`, `GetPeer`, `AddPeer`, `RemovePeer`, `CompleteReplay` |
-| `pathvector.v1.RibService` | `GetBestRoute`, `ListRoutes`, `ListCandidates` |
+| `pathvector.v1.PeerService` | `ListPeers`, `GetPeer`, `WatchPeers` (stream), `AddPeer`, `RemovePeer`, `SoftReset`, `CompleteReplay` |
+| `pathvector.v1.RibService` | `GetBestRoute`, `ListRoutes`, `ListCandidates`, `WatchRoutes` (stream) |
 | `pathvector.v1.PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
 | `pathvector.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `ListOriginatedRoutes` |
-| `pathvector.v1.WatchService` | `WatchRoutes`, `WatchPeers` |
+| `pathvector.v1.RpkiService` | `GetRpkiStatus`, `ValidateRoa` |
+
+There is no separate watch service: the two streams belong to `PeerService` and
+`RibService` (see [`proto/pathvector/v1/management.proto`](../proto/pathvector/v1/management.proto)).
 
 Address bits beyond the prefix length are ignored in every request (RFC 4271
 §4.3): originating `10.1.2.3/8` originates `10.0.0.0/8`, any spelling withdraws
@@ -1643,7 +1649,7 @@ warning on each.
 
 | Feature | Status |
 |---|---|
-| RFC 7606 revised error handling | Malformed path attributes reset the session instead of being treated as withdrawals |
+| RFC 7606 revised error handling | Implemented: a malformed path attribute is handled by "treat-as-withdraw" or "attribute discard" as RFC 7606 assigns, not by a session reset. Open gaps: a malformed `MP_REACH_NLRI` / `MP_UNREACH_NLRI` does not always reset the session ([#353](https://github.com/dbrucknr/pathvector/issues/353)), and an attribute length that overruns the Total Attribute Length resets it instead of treat-as-withdraw ([#354](https://github.com/dbrucknr/pathvector/issues/354)). See [`pathvector-session/RFC.md`](../pathvector-session/RFC.md#rfc-7606--revised-error-handling-for-bgp-update-messages) |
 | BGP port binding | Binding port 179 requires root or `CAP_NET_BIND_SERVICE`; use port 1179 in development |
 
 ---

@@ -10,8 +10,9 @@
 /// - **High 16 bits** — by convention, the operator's AS number
 /// - **Low 16 bits** — a locally meaningful value defined by the operator
 ///
-/// Well-known communities use `0xFFFF` in the high half (65535 is not a
-/// valid public ASN, guaranteeing no collision with operator communities).
+/// RFC 1997 reserves `0x00000000`–`0x0000FFFF` and `0xFFFF0000`–`0xFFFFFFFF`;
+/// well-known communities are assigned from the latter. AS 65535 is itself
+/// reserved (RFC 7300), so an operator's `ASN:value` cannot collide with them.
 ///
 /// For 4-byte ASN operators, standard communities cannot hold the full ASN
 /// in the high field. Use [`LargeCommunity`] instead.
@@ -20,10 +21,13 @@
 ///
 /// | Constant | Value | Meaning |
 /// |---|---|---|
-/// | [`Community::NO_EXPORT`] | `0xFFFFFF01` | Do not advertise outside this AS |
+/// | [`Community::NO_EXPORT`] | `0xFFFFFF01` | Do not advertise outside the confederation boundary (a stand-alone AS is its own confederation) |
 /// | [`Community::NO_ADVERTISE`] | `0xFFFFFF02` | Do not advertise to any peer |
-/// | [`Community::NO_EXPORT_SUBCONFED`] | `0xFFFFFF03` | Do not advertise outside this confederation |
+/// | [`Community::NO_EXPORT_SUBCONFED`] | `0xFFFFFF03` | Do not advertise to any external peer, including other member ASes of the confederation |
 /// | [`Community::BLACKHOLE`] | `0xFFFF029A` | Discard traffic to this prefix (RFC 7999) |
+///
+/// This type only names the values. The export rules are applied by
+/// `pathvector_rib::outbound::is_export_suppressed`.
 ///
 /// # Examples
 ///
@@ -44,16 +48,21 @@
 pub struct Community(u32);
 
 impl Community {
-    /// Do not advertise this route to any eBGP peer outside this AS.
-    /// The route may still be used internally and advertised to iBGP peers.
+    /// RFC 1997: "MUST NOT be advertised outside a BGP confederation boundary
+    /// (a stand-alone autonomous system that is not part of a confederation
+    /// should be considered a confederation itself)". Inside a confederation
+    /// the route may still go to other member ASes; without one, this means
+    /// no external peer.
     pub const NO_EXPORT: Self = Self(0xFFFF_FF01);
 
     /// Do not advertise this route to any peer, internal or external.
     /// The route may still be used locally for forwarding.
     pub const NO_ADVERTISE: Self = Self(0xFFFF_FF02);
 
-    /// Do not advertise this route outside the local confederation.
-    /// Equivalent to `NO_EXPORT` for non-confederation deployments.
+    /// RFC 1997: "MUST NOT be advertised to external BGP peers (this includes
+    /// peers in other members autonomous systems inside a BGP
+    /// confederation)" — stricter than `NO_EXPORT` inside a confederation,
+    /// equivalent to it outside one.
     pub const NO_EXPORT_SUBCONFED: Self = Self(0xFFFF_FF03);
 
     /// Signal that traffic toward this prefix should be dropped (blackholed).
@@ -133,10 +142,15 @@ impl Community {
         self.0 as u16
     }
 
-    /// Returns `true` if this is a well-known community (high half is `0xFFFF`).
+    /// Returns `true` if the high half is `0xFFFF` — the range RFC 1997
+    /// reserves for well-known communities.
     ///
-    /// Well-known communities have globally agreed-upon meanings and must be
-    /// honoured by any compliant BGP implementation.
+    /// This is range membership, not recognition. The IANA "BGP Well-known
+    /// Communities" registry lists unassigned values in this range, and
+    /// assigned ones (for example `GRACEFUL_SHUTDOWN`, `NOPEER`) that
+    /// pathvector gives no special treatment. Only the named constants on
+    /// this type have behavior elsewhere in the workspace. The other
+    /// reserved range, `0x0000xxxx`, is not included.
     ///
     /// # Examples
     ///
@@ -322,13 +336,18 @@ impl std::fmt::Display for LargeCommunity {
 ///
 /// # Type encoding
 ///
-/// The first byte encodes two things:
-/// - **Bit 7 (MSB):** IANA authority (0 = IANA assigned, 1 = private use)
-/// - **Bit 6:** Transitivity (0 = transitive across ASes, 1 = non-transitive)
-/// - **Bits 5–0:** The type value
+/// The first byte is the type (RFC 4360 §2). Two of its bits carry meaning:
+/// - **Bit 7 (MSB), the I bit:** IANA allocation policy. 0 = "First Come
+///   First Serve"; 1 = Standards Action or Early IANA Allocation for part of
+///   the space, Experimental Use for the rest. It does *not* mean "private".
+/// - **Bit 6, the T bit:** 0 = transitive across ASes, 1 = non-transitive.
 ///
-/// The second byte is the sub-type, which refines the interpretation within
-/// a type family.
+/// RFC 4360 has two classes of type. An *extended* type has a sub-type in
+/// the second byte and a 6-byte value; a *regular* type has no sub-type and
+/// a 7-byte value (RFC 7153 §1). The class is set by the type's registry
+/// entry, not by the bytes, and this type does not know it: it stores all
+/// 8 bytes losslessly, and [`type_low`](Self::type_low) and
+/// [`value`](Self::value) assume the extended layout.
 ///
 /// # Common types
 ///
@@ -377,13 +396,16 @@ impl ExtendedCommunity {
         &self.0
     }
 
-    /// Returns the high type byte (encodes IANA authority, transitivity, and type).
+    /// Returns the type byte (RFC 4360 §2: I bit, T bit and the rest of the
+    /// type).
     #[must_use]
     pub const fn type_high(&self) -> u8 {
         self.0[0]
     }
 
-    /// Returns the sub-type byte.
+    /// Returns the second byte: the sub-type for an extended type. For a
+    /// regular type (no sub-type, RFC 7153 §1) it is the first byte of the
+    /// value instead.
     #[must_use]
     pub const fn type_low(&self) -> u8 {
         self.0[1]
@@ -408,7 +430,8 @@ impl ExtendedCommunity {
         self.0[0] & 0x40 == 0
     }
 
-    /// Returns the 6-byte value portion of this extended community.
+    /// Returns the last 6 bytes: the value of an extended type. For a regular
+    /// type the value is 7 bytes and starts at [`type_low`](Self::type_low).
     #[must_use]
     pub fn value(&self) -> &[u8] {
         &self.0[2..]
