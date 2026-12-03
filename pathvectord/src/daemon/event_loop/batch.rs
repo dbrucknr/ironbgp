@@ -1,7 +1,11 @@
 //! Handles one batch of session events: the event that woke the loop plus
 //! everything already queued behind it, followed by a single flush.
 
-use std::{net::IpAddr, sync::Arc};
+use std::{
+    net::IpAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use pathvector_session::{
     message::{CeaseError, NotificationMessage},
@@ -19,18 +23,37 @@ use super::{
 use crate::daemon::DaemonState;
 use crate::lock_timing::TimedWriteGuard;
 
+/// How long one batch may keep *taking further* queued events under the
+/// write lock: a coalescing budget, not a bound on how long the lock is held.
+/// The batch's first event, an event already being applied when the budget
+/// runs out, and the flush at the end all run to completion, so one large
+/// event (a full-table peer teardown, a session's initial dump) still holds
+/// the lock for as long as it takes.
+///
+/// Without a budget, a busy channel never empties: with two or more peers
+/// sending full tables, one batch held the lock for the whole load (5.6 s for
+/// two peers, over 30 s for eight), and every gRPC read waited behind it
+/// (PR-1). Events left in the channel stay queued in order, so each peer's
+/// UPDATEs are still applied in sequence; the next batch takes them after
+/// waiting readers have had the lock. Internal on purpose: no deployment has
+/// yet shown a need for another value (review of #324).
+pub(in crate::daemon) const MAX_BATCH_HOLD: Duration = Duration::from_millis(10);
+
 /// Applies `event`, coalesces the events queued behind it, flushes once and
-/// sends the session commands the batch owes.
-pub(super) async fn on_session_events(
+/// sends the session commands the batch owes. Coalescing stops once the lock
+/// has been held for `max_hold` ([`MAX_BATCH_HOLD`] in the daemon).
+pub(in crate::daemon) async fn on_session_events(
     peer_ip: IpAddr,
     event: SessionEvent,
     event_rx: &mut mpsc::Receiver<(IpAddr, SessionEvent)>,
     state: &Arc<RwLock<DaemonState>>,
     stop_senders: &StopSenders,
+    max_hold: Duration,
 ) {
     // `event_batch` covers the whole lock hold: the triggering
     // event plus every event coalesced by the drain loop below.
     let mut s = crate::lock_timing::write_timed(state, "event_batch").await;
+    let held_since = Instant::now();
     match event {
         SessionEvent::Established(info) => {
             // A peer held down after a max-prefix CEASE is not
@@ -84,7 +107,7 @@ pub(super) async fn on_session_events(
             // in Terminated path).
             return;
         }
-        SessionEvent::Retired => {
+        SessionEvent::Retired(_) => {
             handle_session_retired(&mut s, peer_ip, stop_senders);
             crate::metrics::update_rib_sizes(
                 s.rib.loc_rib.len(),
@@ -93,6 +116,9 @@ pub(super) async fn on_session_events(
             );
             return;
         }
+        // RFC 2918 §4. The UPDATEs go into the peer's channel now; an
+        // overflow is acted on with the other stalls after the batch.
+        SessionEvent::RouteRefresh(afi_safi) => s.on_route_refresh(peer_ip, afi_safi),
         SessionEvent::RouteUpdate(msg) => {
             let notify_err = s.on_route_update(peer_ip, msg);
             let adj_in = s.rib.prefixes_received.get(&peer_ip).copied().unwrap_or(0);
@@ -128,13 +154,15 @@ pub(super) async fn on_session_events(
             }
         }
     }
-    drain_and_flush(s, event_rx, stop_senders).await;
+    drain_and_flush(s, held_since, max_hold, event_rx, stop_senders).await;
 }
 
 /// The rest of a batch, entered holding the write lock taken for its first
 /// event. Releases it before sending anything.
 async fn drain_and_flush(
     mut s: TimedWriteGuard<'_, DaemonState>,
+    held_since: Instant,
+    max_hold: Duration,
     event_rx: &mut mpsc::Receiver<(IpAddr, SessionEvent)>,
     stop_senders: &StopSenders,
 ) {
@@ -145,8 +173,9 @@ async fn drain_and_flush(
     // we process them all into the pending_decisions buffers first,
     // then flush_pending emits fewer, larger UPDATE messages.
     //
-    // The drain loop has two ways out: the channel is empty, or a
-    // coalesced UPDATE needs a NOTIFICATION. Both fall through to
+    // The drain loop has three ways out: the channel is empty, the lock
+    // has been held for `max_hold`, or a coalesced UPDATE needs a
+    // NOTIFICATION. All fall through to
     // the code after the loop, so what the batch owes is sent from
     // one place. Leave the loop only with `break`: skipping that
     // code drops commands the batch has already promised.
@@ -159,13 +188,15 @@ async fn drain_and_flush(
     // Set when a coalesced UPDATE ends the batch early.
     let mut notification: Option<(IpAddr, NotificationMessage)> = None;
 
-    // PR-1: the drain loop has no cap, so batch size is the main
-    // driver of `event_batch` lock-hold time. Counted here
-    // (primary event + each coalesced one) and recorded once the
-    // channel is empty; the NOTIFICATION paths skip it.
+    // Batch size drives `event_batch` lock-hold time; the loop stops
+    // coalescing once the lock has been held for `max_hold` (PR-1).
+    // Counted here (primary event + each coalesced one) and recorded when
+    // the loop ends; the NOTIFICATION paths skip it.
     let mut batch_events: u32 = 1;
 
-    while let Ok((extra_ip, extra_event)) = event_rx.try_recv() {
+    while held_since.elapsed() < max_hold
+        && let Ok((extra_ip, extra_event)) = event_rx.try_recv()
+    {
         batch_events += 1;
         match extra_event {
             SessionEvent::Established(info) => {
@@ -194,9 +225,10 @@ async fn drain_and_flush(
             SessionEvent::Terminated(termination_reason) => {
                 handle_session_terminated(&mut s, extra_ip, termination_reason);
             }
-            SessionEvent::Retired => {
+            SessionEvent::Retired(_) => {
                 handle_session_retired(&mut s, extra_ip, stop_senders);
             }
+            SessionEvent::RouteRefresh(afi_safi) => s.on_route_refresh(extra_ip, afi_safi),
             SessionEvent::RouteUpdate(msg) => {
                 // See the primary RouteUpdate arm above: this only
                 // fires for the session-reset-worthy conditions RFC

@@ -74,6 +74,8 @@ pub struct WindowReport {
     pub send_blocked: Vec<HistDelta>,
     pub keepalive_lateness: Vec<HistDelta>,
     pub peak_rss_kb: Option<u64>,
+    /// Daemon CPU time (user + system) spent in the window; Linux only.
+    pub cpu_secs: Option<f64>,
     /// Free-form facts the scenario wants recorded (durations, counts, …).
     pub notes: Vec<String>,
 }
@@ -228,6 +230,14 @@ pub fn render(r: &WindowReport) -> String {
         #[allow(clippy::cast_precision_loss)]
         let _ = writeln!(out, "  peak RSS       {:.0} MiB", kb as f64 / 1024.0);
     }
+    if let Some(cpu) = r.cpu_secs {
+        let wall = r.duration.as_secs_f64();
+        let cores = if wall > 0.0 { cpu / wall } else { 0.0 };
+        let _ = writeln!(
+            out,
+            "  daemon CPU     {cpu:.2} s ({cores:.2} cores over the window)"
+        );
+    }
     for n in &r.notes {
         let _ = writeln!(out, "  note: {n}");
     }
@@ -318,6 +328,7 @@ mod tests {
             send_blocked: vec![],
             keepalive_lateness: vec![],
             peak_rss_kb: Some(2048),
+            cpu_secs: Some(3.0),
             notes: vec!["hello".into()],
         };
         let text = render(&report);
@@ -328,6 +339,7 @@ mod tests {
         assert!(pos("rpki_reeval") < pos("event_batch"));
         assert!(pos("event_batch") < pos("mrai"));
         assert!(text.contains("peak RSS       2 MiB"));
+        assert!(text.contains("daemon CPU     3.00 s (1.50 cores over the window)"));
         assert!(text.contains("note: hello"));
     }
 }

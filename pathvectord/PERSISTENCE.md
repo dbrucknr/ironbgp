@@ -110,6 +110,10 @@ authorized RFC 7999 blackhole is honored instead of import policy, as before.
 - **The config file wins** over a saved *peer* with the same address. Such an entry stays in the
   sidecar, is logged at startup, and takes effect again if the peer is later deleted from the
   config file.
+- **The saved peers are validated with the file's**, by the same rules, before anything is
+  started (`pathvectord check` shows the verdict without starting). A saved peer that
+  breaks a rule stops the start, and the error says it came from the sidecar.
+  A peer named in both is not an error: see the first point.
 - **A sidecar that cannot be used stops the start.** Running without it would silently drop peers
   and restrictions. The cost is availability: a damaged file needs an operator.
 
@@ -181,7 +185,8 @@ and a restart in the middle of a pass.
 long, and what happens when the session returns depends on the peer:
 
 1. The new process's first OPEN to each peer has the Forwarding State (F) bit **clear**, because
-   startup removes the kernel routes of the previous run.
+   startup removes the kernel routes of the previous run, and a stop on SIGTERM removed them
+   already unless `shutdown_mode = "retain"`.
 2. [RFC 4724 §4.2](https://www.rfc-editor.org/rfc/rfc4724#section-4.2) then has the peer
    "immediately remove all the stale routes" as soon as the session is re-established. RFC 8538 §4
    relies on the same rule: with the bit clear "the relevant routes will be flushed".
@@ -304,8 +309,13 @@ partial set.
   learn of the restart from the new connection, which holding delays. Its Hold Timer may expire
   first. It then keeps the routes only if both sides set the RFC 8538 "N" bit, which pathvectord
   does when `graceful_restart_time > 0` (RFC 8538 §4).
-- A peer removed while holding gets no NOTIFICATION, there being no session: anything it retained
-  stays until its Restart Time runs out.
+- A peer removed while holding is not started, also after release, and gets no NOTIFICATION:
+  there is no session, and none is opened to notify it. If it retained our routes, the peer may
+  keep them until the Restart Time pathvectord advertised before the restart expires, or an
+  applicable receiver-side retention limit removes them earlier. `RemovePeer` does not confirm
+  that the receiving router flushed them; where earlier revocation is required, remove or
+  disable the neighbour at that router and check its RIB and FIB there. See ADR-019 in
+  [`DECISIONS.md`](../DECISIONS.md).
 
 ### What was observed
 

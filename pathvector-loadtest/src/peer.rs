@@ -51,6 +51,9 @@ pub struct PeerStats {
     /// `record_arrivals` is on.
     arrivals: Mutex<Vec<Instant>>,
     record_arrivals: bool,
+    /// Every UPDATE body received, in order, when `capture_updates` is on.
+    updates: Mutex<Vec<Vec<u8>>>,
+    capture_updates: bool,
     /// When the handshake completed.
     established_at: Instant,
 }
@@ -58,7 +61,7 @@ pub struct PeerStats {
 impl PeerStats {
     /// Created as the handshake completes, which fixes
     /// [`established_at`](Self::established_at).
-    fn new(record_arrivals: bool) -> Self {
+    fn new(record_arrivals: bool, capture_updates: bool) -> Self {
         Self {
             updates_rx: AtomicU64::new(0),
             keepalives_rx: AtomicU64::new(0),
@@ -67,6 +70,8 @@ impl PeerStats {
             notification: Mutex::new(None),
             arrivals: Mutex::new(Vec::new()),
             record_arrivals,
+            updates: Mutex::new(Vec::new()),
+            capture_updates,
             established_at: Instant::now(),
         }
     }
@@ -100,6 +105,12 @@ impl PeerStats {
     #[must_use]
     pub fn arrivals(&self) -> Vec<Instant> {
         self.arrivals.lock().unwrap().clone()
+    }
+
+    /// Takes the UPDATE bodies captured since the last call (empty unless
+    /// the peer was connected with [`PeerHandle::connect_capturing`]).
+    pub fn take_updates(&self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut *self.updates.lock().unwrap())
     }
 
     fn mark_closed(&self) {
@@ -146,6 +157,34 @@ impl PeerHandle {
         hold: u16,
         record_arrivals: bool,
     ) -> io::Result<Self> {
+        Self::connect_inner(name, src, dst, my_as, hold, record_arrivals, false).await
+    }
+
+    /// [`connect`](Self::connect), also keeping every UPDATE body the daemon
+    /// sends, for [`PeerStats::take_updates`].
+    ///
+    /// # Errors
+    ///
+    /// As [`connect`](Self::connect).
+    pub async fn connect_capturing(
+        name: &str,
+        src: Ipv4Addr,
+        dst: SocketAddr,
+        my_as: u32,
+        hold: u16,
+    ) -> io::Result<Self> {
+        Self::connect_inner(name, src, dst, my_as, hold, false, true).await
+    }
+
+    async fn connect_inner(
+        name: &str,
+        src: Ipv4Addr,
+        dst: SocketAddr,
+        my_as: u32,
+        hold: u16,
+        record_arrivals: bool,
+        capture_updates: bool,
+    ) -> io::Result<Self> {
         let sock = TcpSocket::new_v4()?;
         sock.bind(SocketAddr::from((src, 0)))?;
         let stream = sock.connect(dst).await?;
@@ -159,7 +198,7 @@ impl PeerHandle {
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "BGP handshake timed out"))??;
 
-        let stats = Arc::new(PeerStats::new(record_arrivals));
+        let stats = Arc::new(PeerStats::new(record_arrivals, capture_updates));
         let (tx, rx) = mpsc::channel(4);
         let ka_interval = Duration::from_secs(u64::from((hold / 3).max(1)));
 
@@ -299,6 +338,9 @@ async fn reader_task(mut rd: OwnedReadHalf, stats: Arc<PeerStats>) {
         match ty {
             MSG_UPDATE => {
                 stats.updates_rx.fetch_add(1, Ordering::Relaxed);
+                if stats.capture_updates {
+                    stats.updates.lock().unwrap().push(body);
+                }
             }
             MSG_KEEPALIVE => {
                 stats.keepalives_rx.fetch_add(1, Ordering::Relaxed);

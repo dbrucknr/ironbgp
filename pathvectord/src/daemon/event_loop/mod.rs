@@ -11,12 +11,12 @@ use std::{
 };
 
 use pathvector_session::transport::{SessionCommand, SessionEvent};
-use tokio::sync::{RwLock, mpsc, watch};
+use tokio::sync::{RwLock, mpsc, oneshot, watch};
 
 use super::{DaemonState, MRAI};
 use crate::supervision::health::{HEARTBEAT_INTERVAL, Heartbeat};
 
-mod batch;
+pub(in crate::daemon) mod batch;
 mod forward;
 mod session_control;
 mod timers;
@@ -46,16 +46,51 @@ pub(crate) async fn run_event_loop(
     .await;
 }
 
-/// Runs until `event_rx` closes, beating `heartbeat` each time round and at
-/// least every [`HEARTBEAT_INTERVAL`] while idle. A loop that is stuck in a
-/// handler, or cannot get the state lock, stops beating.
+/// The events sessions send, as the loop reads them.
+pub(crate) type Events = mpsc::Receiver<(IpAddr, SessionEvent)>;
+
+/// A request that the loop stop after the event it is on, handing over what it
+/// reads: the answer to it is the receiver, with whatever has not been read.
+///
+/// For shutdown, which then reads the sessions' last events itself. Nothing
+/// the loop would have done with them (routes withdrawn, UPDATEs sent to other
+/// peers) happens.
+pub(crate) type Quiesce = oneshot::Receiver<oneshot::Sender<Events>>;
+
+/// [`run_event_loop_quiescable`] that is never asked to stop.
+#[cfg(test)]
 pub(crate) async fn run_event_loop_with_heartbeat(
-    mut event_rx: mpsc::Receiver<(IpAddr, SessionEvent)>,
+    event_rx: Events,
+    state: Arc<RwLock<DaemonState>>,
+    stop_senders: Arc<StopSenders>,
+    fib_change_rx: Option<watch::Receiver<()>>,
+    heartbeat: Heartbeat,
+) {
+    run_event_loop_quiescable(
+        event_rx,
+        state,
+        stop_senders,
+        fib_change_rx,
+        heartbeat,
+        None,
+    )
+    .await;
+}
+
+/// Runs until `event_rx` closes or `quiesce` asks it to stop, beating
+/// `heartbeat` each time round and at least every [`HEARTBEAT_INTERVAL`] while
+/// idle. A loop that is stuck in a handler, or cannot get the state lock,
+/// stops beating.
+pub(crate) async fn run_event_loop_quiescable(
+    mut event_rx: Events,
     state: Arc<RwLock<DaemonState>>,
     stop_senders: Arc<StopSenders>,
     mut fib_change_rx: Option<watch::Receiver<()>>,
     heartbeat: Heartbeat,
+    mut quiesce: Option<Quiesce>,
 ) {
+    // Set when asked to stop: where to send the receiver.
+    let mut handover = None;
     // MRAI flush timer — fires every MRAI/2 so suppressed eBGP routes are
     // re-advertised within one interval of their window expiring (RFC 4271 §9.2.1.1).
     // The first tick fires immediately but is a no-op (no sessions yet); subsequent
@@ -81,10 +116,26 @@ pub(crate) async fn run_event_loop_with_heartbeat(
             }
         };
 
+        // A request that was dropped unanswered is no request.
+        let stop_requested = async {
+            match quiesce.as_mut() {
+                Some(request) => request.await,
+                None => std::future::pending().await,
+            }
+        };
+
         tokio::select! {
+            asked = stop_requested => match asked {
+                Ok(reply) => {
+                    handover = Some(reply);
+                    break;
+                }
+                Err(_) => quiesce = None,
+            },
+
             event = event_rx.recv() => {
                 let Some((peer_ip, event)) = event else { break; };
-                batch::on_session_events(peer_ip, event, &mut event_rx, &state, &stop_senders).await;
+                batch::on_session_events(peer_ip, event, &mut event_rx, &state, &stop_senders, batch::MAX_BATCH_HOLD).await;
             }
 
             Ok(()) = fib_changed => timers::on_fib_change(&state, &stop_senders).await,
@@ -155,5 +206,9 @@ pub(crate) async fn run_event_loop_with_heartbeat(
             // loop that cannot take it can process nothing.
             _ = heartbeat_timer.tick() => drop(state.read().await),
         }
+    }
+    if let Some(reply) = handover {
+        // The asker may have given up; then nothing reads the events.
+        let _ = reply.send(event_rx);
     }
 }

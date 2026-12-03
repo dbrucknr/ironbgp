@@ -73,9 +73,13 @@ where
 
 /// An ordered list of [`Term`]s with a [`DefaultAction`].
 ///
-/// Evaluation is **first-match-wins**: terms are checked in declaration order.
-/// The first term whose condition matches has its action applied, and
-/// evaluation stops. If no term matches, `default` is used.
+/// Evaluation stops at the **first terminal decision**: terms are checked in
+/// declaration order, and each term whose condition matches has its action
+/// applied. If the action returns [`Decision::Accept`] or
+/// [`Decision::Reject`], evaluation stops with that decision. If it returns
+/// [`Decision::Next`], evaluation continues with the next term, and the
+/// changes the action made stay on the route, so later conditions see them.
+/// If no term returns `Accept` or `Reject`, `default` is used.
 ///
 /// Build a policy with [`PolicyBuilder`] for a fluent API, or mutate it
 /// directly with [`Policy::add_term`].
@@ -132,12 +136,16 @@ impl<R: BgpRoute> Policy<R> {
 
     /// Evaluates this policy against `route`.
     ///
-    /// Iterates terms in order. Returns the decision of the first matching
-    /// term, or the result of the default action if no term matched.
+    /// Iterates terms in order. Returns the first `Accept` or `Reject` that a
+    /// matching term's action returns. A matching term whose action returns
+    /// `Next` does not end evaluation. If no term returns a terminal
+    /// decision, returns the default action.
     ///
     /// The route may be modified in place by matching terms even if the final
     /// decision is `Reject` — this is intentional. Rejected routes are
-    /// discarded by the caller; their modified state is not observed.
+    /// discarded by the caller; their modified state is not observed. The
+    /// same holds when the default action decides: modifications made by
+    /// `Next` terms remain on the route.
     pub fn evaluate(&self, route: &mut R) -> Decision {
         for term in &self.terms {
             match term.evaluate(route) {

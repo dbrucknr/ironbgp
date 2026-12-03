@@ -184,6 +184,23 @@ pub(crate) fn route_to_proto(
     }
 }
 
+/// A Loc-RIB best route, by reference, for `list_routes` to page through:
+/// only the routes a page returns are converted to proto. A full table is
+/// over a million routes, and converting all of them for every page made
+/// listing one quadratic.
+enum Best<'a> {
+    V4(
+        PeerId,
+        pathvector_types::Nlri<Ipv4Addr>,
+        &'a pathvector_rib::Route<Ipv4Addr>,
+    ),
+    V6(
+        PeerId,
+        pathvector_types::Nlri<Ipv6Addr>,
+        &'a pathvector_rib::Route<Ipv6Addr>,
+    ),
+}
+
 pub(crate) fn route_v6_to_proto(
     peer_id: PeerId,
     nlri: pathvector_types::Nlri<std::net::Ipv6Addr>,
@@ -374,17 +391,6 @@ fn proto_persistence(class: Persistence) -> i32 {
     }
 }
 
-/// RFC 7607 §2: AS 0 and AS 23456 (AS_TRANS) are invalid in `remote_as`.
-fn validate_remote_as(remote_as: u32) -> Result<(), Status> {
-    match remote_as {
-        0 => Err(Status::invalid_argument("remote_as must not be 0")),
-        23456 => Err(Status::invalid_argument(
-            "remote_as must not be 23456 (AS_TRANS is reserved, RFC 6793)",
-        )),
-        _ => Ok(()),
-    }
-}
-
 #[tonic::async_trait]
 impl PeerService for PeerServiceImpl {
     type WatchPeersStream = PeerEventStream;
@@ -503,8 +509,6 @@ impl PeerService for PeerServiceImpl {
             .parse()
             .map_err(|_| Status::invalid_argument("address must be a valid IP address"))?;
 
-        validate_remote_as(req.remote_as)?;
-
         let port: u16 = if req.port == 0 {
             179
         } else {
@@ -550,6 +554,17 @@ impl PeerService for PeerServiceImpl {
             stale_route_time: Default::default(),
             blackhole_authorized_prefixes: None,
         };
+
+        // The rules the configuration file's peers pass at startup, so that a
+        // peer cannot be added here that the file would be refused for.
+        let context = self.state.read().await.peer_context;
+        let report = crate::validation::validate_peer(&peer, &context);
+        for warning in report.warnings() {
+            tracing::warn!(peer = %addr, "AddPeer: {warning}");
+        }
+        if let Some(refusal) = report.refusal() {
+            return Err(Status::invalid_argument(refusal));
+        }
 
         // Reject the add if the peer is currently being torn down.  The command
         // processor drops AddPeer silently when `pending_removal` contains the
@@ -803,46 +818,48 @@ impl RibService for RibServiceImpl {
 
         // Clone the Arc, release the lock, iterate without holding it.
         let snap = self.state.read().await.snapshot();
+
+        let to_proto = |b: &Best<'_>| match *b {
+            Best::V4(peer, nlri, route) => route_to_proto(peer, nlri, route),
+            Best::V6(peer, nlri, route) => route_v6_to_proto(peer, nlri, route),
+        };
         let v4_routes = snap.loc_rib.best_routes().filter_map(|(nlri, route)| {
             let peer_id = snap.loc_rib.best_peer(&nlri)?;
-            if peer_filter.is_none_or(|f| f == peer_id) {
-                Some(route_to_proto(peer_id, nlri, route))
-            } else {
-                None
-            }
+            peer_filter
+                .is_none_or(|f| f == peer_id)
+                .then(|| (nlri.to_string(), Best::V4(peer_id, nlri, route)))
         });
         let v6_routes = snap.loc_rib_v6.best_routes().filter_map(|(nlri, route)| {
             let peer_id = snap.loc_rib_v6.best_peer(&nlri)?;
-            if peer_filter.is_none_or(|f| f == peer_id) {
-                Some(route_v6_to_proto(peer_id, nlri, route))
-            } else {
-                None
-            }
+            peer_filter
+                .is_none_or(|f| f == peer_id)
+                .then(|| (nlri.to_string(), Best::V6(peer_id, nlri, route)))
         });
-
-        // Collect and sort so the cursor (last prefix CIDR) gives a stable ordering
-        // across pages.  The sort is O(n log n) but list_routes is a management
-        // operation, not a hot path.
-        let mut all: Vec<Route> = v4_routes.chain(v6_routes).collect();
-        if page_size > 0 {
-            all.sort_unstable_by(|a, b| a.prefix.cmp(&b.prefix));
-        }
+        let mut all: Vec<(String, Best<'_>)> = v4_routes.chain(v6_routes).collect();
 
         let (routes, next_page_token) = if page_size == 0 {
-            // No pagination requested — return everything (original behaviour).
-            (all, String::new())
+            // No pagination requested — return everything, unsorted.
+            (
+                all.iter().map(|(_, b)| to_proto(b)).collect(),
+                String::new(),
+            )
         } else {
-            // Skip entries up to and including the cursor prefix.
+            // Sorted by prefix so the cursor (the last prefix returned) orders
+            // the pages. The page starts at the first prefix after the cursor,
+            // found by its position in that order rather than by looking the
+            // cursor up: a cursor whose route has since left the table then
+            // still resumes in the right place, instead of starting over and
+            // returning every route again.
+            all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             let start = if page_token.is_empty() {
                 0
             } else {
-                all.iter()
-                    .position(|r| r.prefix == page_token)
-                    .map_or(0, |i| i + 1)
+                all.partition_point(|(prefix, _)| prefix.as_str() <= page_token.as_str())
             };
-            let page: Vec<Route> = all.iter().skip(start).take(page_size).cloned().collect();
-            let next_token = if start + page_size < all.len() {
-                page.last().map(|r| r.prefix.clone()).unwrap_or_default()
+            let end = start.saturating_add(page_size).min(all.len());
+            let page: Vec<Route> = all[start..end].iter().map(|(_, b)| to_proto(b)).collect();
+            let next_token = if end < all.len() {
+                all[end - 1].0.clone()
             } else {
                 String::new()
             };
@@ -1676,7 +1693,7 @@ pub(crate) async fn serve_on(
     };
 
     if let Err(e) = server
-        .layer(AccessGate::new(policy))
+        .layer(AccessGate::new(policy, listener.lifecycle.clone()))
         .add_service(peer_svc)
         .add_service(rib_svc)
         .add_service(policy_svc)
@@ -2410,7 +2427,11 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert!(err.message().contains("remote_as must not be 0"));
+        assert!(
+            err.message().starts_with("remote_as: AS 0 is reserved"),
+            "{}",
+            err.message()
+        );
     }
 
     #[tokio::test]
@@ -2431,6 +2452,59 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert!(err.message().contains("23456"));
+    }
+
+    /// Issue #234: the file and `AddPeer` share one rule set, so a peer the
+    /// file would be refused for is refused here too, with the rule's reason.
+    #[tokio::test]
+    async fn add_peer_applies_the_same_rules_as_the_config_file() {
+        let state = arc_state(65001, &[]);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let svc = PeerServiceImpl {
+            state: Arc::clone(&state),
+            cmd_tx,
+            stop_senders: noop_stop_senders(),
+        };
+        let add = |address: &str, remote_as: u32, md5: &str| {
+            svc.add_peer(Request::new(AddPeerRequest {
+                address: address.into(),
+                remote_as,
+                md5_password: md5.into(),
+                ..Default::default()
+            }))
+        };
+
+        // RFC 5925 §8, tcp_md5_enforcement = "required" (the default): TCP MD5
+        // cannot be applied to an IPv6 peer, so the session could not connect.
+        let err = add("2001:db8::1", 65002, "key").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message().starts_with("md5_password: "),
+            "{}",
+            err.message()
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "a refused add reached the daemon"
+        );
+
+        // Under "best-effort" the same request is a warning, and goes through.
+        state.write().await.peer_context.md5_enforcement =
+            crate::config::TcpMd5EnforcementConfig::BestEffort;
+        add("2001:db8::1", 65002, "key").await.unwrap();
+        assert!(cmd_rx.try_recv().is_ok());
+
+        // A host that cannot be a peer.
+        for address in ["0.0.0.0", "224.0.0.5"] {
+            let err = add(address, 65002, "").await.unwrap_err();
+            assert!(err.message().starts_with("address: "), "{}", err.message());
+        }
+        // RFC 7300 §5: a Last ASN is no protocol error, so it is accepted.
+        add("192.0.2.7", 65535, "").await.unwrap();
+        // All the problems at once, as for the file.
+        let err = add("0.0.0.0", 0, "").await.unwrap_err();
+        assert!(err.message().contains("address: "), "{}", err.message());
+        assert!(err.message().contains("remote_as: "), "{}", err.message());
     }
 
     #[tokio::test]
@@ -3106,6 +3180,61 @@ mod tests {
         assert_eq!(resp.routes.len(), 1, "second page should have 1 route");
         assert!(resp.next_page_token.is_empty(), "no more pages");
         assert_eq!(resp.routes[0].prefix, "192.168.0.0/24");
+    }
+
+    /// A page resumes after its cursor even when the cursor's route has
+    /// left the table since the previous page: listing must neither restart
+    /// (returning routes again) nor skip any that remain.
+    #[tokio::test]
+    async fn test_list_routes_pagination_survives_a_withdrawn_cursor() {
+        let state = three_route_state().await;
+        let svc = RibServiceImpl {
+            state: Arc::clone(&state),
+        };
+        let page = |token: String| ListRoutesRequest {
+            peer_address: String::new(),
+            page_size: 1,
+            page_token: token,
+        };
+        let first = svc
+            .list_routes(Request::new(page(String::new())))
+            .await
+            .unwrap()
+            .into_inner();
+        let second = svc
+            .list_routes(Request::new(page(first.next_page_token)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(second.routes[0].prefix, "172.16.0.0/12");
+        let cursor = second.next_page_token;
+        assert_eq!(cursor, "172.16.0.0/12");
+
+        // The cursor's route goes away before the next page is asked for.
+        {
+            let mut s = state.write().await;
+            let winner = s.rib.loc_rib.best_peer(&nlri("172.16.0.0/12")).unwrap();
+            let _ = s.rib_withdraw_v4(&winner, &nlri("172.16.0.0/12"));
+        }
+
+        let third = svc
+            .list_routes(Request::new(page(cursor)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            third
+                .routes
+                .iter()
+                .map(|r| r.prefix.as_str())
+                .collect::<Vec<_>>(),
+            vec!["192.168.0.0/24"],
+            "resumes after the vanished cursor, not from the start"
+        );
+        assert!(
+            third.next_page_token.is_empty(),
+            "and that was the last page"
+        );
     }
 
     #[tokio::test]

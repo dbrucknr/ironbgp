@@ -1,10 +1,15 @@
 # pathvector-loadtest
 
-Two harnesses against a real `pathvectord`:
+Four harnesses against a real `pathvectord`:
 
 - `loadtest`, described below: full tables from an MRT dump (**PR-1**).
+- `equivalence`: one multi-peer workload replayed into two builds, requiring
+  identical state, for changes meant to leave behaviour alone. See
+  [`equivalence`](#equivalence-does-a-change-alter-behaviour).
 - `soak`: seeded, synthetic churn judged by what the peers receive (**PR-6**).
   See [Churn and soak harness](#churn-and-soak-harness-soak).
+- `headtohead`: the same full-table workload against `pathvectord`, BIRD, FRR
+  and GoBGP. See [`HEADTOHEAD.md`](HEADTOHEAD.md).
 
 ## Full-table load harness (`loadtest`)
 
@@ -130,6 +135,41 @@ land in `--work-dir` (default `target/loadtest`).
   state over gRPC rather than trusting a single gauge, and it prints a
   `METRIC DISCREPANCY` note whenever a gauge disagrees with the daemon's own
   state, so a regression is visible.
+
+## `equivalence`: does a change alter behaviour?
+
+A second binary in this crate, for changes meant to leave behaviour alone
+(performance work, refactors). It replays one workload into a baseline build
+and a candidate build and requires identical state after every phase:
+
+1. Loaders send their tables one after another. Each replays a **different**
+   collector peer's table from the dump (the fullest peers, each route chosen
+   by its MRT Peer Index), so best-path selection works on real differences in
+   AS path, ORIGIN, MED and next hop.
+2. Loader 0 drops; 3. it returns and re-sends; 4. loader 1 withdraws half its
+   prefixes; 5. loader 2 re-announces with another collector peer's routes.
+
+Compared after each phase: every Loc-RIB best route with its attributes, and
+every peer's received / accepted / advertised counters. With `--observer`, a
+peer with an accepting export policy also records every UPDATE it is sent, and
+its byte-exact final view is compared (it must also hold exactly the
+Loc-RIB's prefixes). The observer needs a small `--limit` (a few hundred
+prefixes) until issue #281 lets a flush exceed the 256-message outbound queue.
+
+Each phase ends when the daemon reports it done (a sentinel route sent after
+the phase's UPDATEs reaches the Loc-RIB; a session reported down), never on a
+timer. The workload is deterministic: run a build against itself
+(`--candidate-bin` equal to `--baseline-bin`) to confirm on your machine.
+
+```bash
+# This tree against main, full table (about 2 minutes):
+just equivalence ./latest-bview.gz
+# Against the previous commit, also comparing what a peer is sent:
+just equivalence ./latest-bview.gz HEAD~1 --limit 300 --observer
+```
+
+A deliberately broken build (ORIGIN preference reversed) is reported as
+`DIFFERENT` with the prefixes whose winner changed, even on 300 prefixes.
 
 ---
 

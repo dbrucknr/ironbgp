@@ -71,7 +71,7 @@ mod closing;
 mod command;
 mod connection_routes;
 mod deferral;
-mod event_loop;
+pub(in crate::daemon) mod event_loop;
 mod fib;
 mod gr;
 mod gr_local;
@@ -88,7 +88,9 @@ mod policy_store;
 mod replay;
 mod rib_snapshot;
 mod route;
+mod route_refresh;
 mod rpki_feed;
+mod shutdown;
 mod stale_timer;
 mod startup_gate;
 mod state;
@@ -144,12 +146,18 @@ mod rr_tie_break_tests;
 // Issues #177 / #135: RFC 4456 §8 attributes are added on reflection.
 #[cfg(test)]
 mod rr_reflection_tests;
+
+#[cfg(test)]
+mod rr_loop_tests;
 // Issue #168: RFC 4456 §6 non-client split-horizon on every send path.
 #[cfg(test)]
 mod rr_split_horizon_tests;
 // Issue #159: UPDATEs sent to a peer, applied in order, match its Adj-RIB-Out.
 #[cfg(test)]
 mod outbound_order_tests;
+
+#[cfg(test)]
+mod route_refresh_tests;
 // Issue #203: which session losses retain routes, by RFC 8538 "N" bit.
 #[cfg(test)]
 mod gr_notification_tests;
@@ -183,6 +191,9 @@ mod gr_forwarding_state_tests;
 // RFC 4724 §4.1: the Forwarding State bit pathvectord sends.
 #[cfg(test)]
 mod gr_f_bit_tests;
+// Issue #218: a handshake that fails during the restart window.
+#[cfg(test)]
+mod gr_handshake_failure_tests;
 // Sessions the daemon resets on its own authority must reconnect.
 #[cfg(test)]
 mod session_restart_tests;
@@ -190,7 +201,7 @@ mod session_restart_tests;
 #[cfg(test)]
 mod session_retire_tests;
 
-pub(crate) use bootstrap::run;
+pub(crate) use bootstrap::{Exit, run};
 pub(crate) use command::DaemonCommand;
 pub(crate) use peering::policy_defaults;
 pub(crate) use policy_store::{
@@ -209,7 +220,7 @@ use import::{
     ImportPipeline, ImportTally, RibEffects, import_announcement, import_ineligible,
     reapply_import_policy, retire_routes, withdraw_route,
 };
-use ingress::{Disposition, IngressDrop, IngressGate};
+use ingress::{Disposition, IngressDrop, IngressGate, ReflectionLoop, treat_as_withdraw};
 use max_prefix_cease::max_prefix_cease;
 use peering::{
     config_peer_type, effective_confederation_member, effective_role, effective_session_as,
@@ -221,7 +232,7 @@ use policy_store::forget_removed_peer;
 #[cfg(test)]
 use crate::fib as crate_fib;
 #[cfg(test)]
-use bootstrap::build_daemon;
+use bootstrap::build_started_daemon as build_daemon;
 #[cfg(test)]
 use capabilities::build_local_capabilities;
 #[cfg(test)]

@@ -18,11 +18,11 @@ and well-known constants live in `pathvector-types`; wire encoding lives in
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
-| Match condition: route carries a specific community value | `src/condition.rs` | ✅ | `test_community_match_condition_true`, `test_community_match_condition_false` |
-| Match condition: route carries any well-known community | `src/condition.rs` | ✅ | `test_well_known_community_match` |
-| Action: add community to route | `src/action.rs` | ✅ | `test_community_add_action` |
-| Action: remove community from route | `src/action.rs` | ✅ | `test_community_remove_action` |
-| Action: set (replace) entire community list | `src/action.rs` | ✅ | `test_community_set_action` |
+| Match condition: route carries a specific community value (`CommunityCondition`) | `src/condition.rs` | ✅ | `test_community_condition`, `prop_added_community_is_matched`, `prop_removed_community_not_matched_if_unique` |
+| Match condition: route carries *any* well-known community | — | ❌ | — no such condition. RFC 1997 does not require one; match each well-known value with its own `CommunityCondition`. |
+| Action: add community to route (`AddCommunity`) | `src/action.rs` | ✅ | `test_add_community`, `prop_add_community_increases_count_by_one` |
+| Action: remove community from route (`RemoveCommunity`) | `src/action.rs` | ✅ | `test_remove_community`, `prop_remove_community_never_increases_count` |
+| Action: set (replace) entire community list (`SetCommunities`) | `src/action.rs` | ✅ | `test_set_communities`, `test_set_communities_replaces_well_known_communities`, `prop_set_communities_replaces_all` |
 
 **RFC 8642 (Policy Behavior for Well-Known BGP Communities) — updates RFC
 1997.** Checked directly (fetched 2026-07-30) in response to a PR #42 review
@@ -57,24 +57,48 @@ green even if a future change special-cased well-known communities.
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
-| Match condition: route carries a specific large community (global:local1:local2) | `src/condition.rs` | ✅ | `test_large_community_match_condition_true`, `test_large_community_match_condition_false` |
-| Action: add large community to route | `src/action.rs` | ✅ | `test_large_community_add_action` |
-| Action: remove large community from route | `src/action.rs` | ✅ | `test_large_community_remove_action` |
+| Match condition: route carries a specific large community (global:local1:local2) | `src/condition.rs` | ✅ | `test_large_community_condition` |
+| Action: add large community to route | `src/action.rs` | ✅ | `test_add_large_community` |
+| Action: remove large community from route | `src/action.rs` | ✅ | `test_remove_large_community` |
 
 ---
 
 ## RFC 7999 — BLACKHOLE Community (Policy Integration)
 
-**Owns:** The policy integration point: `is_blackhole()` used as a built-in condition that
-matches when a route carries community 0xFFFF029A.  
+**Owns:** nothing specific. There is no `BlackholeCondition` type; the generic
+`CommunityCondition::new(Community::BLACKHOLE)` matches a route carrying
+0xFFFF029A.  
 **Boundary:** The `BLACKHOLE` constant and `is_blackhole()` predicate live in
-`pathvector-types`. The discard action that drops traffic for BLACKHOLE routes is wired
-in `pathvectord`.  
+`pathvector-types`. The daemon detects BLACKHOLE, checks the per-session
+authorization of RFC 7999 §3.3 and installs the discard route itself
+(`pathvectord/src/blackhole.rs`, `[[peers]] blackhole_authorized_prefixes`);
+it does not use a policy term for this.  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc7999
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
-| `BlackholeCondition` matches routes carrying BLACKHOLE community (0xFFFF029A) | `src/condition.rs` | ✅ | `test_blackhole_condition_matches`, `test_blackhole_condition_no_match` |
+| A policy can match routes carrying BLACKHOLE (0xFFFF029A) | `src/condition.rs` | ✅ | `CommunityCondition` doctest (BLACKHOLE example) |
+| §3.2: a speaker receiving BLACKHOLE SHOULD add NO_ADVERTISE or NO_EXPORT | — | ⚠️ | Not automatic in this crate; a policy can do it with `CommunityCondition` + `AddCommunity`. Daemon handling is outside this crate. |
+
+---
+
+## RFC 6811 — BGP Prefix Origin Validation (Policy Layer)
+
+**Owns:** `RoaValidityCondition` (`src/rpki.rs`), which matches a route whose
+validation state equals a target.  
+**Boundary:** The VRP table and the RTR protocol are in `pathvector-rpki`. The
+daemon installs a reject-`Invalid` import term when `[daemon.rpki]
+reject_invalid` is set (`pathvectord/src/daemon/peering.rs`,
+`install_rov_import_term`) and chooses the `local_as` it passes.  
+**Datatracker:** https://datatracker.ietf.org/doc/html/rfc6811
+
+| Requirement | File | Status | Verified by |
+|---|---|---|---|
+| §2 states: Valid, Invalid, NotFound, from Covered/Matched VRPs | `src/rpki.rs` | ✅ | `matches_when_roa_confirms_target_validity`, `matches_invalid_on_wrong_origin_asn`, `uncovered_prefix_is_not_found_not_invalid` |
+| §2 Route Origin ASN: final `AS_SET` → "NONE", never Matched but still Covered | `src/rpki.rs` | ✅ | `terminal_as_set_origin_none_is_invalid_when_covered_by_a_roa`, `terminal_as_set_origin_none_is_not_found_when_uncovered` |
+| §2 Route Origin ASN: empty `AS_PATH` → the speaker's own AS | `src/rpki.rs` | ✅ | `empty_as_path_validates_against_local_as_not_never_matching`, `empty_as_path_uncovered_prefix_is_not_found_and_never_panics` |
+| §2 Route Origin ASN: final confederation segment → the speaker's own AS | `src/rpki.rs` | ⚠️ | Uses `AsPath::origin_as(local_as)` (`pathvector-types`); no test in this crate ends a path in a confederation segment. Which AS is "own" in a confederation is the caller's choice (RFC 8481 §4 requires configuration to say when it is ambiguous). |
+| §3: "MUST provide the ability to match and set the validation state" | `src/rpki.rs` | ⚠️ | Match: yes, through a `Policy` (`end_to_end_through_policy_invalid_rejected_others_fall_to_default`, `matches_via_term_evaluate_not_just_direct_condition_call`). Set: no action stores a validation state on the route. |
 
 ---
 

@@ -12,7 +12,16 @@ categories.workspace = true
 keywords.workspace = true
 
 [dependencies]
-pathvector-types = { workspace = true }
+pathvector-types   = { workspace = true }
+pathvector-rib     = { workspace = true }
+pathvector-session = { workspace = true }
+bytes      = { workspace = true }
+futures    = { workspace = true }
+tokio      = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
 
 [lints]
 workspace = true

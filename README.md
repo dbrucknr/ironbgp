@@ -96,34 +96,158 @@ gRPC API, and GoBGP/BIRD interop guide.
 
 ## Performance
 
-All numbers on Apple M2 Max, release profile.
+Each section names the machine it was measured on. The full-table figures cover
+**inbound** processing only: one machine, one workload, kernel route installation
+off. They do not establish production readiness. The head-to-head below compares
+pathvectord with BIRD, FRR and GoBGP on the same kind of workload. Full-table
+outbound is not qualified yet ([#281](https://github.com/dbrucknr/pathvector/issues/281)).
+See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) for the remaining gates.
 
-### MRT replay — real internet table
+### Full-table inbound processing: real internet table
 
-Replaying a RIPE RIS full-table MRT dump (`latest-bview.gz`, 1.13M IPv4 prefixes)
-against a live `pathvectord` over a loopback BGP TCP session.
+*Before* is `main` at `1873641`. *After* is the result of
+[PR #324](https://github.com/dbrucknr/pathvector/pull/324), which reworked route
+storage and the inbound path. Setup:
 
-| Metric | Result | Context |
-|---|---|---|
-| Prefixes announced | 1,133,510 | Full internet routing table |
-| Announcement time | 2.20 s | Sender-side wall-clock to build and write every UPDATE |
-| **Announcement throughput** | **514,287 prefixes/sec** | The replayer's UPDATE construction plus transmission throughput |
-| Unique path-attribute sets | 168,840 | The replayer packs prefixes that share a set into the same UPDATE |
-| **RIB convergence time** | **2.88 s** | From the end of the announcement until the route count stops changing |
-| Routes accepted into Loc-RIB | 1,133,415 / 1,133,510 | 95 rejected: MRT records multiple peer views per prefix |
-| **Total (announce + converge)** | **5.09 s** | End-to-end benchmark time |
+- Intel i9-13900K (32 threads), Linux, release build, `fib_install = false`.
+- CPU at its `performance` setting (cpufreq governor and EPP `performance`). The
+  *After* figure was re-checked on 2026-12-02: 1.08–1.14 s there, 2.7–3.1 s
+  under a balanced profile (issue #357).
+- RIPE RIS rrc00 RIB dump of 2026-07-12 16:00 UTC (`bview.20260712.1600.gz`,
+  SHA-256 `fccd1adb0aeff2a0b352ceba234c6dc5330eabb08f8bad3cab902474ec8ec0d8`).
+- 1,131,289 IPv4 prefixes per peer. IPv6 is not replayed.
+- Peers connect over loopback BGP sessions.
 
-These figures measure pathvectord only. No other daemon has been run through this
-replay, so they are not a comparison.
+**One peer**: `just mrt`, median of 5 runs, a freshly started daemon for each run.
+Both builds were measured with the same timer (candidate revision `e625660`).
 
-To reproduce:
+| | Before | After | |
+|---|---|---|---|
+| **Processing time** | 2.37 s | **1.11 s** | 2.1× faster |
+| Throughput | ~477k prefixes/s | **~1.02M prefixes/s** | |
+| **Daemon RSS** | 1.24 GB | **474 MB** | 2.6× less |
+
+**Several peers sending at once**: `loadtest --scenarios converge`, one run per
+loader count. These were measured separately from the single-peer runs, with a
+different harness, so don't compare the 1-loader row with the table above.
+
+| Loaders | Converge, before | Converge, after | Peak RSS, before | Peak RSS, after | Longest write-lock hold, before → after |
+|---|---|---|---|---|---|
+| 1 | 2.16 s | **1.33 s** | — | — | — |
+| 2 | 5.59 s | **3.17 s** | 2.6 GB | **0.73 GB** | 5.6 s → ≤ 50 ms |
+| 4 | 15.7 s | **7.46 s** | 5.7 GB | **1.22 GB** | > 10 s → ≤ 50 ms |
+| 8 | 46.1 s | **16.9 s** | 14.5 GB | **2.21 GB** | > 30 s → ≤ 50 ms |
+
+At 8 loaders, daemon CPU time per prefix fell from 6.2 µs to 2.9 µs.
+
+The lock-hold column applies to this scenario only; it is not a bound. A single large
+event still holds the write lock for its whole duration. Tearing down a full-table peer
+takes about 2.3 s, for example. That work is tracked as PR-1 in
+[PRODUCTION_READINESS.md](PRODUCTION_READINESS.md).
+
+#### How we measure
+
+Benchmark figures depend on where the clock starts and stops. Here are the choices
+behind the figures above, so you can check them or rerun them:
+
+- **Start: the first UPDATE written.** The replayer builds every UPDATE before it
+  starts the clock (about 0.16 s for this table, reported separately), so the time
+  spent parsing the dump and encoding messages is not counted.
+- **Stop: the daemon has applied the End-of-RIB marker.** Each peer sends the IPv4
+  End-of-RIB marker after its table
+  ([RFC 4724 §2](https://www.rfc-editor.org/rfc/rfc4724#section-2)). One peer's
+  UPDATEs are applied in order, so once the daemon reports the marker processed,
+  the whole table before it has been applied. The harness checks for that over the
+  management API every few milliseconds, so the stop time is accurate to within
+  one polling interval.
+- **We don't wait for the route count to settle.** Earlier versions waited until
+  the route count stopped changing, which streamed the whole table back on each
+  poll. That made the measurement mostly measure itself.
+- **A run that loses routes fails.** `pathvector-mrt` predicts which prefixes an RFC-conforming
+  receiver must keep out of its Loc-RIB: AS_SET (RFC 9774), BLACKHOLE without
+  an agreement (RFC 7999), RFC 7606 treat-as-withdraw, and others; see
+  [`expect.rs`](pathvector-mrt/src/expect.rs). It then compares the daemon's
+  Loc-RIB against that prediction prefix by prefix and exits non-zero on any
+  difference. A faster run that dropped or wrongly kept routes is not
+  recorded.
+- **Faster, with the same results.** `just equivalence` replays the same multi-peer
+  workload into both builds and compares their Loc-RIB and peer counters across five
+  phases: initial load, peer down, peer back, half withdrawn, and routes replaced.
+  Apart from one intentional fix (RFC 4271 §9.1.2.2 (e) with unknown IGP costs),
+  the two builds were identical.
+- **Medians.** A single `just mrt` run varied by up to 0.4 s on the same build,
+  so single-peer comparisons use the median of five runs. The multi-peer figures
+  are one run each. Treat them as approximate.
+- **Kernel route installation is off** (`fib_install = false`). Unprivileged, every
+  install attempt fails, so leaving it on would measure error handling. Time spent
+  programming the kernel is not included.
+- **Memory** is the daemon's resident set size, read from the OS. The
+  multi-peer figure is the peak during the scenario.
+- **Write-lock holds** come from the daemon's own
+  `pathvectord_state_lock_hold_seconds` histogram. "≤ 50 ms" means every hold
+  fell in the 50 ms bucket. It is an upper bound, not an exact maximum.
+
+#### What these numbers do not show
+
+- **Outbound.** Sending a full table to a newly connected peer is not qualified
+  ([#281](https://github.com/dbrucknr/pathvector/issues/281)).
+- **Real networks.** Loopback has no network latency, packet loss or slow peers.
+- **Kernel FIB programming**, which is disabled for these runs.
+- **Other hardware.** The figures come from one machine, and nobody else has
+  reproduced them yet. Reports from other hardware are welcome.
+- **Other daemons.** See the [head-to-head](#head-to-head-on-a-real-table--bird-frr-gobgp)
+  below for BIRD, FRR and GoBGP on the same kind of workload.
+
+#### Reproducing
 
 ```bash
-curl -O https://data.ris.ripe.net/rrc00/latest-bview.gz
-just mrt ./latest-bview.gz
+# The exact dump measured above (latest-bview.gz changes every 8 hours):
+curl -O https://data.ris.ripe.net/rrc00/2026.07/bview.20260712.1600.gz
+
+just mrt ./bview.20260712.1600.gz 5                  # one peer, median of 5
+just loadtest ./bview.20260712.1600.gz \
+    --loaders 8 --scenarios converge --probe-interval-ms 0
+just equivalence ./bview.20260712.1600.gz main       # same results as main?
+```
+
+To compare against a baseline, check it out and run the same commands. Don't
+measure anything else on the machine at the same time.
+
+### Head-to-head on a real table — BIRD, FRR, GoBGP
+
+The same full-table workload against current releases of BIRD (3.4.1), FRR
+(10.7.1) and GoBGP (4.12.0): 1, 4 or 8 eBGP peers, each replaying one real
+collector peer's table from the RIPE RIS dump, all at once. Medians of 3 runs on
+one machine (i9-13900K, CPU at its `performance` setting), with a cool-down
+before each run; inbound only, no kernel installation. Method, full results and caveats:
+[`pathvector-loadtest/HEADTOHEAD.md`](pathvector-loadtest/HEADTOHEAD.md).
+
+| Peers | | pathvectord | BIRD 3.4.1 | FRR 10.7.1 | GoBGP 4.12.0 |
+|---|---|---|---|---|---|
+| 1 | converge | **1.15 s** | 1.49 s | 6.50 s | 3.01 s |
+| 1 | peak RSS | 473 MiB | **401 MiB** | 1,033 MiB | 989 MiB |
+| 4 | converge | 8.09 s | 10.58 s | 17.7 s | **7.94 s** |
+| 4 | peak RSS | 1,283 MiB | **843 MiB** | 2,309 MiB | 3,326 MiB |
+| 8 | converge | 22.1 s | 35.0 s | 35.5 s | **17.6 s** |
+| 8 | peak RSS | 2,260 MiB | **1,444 MiB** | 3,989 MiB | 6,540 MiB |
+| 8 | CPU time | **29.4 s** | 45.2 s | 35.6 s | 273 s |
+
+pathvectord converges fastest from one peer, is level with GoBGP at four, and
+uses the least CPU throughout, on one event-loop thread; GoBGP is fastest at
+eight peers by using about 15 cores; BIRD uses the least memory throughout.
+FRR's times are with `bgp input-queue-limit` raised; at its default the input
+queue stalls reading for about 28 s per run (36 / 46 / 63 s). Measured with the
+CPU at its `performance` setting: under a balanced power profile pathvectord
+took 2.81 s for one peer and BIRD 1.41 s (issue #357). Outbound is not
+compared: pathvectord cannot yet send a full table to a peer (issue #281).
+
+```bash
+just headtohead ./latest-bview.gz --peers 1,4,8 --runs 3
 ```
 
 ### Head-to-head vs GoBGP — synthetic stress test
+
+Apple M2 Max, release profile.
 
 `just stress` runs both daemons (debug profile) on the same host with identical workloads.
 `just stress-release` runs both daemons (optimized profile) on the same host with identical workloads — use this for numbers worth recording.
@@ -218,7 +342,7 @@ None of them is on crates.io yet.
 | [`pathvector-rib`](pathvector-rib) | Adj-RIB-In, Loc-RIB, Adj-RIB-Out, best-path selection | Understand route decision logic |
 | [`pathvector-session`](pathvector-session) | BGP FSM, TCP transport, message codec | Embed BGP session handling in an app |
 | [`pathvector-sys`](pathvector-sys) | Linux FIB (rtnetlink) and TCP MD5SIG | Understand kernel integration |
-| [`pathvector-bmp`](pathvector-bmp) | BMP receiver (RFC 7854) — **planned** | Monitor a router's routing table passively |
+| [`pathvector-bmp`](pathvector-bmp) | BMP monitoring station (RFC 7854) | Monitor a router's routing table passively |
 | [`pathvector-client`](pathvector-client) | Typed async Rust client for the gRPC management API | Control the daemon from Rust code |
 | [`pathvectord`](pathvectord) | BGP daemon: TOML config, gRPC management API | Run a BGP router |
 | [`pathvector`](pathvector) | CLI management tool (`peer`, `route`, `policy`, `dashboard`) | Inspect a running daemon |
@@ -275,9 +399,9 @@ To peer pathvectord with GoBGP in Docker, save this as `Dockerfile.gobgp`:
 ```dockerfile
 FROM alpine
 
-RUN wget -q https://github.com/osrg/gobgp/releases/download/v4.6.0/gobgp_4.6.0_linux_amd64.tar.gz \
-    && tar xf gobgp_4.6.0_linux_amd64.tar.gz \
-    && rm gobgp_4.6.0_linux_amd64.tar.gz
+RUN wget -q https://github.com/osrg/gobgp/releases/download/v4.12.0/gobgp_4.12.0_linux_amd64.tar.gz \
+    && tar xf gobgp_4.12.0_linux_amd64.tar.gz \
+    && rm gobgp_4.12.0_linux_amd64.tar.gz
 
 EXPOSE 179 50051
 
@@ -302,7 +426,8 @@ services:
     cap_add:
       - NET_ADMIN       # required for kernel route installation (RTPROT_BGP)
     networks:
-      - bgp
+      bgp:
+        ipv4_address: 172.30.0.11
     depends_on:
       - gobgp
 
@@ -313,11 +438,18 @@ services:
     volumes:
       - ./gobgp.conf:/gobgp.conf:ro
     networks:
-      - bgp
+      bgp:
+        ipv4_address: 172.30.0.10
 
+# Fixed addresses, because both configurations name their peer by IP address:
+# pathvectord does not resolve host names, and exits with "invalid IP address
+# syntax" if given one.
 networks:
   bgp:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
 ```
 
 With a minimal `gobgp.conf`:
@@ -329,7 +461,7 @@ With a minimal `gobgp.conf`:
 
 [[neighbors]]
   [neighbors.config]
-    neighbor-address = "pathvectord"   # Docker DNS resolves the service name
+    neighbor-address = "172.30.0.11"   # pathvectord's fixed address
     peer-as          = 65002
   [neighbors.transport.config]
     passive-mode = true
@@ -348,7 +480,7 @@ grpc_port = 51200
 management = { address = "0.0.0.0", allow_insecure = true }
 
 [[peers]]
-address        = "gobgp"   # Docker DNS resolves the service name
+address        = "172.30.0.10"   # GoBGP's fixed address; an IP address, not a host name
 remote_as      = 65001
 import_default = "accept"
 export_default = "accept"
@@ -386,7 +518,7 @@ providers or route reflectors.
 into an application. Useful for load balancers advertising VIPs, or Kubernetes nodes
 announcing pod CIDRs.
 
-**BGP monitoring** — deploy `pathvector-bmp` (planned) as a standalone BMP collector to
+**BGP monitoring** — embed `pathvector-bmp` as a standalone BMP collector to
 receive and inspect route updates from existing routers without participating in routing.
 
 **Policy testing** — use `pathvector-policy` in isolation to validate and unit-test BGP
@@ -418,7 +550,7 @@ Active development. Crates are not yet published to crates.io.
 | `pathvector-client` | Stable | Typed async Rust client wrapping all gRPC services |
 | `pathvectord` | Active | Full BGP speaker; gRPC management API; dynamic peer add/remove; GoBGP-validated |
 | `pathvector` | Active | CLI: peer/route/policy/origination subcommands; live ratatui dashboard |
-| `pathvector-bmp` | Planned | BMP receiver for passive route monitoring |
+| `pathvector-bmp` | Active | BMP monitoring station: all 7 message types; per-peer Adj-RIB-In/-Out and Loc-RIB views; GoBGP-validated |
 
 ---
 
