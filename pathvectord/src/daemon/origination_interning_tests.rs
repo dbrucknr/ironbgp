@@ -14,8 +14,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pathvector_rib::oracle::NextHopOracle;
+use pathvector_rib::{RareAttrs, Route};
 use pathvector_session::message::{AsnWidth, BgpMessage, Capability, UpdateMessage};
-use pathvector_types::{AfiSafi, NextHop, PeerType};
+use pathvector_types::{AfiSafi, NextHop, Nlri, PeerType};
 use tokio::sync::{RwLock, mpsc};
 use tonic::Request;
 
@@ -46,6 +47,11 @@ const PEERS: [(IpAddr, PeerType, u32); 3] = [
 
 const SESSION_LOCAL_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 9);
 const LOCAL_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0xff);
+
+/// The standard community `65001:value` (RFC 1997).
+const fn community(value: u32) -> u32 {
+    (LOCAL_AS << 16) | value
+}
 
 struct AllReachable;
 
@@ -114,7 +120,7 @@ impl Req {
         Self {
             prefix,
             next_hop: "192.0.2.1",
-            communities: vec![65001 << 16 | 100],
+            communities: vec![community(100)],
             ..Self::default()
         }
     }
@@ -139,11 +145,13 @@ impl Req {
             large_communities: self
                 .large
                 .into_iter()
-                .map(|(global_admin, local_data1, local_data2)| proto::LargeCommunity {
-                    global_admin,
-                    local_data1,
-                    local_data2,
-                })
+                .map(
+                    |(global_admin, local_data1, local_data2)| proto::LargeCommunity {
+                        global_admin,
+                        local_data1,
+                        local_data2,
+                    },
+                )
                 .collect(),
             extended_communities: self.extended.into_iter().map(Vec::from).collect(),
             local_pref: self.local_pref,
@@ -171,11 +179,11 @@ fn batch() -> Vec<Req> {
             ..base("198.51.102.0/24")
         },
         Req {
-            communities: vec![65001 << 16 | 100, 65001 << 16 | 200],
+            communities: vec![community(100), community(200)],
             ..base("198.51.103.0/24")
         },
         Req {
-            communities: vec![65001 << 16 | 200, 65001 << 16 | 100],
+            communities: vec![community(200), community(100)],
             ..base("198.51.104.0/24")
         },
         Req {
@@ -237,13 +245,13 @@ async fn wire(state: &Arc<RwLock<DaemonState>>, receivers: &mut Receivers, step:
         };
         let receiver = receivers.get_mut(&peer).unwrap();
         while let Ok(update) = receiver.try_recv() {
-            let hex = BgpMessage::Update(update)
-                .encode_with(width)
-                .iter()
-                .fold(String::new(), |mut s, b| {
+            let hex = BgpMessage::Update(update).encode_with(width).iter().fold(
+                String::new(),
+                |mut s, b| {
                     let _ = write!(s, "{b:02x}");
                     s
-                });
+                },
+            );
             let _ = writeln!(out, "{step} {peer} {hex}");
         }
     }
@@ -268,7 +276,7 @@ async fn run_script() -> (Arc<RwLock<DaemonState>>, String) {
     service
         .originate_route(Request::new(
             Req {
-                communities: vec![65001 << 16 | 300],
+                communities: vec![community(300)],
                 ..Req::v4("198.51.101.0/24")
             }
             .into_proto(),
@@ -297,5 +305,180 @@ async fn originated_updates_are_byte_identical_to_before_interning() {
     assert!(
         sent == golden,
         "UPDATE bytes changed. Sent:\n{sent}\nGolden:\n{golden}"
+    );
+}
+
+fn rare_v4(state: &DaemonState, prefix: &str) -> Option<Arc<RareAttrs>> {
+    let nlri: Nlri<Ipv4Addr> = prefix.parse().unwrap();
+    let route: &Route<Ipv4Addr> = state.rib.loc_rib.best(&nlri).expect("originated");
+    route.rare.clone()
+}
+
+fn rare_v6(state: &DaemonState, prefix: &str) -> Option<Arc<RareAttrs>> {
+    let nlri: Nlri<Ipv6Addr> = prefix.parse().unwrap();
+    state
+        .rib
+        .loc_rib_v6
+        .best(&nlri)
+        .expect("originated")
+        .rare
+        .clone()
+}
+
+/// Routes whose rare attributes are equal share one allocation, whatever
+/// else differs (next hop, MED, LOCAL_PREF, ORIGIN, family); routes whose
+/// rare attributes differ in any way, including a field never sent, do not.
+#[tokio::test]
+async fn equal_originated_attribute_sets_share_one_allocation() {
+    let (state, mut receivers) = daemon();
+    origination_service(Arc::clone(&state))
+        .originate_routes(Request::new(OriginateRoutesRequest {
+            routes: batch().into_iter().map(Req::into_proto).collect(),
+        }))
+        .await
+        .unwrap();
+    let _ = wire(&state, &mut receivers, "batch").await;
+    let state = state.read().await;
+
+    let shared = rare_v4(&state, "198.51.100.0/24").expect("a community");
+    let same = [
+        rare_v4(&state, "198.51.101.0/24"),
+        rare_v4(&state, "198.51.108.0/24"),
+        rare_v4(&state, "198.51.109.0/24"),
+        rare_v4(&state, "198.51.110.0/24"),
+        rare_v4(&state, "198.51.111.0/24"),
+        rare_v6(&state, "2001:db8:1::/48"),
+        rare_v6(&state, "2001:db8:2::/48"),
+    ];
+    for (i, rare) in same.iter().enumerate() {
+        assert!(Arc::ptr_eq(&shared, rare.as_ref().unwrap()), "same[{i}]");
+    }
+    let differ = [
+        rare_v4(&state, "198.51.102.0/24"),
+        rare_v4(&state, "198.51.103.0/24"),
+        rare_v4(&state, "198.51.104.0/24"),
+        rare_v4(&state, "198.51.105.0/24"),
+        rare_v4(&state, "198.51.106.0/24"),
+    ];
+    for (i, rare) in differ.iter().enumerate() {
+        let rare = rare.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(&shared, rare), "differ[{i}] merged");
+        assert_ne!(*shared, **rare, "differ[{i}]");
+    }
+    assert!(
+        rare_v4(&state, "198.51.107.0/24").is_none(),
+        "no rare attribute"
+    );
+    // Same large community, other family: one set.
+    assert!(Arc::ptr_eq(
+        differ[3].as_ref().unwrap(),
+        rare_v6(&state, "2001:db8:3::/48").as_ref().unwrap()
+    ));
+    // 198.51.100 (and its equals), .102 to .106: six distinct sets.
+    assert_eq!(state.originated_attrs.len(), 6);
+}
+
+/// Replacing a route's attributes, or withdrawing it, frees a set no route
+/// uses any more.
+#[tokio::test]
+async fn sets_no_route_uses_are_freed() {
+    let (state, _receivers) = make_state_configured(LOCAL_AS, &[], |_| {});
+    let state = Arc::new(RwLock::new(state));
+    let service = origination_service(Arc::clone(&state));
+    let originate = |prefix: &'static str, community: u32| {
+        service.originate_route(Request::new(
+            Req {
+                communities: vec![community],
+                ..Req::v4(prefix)
+            }
+            .into_proto(),
+        ))
+    };
+    originate("198.51.100.0/24", 1).await.unwrap();
+    originate("198.51.101.0/24", 1).await.unwrap();
+    assert_eq!(state.read().await.originated_attrs.len(), 1);
+
+    originate("198.51.100.0/24", 2).await.unwrap();
+    assert_eq!(state.read().await.originated_attrs.len(), 2, "1 still used");
+    originate("198.51.101.0/24", 2).await.unwrap();
+    assert_eq!(state.read().await.originated_attrs.len(), 1, "1 replaced");
+
+    service
+        .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
+            prefixes: vec!["198.51.100.0/24".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(state.read().await.originated_attrs.len(), 1, "2 still used");
+    service
+        .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
+            prefixes: vec!["198.51.101.0/24".into()],
+        }))
+        .await
+        .unwrap();
+    assert!(state.read().await.originated_attrs.is_empty());
+}
+
+/// Churn through many more distinct sets than are ever originated at once,
+/// with a peer that is sent every change: the interner stays bounded, and
+/// is empty once every route is withdrawn and the peer has been told.
+#[tokio::test]
+async fn churn_through_distinct_sets_does_not_grow_the_interner() {
+    const LIVE: u32 = 3_000;
+    const BATCH: u32 = 500;
+    const ROUNDS: u32 = 12;
+    let (state, mut receivers) = daemon();
+    let service = origination_service(Arc::clone(&state));
+    let prefix = |i: u32| {
+        let [_, _, b, c] = i.to_be_bytes();
+        format!("10.{}.{b}.{c}/32", 100 + i / 65_536)
+    };
+    let mut peak = 0;
+    for round in 0..ROUNDS {
+        for start in (0..LIVE).step_by(BATCH as usize) {
+            let routes = (start..start + BATCH)
+                .map(|i| OriginateRouteRequest {
+                    prefix: prefix(i),
+                    // Distinct in every round and for every route.
+                    communities: vec![round << 16 | i],
+                    ..Req::v4("unused").into_proto()
+                })
+                .collect();
+            service
+                .originate_routes(Request::new(OriginateRoutesRequest { routes }))
+                .await
+                .unwrap();
+            let _ = wire(&state, &mut receivers, "originate").await;
+            peak = peak.max(state.read().await.originated_attrs.len());
+        }
+        for start in (0..LIVE).step_by(BATCH as usize) {
+            service
+                .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
+                    prefixes: (start..start + BATCH).map(prefix).collect(),
+                }))
+                .await
+                .unwrap();
+            let _ = wire(&state, &mut receivers, "withdraw").await;
+            peak = peak.max(state.read().await.originated_attrs.len());
+        }
+    }
+    let live = LIVE as usize;
+    assert!(peak >= live, "every live route had its own set: {peak}");
+    assert!(
+        peak < 2 * live + 1024 + BATCH as usize,
+        "peak {peak} entries for {live} live sets over {ROUNDS} rounds"
+    );
+    // Every route is gone from every table; one more batch sweeps the rest.
+    service
+        .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
+            prefixes: (0..LIVE).map(prefix).collect(),
+        }))
+        .await
+        .unwrap();
+    let state = state.read().await;
+    assert!(
+        state.originated_attrs.is_empty(),
+        "{} left",
+        state.originated_attrs.len()
     );
 }

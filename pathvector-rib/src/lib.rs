@@ -5,6 +5,7 @@ pub mod adj_rib_out;
 pub mod best_path;
 mod best_table;
 mod canonical;
+mod intern;
 pub mod loc_rib;
 pub mod next_hop;
 pub mod oracle;
@@ -18,6 +19,7 @@ mod prop_tests;
 
 pub use adj_rib_in::AdjRibIn;
 pub use adj_rib_out::{AdjRibOut, InsertOutcome};
+pub use intern::RareAttrsInterner;
 pub use loc_rib::{BestPathChange, LocRib, RibView};
 pub use peer::PeerId;
 pub use route::{EffectiveRouterId, RareAttrs, Route, RouteBuilder, Staleness};

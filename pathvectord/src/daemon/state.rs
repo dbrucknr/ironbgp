@@ -15,7 +15,7 @@ use std::{
 
 use pathvector_policy::Policy;
 use pathvector_rib::{
-    AdjRibIn, AdjRibOut, LocRib, PeerId, Route,
+    AdjRibIn, AdjRibOut, LocRib, PeerId, RareAttrsInterner, Route,
     oracle::{AlwaysReachable, NextHopOracle},
 };
 use pathvector_session::message::{Capability, UpdateMessage};
@@ -56,6 +56,11 @@ use crate_fib::ApplyFibChange;
 pub(crate) struct DaemonState {
     /// Read-heavy routing state; cloned cheaply by gRPC handlers.
     pub(crate) rib: Arc<RibSnapshot>,
+    /// One shared `RareAttrs` per distinct value among locally originated
+    /// routes, both families (ADR-025). Kept out of [`RibSnapshot`], which
+    /// readers clone: the interner frees a set once it holds the only
+    /// reference, and a clone would hold another.
+    pub(crate) originated_attrs: RareAttrsInterner,
     pub(crate) import_policies: HashMap<IpAddr, Policy<Route<Ipv4Addr>>>,
     pub(crate) import_policies_v6: HashMap<IpAddr, Policy<Route<Ipv6Addr>>>,
     pub(crate) export_policies: HashMap<IpAddr, Policy<Route<Ipv4Addr>>>,
@@ -434,6 +439,7 @@ impl DaemonState {
 
         Self {
             rib,
+            originated_attrs: RareAttrsInterner::new(),
             import_policies,
             import_policies_v6,
             export_policies,
