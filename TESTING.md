@@ -810,6 +810,21 @@ just e2e-down  # stop and clean up
 | `originated_route_with_blackhole_community_propagates` | RFC 7999 | BLACKHOLE-tagged route forwarded to peers that accept it |
 | `originated_and_peer_routes_coexist` | RFC 4271 §9.2 | Local originated routes and peer-received routes coexist correctly |
 
+#### Originated next hop at receiving routers (`originated_next_hop_receivers.rs`)
+
+The acceptance checks of #280, each run against FRR and BIRD, IPv4 and IPv6 (12 tests). One
+pathvectord and three routers of one kind share a subnet; one router preserves originated next
+hops, one rewrites, one becomes a peer only later (`pathvector_e2e::receiving_next_hop`). Each
+check reads the `NEXT_HOP` from the router's own BGP table, and asks the router's log whether a
+withheld prefix was ever received. Results are recorded in `PRODUCTION_READINESS.md`. Set
+`PATHVECTOR_E2E_DAEMON_IMAGE` to run them against another pathvectord image.
+
+| Test | Rule | What it proves |
+|---|---|---|
+| `*_rewrite_preserve_and_refusal` | RFC 4271 §5.1.3, RFC 4760 §3, RFC 2545 §3 | An exact request a rewriting peer would get with another next hop fails with `FAILED_PRECONDITION`, is not listed and reaches no router. A default request reaches the rewriting router with pathvectord's session address (`local_ipv6` for IPv6) and the preserving router with the requested address. A request naming the preserving router's own address reaches it with pathvectord's address |
+| `*_exact_preservation_and_own_address` | RFC 4271 §5.1.3 (`SHALL NOT`) | An exact request naming the only admitted peer's own address is refused and reaches nothing; an exact request for another address succeeds and the preserving router holds exactly it |
+| `*_exact_withheld_after_later_export_and_session` | ADR-018; RFC 4271 §5.1.3 | After an exact route is accepted, an export change and a later session that would send it with pathvectord's address never deliver it, while routes originated before and after the changes do. The preserving router keeps the exact next hop |
+
 #### Next-hop eligibility and blocked routes (`next_hop_eligibility.rs`, `fib.rs`)
 
 Both run the daemon with `CAP_NET_ADMIN` and add routes inside its container.

@@ -525,6 +525,60 @@ sustained-load, failure-recovery, upgrade, rollback, or deployment
 qualification. Add newer entries above older ones, and keep older ones with the
 versions they were observed with.
 
+**Originated-route NEXT_HOP at receiving FRR 10.7.1 and BIRD 3.4.1, IPv4 and IPv6 (2026-12-03,
+acceptance gate of [#280](https://github.com/dbrucknr/pathvector/issues/280), PR
+[#385](https://github.com/dbrucknr/pathvector/pull/385))**
+
+The receiving-router checks that #280's acceptance comment requires before it closes. #352
+implemented the behaviour; this records what two receiving implementations stored.
+
+| Item | Evidence |
+|---|---|
+| Revision tested | pathvectord built from `f587ff90ad29f174c1da09c2220f9c585939353b` (`main`; the PR that adds this entry changes no daemon code), debug profile, image `pathvector-e2e-nh280:latest` = `sha256:8a9735e93d3a912e81db6997136240ed6f91e2d324e545ac54c1eab22e479377`, selected with `PATHVECTOR_E2E_DAEMON_IMAGE` |
+| Receivers | FRR: `pathvector-frr-test` (`sha256:76f66e79a156…`) from `quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2`; runtime `FRRouting 10.7.1_git`. BIRD: `pathvector-bird-test` (`sha256:612e7a2d5888…`), built from the `bird-3.4.1` release tarball; runtime `BIRD version 3.4.1` |
+| Host | Linux 7.2.15 x86_64, Docker 29.10.1 |
+| Topology | Per test, one Docker bridge with pathvectord (AS 64512) at host `0x20` and three routers of one implementation: *preserving* (AS 64601, `0x10`), *rewriting* (AS 64602, `0x11`), *late* (AS 64603, `0x12`, peered only by `AddPeer` during the test). `0x30` is assigned to nothing and is the requested third-party next hop. IPv4: a `172.31.X.0/24` subnet (`.16`, `.17`, `.18`, `.32`, `.48`) and IPv4 sessions. IPv6: an `fd00:X::/48` subnet (`::10` … `::30`) and IPv6 sessions; `local_ipv6` is pathvectord's own address there. All sessions single-hop eBGP, receivers passive; each session carries only its own family. The next hops are the shared subnet's addresses, as RFC 4271 §5.1.3's third-party form needs; the prefixes are RFC 5737 / RFC 3849 documentation prefixes |
+| Configuration | pathvectord: preserving peer `originated_next_hop_v4` (or `_v6`) `= "preserve"`, `export_default = "accept"`; rewriting peer default rewrite, `export_default` `"accept"` or, for the EXACT-success cases, `"reject"` until `SetExportDefault` admits it; late peer `AddPeer` with rewrite and export accepted. FRR: `no bgp ebgp-requires-policy`, `no bgp default ipv4-unicast`, one address family activated, `debug bgp updates in`. BIRD: `import all; export none;`, `debug { routes }`. Code: `pathvector-e2e/src/receiving_next_hop.rs` |
+| How observed | `NEXT_HOP` from the receiver's own BGP table: `vtysh -c "show bgp ipv4\|ipv6 unicast <prefix> json"` (`paths[].nexthops[]`) and `birdc show route <prefix> protocol pathvectord all` (`bgp_next_hop`). "Never received" from the receiver's debug log of every received prefix, checked to contain the routes that did arrive |
+| Command | `PATHVECTOR_E2E_DAEMON_IMAGE=pathvector-e2e-nh280:latest NEXTEST_RETRIES=0 cargo nextest run -p pathvector-e2e --test originated_next_hop_receivers --no-fail-fast`: 12/12 passed in each of 3 runs, no retries; the 6 IPv6 tests also 5 more times, 6/6 each |
+
+| Checklist item | Expected (source) | Observed, FRR and BIRD, IPv4 and IPv6 | Result |
+|---|---|---|---|
+| Default eBGP rewrite | Rewriting router holds pathvectord's session address, `local_ipv6` for IPv6, not the requested one (checklist; RFC 4271 §5.1.3 default "SHOULD use the IP address of the interface that the speaker uses to establish the BGP connection"; RFC 4760 §3) | `0x20` (e.g. `172.31.72.32`, `fd00:9ed3::20`) | Pass, all four |
+| Configured preservation | Preserving router holds the requested next hop (checklist; a configured deviation from the §5.1.3 default, ADR-018) | `0x30` (e.g. `172.31.72.48`, `fd00:9ed3::30`) | Pass, all four |
+| EXACT refusal | `FAILED_PRECONDITION`; no router holds or ever received the route; `ListOriginatedRoutes` omits it (checklist) | `FAILED_PRECONDITION` naming the rewriting peer and the address it would get; not listed; absent from both routers' tables and logs while routes originated after it arrived | Pass, all four |
+| EXACT preservation | Succeeds; the preserving router holds exactly the requested next hop (checklist) | Succeeds; `0x30`; listed with `next_hop_required` | Pass, all four |
+| Peer-own-address protection | Never sent with the receiver's own address (RFC 4271 §5.1.3 "SHALL NOT"), with `preserve` or EXACT | `preserve`: the owner holds `0x20`, not `0x10`. EXACT: refused (`FAILED_PRECONDITION`), not listed, never received | Pass, all four |
+| Suppression after a later incompatible export or session | After EXACT succeeds, a peer admitted by `SetExportDefault` and a peer added by `AddPeer` later never receive it, while they do receive routes originated before and after the change; the preserving router keeps it (checklist) | Both receive the other routes with `0x20`; neither table nor log ever has the EXACT prefix; preserving router still holds `0x30` | Pass, all four |
+| Forwarding and discard at the receiver | Required only if these results back a blackhole-enforcement claim | **Not run.** No such claim is made from these results | Not run |
+
+Qualifications:
+
+- **Negative controls.** Three temporary daemon changes, each built as its own image and never
+  committed, made the tests fail on all four receiver/family combinations. Forcing the rewrite
+  (`keeps_next_hop` always false, the behaviour before #352) failed all 12: preserving routers
+  held `0x20` instead of `0x30`, and EXACT requests toward a preserving peer were refused.
+  Removing the required-next-hop check from export failed all 12: EXACT requests that must be
+  refused were accepted, and an admitted rewriting peer received the EXACT route with `0x20`.
+  Removing the peer's-own-address replacement failed the 8 tests that use it: EXACT naming the
+  peer's address was accepted, and the route sent with the owner's own address never appeared
+  in the owner's table, FRR's or BIRD's; the 4 suppression tests, which do not use it, passed. The
+  later-session branch of the suppression test shares its checks with the export-change branch
+  but was not reached separately under a control: the export-change branch fails first.
+- **IPv6 link-local.** Every IPv6 next hop received was the global address alone (FRR lists no
+  link-local next hop; BIRD shows one address). RFC 2545 §3 says "the link-local address shall be
+  included in the Next Hop field if and only if the BGP speaker shares a common subnet with the
+  entity identified by the global IPv6 address ... and the peer", which holds here. The checklist
+  does not ask for it and the tests do not assert it: tracked in
+  [#384](https://github.com/dbrucknr/pathvector/issues/384).
+- Without a harness wait, 5 of 8 IPv6 runs had one FRR session that did not establish: FRR resets
+  an IPv6 session that arrives before its interface has a link-local address, and pathvectord redials only after
+  ConnectRetry (120 s). The harness now waits for the routers' link-local addresses; the counts
+  above are with that wait.
+- Not covered: iBGP peers, `next_hop_self`, multihop sessions, IPv4 routes over IPv6 transport
+  ([#309](https://github.com/dbrucknr/pathvector/issues/309)), other receiver versions, and
+  per-peer readback ([#359](https://github.com/dbrucknr/pathvector/issues/359)).
+
 **e2e peers GoBGP 4.12.0, BIRD 3.4.1, FRR 10.7.1 (2026-12-02, PR
 [#328](https://github.com/dbrucknr/pathvector/pull/328))**
 
