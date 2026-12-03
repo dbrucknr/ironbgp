@@ -20,11 +20,20 @@
 //!   NOTIFICATION message with the Error Code Cease"; and "a connection
 //!   collision with an existing BGP connection that is in the Established
 //!   state causes closing of the newly created connection."
-//! - §8.1.1 `SendNOTIFICATIONwithoutOPEN` (not supported here): "Without this
-//!   optional session attribute, the BGP connection assumes that an OPEN
-//!   message must be sent by a peer prior to the peer sending a NOTIFICATION
-//!   message." The late connection never had our OPEN, so when it loses it is
-//!   closed without one.
+//! - §8.2.1: "For each incoming connection, a state machine MUST be
+//!   instantiated", and "Each FSM corresponds to exactly one TCP connection".
+//!   Each connection's machine sends our OPEN on Event 16 or 17 (§8.2.2
+//!   Connect/Active), and §6.8 resolves the collision "Upon receipt of an OPEN
+//!   message". So a staged late dial gets our OPEN at once, and a losing one
+//!   is closed with a NOTIFICATION, not silently (issue #364 review, #366).
+//! - §8.2.2 Established: "the second connection SHALL be tracked until it
+//!   sends an OPEN message". This implementation closes a dial that completes
+//!   in Established at once instead, unchanged by #366: it has not sent our
+//!   OPEN on it, so it is closed without a NOTIFICATION (§8.1.1
+//!   `SendNOTIFICATIONwithoutOPEN` is not supported).
+//! - The two-session tests at the end run two real sessions against each
+//!   other over crossed loopback connections, so neither side's OPEN is
+//!   supplied by the test.
 //!
 //! The Active state never holds a dial in flight: only Connect starts one
 //! (Idle/Active Event 9 move to Connect first), Connect's Event 18 consumes
@@ -161,6 +170,31 @@ async fn finish_dial(dial: Dial, result: io::Result<TcpStream>) {
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
+/// A staged candidate is sent our OPEN first: RFC 4271 §8.2.2 Connect/Active,
+/// Event 16 or 17, the local system "sends an OPEN message to its peer".
+async fn expect_our_open(peer: &mut FramedBgpTransport) {
+    let msg = recv(peer).await;
+    assert!(
+        matches!(msg, Some(BgpMessage::Open(ref o)) if o.bgp_id == LOCAL_ID),
+        "§8.2.2 Event 16/17: the late connection gets our OPEN, got {msg:?}"
+    );
+}
+
+/// The next message on `peer` is a NOTIFICATION with `error`, and then the
+/// connection closes.
+async fn expect_closed_with(peer: &mut FramedBgpTransport, error: NotificationError) {
+    let msg = recv(peer).await;
+    assert!(
+        matches!(msg, Some(BgpMessage::Notification(ref n)) if n.error == error),
+        "expected a NOTIFICATION with {error:?}, got {msg:?}"
+    );
+    let closed = recv(peer).await;
+    assert!(
+        closed.is_none(),
+        "the connection must close after its NOTIFICATION, got {closed:?}"
+    );
+}
+
 /// Finishes the handshake on `peer` with `bgp_id` and expects Established.
 async fn establish(handle: &mut SpawnedSessionHandle, peer: &mut FramedBgpTransport, id: Ipv4Addr) {
     peer.send(open(id)).await.unwrap();
@@ -208,8 +242,11 @@ async fn stop_and_expect_cease_on(
 /// RFC 4271 §8.2.2 `OpenSent` tracks a late Event 16 connection "until an OPEN
 /// message is received". This one never sends an OPEN, so it is never more
 /// than a candidate: the inbound connection stays the session's and reaches
-/// Established, and the late connection is closed with nothing sent on it
-/// (no OPEN of ours, so no NOTIFICATION — §8.1.1 `SendNOTIFICATIONwithoutOPEN`).
+/// Established. The late connection had our OPEN (§8.2.2 Connect, Event 16),
+/// and when its wait for the peer's OPEN runs out it is closed like any
+/// `OpenSent` connection whose `HoldTimer` expires: "sends a NOTIFICATION
+/// message with the error code Hold Timer Expired" (§8.2.2 `OpenSent`,
+/// Event 10).
 #[tokio::test]
 async fn late_dial_success_in_connect_keeps_the_inbound_connection() {
     let (mut handle, dial, mut inbound) =
@@ -219,19 +256,17 @@ async fn late_dial_success_in_connect_keeps_the_inbound_connection() {
 
     establish(&mut handle, &mut inbound, HIGHER_PEER_ID).await;
 
-    let first = recv(&mut late).await;
-    assert!(
-        first.is_none(),
-        "the late connection must be closed with nothing sent on it, got {first:?}"
-    );
+    expect_our_open(&mut late).await;
+    expect_closed_with(&mut late, NotificationError::HoldTimerExpired).await;
     stop_and_expect_cease_on(&mut handle, &mut inbound).await;
 }
 
 /// §6.8 with a late dial that does send an OPEN, peer ID 10.0.0.2 > local
 /// 10.0.0.1: "retain only the connection initiated by the BGP speaker with the
 /// higher-valued BGP Identifier" — the peer initiated the inbound connection,
-/// so it stays and reaches Established; the late outbound one (ours) is
-/// closed without a NOTIFICATION, as no OPEN of ours went out on it.
+/// so it stays and reaches Established. The late outbound one (ours) had our
+/// OPEN, so it is closed "by sending the NOTIFICATION message with the Error
+/// Code Cease" (§6.8), subcode Connection Collision Resolution (RFC 4486 §4).
 #[tokio::test]
 async fn late_dial_loses_the_collision_to_a_higher_id_peer() {
     let (mut handle, dial, mut inbound) =
@@ -245,12 +280,12 @@ async fn late_dial_loses_the_collision_to_a_higher_id_peer() {
 
     establish(&mut handle, &mut inbound, HIGHER_PEER_ID).await;
 
-    let first = recv(&mut late).await;
-    assert!(
-        first.is_none(),
-        "§6.8: the connection we initiated loses to a higher-ID peer and is \
-         closed with nothing sent on it, got {first:?}"
-    );
+    expect_our_open(&mut late).await;
+    expect_closed_with(
+        &mut late,
+        NotificationError::Cease(CeaseError::ConnectionCollisionResolution),
+    )
+    .await;
     stop_and_expect_cease_on(&mut handle, &mut inbound).await;
 }
 
@@ -290,11 +325,9 @@ async fn late_dial_wins_the_collision_against_a_lower_id_peer() {
         "the losing connection must close"
     );
 
-    let first = recv(&mut late).await;
-    assert!(
-        matches!(first, Some(BgpMessage::Open(_))),
-        "the kept connection gets our OPEN, got {first:?}"
-    );
+    // Our OPEN went out when the late dial was staged; adopting it does not
+    // send a second one (RFC 6608 §4 would make that an unexpected message).
+    expect_our_open(&mut late).await;
     let ka = recv(&mut late).await;
     assert!(matches!(ka, Some(BgpMessage::Keepalive)), "got {ka:?}");
     late.send(BgpMessage::Keepalive).await.unwrap();
@@ -418,4 +451,193 @@ fn collision_keeps_the_connection_initiated_by_the_higher_id() {
         low,
         low
     ));
+}
+
+// ── Two sessions against each other (issue #364 review, issue #366) ─────────
+//
+// RFC 4271 §6.8 resolves a collision "Upon receipt of an OPEN message", and
+// §8.2.2 has the local system send an OPEN on every connection that completes
+// (Connect/Active, Event 16 or 17; one FSM per connection, §8.2.1). So when
+// two speakers dial each other at once, each tracks the other's connection
+// and both connections carry both OPENs, whichever one each speaker happened
+// to adopt first. The speakers then agree on one connection: "retain only the
+// connection initiated by the BGP speaker with the higher-valued BGP
+// Identifier". Both must reach Established promptly, not after the 240 s
+// hold timer.
+
+// Speaker A is `config()`: BGP Identifier 10.0.0.1, AS 65001.
+
+/// Speaker B: BGP Identifier 10.0.0.2, AS 65002. B's is the higher one.
+const B_ID: Ipv4Addr = HIGHER_PEER_ID;
+/// Far below the 240 s `OpenSent` hold timer and candidate timeout.
+const PROMPTLY: Duration = Duration::from_secs(5);
+
+fn speaker_b_config() -> SessionConfig {
+    SessionConfig {
+        local_as: 65002,
+        local_bgp_id: B_ID,
+        capabilities: vec![Capability::FourByteAsn(65002)],
+        peer_as: Some(65001),
+        public_as: 65002,
+        ..config()
+    }
+}
+
+/// One TCP connection between the two sessions, relayed by the test so that
+/// it can tell when the connection has been closed.
+struct Crossed {
+    /// The end of the speaker that initiated it (its dial).
+    initiator: TcpStream,
+    /// The end of the speaker that accepted it.
+    acceptor: TcpStream,
+    /// Finishes once both directions have ended.
+    relay: tokio::task::JoinHandle<()>,
+}
+
+async fn crossed() -> Crossed {
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (initiator, front_side) = tokio::join!(
+        TcpStream::connect(front.local_addr().unwrap()),
+        front.accept()
+    );
+    let (back_side, acceptor) = tokio::join!(
+        TcpStream::connect(back.local_addr().unwrap()),
+        back.accept()
+    );
+    let (mut front_side, mut back_side) = (front_side.unwrap().0, back_side.unwrap());
+    let relay = tokio::spawn(async move {
+        let _ = tokio::io::copy_bidirectional(&mut front_side, &mut back_side).await;
+    });
+    Crossed {
+        initiator: initiator.unwrap(),
+        acceptor: acceptor.unwrap().0,
+        relay,
+    }
+}
+
+async fn established(handle: &mut SpawnedSessionHandle, who: &str) {
+    let event = tokio::time::timeout(PROMPTLY, handle.next_event())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{who} did not reach Established within {PROMPTLY:?}: the sessions \
+                 are waiting on each other's OPEN (RFC 4271 §6.8 needs an OPEN on \
+                 both connections)"
+            )
+        })
+        .expect("session ended");
+    assert!(
+        matches!(event, SessionEvent::Established(_)),
+        "{who}: expected Established, got {event:?}"
+    );
+}
+
+/// Both sessions are Established. RFC 4271 §6.8: "In the event of connection
+/// collision, one of the connections MUST be closed", and the one kept is
+/// "the connection initiated by the BGP speaker with the higher-valued BGP
+/// Identifier" — B's dial. A stop on A then reaches B over it, which shows
+/// both sessions hold that same connection.
+async fn expect_only_bs_connection_survives(
+    mut a: SpawnedSessionHandle,
+    mut b: SpawnedSessionHandle,
+    initiated_by_a: tokio::task::JoinHandle<()>,
+    initiated_by_b: tokio::task::JoinHandle<()>,
+) {
+    established(&mut a, "speaker A").await;
+    established(&mut b, "speaker B").await;
+
+    tokio::time::timeout(STEP, initiated_by_a)
+        .await
+        .expect("§6.8: the connection A initiated (lower BGP Identifier) must be closed")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !initiated_by_b.is_finished(),
+        "§6.8: the connection B initiated (higher BGP Identifier) must be kept"
+    );
+
+    a.stop().await;
+    let event = next_event(&mut b).await;
+    assert!(
+        matches!(
+            event,
+            SessionEvent::Terminated(TerminationReason::Notification(NotificationMessage {
+                error: NotificationError::Cease(CeaseError::AdministrativeShutdown),
+                ..
+            }))
+        ),
+        "A's stop must reach B over the connection both kept, got {event:?}"
+    );
+}
+
+/// Starts A and B with their dials held, and returns each one's dial.
+async fn start_both() -> (SpawnedSessionHandle, Dial, SpawnedSessionHandle, Dial) {
+    let timeout = super::COLLISION_CANDIDATE_OPEN_TIMEOUT;
+    let (a, mut a_dials) = spawn_held_dials(config(), timeout);
+    let (b, mut b_dials) = spawn_held_dials(speaker_b_config(), timeout);
+    a.start().await;
+    b.start().await;
+    let a_dial = tokio::time::timeout(STEP, a_dials.recv())
+        .await
+        .expect("A never dialled")
+        .unwrap();
+    let b_dial = tokio::time::timeout(STEP, b_dials.recv())
+        .await
+        .expect("B never dialled")
+        .unwrap();
+    (a, a_dial, b, b_dial)
+}
+
+async fn hand_over(handle: &SpawnedSessionHandle, inbound: TcpStream) {
+    handle
+        .incoming_sender()
+        .send(SessionCommand::IncomingConnection(inbound))
+        .await
+        .unwrap();
+}
+
+/// Codex's review of #365: both speakers adopt their inbound connection
+/// first (§8.2.2 Connect, Event 17: "sends an OPEN message to its peer"), and
+/// only then does each one's own dial complete (Event 16 in `OpenSent`,
+/// "tracked per Connection Collision processing (Section 6.8) until an OPEN
+/// message is received"). Each primary's OPEN goes to the other speaker's
+/// late-dial candidate; each primary waits for an OPEN only the other's
+/// candidate can send.
+#[tokio::test]
+async fn two_sessions_that_adopt_inbound_first_both_establish() {
+    let (a, a_dial, b, b_dial) = start_both().await;
+    let by_a = crossed().await;
+    let by_b = crossed().await;
+
+    hand_over(&a, by_b.acceptor).await;
+    hand_over(&b, by_a.acceptor).await;
+    // Both adopt and send their OPEN before either dial completes.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    a_dial.send(Ok(by_a.initiator)).unwrap();
+    b_dial.send(Ok(by_b.initiator)).unwrap();
+
+    expect_only_bs_connection_survives(a, b, by_a.relay, by_b.relay).await;
+}
+
+/// Issue #366, the mirror case: both speakers' dials complete first and
+/// become their connections (§8.2.2 Connect, Event 16), and only then does
+/// each accept the other's connection (Event 17 in `OpenSent`), which it
+/// tracks per §6.8. Each primary's OPEN goes to the other speaker's inbound
+/// candidate; each primary waits for an OPEN only the other's candidate can
+/// send.
+#[tokio::test]
+async fn two_sessions_whose_dials_complete_first_both_establish() {
+    let (a, a_dial, b, b_dial) = start_both().await;
+    let by_a = crossed().await;
+    let by_b = crossed().await;
+
+    a_dial.send(Ok(by_a.initiator)).unwrap();
+    b_dial.send(Ok(by_b.initiator)).unwrap();
+    // Both adopt their dial and send their OPEN before either accepts.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    hand_over(&a, by_b.acceptor).await;
+    hand_over(&b, by_a.acceptor).await;
+
+    expect_only_bs_connection_survives(a, b, by_a.relay, by_b.relay).await;
 }

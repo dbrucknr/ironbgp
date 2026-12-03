@@ -398,6 +398,24 @@ impl Fsm {
         }
     }
 
+    /// The OPEN sent on the current connection, while waiting for the peer's
+    /// OPEN or KEEPALIVE ([`State::OpenSent`] or [`State::OpenConfirm`]).
+    /// `None` in every other state.
+    ///
+    /// The transport sends this same OPEN on a second connection it tracks
+    /// for RFC 4271 §6.8 collision detection. If that connection is adopted,
+    /// [`FsmInput::TcpConnected`] builds the same message again, because the
+    /// capability set was fixed when this OPEN was built.
+    #[must_use]
+    pub(crate) fn current_open(&self) -> Option<OpenMessage> {
+        if !matches!(self.state, State::OpenSent | State::OpenConfirm) {
+            return None;
+        }
+        local_speaker_as(&self.config)
+            .ok()
+            .map(|public_as| self.make_open(public_as))
+    }
+
     /// Whether the peer advertised the Graceful Restart capability in its OPEN.
     ///
     /// `false` before the peer's OPEN has been validated. Used by the
