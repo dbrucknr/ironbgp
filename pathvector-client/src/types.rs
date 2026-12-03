@@ -143,10 +143,16 @@ pub struct PeerState {
     ///
     /// When a non-zero value is set and the session ends in a way that allows
     /// graceful restart, this daemon keeps the routes received from the peer,
-    /// marked stale, for up to this long (RFC 4724 §4.2). The value says
-    /// nothing about how long the peer keeps the routes we sent it. Zero means
-    /// the peer either did not advertise Graceful Restart or advertised
-    /// `restart_time = 0` (EOR-only, no stale-route window).
+    /// marked stale, and deletes them if the session is not re-established
+    /// within this time (RFC 4724 §4.2). It is a reconnection deadline, not
+    /// the most a route can stay stale: once the session is back, this
+    /// deadline no longer applies. Stale routes are then replaced by the
+    /// peer's updates and removed at its End-of-RIB, bounded only by the
+    /// separate per-peer `stale_route_time` (RFC 8538 §4.1), which can be
+    /// longer or disabled. Do not use this field as a route-cleanup deadline.
+    /// The value says nothing about how long the peer keeps the routes we sent
+    /// it. Zero means the peer either did not advertise Graceful Restart or
+    /// advertised `restart_time = 0` (EOR-only, no stale-route window).
     pub peer_gr_restart_time: u32,
     /// This peer's configured RFC 9234 BGP Role (`"provider"`, `"rs"`,
     /// `"rs_client"`, `"customer"`, or `"peer"`). [`None`] when no role is
