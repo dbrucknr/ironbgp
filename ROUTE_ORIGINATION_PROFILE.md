@@ -22,8 +22,7 @@ and what this repository already knows.
   request that recorded a run, *source* means read from the code and not run, *RFC* quotes the
   clause. Anything not tagged is a definition.
 - **This file decides nothing.** The maintainer's decisions on [#280], [#282] and [#281] are
-  ADR-018 to ADR-020, proposed for [`DECISIONS.md`](DECISIONS.md) in [PR #329], which is still
-  open; until it merges the ADR links point at its head commit `241dc17`; [what they settle and what
+  ADR-018 to ADR-020 in [`DECISIONS.md`](DECISIONS.md), recorded by [PR #329]; [what they settle and what
   exists](#decisions-that-bear-on-the-profile) is stated below, and no decision is described
   as implemented unless it is. Operator values stay `unknown`.
 
@@ -79,7 +78,7 @@ operator's number, so the first run of that issue is blocked until they exist.
 | `routes` | 1 target and 1 control host route ([#277]) | `ListOriginatedRoutes` was read in pages with 30,000 routes carrying 40 communities each, and 2,500 carrying 600; "No supported maximum has been established" ([`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#reconciling-originated-routes)). Full-table outbound is **not qualified** (PR-1, [#324]) | Blocks held in steady state, and at peak |
 | `update_rate` | none | none measured. A replacement toward an eBGP peer waits for the 30 s interval and then the next 15 s release tick (up to about 45 s); announcements of a new or re-originated prefix and every withdrawal do not (see [latency](#latency-targets)) | Originations and withdrawals per second, sustained |
 | `burst_size` | none | One `OriginateRoutes` call is one propagation pass (*source*). With identical attributes 5,000 routes queued 7 UPDATEs (*observed*, temporary unit tests, [#281]) | Largest batch the controller sends in one call |
-| `attribute_sets_per_batch` | 1: every block carries the same next hop and communities | UPDATEs are packed by distinct attribute set, and the queue holds 256. *observed* ([#281]): 256 distinct sets filled it exactly; 300 reset the peer (unit tests). Live: 1000 distinct routes were not delivered to peers that were reading, and a full table of about 170,000 sets reached 19 UPDATEs before the reset (*observed*, [#281] comments, [#324]). The live threshold is unmeasured; [#281] is open | How many distinct attribute sets can one batch carry? Can blocks share one? |
+| `attribute_sets_per_batch` | 1: every block carries the same next hop and communities | UPDATEs are packed by distinct attribute set, and the queue holds 256. *observed* ([#281]): 256 distinct sets filled it exactly; 300 reset the peer (unit tests). Live: 1000 distinct routes were not delivered to peers that were reading, and a full table of about 170,000 sets reached 19 UPDATEs before the reset (*observed*, [#281] comments, [#324]). A capacity run measured the live threshold at about 208,000 single-attribute routes with 4,096-octet messages, and about 3.38M with Extended Messages (*observed*, [#281] comments); [#281] is open | How many distinct attribute sets can one batch carry? Can blocks share one? |
 
 ## Block lifecycle
 
@@ -90,15 +89,14 @@ operator's number, so the first run of that issue is blocked until they exist.
 
 ## Decisions that bear on the profile
 
-Proposed for [`DECISIONS.md`](DECISIONS.md) in [PR #329], still open; the ADR links below point at
-its head commit `241dc17`, not at `main`, where ADR-018 to ADR-020 do not exist until it merges.
+Recorded in [`DECISIONS.md`](DECISIONS.md) by [PR #329].
 *Decided* is a recorded choice; *implemented* means code and tests exist.
 
 | Issue | Decided | Implemented |
 |---|---|---|
 | [#280] ([ADR-018]) | Toward eBGP the next hop stays rewritten by default. Preservation becomes an explicit per-peer, per-family setting; the API will tell "normal export policy" from "this exact next hop is required" and reject the latter when it cannot be honoured; the advertised next hop will be exposed. Blackhole signalling prefers an agreed [RFC 7999] community; next-hop operation stays available | **No.** Today's behaviour is as in `recognition`. Per-peer readback of an originated route's export status (ADR-018 item 6) is tracked separately as [#359] |
 | [#282] ([ADR-019]) | The controller owns originated routes; they are not persisted. The replay hold is used for controller-managed deployments. **No uninterrupted blocking across a restart is claimed**: the contract is a withdrawal and re-announcement gap, measured at a receiving router | The hold: yes ([#303]). The measurement: **no** ([#283] not run) |
-| [#281], [#107] ([ADR-020]) | Wait for [#324]; paced, resumable outbound delivery follows. Neither gate counts as closed by the other | **No**. [#324] has merged (2026-12-02), so the sequencing gate is met and [#281] can proceed; it is open and not started |
+| [#281], [#107] ([ADR-020]) | Wait for [#324]; paced, resumable outbound delivery follows. Neither gate counts as closed by the other | **No**. [#324] has merged (2026-12-02), so the sequencing gate is met. [#281] is in progress: the first refactor is in PR #375, and the fix itself is not yet written |
 
 What the operator still has to say is unchanged: how long may an obsolete block remain, how long
 may a required block be missing at each required router, and the replay timeout relative to the
@@ -139,7 +137,7 @@ pass/fail verdict on the outage.
 | Failure | Known from this repository |
 |---|---|
 | Controller down or partitioned from the speaker | *source*: nothing expires, so blocks stay (today's behaviour is **keep**, with no bound on how long an obsolete one remains). A restarted controller converges by the reconcile loop (*test* `tests/reconcile.rs`) |
-| Speaker process restart (SIGTERM, SIGKILL) | Originated routes are **not preserved** (*test* `originated_routes_are_lost_and_the_instance_id_changes`, [`restart.rs`](pathvectord/tests/restart.rs)), so a block is missing until the controller replays. A service stop is abrupt until [#233] lands. See [the restart evidence](#restart-evidence) for what the router does meanwhile |
+| Speaker process restart (SIGTERM, SIGKILL) | Originated routes are **not preserved** (*test* `originated_routes_are_lost_and_the_instance_id_changes`, [`restart.rs`](pathvectord/tests/restart.rs)), so a block is missing until the controller replays. Since [#233] (PR #349), SIGTERM and SIGINT stop the speaker in a coordinated way: peers get a Cease and the kernel routes are withdrawn or retained as configured; an exit after losing a required task is still abrupt. See [the restart evidence](#restart-evidence) for what the router does meanwhile |
 | Speaker host loss | Not tested. *RFC* [RFC 4724] §4.2: a receiver may not detect the termination and must treat the later connection as the old one's end. A peer that never saw the session close learns of it from the new connection or its Hold Timer; retention after a Hold Timer expiry needs the [RFC 8538] "N" bit, which `pathvectord` sets when `graceful_restart_time > 0` (*source*, [`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#what-it-costs)) |
 | Speaker internal fault | An outbound queue overflow resets that peer's session, and a table that overflows by itself has no bound on recovery ([#281]). A dead session task is detected, not recovered ([#223]) |
 | Router restart or crash | The router loses its own table. The speaker's session sits Idle until ConnectRetry (120 s default) and then sends its table ([#108], open); not measured end to end |
@@ -273,9 +271,9 @@ Parameter names above are the keys. The failure form is `failure_policy`.
 [#338]: https://github.com/dbrucknr/pathvector/issues/338
 [#303]: https://github.com/dbrucknr/pathvector/pull/303
 [PR #329]: https://github.com/dbrucknr/pathvector/pull/329
-[ADR-018]: https://github.com/dbrucknr/pathvector/blob/241dc175fd5415f8322bff28cb73cc74f52f720a/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit
-[ADR-019]: https://github.com/dbrucknr/pathvector/blob/241dc175fd5415f8322bff28cb73cc74f52f720a/DECISIONS.md#adr-019--restart-of-the-speaker-a-replay-hold-and-a-bounded-measured-gap
-[ADR-020]: https://github.com/dbrucknr/pathvector/blob/241dc175fd5415f8322bff28cb73cc74f52f720a/DECISIONS.md#adr-020--outbound-overflow-and-lock-holds-sequencing-after-pr-324
+[ADR-018]: DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit
+[ADR-019]: DECISIONS.md#adr-019--restart-of-the-speaker-a-replay-hold-and-a-bounded-measured-gap
+[ADR-020]: DECISIONS.md#adr-020--outbound-overflow-and-lock-holds-sequencing-after-pr-324
 [#307]: https://github.com/dbrucknr/pathvector/issues/307
 [#324]: https://github.com/dbrucknr/pathvector/pull/324
 [#359]: https://github.com/dbrucknr/pathvector/issues/359
