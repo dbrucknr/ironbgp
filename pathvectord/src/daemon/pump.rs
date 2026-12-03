@@ -1,18 +1,25 @@
 //! Sends each Established session what its [`PeerQueue`] owes, as fast as the
-//! session's UPDATE queue takes it (#281).
+//! session's UPDATE queue takes it, in bounded holds of the state lock (#281).
 //!
 //! The pump runs under the state lock, never waits, and spawns nothing:
 //!
-//! - it puts as many UPDATEs on the session's queue as there is room for,
-//!   building each from the Adj-RIB-Out at that moment (see
-//!   `outbound_queue`). While a family's End-of-RIB is owed, its initial update
-//!   and changes made after the dump take turns: every
-//!   [`INITIAL_RUN`] initial-update UPDATEs, of either family, are followed
-//!   by one of later changes, so neither waits for the other to run out. Each
-//!   End-of-RIB goes the moment the last of its initial update is accepted,
-//!   before anything else. The families alternate within each;
-//! - if work is left, the queue is full: it asks the event loop, through
-//!   [`RoomRequests`], to wait for room ([`RoomRequest::wait`]) and pump again.
+//! - it marks what the coalescing buffers hold for the session, then puts as
+//!   many UPDATEs on the session's queue as there is room for, building each
+//!   from the Adj-RIB-Out at that moment (see `outbound_queue`);
+//! - it steps the session's walks (`walk.rs`) only to keep what they have
+//!   pending up to what their next share of the room can carry (a few
+//!   UPDATEs' worth), so a walk advances as fast as the peer reads, and no
+//!   faster, and a hold spends its budget sending as well as walking;
+//! - walked prefixes and later changes take turns: every [`WALK_RUN`] UPDATEs
+//!   of walked prefixes, of either family, are followed by one of later
+//!   changes, so neither waits for the other to run out. Each End-of-RIB goes
+//!   the moment the last prefix of its initial walk is accepted, before
+//!   anything else. The families alternate within each;
+//! - it stops once its hold has done what [`HoldLimits`] allows (a time and
+//!   a prefix count), or the session's queue is full. If work is left, it asks
+//!   the event loop, through [`RoomRequests`], to wait for room
+//!   ([`RoomRequest::wait`], at once if there is room already) and pump again,
+//!   in a hold of its own: anyone waiting for the lock gets it in between.
 //!   The event loop owns those waits, so they end with it (shutdown discards
 //!   pending work, ADR-017), and a wait for a session that has ended resolves
 //!   at once and is ignored ([`DaemonState::on_room`]);
@@ -22,10 +29,10 @@
 //! A full queue never ends a session. A peer that stops reading is closed by
 //! the RFC 9687 `SendHoldTimer`, in the session.
 //!
-//! Every producer marks work and then pumps: the coalescing flush
-//! ([`DaemonState::flush_pending`](super::DaemonState::flush_pending) and
-//! `send_decisions`), the initial dump and deferral release
-//! (`dump_family_v4/v6`), and ROUTE-REFRESH.
+//! Every producer marks work or starts a walk, then pumps: the coalescing
+//! flush ([`DaemonState::flush_pending`](super::DaemonState::flush_pending)
+//! and `send_decisions`), the initial walk and deferral release
+//! (`dump_family_v4/v6`), export policy changes, and ROUTE-REFRESH.
 
 use std::net::IpAddr;
 use std::sync::Mutex;
@@ -37,7 +44,7 @@ use pathvector_types::{Nlri, PeerType};
 use tokio::sync::{Notify, mpsc, mpsc::error::TrySendError};
 
 use super::DaemonState;
-use super::outbound_queue::{EndOfRib, FamilyQueue, INITIAL_RUN, PeerQueue, Work};
+use super::outbound_queue::{EndOfRib, FamilyQueue, HoldBudget, PeerQueue, WALK_RUN, Work};
 use crate::outbound::{
     OutboundDecision, PackedUpdate, PrefixDecision, PrefixDecisionV6, UpdatePacker, UpdatePackerV4,
     UpdatePackerV6, eor_ipv4, eor_ipv6,
@@ -55,8 +62,8 @@ pub(crate) struct RoomRequest {
 }
 
 impl RoomRequest {
-    /// Resolves once [`LOW_WATER`] slots are free, or the session's queue has
-    /// closed. The slots are released before it returns: they are for the
+    /// Resolves once [`LOW_WATER`] slots are free (at once, if they are
+    /// already), or the session's queue has closed. The slots are released before it returns: they are for the
     /// pump.
     pub(crate) async fn wait(self) -> (IpAddr, u64) {
         let slots = LOW_WATER.min(self.sender.max_capacity()).max(1);
@@ -119,12 +126,21 @@ struct Pumped {
 }
 
 /// How a family's decisions are made and packed.
-struct Family<D: OutboundDecision, G> {
+struct Family<D: OutboundDecision, P> {
     afi: &'static str,
     announce: fn(Route<D::Addr>) -> D,
     withdraw: fn(Nlri<D::Addr>) -> D,
-    pack: Box<dyn Fn(Vec<D>) -> UpdatePacker<D, G>>,
+    pack: P,
     end_of_rib: fn() -> UpdateMessage,
+}
+
+/// How one turn of a pump ended.
+enum Turn {
+    /// Something was sent, or a walk advanced: go round again.
+    More,
+    /// Nothing more for now: no room, the hold's budget spent, or no work.
+    Stop,
+    Gone,
 }
 
 impl DaemonState {
@@ -162,30 +178,31 @@ impl DaemonState {
         self.outbound.get_mut(&peer_ip).filter(|q| !q.closed)
     }
 
-    /// Marks what `decisions` and `decisions_v6` change as owed to `peer_ip`,
-    /// then pumps. The decisions have already been applied to the peer's
-    /// Adj-RIB-Out; only their prefixes matter here.
-    pub(super) fn mark_and_pump(
-        &mut self,
-        peer_ip: IpAddr,
-        decisions: &[PrefixDecision],
-        decisions_v6: &[PrefixDecisionV6],
-    ) {
+    /// Marks what `peer_ip`'s coalescing buffers hold as owed to its session.
+    /// The decisions have already been applied to the peer's Adj-RIB-Out;
+    /// only their prefixes matter here. Called by the pump before anything
+    /// else, so the walk's cursor has not moved since they were made.
+    fn mark_buffered(&mut self, peer_ip: IpAddr) {
+        let decisions = self.pending_decisions.remove(&peer_ip).unwrap_or_default();
+        let decisions_v6 = self
+            .pending_decisions_v6
+            .remove(&peer_ip)
+            .unwrap_or_default();
+        if decisions.is_empty() && decisions_v6.is_empty() {
+            return;
+        }
         let now = Instant::now();
         let Some(queue) = self.peer_queue(peer_ip) else {
             return;
         };
-        // Whether the peer held the prefix is not known from a decision, so
-        // `true` (see `Entry::was_advertised`).
-        queue.v4.dirty.begin_batch(now);
+        queue.v4.changes.begin_batch(now);
         for nlri in decisions.iter().filter_map(OutboundDecision::nlri) {
-            queue.v4.dirty.mark(nlri, true);
+            queue.v4.mark_change(nlri);
         }
-        queue.v6.dirty.begin_batch(now);
+        queue.v6.changes.begin_batch(now);
         for nlri in decisions_v6.iter().filter_map(OutboundDecision::nlri) {
-            queue.v6.dirty.mark(nlri, true);
+            queue.v6.mark_change(nlri);
         }
-        self.pump_peer(peer_ip);
     }
 
     /// Whether any session has work owed.
@@ -193,8 +210,9 @@ impl DaemonState {
         self.outbound.values().any(PeerQueue::has_work)
     }
 
-    /// Pumps every session with work owed: the heartbeat's fallback for a
-    /// wake-up that never came.
+    /// Pumps every session with work owed, within one hold's budget: the
+    /// heartbeat's fallback for a wake-up that never came. A session the
+    /// budget does not reach is given a turn of its own.
     pub(crate) fn pump_all(&mut self) {
         let peers: Vec<IpAddr> = self
             .outbound
@@ -202,8 +220,13 @@ impl DaemonState {
             .filter(|(_, q)| q.has_work())
             .map(|(&peer, _)| peer)
             .collect();
+        let mut budget = HoldBudget::new(self.hold_limits);
         for peer in peers {
-            self.pump_peer(peer);
+            if budget.spent() {
+                self.ask_for_turn(peer, false);
+            } else {
+                self.pump_peer_within(peer, &mut budget);
+            }
         }
     }
 
@@ -220,32 +243,209 @@ impl DaemonState {
         }
     }
 
-    /// Publishes every session's pending counts and oldest pending age.
+    /// Publishes every session's pending counts, oldest pending age and walk
+    /// progress.
     pub(crate) fn publish_outbound_metrics(&mut self) {
         let now = Instant::now();
+        let tables = (self.rib.loc_rib.best_len(), self.rib.loc_rib_v6.best_len());
         for (&peer, queue) in &mut self.outbound {
-            publish(peer, queue, now);
+            publish(peer, queue, tables, now);
         }
     }
 
-    /// Sends `peer_ip` as much of what it is owed as its queue has room for.
-    /// See the module documentation.
+    /// Sends `peer_ip` as much of what it is owed as its queue has room for,
+    /// within one hold's budget. See the module documentation.
     pub(crate) fn pump_peer(&mut self, peer_ip: IpAddr) {
-        let Some(sender) = self.update_senders.get(&peer_ip) else {
+        let mut budget = HoldBudget::new(self.hold_limits);
+        self.pump_peer_within(peer_ip, &mut budget);
+    }
+
+    /// [`pump_peer`](Self::pump_peer), within what is left of `budget`.
+    pub(crate) fn pump_peer_within(&mut self, peer_ip: IpAddr, budget: &mut HoldBudget) {
+        self.mark_buffered(peer_ip);
+        let Some(sender) = self.update_senders.get(&peer_ip).cloned() else {
             return;
         };
+        if !self.outbound.get(&peer_ip).is_some_and(PeerQueue::has_work) {
+            return;
+        }
+        let mut room = sender.capacity();
+        let mut withheld = false;
+        let mut walked = false;
+        let gone = loop {
+            match self.pump_turn(
+                peer_ip,
+                &sender,
+                &mut room,
+                budget,
+                &mut withheld,
+                &mut walked,
+            ) {
+                Turn::More => {}
+                Turn::Stop => break false,
+                Turn::Gone => break true,
+            }
+        };
+
+        let tables = (self.rib.loc_rib.best_len(), self.rib.loc_rib_v6.best_len());
         let Some(queue) = self.outbound.get_mut(&peer_ip) else {
             return;
         };
-        if !queue.has_work() {
-            return;
+        if gone {
+            // Its `Terminated` is on the way; the next session starts over.
+            queue.close();
+        } else if queue.has_work() && !queue.waiting {
+            if room == 0 {
+                crate::metrics::on_outbound_queue_full(peer_ip);
+            }
+            self.ask_for_turn(peer_ip, true);
         }
-        let (Some(adj_v4), Some(adj_v6)) = (
-            self.adj_ribs_out.get_mut(&peer_ip),
-            self.adj_ribs_out_v6.get_mut(&peer_ip),
+        if let Some(queue) = self.outbound.get_mut(&peer_ip) {
+            publish(peer_ip, queue, tables, Instant::now());
+        }
+        if withheld || walked {
+            self.sync_advertised(peer_ip);
+        }
+    }
+
+    /// Asks the event loop to pump `peer_ip` again once its queue has room
+    /// (at once, if it has already), unless a wait is registered.
+    fn ask_for_turn(&mut self, peer_ip: IpAddr, known_to_have_work: bool) {
+        let (Some(queue), Some(sender)) = (
+            self.outbound.get_mut(&peer_ip),
+            self.update_senders.get(&peer_ip),
         ) else {
             return;
         };
+        if queue.waiting || !(known_to_have_work || queue.has_work()) {
+            return;
+        }
+        queue.waiting = true;
+        self.room.push(RoomRequest {
+            peer: peer_ip,
+            generation: queue.generation,
+            sender: sender.clone(),
+        });
+    }
+
+    /// One turn of the pump: each End-of-RIB that is ready; walk steps, to
+    /// keep enough pending for the room there is; then one share of the
+    /// session's queue for walked prefixes or for later changes.
+    #[allow(clippy::too_many_arguments)]
+    fn pump_turn(
+        &mut self,
+        peer_ip: IpAddr,
+        sender: &mpsc::Sender<UpdateMessage>,
+        room: &mut usize,
+        budget: &mut HoldBudget,
+        withheld: &mut bool,
+        walked: &mut bool,
+    ) -> Turn {
+        // RFC 4724 §4: an End-of-RIB whose initial update is out goes before
+        // anything else (a limit of 0 sends only that).
+        for v6 in [false, true] {
+            match self.pump_family(peer_ip, v6, sender, room, budget, Work::Walk, 0) {
+                Ok(pumped) => *withheld |= pumped.withheld,
+                Err(SessionGone) => return Turn::Gone,
+            }
+        }
+        if *room == 0 || budget.spent() {
+            return Turn::Stop;
+        }
+
+        // Keep each walk's pending prefixes up to what its next share of the
+        // room can carry.
+        for v6 in [false, true] {
+            let Some(queue) = self.outbound.get(&peer_ip) else {
+                return Turn::Stop;
+            };
+            let (walking, pending, per_update) = if v6 {
+                let f = &queue.v6;
+                (f.walk.is_some(), f.walked.len(), f.prefixes_per_update)
+            } else {
+                let f = &queue.v4;
+                (f.walk.is_some(), f.walked.len(), f.prefixes_per_update)
+            };
+            // One share's worth: the walk's next turn, not the whole room,
+            // so that a hold spends its budget sending as well as walking,
+            // and later changes get their turn in it.
+            let want = (*room).min(WALK_RUN).saturating_mul(per_update).max(1);
+            if !walking || pending >= want {
+                continue;
+            }
+            let stepped = if v6 {
+                self.walk_step_v6(peer_ip, want, budget)
+            } else {
+                self.walk_step_v4(peer_ip, want, budget)
+            };
+            *walked |= stepped.visited > 0;
+            if stepped.finished {
+                // Its End-of-RIB, if it was the initial walk, goes first.
+                return Turn::More;
+            }
+            if budget.spent() {
+                return Turn::Stop;
+            }
+        }
+
+        let Some(queue) = self.outbound.get_mut(&peer_ip) else {
+            return Turn::Stop;
+        };
+        let walk = queue.v4.has(Work::Walk) || queue.v6.has(Work::Walk);
+        let later = queue.v4.has(Work::Later) || queue.v6.has(Work::Later);
+        if !later {
+            queue.walk_run = WALK_RUN;
+        }
+        let (work, limit) = match (walk, later) {
+            (false, false) => {
+                // A walk with nothing pending yet goes round again; one
+                // that has visited the whole table has ended.
+                let walking = queue.v4.walk.is_some() || queue.v6.walk.is_some();
+                return if walking { Turn::More } else { Turn::Stop };
+            }
+            (true, false) => (Work::Walk, usize::MAX),
+            (false, true) => (Work::Later, usize::MAX),
+            (true, true) if queue.walk_run < WALK_RUN => (Work::Walk, WALK_RUN - queue.walk_run),
+            (true, true) => (Work::Later, 1),
+        };
+        let rotation = &mut queue.v6_first[work as usize];
+        let first_v6 = *rotation;
+        *rotation = !first_v6;
+        let mut sent = 0;
+        for v6 in [first_v6, !first_v6] {
+            if sent >= limit || *room == 0 || budget.spent() {
+                break;
+            }
+            match self.pump_family(peer_ip, v6, sender, room, budget, work, limit - sent) {
+                Ok(pumped) => {
+                    *withheld |= pumped.withheld;
+                    sent += pumped.sent;
+                }
+                Err(SessionGone) => return Turn::Gone,
+            }
+        }
+        if let Some(queue) = self.outbound.get_mut(&peer_ip) {
+            queue.walk_run = match work {
+                Work::Walk => queue.walk_run.saturating_add(sent),
+                Work::Later => 0,
+            };
+        }
+        if sent == 0 { Turn::Stop } else { Turn::More }
+    }
+
+    /// Sends up to `limit` UPDATEs of one family's `work` (see
+    /// [`pump_family`]).
+    #[allow(clippy::too_many_arguments)]
+    fn pump_family(
+        &mut self,
+        peer_ip: IpAddr,
+        v6: bool,
+        sender: &mpsc::Sender<UpdateMessage>,
+        room: &mut usize,
+        budget: &mut HoldBudget,
+        work: Work,
+        limit: usize,
+    ) -> Result<Pumped, SessionGone> {
         let peer_type = self
             .rib
             .peer_types
@@ -258,139 +458,83 @@ impl DaemonState {
             .copied()
             .unwrap_or(MAX_LEN);
         let four_byte = self.four_byte_peers.contains(&peer_ip);
-
-        let v4 = Family::<PrefixDecision, _> {
-            afi: "ipv4",
-            announce: PrefixDecision::Announce,
-            withdraw: PrefixDecision::Withdraw,
-            pack: Box::new(move |d| UpdatePackerV4::new(peer_ip, d, max_len, peer_type, four_byte)),
-            end_of_rib: eor_ipv4,
+        let Some(queue) = self.outbound.get_mut(&peer_ip) else {
+            return Ok(Pumped::default());
         };
-        let v6 = Family::<PrefixDecisionV6, _> {
-            afi: "ipv6",
-            announce: PrefixDecisionV6::Announce,
-            withdraw: PrefixDecisionV6::Withdraw,
-            pack: Box::new(move |d| UpdatePackerV6::new(peer_ip, d, max_len, peer_type, four_byte)),
-            end_of_rib: eor_ipv6,
-        };
-
-        let mut room = sender.capacity();
         let established_at = queue.established_at;
-        let mut withheld = false;
-        let mut serve =
-            |serve_v6: bool, queue: &mut PeerQueue, room: &mut usize, work: Work, limit: usize| {
-                let pumped = if serve_v6 {
-                    pump_family(
-                        peer_ip,
-                        &v6,
-                        &mut queue.v6,
-                        adj_v6,
-                        sender,
-                        room,
-                        established_at,
-                        work,
-                        limit,
-                    )
-                } else {
-                    pump_family(
-                        peer_ip,
-                        &v4,
-                        &mut queue.v4,
-                        adj_v4,
-                        sender,
-                        room,
-                        established_at,
-                        work,
-                        limit,
-                    )
-                }?;
-                withheld |= pumped.withheld;
-                Ok::<usize, SessionGone>(pumped.sent)
+        if v6 {
+            let Some(adj) = self.adj_ribs_out_v6.get_mut(&peer_ip) else {
+                return Ok(Pumped::default());
             };
-        // One turn per pass: the initial update's or later changes', each
-        // shared by the families (see the module documentation).
-        let gone = 'pump: loop {
-            // RFC 4724 §4: an End-of-RIB whose initial update is out goes
-            // before anything else (a limit of 0 sends only that).
-            for serve_v6 in [false, true] {
-                if serve(serve_v6, queue, &mut room, Work::Initial, 0).is_err() {
-                    break 'pump true;
-                }
-            }
-            if room == 0 {
-                break false;
-            }
-            let initial = queue.v4.has(Work::Initial) || queue.v6.has(Work::Initial);
-            let later = queue.v4.has(Work::Later) || queue.v6.has(Work::Later);
-            if !later {
-                queue.initial_run = INITIAL_RUN;
-            }
-            let (work, limit) = match (initial, later) {
-                (false, false) => break false,
-                (true, false) => (Work::Initial, usize::MAX),
-                (false, true) => (Work::Later, usize::MAX),
-                (true, true) if queue.initial_run < INITIAL_RUN => {
-                    (Work::Initial, INITIAL_RUN - queue.initial_run)
-                }
-                (true, true) => (Work::Later, 1),
+            let family = Family::<PrefixDecisionV6, _> {
+                afi: "ipv6",
+                announce: PrefixDecisionV6::Announce,
+                withdraw: PrefixDecisionV6::Withdraw,
+                pack: |d| UpdatePackerV6::new(peer_ip, d, max_len, peer_type, four_byte),
+                end_of_rib: eor_ipv6,
             };
-            let first_v6 = queue.v6_first;
-            queue.v6_first = !first_v6;
-            let mut sent = 0;
-            for serve_v6 in [first_v6, !first_v6] {
-                if sent >= limit || room == 0 {
-                    break;
-                }
-                match serve(serve_v6, queue, &mut room, work, limit - sent) {
-                    Ok(n) => sent += n,
-                    Err(SessionGone) => break 'pump true,
-                }
-            }
-            queue.initial_run = match work {
-                Work::Initial => queue.initial_run.saturating_add(sent),
-                Work::Later => 0,
+            pump_family(
+                peer_ip,
+                &family,
+                &mut queue.v6,
+                adj,
+                sender,
+                room,
+                budget,
+                established_at,
+                work,
+                limit,
+            )
+        } else {
+            let Some(adj) = self.adj_ribs_out.get_mut(&peer_ip) else {
+                return Ok(Pumped::default());
             };
-        };
-
-        if gone {
-            // Its `Terminated` is on the way; the next session starts over.
-            queue.close();
-        } else if queue.has_work() && !queue.waiting {
-            queue.waiting = true;
-            crate::metrics::on_outbound_queue_full(peer_ip);
-            self.room.push(RoomRequest {
-                peer: peer_ip,
-                generation: queue.generation,
-                sender: sender.clone(),
-            });
-        }
-        publish(peer_ip, queue, Instant::now());
-        if withheld {
-            self.sync_advertised(peer_ip);
+            let family = Family::<PrefixDecision, _> {
+                afi: "ipv4",
+                announce: PrefixDecision::Announce,
+                withdraw: PrefixDecision::Withdraw,
+                pack: |d| UpdatePackerV4::new(peer_ip, d, max_len, peer_type, four_byte),
+                end_of_rib: eor_ipv4,
+            };
+            pump_family(
+                peer_ip,
+                &family,
+                &mut queue.v4,
+                adj,
+                sender,
+                room,
+                budget,
+                established_at,
+                work,
+                limit,
+            )
         }
     }
 }
 
-/// Sends up to `limit` UPDATEs of one family's `work`, while there is `room`,
-/// building them from the Adj-RIB-Out at that moment. Before each, if the
-/// family's initial update is out, its End-of-RIB (not counted in `limit`):
-/// RFC 4724 §4, "The End-of-RIB marker MUST be sent ... once it completes the
-/// initial routing update". So it follows the last initial-update UPDATE at
-/// once, ahead of the family's later changes.
+/// Sends up to `limit` UPDATEs of one family's `work`, while there is `room`
+/// and `budget`, building them from the Adj-RIB-Out at that moment. Before
+/// each, if the family's initial update is out, its End-of-RIB (not counted
+/// in `limit`, nor in `budget`): RFC 4724 §4, "The End-of-RIB marker MUST be
+/// sent ... once it completes the initial routing update". So it follows the
+/// last UPDATE of the initial walk at once, ahead of the family's later
+/// changes.
 #[allow(clippy::too_many_arguments)]
-fn pump_family<D, G>(
+fn pump_family<D, G, P>(
     peer_ip: IpAddr,
-    family: &Family<D, G>,
+    family: &Family<D, P>,
     queue: &mut FamilyQueue<D::Addr>,
     adj: &mut AdjRibOut<D::Addr>,
     sender: &mpsc::Sender<UpdateMessage>,
     room: &mut usize,
+    budget: &mut HoldBudget,
     established_at: Instant,
     work: Work,
     limit: usize,
 ) -> Result<Pumped, SessionGone>
 where
     D: OutboundDecision,
+    P: Fn(Vec<D>) -> UpdatePacker<D, G>,
     UpdatePacker<D, G>: Iterator<Item = PackedUpdate<D::Addr>>,
 {
     let mut pumped = Pumped::default();
@@ -398,7 +542,7 @@ where
     // Enough prefixes to fill what may be sent at the last pump's packing
     // density, doubled each time a window leaves room: the prefixes left
     // unsent in a window are at most what was sent, so the work stays
-    // proportional to what goes out.
+    // proportional to what goes out. Never more than the hold has left.
     let mut window = limit
         .min(*room)
         .saturating_mul(queue.prefixes_per_update)
@@ -421,10 +565,10 @@ where
             }
             continue;
         }
-        if pumped.sent >= limit {
+        if pumped.sent >= limit || budget.spent() {
             break;
         }
-        let batch = queue.window(work, window);
+        let batch = queue.window(work, window.min(budget.left()).max(1));
         if batch.is_empty() {
             break;
         }
@@ -435,7 +579,8 @@ where
                 None if entry.was_advertised => decisions.push((family.withdraw)(nlri)),
                 // Never held, and not to be: nothing to say.
                 None => {
-                    queue.dirty.remove(&nlri);
+                    queue.remove(&nlri);
+                    budget.spend(1);
                 }
             }
         }
@@ -445,11 +590,12 @@ where
                 match sender.try_send(update.message) {
                     Ok(()) => {
                         for nlri in &update.prefixes {
-                            queue.dirty.remove(nlri);
+                            queue.remove(nlri);
                         }
                         *room -= 1;
                         pumped.sent += 1;
                         prefixes += update.prefixes.len();
+                        budget.spend(update.prefixes.len());
                         crate::metrics::on_update_sent(peer_ip);
                     }
                     // Room was taken since it was counted (a wait for room
@@ -457,7 +603,7 @@ where
                     Err(TrySendError::Full(_)) => *room = 0,
                     Err(TrySendError::Closed(_)) => return Err(SessionGone),
                 }
-                if *room == 0 || pumped.sent >= limit {
+                if *room == 0 || pumped.sent >= limit || budget.spent() {
                     break;
                 }
             }
@@ -479,11 +625,36 @@ where
     Ok(pumped)
 }
 
-/// Publishes `queue`'s pending counts and oldest pending age.
-fn publish(peer: IpAddr, queue: &mut PeerQueue, now: Instant) {
+/// Publishes `queue`'s pending counts, oldest pending age and walk progress.
+/// `tables` is the size of each family's Loc-RIB, from which what a walk has
+/// left is estimated.
+fn publish(peer: IpAddr, queue: &mut PeerQueue, tables: (usize, usize), now: Instant) {
     let age = |at: Option<Instant>| at.map_or(0.0, |at| now.duration_since(at).as_secs_f64());
-    let v4_age = age(queue.v4.dirty.oldest_marked_at());
-    let v6_age = age(queue.v6.dirty.oldest_marked_at());
-    crate::metrics::set_outbound_pending(peer, "ipv4", queue.v4.dirty.len(), v4_age);
-    crate::metrics::set_outbound_pending(peer, "ipv6", queue.v6.dirty.len(), v6_age);
+    let oldest = |a: Option<Instant>, b: Option<Instant>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let v4_age = age(oldest(
+        queue.v4.walked.oldest_marked_at(),
+        queue.v4.changes.oldest_marked_at(),
+    ));
+    let v6_age = age(oldest(
+        queue.v6.walked.oldest_marked_at(),
+        queue.v6.changes.oldest_marked_at(),
+    ));
+    crate::metrics::set_outbound_pending(peer, "ipv4", queue.v4.pending(), v4_age);
+    crate::metrics::set_outbound_pending(peer, "ipv6", queue.v6.pending(), v6_age);
+    let (walked, left) = progress(queue.v4.walk, tables.0);
+    crate::metrics::set_outbound_walk(peer, "ipv4", walked, left);
+    let (walked, left) = progress(queue.v6.walk, tables.1);
+    crate::metrics::set_outbound_walk(peer, "ipv6", walked, left);
+}
+
+/// Prefixes a walk has visited and, estimated from the size of the table
+/// now, has left (both 0 with no walk).
+fn progress<A: pathvector_types::IpAddress>(
+    walk: Option<super::outbound_queue::TableWalk<A>>,
+    table: usize,
+) -> (usize, usize) {
+    walk.map_or((0, 0), |w| (w.walked, table.saturating_sub(w.walked)))
 }

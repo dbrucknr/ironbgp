@@ -77,6 +77,8 @@ mod gr_rules;
 mod import;
 mod ingress;
 mod max_prefix_cease;
+#[cfg(test)]
+mod mutants;
 mod origination;
 mod outbound_queue;
 mod peer;
@@ -94,6 +96,7 @@ mod shutdown;
 mod stale_timer;
 mod startup_gate;
 mod state;
+mod walk;
 
 pub(crate) use startup_gate::ReplayOutcome;
 

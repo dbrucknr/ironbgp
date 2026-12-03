@@ -1,0 +1,205 @@
+//! Walk steps: a session's pass over the table, a few prefixes at a time
+//! (#281). See `outbound_queue`'s state contract for what a walk is and owes;
+//! the pump (`pump.rs`) decides when a step runs.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Instant;
+
+use pathvector_rib::{AdjRibOut, LocRib};
+use pathvector_types::{IpAddress, Nlri};
+
+use super::DaemonState;
+use super::outbound_queue::{FamilyQueue, HoldBudget, WalkMode};
+use crate::outbound::{DecisionKind, OutboundDecision, propagate_prefix, propagate_prefix_v6};
+
+/// What one family's walk step did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Stepped {
+    /// Prefixes visited.
+    pub(super) visited: usize,
+    /// The walk visited the last prefix of the table and ended (a follow-up,
+    /// if any, has started).
+    pub(super) finished: bool,
+}
+
+impl DaemonState {
+    /// Whether `peer_ip`'s session can be walked for IPv4: it is Established,
+    /// with an export policy, an Adj-RIB-Out and a queue.
+    pub(super) fn walkable_v4(&mut self, peer_ip: IpAddr) -> bool {
+        self.rib.peer_types.contains_key(&peer_ip)
+            && self.negotiated_max_len.contains_key(&peer_ip)
+            && self.export_policies.contains_key(&peer_ip)
+            && self.adj_ribs_out.contains_key(&peer_ip)
+            && self.peer_queue(peer_ip).is_some()
+    }
+
+    /// [`walkable_v4`](Self::walkable_v4) for IPv6, which the peer must also
+    /// have negotiated.
+    pub(super) fn walkable_v6(&mut self, peer_ip: IpAddr) -> bool {
+        self.ipv6_capable_peers.contains(&peer_ip)
+            && self.rib.peer_types.contains_key(&peer_ip)
+            && self.negotiated_max_len.contains_key(&peer_ip)
+            && self.export_policies_v6.contains_key(&peer_ip)
+            && self.adj_ribs_out_v6.contains_key(&peer_ip)
+            && self.peer_queue(peer_ip).is_some()
+    }
+
+    /// Steps `peer_ip`'s IPv4 walk until the walk has `want` prefixes pending,
+    /// it ends, or `budget` is spent.
+    pub(super) fn walk_step_v4(
+        &mut self,
+        peer_ip: IpAddr,
+        want: usize,
+        budget: &mut HoldBudget,
+    ) -> Stepped {
+        let Some(&peer_type) = self.rib.peer_types.get(&peer_ip) else {
+            return Stepped::default();
+        };
+        let (Some(queue), Some(export_policy), Some(adj)) = (
+            self.outbound.get_mut(&peer_ip),
+            self.export_policies.get(&peer_ip),
+            self.adj_ribs_out.get_mut(&peer_ip),
+        ) else {
+            return Stepped::default();
+        };
+        let rib = &*self.rib;
+        let local_as = rib.local_as;
+        let public_as = rib.confederation_id.unwrap_or(local_as);
+        let local_next_hop = rib
+            .local_addrs
+            .get(&peer_ip)
+            .and_then(|a| match a {
+                IpAddr::V4(v4) => Some(*v4),
+                IpAddr::V6(_) => None,
+            })
+            .unwrap_or(rib.local_bgp_id);
+        let treatment = rib.next_hop_treatment_v4(&peer_ip);
+        let loc_rib: &LocRib<Ipv4Addr> = &rib.loc_rib;
+        step(
+            &mut queue.v4,
+            loc_rib,
+            adj,
+            |nlri, adj| {
+                propagate_prefix(
+                    nlri,
+                    loc_rib,
+                    adj,
+                    &rib.rr_clients,
+                    export_policy,
+                    peer_type,
+                    local_as,
+                    public_as,
+                    local_next_hop,
+                    treatment,
+                    // Walks start only once the family's selection-deferral
+                    // gate is open (RFC 4724 §4.1), and it never closes again.
+                    false,
+                )
+                .kind()
+            },
+            want,
+            budget,
+        )
+    }
+
+    /// IPv6 counterpart of [`walk_step_v4`](Self::walk_step_v4).
+    pub(super) fn walk_step_v6(
+        &mut self,
+        peer_ip: IpAddr,
+        want: usize,
+        budget: &mut HoldBudget,
+    ) -> Stepped {
+        let Some(&peer_type) = self.rib.peer_types.get(&peer_ip) else {
+            return Stepped::default();
+        };
+        let (Some(queue), Some(export_policy), Some(adj)) = (
+            self.outbound.get_mut(&peer_ip),
+            self.export_policies_v6.get(&peer_ip),
+            self.adj_ribs_out_v6.get_mut(&peer_ip),
+        ) else {
+            return Stepped::default();
+        };
+        let rib = &*self.rib;
+        let local_as = rib.local_as;
+        let public_as = rib.confederation_id.unwrap_or(local_as);
+        let local_ipv6 = rib.local_ipv6;
+        let treatment = rib.next_hop_treatment_v6(&peer_ip);
+        let loc_rib: &LocRib<Ipv6Addr> = &rib.loc_rib_v6;
+        step(
+            &mut queue.v6,
+            loc_rib,
+            adj,
+            |nlri, adj| {
+                propagate_prefix_v6(
+                    nlri,
+                    loc_rib,
+                    adj,
+                    &rib.rr_clients,
+                    export_policy,
+                    peer_type,
+                    local_as,
+                    public_as,
+                    local_ipv6,
+                    treatment,
+                    false,
+                )
+                .kind()
+            },
+            want,
+            budget,
+        )
+    }
+}
+
+/// Visits the prefixes after `queue`'s walk cursor, in the Loc-RIB's order,
+/// until `want` are pending in `queue.walked`, the table runs out, or
+/// `budget` is spent. `evaluate` applies export policy to one prefix,
+/// updating the Adj-RIB-Out, and says what changed.
+fn step<A: IpAddress>(
+    queue: &mut FamilyQueue<A>,
+    loc_rib: &LocRib<A>,
+    adj: &mut AdjRibOut<A>,
+    mut evaluate: impl FnMut(Nlri<A>, &mut AdjRibOut<A>) -> DecisionKind,
+    want: usize,
+    budget: &mut HoldBudget,
+) -> Stepped {
+    let Some(mut walk) = queue.walk else {
+        return Stepped::default();
+    };
+    let mut stepped = Stepped::default();
+    queue.walked.begin_batch(Instant::now());
+    let mut prefixes = loc_rib.best_prefixes_after(walk.cursor);
+    #[cfg(test)]
+    let one_pass = super::mutants::active(super::mutants::Mutant::WholeTableInOneStep);
+    #[cfg(not(test))]
+    let one_pass = false;
+    while one_pass || (queue.walked.len() < want && !budget.spent()) {
+        // The walk's range ends at the last prefix the table had when it
+        // began; one added after it since is a later change.
+        let Some(nlri) = prefixes.next().filter(|&p| walk.covers(p)) else {
+            stepped.finished = true;
+            break;
+        };
+        // The peer holds nothing the initial walk has yet to visit (changes
+        // ahead of its cursor are not sent). After it, the Adj-RIB-Out is
+        // what the peer holds or has pending.
+        let held = walk.mode != WalkMode::Initial && adj.get(&nlri).is_some();
+        let kind = evaluate(nlri, adj);
+        let owed = match walk.mode {
+            WalkMode::Reevaluate => kind != DecisionKind::NoChange,
+            WalkMode::Initial | WalkMode::Refresh => held || adj.get(&nlri).is_some(),
+        };
+        if owed {
+            queue.mark_walked(nlri, held);
+        }
+        walk.cursor = Some(nlri);
+        walk.walked += 1;
+        stepped.visited += 1;
+        budget.spend(1);
+    }
+    queue.walk = Some(walk);
+    if stepped.finished {
+        queue.finish_walk(loc_rib.last_best_prefix());
+    }
+    stepped
+}

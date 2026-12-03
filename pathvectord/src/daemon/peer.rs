@@ -294,8 +294,9 @@ impl DaemonState {
         }
         self.adj_ribs_out_v6.insert(peer_ip, new_aro_v6);
 
-        let rib_prefixes =
-            self.rib.loc_rib.best_routes().count() + self.rib.loc_rib_v6.best_routes().count();
+        // O(1): counting `best_routes()` walked the whole table under the
+        // lock on every Established (#281).
+        let rib_prefixes = self.rib.loc_rib.best_len() + self.rib.loc_rib_v6.best_len();
 
         if !self.export_policies.contains_key(&peer_ip) {
             tracing::error!(peer = %peer_ip, "export_policies missing peer — skipping Established event");
@@ -985,7 +986,9 @@ pub(super) async fn run_command_processor<H, F, P>(
                     .insert(peer.address, handle.incoming_sender());
 
                 // Register all per-peer RIB / policy state.
-                state.write().await.add_defined_peer(&peer, update_sender);
+                crate::lock_timing::write_timed(&state, "peer_add")
+                    .await
+                    .add_defined_peer(&peer, update_sender);
                 // Pre-register metrics gauges before the session-event forwarding
                 // task (spawned below) can possibly deliver an Established event —
                 // see metrics.rs's `register_peer` doc comment for why this matters.
@@ -1013,7 +1016,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                 // a dead session's `Retired` has been handled already; handled
                 // after this, that event completes the removal.
                 let marked = {
-                    let mut s = state.write().await;
+                    let mut s = crate::lock_timing::write_timed(&state, "peer_remove").await;
                     (s.adj_ribs_in.contains_key(&peer_ip) && s.pending_removal.insert(peer_ip))
                         .then(|| {
                             (

@@ -440,7 +440,11 @@ impl PeerService for PeerServiceImpl {
         // Read under the guard, no `Arc<RibSnapshot>` clone: the work is
         // O(peers), and a held clone would make the event loop's next
         // `Arc::make_mut` deep-copy the RIB (issue #106).
-        let peers = peer_states(&self.state.read().await.rib);
+        let peers = peer_states(
+            &crate::lock_timing::read_timed(&self.state, "grpc_read")
+                .await
+                .rib,
+        );
         Ok(Response::new(ListPeersResponse { peers }))
     }
 
@@ -454,9 +458,14 @@ impl PeerService for PeerServiceImpl {
             .parse()
             .map_err(|_| Status::invalid_argument("address must be a valid IP address"))?;
 
-        build_peer_state(&self.state.read().await.rib, addr)
-            .map(Response::new)
-            .ok_or_else(|| Status::not_found(format!("peer {addr} is not configured")))
+        build_peer_state(
+            &crate::lock_timing::read_timed(&self.state, "grpc_read")
+                .await
+                .rib,
+            addr,
+        )
+        .map(Response::new)
+        .ok_or_else(|| Status::not_found(format!("peer {addr} is not configured")))
     }
 
     async fn watch_peers(
@@ -467,7 +476,7 @@ impl PeerService for PeerServiceImpl {
         // can land between the two, and no `Arc<RibSnapshot>` clone is held
         // (issue #106).
         let (rx, mut events) = {
-            let state = self.state.read().await;
+            let state = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
             let rx = state.peer_tx.subscribe();
             let events: Vec<PeerEvent> = peer_states(&state.rib)
                 .into_iter()
@@ -505,7 +514,7 @@ impl PeerService for PeerServiceImpl {
                         // not detected here — the daemon broadcasts an explicit
                         // Removed event (with peer: Some) for those.
                         let Some(state) = state_weak.upgrade() else { break };
-                        let changed: Vec<PeerEvent> = peer_states(&state.read().await.rib)
+                        let changed: Vec<PeerEvent> = peer_states(&crate::lock_timing::read_timed(&state, "grpc_read").await.rib)
                             .into_iter()
                             .map(|ps| PeerEvent {
                                 r#type: PeerEventType::Changed as i32,
@@ -602,7 +611,9 @@ impl PeerService for PeerServiceImpl {
 
         // The rules the configuration file's peers pass at startup, so that a
         // peer cannot be added here that the file would be refused for.
-        let context = self.state.read().await.peer_context;
+        let context = crate::lock_timing::read_timed(&self.state, "grpc_read")
+            .await
+            .peer_context;
         let report = crate::validation::validate_peer(&peer, &context);
         for warning in report.warnings() {
             tracing::warn!(peer = %addr, "AddPeer: {warning}");
@@ -621,7 +632,7 @@ impl PeerService for PeerServiceImpl {
         // warn! in the command processor.  Callers should poll list_peers until
         // the peer is absent before retrying add_peer after a remove.
         let persistence = {
-            let s = self.state.read().await;
+            let s = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
             if s.pending_removal.contains(&addr) {
                 return Err(Status::failed_precondition(format!(
                     "peer {addr} removal is in progress; \
@@ -654,7 +665,7 @@ impl PeerService for PeerServiceImpl {
         // Verify the peer exists before sending the command so the caller gets a
         // NOT_FOUND immediately rather than silently doing nothing.
         let persistence = {
-            let s = self.state.read().await;
+            let s = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
             if !s.rib.peer_remote_as.contains_key(&addr) {
                 return Err(Status::not_found(format!("peer {addr} is not configured")));
             }
@@ -695,7 +706,7 @@ impl PeerService for PeerServiceImpl {
         // Verify peer exists, session is established, and Route Refresh was
         // negotiated (RFC 2918 §4: MUST NOT send without capability from peer).
         {
-            let s = self.state.read().await;
+            let s = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
             let snap = s.snapshot();
             if !snap.peer_remote_as.contains_key(&addr) {
                 return Err(Status::not_found(format!("peer {addr} is not configured")));
@@ -745,7 +756,12 @@ impl PeerService for PeerServiceImpl {
         }
         // The ID is fixed for the life of the process, so this check cannot
         // go stale between here and the command processor.
-        if claimed != self.state.read().await.instance_id.to_string() {
+        if claimed
+            != crate::lock_timing::read_timed(&self.state, "grpc_read")
+                .await
+                .instance_id
+                .to_string()
+        {
             return Err(Status::failed_precondition(
                 "daemon_instance_id is not this process's: the daemon restarted, so replay again",
             ));
@@ -796,7 +812,9 @@ impl RibService for RibServiceImpl {
         request: Request<GetBestRouteRequest>,
     ) -> Result<Response<RouteResponse>, Status> {
         let prefix = request.into_inner().prefix;
-        let snap = self.state.read().await.snapshot();
+        let snap = crate::lock_timing::read_timed(&self.state, "grpc_read")
+            .await
+            .snapshot();
 
         // Try IPv4 first; if parsing fails, try IPv6.
         if let Ok(nlri) = prefix.parse::<pathvector_types::Nlri<Ipv4Addr>>() {
@@ -862,7 +880,9 @@ impl RibService for RibServiceImpl {
         };
 
         // Clone the Arc, release the lock, iterate without holding it.
-        let snap = self.state.read().await.snapshot();
+        let snap = crate::lock_timing::read_timed(&self.state, "grpc_read")
+            .await
+            .snapshot();
 
         let to_proto = |b: &Best<'_>| match *b {
             Best::V4(peer, nlri, route) => route_to_proto(peer, nlri, route),
@@ -936,10 +956,15 @@ impl RibService for RibServiceImpl {
         };
 
         // Subscribe BEFORE snapshot to avoid gap between snapshot and first delta.
-        let rx = self.state.read().await.route_tx.subscribe();
+        let rx = crate::lock_timing::read_timed(&self.state, "grpc_read")
+            .await
+            .route_tx
+            .subscribe();
 
         // Clone the Arc, release the lock, build snapshot without holding it.
-        let snap = self.state.read().await.snapshot();
+        let snap = crate::lock_timing::read_timed(&self.state, "grpc_read")
+            .await
+            .snapshot();
         let v4_events = snap.loc_rib.best_routes().filter_map(|(nlri, route)| {
             let peer_id = snap.loc_rib.best_peer(&nlri)?;
             if peer_filter.is_none_or(|f| f == peer_id) {
@@ -1000,7 +1025,9 @@ impl RibService for RibServiceImpl {
         let prefix = request.into_inner().prefix;
         let nlri = parse_nlri(&prefix)?;
 
-        let snap = self.state.read().await.snapshot();
+        let snap = crate::lock_timing::read_timed(&self.state, "grpc_read")
+            .await
+            .snapshot();
         let routes: Vec<Route> = snap
             .loc_rib
             .candidates(&nlri)
@@ -1680,7 +1707,7 @@ impl OriginationService for OriginationServiceImpl {
         if page_size == 0 {
             // Everything at once, converted without holding the lock.
             let (snap, daemon_instance_id, advertised) = {
-                let s = self.state.read().await;
+                let s = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
                 (
                     s.snapshot(),
                     s.instance_id.to_string(),
@@ -1697,7 +1724,7 @@ impl OriginationService for OriginationServiceImpl {
         // A page costs O(log n + its size), so it is built under the lock
         // rather than holding a snapshot, which would make a concurrent write
         // copy the tables.
-        let s = self.state.read().await;
+        let s = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
         let (routes, more) = originated_page(&s.rib, &*s, after, page_size, ORIGINATED_PAGE_BYTES);
         let next_page_token = routes
             .last()
@@ -1857,7 +1884,7 @@ impl RpkiService for RpkiServiceImpl {
         &self,
         _request: Request<GetRpkiStatusRequest>,
     ) -> Result<Response<GetRpkiStatusResponse>, Status> {
-        let guard = self.state.read().await;
+        let guard = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
         let Some(handle) = &guard.rpki else {
             return Ok(Response::new(GetRpkiStatusResponse {
                 enabled: false,
@@ -1895,7 +1922,7 @@ impl RpkiService for RpkiServiceImpl {
         request: Request<ValidateRoaRequest>,
     ) -> Result<Response<ValidateRoaResponse>, Status> {
         let req = request.into_inner();
-        let guard = self.state.read().await;
+        let guard = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
         let Some(handle) = &guard.rpki else {
             return Err(Status::failed_precondition(
                 "RPKI/RTR is not configured on this daemon",

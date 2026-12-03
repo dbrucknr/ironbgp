@@ -27,6 +27,21 @@ use pathvector_types::Nlri;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CanonicalNlri<A: IpAddress>(Nlri<A>);
 
+/// [`Nlri`]'s order: by network address, then prefix length. A total order
+/// on canonical prefixes, so [`BestTable`](crate::best_table::BestTable) can
+/// keep them sorted for a resumable walk.
+impl<A: IpAddress> PartialOrd for CanonicalNlri<A> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<A: IpAddress> Ord for CanonicalNlri<A> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
 impl<A: IpAddress> CanonicalNlri<A> {
     /// Canonicalizes `nlri` by zeroing the bits beyond its prefix length.
     ///

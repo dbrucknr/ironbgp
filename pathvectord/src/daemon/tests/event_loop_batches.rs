@@ -1049,8 +1049,7 @@ async fn event_loop_does_not_stop_a_peer_whose_queue_is_full() {
     assert!(
         state.read().await.outbound[&IpAddr::V4(peer_b)]
             .v4
-            .dirty
-            .contains(&nlri("10.0.0.0/8"))
+            .owes(&nlri("10.0.0.0/8"))
     );
 }
 
