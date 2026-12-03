@@ -41,7 +41,7 @@ use tokio::time::{Instant, Sleep};
 
 use crate::framing::FramingError;
 use crate::fsm::{Fsm, FsmConfig, FsmInput, FsmOutput, SessionInfo, UpdateRecovery};
-pub use crate::fsm::{InvalidSendHoldTime, SendHoldTime};
+pub use crate::fsm::{InvalidSendHoldTime, SendHoldTime, UpdateSender};
 use crate::message::{
     AsnWidth, BgpMessage, Capability, CeaseError, CodecError, MessageSizeLimit, MsgHeaderError,
     NotificationError, NotificationMessage, OpenMessage, OpenMsgError, UpdateMessage,
@@ -54,8 +54,12 @@ use schedule::{
     CLOSE_FLUSH_TIMEOUT, Deadlines, EventBacklogLimit, HoldGrace, Timer, Turns, WriteBatch,
 };
 
-/// Capacity of the channel carrying outbound UPDATEs from the daemon.
-const UPDATE_CHANNEL: usize = 256;
+/// Capacity of each session's outbound UPDATE queue ([`UpdateSender`]).
+///
+/// A full queue is back-pressure, not a fault: the sender waits for room
+/// (see [`UpdateSender`]). A peer that stops reading altogether is closed by
+/// the RFC 9687 `SendHoldTimer`.
+pub const UPDATE_CHANNEL: usize = 256;
 
 /// How long to wait for a staged, not-yet-validated second (collision
 /// candidate) connection to send its OPEN before giving up on it and
@@ -221,11 +225,8 @@ pub trait SessionHandle: Send + 'static {
     /// will arrive.
     fn next_event(&mut self) -> impl Future<Output = Option<SessionEvent>> + Send + '_;
 
-    /// Clone the outbound UPDATE sender for this session.
-    fn update_sender(&self) -> mpsc::Sender<UpdateMessage>;
-
-    /// Clone the stop-command sender so the event loop can close a session
-    /// whose outbound UPDATE channel overflowed.
+    /// Clone the command sender the event loop stops or resets the session
+    /// with.
     fn stop_sender(&self) -> mpsc::Sender<SessionCommand>;
 
     /// Clone the command sender for delivering an accepted inbound TCP
@@ -482,10 +483,12 @@ enum Farewell {
 /// Implements [`SessionHandle`]. The concrete type is an implementation detail;
 /// callers that need to be generic over session implementations should use the
 /// [`SessionHandle`] trait bound instead.
+///
+/// It has no UPDATE queue: each Established session has its own, handed out
+/// in [`SessionEvent::Established`] ([`SessionInfo::updates`]).
 pub struct SpawnedSessionHandle {
     cmd_tx: mpsc::Sender<SessionCommand>,
     event_rx: mpsc::Receiver<SessionEvent>,
-    update_tx: mpsc::Sender<UpdateMessage>,
 }
 
 impl SpawnedSessionHandle {
@@ -507,26 +510,13 @@ impl SessionHandle for SpawnedSessionHandle {
         self.event_rx.recv().await
     }
 
-    /// Returns a cloneable sender for queuing outbound UPDATE messages to this
-    /// session.
-    ///
-    /// Messages sent here are written to the TCP connection when the session is
-    /// in the Established state. If the session is not connected, the messages
-    /// are discarded. The channel has capacity 256; senders should treat a full
-    /// channel as a signal to stop the session (see [`SessionHandle::stop_sender`]).
-    fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
-        self.update_tx.clone()
-    }
-
     /// Returns a sender that can be used to stop or reset the session from
     /// outside the session task.
     ///
     /// [`SessionCommand::Stop`] is an operator stop: the session does not come
-    /// back by itself. When the outbound UPDATE channel overflows, send
-    /// [`SessionCommand::AutomaticStop`] instead: BGP has no partial-update
-    /// recovery mechanism, so the only way to restore a consistent peer view
-    /// is to close the session and let it re-establish (which triggers a
-    /// full-table dump from a clean `AdjRibOut`).
+    /// back by itself. [`SessionCommand::AutomaticStop`] resets it, and it
+    /// reconnects. A full UPDATE queue is not a reason for either: it means
+    /// "wait for room" (see [`UpdateSender`]).
     fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
         self.cmd_tx.clone()
     }
@@ -678,8 +668,10 @@ struct Session<T: BgpTransport> {
     // this module's real-TCP collision tests, which can deadlock outright
     // (confirmed while writing this fix's tests) rather than just flake.
     collision_candidate_open_timeout: Duration,
-    // Outbound UPDATE messages queued by the daemon.
-    update_rx: mpsc::Receiver<UpdateMessage>,
+    // The receiving end of the Established session's UPDATE queue: `Some`
+    // from `SessionEstablished` until `SessionTerminated`, and a new queue
+    // each time (see `UpdateSender`).
+    update_rx: Option<mpsc::Receiver<UpdateMessage>>,
     // Reason for the most recent (or current) session termination.  Set before
     // execute() so it can carry it in the event.
     termination_reason: TerminationReason,
@@ -706,7 +698,6 @@ impl<T: BgpTransport> Session<T> {
     fn new(config: SessionConfig) -> (Self, SpawnedSessionHandle) {
         let (cmd_tx, cmd_rx) = mpsc::channel(8);
         let (event_tx, event_rx) = mpsc::channel(64);
-        let (update_tx, update_rx) = mpsc::channel(UPDATE_CHANNEL);
 
         let fsm = Fsm::new(FsmConfig {
             local_as: config.local_as,
@@ -755,17 +746,13 @@ impl<T: BgpTransport> Session<T> {
             transport_identity: None,
             pending_collision_candidate: None,
             collision_candidate_open_timeout: COLLISION_CANDIDATE_OPEN_TIMEOUT,
-            update_rx,
+            update_rx: None,
             termination_reason: TerminationReason::Unclean,
             header_error: None,
             exit: None,
             farewell: Farewell::Settled(NotificationDelivery::NotOwed),
         };
-        let handle = SpawnedSessionHandle {
-            cmd_tx,
-            event_rx,
-            update_tx,
-        };
+        let handle = SpawnedSessionHandle { cmd_tx, event_rx };
         (session, handle)
     }
 
@@ -917,7 +904,7 @@ impl<T: BgpTransport> Session<T> {
     /// alternate (see [`Turns`]), so an overdue timer is serviced however much
     /// input is ready.
     ///
-    /// Outbound UPDATEs queued via [`SessionHandle::update_sender`], writes and
+    /// Outbound UPDATEs queued via [`SessionInfo::updates`], writes and
     /// event delivery produce no `FsmInput`; the loop continues until a real
     /// FSM event arrives. A failed write returns `TcpFailed`.
     async fn wait_for_input(&mut self) -> FsmInput {
@@ -1030,7 +1017,7 @@ impl<T: BgpTransport> Session<T> {
 
                 // Only polled while the writer is idle, so a peer that is not
                 // reading fills this channel instead of the session's memory.
-                Some(update) = self.update_rx.recv(), if writer_idle => {
+                Some(update) = recv_update(self.update_rx.as_mut()), if writer_idle => {
                     if let Some(input) = self.pump_updates(Some(update)) {
                         return input;
                     }
@@ -1098,12 +1085,13 @@ impl<T: BgpTransport> Session<T> {
     /// Move one batch of the daemon's UPDATEs into the write buffer, if the
     /// writer is idle. `first` is an UPDATE already taken from the channel.
     ///
-    /// UPDATEs are only sent in Established; any queued at other times are
-    /// discarded, as [`SessionHandle::update_sender`] documents.
+    /// UPDATEs are only sent in Established. The queue exists only then, and
+    /// is closed, with whatever it still holds, by the session leaving it.
     fn pump_updates(&mut self, first: Option<UpdateMessage>) -> Option<FsmInput> {
         let established = self.fsm.is_established();
         let Some(link) = self.link.as_mut().filter(|_| established) else {
-            self.discard_updates();
+            // Defensive: the queue is closed when Established ends.
+            self.update_rx = None;
             return None;
         };
         // `first` was received while the writer was idle, so it is never
@@ -1112,7 +1100,7 @@ impl<T: BgpTransport> Session<T> {
             return None;
         }
         let mut queued = 0;
-        let mut next = first.or_else(|| self.update_rx.try_recv().ok());
+        let mut next = first.or_else(|| try_recv_update(self.update_rx.as_mut()));
         while let Some(update) = next {
             let bytes = match link.out.queue(BgpMessage::Update(update)) {
                 Ok(bytes) => bytes,
@@ -1130,7 +1118,7 @@ impl<T: BgpTransport> Session<T> {
             };
             queued += bytes;
             next = if self.write_batch.has_room(queued) {
-                self.update_rx.try_recv().ok()
+                try_recv_update(self.update_rx.as_mut())
             } else {
                 None
             };
@@ -1153,16 +1141,6 @@ impl<T: BgpTransport> Session<T> {
                 .arm(Timer::Keepalive, Instant::now() + interval);
         }
         None
-    }
-
-    /// Throw away queued UPDATEs that belong to no established session.
-    fn discard_updates(&mut self) {
-        // Bounded: a producer that keeps sending cannot hold the loop here.
-        for _ in 0..UPDATE_CHANNEL {
-            if self.update_rx.try_recv().is_err() {
-                break;
-            }
-        }
     }
 
     /// RFC 9687 §4.3: "Each time the local system sends a BGP message, it
@@ -2119,13 +2097,17 @@ impl<T: BgpTransport> Session<T> {
                         link.out.set_asn_width(asn_width);
                     }
                     info.local_addr = self.local_addr;
-                    // Anything still queued was built for an earlier session.
-                    // The consumer queues nothing for this one until it has
-                    // seen the event below.
-                    self.discard_updates();
+                    // A queue of this session's own: nothing queued for an
+                    // earlier one can reach it, however far behind the
+                    // consumer is (#373).
+                    let (updates, update_rx) = mpsc::channel(UPDATE_CHANNEL);
+                    self.update_rx = Some(update_rx);
+                    info.updates = Some(UpdateSender(updates));
                     self.events.push(SessionEvent::Established(info));
                 }
                 FsmOutput::SessionTerminated => {
+                    // Closes the queue: what it holds was for this session.
+                    self.update_rx = None;
                     self.events
                         .push(SessionEvent::Terminated(self.termination_reason.clone()));
                 }
@@ -2428,6 +2410,19 @@ async fn reserve(
 
 /// Resolves with the next decoded message from `reader`, or never if there is
 /// none.
+/// The next UPDATE from the Established session's queue; pending while there
+/// is none.
+async fn recv_update(rx: Option<&mut mpsc::Receiver<UpdateMessage>>) -> Option<UpdateMessage> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn try_recv_update(rx: Option<&mut mpsc::Receiver<UpdateMessage>>) -> Option<UpdateMessage> {
+    rx.and_then(|rx| rx.try_recv().ok())
+}
+
 async fn recv_message<R: BgpReader>(
     reader: Option<&mut R>,
 ) -> Option<Result<BgpMessage, FramingError>> {
@@ -2675,9 +2670,13 @@ mod tests {
     /// Drive the session through a full OPEN/KEEPALIVE handshake and wait for
     /// the `Established` event. The caller must have already called
     /// `spawn_with` and NOT yet called `start`.
-    async fn drive_to_established(handle: &mut SpawnedSessionHandle, peer: &mut MockPeer) {
+    /// Returns the Established session's UPDATE queue.
+    async fn drive_to_established(
+        handle: &mut SpawnedSessionHandle,
+        peer: &mut MockPeer,
+    ) -> mpsc::Sender<UpdateMessage> {
         handle.start().await;
-        complete_handshake(handle, peer, peer_open()).await;
+        complete_handshake(handle, peer, peer_open()).await
     }
 
     /// The handshake half of `drive_to_established`, for a session that has
@@ -2686,7 +2685,7 @@ mod tests {
         handle: &mut SpawnedSessionHandle,
         peer: &mut MockPeer,
         open: BgpMessage,
-    ) {
+    ) -> mpsc::Sender<UpdateMessage> {
         let msg = tokio::time::timeout(Duration::from_secs(1), peer.send_rx.recv())
             .await
             .expect("timed out waiting for OPEN from session")
@@ -2713,10 +2712,10 @@ mod tests {
             .await
             .expect("timed out waiting for Established")
             .expect("session exited before Established");
-        assert!(
-            matches!(event, SessionEvent::Established(_)),
-            "expected Established, got {event:?}"
-        );
+        let SessionEvent::Established(info) = event else {
+            panic!("expected Established, got {event:?}");
+        };
+        info.updates.expect("a spawned session has a queue").0
     }
 
     // ── Collision-candidate test helpers ────────────────────────────────────
@@ -2938,11 +2937,10 @@ mod tests {
         let (mock, mut peer) = MockTransport::pair();
         let mut handle = spawn_with(test_config(), mock);
 
-        drive_to_established(&mut handle, &mut peer).await;
+        let update_tx = drive_to_established(&mut handle, &mut peer).await;
 
         // Make all subsequent sends fail and queue an outbound UPDATE.
         peer.fail_send.store(true, Ordering::SeqCst);
-        let update_tx = handle.update_sender();
         update_tx
             .send(UpdateMessage {
                 withdrawn: vec![],
@@ -3133,6 +3131,44 @@ mod tests {
                 data: vec![1],
             })
         );
+    }
+
+    /// #373: each Established session has its own UPDATE queue. Once the
+    /// session ends, its queue is closed, so whatever was put on it is never
+    /// sent and a producer that still holds it is told (`Closed`, not `Full`);
+    /// the next session gets a new one.
+    #[tokio::test]
+    async fn each_session_has_its_own_update_queue_closed_when_it_ends() {
+        let (mut handle, mut peers, _listener) = spawn_with_failing_notifications(90).await;
+        handle.start().await;
+        let mut peer = next_peer(&mut peers).await;
+        let first = complete_handshake(&mut handle, &mut peer, peer_open()).await;
+
+        drop(peer.recv_tx);
+        assert_eq!(
+            expect_terminated(&mut handle, Duration::from_secs(1)).await,
+            TerminationReason::Unclean
+        );
+        let stale = UpdateMessage {
+            withdrawn: vec![],
+            attributes: vec![],
+            announced: vec![],
+        };
+        assert!(
+            matches!(
+                first.try_send(stale),
+                Err(mpsc::error::TrySendError::Closed(_))
+            ),
+            "the ended session's queue still takes UPDATEs"
+        );
+
+        let mut peer = next_peer(&mut peers).await;
+        let second = complete_handshake(&mut handle, &mut peer, peer_open()).await;
+        assert!(
+            !second.same_channel(&first),
+            "the new session reuses the old queue"
+        );
+        assert!(!second.is_closed());
     }
 
     /// RFC 4724 §4.2: a TCP session that ends with no NOTIFICATION.

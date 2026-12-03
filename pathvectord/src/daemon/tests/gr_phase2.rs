@@ -1032,9 +1032,10 @@ fn prune_stale_nlri_skips_peer_missing_export_policy() {
 }
 
 /// When the observer's update channel is closed during `prune_stale_nlri`,
-/// it must be recorded in `stalled_peers`. Covers stall at gr.rs line 360.
+/// its session is over: the pump finds its queue closed and drops the work owed
+/// to it, resetting nothing (#281). Covers stall at gr.rs line 360.
 #[test]
-fn prune_stale_nlri_stall_records_stalled_peer() {
+fn prune_stale_nlri_to_a_closed_queue_resets_nothing() {
     const OBS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
     const OBS_AS: u32 = 65005;
 
@@ -1062,15 +1063,16 @@ fn prune_stale_nlri_stall_records_stalled_peer() {
     state.prune_stale_nlri(IpAddr::V4(PEER_IP), &stale_set);
 
     assert!(
-        state.take_stalled_peers().contains(&IpAddr::V4(OBS_IP)),
-        "stalled_peers must record observer when prune send fails"
+        queue_found_closed(&state, IpAddr::V4(OBS_IP)),
+        "the observer's closed queue must be noticed when prune send fails"
     );
 }
 
 /// When the observer's update channel is closed during GR deadline expiry,
-/// it must be recorded in `stalled_peers`. Covers stall at gr.rs line 558.
+/// its session is over: the pump finds its queue closed and drops the work owed
+/// to it, resetting nothing (#281). Covers stall at gr.rs line 558.
 #[test]
-fn deadline_expiry_stall_records_stalled_peer() {
+fn deadline_expiry_to_a_closed_queue_resets_nothing() {
     const OBS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
     const OBS_AS: u32 = 65005;
 
@@ -1096,8 +1098,8 @@ fn deadline_expiry_stall_records_stalled_peer() {
     state.on_gr_deadline_expired(IpAddr::V4(PEER_IP));
 
     assert!(
-        state.take_stalled_peers().contains(&IpAddr::V4(OBS_IP)),
-        "stalled_peers must record observer when deadline expiry send fails"
+        queue_found_closed(&state, IpAddr::V4(OBS_IP)),
+        "the observer's closed queue must be noticed when deadline expiry send fails"
     );
 }
 
@@ -1255,8 +1257,8 @@ fn repropagate_v6_skips_non_ipv6_observer() {
 
     // Termination triggers repropagate_after_stale_mark_v6 which must skip OBS_IP.
     state.on_terminated(IpAddr::V4(PEER_IP), TerminationReason::Unclean, true);
-    // Must not panic; stalled_peers must not include observer.
-    assert!(!state.take_stalled_peers().contains(&IpAddr::V4(OBS_IP)));
+    // Must not panic; nothing is sent to the observer.
+    assert!(!queue_found_closed(&state, IpAddr::V4(OBS_IP)));
 }
 
 /// When the observer's adj_ribs_out_v6 is missing, repropagate_after_stale_mark_v6
@@ -1286,9 +1288,10 @@ fn repropagate_v6_skips_observer_missing_adj_rib_out_v6() {
 }
 
 /// When the observer's update channel is closed during repropagate_v6,
-/// it must be recorded in `stalled_peers`. Covers the stall at gr.rs line 270.
+/// its session is over: the pump finds its queue closed and drops the work owed
+/// to it, resetting nothing (#281). Covers the stall at gr.rs line 270.
 #[test]
-fn repropagate_v6_stall_records_stalled_peer() {
+fn repropagate_v6_to_a_closed_queue_resets_nothing() {
     const OBS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
     const OBS_AS: u32 = 65005;
     let obs_caps = vec![Capability::MultiProtocol(AfiSafi::IPV6_UNICAST)];
@@ -1321,8 +1324,8 @@ fn repropagate_v6_stall_records_stalled_peer() {
     state.on_terminated(IpAddr::V4(PEER_IP), TerminationReason::Unclean, true);
 
     assert!(
-        state.take_stalled_peers().contains(&IpAddr::V4(OBS_IP)),
-        "stalled_peers must include observer when v6 repropagate send fails"
+        queue_found_closed(&state, IpAddr::V4(OBS_IP)),
+        "the observer's closed queue must be noticed when v6 repropagate send fails"
     );
 }
 
@@ -1383,9 +1386,10 @@ fn prune_stale_nlri_v6_skips_missing_adj_rib_in_v6() {
 }
 
 /// When the v6 observer's update channel is closed during prune_stale_nlri_v6,
-/// it must be recorded in `stalled_peers`. Covers the stall at gr.rs line 450.
+/// its session is over: the pump finds its queue closed and drops the work owed
+/// to it, resetting nothing (#281). Covers the stall at gr.rs line 450.
 #[test]
-fn prune_stale_nlri_v6_stall_records_stalled_peer() {
+fn prune_stale_nlri_v6_to_a_closed_queue_resets_nothing() {
     const OBS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
     const OBS_AS: u32 = 65005;
     let obs_caps = vec![Capability::MultiProtocol(AfiSafi::IPV6_UNICAST)];
@@ -1434,8 +1438,8 @@ fn prune_stale_nlri_v6_stall_records_stalled_peer() {
     state.prune_stale_nlri_v6(IpAddr::V4(PEER_IP), &stale_set);
 
     assert!(
-        state.take_stalled_peers().contains(&IpAddr::V4(OBS_IP)),
-        "stalled_peers must include observer when v6 prune send fails"
+        queue_found_closed(&state, IpAddr::V4(OBS_IP)),
+        "the observer's closed queue must be noticed when v6 prune send fails"
     );
 }
 
@@ -1769,10 +1773,10 @@ fn deadline_expiry_skips_observer_missing_update_senders() {
 }
 
 /// When the observer's update channel is closed, `repropagate_after_stale_mark_v4`
-/// must record the peer in `stalled_peers`. Covers the `flush_updates → false` stall
-/// path in gr.rs line 206.
+/// finds the observer's session over and drops what it owed, resetting nothing
+/// (#281).
 #[test]
-fn repropagate_v4_stall_path_records_stalled_peer() {
+fn repropagate_v4_to_a_closed_queue_resets_nothing() {
     const OBS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
     const OBS_AS: u32 = 65005;
 
@@ -1804,10 +1808,9 @@ fn repropagate_v4_stall_path_records_stalled_peer() {
 
     state.on_terminated(IpAddr::V4(PEER_IP), TerminationReason::Unclean, true);
 
-    let stalled = state.take_stalled_peers();
     assert!(
-        stalled.contains(&IpAddr::V4(OBS_IP)),
-        "stalled_peers must include observer when its channel is closed"
+        queue_found_closed(&state, IpAddr::V4(OBS_IP)),
+        "the observer's closed queue must be noticed"
     );
 }
 
@@ -1870,4 +1873,10 @@ fn deadline_expiry_v6_notifies_fib_manager() {
             .any(|c| matches!(c, BestPathChange::Withdrawn(_))),
         "FibManager must receive v6 Withdrawn on GR deadline expiry"
     );
+}
+
+/// The pump found `peer`'s UPDATE queue closed (its session is over) and
+/// dropped what it owed; no session is reset for it (#281).
+fn queue_found_closed(state: &DaemonState, peer: IpAddr) -> bool {
+    !state.closing.is_closing(peer) && state.outbound.get(&peer).is_some_and(|q| q.closed)
 }

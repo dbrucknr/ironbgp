@@ -54,10 +54,10 @@ fn expect_send_hold_expiry(event: Option<&SessionEvent>) {
 /// last message that was sent.
 #[tokio::test(start_paused = true)]
 async fn peer_that_stops_reading_is_closed_after_the_default_send_hold_time() {
-    let (mut handle, peer) = established(config(90)).await;
+    let (mut handle, peer, updates) = established_with_updates(config(90)).await;
     let last_send = Instant::now();
     peer.set_reading(false);
-    handle.update_sender().send(update(1)).await.unwrap();
+    updates.send(update(1)).await.unwrap();
 
     expect_send_hold_expiry(talk_for(&mut handle, &peer, 600).await.as_ref());
     let after = last_send.elapsed();
@@ -81,9 +81,9 @@ async fn healthy_idle_session_never_expires() {
 /// now and then stays up.
 #[tokio::test(start_paused = true)]
 async fn each_completed_send_restarts_the_send_hold_timer() {
-    let (mut handle, peer) = established(config(90)).await;
+    let (mut handle, peer, updates) = established_with_updates(config(90)).await;
     peer.set_reading(false);
-    handle.update_sender().send(update(1)).await.unwrap();
+    updates.send(update(1)).await.unwrap();
 
     for _ in 0..5 {
         assert!(talk_for(&mut handle, &peer, 470).await.is_none());
@@ -103,11 +103,11 @@ async fn each_completed_send_restarts_the_send_hold_timer() {
 /// empties: here a batch of five goes out one message per 100 s.
 #[tokio::test(start_paused = true)]
 async fn each_message_of_a_partly_written_batch_restarts_the_timer() {
-    let (mut handle, mut peer) = established(config(90)).await;
+    let (mut handle, mut peer, updates) = established_with_updates(config(90)).await;
     peer.clear_sent();
     peer.set_reading(false);
     for n in 1..=5 {
-        handle.update_sender().send(update(n)).await.unwrap();
+        updates.send(update(n)).await.unwrap();
     }
 
     let mut last_send = Instant::now();
@@ -136,11 +136,11 @@ async fn each_message_of_a_partly_written_batch_restarts_the_timer() {
 async fn a_message_found_sendable_at_the_deadline_restarts_the_timer() {
     let mut cfg = config(90);
     cfg.send_hold_time = SendHoldTime::from_secs(125, 90).unwrap();
-    let (mut handle, mut peer) = established(cfg).await;
+    let (mut handle, mut peer, updates) = established_with_updates(cfg).await;
     peer.clear_sent();
     peer.set_reading(false);
-    handle.update_sender().send(update(1)).await.unwrap();
-    handle.update_sender().send(update(2)).await.unwrap();
+    updates.send(update(1)).await.unwrap();
+    updates.send(update(2)).await.unwrap();
 
     assert!(talk_for(&mut handle, &peer, 120).await.is_none());
     tokio::time::sleep(Duration::from_secs(4)).await;
@@ -157,7 +157,7 @@ async fn a_message_found_sendable_at_the_deadline_restarts_the_timer() {
 /// messages behind the first are still waiting.
 #[tokio::test(start_paused = true)]
 async fn a_sent_keepalive_or_route_refresh_does_not_suppress_the_next() {
-    let (handle, mut peer) = established(config(90)).await;
+    let (handle, mut peer, updates) = established_with_updates(config(90)).await;
     peer.clear_sent();
     peer.set_reading(false);
     let refresh = RouteRefreshMessage::new(AfiSafi::IPV4_UNICAST);
@@ -165,7 +165,7 @@ async fn a_sent_keepalive_or_route_refresh_does_not_suppress_the_next() {
 
     // Waiting: UPDATE, then the KEEPALIVE of the 30 s timer, then two
     // ROUTE-REFRESHes.
-    handle.update_sender().send(update(1)).await.unwrap();
+    updates.send(update(1)).await.unwrap();
     tokio::time::sleep(Duration::from_secs(31)).await;
     handle.send_route_refresh(refresh.clone()).await;
     handle.send_route_refresh(other.clone()).await;
@@ -197,10 +197,10 @@ async fn a_sent_keepalive_or_route_refresh_does_not_suppress_the_next() {
 async fn configured_send_hold_time_applies() {
     let mut cfg = config(90);
     cfg.send_hold_time = SendHoldTime::from_secs(120, 90).unwrap();
-    let (mut handle, peer) = established(cfg).await;
+    let (mut handle, peer, updates) = established_with_updates(cfg).await;
     let start = Instant::now();
     peer.set_reading(false);
-    handle.update_sender().send(update(1)).await.unwrap();
+    updates.send(update(1)).await.unwrap();
     expect_send_hold_expiry(talk_for(&mut handle, &peer, 600).await.as_ref());
     assert!(start.elapsed() <= Duration::from_secs(121));
 }
@@ -209,9 +209,9 @@ async fn configured_send_hold_time_applies() {
 async fn disabled_send_hold_timer_never_closes() {
     let mut cfg = config(90);
     cfg.send_hold_time = SendHoldTime::DISABLED;
-    let (mut handle, peer) = established(cfg).await;
+    let (mut handle, peer, updates) = established_with_updates(cfg).await;
     peer.set_reading(false);
-    handle.update_sender().send(update(1)).await.unwrap();
+    updates.send(update(1)).await.unwrap();
     assert!(talk_for(&mut handle, &peer, 7_200).await.is_none());
 }
 
@@ -278,12 +278,11 @@ mod zero_window {
             .write_all(&BgpMessage::Keepalive.encode())
             .await
             .unwrap();
-        assert!(matches!(
-            next_event(&mut handle).await,
-            SessionEvent::Established(_)
-        ));
+        let SessionEvent::Established(info) = next_event(&mut handle).await else {
+            panic!("not Established");
+        };
 
-        let updates = handle.update_sender();
+        let updates = info.updates.expect("a spawned session has a queue").0;
         let feeder = tokio::spawn(async move {
             // Far more than the socket buffers hold.
             for _ in 0..4_000 {

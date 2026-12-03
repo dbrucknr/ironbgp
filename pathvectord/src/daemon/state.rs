@@ -31,10 +31,12 @@ use super::{
     deferral::SelectionDeferral,
     gr::GracefulRestartState,
     gr_local::EstablishedPeers,
+    outbound_queue::PeerQueue,
     peering::{
         base_export_policy, config_peer_type, effective_role, import_policy_pair,
         install_rov_import_term, make_adj_ribs_out_pair, peer_blackhole, policy_defaults,
     },
+    pump::RoomRequests,
     route::MraiTracker,
     startup_gate::StartupGate,
 };
@@ -94,23 +96,25 @@ pub(crate) struct DaemonState {
     pub(crate) mrai_v6: MraiTracker<Ipv6Addr>,
     /// Sessions the daemon has decided to end, whose UPDATEs are ignored until
     /// they are over.
-    ///
-    /// Also notes the peers whose outbound UPDATE channel overflowed. The event
-    /// loop takes them via [`take_stalled_peers`], which closes them, and resets
-    /// each ([`SessionCommand::AutomaticStop`](pathvector_session::transport::SessionCommand::AutomaticStop))
-    /// so it re-establishes and performs a clean full-table dump.
-    ///
-    /// [`take_stalled_peers`]: DaemonState::take_stalled_peers
     pub(super) closing: ClosingSessions,
+    /// What each Established session still owes its peer (see
+    /// `outbound_queue`), by peer. Made by `on_established`, dropped when the
+    /// session ends.
+    pub(crate) outbound: HashMap<IpAddr, PeerQueue>,
+    /// The last [`PeerQueue::generation`] handed out.
+    pub(super) outbound_generation: u64,
+    /// Sessions whose queue filled with work still owed, for the event loop to
+    /// wait on (see `pump`).
+    pub(crate) room: Arc<RoomRequests>,
     /// Per-peer coalescing buffers for outbound IPv4 prefix decisions, in the
     /// order the decisions were made.
     ///
-    /// `on_route_update` accumulates decisions here instead of calling
-    /// `flush_updates` immediately. The event loop calls `flush_pending` when
-    /// the event channel drains (natural quiescence), batching all decisions
-    /// that arrived during one burst into the fewest possible UPDATE messages.
-    /// Paths that must send at once go through `send_decisions`, which drains
-    /// this buffer with them so that nothing overtakes an older decision.
+    /// `on_route_update` accumulates decisions here. The event loop calls
+    /// `flush_pending` when the event channel drains (natural quiescence),
+    /// which marks the prefixes owed to the peer's session and pumps (see
+    /// `pump`), so that the decisions of one burst are packed together. Paths
+    /// that must send at once go through `send_decisions`, which drains this
+    /// buffer with them.
     pub(crate) pending_decisions: HashMap<IpAddr, Vec<PrefixDecision>>,
     /// Per-peer coalescing buffers for outbound IPv6 prefix decisions.
     pub(crate) pending_decisions_v6: HashMap<IpAddr, Vec<PrefixDecisionV6>>,
@@ -446,6 +450,9 @@ impl DaemonState {
             mrai: MraiTracker::new(),
             mrai_v6: MraiTracker::new(),
             closing: ClosingSessions::default(),
+            outbound: HashMap::new(),
+            outbound_generation: 0,
+            room: Arc::default(),
             pending_decisions: HashMap::new(),
             pending_decisions_v6: HashMap::new(),
             pending_removal: HashSet::new(),

@@ -311,6 +311,14 @@ pub fn update_msg(n: u32) -> BgpMessage {
 
 /// Spawn a session with a mock transport and drive it to Established.
 pub async fn established(config: SessionConfig) -> (SpawnedSessionHandle, MockPeer) {
+    let (handle, peer, _) = established_with_updates(config).await;
+    (handle, peer)
+}
+
+/// [`established`], with the Established session's UPDATE queue.
+pub async fn established_with_updates(
+    config: SessionConfig,
+) -> (SpawnedSessionHandle, MockPeer, mpsc::Sender<UpdateMessage>) {
     let hold = config.hold_time;
     let (transport, mut peer) = mock();
     let mut handle = spawn_with(config, transport);
@@ -320,8 +328,14 @@ pub async fn established(config: SessionConfig) -> (SpawnedSessionHandle, MockPe
     assert!(matches!(peer.next_sent().await.msg, BgpMessage::Keepalive));
     peer.push(BgpMessage::Keepalive);
     let event = next_event(&mut handle).await;
-    assert!(matches!(event, SessionEvent::Established(_)), "{event:?}");
-    (handle, peer)
+    let SessionEvent::Established(info) = event else {
+        panic!("expected Established, got {event:?}");
+    };
+    (
+        handle,
+        peer,
+        info.updates.expect("a spawned session has a queue").0,
+    )
 }
 
 pub async fn next_event(handle: &mut SpawnedSessionHandle) -> SessionEvent {

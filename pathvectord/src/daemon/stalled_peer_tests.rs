@@ -1,32 +1,32 @@
-// daemon/stalled_peer_tests.rs — a peer whose outbound channel overflowed is
-// reset at once, whatever made the daemon send to it.
+// daemon/stalled_peer_tests.rs — a peer whose outbound queue is full gets the
+// change once there is room, on the same session, whatever made the daemon
+// send to it (#281).
 //
-// An UPDATE that does not fit the channel is dropped, so the peer's table is
-// wrong until its session is reset and the table is sent again. RFC 4271 §3.1
-// gives a speaker no other way to withdraw a route than an UPDATE that
-// withdraws or replaces it, or closing the connection, "which implicitly
-// removes all routes the pair of speakers had advertised to each other".
-// RFC 4486 §4 lets a speaker that "runs out of resources" reset the session
-// with Cease / "Out of Resources".
+// RFC 4271 has no rule that closes a session because the local queue toward
+// the peer is full, and RFC 4486 §4's Cease / "Out of Resources" is for a
+// speaker that has run out of resources, which a peer that is reading does not
+// cause. The SendHoldTimer (RFC 9687 §4) closes a session whose peer reads
+// nothing. So a full queue only delays: the change waits, owed, and is sent
+// once there is room, built from the Adj-RIB-Out at that time. RFC 4271 §3.1:
+// the peer's table is what the UPDATEs leave it holding, so the oracle is that
+// table, on the session that was up all along.
 //
-// The failure these reproduce: a management request overflows the channel of a
-// peer, the daemon records the stall, and nothing resets the peer until an
-// unrelated session event or timer comes along. The peer keeps an Established
-// session and a table with missing or withdrawn routes in it.
+// Before #281 such a change was dropped and the session reset; these tests
+// then checked that the reset came promptly. They now check it does not come.
 //
 // Each test runs the gRPC server, its client, the event loop, the command
 // processor and real sessions to two hand-driven peers on loopback:
 //
-// - `constrained` (127.0.0.1): its outbound channel has no free slot while the
+// - `constrained` (127.0.0.1): its outbound queue has no free slot while the
 //   request is made, as if it had stopped reading.
 // - `healthy` (::1): reads normally. A route reflector client, so that the
 //   routes it announces are advertised to `constrained`.
 //
 // Both are iBGP, so no advertisement is held back by the MinRouteAdvertisement
 // interval and its timer has nothing to do. After the request the peers send
-// nothing and no further request is made until the reset has arrived, so
-// nothing but the stall itself can cause it. The channel is filled by reserving
-// its slots, so the overflow does not depend on how fast anything runs.
+// nothing and no further request is made, so nothing but the room returning
+// can bring the change. The queue is filled by reserving its slots, so this
+// does not depend on how fast anything runs.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -38,8 +38,7 @@ use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use pathvector_client::types::{Origin as ApiOrigin, OriginateRouteParams, SessionState};
 use pathvector_client::{DaemonClient, PathvectorClient};
 use pathvector_session::message::{
-    BgpMessage, Capability, CeaseError, NotificationError, OpenMessage, PathAttribute,
-    UpdateMessage,
+    BgpMessage, Capability, OpenMessage, PathAttribute, UpdateMessage,
 };
 use pathvector_session::transport::{
     self, SessionCommand, SessionConfig, SessionEvent, SpawnedSessionHandle, TerminationReason,
@@ -427,7 +426,7 @@ impl Harness {
         this
     }
 
-    /// Takes every slot of the constrained peer's outbound channel until the
+    /// Takes every slot of the constrained peer's outbound queue until the
     /// returned permits are dropped.
     async fn constrain(&self) -> Vec<mpsc::OwnedPermit<UpdateMessage>> {
         let sender = self.state.read().await.update_senders[&CONSTRAINED].clone();
@@ -437,33 +436,33 @@ impl Harness {
         permits
     }
 
-    /// The constrained peer is reset with no further prompting, and its next
-    /// session carries exactly `expected`.
+    /// While the permits are held the constrained peer is sent nothing; once
+    /// they are dropped it is sent the change, on the same session, and holds
+    /// exactly `expected`. Its session is never reset.
     async fn assert_recovers(
         &mut self,
         permits: Vec<mpsc::OwnedPermit<UpdateMessage>>,
         expected: &Table,
     ) {
-        // The first message after the request: the change did not get through.
-        match self.constrained.conn().recv().await {
-            BgpMessage::Notification(n) => assert_eq!(
-                n.error,
-                NotificationError::Cease(CeaseError::OutOfResources)
-            ),
-            other => panic!("expected a NOTIFICATION, got {other:?}"),
+        let before = self.constrained.table.clone();
+        // Full means wait: nothing, and in particular no NOTIFICATION.
+        let quiet = Instant::now() + Duration::from_millis(300);
+        while let Ok(message) =
+            tokio::time::timeout_at(quiet.into(), self.constrained.conn().recv()).await
+        {
+            assert!(
+                matches!(message, BgpMessage::Keepalive),
+                "sent while the queue was full: {message:?}"
+            );
         }
+        assert_eq!(self.constrained.table, before);
+        assert_eq!(
+            self.peer_state(CONSTRAINED).await.0,
+            SessionState::Established
+        );
+
         drop(permits);
-        self.constrained.conn = None;
-
-        // What a controller sees while the peer is down.
-        let started = Instant::now();
-        while self.peer_state(CONSTRAINED).await.0 != SessionState::Idle {
-            assert!(started.elapsed() < TIMEOUT, "still reported Established");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-
-        self.constrained.connect().await;
-        assert_eq!(self.constrained.table, *expected);
+        self.constrained.expect_table(expected).await;
         assert_eq!(
             self.peer_state(CONSTRAINED).await,
             (
@@ -471,11 +470,8 @@ impl Harness {
                 u32::try_from(expected.len()).unwrap()
             )
         );
-        assert_eq!(
-            self.terminated(CONSTRAINED),
-            [("notification_sent".to_owned(), 1)]
-        );
-        assert_eq!(self.established(CONSTRAINED), 2);
+        assert_eq!(self.terminated(CONSTRAINED), []);
+        assert_eq!(self.established(CONSTRAINED), 1);
     }
 
     /// The healthy peer is on its first session and holds exactly `expected`.
@@ -546,7 +542,7 @@ impl Harness {
 // ── Origination and withdrawal ───────────────────────────────────────────
 
 #[tokio::test]
-async fn originate_route_overflow_recovers() {
+async fn originate_route_to_a_full_queue_is_delivered_later() {
     let mut daemon = Harness::start().await;
     let permits = daemon.constrain().await;
     daemon.api.originate_route(THIRD.params()).await.unwrap();
@@ -560,7 +556,7 @@ async fn originate_route_overflow_recovers() {
 }
 
 #[tokio::test]
-async fn originate_routes_overflow_recovers_with_replaced_attributes() {
+async fn originate_routes_to_a_full_queue_are_delivered_later_with_replaced_attributes() {
     let mut daemon = Harness::start().await;
     let permits = daemon.constrain().await;
     daemon
@@ -581,7 +577,7 @@ async fn originate_routes_overflow_recovers_with_replaced_attributes() {
 }
 
 #[tokio::test]
-async fn withdraw_originated_route_overflow_leaves_nothing_stale() {
+async fn withdraw_originated_route_to_a_full_queue_leaves_nothing_stale() {
     let mut daemon = Harness::start().await;
     let permits = daemon.constrain().await;
     daemon
@@ -597,7 +593,7 @@ async fn withdraw_originated_route_overflow_leaves_nothing_stale() {
 }
 
 #[tokio::test]
-async fn withdraw_originated_routes_overflow_leaves_nothing_stale() {
+async fn withdraw_originated_routes_to_a_full_queue_leaves_nothing_stale() {
     let mut daemon = Harness::start().await;
     let permits = daemon.constrain().await;
     daemon
@@ -613,7 +609,7 @@ async fn withdraw_originated_routes_overflow_leaves_nothing_stale() {
 // ── Policy re-evaluation ─────────────────────────────────────────────────
 
 #[tokio::test]
-async fn set_export_default_reject_overflow_leaves_nothing_stale() {
+async fn set_export_default_reject_to_a_full_queue_leaves_nothing_stale() {
     let mut daemon = Harness::start().await;
     let permits = daemon.constrain().await;
     daemon
@@ -629,7 +625,7 @@ async fn set_export_default_reject_overflow_leaves_nothing_stale() {
 }
 
 #[tokio::test]
-async fn set_export_default_accept_overflow_recovers() {
+async fn set_export_default_accept_to_a_full_queue_is_delivered_later() {
     let mut daemon = Harness::start().await;
     daemon
         .api
@@ -655,7 +651,7 @@ async fn set_export_default_accept_overflow_recovers() {
 /// The healthy peer's import policy changes, so its route is withdrawn from the
 /// constrained peer.
 #[tokio::test]
-async fn set_import_default_reject_overflow_leaves_nothing_stale() {
+async fn set_import_default_reject_to_a_full_queue_leaves_nothing_stale() {
     let mut daemon = Harness::start().await;
     let permits = daemon.constrain().await;
     daemon
@@ -673,7 +669,7 @@ async fn set_import_default_reject_overflow_leaves_nothing_stale() {
 }
 
 #[tokio::test]
-async fn set_import_default_accept_overflow_recovers() {
+async fn set_import_default_accept_to_a_full_queue_is_delivered_later() {
     let mut daemon = Harness::start().await;
     daemon
         .api
@@ -706,7 +702,7 @@ async fn set_import_default_accept_overflow_recovers() {
 /// the end of the batch. The peer removed is the healthy one, so there is no
 /// third peer to show isolation with here.
 #[tokio::test]
-async fn remove_peer_overflow_leaves_nothing_stale() {
+async fn remove_peer_with_a_full_queue_leaves_nothing_stale() {
     let mut daemon = Harness::start().await;
     let permits = daemon.constrain().await;
     daemon.api.remove_peer(HEALTHY).await.unwrap();
@@ -718,9 +714,11 @@ async fn remove_peer_overflow_leaves_nothing_stale() {
 
 // ── A teardown no request asked for ──────────────────────────────────────
 
-/// The same path as above when the session is simply lost.
+/// The same path as above when the session is simply lost: the withdrawal
+/// the other peer is owed waits for room in its queue, and no command is sent
+/// to its session.
 #[tokio::test]
-async fn overflow_from_a_lost_session_resets_the_other_peer() {
+async fn a_lost_session_with_the_other_peers_queue_full_resets_nothing() {
     let source = Ipv4Addr::new(10, 0, 0, 2);
     let slow = Ipv4Addr::new(10, 0, 0, 3);
     let (source_tx, _source_rx) = mpsc::channel(64);
@@ -772,7 +770,7 @@ async fn overflow_from_a_lost_session_resets_the_other_peer() {
     );
     state.flush_pending();
     while slow_rx.try_recv().is_ok() {}
-    let _full: Vec<_> = std::iter::from_fn(|| slow_tx.clone().try_reserve_owned().ok()).collect();
+    let full: Vec<_> = std::iter::from_fn(|| slow_tx.clone().try_reserve_owned().ok()).collect();
 
     let (slow_commands_tx, mut slow_commands) = mpsc::channel(8);
     let stop_senders = Arc::new(Mutex::new(HashMap::from([(
@@ -795,16 +793,19 @@ async fn overflow_from_a_lost_session_resets_the_other_peer() {
         .await
         .unwrap();
 
-    let command = tokio::time::timeout(TIMEOUT, slow_commands.recv())
-        .await
-        .expect("the stalled peer was not reset")
-        .unwrap();
+    // Nothing for the slow peer's session to do: it is not reset.
     assert!(
-        matches!(
-            &command,
-            SessionCommand::AutomaticStop(n)
-                if n.error == NotificationError::Cease(CeaseError::OutOfResources)
-        ),
-        "expected AutomaticStop(Out of Resources), got {command:?}"
+        tokio::time::timeout(Duration::from_millis(500), slow_commands.recv())
+            .await
+            .is_err(),
+        "a command was sent to the peer whose queue is full"
     );
+    // Room: the withdrawal goes out.
+    drop(full);
+    let update = tokio::time::timeout(TIMEOUT, slow_rx.recv())
+        .await
+        .expect("the withdrawal never went out")
+        .unwrap();
+    assert_eq!(update.withdrawn, vec![nlri(LEARNED)]);
+    assert!(slow_commands.try_recv().is_err());
 }

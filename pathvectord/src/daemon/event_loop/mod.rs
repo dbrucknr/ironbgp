@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use futures::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use pathvector_session::transport::{SessionCommand, SessionEvent};
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
 
@@ -81,6 +82,11 @@ pub(crate) async fn run_event_loop_with_heartbeat(
 /// `heartbeat` each time round and at least every [`HEARTBEAT_INTERVAL`] while
 /// idle. A loop that is stuck in a handler, or cannot get the state lock,
 /// stops beating.
+///
+/// It also owns the waits for room in sessions' UPDATE queues (see
+/// `daemon::pump`): futures held here, not spawned tasks, so stopping the
+/// loop drops them, and with them the sending of whatever is still owed
+/// (ADR-017: work in flight is discarded, not drained).
 pub(crate) async fn run_event_loop_quiescable(
     mut event_rx: Events,
     state: Arc<RwLock<DaemonState>>,
@@ -102,6 +108,11 @@ pub(crate) async fn run_event_loop_quiescable(
     // Wakes an idle loop so that it beats. Under load, each iteration does.
     let mut heartbeat_timer = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    // Sessions whose UPDATE queue filled with work still owed, and the waits
+    // for room in them. Each resolves to the peer and session it was for.
+    let room_requests = Arc::clone(&state.read().await.room);
+    let mut room: FuturesUnordered<BoxFuture<'static, (IpAddr, u64)>> = FuturesUnordered::new();
 
     loop {
         heartbeat.beat();
@@ -138,15 +149,19 @@ pub(crate) async fn run_event_loop_quiescable(
                 batch::on_session_events(peer_ip, event, &mut event_rx, &state, &stop_senders, batch::MAX_BATCH_HOLD).await;
             }
 
-            Ok(()) = fib_changed => timers::on_fib_change(&state, &stop_senders).await,
+            Ok(()) = fib_changed => timers::on_fib_change(&state).await,
 
-            // A peer's outbound channel overflowed. Changes to the state from
-            // outside this loop (the management API, RPKI) can cause that, and
-            // nothing else would wake the loop to reset the peer.
-            () = async {
-                let reset_owed = state.read().await.closing.reset_owed();
-                reset_owed.notified().await;
-            } => timers::on_reset_owed(&state, &event_rx, &stop_senders).await,
+            // A pump, here or under a management request, left work owed to a
+            // session whose queue is full: wait for room in it.
+            () = room_requests.requested() => {
+                for request in room_requests.take() {
+                    room.push(Box::pin(request.wait()));
+                }
+            }
+
+            Some((peer, generation)) = room.next(), if !room.is_empty() => {
+                timers::on_room(&state, peer, generation).await;
+            }
 
             // RFC 4724 §4.2 — GR deadline timer.  Fire whenever the earliest
             // active deadline is reached.  If there are no active GR windows the
@@ -157,7 +172,7 @@ pub(crate) async fn run_event_loop_quiescable(
                     Some(d) => tokio::time::sleep_until(d.into()).await,
                     None    => std::future::pending::<()>().await,
                 }
-            } => timers::on_gr_deadline(&state, &stop_senders).await,
+            } => timers::on_gr_deadline(&state).await,
 
             // RFC 8538 §4.1 stale timer. Separate from the Restart Time above:
             // it keeps running after the session is back.
@@ -167,7 +182,7 @@ pub(crate) async fn run_event_loop_quiescable(
                     Some(d) => tokio::time::sleep_until(d).await,
                     None    => std::future::pending::<()>().await,
                 }
-            } => timers::on_stale_timer(&state, &stop_senders).await,
+            } => timers::on_stale_timer(&state).await,
 
             // RFC 4724 §4.1 — Selection_Deferral_Timer.  Fires once, at
             // whichever family still hasn't released by the deadline (path
@@ -183,7 +198,7 @@ pub(crate) async fn run_event_loop_quiescable(
                     Some(d) => tokio::time::sleep_until(d.into()).await,
                     None    => std::future::pending::<()>().await,
                 }
-            } => timers::on_selection_deferral_expired(&state, &stop_senders).await,
+            } => timers::on_selection_deferral_expired(&state).await,
 
             // Max-prefix idle-hold expiry timer.  When no
             // idle-hold is active, `pending()` keeps this branch dormant.
@@ -200,11 +215,12 @@ pub(crate) async fn run_event_loop_quiescable(
                 }
             } => timers::on_max_prefix_idle_expired(&state, &stop_senders).await,
 
-            _ = mrai_timer.tick() => timers::on_mrai_tick(&state, &stop_senders).await,
+            _ = mrai_timer.tick() => timers::on_mrai_tick(&state).await,
 
             // Idle or not, show that the state lock can still be had: a
-            // loop that cannot take it can process nothing.
-            _ = heartbeat_timer.tick() => drop(state.read().await),
+            // loop that cannot take it can process nothing. Also the fallback
+            // for a lost wake-up of the outbound pump.
+            _ = heartbeat_timer.tick() => timers::on_heartbeat(&state).await,
         }
     }
     if let Some(reply) = handover {

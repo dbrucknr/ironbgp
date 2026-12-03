@@ -23,9 +23,10 @@
 // `Established` for the new one, while the event loop is still behind both
 // (busy with an earlier batch, or the events sit in the forwarding task or the
 // event channel). Until the event loop handles `Terminated`, the daemon treats
-// the old session as up and queues UPDATEs for it on the peer's channel, which
-// the new session shares. The session discards the channel when it reaches
-// Established, but anything queued after that is sent on the new session.
+// the old session as up and queues UPDATEs for it. Before #373 was fixed they
+// went on the peer's one channel, which the new session shared: it discarded
+// the channel when it reached Established, but anything queued after that was
+// sent on the new session.
 //
 // The tests make that lag explicit instead of racing for it: a wrapper around
 // the real session handle holds `Terminated`, and the `Established` behind it,
@@ -34,11 +35,12 @@
 // a hand-driven peer over loopback TCP. The oracle is the peer: the table it
 // builds from the UPDATEs it receives, against the routes the test originated.
 //
-// Both tests fail on `main` (#373): the peer's first UPDATE on the new session
-// announces the route originated in the window, and the peer still holds it
-// after the dump and after later UPDATEs, although it was withdrawn. They are
-// ignored until #373 is fixed; with the event loop not behind (`Terminated`
-// handled before the origination) the same steps pass.
+// Both tests failed before #373 was fixed, when a peer's sessions shared one
+// UPDATE queue: the peer's first UPDATE on the new session announced the route
+// originated in the window, and the peer still held it after the dump and
+// after later UPDATEs, although it was withdrawn. Each session now has its own
+// queue, made when it is Established and closed when it ends, so what was
+// queued for the old one cannot reach the new one.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
@@ -127,8 +129,8 @@ fn kind(event: &SessionEvent) -> &'static str {
 ///
 /// `Terminated` is reported only once the session has also emitted the next
 /// event, so when the test sees it, the session has already done everything
-/// that comes before that event (for `Established`: discarded the UPDATE
-/// channel). The forwarding task asks for the next event only once the
+/// that comes before that event (for `Established`: made its UPDATE queue,
+/// and closed the old one). The forwarding task asks for the next event only once the
 /// previous one is queued for the event loop, so while an event is held,
 /// nothing the session emitted after it reaches the event loop.
 struct Gated {
@@ -166,9 +168,6 @@ impl SessionHandle for Gated {
         }
         self.next = self.inner.next_event().await;
         Some(self.hold(event).await)
-    }
-    fn update_sender(&self) -> mpsc::Sender<UpdateMessage> {
-        self.inner.update_sender()
     }
     fn stop_sender(&self) -> mpsc::Sender<SessionCommand> {
         self.inner.stop_sender()
@@ -472,7 +471,6 @@ async fn reconnect_with_the_event_loop_behind(reconnect: Reconnect) {
 
 /// The connection is lost and the session redials the peer at once.
 #[tokio::test]
-#[ignore = "defect #373: UPDATEs queued for an ended session are sent on its replacement"]
 async fn updates_queued_for_a_lost_session_are_not_sent_on_its_replacement() {
     reconnect_with_the_event_loop_behind(Reconnect::Redial).await;
 }
@@ -482,7 +480,6 @@ async fn updates_queued_for_a_lost_session_are_not_sent_on_its_replacement() {
 /// be closed, and the new one retained" — the fastest replacement there is:
 /// no connect-retry wait and no dial.
 #[tokio::test]
-#[ignore = "defect #373: UPDATEs queued for an ended session are sent on its replacement"]
 async fn updates_queued_for_a_replaced_graceful_restart_session_are_not_sent_on_its_replacement() {
     reconnect_with_the_event_loop_behind(Reconnect::GracefulRestart).await;
 }
