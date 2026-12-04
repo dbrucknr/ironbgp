@@ -29,6 +29,27 @@ the first place below that fits:
 When a PR closes an issue, also close or update the issues it makes obsolete.
 Don't open an issue only to note that a follow-up is possible.
 
+## Tests that come with a change
+
+- **A bug fix includes a regression test that fails without the fix.** Run
+  it against the code before the fix, or against the fix reverted, and say in
+  the PR description that you did. If the defect can't be reproduced in a
+  test, explain why in the PR.
+- **A new check needs a negative control.** For each important verdict,
+  break the code it protects (a mutant, a reverted line, a disabled step) and
+  confirm the test fails. Name the controls in the PR description.
+- **Test failure handling, not only the happy path.** When a change adds or
+  alters how the daemon reacts to an error (I/O failure, a closed channel, a
+  misbehaving peer, malformed input, a timeout, cancellation), add a test that
+  drives that path and checks the intended reaction.
+- **Derive expected results independently** of the implementation, from the
+  RFC, the design record or a model, as described in
+  [ENGINEERING_PRINCIPLES.md](ENGINEERING_PRINCIPLES.md).
+
+Coverage numbers are a pointer to untested code, not evidence on their own.
+Lines that can't be reached, or that need privileges CI lacks, should be
+explained rather than covered by contrived tests.
+
 ## Changelog entries go in `changelog.d/`
 
 Never add an entry to `CHANGELOG.md` directly. Create a new file,
