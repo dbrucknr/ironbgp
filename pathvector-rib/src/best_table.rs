@@ -82,16 +82,17 @@ impl<A: IpAddress> Candidates<A> {
             .map(|(_, r)| r.as_ref())
     }
 
-    /// Stores `route` as `peer`'s candidate, replacing any it had. Leaves
-    /// the winner's index on the same peer.
-    pub(crate) fn upsert(&mut self, peer: PeerId, route: Arc<Route<A>>) {
+    /// Stores `route` as `peer`'s candidate and returns the one it replaces.
+    /// Leaves the winner's index on the same peer.
+    pub(crate) fn upsert(&mut self, peer: PeerId, route: Arc<Route<A>>) -> Option<Arc<Route<A>>> {
         if let Some(slot) = self.routes.iter_mut().find(|(p, _)| *p == peer) {
-            slot.1 = route;
+            Some(std::mem::replace(&mut slot.1, route))
         } else {
             // A first `push` would reserve room for four; most prefixes have
             // one candidate.
             self.routes.reserve_exact(1);
             self.routes.push((peer, route));
+            None
         }
     }
 
@@ -268,7 +269,7 @@ mod tests {
     fn entry(peers: &[u8]) -> Candidates<Ipv4Addr> {
         let mut entry = Candidates::default();
         for &p in peers {
-            entry.upsert(peer(p), route());
+            assert!(entry.upsert(peer(p), route()).is_none());
         }
         entry
     }
