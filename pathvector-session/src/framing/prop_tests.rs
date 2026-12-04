@@ -100,12 +100,13 @@ fn arb_path_attribute() -> impl Strategy<Value = PathAttribute> {
         Just(PathAttribute::AtomicAggregate),
         (arb_asn(), arb_ipv4())
             .prop_map(|(asn, ip)| PathAttribute::Aggregator(Aggregator::new(asn, ip))),
-        prop::collection::vec(any::<u32>().prop_map(Community::new), 0..5)
+        // RFC 7606 §7.8: a community attribute has at least one entry.
+        prop::collection::vec(any::<u32>().prop_map(Community::new), 1..5)
             .prop_map(PathAttribute::Communities),
         prop::collection::vec(
             (any::<u32>(), any::<u32>(), any::<u32>())
                 .prop_map(|(ga, ld1, ld2)| LargeCommunity::new(ga, ld1, ld2)),
-            0..5,
+            1..5,
         )
         .prop_map(PathAttribute::LargeCommunities),
         (

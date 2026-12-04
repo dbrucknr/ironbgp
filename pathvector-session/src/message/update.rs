@@ -79,13 +79,21 @@ pub(super) enum UpdateDecodeOutcome {
     },
 }
 
-/// RFC 7606 §5 per-attribute error policy table.
+/// The approach for an attribute whose value is malformed, by type (RFC 7606
+/// §7, and the attribute's own specification).
 fn rfc7606_policy(type_code: u8) -> AttributeErrorPolicy {
     match type_code {
-        // Well-known: ORIGIN, AS_PATH, NEXT_HOP, LOCAL_PREF → treat as withdraw
-        ATTR_ORIGIN | ATTR_AS_PATH | ATTR_NEXT_HOP | ATTR_LOCAL_PREF => {
-            AttributeErrorPolicy::TreatAsWithdraw
-        }
+        // §7.1–§7.5 (ORIGIN, AS_PATH, NEXT_HOP, MULTI_EXIT_DISC,
+        // LOCAL_PREF), §7.8, §7.14 and RFC 8092 §6 (the three community
+        // attributes) → treat as withdraw
+        ATTR_ORIGIN
+        | ATTR_AS_PATH
+        | ATTR_NEXT_HOP
+        | ATTR_MED
+        | ATTR_LOCAL_PREF
+        | ATTR_COMMUNITY
+        | ATTR_EXTENDED_COMMUNITIES
+        | ATTR_LARGE_COMMUNITY => AttributeErrorPolicy::TreatAsWithdraw,
         // MP_REACH_NLRI: only reached for a family whose encoding is not
         // implemented (see `MpAttrError`); an incorrect attribute of any
         // other family resets the session.
@@ -681,10 +689,11 @@ fn decode_attr_value(
         }
 
         ATTR_COMMUNITY => {
-            if !cur.remaining().is_multiple_of(4) {
+            // RFC 7606 §7.8: "a non-zero multiple of 4".
+            if cur.remaining() == 0 || !cur.remaining().is_multiple_of(4) {
                 return Err(CodecError::InvalidAttribute {
                     type_code,
-                    detail: "COMMUNITY length must be a multiple of 4",
+                    detail: "COMMUNITY length must be a non-zero multiple of 4",
                 });
             }
             let mut communities = Vec::new();
@@ -719,10 +728,11 @@ fn decode_attr_value(
         }
 
         ATTR_EXTENDED_COMMUNITIES => {
-            if !cur.remaining().is_multiple_of(8) {
+            // RFC 7606 §7.14: "a non-zero multiple of 8".
+            if cur.remaining() == 0 || !cur.remaining().is_multiple_of(8) {
                 return Err(CodecError::InvalidAttribute {
                     type_code,
-                    detail: "EXTENDED_COMMUNITIES length must be a multiple of 8",
+                    detail: "EXTENDED_COMMUNITIES length must be a non-zero multiple of 8",
                 });
             }
             let mut ecs = Vec::new();
@@ -766,10 +776,11 @@ fn decode_attr_value(
         }
 
         ATTR_LARGE_COMMUNITY => {
-            if !cur.remaining().is_multiple_of(12) {
+            // RFC 8092 §6: "a non-zero multiple of 12".
+            if cur.remaining() == 0 || !cur.remaining().is_multiple_of(12) {
                 return Err(CodecError::InvalidAttribute {
                     type_code,
-                    detail: "LARGE_COMMUNITY length must be a multiple of 12",
+                    detail: "LARGE_COMMUNITY length must be a non-zero multiple of 12",
                 });
             }
             let mut lcs = Vec::new();
@@ -1036,6 +1047,11 @@ fn encode_path_attributes(attrs: &[PathAttribute], asn_width: AsnWidth) -> Vec<u
     let rest = attrs.iter().filter(|a| !is_mp_nlri_attribute(a));
     for attr in mp.chain(rest) {
         let skip = match attr {
+            // RFC 7606 §7.8, §7.14, RFC 8092 §6: a community attribute with no
+            // entries is malformed to its receiver.
+            PathAttribute::Communities(c) => c.is_empty(),
+            PathAttribute::ExtendedCommunities(c) => c.is_empty(),
+            PathAttribute::LargeCommunities(c) => c.is_empty(),
             PathAttribute::As4Path(p) => asn_width.is_four() || p.is_empty(),
             PathAttribute::As4Aggregator { .. } => asn_width.is_four(),
             _ => false,
@@ -1976,28 +1992,6 @@ mod tests {
     }
 
     #[test]
-    fn test_med_too_short_is_attribute_discard() {
-        let body = update_with_attr(FLAGS_ONT, ATTR_MED, &[0u8; 3]);
-        assert_eq!(
-            decode_raw(&body).unwrap(),
-            UpdateDecodeOutcome::Partial {
-                update: UpdateMessage {
-                    withdrawn: vec![],
-                    attributes: vec![],
-                    announced: vec![]
-                },
-                errors: vec![AttributeDecodeError {
-                    type_code: ATTR_MED,
-                    policy: AttributeErrorPolicy::AttributeDiscard,
-                    detail: "MED must be exactly 4 bytes",
-                }],
-                treat_as_withdraw: false,
-                session_reset: false,
-            }
-        );
-    }
-
-    #[test]
     fn test_aggregator_too_short_is_attribute_discard() {
         let body = update_with_attr(FLAGS_OT, ATTR_AGGREGATOR, &[0u8; 7]); // needs 8
         assert_eq!(
@@ -2095,50 +2089,6 @@ mod tests {
     }
 
     #[test]
-    fn test_community_bad_length_is_attribute_discard() {
-        let body = update_with_attr(FLAGS_OT, ATTR_COMMUNITY, &[0u8; 3]); // not multiple of 4
-        assert_eq!(
-            decode_raw(&body).unwrap(),
-            UpdateDecodeOutcome::Partial {
-                update: UpdateMessage {
-                    withdrawn: vec![],
-                    attributes: vec![],
-                    announced: vec![]
-                },
-                errors: vec![AttributeDecodeError {
-                    type_code: ATTR_COMMUNITY,
-                    policy: AttributeErrorPolicy::AttributeDiscard,
-                    detail: "COMMUNITY length must be a multiple of 4",
-                }],
-                treat_as_withdraw: false,
-                session_reset: false,
-            }
-        );
-    }
-
-    #[test]
-    fn test_extended_communities_bad_length_is_attribute_discard() {
-        let body = update_with_attr(FLAGS_OT, ATTR_EXTENDED_COMMUNITIES, &[0u8; 7]); // not multiple of 8
-        assert_eq!(
-            decode_raw(&body).unwrap(),
-            UpdateDecodeOutcome::Partial {
-                update: UpdateMessage {
-                    withdrawn: vec![],
-                    attributes: vec![],
-                    announced: vec![]
-                },
-                errors: vec![AttributeDecodeError {
-                    type_code: ATTR_EXTENDED_COMMUNITIES,
-                    policy: AttributeErrorPolicy::AttributeDiscard,
-                    detail: "EXTENDED_COMMUNITIES length must be a multiple of 8",
-                }],
-                treat_as_withdraw: false,
-                session_reset: false,
-            }
-        );
-    }
-
-    #[test]
     fn test_as4_aggregator_too_short_is_attribute_discard() {
         let body = update_with_attr(FLAGS_OT, ATTR_AS4_AGGREGATOR, &[0u8; 7]); // needs 8
         assert_eq!(
@@ -2153,28 +2103,6 @@ mod tests {
                     type_code: ATTR_AS4_AGGREGATOR,
                     policy: AttributeErrorPolicy::AttributeDiscard,
                     detail: "AS4_AGGREGATOR must be exactly 8 bytes",
-                }],
-                treat_as_withdraw: false,
-                session_reset: false,
-            }
-        );
-    }
-
-    #[test]
-    fn test_large_community_bad_length_is_attribute_discard() {
-        let body = update_with_attr(FLAGS_OT, ATTR_LARGE_COMMUNITY, &[0u8; 11]); // not multiple of 12
-        assert_eq!(
-            decode_raw(&body).unwrap(),
-            UpdateDecodeOutcome::Partial {
-                update: UpdateMessage {
-                    withdrawn: vec![],
-                    attributes: vec![],
-                    announced: vec![]
-                },
-                errors: vec![AttributeDecodeError {
-                    type_code: ATTR_LARGE_COMMUNITY,
-                    policy: AttributeErrorPolicy::AttributeDiscard,
-                    detail: "LARGE_COMMUNITY length must be a multiple of 12",
                 }],
                 treat_as_withdraw: false,
                 session_reset: false,
@@ -2330,14 +2258,14 @@ mod tests {
 
     #[test]
     fn test_attribute_discard_preserves_other_attrs() {
-        // MED is malformed (3 bytes) but ORIGIN is fine.
+        // AGGREGATOR is malformed (7 bytes) but ORIGIN is fine.
         // The result should be Partial with only ORIGIN in the decoded attrs.
         let mut body = vec![0x00, 0x00]; // no withdrawn
         let origin_attr = [FLAGS_WKM, ATTR_ORIGIN, 0x01, 0x00u8]; // ORIGIN=IGP
-        let bad_med = [FLAGS_ONT, ATTR_MED, 0x03, 0x00, 0x00, 0x00u8]; // MED, 3 bytes (needs 4)
+        let bad_aggregator = [FLAGS_OT, ATTR_AGGREGATOR, 0x07, 0, 0, 0, 0, 0, 0, 0];
         let mut attrs = Vec::new();
         attrs.extend_from_slice(&origin_attr);
-        attrs.extend_from_slice(&bad_med);
+        attrs.extend_from_slice(&bad_aggregator);
         body.extend_from_slice(&u16::try_from(attrs.len()).unwrap().to_be_bytes());
         body.extend_from_slice(&attrs);
 
@@ -2350,9 +2278,9 @@ mod tests {
                     announced: vec![],
                 },
                 errors: vec![AttributeDecodeError {
-                    type_code: ATTR_MED,
+                    type_code: ATTR_AGGREGATOR,
                     policy: AttributeErrorPolicy::AttributeDiscard,
-                    detail: "MED must be exactly 4 bytes",
+                    detail: "AGGREGATOR must be 8 bytes (4-byte ASN mode)",
                 }],
                 treat_as_withdraw: false,
                 session_reset: false,
@@ -3097,20 +3025,17 @@ mod prop_tests {
         (ATTR_NEXT_HOP, &[10, 0, 0]),
         (ATTR_LOCAL_PREF, &[0; 3]),
         (ATTR_ONLY_TO_CUSTOMER, &[0; 3]),
+        (ATTR_MED, &[0; 3]),
+        (ATTR_COMMUNITY, &[]),
+        (ATTR_EXTENDED_COMMUNITIES, &[0; 7]),
+        (ATTR_LARGE_COMMUNITY, &[0; 11]),
     ];
 
     // (type_code, canonical malformed value) for AttributeDiscard attributes.
-    //
-    // Note: zero-length values are valid for COMMUNITY/EXTCOMMUNITY/LARGE_COMMUNITY
-    // (they represent empty lists), so we use wrong-length non-zero values instead.
     const ATTRIBUTE_DISCARD_CASES: &[(u8, &[u8])] = &[
-        (ATTR_MED, &[0; 3]),                  // 3 bytes, needs 4
-        (ATTR_AGGREGATOR, &[0; 7]),           // 7 bytes, needs 8
-        (ATTR_COMMUNITY, &[0; 3]),            // 3 bytes, not multiple of 4
-        (ATTR_EXTENDED_COMMUNITIES, &[0; 7]), // 7 bytes, not multiple of 8
-        (ATTR_AS4_PATH, &[9, 0]),             // unknown segment type
-        (ATTR_AS4_AGGREGATOR, &[0; 7]),       // 7 bytes, needs 8
-        (ATTR_LARGE_COMMUNITY, &[0; 11]),     // 11 bytes, not multiple of 12
+        (ATTR_AGGREGATOR, &[0; 7]),     // 7 bytes, needs 8
+        (ATTR_AS4_PATH, &[9, 0]),       // unknown segment type
+        (ATTR_AS4_AGGREGATOR, &[0; 7]), // 7 bytes, needs 8
     ];
 
     /// The correct (Optional, Transitive) flags for `type_code`, per

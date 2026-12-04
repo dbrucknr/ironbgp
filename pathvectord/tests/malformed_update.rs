@@ -1,5 +1,5 @@
 //! The routes the running daemon holds after a malformed UPDATE, from raw
-//! bytes on a real session (RFC 7606; issues #353 and #354).
+//! bytes on a real session (RFC 7606; issues #353, #354 and #406).
 //!
 //! The decoder's own tests (`pathvector-session`, `rfc7606_*`) prove which
 //! approach each defect gets. These prove what that approach is for: no route
@@ -34,6 +34,9 @@ const MP_REACH_BAD_NEXT_HOP: [u8; 19] = [
 ];
 /// COMMUNITY claiming eight octets with four present (RFC 7606 §4).
 const COMMUNITY_OVERRUN: [u8; 7] = [0xC0, 0x08, 8, 0xFD, 0xE9, 0x00, 0x01];
+
+/// COMMUNITY of three octets, not a multiple of four (RFC 7606 §7.8).
+const COMMUNITY_SHORT: [u8; 6] = [0xC0, 0x08, 3, 0xFD, 0xE9, 0x00];
 
 const KEPT: [u8; 4] = [24, 198, 51, 100];
 const REPLACED: [u8; 4] = [24, 203, 0, 113];
@@ -187,6 +190,22 @@ async fn an_attribute_overrun_withdraws_only_the_routes_of_its_update() {
         &["192.0.2.0/24", "198.51.100.0/24", "2001:db8:1::/48"],
     )
     .await;
+}
+
+/// RFC 7606 §7.8: a malformed Community is treat-as-withdraw. The route its
+/// UPDATE was replacing is removed, not replaced by one without the community
+/// that policy may depend on.
+#[tokio::test]
+async fn a_malformed_community_withdraws_the_route_it_was_replacing() {
+    let peer = FakePeer::bind().await;
+    let (_site, mut daemon, mut session) = daemon_with_routes(&peer).await;
+
+    send(
+        &mut session,
+        &update_frame(&[&ORIGIN_IGP, &AS_PATH, &NEXT_HOP, &COMMUNITY_SHORT], &KEPT),
+    )
+    .await;
+    wait_for_routes(&mut daemon, &["2001:db8:1::/48"]).await;
 }
 
 /// The Data field returns the attribute (RFC 4271 §6.3), which in an extended
