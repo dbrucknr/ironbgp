@@ -2277,6 +2277,10 @@ impl<T: BgpTransport> Session<T> {
         msg: Option<Result<BgpMessage, FramingError>>,
     ) -> FsmInput {
         match msg {
+            Some(Ok(BgpMessage::Notification(n))) => {
+                log_shutdown_communication(self.config.peer_addr, &n);
+                FsmInput::MessageReceived(BgpMessage::Notification(n))
+            }
             // A malformed UPDATE is *not* acted on here. The transport only
             // classifies it (pure, no I/O) and hands the result to the FSM,
             // which applies RFC 4271 §8.2.2's per-state rules first and only
@@ -2294,12 +2298,7 @@ impl<T: BgpTransport> Session<T> {
                 }
                 FsmInput::MalformedUpdate(UpdateRecovery::classify(m))
             }
-            Some(Ok(m)) => {
-                if let BgpMessage::Notification(notification) = &m {
-                    log_shutdown_communication(self.config.peer_addr, notification);
-                }
-                FsmInput::MessageReceived(m)
-            }
+            Some(Ok(m)) => FsmInput::MessageReceived(m),
             Some(Err(e)) => {
                 tracing::warn!(peer = %self.config.peer_addr, error = %e, "codec error on received message");
                 self.header_error = header_error_notification(&e);
