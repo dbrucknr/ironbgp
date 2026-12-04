@@ -51,8 +51,8 @@ use crate::outbound::{
     UpdatePackerV6, eor_ipv4, eor_ipv6,
 };
 
-/// How many free slots a wait for room asks for (or the whole queue, if it
-/// is smaller), so that each wake-up sends a batch rather than one UPDATE.
+/// How many free slots a wait for room asks for (or half the queue, if that
+/// is fewer), so that each wake-up sends a batch rather than one UPDATE.
 pub(crate) const LOW_WATER: usize = 64;
 
 /// A session whose queue filled with work still owed.
@@ -63,11 +63,12 @@ pub(crate) struct RoomRequest {
 }
 
 impl RoomRequest {
-    /// Resolves once [`LOW_WATER`] slots are free (at once, if they are
-    /// already), or the session's queue has closed. The slots are released before it returns: they are for the
-    /// pump.
+    /// Resolves once [`LOW_WATER`] slots, or half the queue if that is fewer,
+    /// are free (at once, if they are already), or the session's queue has
+    /// closed. Half, so that a pump refills the queue before it runs dry.
+    /// The slots are released before it returns: they are for the pump.
     pub(crate) async fn wait(self) -> (IpAddr, u64) {
-        let slots = LOW_WATER.min(self.sender.max_capacity()).max(1);
+        let slots = LOW_WATER.min(self.sender.max_capacity() / 2).max(1);
         drop(self.sender.reserve_many(slots).await);
         (self.peer, self.generation)
     }

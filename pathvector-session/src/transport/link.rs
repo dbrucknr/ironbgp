@@ -106,8 +106,34 @@ pub(super) struct FramedBgpTransport {
     writer: SocketWriter,
 }
 
+/// The most unsent bytes the kernel holds for a session (Linux
+/// `TCP_NOTSENT_LOWAT`): about 32 UPDATEs of 4,096 octets.
+///
+/// Without it the kernel's send buffer autotunes to several MiB (up to
+/// `net.ipv4.tcp_wmem`'s maximum, 4 MiB by default), and while the peer
+/// reads slower than the daemon writes, a table dump fills it. A change made
+/// then (a block during a full-table resend) waits behind all of it. Bounded
+/// here, the dump's backlog stays in the daemon, where later changes take
+/// turns with it (`pathvectord`'s pump), instead of in a FIFO they cannot
+/// pass. Enough to keep the connection busy between two writes of the
+/// session's write batch.
+pub(super) const NOTSENT_LOWAT: u32 = 128 * 1024;
+
+/// Bounds the unsent data the kernel may hold for `stream` (see
+/// [`NOTSENT_LOWAT`]). A failure costs latency, not correctness, so it is
+/// logged and the session goes on.
+fn bound_unsent(stream: &TcpStream) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(e) = socket2::SockRef::from(stream).set_tcp_notsent_lowat(NOTSENT_LOWAT) {
+        tracing::warn!(error = %e, "could not bound the unsent data of a BGP connection");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = stream;
+}
+
 impl FramedBgpTransport {
     pub(super) fn from_stream(stream: TcpStream) -> Self {
+        bound_unsent(&stream);
         let (r, w) = stream.into_split();
         Self {
             reader: SocketReader(FramedRead::new(r, BgpCodec::new())),
