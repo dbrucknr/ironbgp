@@ -332,3 +332,29 @@ impl<T: BgpTransport> Link<T> {
         }
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod notsent_tests {
+    use super::*;
+
+    /// Every BGP connection, dialled or accepted, keeps at most
+    /// [`NOTSENT_LOWAT`] unsent bytes in the kernel, so that a change made
+    /// during a table dump is not queued behind megabytes of it.
+    #[tokio::test]
+    async fn a_connection_bounds_its_unsent_data() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (dialled, accepted) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        for stream in [dialled.unwrap(), accepted.unwrap().0] {
+            let transport = FramedBgpTransport::from_stream(stream);
+            let (_reader, writer) = transport.into_split();
+            let stream: &TcpStream = writer.0.io().as_ref();
+            assert_eq!(
+                socket2::SockRef::from(stream).tcp_notsent_lowat().unwrap(),
+                NOTSENT_LOWAT
+            );
+        }
+    }
+}
