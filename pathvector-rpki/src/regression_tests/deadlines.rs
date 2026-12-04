@@ -14,10 +14,16 @@
 //! this timer starts upon failure of the query and restarts after each
 //! subsequent failure until a query succeeds."
 
-use std::{collections::VecDeque, io, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    io,
+    pin::Pin,
+    sync::Mutex,
+    task::{Context, Poll},
+};
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex},
     time::Instant,
 };
 
@@ -256,6 +262,78 @@ async fn serial_notifies_do_not_hold_the_deadline_open() {
         };
         assert!(error.contains(expected), "{error}");
     }
+}
+
+/// A cache whose every read is immediately another Serial Notify: the client
+/// never has to wait, so no timer ever gets to fire. Writes are swallowed.
+struct NotifyFlood {
+    notify: Vec<u8>,
+    sent: usize,
+}
+
+impl AsyncRead for NotifyFlood {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        while buf.remaining() > 0 {
+            let from = self.sent % self.notify.len();
+            let n = buf.remaining().min(self.notify.len() - from);
+            buf.put_slice(&self.notify[from..from + n]);
+            self.sent += n;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for NotifyFlood {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// The deadline holds even against a cache that sends non-progress without a
+/// pause. Real time: the clock must move while the client is busy.
+#[tokio::test]
+async fn a_flood_of_serial_notifies_does_not_outrun_the_deadline() {
+    let shared = Arc::new(Shared::new());
+    let handle = RtrHandle::from_shared(Arc::clone(&shared));
+    let allowance = Duration::from_millis(200);
+    let timers = Timers::new(allowance, Duration::from_secs(600), allowance);
+    let limits = Limits::unclamped(timers, allowance, allowance);
+    let connect = || async {
+        Ok(NotifyFlood {
+            notify: crate::pdu::encode(
+                RtrVersion::V1,
+                &Pdu::SerialNotify {
+                    session_id: 1,
+                    serial: 9,
+                },
+            ),
+            sent: 0,
+        })
+    };
+    let client = tokio::spawn(run(RtrConfig::default(), limits, shared, connect));
+    wait_for("the flood to be abandoned", || {
+        handle.status().last_error.is_some()
+    })
+    .await;
+    let error = handle.status().last_error.expect("a reason");
+    assert!(error.contains("did not answer the query"), "{error}");
+    client.abort();
 }
 
 /// A PDU that is never finished: part of a header, part of a body, a Length

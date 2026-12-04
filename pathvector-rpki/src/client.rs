@@ -537,6 +537,7 @@ async fn sync<S: AsyncRead + AsyncWrite + Unpin>(
                 .await
                 .ok_or_else(|| timed_out(&exchange, limits))?;
             let Some(frame) = received(connection, shared, *negotiation, read).await? else {
+                note_progress(&mut watchdog, &exchange, limits, false)?;
                 continue;
             };
             let verdict = judge(&mut exchange, shared, &mut staged, &frame);
@@ -559,9 +560,8 @@ async fn sync<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             };
 
-            if protocol::moves_exchange_on(&frame.pdu) {
-                watchdog.progress();
-            }
+            let moved_on = protocol::moves_exchange_on(&frame.pdu);
+            note_progress(&mut watchdog, &exchange, limits, moved_on)?;
 
             match step {
                 Step::Accepted {
@@ -656,6 +656,22 @@ fn timed_out(exchange: &Exchange, limits: Limits) -> RtrError {
         waiting_for: exchange.waiting_for(),
         after: limits.response(),
     }
+}
+
+/// Accounts for a PDU against the response deadline: progress restarts it,
+/// anything else fails once the allowance is used up.
+fn note_progress(
+    watchdog: &mut Watchdog,
+    exchange: &Exchange,
+    limits: Limits,
+    moved_on: bool,
+) -> Result<(), RtrError> {
+    if moved_on {
+        watchdog.progress();
+    } else if watchdog.overdue() {
+        return Err(timed_out(exchange, limits));
+    }
+    Ok(())
 }
 
 /// What a PDU received during an exchange calls for. A Prefix PDU's record is
