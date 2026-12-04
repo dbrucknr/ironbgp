@@ -72,7 +72,8 @@ message Route {
   /// Address (IPv4 or IPv6) of the peer that sent this route.
   /// "local" for routes injected via OriginationService.
   string peer_address = 2;
-  /// Whether the peer is iBGP or eBGP.
+  /// Whether the peer is iBGP or eBGP. UNSPECIFIED exactly when peer_address
+  /// is "local": an originated route has no peer.
   PeerType peer_type = 3;
   /// Forwarding next-hop address (IPv4 or IPv6); empty string if absent. For
   /// an IPv6 next hop that also carries a link-local address, the global address.
@@ -264,7 +265,8 @@ message PeerState {
   uint32 remote_as = 2;
   /// Local AS number.
   uint32 local_as = 3;
-  /// Current BGP FSM state.
+  /// Current BGP FSM state. UNSPECIFIED in a PeerEvent of type REMOVED, where
+  /// there is no session to describe.
   SessionState session_state = 4;
   /// Peer relationship type; UNSPECIFIED when the session is not established.
   PeerType peer_type = 5;
@@ -337,7 +339,7 @@ enum PeerEventType {
 /// A peer state event emitted on the WatchPeers stream.
 message PeerEvent {
   PeerEventType type = 1;
-  /// Present for CURRENT and CHANGED; absent for END_INITIAL.
+  /// Present for CURRENT, CHANGED and REMOVED; absent for END_INITIAL.
   optional PeerState peer = 2;
 }
 
@@ -923,6 +925,7 @@ service OriginationService {
 // ── RPKI (RTR) ───────────────────────────────────────────────────────────────
 
 /// RFC 6811 §2 Route Origin Validation state for a (prefix, origin AS) pair.
+/// UNSPECIFIED is none of the three states and is never sent as a result.
 enum RoaValidityState {
   ROA_VALIDITY_STATE_UNSPECIFIED = 0;
   ROA_VALIDITY_STATE_VALID       = 1;

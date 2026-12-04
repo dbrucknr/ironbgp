@@ -4,8 +4,8 @@
 //! side-effects beyond printing) so they are easy to unit-test.
 
 use pathvector_client::types::{
-    AdvertisedNextHop, AsSegment, AsSegmentType, PeerEvent, PeerEventType, PeerState,
-    PolicyDirection, Route, RouteEvent, RouteEventType, SessionState, StoredPolicy,
+    AdvertisedNextHop, AsSegment, AsSegmentType, PeerEvent, PeerState, PolicyDirection, Route,
+    RouteEvent, SessionState, StoredPolicy,
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -329,26 +329,21 @@ pub fn print_route_detail(route: &Route) {
 /// WITHDRAWN   10.2.0.0/24
 /// ```
 pub fn print_route_event(event: &RouteEvent) {
-    if event.event_type == RouteEventType::EndInitial {
-        println!("END_INITIAL");
-    } else if event.event_type == RouteEventType::Withdrawn {
-        let prefix = event.withdrawn_prefix.as_deref().unwrap_or("?");
-        println!("{:<12} {prefix}", "WITHDRAWN");
-    } else {
-        let label = if event.event_type == RouteEventType::Current {
-            "CURRENT"
-        } else {
-            "ANNOUNCED"
-        };
-        if let Some(route) = &event.route {
-            let via = route
-                .peer_address
-                .map_or_else(|| "local".to_owned(), |a| a.to_string());
-            println!("{:<12} {:<22} via {via}", label, route.prefix);
-        } else {
-            println!("{label}");
-        }
-    }
+    println!("{}", route_event_line(event));
+}
+
+fn route_event_line(event: &RouteEvent) -> String {
+    let (label, route) = match event {
+        RouteEvent::EndInitial => return "END_INITIAL".to_owned(),
+        RouteEvent::Withdrawn(prefix) => return format!("{:<12} {prefix}", "WITHDRAWN"),
+        RouteEvent::Current(route) => ("CURRENT", route),
+        RouteEvent::Announced(route) => ("ANNOUNCED", route),
+        other => return format!("UNKNOWN      {other:?}"),
+    };
+    let via = route
+        .peer_address
+        .map_or_else(|| "local".to_owned(), |a| a.to_string());
+    format!("{label:<12} {:<22} via {via}", route.prefix)
 }
 
 /// Print a single peer event as one line to stdout.
@@ -357,32 +352,30 @@ pub fn print_route_event(event: &RouteEvent) {
 /// CURRENT     192.0.2.1          AS65001  Established
 /// END_INITIAL
 /// CHANGED     192.0.2.1          AS65001  Idle
+/// REMOVED     192.0.2.1          AS65001  Idle
 /// ```
 pub fn print_peer_event(event: &PeerEvent) {
-    if event.event_type == PeerEventType::EndInitial {
-        println!("END_INITIAL");
-    } else {
-        let label = if event.event_type == PeerEventType::Current {
-            "CURRENT"
-        } else {
-            "CHANGED"
-        };
-        if let Some(peer) = &event.peer {
-            let state = match peer.session_state {
-                SessionState::Established => "Established",
-                SessionState::Idle => "Idle",
-                _ => "Unknown",
-            };
-            println!(
-                "{:<12} {:<22} AS{:<8} {state}",
-                label,
-                peer.address.to_string(),
-                peer.remote_as,
-            );
-        } else {
-            println!("{label}");
-        }
-    }
+    println!("{}", peer_event_line(event));
+}
+
+fn peer_event_line(event: &PeerEvent) -> String {
+    let (label, peer) = match event {
+        PeerEvent::EndInitial => return "END_INITIAL".to_owned(),
+        PeerEvent::Current(peer) => ("CURRENT", peer),
+        PeerEvent::Changed(peer) => ("CHANGED", peer),
+        PeerEvent::Removed(peer) => ("REMOVED", peer),
+        other => return format!("UNKNOWN      {other:?}"),
+    };
+    let state = match peer.session_state {
+        SessionState::Established => "Established",
+        SessionState::Idle => "Idle",
+        _ => "Unknown",
+    };
+    format!(
+        "{label:<12} {:<22} AS{:<8} {state}",
+        peer.address.to_string(),
+        peer.remote_as,
+    )
 }
 
 pub(crate) fn format_origin(origin: pathvector_client::types::Origin) -> &'static str {
@@ -455,8 +448,8 @@ mod tests {
 
     use super::*;
     use pathvector_client::types::{
-        Aggregator, AsSegment, AsSegmentType, LargeCommunity, Origin, PeerEvent, PeerEventType,
-        PeerState, PeerType, Route, RouteEvent, RouteEventType, SessionState,
+        Aggregator, AsSegment, AsSegmentType, LargeCommunity, Origin, PeerEvent, PeerState,
+        PeerType, Route, RouteEvent, SessionState,
     };
 
     // ── Originated next hop ───────────────────────────────────────────────────
@@ -647,7 +640,7 @@ mod tests {
 
     fn make_route_minimal() -> Route {
         Route {
-            prefix: "192.0.2.0/24".to_owned(),
+            prefix: "192.0.2.0/24".parse().unwrap(),
             peer_address: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
             peer_type: PeerType::External,
             next_hop: None,
@@ -667,7 +660,7 @@ mod tests {
 
     fn make_route_full() -> Route {
         Route {
-            prefix: "10.0.0.0/8".to_owned(),
+            prefix: "10.0.0.0/8".parse().unwrap(),
             peer_address: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
             peer_type: PeerType::Internal,
             next_hop: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
@@ -738,117 +731,56 @@ mod tests {
 
     // ── Watch event output ────────────────────────────────────────────────────
 
-    fn make_route_event_current() -> RouteEvent {
-        RouteEvent {
-            event_type: RouteEventType::Current,
-            route: Some(make_route_minimal()),
-            withdrawn_prefix: None,
+    // Expected lines follow the examples in each printer's doc comment.
+
+    #[test]
+    fn route_event_lines_name_the_event_and_its_prefix() {
+        let route = make_route_minimal();
+        let local = Route {
+            peer_address: None,
+            ..route.clone()
+        };
+        for (event, words) in [
+            (RouteEvent::EndInitial, vec!["END_INITIAL"]),
+            (
+                RouteEvent::Current(route.clone()),
+                vec!["CURRENT", "192.0.2.0/24", "via", "10.0.0.1"],
+            ),
+            (
+                RouteEvent::Announced(local),
+                vec!["ANNOUNCED", "192.0.2.0/24", "via", "local"],
+            ),
+            (
+                RouteEvent::Withdrawn(route.prefix.clone()),
+                vec!["WITHDRAWN", "192.0.2.0/24"],
+            ),
+        ] {
+            let line = route_event_line(&event);
+            assert_eq!(line.split_whitespace().collect::<Vec<_>>(), words);
+            print_route_event(&event);
         }
+        // The prefix column is padded.
+        assert!(
+            route_event_line(&RouteEvent::Current(route)).contains("192.0.2.0/24           via")
+        );
     }
 
+    /// A removal used to print as `CHANGED`.
     #[test]
-    fn print_route_event_end_initial() {
-        print_route_event(&RouteEvent {
-            event_type: RouteEventType::EndInitial,
-            route: None,
-            withdrawn_prefix: None,
-        });
-    }
-
-    #[test]
-    fn print_route_event_current_with_peer() {
-        print_route_event(&make_route_event_current());
-    }
-
-    #[test]
-    fn print_route_event_current_local_origin() {
-        let mut ev = make_route_event_current();
-        if let Some(ref mut r) = ev.route {
-            r.peer_address = None;
+    fn peer_event_lines_name_the_event() {
+        let up = make_peer(SessionState::Established, Some(PeerType::External));
+        let down = make_peer(SessionState::Idle, None);
+        for (event, label, state) in [
+            (PeerEvent::Current(up.clone()), "CURRENT", "Established"),
+            (PeerEvent::Changed(down.clone()), "CHANGED", "Idle"),
+            (PeerEvent::Removed(down), "REMOVED", "Idle"),
+        ] {
+            let line = peer_event_line(&event);
+            let words: Vec<_> = line.split_whitespace().collect();
+            assert_eq!((words[0], words[3]), (label, state), "{line}");
+            print_peer_event(&event);
         }
-        print_route_event(&ev);
-    }
-
-    #[test]
-    fn print_route_event_announced() {
-        print_route_event(&RouteEvent {
-            event_type: RouteEventType::Announced,
-            route: Some(make_route_minimal()),
-            withdrawn_prefix: None,
-        });
-    }
-
-    #[test]
-    fn print_route_event_announced_no_route() {
-        print_route_event(&RouteEvent {
-            event_type: RouteEventType::Announced,
-            route: None,
-            withdrawn_prefix: None,
-        });
-    }
-
-    #[test]
-    fn print_route_event_withdrawn_with_prefix() {
-        print_route_event(&RouteEvent {
-            event_type: RouteEventType::Withdrawn,
-            route: None,
-            withdrawn_prefix: Some("192.0.2.0/24".to_owned()),
-        });
-    }
-
-    #[test]
-    fn print_route_event_withdrawn_no_prefix() {
-        print_route_event(&RouteEvent {
-            event_type: RouteEventType::Withdrawn,
-            route: None,
-            withdrawn_prefix: None,
-        });
-    }
-
-    #[test]
-    fn print_peer_event_end_initial() {
-        print_peer_event(&PeerEvent {
-            event_type: PeerEventType::EndInitial,
-            peer: None,
-        });
-    }
-
-    #[test]
-    fn print_peer_event_current_established() {
-        print_peer_event(&PeerEvent {
-            event_type: PeerEventType::Current,
-            peer: Some(make_peer(
-                SessionState::Established,
-                Some(PeerType::External),
-            )),
-        });
-    }
-
-    #[test]
-    fn print_peer_event_current_idle() {
-        print_peer_event(&PeerEvent {
-            event_type: PeerEventType::Current,
-            peer: Some(make_peer(SessionState::Idle, Some(PeerType::External))),
-        });
-    }
-
-    #[test]
-    fn print_peer_event_changed() {
-        print_peer_event(&PeerEvent {
-            event_type: PeerEventType::Changed,
-            peer: Some(make_peer(
-                SessionState::Established,
-                Some(PeerType::External),
-            )),
-        });
-    }
-
-    #[test]
-    fn print_peer_event_no_peer() {
-        print_peer_event(&PeerEvent {
-            event_type: PeerEventType::Changed,
-            peer: None,
-        });
+        assert_eq!(peer_event_line(&PeerEvent::EndInitial), "END_INITIAL");
     }
 
     #[test]
