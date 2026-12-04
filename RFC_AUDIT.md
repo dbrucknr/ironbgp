@@ -1027,6 +1027,10 @@ unrecognized version during negotiation (§7 allows either); forgetting the resu
 serial after codes 0 and 5, keeping it after 4, 8 and a broken Error Report.
 Still open: see `TODO.md` 21a.
 
+**Update 2026-12-04 — #92 fixed.** RFC 8210 §§5.3, 5.5, 5.6, 12 and RFC 6810 §§5.6, 10 re-read
+from rfc-editor.org (RFC 8210 has no updating RFC). A duplicate announcement or a withdrawal of
+an unknown record was tolerated; it is now reported as code 7 or 6. See `DECISIONS.md` ADR-028.
+
 ---
 
 # RFC 6811 — BGP Prefix Origin Validation
