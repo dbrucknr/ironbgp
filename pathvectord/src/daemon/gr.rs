@@ -755,7 +755,8 @@ impl DaemonState {
         changed_v6.sort_unstable();
         self.program_fib_v4(fx_v4);
         self.program_fib_v6(fx_v6);
-        // Reset AdjRibOut for a clean reconnect.
+        // Reset AdjRibOut for a clean reconnect. The old one is freed off the
+        // lock: at 3M routes that takes most of what is left of this hold.
         let cfg_pt = self
             .peer_config_types
             .get(&peer_ip)
@@ -764,10 +765,10 @@ impl DaemonState {
         let (new_aro, new_aro_v6) =
             make_adj_ribs_out_pair(expired_peer, cfg_pt, self.rib.reflector_cluster_id());
         if let Some(aro) = self.adj_ribs_out.get_mut(&peer_ip) {
-            *aro = new_aro;
+            super::peering::retire_off_lock(std::mem::replace(aro, new_aro));
         }
         if let Some(aro) = self.adj_ribs_out_v6.get_mut(&peer_ip) {
-            *aro = new_aro_v6;
+            super::peering::retire_off_lock(std::mem::replace(aro, new_aro_v6));
         }
         // Propagate to the other established peers, each by its own next-hop
         // setting (ADR-018).
