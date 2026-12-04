@@ -135,6 +135,25 @@ pub(super) fn make_adj_ribs_out_pair(
     }
 }
 
+/// Drops `table`, a peer's replaced Adj-RIB-Out, on a blocking thread, so
+/// that the caller's hold of the state lock does not pay for it.
+///
+/// Freeing a table of millions of routes takes about half a second at 3M
+/// (#281 part 4), and the tables are replaced, at a session's teardown and
+/// at its establishment, under the state lock. Nothing reads the old table
+/// again. Without a runtime (some unit tests) it is dropped here.
+pub(super) fn retire_off_lock<T: Send + 'static>(table: T) {
+    #[cfg(test)]
+    if super::mutants::active(super::mutants::Mutant::RetiredInline) {
+        drop(table);
+        return;
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(move || drop(table))),
+        Err(_) => drop(table),
+    }
+}
+
 /// Resolves the effective RFC 9234 role for `peer`, or `None` if Role/OTC
 /// must not apply to this session.
 ///
@@ -317,4 +336,55 @@ pub(super) fn base_export_policy<R: BgpRoute>(
         install_otc_export_term(&mut policy, role, Asn::new(local_as));
     }
     policy
+}
+
+#[cfg(test)]
+mod retire_tests {
+    use super::retire_off_lock;
+    use crate::daemon::mutants::{Mutant, activate};
+    use std::sync::mpsc;
+    use std::thread::ThreadId;
+    use std::time::Duration;
+
+    struct Table(mpsc::Sender<ThreadId>);
+
+    impl Drop for Table {
+        fn drop(&mut self) {
+            let _ = self.0.send(std::thread::current().id());
+        }
+    }
+
+    fn dropped_on(table_rx: &mpsc::Receiver<ThreadId>) -> ThreadId {
+        table_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the table was never dropped")
+    }
+
+    /// A replaced Adj-RIB-Out is freed off the caller's thread, which holds
+    /// the state lock.
+    #[tokio::test]
+    async fn a_replaced_table_is_freed_off_the_lock_holders_thread() {
+        let (tx, rx) = mpsc::channel();
+        retire_off_lock(Table(tx));
+        assert_ne!(dropped_on(&rx), std::thread::current().id());
+    }
+
+    /// Negative control: dropped where it is replaced, it is freed on the
+    /// caller's thread, and the check above fails.
+    #[tokio::test]
+    async fn the_off_lock_check_fails_when_the_table_is_retired_inline() {
+        let _mutant = activate(Mutant::RetiredInline);
+        let (tx, rx) = mpsc::channel();
+        retire_off_lock(Table(tx));
+        assert_eq!(dropped_on(&rx), std::thread::current().id());
+    }
+
+    /// Without a runtime there is no blocking pool: the table is dropped at
+    /// once.
+    #[test]
+    fn without_a_runtime_a_table_is_dropped_at_once() {
+        let (tx, rx) = mpsc::channel();
+        retire_off_lock(Table(tx));
+        assert_eq!(rx.try_recv().unwrap(), std::thread::current().id());
+    }
 }
