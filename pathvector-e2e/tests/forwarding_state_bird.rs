@@ -1,0 +1,479 @@
+//! `[daemon] forwarding_state_after_restart` (ADR-027) against BIRD, a
+//! Graceful Restart helper that reads the Forwarding State (F) bit.
+//!
+//! The daemon originates three blocks, BIRD learns them, and the daemon is
+//! restarted. While it is down the controller withdraws one block
+//! ([`WITHDRAWN_WHILE_DOWN`]): after the restart only [`KEPT`] is replayed.
+//! A sampler reads BIRD's table throughout. Expectations, from the RFC text:
+//!
+//! - RFC 4724 §4.2, while the daemon is down: BIRD "MUST retain the routes
+//!   received from the peer ... and MUST mark them as stale".
+//! - RFC 4724 §4.2, at reconnection: "if the "Forwarding State" bit for a
+//!   specific address family is not set in the newly received Graceful
+//!   Restart Capability ... the Receiving Speaker MUST immediately remove all
+//!   the stale routes". So with F clear the kept blocks go missing until the
+//!   first update; with F set they must never go missing.
+//! - RFC 4724 §4.2, with F set: "Once the End-of-RIB marker for an address
+//!   family is received from the peer, it MUST immediately remove any routes
+//!   from the peer that are still marked as stale". So the withdrawn block is
+//!   gone by End-of-RIB at the latest, not kept to the Restart Time.
+//!
+//! Each run prints the two bounds ADR-027 defines, measured at BIRD: how long
+//! a kept block was missing, and how long the withdrawn block lingered after
+//! the stop.
+
+use std::{
+    collections::BTreeSet,
+    io::Write as _,
+    net::Ipv4Addr,
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use pathvector_client::{
+    DaemonClient as _, PathvectorClient,
+    types::{Origin, OriginateRouteParams, ReplayOutcome},
+};
+use pathvector_e2e::{
+    BIRD_IMAGE, ContainerGuard, DockerNetwork, PATHVECTORD_GRPC_PORT, SubnetPool, alloc_grpc_port,
+    alloc_test_id, bird_ip, bird_pathvectord_ip, docker_start,
+    receiving_next_hop::DAEMON_IMAGE_VARIABLE, wait_container_healthy, wait_for_established,
+};
+use tempfile::NamedTempFile;
+
+const KEPT: [&str; 2] = ["198.51.100.0/24", "192.0.2.128/25"];
+const WITHDRAWN_WHILE_DOWN: &str = "203.0.113.0/24";
+/// The Restart Time the daemon advertises.
+const RESTART_TIME: u16 = 120;
+/// How long the daemon stays down.
+const DOWN: Duration = Duration::from_secs(2);
+
+/// The pathvectord image: `PATHVECTOR_E2E_DAEMON_IMAGE` (`name:tag`), else
+/// `pathvector-e2e:latest`.
+fn daemon_image() -> String {
+    std::env::var(DAEMON_IMAGE_VARIABLE).unwrap_or_else(|_| "pathvector-e2e:latest".to_owned())
+}
+
+fn bird_config(pathvectord_ip: &str) -> NamedTempFile {
+    let mut f = NamedTempFile::new().unwrap();
+    write!(
+        f,
+        r"
+log stderr all;
+router id 1.0.0.1;
+protocol device {{}}
+protocol bgp pathvectord {{
+    local as 65001;
+    neighbor {pathvectord_ip} as 65002;
+    passive;
+    # RFC 4724 receiving speaker (BIRD's default, stated).
+    graceful restart aware;
+    debug {{ states, routes, events }};
+    ipv4 {{ import all; export none; }};
+}}
+"
+    )
+    .unwrap();
+    f
+}
+
+fn daemon_config(bird_ip: &str, setting: bool) -> NamedTempFile {
+    let mut f = NamedTempFile::new().unwrap();
+    write!(
+        f,
+        r#"
+[daemon]
+local_as  = 65002
+bgp_id    = "10.0.0.2"
+hold_time = 9
+grpc_port = {PATHVECTORD_GRPC_PORT}
+management = {{ address = "0.0.0.0", allow_insecure = true }}
+fib_install = false
+graceful_restart_time = {RESTART_TIME}
+replay_timeout = 60
+shutdown_mode = "retain"
+forwarding_state_after_restart = {setting}
+
+[[peers]]
+address = "{bird_ip}"
+port = 179
+remote_as = 65001
+export_default = "accept"
+import_default = "reject"
+connect_retry_time = 1
+"#
+    )
+    .unwrap();
+    f
+}
+
+fn docker(args: &[&str]) {
+    let status = Command::new("docker")
+        .args(args)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "docker {args:?}: {status}");
+}
+
+/// The blocks BIRD has from the daemon, or `None` if it could not be read.
+fn bird_blocks(bird: &str) -> Option<BTreeSet<String>> {
+    let out = Command::new("docker")
+        .args([
+            "exec",
+            bird,
+            "birdc",
+            "show",
+            "route",
+            "protocol",
+            "pathvectord",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Some(
+        [KEPT[0], KEPT[1], WITHDRAWN_WHILE_DOWN]
+            .into_iter()
+            .filter(|p| text.contains(p))
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// One reading of BIRD's table, at a time since the stop.
+struct Sample {
+    at: Duration,
+    blocks: BTreeSet<String>,
+}
+
+/// What a restart looked like at BIRD.
+struct Observed {
+    samples: Vec<Sample>,
+    /// BIRD's log from the stop on.
+    log: String,
+}
+
+impl Observed {
+    /// The longest run of readings in which some kept block was missing:
+    /// from the first such reading to the next one that had them all. A
+    /// lower bound on the true gap (it can fall between two readings).
+    fn longest_kept_gap(&self) -> Duration {
+        let mut longest = Duration::ZERO;
+        let mut since: Option<Duration> = None;
+        for s in &self.samples {
+            let complete = KEPT.iter().all(|k| s.blocks.contains(*k));
+            match (complete, since) {
+                (false, None) => since = Some(s.at),
+                (true, Some(start)) => {
+                    longest = longest.max(s.at.saturating_sub(start));
+                    since = None;
+                }
+                _ => {}
+            }
+        }
+        if let (Some(start), Some(last)) = (since, self.samples.last()) {
+            longest = longest.max(last.at.saturating_sub(start));
+        }
+        longest
+    }
+
+    fn kept_ever_missing(&self) -> bool {
+        self.samples
+            .iter()
+            .any(|s| !KEPT.iter().all(|k| s.blocks.contains(*k)))
+    }
+
+    /// When the withdrawn block was first seen gone, since the stop.
+    fn withdrawn_gone_at(&self) -> Option<Duration> {
+        self.samples
+            .iter()
+            .find(|s| !s.blocks.contains(WITHDRAWN_WHILE_DOWN))
+            .map(|s| s.at)
+    }
+
+    /// BIRD's log lines that remove a kept block. BIRD logs every route it
+    /// removes from the protocol's table (`debug { routes }`), so this sees a
+    /// removal the sampler could miss between two readings.
+    fn kept_removals(&self) -> Vec<&str> {
+        self.log
+            .lines()
+            .filter(|l| l.contains("removed") && KEPT.iter().any(|k| l.contains(k)))
+            .collect()
+    }
+}
+
+/// How the daemon is stopped.
+#[derive(Clone, Copy, Debug)]
+enum Stop {
+    /// SIGTERM: a `retain` stop, the planned restart.
+    Planned,
+    /// SIGKILL: a crash.
+    Crash,
+}
+
+async fn connect(port: u16) -> PathvectorClient {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut client = PathvectorClient::connect(format!("http://127.0.0.1:{port}")).unwrap();
+        if client.originated_routes().await.is_ok() {
+            return client;
+        }
+        assert!(Instant::now() < deadline, "the daemon's API never answered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn route(prefix: &str) -> OriginateRouteParams {
+    OriginateRouteParams {
+        prefix: prefix.to_owned(),
+        next_hop: "10.0.0.1".parse().unwrap(),
+        origin: Origin::Igp,
+        communities: vec![],
+        large_communities: vec![],
+        extended_communities: vec![],
+        local_pref: None,
+        med: None,
+        next_hop_requirement: pathvector_client::types::NextHopRequirement::default(),
+    }
+}
+
+async fn replay(client: &mut PathvectorClient, prefixes: &[&str]) {
+    client
+        .originate_routes(prefixes.iter().map(|p| route(p)).collect())
+        .await
+        .unwrap();
+    let instance = client
+        .originated_routes()
+        .await
+        .unwrap()
+        .daemon_instance_id
+        .unwrap();
+    assert_eq!(
+        client.complete_replay(&instance).await.unwrap(),
+        ReplayOutcome::Released
+    );
+}
+
+async fn wait_for_bird(bird: &str, done: impl Fn(&BTreeSet<String>) -> bool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !bird_blocks(bird).is_some_and(|b| done(&b)) {
+        assert!(Instant::now() < deadline, "BIRD never got there: {what}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Runs the scenario and returns what BIRD showed.
+async fn restart(setting: bool, stop: Stop) -> Observed {
+    let test_id = alloc_test_id();
+    let grpc_port = alloc_grpc_port();
+    let network = DockerNetwork::create_in(format!("pv-fstate-{test_id}"), SubnetPool::INTEROP);
+    let bird_addr = bird_ip(network.subnet());
+    let pv_addr = bird_pathvectord_ip(network.subnet());
+
+    let bird_cfg = bird_config(&pv_addr);
+    let bird = docker_start(
+        &format!("bird-fstate-{test_id}"),
+        BIRD_IMAGE,
+        &network_name(&network),
+        Some(&bird_addr),
+        false,
+        bird_cfg.path().to_str().unwrap(),
+        "/etc/bird/bird.conf",
+        None,
+        None,
+    );
+    wait_container_healthy(&bird.0, Duration::from_secs(30));
+
+    let pv_cfg = daemon_config(&bird_addr, setting);
+    let pv = start_daemon(test_id, &network, &pv_addr, &pv_cfg, grpc_port);
+
+    let bird_peer: Ipv4Addr = bird_addr.parse().unwrap();
+    let mut client = connect(grpc_port).await;
+    replay(&mut client, &[KEPT[0], KEPT[1], WITHDRAWN_WHILE_DOWN]).await;
+    wait_for_established(&mut client, bird_peer, Duration::from_secs(30))
+        .await
+        .unwrap();
+    wait_for_bird(&bird.0, |b| b.len() == 3, "all three blocks").await;
+
+    // Sample BIRD from just before the stop until told to finish.
+    let stopped = Instant::now();
+    let log_since = chrono_now(&bird.0);
+    let done = Arc::new(AtomicBool::new(false));
+    let sampler = spawn_sampler(bird.0.clone(), stopped, Arc::clone(&done));
+
+    match stop {
+        Stop::Planned => docker(&["stop", "-t", "10", &pv.0]),
+        Stop::Crash => docker(&["kill", &pv.0]),
+    }
+    tokio::time::sleep(DOWN).await;
+    docker(&["start", &pv.0]);
+    let mut client = connect(grpc_port).await;
+    // The controller replays what it still wants: not the withdrawn block.
+    replay(&mut client, &KEPT).await;
+    wait_for_established(&mut client, bird_peer, Duration::from_secs(30))
+        .await
+        .unwrap();
+    // End-of-RIB at the latest, so well before the Restart Time.
+    wait_for_bird(
+        &bird.0,
+        |b| !b.contains(WITHDRAWN_WHILE_DOWN) && KEPT.iter().all(|k| b.contains(*k)),
+        "the withdrawn block gone and the kept ones present",
+    )
+    .await;
+    // A little more, so that a late removal would be seen.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    done.store(true, Ordering::Relaxed);
+    let readings = sampler.join().unwrap();
+
+    let log = bird_log(&bird.0, &log_since);
+
+    drop((pv, bird, network));
+    let observed = Observed {
+        samples: readings,
+        log,
+    };
+    eprintln!(
+        "setting = {setting}, stop = {stop:?}: {} samples; longest kept gap {:?}; \
+         withdrawn block gone {:?} after the stop; kept removals logged: {}",
+        observed.samples.len(),
+        observed.longest_kept_gap(),
+        observed.withdrawn_gone_at(),
+        observed.kept_removals().len()
+    );
+    observed
+}
+
+/// Starts pathvectord with the config at `cfg` mounted, on `address`.
+fn start_daemon(
+    test_id: u32,
+    network: &DockerNetwork,
+    address: &str,
+    cfg: &NamedTempFile,
+    grpc_port: u16,
+) -> ContainerGuard {
+    let out = Command::new("docker")
+        .args([
+            "run",
+            "--detach",
+            &format!("--name=pathvectord-fstate-{test_id}"),
+            &format!("--network={}", network.name()),
+            &format!("--ip={address}"),
+            &format!(
+                "--volume={}:/etc/pathvectord.toml",
+                cfg.path().to_str().unwrap()
+            ),
+            &format!("--publish={grpc_port}:{PATHVECTORD_GRPC_PORT}"),
+            &daemon_image(),
+            "/etc/pathvectord.toml",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "docker run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    ContainerGuard(String::from_utf8(out.stdout).unwrap().trim().to_owned())
+}
+
+/// Reads BIRD's table as fast as `docker exec` allows until `done`.
+fn spawn_sampler(
+    bird: String,
+    since: Instant,
+    done: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<Vec<Sample>> {
+    std::thread::spawn(move || {
+        let mut samples = vec![];
+        while !done.load(Ordering::Relaxed) {
+            if let Some(blocks) = bird_blocks(&bird) {
+                samples.push(Sample {
+                    at: since.elapsed(),
+                    blocks,
+                });
+            }
+        }
+        samples
+    })
+}
+
+/// BIRD's log since `since` (its own clock).
+fn bird_log(bird: &str, since: &str) -> String {
+    let log = Command::new("docker")
+        .args(["logs", "--since", since, bird])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&log.stdout).into_owned() + &String::from_utf8_lossy(&log.stderr)
+}
+
+fn network_name(network: &DockerNetwork) -> String {
+    network.name().to_owned()
+}
+
+/// The container's clock, for `docker logs --since`.
+fn chrono_now(container: &str) -> String {
+    let out = Command::new("docker")
+        .args(["exec", container, "date", "-u", "+%Y-%m-%dT%H:%M:%S.%NZ"])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// The planned restart with the setting: F is set, so BIRD keeps the kept
+/// blocks throughout (none is ever missing, and BIRD never logs removing
+/// one), and removes the withdrawn block at End-of-RIB.
+#[tokio::test]
+async fn with_the_setting_a_planned_restart_leaves_no_gap_at_bird() {
+    let observed = restart(true, Stop::Planned).await;
+    assert!(
+        observed.kept_removals().is_empty(),
+        "BIRD removed a kept block:\n{}",
+        observed.kept_removals().join("\n")
+    );
+    assert!(
+        !observed.kept_ever_missing(),
+        "a kept block was missing for {:?}",
+        observed.longest_kept_gap()
+    );
+    let gone = observed
+        .withdrawn_gone_at()
+        .expect("the withdrawn block was never removed");
+    assert!(
+        gone < Duration::from_secs(u64::from(RESTART_TIME)),
+        "the withdrawn block lingered {gone:?}, as long as the Restart Time"
+    );
+}
+
+/// The same restart without the setting, unchanged from before ADR-027: F is
+/// clear, and BIRD removes the kept blocks at reconnection (RFC 4724 §4.2)
+/// and learns them again. Also shows that the oracle above sees a removal.
+#[tokio::test]
+async fn without_the_setting_a_planned_restart_flushes_at_bird() {
+    let observed = restart(false, Stop::Planned).await;
+    assert!(
+        !observed.kept_removals().is_empty(),
+        "BIRD did not remove the kept blocks at reconnection; log:\n{}",
+        observed.log
+    );
+    assert!(observed.withdrawn_gone_at().is_some());
+}
+
+/// A crash with the setting on: no planned restart was recorded, so F is
+/// clear and BIRD flushes at reconnection, as without the setting (RFC 4724
+/// §4.1: F "to 0 in all other cases").
+#[tokio::test]
+async fn with_the_setting_a_crash_still_flushes_at_bird() {
+    let observed = restart(true, Stop::Crash).await;
+    assert!(
+        !observed.kept_removals().is_empty(),
+        "BIRD did not remove the kept blocks at reconnection; log:\n{}",
+        observed.log
+    );
+    assert!(observed.withdrawn_gone_at().is_some());
+}

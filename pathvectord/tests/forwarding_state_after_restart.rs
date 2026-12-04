@@ -1,0 +1,196 @@
+//! `[daemon] forwarding_state_after_restart` (ADR-027), on the real binary,
+//! seen from a peer on loopback: the Forwarding State (F) bit of the first
+//! OPEN after each kind of stop, and what precedes End-of-RIB.
+//!
+//! The expectations come from the RFC text:
+//!
+//! - RFC 4724 §4.1: "If one wants to apply graceful restart only when the
+//!   restart is planned (as opposed to both planned and unplanned restart),
+//!   then one way to accomplish this would be to set the Forwarding State bit
+//!   to 1 after a planned restart, and to 0 in all other cases." Here a
+//!   planned restart is a SIGTERM stop with `shutdown_mode = "retain"`; a
+//!   SIGKILL is the unplanned case.
+//! - RFC 4724 §4.1: "Unless allowed via configuration, the "Forwarding State"
+//!   bit ... can be set only if the forwarding state has indeed been
+//!   preserved", so without the setting F stays 0 after any restart.
+//! - RFC 4724 §4.2: with F set the peer keeps what it retained and "Once the
+//!   End-of-RIB marker for an address family is received from the peer, it
+//!   MUST immediately remove any routes from the peer that are still marked
+//!   as stale". So what precedes End-of-RIB must be the whole replayed set,
+//!   and a block the controller did not replay must be absent from it; the
+//!   peer's sweep at End-of-RIB is then what withdraws that block.
+//!
+//! What a real Graceful Restart peer does with the bit is in
+//! `pathvector-e2e/tests/forwarding_state_bird.rs`.
+
+mod common;
+
+use common::*;
+use pathvector_client::{DaemonClient as _, types::ReplayOutcome};
+
+/// Replayed after the restart.
+const KEPT: [&str; 2] = ["192.0.2.128/25", "198.51.100.0/24"];
+/// Originated before the restart and not replayed: the controller withdrew it
+/// while the daemon was down.
+const WITHDRAWN_WHILE_DOWN: &str = "203.0.113.0/24";
+
+const EXPORTING: &str = "export_default = \"accept\"\nconnect_retry_time = 1\n";
+
+/// A daemon that may set F after a planned restart, with every condition
+/// validation asks for. `setting` turns the setting itself on or off.
+fn site(peer: &RoutePeer, setting: bool) -> Site {
+    let mut site = Site::new(peer.table(EXPORTING));
+    site.graceful_restart_time = 300;
+    site.daemon_lines = format!(
+        "replay_timeout = 60\nfib_install = false\nshutdown_mode = \"retain\"\n\
+         forwarding_state_after_restart = {setting}\n"
+    );
+    RoutePeer::listen_for(&mut site);
+    site
+}
+
+fn record(site: &Site) -> std::path::PathBuf {
+    let mut path = site.config().into_os_string();
+    path.push(".planned-restart");
+    path.into()
+}
+
+fn set(prefixes: &[&str]) -> Announced {
+    prefixes.iter().map(|p| (*p).to_owned()).collect()
+}
+
+/// Originates `prefixes`, completes the replay and establishes the session.
+async fn replay_and_accept(daemon: &mut Daemon, peer: &RoutePeer, prefixes: &[&str]) -> Session {
+    daemon
+        .client
+        .originate_routes(prefixes.iter().map(|p| route(p)).collect())
+        .await
+        .unwrap();
+    let (instance, _) = daemon.originated().await;
+    assert_eq!(
+        daemon.client.complete_replay(&instance).await.unwrap(),
+        ReplayOutcome::Released
+    );
+    peer.accept(daemon).await
+}
+
+/// The first process: F is 0 (nothing was preserved, there was no previous
+/// process), and the peer learns all three blocks.
+async fn first_run(site: &Site, peer: &RoutePeer) -> (Daemon, Session) {
+    let mut daemon = site.start().await;
+    let all = [KEPT[0], KEPT[1], WITHDRAWN_WHILE_DOWN];
+    let mut session = replay_and_accept(&mut daemon, peer, &all).await;
+    assert_eq!(
+        session.forwarding_state_bits(),
+        [false, false],
+        "first start"
+    );
+    assert_eq!(session.initial_update().await, set(&all));
+    (daemon, session)
+}
+
+/// SIGTERM, and the wait for a clean exit.
+async fn stop(mut daemon: Daemon) {
+    daemon.signal("TERM");
+    let status = daemon.exit_status(TIMEOUT).await;
+    assert!(status.success(), "{status}:\n{}", daemon.log_text());
+}
+
+/// The planned restart: F is 1 for both families on the first OPEN, and what
+/// precedes End-of-RIB is exactly the replayed set, without the block the
+/// controller withdrew while the daemon was down.
+#[tokio::test]
+async fn after_a_planned_restart_the_first_open_claims_preserved_forwarding() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, true);
+    let (daemon, _session) = first_run(&site, &peer).await;
+    stop(daemon).await;
+    assert!(record(&site).exists(), "a retain stop records the restart");
+
+    let mut daemon = site.start().await;
+    assert!(!record(&site).exists(), "the start removes the record");
+    let mut session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(
+        session.forwarding_state_bits(),
+        [true, true],
+        "RFC 4724 §4.1: F after a planned restart, when configuration allows it"
+    );
+    // R stays as `restarting` says (false here): the setting does not touch it.
+    assert_eq!(session.restart_flags() & 0b1000, 0, "R");
+    assert_eq!(
+        session.initial_update().await,
+        set(&KEPT),
+        "End-of-RIB follows the replayed set, and only it"
+    );
+}
+
+/// The unplanned case: a crash (SIGKILL) leaves no record, and F is 0.
+#[tokio::test]
+async fn after_a_crash_the_first_open_claims_nothing() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, true);
+    let (daemon, _session) = first_run(&site, &peer).await;
+    daemon.kill();
+    assert!(!record(&site).exists());
+
+    let mut daemon = site.start().await;
+    let mut session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(
+        session.forwarding_state_bits(),
+        [false, false],
+        "RFC 4724 §4.1: F is 0 in all cases but a planned restart"
+    );
+    assert_eq!(session.initial_update().await, set(&KEPT));
+}
+
+/// A record serves one start: a crash after the start that used it is
+/// unplanned again.
+#[tokio::test]
+async fn a_crash_after_a_planned_restart_claims_nothing() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, true);
+    let (daemon, _session) = first_run(&site, &peer).await;
+    stop(daemon).await;
+
+    let mut daemon = site.start().await;
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(session.forwarding_state_bits(), [true, true]);
+    drop(session);
+    daemon.kill();
+
+    let mut daemon = site.start().await;
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(session.forwarding_state_bits(), [false, false]);
+}
+
+/// With the setting off, the same planned restart is unchanged from before
+/// ADR-027: no record is written, and F is 0 (RFC 4724 §4.1, "Unless allowed
+/// via configuration").
+#[tokio::test]
+async fn without_the_setting_a_planned_restart_claims_nothing() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, false);
+    let (daemon, _session) = first_run(&site, &peer).await;
+    stop(daemon).await;
+    assert!(
+        !record(&site).exists(),
+        "nothing is recorded with the setting off"
+    );
+
+    let mut daemon = site.start().await;
+    let mut session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(session.forwarding_state_bits(), [false, false]);
+    assert_eq!(session.initial_update().await, set(&KEPT));
+}
+
+/// A record left from a run with the setting on is removed by a start with
+/// it off, so turning the setting on again later cannot revive it after a
+/// crash.
+#[tokio::test]
+async fn a_start_with_the_setting_off_still_removes_the_record() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, false);
+    std::fs::write(record(&site), "left over\n").unwrap();
+    let _daemon = site.start().await;
+    assert!(!record(&site).exists());
+}

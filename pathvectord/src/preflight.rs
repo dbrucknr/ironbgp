@@ -127,6 +127,7 @@ pub(crate) fn prepare(path: &Path, host: &dyn Host) -> Result<Prepared, Refused>
         ),
     }
     cfg.sidecar_path = Some(store.path().to_path_buf());
+    cfg.planned_restart_record = Some(crate::planned_restart::beside_config(path));
 
     // The file's peers and the sidecar's, together: the daemon will run the
     // union, so that is what must hold.

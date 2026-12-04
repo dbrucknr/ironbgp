@@ -163,6 +163,7 @@ fn daemon_config(peers: Vec<config::PeerConfig>) -> config::Config {
             restarting: false,
             selection_deferral_time: 0,
             replay_timeout: 0,
+            forwarding_state_after_restart: false,
             rpki: None,
             tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
             shutdown_deadline: Default::default(),
@@ -172,6 +173,8 @@ fn daemon_config(peers: Vec<config::PeerConfig>) -> config::Config {
         peers,
         sidecar_path: None,
         restored: Default::default(),
+        planned_restart_record: None,
+        previous_stop: Default::default(),
     }
 }
 
@@ -182,6 +185,7 @@ fn spawn_config() -> SpawnConfig {
         hold_time: 90,
         graceful_restart_time: 0,
         configured_restarting: false,
+        first_open_forwarding: crate::daemon::gr_local::ForwardingState::NotPreserved,
         confederation_id: None,
         startup_instant: std::time::Instant::now(),
         md5_enforcement: Md5Enforcement::Required,

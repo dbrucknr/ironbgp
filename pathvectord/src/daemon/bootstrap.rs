@@ -45,6 +45,7 @@ use crate::persistence::{DynamicPeerStore, PeerPersistence};
 use crate::{
     config, fib as crate_fib, grpc,
     management::ManagementListener,
+    planned_restart,
     shutdown::{self, ShutdownDeadline, ShutdownMessage, ShutdownMode, Signal, StopRequests},
     supervision::{
         FatalFailure, Startup, Supervisor, Task,
@@ -175,10 +176,20 @@ where
     F: Fn(SessionConfig) -> H + Clone + Send + Sync + 'static,
     W: FibWrite + Send + Sync + 'static,
 {
+    let mut cfg = cfg;
+    // Before any session exists, and whatever the configuration: a record of
+    // a planned restart is used by this start or by none (ADR-027).
+    if let Some(record) = &cfg.planned_restart_record {
+        cfg.previous_stop = planned_restart::take(record);
+    }
     let policy = ShutdownPolicy {
         deadline: cfg.daemon.shutdown_deadline,
         mode: cfg.daemon.shutdown_mode,
         message: cfg.daemon.shutdown_message.clone(),
+        planned_restart_record: cfg.planned_restart_record.clone().filter(|_| {
+            cfg.daemon.forwarding_state_after_restart
+                && cfg.daemon.shutdown_mode == ShutdownMode::Retain
+        }),
     };
     let booted = match boot(cfg, management, spawn_fn, &health, kernel, &mut stop).await {
         Ok(booted) => booted,
@@ -220,6 +231,22 @@ where
             StopOutcome::Abandoned
         }
     };
+    // A `retain` stop that ran is a planned restart: the next start may set
+    // the Forwarding State bit (ADR-027). An abandoned one is not recorded.
+    if let (StopOutcome::Done(_), Some(record)) = (&outcome, &policy.planned_restart_record) {
+        match planned_restart::record(record) {
+            Ok(()) => tracing::info!(
+                path = %record.display(),
+                "planned restart recorded: the next start sets the Forwarding State bit"
+            ),
+            Err(e) => tracing::error!(
+                path = %record.display(),
+                error = %e,
+                "cannot record the planned restart: the next start clears the \
+                 Forwarding State bit, and peers remove our routes when the sessions return"
+            ),
+        }
+    }
     Exit::Stopped(Stopped { signal, outcome })
 }
 
@@ -228,6 +255,9 @@ struct ShutdownPolicy {
     deadline: ShutdownDeadline,
     mode: ShutdownMode,
     message: Option<ShutdownMessage>,
+    /// Where a finished stop records a planned restart: set only with
+    /// `forwarding_state_after_restart` and `shutdown_mode = "retain"`.
+    planned_restart_record: Option<std::path::PathBuf>,
 }
 
 /// A started daemon: what watches it, and what stops it.
@@ -432,6 +462,7 @@ where
                 configured_restarting: cfg.daemon.restarting,
                 confederation_id: cfg.daemon.confederation_id,
                 startup_instant: daemon_start, // R-bit expires after graceful_restart_time secs
+                first_open_forwarding: SpawnConfig::first_open_forwarding(&cfg),
                 md5_enforcement: cfg.daemon.tcp_md5_enforcement.into(),
             },
             peer_store,
@@ -979,6 +1010,7 @@ where
         configured_restarting: cfg.daemon.restarting,
         confederation_id: cfg.daemon.confederation_id,
         startup_instant: std::time::Instant::now(),
+        first_open_forwarding: SpawnConfig::first_open_forwarding(cfg),
         md5_enforcement,
     };
 

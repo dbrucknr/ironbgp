@@ -294,6 +294,7 @@ async fn run_commands(state: &Arc<RwLock<DaemonState>>, commands: Vec<DaemonComm
             hold_time: 90,
             graceful_restart_time: 0,
             configured_restarting: false,
+            first_open_forwarding: crate::daemon::gr_local::ForwardingState::NotPreserved,
             confederation_id: None,
             startup_instant: Instant::now(),
             md5_enforcement: Md5Enforcement::Required,

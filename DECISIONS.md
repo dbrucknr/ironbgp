@@ -862,6 +862,8 @@ the controller signals that its replay is complete, or the timeout passes.
 5. Automatic persistence is not added to imply continuity.
 6. The Forwarding State bit is not set because the controller's replay completed. Replay
    completion is not preserved forwarding state (RFC 4724 §4.1, below).
+   *Partially reversed by ADR-027:* `forwarding_state_after_restart`, opt-in, sets it after a
+   planned restart where `fib_install = false` and the replay hold is on.
 7. Release on timeout is the chosen recovery policy for a partial replay: sessions start
    with whatever the controller has sent. The hold bounds the **startup delay**, not the
    **missing-block interval**: if the controller never completes its replay, routes it has
@@ -1219,3 +1221,179 @@ NOTIFICATION message". For that peer `retain` was no gentler than `withdraw`.
   clear (RFC 4724 §4.2): this change does not close the restart gap of #282.
 - In `retain`, `SessionEvent::Retired` reports `NotOwed` for such a peer; the shutdown counts
   it clean once the connection is closed.
+
+---
+
+## ADR-027 — Opt-in Forwarding State bit after a planned restart
+
+**Date:** 2026-12-04  
+**Status:** **Accepted by the owner as opt-in and off by default** (issue #282, related, not
+closed). Partially reverses ADR-019 decision 6 and `PERSISTENCE.md` "Not done: setting the F bit"
+for one configuration. The answers from the router's operators are still open (below).
+
+### Context
+
+ADR-019 left a restart gap. With `shutdown_mode = "retain"` (ADR-026) a Graceful Restart router
+keeps our blocks stale while the daemon is down and held for the replay. But the new process's
+first OPEN has the Forwarding State (F) bit clear, and RFC 4724 §4.2 then has the router "MUST
+immediately remove all the stale routes from the peer that it is retaining for that address
+family". At 3M routes and one BIRD 3.4.1 receiver the router was short of the table for 6.84 s
+in each of two runs; a throwaway build that forced F = 1 left a gap of 0 s (issue #282,
+measurement of 2026-12-03).
+
+**This design assumes the router flushes when F = 0.** That is what RFC 4724 §4.2 requires, and
+RFC 8538 keeps the rule (§4: if the bit is not set "the relevant routes will be flushed").
+GoBGP 4.5.0 was seen keeping stale routes until End-of-RIB with F = 0; that is one
+implementation's behaviour, and nothing here or in the operator documentation relies on it.
+
+### Decision
+
+1. `[daemon] forwarding_state_after_restart` (bool, default `false`). When on, the first OPEN to
+   each peer after a **planned restart** sets F for IPv4 and IPv6 unicast. Every other OPEN is
+   unchanged: before this the first OPEN after any start had F = 0, and an OPEN that
+   re-establishes a session this process already had has F = 1 (RFC 8538 §4); the R bit is still
+   decided by `restarting` alone.
+2. **Planned restarts only.** A planned restart is a stop on SIGTERM or SIGINT, with
+   `shutdown_mode = "retain"` and the setting on, that ran its shutdown sequence. The stopping
+   process records it in `<config file>.planned-restart`. Every start removes that file before
+   any session exists, whether the setting is on or off, and believes it only if the removal
+   succeeded. So:
+   - a crash, a SIGKILL, an abandoned stop (a second signal), a `withdraw` stop or a stop with
+     the setting off leaves no record, and the next first OPEN has F = 0;
+   - a record serves at most one start, so a crash after that start is unplanned again;
+   - a start that cannot remove the record, or that exits before any session, loses it, and the
+     next start has F = 0. Errors fall to the old behaviour, never to a claim.
+3. **Validation refuses the setting** (`pathvectord check` and startup alike, ADR-015) unless
+   all of the following hold, with one error for each that does not:
+   - `graceful_restart_time > 0`, or no family is listed and there is no bit to set;
+   - `replay_timeout > 0`, so that End-of-RIB follows the controller's replay (below);
+   - `replay_timeout` below the advertised (clamped) Restart Time: the hold alone must fit inside
+     the router's reconnection deadline. Without the setting this is still only a warning;
+   - `fib_install = false`;
+   - `shutdown_mode = "retain"`.
+4. End-of-RIB ordering is unchanged and is what makes the bit safe. The replay hold (ADR-019)
+   starts no session before `CompleteReplay` or `replay_timeout`. Each session's initial update
+   is the whole Adj-RIB-Out, and End-of-RIB is sent once every prefix of it has been sent
+   (`outbound_queue.rs`, "End-of-RIB"). So at the router, End-of-RIB follows the replayed set,
+   and its §4.2 sweep removes exactly the blocks the controller did not replay.
+
+### Rationale
+
+**The clauses**, re-read from rfc-editor.org on 2026-12-04. RFC 4724 is updated only by RFC 8538
+(rfc-editor.org metadata), which does not change the clauses below except where noted.
+
+- RFC 4724 §3 defines the bit: "the Forwarding State (F) bit, which can be used to indicate
+  whether the forwarding state for routes that were advertised with the given AFI and SAFI has
+  indeed been preserved during the previous BGP restart. When set (value 1), the bit indicates
+  that the forwarding state has been preserved."
+- RFC 4724 §4.1: "Unless allowed via configuration, the "Forwarding State" bit for an address
+  family in the capability can be set only if the forwarding state has indeed been preserved for
+  that address family during the restart."
+- RFC 4724 §4.1: "If one wants to apply graceful restart only when the restart is planned (as
+  opposed to both planned and unplanned restart), then one way to accomplish this would be to set
+  the Forwarding State bit to 1 after a planned restart, and to 0 in all other cases." Decision 2
+  is this sentence.
+- RFC 4724 §4.2: once re-established with F clear the receiver "MUST immediately remove all the
+  stale routes"; with F set it "MUST replace the stale routes by the routing updates received from
+  the peer. Once the End-of-RIB marker for an address family is received from the peer, it MUST
+  immediately remove any routes from the peer that are still marked as stale for that address
+  family." And: "If the session does not get re-established within the "Restart Time" that the
+  peer advertised previously, the Receiving Speaker MUST delete all the stale routes".
+- RFC 4724 §4: "The End-of-RIB marker MUST be sent by a BGP speaker to its peer once it completes
+  the initial routing update". Decision 4.
+- RFC 8538 §4: "Once the session is re-established, both BGP speakers SHOULD set their Forwarding
+  State bit to 1. If the Forwarding State bit is not set, then, according to the procedures in
+  Section 4.2 of [RFC4724], the relevant routes will be flushed". This SHOULD is about sessions
+  where "N" was exchanged and a NOTIFICATION other than Hard Reset ended the session.
+  **"N" is not a prerequisite for this setting**: it matters only where a NOTIFICATION ends the
+  session, and only if both peers sent it (RFC 8538 §§2–4). After a `retain` stop a router with
+  "N" exchanged retains through the Cease (RFC 8538 §4), and one without "N" retains because no
+  NOTIFICATION is sent (RFC 4724 §4.2, ADR-026). Either way the F bit is what decides the flush.
+- RFC 8538 §4.1 makes the receiver's stale timer mandatory, suggested default 180 s: a second
+  deadline, independent of the Restart Time.
+
+**Why an origination-only speaker with `fib_install = false` may set the bit.** §3 speaks of "the
+forwarding state for routes that were advertised". For a router that is its own FIB: the entries
+that carry traffic for those routes through it. pathvectord with `fib_install = false` programs
+no forwarding state at all. The host's forwarding table is not written by BGP, so a restart of
+the daemon neither removes nor changes anything in it, and the traffic for the advertised blocks
+is forwarded (or discarded) by the router and by whatever the next hops name, none of which
+depends on the daemon process. In that reading the forwarding state for the advertised routes
+is unchanged by the restart, so "has indeed been preserved" is literally true.
+
+**The weakness, stated plainly.** That reading is an interpretation. RFC 4724 was written for a
+speaker whose forwarding plane outlives its control plane; a speaker that forwards nothing makes
+the claim vacuously true rather than demonstrated. The bit also carries a second meaning to the
+receiver: "keep my old routes until my End-of-RIB", which is a statement about the **control
+plane** (the old routes are still what I mean to advertise), and a daemon that lost its
+originated routes on restart cannot know that until the controller has replayed. This decision
+relies on §4.1's "Unless allowed via configuration" for that part, and on decision 4 to make it
+true by the time it matters: End-of-RIB is sent only after the replay, so the routes the router
+keeps until then are exactly those the controller is about to confirm, and the sweep removes the
+rest. Where the advertised next hops are this host and the router forwards to it, or a block's
+meaning depends on anything that runs only with the daemon, the claim is false, and no check
+here can detect it. **So this is a deliberate, opt-in deviation from the default rule of §4.1,
+permitted by its configuration clause, for an operator who has confirmed those conditions.**
+
+**Why planned restarts only.** The §4.1 sentence above names this split. After a crash the same
+forwarding argument holds, but the stop was not chosen: nothing ensured the controller is ready
+to replay, and the restart may repeat. With F = 0 after a crash the router flushes at
+reconnection, which bounds how long a block withdrawn during the outage can stay (below). Whether
+crashes should also set the bit is an **open question for the owner**, pending the router team.
+This does not mean blocks vanish at once after a crash: a Graceful Restart router keeps them
+stale until the session returns, the Restart Time passes or its stale timer fires (the
+obsolete-block bound below, F = 0 column).
+
+### The two bounds
+
+Times are measured from the stop (for a crash, from when the router detects it):
+
+- `D` downtime, `S` startup to ready, `P` replay until `CompleteReplay` (at most `replay_timeout`,
+  then release with what was sent), `C` connect retries and session establishment, so the
+  session is back at `R = D + S + P + C`;
+- `U` from Established until a block's UPDATE is processed at the router, and `E` until
+  End-of-RIB is (`U ≤ E` for a block in the initial update);
+- `RT` the Restart Time the stopped process advertised, capped by any local limit at the router;
+  `ST` the router's stale timer. When each starts is router-specific (an operator question).
+
+| | Planned, setting on (F = 1) | Setting off, or a crash (F = 0) | `withdraw`, or no Graceful Restart |
+|---|---|---|---|
+| Longest a wanted block is missing | **0** if `R < RT` and `R + E < ST`; otherwise from `min(RT, ST)` to `R + U`. A block replayed only after a timeout release: from `R + E` to its UPDATE | from `R` to `R + U` (≈ `U`); if `R ≥ RT`, from `RT` | from the stop to `R + U` |
+| Longest an obsolete block (withdrawn while down) lingers | `min(R + E, ST)` if `R < RT`, else `min(RT, ST)` | `min(R, RT, ST)` | 0 (withdrawn at the stop) |
+
+So the setting trades a shorter missing interval for a longer obsolete one: by `E`, the time
+the initial update takes, at most `ST`. A longer `RT` or `ST` lengthens both the window in which
+the restart can succeed and how long an obsolete block can stay. Measured values are in the PR
+for this ADR and in `PERSISTENCE.md`.
+
+**The budget.** `D + S + P + C` must fit comfortably inside `RT` (validation refuses
+`replay_timeout ≥ RT` with the setting on, but cannot know `D`, `S` or `C`), and `R + E` inside
+`ST`. The operator questions are in `PILOT_RUNBOOK.md` section 6.
+
+### Alternatives
+
+- **Persist the originated set and re-advertise it at startup** (issue #282 option b): a second
+  owner of origination state, older than the controller's intent; with F = 0 the flush still
+  happens. Rejected.
+- **Hold End-of-RIB alone** (option c): already done by the replay hold; without F = 1 the flush
+  happens at the OPEN, before End-of-RIB.
+- **Accept and document the gap** (option d): what the setting's default keeps.
+- **Longer stale timers** extend survival only by also extending how long obsolete blocks stay.
+  For stronger continuity the preferred direction is **two speakers fed the same authoritative
+  state, withdrawals included** (#285), so that a restart of one is covered by the other. Not
+  implemented here.
+
+### Consequences
+
+- With the setting off, behaviour is unchanged, except that every start removes a stale
+  `<config>.planned-restart` if one exists.
+- The router must be a Graceful Restart helper that reads the bit, and accept our Restart Time;
+  neither is verified on the target router.
+- Open questions for the owner and the router's operators: should a crash also set the bit; does
+  the router honour F (flushing at F = 0); its local restart-time cap and stale timer and when
+  each starts; whether the advertised next hops forward without this host.
+- Evidence: `pathvectord/tests/forwarding_state_after_restart.rs` (the bit on the wire after a
+  planned stop, a crash, a crash after a planned restart, and with the setting off; End-of-RIB
+  after exactly the replayed set); `pathvector-e2e/tests/forwarding_state_bird.rs` (BIRD keeps
+  the blocks with the setting and flushes without it or after a crash; the withdrawn block goes
+  by End-of-RIB); unit tests for the encoding and each refusal.

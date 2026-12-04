@@ -340,6 +340,7 @@ impl Daemon {
                 restarting,
                 selection_deferral_time: 0,
                 replay_timeout: 0,
+                forwarding_state_after_restart: false,
                 rpki: None,
                 tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
                 shutdown_deadline: Default::default(),
@@ -349,6 +350,8 @@ impl Daemon {
             peers: vec![peer_cfg.clone()],
             sidecar_path: None,
             restored: Default::default(),
+            planned_restart_record: None,
+            previous_stop: Default::default(),
         };
         let (held_tx, held) = if hold_established {
             let (tx, rx) = mpsc::channel(1);
@@ -387,6 +390,7 @@ impl Daemon {
                 hold_time: 90,
                 graceful_restart_time,
                 configured_restarting: restarting,
+                first_open_forwarding: crate::daemon::gr_local::ForwardingState::NotPreserved,
                 confederation_id: None,
                 startup_instant: Instant::now(),
                 md5_enforcement: cfg.daemon.tcp_md5_enforcement.into(),

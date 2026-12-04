@@ -1,5 +1,7 @@
 // daemon/capabilities.rs — SpawnConfig and BGP capability advertisement.
-use super::gr_local::{ForwardingState, LocalRestartBits, RestartState, SessionHistory};
+use super::gr_local::{
+    ForwardingState, LocalRestartBits, RestartState, SessionHistory, first_open_forwarding,
+};
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
@@ -18,6 +20,9 @@ pub(super) struct SpawnConfig {
     pub(super) configured_restarting: bool,
     /// Instant the daemon process started; used to expire the R-bit window.
     pub(super) startup_instant: std::time::Instant,
+    /// The F bit of every OPEN to a peer this process has not yet had an
+    /// Established session with: see [`first_open_forwarding`] (ADR-027).
+    pub(super) first_open_forwarding: ForwardingState,
     /// RFC 5065 Confederation Identifier, if this daemon is a confederation
     /// Member-AS. Threaded into [`SessionConfig::confederation_member`]
     /// resolution at each session spawn via `effective_confederation_member`.
@@ -95,6 +100,12 @@ pub(super) fn warn_if_md5_best_effort(enforcement: Md5Enforcement, peers: &[conf
 }
 
 impl SpawnConfig {
+    /// The first-open F bit `cfg` asks for: `forwarding_state_after_restart`
+    /// and a planned restart, both (ADR-027).
+    pub(super) fn first_open_forwarding(cfg: &config::Config) -> ForwardingState {
+        first_open_forwarding(cfg.daemon.forwarding_state_after_restart, cfg.previous_stop)
+    }
+
     /// Build the capabilities for a session being spawned right now with a
     /// peer of the given `history`.
     ///
@@ -129,7 +140,7 @@ impl SpawnConfig {
         SessionCapabilities::new(
             advertised_as,
             self.graceful_restart_time,
-            LocalRestartBits::for_open(history, restart),
+            LocalRestartBits::for_open(history, restart, self.first_open_forwarding),
             role,
         )
     }
