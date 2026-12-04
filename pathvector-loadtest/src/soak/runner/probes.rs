@@ -265,6 +265,7 @@ impl Soak {
         let mut s = LongStall {
             backed_up: None,
             ended: None,
+            connection_closed: false,
             watched: Duration::ZERO,
             notification: None,
             send_hold_expired: 0.0,
@@ -290,8 +291,7 @@ impl Soak {
                 s.ended = Some(now);
                 break;
             }
-            let deadline = s.backed_up.unwrap_or(now) + hold + SEND_HOLD_MARGIN;
-            if now >= deadline {
+            if now >= watch_until(s.backed_up) {
                 break;
             }
             if Instant::now() >= next_round && s.others.is_ok() {
@@ -312,8 +312,9 @@ impl Soak {
         }
         s.watched = stopped.elapsed();
         self.resume_reading();
-        // Whatever it can still read, then the end of the connection.
-        self.ends(Role::SlowPeer).await;
+        // Whatever it can still read, then the end of the connection: seen by
+        // the peer, before the harness closes anything itself.
+        s.connection_closed = self.ends(Role::SlowPeer).await;
         s.notification = self.peers[Role::SlowPeer].link().notification;
         s.send_hold_expired =
             self.outbound(Role::SlowPeer).await?.send_hold_expired - start.send_hold_expired;

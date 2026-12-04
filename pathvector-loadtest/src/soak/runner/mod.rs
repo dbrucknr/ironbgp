@@ -130,8 +130,8 @@ mod probes;
 mod steps;
 
 use outbound::{
-    LongStall, Outbound, SEND_HOLD_LOGGED, SEND_HOLD_MARGIN, ShortStall, long_stall_verdict,
-    send_hold_time, short_stall_verdict,
+    LongStall, Outbound, SEND_HOLD_LOGGED, ShortStall, long_stall_verdict, send_hold_time,
+    short_stall_verdict, watch_until,
 };
 
 type Res<T = ()> = Result<T, String>;

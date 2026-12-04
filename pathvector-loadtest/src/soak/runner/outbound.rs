@@ -49,6 +49,15 @@ pub(super) const SEND_HOLD_LOGGED: &str = "Send Hold Timer Expired";
 /// polling and a loaded host.
 pub(super) const SEND_HOLD_MARGIN: Duration = Duration::from_secs(30);
 
+/// How long after a peer stopped reading the harness watches its session, as
+/// a function of when its queue was first seen backed up: one `SendHoldTime`
+/// and the margin after that. A queue never seen backed up gets the bound it
+/// would have had if it backed up at once, so the watch always ends.
+#[must_use]
+pub(super) fn watch_until(backed_up: Option<Duration>) -> Duration {
+    backed_up.unwrap_or(Duration::ZERO) + send_hold_time() + SEND_HOLD_MARGIN
+}
+
 /// RFC 9687 §6: "the greater of: 8 minutes or 2 times the negotiated
 /// `HoldTime`". Every peer offers [`HOLD`] and so does the daemon's
 /// configuration, so that is the negotiated `HoldTime`. `pathvectord` has no
@@ -201,6 +210,9 @@ pub(super) struct LongStall {
     pub backed_up: Option<Duration>,
     /// When the daemon stopped reporting it Established, from the same point.
     pub ended: Option<Duration>,
+    /// Whether the harness then saw the TCP connection itself end, once it
+    /// read again: what the peer sees, not the daemon's own report.
+    pub connection_closed: bool,
     /// How long the harness watched for that.
     pub watched: Duration,
     pub notification: Option<(u8, u8)>,
@@ -224,6 +236,14 @@ pub(super) fn long_stall_verdict(s: &LongStall) -> Result<String, String> {
     let notification = s
         .notification
         .map_or_else(|| "none read".to_string(), |(c, sc)| format!("{c}/{sc}"));
+    if let Some(ended) = s.ended
+        && !s.connection_closed
+    {
+        return Err(format!(
+            "the daemon stopped reporting it Established after {ended:?}, but the connection \
+             stayed open (RFC 9687 §5: the BGP connection MUST be closed)"
+        ));
+    }
     // An early end is the failure whatever else was seen: a daemon that resets
     // a full queue at once may not get as far as reporting it full.
     if let Some(ended) = s.ended
@@ -300,6 +320,16 @@ mod tests {
     fn send_hold_time_is_the_rfc_9687_default_for_the_harness_hold_time() {
         // HOLD is 9 s, so 2 × HoldTime is 18 s and 8 minutes is the greater.
         assert_eq!(send_hold_time(), Duration::from_secs(480));
+    }
+
+    /// The watch is bounded whether or not the queue is ever seen backed up.
+    #[test]
+    fn the_watch_ends_even_if_the_queue_never_backs_up() {
+        assert_eq!(watch_until(None), Duration::from_secs(480 + 30));
+        assert_eq!(
+            watch_until(Some(Duration::from_secs(91))),
+            Duration::from_secs(91 + 480 + 30)
+        );
     }
 
     #[test]
@@ -382,6 +412,7 @@ mod tests {
         LongStall {
             backed_up: Some(Duration::from_secs(2)),
             ended: Some(Duration::from_secs(483)),
+            connection_closed: true,
             watched: Duration::from_secs(483),
             notification: None,
             send_hold_expired: 1.0,
@@ -443,6 +474,24 @@ mod tests {
             ..long_ok()
         };
         assert!(long_stall_verdict(&edge).is_ok());
+        // Reported ended at the right time, but the socket stayed open.
+        let open = LongStall {
+            connection_closed: false,
+            ..long_ok()
+        };
+        let why = long_stall_verdict(&open).unwrap_err();
+        assert!(why.contains("connection stayed open"), "{why}");
+        // A queue never seen backed up, and a session never closed: the
+        // watch ended at its fixed bound, and the run fails.
+        let idle = LongStall {
+            backed_up: None,
+            ended: None,
+            connection_closed: false,
+            watched: watch_until(None),
+            ..long_ok()
+        };
+        let why = long_stall_verdict(&idle).unwrap_err();
+        assert!(why.contains("never seen backed up"), "{why}");
         for bad in [
             LongStall {
                 send_hold_expired: 0.0,
