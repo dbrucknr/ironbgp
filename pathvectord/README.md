@@ -1750,7 +1750,7 @@ warning on each.
 
 | Feature | Status |
 |---|---|
-| RFC 7606 revised error handling | Implemented: a malformed path attribute is handled by "treat-as-withdraw" or "attribute discard" as RFC 7606 assigns, not by a session reset. Open gaps: a malformed `MP_REACH_NLRI` / `MP_UNREACH_NLRI` does not always reset the session ([#353](https://github.com/dbrucknr/pathvector/issues/353)), and an attribute length that overruns the Total Attribute Length resets it instead of treat-as-withdraw ([#354](https://github.com/dbrucknr/pathvector/issues/354)). See [`pathvector-session/RFC.md`](../pathvector-session/RFC.md#rfc-7606--revised-error-handling-for-bgp-update-messages) |
+| RFC 7606 revised error handling | Implemented: a malformed path attribute is handled by "treat-as-withdraw" or "attribute discard", and an incorrect `MP_REACH_NLRI` / `MP_UNREACH_NLRI` by a session reset. Open gap: a malformed MED or community attribute, or an internal peer's ORIGINATOR_ID or CLUSTER_LIST, is discarded where §7 says "treat-as-withdraw". See [`pathvector-session/RFC.md`](../pathvector-session/RFC.md#rfc-7606--revised-error-handling-for-bgp-update-messages) |
 | BGP port binding | Binding port 179 requires root or `CAP_NET_BIND_SERVICE`; use port 1179 in development |
 
 ---
