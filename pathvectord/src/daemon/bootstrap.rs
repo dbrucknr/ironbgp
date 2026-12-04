@@ -201,6 +201,37 @@ where
                 format!("{}: cannot be removed: {error}; {taint}", record.display()),
             );
         }
+        if let planned_restart::Taken::NotAFile { kind } = &taken {
+            tracing::error!(
+                reason = Condition::PlannedRestartRecordNotAFile.code(),
+                path = %record.display(),
+                kind,
+                "the planned-restart record path is not a regular file, so it is not a \
+                 record: it is left as it is, and this start clears the Forwarding State \
+                 bit. Remove it, or set [daemon] planned_restart_record to a plain path"
+            );
+            health.degrade(
+                Condition::PlannedRestartRecordNotAFile,
+                format!("{} is {kind}; left untouched", record.display()),
+            );
+        }
+        if let planned_restart::Taken::NotDurable { error } = &taken {
+            tracing::error!(
+                reason = Condition::PlannedRestartRecordNotDurable.code(),
+                path = %record.display(),
+                %error,
+                "the planned-restart record was removed but its directory could not be \
+                 flushed, so it could come back after a power loss: this start clears the \
+                 Forwarding State bit"
+            );
+            health.degrade(
+                Condition::PlannedRestartRecordNotDurable,
+                format!(
+                    "{}: removed, but the directory could not be flushed: {error}",
+                    record.display()
+                ),
+            );
+        }
     }
     // Said now, not found after the next restart: a record the stop cannot
     // write turns the setting into a no-op (ADR-027).

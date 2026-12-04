@@ -2637,6 +2637,7 @@ dependencies = [
  "dhat",
  "futures",
  "http",
+ "libc",
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-util",

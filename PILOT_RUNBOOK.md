@@ -504,6 +504,10 @@ If it says **"NOT tainted"**, delete the file before the next start, or turn
 within the Restart Time sets F wrongly. That can blackhole traffic until our updates and
 End-of-RIB replace the stale routes, or until the router's stale timer, if it has one enabled
 (ADR-027, "Accepted limitation").
+`planned_restart_record_not_a_file` means the record path is a symlink or a directory. The daemon
+leaves it untouched and clears F at every start until it is replaced with a plain path.
+`planned_restart_record_not_durable` means a removal could not be flushed, so that start cleared F.
+Check the filesystem.
 
 `pathvectord check` refuses `forwarding_state_after_restart` with `replay_timeout` not below the
 advertised Restart Time; it cannot know the rest. A longer Restart Time or stale timer widens the

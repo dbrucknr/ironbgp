@@ -17,7 +17,10 @@ with the setting off. A record that exists and cannot be removed does not stop t
 start clears F, reports `planned_restart_record_stuck` as degraded for its lifetime, and taints
 the record in place so that a later start does not reuse it. If neither removal nor taint works
 (a read-only filesystem), the reason says "NOT tainted" and an operator must delete the record:
-ADR-027 records this as an accepted limitation. A record older than the Restart Time is
+ADR-027 records this as an accepted limitation. Nothing at the record's path is followed. A
+symlink or other non-file is not a record: it is left untouched and reported
+(`planned_restart_record_not_a_file`), and `pathvectord check` warns on it. A removal is flushed
+to disk before the record is believed (`planned_restart_record_not_durable` if that fails). A record older than the Restart Time is
 not believed. The record's path and its temporary file may not be the configuration file, the
 sidecar or the FIB journal, whatever the setting, compared on resolved paths.
 

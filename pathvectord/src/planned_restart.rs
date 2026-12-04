@@ -50,7 +50,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::owner_only_file::OwnerOnlyFile;
+use crate::owner_only_file::{Disk, OsDisk, OwnerOnlyFile, parent_dir};
 
 /// The line that makes a record evidence of a planned restart.
 pub(crate) const PLANNED: &str = "state = planned";
@@ -73,9 +73,9 @@ pub(crate) enum PreviousStop {
 /// What a start found at the record's path.
 #[derive(Debug)]
 pub(crate) enum Taken {
-    /// Removed, and evidence of a planned restart.
+    /// Removed durably, and evidence of a planned restart.
     Planned,
-    /// Nothing there, or removed and not believed.
+    /// Nothing there, or removed durably and not believed.
     Unknown,
     /// There, and could not be removed. Not believed.
     Stuck {
@@ -84,13 +84,30 @@ pub(crate) enum Taken {
         /// What was done so that a later start does not believe it.
         taint: Taint,
     },
+    /// Something other than a regular file is at the path (a symlink, say).
+    /// It is not a record, and it is left exactly as it is: nothing is
+    /// followed, removed or written.
+    NotAFile {
+        /// What is there.
+        kind: &'static str,
+    },
+    /// Removed, but the directory could not be flushed, so after a power
+    /// loss the record could come back and be read by a later start. Not
+    /// believed.
+    NotDurable {
+        /// Why the directory could not be flushed.
+        error: io::Error,
+    },
 }
 
 impl Taken {
     pub(crate) fn previous_stop(&self) -> PreviousStop {
         match self {
             Self::Planned => PreviousStop::Planned,
-            Self::Unknown | Self::Stuck { .. } => PreviousStop::Unknown,
+            Self::Unknown
+            | Self::Stuck { .. }
+            | Self::NotAFile { .. }
+            | Self::NotDurable { .. } => PreviousStop::Unknown,
         }
     }
 }
@@ -134,15 +151,41 @@ pub(crate) fn beside_config(config: &Path) -> PathBuf {
 /// Called once per start, before any session is spawned, whatever the
 /// configuration. A record that cannot be removed is tainted (see the module
 /// documentation) and reported as [`Taken::Stuck`].
+///
+/// Nothing here follows a symlink: the record path may be in a directory
+/// others control, and following one could read, truncate or backdate some
+/// other file. Something other than a regular file at the path is
+/// [`Taken::NotAFile`] and left alone.
 pub(crate) fn take(path: &Path, restart_time: Duration) -> Taken {
-    // Read before the removal: what is believed is what was removed.
-    let contents = std::fs::read(path);
-    if matches!(&contents, Err(e) if e.kind() == io::ErrorKind::NotFound) {
-        return Taken::Unknown;
+    take_on(path, restart_time, &OsDisk)
+}
+
+fn take_on(path: &Path, restart_time: Duration, disk: &dyn Disk) -> Taken {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Taken::Unknown,
+        // Cannot even look: treated as stuck, which is safe, since the taint
+        // checks for itself what is there.
+        Err(error) => {
+            return Taken::Stuck {
+                error,
+                taint: taint(path),
+            };
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Taken::NotAFile {
+                kind: kind_of(&meta.file_type()),
+            };
+        }
+        Ok(_) => {}
     }
-    let age = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .map(|written| written.elapsed());
+    // Read before the removal, through the file itself: what is believed is
+    // what was removed.
+    let read = open_regular(path, false).and_then(|mut file| {
+        let written = file.metadata()?.modified()?;
+        let mut contents = Vec::new();
+        io::Read::read_to_end(&mut file, &mut contents)?;
+        Ok((contents, written))
+    });
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Taken::Unknown,
@@ -153,9 +196,17 @@ pub(crate) fn take(path: &Path, restart_time: Duration) -> Taken {
             };
         }
     }
-    let planned = contents.as_deref().is_ok_and(holds_planned);
+    // The removal is what keeps a later start from reading the record again,
+    // so it must survive a power loss before any session opens.
+    if let Err(error) = disk.sync_dir(parent_dir(path)) {
+        return Taken::NotDurable { error };
+    }
+    let (planned, age) = match &read {
+        Ok((contents, written)) => (holds_planned(contents), written.elapsed().ok()),
+        Err(_) => (false, None),
+    };
     match age {
-        Ok(Ok(age)) if planned && age <= restart_time => {
+        Some(age) if planned && age <= restart_time => {
             tracing::info!(
                 path = %path.display(),
                 "the previous process stopped for a planned restart"
@@ -168,13 +219,50 @@ pub(crate) fn take(path: &Path, restart_time: Duration) -> Taken {
                 planned,
                 ?age,
                 restart_time_secs = restart_time.as_secs(),
-                "a planned-restart record that is untrusted, damaged, older than the \
-                 Restart Time or of unknown age is not believed: this start counts as \
+                "a planned-restart record that is untrusted, damaged, unreadable, older than \
+                 the Restart Time or of unknown age is not believed: this start counts as \
                  unplanned"
             );
             Taken::Unknown
         }
     }
+}
+
+fn kind_of(file_type: &std::fs::FileType) -> &'static str {
+    if file_type.is_symlink() {
+        "a symlink"
+    } else if file_type.is_dir() {
+        "a directory"
+    } else {
+        "not a regular file"
+    }
+}
+
+/// Opens `path` without following a symlink, and only if what was opened is
+/// a regular file. Nothing is truncated or created.
+fn open_regular(path: &Path, write: bool) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    if write {
+        options.write(true);
+    } else {
+        options.read(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NONBLOCK: a FIFO swapped in after the check must not hang the
+        // start; it is refused just below.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(io::Error::other("is a symlink"));
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("is not a regular file"));
+    }
+    Ok(file)
 }
 
 fn holds_planned(contents: &[u8]) -> bool {
@@ -183,26 +271,26 @@ fn holds_planned(contents: &[u8]) -> bool {
         .any(|line| line.trim() == PLANNED)
 }
 
-/// Makes the record at `path` unbelievable without its directory.
+/// Makes the record at `path` unbelievable without its directory, through
+/// the file itself and only if it is a regular file (see [`open_regular`]):
+/// truncated only after that check, and backdated through the same kind of
+/// descriptor, so a symlink's target is never touched.
 fn taint(path: &Path) -> Taint {
-    let rewrite = std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(path)
-        .and_then(|mut file| {
-            file.write_all(
-                format!(
-                    "# A start could not remove this record, so it is no longer evidence \
-                     of a planned restart (ADR-027).\n{UNTRUSTED}\n"
-                )
-                .as_bytes(),
-            )?;
-            file.sync_all()
-        });
+    let rewrite = open_regular(path, true).and_then(|mut file| {
+        file.set_len(0)?;
+        file.write_all(
+            format!(
+                "# A start could not remove this record, so it is no longer evidence \
+                 of a planned restart (ADR-027).\n{UNTRUSTED}\n"
+            )
+            .as_bytes(),
+        )?;
+        file.sync_all()
+    });
     let Err(rewrite) = rewrite else {
         return Taint::Rewritten;
     };
-    match std::fs::File::open(path).and_then(|file| file.set_modified(SystemTime::UNIX_EPOCH)) {
+    match open_regular(path, false).and_then(|file| file.set_modified(SystemTime::UNIX_EPOCH)) {
         Ok(()) => Taint::Backdated,
         Err(backdate) => Taint::Failed(rewrite, backdate),
     }
@@ -320,26 +408,29 @@ mod tests {
         }
     }
 
-    /// Something at the record's path that cannot be removed is not
-    /// believed, and reported. Here it is a directory, which `remove_file`
-    /// refuses and which cannot be rewritten; being ours, it is backdated.
+    /// A directory at the record's path is not a record: it is reported and
+    /// left alone, neither removed nor backdated.
     #[test]
-    fn a_record_that_cannot_be_removed_is_stuck_and_not_believed() {
+    fn a_directory_is_not_a_record_and_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pathvectord.toml.planned-restart");
         std::fs::create_dir(&path).unwrap();
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
         let taken = take(&path, HOUR);
         assert!(
             matches!(
                 taken,
-                Taken::Stuck {
-                    taint: Taint::Backdated,
-                    ..
+                Taken::NotAFile {
+                    kind: "a directory"
                 }
             ),
             "{taken:?}"
         );
         assert_eq!(taken.previous_stop(), PreviousStop::Unknown);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            before
+        );
     }
 
     /// Only a record holding the planned line is evidence.
@@ -361,6 +452,135 @@ mod tests {
             );
             assert!(!path.exists());
         }
+    }
+
+    /// A disk that records each directory flush, with whether the record
+    /// was still there at that moment, and can fail it.
+    struct Flushes {
+        record: PathBuf,
+        fail: bool,
+        calls: std::sync::Mutex<Vec<(PathBuf, bool)>>,
+    }
+
+    impl Disk for Flushes {
+        fn sync_file(&self, file: &std::fs::File) -> io::Result<()> {
+            OsDisk.sync_file(file)
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            OsDisk.rename(from, to)
+        }
+
+        fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((dir.to_owned(), self.record.exists()));
+            if self.fail {
+                return Err(io::Error::other("injected directory flush failure"));
+            }
+            OsDisk.sync_dir(dir)
+        }
+    }
+
+    fn flushes(record: &Path, fail: bool) -> Flushes {
+        Flushes {
+            record: record.to_owned(),
+            fail,
+            calls: std::sync::Mutex::default(),
+        }
+    }
+
+    /// The removal is made durable before the record is believed (Codex on
+    /// #394): unlink, then flush the record's directory, then answer. Without
+    /// the flush, a power loss after sessions open could bring the record back
+    /// for a later start.
+    #[test]
+    fn the_removal_is_flushed_before_the_record_is_believed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pathvectord.toml.planned-restart");
+        record(&path).unwrap();
+        let disk = flushes(&path, false);
+        let taken = take_on(&path, HOUR, &disk);
+        assert!(matches!(taken, Taken::Planned), "{taken:?}");
+        assert_eq!(
+            *disk.calls.lock().unwrap(),
+            [(dir.path().to_owned(), false)],
+            "one flush of the record's directory, after the unlink"
+        );
+    }
+
+    /// A flush that fails gives F = 0, as conservative as a stuck record.
+    #[test]
+    fn a_removal_that_cannot_be_flushed_is_not_believed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pathvectord.toml.planned-restart");
+        record(&path).unwrap();
+        let taken = take_on(&path, HOUR, &flushes(&path, true));
+        assert!(matches!(taken, Taken::NotDurable { .. }), "{taken:?}");
+        assert_eq!(taken.previous_stop(), PreviousStop::Unknown);
+    }
+
+    #[cfg(unix)]
+    fn modified(path: &Path) -> SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    /// A symlink at the record's path is not a record, whatever it points
+    /// to, and neither it nor its target is changed (Codex on #394). Here the
+    /// target even holds the planned line.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_not_a_record_and_nothing_is_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.toml");
+        std::fs::write(&target, format!("[daemon]\n{PLANNED}\n")).unwrap();
+        let before = (std::fs::read(&target).unwrap(), modified(&target));
+        let path = dir.path().join("record");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let disk = flushes(&path, false);
+        let taken = take_on(&path, HOUR, &disk);
+        assert!(
+            matches!(taken, Taken::NotAFile { kind: "a symlink" }),
+            "{taken:?}"
+        );
+        assert_eq!(taken.previous_stop(), PreviousStop::Unknown);
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!((std::fs::read(&target).unwrap(), modified(&target)), before);
+        assert!(disk.calls.lock().unwrap().is_empty());
+    }
+
+    /// Codex's case: the record's path is a symlink to a writable file, in a
+    /// directory that blocks removal. The taint, reached here directly as if
+    /// the path had been swapped after the check, must not truncate or
+    /// backdate the target.
+    #[cfg(unix)]
+    #[test]
+    fn the_taint_never_follows_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.toml");
+        std::fs::write(&target, "[daemon]\nlocal_as = 65001\n").unwrap();
+        let before = (std::fs::read(&target).unwrap(), modified(&target));
+        let blocked = dir.path().join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        let path = blocked.join("record");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        set_mode(&blocked, 0o500);
+        let taint = taint(&path);
+        let taken = take(&path, HOUR);
+        set_mode(&blocked, 0o700);
+        assert!(matches!(taint, Taint::Failed(..)), "{taint:?}");
+        assert!(matches!(taken, Taken::NotAFile { .. }), "{taken:?}");
+        assert_eq!(
+            (std::fs::read(&target).unwrap(), modified(&target)),
+            before,
+            "the target is unchanged, byte for byte and in time"
+        );
     }
 
     #[cfg(unix)]

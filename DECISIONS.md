@@ -1514,6 +1514,20 @@ implementation's behaviour, and nothing here or in the operator documentation re
      peer that it is retaining." So an older record could not preserve anything. This bounds,
      for example, a planned stop followed by days down.
 
+   - **the removal is made durable before the record is believed**: after the unlink, the
+     record's directory is flushed, as the stop's write is. Otherwise, after a power loss once
+     sessions are open, the record could reappear and be believed by a start after an unplanned
+     stop. A flush that fails gives F = 0 and `planned_restart_record_not_durable`, degraded;
+   - **nothing at the record's path is followed.** The path may be in a directory others can
+     write. The start checks it without following it (`lstat`) and opens it with `O_NOFOLLOW`,
+     continuing only if the opened descriptor is a regular file (`fstat`). The taint truncates and
+     backdates only through such a descriptor, never through the name. A symlink, a directory or
+     anything else that is not a regular file is not a record: it is left untouched, F = 0, and
+     the start reports `planned_restart_record_not_a_file`, degraded, whatever the setting.
+     `pathvectord check` warns on a record path that is a symlink. The stop's write and the
+     startup probe already never follow one: they unlink the temporary name, create it with
+     `O_EXCL`, and rename over the record's name.
+
    Errors fall to the old behaviour, F = 0, except in the accepted limitation below.
 3. **Validation refuses the setting** (`pathvectord check` and startup alike, ADR-015) unless
    all of the following hold, with one error for each that does not:

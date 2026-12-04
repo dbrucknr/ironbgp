@@ -40,6 +40,11 @@ pub(crate) trait Host {
     fn resolve(&self, path: &Path) -> PathBuf {
         path.to_owned()
     }
+
+    /// Whether `path` itself is a symlink (not followed).
+    fn is_symlink(&self, _path: &Path) -> bool {
+        false
+    }
 }
 
 /// The real filesystem.
@@ -71,6 +76,10 @@ impl Host for OsHost {
         } else {
             PathState::Other
         }
+    }
+
+    fn is_symlink(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
     }
 
     fn resolve(&self, path: &Path) -> PathBuf {
@@ -268,7 +277,22 @@ fn check_planned_restart_record(
             }
         }
     }
-    if collides || !paths.forwarding_state_after_restart {
+    if collides {
+        return;
+    }
+    // Never followed, removed or written by the daemon (ADR-027): each start
+    // leaves it and reports it, so the setting cannot work while it is there.
+    if host.is_symlink(record.path) {
+        report.warning(
+            at.clone(),
+            "is a symlink. The daemon never follows it, removes it or writes through it, \
+             so it is not a record: every start leaves it as it is, clears the Forwarding \
+             State bit and reports planned_restart_record_not_a_file. Remove it, or set \
+             [daemon] planned_restart_record to a path that is not a symlink",
+        );
+        return;
+    }
+    if !paths.forwarding_state_after_restart {
         return;
     }
     let usable = match host.state(record.path) {

@@ -425,6 +425,76 @@ async fn a_record_that_is_the_config_file_is_refused_and_deletes_nothing() {
     );
 }
 
+/// Codex's reproduction on #394: the record path is a symlink to a writable
+/// file, in a directory that blocks removal. Neither `check`, nor a start,
+/// nor a planned stop may change the target, with the setting on or off:
+/// the symlink is not a record, a start reports
+/// `planned_restart_record_not_a_file` and clears F, and `check` warns.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_record_changes_nothing_with_the_setting_on_or_off() {
+    for setting in [true, false] {
+        let outside = tempfile::tempdir().unwrap();
+        let precious = outside.path().join("precious.toml");
+        std::fs::write(&precious, "[daemon]\nlocal_as = 65001\n# keep me\n").unwrap();
+        let before = std::fs::read(&precious).unwrap();
+        let blocked = outside.path().join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        let path = blocked.join("planned-restart");
+        std::os::unix::fs::symlink(&precious, &path).unwrap();
+        set_mode(&blocked, 0o500);
+        if std::fs::remove_file(&path).is_ok() {
+            set_mode(&blocked, 0o700);
+            eprintln!("skipped: permission bits do not bind for this user");
+            return;
+        }
+
+        let peer = RoutePeer::bind().await;
+        let mut site = site(&peer, setting);
+        writeln!(
+            site.daemon_lines,
+            "planned_restart_record = \"{}\"",
+            path.display()
+        )
+        .unwrap();
+        site.choose_health_port = true;
+        site.write_config(0);
+        let checked = std::process::Command::new(env!("CARGO_BIN_EXE_pathvectord"))
+            .arg("check")
+            .arg(site.config())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&checked.stdout).into_owned()
+            + &String::from_utf8_lossy(&checked.stderr);
+        assert!(text.contains("is a symlink"), "setting {setting}: {text}");
+
+        let mut daemon = site.start().await;
+        let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+        assert_eq!(
+            session.forwarding_state_bits(),
+            [false, false],
+            "setting {setting}"
+        );
+        let health = readyz_with(daemon.health_port, "planned_restart_record_not_a_file").await;
+        assert!(health.is_some(), "setting {setting}: never reported");
+        drop(session);
+        stop(daemon).await;
+
+        set_mode(&blocked, 0o700);
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read(&precious).unwrap(),
+            before,
+            "setting {setting}: the target is unchanged byte for byte"
+        );
+    }
+}
+
 /// `planned_restart_record` moves the record out of the configuration's
 /// directory: a planned restart works with it there, and nothing is written
 /// beside the configuration file.

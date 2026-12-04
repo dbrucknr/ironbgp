@@ -379,6 +379,15 @@ prevented when either the removal or the taint succeeds. Only a record
 holding `state = planned` (written only by the stop) and no older than the advertised Restart Time
 is believed. Past that time the router has deleted the stale routes anyway (RFC 4724 §4.2).
 
+**Nothing at the record's path is followed, and its removal is flushed.** A symlink (or a
+directory, or anything that is not a regular file) at the record's path is not a record: it is
+left untouched, the start clears F and reports `planned_restart_record_not_a_file`, and
+`pathvectord check` warns. The taint opens the file with `O_NOFOLLOW` and acts only through a
+descriptor confirmed to be a regular file, so a symlink's target is never truncated or backdated.
+After removing a record, the start flushes its directory before believing it, so a power loss
+cannot bring it back. If that flush fails, F is cleared and `planned_restart_record_not_durable`
+is reported.
+
 **The accepted limitation** (ADR-027). Suppose neither removal nor taint works: a read-only
 filesystem, or a file the daemon neither owns nor can write. The detail then says "NOT tainted",
 and a later start that can remove the record within the Restart Time believes it and sets F = 1

@@ -73,7 +73,7 @@ impl Disk for OsDisk {
 }
 
 /// The directory holding `path`.
-fn parent_dir(path: &Path) -> &Path {
+pub(crate) fn parent_dir(path: &Path) -> &Path {
     match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
