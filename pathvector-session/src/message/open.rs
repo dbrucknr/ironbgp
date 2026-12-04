@@ -8,7 +8,7 @@ use super::size::EncodeError;
 use super::{Cursor, Writer};
 
 /// The BGP version advertised in OPEN messages. Must be 4.
-const BGP_VERSION: u8 = 4;
+pub(super) const BGP_VERSION: u8 = 4;
 /// Optional parameter type code for capabilities (RFC 3392).
 const OPT_PARAM_CAPABILITIES: u8 = 2;
 

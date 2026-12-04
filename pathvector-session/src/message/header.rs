@@ -32,6 +32,19 @@ impl MessageType {
         }
     }
 
+    /// The shortest message of this type, header included, below which
+    /// [`CodecError::InvalidLength`] is raised before the body is read: an
+    /// OPEN is 29 octets (RFC 4271 §4.2), an UPDATE 23 (§4.3), a
+    /// ROUTE-REFRESH 23 (RFC 2918 §3). KEEPALIVE's exact size is checked with
+    /// its body, and a NOTIFICATION's with its fields.
+    pub(super) fn min_len(self) -> usize {
+        match self {
+            Self::Open => 29,
+            Self::Update | Self::RouteRefresh => 23,
+            Self::Keepalive | Self::Notification => HEADER_LEN,
+        }
+    }
+
     pub(super) fn as_u8(self) -> u8 {
         match self {
             Self::Open => 1,

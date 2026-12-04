@@ -69,8 +69,9 @@ pub(crate) use recovery::make_treat_as_withdraw;
 pub use send_hold::{InvalidSendHoldTime, SendHoldTime};
 
 use crate::message::{
-    BgpMessage, Capability, CeaseError, NotificationError, NotificationMessage, OpenMessage,
-    OpenMsgError, UpdateMessage, encode_capability_value,
+    BgpMessage, Capability, CeaseError, DecodeFailure, DecodeFailureClass, MessageType,
+    NotificationError, NotificationMessage, OpenMessage, OpenMsgError, UpdateMessage,
+    encode_capability_value,
 };
 
 /// Placed in the two-byte `my_as` field when the real ASN exceeds 16 bits
@@ -285,6 +286,28 @@ pub enum FsmInput {
     /// `MessageReceived(BgpMessage::MalformedUpdate(_))` is equivalent: it is
     /// classified and routed here.
     MalformedUpdate(UpdateRecovery),
+    /// A message was received that could not be decoded: RFC 4271 §8.2.2
+    /// Event 21 (`BGPHeaderErr`), 22 (`BGPOpenMsgErr`) or 28 (`UpdateMsgErr`),
+    /// or a malformed NOTIFICATION.
+    ///
+    /// The session ends, and restarts after the `IdleHoldTimer`. What is sent
+    /// first depends on the state:
+    ///
+    /// | Failure | `OpenSent` | `OpenConfirm` | Established |
+    /// |---|---|---|---|
+    /// | header | its §6.1 NOTIFICATION | the same | the same |
+    /// | OPEN body | its §6.2 NOTIFICATION | the same | FSM Error |
+    /// | UPDATE body | FSM Error | FSM Error | its §6.3 NOTIFICATION |
+    /// | NOTIFICATION | nothing | nothing | nothing |
+    ///
+    /// The FSM Errors follow §8.2.2, which lists these events among each
+    /// state's "any other event" (RFC 6608 §4 gives the subcode). §8.2.2 lists
+    /// a header error (Event 21) there for Established too; §6.1's "MUST be
+    /// indicated by sending the NOTIFICATION message with the Error Code
+    /// Message Header Error" is followed instead. Nothing is ever sent back
+    /// for a NOTIFICATION (§6.4). Connect and Active send nothing, having no
+    /// OPEN out.
+    DecodeFailed(DecodeFailure),
 }
 
 // ── Actions ───────────────────────────────────────────────────────────────────
@@ -711,9 +734,11 @@ impl Fsm {
             // ConnectRetryTimer, drop the TCP connection, → Idle. No
             // NOTIFICATION is listed. Events 27 (UpdateMsg) and 28
             // (UpdateMsgErr) are handled here for every recovery outcome.
-            FsmInput::MessageReceived(BgpMessage::Update(_)) | FsmInput::MalformedUpdate(_) => {
-                self.drop_and_restart_pre_open()
-            }
+            // Events 21 and 22 too: no NOTIFICATION without
+            // `SendNOTIFICATIONwithoutOPEN`.
+            FsmInput::MessageReceived(BgpMessage::Update(_))
+            | FsmInput::MalformedUpdate(_)
+            | FsmInput::DecodeFailed(_) => self.drop_and_restart_pre_open(),
             _ => vec![],
         }
     }
@@ -734,9 +759,9 @@ impl Fsm {
             | FsmInput::CloseWithoutNotification => self.do_stop_pre_open(),
             // RFC 4271 §8.2.2 Active: "In response to any other event
             // (Events 8, 10-11, 13, 19, 23, 25-28)" — as Connect above.
-            FsmInput::MessageReceived(BgpMessage::Update(_)) | FsmInput::MalformedUpdate(_) => {
-                self.drop_and_restart_pre_open()
-            }
+            FsmInput::MessageReceived(BgpMessage::Update(_))
+            | FsmInput::MalformedUpdate(_)
+            | FsmInput::DecodeFailed(_) => self.drop_and_restart_pre_open(),
             _ => vec![],
         }
     }
@@ -787,6 +812,20 @@ impl Fsm {
                     FsmOutput::StopHoldTimer,
                     FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
                 ]
+            }
+            FsmInput::DecodeFailed(failure) => {
+                self.state = State::Idle;
+                let mut out: Vec<FsmOutput> = failure
+                    .reply_in_open_sent()
+                    .map(send_notification)
+                    .into_iter()
+                    .collect();
+                out.extend([
+                    FsmOutput::StopHoldTimer,
+                    FsmOutput::CloseTcpConnection,
+                    FsmOutput::StartIdleHoldTimer,
+                ]);
+                out
             }
             FsmInput::HoldTimerExpired => {
                 self.state = State::Idle;
@@ -927,6 +966,27 @@ impl Fsm {
                     FsmOutput::StartIdleHoldTimer,
                 ]
             }
+            FsmInput::DecodeFailed(failure) => {
+                let reply = match failure.class() {
+                    DecodeFailureClass::Header(n) | DecodeFailureClass::Open(n) => Some(n.clone()),
+                    DecodeFailureClass::Update(_) => Some(NotificationMessage {
+                        error: NotificationError::FsmErrorOpenConfirm,
+                        data: vec![MessageType::Update as u8],
+                    }),
+                    DecodeFailureClass::Notification(_) => None,
+                };
+                self.peer_open = None;
+                self.negotiated_hold_time = 0;
+                self.state = State::Idle;
+                let mut out: Vec<FsmOutput> = reply.map(send_notification).into_iter().collect();
+                out.extend([
+                    FsmOutput::StopHoldTimer,
+                    FsmOutput::StopKeepaliveTimer,
+                    FsmOutput::CloseTcpConnection,
+                    FsmOutput::StartIdleHoldTimer,
+                ]);
+                out
+            }
             FsmInput::KeepaliveTimerExpired => {
                 let mut out = vec![FsmOutput::SendMessage(BgpMessage::Keepalive)];
                 if self.negotiated_hold_time > 0 {
@@ -1039,17 +1099,19 @@ impl Fsm {
                 }
             },
             FsmInput::MessageReceived(BgpMessage::Notification(_)) | FsmInput::TcpFailed => {
-                self.peer_open = None;
-                self.negotiated_hold_time = 0;
-                self.state = State::Idle;
-                vec![
-                    FsmOutput::StopHoldTimer,
-                    FsmOutput::StopKeepaliveTimer,
-                    FsmOutput::CloseTcpConnection,
-                    FsmOutput::SessionTerminated,
-                    FsmOutput::StartIdleHoldTimer,
-                ]
+                self.end_without_notification()
             }
+            FsmInput::DecodeFailed(failure) => match failure.class() {
+                DecodeFailureClass::Header(n) | DecodeFailureClass::Update(n) => {
+                    self.notify_and_restart(n.clone())
+                }
+                // As for a well-formed OPEN here: Event 22 draws an FSM Error.
+                DecodeFailureClass::Open(_) => self.notify_and_restart(NotificationMessage {
+                    error: NotificationError::FsmErrorEstablished,
+                    data: vec![MessageType::Open as u8],
+                }),
+                DecodeFailureClass::Notification(_) => self.end_without_notification(),
+            },
             FsmInput::KeepaliveTimerExpired => {
                 let mut out = vec![FsmOutput::SendMessage(BgpMessage::Keepalive)];
                 if self.negotiated_hold_time > 0 {
@@ -1203,6 +1265,22 @@ impl Fsm {
         ]
     }
 
+    /// The Established session is over and nothing is to be sent: the peer
+    /// sent a NOTIFICATION, or the connection failed (RFC 4271 §8.2.2
+    /// Established, Events 18, 24 and 25).
+    fn end_without_notification(&mut self) -> Vec<FsmOutput> {
+        self.peer_open = None;
+        self.negotiated_hold_time = 0;
+        self.state = State::Idle;
+        vec![
+            FsmOutput::StopHoldTimer,
+            FsmOutput::StopKeepaliveTimer,
+            FsmOutput::CloseTcpConnection,
+            FsmOutput::SessionTerminated,
+            FsmOutput::StartIdleHoldTimer,
+        ]
+    }
+
     /// [`FsmInput::TcpConnected`] from Connect or Active: send OPEN, enter [`State::OpenSent`].
     fn do_tcp_connected(&mut self) -> Vec<FsmOutput> {
         if self.has_been_established
@@ -1284,10 +1362,14 @@ impl Fsm {
         &self,
         peer: &OpenMessage,
     ) -> Result<u16, (NotificationError, Vec<u8>)> {
+        // RFC 4271 §6.2: the Data field is "the largest, locally-supported
+        // version number less than the version the remote BGP peer bid", or
+        // the smallest supported if that is greater. Only 4 is supported. The
+        // decoder refuses such an OPEN first; this is for one built directly.
         if peer.version != 4 {
             return Err((
                 NotificationError::OpenMessage(OpenMsgError::UnsupportedVersionNumber),
-                vec![],
+                vec![0, 4],
             ));
         }
 
@@ -1524,6 +1606,10 @@ fn fsm_error(error: NotificationError, unexpected: &FsmInput) -> FsmOutput {
     }))
 }
 
+fn send_notification(notification: NotificationMessage) -> FsmOutput {
+    FsmOutput::SendMessage(BgpMessage::Notification(notification))
+}
+
 fn hold_duration(hold_time: u16) -> Duration {
     Duration::from_secs(u64::from(hold_time))
 }
@@ -1547,6 +1633,9 @@ fn push_timer_actions(out: &mut Vec<FsmOutput>, negotiated: u16) {
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod decode_failure_tests;
 
 #[cfg(test)]
 mod hard_reset_tests;
@@ -2859,13 +2948,14 @@ mod tests {
         });
         let out = fsm.process(FsmInput::MessageReceived(bad_open));
         assert_eq!(fsm.state(), State::Idle);
-        assert!(matches!(
+        // RFC 4271 §6.2: Data is the supported version, in two octets.
+        assert_eq!(
             find_send(&out),
-            Some(BgpMessage::Notification(NotificationMessage {
+            Some(&BgpMessage::Notification(NotificationMessage {
                 error: NotificationError::OpenMessage(OpenMsgError::UnsupportedVersionNumber),
-                ..
+                data: vec![0, 4],
             }))
-        ));
+        );
     }
 
     /// When the peer sends an OPEN with no `FourByteAsn` capability,
