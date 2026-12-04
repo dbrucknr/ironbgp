@@ -4,8 +4,9 @@
 //! Every step changes the model, does the corresponding thing to the system,
 //! then waits for each observer's table to match (`Soak::settle`). Evidence
 //! for convergence is only ever what arrived on a BGP session: management RPC
-//! success is not counted, and the management API is read solely to learn when
-//! the daemon has given up on a peer that is not reading.
+//! success is not counted, and the management API and the metrics are read
+//! solely to learn whether the daemon still holds, or has closed, the session
+//! of a peer that is not reading, and what it still owes that peer.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,7 +41,10 @@ use super::{
         expected, origin_spec, prefix, source_attrs, source_next_hop,
     },
 };
-use crate::daemon::{Daemon, LogSummary, http_get, wait_ready_on};
+use crate::{
+    daemon::{Daemon, LogSummary, http_get, wait_ready_on},
+    promtext::Snapshot,
+};
 
 const SEND_LIMIT: Duration = Duration::from_secs(30);
 const RPC_LIMIT: Duration = Duration::from_secs(30);
@@ -121,8 +125,14 @@ pub struct Outcome {
 }
 
 mod faults;
+mod outbound;
 mod probes;
 mod steps;
+
+use outbound::{
+    LongStall, Outbound, SEND_HOLD_LOGGED, SEND_HOLD_MARGIN, ShortStall, long_stall_verdict,
+    send_hold_time, short_stall_verdict,
+};
 
 type Res<T = ()> = Result<T, String>;
 

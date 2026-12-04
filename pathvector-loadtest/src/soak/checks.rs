@@ -39,7 +39,7 @@ pub enum Check {
     RpkiRevalidation,
     ControllerMissedEvents,
     ControllerAmbiguousRpc,
-    SlowPeerCutOff,
+    SlowPeerHeld,
     SlowPeerRecovery,
 }
 
@@ -68,7 +68,7 @@ impl Check {
         Self::RpkiRevalidation,
         Self::ControllerMissedEvents,
         Self::ControllerAmbiguousRpc,
-        Self::SlowPeerCutOff,
+        Self::SlowPeerHeld,
         Self::SlowPeerRecovery,
     ];
 
@@ -98,7 +98,7 @@ impl Check {
             Self::RpkiRevalidation => "rpki-change-revalidates",
             Self::ControllerMissedEvents => "controller-corrects-missed-events",
             Self::ControllerAmbiguousRpc => "controller-recovers-ambiguous-rpc",
-            Self::SlowPeerCutOff => "slow-peer-cut-off-others-unaffected",
+            Self::SlowPeerHeld => "slow-peer-held-others-unaffected",
             Self::SlowPeerRecovery => "slow-peer-recovers",
         }
     }

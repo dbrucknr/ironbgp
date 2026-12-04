@@ -41,14 +41,17 @@ pub const INSTANCE_ID: &str = "restart-detection-by-instance-id";
 pub const SECURE_MANAGEMENT: &str = "secure-management-connection";
 pub const RIB_FIB: &str = "rib-fib-divergence";
 pub const LOCAL_PREF: &str = "local-pref-toward-internal-peers";
-/// Fixed with no issue of its own, by pull request #297.
+/// First the reset owed for an overflow (#297); since PR #379 (#281) the
+/// delivery of what a stalled peer is owed once it reads again.
 pub const MANAGEMENT_OVERFLOW: &str = "overflow-from-management-changes-acted-on";
 pub const BATCH_OVERFLOW: &str = "batch-larger-than-update-channel";
 pub const DUMP_OVERFLOW: &str = "table-dump-larger-than-update-channel";
+/// Since PR #379 (#281) the only rule that ends a stalled peer's session.
+pub const SEND_HOLD: &str = "stalled-peer-closed-by-send-hold-timer";
 pub const RESTRICTION: &str = "restart-keeps-acknowledged-restriction";
 pub const FIB_TABLE: &str = "empty-fib-table-advertises-nothing";
 
-pub const HOOKS: [HookInfo; 13] = [
+pub const HOOKS: [HookInfo; 14] = [
     hook(REJECTED_OPEN, "#164", true),
     hook(FSM_ERROR, "#164", true),
     hook(READINESS, "#235", false),
@@ -57,9 +60,10 @@ pub const HOOKS: [HookInfo; 13] = [
     hook(SECURE_MANAGEMENT, "#232", false),
     hook(RIB_FIB, "#240", false),
     hook(LOCAL_PREF, "#231", false),
-    hook(MANAGEMENT_OVERFLOW, "unfiled", true),
-    hook(BATCH_OVERFLOW, "#281", false),
-    hook(DUMP_OVERFLOW, "#281", false),
+    hook(MANAGEMENT_OVERFLOW, "#281", true),
+    hook(BATCH_OVERFLOW, "#281", true),
+    hook(DUMP_OVERFLOW, "#281", true),
+    hook(SEND_HOLD, "#281", true),
     hook(RESTRICTION, "#237", true),
     HookInfo {
         name: FIB_TABLE,
@@ -147,7 +151,14 @@ mod tests {
     #[test]
     fn an_issue_requires_every_hook_waiting_on_it() {
         let r = Requirements::new(&["164".to_string(), "#281".to_string()]).unwrap();
-        for name in [REJECTED_OPEN, FSM_ERROR, BATCH_OVERFLOW, DUMP_OVERFLOW] {
+        for name in [
+            REJECTED_OPEN,
+            FSM_ERROR,
+            MANAGEMENT_OVERFLOW,
+            BATCH_OVERFLOW,
+            DUMP_OVERFLOW,
+            SEND_HOLD,
+        ] {
             assert!(r.contains(name), "{name}");
         }
         assert!(!r.contains(LOCAL_PREF));
@@ -166,6 +177,9 @@ mod tests {
                 REJECTED_OPEN,
                 FSM_ERROR,
                 MANAGEMENT_OVERFLOW,
+                BATCH_OVERFLOW,
+                DUMP_OVERFLOW,
+                SEND_HOLD,
                 RESTRICTION,
                 FIB_TABLE,
             ])

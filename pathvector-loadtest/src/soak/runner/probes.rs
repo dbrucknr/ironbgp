@@ -1,5 +1,5 @@
-//! Behaviour that is not asserted as required: hooks waiting on another issue,
-//! and probes that isolate defects the workload steps around.
+//! Hooks: behaviour checked once per run, some waiting on another issue, and
+//! probes that isolate behaviour the workload steps around.
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -67,7 +67,7 @@ impl Soak {
         recovery_outcome(back, window)
     }
 
-    // ── Probes: outbound-queue overflow (#281 and what it does not cover) ─────
+    // ── Probes: a full outbound queue (#281; PR #379's contract) ─────────────
 
     /// Waits up to `limit` for the observers' tables to be exact. `Err` holds
     /// the first one that is not, and whether its session is up.
@@ -127,18 +127,63 @@ impl Soak {
         Ok(())
     }
 
-    /// A reader stops while only the management API changes routes: no BGP
-    /// message arrives that the daemon could piggyback a reset on.
-    pub(super) async fn hook_management_overflow(&mut self) -> Res<HookOutcome> {
-        let mut client = connect_management(self.endpoint())?;
-        // The daemon's MRAI tick also issues owed resets, but only while it
-        // holds advertisements back. Wait until it can hold none, so that the
-        // outcome does not depend on where that tick falls.
-        sleep(MRAI + MRAI / 2 + Duration::from_secs(1)).await;
-        self.judge_session(Role::SlowPeer, "before it stopped reading");
+    /// What the daemon's metrics say about peer `i`'s outbound work.
+    pub(super) async fn outbound(&self, i: Role) -> Res<Outbound> {
+        let body = http_get(self.ports.metrics, "/metrics")
+            .await
+            .map_err(|e| format!("metrics: {e}"))?;
+        let peer = self.peers[i].spec.addr.to_string();
+        Ok(Outbound::of(&Snapshot::parse(&body), &peer))
+    }
+
+    /// Waits up to `limit` for the daemon to report nothing pending for `i`,
+    /// and returns what it last reported.
+    pub(super) async fn drained(&self, i: Role, limit: Duration) -> Res<f64> {
+        let started = Instant::now();
+        loop {
+            let pending = self.outbound(i).await?.pending;
+            if pending == 0.0 || started.elapsed() >= limit {
+                return Ok(pending);
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// The table `i` should hold now, waited for up to `limit`; the session
+    /// must still be up.
+    pub(super) async fn caught_up(&self, i: Role, limit: Duration) -> Result<(), String> {
+        self.observers_match(&[i], limit)
+            .await
+            .map_err(|off| self.describe(&off))
+    }
+
+    /// Stops the slow peer reading, judging it up to now first.
+    pub(super) fn stop_reading(&mut self, step: &str) -> Instant {
+        self.judge_session(Role::SlowPeer, step);
         self.drop_obligations(Role::SlowPeer);
         self.peers[Role::SlowPeer].set_reading(false);
         self.stalled = true;
+        Instant::now()
+    }
+
+    pub(super) fn resume_reading(&mut self) {
+        self.peers[Role::SlowPeer].set_reading(true);
+        self.stalled = false;
+    }
+
+    /// A reader stops while only the management API changes routes, for much
+    /// less than its `SendHoldTime`, then reads again. No BGP message arrives
+    /// that could prompt the daemon: what it owes has to go out because room
+    /// returned. The PR #379 contract: the session stays up, nothing owed is
+    /// lost, and the peer reaches the exact current table, withdrawals
+    /// included, on the same session.
+    pub(super) async fn hook_management_overflow(&mut self) -> Res<HookOutcome> {
+        let mut client = connect_management(self.endpoint())?;
+        // Nothing held back under the daemon's rate limit from earlier steps,
+        // so that only the stall decides when routes arrive.
+        sleep(MRAI + MRAI / 2 + Duration::from_secs(1)).await;
+        let start = self.outbound(Role::SlowPeer).await?;
+        let stopped = self.stop_reading("before it stopped reading");
         for round in 0..self.params.probe_rounds {
             self.burst_round(round).await?;
             if let Err(off) = self
@@ -148,41 +193,160 @@ impl Soak {
                 )
                 .await
             {
+                self.resume_reading();
                 return Ok(HookOutcome::Fail(format!(
                     "a reading observer fell behind: {}",
                     self.describe(&off)
                 )));
             }
         }
+        // The last round stays, and the earlier ones were withdrawn: the table
+        // it must end with is not the one it had when it stopped, so matching
+        // it shows that what was owed arrived.
+        let stalled = self.outbound(Role::SlowPeer).await?;
+        let kept_while_stalled = self.peers[Role::SlowPeer].is_up()
+            && self
+                .daemon_uptime(&mut client, Role::SlowPeer)
+                .await?
+                .is_some();
+        let stall = stopped.elapsed();
+        self.resume_reading();
+        let caught_up = self
+            .caught_up(Role::SlowPeer, self.params.converge_deadline())
+            .await;
+        let pending_after = self
+            .drained(Role::SlowPeer, self.params.probe_window())
+            .await?;
+        // Nothing arrives afterwards that undoes it.
+        let caught_up = match caught_up {
+            Ok(()) => self.caught_up(Role::SlowPeer, Duration::ZERO).await,
+            e => e,
+        };
+        let uptime = self.daemon_uptime(&mut client, Role::SlowPeer).await?;
+        let link = self.peers[Role::SlowPeer].link();
+        let s = ShortStall {
+            kept_while_stalled,
+            // Its session began before the stall did.
+            kept_after: link.up && uptime.is_some_and(|u| Duration::from_secs(u) >= stall),
+            notification: link.notification,
+            start,
+            stalled,
+            caught_up,
+            pending_after,
+        };
+        let outcome = match short_stall_verdict(&s) {
+            Ok(how) => HookOutcome::Xpass(format!(
+                "{} rounds of management changes only, stalled {stall:?}: {how}",
+                self.params.probe_rounds
+            )),
+            Err(why) => HookOutcome::Fail(why),
+        };
         self.remove_burst();
         self.controller.reconcile().await?;
-        self.peers[Role::SlowPeer].set_reading(true);
-        self.stalled = false;
-        // The final table is the one the reader had before it stopped, so a
-        // first look can match before its backlog is read: wait for the end
-        // of the session, then look.
-        let resumed = Instant::now();
-        while self.peers[Role::SlowPeer].is_up() && resumed.elapsed() < self.params.probe_window() {
-            sleep(Duration::from_millis(20)).await;
-        }
-        let result = self
-            .observers_match(&[Role::SlowPeer], Duration::ZERO)
-            .await;
-        let notification = self.peers[Role::SlowPeer].link().notification;
-        let outcome = match resumed_outcome(result, notification) {
-            Ok(outcome) => outcome,
-            Err(off) => {
-                let held = self
-                    .daemon_peer_established(&mut client, Role::SlowPeer)
-                    .await?;
-                let what = self.describe(&off);
-                self.bgp_tick().await?;
-                let reset = self.ends(Role::SlowPeer).await;
-                management_overflow_outcome(&what, held, reset, self.params.probe_window())
-            }
-        };
         self.renew_observers("after the management overflow probe")
             .await?;
+        Ok(outcome)
+    }
+
+    /// A peer stops reading for good while the management API keeps changing
+    /// routes. RFC 9687: it stays Established until its `SendHoldTime` runs
+    /// out, then the daemon closes it (with NOTIFICATION 8/0 if it can), logs
+    /// the error and reports the reason; it is never reset for its full queue.
+    /// The other observers keep receiving every change meanwhile, and the
+    /// stopped peer, once it reconnects, receives the current table.
+    pub(super) async fn hook_send_hold(&mut self) -> Res<HookOutcome> {
+        /// A change for the others this often while waiting.
+        const ROUND_EVERY: Duration = Duration::from_secs(10);
+        let mut client = connect_management(self.endpoint())?;
+        let hold = send_hold_time();
+        let logged_before = self.daemon_log().matches(SEND_HOLD_LOGGED).count();
+        let start = self.outbound(Role::SlowPeer).await?;
+        let stopped = self.stop_reading("before it stopped reading for good");
+        let mut s = LongStall {
+            backed_up: None,
+            ended: None,
+            watched: Duration::ZERO,
+            notification: None,
+            send_hold_expired: 0.0,
+            logged: false,
+            others: Ok(()),
+            recovered: Ok(()),
+        };
+        // Generations after the management probe's, so that no burst prefix
+        // was advertised to the others within the rate limit's interval.
+        let mut generation = self.params.probe_rounds;
+        let mut next_round = Instant::now();
+        loop {
+            let now = stopped.elapsed();
+            if s.backed_up.is_none() && self.outbound(Role::SlowPeer).await?.backed_up_since(&start)
+            {
+                s.backed_up = Some(now);
+            }
+            if self
+                .daemon_uptime(&mut client, Role::SlowPeer)
+                .await?
+                .is_none()
+            {
+                s.ended = Some(now);
+                break;
+            }
+            let deadline = s.backed_up.unwrap_or(now) + hold + SEND_HOLD_MARGIN;
+            if now >= deadline {
+                break;
+            }
+            if Instant::now() >= next_round && s.others.is_ok() {
+                self.burst_round(generation).await?;
+                generation += 1;
+                next_round = Instant::now() + ROUND_EVERY;
+                if let Err(off) = self
+                    .observers_match(
+                        &[Role::ObserverExternal, Role::ObserverInternal],
+                        self.params.converge_deadline(),
+                    )
+                    .await
+                {
+                    s.others = Err(self.describe(&off));
+                }
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+        s.watched = stopped.elapsed();
+        self.resume_reading();
+        // Whatever it can still read, then the end of the connection.
+        self.ends(Role::SlowPeer).await;
+        s.notification = self.peers[Role::SlowPeer].link().notification;
+        s.send_hold_expired =
+            self.outbound(Role::SlowPeer).await?.send_hold_expired - start.send_hold_expired;
+        s.logged = self.daemon_log().matches(SEND_HOLD_LOGGED).count() > logged_before;
+        for i in [Role::ObserverExternal, Role::ObserverInternal] {
+            if s.others.is_ok() && !self.peers[i].is_up() {
+                s.others = Err(format!("{} lost its session", self.name(i)));
+            }
+        }
+        // Its end is this hook's outcome, not an unexpected reset.
+        self.up[Role::SlowPeer.index()] = false;
+        self.take_down(Role::SlowPeer).await;
+        self.remove_burst();
+        self.controller.reconcile().await?;
+        s.recovered = match self
+            .bring_up(Role::SlowPeer, "after its SendHoldTime")
+            .await
+        {
+            Ok(_) => {
+                self.caught_up(Role::SlowPeer, self.params.converge_deadline())
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        let outcome = match long_stall_verdict(&s) {
+            Ok(how) => HookOutcome::Xpass(how),
+            Err(why) => HookOutcome::Fail(why),
+        };
+        self.log.log(&format!(
+            "send hold: {s:?}; SendHoldTime {hold:?}; {} rounds for the others",
+            generation - self.params.probe_rounds
+        ));
+        self.renew_observers("after the SendHoldTime probe").await?;
         Ok(outcome)
     }
 
@@ -200,37 +364,45 @@ impl Soak {
         self.controller.desired.retain(|p, _| !probe.contains(p));
     }
 
+    /// The daemon's queue counters for every observer, summed.
+    async fn observers_queue_full(&self) -> Res<f64> {
+        let mut total = 0.0;
+        for i in Role::OBSERVERS {
+            total += self.outbound(i).await?.queue_full;
+        }
+        Ok(total)
+    }
+
     /// One batch whose routes each need their own UPDATE, more than the 256 a
-    /// session's channel holds, to peers that are all reading.
+    /// session's queue holds, to peers that are all reading. Since PR #379 the
+    /// batch waits for room: every observer receives all of it on the session
+    /// it already had.
     pub(super) async fn hook_distinct_batch(&mut self) -> Res<HookOutcome> {
         let batch = self.controller.batch;
         let count = self.params.distinct_batch;
+        let full_before = self.observers_queue_full().await?;
         self.controller.batch = count;
         self.add_distinct_routes(0..count);
         self.controller.reconcile().await?;
         self.controller.batch = batch;
-        let outcome = match self
-            .observers_match(
-                &[
-                    Role::ObserverExternal,
-                    Role::ObserverInternal,
-                    Role::SlowPeer,
-                ],
-                self.params.probe_window(),
-            )
-            .await
-        {
-            Ok(()) => HookOutcome::Xpass(format!(
-                "every observer received {count} distinct routes from one batch"
+        let result = self
+            .observers_match(&Role::OBSERVERS, self.params.probe_window())
+            .await;
+        let full = self.observers_queue_full().await? - full_before;
+        let outcome = match result {
+            Ok(()) if full > 0.0 => HookOutcome::Xpass(format!(
+                "every observer received {count} distinct routes from one batch on the session \
+                 it had; the daemon's queues were full {full} times meanwhile"
             )),
-            Err(off) => undelivered_outcome(
-                &off.2,
-                format!(
-                    "one batch of {count} routes with distinct attributes, to reading \
-                     peers: {}",
-                    self.describe(&off)
-                ),
-            ),
+            Ok(()) => HookOutcome::Fail(format!(
+                "every observer received {count} distinct routes, but no queue was ever full, so \
+                 the batch did not exceed it"
+            )),
+            Err(off) => HookOutcome::Fail(format!(
+                "one batch of {count} routes with distinct attributes, to reading peers: {}{}",
+                self.describe(&off),
+                self.notification_read(off.0)
+            )),
         };
         self.remove_distinct_routes();
         self.controller.reconcile().await?;
@@ -239,22 +411,25 @@ impl Soak {
         Ok(outcome)
     }
 
+    /// `, NOTIFICATION c/s read` if the harness read one on `i`'s session.
+    fn notification_read(&self, i: Role) -> String {
+        self.peers[i]
+            .link()
+            .notification
+            .map_or_else(String::new, |(c, s)| format!(", NOTIFICATION {c}/{s} read"))
+    }
+
     /// The same number of distinct routes already in the table when a peer
     /// connects. They are added in small batches, so only the dump is large.
+    /// Since PR #379 the dump waits for room: each new session receives the
+    /// whole table and stays up.
     pub(super) async fn hook_distinct_dump(&mut self) -> Res<HookOutcome> {
         let count = self.params.distinct_batch;
         for start in (0..count).step_by(100) {
             self.add_distinct_routes(start..start + 100);
             self.controller.reconcile().await?;
             if let Err(off) = self
-                .observers_match(
-                    &[
-                        Role::ObserverExternal,
-                        Role::ObserverInternal,
-                        Role::SlowPeer,
-                    ],
-                    self.params.converge_deadline(),
-                )
+                .observers_match(&Role::OBSERVERS, self.params.converge_deadline())
                 .await
             {
                 return Ok(HookOutcome::Fail(format!(
@@ -265,6 +440,7 @@ impl Soak {
         }
         let mut failed = Vec::new();
         let attempts = self.params.dump_attempts;
+        let before = self.outbound(Role::ObserverExternal).await?;
         for _ in 0..attempts {
             // Losing this session is what the probe counts.
             self.up[Role::ObserverExternal.index()] = false;
@@ -275,26 +451,30 @@ impl Soak {
                 .observers_match(&[Role::ObserverExternal], self.params.probe_window())
                 .await
             {
-                failed.push(off);
+                failed.push(format!(
+                    "{}{}",
+                    self.describe(&off),
+                    self.notification_read(off.0)
+                ));
             }
         }
+        let after = self.outbound(Role::ObserverExternal).await?;
+        let full = after.queue_full - before.queue_full;
+        let exports = after.initial_exports - before.initial_exports;
         let outcome = match failed.first() {
-            None => HookOutcome::Xpass(format!(
-                "{attempts} connections each received {count} distinct routes"
+            None if full > 0.0 => HookOutcome::Xpass(format!(
+                "{attempts} connections each received {count} distinct routes; the queue was \
+                 full {full} times and {exports} initial exports completed"
             )),
-            Some(first) => {
-                // The one that least resembles the expected failure decides.
-                let odd = failed.iter().find(|f| !only_missing(&f.2)).unwrap_or(first);
-                undelivered_outcome(
-                    &odd.2,
-                    format!(
-                        "{} of {attempts} table dumps with {count} distinct routes \
-                         to a connecting peer failed, one as: {}",
-                        failed.len(),
-                        self.describe(odd)
-                    ),
-                )
-            }
+            None => HookOutcome::Fail(format!(
+                "{attempts} connections each received {count} distinct routes, but the queue was \
+                 never full, so the dump did not exceed it"
+            )),
+            Some(first) => HookOutcome::Fail(format!(
+                "{} of {attempts} table dumps with {count} distinct routes to a connecting peer \
+                 failed, the first as: {first}",
+                failed.len()
+            )),
         };
         self.remove_distinct_routes();
         self.controller.reconcile().await?;
@@ -393,6 +573,12 @@ impl Soak {
         self.log.log("hooks: distinct-attribute table dump");
         let outcome = self.hook_distinct_dump().await?;
         self.out.book.hook(hooks::DUMP_OVERFLOW, outcome);
+        self.log.log(&format!(
+            "hooks: a peer that stops reading for good (SendHoldTime {:?})",
+            send_hold_time()
+        ));
+        let outcome = self.hook_send_hold().await?;
+        self.out.book.hook(hooks::SEND_HOLD, outcome);
         Ok(())
     }
 
@@ -439,6 +625,7 @@ impl Soak {
             hooks::MANAGEMENT_OVERFLOW => self.hook_management_overflow().await?,
             hooks::BATCH_OVERFLOW => self.hook_distinct_batch().await?,
             hooks::DUMP_OVERFLOW => self.hook_distinct_dump().await?,
+            hooks::SEND_HOLD => self.hook_send_hold().await?,
             // Records its own hook.
             hooks::RESTRICTION => return self.daemon_restart().await,
             other => return Err(format!("{other} has nothing to reproduce yet")),
@@ -491,24 +678,6 @@ impl Soak {
     }
 }
 
-/// The queue overflow shows up as routes that never arrive.
-fn only_missing(diff: &Diff) -> bool {
-    !diff.missing.is_empty() && diff.stale.is_empty() && diff.wrong.is_empty()
-}
-
-/// For the #281 probes: expected to fail only by not delivering routes.
-fn undelivered_outcome(diff: &Diff, detail: String) -> HookOutcome {
-    if only_missing(diff) {
-        HookOutcome::Xfail(detail)
-    } else {
-        HookOutcome::Fail(detail)
-    }
-}
-
-/// Expected to fail only one way: the daemon keeps the session it overflowed,
-/// and resets it once a BGP UPDATE arrives from someone else.
-/// What the stopped reader's state says once it reads again, or `Err` with how
-/// it differs while its session is still up.
 /// What it says that every observer received its routes.
 fn fib_table_advertised(wanted: usize, listed: usize, originated: usize) -> HookOutcome {
     if listed == originated {
@@ -521,43 +690,6 @@ fn fib_table_advertised(wanted: usize, listed: usize, originated: usize) -> Hook
             "every observer received its {wanted} routes, but ListOriginatedRoutes lists \
              {listed} of {originated} originations"
         ))
-    }
-}
-
-/// Only the end of the session shows the daemon acted: an exact table on a live
-/// one may mean its queue never overflowed.
-fn resumed_outcome(
-    result: Result<(), (Role, bool, Diff)>,
-    notification: Option<(u8, u8)>,
-) -> Result<HookOutcome, (Role, bool, Diff)> {
-    match result {
-        Ok(()) => Ok(HookOutcome::Skipped(
-            "the stopped reader's session is up and its table exact: nothing shows that its \
-             queue overflowed"
-                .to_string(),
-        )),
-        Err(off) if !off.1 => Ok(HookOutcome::Xpass(format!(
-            "the daemon reset the stopped reader with no BGP traffic to prompt it (NOTIFICATION \
-             read: {notification:?})"
-        ))),
-        Err(off) => Err(off),
-    }
-}
-
-fn management_overflow_outcome(
-    what: &str,
-    held: bool,
-    reset_by_update: bool,
-    window: Duration,
-) -> HookOutcome {
-    let detail = format!(
-        "{window:?} after reading resumed, {what}; daemon reports Established={held}. One \
-         unrelated UPDATE then reset it: {reset_by_update}"
-    );
-    if held && reset_by_update {
-        HookOutcome::Xfail(detail)
-    } else {
-        HookOutcome::Fail(detail)
     }
 }
 
@@ -583,14 +715,6 @@ mod tests {
         assert_eq!(fib_table_advertised(800, 0, 300).label(), "FAIL");
     }
 
-    /// The table the stopped reader should end with is the one it had before,
-    /// so matching it with the session up does not show an overflow happened.
-    #[test]
-    fn an_exact_table_with_the_session_up_does_not_prove_the_overflow_was_handled() {
-        let outcome = resumed_outcome(Ok(()), None).unwrap();
-        assert_eq!(outcome.label(), "SKIPPED", "{outcome:?}");
-    }
-
     #[test]
     fn a_hook_retry_is_expected_to_fail_only_by_getting_no_session() {
         let label = |r| recovery_outcome(r, Duration::from_secs(15)).label();
@@ -605,40 +729,5 @@ mod tests {
             "FAIL"
         );
         assert_eq!(label(Err(ConnectError::Io("refused".into()))), "FAIL");
-    }
-
-    #[test]
-    fn a_probe_is_expected_to_fail_only_in_the_way_it_was_found_to() {
-        use crate::soak::table::tests::p;
-
-        let missing = Diff {
-            missing: vec![p(1)],
-            ..Diff::default()
-        };
-        assert_eq!(
-            undelivered_outcome(&missing, String::new()).label(),
-            "XFAIL"
-        );
-        for other in [
-            Diff {
-                stale: vec![p(1)],
-                ..missing.clone()
-            },
-            Diff {
-                wrong: vec![(p(1), String::new())],
-                ..Diff::default()
-            },
-        ] {
-            assert_eq!(undelivered_outcome(&other, String::new()).label(), "FAIL");
-        }
-        let window = Duration::from_secs(5);
-        let label = |held, reset| management_overflow_outcome("x", held, reset, window).label();
-        assert_eq!(label(true, true), "XFAIL");
-        assert_eq!(label(true, false), "FAIL", "never reset at all");
-        assert_eq!(
-            label(false, true),
-            "FAIL",
-            "gone, yet the reader saw no end"
-        );
     }
 }
