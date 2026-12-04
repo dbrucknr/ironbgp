@@ -127,6 +127,12 @@ pub(crate) fn prepare(path: &Path, host: &dyn Host) -> Result<Prepared, Refused>
         ),
     }
     cfg.sidecar_path = Some(store.path().to_path_buf());
+    cfg.planned_restart_record = Some(
+        cfg.daemon
+            .planned_restart_record
+            .clone()
+            .unwrap_or_else(|| crate::planned_restart::beside_config(path)),
+    );
 
     // The file's peers and the sidecar's, together: the daemon will run the
     // union, so that is what must hold.
@@ -145,6 +151,11 @@ pub(crate) fn prepare(path: &Path, host: &dyn Host) -> Result<Prepared, Refused>
             config_file: path,
             sidecar: Replaced::sidecar(store.path()),
             fib_journal: journal.map(Replaced::fib_journal),
+            planned_restart_record: cfg
+                .planned_restart_record
+                .as_deref()
+                .map(Replaced::planned_restart_record),
+            forwarding_state_after_restart: cfg.daemon.forwarding_state_after_restart,
         },
         host,
         &mut report,

@@ -393,6 +393,10 @@ struct Args {
     /// pathvectord's `RUST_LOG`.
     #[arg(long, default_value = "info")]
     daemon_log: String,
+    /// An extra `[daemon]` line for pathvectord, such as
+    /// `shutdown_mode = "retain"`; repeat for more.
+    #[arg(long)]
+    daemon_setting: Vec<String>,
 }
 
 // ── Process statistics ────────────────────────────────────────────────────────
@@ -922,7 +926,7 @@ impl DutHandle {
     }
 }
 
-fn pathvectord_config() -> String {
+fn pathvectord_config(extra: &[String]) -> String {
     let mut s = format!(
         "[daemon]\nlocal_as = {DUT_AS}\nbgp_id = \"10.255.255.1\"\nbgp_port = {DUT_BGP_PORT}\n\
          grpc_port = {PV_GRPC_PORT}\nmetrics_port = {PV_METRICS_PORT}\nfib_install = false\n\
@@ -932,6 +936,9 @@ fn pathvectord_config() -> String {
     );
     if afi() == Afi::Ipv6 {
         let _ = writeln!(s, "local_ipv6 = \"{PV_LOCAL_IPV6}\"");
+    }
+    for line in extra {
+        let _ = writeln!(s, "{line}");
     }
     for i in 0..receivers() {
         let _ = write!(
@@ -973,7 +980,8 @@ async fn start_dut(args: &Args, dut: Dut, dir: &Path, log_name: &str) -> Res<Dut
     match dut {
         Dut::Pathvectord => {
             let conf = dir.join("pathvectord.toml");
-            std::fs::write(&conf, pathvectord_config()).map_err(|e| e.to_string())?;
+            std::fs::write(&conf, pathvectord_config(&args.daemon_setting))
+                .map_err(|e| e.to_string())?;
             let log = std::fs::File::create(dir.join(log_name)).map_err(|e| e.to_string())?;
             let child = ChildGuard(
                 std::process::Command::new(&args.pathvectord_bin)
