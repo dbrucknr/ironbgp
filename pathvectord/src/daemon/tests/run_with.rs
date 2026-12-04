@@ -120,6 +120,8 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
             restarting: false,
             selection_deferral_time: 0,
             replay_timeout: 0,
+            forwarding_state_after_restart: false,
+            planned_restart_record: None,
             rpki: None,
             tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
             shutdown_deadline: Default::default(),
@@ -157,6 +159,8 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
             .collect(),
         sidecar_path: None,
         restored: Default::default(),
+        planned_restart_record: None,
+        previous_stop: Default::default(),
     }
 }
 
@@ -619,6 +623,7 @@ async fn add_peer_wires_md5_key_and_enforcement_into_session_config() {
                 hold_time: 90,
                 graceful_restart_time: 0,
                 configured_restarting: false,
+                first_open_forwarding: crate::daemon::gr_local::ForwardingState::NotPreserved,
                 confederation_id: None,
                 startup_instant: std::time::Instant::now(),
                 md5_enforcement: enforcement,

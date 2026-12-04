@@ -387,6 +387,7 @@ impl Daemon {
                 confederation_id: None,
                 startup_instant: std::time::Instant::now(),
                 md5_enforcement: transport::tcp_md5::Md5Enforcement::Required,
+                first_open_forwarding: crate::daemon::gr_local::ForwardingState::NotPreserved,
             },
             None,
         ));
@@ -797,6 +798,7 @@ fn replacement_spawn_config() -> SpawnConfig {
         confederation_id: None,
         startup_instant: std::time::Instant::now(),
         md5_enforcement: transport::tcp_md5::Md5Enforcement::Required,
+        first_open_forwarding: crate::daemon::gr_local::ForwardingState::NotPreserved,
     }
 }
 

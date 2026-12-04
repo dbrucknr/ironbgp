@@ -17,7 +17,9 @@
 // starts, so across a restart nothing is preserved: until a session with a peer
 // has been Established, whatever that peer retains for us predates this
 // process, and F is 0. A session lost after that leaves the kernel routes in
-// place, and F is 1.
+// place, and F is 1. These tests run with `forwarding_state_after_restart`
+// off; with it on, after a planned restart, the first OPEN sets F too
+// (ADR-027, `tests/forwarding_state_after_restart.rs`).
 //
 // The tests drive `run_event_loop` and `run_command_processor` with a real
 // session task over loopback TCP and read the OPEN off the wire.

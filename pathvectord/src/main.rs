@@ -12,6 +12,7 @@ mod originated_next_hop;
 mod outbound;
 mod owner_only_file;
 mod persistence;
+mod planned_restart;
 mod preflight;
 mod proto;
 mod shutdown;
