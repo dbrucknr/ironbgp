@@ -2081,6 +2081,10 @@ pub(crate) async fn serve_on(
 mod persistence_tests;
 
 #[cfg(test)]
+#[path = "grpc_error_path_tests.rs"]
+mod error_path_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
