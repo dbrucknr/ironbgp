@@ -561,9 +561,9 @@ async fn syntactically_incorrect_nlri_is_invalid_network_field() {
     }
 }
 
-/// An attribute running past Total Attribute Length. RFC 7606 §4 wants
-/// treat-as-withdraw here (issue #354); until then the reset is reported as a
-/// Malformed Attribute List.
+/// An attribute running past Total Attribute Length is treat-as-withdraw
+/// (RFC 7606 §4), but this UPDATE announces nothing to withdraw, so §5.2 resets
+/// the session.
 #[tokio::test]
 async fn attribute_overrun_is_malformed_attribute_list() {
     // Total Attribute Length 3: ORIGIN, claiming 9 octets of value.
