@@ -33,6 +33,14 @@ pub(crate) enum Mutant {
     /// need not send (export-rejected, unchanged) leaves nothing for sending,
     /// so what is pending waits for the rest of the walk.
     WalkStepsStarveSending,
+    /// A kernel routing-table change re-runs selection for every Loc-RIB
+    /// prefix in one hold, as before #421.
+    FibChangeRecomputesAll,
+    /// A kernel routing-table change re-runs selection for no prefix.
+    FibChangeRecomputesNothing,
+    /// The re-runs a kernel routing-table change owes all run in its first
+    /// hold.
+    FibRecomputeInOneHold,
 }
 
 thread_local! {

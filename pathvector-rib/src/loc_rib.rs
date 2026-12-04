@@ -6,7 +6,7 @@ use pathvector_types::Nlri;
 
 use crate::{
     best_path::select_best_among, best_table::BestTable, canonical::CanonicalNlri,
-    oracle::NextHopOracle, peer::PeerId, route::Route,
+    oracle::NextHopOracle, peer::PeerId, resolution_watch::ResolutionWatch, route::Route,
 };
 
 /// Describes how the best path for a prefix changed after a `LocRib` mutation.
@@ -215,6 +215,9 @@ pub struct LocRib<A: IpAddress> {
     /// Also counts, per peer, how many prefixes it wins ([`BestTable`]), so
     /// [`LocRib::best_win_count`] is O(1).
     best: BestTable<A>,
+    /// Which prefixes depend on which next hop, and the re-runs owed after a
+    /// change in how next hops resolve ([`reresolve`](Self::reresolve)).
+    watch: ResolutionWatch<A>,
 }
 
 impl<A: IpAddress> LocRib<A> {
@@ -224,6 +227,7 @@ impl<A: IpAddress> LocRib<A> {
         Self {
             candidates: AHashMap::new(),
             best: BestTable::new(),
+            watch: ResolutionWatch::new(),
         }
     }
 
@@ -273,13 +277,24 @@ impl<A: IpAddress> LocRib<A> {
         }
         let previous = self.best.get(key);
 
+        let next_hop = route.next_hop;
         let routes = self.candidates.entry(key).or_default();
-        if let Some(slot) = routes.iter_mut().find(|(p, _)| *p == peer) {
-            slot.1 = route;
+        let replaced = if let Some(slot) = routes.iter_mut().find(|(p, _)| *p == peer) {
+            Some(std::mem::replace(&mut slot.1, route).next_hop)
         } else {
             // A first `push` would reserve room for four.
             routes.reserve_exact(1);
             routes.push((peer, route));
+            None
+        };
+        if let Some(Some(old)) = replaced
+            && Some(old) != next_hop
+            && !routes.iter().any(|(_, r)| r.next_hop == Some(old))
+        {
+            self.watch.unlink(key, old);
+        }
+        if let Some(next_hop) = next_hop {
+            self.watch.link(key, next_hop, oracle);
         }
         self.recompute_best(key, previous, oracle);
 
@@ -324,7 +339,12 @@ impl<A: IpAddress> LocRib<A> {
         let Some(i) = routes.iter().position(|(p, _)| *p == peer) else {
             return BestPathChange::Unchanged;
         };
-        routes.swap_remove(i);
+        let removed = routes.swap_remove(i).1.next_hop;
+        if let Some(old) = removed
+            && !routes.iter().any(|(_, r)| r.next_hop == Some(old))
+        {
+            self.watch.unlink(key, old);
+        }
         if routes.is_empty() {
             self.candidates.remove(&key);
             self.best.set(key, previous, None);
@@ -508,6 +528,63 @@ impl<A: IpAddress> LocRib<A> {
             .collect()
     }
 
+    /// The next hops' resolution may have changed: queue a re-run of
+    /// selection for every prefix with a candidate whose next hop now
+    /// resolves differently (RFC 4271 §9.1.2: "If either the immediate
+    /// next-hop or the IGP cost to the `NEXT_HOP` [...] changes, Phase 2 Route
+    /// Selection MUST be performed again"), and for every prefix selected
+    /// while the oracle was changing. [`recompute_owed`](Self::recompute_owed)
+    /// runs them.
+    ///
+    /// Reads one [`resolution_token`](NextHopOracle::resolution_token) per
+    /// distinct next hop and evaluates nothing. Must be called after every
+    /// increase of the oracle's [`generation`](NextHopOracle::generation),
+    /// and after any change at all when the oracle keeps none (then every
+    /// prefix with a next hop is queued).
+    pub fn reresolve(&mut self, oracle: &dyn NextHopOracle) {
+        self.watch.reresolve(oracle);
+    }
+
+    /// Runs the re-runs [`reresolve`](Self::reresolve) queued, one prefix at
+    /// a time while `more()` returns `true`, and returns the changes, as
+    /// [`recompute_all`](Self::recompute_all) does. Resumes where the last
+    /// call stopped. A prefix is re-run against the oracle and candidates as
+    /// they are when it is reached, so changes made between calls are
+    /// respected.
+    pub fn recompute_owed(
+        &mut self,
+        oracle: &dyn NextHopOracle,
+        more: &mut dyn FnMut() -> bool,
+    ) -> Vec<BestPathChange<A>> {
+        let mut changes = Vec::new();
+        while self.watch.owes() && more() {
+            let Some(key) = self.watch.next_owed() else {
+                break;
+            };
+            let previous = self.best.get(key);
+            self.recompute_best(key, previous, oracle);
+            let next = self.best.get(key);
+            match self.change_for(key, BestTransition::between(previous, next, None)) {
+                BestPathChange::Unchanged => {}
+                change => changes.push(change),
+            }
+        }
+        changes
+    }
+
+    /// Whether [`recompute_owed`](Self::recompute_owed) has work left.
+    #[must_use]
+    pub fn owes_recompute(&self) -> bool {
+        self.watch.owes()
+    }
+
+    /// How many prefixes have a candidate through `next_hop`. For tests and
+    /// diagnostics.
+    #[must_use]
+    pub fn dependents_of(&self, next_hop: &pathvector_types::NextHop) -> usize {
+        self.watch.dependents_of(next_hop)
+    }
+
     /// `peer`'s candidate for `key`, if it has one.
     fn candidate(&self, key: CanonicalNlri<A>, peer: PeerId) -> Option<&Route<A>> {
         self.candidates
@@ -545,6 +622,7 @@ impl<A: IpAddress> LocRib<A> {
         // The prefix's candidates are compared in place: this runs on every
         // insert and withdrawal, and copying k routes each time made a
         // full-table load cost O(k²) per prefix.
+        let before = oracle.generation();
         let winner = select_best_among(
             self.candidates
                 .get(&key)
@@ -554,6 +632,7 @@ impl<A: IpAddress> LocRib<A> {
             oracle,
         )
         .map(|(peer, _)| peer);
+        self.watch.evaluated(key, before, oracle.generation());
         self.best.set(key, previous, winner);
     }
 }
