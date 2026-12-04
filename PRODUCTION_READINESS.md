@@ -148,7 +148,19 @@ Still open:
 - other whole-table work under the lock is not walked: peer teardown
   propagation (dropping a 3M-route Adj-RIB-Out), GR stale marking and RPKI
   re-evaluation; nor is growing a non-empty Adj-RIB-Out during
-  re-evaluation;
+  re-evaluation. The #107 survey (`daemon/lock_hold_survey_tests.rs`, 3M
+  routes) measured the state of this list on 2026-12-04:
+  - fixed:
+    - GR Restart Time expiry: 4.25 s → 70–77 ms in-process, 3.2–3.4 s →
+      0.06 s in the capacity harness;
+    - the RIB copy that a write paid while a route listing or watch held a
+      snapshot: 0.5 s → none (ADR-033);
+  - in the origination profile, within budget: stale marking 5–15 ms, RPKI
+    re-evaluation with nothing received ~0 ms;
+  - still over budget:
+    - with 3M *received* routes, RPKI re-evaluation takes 9.2 s, GR stale
+      marking 6.4 s, the End-of-RIB stale sweep 6.9 s, and expiry 5.4 s;
+    - any kernel routing-table change takes 1.7 s (#421);
 - no deployment-scale soak has been run.
 
 Teardown, GR recovery, route refresh, RPKI cache replacement and export

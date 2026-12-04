@@ -695,8 +695,16 @@ impl DaemonState {
     /// Flush stale routes held during GR deadline expiry.
     ///
     /// Called from the event loop when a peer's GR window expires without
-    /// re-establishment.  Equivalent to a clean `on_terminated` flush for
-    /// just the stale NLRIs.
+    /// re-establishment. RFC 4724 §4.2: "If the session does not get
+    /// re-established within the "Restart Time" that the peer advertised
+    /// previously, the Receiving Speaker MUST delete all the stale routes from
+    /// the peer that it is retaining."
+    ///
+    /// What the deletion changes is advertised as on any session loss
+    /// (`on_terminated`, RFC 4271 §9.2): only the prefixes whose best route was
+    /// the expired peer's, to each other peer by its own next-hop setting. Not
+    /// the whole Loc-RIB, which at 3M routes held the state lock for seconds
+    /// and told `WatchRoutes` subscribers about every route (#107).
     pub(crate) fn on_gr_deadline_expired(&mut self, peer_ip: IpAddr) {
         let expired_peer = PeerId::from(peer_ip);
         tracing::warn!(
@@ -715,10 +723,6 @@ impl DaemonState {
         if let Some(ari) = self.adj_ribs_in_v6.get_mut(&peer_ip) {
             ari.clear();
         }
-        let prev_prefixes: Vec<Nlri<Ipv4Addr>> =
-            self.rib.loc_rib.best_routes().map(|(n, _)| n).collect();
-        let prev_prefixes_v6: Vec<Nlri<Ipv6Addr>> =
-            self.rib.loc_rib_v6.best_routes().map(|(n, _)| n).collect();
         // The Loc-RIB withdrawals and the peer's blackhole claims leave the
         // FIB together, so a prefix another peer still holds as a blackhole
         // keeps its null route and one nobody holds loses it.
@@ -730,10 +734,29 @@ impl DaemonState {
             best: self.rib_withdraw_peer_v6(&expired_peer),
             blackhole: self.blackholes.v6.release_peer(expired_peer),
         };
-        let changed_v6 = changed_nlris(&fx_v6.best);
+        // The prefixes whose best route the deletion removed or replaced: the
+        // only ones that can have changed.
+        let (mut changed_v4, mut changed_v6) =
+            (changed_nlris(&fx_v4.best), changed_nlris(&fx_v6.best));
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::WholeTableOnExpiry) {
+            changed_v4 = self.rib.loc_rib.best_routes().map(|(n, _)| n).collect();
+            changed_v4.extend(fx_v4.best.iter().filter_map(|c| match c {
+                pathvector_rib::BestPathChange::Withdrawn(n) => Some(*n),
+                _ => None,
+            }));
+            changed_v6 = self.rib.loc_rib_v6.best_routes().map(|(n, _)| n).collect();
+            changed_v6.extend(fx_v6.best.iter().filter_map(|c| match c {
+                pathvector_rib::BestPathChange::Withdrawn(n) => Some(*n),
+                _ => None,
+            }));
+        }
+        changed_v4.sort_unstable();
+        changed_v6.sort_unstable();
         self.program_fib_v4(fx_v4);
         self.program_fib_v6(fx_v6);
-        // Reset AdjRibOut for a clean reconnect.
+        // Reset AdjRibOut for a clean reconnect. The old one is freed off the
+        // lock: at 3M routes that takes most of what is left of this hold.
         let cfg_pt = self
             .peer_config_types
             .get(&peer_ip)
@@ -742,128 +765,17 @@ impl DaemonState {
         let (new_aro, new_aro_v6) =
             make_adj_ribs_out_pair(expired_peer, cfg_pt, self.rib.reflector_cluster_id());
         if let Some(aro) = self.adj_ribs_out.get_mut(&peer_ip) {
-            *aro = new_aro;
+            super::peering::retire_off_lock(std::mem::replace(aro, new_aro));
         }
         if let Some(aro) = self.adj_ribs_out_v6.get_mut(&peer_ip) {
-            *aro = new_aro_v6;
+            super::peering::retire_off_lock(std::mem::replace(aro, new_aro_v6));
         }
-        // Propagate to established peers.
-        let other_peers: Vec<IpAddr> = self
-            .rib
-            .peer_types
-            .keys()
-            .copied()
-            .filter(|&ip| ip != peer_ip)
-            .collect();
-        let local_as = self.rib.local_as;
-        let public_as = self.rib.confederation_id.unwrap_or(local_as);
-        let local_bgp_id = self.rib.local_bgp_id;
-        let v4_deferred = self.selection_deferral.v4_deferred();
-        for other_ip in other_peers {
-            let other_type = self
-                .rib
-                .peer_types
-                .get(&other_ip)
-                .copied()
-                .unwrap_or(PeerType::External);
-            let Some(export_policy) = self.export_policies.get(&other_ip) else {
-                continue;
-            };
-            let Some(adj_rib_out) = self.adj_ribs_out.get_mut(&other_ip) else {
-                continue;
-            };
-            if !self.update_senders.contains_key(&other_ip) {
-                continue;
-            }
-            let other_next_hop_treatment = self.rib.next_hop_treatment_v4(&other_ip);
-            let local_next_hop = self
-                .rib
-                .local_addrs
-                .get(&other_ip)
-                .and_then(|a| match a {
-                    IpAddr::V4(v4) => Some(*v4),
-                    IpAddr::V6(_) => None,
-                })
-                .unwrap_or(local_bgp_id);
-            let decisions: Vec<PrefixDecision> = prev_prefixes
-                .iter()
-                .map(|&nlri| {
-                    propagate_prefix(
-                        nlri,
-                        &self.rib.loc_rib,
-                        adj_rib_out,
-                        &self.rib.rr_clients,
-                        export_policy,
-                        other_type,
-                        local_as,
-                        public_as,
-                        local_next_hop,
-                        other_next_hop_treatment,
-                        v4_deferred,
-                    )
-                })
-                .collect();
-            self.send_decisions(other_ip, decisions);
-            self.sync_advertised(other_ip);
-        }
+        // Propagate to the other established peers, each by its own next-hop
+        // setting (ADR-018).
+        self.repropagate_peer_prefixes_v4(peer_ip, &changed_v4);
+        self.repropagate_peer_prefixes_v6(peer_ip, &changed_v6);
 
-        // IPv6 counterpart of the v4 re-propagation loop above — mirrors
-        // `prune_stale_nlri_v6`'s shape. Without this, other peers never
-        // received a BGP WITHDRAW for IPv6 routes that were only reachable
-        // via the expired peer, even though the kernel FIB and this
-        // daemon's own Loc-RIB were already correct (see TODO.md item 6).
-        let other_peers_v6: Vec<IpAddr> = self
-            .rib
-            .peer_types
-            .keys()
-            .copied()
-            .filter(|&ip| ip != peer_ip)
-            .collect();
-        let local_ipv6 = self.rib.local_ipv6;
-        let v6_deferred = self.selection_deferral.v6_deferred();
-        for other_ip in other_peers_v6 {
-            if !self.ipv6_capable_peers.contains(&other_ip) {
-                continue;
-            }
-            let other_type = self
-                .rib
-                .peer_types
-                .get(&other_ip)
-                .copied()
-                .unwrap_or(PeerType::External);
-            let Some(export_policy_v6) = self.export_policies_v6.get(&other_ip) else {
-                continue;
-            };
-            let Some(adj_rib_out_v6) = self.adj_ribs_out_v6.get_mut(&other_ip) else {
-                continue;
-            };
-            if !self.update_senders.contains_key(&other_ip) {
-                continue;
-            }
-            let other_next_hop_treatment = self.rib.next_hop_treatment_v6(&other_ip);
-            let decisions_v6: Vec<PrefixDecisionV6> = prev_prefixes_v6
-                .iter()
-                .map(|&nlri| {
-                    propagate_prefix_v6(
-                        nlri,
-                        &self.rib.loc_rib_v6,
-                        adj_rib_out_v6,
-                        &self.rib.rr_clients,
-                        export_policy_v6,
-                        other_type,
-                        local_as,
-                        public_as,
-                        local_ipv6,
-                        other_next_hop_treatment,
-                        v6_deferred,
-                    )
-                })
-                .collect();
-            self.send_decisions_v6(other_ip, decisions_v6);
-            self.sync_advertised(other_ip);
-        }
-
-        self.emit_route_events(&prev_prefixes);
+        self.emit_route_events(&changed_v4);
         self.emit_route_events_v6(&changed_v6);
         let _ = self.peer_tx.send(proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
