@@ -1,54 +1,51 @@
 //! Linux `setsockopt(TCP_MD5SIG)`.
 
 use std::io;
-use std::mem;
+use std::mem::{self, offset_of};
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, BorrowedFd};
 
+// The kernel's `struct tcp_md5sig`, generated from the UAPI headers (the libc
+// crate does not have it). `include/uapi/linux/tcp.h`:
+//
+//     struct tcp_md5sig {
+//             struct __kernel_sockaddr_storage tcpm_addr;  /* address associated */
+//             __u8    tcpm_flags;                          /* extension flags */
+//             __u8    tcpm_prefixlen;                      /* address prefix */
+//             __u16   tcpm_keylen;                         /* key length */
+//             int     tcpm_ifindex;                        /* device index for scope */
+//             __u8    tcpm_key[TCP_MD5SIG_MAXKEYLEN];      /* key (binary) */
+//     };
+use linux_raw_sys::net::tcp_md5sig;
+
 use super::TCP_MD5SIG_MAXKEYLEN;
 
-// Mirror of the kernel's `tcp_md5sig` from `<linux/tcp.h>`.
-//
-// Defined locally rather than using `libc::tcp_md5sig` because the libc crate
-// does not expose `tcp_md5sig` on all Linux target architectures in all
-// released versions (e.g. aarch64 with libc 0.2.x).
-//
-// Layout (128 + 2 + 1 + 1 + 4 + 80 = 216 bytes):
-//   struct __kernel_sockaddr_storage tcpm_addr;  // 128 bytes
-//   u16  __tcpm_pad1;                            //   2 bytes
-//   u8   tcpm_keylen;                            //   1 byte
-//   u8   __tcpm_pad2;                            //   1 byte
-//   u32  __tcpm_pad3;                            //   4 bytes
-//   u8   tcpm_key[TCP_MD5SIG_MAXKEYLEN];         //  80 bytes
-//
-// The current UAPI header declares `__u8 tcpm_flags; __u8 tcpm_prefixlen;
-// __u16 tcpm_keylen; int tcpm_ifindex;` in the middle bytes. With flags and
-// prefixlen zero this encodes the same bytes on little-endian targets only;
-// issue #60 tracks mirroring the UAPI exactly. Field names mirror the kernel
-// struct (`tcpm_*`), so keep them.
-#[allow(clippy::struct_field_names)]
-#[repr(C)]
-struct TcpMd5Sig {
-    tcpm_addr: libc::sockaddr_storage,
-    tcpm_pad1: u16,
-    tcpm_keylen: u8,
-    tcpm_pad2: u8,
-    tcpm_pad3: u32,
-    tcpm_key: [u8; TCP_MD5SIG_MAXKEYLEN],
-}
+// The offsets that header gives, with `_K_SS_MAXSIZE` = 128
+// (`include/uapi/linux/socket.h`). The kernel refuses a shorter argument
+// (`if (optlen < sizeof(cmd)) return -EINVAL;`) and reads the fields at these
+// offsets, so a binding that disagrees must not build.
+const _: () = {
+    assert!(mem::size_of::<tcp_md5sig>() == 216);
+    assert!(offset_of!(tcp_md5sig, tcpm_addr) == 0);
+    assert!(offset_of!(tcp_md5sig, tcpm_flags) == 128);
+    assert!(offset_of!(tcp_md5sig, tcpm_prefixlen) == 129);
+    assert!(offset_of!(tcp_md5sig, tcpm_keylen) == 130);
+    assert!(offset_of!(tcp_md5sig, tcpm_ifindex) == 132);
+    assert!(offset_of!(tcp_md5sig, tcpm_key) == 136);
+};
 
-/// Sets `TCP_MD5SIG` for `peer` on `socket`. An empty `key` deletes the
-/// peer's key (`tcp_v4_parse_md5_keys`: `if (!cmd.tcpm_keylen) return
-/// tcp_md5_do_del(...)`).
-pub(super) fn set_md5sig_v4(socket: BorrowedFd<'_>, peer: Ipv4Addr, key: &[u8]) -> io::Result<()> {
+/// The `TCP_MD5SIG` argument that sets `key` for `peer`, or deletes the
+/// peer's key if `key` is empty.
+fn md5sig_v4(peer: Ipv4Addr, key: &[u8]) -> tcp_md5sig {
     assert!(
         key.len() <= TCP_MD5SIG_MAXKEYLEN,
         "TcpMd5Key guarantees at most {TCP_MD5SIG_MAXKEYLEN} bytes"
     );
 
-    // SAFETY: TcpMd5Sig is a C struct of plain integers and fixed-size byte
-    // arrays, for which all-zero bytes are a valid value.
-    let mut sig: TcpMd5Sig = unsafe { mem::zeroed() };
+    // SAFETY: tcp_md5sig is a C struct of integers, byte arrays and a socket
+    // address storage, for which all-zero bytes are a valid value. It has no
+    // padding (checked above: the fields are contiguous and fill it).
+    let mut sig: tcp_md5sig = unsafe { mem::zeroed() };
 
     // AF_INET is 2 and always fits in sa_family_t (u16).
     #[allow(clippy::cast_possible_truncation)]
@@ -62,9 +59,9 @@ pub(super) fn set_md5sig_v4(socket: BorrowedFd<'_>, peer: Ipv4Addr, key: &[u8]) 
         },
         sin_zero: [0; 8],
     };
-    // SAFETY: sockaddr_storage is large enough to hold sockaddr_in
-    // (guaranteed by POSIX). Only sizeof(sockaddr_in) bytes are copied into
-    // the start of the storage; the rest stays zeroed.
+    // SAFETY: the address storage is 128 bytes, large enough to hold
+    // sockaddr_in. Only sizeof(sockaddr_in) bytes are copied into its start;
+    // the rest stays zeroed.
     unsafe {
         std::ptr::copy_nonoverlapping(
             std::ptr::addr_of!(addr_in).cast::<u8>(),
@@ -73,12 +70,21 @@ pub(super) fn set_md5sig_v4(socket: BorrowedFd<'_>, peer: Ipv4Addr, key: &[u8]) 
         );
     }
 
-    sig.tcpm_keylen = u8::try_from(key.len()).expect("at most 80 bytes, asserted above");
+    // Native byte order, as the kernel reads a `__u16`.
+    sig.tcpm_keylen = u16::try_from(key.len()).expect("at most 80 bytes, asserted above");
     sig.tcpm_key[..key.len()].copy_from_slice(key);
+    sig
+}
 
-    // TcpMd5Sig is 216 bytes, which fits in socklen_t (u32).
+/// Sets `TCP_MD5SIG` for `peer` on `socket`. An empty `key` deletes the
+/// peer's key (`tcp_v4_parse_md5_keys`: `if (!cmd.tcpm_keylen) return
+/// tcp_md5_do_del(...)`).
+pub(super) fn set_md5sig_v4(socket: BorrowedFd<'_>, peer: Ipv4Addr, key: &[u8]) -> io::Result<()> {
+    let sig = md5sig_v4(peer, key);
+
+    // tcp_md5sig is 216 bytes, which fits in socklen_t (u32).
     #[allow(clippy::cast_possible_truncation)]
-    let len = mem::size_of::<TcpMd5Sig>() as libc::socklen_t;
+    let len = mem::size_of::<tcp_md5sig>() as libc::socklen_t;
     // SAFETY: `socket` is a live descriptor for the duration of the borrow,
     // `sig` is fully initialised, and `len` is its exact size.
     let ret = unsafe {
@@ -95,5 +101,62 @@ pub(super) fn set_md5sig_v4(socket: BorrowedFd<'_>, peer: Ipv4Addr, key: &[u8]) 
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// The bytes the kernel is given.
+    fn bytes(sig: &tcp_md5sig) -> [u8; 216] {
+        // SAFETY: `transmute` checks the size, and every byte of `sig` is
+        // initialised: it was zeroed whole and has no padding.
+        unsafe { mem::transmute::<tcp_md5sig, [u8; 216]>(*sig) }
+    }
+
+    /// The argument written out byte by byte from the UAPI header, using none
+    /// of the binding's field names.
+    fn expected(peer: Ipv4Addr, key: &[u8]) -> [u8; 216] {
+        let mut want = [0; 216];
+        // `struct sockaddr_in`: family (native), port, address (network).
+        want[0..2].copy_from_slice(&2u16.to_ne_bytes());
+        want[4..8].copy_from_slice(&peer.octets());
+        // `__u8 tcpm_flags`, `__u8 tcpm_prefixlen`: zero at 128 and 129.
+        // `__u16 tcpm_keylen`: native byte order.
+        want[130..132].copy_from_slice(&u16::try_from(key.len()).unwrap().to_ne_bytes());
+        // `int tcpm_ifindex`: zero at 132..136. Then the key.
+        want[136..136 + key.len()].copy_from_slice(key);
+        want
+    }
+
+    /// Both ends of the accepted range, and the delete request.
+    #[test]
+    fn the_key_length_is_a_native_endian_u16_at_offset_130() {
+        let peer = Ipv4Addr::new(192, 0, 2, 7);
+        for len in [0usize, 1, 80] {
+            let key = vec![0xa5; len];
+            let sig = md5sig_v4(peer, &key);
+            // `__u16`, where the struct this crate used to define had a `u8`.
+            assert_eq!(mem::size_of_val(&sig.tcpm_keylen), 2);
+            let got = bytes(&sig);
+            assert_eq!(
+                u16::from_ne_bytes([got[130], got[131]]),
+                u16::try_from(len).unwrap()
+            );
+            assert_eq!(got, expected(peer, &key), "key of {len} bytes");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn prop_every_byte_is_where_the_header_puts_it(
+            peer in any::<u32>(),
+            key in proptest::collection::vec(any::<u8>(), 0..=80),
+        ) {
+            let peer = Ipv4Addr::from(peer);
+            prop_assert_eq!(bytes(&md5sig_v4(peer, &key)), expected(peer, &key));
+        }
     }
 }
