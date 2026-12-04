@@ -454,34 +454,35 @@ impl TryFrom<proto::RouteEvent> for RouteEvent {
     fn try_from(p: proto::RouteEvent) -> Result<Self, Self::Error> {
         use proto::RouteEventType as Type;
 
-        let kind = match Type::try_from(p.r#type) {
-            Ok(Type::Unspecified) | Err(_) => {
-                return Err(ConvertError::UnknownEnumValue("RouteEventType", p.r#type));
-            }
-            Ok(kind) => kind,
-        };
-        let route_only = |event: fn(Route) -> Self, message| {
-            forbidden(p.withdrawn_prefix.as_ref(), message, "withdrawn_prefix")?;
-            let route = required(p.route.clone(), message, "route")?;
-            Ok(event(Route::try_from(route)?))
-        };
-        match kind {
-            Type::Current => route_only(Self::Current, "CURRENT RouteEvent"),
-            Type::Announced => route_only(Self::Announced, "ANNOUNCED RouteEvent"),
-            Type::Withdrawn => {
+        // Taken apart so that a route moves into its event: a snapshot has one
+        // event for every route in the table.
+        let proto::RouteEvent {
+            r#type,
+            route,
+            withdrawn_prefix,
+        } = p;
+        let (event, message): (fn(Route) -> Self, _) = match Type::try_from(r#type) {
+            Ok(Type::Current) => (Self::Current, "CURRENT RouteEvent"),
+            Ok(Type::Announced) => (Self::Announced, "ANNOUNCED RouteEvent"),
+            Ok(Type::Withdrawn) => {
                 let message = "WITHDRAWN RouteEvent";
-                forbidden(p.route.as_ref(), message, "route")?;
-                let prefix = required(p.withdrawn_prefix, message, "withdrawn_prefix")?;
-                Ok(Self::Withdrawn(parse_prefix(prefix)?))
+                forbidden(route.as_ref(), message, "route")?;
+                let prefix = required(withdrawn_prefix, message, "withdrawn_prefix")?;
+                return Ok(Self::Withdrawn(parse_prefix(prefix)?));
             }
-            Type::EndInitial => {
+            Ok(Type::EndInitial) => {
                 let message = "END_INITIAL RouteEvent";
-                forbidden(p.route.as_ref(), message, "route")?;
-                forbidden(p.withdrawn_prefix.as_ref(), message, "withdrawn_prefix")?;
-                Ok(Self::EndInitial)
+                forbidden(route.as_ref(), message, "route")?;
+                forbidden(withdrawn_prefix.as_ref(), message, "withdrawn_prefix")?;
+                return Ok(Self::EndInitial);
             }
-            Type::Unspecified => unreachable!("rejected above"),
-        }
+            Ok(Type::Unspecified) | Err(_) => {
+                return Err(ConvertError::UnknownEnumValue("RouteEventType", r#type));
+            }
+        };
+        forbidden(withdrawn_prefix.as_ref(), message, "withdrawn_prefix")?;
+        let route = required(route, message, "route")?;
+        Ok(event(Route::try_from(route)?))
     }
 }
 

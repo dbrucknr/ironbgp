@@ -97,7 +97,9 @@ async fn every_event_the_daemon_sends_converts() {
     .await;
 
     // Changes after it: originate and withdraw, in each family.
-    for prefix in ["192.0.2.0/24", "2001:db8:117::/48"] {
+    // Not a prefix covering `route()`'s next hop, 192.0.2.1: on Linux such a
+    // route leaves the table again as unresolvable.
+    for prefix in ["100.64.0.0/10", "2001:db8:117::/48"] {
         daemon.client.originate_route(route(prefix)).await.unwrap();
         until(&mut routes, "an announcement", |e| {
             matches!(e, RouteEvent::Announced(r) if r.prefix == prefix && r.peer_address.is_none())
