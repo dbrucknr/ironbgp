@@ -78,7 +78,7 @@ mod import;
 mod ingress;
 mod max_prefix_cease;
 #[cfg(test)]
-mod mutants;
+pub(crate) mod mutants;
 mod origination;
 mod outbound_queue;
 mod peer;
@@ -154,6 +154,9 @@ mod oversized_route_tests;
 mod blackhole_tests;
 #[cfg(test)]
 mod issue_81_82_tests;
+// Hold times of whole-table operations at scale (#107); ignored by default.
+#[cfg(test)]
+mod lock_hold_survey_tests;
 // Issue #68: conventional-GR stale routes keep their ordinary preference.
 #[cfg(test)]
 mod gr_preference_tests;

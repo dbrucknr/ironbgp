@@ -41,6 +41,16 @@ pub(crate) enum Mutant {
     /// The re-runs a kernel routing-table change owes all run in its first
     /// hold.
     FibRecomputeInOneHold,
+    /// A Graceful Restart Restart Time expiry re-propagates, and reports to
+    /// `WatchRoutes`, every prefix of the Loc-RIB, as it did before #107,
+    /// instead of only those whose best route it changed.
+    WholeTableOnExpiry,
+    /// A whole-table gRPC listing holds a clone of the RIB snapshot from its
+    /// start to its end, as before #107: a write meanwhile copies the RIB.
+    ListingHoldsSnapshot,
+    /// A page of a paginated listing is read in one hold of the read lock,
+    /// however large the requested `page_size`, as before #424's review.
+    PageInOneHold,
 }
 
 thread_local! {
