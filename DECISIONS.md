@@ -1515,7 +1515,7 @@ reuses a path that is already tested.
 
 ---
 
-## ADR-032 — Whole-table management reads walk the RIB in chunks, without a held snapshot
+## ADR-033 — Whole-table management reads walk the RIB in chunks, without a held snapshot
 
 **Date:** 2026-12-04  
 **Status:** Accepted (issue #107).
