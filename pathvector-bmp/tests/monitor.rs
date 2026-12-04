@@ -880,7 +880,9 @@ fn a_broken_mp_reach_beside_classic_nlri_marks_the_view_out_of_sync() {
     let broken = attr(
         0x80,
         14,
-        &[0, 2, 1, 4, 192, 0, 2, 9, 0, 48, 0x20, 0x01, 0x0d, 0xb8, 0, 1],
+        &[
+            0, 2, 1, 4, 192, 0, 2, 9, 0, 48, 0x20, 0x01, 0x0d, 0xb8, 0, 1,
+        ],
     );
     let attrs = [
         broken,
