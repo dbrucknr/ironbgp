@@ -7,7 +7,10 @@
 //!
 //! * While a transfer is in flight its records accumulate in a [`Staged`]
 //!   value that nothing else can see: a [`Snapshot`] for a full (Reset Query)
-//!   load, a delta list for an incremental (Serial Query) one.
+//!   load, a [`ChangeSet`] for an incremental (Serial Query) one.
+//! * Each record is judged as it is staged (RFC 8210 §§5.5, 5.6, 12): against
+//!   the records of the load itself for a full load, against the installed set
+//!   as changed so far for an incremental one. See [`Shared::stage`].
 //! * At a validated End of Data [`Shared::commit`] publishes **data, resume
 //!   state (serial), status and the subscriber notification together**. A
 //!   transfer that fails for any reason — EOF, malformed PDU, protocol
@@ -34,9 +37,11 @@
 //!   both family locks; the replaced trees are freed afterwards, outside every
 //!   lock (freeing 500 000 VRPs takes ≈ 20 ms). Peak memory is old + new table for the duration of
 //!   the load — the price of keeping the old generation valid meanwhile.
-//! * Incremental: one `VrpOp` (≈ 32 bytes) per Prefix PDU is staged, then
-//!   applied in order under both family locks. Validation is blocked for
-//!   O(delta) at commit instead of being interleaved with the network read.
+//! * Incremental: one entry (≈ 32 bytes plus hash table overhead) per distinct
+//!   record is staged, after one lookup in the installed table per Prefix PDU;
+//!   the changes are then applied under both family locks. Validation is
+//!   blocked for O(delta) at commit instead of being interleaved with the
+//!   network read.
 
 use std::{
     sync::RwLock,
@@ -46,9 +51,10 @@ use std::{
 use tokio::{sync::watch, time::Instant as MonotonicInstant};
 
 use crate::{
-    pdu::{Pdu, RtrVersion},
+    error::RecordConflict,
+    pdu::RtrVersion,
     protocol::{Query, Resume},
-    table::{Retired, RoaTable, Snapshot, VrpOp},
+    table::{ChangeSet, Retired, RoaTable, Snapshot, VrpOp},
 };
 
 /// A point-in-time snapshot of RTR session health, for operator visibility
@@ -118,7 +124,7 @@ pub(crate) enum Staged {
     Full(Snapshot),
     /// Serial Query: changes to apply, in order, to the installed set —
     /// valid only against the generation identified by `base`.
-    Delta { base: Epoch, ops: Vec<VrpOp> },
+    Delta { base: Epoch, changes: ChangeSet },
 }
 
 /// Identifies the installed generation a delta is relative to. It advances
@@ -139,18 +145,8 @@ impl Staged {
             Query::Reset => Self::Full(Snapshot::new()),
             Query::Serial(_) => Self::Delta {
                 base,
-                ops: Vec::new(),
+                changes: ChangeSet::default(),
             },
-        }
-    }
-
-    /// Stages the change a Prefix PDU describes (other PDUs are ignored).
-    pub(crate) fn push(&mut self, pdu: &Pdu) {
-        if let Some(op) = VrpOp::from_pdu(pdu) {
-            match self {
-                Self::Full(snapshot) => snapshot.apply(op),
-                Self::Delta { ops, .. } => ops.push(op),
-            }
         }
     }
 }
@@ -247,6 +243,30 @@ impl Shared {
         self.changed.send_modify(|g| *g = g.wrapping_add(1));
     }
 
+    /// Stages one change of the transfer in flight.
+    ///
+    /// A delta whose base generation has been invalidated meanwhile is not
+    /// judged: the table it was relative to is gone, so what it announces or
+    /// withdraws says nothing about the cache. [`commit`](Self::commit)
+    /// refuses such a delta whole.
+    ///
+    /// # Errors
+    ///
+    /// [`RecordConflict`] if the change contradicts the records held.
+    pub(crate) fn stage(&self, staged: &mut Staged, op: VrpOp) -> Result<(), RecordConflict> {
+        match staged {
+            Staged::Full(snapshot) => snapshot.add(op),
+            Staged::Delta { base, changes } => {
+                // Held across the lookup: invalidation needs it exclusively.
+                let core = self.core.read().unwrap();
+                if *base != core.epoch {
+                    return Ok(());
+                }
+                changes.record(op, |op| self.table.contains(op))
+            }
+        }
+    }
+
     /// Publishes a completed transfer: VRPs, resume state, status and expiry
     /// deadline change together under one lock, and subscribers are notified
     /// afterwards — every completed sync, even one that changed nothing,
@@ -273,11 +293,11 @@ impl Shared {
             let mut core = self.core.write().unwrap();
             retired = match staged {
                 Staged::Full(snapshot) => Some(self.table.install(snapshot)),
-                Staged::Delta { base, ops } => {
+                Staged::Delta { base, changes } => {
                     if base != core.epoch {
                         return Err(Stale);
                     }
-                    self.table.apply_delta(&ops);
+                    self.table.apply_delta(changes.into_ops());
                     None
                 }
             };
@@ -429,7 +449,7 @@ impl Shared {
     /// Applies one Prefix PDU straight to the installed table and notifies —
     /// the test-util shortcut for "a ROA was published".
     #[cfg(any(test, feature = "test-util"))]
-    pub(crate) fn insert_for_testing(&self, pdu: &Pdu) {
+    pub(crate) fn insert_for_testing(&self, pdu: &crate::pdu::Pdu) {
         self.table.apply_prefix_pdu(pdu);
         self.core.write().unwrap().status.roa_count = self.table.len();
         self.notify();
@@ -444,10 +464,14 @@ pub(crate) fn table_from(
 ) -> RoaTable {
     let table = RoaTable::new();
     for (prefix, prefix_len, max_len, asn) in v4 {
-        table.apply_prefix_pdu(&Pdu::announce_v4(prefix, prefix_len, max_len, asn));
+        table.apply_prefix_pdu(&crate::pdu::Pdu::announce_v4(
+            prefix, prefix_len, max_len, asn,
+        ));
     }
     for (prefix, prefix_len, max_len, asn) in v6 {
-        table.apply_prefix_pdu(&Pdu::announce_v6(prefix, prefix_len, max_len, asn));
+        table.apply_prefix_pdu(&crate::pdu::Pdu::announce_v6(
+            prefix, prefix_len, max_len, asn,
+        ));
     }
     table
 }

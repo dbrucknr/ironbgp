@@ -44,9 +44,11 @@ pub enum UpdateError {
     /// The UPDATE has an error for which a BGP speaker resets the session
     /// (RFC 7606 §3(g), a repeated `MP_REACH_NLRI` or `MP_UNREACH_NLRI`;
     /// §3(j): "If this is not possible", locating the NLRI, the "session
-    /// reset" approach "MUST be followed"). There is no BGP session here to
-    /// reset: every prefix the decoder still found was withdrawn, but the
-    /// UPDATE may have carried others that cannot be identified.
+    /// reset" approach "MUST be followed", which covers an incorrect
+    /// multiprotocol attribute under §5.3 and §7.11). There is no BGP
+    /// session here to reset: every prefix the decoder still found was
+    /// withdrawn, but the UPDATE may have carried others that cannot be
+    /// identified.
     SessionResetError {
         /// What made it so.
         reason: String,

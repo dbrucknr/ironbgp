@@ -50,7 +50,7 @@ Sessions are either **iBGP** (internal — both routers are in the same AS) or *
                   └──► Connect
 ```
 
-An error this speaker detects in **`OpenSent`**, **`OpenConfirm`** or **`Established`** is sent to the peer in a NOTIFICATION before the TCP connection closes, giving it a machine-readable reason for the teardown. Some OPENs that do not decode, such as one with the wrong version, are still dropped without one (see `TODO.md`).
+An error this speaker detects in **`OpenSent`**, **`OpenConfirm`** or **`Established`** is sent to the peer in a NOTIFICATION before the TCP connection closes, giving it a machine-readable reason for the teardown. That includes a message that does not decode, with one exception: a malformed NOTIFICATION is logged and never answered (RFC 4271 §6.4). Which NOTIFICATION a decode failure draws depends on the state; the table is on `FsmInput::DecodeFailed`.
 
 ### Retry policy
 
@@ -58,15 +58,16 @@ RFC 4271 §8.2.2 leaves a failed session in Idle and §8.1.1 leaves restarting i
 
 | Why the session ended | What happens next |
 |---|---|
-| Rejected OPEN (§6.2), Finite State Machine Error (RFC 6608), message that does not decode (§6.1) | Retried |
+| Rejected OPEN (§6.2), Finite State Machine Error (RFC 6608), message that does not decode (§6) | Retried |
 | UPDATE error that resets the session (§6.3, RFC 7606), NOTIFICATION received, connection lost, hold or send-hold timer expiry | Retried |
 | `SessionCommand::AutomaticStop` (Established only) | Retried |
 | `SessionCommand::Stop` | Stays down until `Start` |
 | `SessionCommand::Notification` (maximum-prefix hold-down) or `HardStop` (peer removal) | Stays down until `Start`; cancels a retry already pending |
 | We rejected the peer for lacking a required capability | Stays down until `Start`: RFC 5492 §3, "such peering SHOULD NOT be re-established automatically" |
+| We rejected the peer for sending no Role although one is required | Retried (RFC 9234 §4.2 strict mode sends Role Mismatch, not Unsupported Capability) |
 | Local AS configured as 0 | Not started (RFC 7607 §2) |
 
-A connection lost in `OpenSent`, including one the session closes for a message that does not decode, leaves it waiting in Active rather than Idle, so it also accepts a connection from the peer.
+A connection lost in `OpenSent` leaves the session waiting in Active rather than Idle, so it also accepts a connection from the peer. A protocol error, including a message that does not decode, goes to Idle.
 
 Restarts are damped (§8.1.1 `DampPeerOscillations`): each one after a session that lasted under `DAMPING_RESET_AFTER` (60 s), or never established, doubles the `IdleHoldTime`, up to `IdleHoldPolicy::max` (60 s by default). A session that stays Established that long brings it back to `IdleHoldPolicy::initial`. Neither interval goes below 1 s (`MIN_IDLE_HOLD_TIME`, `MIN_CONNECT_RETRY_TIME`).
 
@@ -190,6 +191,17 @@ Capabilities are advertised in the OPEN message as optional parameters. They all
 | 4-byte ASN | 65 | [RFC 6793](https://www.rfc-editor.org/rfc/rfc6793) | Exchange ASNs greater than 65535 |
 | Graceful Restart | 64 | [RFC 4724](https://www.rfc-editor.org/rfc/rfc4724) | Maintain forwarding state while the control plane restarts |
 | Extended Message | 6 | [RFC 8654](https://www.rfc-editor.org/rfc/rfc8654) | The advertiser can receive messages up to 65535 bytes (not OPEN or KEEPALIVE) |
+
+### Required capabilities
+
+`SessionConfig::required_capabilities` refuses a peer that does not advertise what the session cannot do without. Each `RequiredCapability` holds only what is compared: `MultiProtocol` an `<AFI, SAFI>`, so a required IPv6 unicast is not met by IPv4 unicast; the others the capability's presence, whatever its value. A refusal is Unsupported Capability naming what is missing (RFC 5492 §3), except a missing `Role`, which is Role Mismatch (RFC 9234 strict mode). [RFC.md](RFC.md#rfc-5492--capabilities-advertisement-with-bgp-4) has the full table.
+
+```rust
+use pathvector_session::fsm::RequiredCapability;
+use pathvector_types::AfiSafi;
+
+let required_capabilities = vec![RequiredCapability::MultiProtocol(AfiSafi::IPV6_UNICAST)];
+```
 
 ### Message size limits
 

@@ -102,8 +102,8 @@ impl std::fmt::Display for VrpError {
 
 impl std::error::Error for VrpError {}
 
-/// An [`RtrConfig`](crate::RtrConfig) timer is outside what RFC 8210 §6
-/// permits a cache to advertise.
+/// An [`RtrConfig`](crate::RtrConfig) duration is outside its supported range:
+/// RFC 8210 §6's for the intervals, this client's for the timeouts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RtrConfigError {
     /// `field` is outside `min..=max`.
@@ -134,10 +134,7 @@ impl std::fmt::Display for RtrConfigError {
                 max,
             } => write!(
                 f,
-                "RTR {field} of {}s is outside the RFC 8210 §6 range {}s..={}s",
-                value.as_secs(),
-                min.as_secs(),
-                max.as_secs()
+                "RTR {field} of {value:?} is outside the supported range {min:?}..={max:?}"
             ),
             Self::ExpireNotAfterPollIntervals {
                 expire,
@@ -157,6 +154,41 @@ impl std::fmt::Display for RtrConfigError {
 
 impl std::error::Error for RtrConfigError {}
 
+/// How a Prefix PDU contradicts the records the router already holds
+/// (RFC 8210 §§5.5, 5.6, 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordConflict {
+    /// An announcement identical in {Prefix, Len, Max-Len, ASN} to an active
+    /// record. Error Report code 7 ("Duplicate Announcement Received").
+    DuplicateAnnouncement,
+    /// A withdrawal that matches no record. Error Report code 6 ("Withdrawal
+    /// of Unknown Record").
+    UnknownWithdrawal,
+    /// A withdrawal, in the response to a Reset Query, of a record that the
+    /// same response announced: RFC 8210 §5.5 requires every payload PDU
+    /// there to be an announcement. Error Report code 0 ("Corrupt Data").
+    WithdrawalInResetResponse,
+}
+
+impl std::fmt::Display for RecordConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::DuplicateAnnouncement => "duplicate announcement",
+            Self::UnknownWithdrawal => "withdrawal of an unknown record",
+            Self::WithdrawalInResetResponse => "withdrawal in a Reset Query response",
+        })
+    }
+}
+
+/// What the client was waiting for when it gave up on a cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtrWait {
+    /// The Cache Response (or other reply) to a query.
+    Response,
+    /// The next PDU of an answer already begun.
+    Transfer,
+}
+
 /// Errors produced by an RTR client session.
 #[derive(Debug)]
 pub enum RtrError {
@@ -167,6 +199,11 @@ pub enum RtrError {
     /// A PDU of an unexpected type arrived at this point in the session
     /// lifecycle (e.g. a Prefix PDU before a Cache Response).
     UnexpectedPdu { expected: &'static str, got: String },
+    /// A Prefix PDU contradicted the records already held; `record` names it.
+    RecordConflict {
+        conflict: RecordConflict,
+        record: String,
+    },
     /// The server sent an Error Report PDU.
     ErrorReported { code: u16, text: String },
     /// A PDU's Session ID does not match the session the router is in (the
@@ -191,6 +228,12 @@ pub enum RtrError {
     },
     /// The TCP connection closed unexpectedly.
     Closed,
+    /// The cache made no progress for
+    /// [`response_timeout`](crate::RtrConfig::response_timeout).
+    TimedOut {
+        waiting_for: RtrWait,
+        after: Duration,
+    },
 }
 
 impl std::fmt::Display for RtrError {
@@ -200,6 +243,9 @@ impl std::fmt::Display for RtrError {
             Self::Pdu(e) => write!(f, "RTR PDU error: {e}"),
             Self::UnexpectedPdu { expected, got } => {
                 write!(f, "expected {expected} PDU, got {got}")
+            }
+            Self::RecordConflict { conflict, record } => {
+                write!(f, "RTR {conflict}: {record}")
             }
             Self::ErrorReported { code, text } => {
                 write!(f, "RTR server reported error {code}: {text}")
@@ -217,6 +263,13 @@ impl std::fmt::Display for RtrError {
                  resynchronising from scratch at {answered:?}"
             ),
             Self::Closed => write!(f, "RTR connection closed"),
+            Self::TimedOut { waiting_for, after } => {
+                let what = match waiting_for {
+                    RtrWait::Response => "did not answer the query",
+                    RtrWait::Transfer => "stopped part way through its answer",
+                };
+                write!(f, "RTR cache {what}: no progress for {after:?}")
+            }
         }
     }
 }

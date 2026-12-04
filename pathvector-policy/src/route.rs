@@ -53,6 +53,8 @@ pub trait BgpRoute {
     fn communities(&self) -> &[Community];
 
     /// The `LARGE_COMMUNITIES` attribute (RFC 8092).
+    ///
+    /// A set: RFC 8092 §3 forbids transmitting a value twice.
     fn large_communities(&self) -> &[LargeCommunity];
 
     /// The `EXTENDED COMMUNITIES` attribute (RFC 4360).
