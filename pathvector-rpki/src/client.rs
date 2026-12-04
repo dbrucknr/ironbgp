@@ -532,10 +532,7 @@ async fn sync<S: AsyncRead + AsyncWrite + Unpin>(
             .ok_or_else(|| timed_out(&exchange, limits))??;
 
         loop {
-            let read = watchdog
-                .guard(connection.read_frame())
-                .await
-                .ok_or_else(|| timed_out(&exchange, limits))?;
+            let read = next_pdu(connection, &mut watchdog, &exchange, limits).await?;
             let Some(frame) = received(connection, shared, *negotiation, read).await? else {
                 note_progress(&mut watchdog, &exchange, limits, false)?;
                 continue;
@@ -656,6 +653,23 @@ fn timed_out(exchange: &Exchange, limits: Limits) -> RtrError {
         waiting_for: exchange.waiting_for(),
         after: limits.response(),
     }
+}
+
+/// The next PDU of an answer. One already received is taken as it is; waiting
+/// for the cache to send more is on the deadline.
+async fn next_pdu<S: AsyncRead + AsyncWrite + Unpin>(
+    connection: &mut Connection<S>,
+    watchdog: &mut Watchdog,
+    exchange: &Exchange,
+    limits: Limits,
+) -> Result<Result<Frame, ReadError>, RtrError> {
+    if let Some(read) = connection.buffered_frame().await {
+        return Ok(read);
+    }
+    watchdog
+        .guard(connection.read_frame())
+        .await
+        .ok_or_else(|| timed_out(exchange, limits))
 }
 
 /// Accounts for a PDU against the response deadline: progress restarts it,

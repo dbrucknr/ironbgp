@@ -5,12 +5,7 @@
 //! cache which accepts TCP and then goes quiet is left, and retried, instead
 //! of being waited on until its data expires. See `DECISIONS.md` ADR-029.
 
-use std::{
-    future::{Future, poll_fn},
-    pin::pin,
-    task::Poll,
-    time::Duration,
-};
+use std::{future::Future, time::Duration};
 
 use tokio::time::Instant;
 
@@ -18,19 +13,18 @@ use tokio::time::Instant;
 /// It bounds inactivity, not the total: a long transfer that keeps going is
 /// never cut off.
 ///
-/// The clock is only read when there is something to wait for. A full load is
-/// hundreds of thousands of PDUs, nearly all of them already buffered, and
-/// those cost no timer: the allowance runs from the first wait after the last
-/// progress.
+/// A full load is hundreds of thousands of PDUs, so [`progress`](Self::progress)
+/// does not read the clock: the allowance runs from the first
+/// [`guard`](Self::guard) or [`overdue`](Self::overdue) after it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Watchdog {
     allowance: Duration,
-    /// `None` until the first wait since the last progress.
+    /// `None` until first needed after the last progress.
     due: Option<Instant>,
 }
 
 impl Watchdog {
-    /// Gives up after `allowance` of waiting without progress.
+    /// Gives up after `allowance` without progress.
     pub(crate) fn new(allowance: Duration) -> Self {
         Self {
             allowance,
@@ -62,11 +56,6 @@ impl Watchdog {
     /// deadline that has already passed, so work already received is never
     /// discarded.
     pub(crate) async fn guard<F: Future>(&mut self, future: F) -> Option<F::Output> {
-        let mut future = pin!(future);
-        // One poll before any timer.
-        if let Poll::Ready(output) = poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await {
-            return Some(output);
-        }
         tokio::time::timeout_at(self.due(), future).await.ok()
     }
 }
