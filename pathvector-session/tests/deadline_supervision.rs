@@ -259,7 +259,8 @@ async fn outbound_updates_are_bounded_and_ordered_across_a_write_stall() {
         settle().await;
     }
     assert!(
-        (256..2_000).contains(&accepted),
+        (u32::try_from(pathvector_session::transport::UPDATE_CHANNEL).unwrap()..2_000)
+            .contains(&accepted),
         "the session must stop taking UPDATEs while it cannot write: took {accepted}"
     );
     // The peer is still alive: its KEEPALIVEs keep the session up.
