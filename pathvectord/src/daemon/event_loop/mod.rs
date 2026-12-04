@@ -25,6 +25,8 @@ mod timers;
 pub(super) use forward::forward_events;
 #[cfg(test)]
 pub(super) use session_control::handle_session_terminated;
+#[cfg(test)]
+pub(in crate::daemon) use timers::on_max_prefix_idle_expired;
 
 /// Each peer's session command channel, shared with the command processor.
 pub(super) type StopSenders = Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>;

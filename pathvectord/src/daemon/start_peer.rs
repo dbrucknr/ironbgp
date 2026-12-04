@@ -25,7 +25,8 @@ pub(crate) enum StartPeerError {
     Removing,
     /// The daemon holds every session until `CompleteReplay` (or its timeout).
     StartupHeld,
-    /// The peer has no running session task (GH #223: it needs `RemovePeer`).
+    /// The peer has no running session task: it died, and its replacement
+    /// has not been spawned yet (ADR-032).
     NoSession,
     /// The daemon has decided to stop the session (a maximum-prefix Cease, or
     /// rejecting a held-down session) and the stop is not queued yet. A start

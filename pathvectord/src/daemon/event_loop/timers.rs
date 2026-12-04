@@ -51,7 +51,7 @@ pub(super) async fn on_selection_deferral_expired(state: &Arc<RwLock<DaemonState
 }
 
 /// A max-prefix idle-hold expired (RFC 4271 §8.1.3 `IdleHoldTimer_Expires`).
-pub(super) async fn on_max_prefix_idle_expired(
+pub(in crate::daemon) async fn on_max_prefix_idle_expired(
     state: &Arc<RwLock<DaemonState>>,
     stop_senders: &StopSenders,
 ) {

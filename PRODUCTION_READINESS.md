@@ -311,10 +311,14 @@ backend failure, readiness follows what the configuration requires, and every
 long-lived task is watched. The policy is in
 [`ARCHITECTURE.md`](ARCHITECTURE.md#supervision-and-health).
 
-**Remaining readiness gap:**
-[#223](https://github.com/dbrucknr/pathvector/issues/223). A dead peer session
-task is detected and reported as degraded, but not recovered: its routes stay
-and no session is started. Detection is not self-recovery.
+A dead peer session task is recovered (issue #223, ADR-032, 2026-12-04): it is
+torn down as a lost connection (routes deleted and withdrawn, or retained under
+Graceful Restart), and a replacement session is spawned after a backoff of 1 s
+doubling to 5 min. It stays degraded (`peer_session_task_dead`) until the
+replacement is Established. Evidence is in-process: real session tasks with a
+panic injected through a test transport (`daemon/session_task_death_tests.rs`).
+No drill has killed a session task in a deployed daemon or against BIRD or
+IOS-XR: there is no production hook to inject the failure.
 
 **Also open:**
 
@@ -345,7 +349,7 @@ and no session is started. Detection is not self-recovery.
 - Export task restart/failure metrics and a machine-readable degraded reason.
 - Test task panic, listener failure, RPKI loss, FIB writer failure, and metrics
   failure independently.
-- Recover a dead peer session task (#223).
+- Recover a dead peer session task (#223; done in process, see above).
 
 ### PR-6: Produce sustained-churn and soak evidence
 

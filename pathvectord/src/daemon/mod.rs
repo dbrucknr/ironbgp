@@ -95,6 +95,7 @@ mod rib_snapshot;
 mod route;
 mod route_refresh;
 mod rpki_feed;
+mod session_restarts;
 mod shutdown;
 mod stale_timer;
 mod start_peer;
@@ -220,6 +221,9 @@ mod session_retire_tests;
 // A new session is sent nothing built for the one it replaced (#281).
 #[cfg(test)]
 mod session_isolation_tests;
+// Issue #223: a session task that dies while its peer stays configured.
+#[cfg(test)]
+mod session_task_death_tests;
 // Peers get the whole, latest table whatever the queue holds (#281).
 #[cfg(test)]
 mod outbound_model_tests;
@@ -240,7 +244,7 @@ pub(crate) use state::DaemonState;
 // Re-exports so that sibling submodules using `use super::*` can call
 // items defined in other sibling submodules.
 use blackhole::{BlackholeBook, BlackholeBooks, BlackholeChange, PeerBlackhole};
-use capabilities::{Md5Keys, SpawnConfig, remove_listener_key, session_tcp_md5, set_listener_key};
+use capabilities::{Md5Keys, SpawnConfig, peer_session, remove_listener_key, set_listener_key};
 use event_loop::forward_events;
 use fib::changed_nlris;
 use import::{

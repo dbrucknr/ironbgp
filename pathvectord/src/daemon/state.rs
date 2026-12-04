@@ -139,6 +139,12 @@ pub(crate) struct DaemonState {
     /// Configured peers whose session task has died, for health reporting.
     /// A watch channel so that reading it needs no lock on this struct.
     pub(crate) dead_sessions: watch::Sender<BTreeSet<IpAddr>>,
+    /// Dead session tasks and when each is replaced (GH #223, ADR-032).
+    pub(crate) session_restarts: super::session_restarts::SessionRestarts,
+    /// The configuration each peer's session was spawned from, to spawn a
+    /// replacement for one whose task died. Set with the peer, removed with
+    /// it; nothing changes a peer's session settings in between.
+    pub(super) session_peers: HashMap<IpAddr, config::PeerConfig>,
     /// Peers in `pending_removal` that `Terminated` has already torn down, so
     /// that `Retired` does not do it again.
     pub(super) removal_torn_down: HashSet<IpAddr>,
@@ -478,6 +484,8 @@ impl DaemonState {
             pending_decisions_v6: HashMap::new(),
             pending_removal: HashSet::new(),
             dead_sessions: watch::Sender::default(),
+            session_restarts: super::session_restarts::SessionRestarts::default(),
+            session_peers: peers.iter().map(|p| (p.address, p.clone())).collect(),
             removal_torn_down: HashSet::new(),
             stale_route_times,
             gr: GracefulRestartState::new(),
