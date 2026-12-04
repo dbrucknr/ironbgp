@@ -95,7 +95,7 @@ pub enum NotificationError {
 }
 
 impl NotificationError {
-    fn from_codes(code: u8, subcode: u8) -> Self {
+    pub(crate) fn from_codes(code: u8, subcode: u8) -> Self {
         match code {
             1 => Self::MessageHeader(MsgHeaderError::from_u8(subcode)),
             2 => Self::OpenMessage(OpenMsgError::from_u8(subcode)),

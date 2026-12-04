@@ -340,7 +340,10 @@ impl DaemonState {
                 "max-prefix limit exceeded ({size} > {limit} {afi}) — \
                  sending CEASE/MaximumNumberOfPrefixesReached (RFC 4486 §4)"
             );
-            if let Some(&restart_secs) = self.peer_max_prefixes_restart.get(&peer_ip) {
+            let restart = self.peer_max_prefixes_restart.get(&peer_ip).copied();
+            if let Some(restart_secs) = restart
+                && self.prefix_restarts.allow(peer_ip)
+            {
                 let deadline =
                     Instant::now() + std::time::Duration::from_secs(u64::from(restart_secs));
                 self.max_prefix_idle.insert(peer_ip, deadline);
@@ -349,13 +352,24 @@ impl DaemonState {
                     restart_secs,
                     "max-prefix idle-hold: session restarts in {restart_secs}s"
                 );
+            } else if restart.is_some() {
+                // RFC 4486 §4: "Once this bound is reached, the implementation
+                // would stop re-trying any BGP connections until some
+                // administrative intervention".
+                self.max_prefix_latched.insert(peer_ip);
+                tracing::error!(
+                    peer = %peer_ip,
+                    "max-prefix: automatic_retry_limit consecutive restarts reached, so \
+                     the session stays down until StartPeer or a daemon restart \
+                     (RFC 4486 §4)"
+                );
             } else {
                 self.max_prefix_latched.insert(peer_ip);
                 tracing::warn!(
                     peer = %peer_ip,
                     "max-prefix: no max_prefixes_restart configured, so the session \
-                     stays down until the peer is removed and added again or the \
-                     daemon restarts"
+                     stays down until StartPeer, the peer is removed and added again, \
+                     or the daemon restarts"
                 );
             }
             self.delete_over_limit_connection(peer_ip, result.v4, result.v6);

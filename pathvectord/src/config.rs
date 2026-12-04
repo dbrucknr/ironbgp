@@ -1,12 +1,13 @@
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    num::NonZeroU16,
+    num::{NonZeroU16, NonZeroU32},
     path::PathBuf,
     time::Duration,
 };
 
 use pathvector_policy::DefaultAction;
 pub use pathvector_rib::next_hop::OriginatedNextHop;
+use pathvector_session::transport::IdleHoldPolicy;
 use pathvector_session::transport::tcp_md5::Md5Enforcement;
 use serde::{Deserialize, Serialize};
 
@@ -996,8 +997,8 @@ pub struct PeerConfig {
     /// RFC 4271 §8.1 ConnectRetry timer in seconds.
     ///
     /// How long to wait before retrying a failed TCP connection to this peer.
-    /// Defaults to 120 s per the RFC recommendation. Reduce for
-    /// latency-sensitive deployments or test environments.
+    /// Defaults to 120 s per the RFC recommendation. A session that ended
+    /// starts again after `idle_hold_time`, not this.
     ///
     /// ```toml
     /// [[peers]]
@@ -1007,6 +1008,62 @@ pub struct PeerConfig {
     /// ```
     #[serde(default)]
     pub connect_retry_time: Option<u16>,
+    /// Seconds the session waits in Idle before it starts again by itself
+    /// after it ends or fails to establish (RFC 4271 §8.1.1 `IdleHoldTime`).
+    ///
+    /// Defaults to 1. Each restart that follows a session which lasted under
+    /// a minute, or never established, doubles the wait, up to
+    /// `max_idle_hold_time` (`DampPeerOscillations`). A session that stays
+    /// Established for a minute brings it back to this value. A dial that
+    /// then fails waits `connect_retry_time` before the next one, unless the
+    /// peer connects first.
+    ///
+    /// With `graceful_restart_time` set, keep this well under it: a peer
+    /// keeps our routes only that long after a session is lost (RFC 4724
+    /// §4.2). `pathvectord check` refuses a value that is not under it.
+    ///
+    /// ```toml
+    /// [[peers]]
+    /// address        = "10.0.0.2"
+    /// remote_as      = 65001
+    /// idle_hold_time = 1
+    /// ```
+    #[serde(default)]
+    pub idle_hold_time: Option<u16>,
+    /// The longest `idle_hold_time` that damping doubles it to, in seconds.
+    /// Defaults to 60. Must be at least `idle_hold_time`.
+    ///
+    /// ```toml
+    /// [[peers]]
+    /// address            = "10.0.0.2"
+    /// remote_as          = 65001
+    /// max_idle_hold_time = 60
+    /// ```
+    #[serde(default)]
+    pub max_idle_hold_time: Option<u16>,
+    /// How many consecutive automatic restarts are made for a peer that keeps
+    /// refusing the session, before the daemon stops trying (RFC 4486 §4).
+    ///
+    /// Counts restarts after the peer ends the session with a Cease of
+    /// subcode Administrative Shutdown, Peer De-configured, Connection
+    /// Rejected or Out of Resources, and restarts after `max_prefixes_v4` or
+    /// `max_prefixes_v6` is exceeded (with `max_prefixes_restart` set), each
+    /// counted separately. A session that reaches Established clears the
+    /// Cease count; one that ends for any reason other than the prefix limit
+    /// clears the prefix-limit count. Once the bound is reached the session
+    /// stays down, neither dialling nor accepting, until `StartPeer` or a
+    /// daemon restart.
+    ///
+    /// Defaults to 10. `0` retries without bound.
+    ///
+    /// ```toml
+    /// [[peers]]
+    /// address               = "10.0.0.2"
+    /// remote_as             = 65001
+    /// automatic_retry_limit = 10
+    /// ```
+    #[serde(default)]
+    pub automatic_retry_limit: Option<u16>,
     /// Maximum number of prefixes (IPv4 + IPv6 combined) accepted from this
     /// peer before the session is torn down with a CEASE/MaximumNumberOfPrefixes
     /// NOTIFICATION (RFC 4486 §4).
@@ -1040,19 +1097,22 @@ pub struct PeerConfig {
     /// dialling nor accepting a connection, and is then started again,
     /// independently of `connect_retry_time`.
     ///
+    /// After `automatic_retry_limit` consecutive restarts the session is
+    /// held down as if this were not set (RFC 4486 §4).
+    ///
     /// Absent (the default) or `0` keeps the session down. It does not
     /// reconnect, and a connection from the peer does not bring it back. To
-    /// clear it:
+    /// clear it, keeping the peer's settings:
     ///
+    /// - call `StartPeer`; or
     /// - restart the daemon, which reads this peer's limits from the config
-    ///   again (the held-down state is not persisted); or
-    /// - remove the peer and add it again (`RemovePeer`, then `AddPeer` once
-    ///   it has left `ListPeers`). The re-added peer has only the settings
-    ///   `AddPeer` carries, which do not include a prefix limit, until the
-    ///   daemon restarts.
+    ///   again (the held-down state is not persisted).
     ///
-    /// `SoftReset` does not clear it, nor does `AddPeer` on its own. When to
-    /// restart is local policy (RFC 4271 §8.1.1); no RFC defines it.
+    /// Removing the peer and adding it again also clears it, but the re-added
+    /// peer has only the settings `AddPeer` carries, which do not include a
+    /// prefix limit, until the daemon restarts. `SoftReset` does not clear it,
+    /// nor does `AddPeer` on its own. When to restart is local policy (RFC
+    /// 4271 §8.1.1); no RFC defines it.
     ///
     /// ```toml
     /// [[peers]]
@@ -1159,6 +1219,32 @@ pub struct PeerConfig {
     /// ```
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blackhole_authorized_prefixes: Option<crate::blackhole::BlackholeScope>,
+}
+
+impl PeerConfig {
+    /// RFC 4486 §4's bound on consecutive automatic restarts, from
+    /// `automatic_retry_limit`: `None` for no bound.
+    pub fn automatic_retry_limit(&self) -> Option<NonZeroU32> {
+        match self.automatic_retry_limit {
+            None => Some(IdleHoldPolicy::DEFAULT_CEASE_RETRY_LIMIT),
+            Some(limit) => NonZeroU32::new(u32::from(limit)),
+        }
+    }
+
+    /// The session's automatic-restart policy, from `idle_hold_time`,
+    /// `max_idle_hold_time` and `automatic_retry_limit`.
+    pub fn idle_hold_policy(&self) -> IdleHoldPolicy {
+        let secs = |s: u16| Duration::from_secs(u64::from(s));
+        IdleHoldPolicy {
+            initial: self
+                .idle_hold_time
+                .map_or(IdleHoldPolicy::DEFAULT_INITIAL, secs),
+            max: self
+                .max_idle_hold_time
+                .map_or(IdleHoldPolicy::DEFAULT_MAX, secs),
+            cease_retry_limit: self.automatic_retry_limit(),
+        }
+    }
 }
 
 fn default_bgp_port() -> u16 {

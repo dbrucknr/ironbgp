@@ -53,6 +53,7 @@ fn arb_fsm_input() -> impl Strategy<Value = FsmInput> {
         Just(FsmInput::TcpConnected),
         Just(FsmInput::TcpFailed),
         Just(FsmInput::ConnectRetryTimerExpired),
+        Just(FsmInput::IdleHoldTimerExpired),
         Just(FsmInput::HoldTimerExpired),
         Just(FsmInput::KeepaliveTimerExpired),
         arb_bgp_message().prop_map(FsmInput::MessageReceived),
@@ -65,8 +66,10 @@ fn arb_non_start_input() -> impl Strategy<Value = FsmInput> {
         // `test_manual_stop_from_idle_only_cancels_pending_restart`).
         Just(FsmInput::TcpConnected),
         Just(FsmInput::TcpFailed),
-        // ConnectRetryTimerExpired is intentionally excluded: it now triggers
-        // automatic reconnect from Idle (same as ManualStart).
+        // IdleHoldTimerExpired is excluded: it is the automatic restart from
+        // Idle (RFC 4271 §8.1.3 Event 13). ConnectRetryTimerExpired is not a
+        // start in Idle (§8.2.2: Event 9 "does not cause change").
+        Just(FsmInput::ConnectRetryTimerExpired),
         Just(FsmInput::HoldTimerExpired),
         Just(FsmInput::KeepaliveTimerExpired),
         arb_bgp_message().prop_map(FsmInput::MessageReceived),

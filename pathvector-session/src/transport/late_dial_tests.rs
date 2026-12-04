@@ -79,6 +79,7 @@ fn config() -> SessionConfig {
         // Never dialled: the test completes every dial itself.
         peer_addr: "127.0.0.1:179".parse().unwrap(),
         tcp_md5: None,
+        idle_hold: crate::fsm::IdleHoldPolicy::default(),
         connect_retry_time: DEFAULT_CONNECT_RETRY_TIME,
         send_hold_time: crate::fsm::SendHoldTime::default(),
     }

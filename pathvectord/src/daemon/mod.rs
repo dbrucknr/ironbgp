@@ -86,6 +86,9 @@ mod peer_stats;
 mod peering;
 mod policy;
 mod policy_store;
+#[cfg(test)]
+mod prefix_restart_tests;
+mod prefix_restarts;
 mod pump;
 mod replay;
 mod rib_snapshot;
@@ -94,10 +97,13 @@ mod route_refresh;
 mod rpki_feed;
 mod shutdown;
 mod stale_timer;
+mod start_peer;
 mod startup_gate;
 mod state;
+mod unqueued_stops;
 mod walk;
 
+pub(crate) use start_peer::StartPeerError;
 pub(crate) use startup_gate::ReplayOutcome;
 
 // Test modules. `tests` groups the topic suites and holds shared fixtures; the
