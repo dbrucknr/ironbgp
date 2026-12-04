@@ -1221,6 +1221,77 @@ The two RFCs pull in different directions when a message is configured:
 
 ---
 
+## ADR-025 — Originated routes share one attribute set per distinct value
+
+**Date:** 2026-12-03  
+**Status:** Accepted (related to #281's memory work)
+
+### Context
+
+A memory profile at 3M originated IPv4 routes with one eBGP peer, the deployment's shape,
+found that every originated route carried its own `Arc<RareAttrs>` and community `Vec`:
+about 208 bytes per route, 595 MiB in all, about 22% of the 1-peer RSS. All 3M routes
+carried the same attributes. Received routes already share one `RareAttrs` per UPDATE, and
+the Adj-RIB-In, Loc-RIB and Adj-RIB-Out copies of a route share it. Originated routes are
+built one by one from management requests, so nothing shared them.
+
+### Decision
+
+1. **Where.** `DaemonState::originate_routes` and `originate_routes_v6` intern each route's
+   `rare` before inserting it into the Loc-RIB. Every origination passes through them,
+   whatever the caller (`OriginateRoute`, `OriginateRoutes`, tests), so the gRPC layer keeps
+   only parsing. Received routes are not interned.
+2. **What.** A `RareAttrsInterner` (`pathvector-rib`), a hash set of `Arc<RareAttrs>`, owned
+   by `DaemonState` and shared by both families (no `RareAttrs` field depends on the
+   family). It is not in `RibSnapshot`, which readers clone: a clone would hold a second
+   reference to every entry.
+3. **Equality.** `RareAttrs` derives `Eq` and `Hash` (`UnknownAttribute` gains `Hash`), so
+   both cover every field, including `next_hop_required`, which is never sent. Two routes
+   share an allocation only when equal in all of them. List order counts: `[a, b]` and
+   `[b, a]` are different attributes on the wire.
+4. **Eviction.** The interner holds a strong reference. A sweep drops entries it alone
+   references, and shrinks the table after a large release. After each origination or
+   withdrawal batch it sweeps if it holds fewer than 1,024 entries, or once the routes
+   originated and withdrawn since the last sweep reach the number of entries that sweep
+   kept. Every originated route counts, with or without rare attributes: one with none
+   (`rare` is `None`) may replace a route whose set is now unused. Only these four batch
+   functions add, replace or remove originated routes; peer paths cannot, since no peer
+   may have the unspecified address that keys them.
+   So after any batch it holds fewer than 1,024 entries or fewer than twice the sets in use
+   at the last sweep, and the sweep costs O(1) per route, amortized. A set still referenced
+   elsewhere (a reader's snapshot, an Adj-RIB-Out the pump has not reached) is kept until a
+   later sweep finds it unused.
+
+### Options considered
+
+- **Intern in the gRPC handler** (the profiling prototype). Smaller diff, but any other path
+  that originates would miss it, and the prototype only reused the previous route's value.
+- **`HashMap<value, Weak<RareAttrs>>`.** Frees the value when the last route goes, but a dead
+  `Weak` still pins its 192-byte allocation and its map entry, so a sweep is needed anyway,
+  and dead keys can no longer be compared.
+- **Intern in `RouteBuilder` or the Loc-RIB.** Would reach received routes too; see the open
+  question below.
+
+### Consequences
+
+- No wire or behaviour change. Updates are grouped by encoded attribute bytes and the
+  Adj-RIB-Out compares routes by value, never by pointer, so sharing cannot change what is
+  sent. A golden of the UPDATE bytes for a fixed set of originations, recorded before this
+  change, still matches (`origination_interning_tests`).
+- `Route::rare_mut` is copy-on-write, so a route whose attributes are changed later (export
+  policy) copies them as before. The interner's own reference only means that a copy that
+  would otherwise have been made in place is now made by `Arc::make_mut`.
+- Persistence and replay are unchanged: originated routes are ephemeral and never stored.
+
+### Open question: received routes
+
+The same interner could serve received routes (a GoBGP-style path-attribute cache in the
+UPDATE decoder or `AdjRibIn::insert`). That would share sets across UPDATEs and peers, but it
+puts a lookup on the receive path and a peer could fill it with distinct sets, so it needs
+its own bound and measurement. Not decided; the origination-only deployment does not need it.
+
+---
+
 ## ADR-026 — A `retain` shutdown closes a Graceful Restart peer without "N" with no NOTIFICATION
 
 **Date:** 2026-12-03  
