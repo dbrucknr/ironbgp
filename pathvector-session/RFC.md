@@ -263,8 +263,24 @@ list; NOTIFICATION for unsupported capabilities.
 | Multiple Capabilities Optional Parameters in one OPEN (not just one) MUST be accepted and processed identically to a single parameter | `src/message/open.rs` `decode_capabilities` | ✅ | Added 2026-07-16 by `RFC_AUDIT.md` — the outer loop over optional parameters appends every type-2 parameter's capability TLVs into the same flat `Vec`, regardless of how many separate type-2 parameters there are |
 | Peer capability we don't recognize MUST be silently ignored — no NOTIFICATION, no session termination | `src/message/open.rs`, `src/fsm/mod.rs` | ✅ | Added 2026-07-16 — unrecognized capability codes decode to `Capability::Unknown` (not an error); grepped the FSM/daemon for any special-casing of `Capability::Unknown` — none exists, it's inert data |
 | NOTIFICATION error code 2 subcode 7 (Unsupported Capability) on mismatch | `src/message/` | ✅ | `test_unsupported_capability_notification` |
+| §3: a required capability is one the peer "doesn't support" unless it advertises *that* capability — **fixed 2026-12-04 (issue #103)**: the code alone was compared, so a required IPv6 unicast was met by IPv4 unicast. `RequiredCapability` holds only what is compared; see the table below | `src/fsm/required_capability.rs` | ✅ | `rfc4760_8_another_family_does_not_meet_a_required_one`, `rfc4760_8_both_the_afi_and_the_safi_count`, `rfc5492_3_only_the_missing_capabilities_are_named`, `prop_required_families_are_a_subset_of_the_offered_ones`; over TCP `tests/required_capability.rs` |
+| §4: identical instances "do not change the meaning" and MUST be accepted | `src/fsm/required_capability.rs` | ✅ | `rfc5492_4_identical_copies_change_nothing` |
 | §5: Data field of an Unsupported Capability NOTIFICATION MUST encode each capability "in the same way as it would be encoded in the OPEN message" (full Code/Length/Value, not just the code) | `src/fsm/mod.rs` `encode_unsupported_capabilities` | ✅ | Fixed 2026-07-30 (`fix/rfc5492-unsupported-capability-notification-data`, GH PR #43). `encode_unsupported_capabilities` now reuses `open::encode_capability_value` (made `pub(crate)`, re-exported via `message::mod.rs`) to emit the real `code(1) + length(1) + value` TLV for each capability, matching the OPEN-message encoding exactly rather than a `[code, 0x00]` placeholder. `test_unsupported_capability_notification_encodes_full_capability_tlv` uses `MultiProtocol(IPv6 unicast)` specifically because `RouteRefresh` (the existing test's capability) has a zero-length value and can't distinguish the old placeholder from the correct encoding. |
 | Retry without capabilities (when peer's TCP response indicates it doesn't support capabilities advertisement at all) | `src/fsm/mod.rs` | ❌ | — corrected citation 2026-07-16: this deferred item previously described the trigger as "NOTIFICATION error 2/7" (Unsupported Capability), but that's the *wrong* scenario — subcode 7 is what *we* send when *we* require a capability the peer lacks, and RFC 5492 §3 says explicitly "If terminated, such peering SHOULD NOT be re-established automatically" for that case. The retry-without-capabilities behavior is actually keyed on receiving subcode **4** (Unsupported Optional Parameter — RFC 4271's own pre-existing mechanism, triggered when the *peer* doesn't understand the Capabilities Optional Parameter at all): "the speaker SHOULD attempt to re-establish a BGP connection with the peer without sending... the Capabilities Optional Parameter." Still unimplemented either way, but the description now points at the right trigger for whoever picks this up. |
+
+**When a requirement is met, and what repeated instances mean:**
+
+| Requirement | Met when the peer advertises | Several instances (RFC 5492 §4 leaves this to each capability) | Named in Unsupported Capability as |
+|---|---|---|---|
+| `MultiProtocol(<AFI, SAFI>)` | code 1 with that AFI and SAFI; the reserved octet is ignored (RFC 4760 §8) | one per tuple (RFC 4760 §8); any match counts | that tuple |
+| `RouteRefresh`, `ExtendedMessage` | the code (no value) | identical | the empty capability |
+| `FourOctetAs` | code 65, any AS. The AS is checked against `peer_as` (RFC 6793) | RFC 6793 says nothing. The first value is the peer's AS and a zero in any is refused (local choice) | our own, else our AS |
+| `GracefulRestart` | code 64, whatever its flags, time and families | "ignore all but the last instance" (RFC 4724 §3); presence is unaffected | our own, else empty |
+| `Role` | code 9 with an assigned value (RFC 9234 §4.1) | identical are one; differing values are Role Mismatch (§4.2) | not named: Role Mismatch (§4.2 strict mode) |
+
+A required family says nothing about what this side advertises: configure both.
+A peer with no Multiprotocol capability does not meet a required IPv4 unicast.
+pathvectord requires no capability and has no setting to.
 
 **Deferred:** Retry-without-capabilities path (see corrected description above,
 keyed on subcode 4, not 7) — not yet implemented.
@@ -518,8 +534,10 @@ enforces role-pair compatibility at session-establishment time.
 | Malformed-length OTC handling: RFC 9234 §5, "The OTC Attribute is considered malformed if the length value is not 4. An UPDATE message with a malformed OTC Attribute SHALL be handled using the approach of 'treat-as-withdraw' [RFC7606]" | `src/message/update.rs` (`rfc7606_policy`) | ✅ | Fixed 2026-07-17 (this row said ❌ from the 2026-07-16 `RFC_AUDIT.md` correction until 2026-12-02): `ATTR_ONLY_TO_CUSTOMER` maps to `TreatAsWithdraw`. `test_only_to_customer_wrong_length_is_treat_as_withdraw`, `test_only_to_customer_too_long_is_error_not_silently_truncated` |
 | Peer sends multiple BGP Role Capability instances: RFC 9234 §4.2, identical values "considers them to be a single BGP Role Capability"; "not all of them have the same value" → "MUST reject the connection using the Role Mismatch Notification" | `src/fsm/mod.rs` `validate_open` | ✅ | Fixed 2026-07-18 (this row said ❌ from the 2026-07-16 `RFC_AUDIT.md` finding until 2026-12-02): every peer Role is compared, and differing values are rejected before the role-pair check. `test_role_identical_duplicates_are_not_a_mismatch`, `test_role_differing_duplicates_are_a_mismatch_even_if_first_is_compatible` |
 
-**Deferred:** Strict mode (reject when only one side advertises Role) — the RFC makes
-this optional and non-default; tracked as a non-blocking follow-up in `TODO.md`.
+**Strict mode** (§4.2, optional and not the default): this crate applies it when
+`RequiredCapability::Role` is configured, sending Role Mismatch to a peer without a
+Role (`rfc9234_4_2_strict_mode_refuses_a_missing_role_with_role_mismatch`).
+pathvectord has no setting for it; see `TODO.md`.
 AS-confederation-aware OTC — the RFC itself says NOT RECOMMENDED, matching this
 project's existing confederation scope boundary.
 

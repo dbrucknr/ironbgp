@@ -64,6 +64,7 @@ RFC 4271 §8.2.2 leaves a failed session in Idle and §8.1.1 leaves restarting i
 | `SessionCommand::Stop` | Stays down until `Start` |
 | `SessionCommand::Notification` (maximum-prefix hold-down) or `HardStop` (peer removal) | Stays down until `Start`; cancels a retry already pending |
 | We rejected the peer for lacking a required capability | Stays down until `Start`: RFC 5492 §3, "such peering SHOULD NOT be re-established automatically" |
+| We rejected the peer for sending no Role although one is required | Retried (RFC 9234 §4.2 strict mode sends Role Mismatch, not Unsupported Capability) |
 | Local AS configured as 0 | Not started (RFC 7607 §2) |
 
 A connection lost in `OpenSent` leaves the session waiting in Active rather than Idle, so it also accepts a connection from the peer. A protocol error, including a message that does not decode, goes to Idle.
@@ -190,6 +191,17 @@ Capabilities are advertised in the OPEN message as optional parameters. They all
 | 4-byte ASN | 65 | [RFC 6793](https://www.rfc-editor.org/rfc/rfc6793) | Exchange ASNs greater than 65535 |
 | Graceful Restart | 64 | [RFC 4724](https://www.rfc-editor.org/rfc/rfc4724) | Maintain forwarding state while the control plane restarts |
 | Extended Message | 6 | [RFC 8654](https://www.rfc-editor.org/rfc/rfc8654) | The advertiser can receive messages up to 65535 bytes (not OPEN or KEEPALIVE) |
+
+### Required capabilities
+
+`SessionConfig::required_capabilities` refuses a peer that does not advertise what the session cannot do without. Each `RequiredCapability` holds only what is compared: `MultiProtocol` an `<AFI, SAFI>`, so a required IPv6 unicast is not met by IPv4 unicast; the others the capability's presence, whatever its value. A refusal is Unsupported Capability naming what is missing (RFC 5492 §3), except a missing `Role`, which is Role Mismatch (RFC 9234 strict mode). [RFC.md](RFC.md#rfc-5492--capabilities-advertisement-with-bgp-4) has the full table.
+
+```rust
+use pathvector_session::fsm::RequiredCapability;
+use pathvector_types::AfiSafi;
+
+let required_capabilities = vec![RequiredCapability::MultiProtocol(AfiSafi::IPV6_UNICAST)];
+```
 
 ### Message size limits
 

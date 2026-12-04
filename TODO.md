@@ -2443,10 +2443,9 @@ What remains as optional future work:
 - The `SendHoldTimer` counts from the last message the socket accepted in full, so an idle session behind a closed window is only detected once the kernel send buffer fills. `TCP_NOTSENT_LOWAT` or `TCP_USER_TIMEOUT` would tighten this
 - A session task that dies (a panic) while its peer is not being removed leaves the peer registered, with its routes, until `RemovePeer`. Nothing runs the termination handling or starts a new session
 - BGP-SEC (RFC 8205) — cryptographic path validation; further out, but worth noting alongside MD5 as the broader authentication story
-- RFC 9234 strict mode — reject a session at OPEN when only one side advertises the
-  Role capability. The RFC makes this optional and non-default (absence on either
-  side is not a mismatch); implemented behavior matches the non-strict default.
-  Add if an operator needs to enforce Role negotiation as a hard requirement.
+- RFC 9234 strict mode has no daemon setting. `pathvector-session` applies it for
+  `RequiredCapability::Role`; pathvectord requires no capability. The RFC makes it
+  optional and non-default. Add a per-peer setting if an operator needs it.
 - IPv6 peer MD5 authentication — currently `Unsupported` in `pathvector-sys`; would need a separate ABI path (`sockaddr_in6` in the `TcpMd5Sig` struct)
 - Metric for unauthenticated MD5 connects — under `tcp_md5_enforcement = "best-effort"` an unenforced connect is logged (`warn!`) and returned as `Md5Protection::Unenforced`, but not counted; a `pathvectord_bgp_tcp_md5_unenforced_total{peer,reason}` counter would make it alertable (issue #58 follow-up)
 

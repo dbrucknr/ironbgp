@@ -40,7 +40,9 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep};
 
 use crate::framing::FramingError;
-use crate::fsm::{Fsm, FsmConfig, FsmInput, FsmOutput, SessionInfo, UpdateRecovery};
+use crate::fsm::{
+    Fsm, FsmConfig, FsmInput, FsmOutput, RequiredCapability, SessionInfo, UpdateRecovery,
+};
 pub use crate::fsm::{InvalidSendHoldTime, SendHoldTime, UpdateSender};
 use crate::message::{
     AsnWidth, BgpMessage, Capability, CeaseError, DecodeFailureClass, MessageSizeLimit,
@@ -294,9 +296,9 @@ pub struct SessionConfig {
     pub send_hold_time: SendHoldTime,
     /// Capabilities advertised in the OPEN message.
     pub capabilities: Vec<Capability>,
-    /// Capabilities the peer MUST advertise. If absent, the session is rejected
-    /// with NOTIFICATION code 2 subcode 7 (RFC 5492). Empty by default.
-    pub required_capabilities: Vec<Capability>,
+    /// Capabilities the peer MUST advertise. See
+    /// [`FsmConfig::required_capabilities`]. Empty by default.
+    pub required_capabilities: Vec<RequiredCapability>,
     /// Expected peer AS. `None` accepts any AS.
     pub peer_as: Option<u32>,
     /// Whether the peer is a fellow BGP confederation Member-AS (RFC 5065).

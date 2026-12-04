@@ -58,6 +58,9 @@ mod idle_hold_tests;
 #[cfg(test)]
 mod open_as_zero_tests;
 mod recovery;
+mod required_capability;
+#[cfg(test)]
+mod required_capability_tests;
 mod route_refresh;
 mod send_hold;
 
@@ -67,6 +70,7 @@ use recovery::Outcome;
 pub use recovery::UpdateRecovery;
 #[cfg(test)]
 pub(crate) use recovery::make_treat_as_withdraw;
+pub use required_capability::RequiredCapability;
 pub use send_hold::{InvalidSendHoldTime, SendHoldTime};
 
 use crate::message::{
@@ -118,10 +122,11 @@ pub struct FsmConfig {
     /// Capabilities advertised in the OPEN message. Include
     /// [`Capability::FourByteAsn`] when `local_as > 65535`.
     pub capabilities: Vec<Capability>,
-    /// Capabilities that the peer MUST advertise. If the peer's OPEN is missing
-    /// any of these, the session is rejected with NOTIFICATION code 2 subcode 7
-    /// (Unsupported Capability) per RFC 5492 §3. Empty by default.
-    pub required_capabilities: Vec<Capability>,
+    /// Capabilities that the peer MUST advertise, each compared as
+    /// [`RequiredCapability`] describes. A peer that lacks one is refused with
+    /// Unsupported Capability (RFC 5492 §3), or Role Mismatch for a Role (RFC
+    /// 9234 §4.2). Empty by default.
+    pub required_capabilities: Vec<RequiredCapability>,
     /// Expected peer AS. `None` skips AS validation.
     pub peer_as: Option<u32>,
     /// Whether the peer is a fellow BGP confederation Member-AS (RFC 5065),
@@ -1427,16 +1432,21 @@ impl Fsm {
         }
 
         // RFC 5492 §3: if we require a capability the peer did not advertise,
-        // send NOTIFICATION code 2 subcode 7 with the unsupported codes listed
-        // in the data field as capability TLVs.
-        let unsupported: Vec<&Capability> = self
-            .config
-            .required_capabilities
-            .iter()
-            .filter(|req| !peer.capabilities.iter().any(|c| c.code() == req.code()))
-            .collect();
+        // send NOTIFICATION code 2 subcode 7; §5: "The Data field in the
+        // NOTIFICATION message MUST list the set of capabilities that causes
+        // the speaker to send the message." A missing Role is reported below.
+        let mut unsupported: Vec<Capability> = Vec::new();
+        for required in &self.config.required_capabilities {
+            if !required.is_met_by(&peer.capabilities)
+                && let Some(capability) =
+                    required.reported(&self.config.capabilities, self.config.public_as)
+                && !unsupported.contains(&capability)
+            {
+                unsupported.push(capability);
+            }
+        }
         if !unsupported.is_empty() {
-            let data = encode_unsupported_capabilities(&unsupported);
+            let data = encode_unsupported_capabilities(&unsupported.iter().collect::<Vec<_>>());
             return Err((
                 NotificationError::OpenMessage(OpenMsgError::UnsupportedCapability),
                 data,
@@ -1475,6 +1485,19 @@ impl Fsm {
                 ));
             }
         };
+        // RFC 9234 §4.2, strict mode: "the connection is rejected using the
+        // Role Mismatch Notification" if no Role is received.
+        if peer_role.is_none()
+            && self
+                .config
+                .required_capabilities
+                .contains(&RequiredCapability::Role)
+        {
+            return Err((
+                NotificationError::OpenMessage(OpenMsgError::RoleMismatch),
+                vec![],
+            ));
+        }
         if let (Some(local), Some(peer_role)) = (local_role, peer_role)
             && !local.is_compatible_with(peer_role)
         {
@@ -3153,7 +3176,7 @@ mod tests {
     #[test]
     fn test_required_capability_missing_sends_unsupported_capability_notification() {
         let config = FsmConfig {
-            required_capabilities: vec![Capability::RouteRefresh],
+            required_capabilities: vec![RequiredCapability::RouteRefresh],
             ..default_config()
         };
         let mut fsm = Fsm::new(config);
@@ -3192,7 +3215,7 @@ mod tests {
     fn test_unsupported_capability_notification_encodes_full_capability_tlv() {
         let afi_safi = pathvector_types::AfiSafi::IPV6_UNICAST;
         let config = FsmConfig {
-            required_capabilities: vec![Capability::MultiProtocol(afi_safi)],
+            required_capabilities: vec![RequiredCapability::MultiProtocol(afi_safi)],
             ..default_config()
         };
         let mut fsm = Fsm::new(config);
@@ -3234,7 +3257,7 @@ mod tests {
     #[test]
     fn test_required_capability_present_allows_session() {
         let config = FsmConfig {
-            required_capabilities: vec![Capability::RouteRefresh],
+            required_capabilities: vec![RequiredCapability::RouteRefresh],
             ..default_config()
         };
         let mut fsm = Fsm::new(config);
