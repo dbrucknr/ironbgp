@@ -151,7 +151,8 @@ Still open:
   re-evaluation. The #107 survey (`daemon/lock_hold_survey_tests.rs`, 3M
   routes) measured the state of this list on 2026-12-04:
   - fixed:
-    - GR Restart Time expiry: 4.25 s → 70–77 ms;
+    - GR Restart Time expiry: 4.25 s → 70–77 ms in-process, 3.2–3.4 s →
+      0.06 s in the capacity harness;
     - the RIB copy that a write paid while a route listing or watch held a
       snapshot: 0.5 s → none (ADR-033);
   - in the origination profile, within budget: stale marking 5–15 ms, RPKI
