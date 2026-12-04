@@ -234,6 +234,10 @@ pub(crate) async fn best_routes_chunked<T>(
             None
         };
     let mut out = Vec::new();
+    // Each chunk is gathered into `page` under the guard and appended to `out`
+    // after it is released: growing `out` (hundreds of MiB at 3M routes)
+    // copies it, and must not happen under the lock.
+    let mut page = Vec::with_capacity(chunk);
     let mut after = None;
     loop {
         let guard = crate::lock_timing::read_timed(state, "grpc_read").await;
@@ -245,10 +249,11 @@ pub(crate) async fn best_routes_chunked<T>(
             if let (Some(peer), Some(route)) =
                 (rib.loc_rib.best_peer(&nlri), rib.loc_rib.best(&nlri))
             {
-                out.extend(v4(peer, nlri, route));
+                page.extend(v4(peer, nlri, route));
             }
         }
         drop(guard);
+        out.append(&mut page);
         if read < chunk {
             break;
         }
@@ -265,10 +270,11 @@ pub(crate) async fn best_routes_chunked<T>(
             if let (Some(peer), Some(route)) =
                 (rib.loc_rib_v6.best_peer(&nlri), rib.loc_rib_v6.best(&nlri))
             {
-                out.extend(v6(peer, nlri, route));
+                page.extend(v6(peer, nlri, route));
             }
         }
         drop(guard);
+        out.append(&mut page);
         if read < chunk {
             break;
         }
@@ -1833,11 +1839,13 @@ impl OriginationService for OriginationServiceImpl {
                 if let Some(last) = page.last() {
                     cursor = OriginCursor::parse(&last.prefix)?;
                 }
-                routes.extend(page);
-                if !more {
-                    break s.instance_id.to_string();
-                }
+                let id = (!more).then(|| s.instance_id.to_string());
+                // Grown after the guard is released (see `best_routes_chunked`).
                 drop(s);
+                routes.extend(page);
+                if let Some(id) = id {
+                    break id;
+                }
                 tokio::task::yield_now().await;
             };
             return Ok(Response::new(ListOriginatedRoutesResponse {

@@ -1512,3 +1512,49 @@ reuses a path that is already tested.
   across the reset, as after any other error NOTIFICATION.
 * AFI/SAFI disable can be added later without changing which UPDATEs are judged incorrect:
   `MpAttrError` already separates the verdict from the reaction.
+
+---
+
+## ADR-032 — Whole-table management reads walk the RIB in chunks, without a held snapshot
+
+**Date:** 2026-12-04  
+**Status:** Accepted (issue #107).
+
+### Context
+
+The daemon keeps both Loc-RIBs in an `Arc<RibSnapshot>` and changes them with
+`Arc::make_mut`. A handler that clones the `Arc` can read the table without the lock, but
+while that clone lives, the next write copies both Loc-RIBs under the write lock. `ListRoutes`,
+`WatchRoutes` and `ListOriginatedRoutes` with `page_size = 0` held such a clone while they
+walked the whole table. At 3M routes the copy takes 0.47–0.54 s
+(`lock_hold_survey_originated`), and the write that pays for it is whatever comes next:
+in the deployment profile, a block.
+
+### Decision
+
+1. Those listings read the table 2,048 prefixes per hold of the read lock
+   (`best_routes_chunked`, and `originated_page` in a loop), resuming after the last prefix
+   read. No clone of the snapshot is kept across a listing. Writes go between chunks and
+   change the RIB in place.
+2. `GetBestRoute` and `ListCandidates` read under the guard rather than from a clone.
+3. A listing is no longer one atomic view of the table. A prefix changed while the listing
+   runs appears as it was when its chunk was read, and one removed before its chunk is
+   absent. No prefix appears twice.
+
+### Consequences
+
+* A block's hold no longer depends on whether a client is reading the table.
+* `WatchRoutes` subscribes before it reads, so every change made during the read is also in
+  the live stream that follows `EndInitial`. A subscriber that applies events in order ends
+  with the current table, as before. Its initial snapshot may already include some of those
+  changes, so the same change can be reported twice.
+* A paged `ListRoutes` call reads every key to sort by prefix string, then converts its page
+  under one read hold. A route removed in between is left out of the page.
+* Other users of `snapshot()` that keep the clone only while the read guard is held (route
+  refresh, metrics) never overlap a write and are unchanged.
+
+### Alternative rejected
+
+A persistent (structurally shared) map for the Loc-RIB would make the copy cheap and keep
+listings atomic, but changes the RIB's core data structure and its memory profile at 3M
+routes. Chunked reads fix the hold with a change confined to the handlers.

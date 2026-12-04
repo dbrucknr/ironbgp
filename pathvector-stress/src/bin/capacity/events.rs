@@ -256,9 +256,11 @@ pub(super) async fn gr_expiry(
             .collect()
     };
     let steady = |r: &ChangeRecord| r.start < tk;
-    // From one second before the expiry was seen (it is seen up to a scrape
-    // late) to the end.
-    let around = |r: &ChangeRecord| signed(r.start, te) >= -1.0;
+    // From one second before the Restart Time ran out (the kill plus
+    // `--gr-restart-time`; the expiry is seen only once its hold is over) to
+    // the end.
+    let due = f64::from(args.gr_restart_time) - 1.0;
+    let around = |r: &ChangeRecord| signed(r.start, tk) >= due;
     for (label, pred) in [
         ("steady", &steady as &dyn Fn(&ChangeRecord) -> bool),
         ("expiry", &around),
