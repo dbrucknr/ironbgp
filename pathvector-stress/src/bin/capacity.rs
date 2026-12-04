@@ -271,6 +271,11 @@ struct Args {
     /// change-during-dump: pairs started after each dump ended, as a control.
     #[arg(long, default_value_t = 10)]
     change_after: u32,
+    /// change-during-dump: blocks made, one every `--change-interval-ms`,
+    /// from the moment the receivers drop their sessions, while the daemon
+    /// tears them down (their call latency; withdrawn before the next dump).
+    #[arg(long, default_value_t = 100)]
+    teardown_changes: u32,
     /// Harness validation only: the first block of each run is not sent, but
     /// its prefix is still awaited, so the phase must fail at the deadline.
     #[arg(long, hide = true)]
@@ -3010,6 +3015,8 @@ async fn change_during_dump(
     let mut window = LockHists::new();
     let mut records: Vec<ChangeRecord> = Vec::new();
     let mut probe_log = String::from("dump\tsecs\tdone_secs\teor\n");
+    let mut teardown_log = String::from("dump\tprefix\tsecs_after_disable\tapi_ms\n");
+    let mut teardown_api: Vec<f64> = Vec::new();
     let mut k = 0_u32;
     let mut ghost = args.change_ghost;
     for dump in 1..=args.change_dumps {
@@ -3020,6 +3027,23 @@ async fn change_during_dump(
                 .await
                 .map_err(|e| format!("receiver {i}: disable: {e}"))?;
         }
+        // Blocks made while the daemon tears the sessions down: how long
+        // the call takes (the session is down, so nothing reaches a peer).
+        let tear = {
+            let mut c = client.clone();
+            let count = args.teardown_changes;
+            tokio::spawn(async move {
+                let mut out = Vec::new();
+                for j in 0..count {
+                    let a = Ipv4Addr::from(0x647f_0000_u32 + (dump << 10) + j);
+                    let t = Instant::now();
+                    c.block(a).await?;
+                    out.push((a, t.saturating_duration_since(t_off), t.elapsed()));
+                    sleep(interval).await;
+                }
+                Ok::<_, String>(out)
+            })
+        };
         wait_receivers_empty(mon, t_off, deadline).await?;
         let before = if daemon_eor {
             wait_metrics(
@@ -3036,6 +3060,18 @@ async fn change_during_dump(
             sleep(Duration::from_secs(1)).await;
             String::new()
         };
+        let tear = tear.await.map_err(|e| format!("teardown blocks: {e}"))??;
+        for (a, after, api) in &tear {
+            client.clone().unblock(*a).await?;
+            let _ = writeln!(
+                teardown_log,
+                "{dump}\t{a}/32\t{:.4}\t{:.3}",
+                secs(*after),
+                ms(*api)
+            );
+            teardown_api.push(ms(*api));
+        }
+        let _ = std::fs::write(dir.join("teardown.tsv"), &teardown_log);
         let eor_base = eor_counts(&before);
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -3232,6 +3268,20 @@ async fn change_during_dump(
     for c in [DumpClass::Mid, DumpClass::After, DumpClass::Boundary] {
         let v = records.iter().filter(|r| r.class == c).count();
         m.insert(format!("change.{}.count", c.name()), v as f64);
+    }
+    for (q, name) in [(0.5, "p50"), (0.99, "p99"), (1.0, "max")] {
+        if let Some(v) = quantile(&mut teardown_api, q) {
+            m.insert(format!("change.teardown_api_{name}_ms"), v);
+        }
+    }
+    if !teardown_api.is_empty() {
+        println!(
+            "  blocks during teardown: {} calls, p50 {:.1} ms, p99 {:.1} ms, max {:.1} ms",
+            teardown_api.len(),
+            quantile(&mut teardown_api, 0.5).unwrap_or(f64::NAN),
+            quantile(&mut teardown_api, 0.99).unwrap_or(f64::NAN),
+            quantile(&mut teardown_api, 1.0).unwrap_or(f64::NAN)
+        );
     }
     record_lock_summary(m, "change", &window);
     detail.locks.push(("change-during-dump".into(), window));
