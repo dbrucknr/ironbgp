@@ -3030,15 +3030,19 @@ async fn change_during_dump(
         // Blocks made while the daemon tears the sessions down: how long
         // the call takes (the session is down, so nothing reaches a peer).
         let tear = {
-            let mut c = client.clone();
+            let mut api = client.clone();
             let count = args.teardown_changes;
             tokio::spawn(async move {
                 let mut out = Vec::new();
                 for j in 0..count {
-                    let a = Ipv4Addr::from(0x647f_0000_u32 + (dump << 10) + j);
-                    let t = Instant::now();
-                    c.block(a).await?;
-                    out.push((a, t.saturating_duration_since(t_off), t.elapsed()));
+                    let prefix = Ipv4Addr::from(0x647f_0000_u32 + (dump << 10) + j);
+                    let start = Instant::now();
+                    api.block(prefix).await?;
+                    out.push((
+                        prefix,
+                        start.saturating_duration_since(t_off),
+                        start.elapsed(),
+                    ));
                     sleep(interval).await;
                 }
                 Ok::<_, String>(out)
@@ -3061,15 +3065,15 @@ async fn change_during_dump(
             String::new()
         };
         let tear = tear.await.map_err(|e| format!("teardown blocks: {e}"))??;
-        for (a, after, api) in &tear {
-            client.clone().unblock(*a).await?;
+        for (prefix, after, took) in &tear {
+            client.clone().unblock(*prefix).await?;
             let _ = writeln!(
                 teardown_log,
-                "{dump}\t{a}/32\t{:.4}\t{:.3}",
+                "{dump}\t{prefix}/32\t{:.4}\t{:.3}",
                 secs(*after),
-                ms(*api)
+                ms(*took)
             );
-            teardown_api.push(ms(*api));
+            teardown_api.push(ms(*took));
         }
         let _ = std::fs::write(dir.join("teardown.tsv"), &teardown_log);
         let eor_base = eor_counts(&before);
