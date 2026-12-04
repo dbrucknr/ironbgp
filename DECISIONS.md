@@ -1122,7 +1122,10 @@ events and every management request waited (PR-1, ADR-020).
   (initial, re-evaluate, refresh), a cursor (the last prefix visited) and an end (the last
   prefix of the Loc-RIB when it began). The pump steps it only as far as the walk's next
   share of the session's room can carry. Export policy and the Adj-RIB-Out are updated at
-  step time. There is no snapshot of the table.
+  step time. There is no snapshot of the table. A step can visit only prefixes it need
+  not send (export-rejected, or unchanged on re-evaluation), so with anything pending to
+  send it gets at most half of what is left of the hold, and an owed later-change turn goes
+  before it: walking never takes every hold until the walk ends.
 - **Order: the `Nlri` order (address, then length).** It comes from a sorted index of the
   Loc-RIB's prefixes with a best route, maintained at the one point where a prefix's
   winner changes. It resumes after any prefix in O(log n), whatever was added or removed

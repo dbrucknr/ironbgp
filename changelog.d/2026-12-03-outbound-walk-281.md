@@ -23,6 +23,11 @@ or unblock made at that moment waited for the whole pass.
   wait for the walk. During the initial walk, a changed prefix the walk had
   yet to reach is remembered, so the walk does not send it again. If its
   UPDATE is still pending when the walk arrives, it goes before End-of-RIB.
+- **Sending is never starved by walking.** With anything pending to send, a
+  walk step gets at most half of what is left of a hold, and an owed
+  later-change turn goes before any step. A walk over routes the export
+  rejects, or a re-evaluation that finds them unchanged, sends nothing, but
+  later changes of both families still go out within a few holds.
 - **End-of-RIB.** It goes once the initial walk has visited the last prefix
   the table had when the walk began, and every UPDATE it marked has been
   accepted (RFC 4724 §2, §4). Prefixes added beyond that point are later

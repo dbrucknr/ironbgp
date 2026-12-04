@@ -9,7 +9,11 @@
 //! - it steps the session's walks (`walk.rs`) only to keep what they have
 //!   pending up to what their next share of the room can carry (a few
 //!   UPDATEs' worth), so a walk advances as fast as the peer reads, and no
-//!   faster, and a hold spends its budget sending as well as walking;
+//!   faster, and a hold spends its budget sending as well as walking. With
+//!   anything pending to send, a step gets at most half of what is left of the
+//!   hold, and a later-change turn that is owed goes before any step: a step
+//!   can visit only prefixes it need not send (export-rejected, or unchanged
+//!   on re-evaluation), and must not take every hold until the walk ends;
 //! - walked prefixes and later changes take turns: every [`WALK_RUN`] UPDATEs
 //!   of walked prefixes, of either family, are followed by one of later
 //!   changes, so neither waits for the other to run out. Each End-of-RIB goes
@@ -330,8 +334,9 @@ impl DaemonState {
     }
 
     /// One turn of the pump: each End-of-RIB that is ready; walk steps, to
-    /// keep enough pending for the room there is; then one share of the
-    /// session's queue for walked prefixes or for later changes.
+    /// keep enough pending for the room there is, unless a later-change turn
+    /// is owed; then one share of the session's queue for walked prefixes or
+    /// for later changes.
     #[allow(clippy::too_many_arguments)]
     fn pump_turn(
         &mut self,
@@ -354,9 +359,26 @@ impl DaemonState {
             return Turn::Stop;
         }
 
+        // A later-change turn that is owed during a walk (the walks have had
+        // their run) goes before the walks are stepped.
+        let later_owed = self.outbound.get(&peer_ip).is_some_and(|queue| {
+            (queue.v4.walk.is_some() || queue.v6.walk.is_some())
+                && (queue.v4.has(Work::Later) || queue.v6.has(Work::Later))
+                && queue.walk_run >= WALK_RUN
+        });
+        // Starved: a step that spends the hold leaves nothing for sending.
+        #[cfg(test)]
+        let starved = super::mutants::active(super::mutants::Mutant::WalkStepsStarveSending);
+        #[cfg(not(test))]
+        let starved = false;
+        let later_owed = later_owed && !starved;
+
         // Keep each walk's pending prefixes up to what its next share of the
         // room can carry.
         for v6 in [false, true] {
+            if later_owed {
+                break;
+            }
             let Some(queue) = self.outbound.get(&peer_ip) else {
                 return Turn::Stop;
             };
@@ -374,11 +396,31 @@ impl DaemonState {
             if !walking || pending >= want {
                 continue;
             }
-            let stepped = if v6 {
-                self.walk_step_v6(peer_ip, want, budget)
+            // With anything pending to send, the step gets half of what is
+            // left of the hold, so that this turn still sends: a step that
+            // visits only prefixes it need not send would otherwise spend
+            // every hold until the walk ends, and what is pending would wait.
+            let sendable = self.outbound.get(&peer_ip).is_some_and(|q| {
+                q.v4.has(Work::Walk)
+                    || q.v6.has(Work::Walk)
+                    || q.v4.has(Work::Later)
+                    || q.v6.has(Work::Later)
+            });
+            let mut part = if sendable && !starved {
+                Some(budget.half())
             } else {
-                self.walk_step_v4(peer_ip, want, budget)
+                None
             };
+            let taken = part.as_ref().map_or(0, HoldBudget::left);
+            let step_budget = part.as_mut().unwrap_or(budget);
+            let stepped = if v6 {
+                self.walk_step_v6(peer_ip, want, step_budget)
+            } else {
+                self.walk_step_v4(peer_ip, want, step_budget)
+            };
+            if let Some(part) = &part {
+                budget.absorb(part, taken);
+            }
             *walked |= stepped.visited > 0;
             if stepped.finished {
                 // Its End-of-RIB, if it was the initial walk, goes first.
@@ -405,6 +447,9 @@ impl DaemonState {
                 return if walking { Turn::More } else { Turn::Stop };
             }
             (true, false) => (Work::Walk, usize::MAX),
+            // An owed turn, taken before the walks were stepped: one
+            // UPDATE, as below, so that the families keep taking turns.
+            (false, true) if later_owed => (Work::Later, 1),
             (false, true) => (Work::Later, usize::MAX),
             (true, true) if queue.walk_run < WALK_RUN => (Work::Walk, WALK_RUN - queue.walk_run),
             (true, true) => (Work::Later, 1),

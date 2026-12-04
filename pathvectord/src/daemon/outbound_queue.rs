@@ -270,6 +270,27 @@ impl HoldBudget {
         }
     }
 
+    /// Half of what is left of this hold, prefixes and time, for a walk step
+    /// that must leave the rest for sending: a step can visit nothing it need
+    /// send and would otherwise spend the whole hold. Hand it back with
+    /// [`absorb`](Self::absorb).
+    pub(crate) fn half(&self) -> Self {
+        let now = Instant::now();
+        let left = self.left();
+        Self {
+            deadline: now + self.deadline.saturating_duration_since(now) / 2,
+            left: left / 2,
+            since_check: 0,
+            spent: left / 2 == 0 || now >= self.deadline,
+        }
+    }
+
+    /// Counts what `part`, taken by [`half`](Self::half), handled.
+    pub(crate) fn absorb(&mut self, part: &Self, taken: usize) {
+        self.spend(taken.saturating_sub(part.left()));
+        self.check();
+    }
+
     /// Reads the clock now.
     pub(crate) fn check(&mut self) {
         self.since_check = 0;

@@ -21,6 +21,11 @@ pub(crate) enum Mutant {
     /// A walk step visits the whole table in one hold, as the one-pass mark
     /// before #281 part 3 did.
     WholeTableInOneStep,
+    /// A walk step may spend the whole hold, and is taken before a
+    /// later-change turn that is owed: a step that visits only prefixes it
+    /// need not send (export-rejected, unchanged) leaves nothing for sending,
+    /// so what is pending waits for the rest of the walk.
+    WalkStepsStarveSending,
 }
 
 thread_local! {
