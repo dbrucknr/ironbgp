@@ -182,6 +182,12 @@ fn lock_hold_survey_originated() {
         },
     );
 
+    // Any route change in the kernel table next hops resolve against.
+    timed("kernel routing-table change (fib_change)", n, || {
+        state.on_fib_change();
+    });
+    settle(&mut state, &mut rx);
+
     timed(
         "GR stale marking of A (event_batch, on_terminated)",
         n,
