@@ -19,14 +19,16 @@
 //!   NOTIFICATION message MUST be sent with the Error Subcode "Malformed
 //!   Attribute List"."
 //! * RFC 4271 §6.3 (not amended by RFC 7606): an unrecognized well-known
-//!   attribute is a session reset, Data = the attribute (type, length, value).
+//!   attribute is a session reset, Data = the attribute (type, length, value),
+//!   the type being the flags and type code octets.
 //! * RFC 7606 §3(j), with §5.3 and §7.11: an incorrect `MP_REACH_NLRI` or
 //!   `MP_UNREACH_NLRI` is a session reset, Optional Attribute Error, Data =
 //!   the attribute (RFC 4760 §7, RFC 4271 §6.3). The decoder marks it.
 //! * RFC 7606 §4: an attribute length that conflicts with the Total Attribute
 //!   Length reaches this module as an ordinary treat-as-withdraw error, or as
-//!   a session reset when the broken attribute is a multiprotocol one. The
-//!   §5.2 rule below applies to it like any other.
+//!   a session reset when the broken attribute is a multiprotocol or an
+//!   unrecognized well-known one. The §5.2 rule below applies to it like any
+//!   other.
 //! * RFC 7606 §3(h): "When multiple attribute errors exist ... if the same
 //!   approach ... is specified ... then the specified approach MUST be used.
 //!   Otherwise, the approach with the strongest action MUST be used." —
