@@ -250,3 +250,83 @@ fn test_route_to_attributes_ibgp_preserves_rr_attributes() {
         "CLUSTER_LIST must be preserved for iBGP peers"
     );
 }
+
+// ── RFC 8092 §3: no duplicate large community leaves the daemon ──────────────
+
+/// The `LARGE_COMMUNITY` values in the bytes `attributes` encode to, read back
+/// by walking the bytes (the decoder removes duplicates itself, so it cannot
+/// tell whether any were sent).
+fn encoded_large_communities(attributes: Vec<PathAttribute>) -> Vec<Vec<u8>> {
+    let message = pathvector_session::message::BgpMessage::Update(UpdateMessage {
+        withdrawn: vec![],
+        attributes,
+        announced: vec![],
+    })
+    .encode();
+    // header(19) | withdrawn length(2) | attributes length(2) | attributes
+    let mut attributes = &message[23..];
+    let mut found = Vec::new();
+    while !attributes.is_empty() {
+        let extended = attributes[0] & 0x10 != 0;
+        let (len, header) = if extended {
+            (
+                usize::from(u16::from_be_bytes([attributes[2], attributes[3]])),
+                4,
+            )
+        } else {
+            (usize::from(attributes[2]), 3)
+        };
+        if attributes[1] == 32 {
+            found.extend(
+                attributes[header..header + len]
+                    .chunks(12)
+                    .map(<[u8]>::to_vec),
+            );
+        }
+        attributes = &attributes[header + len..];
+    }
+    found
+}
+
+/// A route that arrived at the builder with a duplicate, and then had the same
+/// community added by policy twice more.
+fn route_with_repeated_large_community<A: pathvector_types::IpAddress>(nlri: Nlri<A>) -> Route<A> {
+    use pathvector_policy::{Action, AddLargeCommunity};
+    let repeated = LargeCommunity::new(65001, 1, 2);
+    let mut route = RouteBuilder::new(nlri, Origin::Igp, AsPath::new())
+        .large_community(repeated)
+        .large_community(LargeCommunity::new(65001, 1, 3))
+        .large_community(repeated)
+        .build();
+    AddLargeCommunity::new(repeated).apply(&mut route);
+    AddLargeCommunity::new(repeated).apply(&mut route);
+    route
+}
+
+fn two_distinct() -> [Vec<u8>; 2] {
+    [2u32, 3].map(|last| {
+        [65001u32, 1, last]
+            .iter()
+            .flat_map(|f| f.to_be_bytes())
+            .collect()
+    })
+}
+
+#[test]
+fn ipv4_export_carries_each_large_community_once() {
+    let route = route_with_repeated_large_community(nlri("10.0.0.0/8"));
+    assert_eq!(route.large_communities().len(), 2, "stored as a set");
+    for peer_type in [PeerType::External, PeerType::Internal] {
+        let attributes = route_to_attributes(&route, peer_type, true);
+        assert_eq!(encoded_large_communities(attributes), two_distinct());
+    }
+}
+
+#[test]
+fn ipv6_export_carries_each_large_community_once() {
+    let route = route_with_repeated_large_community::<Ipv6Addr>("2001:db8::/32".parse().unwrap());
+    for peer_type in [PeerType::External, PeerType::Internal] {
+        let (attributes, _) = crate::outbound::route_v6_to_attributes(&route, peer_type, true);
+        assert_eq!(encoded_large_communities(attributes), two_distinct());
+    }
+}

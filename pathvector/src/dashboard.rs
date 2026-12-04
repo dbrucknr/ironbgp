@@ -39,7 +39,7 @@ use tokio::sync::mpsc;
 use pathvector_client::{
     PathvectorClient,
     error::ClientError,
-    types::{PeerEvent, PeerEventType, PeerState, Route, RouteEvent, RouteEventType, SessionState},
+    types::{PeerEvent, PeerState, Route, RouteEvent, SessionState},
 };
 
 use crate::{
@@ -77,7 +77,8 @@ impl Drop for TerminalGuard {
 pub(crate) struct DashboardState {
     pub(crate) peers: Vec<PeerState>,
     pub(crate) routes: Vec<Route>,
-    /// Set when the last stream event was an error.
+    /// Set when a stream failed. A watch stream ends at its first error, so
+    /// the pane it fed is out of date from then on and this is never cleared.
     pub(crate) last_error: Option<String>,
 }
 
@@ -99,24 +100,14 @@ impl DashboardState {
     pub(crate) fn apply_peer_event(&mut self, event: Result<PeerEvent, ClientError>) {
         match event {
             Err(e) => self.last_error = Some(e.to_string()),
-            Ok(PeerEvent {
-                event_type: PeerEventType::Current | PeerEventType::Changed,
-                peer: Some(p),
-            }) => {
+            Ok(PeerEvent::Current(p) | PeerEvent::Changed(p)) => {
                 if let Some(slot) = self.peers.iter_mut().find(|x| x.address == p.address) {
                     *slot = p;
                 } else {
                     self.peers.push(p);
                 }
-                self.last_error = None;
             }
-            Ok(PeerEvent {
-                event_type: PeerEventType::Removed,
-                peer: Some(p),
-            }) => {
-                self.peers.retain(|x| x.address != p.address);
-                self.last_error = None;
-            }
+            Ok(PeerEvent::Removed(p)) => self.peers.retain(|x| x.address != p.address),
             Ok(_) => {}
         }
     }
@@ -130,26 +121,14 @@ impl DashboardState {
     pub(crate) fn apply_route_event(&mut self, event: Result<RouteEvent, ClientError>) {
         match event {
             Err(e) => self.last_error = Some(e.to_string()),
-            Ok(RouteEvent {
-                event_type: RouteEventType::Current | RouteEventType::Announced,
-                route: Some(r),
-                ..
-            }) => {
+            Ok(RouteEvent::Current(r) | RouteEvent::Announced(r)) => {
                 if let Some(slot) = self.routes.iter_mut().find(|x| x.prefix == r.prefix) {
                     *slot = r;
                 } else {
                     self.routes.push(r);
                 }
-                self.last_error = None;
             }
-            Ok(RouteEvent {
-                event_type: RouteEventType::Withdrawn,
-                withdrawn_prefix: Some(prefix),
-                ..
-            }) => {
-                self.routes.retain(|r| r.prefix != prefix);
-                self.last_error = None;
-            }
+            Ok(RouteEvent::Withdrawn(prefix)) => self.routes.retain(|r| r.prefix != prefix),
             Ok(_) => {}
         }
     }
@@ -305,7 +284,7 @@ fn render_routes(f: &mut Frame, state: &DashboardState, area: ratatui::layout::R
                 .next_hop
                 .map_or_else(|| "\u{2014}".to_owned(), |ip| ip.to_string());
             Row::new([
-                Cell::from(r.prefix.clone()),
+                Cell::from(r.prefix.to_string()),
                 Cell::from(
                     r.peer_address
                         .map_or_else(|| "local".to_owned(), |a| a.to_string()),
@@ -357,7 +336,7 @@ pub(crate) fn build_status_bar_line(addr: &str, error: Option<&str>) -> Line<'st
         Line::from(vec![
             Span::styled(" error: ", Style::default().fg(Color::Red)),
             Span::raw(err.to_owned()),
-            Span::raw(" | q: quit"),
+            Span::raw(" | not updating | q: quit"),
         ])
     } else {
         Line::from(vec![
@@ -401,8 +380,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     use pathvector_client::types::{
-        AsSegment, AsSegmentType, Origin, PeerEvent, PeerEventType, PeerState, PeerType,
-        RouteEvent, RouteEventType, SessionState,
+        AsSegment, AsSegmentType, Origin, PeerEvent, PeerState, PeerType, RouteEvent, SessionState,
     };
 
     use super::*;
@@ -437,7 +415,7 @@ mod tests {
 
     fn make_route(prefix: &str, peer: Ipv4Addr) -> Route {
         Route {
-            prefix: prefix.to_owned(),
+            prefix: prefix.parse().unwrap(),
             peer_address: Some(IpAddr::V4(peer)),
             peer_type: PeerType::External,
             next_hop: None,
@@ -461,55 +439,36 @@ mod tests {
     // These helpers return Result<_, ClientError> to match the apply_* method
     // signatures exactly — the Ok wrapping is intentional.
     #[allow(clippy::unnecessary_wraps)]
-    fn peer_event(kind: PeerEventType, peer: PeerState) -> Result<PeerEvent, ClientError> {
-        Ok(PeerEvent {
-            event_type: kind,
-            peer: Some(peer),
-        })
+    fn peer_event(
+        kind: fn(PeerState) -> PeerEvent,
+        peer: PeerState,
+    ) -> Result<PeerEvent, ClientError> {
+        Ok(kind(peer))
     }
 
     #[allow(clippy::unnecessary_wraps)]
     fn end_initial_peer() -> Result<PeerEvent, ClientError> {
-        Ok(PeerEvent {
-            event_type: PeerEventType::EndInitial,
-            peer: None,
-        })
+        Ok(PeerEvent::EndInitial)
     }
 
     #[allow(clippy::unnecessary_wraps)]
     fn route_announced(r: Route) -> Result<RouteEvent, ClientError> {
-        Ok(RouteEvent {
-            event_type: RouteEventType::Announced,
-            route: Some(r),
-            withdrawn_prefix: None,
-        })
+        Ok(RouteEvent::Announced(r))
     }
 
     #[allow(clippy::unnecessary_wraps)]
     fn route_current(r: Route) -> Result<RouteEvent, ClientError> {
-        Ok(RouteEvent {
-            event_type: RouteEventType::Current,
-            route: Some(r),
-            withdrawn_prefix: None,
-        })
+        Ok(RouteEvent::Current(r))
     }
 
     #[allow(clippy::unnecessary_wraps)]
     fn route_withdrawn(prefix: &str) -> Result<RouteEvent, ClientError> {
-        Ok(RouteEvent {
-            event_type: RouteEventType::Withdrawn,
-            route: None,
-            withdrawn_prefix: Some(prefix.to_owned()),
-        })
+        Ok(RouteEvent::Withdrawn(prefix.parse().unwrap()))
     }
 
     #[allow(clippy::unnecessary_wraps)]
     fn end_initial_route() -> Result<RouteEvent, ClientError> {
-        Ok(RouteEvent {
-            event_type: RouteEventType::EndInitial,
-            route: None,
-            withdrawn_prefix: None,
-        })
+        Ok(RouteEvent::EndInitial)
     }
 
     fn rpc_error() -> ClientError {
@@ -536,7 +495,7 @@ mod tests {
             SessionState::Established,
             Some(PeerType::External),
         );
-        state.apply_peer_event(peer_event(PeerEventType::Current, p));
+        state.apply_peer_event(peer_event(PeerEvent::Current, p));
         assert_eq!(state.peers.len(), 1);
         assert!(state.last_error.is_none());
     }
@@ -546,11 +505,11 @@ mod tests {
         let mut state = DashboardState::new();
         let addr = Ipv4Addr::new(10, 0, 0, 1);
         let p1 = make_peer(addr, SessionState::Idle, None);
-        state.apply_peer_event(peer_event(PeerEventType::Current, p1));
+        state.apply_peer_event(peer_event(PeerEvent::Current, p1));
         assert_eq!(state.peers[0].session_state, SessionState::Idle);
 
         let p2 = make_peer(addr, SessionState::Established, Some(PeerType::External));
-        state.apply_peer_event(peer_event(PeerEventType::Changed, p2));
+        state.apply_peer_event(peer_event(PeerEvent::Changed, p2));
         // Same peer, not a second entry.
         assert_eq!(state.peers.len(), 1);
         assert_eq!(state.peers[0].session_state, SessionState::Established);
@@ -569,8 +528,8 @@ mod tests {
             SessionState::Established,
             Some(PeerType::Internal),
         );
-        state.apply_peer_event(peer_event(PeerEventType::Current, p1));
-        state.apply_peer_event(peer_event(PeerEventType::Changed, p2));
+        state.apply_peer_event(peer_event(PeerEvent::Current, p1));
+        state.apply_peer_event(peer_event(PeerEvent::Changed, p2));
         assert_eq!(state.peers.len(), 2);
     }
 
@@ -591,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_peer_success_clears_last_error() {
+    fn apply_peer_success_keeps_last_error() {
         let mut state = DashboardState::new();
         state.apply_peer_event(Err(rpc_error()));
         assert!(state.last_error.is_some());
@@ -601,8 +560,8 @@ mod tests {
             SessionState::Established,
             Some(PeerType::External),
         );
-        state.apply_peer_event(peer_event(PeerEventType::Current, p));
-        assert!(state.last_error.is_none());
+        state.apply_peer_event(peer_event(PeerEvent::Current, p));
+        assert!(state.last_error.as_deref().unwrap().contains("daemon down"));
     }
 
     #[test]
@@ -610,10 +569,10 @@ mod tests {
         let mut state = DashboardState::new();
         let addr = Ipv4Addr::new(10, 0, 0, 1);
         let p = make_peer(addr, SessionState::Established, Some(PeerType::External));
-        state.apply_peer_event(peer_event(PeerEventType::Current, p.clone()));
+        state.apply_peer_event(peer_event(PeerEvent::Current, p.clone()));
         assert_eq!(state.peers.len(), 1);
 
-        state.apply_peer_event(peer_event(PeerEventType::Removed, p));
+        state.apply_peer_event(peer_event(PeerEvent::Removed, p));
         assert!(state.peers.is_empty());
         assert!(state.last_error.is_none());
     }
@@ -625,11 +584,11 @@ mod tests {
         let addr2 = Ipv4Addr::new(10, 0, 0, 2);
         let p1 = make_peer(addr1, SessionState::Established, Some(PeerType::External));
         let p2 = make_peer(addr2, SessionState::Established, Some(PeerType::External));
-        state.apply_peer_event(peer_event(PeerEventType::Current, p1.clone()));
-        state.apply_peer_event(peer_event(PeerEventType::Current, p2));
+        state.apply_peer_event(peer_event(PeerEvent::Current, p1.clone()));
+        state.apply_peer_event(peer_event(PeerEvent::Current, p2));
         assert_eq!(state.peers.len(), 2);
 
-        state.apply_peer_event(peer_event(PeerEventType::Removed, p1));
+        state.apply_peer_event(peer_event(PeerEvent::Removed, p1));
         assert_eq!(state.peers.len(), 1);
         assert_eq!(state.peers[0].address, std::net::IpAddr::V4(addr2));
     }
@@ -640,12 +599,12 @@ mod tests {
         let addr1 = Ipv4Addr::new(10, 0, 0, 1);
         let addr2 = Ipv4Addr::new(10, 0, 0, 2);
         let p1 = make_peer(addr1, SessionState::Established, Some(PeerType::External));
-        state.apply_peer_event(peer_event(PeerEventType::Current, p1));
+        state.apply_peer_event(peer_event(PeerEvent::Current, p1));
         assert_eq!(state.peers.len(), 1);
 
         // Removed event for an address that was never added — no-op.
         let ghost = make_peer(addr2, SessionState::Idle, None);
-        state.apply_peer_event(peer_event(PeerEventType::Removed, ghost));
+        state.apply_peer_event(peer_event(PeerEvent::Removed, ghost));
         assert_eq!(state.peers.len(), 1);
     }
 
@@ -742,14 +701,14 @@ mod tests {
     }
 
     #[test]
-    fn apply_route_success_clears_last_error() {
+    fn apply_route_success_keeps_last_error() {
         let mut state = DashboardState::new();
         state.apply_route_event(Err(rpc_error()));
         state.apply_route_event(route_announced(make_route(
             "10.0.0.0/8",
             Ipv4Addr::new(10, 0, 0, 1),
         )));
-        assert!(state.last_error.is_none());
+        assert!(state.last_error.as_deref().unwrap().contains("daemon down"));
     }
 
     // ── Helper functions ─────────────────────────────────────────────────────

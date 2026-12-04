@@ -94,7 +94,7 @@ fn found(routes: Vec<Route>) -> Table {
                 local_pref: r.local_pref,
                 med: r.med,
             };
-            (r.prefix, attributes)
+            (r.prefix.into(), attributes)
         })
         .collect()
 }

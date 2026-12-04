@@ -194,6 +194,49 @@ async fn originations_are_ephemeral_and_the_listing_identifies_the_process() {
     assert_eq!(many.into_inner().persistence(), ephemeral);
 }
 
+/// RFC 8092 §3: large communities are a set, and a duplicate must never be
+/// sent. An originate request that repeats one is accepted, and the route holds
+/// it once: the inventory is what a controller compares against, so it must
+/// show what is advertised.
+#[tokio::test]
+async fn originating_a_duplicate_large_community_keeps_one() {
+    let service = OriginationServiceImpl { state: state() };
+    let large = |local_data2| proto::LargeCommunity {
+        global_admin: 1,
+        local_data1: 2,
+        local_data2,
+    };
+    let request = |prefix: &str, next_hop: &str| OriginateRouteRequest {
+        prefix: prefix.into(),
+        next_hop: next_hop.into(),
+        large_communities: vec![large(3), large(4), large(3)],
+        ..OriginateRouteRequest::default()
+    };
+    service
+        .originate_routes(Request::new(OriginateRoutesRequest {
+            routes: vec![
+                request("198.51.100.0/24", "192.0.2.1"),
+                request("2001:db8::/48", "2001:db8::9"),
+            ],
+        }))
+        .await
+        .unwrap();
+    let listed = service
+        .list_originated_routes(Request::new(ListOriginatedRoutesRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.routes.len(), 2);
+    for route in listed.routes {
+        assert_eq!(
+            route.large_communities,
+            [large(3), large(4)],
+            "{}",
+            route.prefix
+        );
+    }
+}
+
 /// The inventory a controller compares against (issue #120): both families,
 /// the route as originated with every attribute a request can set, whatever
 /// won best-path, a page at a time.

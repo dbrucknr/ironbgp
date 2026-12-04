@@ -1341,7 +1341,7 @@ async fn test_raw_unrecognized_well_known_attribute_sends_real_notification_byte
                 error: NotificationError::UpdateMessage(
                     pathvector_session::message::UpdateMsgError::UnrecognizedWellKnownAttribute
                 ),
-                data: vec![UNRECOGNIZED_ATTR_TYPE_CODE, 3, 1, 2, 3],
+                data: vec![FLAGS_WELL_KNOWN, UNRECOGNIZED_ATTR_TYPE_CODE, 3, 1, 2, 3],
             }),
             "expected UpdateMessage/UnrecognizedWellKnownAttribute NOTIFICATION carrying \
              the offending attribute (type, length, value) in Data (RFC 4271 §6.3), decoded \

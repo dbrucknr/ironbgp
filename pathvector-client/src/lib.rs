@@ -36,11 +36,13 @@ mod convert;
 pub mod error;
 #[doc(hidden)]
 pub mod fuzzing;
+mod prefix;
 mod proto;
 #[cfg(feature = "test-util")]
 pub mod test_pki;
 mod tls;
 pub mod types;
+mod watch;
 
 pub use client_trait::DaemonClient;
 pub use tls::ClientTls;
@@ -69,7 +71,8 @@ use types::{AddPeerParams, NextHopRequirement, OriginateRouteParams, OriginatedN
 ///
 /// The return type of [`DaemonClient::watch_peers`] and
 /// [`DaemonClient::watch_routes`].  Use this type when you need to name the
-/// stream in a variable binding, struct field, or `dyn` context.
+/// stream in a variable binding, struct field, or `dyn` context. The watch
+/// streams end after their first error.
 pub type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, ClientError>> + Send>>;
 
 /// The largest origination response accepted. A single originated route lists

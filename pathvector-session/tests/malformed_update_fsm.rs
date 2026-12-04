@@ -385,7 +385,7 @@ async fn established_session_reset_sends_exact_notification_then_reconnects() {
         n,
         NotificationMessage {
             error: NotificationError::UpdateMessage(UpdateMsgError::UnrecognizedWellKnownAttribute),
-            data: vec![210, 3, 1, 2, 3],
+            data: vec![0x40, 210, 3, 1, 2, 3],
         }
     );
     assert_closed(&mut peer).await;

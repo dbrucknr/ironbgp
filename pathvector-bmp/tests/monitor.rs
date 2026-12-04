@@ -868,6 +868,53 @@ fn a_session_reset_class_error_marks_the_view_out_of_sync() {
 }
 
 #[test]
+fn a_broken_mp_reach_beside_classic_nlri_marks_the_view_out_of_sync() {
+    // RFC 7606 §7.11: an unexpected next-hop length means the NLRI of
+    // MP_REACH_NLRI cannot be reliably located, and §3(j) then rules out
+    // treat-as-withdraw. The classic NLRI is readable and is withdrawn, but
+    // the prefix the broken attribute carried is unknown.
+    let a = Peer::v4([198, 51, 100, 1], 64501);
+    let mut m = up(&[a]);
+    let p = ([203, 0, 113, 0], 24);
+    // AFI 2, SAFI 1, a 4-octet next hop, Reserved, 2001:db8:1::/48.
+    let broken = attr(
+        0x80,
+        14,
+        &[
+            0, 2, 1, 4, 192, 0, 2, 9, 0, 48, 0x20, 0x01, 0x0d, 0xb8, 0, 1,
+        ],
+    );
+    let attrs = [
+        broken,
+        origin_igp(),
+        as_path4(&[64501]),
+        next_hop([192, 0, 2, 9]),
+    ]
+    .concat();
+    let (events, _) = feed(
+        &mut m,
+        &[
+            route_monitoring(&a, &announce_v4(64501, &[p])),
+            route_monitoring(&a, &update(&[], &attrs, &prefix(&p.0, p.1))),
+        ],
+    );
+    assert!(
+        matches!(
+            anomalies(&events)[..],
+            [Anomaly::Update {
+                error: UpdateError::SessionResetError { .. },
+                ..
+            }]
+        ),
+        "{events:?}"
+    );
+    assert_eq!(out_of_sync_events(&events), 1);
+    let rib = view(&m, &a, RibKind::AdjRibInPre).unwrap();
+    assert!(rib.is_empty(), "the replaced route is withdrawn");
+    assert!(rib.out_of_sync().is_some());
+}
+
+#[test]
 fn treat_as_withdraw_does_not_mark_the_view() {
     // RFC 7606 §2: under treat-as-withdraw every prefix the UPDATE carried
     // is known and withdrawn, so the view still matches the router's, which

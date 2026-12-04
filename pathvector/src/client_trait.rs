@@ -391,13 +391,9 @@ pub(crate) mod tests {
     /// `watch_routes` returns the queued event batch and drains it.
     #[tokio::test]
     async fn watch_routes_yields_queued_events() {
-        use pathvector_client::types::{RouteEvent, RouteEventType};
+        use pathvector_client::types::RouteEvent;
         let mut mock = MockDaemonClient::new();
-        let event = RouteEvent {
-            event_type: RouteEventType::EndInitial,
-            route: None,
-            withdrawn_prefix: None,
-        };
+        let event = RouteEvent::EndInitial;
         mock.route_events.push_back(vec![Ok(event)]);
 
         let mut stream = mock.watch_routes(None).await.unwrap();
@@ -416,12 +412,9 @@ pub(crate) mod tests {
     /// `watch_peers` returns the queued event batch and drains it.
     #[tokio::test]
     async fn watch_peers_yields_queued_events() {
-        use pathvector_client::types::{PeerEvent, PeerEventType};
+        use pathvector_client::types::PeerEvent;
         let mut mock = MockDaemonClient::new();
-        let event = PeerEvent {
-            event_type: PeerEventType::EndInitial,
-            peer: None,
-        };
+        let event = PeerEvent::EndInitial;
         mock.peer_events.push_back(vec![Ok(event)]);
 
         let mut stream = mock.watch_peers().await.unwrap();

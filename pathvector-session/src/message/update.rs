@@ -1,14 +1,16 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use pathvector_types::{
-    Afi, AfiSafi, Aggregator, As4Path, AsPath, AsPathSegment, Asn, Community, ExtendedCommunity,
-    LargeCommunity, NextHop, Nlri, Origin, Safi,
+    AfiSafi, Aggregator, As4Path, AsPath, AsPathSegment, Asn, Community, ExtendedCommunity,
+    LargeCommunities, LargeCommunity, NextHop, Nlri, Origin,
 };
 
 use super::as_rules::apply_receive_rules;
 use super::asn_width::AsnWidth;
+use super::attr_frame::{Attributes, LengthConflict, RawAttribute};
 use super::error::CodecError;
 use super::header::{MessageType, encode_header};
+use super::mp_attr::{self, MpAttrError};
 use super::notification::{NotificationError, UpdateMsgError};
 use super::{Cursor, Writer};
 
@@ -20,10 +22,11 @@ pub enum AttributeErrorPolicy {
     /// The session must be reset (NOTIFICATION + teardown), carrying the
     /// specific `NotificationError` subcode and Data field this clause
     /// requires. Produced for a duplicated `MP_REACH_NLRI`/`MP_UNREACH_NLRI`
-    /// (RFC 7606 §3(g)) and for an unrecognized well-known attribute (RFC
-    /// 4271 §6.3, not amended by RFC 7606) — the two per-attribute errors
-    /// still escalated to a full session reset rather than a route-scoped
-    /// action.
+    /// (RFC 7606 §3(g)), for one that is incorrect so that its routes cannot
+    /// be known (§3(j), §5.3, §7.11), and for an unrecognized well-known
+    /// attribute (RFC 4271 §6.3, not amended by RFC 7606) — the per-attribute
+    /// errors still escalated to a full session reset rather than a
+    /// route-scoped action.
     SessionReset {
         error: NotificationError,
         data: Vec<u8>,
@@ -48,9 +51,10 @@ pub struct AttributeDecodeError {
 
 /// Outcome of decoding a BGP UPDATE message.
 ///
-/// Structural errors (truncated withdrawn-routes block, truncated attribute
-/// header) still return `Err(CodecError)` and require a session reset.
-/// Per-attribute decode errors produce a `Partial` outcome instead.
+/// Structural errors (a Withdrawn Routes or Total Attribute Length past the
+/// end of the message, a bad classic NLRI) still return `Err(CodecError)` and
+/// require a session reset. Anything wrong inside the Path Attributes field,
+/// lengths included, produces a `Partial` outcome instead.
 #[derive(Debug, PartialEq)]
 pub(super) enum UpdateDecodeOutcome {
     /// All attributes decoded without error.
@@ -75,14 +79,24 @@ pub(super) enum UpdateDecodeOutcome {
     },
 }
 
-/// RFC 7606 §5 per-attribute error policy table.
+/// The approach for an attribute whose value is malformed, by type (RFC 7606
+/// §7, and the attribute's own specification).
 fn rfc7606_policy(type_code: u8) -> AttributeErrorPolicy {
     match type_code {
-        // Well-known: ORIGIN, AS_PATH, NEXT_HOP, LOCAL_PREF → treat as withdraw
-        ATTR_ORIGIN | ATTR_AS_PATH | ATTR_NEXT_HOP | ATTR_LOCAL_PREF => {
-            AttributeErrorPolicy::TreatAsWithdraw
-        }
-        // MP_REACH_NLRI → treat as withdraw for the affected AFI/SAFI.
+        // §7.1–§7.5 (ORIGIN, AS_PATH, NEXT_HOP, MULTI_EXIT_DISC,
+        // LOCAL_PREF), §7.8, §7.14 and RFC 8092 §6 (the three community
+        // attributes) → treat as withdraw
+        ATTR_ORIGIN
+        | ATTR_AS_PATH
+        | ATTR_NEXT_HOP
+        | ATTR_MED
+        | ATTR_LOCAL_PREF
+        | ATTR_COMMUNITY
+        | ATTR_EXTENDED_COMMUNITIES
+        | ATTR_LARGE_COMMUNITY
+        // MP_REACH_NLRI: only reached for a family whose encoding is not
+        // implemented (see `MpAttrError`); an incorrect attribute of any
+        // other family resets the session.
         //
         // ONLY_TO_CUSTOMER (RFC 9234 §5): "The OTC Attribute is considered
         // malformed if the length value is not 4. An UPDATE message with a
@@ -92,7 +106,8 @@ fn rfc7606_policy(type_code: u8) -> AttributeErrorPolicy {
         // through to the generic AttributeDiscard arm would let a route
         // with a deliberately malformed OTC pass through untagged instead
         // of being withdrawn.
-        ATTR_MP_REACH_NLRI | ATTR_ONLY_TO_CUSTOMER => AttributeErrorPolicy::TreatAsWithdraw,
+        | ATTR_MP_REACH_NLRI
+        | ATTR_ONLY_TO_CUSTOMER => AttributeErrorPolicy::TreatAsWithdraw,
         // Everything else (optional): attribute discard
         _ => AttributeErrorPolicy::AttributeDiscard,
     }
@@ -153,6 +168,9 @@ const FLAGS_OT: u8 = FLAG_OPTIONAL | FLAG_TRANSITIVE;
 
 // ── Path attribute type codes ────────────────────────────────────────────────
 
+/// Recorded as the type code of an attribute so short that it has none (IANA
+/// reserves type 0).
+const ATTR_TYPE_UNREAD: u8 = 0;
 const ATTR_ORIGIN: u8 = 1;
 const ATTR_AS_PATH: u8 = 2;
 const ATTR_NEXT_HOP: u8 = 3;
@@ -213,11 +231,12 @@ impl UpdateMessage {
         let mut wd_cur = cur.fork(withdrawn_len)?;
         let withdrawn = decode_nlri_list_v4(&mut wd_cur)?;
 
-        // Path attributes — structural errors → session reset;
-        // per-attribute errors collected for RFC 7606 handling.
+        // Path attributes. Only a Total Attribute Length past the end of the
+        // message is structural (RFC 7606 §3(b)); what is inside the field is
+        // collected for RFC 7606 handling.
         let attrs_len = cur.read_u16()? as usize;
-        let mut attrs_cur = cur.fork(attrs_len)?;
-        let (attributes, attr_errors) = decode_path_attributes(&mut attrs_cur, asn_width)?;
+        let (attributes, attr_errors) =
+            decode_path_attributes(cur.read_bytes(attrs_len)?, asn_width);
 
         // Announced NLRIs — structural error → session reset.
         let announced = decode_nlri_list_v4(cur)?;
@@ -271,7 +290,7 @@ impl UpdateMessage {
 // ── NLRI wire helpers ────────────────────────────────────────────────────────
 
 /// Decode all variable-length IPv4 NLRI from `cur` until it is exhausted.
-fn decode_nlri_list_v4(cur: &mut Cursor<'_>) -> Result<Vec<Nlri<Ipv4Addr>>, CodecError> {
+pub(super) fn decode_nlri_list_v4(cur: &mut Cursor<'_>) -> Result<Vec<Nlri<Ipv4Addr>>, CodecError> {
     let mut out = Vec::new();
     while cur.remaining() > 0 {
         out.push(decode_nlri_v4(cur)?);
@@ -310,7 +329,7 @@ fn decode_nlri_v6(cur: &mut Cursor<'_>) -> Result<Nlri<Ipv6Addr>, CodecError> {
         .map_err(|_| CodecError::InvalidNlri { prefix_len })
 }
 
-fn decode_nlri_list_v6(cur: &mut Cursor<'_>) -> Result<Vec<Nlri<Ipv6Addr>>, CodecError> {
+pub(super) fn decode_nlri_list_v6(cur: &mut Cursor<'_>) -> Result<Vec<Nlri<Ipv6Addr>>, CodecError> {
     let mut out = Vec::new();
     while cur.remaining() > 0 {
         out.push(decode_nlri_v6(cur)?);
@@ -342,50 +361,137 @@ fn encode_nlri_list_v4(nlris: &[Nlri<Ipv4Addr>]) -> Vec<u8> {
 
 // ── Path attribute decode ────────────────────────────────────────────────────
 
-/// Decode all path attributes from `cur`.
+const fn is_multiprotocol(type_code: u8) -> bool {
+    matches!(type_code, ATTR_MP_REACH_NLRI | ATTR_MP_UNREACH_NLRI)
+}
+
+/// The session reset an incorrect `MP_REACH_NLRI` / `MP_UNREACH_NLRI`
+/// requires. RFC 4760 §7: "Optional Attribute Error"; RFC 4271 §6.3: "The Data
+/// field MUST contain the attribute (type, length, and value)", the type being
+/// the flags and type code octets (§4.3).
+fn incorrect_multiprotocol(wire: &[u8]) -> AttributeErrorPolicy {
+    AttributeErrorPolicy::SessionReset {
+        error: NotificationError::UpdateMessage(UpdateMsgError::OptionalAttributeError),
+        data: wire.to_vec(),
+    }
+}
+
+fn multiprotocol_error(type_code: u8, wire: &[u8], error: MpAttrError) -> AttributeDecodeError {
+    let policy = match error {
+        MpAttrError::Unparsed(_) => incorrect_multiprotocol(wire),
+        MpAttrError::UnimplementedFamily(_) => rfc7606_policy(type_code),
+    };
+    AttributeDecodeError {
+        type_code,
+        policy,
+        detail: error.detail(),
+    }
+}
+
+/// RFC 7606 §3(g): a second `MP_REACH_NLRI` or `MP_UNREACH_NLRI` is "a
+/// NOTIFICATION message ... with the Error Subcode 'Malformed Attribute
+/// List'".
+const fn duplicate_multiprotocol() -> AttributeErrorPolicy {
+    AttributeErrorPolicy::SessionReset {
+        error: NotificationError::UpdateMessage(UpdateMsgError::MalformedAttributeList),
+        data: Vec::new(),
+    }
+}
+
+/// An attribute this decoder does not know, sent with the Optional bit clear,
+/// is one its sender calls well-known (RFC 4271 §4.3).
+fn is_unrecognized_well_known(flags: u8, type_code: u8) -> bool {
+    flags & FLAG_OPTIONAL == 0 && expected_optional_transitive(type_code).is_none()
+}
+
+/// RFC 4271 §6.3: "Unrecognized Well-known Attribute. The Data field MUST
+/// contain the unrecognized attribute (type, length, and value)", the type
+/// being the flags and type code octets (§4.3). RFC 7606 does not amend it.
+fn unrecognized_well_known(wire: &[u8]) -> AttributeErrorPolicy {
+    AttributeErrorPolicy::SessionReset {
+        error: NotificationError::UpdateMessage(UpdateMsgError::UnrecognizedWellKnownAttribute),
+        data: wire.to_vec(),
+    }
+}
+
+/// RFC 7606 §4: an attribute length that conflicts with the Total Attribute
+/// Length is treat-as-withdraw, "unless some other, more severe error is
+/// encountered dictating a stronger approach". What was read of the broken
+/// attribute decides that:
 ///
-/// Structural errors (truncated header, can't advance past attribute bytes)
-/// return `Err(CodecError)` and require a session reset. Per-attribute value
-/// errors are recorded in the returned `Vec<AttributeDecodeError>` per
-/// RFC 7606 §5 — the bad attribute is skipped and parsing continues.
+/// * `MP_REACH_NLRI` / `MP_UNREACH_NLRI`: a second one is a duplicate
+///   (§3(g)); otherwise it was not "successfully parsed", so §3(j) rules
+///   treat-as-withdraw out.
+/// * An unrecognized well-known attribute with a whole header (RFC 4271 §6.3).
+///   Leftover octets too few for a header are not an attribute, and a later
+///   occurrence of a type already seen is discarded (§3(g)), so neither is
+///   judged this way.
+fn length_conflict(conflict: LengthConflict<'_>, seen: &[bool; 256]) -> AttributeDecodeError {
+    let (type_code, flags, wire) = match conflict {
+        LengthConflict::Overrun {
+            flags,
+            type_code,
+            wire,
+        } => (Some(type_code), Some(flags), wire),
+        LengthConflict::Truncated { type_code, wire } => (type_code, None, wire),
+    };
+    let policy = match type_code {
+        Some(code) if is_multiprotocol(code) && seen[usize::from(code)] => {
+            duplicate_multiprotocol()
+        }
+        Some(code) if is_multiprotocol(code) => incorrect_multiprotocol(wire),
+        Some(code)
+            if !seen[usize::from(code)]
+                && flags.is_some_and(|f| is_unrecognized_well_known(f, code)) =>
+        {
+            unrecognized_well_known(wire)
+        }
+        _ => AttributeErrorPolicy::TreatAsWithdraw,
+    };
+    AttributeDecodeError {
+        type_code: type_code.unwrap_or(ATTR_TYPE_UNREAD),
+        policy,
+        detail: "attribute length conflicts with the Total Attribute Length",
+    }
+}
+
+/// Decode all path attributes of one Path Attributes field.
+///
+/// Errors are recorded in the returned `Vec<AttributeDecodeError>` per
+/// RFC 7606 — a bad attribute is skipped and parsing continues, except after a
+/// length that conflicts with the field's (§4), where nothing further can be
+/// found.
 ///
 /// Duplicate type codes are also detected, per RFC 7606 §3(g): a duplicated
 /// `MP_REACH_NLRI` or `MP_UNREACH_NLRI` requires a full session reset; any
 /// other duplicated attribute (recognized or not) is silently discarded — the
 /// first occurrence is kept, later ones are dropped with no error at all.
 fn decode_path_attributes(
-    cur: &mut Cursor<'_>,
+    field: &[u8],
     asn_width: AsnWidth,
-) -> Result<(Vec<PathAttribute>, Vec<AttributeDecodeError>), CodecError> {
+) -> (Vec<PathAttribute>, Vec<AttributeDecodeError>) {
     let mut attrs = Vec::new();
     let mut errors: Vec<AttributeDecodeError> = Vec::new();
     let mut seen = [false; 256];
 
-    while cur.remaining() > 0 {
-        // Structural reads — any failure here means the attribute block is
-        // unsalvageable; propagate as session reset.
-        let flags = cur.read_u8()?;
-        let type_code = cur.read_u8()?;
-        let len = if (flags & FLAG_EXT_LEN) != 0 {
-            cur.read_u16()? as usize
-        } else {
-            cur.read_u8()? as usize
+    for attribute in Attributes::new(field) {
+        let RawAttribute {
+            flags,
+            type_code,
+            value,
+            wire,
+        } = match attribute {
+            Ok(attribute) => attribute,
+            Err(conflict) => {
+                errors.push(length_conflict(conflict, &seen));
+                break;
+            }
         };
-        // fork advances the outer cursor past this attribute's bytes
-        // unconditionally, so inner decode errors don't corrupt the stream.
-        let mut val = cur.fork(len)?;
 
         // Duplicate attribute detection (RFC 7606 §3(g)).
         if seen[type_code as usize] {
-            let policy = if type_code == ATTR_MP_REACH_NLRI || type_code == ATTR_MP_UNREACH_NLRI {
-                // "If the MP_REACH_NLRI attribute or the MP_UNREACH_NLRI
-                // attribute appears more than once in the UPDATE message,
-                // then a NOTIFICATION message MUST be sent with the Error
-                // Subcode 'Malformed Attribute List'."
-                AttributeErrorPolicy::SessionReset {
-                    error: NotificationError::UpdateMessage(UpdateMsgError::MalformedAttributeList),
-                    data: vec![],
-                }
+            let policy = if is_multiprotocol(type_code) {
+                duplicate_multiprotocol()
             } else {
                 // "If any other attribute (whether recognized or
                 // unrecognized) appears more than once in an UPDATE message,
@@ -419,62 +525,61 @@ fn decode_path_attributes(
             let actual_optional = flags & FLAG_OPTIONAL != 0;
             let actual_transitive = flags & FLAG_TRANSITIVE != 0;
             if actual_optional != expect_optional || actual_transitive != expect_transitive {
+                // §3(c) ends "unless the specification for the attribute
+                // mandates different handling": §5.3 makes a multiprotocol
+                // attribute with such flags incorrect.
+                let policy = if is_multiprotocol(type_code) {
+                    incorrect_multiprotocol(wire)
+                } else {
+                    AttributeErrorPolicy::TreatAsWithdraw
+                };
                 errors.push(AttributeDecodeError {
                     type_code,
-                    policy: AttributeErrorPolicy::TreatAsWithdraw,
+                    policy,
                     detail: "attribute flags conflict (Optional or Transitive bit)",
                 });
                 continue;
             }
-        } else if flags & FLAG_OPTIONAL == 0 {
-            // RFC 4271 §6.3: "If any of the well-known mandatory attributes
-            // are not recognized, then the Error Subcode MUST be set to
-            // Unrecognized Well-known Attribute. The Data field MUST
-            // contain the unrecognized attribute (type, length, and
-            // value)." Not amended by RFC 7606 — its §3 revisions are an
-            // exhaustive list (a)-(j) and never mention this subcode — so
-            // this remains a full session reset, unlike the
-            // treat-as-withdraw/discard policies RFC 7606 now assigns to
-            // most other attribute-level errors. The sender's Optional bit
-            // (not our own recognition of the type code) is what tells us
-            // whether they intended this as well-known; an unrecognized
-            // *optional* attribute (Optional bit=1) is legitimate and
-            // handled below via the ordinary `Unknown` fallback.
-            let mut data = vec![type_code];
-            if (flags & FLAG_EXT_LEN) != 0 {
-                data.extend_from_slice(&u16::try_from(len).unwrap_or(u16::MAX).to_be_bytes());
-            } else {
-                #[allow(clippy::cast_possible_truncation)]
-                data.push(len as u8);
-            }
-            data.extend_from_slice(val.read_remaining());
+        } else if is_unrecognized_well_known(flags, type_code) {
+            // A full session reset, unlike the treat-as-withdraw/discard
+            // policies RFC 7606 assigns to most other attribute errors. The
+            // sender's Optional bit (not our own recognition of the type
+            // code) tells us whether it was meant as well-known; an
+            // unrecognized *optional* attribute is legitimate and handled
+            // below by the ordinary `Unknown` fallback.
             errors.push(AttributeDecodeError {
                 type_code,
-                policy: AttributeErrorPolicy::SessionReset {
-                    error: NotificationError::UpdateMessage(
-                        UpdateMsgError::UnrecognizedWellKnownAttribute,
-                    ),
-                    data,
-                },
+                policy: unrecognized_well_known(wire),
                 detail: "unrecognized well-known attribute (Optional bit not set)",
             });
             continue;
         }
 
-        match decode_attr_value(flags, type_code, &mut val, asn_width) {
+        let decoded = match type_code {
+            ATTR_MP_REACH_NLRI => mp_attr::decode_reach(value)
+                .map(PathAttribute::MpReachNlri)
+                .map_err(|e| multiprotocol_error(type_code, wire, e)),
+            ATTR_MP_UNREACH_NLRI => mp_attr::decode_unreach(value)
+                .map(PathAttribute::MpUnreachNlri)
+                .map_err(|e| multiprotocol_error(type_code, wire, e)),
+            _ => decode_attr_value(flags, type_code, &mut Cursor::new(value), asn_width).map_err(
+                |e| AttributeDecodeError {
+                    type_code,
+                    policy: rfc7606_policy(type_code),
+                    detail: error_detail(&e),
+                },
+            ),
+        };
+        match decoded {
             Ok(attr) => attrs.push(attr),
-            Err(e) => errors.push(AttributeDecodeError {
-                type_code,
-                policy: rfc7606_policy(type_code),
-                detail: error_detail(&e),
-            }),
+            Err(e) => errors.push(e),
         }
     }
 
     apply_receive_rules(&mut attrs, &mut errors);
     reconcile_as4_attributes(&mut attrs, &mut errors, asn_width);
 
-    Ok((attrs, errors))
+    (attrs, errors)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -585,10 +690,11 @@ fn decode_attr_value(
         }
 
         ATTR_COMMUNITY => {
-            if !cur.remaining().is_multiple_of(4) {
+            // RFC 7606 §7.8: "a non-zero multiple of 4".
+            if cur.remaining() == 0 || !cur.remaining().is_multiple_of(4) {
                 return Err(CodecError::InvalidAttribute {
                     type_code,
-                    detail: "COMMUNITY length must be a multiple of 4",
+                    detail: "COMMUNITY length must be a non-zero multiple of 4",
                 });
             }
             let mut communities = Vec::new();
@@ -622,48 +728,12 @@ fn decode_attr_value(
             Ok(PathAttribute::ClusterList(ids))
         }
 
-        ATTR_MP_REACH_NLRI => {
-            if cur.remaining() < 4 {
-                return Err(CodecError::InvalidAttribute {
-                    type_code,
-                    detail: "MP_REACH_NLRI too short",
-                });
-            }
-            let afi = Afi::new(cur.read_u16()?);
-            let safi = Safi::new(cur.read_u8()?);
-            let nh_len = cur.read_u8()? as usize;
-            let nh_bytes = cur.read_bytes(nh_len)?;
-            let next_hop = decode_next_hop(afi, nh_bytes)?;
-            let _snpa = cur.read_u8()?; // reserved
-            let prefixes = decode_mp_nlri(afi, cur)?;
-            Ok(PathAttribute::MpReachNlri(MpReachNlri {
-                afi_safi: AfiSafi::new(afi, safi),
-                next_hop,
-                prefixes,
-            }))
-        }
-
-        ATTR_MP_UNREACH_NLRI => {
-            if cur.remaining() < 3 {
-                return Err(CodecError::InvalidAttribute {
-                    type_code,
-                    detail: "MP_UNREACH_NLRI too short",
-                });
-            }
-            let afi = Afi::new(cur.read_u16()?);
-            let safi = Safi::new(cur.read_u8()?);
-            let prefixes = decode_mp_nlri(afi, cur)?;
-            Ok(PathAttribute::MpUnreachNlri(MpUnreachNlri {
-                afi_safi: AfiSafi::new(afi, safi),
-                prefixes,
-            }))
-        }
-
         ATTR_EXTENDED_COMMUNITIES => {
-            if !cur.remaining().is_multiple_of(8) {
+            // RFC 7606 §7.14: "a non-zero multiple of 8".
+            if cur.remaining() == 0 || !cur.remaining().is_multiple_of(8) {
                 return Err(CodecError::InvalidAttribute {
                     type_code,
-                    detail: "EXTENDED_COMMUNITIES length must be a multiple of 8",
+                    detail: "EXTENDED_COMMUNITIES length must be a non-zero multiple of 8",
                 });
             }
             let mut ecs = Vec::new();
@@ -707,10 +777,11 @@ fn decode_attr_value(
         }
 
         ATTR_LARGE_COMMUNITY => {
-            if !cur.remaining().is_multiple_of(12) {
+            // RFC 8092 §6: "a non-zero multiple of 12".
+            if cur.remaining() == 0 || !cur.remaining().is_multiple_of(12) {
                 return Err(CodecError::InvalidAttribute {
                     type_code,
-                    detail: "LARGE_COMMUNITY length must be a multiple of 12",
+                    detail: "LARGE_COMMUNITY length must be a non-zero multiple of 12",
                 });
             }
             let mut lcs = Vec::new();
@@ -720,7 +791,8 @@ fn decode_attr_value(
                 let ld2 = cur.read_u32()?;
                 lcs.push(LargeCommunity::new(ga, ld1, ld2));
             }
-            Ok(PathAttribute::LargeCommunities(lcs))
+            // RFC 8092 §3: redundant values are silently removed.
+            Ok(PathAttribute::LargeCommunities(lcs.into()))
         }
 
         _ => {
@@ -905,51 +977,6 @@ fn reconcile_as4_attributes(
     }
 }
 
-/// Decode the `NEXT_HOP` value from `MP_REACH_NLRI` based on the `AFI` and byte
-/// length of the next-hop field.
-fn decode_next_hop(afi: Afi, bytes: &[u8]) -> Result<NextHop, CodecError> {
-    match (afi, bytes.len()) {
-        (Afi::IPV4, 4) => Ok(NextHop::V4(Ipv4Addr::new(
-            bytes[0], bytes[1], bytes[2], bytes[3],
-        ))),
-        (Afi::IPV6, 16) => {
-            let arr: [u8; 16] = bytes.try_into().expect("read exactly 16 bytes");
-            Ok(NextHop::V6(Ipv6Addr::from(arr)))
-        }
-        (Afi::IPV6, 32) => {
-            let global_arr: [u8; 16] = bytes[..16].try_into().expect("16 bytes");
-            let ll_arr: [u8; 16] = bytes[16..].try_into().expect("16 bytes");
-            Ok(NextHop::V6WithLinkLocal {
-                global: Ipv6Addr::from(global_arr),
-                link_local: Ipv6Addr::from(ll_arr),
-            })
-        }
-        _ => Err(CodecError::InvalidAttribute {
-            type_code: ATTR_MP_REACH_NLRI,
-            detail: "unexpected next-hop length for AFI",
-        }),
-    }
-}
-
-/// Decode the NLRI list in `MP_REACH` or `MP_UNREACH` based on the AFI.
-fn decode_mp_nlri(afi: Afi, cur: &mut Cursor<'_>) -> Result<Vec<Prefix>, CodecError> {
-    if afi == Afi::IPV4 {
-        Ok(decode_nlri_list_v4(cur)?
-            .into_iter()
-            .map(Prefix::V4)
-            .collect())
-    } else if afi == Afi::IPV6 {
-        Ok(decode_nlri_list_v6(cur)?
-            .into_iter()
-            .map(Prefix::V6)
-            .collect())
-    } else {
-        // For unknown AFIs, consume the remaining bytes without parsing.
-        let _raw = cur.read_remaining();
-        Ok(vec![])
-    }
-}
-
 // ── Public encoding helpers ──────────────────────────────────────────────────
 
 /// Returns the number of bytes an IPv4 NLRI occupies on the wire.
@@ -1022,6 +1049,11 @@ fn encode_path_attributes(attrs: &[PathAttribute], asn_width: AsnWidth) -> Vec<u
     let rest = attrs.iter().filter(|a| !is_mp_nlri_attribute(a));
     for attr in mp.chain(rest) {
         let skip = match attr {
+            // RFC 7606 §7.8, §7.14, RFC 8092 §6: a community attribute with no
+            // entries is malformed to its receiver.
+            PathAttribute::Communities(c) => c.is_empty(),
+            PathAttribute::ExtendedCommunities(c) => c.is_empty(),
+            PathAttribute::LargeCommunities(c) => c.is_empty(),
             PathAttribute::As4Path(p) => asn_width.is_four() || p.is_empty(),
             PathAttribute::As4Aggregator { .. } => asn_width.is_four(),
             _ => false,
@@ -1349,8 +1381,9 @@ pub enum PathAttribute {
     /// the transition. Handled like [`PathAttribute::As4Path`].
     As4Aggregator { asn: u32, bgp_id: Ipv4Addr },
     /// `LARGE_COMMUNITY` (type 32, RFC 8092) — three-field community designed
-    /// for 4-byte ASN operators.
-    LargeCommunities(Vec<LargeCommunity>),
+    /// for 4-byte ASN operators. A set, so that the encoder cannot send a
+    /// value twice (RFC 8092 §3).
+    LargeCommunities(LargeCommunities),
     /// `ONLY_TO_CUSTOMER` (type 35, RFC 9234) — route-leak prevention marker.
     /// Carries the ASN of the peer the route was received from (ingress) or
     /// the local ASN (egress). Once set, must be preserved unchanged and must
@@ -1417,7 +1450,7 @@ pub enum Prefix {
 
 #[cfg(test)]
 mod tests {
-    use pathvector_types::Asn;
+    use pathvector_types::{Afi, Asn, Safi};
 
     use super::*;
 
@@ -1516,10 +1549,13 @@ mod tests {
             withdrawn: vec![],
             attributes: vec![
                 PathAttribute::Origin(Origin::Egp),
-                PathAttribute::LargeCommunities(vec![
-                    LargeCommunity::new(65000, 1, 100),
-                    LargeCommunity::new(65001, 2, 200),
-                ]),
+                PathAttribute::LargeCommunities(
+                    vec![
+                        LargeCommunity::new(65000, 1, 100),
+                        LargeCommunity::new(65001, 2, 200),
+                    ]
+                    .into(),
+                ),
             ],
             announced: vec![nlri4("192.0.2.0/24")],
         };
@@ -1852,32 +1888,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn test_invalid_ipv6_nlri_prefix_too_long_is_attribute_discard() {
-        // MP_UNREACH NLRI with IPv6 prefix_len = 129 (> 128).
-        // This is inside an MP_UNREACH_NLRI attribute value (type 15), so
-        // RFC 7606 applies: attribute discard, not session reset.
-        let mp_body: &[u8] = &[0x00, 0x02, 0x01, 129, 0x00]; // AFI=2 IPv6, SAFI=1, pfx_len=129
-        let body = update_with_attr(FLAGS_ONT, ATTR_MP_UNREACH_NLRI, mp_body);
-        assert_eq!(
-            decode_raw(&body).unwrap(),
-            UpdateDecodeOutcome::Partial {
-                update: UpdateMessage {
-                    withdrawn: vec![],
-                    attributes: vec![],
-                    announced: vec![]
-                },
-                errors: vec![AttributeDecodeError {
-                    type_code: ATTR_MP_UNREACH_NLRI,
-                    policy: AttributeErrorPolicy::AttributeDiscard,
-                    detail: "malformed attribute",
-                }],
-                treat_as_withdraw: false,
-                session_reset: false,
-            }
-        );
-    }
-
     // ── Extended-length attribute ─────────────────────────────────────────────
 
     #[test]
@@ -1966,28 +1976,6 @@ mod tests {
     }
 
     #[test]
-    fn test_mp_reach_nlri_too_short_is_treat_as_withdraw() {
-        let body = update_with_attr(FLAGS_ONT, ATTR_MP_REACH_NLRI, &[0x00, 0x01]); // only 2 bytes
-        assert_eq!(
-            decode_raw(&body).unwrap(),
-            UpdateDecodeOutcome::Partial {
-                update: UpdateMessage {
-                    withdrawn: vec![],
-                    attributes: vec![],
-                    announced: vec![]
-                },
-                errors: vec![AttributeDecodeError {
-                    type_code: ATTR_MP_REACH_NLRI,
-                    policy: AttributeErrorPolicy::TreatAsWithdraw,
-                    detail: "MP_REACH_NLRI too short",
-                }],
-                treat_as_withdraw: true,
-                session_reset: false,
-            }
-        );
-    }
-
-    #[test]
     fn test_as_path_unknown_segment_is_treat_as_withdraw() {
         let body = update_with_attr(FLAGS_WKM, ATTR_AS_PATH, &[9, 0]); // unknown seg type
         assert_eq!(
@@ -2004,28 +1992,6 @@ mod tests {
                     detail: "unknown AS_PATH segment type",
                 }],
                 treat_as_withdraw: true,
-                session_reset: false,
-            }
-        );
-    }
-
-    #[test]
-    fn test_med_too_short_is_attribute_discard() {
-        let body = update_with_attr(FLAGS_ONT, ATTR_MED, &[0u8; 3]);
-        assert_eq!(
-            decode_raw(&body).unwrap(),
-            UpdateDecodeOutcome::Partial {
-                update: UpdateMessage {
-                    withdrawn: vec![],
-                    attributes: vec![],
-                    announced: vec![]
-                },
-                errors: vec![AttributeDecodeError {
-                    type_code: ATTR_MED,
-                    policy: AttributeErrorPolicy::AttributeDiscard,
-                    detail: "MED must be exactly 4 bytes",
-                }],
-                treat_as_withdraw: false,
                 session_reset: false,
             }
         );
@@ -2129,72 +2095,6 @@ mod tests {
     }
 
     #[test]
-    fn test_community_bad_length_is_attribute_discard() {
-        let body = update_with_attr(FLAGS_OT, ATTR_COMMUNITY, &[0u8; 3]); // not multiple of 4
-        assert_eq!(
-            decode_raw(&body).unwrap(),
-            UpdateDecodeOutcome::Partial {
-                update: UpdateMessage {
-                    withdrawn: vec![],
-                    attributes: vec![],
-                    announced: vec![]
-                },
-                errors: vec![AttributeDecodeError {
-                    type_code: ATTR_COMMUNITY,
-                    policy: AttributeErrorPolicy::AttributeDiscard,
-                    detail: "COMMUNITY length must be a multiple of 4",
-                }],
-                treat_as_withdraw: false,
-                session_reset: false,
-            }
-        );
-    }
-
-    #[test]
-    fn test_mp_unreach_nlri_too_short_is_attribute_discard() {
-        let body = update_with_attr(FLAGS_ONT, ATTR_MP_UNREACH_NLRI, &[0x00]); // only 1 byte
-        assert_eq!(
-            decode_raw(&body).unwrap(),
-            UpdateDecodeOutcome::Partial {
-                update: UpdateMessage {
-                    withdrawn: vec![],
-                    attributes: vec![],
-                    announced: vec![]
-                },
-                errors: vec![AttributeDecodeError {
-                    type_code: ATTR_MP_UNREACH_NLRI,
-                    policy: AttributeErrorPolicy::AttributeDiscard,
-                    detail: "MP_UNREACH_NLRI too short",
-                }],
-                treat_as_withdraw: false,
-                session_reset: false,
-            }
-        );
-    }
-
-    #[test]
-    fn test_extended_communities_bad_length_is_attribute_discard() {
-        let body = update_with_attr(FLAGS_OT, ATTR_EXTENDED_COMMUNITIES, &[0u8; 7]); // not multiple of 8
-        assert_eq!(
-            decode_raw(&body).unwrap(),
-            UpdateDecodeOutcome::Partial {
-                update: UpdateMessage {
-                    withdrawn: vec![],
-                    attributes: vec![],
-                    announced: vec![]
-                },
-                errors: vec![AttributeDecodeError {
-                    type_code: ATTR_EXTENDED_COMMUNITIES,
-                    policy: AttributeErrorPolicy::AttributeDiscard,
-                    detail: "EXTENDED_COMMUNITIES length must be a multiple of 8",
-                }],
-                treat_as_withdraw: false,
-                session_reset: false,
-            }
-        );
-    }
-
-    #[test]
     fn test_as4_aggregator_too_short_is_attribute_discard() {
         let body = update_with_attr(FLAGS_OT, ATTR_AS4_AGGREGATOR, &[0u8; 7]); // needs 8
         assert_eq!(
@@ -2209,28 +2109,6 @@ mod tests {
                     type_code: ATTR_AS4_AGGREGATOR,
                     policy: AttributeErrorPolicy::AttributeDiscard,
                     detail: "AS4_AGGREGATOR must be exactly 8 bytes",
-                }],
-                treat_as_withdraw: false,
-                session_reset: false,
-            }
-        );
-    }
-
-    #[test]
-    fn test_large_community_bad_length_is_attribute_discard() {
-        let body = update_with_attr(FLAGS_OT, ATTR_LARGE_COMMUNITY, &[0u8; 11]); // not multiple of 12
-        assert_eq!(
-            decode_raw(&body).unwrap(),
-            UpdateDecodeOutcome::Partial {
-                update: UpdateMessage {
-                    withdrawn: vec![],
-                    attributes: vec![],
-                    announced: vec![]
-                },
-                errors: vec![AttributeDecodeError {
-                    type_code: ATTR_LARGE_COMMUNITY,
-                    policy: AttributeErrorPolicy::AttributeDiscard,
-                    detail: "LARGE_COMMUNITY length must be a multiple of 12",
                 }],
                 treat_as_withdraw: false,
                 session_reset: false,
@@ -2386,14 +2264,14 @@ mod tests {
 
     #[test]
     fn test_attribute_discard_preserves_other_attrs() {
-        // MED is malformed (3 bytes) but ORIGIN is fine.
+        // AGGREGATOR is malformed (7 bytes) but ORIGIN is fine.
         // The result should be Partial with only ORIGIN in the decoded attrs.
         let mut body = vec![0x00, 0x00]; // no withdrawn
         let origin_attr = [FLAGS_WKM, ATTR_ORIGIN, 0x01, 0x00u8]; // ORIGIN=IGP
-        let bad_med = [FLAGS_ONT, ATTR_MED, 0x03, 0x00, 0x00, 0x00u8]; // MED, 3 bytes (needs 4)
+        let bad_aggregator = [FLAGS_OT, ATTR_AGGREGATOR, 0x07, 0, 0, 0, 0, 0, 0, 0];
         let mut attrs = Vec::new();
         attrs.extend_from_slice(&origin_attr);
-        attrs.extend_from_slice(&bad_med);
+        attrs.extend_from_slice(&bad_aggregator);
         body.extend_from_slice(&u16::try_from(attrs.len()).unwrap().to_be_bytes());
         body.extend_from_slice(&attrs);
 
@@ -2406,9 +2284,9 @@ mod tests {
                     announced: vec![],
                 },
                 errors: vec![AttributeDecodeError {
-                    type_code: ATTR_MED,
+                    type_code: ATTR_AGGREGATOR,
                     policy: AttributeErrorPolicy::AttributeDiscard,
-                    detail: "MED must be exactly 4 bytes",
+                    detail: "AGGREGATOR must be 8 bytes (4-byte ASN mode)",
                 }],
                 treat_as_withdraw: false,
                 session_reset: false,
@@ -2457,38 +2335,6 @@ mod tests {
                     type_code: ATTR_AS_PATH,
                     policy: AttributeErrorPolicy::TreatAsWithdraw,
                     detail: "truncated ASN in AS_PATH segment",
-                }],
-                treat_as_withdraw: true,
-                session_reset: false,
-            }
-        );
-    }
-
-    // ── MP_REACH next-hop error paths ─────────────────────────────────────────
-
-    #[test]
-    fn test_mp_reach_invalid_next_hop_length_is_treat_as_withdraw() {
-        // AFI=IPv4, SAFI=1, nh_len=3 (not 4 → decode_next_hop fails).
-        let mp_body: &[u8] = &[
-            0x00, 0x01, // AFI = IPv4
-            0x01, // SAFI = unicast
-            0x03, // nh_len = 3
-            10, 0, 0,    // 3 next-hop bytes (should be 4)
-            0x00, // SNPA
-        ];
-        let body = update_with_attr(FLAGS_ONT, ATTR_MP_REACH_NLRI, mp_body);
-        assert_eq!(
-            decode_raw(&body).unwrap(),
-            UpdateDecodeOutcome::Partial {
-                update: UpdateMessage {
-                    withdrawn: vec![],
-                    attributes: vec![],
-                    announced: vec![]
-                },
-                errors: vec![AttributeDecodeError {
-                    type_code: ATTR_MP_REACH_NLRI,
-                    policy: AttributeErrorPolicy::TreatAsWithdraw,
-                    detail: "unexpected next-hop length for AFI",
                 }],
                 treat_as_withdraw: true,
                 session_reset: false,
@@ -2874,7 +2720,8 @@ mod tests {
                     error: NotificationError::UpdateMessage(
                         UpdateMsgError::UnrecognizedWellKnownAttribute
                     ),
-                    data: vec![210, 3, 1, 2, 3], // type, length, value
+                    // §4.3: the type is the flags and type code octets.
+                    data: vec![0x40, 210, 3, 1, 2, 3], // type, length, value
                 },
                 detail: "unrecognized well-known attribute (Optional bit not set)",
             }]
@@ -2899,7 +2746,7 @@ mod tests {
                     error: NotificationError::UpdateMessage(
                         UpdateMsgError::UnrecognizedWellKnownAttribute
                     ),
-                    data: vec![211, 0, 4, 9, 9, 9, 9], // type, 2-byte length, value
+                    data: vec![0x50, 211, 0, 4, 9, 9, 9, 9], // type, 2-byte length, value
                 },
                 detail: "unrecognized well-known attribute (Optional bit not set)",
             }]
@@ -3173,31 +3020,28 @@ mod prop_tests {
     //   AS_PATH   — segment type 9 is unknown; empty value is valid (zero segs)
     //   NEXT_HOP  — 3 bytes, needs 4
     //   LOCAL_PREF — 3 bytes, needs 4
-    //   MP_REACH_NLRI — 2 bytes, needs ≥ 4
     //   ONLY_TO_CUSTOMER — 3 bytes, needs exactly 4 (RFC 9234 §5: malformed
     //   OTC is treat-as-withdraw, not the generic attribute-discard default)
+    //
+    // The multiprotocol attributes are in neither table: an incorrect one
+    // resets the session (RFC 7606 §3(j); `rfc7606_mp_tests`).
     const TREAT_AS_WITHDRAW_CASES: &[(u8, &[u8])] = &[
         (ATTR_ORIGIN, &[99]),
         (ATTR_AS_PATH, &[9, 0]),
         (ATTR_NEXT_HOP, &[10, 0, 0]),
         (ATTR_LOCAL_PREF, &[0; 3]),
-        (ATTR_MP_REACH_NLRI, &[0; 2]),
         (ATTR_ONLY_TO_CUSTOMER, &[0; 3]),
+        (ATTR_MED, &[0; 3]),
+        (ATTR_COMMUNITY, &[]),
+        (ATTR_EXTENDED_COMMUNITIES, &[0; 7]),
+        (ATTR_LARGE_COMMUNITY, &[0; 11]),
     ];
 
     // (type_code, canonical malformed value) for AttributeDiscard attributes.
-    //
-    // Note: zero-length values are valid for COMMUNITY/EXTCOMMUNITY/LARGE_COMMUNITY
-    // (they represent empty lists), so we use wrong-length non-zero values instead.
     const ATTRIBUTE_DISCARD_CASES: &[(u8, &[u8])] = &[
-        (ATTR_MED, &[0; 3]),                  // 3 bytes, needs 4
-        (ATTR_AGGREGATOR, &[0; 7]),           // 7 bytes, needs 8
-        (ATTR_COMMUNITY, &[0; 3]),            // 3 bytes, not multiple of 4
-        (ATTR_MP_UNREACH_NLRI, &[0; 1]),      // 1 byte, needs ≥ 3
-        (ATTR_EXTENDED_COMMUNITIES, &[0; 7]), // 7 bytes, not multiple of 8
-        (ATTR_AS4_PATH, &[9, 0]),             // unknown segment type
-        (ATTR_AS4_AGGREGATOR, &[0; 7]),       // 7 bytes, needs 8
-        (ATTR_LARGE_COMMUNITY, &[0; 11]),     // 11 bytes, not multiple of 12
+        (ATTR_AGGREGATOR, &[0; 7]),     // 7 bytes, needs 8
+        (ATTR_AS4_PATH, &[9, 0]),       // unknown segment type
+        (ATTR_AS4_AGGREGATOR, &[0; 7]), // 7 bytes, needs 8
     ];
 
     /// The correct (Optional, Transitive) flags for `type_code`, per

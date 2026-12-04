@@ -72,7 +72,8 @@ message Route {
   /// Address (IPv4 or IPv6) of the peer that sent this route.
   /// "local" for routes injected via OriginationService.
   string peer_address = 2;
-  /// Whether the peer is iBGP or eBGP.
+  /// Whether the peer is iBGP or eBGP. UNSPECIFIED exactly when peer_address
+  /// is "local": an originated route has no peer.
   PeerType peer_type = 3;
   /// Forwarding next-hop address (IPv4 or IPv6); empty string if absent. For
   /// an IPv6 next hop that also carries a link-local address, the global address.
@@ -264,7 +265,8 @@ message PeerState {
   uint32 remote_as = 2;
   /// Local AS number.
   uint32 local_as = 3;
-  /// Current BGP FSM state.
+  /// Current BGP FSM state. UNSPECIFIED in a PeerEvent of type REMOVED, where
+  /// there is no session to describe.
   SessionState session_state = 4;
   /// Peer relationship type; UNSPECIFIED when the session is not established.
   PeerType peer_type = 5;
@@ -337,7 +339,7 @@ enum PeerEventType {
 /// A peer state event emitted on the WatchPeers stream.
 message PeerEvent {
   PeerEventType type = 1;
-  /// Present for CURRENT and CHANGED; absent for END_INITIAL.
+  /// Present for CURRENT, CHANGED and REMOVED; absent for END_INITIAL.
   optional PeerState peer = 2;
 }
 
@@ -731,7 +733,10 @@ message OriginateRouteRequest {
   Origin origin   = 3;
   /// Standard BGP communities (RFC 1997), encoded as raw uint32 values.
   repeated uint32         communities            = 4;
-  /// Large communities (RFC 8092).
+  /// Large communities (RFC 8092). A set: a value given more than once is kept
+  /// once, in its first position, because RFC 8092 §3 forbids sending
+  /// duplicates. Route listings return the set, so a client that compares what
+  /// it asked for with what the daemon holds must drop repeats first.
   repeated LargeCommunity large_communities      = 5;
   /// Extended communities (RFC 4360), each exactly 8 bytes.
   repeated bytes          extended_communities   = 6;
@@ -920,6 +925,7 @@ service OriginationService {
 // ── RPKI (RTR) ───────────────────────────────────────────────────────────────
 
 /// RFC 6811 §2 Route Origin Validation state for a (prefix, origin AS) pair.
+/// UNSPECIFIED is none of the three states and is never sent as a result.
 enum RoaValidityState {
   ROA_VALIDITY_STATE_UNSPECIFIED = 0;
   ROA_VALIDITY_STATE_VALID       = 1;

@@ -25,12 +25,15 @@
 //! single trie walk instead of a sequence of `get()` calls — tracked as a
 //! follow-up, not required for this to be correct.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{
+    collections::HashMap,
+    net::{Ipv4Addr, Ipv6Addr},
+};
 
 use ipnetx::{interfaces::IpAddress, prefix::IpPrefix};
 use routemap::RouteMap;
 
-use crate::{pdu::Pdu, vrp::Vrp};
+use crate::{error::RecordConflict, pdu::Pdu, vrp::Vrp};
 
 /// RFC 6811 §2 origin validation state for a `(prefix, origin AS)` pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,36 +73,47 @@ impl<A: IpAddress> FamilyTable<A> {
         Self(RouteMap::new())
     }
 
-    /// Adds one ROA. Deduplicates against any existing entry with the same
-    /// `(max_len, asn)` at that exact prefix — Serial Query replay can
-    /// re-announce an already-known ROA, and without dedup a later withdrawal
-    /// would remove only one of the duplicate copies, silently leaving a
-    /// phantom entry behind.
-    fn insert(&mut self, vrp: Vrp<A>) {
-        let (prefix, entry) = (vrp.prefix(), RoaEntry::from(vrp));
-        let mut entries = self.0.get(prefix).cloned().unwrap_or_default();
-        if !entries.contains(&entry) {
-            entries.push(entry);
-        }
-        self.0.insert(prefix, entries);
+    /// Whether this exact {prefix, length, max length, ASN} is held.
+    fn contains(&self, vrp: Vrp<A>) -> bool {
+        self.0
+            .get(vrp.prefix())
+            .is_some_and(|entries| entries.contains(&RoaEntry::from(vrp)))
     }
 
-    /// Removes one ROA. If it was the last entry at that exact prefix, removes
-    /// the `RouteMap` node entirely rather than leaving an empty `Vec` behind
-    /// (an empty-but-present node would make the fast `NotFound`
-    /// short-circuit in `validate` incorrectly see "some coverage" via
-    /// `longest_match_entry`).
-    fn remove(&mut self, vrp: Vrp<A>) {
+    /// Adds one ROA. Returns `false`, changing nothing, if it was already
+    /// held: a record is held at most once, so one withdrawal removes it.
+    fn insert(&mut self, vrp: Vrp<A>) -> bool {
+        let (prefix, entry) = (vrp.prefix(), RoaEntry::from(vrp));
+        let mut entries = self.0.get(prefix).cloned().unwrap_or_default();
+        if entries.contains(&entry) {
+            return false;
+        }
+        entries.push(entry);
+        self.0.insert(prefix, entries);
+        true
+    }
+
+    /// Removes one ROA. Returns `false`, changing nothing, if it was not held.
+    /// If it was the last entry at that exact prefix, removes the `RouteMap`
+    /// node entirely rather than leaving an empty `Vec` behind (an
+    /// empty-but-present node would make the fast `NotFound` short-circuit in
+    /// `validate` incorrectly see "some coverage" via `longest_match_entry`).
+    fn remove(&mut self, vrp: Vrp<A>) -> bool {
         let (prefix, entry) = (vrp.prefix(), RoaEntry::from(vrp));
         let Some(mut entries) = self.0.get(prefix).cloned() else {
-            return;
+            return false;
         };
+        let held = entries.len();
         entries.retain(|e| *e != entry);
+        if entries.len() == held {
+            return false;
+        }
         if entries.is_empty() {
             self.0.remove(prefix);
         } else {
             self.0.insert(prefix, entries);
         }
+        true
     }
 
     fn len(&self) -> usize {
@@ -152,7 +166,7 @@ impl<A: IpAddress> FamilyTable<A> {
 
 /// One decoded VRP change: announce or withdraw one `(prefix, max_len, asn)`.
 ///
-/// Staged transfers hold these instead of raw PDUs, so a staged delta can only
+/// Staging works on these instead of raw PDUs, so a staged delta can only
 /// ever contain prefix changes — and, through [`Vrp`], only legal ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VrpOp {
@@ -160,10 +174,33 @@ pub(crate) struct VrpOp {
     vrp: FamilyVrp,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The identity of a record: RFC 8210 §12's {Prefix, Len, Max-Len, ASN}.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum FamilyVrp {
     V4(Vrp<Ipv4Addr>),
     V6(Vrp<Ipv6Addr>),
+}
+
+impl std::fmt::Display for FamilyVrp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn record<A: IpAddress + std::fmt::Display>(
+            f: &mut std::fmt::Formatter<'_>,
+            vrp: Vrp<A>,
+        ) -> std::fmt::Result {
+            write!(
+                f,
+                "{}/{} max length {} AS{}",
+                vrp.prefix().ip(),
+                vrp.prefix().mask(),
+                vrp.max_len(),
+                vrp.asn()
+            )
+        }
+        match *self {
+            Self::V4(vrp) => record(f, vrp),
+            Self::V6(vrp) => record(f, vrp),
+        }
+    }
 }
 
 impl VrpOp {
@@ -180,6 +217,59 @@ impl VrpOp {
             }),
             _ => None,
         }
+    }
+
+    /// The record the change is about, for diagnostics.
+    pub(crate) fn record(&self) -> impl std::fmt::Display + use<> {
+        self.vrp
+    }
+}
+
+/// The net effect of an incremental (Serial Query) update: for every record it
+/// has mentioned, whether that record is held afterwards.
+///
+/// Keeping the net effect, not the list of PDUs, is what makes each PDU
+/// checkable as it arrives, and bounds memory by the number of distinct
+/// records however often the cache repeats them.
+#[derive(Default)]
+pub(crate) struct ChangeSet(HashMap<FamilyVrp, bool>);
+
+impl ChangeSet {
+    /// Adds one change. `installed` answers whether the set the update is
+    /// relative to holds a record; it is asked only about records the update
+    /// has not mentioned yet.
+    ///
+    /// # Errors
+    ///
+    /// [`RecordConflict`] if the change announces a record that is held, or
+    /// withdraws one that is not, at this point of the update. Nothing is
+    /// recorded.
+    pub(crate) fn record(
+        &mut self,
+        op: VrpOp,
+        installed: impl FnOnce(VrpOp) -> bool,
+    ) -> Result<(), RecordConflict> {
+        let held = self
+            .0
+            .get(&op.vrp)
+            .copied()
+            .unwrap_or_else(|| installed(op));
+        match (op.announce, held) {
+            (true, true) => Err(RecordConflict::DuplicateAnnouncement),
+            (false, false) => Err(RecordConflict::UnknownWithdrawal),
+            _ => {
+                self.0.insert(op.vrp, op.announce);
+                Ok(())
+            }
+        }
+    }
+
+    /// The changes to apply to the installed set, in no particular order:
+    /// there is at most one per record.
+    pub(crate) fn into_ops(self) -> impl Iterator<Item = VrpOp> {
+        self.0
+            .into_iter()
+            .map(|(vrp, announce)| VrpOp { announce, vrp })
     }
 }
 
@@ -199,10 +289,33 @@ impl Snapshot {
         }
     }
 
-    pub(crate) fn apply(&mut self, op: VrpOp) {
-        match op.vrp {
-            FamilyVrp::V4(vrp) => apply_flagged(&mut self.v4, vrp, op.announce),
-            FamilyVrp::V6(vrp) => apply_flagged(&mut self.v6, vrp, op.announce),
+    /// Adds one record of a Reset Query response.
+    ///
+    /// # Errors
+    ///
+    /// [`RecordConflict`] for a repeated announcement, or for any withdrawal:
+    /// the response may only announce (RFC 8210 §5.5).
+    pub(crate) fn add(&mut self, op: VrpOp) -> Result<(), RecordConflict> {
+        if op.announce {
+            let added = match op.vrp {
+                FamilyVrp::V4(vrp) => self.v4.insert(vrp),
+                FamilyVrp::V6(vrp) => self.v6.insert(vrp),
+            };
+            if added {
+                Ok(())
+            } else {
+                Err(RecordConflict::DuplicateAnnouncement)
+            }
+        } else {
+            let announced = match op.vrp {
+                FamilyVrp::V4(vrp) => self.v4.contains(vrp),
+                FamilyVrp::V6(vrp) => self.v6.contains(vrp),
+            };
+            Err(if announced {
+                RecordConflict::WithdrawalInResetResponse
+            } else {
+                RecordConflict::UnknownWithdrawal
+            })
         }
     }
 }
@@ -270,7 +383,7 @@ impl RoaTable {
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn apply_prefix_pdu(&self, pdu: &Pdu) {
         if let Some(op) = VrpOp::from_pdu(pdu) {
-            self.apply_delta(&[op]);
+            self.apply_delta([op]);
         }
     }
 
@@ -293,11 +406,19 @@ impl RoaTable {
         }
     }
 
+    /// Whether the installed set holds the record `op` is about.
+    pub(crate) fn contains(&self, op: VrpOp) -> bool {
+        match op.vrp {
+            FamilyVrp::V4(vrp) => self.v4.read().unwrap().contains(vrp),
+            FamilyVrp::V6(vrp) => self.v6.read().unwrap().contains(vrp),
+        }
+    }
+
     /// Applies a staged change set in order under both family locks, so a
     /// concurrent validation sees either none of it or all of it. The lock
-    /// hold is O(`ops.len()`); a typical RPKI serial-to-serial delta is a
-    /// few hundred to a few thousand VRPs.
-    pub(crate) fn apply_delta(&self, ops: &[VrpOp]) {
+    /// hold is O(number of changes); a typical RPKI serial-to-serial delta is
+    /// a few hundred to a few thousand VRPs.
+    pub(crate) fn apply_delta(&self, ops: impl IntoIterator<Item = VrpOp>) {
         let mut v4 = self.v4.write().unwrap();
         let mut v6 = self.v6.write().unwrap();
         for op in ops {
@@ -340,12 +461,14 @@ impl Retired {
     }
 }
 
+/// Applies a change that has already been judged (see [`ChangeSet`]): one that
+/// finds the table as it asks for it to be is fine.
 fn apply_flagged<A: IpAddress>(table: &mut FamilyTable<A>, vrp: Vrp<A>, announce: bool) {
-    if announce {
-        table.insert(vrp);
+    let _changed = if announce {
+        table.insert(vrp)
     } else {
-        table.remove(vrp);
-    }
+        table.remove(vrp)
+    };
 }
 
 #[cfg(test)]
@@ -527,6 +650,8 @@ mod tests {
         );
     }
 
+    /// A record is held at most once, so one withdrawal removes it, and both
+    /// mutations say whether they changed anything.
     #[test]
     fn duplicate_insert_dedupes() {
         let mut t: FamilyTable<Ipv4Addr> = FamilyTable::new();
@@ -534,11 +659,11 @@ mod tests {
             max_len: 24,
             asn: 65001,
         };
-        t.insert(vrp(p4("192.0.2.0/24"), entry));
-        t.insert(vrp(p4("192.0.2.0/24"), entry)); // replay
+        assert!(t.insert(vrp(p4("192.0.2.0/24"), entry)));
+        assert!(!t.insert(vrp(p4("192.0.2.0/24"), entry)));
         assert_eq!(t.len(), 1);
-        // A single withdrawal now fully removes it — no phantom copy left.
-        t.remove(vrp(p4("192.0.2.0/24"), entry));
+        assert!(t.remove(vrp(p4("192.0.2.0/24"), entry)));
+        assert!(!t.remove(vrp(p4("192.0.2.0/24"), entry)));
         assert_eq!(t.len(), 0);
         assert_eq!(
             t.validate("192.0.2.1".parse().unwrap(), 24, 65001),
@@ -673,7 +798,7 @@ mod tests {
             table.apply_prefix_pdu(&Pdu::announce_v4(prefix, 24, 24, asn));
         }
         let mut snap = Snapshot::new();
-        snap.apply(
+        snap.add(
             VrpOp::from_pdu(&Pdu::announce_v6(
                 "2001:db8::".parse().unwrap(),
                 32,
@@ -681,7 +806,8 @@ mod tests {
                 65009,
             ))
             .unwrap(),
-        );
+        )
+        .unwrap();
         let retired = table.install(snap);
         assert_eq!(retired.len(), 2);
         assert_eq!(table.len(), 1);
@@ -736,7 +862,7 @@ mod tests {
         let t = Instant::now();
         let mut snap = Snapshot::new();
         for p in &full {
-            snap.apply(VrpOp::from_pdu(p).unwrap());
+            snap.add(VrpOp::from_pdu(p).unwrap()).unwrap();
         }
         let build = t.elapsed();
         let t = Instant::now();
@@ -752,7 +878,7 @@ mod tests {
         // trees.
         let mut replacement = Snapshot::new();
         for p in &full {
-            replacement.apply(VrpOp::from_pdu(p).unwrap());
+            replacement.add(VrpOp::from_pdu(p).unwrap()).unwrap();
         }
         let t = Instant::now();
         let retired = staged_target.install(replacement);
@@ -764,10 +890,20 @@ mod tests {
             t.elapsed()
         );
 
-        // Incremental: 20k-op delta applied under both locks.
+        // Incremental: a 20k-record update is staged (one installed-table
+        // lookup per record) without the write locks, then applied under them.
         let ops: Vec<VrpOp> = delta.iter().map(|p| VrpOp::from_pdu(p).unwrap()).collect();
         let t = Instant::now();
-        staged_target.apply_delta(&ops);
+        let mut changes = ChangeSet::default();
+        for &op in &ops {
+            changes.record(op, |op| staged_target.contains(op)).unwrap();
+        }
+        println!(
+            "stage          20k ops against a 500k table: {:?}",
+            t.elapsed()
+        );
+        let t = Instant::now();
+        staged_target.apply_delta(changes.into_ops());
         println!(
             "apply_delta    20k ops on a 500k table (both locks held): {:?}",
             t.elapsed()
@@ -848,7 +984,83 @@ mod prop_tests {
         }
     }
 
+    /// A universe small enough that sequences collide: 2 prefixes, 2 max
+    /// lengths, 2 origins.
+    fn small_record() -> impl Strategy<Value = (u8, u8, u32)> {
+        (0u8..2, 24u8..26, 65001u32..65003)
+    }
+
+    fn small_op(record: (u8, u8, u32), announce: bool) -> VrpOp {
+        let (net, max_len, asn) = record;
+        let pdu = Pdu::announce_v4(Ipv4Addr::new(10, 0, net, 0), 24, max_len, asn);
+        let pdu = if announce { pdu } else { pdu.withdrawn() };
+        VrpOp::from_pdu(&pdu).unwrap()
+    }
+
     proptest! {
+        /// RFC 8210 §12 against a set as the model: in an update, announcing a
+        /// member is a duplicate and withdrawing a non-member is unknown;
+        /// everything else changes the set. A refused change changes nothing,
+        /// and applying the recorded changes to the installed set yields the
+        /// model.
+        #[test]
+        fn change_set_agrees_with_a_set_model(
+            installed in prop::collection::hash_set(small_record(), 0..8),
+            ops in prop::collection::vec((small_record(), any::<bool>()), 0..40),
+        ) {
+            let table = RoaTable::new();
+            table.apply_delta(installed.iter().map(|&r| small_op(r, true)));
+            let mut model = installed.clone();
+            let mut changes = ChangeSet::default();
+
+            for &(record, announce) in &ops {
+                let expected = match (announce, model.contains(&record)) {
+                    (true, true) => Err(RecordConflict::DuplicateAnnouncement),
+                    (false, false) => Err(RecordConflict::UnknownWithdrawal),
+                    (true, false) => {
+                        model.insert(record);
+                        Ok(())
+                    }
+                    (false, true) => {
+                        model.remove(&record);
+                        Ok(())
+                    }
+                };
+                let got = changes.record(small_op(record, announce), |op| table.contains(op));
+                prop_assert_eq!(got, expected);
+            }
+
+            table.apply_delta(changes.into_ops());
+            prop_assert_eq!(table.len(), model.len());
+            for record in model {
+                prop_assert!(table.contains(small_op(record, true)));
+            }
+        }
+
+        /// The same for a full load, where nothing may be withdrawn (§5.5).
+        #[test]
+        fn snapshot_agrees_with_a_set_model(
+            ops in prop::collection::vec((small_record(), any::<bool>()), 0..20),
+        ) {
+            let mut snapshot = Snapshot::new();
+            let mut model = std::collections::HashSet::new();
+            for &(record, announce) in &ops {
+                let expected = match (announce, model.contains(&record)) {
+                    (true, false) => {
+                        model.insert(record);
+                        Ok(())
+                    }
+                    (true, true) => Err(RecordConflict::DuplicateAnnouncement),
+                    (false, false) => Err(RecordConflict::UnknownWithdrawal),
+                    (false, true) => Err(RecordConflict::WithdrawalInResetResponse),
+                };
+                prop_assert_eq!(snapshot.add(small_op(record, announce)), expected);
+            }
+            let table = RoaTable::new();
+            drop(table.install(snapshot));
+            prop_assert_eq!(table.len(), model.len());
+        }
+
         #[test]
         fn family_table_agrees_with_naive_model(
             ops in prop::collection::vec(arb_op(), 0..50),
@@ -862,13 +1074,15 @@ mod prop_tests {
             for op in &ops {
                 match op {
                     Op::Insert(p, e) => {
-                        table.insert(vrp(*p, *e));
-                        if !naive.contains(&(*p, *e)) {
+                        let new = !naive.contains(&(*p, *e));
+                        prop_assert_eq!(table.insert(vrp(*p, *e)), new);
+                        if new {
                             naive.push((*p, *e));
                         }
                     }
                     Op::Remove(p, e) => {
-                        table.remove(vrp(*p, *e));
+                        let held = naive.contains(&(*p, *e));
+                        prop_assert_eq!(table.remove(vrp(*p, *e)), held);
                         naive.retain(|(np, ne)| !(np == p && ne == e));
                     }
                 }

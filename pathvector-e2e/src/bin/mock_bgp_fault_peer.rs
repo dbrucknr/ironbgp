@@ -1818,7 +1818,9 @@ async fn unrecognized_well_known_attribute_update(stream: TcpStream) {
                         let expected_data = {
                             // `UNRECOGNIZED_VALUE`'s length is fixed at compile time
                             // ([u8; 3]), so the length byte is a literal, not a cast.
-                            let mut d = vec![UNRECOGNIZED_TYPE_CODE, 3u8];
+                            // RFC 4271 §4.3: the attribute type is the flags
+                            // and type code octets.
+                            let mut d = vec![FLAG_TRANSITIVE_ONLY, UNRECOGNIZED_TYPE_CODE, 3u8];
                             d.extend_from_slice(&UNRECOGNIZED_VALUE);
                             d
                         };
