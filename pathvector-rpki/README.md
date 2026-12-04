@@ -173,17 +173,13 @@ docker stop routinator && docker rm routinator
 
 ### Why `roa_count` doesn't exactly match Routinator's `vrps`
 
-Don't expect an exact match, and don't treat a small gap as a bug. `roa_count` counts
-individual `(prefix, max-length, origin-AS)` entries currently held in the cache;
-Routinator's `vrps` figure is its own internal count of Validated ROA Payloads, which
-can differ slightly for reasons that don't affect correctness — e.g.
-`pathvector-rpki`'s `RoaTable` deduplicates identical entries received at the same
-exact prefix (see `insert` in `src/table.rs`), and the two numbers are also snapshots
-taken at slightly different points in time. In one real run this repo's authors
-observed `roa_count` a few tenths of a percent below Routinator's `vrps` — small,
-expected, and not investigated further since it has no bearing on whether any given
-`validate()` call returns the right answer (which is what the differential proptest in
-`table.rs` actually proves).
+Don't expect an exact match. `roa_count` counts the distinct
+`{prefix, prefix length, max length, origin AS}` records the validator has served.
+Routinator's `vrps` figure is counted before it removes duplicates (the same VRP
+published by two ROAs) and filtered entries, so it is somewhat larger; its
+`final-vrps` figure is counted after them (read from `src/http/status.rs` and
+`src/payload/validation.rs`, 2026-12-04). The two are also snapshots taken at slightly
+different times.
 
 ---
 
@@ -236,6 +232,9 @@ locks for ≈ 1.9 ms. The price is memory — old and new tables coexist during 
 |---|---|
 | Cache Reset in reply to a Serial Query (RFC 8210 §8.3) | forget the serial, send a Reset Query on the same connection; keep serving the old VRPs until the replacement load completes |
 | Session ID differs from the remembered / Cache Response session (§5.1) | Error Report 0 "Corrupt Data", **flush every VRP**, notify subscribers, reconnect with a Reset Query |
+| Announcement identical to a record already held (§5.6, "SHOULD"; §12 code 7) | Error Report 7 "Duplicate Announcement Received" carrying the PDU, drop the session; nothing of that transfer is published, the completed generation is kept, and the next query is a Reset Query |
+| Withdrawal of a record that is not held (§12 code 6) | Error Report 6 "Withdrawal of Unknown Record", otherwise as above |
+| Withdrawal, in a Reset Query response, of a record that response announced (§5.5: announcements only) | Error Report 0 "Corrupt Data", otherwise as above |
 | PDU at a protocol version other than the negotiated one (§7) | Error Report 8 "Unexpected Protocol Version", drop the session; data and serial are left alone |
 | v0 answer to a v1 resume (§5.1: separate sessions) | no continuation; reconnect at once and resynchronise from scratch at v0 |
 | Serial Notify during version negotiation | ignored, whatever its version (§7) |
@@ -258,6 +257,22 @@ octets are ignored.
 A cache that serves even one forbidden record therefore cannot update this router: the
 last completed generation stays in use until it expires (below). `status().last_error`
 names the violated bound.
+
+**What counts as the same record, and where.** A record is
+`{prefix, prefix length, max length, origin AS}`. A Reset Query response is checked
+against itself: it replaces the whole set, so re-announcing everything held before is
+normal. A Serial Query response is checked against the installed set as changed by the
+response so far, so "withdraw then announce again" is fine. Staged records are dropped
+with a transfer that does not complete, and the next Serial Query names the last
+*completed* serial, so a cache replaying the same changes is never mistaken for a
+duplicate. An update whose base data expired while it was in flight is not checked; it
+is discarded and replaced by a full load.
+
+A cache that persistently serves a duplicate therefore cannot update this router: the
+last completed generation is used until it expires, and `status().last_error` names the
+record. Routinator and StayRTR remove duplicates before serving (source read
+2026-12-04). Router Keys are not stored, so codes 6 and 7 are never raised for them.
+See `DECISIONS.md` ADR-028.
 
 **Reading the stream.** PDUs are delimited by their Length field, never by how TCP
 happened to deliver them. `src/frame.rs` is a pure incremental decoder (bytes in, PDUs
@@ -283,8 +298,7 @@ defaults against the same ranges and the "Expire larger than Refresh and Retry" 
 `RtrClient::spawn` does not reject a bad config, so callers taking operator input should
 call it.
 
-**Not (yet) handled** — tracked separately: duplicate-announcement
-and unknown-withdrawal errors (#92), application-level query/connect deadlines and
+**Not (yet) handled** — tracked separately: application-level query/connect deadlines and
 retaining the advertised retry interval across reconnects (#93), an Error Report for a
 well-formed PDU that arrives where it is not allowed and a few wrong Lengths the decoder
 still accepts (#229, `TODO.md` 21a), and TCP keep-alive (RFC 8210 §9 SHOULD).

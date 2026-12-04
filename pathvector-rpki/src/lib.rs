@@ -22,7 +22,9 @@
 //! §§5.1, 5.6 and 5.7 — is answered with the matching §12 Error Report (never when it is
 //! itself an Error Report, §5.11) and ends the session without publishing any of that
 //! transfer. The one exception: a Serial Notify of an unknown version during version
-//! negotiation is ignored (§7).
+//! negotiation is ignored (§7). A well-formed Prefix PDU that contradicts the records
+//! already held — a duplicate announcement or the withdrawal of an unknown record — is
+//! refused the same way, with Error Report 7 or 6 (§§5.6, 12).
 
 mod cache;
 mod client;
@@ -40,7 +42,7 @@ mod regression_tests;
 
 pub use cache::RtrStatus;
 pub use client::{RtrClient, RtrConfig, RtrHandle};
-pub use error::{PduError, RtrConfigError, RtrError, VrpError};
+pub use error::{PduError, RecordConflict, RtrConfigError, RtrError, VrpError};
 pub use pdu::RtrVersion;
 pub use table::{RoaTable, RoaValidity};
 

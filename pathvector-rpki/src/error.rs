@@ -157,6 +157,32 @@ impl std::fmt::Display for RtrConfigError {
 
 impl std::error::Error for RtrConfigError {}
 
+/// How a Prefix PDU contradicts the records the router already holds
+/// (RFC 8210 §§5.5, 5.6, 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordConflict {
+    /// An announcement identical in {Prefix, Len, Max-Len, ASN} to an active
+    /// record. Error Report code 7 ("Duplicate Announcement Received").
+    DuplicateAnnouncement,
+    /// A withdrawal that matches no record. Error Report code 6 ("Withdrawal
+    /// of Unknown Record").
+    UnknownWithdrawal,
+    /// A withdrawal, in the response to a Reset Query, of a record that the
+    /// same response announced: RFC 8210 §5.5 requires every payload PDU
+    /// there to be an announcement. Error Report code 0 ("Corrupt Data").
+    WithdrawalInResetResponse,
+}
+
+impl std::fmt::Display for RecordConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::DuplicateAnnouncement => "duplicate announcement",
+            Self::UnknownWithdrawal => "withdrawal of an unknown record",
+            Self::WithdrawalInResetResponse => "withdrawal in a Reset Query response",
+        })
+    }
+}
+
 /// Errors produced by an RTR client session.
 #[derive(Debug)]
 pub enum RtrError {
@@ -167,6 +193,11 @@ pub enum RtrError {
     /// A PDU of an unexpected type arrived at this point in the session
     /// lifecycle (e.g. a Prefix PDU before a Cache Response).
     UnexpectedPdu { expected: &'static str, got: String },
+    /// A Prefix PDU contradicted the records already held; `record` names it.
+    RecordConflict {
+        conflict: RecordConflict,
+        record: String,
+    },
     /// The server sent an Error Report PDU.
     ErrorReported { code: u16, text: String },
     /// A PDU's Session ID does not match the session the router is in (the
@@ -200,6 +231,9 @@ impl std::fmt::Display for RtrError {
             Self::Pdu(e) => write!(f, "RTR PDU error: {e}"),
             Self::UnexpectedPdu { expected, got } => {
                 write!(f, "expected {expected} PDU, got {got}")
+            }
+            Self::RecordConflict { conflict, record } => {
+                write!(f, "RTR {conflict}: {record}")
             }
             Self::ErrorReported { code, text } => {
                 write!(f, "RTR server reported error {code}: {text}")

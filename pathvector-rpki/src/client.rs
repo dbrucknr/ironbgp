@@ -37,7 +37,7 @@ use crate::{
     frame::Frame,
     pdu::{self, Pdu, RtrVersion},
     protocol::{self, Consequence, Exchange, Negotiation, Query, Resume, Step, Violation},
-    table::RoaValidity,
+    table::{RoaValidity, VrpOp},
     timers::Timers,
     transport::{Connection, ReadError},
 };
@@ -419,14 +419,15 @@ async fn sync(
             let Some(frame) = received(connection, shared, *negotiation, read).await? else {
                 continue;
             };
-            let step = match exchange.on_pdu(frame.version, &frame.pdu) {
+            let verdict = judge(&mut exchange, shared, &mut staged, &frame);
+            // Remember what the cache actually speaks, even when the exchange
+            // is being abandoned (a v0 answer to a v1 resume), so the
+            // reconnect starts at the right version.
+            *negotiation = exchange.negotiation();
+            *version_hint = negotiation.version();
+            let step = match verdict {
                 Ok(step) => step,
                 Err(violation) => {
-                    // Remember what the cache actually speaks, even when the
-                    // exchange is being abandoned (a v0 answer to a v1
-                    // resume), so the reconnect starts at the right version.
-                    *negotiation = exchange.negotiation();
-                    *version_hint = negotiation.version();
                     return Err(reject(
                         connection,
                         shared,
@@ -437,8 +438,6 @@ async fn sync(
                     .await);
                 }
             };
-            *negotiation = exchange.negotiation();
-            *version_hint = negotiation.version();
 
             match step {
                 // RFC 8210 §5: a v0-only cache receiving a v1 query may
@@ -456,8 +455,8 @@ async fn sync(
                         );
                     }
                 }
-                Step::Prefix => staged.push(&frame.pdu),
-                Step::Ignore => {}
+                // A Prefix PDU's record was staged by `judge`.
+                Step::Prefix | Step::Ignore => {}
                 Step::Complete {
                     session,
                     serial,
@@ -534,6 +533,26 @@ async fn sync(
             }
         }
     }
+}
+
+/// What a PDU received during an exchange calls for. A Prefix PDU's record is
+/// staged here, so that one contradicting the records already held is a
+/// [`Violation`] of the same kind as any other.
+fn judge(
+    exchange: &mut Exchange,
+    shared: &Shared,
+    staged: &mut Staged,
+    frame: &Frame,
+) -> Result<Step, Violation> {
+    let step = exchange.on_pdu(frame.version, &frame.pdu)?;
+    if step == Step::Prefix
+        && let Some(op) = VrpOp::from_pdu(&frame.pdu)
+    {
+        shared
+            .stage(staged, op)
+            .map_err(|conflict| Violation::record_conflict(conflict, op.record().to_string()))?;
+    }
+    Ok(step)
 }
 
 /// Commits a completed transfer, applying the End of Data's timing

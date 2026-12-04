@@ -1776,7 +1776,8 @@ were applied to the live table while the serial and notification waited for End 
 Data, and several invalidation paths cleared the table silently (#88); and the
 Expire Interval was never enforced (#86). All four are fixed in one series (state
 machine in `protocol.rs`, publication boundary in `cache.rs`, timers in `timers.rs`);
-see CHANGELOG 2026-11-24 and `pathvector-rpki/RFC.md`. Follow-ups still open and
+see CHANGELOG 2026-11-24 and `pathvector-rpki/RFC.md`. (#92 was fixed
+2026-12-04, see `DECISIONS.md` ADR-028.) Follow-ups still open and
 tracked as their own issues: #89, #91, #92, #93, #94. Interactions worth knowing
 about: #93 (application-level query deadline) is what bounds a *stalled* sync — expiry
 now bounds how stale the data can get meanwhile; #92 will want the staged transfer
