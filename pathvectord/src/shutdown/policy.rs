@@ -3,11 +3,12 @@
 //!
 //! # Peers
 //!
-//! Every session is closed with a Cease NOTIFICATION, subcode
-//! "Administrative Shutdown" (RFC 4486 §4: a speaker that "decides to
-//! administratively shut down its peering with a neighbor ... SHOULD send" it),
-//! carrying the operator's reason as an RFC 9003 §2 Shutdown Communication when
-//! one is configured.
+//! A session is closed with a Cease NOTIFICATION, subcode "Administrative
+//! Shutdown" (RFC 4486 §4: a speaker that "decides to administratively shut
+//! down its peering with a neighbor ... SHOULD send" it), carrying the
+//! operator's reason as an RFC 9003 §2 Shutdown Communication when one is
+//! configured, except in the one case below where the Cease would make the
+//! peer drop routes `retain` is meant to keep.
 //!
 //! Whether the peer then keeps our routes is its Graceful Restart decision, and
 //! the two [`ShutdownMode`]s differ exactly there. RFC 4724 §4: "the normal BGP
@@ -15,14 +16,30 @@
 //! sending or receiving of a BGP NOTIFICATION message", so a peer drops our
 //! routes, unless both sides advertised the RFC 8538 "N" bit. Then (RFC 8538
 //! §4) a NOTIFICATION other than a Hard Reset has the peer follow the Receiving
-//! Speaker rules and keep them, "stale", for its Restart Time:
+//! Speaker rules and keep them, "stale", for its Restart Time. A Graceful
+//! Restart peer without "N" keeps them only if the connection ends with no
+//! NOTIFICATION: "When the Receiving Speaker detects termination of the TCP
+//! session ... it MUST retain the routes received from the peer" (RFC 4724
+//! §4.2).
 //!
 //! - [`ShutdownMode::Withdraw`] sends the Cease the way `RemovePeer` does
 //!   ([`SessionCommand::HardStop`]): inside a Hard Reset (RFC 8538 §3.1) where
 //!   "N" was exchanged, so the peer drops our routes too.
-//! - [`ShutdownMode::Retain`] sends a plain Cease
-//!   ([`SessionCommand::Notification`]), so a peer that exchanged "N" keeps our
-//!   routes for the restart.
+//! - [`ShutdownMode::Retain`] stops for a restart
+//!   ([`SessionCommand::StopForRestart`]): a plain Cease to a peer that
+//!   exchanged "N", which keeps our routes; **no NOTIFICATION at all** to a
+//!   Graceful Restart peer without "N", whose connection is closed so that it
+//!   keeps them too; and the plain Cease to a peer without Graceful Restart,
+//!   which keeps nothing either way. The session decides, from the OPENs it
+//!   exchanged (issue #340, ADR-026).
+//!
+//! | `shutdown_mode` | GR peer with "N" | GR peer without "N" | peer without GR |
+//! |---|---|---|---|
+//! | `withdraw` | Hard Reset carrying the Cease | Cease | Cease |
+//! | `retain` | Cease (peer retains) | no NOTIFICATION (peer retains) | Cease |
+//!
+//! "GR peer" means Graceful Restart negotiated on the last established
+//! session with families listed in ours: `graceful_restart_time` is not 0.
 
 use std::{fmt, time::Duration};
 
@@ -107,7 +124,8 @@ pub enum ShutdownMode {
     Withdraw,
     /// A restart is planned: the installed routes stay in the kernel, so
     /// traffic keeps being forwarded while the daemon is down, and peers that
-    /// negotiated RFC 8538 keep ours. The next start removes what is left
+    /// negotiated Graceful Restart keep ours, with or without RFC 8538 (see
+    /// the module documentation). The next start removes what is left
     /// (`fib_journal`), since it cannot say they are still right.
     Retain,
 }
@@ -190,12 +208,13 @@ pub fn reason_for<'a>(
     peer.or_else(|| daemon.map(ShutdownMessage::as_str))
 }
 
-/// What to tell a session, in order: the Cease, then the end of the session
-/// task.
+/// What to tell a session, in order: the Cease (or, in `retain`, the stop for a
+/// restart that may close without it), then the end of the session task.
 ///
 /// [`SessionCommand::Retire`] makes the task write the NOTIFICATION, report it
 /// ended and then say it is gone ([`SessionEvent::Retired`]) once the closing
 /// connection has written it or given up, which is how the daemon knows which.
+/// When no NOTIFICATION was sent, it says none was owed.
 ///
 /// [`SessionEvent::Retired`]: pathvector_session::transport::SessionEvent::Retired
 #[must_use]
@@ -206,7 +225,7 @@ pub fn closing_commands(mode: ShutdownMode, reason: Option<&str>) -> [SessionCom
     };
     let first = match mode {
         ShutdownMode::Withdraw => SessionCommand::HardStop(cease),
-        ShutdownMode::Retain => SessionCommand::Notification(cease),
+        ShutdownMode::Retain => SessionCommand::StopForRestart(cease),
     };
     [first, SessionCommand::Retire]
 }
@@ -278,7 +297,7 @@ mod tests {
 
     fn cease_of(command: &SessionCommand) -> &NotificationMessage {
         match command {
-            SessionCommand::HardStop(n) | SessionCommand::Notification(n) => n,
+            SessionCommand::HardStop(n) | SessionCommand::StopForRestart(n) => n,
             other => panic!("not a NOTIFICATION command: {other:?}"),
         }
     }
@@ -310,15 +329,18 @@ mod tests {
     }
 
     /// RFC 8538 §3.1/§4: only a Hard Reset has an "N"-capable peer drop our
-    /// routes; a plain NOTIFICATION has it keep them. `Withdraw` asks for the
-    /// first (the session decides whether "N" was exchanged), `Retain` for the
-    /// second.
+    /// routes; a plain NOTIFICATION has it keep them. RFC 4724 §4/§4.2: a
+    /// Graceful Restart peer without "N" keeps them only if there is no
+    /// NOTIFICATION. `Withdraw` asks for the Hard Reset (the session decides
+    /// whether "N" was exchanged), `Retain` for the stop for a restart (the
+    /// session decides whether to send the Cease at all; see
+    /// `pathvector-session`'s `stop_for_restart` tests for the matrix).
     #[test]
-    fn withdraw_asks_for_a_hard_reset_and_retain_does_not() {
+    fn withdraw_asks_for_a_hard_reset_and_retain_for_a_restart() {
         let [withdraw, _] = closing_commands(ShutdownMode::Withdraw, None);
         let [retain, _] = closing_commands(ShutdownMode::Retain, None);
         assert!(matches!(withdraw, SessionCommand::HardStop(_)));
-        assert!(matches!(retain, SessionCommand::Notification(_)));
+        assert!(matches!(retain, SessionCommand::StopForRestart(_)));
     }
 
     #[test]

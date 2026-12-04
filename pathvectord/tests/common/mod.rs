@@ -591,11 +591,23 @@ impl FakePeer {
     /// [`FakePeer::accept`] for a peer that opens with `my_as` and these
     /// Restart Flags ([`Session::establish_as_with`]).
     pub async fn accept_as_with(&self, my_as: u16, restart_flags: u8) -> Session {
+        let stream = self.accepted().await;
+        Session::establish_as_with(stream, my_as, restart_flags).await
+    }
+
+    /// [`FakePeer::accept`] for a peer whose OPEN has no Graceful Restart
+    /// capability.
+    pub async fn accept_without_graceful_restart(&self) -> Session {
+        let stream = self.accepted().await;
+        Session::establish_open(stream, PEER_AS, None).await
+    }
+
+    async fn accepted(&self) -> TcpStream {
         let (stream, _) = tokio::time::timeout(TIMEOUT, self.0.accept())
             .await
             .expect("the daemon never dialled the peer")
             .unwrap();
-        Session::establish_as_with(stream, my_as, restart_flags).await
+        stream
     }
 
     /// Whether the daemon dials within `wait`, however soon it closes the
@@ -818,6 +830,12 @@ impl Session {
     /// [`Session::establish`] for a peer that opens with `my_as` and these
     /// Restart Flags in its Graceful Restart capability.
     pub async fn establish_as_with(stream: TcpStream, my_as: u16, restart_flags: u8) -> Self {
+        Self::establish_open(stream, my_as, Some(restart_flags)).await
+    }
+
+    /// The handshake, with a Graceful Restart capability carrying these
+    /// Restart Flags, or none.
+    async fn establish_open(stream: TcpStream, my_as: u16, restart_flags: Option<u8>) -> Self {
         let (r, w) = stream.into_split();
         let mut reader = FramedRead::new(r, BgpCodec::new());
         let mut writer = FramedWrite::new(w, BgpCodec::new());
@@ -827,29 +845,32 @@ impl Session {
             panic!("expected an OPEN from the daemon");
         };
         let families = [AfiSafi::IPV4_UNICAST, AfiSafi::IPV6_UNICAST];
+        let mut capabilities = vec![
+            Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+            Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+            Capability::FourByteAsn(u32::from(my_as)),
+            Capability::RouteRefresh,
+        ];
+        if let Some(restart_flags) = restart_flags {
+            capabilities.push(Capability::GracefulRestart {
+                restart_flags,
+                restart_time: 120,
+                families: families
+                    .into_iter()
+                    .map(|afi_safi| GracefulRestartFamily {
+                        afi_safi,
+                        forwarding_preserved: true,
+                    })
+                    .collect(),
+            });
+        }
         writer
             .send(BgpMessage::Open(OpenMessage {
                 version: 4,
                 my_as,
                 hold_time: 90,
                 bgp_id: Ipv4Addr::new(10, 0, 0, 2),
-                capabilities: vec![
-                    Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
-                    Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
-                    Capability::FourByteAsn(u32::from(my_as)),
-                    Capability::RouteRefresh,
-                    Capability::GracefulRestart {
-                        restart_flags,
-                        restart_time: 120,
-                        families: families
-                            .into_iter()
-                            .map(|afi_safi| GracefulRestartFamily {
-                                afi_safi,
-                                forwarding_preserved: true,
-                            })
-                            .collect(),
-                    },
-                ],
+                capabilities,
             }))
             .await
             .unwrap();
@@ -878,6 +899,23 @@ impl Session {
                 BgpMessage::Notification(notification) => return notification,
                 BgpMessage::Update(_) | BgpMessage::Keepalive | BgpMessage::RouteRefresh(_) => {}
                 other => panic!("expected a NOTIFICATION, got {other:?}"),
+            }
+        }
+    }
+
+    /// Every message other than a KEEPALIVE that the daemon sends until it
+    /// closes the connection.
+    pub async fn messages_until_closed(&mut self) -> Vec<BgpMessage> {
+        let mut messages = vec![];
+        loop {
+            match tokio::time::timeout(TIMEOUT, self.reader.next())
+                .await
+                .expect("the daemon did not close the connection")
+            {
+                None => return messages,
+                Some(Ok(BgpMessage::Keepalive)) => {}
+                Some(Ok(message)) => messages.push(message),
+                Some(Err(e)) => panic!("decode error: {e}"),
             }
         }
     }
