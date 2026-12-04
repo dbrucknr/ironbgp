@@ -126,6 +126,7 @@ and community. Their exact form and behaviour on the target router is **unverifi
 | The router's own stale timer | What bounds the router's retention of **our** routes overall, before and after reconnection: [RFC 8538] §4.1 makes it mandatory, "A suggested default value for the stale timer is 180 seconds". It is configured on the router, not here | the router's | Its value for this session (section 6) |
 | `stale_route_time` (`[[peers]]`) | `pathvectord`'s own RFC 8538 §4.1 stale timer, for routes **it learned from that peer**. It does not affect how long the router keeps our routes ([README](pathvectord/README.md#the-stale-timer-rfc-8538-41)) | `180`; `AddPeer` peers always get the default | Does the null-routing peer send routes to this speaker at all? If not, it has no effect |
 | `restarting` | Sets the Restart State bit after a restart; does not affect the Forwarding State bit | `false` | Leave `false` unless the router needs it |
+| `forwarding_state_after_restart` | Sets the Forwarding State bit in the first OPEN after a **planned** restart (SIGTERM with `shutdown_mode = "retain"`), so a router that follows [RFC 4724] §4.2 keeps the retained blocks until End-of-RIB instead of flushing them as the session returns. Refused unless `graceful_restart_time > 0`, `replay_timeout` is above 0 and below the advertised Restart Time, `fib_install = false` and `shutdown_mode = "retain"`. A crash still clears the bit. The record's directory must be writable by the daemon's user: see `planned_restart_record` and "Where the record goes" in section 5 (ADR-027; *test* `pathvectord/tests/forwarding_state_after_restart.rs`; BIRD e2e `forwarding_state_bird`) | `false` | Is the router a Graceful Restart helper that reads the bit and flushes when it is clear? Do the advertised next hops forward without the speaker host? See the restart budget in section 5 and the questions in section 6 |
 
 Two consequences for this pilot, both from ADR-019 and the profile's
 [restart evidence](ROUTE_ORIGINATION_PROFILE.md#restart-evidence):
@@ -134,7 +135,13 @@ Two consequences for this pilot, both from ADR-019 and the profile's
   following RFC 4724 §4.2 "MUST immediately remove all the stale routes" when the session
   returns (*test* `forwarding_state_clear_removes_stale_routes_at_reestablishment`,
   `pathvector-e2e/tests/graceful_restart_reconnect.rs`). Graceful Restart bridges the downtime,
-  not the replay.
+  not the replay. The exception is opt-in: `forwarding_state_after_restart`, after a planned
+  restart only (ADR-027). Plan as if the router flushes whenever the bit is clear: that is what
+  §4.2 requires, and a router seen keeping routes anyway (GoBGP) is not something to rely on.
+- The [RFC 8538] "N" bit is **not** a prerequisite for every recovery path. It matters only when
+  a NOTIFICATION ends the session, and only if both sides sent it (RFC 8538 §§2–4): with it, a
+  `retain` stop's Cease keeps the blocks; without it, `retain` sends no NOTIFICATION and the
+  router keeps them under RFC 4724 §4.2 alone (ADR-026). A crash sends none either way.
 - After a **lost session within one process**, the bit is set, and the router keeps stale routes
   until updates, End-of-RIB or its stale timer replace them (*test*
   `forwarding_state_set_keeps_stale_routes_until_end_of_rib`). A block withdrawn meanwhile can
@@ -459,6 +466,65 @@ Without "N" the router keeps them only because `retain` sends it no NOTIFICATION
 `withdraw`, the Hard Reset (or Cease) flushes them at step 3. **The gap at the target router
 has not been measured** ([#283]).
 
+**With `forwarding_state_after_restart`** (ADR-027), a planned restart's first OPEN sets the
+Forwarding State bit, so a router following RFC 4724 §4.2 keeps the stale blocks through the
+session's return, replaces each as the replayed UPDATEs arrive, and removes at End-of-RIB those
+not replayed. The gap the router sees is then 0, **within the budget below**; a block withdrawn
+while the daemon was down stays until End-of-RIB. A crash still clears the bit and flushes at
+reconnection. At 3M routes and one BIRD receiver: see `pathvectord/PERSISTENCE.md`
+("Setting the F bit after a planned restart").
+
+**The restart budget.** The router deletes the retained blocks if the session is not back within
+the Restart Time the **stopped** process advertised (or a lower cap the router applies), and its
+stale timer ([RFC 8538] §4.1) ends retention whatever happens. So, comfortably:
+
+> downtime + process startup + replay hold (≤ `replay_timeout`) + connect retries and session
+> establishment < the router's effective Restart Time, and
+> all of that + the initial update through End-of-RIB < the router's stale timer.
+
+**Where the record goes.** The stop writes the planned-restart record and the next start removes
+it, so its directory must be writable by the daemon's user. With the configuration in a
+root-owned directory and the daemon running as another user, set
+`planned_restart_record = "/var/lib/pathvectord/planned-restart"` (or any directory the daemon
+owns). Otherwise the setting cannot work. Before relying on it, check all of these:
+
+- `pathvectord check` prints no warning for "the planned-restart record";
+- the startup log has no `the planned-restart record cannot be written` WARN;
+- `/readyz` does not list `planned_restart_record_unwritable`
+  (`pathvectord_health_degraded{reason="planned_restart_record_unwritable"}` is 0).
+
+After a planned restart, the start logs `the previous process stopped for a planned restart`.
+A start that finds a record it cannot remove still starts, with the F bit clear. It reports
+`planned_restart_record_stuck` as degraded until it exits; the detail names the path, the error
+and the taint. Expect the router to flush what it kept and relearn it from the replay, so
+blocking can lapse briefly, as in a restart without the setting. Fix the directory's permissions.
+If the detail says the record was rewritten or backdated, the next start will not set F from it.
+If it says **"NOT tainted"**, delete the file before the next start, or turn
+`forwarding_state_after_restart` off until it is gone. Otherwise a start that can remove it
+within the Restart Time sets F wrongly. That can blackhole traffic until our updates and
+End-of-RIB replace the stale routes, or until the router's stale timer, if it has one enabled
+(ADR-027, "Accepted limitation").
+`planned_restart_record_not_a_file` means the record path is a symlink or a directory. The daemon
+leaves it untouched and clears F at every start until it is replaced with a plain path.
+`planned_restart_record_not_durable` means a removal could not be flushed, so that start cleared F.
+Check the filesystem.
+
+`pathvectord check` refuses `forwarding_state_after_restart` with `replay_timeout` not below the
+advertised Restart Time; it cannot know the rest. A longer Restart Time or stale timer widens the
+window for a restart to succeed, and also lets an obsolete block survive longer.
+
+**The two bounds**, with `R` the time until the session is back, `E` from Established to
+End-of-RIB, `U` to a block's UPDATE, `RT` the effective Restart Time and `ST` the stale timer
+(ADR-027 has the derivation):
+
+| | Planned, setting on | Setting off, or a crash | `withdraw` |
+|---|---|---|---|
+| Longest a wanted block is missing | 0 if `R < RT` and `R + E < ST`; else from `min(RT, ST)` to `R + U` | about `U`, from `R` (from `RT` if `R ≥ RT`) | from the stop to `R + U` |
+| Longest a block withdrawn while down lingers | `min(R + E, ST)` if `R < RT`, else `min(RT, ST)` | `min(R, RT, ST)` | 0 |
+
+A crash does not make the blocks vanish at once: a Graceful Restart router keeps them until the
+session returns or a timer expires (the middle column).
+
 **Where no gap is acceptable**, restart one speaker at a time while another advertises the same
 blocks (the incumbent during the pilot, or a second `pathvectord`; [#285]), as in 4A.
 
@@ -494,6 +560,16 @@ not here.
 - [ ] Does it advertise and accept the [RFC 8538] "N" bit? What is its stale timer for this
       session? (Sections 2, 4, 5.)
 - [ ] Does it accept our Restart Time, and does it read the Forwarding State bit on reconnect?
+- [ ] For `forwarding_state_after_restart` (ADR-027): does it act as a Graceful Restart helper
+      (receiving speaker) for IPv4 unicast on this session? Does it flush retained routes at
+      reconnection when the Forwarding State bit is clear, as RFC 4724 §4.2 requires?
+- [ ] Its restart-time cap: does a local maximum override the Restart Time we advertise, and
+      what is it? Its stale-path timer for this session? When does each start (session loss,
+      detection, reconnection)? `replay_timeout`, and the whole restart budget in section 5,
+      must fit below both.
+- [ ] Do the next hops of our blocks forward without the speaker host, so that the Forwarding
+      State bit is a true claim?
+- [ ] Should a crash, and not only a planned restart, also set the bit? (Open for the owner.)
 - [ ] How does it recognise a block: community, next hop, or both? Is the discard address on the
       shared subnet ([RFC 4271] §5.1.3)?
 - [ ] Will it run a second neighbour from the same AS beside the incumbent (section 3)? Can it hold
