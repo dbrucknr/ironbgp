@@ -11,8 +11,8 @@ use std::{
 use pathvector_session::{
     message::UpdateMessage,
     transport::{
-        self, DEFAULT_CONNECT_RETRY_TIME, SendHoldTime, SessionCommand, SessionConfig,
-        SessionEvent, SessionHandle, listener::ListenerKeys, tcp_md5::Md5Enforcement,
+        self, SessionCommand, SessionConfig, SessionEvent, SessionHandle, listener::ListenerKeys,
+        tcp_md5::Md5Enforcement,
     },
 };
 use pathvector_sys::{FibWrite, SnapshotHealth};
@@ -25,17 +25,14 @@ use tokio::{
 use super::{
     DaemonCommand, DaemonState,
     capabilities::{
-        Md5Keys, SpawnConfig, build_local_capabilities, session_tcp_md5, set_listener_key,
-        warn_if_md5_best_effort,
+        Md5Keys, SpawnConfig, build_local_capabilities, peer_session, session_tcp_md5,
+        set_listener_key, warn_if_md5_best_effort,
     },
     deferral::SelectionDeferral,
     event_loop::{forward_events, run_event_loop_quiescable},
     gr_local::{LocalRestartBits, SessionHistory},
     peer::{bind_bgp_listener, run_command_processor, serve_bgp_listener},
-    peering::{
-        config_peer_type, effective_confederation_member, effective_role, effective_session_as,
-        policy_defaults,
-    },
+    peering::policy_defaults,
     rpki_feed::install_rpki,
     shutdown::{DaemonSessions, KernelRoutes},
     startup_gate::StartupGate,
@@ -1091,35 +1088,9 @@ where
     warn_if_replay_timeout_outlasts_restart_time(&cfg.daemon);
 
     for peer in &cfg.peers {
-        let confed_member = effective_confederation_member(peer, cfg.daemon.confederation_id);
-        let peer_type = config_peer_type(local_as, peer.remote_as, confed_member);
-        let public_as = effective_session_as(local_as, cfg.daemon.confederation_id, peer_type);
         // No peer has had a session with a process that is only now starting.
-        let capabilities = spawn_config.capabilities(
-            effective_role(peer, local_as),
-            public_as,
-            SessionHistory::NeverEstablished,
-        );
-        let session_cfg = SessionConfig {
-            local_as,
-            public_as,
-            local_bgp_id,
-            hold_time: peer.hold_time.unwrap_or(cfg.daemon.hold_time),
-            capabilities: capabilities.open,
-            required_capabilities: vec![],
-            peer_as: Some(peer.remote_as),
-            confederation_member: confed_member,
-            peer_addr: SocketAddr::new(peer.address, peer.port),
-            tcp_md5: session_tcp_md5(peer, md5_enforcement),
-            connect_retry_time: peer
-                .connect_retry_time
-                .map_or(DEFAULT_CONNECT_RETRY_TIME, |s| {
-                    std::time::Duration::from_secs(u64::from(s))
-                }),
-            idle_hold: peer.idle_hold_policy(),
-            // RFC 9687 §6 RECOMMENDS enabling it without configuration.
-            send_hold_time: SendHoldTime::RECOMMENDED,
-        };
+        let (session_cfg, reconnect) =
+            peer_session(peer, &spawn_config, SessionHistory::NeverEstablished);
 
         // The listener key is configured before the peer can appear in
         // incoming_senders.
@@ -1130,9 +1101,7 @@ where
         // Not started here: nothing dials out until everything the daemon
         // must listen on is bound (see `start_sessions`).
         let handle = spawn_fn(session_cfg);
-        handle
-            .set_reconnect_capabilities(capabilities.reconnect)
-            .await;
+        handle.set_reconnect_capabilities(reconnect).await;
 
         update_senders.insert(peer.address, super::pump::no_session_queue());
         stop_senders

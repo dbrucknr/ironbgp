@@ -233,7 +233,9 @@ See `pathvectord/README.md`, "Checking a configuration", and ADR-015.
 | **Task termination** while running, by panic, return or cancellation | required task: exit 1. Optional task: degraded |
 | **Backend failure**: the task is alive, but netlink or the RPKI cache is failing | never exits. Required: not ready until it recovers. Optional: degraded |
 
-Nothing is restarted here: each session task retries its own protocol failures.
+Each session task retries its own protocol failures. The only task the daemon
+replaces is a peer's session task that has died (ADR-032); every other lost task
+is handled as the table below says.
 
 ### What is required
 
@@ -259,7 +261,7 @@ Nothing is restarted here: each session task retries its own protocol failures.
 | Kernel route tracking | required: exit. Optional: degraded | `kernel_fib_tracking_stopped` / `kernel_fib_tracking_unavailable` |
 | RPKI client, RPKI import re-evaluation | required: exit. Optional: degraded | `rpki_client_stopped`, `rpki_reevaluation_stopped` |
 | Metrics exporter | degraded | `metrics_exporter_down` |
-| A configured peer's session task | degraded until `RemovePeer` | `peer_session_task_dead` |
+| A configured peer's session task | torn down as a lost connection and replaced after a backoff; degraded until the replacement is Established or the peer is removed (ADR-032) | `peer_session_task_dead` |
 
 Startup failures are coded `management_server_bind_failed`,
 `health_listener_bind_failed`, `no_bgp_listener`, `fib_writer_unavailable` and

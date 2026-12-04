@@ -26,12 +26,7 @@ pub(super) fn handle_session_retired(
     stop_senders: &StopSenders,
 ) {
     if !s.pending_removal.contains(&peer_ip) {
-        // The session task died by itself, and this was the last event from it.
-        // Without a sender, `RemovePeer` knows to complete the removal itself.
-        stop_senders.lock().unwrap().remove(&peer_ip);
-        // Reported, not restarted (GH #223).
-        tracing::error!(peer = %peer_ip, "session task died; the peer needs RemovePeer");
-        s.record_dead_session(peer_ip);
+        handle_session_task_death(s, peer_ip, stop_senders);
         return;
     }
     // Capture identity fields while they are still in the RIB.  on_terminated
@@ -74,6 +69,43 @@ pub(super) fn handle_session_retired(
             }),
         });
     }
+}
+
+/// A session task ended without being retired: it died (panicked, or
+/// returned where it must not), and this was the last event from it (ADR-032).
+///
+/// To the peer, its connection closed without a NOTIFICATION, and so it is
+/// handled: an Established session is torn down as
+/// [`TerminationReason::Unclean`], which deletes the peer's routes or, if the
+/// peer advertised Graceful Restart, retains them as stale (RFC 4724 §4.2).
+/// A session that was not Established has nothing to tear down: its last
+/// `Terminated`, if any, has been handled, and a restart window that is open
+/// keeps its deadline. The command processor then spawns a replacement once
+/// its backoff has passed.
+fn handle_session_task_death(s: &mut DaemonState, peer_ip: IpAddr, stop_senders: &StopSenders) {
+    // Without a sender, `RemovePeer` knows to complete the removal itself, and
+    // the command processor knows the peer needs a replacement.
+    stop_senders.lock().unwrap().remove(&peer_ip);
+    s.record_dead_session(peer_ip);
+    if !s.adj_ribs_in.contains_key(&peer_ip) {
+        // No such peer: nothing to tear down or replace.
+        tracing::error!(peer = %peer_ip, "session task of an unknown peer died");
+        return;
+    }
+    let established = s.rib.peer_types.contains_key(&peer_ip);
+    if established {
+        handle_session_terminated(s, peer_ip, TerminationReason::Unclean);
+    }
+    let scheduled = s
+        .session_restarts
+        .record_death(peer_ip, std::time::Instant::now());
+    tracing::error!(
+        peer = %peer_ip,
+        was_established = established,
+        deaths_in_a_row = scheduled.deaths,
+        restart_in_ms = u64::try_from(scheduled.delay.as_millis()).unwrap_or(u64::MAX),
+        "session task died; torn down as a lost connection, replacement scheduled"
+    );
 }
 
 /// Handles one [`SessionEvent::Terminated`](pathvector_session::transport::SessionEvent::Terminated).

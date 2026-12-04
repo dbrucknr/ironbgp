@@ -25,7 +25,7 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use futures::StreamExt as _;
+use futures::{Stream, StreamExt as _};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -80,6 +80,12 @@ pub(crate) struct DashboardState {
     /// Set when a stream failed. A watch stream ends at its first error, so
     /// the pane it fed is out of date from then on and this is never cleared.
     pub(crate) last_error: Option<String>,
+    /// Set when the `WatchPeers` stream ended, cleanly or after an error. The
+    /// peers pane no longer updates from then on.
+    pub(crate) peer_stream_ended: bool,
+    /// Set when the `WatchRoutes` stream ended, cleanly or after an error. The
+    /// routes pane no longer updates from then on.
+    pub(crate) route_stream_ended: bool,
 }
 
 impl DashboardState {
@@ -88,6 +94,19 @@ impl DashboardState {
             peers: Vec::new(),
             routes: Vec::new(),
             last_error: None,
+            peer_stream_ended: false,
+            route_stream_ended: false,
+        }
+    }
+
+    /// Names the watch streams that have ended, for the status bar, or `None`
+    /// while both still deliver events.
+    pub(crate) fn ended_streams(&self) -> Option<&'static str> {
+        match (self.peer_stream_ended, self.route_stream_ended) {
+            (false, false) => None,
+            (true, false) => Some("peer stream ended"),
+            (false, true) => Some("route stream ended"),
+            (true, true) => Some("peer and route streams ended"),
         }
     }
 
@@ -168,20 +187,61 @@ pub async fn run_dashboard(mut client: PathvectorClient, addr: String) -> Result
     loop {
         terminal.draw(|f| render(f, &state, &addr))?;
 
-        tokio::select! {
-            Some(key) = key_rx.recv() => {
-                match (key.code, key.modifiers) {
-                    (KeyCode::Char('q'), _)
-                    | (KeyCode::Char('c'), KeyModifiers::CONTROL) => break,
-                    _ => {}
-                }
-            }
-            Some(event) = peer_stream.next() => state.apply_peer_event(event),
-            Some(event) = route_stream.next() => state.apply_route_event(event),
+        if next_step(&mut state, &mut key_rx, &mut peer_stream, &mut route_stream).await
+            == Flow::Quit
+        {
+            break;
         }
     }
 
     Ok(())
+}
+
+/// Whether the event loop keeps running after a step.
+#[derive(Debug, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    Quit,
+}
+
+/// Waits for the next key press or watch event and applies it to `state`.
+///
+/// A watch stream that ends (`None`) is recorded in `state` and not polled
+/// again, so the status bar stops claiming the dashboard is live (issue #409).
+/// Generic over the streams so tests can drive it without a daemon.
+async fn next_step<P, R>(
+    state: &mut DashboardState,
+    keys: &mut mpsc::Receiver<event::KeyEvent>,
+    peer_stream: &mut P,
+    route_stream: &mut R,
+) -> Flow
+where
+    P: Stream<Item = Result<PeerEvent, ClientError>> + Unpin,
+    R: Stream<Item = Result<RouteEvent, ClientError>> + Unpin,
+{
+    tokio::select! {
+        Some(key) = keys.recv() => match (key.code, key.modifiers) {
+            (KeyCode::Char('q'), _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => Flow::Quit,
+            _ => Flow::Continue,
+        },
+        event = peer_stream.next(), if !state.peer_stream_ended => {
+            match event {
+                Some(event) => state.apply_peer_event(event),
+                None => state.peer_stream_ended = true,
+            }
+            Flow::Continue
+        }
+        event = route_stream.next(), if !state.route_stream_ended => {
+            match event {
+                Some(event) => state.apply_route_event(event),
+                None => state.route_stream_ended = true,
+            }
+            Flow::Continue
+        }
+        // Both streams ended and the keyboard thread is gone: nothing can
+        // change the screen or end the loop any more.
+        else => Flow::Quit,
+    }
 }
 
 // ── Rendering ─────────────────────────────────────────────────────────────────
@@ -320,7 +380,7 @@ fn render_status_bar(
     addr: &str,
     area: ratatui::layout::Rect,
 ) {
-    let text = build_status_bar_line(addr, state.last_error.as_deref());
+    let text = build_status_bar_line(addr, state.last_error.as_deref(), state.ended_streams());
     let paragraph = Paragraph::new(text).style(Style::default().fg(Color::DarkGray));
     f.render_widget(paragraph, area);
 }
@@ -330,13 +390,27 @@ fn render_status_bar(
 /// Build the status-bar [`Line`] from pure inputs.
 ///
 /// Extracted from `render_status_bar` so the render path can be tested without
-/// terminal I/O.
-pub(crate) fn build_status_bar_line(addr: &str, error: Option<&str>) -> Line<'static> {
+/// terminal I/O. An error takes precedence over `ended`, the names of the
+/// watch streams that ended (from [`DashboardState::ended_streams`]); either
+/// one replaces the "Live" indicator.
+pub(crate) fn build_status_bar_line(
+    addr: &str,
+    error: Option<&str>,
+    ended: Option<&str>,
+) -> Line<'static> {
     if let Some(err) = error {
         Line::from(vec![
             Span::styled(" error: ", Style::default().fg(Color::Red)),
             Span::raw(err.to_owned()),
             Span::raw(" | not updating | q: quit"),
+        ])
+    } else if let Some(ended) = ended {
+        Line::from(vec![
+            Span::raw(format!(" Daemon: {addr} | ")),
+            Span::styled(format!("○ {ended}"), Style::default().fg(Color::Yellow)),
+            Span::raw(" | "),
+            Span::styled("q", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(": quit"),
         ])
     } else {
         Line::from(vec![
@@ -483,6 +557,7 @@ mod tests {
         assert!(s.peers.is_empty());
         assert!(s.routes.is_empty());
         assert!(s.last_error.is_none());
+        assert!(s.ended_streams().is_none());
     }
 
     // ── apply_peer_event ─────────────────────────────────────────────────────
@@ -762,7 +837,7 @@ mod tests {
 
     #[test]
     fn status_bar_live_contains_addr_and_live_indicator() {
-        let line = build_status_bar_line("http://localhost:50051", None);
+        let line = build_status_bar_line("http://localhost:50051", None, None);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(
             text.contains("Daemon: http://localhost:50051"),
@@ -774,7 +849,7 @@ mod tests {
 
     #[test]
     fn status_bar_live_indicator_is_green() {
-        let line = build_status_bar_line("http://127.0.0.1:50051", None);
+        let line = build_status_bar_line("http://127.0.0.1:50051", None, None);
         let live_span = line
             .spans
             .iter()
@@ -785,7 +860,8 @@ mod tests {
 
     #[test]
     fn status_bar_error_shows_message() {
-        let line = build_status_bar_line("http://localhost:50051", Some("connection refused"));
+        let line =
+            build_status_bar_line("http://localhost:50051", Some("connection refused"), None);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("error:"), "error label: {text}");
         assert!(text.contains("connection refused"), "error message: {text}");
@@ -793,8 +869,196 @@ mod tests {
 
     #[test]
     fn status_bar_error_first_span_is_red() {
-        let line = build_status_bar_line("http://localhost:50051", Some("oops"));
+        let line = build_status_bar_line("http://localhost:50051", Some("oops"), None);
         assert_eq!(line.spans[0].style.fg, Some(Color::Red));
+    }
+
+    // ── next_step: watch streams that end (issue #409) ───────────────────────
+
+    use futures::stream;
+
+    /// A peer stream that delivers `events`, then ends.
+    fn peers_then_end(
+        events: Vec<Result<PeerEvent, ClientError>>,
+    ) -> impl Stream<Item = Result<PeerEvent, ClientError>> + Unpin {
+        stream::iter(events)
+    }
+
+    /// A route stream that delivers `events`, then ends.
+    fn routes_then_end(
+        events: Vec<Result<RouteEvent, ClientError>>,
+    ) -> impl Stream<Item = Result<RouteEvent, ClientError>> + Unpin {
+        stream::iter(events)
+    }
+
+    /// Runs `next_step` until `done` holds, failing after `MAX_STEPS` steps or
+    /// five seconds. Without the fix a stream's end was never recorded, so
+    /// `done` never held. A finished stream answers at once on every poll, so
+    /// that loop never yields to the timer: the step limit is what ends it.
+    async fn step_until<P, R>(
+        state: &mut DashboardState,
+        keys: &mut mpsc::Receiver<event::KeyEvent>,
+        peers: &mut P,
+        routes: &mut R,
+        done: impl Fn(&DashboardState) -> bool,
+    ) where
+        P: Stream<Item = Result<PeerEvent, ClientError>> + Unpin,
+        R: Stream<Item = Result<RouteEvent, ClientError>> + Unpin,
+    {
+        const MAX_STEPS: usize = 100;
+        let run = async {
+            for _ in 0..MAX_STEPS {
+                if done(state) {
+                    return;
+                }
+                assert_eq!(next_step(state, keys, peers, routes).await, Flow::Continue);
+            }
+            assert!(done(state), "not recorded within {MAX_STEPS} steps");
+        };
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the dashboard records the stream's end");
+    }
+
+    fn status_text(state: &DashboardState) -> String {
+        build_status_bar_line(
+            "http://127.0.0.1:50051",
+            state.last_error.as_deref(),
+            state.ended_streams(),
+        )
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn peer_stream_ending_cleanly_stops_showing_live() {
+        let (_key_tx, mut keys) = mpsc::channel(1);
+        let peer = make_peer(Ipv4Addr::new(10, 0, 0, 1), SessionState::Established, None);
+        let mut peers = peers_then_end(vec![
+            peer_event(PeerEvent::Current, peer),
+            end_initial_peer(),
+        ]);
+        let mut routes = stream::pending();
+        let mut state = DashboardState::new();
+
+        step_until(&mut state, &mut keys, &mut peers, &mut routes, |s| {
+            s.peer_stream_ended
+        })
+        .await;
+
+        // The events before the end were applied; only the peer stream ended.
+        assert_eq!(state.peers.len(), 1);
+        assert!(!state.route_stream_ended);
+        assert!(state.last_error.is_none());
+        let text = status_text(&state);
+        assert!(!text.contains("Live"), "still claims live: {text}");
+        assert!(
+            text.contains("peer stream ended"),
+            "names the stream: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn route_stream_ending_cleanly_stops_showing_live() {
+        let (_key_tx, mut keys) = mpsc::channel(1);
+        let mut peers = stream::pending();
+        let mut routes = routes_then_end(vec![route_announced(make_route(
+            "192.0.2.0/24",
+            Ipv4Addr::new(10, 0, 0, 1),
+        ))]);
+        let mut state = DashboardState::new();
+
+        step_until(&mut state, &mut keys, &mut peers, &mut routes, |s| {
+            s.route_stream_ended
+        })
+        .await;
+
+        assert_eq!(state.routes.len(), 1);
+        assert!(!state.peer_stream_ended);
+        let text = status_text(&state);
+        assert!(!text.contains("Live"), "still claims live: {text}");
+        assert!(
+            text.contains("route stream ended"),
+            "names the stream: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn both_streams_ending_names_both() {
+        let (_key_tx, mut keys) = mpsc::channel(1);
+        let mut peers = peers_then_end(vec![]);
+        let mut routes = routes_then_end(vec![]);
+        let mut state = DashboardState::new();
+
+        step_until(&mut state, &mut keys, &mut peers, &mut routes, |s| {
+            s.peer_stream_ended && s.route_stream_ended
+        })
+        .await;
+
+        let text = status_text(&state);
+        assert!(!text.contains("Live"), "still claims live: {text}");
+        assert!(
+            text.contains("peer and route streams ended"),
+            "names both: {text}"
+        );
+    }
+
+    /// The keyboard still works once both streams have ended: the user must
+    /// be able to quit a dashboard that no longer updates.
+    #[tokio::test]
+    async fn quit_key_works_after_both_streams_end() {
+        let (key_tx, mut keys) = mpsc::channel(1);
+        let mut peers = peers_then_end(vec![]);
+        let mut routes = routes_then_end(vec![]);
+        let mut state = DashboardState::new();
+        step_until(&mut state, &mut keys, &mut peers, &mut routes, |s| {
+            s.peer_stream_ended && s.route_stream_ended
+        })
+        .await;
+
+        key_tx
+            .send(event::KeyEvent::from(KeyCode::Char('q')))
+            .await
+            .unwrap();
+        let flow = tokio::time::timeout(
+            Duration::from_secs(5),
+            next_step(&mut state, &mut keys, &mut peers, &mut routes),
+        )
+        .await
+        .expect("the key press is read");
+        assert_eq!(flow, Flow::Quit);
+    }
+
+    /// A stream that fails then ends: the error, not the end, is what the
+    /// status bar reports.
+    #[tokio::test]
+    async fn error_before_end_is_still_shown() {
+        let (_key_tx, mut keys) = mpsc::channel(1);
+        let mut peers = peers_then_end(vec![Err(rpc_error())]);
+        let mut routes = stream::pending();
+        let mut state = DashboardState::new();
+
+        step_until(&mut state, &mut keys, &mut peers, &mut routes, |s| {
+            s.peer_stream_ended
+        })
+        .await;
+
+        let text = status_text(&state);
+        assert!(text.contains("daemon down"), "error shown: {text}");
+        assert!(!text.contains("Live"), "still claims live: {text}");
+    }
+
+    #[test]
+    fn status_bar_stopped_indicator_is_yellow() {
+        let line = build_status_bar_line("http://127.0.0.1:50051", None, Some("peer stream ended"));
+        let span = line
+            .spans
+            .iter()
+            .find(|s| s.content.contains("ended"))
+            .unwrap();
+        assert_eq!(span.style.fg, Some(Color::Yellow));
     }
 
     // ── Snapshot tests (ratatui TestBackend) ─────────────────────────────────
@@ -882,6 +1146,16 @@ mod tests {
     fn snapshot_render_status_bar_error() {
         let mut state = DashboardState::new();
         state.last_error = Some("connection refused".to_owned());
+        let output = render_to_string(80, 1, |f| {
+            render_status_bar(f, &state, "http://127.0.0.1:50051", f.area());
+        });
+        insta::assert_snapshot!(output);
+    }
+
+    #[test]
+    fn snapshot_render_status_bar_stream_ended() {
+        let mut state = DashboardState::new();
+        state.route_stream_ended = true;
         let output = render_to_string(80, 1, |f| {
             render_status_bar(f, &state, "http://127.0.0.1:50051", f.area());
         });
