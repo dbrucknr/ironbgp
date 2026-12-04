@@ -81,7 +81,11 @@ impl From<ConvertError> for ClientError {
 }
 
 /// Error produced while converting a proto message into a domain type.
+///
+/// Each variant means the daemon sent something its schema does not allow, or
+/// a value this client does not know.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ConvertError {
     /// A string field that should be an IP address could not be parsed.
     InvalidAddress(String),
@@ -89,6 +93,30 @@ pub enum ConvertError {
     UnknownEnumValue(&'static str, i32),
     /// An extended community byte slice was not exactly 8 bytes.
     BadExtendedCommunityLen(usize),
+    /// A string field that should be a CIDR prefix is not one.
+    InvalidPrefix(String),
+    /// A field the message must carry is absent.
+    MissingField {
+        /// Which message, e.g. `"WITHDRAWN RouteEvent"`.
+        message: &'static str,
+        /// The absent field.
+        field: &'static str,
+    },
+    /// A field the message must not carry is present.
+    UnexpectedField {
+        /// Which message.
+        message: &'static str,
+        /// The field that should be absent.
+        field: &'static str,
+    },
+    /// A route is local by one field and learned from a peer by another:
+    /// `peer_address` is `"local"` exactly when `peer_type` is unspecified.
+    RoutePeerMismatch {
+        /// The wire `peer_address`.
+        peer_address: String,
+        /// The wire `peer_type`.
+        peer_type: i32,
+    },
 }
 
 impl std::fmt::Display for ConvertError {
@@ -99,6 +127,16 @@ impl std::fmt::Display for ConvertError {
             Self::BadExtendedCommunityLen(n) => {
                 write!(f, "extended community must be 8 bytes, got {n}")
             }
+            Self::InvalidPrefix(s) => write!(f, "invalid CIDR prefix: {s:?}"),
+            Self::MissingField { message, field } => write!(f, "{message} without {field}"),
+            Self::UnexpectedField { message, field } => write!(f, "{message} with {field}"),
+            Self::RoutePeerMismatch {
+                peer_address,
+                peer_type,
+            } => write!(
+                f,
+                "route peer {peer_address:?} does not match peer type {peer_type}"
+            ),
         }
     }
 }

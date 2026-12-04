@@ -1,3 +1,7 @@
+mod large_set;
+
+pub use large_set::LargeCommunities;
+
 /// A standard 32-bit BGP community (RFC 1997).
 ///
 /// Communities are tags attached to routes that carry policy signals between

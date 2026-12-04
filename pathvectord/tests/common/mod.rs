@@ -516,7 +516,11 @@ impl Daemon {
 
     pub async fn originated(&mut self) -> (DaemonInstanceId, Vec<String>) {
         let originated = self.client.originated_routes().await.unwrap();
-        let mut prefixes: Vec<String> = originated.routes.into_iter().map(|r| r.prefix).collect();
+        let mut prefixes: Vec<String> = originated
+            .routes
+            .into_iter()
+            .map(|r| r.prefix.into())
+            .collect();
         prefixes.sort();
         (originated.daemon_instance_id.unwrap(), prefixes)
     }

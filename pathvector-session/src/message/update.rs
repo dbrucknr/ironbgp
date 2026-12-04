@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use pathvector_types::{
     AfiSafi, Aggregator, As4Path, AsPath, AsPathSegment, Asn, Community, ExtendedCommunity,
-    LargeCommunity, NextHop, Nlri, Origin,
+    LargeCommunities, LargeCommunity, NextHop, Nlri, Origin,
 };
 
 use super::as_rules::apply_receive_rules;
@@ -791,7 +791,8 @@ fn decode_attr_value(
                 let ld2 = cur.read_u32()?;
                 lcs.push(LargeCommunity::new(ga, ld1, ld2));
             }
-            Ok(PathAttribute::LargeCommunities(lcs))
+            // RFC 8092 §3: redundant values are silently removed.
+            Ok(PathAttribute::LargeCommunities(lcs.into()))
         }
 
         _ => {
@@ -1380,8 +1381,9 @@ pub enum PathAttribute {
     /// the transition. Handled like [`PathAttribute::As4Path`].
     As4Aggregator { asn: u32, bgp_id: Ipv4Addr },
     /// `LARGE_COMMUNITY` (type 32, RFC 8092) — three-field community designed
-    /// for 4-byte ASN operators.
-    LargeCommunities(Vec<LargeCommunity>),
+    /// for 4-byte ASN operators. A set, so that the encoder cannot send a
+    /// value twice (RFC 8092 §3).
+    LargeCommunities(LargeCommunities),
     /// `ONLY_TO_CUSTOMER` (type 35, RFC 9234) — route-leak prevention marker.
     /// Carries the ASN of the peer the route was received from (ingress) or
     /// the local ASN (egress). Once set, must be preserved unchanged and must
@@ -1547,10 +1549,13 @@ mod tests {
             withdrawn: vec![],
             attributes: vec![
                 PathAttribute::Origin(Origin::Egp),
-                PathAttribute::LargeCommunities(vec![
-                    LargeCommunity::new(65000, 1, 100),
-                    LargeCommunity::new(65001, 2, 200),
-                ]),
+                PathAttribute::LargeCommunities(
+                    vec![
+                        LargeCommunity::new(65000, 1, 100),
+                        LargeCommunity::new(65001, 2, 200),
+                    ]
+                    .into(),
+                ),
             ],
             announced: vec![nlri4("192.0.2.0/24")],
         };

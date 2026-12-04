@@ -328,7 +328,7 @@ async fn unauthorized_callers_cannot_change_routing() {
         .await
         .expect("list originated")
         .into_iter()
-        .map(|route| route.prefix)
+        .map(|route| route.prefix.into())
         .collect();
     assert_eq!(originated, [KEPT]);
     let stored: Vec<_> = operator

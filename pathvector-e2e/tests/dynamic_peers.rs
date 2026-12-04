@@ -14,7 +14,7 @@ use std::{net::IpAddr, time::Duration};
 
 use pathvector_client::{
     DaemonClient,
-    types::{AddPeerParams, PeerEventType, SessionState},
+    types::{AddPeerParams, PeerEvent, SessionState},
 };
 use pathvector_e2e::{
     DynamicPeerHarness, wait_for_established, wait_for_peer_absent, wait_for_route,
@@ -240,10 +240,10 @@ async fn dynamic_peer_watch_peers_delivers_removed_event() {
         .expect("remove_peer must succeed");
 
     // Poll the stream until we see a Removed event or time out.
-    let removed = tokio::time::timeout(Duration::from_secs(15), async {
+    let ps = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             match stream.next().await {
-                Some(Ok(ev)) if ev.event_type == PeerEventType::Removed => break Some(ev),
+                Some(Ok(PeerEvent::Removed(peer))) => break Some(peer),
                 Some(Ok(_)) => {} // skip Current / EndInitial / Changed
                 Some(Err(e)) => panic!("watch_peers stream error: {e}"),
                 None => break None,
@@ -253,10 +253,6 @@ async fn dynamic_peer_watch_peers_delivers_removed_event() {
     .await
     .expect("timed out waiting for Removed event on watch_peers stream")
     .expect("watch_peers stream closed before Removed event");
-
-    let ps = removed
-        .peer
-        .expect("Removed event must carry a peer payload");
 
     assert_eq!(
         ps.address,

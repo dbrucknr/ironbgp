@@ -272,7 +272,9 @@ fn rfc7606_5_2_no_reachable_nlri_resets_the_session() {
 /// treat-as-withdraw possible.
 #[test]
 fn rfc7606_3_j_an_overrunning_mp_attribute_resets_the_session() {
-    let cases: [(&str, Vec<u8>); 6] = [
+    let cases: [(&str, Vec<u8>); 7] = [
+        // Flags that conflict (§5.3) change nothing about the verdict.
+        ("MP_REACH sent as well-known", vec![0x40, 0x0E, 28, 0x00]),
         ("MP_REACH one octet short", MP_REACH[..30].to_vec()),
         ("MP_UNREACH one octet short", MP_UNREACH[..12].to_vec()),
         (

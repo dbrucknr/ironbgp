@@ -30,7 +30,7 @@ use pathvector_types::AfiSafi;
 use pathvector_session::framing::BgpCodec;
 use pathvector_session::message::{
     BgpMessage, Capability, CeaseError, MsgHeaderError, NotificationError, NotificationMessage,
-    OpenMessage, OpenMsgError, RouteRefreshMessage, UpdateMessage,
+    OpenMessage, OpenMsgError, RouteRefreshMessage, UpdateMessage, UpdateMsgError,
 };
 use pathvector_session::transport::{
     SessionCommand, SessionConfig, SessionEvent, SessionHandle, SpawnedSessionHandle,
@@ -377,16 +377,298 @@ async fn unsupported_optional_parameter_is_retried() {
     let _peer = session.established().await;
 }
 
-/// An OPEN the decoder refuses without a NOTIFICATION mapping (here version 3,
-/// see `TODO.md`) still leaves the session retrying.
-#[tokio::test]
-async fn undecodable_open_without_a_notification_is_retried() {
+// ── Bodies that do not decode ────────────────────────────────────────────────
+//
+// Built octet by octet, so that the wire form does not depend on the encoder.
+// RFC 4271 §4.1: Marker (16 octets of ones), Length, Type.
+
+const OPEN: u8 = 1;
+const UPDATE: u8 = 2;
+const NOTIFICATION: u8 = 3;
+const ROUTE_REFRESH: u8 = 5;
+
+fn frame(msg_type: u8, body: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0xFF; 16];
+    bytes.extend(u16::try_from(19 + body.len()).unwrap().to_be_bytes());
+    bytes.push(msg_type);
+    bytes.extend(body);
+    bytes
+}
+
+/// An OPEN body with an acceptable fixed part: version, AS 65002, hold time 90,
+/// identifier 10.0.0.2, then `Opt Parm Len` and the parameters as given.
+fn open_body(version: u8, opt_len: u8, params: &[u8]) -> Vec<u8> {
+    let mut body = vec![version, 0xFD, 0xEA, 0, 90, 10, 0, 0, 2, opt_len];
+    body.extend(params);
+    body
+}
+
+/// An OPEN with one Capabilities parameter holding `capabilities`.
+fn open_with_capabilities(capabilities: &[u8]) -> Vec<u8> {
+    let length = u8::try_from(capabilities.len()).unwrap();
+    let mut params = vec![2, length];
+    params.extend(capabilities);
+    frame(OPEN, &open_body(4, length + 2, &params))
+}
+
+/// Sends `bytes` as the first message after the session's OPEN, expects the
+/// NOTIFICATION, then a retry that can reach Established.
+async fn open_sent_rejects(bytes: Vec<u8>, error: NotificationError, data: &[u8]) {
     let mut session = Session::start().await;
     let mut peer = session.accept().await;
-    let mut open = BgpMessage::Open(good_open()).encode();
-    open[19] = 3;
-    peer.send_bytes(&open).await;
-    assert_eq!(peer.recv().await, None);
+    peer.send_bytes(&bytes).await;
+    peer.rejected_with(error, data).await;
+    let _peer = session.established().await;
+}
+
+/// RFC 4271 §6.2: "Unsupported Version Number. The Data field is a 2-octet
+/// unsigned integer, which indicates the largest, locally-supported version
+/// number less than the version the remote BGP peer bid ..., or if the
+/// smallest, locally-supported version number is greater than the version the
+/// remote BGP peer bid, then the smallest, locally-supported version number."
+/// Only version 4 is supported, so either way the answer is 4.
+#[tokio::test]
+async fn unsupported_version_is_answered_with_version_4() {
+    for version in [0, 3, 5, 255] {
+        open_sent_rejects(
+            frame(OPEN, &open_body(version, 0, &[])),
+            NotificationError::OpenMessage(OpenMsgError::UnsupportedVersionNumber),
+            &[0, 4],
+        )
+        .await;
+    }
+}
+
+/// RFC 4271 §6.2: "If one of the Optional Parameters in the OPEN message is
+/// recognized, but is malformed, then the Error Subcode MUST be set to 0
+/// (Unspecific)." Here a Four-Octet AS capability (code 65) of two octets,
+/// where RFC 6793 §3 has four.
+#[tokio::test]
+async fn malformed_capability_is_open_error_unspecific() {
+    open_sent_rejects(
+        open_with_capabilities(&[65, 2, 0xFD, 0xEA]),
+        NotificationError::OpenMessage(OpenMsgError::Unknown(0)),
+        &[],
+    )
+    .await;
+}
+
+/// As above: a capability, a parameter, or the parameters running past what
+/// holds them.
+#[tokio::test]
+async fn truncated_optional_parameters_are_open_error_unspecific() {
+    for bytes in [
+        // A capability of 9 octets in a parameter holding none of them.
+        open_with_capabilities(&[2, 9]),
+        // A Capabilities parameter of 9 octets with none following.
+        frame(OPEN, &open_body(4, 2, &[2, 9])),
+        // Opt Parm Len of 9 with nothing following.
+        frame(OPEN, &open_body(4, 9, &[])),
+    ] {
+        open_sent_rejects(
+            bytes,
+            NotificationError::OpenMessage(OpenMsgError::Unknown(0)),
+            &[],
+        )
+        .await;
+    }
+}
+
+/// RFC 4271 §6.1: "if the Length field of an OPEN message is less than the
+/// minimum length of the OPEN message" (29, §4.2), "the Error Subcode MUST be
+/// set to Bad Message Length. The Data field MUST contain the erroneous Length
+/// field."
+#[tokio::test]
+async fn short_open_is_bad_message_length() {
+    open_sent_rejects(
+        frame(OPEN, &[4, 0xFD, 0xEA, 0, 90]),
+        NotificationError::MessageHeader(MsgHeaderError::BadMessageLength),
+        &[0, 24],
+    )
+    .await;
+}
+
+/// RFC 2918 §3: the ROUTE-REFRESH body is AFI, Res and SAFI, four octets. A
+/// shorter one has an erroneous Length (RFC 4271 §6.1). RFC 7313 §5's own
+/// error applies only with its capability, which is not advertised.
+#[tokio::test]
+async fn short_route_refresh_is_bad_message_length() {
+    open_sent_rejects(
+        frame(ROUTE_REFRESH, &[0, 1, 0]),
+        NotificationError::MessageHeader(MsgHeaderError::BadMessageLength),
+        &[0, 22],
+    )
+    .await;
+}
+
+/// Sends `bytes` in Established, expects the NOTIFICATION, and the session
+/// reporting that it ended with it.
+async fn established_rejects(bytes: Vec<u8>, error: NotificationError, data: &[u8]) {
+    let mut session = Session::start().await;
+    let mut peer = session.established().await;
+    peer.send_bytes(&bytes).await;
+    peer.rejected_with(error.clone(), data).await;
+    let event = session.next_event().await;
+    assert!(
+        matches!(
+            &event,
+            SessionEvent::Terminated(TerminationReason::NotificationSent(n))
+                if n.error == error && n.data == data
+        ),
+        "{event:?}"
+    );
+    let _peer = session.established().await;
+}
+
+/// RFC 4271 §6.3, kept by RFC 7606 §3 (b): "If the Withdrawn Routes Length or
+/// Total Attribute Length is too large (i.e., if Withdrawn Routes Length +
+/// Total Attribute Length + 23 exceeds the message Length), then the Error
+/// Subcode MUST be set to Malformed Attribute List."
+#[tokio::test]
+async fn update_lengths_past_the_message_are_malformed_attribute_list() {
+    for body in [[0, 9, 0, 0], [0, 0, 0, 9]] {
+        established_rejects(
+            frame(UPDATE, &body),
+            NotificationError::UpdateMessage(UpdateMsgError::MalformedAttributeList),
+            &[],
+        )
+        .await;
+    }
+}
+
+/// RFC 4271 §6.3: "If the field is syntactically incorrect, then the Error
+/// Subcode MUST be set to Invalid Network Field." RFC 7606 §5.3: incorrect if
+/// an NLRI length is over 32 or overruns the field; §3 (i) checks Withdrawn
+/// Routes the same way, and §3 (j) leaves the session reset in place.
+#[tokio::test]
+async fn syntactically_incorrect_nlri_is_invalid_network_field() {
+    for body in [
+        // NLRI: a /33.
+        vec![0, 0, 0, 0, 33, 10, 0, 0, 0, 0],
+        // NLRI: a /24 with one of its three octets.
+        vec![0, 0, 0, 0, 24, 10],
+        // Withdrawn Routes: a /33.
+        vec![0, 6, 33, 10, 0, 0, 0, 0, 0, 0],
+        // Withdrawn Routes: a /24 with one of its three octets.
+        vec![0, 2, 24, 10, 0, 0],
+    ] {
+        established_rejects(
+            frame(UPDATE, &body),
+            NotificationError::UpdateMessage(UpdateMsgError::InvalidNetworkField),
+            &[],
+        )
+        .await;
+    }
+}
+
+/// An attribute running past Total Attribute Length is treat-as-withdraw
+/// (RFC 7606 §4), but this UPDATE announces nothing to withdraw, so §5.2 resets
+/// the session.
+#[tokio::test]
+async fn attribute_overrun_is_malformed_attribute_list() {
+    // Total Attribute Length 3: ORIGIN, claiming 9 octets of value.
+    established_rejects(
+        frame(UPDATE, &[0, 0, 0, 3, 0x40, 1, 9]),
+        NotificationError::UpdateMessage(UpdateMsgError::MalformedAttributeList),
+        &[],
+    )
+    .await;
+}
+
+/// RFC 4271 §6.1: the minimum UPDATE is 23 octets (§4.3).
+#[tokio::test]
+async fn short_update_is_bad_message_length() {
+    established_rejects(
+        frame(UPDATE, &[0, 0, 0]),
+        NotificationError::MessageHeader(MsgHeaderError::BadMessageLength),
+        &[0, 22],
+    )
+    .await;
+}
+
+/// RFC 4271 §8.2.2 `OpenSent` and `OpenConfirm`: an `UpdateMsgErr` (Event 28) is
+/// among the events answered with a Finite State Machine Error; no UPDATE is
+/// examined before Established. RFC 6608 §4: subcode 1 or 2, data the type.
+#[tokio::test]
+async fn undecodable_update_before_established_is_an_fsm_error() {
+    let bad_update = frame(UPDATE, &[0, 9, 0, 0]);
+
+    open_sent_rejects(
+        bad_update.clone(),
+        NotificationError::FsmErrorOpenSent,
+        &[UPDATE],
+    )
+    .await;
+
+    let mut session = Session::start().await;
+    let mut peer = session.open_confirm().await;
+    peer.send_bytes(&bad_update).await;
+    peer.rejected_with(NotificationError::FsmErrorOpenConfirm, &[UPDATE])
+        .await;
+    let _peer = session.established().await;
+}
+
+/// RFC 4271 §8.2.2 `OpenConfirm`: "OPEN message checking detects an error (Event
+/// 22) ... sends a NOTIFICATION message with the appropriate error code".
+#[tokio::test]
+async fn undecodable_open_in_open_confirm_is_an_open_error() {
+    let mut session = Session::start().await;
+    let mut peer = session.open_confirm().await;
+    peer.send_bytes(&frame(OPEN, &open_body(3, 0, &[]))).await;
+    peer.rejected_with(
+        NotificationError::OpenMessage(OpenMsgError::UnsupportedVersionNumber),
+        &[0, 4],
+    )
+    .await;
+    let _peer = session.established().await;
+}
+
+/// RFC 4271 §8.2.2 Established lists `OpenMsgErr` (Event 22) with the events
+/// answered by a Finite State Machine Error.
+#[tokio::test]
+async fn undecodable_open_in_established_is_an_fsm_error() {
+    established_rejects(
+        frame(OPEN, &open_body(3, 0, &[])),
+        NotificationError::FsmErrorEstablished,
+        &[OPEN],
+    )
+    .await;
+}
+
+/// RFC 4271 §6.4: "If a peer sends a NOTIFICATION message, and the receiver of
+/// the message detects an error in that message, the receiver cannot use a
+/// NOTIFICATION message to report this error back to the peer."
+#[tokio::test]
+async fn malformed_notification_is_not_answered() {
+    // No body, and an Error Code with no Subcode.
+    for body in [&[][..], &[6][..]] {
+        let mut session = Session::start().await;
+        let mut peer = session.accept().await;
+        peer.send_bytes(&frame(NOTIFICATION, body)).await;
+        assert_eq!(peer.recv().await, None, "{body:?} was answered");
+        let _peer = session.established().await;
+    }
+}
+
+/// RFC 4724 §4: "the normal BGP procedures MUST be followed when the TCP
+/// session terminates due to the sending or receiving of a BGP NOTIFICATION
+/// message." One was received, however little of it can be read.
+#[tokio::test]
+async fn malformed_notification_ends_the_session_as_a_received_one() {
+    let mut session = Session::start().await;
+    let mut peer = session.established().await;
+    peer.send_bytes(&frame(NOTIFICATION, &[6])).await;
+    assert_eq!(peer.recv().await, None, "it was answered");
+    let event = session.next_event().await;
+    assert!(
+        matches!(
+            &event,
+            SessionEvent::Terminated(TerminationReason::Notification(n))
+                if n.error == NotificationError::Cease(CeaseError::Unknown(0))
+                    && n.data.is_empty()
+        ),
+        "{event:?}"
+    );
     let _peer = session.established().await;
 }
 
