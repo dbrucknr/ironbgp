@@ -13,6 +13,8 @@
 // operator; there is no error taxonomy worth a `# Errors` section on each.
 #![allow(clippy::missing_errors_doc)]
 
+#[doc(hidden)]
+pub mod negative_control;
 pub mod config;
 pub mod daemon;
 pub mod gaps;
