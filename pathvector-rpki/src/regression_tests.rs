@@ -8,6 +8,8 @@
 //! Expected behaviour is derived from the RFC 8210 text quoted on each test,
 //! not from what the implementation does.
 
+mod record_conflicts;
+
 use std::{
     net::Ipv4Addr,
     sync::{

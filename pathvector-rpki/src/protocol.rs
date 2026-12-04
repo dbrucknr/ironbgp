@@ -28,7 +28,7 @@
 //! [`Violation`], or says to ignore it.
 
 use crate::{
-    error::{PduError, RtrError, VrpError},
+    error::{PduError, RecordConflict, RtrError, VrpError},
     frame::FrameError,
     pdu::{EndOfDataIntervals, Pdu, RtrVersion},
 };
@@ -42,6 +42,10 @@ pub(crate) const ERROR_CODE_NO_DATA_AVAILABLE: u16 = 2;
 pub(crate) const ERROR_CODE_UNSUPPORTED_PROTOCOL_VERSION: u16 = 4;
 /// RFC 8210 §12 error code 5 ("Unsupported PDU Type").
 pub(crate) const ERROR_CODE_UNSUPPORTED_PDU_TYPE: u16 = 5;
+/// RFC 8210 §12 error code 6 ("Withdrawal of Unknown Record").
+pub(crate) const ERROR_CODE_WITHDRAWAL_OF_UNKNOWN_RECORD: u16 = 6;
+/// RFC 8210 §12 error code 7 ("Duplicate Announcement Received").
+pub(crate) const ERROR_CODE_DUPLICATE_ANNOUNCEMENT: u16 = 7;
 /// RFC 8210 §12 error code 8 ("Unexpected Protocol Version").
 pub(crate) const ERROR_CODE_UNEXPECTED_PROTOCOL_VERSION: u16 = 8;
 
@@ -210,6 +214,36 @@ impl Violation {
         Self {
             error: RtrError::VersionChanged { resumed, answered },
             report: None,
+            consequence: Consequence::ForgetResume,
+        }
+    }
+
+    /// A Prefix PDU that contradicts the records held (RFC 8210 §12 codes 6
+    /// and 7, both fatal; §5.6 for the duplicate, a SHOULD).
+    ///
+    /// The installed VRPs came from a completed transfer and stay. The resume
+    /// point is forgotten: the router's idea of the data and the cache's
+    /// disagree, so the incremental sequence cannot be trusted, and the same
+    /// Serial Query would draw the same change set again (§8.1: a Reset Query
+    /// when the router "fears that it has otherwise lost its way").
+    pub(crate) fn record_conflict(conflict: RecordConflict, record: String) -> Self {
+        let (code, text) = match conflict {
+            RecordConflict::DuplicateAnnouncement => (
+                ERROR_CODE_DUPLICATE_ANNOUNCEMENT,
+                "duplicate announcement received",
+            ),
+            RecordConflict::UnknownWithdrawal => (
+                ERROR_CODE_WITHDRAWAL_OF_UNKNOWN_RECORD,
+                "withdrawal of unknown record",
+            ),
+            RecordConflict::WithdrawalInResetResponse => (
+                ERROR_CODE_CORRUPT_DATA,
+                "withdrawal in a Reset Query response",
+            ),
+        };
+        Self {
+            error: RtrError::RecordConflict { conflict, record },
+            report: Some(ErrorReportSpec { code, text }),
             consequence: Consequence::ForgetResume,
         }
     }

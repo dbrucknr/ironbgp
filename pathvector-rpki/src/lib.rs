@@ -40,7 +40,7 @@ mod regression_tests;
 
 pub use cache::RtrStatus;
 pub use client::{RtrClient, RtrConfig, RtrHandle};
-pub use error::{PduError, RtrConfigError, RtrError, VrpError};
+pub use error::{PduError, RecordConflict, RtrConfigError, RtrError, VrpError};
 pub use pdu::RtrVersion;
 pub use table::{RoaTable, RoaValidity};
 
