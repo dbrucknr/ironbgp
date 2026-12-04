@@ -763,10 +763,10 @@ name = "pathvector-rib"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "hashbrown 0.17.2",
  "ipnetx",
  "pathvector-policy",
  "pathvector-types",
- "routemap",
 ]
 
 [[package]]
