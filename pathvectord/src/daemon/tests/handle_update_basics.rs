@@ -15,7 +15,7 @@ fn test_handle_update_inserts_route_with_all_attributes() {
             PathAttribute::LocalPref(200),
             PathAttribute::Med(50),
             PathAttribute::Communities(vec![Community::new(0x0001_0001)]),
-            PathAttribute::LargeCommunities(vec![LargeCommunity::new(65000, 1, 100)]),
+            PathAttribute::LargeCommunities(vec![LargeCommunity::new(65000, 1, 100)].into()),
             PathAttribute::ExtendedCommunities(vec![ExtendedCommunity::route_target_as2(65000, 1)]),
             PathAttribute::AtomicAggregate,
             PathAttribute::Aggregator(Aggregator::new(Asn::new(65001), Ipv4Addr::new(1, 1, 1, 1))),
