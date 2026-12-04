@@ -7,6 +7,8 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 
+pub(crate) use crate::planned_restart::PreviousStop;
+
 /// RFC 4724 §3: the Restart State ("R") bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RestartState {
@@ -63,18 +65,25 @@ impl LocalRestartBits {
 
     /// For a session with a peer of the given history. `restart` says whether
     /// the process counts itself as restarted, which matters only until the
-    /// first Established session.
+    /// first Established session. `first_open` is the F bit until then:
+    /// [`ForwardingState::NotPreserved`] unless [`first_open_forwarding`]
+    /// allowed it.
     ///
-    /// Until then F is clear, whatever `restart` says: startup removes the
-    /// kernel routes a previous run installed, so RFC 4724 §4.1 does not allow
-    /// F ("can be set only if the forwarding state has indeed been preserved
-    /// for that address family during the restart"). A clear F bit is also
-    /// right where there was no previous run, as the peer then retains nothing.
-    pub(super) fn for_open(history: SessionHistory, restart: RestartState) -> Self {
+    /// By default F is clear until then, whatever `restart` says: startup
+    /// removes the kernel routes a previous run installed, so RFC 4724 §4.1
+    /// does not allow F ("can be set only if the forwarding state has indeed
+    /// been preserved for that address family during the restart"). A clear F
+    /// bit is also right where there was no previous run, as the peer then
+    /// retains nothing.
+    pub(super) fn for_open(
+        history: SessionHistory,
+        restart: RestartState,
+        first_open: ForwardingState,
+    ) -> Self {
         match history {
             SessionHistory::NeverEstablished => Self {
                 restart,
-                forwarding: ForwardingState::NotPreserved,
+                forwarding: first_open,
             },
             SessionHistory::EstablishedSinceStart => Self::RE_ESTABLISHING,
         }
@@ -86,6 +95,25 @@ impl LocalRestartBits {
 
     pub(super) fn forwarding(self) -> ForwardingState {
         self.forwarding
+    }
+}
+
+/// The F bit of each OPEN before the first Established session with a peer.
+///
+/// Set only when the operator allowed it (`forwarding_state_after_restart`,
+/// which validation refuses unless `fib_install = false` and
+/// `shutdown_mode = "retain"`) **and** the previous process stopped for a
+/// planned restart. RFC 4724 §4.1: "Unless allowed via configuration, the
+/// "Forwarding State" bit for an address family in the capability can be set
+/// only if the forwarding state has indeed been preserved", and "If one wants
+/// to apply graceful restart only when the restart is planned (as opposed to
+/// both planned and unplanned restart), then one way to accomplish this would
+/// be to set the Forwarding State bit to 1 after a planned restart, and to 0
+/// in all other cases." ADR-027.
+pub(super) fn first_open_forwarding(allowed: bool, previous: PreviousStop) -> ForwardingState {
+    match (allowed, previous) {
+        (true, PreviousStop::Planned) => ForwardingState::Preserved,
+        _ => ForwardingState::NotPreserved,
     }
 }
 
@@ -117,7 +145,11 @@ mod tests {
     #[test]
     fn nothing_is_preserved_before_the_first_established_session() {
         for restart in [RestartState::Restarted, RestartState::NotRestarted] {
-            let bits = LocalRestartBits::for_open(SessionHistory::NeverEstablished, restart);
+            let bits = LocalRestartBits::for_open(
+                SessionHistory::NeverEstablished,
+                restart,
+                ForwardingState::NotPreserved,
+            );
             assert_eq!(bits.forwarding(), ForwardingState::NotPreserved);
             assert_eq!(bits.restart(), restart);
         }
@@ -126,9 +158,49 @@ mod tests {
     #[test]
     fn after_an_established_session_state_is_preserved_and_not_restarted() {
         for restart in [RestartState::Restarted, RestartState::NotRestarted] {
-            let bits = LocalRestartBits::for_open(SessionHistory::EstablishedSinceStart, restart);
+            for first_open in [ForwardingState::Preserved, ForwardingState::NotPreserved] {
+                let bits = LocalRestartBits::for_open(
+                    SessionHistory::EstablishedSinceStart,
+                    restart,
+                    first_open,
+                );
+                assert_eq!(bits.forwarding(), ForwardingState::Preserved);
+                assert_eq!(bits.restart(), RestartState::NotRestarted);
+            }
+        }
+    }
+
+    /// ADR-027: the configured first-open F bit reaches the OPEN before the
+    /// first Established session, and `restart` still governs only R.
+    #[test]
+    fn a_planned_restart_with_the_setting_claims_preserved_forwarding_on_the_first_open() {
+        for restart in [RestartState::Restarted, RestartState::NotRestarted] {
+            let bits = LocalRestartBits::for_open(
+                SessionHistory::NeverEstablished,
+                restart,
+                ForwardingState::Preserved,
+            );
             assert_eq!(bits.forwarding(), ForwardingState::Preserved);
-            assert_eq!(bits.restart(), RestartState::NotRestarted);
+            assert_eq!(bits.restart(), restart);
+        }
+    }
+
+    /// RFC 4724 §4.1: F after a planned restart "and to 0 in all other
+    /// cases"; and without the operator's configuration, never.
+    #[test]
+    fn first_open_forwarding_needs_both_the_setting_and_a_planned_restart() {
+        use PreviousStop::{Planned, Unknown};
+        for (allowed, previous, expected) in [
+            (true, Planned, ForwardingState::Preserved),
+            (true, Unknown, ForwardingState::NotPreserved),
+            (false, Planned, ForwardingState::NotPreserved),
+            (false, Unknown, ForwardingState::NotPreserved),
+        ] {
+            assert_eq!(
+                first_open_forwarding(allowed, previous),
+                expected,
+                "allowed = {allowed}, previous = {previous:?}"
+            );
         }
     }
 
