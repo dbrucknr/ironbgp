@@ -262,9 +262,8 @@ Nothing is restarted here: each session task retries its own protocol failures.
 | A configured peer's session task | degraded until `RemovePeer` | `peer_session_task_dead` |
 
 Startup failures are coded `management_server_bind_failed`,
-`health_listener_bind_failed`, `no_bgp_listener`, `fib_writer_unavailable`,
-`fib_journal_unusable` and `planned_restart_record_stuck` (a planned-restart record exists and
-cannot be removed, so no sessions are opened over it: ADR-027).
+`health_listener_bind_failed`, `no_bgp_listener`, `fib_writer_unavailable` and
+`fib_journal_unusable`.
 
 ### Conditions that do not end the process
 
@@ -277,6 +276,7 @@ cannot be removed, so no sessions are opened over it: ADR-027).
 | RPKI holds no usable data: not synchronized, expired (RFC 8210 §6) or flushed (§5.1) | `rpki_data_unavailable` | RPKI required |
 | RPKI cache disconnected | `rpki_cache_disconnected` | never; usable data is retained |
 | `forwarding_state_after_restart` is on but its record's directory cannot be written, so every restart clears the F bit (ADR-027); found at startup | `planned_restart_record_unwritable` | never |
+| A planned-restart record exists and could not be removed: this start cleared the F bit, and the record was tainted so later starts do not believe it (ADR-027). Set for the life of the process; the detail names the path, the error and the taint | `planned_restart_record_stuck` | never |
 
 The route journal is recovered by the FIB writer itself: it rewrites it on a backoff and
 then applies what waited (`pathvectord/README.md`, "The route journal").

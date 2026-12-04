@@ -146,19 +146,16 @@ pub(crate) fn prepare(path: &Path, host: &dyn Host) -> Result<Prepared, Refused>
     } else {
         None
     };
-    // Only while it is used: with the setting off the record is only removed,
-    // and a start that cannot remove one does not believe it.
-    let planned_restart_record = if cfg.daemon.forwarding_state_after_restart {
-        cfg.planned_restart_record.as_deref()
-    } else {
-        None
-    };
     validation::check_paths(
         &Paths {
             config_file: path,
             sidecar: Replaced::sidecar(store.path()),
             fib_journal: journal.map(Replaced::fib_journal),
-            planned_restart_record: planned_restart_record.map(Replaced::planned_restart_record),
+            planned_restart_record: cfg
+                .planned_restart_record
+                .as_deref()
+                .map(Replaced::planned_restart_record),
+            forwarding_state_after_restart: cfg.daemon.forwarding_state_after_restart,
         },
         host,
         &mut report,

@@ -494,9 +494,12 @@ owns). Otherwise the setting cannot work. Before relying on it, check all of the
   (`pathvectord_health_degraded{reason="planned_restart_record_unwritable"}` is 0).
 
 After a planned restart, the start logs `the previous process stopped for a planned restart`.
-A start that finds a record it cannot remove exits 1 with `planned_restart_record_stuck` before
-opening any session. Fix the directory's permissions, or remove the file. A removed file only
-means the next restart is treated as unplanned.
+A start that finds a record it cannot remove still starts, with the F bit clear. It reports
+`planned_restart_record_stuck` as degraded until it exits; the detail names the path, the error
+and the taint. Expect the router to flush what it kept and relearn it from the replay, so
+blocking can lapse briefly, as in a restart without the setting. Fix the directory's permissions.
+The record has been made untrusted, so the next start will not set F either. If the detail says
+"NOT tainted", remove the file before the next start.
 
 `pathvectord check` refuses `forwarding_state_after_restart` with `replay_timeout` not below the
 advertised Restart Time; it cannot know the rest. A longer Restart Time or stale timer widens the

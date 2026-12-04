@@ -1401,26 +1401,57 @@ implementation's behaviour, and nothing here or in the operator documentation re
    - a record serves at most one start, so a crash after that start is unplanned again;
    - a start that exits before any session has still removed the record, so the next start has
      F = 0;
-   - **a start that cannot remove the record stops before opening any session**: exit 1,
-     startup code `planned_restart_record_stuck`. If that process ran sessions and then
-     crashed, a later start able to remove the record would take the crash for a planned
-     restart. The record cannot be marked used, because the directory write is what failed.
-     Two alternatives were considered:
-     - binding the record to the start that may use it (a nonce, or boot id, PID and start
-       time). That needs the start to persist "I have seen it", which also writes to the
-       directory, so it fails in exactly this case;
-     - believing it with the start running anyway. That makes the contract depend on a
-       transient condition.
+   - **a start that cannot remove the record still starts, with F = 0, degraded** (the
+     owner's decision, replacing an earlier refuse-to-start design). F is cleared before any
+     OPEN and the start takes the normal cold-start path: the replay hold, then End-of-RIB.
+     R is unaffected: R says the speaker restarted, F says forwarding was preserved, and a
+     cleanup failure only removes the evidence for the second. The start reports
+     `planned_restart_record_stuck` as degraded for its whole life, on `/readyz` and in
+     `pathvectord_health_degraded{reason}`, with the path, the removal error and the taint
+     (below) in the detail and in a structured error log line.
 
-     So no process runs sessions while a record is stuck. The record belongs to the first start
-     that *opens sessions* after the planned stop, and to no other. That start may set F
-     honestly: no session ran in between, so the peer has held our routes as stale since the
-     planned stop. A process that can never remove the record keeps failing to start, which
-     the operator fixes by making the directory writable or removing the file;
+     Refusing to start was rejected. It turns a cleanup failure into withdrawing everything
+     the daemon originates, and blocks recovery. Starting with F = 0 has a cost: the router
+     removes the routes it kept (RFC 4724 §4.2, "if the "Forwarding State" bit for a specific
+     address family is not set in the newly received Graceful Restart Capability ... the
+     Receiving Speaker MUST immediately remove all the stale routes from the peer that it is
+     retaining for that address family"). So blocking can lapse until the replayed routes
+     arrive. That is the same cost as a restart without the setting, and the daemon stays up to
+     repair it;
+   - **the invariant: a record is evidence for the first start after its planned stop, and
+     for no other.** A start that could not remove the record is that first start, so no
+     later start may believe the record, including the one that finally removes it. The
+     failing start must leave a trace that later starts see. It cannot write to the record's
+     directory (that is what failed), so it changes the record file itself, which needs no
+     directory permission:
+     - it rewrites the file in place to `state = untrusted`, which needs write permission on
+       the file. Only a record holding the line `state = planned`, which only the stop writes,
+       is believed;
+     - failing that, it sets the file's modification time to the epoch, which needs only
+       ownership. That puts it past any Restart Time.
+
+     Other mechanisms were considered:
+     - a nonce or boot-id binding checked against "seen" state needs that state written
+       somewhere;
+     - a taint marker in a second directory needs a second location that is writable when
+       the first is not, and none is guaranteed (the FIB journal and the sidecar default to the
+       configuration's directory, which is often the read-only one);
+     - comparing with evidence of a later start needs a write the daemon does not otherwise
+       make at each start.
+
+     All of these need some write, and the in-place taint needs the least: the file, not the
+     directory;
+   - **the limit.** A start for which neither taint works can leave no trace, for example on a
+     read-only filesystem, or with a file it neither owns nor can write. A later start that
+     can remove the record, within the Restart Time, would then believe it. That start says so:
+     the degraded detail and the log line read "NOT tainted". The operator should then remove
+     the record before the next start, or turn the setting off until it is removed;
    - a record is also believed only if it is no older than the Restart Time this configuration
-     advertises (from its modification time; a time in the future is not believed). Past that
-     time RFC 4724 §4.2 has the router delete the stale routes, so an older record could not
-     preserve anything. This bounds, for example, a planned stop followed by days down.
+     advertises (from its modification time; a time in the future is not believed). RFC 4724
+     §4.2: "If the session does not get re-established within the "Restart Time" that the peer
+     advertised previously, the Receiving Speaker MUST delete all the stale routes from the
+     peer that it is retaining." So an older record could not preserve anything. This bounds,
+     for example, a planned stop followed by days down.
 
    Errors fall to the old behaviour, never to a claim.
 3. **Validation refuses the setting** (`pathvectord check` and startup alike, ADR-015) unless
@@ -1552,6 +1583,10 @@ flush), and BIRD logged no removal of a wanted block only with the setting after
 
 - With the setting off, behaviour is unchanged, except that every start removes a stale
   record if one exists.
+- The record's path, and its temporary file, may not be the configuration file, the sidecar or
+  the FIB journal, or their temporary files. This is checked on resolved paths (relative paths,
+  `..` and symlinked directories followed), and with the setting off too, since every start
+  removes the record whatever the setting.
 - A record directory the daemon cannot write makes the setting a no-op. That is reported at
   startup, but it is not refused, because the fallback is F = 0 and refusing would stop all
   origination. Specifically: a validation warning, a WARN, and

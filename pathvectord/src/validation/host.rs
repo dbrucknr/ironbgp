@@ -32,6 +32,14 @@ pub(crate) enum PathState {
 /// The filesystem, as validation sees it.
 pub(crate) trait Host {
     fn state(&self, path: &Path) -> PathState;
+
+    /// `path` with its directory resolved, so that two spellings of one file
+    /// compare equal: absolute, `..` and symlinked directories followed. The
+    /// last component is kept as written, since the daemon removes or
+    /// replaces that name and never follows it.
+    fn resolve(&self, path: &Path) -> PathBuf {
+        path.to_owned()
+    }
 }
 
 /// The real filesystem.
@@ -64,6 +72,16 @@ impl Host for OsHost {
             PathState::Other
         }
     }
+
+    fn resolve(&self, path: &Path) -> PathBuf {
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        match (absolute.parent(), absolute.file_name()) {
+            (Some(dir), Some(name)) => fs::canonicalize(dir)
+                .map(|dir| dir.join(name))
+                .unwrap_or(absolute),
+            _ => absolute,
+        }
+    }
 }
 
 /// The files the daemon will use that validation can check.
@@ -73,9 +91,13 @@ pub(crate) struct Paths<'a> {
     pub(crate) sidecar: Replaced<'a>,
     /// The FIB journal, where routes are to be installed (and so recorded).
     pub(crate) fib_journal: Option<Replaced<'a>>,
-    /// The planned-restart record, while `forwarding_state_after_restart` is
-    /// on (ADR-027).
+    /// The planned-restart record (ADR-027). Every start removes it, whatever
+    /// the setting, so it is checked against the other files whatever the
+    /// setting.
     pub(crate) planned_restart_record: Option<Replaced<'a>>,
+    /// Whether `forwarding_state_after_restart` is on: only then is a record
+    /// that cannot be written worth a warning.
+    pub(crate) forwarding_state_after_restart: bool,
 }
 
 /// A file the daemon reads and then replaces: it writes the new contents to
@@ -189,13 +211,21 @@ pub(crate) fn check_paths(paths: &Paths<'_>, host: &dyn Host, report: &mut Repor
     }
 }
 
-/// The planned-restart record (ADR-027). Sharing a path with another file is
-/// refused, since every start removes the record. A record that cannot be
-/// written is a warning, not a refusal: the daemon then runs as with the
-/// setting off (F clear after every restart, the behaviour RFC 4724 §4.1
-/// asks for by default), which costs the restart gap but nothing else, while
-/// refusing to start would stop every route this daemon originates. Startup
-/// also tries the directory itself and reports the result on `/readyz`.
+/// The planned-restart record (ADR-027).
+///
+/// Every start removes the record and the stop replaces it through its
+/// temporary file, so neither may be another file the daemon uses: that file
+/// would be deleted or overwritten. Paths are compared resolved
+/// ([`Host::resolve`]), so a relative path, `..` or a symlinked directory
+/// does not hide a collision. Checked whatever the setting, since the
+/// removal happens whatever the setting.
+///
+/// A record that cannot be written is a warning, and only with the setting
+/// on: the daemon then runs as with the setting off (F clear after every
+/// restart, RFC 4724's default), which costs the restart gap but nothing
+/// else, while refusing to start would stop every route this daemon
+/// originates. Startup also tries the directory itself and reports the result
+/// on `/readyz`.
 fn check_planned_restart_record(
     paths: &Paths<'_>,
     record: &Replaced<'_>,
@@ -203,16 +233,42 @@ fn check_planned_restart_record(
     report: &mut Report,
 ) {
     let at = subject("the planned-restart record", record.path);
-    let journal = paths.fib_journal.as_ref().map(|j| j.path);
-    if record.path == paths.config_file
-        || record.path == paths.sidecar.path
-        || Some(record.path) == journal
-    {
-        report.error(
-            at,
-            "is also the configuration file, the sidecar or the FIB journal; every start \
-             removes the record, so it needs a file of its own",
-        );
+    let mut others = vec![
+        ("the configuration file", paths.config_file.to_owned()),
+        ("the sidecar", paths.sidecar.path.to_owned()),
+        (
+            "the sidecar's temporary file",
+            paths.sidecar.temporary.clone(),
+        ),
+    ];
+    if let Some(journal) = &paths.fib_journal {
+        others.push(("the FIB journal", journal.path.to_owned()));
+        others.push((
+            "the FIB journal's temporary file",
+            journal.temporary.clone(),
+        ));
+    }
+    let mut collides = false;
+    for (mine, path) in [
+        ("the record", record.path),
+        ("its temporary file", record.temporary.as_path()),
+    ] {
+        let resolved = host.resolve(path);
+        for (what, other) in &others {
+            if resolved == host.resolve(other) {
+                collides = true;
+                report.error(
+                    at.clone(),
+                    format!(
+                        "{mine} ({}) is also {what}; every start removes the record and \
+                         every planned stop replaces it, so it needs a file of its own",
+                        path.display()
+                    ),
+                );
+            }
+        }
+    }
+    if collides || !paths.forwarding_state_after_restart {
         return;
     }
     let usable = match host.state(record.path) {
@@ -341,6 +397,7 @@ mod tests {
                 sidecar: Replaced::sidecar(Path::new("/etc/pv/dynamic_peers.toml")),
                 fib_journal: journal.map(|j| Replaced::fib_journal(Path::new(j))),
                 planned_restart_record: None,
+                forwarding_state_after_restart: false,
             },
             fake,
             &mut report,
@@ -452,18 +509,119 @@ mod tests {
     const RECORD: &str = "/etc/pv/config.toml.planned-restart";
 
     fn run_record(fake: &Fake, record: &str, journal: Option<&str>) -> Report {
+        run_record_with(fake, "/etc/pv/config.toml", record, journal, true)
+    }
+
+    fn run_record_with(
+        host: &dyn Host,
+        config: &str,
+        record: &str,
+        journal: Option<&str>,
+        setting: bool,
+    ) -> Report {
         let mut report = Report::default();
         check_paths(
             &Paths {
-                config_file: Path::new("/etc/pv/config.toml"),
+                config_file: Path::new(config),
                 sidecar: Replaced::sidecar(Path::new("/etc/pv/dynamic_peers.toml")),
                 fib_journal: journal.map(|j| Replaced::fib_journal(Path::new(j))),
                 planned_restart_record: Some(Replaced::planned_restart_record(Path::new(record))),
+                forwarding_state_after_restart: setting,
             },
-            fake,
+            host,
             &mut report,
         );
         report
+    }
+
+    fn record_errors(report: &Report) -> Vec<String> {
+        report
+            .error_lines()
+            .into_iter()
+            .filter(|e| e.contains("planned-restart record") && e.contains("its own"))
+            .collect()
+    }
+
+    /// Every start removes the record whatever the setting, so a collision
+    /// is refused with the setting off too (Codex on #394). Writability is
+    /// only worth a warning with the setting on.
+    #[test]
+    fn a_colliding_record_is_refused_with_the_setting_off_too() {
+        let fake = base().with("/var/lib/pv", DIR_OK);
+        for shared in ["/etc/pv/config.toml", "/etc/pv/dynamic_peers.toml", JOURNAL] {
+            let report =
+                run_record_with(&fake, "/etc/pv/config.toml", shared, Some(JOURNAL), false);
+            assert!(!record_errors(&report).is_empty(), "{shared}: {report}");
+        }
+        let unwritable = Fake::default().with("/etc/pv", DIR_READ_ONLY);
+        let report = run_record_with(&unwritable, "/etc/pv/config.toml", RECORD, None, false);
+        assert!(record_warnings(&report).is_empty(), "{report}");
+    }
+
+    /// The stop writes the record's temporary file first, so that file must
+    /// not be another one either (Codex on #394).
+    #[test]
+    fn a_record_whose_temporary_file_is_another_file_is_refused() {
+        let fake = base().with("/var/lib/pv", DIR_OK);
+        let cases = [
+            // The configuration file itself.
+            ("/etc/pv/pv.tmp", "/etc/pv/pv.record", None),
+            // The sidecar's own temporary file.
+            ("/etc/pv/config.toml", "/etc/pv/dynamic_peers.record", None),
+            // The FIB journal.
+            (
+                "/etc/pv/config.toml",
+                "/var/lib/pv/j.record",
+                Some("/var/lib/pv/j.tmp"),
+            ),
+        ];
+        for (config, record, journal) in cases {
+            let report = run_record_with(&fake, config, record, journal, true);
+            let errors = record_errors(&report);
+            assert_eq!(errors.len(), 1, "{record}: {report}");
+            assert!(errors[0].contains("its temporary file"), "{}", errors[0]);
+        }
+    }
+
+    /// Two spellings of the configuration file, through `..` and through a
+    /// symlinked directory, are the same file (Codex on #394).
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_is_the_config_file_by_another_spelling_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir_all(real.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+        let config = real.join("config.toml");
+        fs::write(&config, "").unwrap();
+        let spellings = [
+            dir.path().join("link").join("config.toml"),
+            real.join("sub").join("..").join("config.toml"),
+        ];
+        for record in spellings {
+            let report = run_record_with(
+                &OsHost,
+                config.to_str().unwrap(),
+                record.to_str().unwrap(),
+                None,
+                false,
+            );
+            assert_eq!(
+                record_errors(&report).len(),
+                1,
+                "{}: {report}",
+                record.display()
+            );
+        }
+        // A different name in the same directory is not a collision.
+        let report = run_record_with(
+            &OsHost,
+            config.to_str().unwrap(),
+            real.join("config.toml.planned-restart").to_str().unwrap(),
+            None,
+            false,
+        );
+        assert!(record_errors(&report).is_empty(), "{report}");
     }
 
     fn record_warnings(report: &Report) -> Vec<String> {
@@ -581,6 +739,7 @@ mod tests {
                     sidecar: Replaced::sidecar(&sidecar),
                     fib_journal: Some(Replaced::fib_journal(journal)),
                     planned_restart_record: None,
+                    forwarding_state_after_restart: false,
                 },
                 &OsHost,
                 &mut report,

@@ -8,37 +8,51 @@
 //! other cases."
 //!
 //! A starting process cannot tell a planned stop from a crash by itself, so
-//! the stopping one leaves a file saying so: the configuration file's path
-//! with `.planned-restart` appended. The rules:
+//! the stopping one leaves a file saying so, at `[daemon]
+//! planned_restart_record` (by default the configuration file's path with
+//! `.planned-restart` appended).
+//!
+//! **The invariant: a record is evidence of a planned restart for the first
+//! start after that stop, and for no other.** F = 1 needs positive evidence;
+//! anything missing, damaged, old or doubtful gives F = 0, the RFC's default.
+//! The rules:
 //!
 //! - **Written** at the end of a requested `retain` stop, only while the
-//!   setting is on (`record`). Nothing else writes it.
+//!   setting is on (`record`), with the line [`PLANNED`]. Nothing else writes
+//!   that line.
 //! - **Removed** by every start, the setting on or off, before any session
-//!   exists (`take`). So a record is used by at most one start, and a crash
-//!   after that start leaves none: the next start finds nothing and clears F.
-//! - **A record that cannot be removed stops the start**, before any
-//!   session. A process that ran sessions over a record it could not remove
-//!   would leave it for the start after its own crash, which would take that
-//!   crash for a planned restart. Nothing can mark the record used without
-//!   writing to its directory, which is what failed, so no process runs
-//!   sessions while one is stuck: the record belongs to the first start that
-//!   opens sessions after the planned stop, and to no other.
-//! - **A record older than the Restart Time is not believed.** Such a record
-//!   was left by a start that could not remove it, then outlived a later
-//!   process: a crash of that process must not read as planned. Nor can an
-//!   older record matter to the router: RFC 4724 §4.2, "If the session does
-//!   not get re-established within the "Restart Time" that the peer
-//!   advertised previously, the Receiving Speaker MUST delete all the stale
-//!   routes from the peer". Its age is from its modification time; one in the
-//!   future is not believed either. Only the file's existence and age matter;
-//!   its text is for people.
+//!   exists (`take`). A record this start removed is believed only if it
+//!   holds [`PLANNED`] and is no older than the Restart Time.
+//! - **A record that cannot be removed is not believed, and is tainted** so
+//!   that no later start believes it either: the start that found it is the
+//!   first after the stop, and every later start is not. Removing it needs
+//!   the directory; tainting does not. The record is rewritten in place
+//!   (which needs only write permission on the file) to [`UNTRUSTED`], or
+//!   failing that its modification time is set to the epoch (which needs
+//!   only ownership), past any Restart Time. The start runs with F = 0 and
+//!   reports `planned_restart_record_stuck` as degraded for its lifetime.
+//! - **The limit.** A start that can neither remove the record nor change
+//!   the file (a read-only filesystem, say) can leave no trace without a
+//!   second writable location, and then a later start that can remove it,
+//!   within the Restart Time, believes it. That start reports the failure,
+//!   including that the record could not be tainted (ADR-027).
+//! - **A record older than the Restart Time is not believed.** RFC 4724 §4.2:
+//!   "If the session does not get re-established within the "Restart Time"
+//!   that the peer advertised previously, the Receiving Speaker MUST delete
+//!   all the stale routes from the peer that it is retaining." Its age is
+//!   from its modification time; one in the future is not believed either.
 
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::owner_only_file::OwnerOnlyFile;
+
+/// The line that makes a record evidence of a planned restart.
+pub(crate) const PLANNED: &str = "state = planned";
+/// What a start that could not remove a record writes over it.
+pub(crate) const UNTRUSTED: &str = "state = untrusted";
 
 /// How the previous process stopped, as far as this one can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -47,9 +61,60 @@ pub(crate) enum PreviousStop {
     /// removed that record before starting any session.
     Planned,
     /// Anything else: a first start, a crash or kill, a `withdraw` stop, a
-    /// stop with the setting off, or a record this process could not remove.
+    /// stop with the setting off, or a record this process could not remove
+    /// or did not believe.
     #[default]
     Unknown,
+}
+
+/// What a start found at the record's path.
+#[derive(Debug)]
+pub(crate) enum Taken {
+    /// Removed, and evidence of a planned restart.
+    Planned,
+    /// Nothing there, or removed and not believed.
+    Unknown,
+    /// There, and could not be removed. Not believed.
+    Stuck {
+        /// Why it could not be removed.
+        error: io::Error,
+        /// What was done so that no later start believes it.
+        taint: Taint,
+    },
+}
+
+impl Taken {
+    pub(crate) fn previous_stop(&self) -> PreviousStop {
+        match self {
+            Self::Planned => PreviousStop::Planned,
+            Self::Unknown | Self::Stuck { .. } => PreviousStop::Unknown,
+        }
+    }
+}
+
+/// How a record that could not be removed was made unbelievable.
+#[derive(Debug)]
+pub(crate) enum Taint {
+    /// Rewritten in place to [`UNTRUSTED`].
+    Rewritten,
+    /// Its modification time set to the epoch, past any Restart Time.
+    Backdated,
+    /// Neither could be done: the errors of the rewrite and of the backdate.
+    Failed(io::Error, io::Error),
+}
+
+impl std::fmt::Display for Taint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rewritten => write!(f, "rewritten as untrusted"),
+            Self::Backdated => write!(f, "backdated past any Restart Time"),
+            Self::Failed(rewrite, backdate) => write!(
+                f,
+                "NOT tainted (rewrite: {rewrite}; backdate: {backdate}): a later start that \
+                 can remove it within the Restart Time would believe it"
+            ),
+        }
+    }
 }
 
 /// Where the record for the configuration file at `config` is kept.
@@ -59,44 +124,84 @@ pub(crate) fn beside_config(config: &Path) -> PathBuf {
     path.into()
 }
 
-/// Removes the record at `path`, and says whether there was one no older
-/// than `restart_time`, the Restart Time this configuration advertises.
+/// Removes the record at `path`, and says whether it is evidence of a planned
+/// restart: it holds [`PLANNED`] and is no older than `restart_time`, the
+/// Restart Time this configuration advertises.
 ///
 /// Called once per start, before any session is spawned, whatever the
-/// configuration: a record left by an earlier process must not be found again
-/// after a later crash.
-///
-/// # Errors
-///
-/// Something is at `path` and could not be removed. The start must not go on
-/// to open sessions (see the module documentation).
-pub(crate) fn take(path: &Path, restart_time: Duration) -> io::Result<PreviousStop> {
+/// configuration. A record that cannot be removed is tainted (see the module
+/// documentation) and reported as [`Taken::Stuck`].
+pub(crate) fn take(path: &Path, restart_time: Duration) -> Taken {
+    // Read before the removal: what is believed is what was removed.
+    let contents = std::fs::read(path);
+    if matches!(&contents, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        return Taken::Unknown;
+    }
     let age = std::fs::metadata(path)
         .and_then(|m| m.modified())
-        .ok()
         .map(|written| written.elapsed());
     match std::fs::remove_file(path) {
-        Ok(()) => match age {
-            Some(Ok(age)) if age <= restart_time => {
-                tracing::info!(
-                    path = %path.display(),
-                    "the previous process stopped for a planned restart"
-                );
-                Ok(PreviousStop::Planned)
-            }
-            age => {
-                tracing::warn!(
-                    path = %path.display(),
-                    ?age,
-                    restart_time_secs = restart_time.as_secs(),
-                    "a planned-restart record older than the Restart Time, or of unknown \
-                     age, is not believed: this start counts as unplanned"
-                );
-                Ok(PreviousStop::Unknown)
-            }
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(PreviousStop::Unknown),
-        Err(e) => Err(e),
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Taken::Unknown,
+        Err(error) => {
+            return Taken::Stuck {
+                error,
+                taint: taint(path),
+            };
+        }
+    }
+    let planned = contents.as_deref().is_ok_and(holds_planned);
+    match age {
+        Ok(Ok(age)) if planned && age <= restart_time => {
+            tracing::info!(
+                path = %path.display(),
+                "the previous process stopped for a planned restart"
+            );
+            Taken::Planned
+        }
+        age => {
+            tracing::warn!(
+                path = %path.display(),
+                planned,
+                ?age,
+                restart_time_secs = restart_time.as_secs(),
+                "a planned-restart record that is untrusted, damaged, older than the \
+                 Restart Time or of unknown age is not believed: this start counts as \
+                 unplanned"
+            );
+            Taken::Unknown
+        }
+    }
+}
+
+fn holds_planned(contents: &[u8]) -> bool {
+    String::from_utf8_lossy(contents)
+        .lines()
+        .any(|line| line.trim() == PLANNED)
+}
+
+/// Makes the record at `path` unbelievable without its directory.
+fn taint(path: &Path) -> Taint {
+    let rewrite = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .and_then(|mut file| {
+            file.write_all(
+                format!(
+                    "# A start could not remove this record, so no later start may \
+                     believe it (ADR-027).\n{UNTRUSTED}\n"
+                )
+                .as_bytes(),
+            )?;
+            file.sync_all()
+        });
+    let Err(rewrite) = rewrite else {
+        return Taint::Rewritten;
+    };
+    match std::fs::File::open(path).and_then(|file| file.set_modified(SystemTime::UNIX_EPOCH)) {
+        Ok(()) => Taint::Backdated,
+        Err(backdate) => Taint::Failed(rewrite, backdate),
     }
 }
 
@@ -107,14 +212,15 @@ pub(crate) fn take(path: &Path, restart_time: Duration) -> io::Result<PreviousSt
 /// The write failed. The next start then counts as unplanned, which only
 /// costs the restart gap the setting exists to remove.
 pub(crate) fn record(path: &Path) -> io::Result<()> {
-    let stopped = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let stopped = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     OwnerOnlyFile::new(path.to_owned()).replace(
         format!(
             "# Written by pathvectord at a `retain` stop with \
              forwarding_state_after_restart = true (unix time {stopped}).\n\
-             # The next start removes it and sets the Forwarding State bit (ADR-027).\n"
+             # The next start removes it and sets the Forwarding State bit (ADR-027).\n\
+             {PLANNED}\n"
         )
         .as_bytes(),
     )
@@ -162,7 +268,7 @@ mod tests {
     fn no_record_is_not_a_planned_restart() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            take(&dir.path().join("x"), HOUR).unwrap(),
+            take(&dir.path().join("x"), HOUR).previous_stop(),
             PreviousStop::Unknown
         );
     }
@@ -175,9 +281,9 @@ mod tests {
         let path = dir.path().join("pathvectord.toml.planned-restart");
         record(&path).unwrap();
         assert!(path.exists());
-        assert_eq!(take(&path, HOUR).unwrap(), PreviousStop::Planned);
+        assert_eq!(take(&path, HOUR).previous_stop(), PreviousStop::Planned);
         assert!(!path.exists());
-        assert_eq!(take(&path, HOUR).unwrap(), PreviousStop::Unknown);
+        assert_eq!(take(&path, HOUR).previous_stop(), PreviousStop::Unknown);
     }
 
     #[test]
@@ -211,15 +317,119 @@ mod tests {
         }
     }
 
-    /// Something at the record's path that cannot be removed is an error,
-    /// for the start to stop on. Here it is a directory, which `remove_file`
-    /// refuses.
+    /// Something at the record's path that cannot be removed is not
+    /// believed, and reported. Here it is a directory, which `remove_file`
+    /// refuses and which cannot be rewritten; being ours, it is backdated.
     #[test]
-    fn a_record_that_cannot_be_removed_is_an_error() {
+    fn a_record_that_cannot_be_removed_is_stuck_and_not_believed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pathvectord.toml.planned-restart");
         std::fs::create_dir(&path).unwrap();
-        assert!(take(&path, HOUR).is_err());
+        let taken = take(&path, HOUR);
+        assert!(
+            matches!(
+                taken,
+                Taken::Stuck {
+                    taint: Taint::Backdated,
+                    ..
+                }
+            ),
+            "{taken:?}"
+        );
+        assert_eq!(taken.previous_stop(), PreviousStop::Unknown);
+    }
+
+    /// Only a record holding the planned line is evidence.
+    #[test]
+    fn a_record_without_the_planned_line_is_not_believed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pathvectord.toml.planned-restart");
+        for text in [
+            "",
+            "# a comment\n",
+            "state = untrusted\n",
+            "state = planned-ish\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(
+                take(&path, HOUR).previous_stop(),
+                PreviousStop::Unknown,
+                "{text:?}"
+            );
+            assert!(!path.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The case the taint exists for: the directory cannot be written, so
+    /// the record stays; the start rewrites it in place, and the start that
+    /// can finally remove it does not believe it.
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_record_is_rewritten_so_no_later_start_believes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pathvectord.toml.planned-restart");
+        record(&path).unwrap();
+        set_mode(dir.path(), 0o500);
+        if std::fs::remove_file(&path).is_ok() {
+            set_mode(dir.path(), 0o700);
+            return; // root: the bits do not bind
+        }
+        let first = take(&path, HOUR);
+        let second = take(&path, HOUR);
+        set_mode(dir.path(), 0o700);
+        assert!(
+            matches!(
+                first,
+                Taken::Stuck {
+                    taint: Taint::Rewritten,
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        assert!(matches!(second, Taken::Stuck { .. }), "{second:?}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains(UNTRUSTED));
+        assert_eq!(take(&path, HOUR).previous_stop(), PreviousStop::Unknown);
+        assert!(!path.exists());
+    }
+
+    /// A stuck record that cannot be rewritten either (read-only file) is
+    /// backdated past any Restart Time instead, which needs only ownership.
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_read_only_record_is_backdated_instead() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pathvectord.toml.planned-restart");
+        record(&path).unwrap();
+        set_mode(&path, 0o400);
+        set_mode(dir.path(), 0o500);
+        if std::fs::remove_file(&path).is_ok() {
+            set_mode(dir.path(), 0o700);
+            return; // root
+        }
+        let taken = take(&path, HOUR);
+        set_mode(dir.path(), 0o700);
+        assert!(
+            matches!(
+                taken,
+                Taken::Stuck {
+                    taint: Taint::Backdated,
+                    ..
+                }
+            ),
+            "{taken:?}"
+        );
+        assert!(std::fs::read_to_string(&path).unwrap().contains(PLANNED));
+        assert_eq!(
+            take(&path, Duration::from_secs(4095)).previous_stop(),
+            PreviousStop::Unknown
+        );
     }
 
     /// A start that could not remove a record leaves it behind; if that
@@ -239,14 +449,14 @@ mod tests {
             .set_modified(written)
             .unwrap();
         assert_eq!(
-            take(&path, Duration::from_secs(300)).unwrap(),
+            take(&path, Duration::from_secs(300)).previous_stop(),
             PreviousStop::Unknown
         );
         assert!(!path.exists());
 
         record(&path).unwrap();
         assert_eq!(
-            take(&path, Duration::from_secs(300)).unwrap(),
+            take(&path, Duration::from_secs(300)).previous_stop(),
             PreviousStop::Planned
         );
     }
@@ -265,6 +475,6 @@ mod tests {
             .unwrap()
             .set_modified(written)
             .unwrap();
-        assert_eq!(take(&path, HOUR).unwrap(), PreviousStop::Unknown);
+        assert_eq!(take(&path, HOUR).previous_stop(), PreviousStop::Unknown);
     }
 }

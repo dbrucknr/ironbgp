@@ -82,11 +82,14 @@ pub(crate) enum Condition {
     /// `forwarding_state_after_restart` is on but its record cannot be
     /// written, so every restart clears the Forwarding State bit (ADR-027).
     PlannedRestartRecordUnwritable,
+    /// A planned-restart record exists and could not be removed: this start
+    /// cleared the Forwarding State bit (ADR-027).
+    PlannedRestartRecordStuck,
 }
 
 impl Condition {
     /// Every condition, so that each has a metric series from the start.
-    pub(crate) const ALL: [Self; 13] = [
+    pub(crate) const ALL: [Self; 14] = [
         Self::BgpListenerDown(ListenerFamily::Ipv4),
         Self::BgpListenerDown(ListenerFamily::Ipv6),
         Self::RpkiCacheDisconnected,
@@ -100,6 +103,7 @@ impl Condition {
         Self::MetricsExporterDown,
         Self::PeerSessionTaskDead,
         Self::PlannedRestartRecordUnwritable,
+        Self::PlannedRestartRecordStuck,
     ];
 
     /// The stable, machine-readable reason code.
@@ -118,6 +122,7 @@ impl Condition {
             Self::MetricsExporterDown => "metrics_exporter_down",
             Self::PeerSessionTaskDead => "peer_session_task_dead",
             Self::PlannedRestartRecordUnwritable => "planned_restart_record_unwritable",
+            Self::PlannedRestartRecordStuck => "planned_restart_record_stuck",
         }
     }
 }

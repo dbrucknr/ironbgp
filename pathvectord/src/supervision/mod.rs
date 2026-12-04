@@ -203,8 +203,6 @@ pub(crate) enum Startup {
     FibWriter,
     /// Routes are to be installed and the kernel route journal cannot be used.
     FibJournal,
-    /// A planned-restart record exists and cannot be removed (ADR-027).
-    PlannedRestartRecord,
 }
 
 impl Startup {
@@ -215,7 +213,6 @@ impl Startup {
             Self::NoBgpListener => "no_bgp_listener",
             Self::FibWriter => "fib_writer_unavailable",
             Self::FibJournal => "fib_journal_unusable",
-            Self::PlannedRestartRecord => "planned_restart_record_stuck",
         }
     }
 }

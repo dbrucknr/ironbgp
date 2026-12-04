@@ -367,13 +367,20 @@ End-of-RIB follow the replayed set:
 with the setting off there is no record, F is clear, and the router flushes at reconnection as
 before (RFC 4724 §4.1: "set the Forwarding State bit to 1 after a planned restart, and to 0 in all
 other cases"). A record is used by one start only; every start removes it, the setting on or off.
-If it cannot be written, the next start counts as unplanned. If one exists and cannot be
-removed, the start stops before opening any session (exit 1, `planned_restart_record_stuck`): a
-process that ran sessions over it would leave it for the start after its own crash. A record
-older than the Restart
-Time this configuration advertises is removed but not believed: one that a start could not remove
-must not turn a later crash into a planned restart. Past that time the router has deleted the
-stale routes anyway (RFC 4724 §4.2).
+If it cannot be written, the next start counts as unplanned.
+
+**A record that cannot be removed** does not stop the daemon. The start clears F before any
+OPEN, runs as a cold start, and reports `planned_restart_record_stuck` as degraded on `/readyz`
+and in `pathvectord_health_degraded` for as long as it runs. The detail names the path, the error
+and what was done to the record. A record that a start could not remove is evidence for no later
+start, so that start taints it without needing the directory: it rewrites the file in place to
+`state = untrusted`, or failing that sets its modification time to the epoch. Only a record
+holding `state = planned` (written only by the stop) and no older than the advertised Restart Time
+is believed. Past that time the router has deleted the stale routes anyway (RFC 4724 §4.2). If
+neither taint is possible (a read-only filesystem, say), the detail says "NOT tainted". Remove the
+record before the next start then, or the next start able to remove it would believe it. F = 0
+makes the router remove the routes it kept (RFC 4724 §4.2), so blocking can lapse until the
+replay arrives, as in any restart without the setting.
 
 **Where the record goes.** The daemon's user must be able to create and remove files in the
 record's directory. A configuration directory owned by root (often `/etc/pathvectord/`) does not
@@ -387,12 +394,13 @@ starts rather than after a restart:
   if that fails, and reports `planned_restart_record_unwritable` as degraded on `/readyz` and in
   `pathvectord_health_degraded{reason="planned_restart_record_unwritable"}`.
 
-The daemon still starts and stays ready, and behaves as with the setting off. The exception is
-a record that already exists there and cannot be removed: that start stops, as above. This is a warning
+The daemon still starts and stays ready, and behaves as with the setting off. This is a warning
 and not a refusal on purpose. Failing to record only costs the restart gap the setting exists to
 remove: F is cleared, which is RFC 4724's default. Refusing to start would instead withdraw
 everything the daemon originates. A record path that is also the configuration file, the
-sidecar or the FIB journal **is** refused, since every start removes the record.
+sidecar or the FIB journal, or whose temporary file is one of them or theirs, **is** refused,
+whatever the setting, since every start removes the record. Paths are compared resolved, so
+`..`, a relative path or a symlinked directory does not hide a collision.
 
 **Refused** at startup and by `pathvectord check`, one error each, unless: `graceful_restart_time
 > 0`; `replay_timeout > 0` and below the advertised Restart Time; `fib_install = false`;

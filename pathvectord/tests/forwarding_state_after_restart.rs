@@ -277,18 +277,34 @@ async fn an_unwritable_record_directory_is_reported_at_startup() {
     assert_eq!(session.forwarding_state_bits(), [false, false]);
 }
 
-/// Codex's sequence on #394: a start that cannot remove the record, then a
-/// crash, then a start that can. If the middle process ran sessions, its
-/// crash would be read as the planned restart. So a record that cannot be
-/// removed stops the start before any session (`planned_restart_record_stuck`,
-/// exit 1), and there is no session for a crash to end. The record then
-/// still belongs to the first start that opens sessions after the planned
-/// stop. That start may set F: no session ran in between, so the peer has
-/// held our routes as stale since that stop, within the Restart Time. After
-/// it, a crash is unplanned again.
+/// `/readyz` once it answers and holds `code`, or `None` if it never does.
+async fn readyz_with(port: u16, code: &str) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(r) = readyz(port).filter(|r| r.contains(code)) {
+            return Some(r);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    None
+}
+
+/// The owner's rule for a record that cannot be removed (ADR-027): the
+/// daemon starts anyway, with F = 0 and `planned_restart_record_stuck` on
+/// `/readyz` for its lifetime, naming the path and the error; and the record
+/// is never again evidence of a planned restart, even for the start that can
+/// finally remove it.
+///
+/// The sequence:
+/// 1. A planned stop writes the record, and its directory becomes read-only.
+/// 2. Two starts in a row, each killed, give F = 0 and degraded.
+/// 3. The directory is writable again, and the start that removes the
+///    record still gives F = 0, with nothing degraded.
+/// 4. A new planned stop and start give F = 1 again.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_record_that_cannot_be_removed_stops_the_start_before_any_session() {
+async fn a_record_that_cannot_be_removed_is_never_believed_again() {
+    const STUCK: &str = "planned_restart_record_stuck";
     let state = tempfile::tempdir().unwrap();
     let dir = state.path().join("state");
     std::fs::create_dir(&dir).unwrap();
@@ -302,6 +318,7 @@ async fn a_record_that_cannot_be_removed_stops_the_start_before_any_session() {
         path.display()
     )
     .unwrap();
+    site.choose_health_port = true;
     let (daemon, _session) = first_run(&site, &peer).await;
     stop(daemon).await;
     assert!(path.exists());
@@ -313,26 +330,96 @@ async fn a_record_that_cannot_be_removed_stops_the_start_before_any_session() {
         eprintln!("skipped: permission bits do not bind for this user");
         return;
     }
-    let refused = site.run_to_exit();
+    for start in 1..=2 {
+        let mut daemon = site.start().await;
+        let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+        assert_eq!(
+            session.forwarding_state_bits(),
+            [false, false],
+            "stuck start {start}: F is cleared before the first OPEN"
+        );
+        let health = readyz_with(daemon.health_port, STUCK).await;
+        let health = health.unwrap_or_else(|| panic!("start {start}: {STUCK} never reported"));
+        assert!(
+            health.starts_with("HTTP/1.1 200"),
+            "degraded, not unready: {health}"
+        );
+        assert!(
+            health.contains(&path.display().to_string()) && health.contains("ermission denied"),
+            "the reason names the path and the error: {health}"
+        );
+        let log = daemon.log_text();
+        assert!(
+            log.contains(STUCK) && log.contains("cannot be removed"),
+            "a structured log line: {log}"
+        );
+        drop(session);
+        daemon.kill();
+        assert!(path.exists());
+    }
+
     set_mode(&dir, 0o700);
-    let text = String::from_utf8_lossy(&refused.stdout).into_owned()
-        + &String::from_utf8_lossy(&refused.stderr);
-    assert_eq!(refused.status.code(), Some(1), "{text}");
-    assert!(text.contains("planned_restart_record_stuck"), "{text}");
-    assert!(path.exists(), "still there for the next start");
-
-    // The first start that opens sessions since the planned stop.
     let mut daemon = site.start().await;
-    assert!(!path.exists());
+    assert!(!path.exists(), "cleanup succeeds");
     let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
-    assert_eq!(session.forwarding_state_bits(), [true, true]);
+    assert_eq!(
+        session.forwarding_state_bits(),
+        [false, false],
+        "a record an earlier start could not remove is not evidence"
+    );
+    let health = readyz(daemon.health_port).unwrap_or_default();
+    assert!(!health.contains(STUCK), "{health}");
     drop(session);
-    daemon.kill();
+    stop(daemon).await;
 
-    // And the crash of that one is unplanned.
     let mut daemon = site.start().await;
     let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
-    assert_eq!(session.forwarding_state_bits(), [false, false]);
+    assert_eq!(
+        session.forwarding_state_bits(),
+        [true, true],
+        "a new planned stop is evidence again"
+    );
+}
+
+/// A record path that is the configuration file under another spelling is
+/// refused with the setting off too, by `pathvectord check` and at startup,
+/// with the configuration named by a relative path (Codex on #394). Without
+/// the check, every start would delete the configuration file.
+#[tokio::test]
+async fn a_record_that_is_the_config_file_is_refused_and_deletes_nothing() {
+    let peer = RoutePeer::bind().await;
+    let mut site = site(&peer, false);
+    std::fs::create_dir(site.dir.path().join("sub")).unwrap();
+    site.daemon_lines
+        .push_str("planned_restart_record = \"sub/../config.toml\"\n");
+    site.write_config(0);
+    let config = site.config();
+    let before = std::fs::read_to_string(&config).unwrap();
+
+    let checked = std::process::Command::new(env!("CARGO_BIN_EXE_pathvectord"))
+        .args(["check", "config.toml"])
+        .current_dir(site.dir.path())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&checked.stdout).into_owned()
+        + &String::from_utf8_lossy(&checked.stderr);
+    assert_eq!(checked.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("planned-restart record") && text.contains("the configuration file"),
+        "{text}"
+    );
+
+    let started = std::process::Command::new(env!("CARGO_BIN_EXE_pathvectord"))
+        .arg("config.toml")
+        .current_dir(site.dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(started.status.code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        before,
+        "untouched"
+    );
 }
 
 /// `planned_restart_record` moves the record out of the configuration's
