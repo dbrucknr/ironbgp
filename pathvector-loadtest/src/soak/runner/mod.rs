@@ -508,23 +508,6 @@ impl Soak {
         true
     }
 
-    /// Whether the peer's session ends and then, within [`CLOSE_AFTER_END`],
-    /// its TCP connection does: a read of the socket returns end-of-file or
-    /// fails. A NOTIFICATION alone ends the session but not the connection.
-    async fn connection_closes(&self, i: Role) -> bool {
-        if !self.ends(i).await {
-            return false;
-        }
-        let ended = Instant::now();
-        while !self.peers[i].transport_closed() {
-            if ended.elapsed() >= CLOSE_AFTER_END {
-                return false;
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-        true
-    }
-
     // ── Daemon lifecycle ─────────────────────────────────────────────────────
 
     fn daemon_log_name(&self) -> String {

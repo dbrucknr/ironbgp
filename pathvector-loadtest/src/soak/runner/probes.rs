@@ -254,6 +254,30 @@ impl Soak {
     /// the error and reports the reason; it is never reset for its full queue.
     /// The other observers keep receiving every change meanwhile, and the
     /// stopped peer, once it reconnects, receives the current table.
+    /// What the stalled peer, reading again, sees of its connection's end:
+    /// whatever it can still read, then end-of-file or a reset on its socket,
+    /// before the harness closes anything. A NOTIFICATION read on a socket
+    /// left open is not it. The wait ends at a deadline fixed from the
+    /// recorded end (`ended_at`, or the NOTIFICATION if read first), not from
+    /// when the harness got round to looking. Times are from `stopped`.
+    async fn observe_close(&self, stopped: Instant, ended_at: Option<Instant>, s: &mut LongStall) {
+        let peer = &self.peers[Role::SlowPeer];
+        let since = |at: Instant| at.saturating_duration_since(stopped);
+        s.closed = match ended_at {
+            Some(ended_at) => {
+                let first = peer
+                    .link()
+                    .notification_at
+                    .map_or(ended_at, |n| n.min(ended_at));
+                peer.closed_by(first + CLOSE_AFTER_END).await.map(since)
+            }
+            None => peer.transport_closed().map(since),
+        };
+        let link = peer.link();
+        s.notification = link.notification;
+        s.notified = link.notification_at.map(since);
+    }
+
     pub(super) async fn hook_send_hold(&mut self) -> Res<HookOutcome> {
         /// A change for the others this often while waiting.
         const ROUND_EVERY: Duration = Duration::from_secs(10);
@@ -265,7 +289,8 @@ impl Soak {
         let mut s = LongStall {
             backed_up: None,
             ended: None,
-            connection_closed: false,
+            notified: None,
+            closed: None,
             watched: Duration::ZERO,
             notification: None,
             send_hold_expired: 0.0,
@@ -277,6 +302,8 @@ impl Soak {
         // was advertised to the others within the rate limit's interval.
         let mut generation = self.params.probe_rounds;
         let mut next_round = Instant::now();
+        // When the daemon was first seen not reporting it Established.
+        let mut ended_at = None;
         loop {
             let now = stopped.elapsed();
             if s.backed_up.is_none() && self.outbound(Role::SlowPeer).await?.backed_up_since(&start)
@@ -289,6 +316,7 @@ impl Soak {
                 .is_none()
             {
                 s.ended = Some(now);
+                ended_at = Some(Instant::now());
                 break;
             }
             if now >= watch_until(s.backed_up) {
@@ -312,11 +340,7 @@ impl Soak {
         }
         s.watched = stopped.elapsed();
         self.resume_reading();
-        // Whatever it can still read, then the end of the connection itself:
-        // end-of-file or a reset on the peer's socket, seen before the harness
-        // closes anything. A NOTIFICATION read on a socket left open is not it.
-        s.connection_closed = self.connection_closes(Role::SlowPeer).await;
-        s.notification = self.peers[Role::SlowPeer].link().notification;
+        self.observe_close(stopped, ended_at, &mut s).await;
         s.send_hold_expired =
             self.outbound(Role::SlowPeer).await?.send_hold_expired - start.send_hold_expired;
         s.logged = self.daemon_log().matches(SEND_HOLD_LOGGED).count() > logged_before;

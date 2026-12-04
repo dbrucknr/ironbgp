@@ -50,9 +50,12 @@ pub(super) const SEND_HOLD_LOGGED: &str = "Send Hold Timer Expired";
 pub(super) const SEND_HOLD_MARGIN: Duration = Duration::from_secs(30);
 
 /// How long after the session ends, by a NOTIFICATION or otherwise, the
-/// peer may wait to see its TCP connection end (RFC 9687 §5: it MUST be
-/// closed). RFC 9687 gives no time; closing follows the NOTIFICATION at once
-/// in the state machine (RFC 4271 §8.2.2), so this only absorbs a loaded host.
+/// peer may see its TCP connection end (RFC 9687 §5: it MUST be closed),
+/// measured between recorded event times: the first sign of the end (the
+/// daemon no longer reporting it Established, or the NOTIFICATION read) and
+/// the end-of-file or reset on the peer's socket. RFC 9687 gives no time;
+/// closing follows the NOTIFICATION at once in the state machine (RFC 4271
+/// §8.2.2), so this only absorbs a loaded host and the once-a-second polling.
 pub(super) const CLOSE_AFTER_END: Duration = Duration::from_secs(10);
 
 /// How long after a peer stopped reading the harness watches its session, as
@@ -216,11 +219,13 @@ pub(super) struct LongStall {
     pub backed_up: Option<Duration>,
     /// When the daemon stopped reporting it Established, from the same point.
     pub ended: Option<Duration>,
-    /// Whether the peer then saw the TCP connection itself end, within
-    /// [`CLOSE_AFTER_END`] of the session ending, once it read again:
-    /// end-of-file or a reset on its socket. Reading a NOTIFICATION does not
-    /// count: the daemon could send one and leave the connection open.
-    pub connection_closed: bool,
+    /// When the peer read a NOTIFICATION, from the same point.
+    pub notified: Option<Duration>,
+    /// When the peer saw the TCP connection itself end, from the same point:
+    /// end-of-file or a reset on its socket. Reading a NOTIFICATION is not
+    /// it: the daemon could send one and leave the connection open. `None` if
+    /// not seen by [`CLOSE_AFTER_END`] after the first sign of the end.
+    pub closed: Option<Duration>,
     /// How long the harness watched for that.
     pub watched: Duration,
     pub notification: Option<(u8, u8)>,
@@ -244,14 +249,26 @@ pub(super) fn long_stall_verdict(s: &LongStall) -> Result<String, String> {
     let notification = s
         .notification
         .map_or_else(|| "none read".to_string(), |(c, sc)| format!("{c}/{sc}"));
-    if let Some(ended) = s.ended
-        && !s.connection_closed
-    {
-        return Err(format!(
-            "the daemon stopped reporting it Established after {ended:?} (NOTIFICATION \
-             {notification}), but the connection stayed open: the peer saw no end-of-file or \
-             reset within {CLOSE_AFTER_END:?} (RFC 9687 §5: the BGP connection MUST be closed)"
-        ));
+    if let Some(ended) = s.ended {
+        // The first sign of the end, whichever was recorded first.
+        let end = s.notified.map_or(ended, |n| n.min(ended));
+        match s.closed {
+            Some(closed) if closed <= end + CLOSE_AFTER_END => {}
+            Some(closed) => {
+                return Err(format!(
+                    "the session ended at {end:?} (NOTIFICATION {notification}), but the peer saw \
+                     the connection end only at {closed:?}, more than {CLOSE_AFTER_END:?} later \
+                     (RFC 9687 §5: the BGP connection MUST be closed)"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "the session ended at {end:?} (NOTIFICATION {notification}), but the \
+                     connection stayed open: the peer saw no end-of-file or reset within \
+                     {CLOSE_AFTER_END:?} (RFC 9687 §5: the BGP connection MUST be closed)"
+                ));
+            }
+        }
     }
     // An early end is the failure whatever else was seen: a daemon that resets
     // a full queue at once may not get as far as reporting it full.
@@ -417,11 +434,45 @@ mod tests {
         assert!(short_stall_verdict(&left).is_err());
     }
 
+    /// RFC 9687 §5 bounded from recorded event times: the close is measured
+    /// from the first sign of the end, not from when the harness looked.
+    #[test]
+    fn the_connection_must_close_within_the_bound_of_the_end() {
+        let ended = Duration::from_secs(483);
+        let at = |after: u64| LongStall {
+            closed: Some(ended + Duration::from_secs(after)),
+            ..long_ok()
+        };
+        // No NOTIFICATION; the socket closed 5 s after the daemon stopped
+        // reporting it Established.
+        assert!(long_stall_verdict(&at(5)).is_ok());
+        // The same, 20 s after: late, though inside the 30 s the harness may
+        // take to see the session end.
+        let why = long_stall_verdict(&at(20)).unwrap_err();
+        assert!(why.contains("more than 10s later"), "{why}");
+        // Exactly at the bound.
+        assert!(long_stall_verdict(&at(10)).is_ok());
+        // A NOTIFICATION read before the end was polled is the reference.
+        let notified_first = LongStall {
+            notified: ended.checked_sub(Duration::from_secs(8)),
+            ..at(5)
+        };
+        let why = long_stall_verdict(&notified_first).unwrap_err();
+        assert!(why.contains("more than 10s later"), "{why}");
+        // A NOTIFICATION read after it does not move the reference later.
+        let notified_later = LongStall {
+            notified: Some(ended + Duration::from_secs(15)),
+            ..at(20)
+        };
+        assert!(long_stall_verdict(&notified_later).is_err());
+    }
+
     fn long_ok() -> LongStall {
         LongStall {
             backed_up: Some(Duration::from_secs(2)),
             ended: Some(Duration::from_secs(483)),
-            connection_closed: true,
+            notified: None,
+            closed: Some(Duration::from_secs(484)),
             watched: Duration::from_secs(483),
             notification: None,
             send_hold_expired: 1.0,
@@ -444,6 +495,7 @@ mod tests {
         // The old behaviour: reset at once with Cease / Out of Resources.
         let old = LongStall {
             ended: Some(Duration::from_secs(3)),
+            closed: Some(Duration::from_secs(3)),
             notification: Some(OUT_OF_RESOURCES),
             send_hold_expired: 0.0,
             logged: false,
@@ -474,22 +526,28 @@ mod tests {
         // Closed well after the timer should have run out.
         let late = LongStall {
             ended: Some(Duration::from_secs(600)),
+            closed: Some(Duration::from_secs(600)),
             ..long_ok()
         };
         assert!(long_stall_verdict(&late).is_err());
         // Just inside the slack for a KEEPALIVE sent after the stall began.
         let edge = LongStall {
             ended: send_hold_time().checked_sub(early_slack()),
+            closed: send_hold_time().checked_sub(early_slack()),
             ..long_ok()
         };
         assert!(long_stall_verdict(&edge).is_ok());
         // Ended at the right time, but the socket stayed open: with no
         // NOTIFICATION, and with the right one, 8/0, read on a connection the
         // daemon then left open.
-        for notification in [None, Some(SEND_HOLD_NOTIFICATION)] {
+        for (notification, notified) in [
+            (None, None),
+            (Some(SEND_HOLD_NOTIFICATION), Some(Duration::from_secs(484))),
+        ] {
             let open = LongStall {
-                connection_closed: false,
+                closed: None,
                 notification,
+                notified,
                 ..long_ok()
             };
             let why = long_stall_verdict(&open).unwrap_err();
@@ -500,7 +558,7 @@ mod tests {
         let idle = LongStall {
             backed_up: None,
             ended: None,
-            connection_closed: false,
+            closed: None,
             watched: watch_until(None),
             ..long_ok()
         };

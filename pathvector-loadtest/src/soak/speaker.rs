@@ -77,6 +77,8 @@ pub struct Link {
     pub ended: Option<String>,
     /// `(code, subcode)` of a NOTIFICATION from the daemon.
     pub notification: Option<(u8, u8)>,
+    /// When the harness read that NOTIFICATION.
+    pub notification_at: Option<Instant>,
     /// When a read of the socket returned end-of-file or failed: the TCP
     /// connection itself ending, which `up` does not show, since a
     /// NOTIFICATION also clears that. Never set by the harness's own close.
@@ -186,11 +188,26 @@ impl Peer {
         self.session.is_some() && self.shared.link.lock().unwrap().up
     }
 
-    /// Whether a read of the current (or last) session's socket returned
-    /// end-of-file or failed.
+    /// When a read of the current (or last) session's socket returned
+    /// end-of-file or failed, if one has.
     #[must_use]
-    pub fn transport_closed(&self) -> bool {
-        self.shared.link.lock().unwrap().transport_closed.is_some()
+    pub fn transport_closed(&self) -> Option<Instant> {
+        self.shared.link.lock().unwrap().transport_closed
+    }
+
+    /// When the TCP connection was seen to end, if that was by `deadline`.
+    /// Waits for it until `deadline` and no longer: the deadline is fixed by
+    /// the caller from the event it is measured from, not restarted here.
+    pub async fn closed_by(&self, deadline: Instant) -> Option<Instant> {
+        loop {
+            if let Some(at) = self.transport_closed() {
+                return (at <= deadline).then_some(at);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[must_use]
@@ -442,7 +459,10 @@ async fn reader_task(
                 shared.table.lock().unwrap().apply(&update, at);
             }
             Ok(Message::Notification { code, subcode }) => {
-                shared.link.lock().unwrap().notification = Some((code, subcode));
+                let mut link = shared.link.lock().unwrap();
+                link.notification = Some((code, subcode));
+                link.notification_at = Some(at);
+                drop(link);
                 break (format!("NOTIFICATION {code}/{subcode}"), false);
             }
             Ok(Message::Keepalive) => {}
@@ -572,14 +592,17 @@ mod tests {
         assert!(until(|| !peer.is_up()).await, "the session ended");
         assert_eq!(peer.link().notification, Some((8, 0)));
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(!peer.transport_closed(), "the socket is still open");
+        assert!(
+            peer.transport_closed().is_none(),
+            "the socket is still open"
+        );
         // What it still sends is read and dropped, without closing anything.
         daemon.write_all(&wire::keepalive()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!peer.transport_closed());
+        assert!(peer.transport_closed().is_none());
         // Once it closes, the peer sees it.
         drop(daemon);
-        assert!(until(|| peer.transport_closed()).await);
+        assert!(until(|| peer.transport_closed().is_some()).await);
     }
 
     #[tokio::test]
@@ -587,7 +610,7 @@ mod tests {
         let (peer, mut daemon) = established().await;
         daemon.write_all(&send_hold_notification()).await.unwrap();
         drop(daemon);
-        assert!(until(|| peer.transport_closed()).await);
+        assert!(until(|| peer.transport_closed().is_some()).await);
         assert!(!peer.is_up());
         assert_eq!(peer.link().notification, Some((8, 0)));
     }
@@ -596,9 +619,37 @@ mod tests {
     async fn a_close_without_a_notification_is_a_close() {
         let (peer, daemon) = established().await;
         drop(daemon);
-        assert!(until(|| peer.transport_closed()).await);
+        assert!(until(|| peer.transport_closed().is_some()).await);
         assert!(!peer.is_up());
         assert_eq!(peer.link().notification, None);
+    }
+
+    /// The deadline is the caller's, fixed from when the session ended: a
+    /// close after it is not counted however long the session took to be
+    /// seen ending. Scaled down: the window here is 300 ms.
+    #[tokio::test]
+    async fn a_close_is_counted_only_by_the_deadline_fixed_from_the_end() {
+        const WINDOW: Duration = Duration::from_millis(300);
+        // No NOTIFICATION; the daemon closes twice the window after the end.
+        let (peer, daemon) = established().await;
+        let ended = Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(2 * WINDOW).await;
+            drop(daemon);
+        });
+        assert_eq!(peer.closed_by(ended + WINDOW).await, None, "late");
+        assert!(until(|| peer.transport_closed().is_some()).await);
+        assert_eq!(peer.closed_by(ended + WINDOW).await, None, "still late");
+
+        // Half the window after the end: counted, at the time it was seen.
+        let (peer, daemon) = established().await;
+        let ended = Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(WINDOW / 2).await;
+            drop(daemon);
+        });
+        let at = peer.closed_by(ended + WINDOW).await.expect("in time");
+        assert!(at >= ended + WINDOW / 2 && at <= ended + WINDOW, "{at:?}");
     }
 
     /// The harness's own close is not the daemon closing the connection.
@@ -606,6 +657,6 @@ mod tests {
     async fn the_harness_closing_is_not_counted() {
         let (mut peer, _daemon) = established().await;
         peer.close().await;
-        assert!(!peer.transport_closed());
+        assert!(peer.transport_closed().is_none());
     }
 }
