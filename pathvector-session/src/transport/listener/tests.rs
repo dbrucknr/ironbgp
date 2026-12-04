@@ -665,3 +665,102 @@ fn debug_output_does_not_contain_keys() {
     let _ = keys.set_peer(LOOPBACK, required("hunter2"));
     assert!(!format!("{keys:?}").contains("hunter2"));
 }
+
+// ── error-path coverage ──────────────────────────────────────────────────────
+
+/// Module documentation, "Key changes on a listening socket", step 1: on
+/// replacing the socket the listener takes the queued connections off it,
+/// "rejecting those from the changed peer and keeping the others". A peer
+/// without a key whose connection was queued when another peer's key changed
+/// is still served, on the same connection.
+#[tokio::test]
+async fn queued_connection_from_an_unchanged_peer_survives_a_replacement() {
+    let keys = keys(Outcome::Ok);
+    let mut l = bind(&keys);
+    let mut client = queued_connection(l.local_addr()).await;
+
+    // Installed while listening, so the socket must be replaced.
+    assert_eq!(
+        keys.set_peer(OTHER_V4, required("k")),
+        Ok(ListenerProtection::Enforced)
+    );
+
+    let inbound = try_accept(&mut l)
+        .await
+        .expect("the unkeyed peer's queued connection must be kept");
+    assert_eq!(inbound.peer(), client.local_addr().unwrap());
+    assert!(l.is_current(&inbound));
+    // It is the client's own connection, not a closed one.
+    let mut server = inbound.into_stream();
+    tokio::io::AsyncWriteExt::write_all(&mut server, b"x")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 1];
+    client.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"x");
+}
+
+/// A best-effort key configured before the listener exists, on a host that
+/// cannot enforce it, is accepted unauthenticated once the listener binds
+/// (module documentation, "When the key cannot be enforced": "`BestEffort`:
+/// the peer's connections are accepted unauthenticated"), and the bind does
+/// not fail.
+#[tokio::test]
+async fn deferred_best_effort_key_that_cannot_be_enforced_admits_unauthenticated() {
+    let keys = keys(Outcome::Unsupported);
+    assert_eq!(
+        keys.set_peer(LOOPBACK, best_effort("k")),
+        Ok(ListenerProtection::Deferred)
+    );
+    let mut l = bind(&keys);
+
+    assert_eq!(
+        keys.admission(LOOPBACK),
+        Admission::Unauthenticated(TcpMd5Unsupported::Platform)
+    );
+    let _client = TcpStream::connect(l.local_addr()).await.unwrap();
+    assert!(try_accept(&mut l).await.is_some());
+}
+
+/// The messages an operator sees name the peer and the cause.
+#[test]
+fn refusals_say_which_peer_and_why() {
+    let os = ListenerKeyError {
+        peer: OTHER_V4,
+        refusal: KeyRefusal::Os {
+            kind: io::ErrorKind::OutOfMemory,
+            errno: Some(libc_enomem()),
+        },
+    };
+    let text = os.to_string();
+    assert!(text.contains("192.0.2.1"), "{text}");
+    assert!(
+        text.contains(&io::Error::from_raw_os_error(libc_enomem()).to_string()),
+        "{text}"
+    );
+
+    let kind_only = KeyRefusal::Os {
+        kind: io::ErrorKind::PermissionDenied,
+        errno: None,
+    }
+    .to_string();
+    assert!(
+        kind_only.contains(&io::Error::from(io::ErrorKind::PermissionDenied).to_string()),
+        "{kind_only}"
+    );
+
+    let unenforceable = KeyRefusal::NotEnforceable(TcpMd5Unsupported::Platform).to_string();
+    assert!(unenforceable.contains("required"), "{unenforceable}");
+
+    for (rejection, needle) in [
+        (Rejection::KeyChangePending, "changed"),
+        (Rejection::NoListener, "no listening socket"),
+        (
+            Rejection::KeyNotInstalled(KeyRefusal::NotEnforceable(TcpMd5Unsupported::Platform)),
+            "not installed",
+        ),
+    ] {
+        let text = rejection.to_string();
+        assert!(text.contains(needle), "{rejection:?}: {text}");
+    }
+}

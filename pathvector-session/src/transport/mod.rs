@@ -2618,6 +2618,8 @@ async fn drain_pending<W: BgpWriter>(out: Option<&mut Outbound<W>>) -> io::Resul
 
 #[cfg(test)]
 mod tests {
+    mod error_paths;
+
     use std::io;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
