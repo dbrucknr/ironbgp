@@ -107,7 +107,7 @@ pub(super) struct FramedBgpTransport {
 }
 
 /// The most unsent bytes the kernel holds for a session (Linux
-/// `TCP_NOTSENT_LOWAT`): about 32 UPDATEs of 4,096 octets.
+/// `TCP_NOTSENT_LOWAT`): about 16 UPDATEs of 4,096 octets.
 ///
 /// Without it the kernel's send buffer autotunes to several MiB (up to
 /// `net.ipv4.tcp_wmem`'s maximum, 4 MiB by default), and while the peer
@@ -116,8 +116,10 @@ pub(super) struct FramedBgpTransport {
 /// here, the dump's backlog stays in the daemon, where later changes take
 /// turns with it (`pathvectord`'s pump), instead of in a FIFO they cannot
 /// pass. Enough to keep the connection busy between two writes of the
-/// session's write batch.
-pub(super) const NOTSENT_LOWAT: u32 = 128 * 1024;
+/// session's write batch. Only unsent data counts, so it does not cap what
+/// is in flight: at 30 ms round-trip time a 3M-route dump took as long as
+/// with twice the bound (ADR-022, amendment).
+pub(super) const NOTSENT_LOWAT: u32 = 64 * 1024;
 
 /// Bounds the unsent data the kernel may hold for `stream` (see
 /// [`NOTSENT_LOWAT`]). A failure costs latency, not correctness, so it is
@@ -131,9 +133,23 @@ fn bound_unsent(stream: &TcpStream) {
     let _ = stream;
 }
 
+/// Turns off Nagle's algorithm (`TCP_NODELAY`) on `stream`. With it on, a
+/// lone UPDATE (one block in steady state) waits for the ACK of whatever is
+/// still unacknowledged: up to a round trip. At 30 ms round-trip time that
+/// was most of the steady-state delay to the wire (p99 27 ms, against
+/// 0.6 ms without it). The session already batches its writes
+/// (`WriteBatch`), so Nagle has nothing to coalesce. A failure costs
+/// latency, not correctness, so it is logged and the session goes on.
+fn send_without_delay(stream: &TcpStream) {
+    if let Err(e) = stream.set_nodelay(true) {
+        tracing::warn!(error = %e, "could not turn off Nagle's algorithm on a BGP connection");
+    }
+}
+
 impl FramedBgpTransport {
     pub(super) fn from_stream(stream: TcpStream) -> Self {
         bound_unsent(&stream);
+        send_without_delay(&stream);
         let (r, w) = stream.into_split();
         Self {
             reader: SocketReader(FramedRead::new(r, BgpCodec::new())),
@@ -355,6 +371,23 @@ mod notsent_tests {
                 socket2::SockRef::from(stream).tcp_notsent_lowat().unwrap(),
                 NOTSENT_LOWAT
             );
+        }
+    }
+
+    /// Every BGP connection, dialled or accepted, sends a lone UPDATE at once
+    /// rather than waiting for the ACK of earlier data (Nagle's algorithm).
+    #[tokio::test]
+    async fn a_connection_sends_without_delay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (dialled, accepted) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        for stream in [dialled.unwrap(), accepted.unwrap().0] {
+            let transport = FramedBgpTransport::from_stream(stream);
+            let (_reader, writer) = transport.into_split();
+            let stream: &TcpStream = writer.0.io().as_ref();
+            assert!(stream.nodelay().unwrap());
         }
     }
 }

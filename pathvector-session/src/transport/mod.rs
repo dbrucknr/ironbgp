@@ -65,14 +65,15 @@ use schedule::{
 ///
 /// Small on purpose. The queue is a FIFO: a change made during a table dump
 /// (a block) waits behind every UPDATE already in it, and while the peer
-/// reads slower than the daemon writes it is full. 32 UPDATEs of 4,096
-/// octets are some 128 KiB, the same as the kernel is left to hold
+/// reads slower than the daemon writes it is full. 16 UPDATEs of 4,096
+/// octets are some 64 KiB, the same as the kernel is left to hold
 /// (`link::NOTSENT_LOWAT`), which keeps the connection busy between two
 /// pumps; the rest of the dump waits in the daemon, where changes take turns
 /// with it. At 256 a 3M-route dump to a reading-bound receiver kept a mid-dump
 /// change some 0.5 s (p50) to 3.9 s (p99) from the wire, with the kernel's
-/// own unbounded buffer; see `pathvector-stress/results`.
-pub const UPDATE_CHANNEL: usize = 32;
+/// own unbounded buffer. At 30 ms round-trip time this depth did not slow the
+/// dump (ADR-022, amendment).
+pub const UPDATE_CHANNEL: usize = 16;
 
 /// How long to wait for a staged, not-yet-validated second (collision
 /// candidate) connection to send its OPEN before giving up on it and
