@@ -47,6 +47,9 @@
 //! 7. `gr-expiry` (pathvectord only, two receivers) — block/unblock changes
 //!    while receiver 0's session is lost and its Graceful Restart Time runs
 //!    out; see `capacity/events.rs`.
+//! 8. `watch-during-changes` (pathvectord only) — block/unblock changes while
+//!    a client reads `WatchRoutes` snapshots of the full table; see
+//!    `capacity/events.rs`.
 //!
 //! Any receiver that does not reach its exact target by the deadline, a
 //! session that drops when it should not, or memory falling below the guard
@@ -193,6 +196,9 @@ enum Phase {
     /// pathvectord only, two receivers: block/unblock changes while the
     /// daemon handles receiver 0's Graceful Restart expiry (`events.rs`).
     GrExpiry,
+    /// pathvectord only: block/unblock changes while a client reads
+    /// `WatchRoutes` snapshots of the full table (`events.rs`).
+    WatchDuringChanges,
 }
 
 #[derive(Parser)]
@@ -1934,7 +1940,21 @@ async fn one_run(
             }
         }
 
-        // ── 2c. A Graceful Restart expiry (pathvectord) ─────────────────────
+        // ── 2c. WatchRoutes snapshots during changes (pathvectord) ──────────
+        if args.phases.contains(&Phase::WatchDuringChanges) {
+            if dut_kind == Dut::Pathvectord {
+                events::watch_during_changes(args, dut, guard, pid, n, dir, m, detail)
+                    .await
+                    .map_err(|e| format!("watch-during-changes: {e}"))?;
+            } else {
+                println!(
+                    "  watch-during-changes: skipped ({} only)",
+                    Dut::Pathvectord.name()
+                );
+            }
+        }
+
+        // ── 2d. A Graceful Restart expiry (pathvectord) ─────────────────────
         if args.phases.contains(&Phase::GrExpiry) {
             if dut_kind == Dut::Pathvectord {
                 events::gr_expiry(args, dut, &mon, guard, pid, n, dir, m, detail)
@@ -2290,7 +2310,12 @@ const DUMP_PROBE_GAP: Duration = Duration::from_millis(5);
 const CLI_LIMIT: Duration = Duration::from_secs(10);
 
 fn wants_cli(args: &Args) -> bool {
-    args.phases.contains(&Phase::ChangeDuringDump) || args.phases.contains(&Phase::GrExpiry)
+    args.phases.iter().any(|p| {
+        matches!(
+            p,
+            Phase::ChangeDuringDump | Phase::GrExpiry | Phase::WatchDuringChanges
+        )
+    })
 }
 
 /// Host directory holding the receivers' CLI sockets. Short, because a socket

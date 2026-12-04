@@ -294,3 +294,221 @@ pub(super) async fn gr_expiry(
         .map_err(|e| format!("receiver 0 after the expiry: {e}"))?;
     Ok(())
 }
+
+/// Initial `WatchRoutes` snapshots taken during the `watch-during-changes`
+/// phase, one after another.
+const WATCHES: u32 = 3;
+
+/// The `watch-during-changes` phase (pathvectord only): block/unblock pairs
+/// as in `gr-expiry`, judged at every receiver, while a client opens
+/// `WatchRoutes` and reads its initial snapshot of the full table
+/// (`WATCHES` times, one after another). Before #107 the daemon walked a
+/// clone of the RIB for that snapshot, so the first write meanwhile copied
+/// the whole RIB under the write lock. A change is "during" if it started
+/// while a snapshot was being read. Records go to `watch-changes.tsv`.
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::many_single_char_names
+)]
+pub(super) async fn watch_during_changes(
+    args: &Args,
+    dut: &mut DutHandle,
+    guard: &Guard,
+    pid: u32,
+    n: u64,
+    dir: &Path,
+    m: &mut RunMetrics,
+    detail: &mut RunDetail,
+) -> Res<()> {
+    use pathvector_client::{DaemonClient as _, types::RouteEvent};
+    use tokio_stream::StreamExt as _;
+
+    let DutHandle::Pathvectord { client, .. } = dut else {
+        return Err("pathvectord only".into());
+    };
+    let client = client.clone();
+    let deadline = Duration::from_secs(args.timeout_secs);
+    let interval = Duration::from_millis(args.change_interval_ms);
+    let clock = (
+        Instant::now(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs_f64(),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let watches: Vec<Arc<RouteWatch>> = super::all_receivers()
+        .iter()
+        .map(|_| Arc::default())
+        .collect();
+    let observers: Vec<_> = super::all_receivers()
+        .into_iter()
+        .map(|i| tokio::spawn(watch_routes(i, Arc::clone(&watches[i]), Arc::clone(&stop))))
+        .collect();
+    let t0 = Instant::now();
+    let mut records: Vec<ChangeRecord> = Vec::new();
+    let mut spans: Vec<(Instant, Instant, u64)> = Vec::new();
+    let mut window = None;
+    let mut k = 2_000_000_u32;
+
+    let phase = async {
+        while !watches.iter().all(|w| w.established().is_some()) {
+            alive(guard, pid)?;
+            if let Some(e) = watches.iter().find_map(|w| w.failed()) {
+                return Err(e);
+            }
+            if t0.elapsed() > deadline {
+                return Err("receivers not seen Established".into());
+            }
+            sleep(super::PROBE_GAP).await;
+        }
+        let before = scrape_metrics().await?;
+        let sem = Arc::new(tokio::sync::Semaphore::new(args.change_concurrency.max(1)));
+        let mut set = tokio::task::JoinSet::new();
+        // The snapshots, read by a client of their own, while the changes run.
+        let reader = {
+            let mut c = client.clone();
+            tokio::spawn(async move {
+                sleep(GR_LEAD).await;
+                let mut spans = Vec::new();
+                for _ in 0..WATCHES {
+                    let t = Instant::now();
+                    let mut stream = c
+                        .watch_routes(None)
+                        .await
+                        .map_err(|e| format!("WatchRoutes: {e}"))?;
+                    let mut current = 0_u64;
+                    loop {
+                        match stream.next().await {
+                            Some(Ok(RouteEvent::Current(_))) => current += 1,
+                            Some(Ok(RouteEvent::EndInitial)) => break,
+                            Some(Ok(_)) => {}
+                            Some(Err(e)) => return Err(format!("WatchRoutes: {e}")),
+                            None => return Err("WatchRoutes ended before EndInitial".into()),
+                        }
+                    }
+                    spans.push((t, Instant::now(), current));
+                    drop(stream);
+                    sleep(Duration::from_secs(1)).await;
+                }
+                Ok::<_, String>(spans)
+            })
+        };
+        loop {
+            let permit = Arc::clone(&sem).acquire_owned().await.expect("open");
+            alive(guard, pid)?;
+            if reader.is_finished() {
+                break;
+            }
+            let fut = change_pair(
+                client.clone(),
+                watches.clone(),
+                (0, t0),
+                change_prefix(k),
+                deadline,
+                false,
+            );
+            k += 1;
+            set.spawn(async move {
+                let r = fut.await;
+                drop(permit);
+                r
+            });
+            sleep(interval).await;
+        }
+        spans = reader.await.map_err(|e| e.to_string())??;
+        join_changes(&mut set, &mut records).await?;
+        let after = scrape_metrics().await?;
+        window = Some(lock_diff(&before, &after));
+        Ok::<_, String>(())
+    }
+    .await;
+    stop.store(true, Ordering::Relaxed);
+    for o in observers {
+        let _ = o.await;
+    }
+
+    let during = |t: Instant| spans.iter().any(|&(s, e, _)| t >= s && t <= e);
+    let mut out = String::from("prefix\top\twall_start\tduring_watch\tapi_ms");
+    for i in super::all_receivers() {
+        let _ = write!(out, "\tvis_r{i}_ms");
+    }
+    out.push('\n');
+    for r in &records {
+        let _ = write!(
+            out,
+            "{}/32\t{}\t{:.6}\t{}\t{:.3}",
+            r.prefix,
+            if r.block { "block" } else { "unblock" },
+            wall(r.start, clock),
+            u8::from(during(r.start)),
+            ms(r.api),
+        );
+        for v in &r.vis {
+            let _ = write!(out, "\t{:.3}", ms(*v));
+        }
+        out.push('\n');
+    }
+    for (s, e, c) in &spans {
+        let _ = writeln!(
+            out,
+            "# watch {:.6} .. {:.6} ({:.3} s, {c} routes)",
+            wall(*s, clock),
+            wall(*e, clock),
+            secs(*e - *s)
+        );
+    }
+    let _ = std::fs::write(dir.join("watch-changes.tsv"), out);
+    phase?;
+    for (j, (s, e, c)) in spans.iter().enumerate() {
+        if *c < n {
+            return Err(format!(
+                "watch {j}: {c} routes in the snapshot, fewer than {n}"
+            ));
+        }
+        m.insert(format!("watch.snapshot{j}.secs"), secs(*e - *s));
+    }
+
+    let h = window.expect("set when the phase passed");
+    record_lock_summary(m, "watch", &h);
+    for kind in ["grpc_originate", "grpc_withdraw", "grpc_read"] {
+        if let Some(v) = h
+            .get(&("hold".to_string(), kind.to_string()))
+            .and_then(|x| x.bound(1.0))
+        {
+            m.insert(format!("locks.watch.{kind}_hold_max_s"), v);
+        }
+    }
+    for (label, want) in [("during", true), ("outside", false)] {
+        let sel: Vec<&ChangeRecord> = records.iter().filter(|r| during(r.start) == want).collect();
+        let mut a: Vec<f64> = sel.iter().map(|r| ms(r.api)).collect();
+        let mut v: Vec<f64> = sel
+            .iter()
+            .filter_map(|r| r.vis.iter().max().map(|d| ms(*d)))
+            .collect();
+        #[allow(clippy::cast_precision_loss)]
+        m.insert(format!("watch.{label}.count"), a.len() as f64);
+        for (what, xs) in [("api", &mut a), ("vis", &mut v)] {
+            for (q, name) in [(0.5, "p50"), (0.99, "p99"), (1.0, "max")] {
+                if let Some(x) = quantile(xs, q) {
+                    m.insert(format!("watch.{label}.{what}_{name}_ms"), x);
+                }
+            }
+        }
+    }
+    println!(
+        "  watch-during-changes: {} changes, {} during a snapshot; during: API max {:.1} ms, \
+         every receiver max {:.1} ms",
+        records.len(),
+        m.get("watch.during.count").copied().unwrap_or(0.0),
+        m.get("watch.during.api_max_ms")
+            .copied()
+            .unwrap_or(f64::NAN),
+        m.get("watch.during.vis_max_ms")
+            .copied()
+            .unwrap_or(f64::NAN),
+    );
+    detail.locks.push(("watch-during-changes".into(), h));
+    Ok(())
+}
