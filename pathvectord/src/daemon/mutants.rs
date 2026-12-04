@@ -25,6 +25,9 @@ pub(crate) enum Mutant {
     /// again, as part 3 first did: a hold can outlast its time by a whole
     /// window of Adj-RIB-Out lookups.
     DecisionsUntimed,
+    /// A peer's old Adj-RIB-Out is dropped where it is replaced, under the
+    /// state lock, as before #281 part 4: half a second at 3M routes.
+    RetiredInline,
 }
 
 thread_local! {

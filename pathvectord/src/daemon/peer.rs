@@ -1,6 +1,6 @@
 // daemon/peer.rs — Peer lifecycle: add, remove, establish, terminate; session listener and command processor.
 use super::gr_rules::{PeerGracefulRestart, StaleRoutes, stale_routes_on_reestablishment};
-use super::peering::import_policy_pair;
+use super::peering::{import_policy_pair, retire_off_lock};
 use super::replay;
 use super::startup_gate::ReplayOutcome;
 #[allow(clippy::wildcard_imports)]
@@ -285,7 +285,7 @@ impl DaemonState {
         let (new_aro, new_aro_v6) =
             make_adj_ribs_out_pair(peer_id, peer_type, self.rib.reflector_cluster_id());
         if let Some(aro) = self.adj_ribs_out.get_mut(&peer_ip) {
-            *aro = new_aro;
+            retire_off_lock(std::mem::replace(aro, new_aro));
         }
         // What this session is owed starts empty, as its peer's table does.
         self.start_peer_queue(peer_ip);
@@ -701,11 +701,12 @@ impl DaemonState {
             .unwrap_or(PeerType::External);
         let (new_aro, new_aro_v6) =
             make_adj_ribs_out_pair(peer_id, cfg_pt, self.rib.reflector_cluster_id());
+        // Freed off the lock: at 3M routes that takes half a second.
         if let Some(aro) = self.adj_ribs_out.get_mut(&peer_ip) {
-            *aro = new_aro;
+            retire_off_lock(std::mem::replace(aro, new_aro));
         }
         if let Some(aro) = self.adj_ribs_out_v6.get_mut(&peer_ip) {
-            *aro = new_aro_v6;
+            retire_off_lock(std::mem::replace(aro, new_aro_v6));
         }
 
         // Tell all other established peers about the best-path changes caused
