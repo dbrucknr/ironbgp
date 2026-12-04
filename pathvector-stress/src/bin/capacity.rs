@@ -2825,8 +2825,44 @@ enum ChangeApi {
     Gobgp(GoBgpServiceClient<Channel>),
 }
 
+/// Awaits `fut`, giving up after `limit`: a daemon that keeps its API
+/// connection open but never answers must fail the run, not hang it.
+async fn within<T>(limit: Duration, what: &str, fut: impl Future<Output = Res<T>>) -> Res<T> {
+    tokio::time::timeout(limit, fut)
+        .await
+        .unwrap_or_else(|_| Err(format!("{what}: no answer within {limit:?}")))
+}
+
+/// Joins `task`, aborting it after `limit`.
+async fn join_within<T>(
+    limit: Duration,
+    what: &str,
+    task: tokio::task::JoinHandle<Res<T>>,
+) -> Res<T> {
+    let abort = task.abort_handle();
+    match tokio::time::timeout(limit, task).await {
+        Ok(joined) => joined.map_err(|e| format!("{what}: {e}"))?,
+        Err(_) => {
+            abort.abort();
+            Err(format!("{what}: not done within {limit:?}"))
+        }
+    }
+}
+
 impl ChangeApi {
-    async fn block(&mut self, a: Ipv4Addr) -> Res<()> {
+    /// Originates (or adds) `a`/32; fails if the daemon has not answered
+    /// within `limit`.
+    async fn block(&mut self, a: Ipv4Addr, limit: Duration) -> Res<()> {
+        within(limit, &format!("block {a}/32"), self.block_unbounded(a)).await
+    }
+
+    /// Withdraws (or deletes) `a`/32; fails if the daemon has not answered
+    /// within `limit`.
+    async fn unblock(&mut self, a: Ipv4Addr, limit: Duration) -> Res<()> {
+        within(limit, &format!("unblock {a}/32"), self.unblock_unbounded(a)).await
+    }
+
+    async fn block_unbounded(&mut self, a: Ipv4Addr) -> Res<()> {
         match self {
             Self::Pathvectord(c) => c
                 .originate_route(pv_route((a, 32)))
@@ -2845,7 +2881,7 @@ impl ChangeApi {
         }
     }
 
-    async fn unblock(&mut self, a: Ipv4Addr) -> Res<()> {
+    async fn unblock_unbounded(&mut self, a: Ipv4Addr) -> Res<()> {
         match self {
             Self::Pathvectord(c) => c
                 .withdraw_originated_route(&format!("{a}/32"))
@@ -2895,14 +2931,14 @@ async fn change_pair(
         };
         let t_b = Instant::now();
         if !ghost {
-            client.block(a).await?;
+            client.block(a, deadline).await?;
         }
         let api_b = t_b.elapsed();
         let seen_b = await_change(&watches, a, t_b, true, deadline, None)
             .await
             .map_err(|e| format!("block of {prefix}: {e}"))?;
         let t_u = Instant::now();
-        client.unblock(a).await?;
+        client.unblock(a, deadline).await?;
         let api_u = t_u.elapsed();
         let from: Vec<Instant> = seen_b.iter().map(|s| s.at).collect();
         let seen_u = await_change(&watches, a, t_u, false, deadline, Some(&from))
@@ -3098,7 +3134,7 @@ async fn change_during_dump(
                 for j in 0..count {
                     let prefix = Ipv4Addr::from(0x647f_0000_u32 + (dump << 10) + j);
                     let start = Instant::now();
-                    api.block(prefix).await?;
+                    api.block(prefix, deadline).await?;
                     out.push((
                         prefix,
                         start.saturating_duration_since(t_off),
@@ -3125,9 +3161,11 @@ async fn change_during_dump(
             sleep(Duration::from_secs(1)).await;
             String::new()
         };
-        let tear = tear.await.map_err(|e| format!("teardown blocks: {e}"))??;
+        // Each call is bounded; so is the wait for the task, which is
+        // aborted if the daemon stops answering.
+        let tear = join_within(deadline, "teardown blocks", tear).await?;
         for (prefix, after, took) in &tear {
-            client.clone().unblock(*prefix).await?;
+            client.clone().unblock(*prefix, deadline).await?;
             let _ = writeln!(
                 teardown_log,
                 "{dump}\t{prefix}/32\t{:.4}\t{:.3}",
@@ -5061,5 +5099,99 @@ mod tests {
         assert_eq!(c.count, 5.0);
         assert_eq!(c.bound(0.6), Some(0.001));
         assert_eq!(c.bound(1.0), Some(0.01));
+    }
+
+    // ── A daemon that stops answering its API ────────────────────────────
+
+    /// The bound the tests give each call: well above a loopback answer,
+    /// well below the outer limit that proves the call ended.
+    const LIMIT: Duration = Duration::from_millis(300);
+    const OUTER: Duration = Duration::from_secs(5);
+
+    /// A gRPC endpoint that accepts connections and holds them open without
+    /// ever writing a byte: the daemon is up, but no call is ever answered.
+    async fn silent_daemon() -> ChangeApi {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let ch = Channel::from_shared(format!("http://{addr}"))
+            .expect("endpoint")
+            .connect_lazy();
+        ChangeApi::Gobgp(GoBgpServiceClient::new(ch))
+    }
+
+    /// Negative control: unbounded, the call to the silent daemon is still
+    /// waiting long after the bound the tests below rely on. Without this,
+    /// a fast refusal could pass them for the wrong reason.
+    #[tokio::test]
+    async fn an_unbounded_call_to_a_silent_daemon_never_ends() {
+        let mut api = silent_daemon().await;
+        let waited =
+            tokio::time::timeout(4 * LIMIT, api.block_unbounded(Ipv4Addr::LOCALHOST)).await;
+        assert!(waited.is_err(), "the silent daemon answered: {waited:?}");
+    }
+
+    #[tokio::test]
+    async fn a_block_the_daemon_never_answers_fails_within_its_bound() {
+        let mut api = silent_daemon().await;
+        let t = Instant::now();
+        let r = tokio::time::timeout(OUTER, api.block(Ipv4Addr::LOCALHOST, LIMIT))
+            .await
+            .expect("the bounded call ended");
+        assert!(r.is_err(), "a block nobody answered succeeded");
+        assert!(t.elapsed() < 4 * LIMIT, "took {:?}", t.elapsed());
+    }
+
+    #[tokio::test]
+    async fn an_unblock_the_daemon_never_answers_fails_within_its_bound() {
+        let mut api = silent_daemon().await;
+        let r = tokio::time::timeout(OUTER, api.unblock(Ipv4Addr::LOCALHOST, LIMIT))
+            .await
+            .expect("the bounded call ended");
+        assert!(r.is_err(), "an unblock nobody answered succeeded");
+    }
+
+    /// The teardown task as the change phase spawns it, against a daemon
+    /// that never answers: the wait for it fails within the bound and the
+    /// task is aborted, so the run's cleanup still runs.
+    #[tokio::test]
+    async fn a_teardown_task_the_daemon_stalls_is_aborted_within_its_bound() {
+        let mut api = silent_daemon().await;
+        // Unbounded inside, so only the join's bound can end the wait.
+        let task = tokio::spawn(async move { api.block_unbounded(Ipv4Addr::LOCALHOST).await });
+        let abort = task.abort_handle();
+        let t = Instant::now();
+        let r = tokio::time::timeout(OUTER, join_within(LIMIT, "teardown blocks", task))
+            .await
+            .expect("the bounded join ended");
+        assert!(r.is_err(), "a stalled teardown task joined Ok");
+        assert!(t.elapsed() < 4 * LIMIT, "took {:?}", t.elapsed());
+        tokio::time::timeout(OUTER, async {
+            while !abort.is_finished() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stalled task was aborted");
+    }
+
+    /// Negative control for the join: a task that finishes in time is
+    /// joined with its own result.
+    #[tokio::test]
+    async fn a_teardown_task_that_finishes_is_joined_with_its_result() {
+        let task = tokio::spawn(async { Ok::<_, String>(7) });
+        assert_eq!(join_within(LIMIT, "teardown blocks", task).await, Ok(7));
+        let task = tokio::spawn(async { Err::<u32, _>("refused".to_owned()) });
+        assert_eq!(
+            join_within(LIMIT, "teardown blocks", task).await,
+            Err("refused".to_owned())
+        );
     }
 }
