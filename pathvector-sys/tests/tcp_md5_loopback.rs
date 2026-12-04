@@ -228,6 +228,30 @@ async fn removing_the_key_stops_enforcement() {
     }
 }
 
+/// The kernel reads the whole of `tcpm_keylen`, at both ends of the accepted
+/// range (`tcp_v4_parse_md5_keys` refuses more than `TCP_MD5SIG_MAXKEYLEN`):
+/// keys of 1 and 80 bytes connect, and 80 bytes are not read as 79.
+#[tokio::test]
+async fn keys_of_1_and_80_bytes_are_enforced_at_their_length() {
+    if !kernel_supports_md5("keys_of_1_and_80_bytes_are_enforced_at_their_length") {
+        return;
+    }
+    for k in [key("k"), key(&"x".repeat(80))] {
+        let (_l, addr) = listener(Some(&k)).await;
+        assert!(
+            connect(addr, Some(&k)).await.is_some(),
+            "a matching key must connect"
+        );
+    }
+
+    let (l, addr) = listener(Some(&key(&"x".repeat(80)))).await;
+    assert!(
+        connect(addr, Some(&key(&"x".repeat(79)))).await.is_none(),
+        "a key one byte short must not be accepted"
+    );
+    assert!(!accepted(&l).await, "no connection may be accepted");
+}
+
 /// On a kernel without TCP MD5, both operations say so precisely, never
 /// `Ok(())`. Runs on every Linux kernel: where MD5 is supported it checks
 /// that install and remove succeed instead.
