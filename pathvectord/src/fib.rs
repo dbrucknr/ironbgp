@@ -1915,6 +1915,9 @@ fn log_fib_event(event: FibStatusEvent, status: &FibStatus) {
 mod kernel_tests;
 
 #[cfg(test)]
+mod error_path_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{
         collections::HashMap,
