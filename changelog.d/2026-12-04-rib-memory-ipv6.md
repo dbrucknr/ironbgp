@@ -14,7 +14,7 @@ order, as `best_prefixes_after` does (it followed the tree before). The
 Adj-RIB-Out no longer stores each prefix twice: it is keyed by the route's own
 NLRI. ADR-050 records the choice and the options measured.
 
-`capacity` harness, one eBGP receiver, steady-state RSS (2 runs each, IPv6 mix
+`capacity` harness, one eBGP receiver, steady-state RSS (2 runs at 1M, 3 at 3M; IPv6 mix
 75% /128, 22% /64, 3% /48):
 
 | Routes | Family | Before | After | Bytes/route before → after |
@@ -27,7 +27,9 @@ NLRI. ADR-050 records the choice and the options measured.
 
 Originating 3M IPv6 routes takes 4.6 s instead of 8.2 s, and Originate →
 End-of-RIB 7.8 s instead of 13.9 s. Steady-state block latency is unchanged
-(p99 under 1 ms).
+(p99 under 1 ms). Block latency during a full 3M IPv6 send rose from a p99 of
+128–240 ms to 151–291 ms, the same as IPv4's (255–332 ms before and after),
+now that the IPv6 send is as fast as IPv4's; it stays within 500 ms.
 
 Also: on Graceful Restart re-establishment, a peer's old IPv6 Adj-RIB-Out is
 now freed off the state lock, as IPv4's already was (about 250 ms at 3M
