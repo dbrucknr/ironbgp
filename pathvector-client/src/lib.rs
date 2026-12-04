@@ -40,6 +40,8 @@ mod prefix;
 mod proto;
 #[cfg(feature = "test-util")]
 pub mod test_pki;
+#[cfg(feature = "test-util")]
+pub mod test_server;
 mod tls;
 pub mod types;
 mod watch;
