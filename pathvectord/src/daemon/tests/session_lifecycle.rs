@@ -658,3 +658,53 @@ fn test_on_established_unknown_peer_is_noop() {
     // Invariant: no state changes (the unknown IP is absent from maps).
     assert!(!state.rib.peer_types.contains_key(&peer_ip));
 }
+
+/// The initial table dump fills a peer's new Adj-RIB-Out: it is sized for the
+/// whole Loc-RIB when the session is established, again for the new table of
+/// a session that comes back after a reset, and at the Loc-RIB's size then.
+/// The peer's export policy rejects everything, so the size can only come
+/// from the reservation, not from routes stored.
+#[test]
+fn test_on_established_sizes_adj_rib_out_for_the_table_dump() {
+    let peer_ip: IpAddr = "10.0.0.2".parse().unwrap();
+    let (mut state, _rx) = make_state_configured(65001, &[(peer_ip, 65002)], |peer| {
+        peer.export_default = Some(config::ExportDefault::Reject);
+    });
+    let src = PeerId::new(IpAddr::V4("10.0.0.9".parse().unwrap()));
+    let insert = |state: &mut DaemonState, range: std::ops::Range<u32>| {
+        for i in range {
+            let prefix = Nlri::new(Ipv4Addr::from(0x0a00_0000 + (i << 8)), 24).unwrap();
+            state.rib_insert_v4(
+                src,
+                RouteBuilder::new(prefix, Origin::Igp, AsPath::new())
+                    .peer_type(PeerType::External)
+                    .build(),
+            );
+        }
+    };
+    let establish = |state: &mut DaemonState| {
+        state.on_established(
+            peer_ip,
+            must_v4(peer_ip),
+            PeerType::External,
+            65002,
+            90,
+            &[],
+            None,
+        );
+    };
+    insert(&mut state, 0..300);
+    assert_eq!(state.adj_ribs_out[&peer_ip].capacity(), 0);
+
+    establish(&mut state);
+    assert!(state.adj_ribs_out[&peer_ip].is_empty());
+    assert!(state.adj_ribs_out[&peer_ip].capacity() >= 300);
+
+    // A reset: the session's table goes, and the next one is sized for the
+    // Loc-RIB as it is when the session is back.
+    state.on_terminated(peer_ip, TerminationReason::Unclean, true);
+    assert_eq!(state.adj_ribs_out[&peer_ip].capacity(), 0);
+    insert(&mut state, 300..1000);
+    establish(&mut state);
+    assert!(state.adj_ribs_out[&peer_ip].capacity() >= 1000);
+}

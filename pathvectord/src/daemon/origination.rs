@@ -15,6 +15,10 @@ impl DaemonState {
     ///
     /// Originated routes bypass import policy; they go directly into Loc-RIB.
     /// Export policy still applies on the outbound side.
+    ///
+    /// Routes with equal rare attributes share one allocation through
+    /// `originated_attrs` (ADR-025); every origination, of either family and
+    /// from any caller, passes through here or `originate_routes_v6`.
     pub(crate) fn originate_routes(&mut self, routes: Vec<Route<Ipv4Addr>>) {
         let mut nlris = Vec::with_capacity(routes.len());
         for mut route in routes {
@@ -22,6 +26,7 @@ impl DaemonState {
             // track, report and advertise the one canonical spelling, which
             // is also what the RIB stores.
             route.nlri = route.nlri.masked();
+            route.rare = self.originated_attrs.intern(route.rare.take());
             let nlri = route.nlri;
             self.rib_mut().originated_routes.insert(nlri);
             // Borrow for the event before moving into rib_insert_v4.
@@ -39,6 +44,7 @@ impl DaemonState {
         }
         self.propagate_to_all_peers(&nlris);
         self.flush_pending();
+        self.originated_attrs.maybe_sweep();
         crate::metrics::update_originated_routes(
             self.rib.originated_routes.len(),
             self.rib.originated_routes_v6.len(),
@@ -56,6 +62,7 @@ impl DaemonState {
         let mut nlris = Vec::with_capacity(routes.len());
         for mut route in routes {
             route.nlri = route.nlri.masked();
+            route.rare = self.originated_attrs.intern(route.rare.take());
             let nlri = route.nlri;
             self.rib_mut().originated_routes_v6.insert(nlri);
             // Borrow for the event before moving into rib_insert_v6.
@@ -74,6 +81,7 @@ impl DaemonState {
         }
         self.propagate_to_all_peers_v6(&nlris);
         self.flush_pending();
+        self.originated_attrs.maybe_sweep();
         crate::metrics::update_originated_routes(
             self.rib.originated_routes.len(),
             self.rib.originated_routes_v6.len(),
@@ -91,6 +99,7 @@ impl DaemonState {
     /// pass.
     pub(crate) fn withdraw_originated_routes(&mut self, nlris: &[Nlri<Ipv4Addr>]) {
         let nlris: Vec<_> = nlris.iter().map(|n| n.masked()).collect();
+        self.originated_attrs.released(nlris.len());
         for nlri in &nlris {
             self.rib_mut().originated_routes.remove(nlri);
             let fib_change = self.rib_withdraw_v4(&PeerId::from(LOCAL_ORIGIN_PEER), nlri);
@@ -103,6 +112,7 @@ impl DaemonState {
         }
         self.propagate_to_all_peers(&nlris);
         self.flush_pending();
+        self.originated_attrs.maybe_sweep();
         crate::metrics::update_originated_routes(
             self.rib.originated_routes.len(),
             self.rib.originated_routes_v6.len(),
@@ -120,6 +130,7 @@ impl DaemonState {
     /// propagation pass.
     pub(crate) fn withdraw_originated_routes_v6(&mut self, nlris: &[Nlri<Ipv6Addr>]) {
         let nlris: Vec<_> = nlris.iter().map(|n| n.masked()).collect();
+        self.originated_attrs.released(nlris.len());
         for nlri in &nlris {
             self.rib_mut().originated_routes_v6.remove(nlri);
             let fib_change = self.rib_withdraw_v6(&PeerId::from(LOCAL_ORIGIN_PEER), nlri);
@@ -132,6 +143,7 @@ impl DaemonState {
         }
         self.propagate_to_all_peers_v6(&nlris);
         self.flush_pending();
+        self.originated_attrs.maybe_sweep();
         crate::metrics::update_originated_routes(
             self.rib.originated_routes.len(),
             self.rib.originated_routes_v6.len(),

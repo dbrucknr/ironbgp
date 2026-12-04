@@ -67,7 +67,7 @@ current state in the linked gate or issue, not here.
 | Comparison with the incumbent ([#284]) | Shadow comparison (section 3) is a manual version of it | [#284] |
 | Capacity and soak ([#286], PR-6) | The 24-hour soak is outstanding | [PR-6](PRODUCTION_READINESS.md#pr-6-produce-sustained-churn-and-soak-evidence), [#286] |
 | Management plane, PR-2 ([#232]) | Implemented, with accepted limits (certificates read only at startup, no CRL) | [PR-2](PRODUCTION_READINESS.md#pr-2-secure-the-management-plane) |
-| Coordinated shutdown, PR-3 ([#233]) | Section 4 and 5 rely on it. Not covered: [#340], [#342], [#343], [#344] | [PR-3](PRODUCTION_READINESS.md#pr-3-implement-coordinated-startup-and-graceful-shutdown) |
+| Coordinated shutdown, PR-3 ([#233]) | Section 4 and 5 rely on it. Not covered: [#342], [#343], [#344]. A Graceful Restart router without "N" keeps our routes across a `retain` stop since [#340] (no NOTIFICATION; shown with GoBGP, not the router) | [PR-3](PRODUCTION_READINESS.md#pr-3-implement-coordinated-startup-and-graceful-shutdown) |
 | Readiness, PR-5 ([#235]) | A dead session task is detected, not recovered ([#223]) | [PR-5](PRODUCTION_READINESS.md#pr-5-supervise-required-background-tasks-and-expose-meaningful-readiness) |
 | Advertise only what is forwarded, PR-12 ([#317]) | Relevant only with `fib_install = true` (section 2) | [PR-12](PRODUCTION_READINESS.md#pr-12-do-not-advertise-what-the-host-does-not-forward) |
 | Upgrade and rollback contracts, PR-8 ([#238]) | Section 5. This runbook does not satisfy PR-8's "operator runbook" criterion: it covers a pilot rollback, not version compatibility | [PR-8](PRODUCTION_READINESS.md#pr-8-define-compatibility-upgrade-and-rollback-contracts), [#238] |
@@ -231,7 +231,7 @@ first.
 
 | Setting | Meaning | Default |
 |---|---|---|
-| `shutdown_mode` | `"withdraw"`: kernel routes removed, and a peer that exchanged "N" is sent a Hard Reset, so it flushes our routes at once. `"retain"`: kernel routes kept, plain Cease, so an "N" peer keeps our routes as stale ([RFC 8538] §4). A peer **without** "N" flushes on either Cease ([RFC 4724] §4: "the normal BGP procedures MUST be followed when the TCP session terminates due to the sending or receiving of a BGP NOTIFICATION message"; [#340]) | `"withdraw"` |
+| `shutdown_mode` | `"withdraw"`: kernel routes removed, and every peer flushes our routes at once (Hard Reset where "N" was exchanged, Cease otherwise). `"retain"`: kernel routes kept; a Graceful Restart peer keeps our routes as stale: with "N" it is sent the plain Cease ([RFC 8538] §4), without "N" the connection is closed with **no NOTIFICATION**, since any NOTIFICATION would make it flush ([RFC 4724] §4: "the normal BGP procedures MUST be followed when the TCP session terminates due to the sending or receiving of a BGP NOTIFICATION message"; §4.2 retains on a TCP termination; [#340]). A peer without Graceful Restart is sent the Cease and flushes. Full matrix in the [README](pathvectord/README.md#stopping-pathvectord) | `"withdraw"` |
 | `shutdown_deadline` | Seconds, 1–300, for the whole stop | `5` |
 | `shutdown_message` | [RFC 9003] reason sent to peers when the daemon stops; `RemovePeer` sends Cease / Peer De-configured with no reason (ADR-024) | none |
 
@@ -401,18 +401,18 @@ There is a gap. Its length depends on what the router keeps while the speaker ch
 | # | Step | Status |
 |---|---|---|
 | 1 | Have the incumbent's configuration and the controller's replay ready | NOT yet rehearsed |
-| 2 | Stop `pathvectord` (SIGTERM). Choose the mode: `withdraw` flushes at once at every router (Hard Reset with "N"; Cease without); `retain` with "N" keeps the blocks stale at the router | verified by *test* `pathvectord/tests/shutdown.rs` (test peer) |
+| 2 | Stop `pathvectord` (SIGTERM). Choose the mode: `withdraw` flushes at once at every router (Hard Reset with "N"; Cease without); `retain` keeps the blocks stale at a router that negotiated Graceful Restart, with "N" (plain Cease) or without it (no NOTIFICATION) | verified by *test* `pathvectord/tests/shutdown.rs` (test peer); retention at a Graceful Restart peer by e2e `retain_shutdown_*` (GoBGP, not the router) |
 | 3 | Start the incumbent on the same address | NOT yet rehearsed |
 | 4 | Replay the desired set to the incumbent | NOT yet rehearsed |
 | 5 | Verify as in 4A | NOT yet rehearsed |
 
 **What happens to blocks.**
 
-- `withdraw`, or a router without "N": every block is **missing** from step 2 until the router
+- `withdraw`, or a router without Graceful Restart: every block is **missing** from step 2 until the router
   has the incumbent's replayed routes: the incumbent's start, its session establishment (the
   router's reconnect timing applies), the replay, and UPDATE processing. No bound exists; it is
   measured by the rehearsal.
-- `retain` with "N" exchanged: the router keeps the blocks as stale until the session returns,
+- `retain` with Graceful Restart negotiated (with or without "N"): the router keeps the blocks as stale until the session returns,
   `graceful_restart_time` expires, or its stale timer fires, whichever is first. When the
   incumbent's session comes up, whether the router flushes depends on the Forwarding State bit
   **the incumbent** sends ([RFC 4724] §4.2). What the incumbent sends after a fresh start, and
@@ -445,17 +445,18 @@ Originated routes are not saved: after a restart they are absent until the contr
 |---|---|---|
 | 1 | Confirm the controller can replay and call `CompleteReplay`; confirm `replay_timeout` fits the budget in section 2 | NOT yet rehearsed |
 | 2 | `pathvectord check` the new config (with the new binary, for an upgrade) | verified by *test* `pathvectord/tests/check_command.rs` |
-| 3 | SIGTERM. `/readyz` turns 503, writes are refused with `UNAVAILABLE`, sessions get a Cease, unsent UPDATEs are **discarded, not drained** (ADR-017) | the NOTIFICATIONs verified by *test* `pathvectord/tests/shutdown.rs`; readiness and the refusal in-process, `daemon/supervision_tests.rs` |
+| 3 | SIGTERM. `/readyz` turns 503, writes are refused with `UNAVAILABLE`, sessions are closed as the [matrix](pathvectord/README.md#stopping-pathvectord) says (with `retain`: a Cease to a router with "N", no NOTIFICATION to a Graceful Restart router without "N"), unsent UPDATEs are **discarded, not drained** (ADR-017) | the NOTIFICATIONs, and their absence, verified by *test* `pathvectord/tests/shutdown.rs`; retention by e2e `retain_shutdown_*` (GoBGP); readiness and the refusal in-process, `daemon/supervision_tests.rs` |
 | 4 | Start. With `replay_timeout`, no session is dialled or accepted until `CompleteReplay` or the timeout | verified by *test* `while_the_controller_is_absent_the_peer_is_not_dialled`, `a_held_peer_that_dials_in_is_refused` |
 | 5 | The controller reconciles against the new `daemon_instance_id`, then calls `CompleteReplay`; the first UPDATE carries the replayed set | verified by *test* `completing_the_replay_sends_it_in_the_first_update`; `pathvectord/tests/reconcile.rs` |
 | 6 | At the router: the session returns; check the enforced set against the desired set | NOT yet rehearsed |
 
-**What the router does.** With `retain` and "N", the router keeps the blocks while the process is
-down and held; as the session returns, the Forwarding State bit is clear, so a router following
+**What the router does.** With `retain` and Graceful Restart negotiated (with or without "N"), the
+router keeps the blocks while the process is down and held; as the session returns, the Forwarding State bit is clear, so a router following
 [RFC 4724] §4.2 removes them and the first UPDATE brings back what was replayed: a gap "as short as
 the first update takes, not as long as the replay" ([`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#what-it-does-for-a-graceful-restart-peer); BIRD observed by hand, GoBGP kept them until End-of-RIB, FRR and hardware not observed).
-Without "N", any Cease makes the router flush at step 3, so `retain` keeps only kernel routes
-([#340]). With `withdraw`, the Hard Reset flushes them at step 3. **The gap at the target router
+Without "N" the router keeps them only because `retain` sends it no NOTIFICATION at step 3
+([#340]); a router that did not negotiate Graceful Restart flushes at step 3 in either mode. With
+`withdraw`, the Hard Reset (or Cease) flushes them at step 3. **The gap at the target router
 has not been measured** ([#283]).
 
 **Where no gap is acceptable**, restart one speaker at a time while another advertises the same
@@ -476,8 +477,6 @@ blocks (the incumbent during the pilot, or a second `pathvectord`; [#285]), as i
 ### Known gaps
 
 - [#282]: originated routes are lost on restart, and routers drop them at reconnect.
-- [#340]: a planned stop flushes blocks at a router that did not exchange "N", whatever
-  `shutdown_mode` says.
 - [#342]: kernel route removal and retention on a real kernel are proved only in-process.
 - [#343]: an exit after losing a required task sends no NOTIFICATION; so do SIGKILL and a crash,
   after which the router retains our routes as for any lost session.

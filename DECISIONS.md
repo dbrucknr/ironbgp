@@ -723,7 +723,7 @@ of the deadline are operational choices, configurable, and not RFC requirements.
 - `SessionEvent::Retired` carries a `NotificationDelivery`, and is emitted only after the
   closing connection has written its NOTIFICATION or given up.
 - Retain without N cannot preserve the peer's routes (RFC 4724 §4: a NOTIFICATION means the
-  normal procedures); a close without NOTIFICATION for that case is #340.
+  normal procedures); a close without NOTIFICATION for that case is #340, decided in ADR-026.
 - Real-kernel evidence (IPv4, IPv6, blackholes, retain and restart cleanup, failed writes,
   journal contents) remains a deployment gate in `PRODUCTION_READINESS.md`.
 
@@ -1152,3 +1152,141 @@ The two RFCs pull in different directions when a message is configured:
   Should that be needed, a per-call reason on `RemovePeer` would have to choose option 2
   for that call; nothing asks for it yet.
 
+
+---
+
+## ADR-025 — Originated routes share one attribute set per distinct value
+
+**Date:** 2026-12-03  
+**Status:** Accepted (related to #281's memory work)
+
+### Context
+
+A memory profile at 3M originated IPv4 routes with one eBGP peer, the deployment's shape,
+found that every originated route carried its own `Arc<RareAttrs>` and community `Vec`:
+about 208 bytes per route, 595 MiB in all, about 22% of the 1-peer RSS. All 3M routes
+carried the same attributes. Received routes already share one `RareAttrs` per UPDATE, and
+the Adj-RIB-In, Loc-RIB and Adj-RIB-Out copies of a route share it. Originated routes are
+built one by one from management requests, so nothing shared them.
+
+### Decision
+
+1. **Where.** `DaemonState::originate_routes` and `originate_routes_v6` intern each route's
+   `rare` before inserting it into the Loc-RIB. Every origination passes through them,
+   whatever the caller (`OriginateRoute`, `OriginateRoutes`, tests), so the gRPC layer keeps
+   only parsing. Received routes are not interned.
+2. **What.** A `RareAttrsInterner` (`pathvector-rib`), a hash set of `Arc<RareAttrs>`, owned
+   by `DaemonState` and shared by both families (no `RareAttrs` field depends on the
+   family). It is not in `RibSnapshot`, which readers clone: a clone would hold a second
+   reference to every entry.
+3. **Equality.** `RareAttrs` derives `Eq` and `Hash` (`UnknownAttribute` gains `Hash`), so
+   both cover every field, including `next_hop_required`, which is never sent. Two routes
+   share an allocation only when equal in all of them. List order counts: `[a, b]` and
+   `[b, a]` are different attributes on the wire.
+4. **Eviction.** The interner holds a strong reference. A sweep drops entries it alone
+   references, and shrinks the table after a large release. After each origination or
+   withdrawal batch it sweeps if it holds fewer than 1,024 entries, or once the routes
+   originated and withdrawn since the last sweep reach the number of entries that sweep
+   kept. Every originated route counts, with or without rare attributes: one with none
+   (`rare` is `None`) may replace a route whose set is now unused. Only these four batch
+   functions add, replace or remove originated routes; peer paths cannot, since no peer
+   may have the unspecified address that keys them.
+   So after any batch it holds fewer than 1,024 entries or fewer than twice the sets in use
+   at the last sweep, and the sweep costs O(1) per route, amortized. A set still referenced
+   elsewhere (a reader's snapshot, an Adj-RIB-Out the pump has not reached) is kept until a
+   later sweep finds it unused.
+
+### Options considered
+
+- **Intern in the gRPC handler** (the profiling prototype). Smaller diff, but any other path
+  that originates would miss it, and the prototype only reused the previous route's value.
+- **`HashMap<value, Weak<RareAttrs>>`.** Frees the value when the last route goes, but a dead
+  `Weak` still pins its 192-byte allocation and its map entry, so a sweep is needed anyway,
+  and dead keys can no longer be compared.
+- **Intern in `RouteBuilder` or the Loc-RIB.** Would reach received routes too; see the open
+  question below.
+
+### Consequences
+
+- No wire or behaviour change. Updates are grouped by encoded attribute bytes and the
+  Adj-RIB-Out compares routes by value, never by pointer, so sharing cannot change what is
+  sent. A golden of the UPDATE bytes for a fixed set of originations, recorded before this
+  change, still matches (`origination_interning_tests`).
+- `Route::rare_mut` is copy-on-write, so a route whose attributes are changed later (export
+  policy) copies them as before. The interner's own reference only means that a copy that
+  would otherwise have been made in place is now made by `Arc::make_mut`.
+- Persistence and replay are unchanged: originated routes are ephemeral and never stored.
+
+### Open question: received routes
+
+The same interner could serve received routes (a GoBGP-style path-attribute cache in the
+UPDATE decoder or `AdjRibIn::insert`). That would share sets across UPDATEs and peers, but it
+puts a lookup on the receive path and a peer could fill it with distinct sets, so it needs
+its own bound and measurement. Not decided; the origination-only deployment does not need it.
+
+---
+
+## ADR-026 — A `retain` shutdown closes a Graceful Restart peer without "N" with no NOTIFICATION
+
+**Date:** 2026-12-03  
+**Status:** Accepted (issue #340). Amends ADR-017's `retain` policy for one kind of peer.
+
+### Context
+
+`shutdown_mode = "retain"` is for a planned restart: the kernel routes stay, and peers should
+keep our routes for it. ADR-017 had `retain` send a plain Cease / Administrative Shutdown. A
+peer that exchanged the RFC 8538 "N" bit keeps the routes after it (RFC 8538 §4), but one that
+negotiated Graceful Restart without "N" does not: RFC 4724 §4, "the normal BGP procedures MUST
+be followed when the TCP session terminates due to the sending or receiving of a BGP
+NOTIFICATION message". For that peer `retain` was no gentler than `withdraw`.
+
+### Decision
+
+1. `pathvector-session` gets `SessionCommand::StopForRestart(notification)`. By the OPENs of
+   the last session to reach Established (as for `HardStop`; RFC 8538 §2), it either sends the
+   NOTIFICATION as given or, where Graceful Restart was negotiated and "N" was not exchanged,
+   closes the TCP connection **without any NOTIFICATION** (`FsmInput::CloseWithoutNotification`).
+   "Negotiated" means our last Graceful Restart capability lists at least one family with a
+   non-zero Restart Time and the peer's OPEN carries the capability.
+2. `FsmInput::CloseWithoutNotification` is RFC 4271 §8.2.2's `ManualStop` (Event 2) without
+   "sends the NOTIFICATION message with a Cease": every timer running in the state is stopped,
+   the connection dropped, `SessionTerminated` reported from Established only, Idle, and no
+   automatic restart.
+3. `retain` uses `StopForRestart`. `withdraw` and `RemovePeer` are unchanged.
+
+| `shutdown_mode` | GR peer with "N" | GR peer without "N" | peer without GR |
+|---|---|---|---|
+| `withdraw` | Hard Reset carrying Cease 6/2 (flushes) | Cease 6/2 (flushes) | Cease 6/2 (flushes) |
+| `retain` | Cease 6/2 (retains, RFC 8538 §4) | no NOTIFICATION (retains, RFC 4724 §4.2) | Cease 6/2 (flushes) |
+
+### Rationale
+
+- RFC 4724 §4.2: "When the Receiving Speaker detects termination of the TCP session for a BGP
+  session with a peer that has advertised the Graceful Restart Capability, it MUST retain the
+  routes received from the peer for all the address families that were previously received in
+  the Graceful Restart Capability and MUST mark them as stale routing information." §5 puts it
+  in the FSM: on `TcpConnectionFails` (Event 18), "if ... the Graceful Restart Capability with
+  one or more AFIs/SAFIs has been received for the session", the peer "retains all routes
+  associated with this connection".
+- RFC 8538 §4: with "N" exchanged a NOTIFICATION other than a Hard Reset already invokes the
+  Receiving Speaker rules, so there the Cease, and with it the operator's RFC 9003 message, is
+  kept.
+- RFC 4486 §4 says a speaker that administratively shuts down a peering "SHOULD send" Cease /
+  Administrative Shutdown. Here it is not sent, deliberately: sending it defeats the purpose of
+  `retain` for exactly this peer, and RFC 4724 §4.2 itself closes a connection this way ("no
+  NOTIFICATION message should be sent -- the previous TCP session is simply closed"). The cost
+  is that this peer gets no shutdown message and logs a lost connection, not an administrative
+  stop.
+- The session decides, not the daemon, because only it knows what the connection it is
+  closing negotiated, including after a reconnection the daemon has not yet seen.
+
+### Consequences
+
+- A Graceful Restart peer without "N" keeps our routes stale across a `retain` stop, until
+  the session returns, the Restart Time this run advertised passes, or its stale timer fires.
+  Shown with GoBGP (e2e `retain_shutdown_leaves_a_graceful_restart_peer_without_n_holding_our_routes_stale`,
+  which fails against `main` before this change); not shown on the target router.
+- That retention ends when the new process's session comes up with the Forwarding State bit
+  clear (RFC 4724 §4.2): this change does not close the restart gap of #282.
+- In `retain`, `SessionEvent::Retired` reports `NotOwed` for such a peer; the shutdown counts
+  it clean once the connection is closed.

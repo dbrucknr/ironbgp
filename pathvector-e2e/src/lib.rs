@@ -56,6 +56,29 @@ pub const GOBGPD_IMAGE: &str = "pathvector-gobgpd-test";
 /// pathvectord image built by `just e2e` from `e2e/Dockerfile.pathvectord`.
 pub const PATHVECTORD_IMAGE: &str = "pathvector-e2e";
 
+/// The pathvectord image the harnesses run: [`PATHVECTORD_IMAGE`]`:latest`, or
+/// the `name:tag` that `PATHVECTOR_E2E_DAEMON_IMAGE`
+/// ([`receiving_next_hop::DAEMON_IMAGE_VARIABLE`]) names, so that a run can
+/// use an image of its own while other runs rebuild the shared tag.
+pub fn pathvectord_image() -> GenericImage {
+    let named = std::env::var(receiving_next_hop::DAEMON_IMAGE_VARIABLE).ok();
+    let (name, tag) = named
+        .as_deref()
+        .and_then(|image| image.rsplit_once(':').filter(|(_, tag)| !tag.contains('/')))
+        .map_or_else(
+            || {
+                (
+                    named
+                        .clone()
+                        .unwrap_or_else(|| PATHVECTORD_IMAGE.to_owned()),
+                    "latest".to_owned(),
+                )
+            },
+            |(name, tag)| (name.to_owned(), tag.to_owned()),
+        );
+    GenericImage::new(name, tag)
+}
+
 /// Mock RTR server image built by `just e2e` from `e2e/Dockerfile.mock-rtr`,
 /// used by [`RpkiHarness`]. See `src/bin/mock_rtr_server.rs` for the fixed
 /// ROA scenario it serves.
@@ -1351,6 +1374,32 @@ pub fn write_gobgp_config_md5(pathvectord_ip: &str, key: &str) -> NamedTempFile 
 /// Panics if the temporary file cannot be created or written.
 #[must_use]
 pub fn write_daemon_config_gr(peers: &[(Ipv4Addr, u32)], restart_time: u16) -> NamedTempFile {
+    write_daemon_config_gr_with(peers, restart_time, "")
+}
+
+/// [`write_daemon_config_gr`] with `shutdown_mode = "{shutdown_mode}"`.
+///
+/// # Panics
+///
+/// Panics if the temporary file cannot be created or written.
+#[must_use]
+pub fn write_daemon_config_gr_shutdown(
+    peers: &[(Ipv4Addr, u32)],
+    restart_time: u16,
+    shutdown_mode: &str,
+) -> NamedTempFile {
+    write_daemon_config_gr_with(
+        peers,
+        restart_time,
+        &format!("shutdown_mode = \"{shutdown_mode}\"\n"),
+    )
+}
+
+fn write_daemon_config_gr_with(
+    peers: &[(Ipv4Addr, u32)],
+    restart_time: u16,
+    daemon_lines: &str,
+) -> NamedTempFile {
     let mut f = NamedTempFile::new().expect("create temp pathvectord GR config");
     write!(
         f,
@@ -1362,7 +1411,7 @@ hold_time             = 9
 grpc_port             = {PATHVECTORD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 graceful_restart_time = {restart_time}
-"#
+{daemon_lines}"#
     )
     .expect("write pathvectord GR config header");
 
@@ -2602,7 +2651,7 @@ impl RpkiHarness {
         let pathvectord_config = write_daemon_config_rpki(&[(gobgpd_addr, 65001)], mock_rtr_addr);
         let pathvectord_config_path = pathvectord_config.path().to_str().unwrap().to_owned();
 
-        let pathvectord = GenericImage::new(PATHVECTORD_IMAGE, "latest")
+        let pathvectord = pathvectord_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/pathvectord.toml"])
             .with_network(&network_name)
@@ -2696,7 +2745,7 @@ impl RoleHarness {
         let pathvectord_config = write_daemon_config_role(mock_peer_addr, MOCK_PEER_AS);
         let pathvectord_config_path = pathvectord_config.path().to_str().unwrap().to_owned();
 
-        let pathvectord = GenericImage::new(PATHVECTORD_IMAGE, "latest")
+        let pathvectord = pathvectord_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/pathvectord.toml"])
             .with_network(&network_name)
@@ -2853,7 +2902,7 @@ impl FaultInjectionHarness {
         let pathvectord_config = make_cfg(control_peer_addr, fault_peer_addr);
         let pathvectord_config_path = pathvectord_config.path().to_str().unwrap().to_owned();
 
-        let pathvectord = GenericImage::new(PATHVECTORD_IMAGE, "latest")
+        let pathvectord = pathvectord_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/pathvectord.toml"])
             .with_network(&network_name)
@@ -2951,7 +3000,7 @@ impl CollisionHarness {
         let pathvectord_config = write_daemon_config_no_hold_time(&[(mock_peer_addr, 65099)]);
         let pathvectord_config_path = pathvectord_config.path().to_str().unwrap().to_owned();
 
-        let pathvectord = GenericImage::new(PATHVECTORD_IMAGE, "latest")
+        let pathvectord = pathvectord_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/pathvectord.toml"])
             .with_network(&network_name)
@@ -3751,6 +3800,33 @@ impl Harness {
         .await
     }
 
+    /// Graceful Restart on both sides, Restart Time `restart_secs`, with the
+    /// daemon's `shutdown_mode` set, for what a stop leaves the peer holding.
+    ///
+    /// pathvectord always sets the RFC 8538 "N" bit when it advertises a
+    /// Restart Time, so `peer_n_bit` decides whether "N" is exchanged.
+    ///
+    /// # Panics
+    ///
+    /// See the struct-level documentation.
+    pub async fn new_gr_shutdown(
+        restart_secs: u16,
+        shutdown_mode: &'static str,
+        peer_n_bit: bool,
+    ) -> Self {
+        Self::new_inner_with_gobgp_config(
+            move || {
+                if peer_n_bit {
+                    write_gobgp_config_with_notification_and_restart_time(restart_secs)
+                } else {
+                    write_gobgp_config_with_restart_time(restart_secs)
+                }
+            },
+            move |peers| write_daemon_config_gr_shutdown(peers, restart_secs, shutdown_mode),
+        )
+        .await
+    }
+
     /// Disconnect the GoBGP container from the test network without stopping it.
     ///
     /// This sends nothing on the TCP connection, so both speakers still hold
@@ -3861,7 +3937,7 @@ impl Harness {
         // using with_mapped_port so we bypass the PortNotExposed issue that
         // testcontainers exhibits on macOS (Docker Desktop returns HostIp=""
         // in port bindings, which the library cannot parse).
-        let pathvectord = GenericImage::new(PATHVECTORD_IMAGE, "latest")
+        let pathvectord = pathvectord_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/pathvectord.toml"])
             .with_network(&network_name)
@@ -3947,7 +4023,7 @@ impl Harness {
             .expect("pathvectord config path is valid UTF-8")
             .to_owned();
 
-        let pathvectord = GenericImage::new(PATHVECTORD_IMAGE, "latest")
+        let pathvectord = pathvectord_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/pathvectord.toml"])
             .with_network(&network_name)
@@ -4538,7 +4614,7 @@ impl TwoPeerHarness {
         let daemon_config = make_cfg(&[(sink_addr, 65001), (source_addr, 65003)]);
         let daemon_config_path = daemon_config.path().to_str().unwrap().to_owned();
 
-        let pathvectord = GenericImage::new(PATHVECTORD_IMAGE, "latest")
+        let pathvectord = pathvectord_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/pathvectord.toml"])
             .with_network(&network_name)
@@ -4793,7 +4869,7 @@ impl RrHarness {
             write_daemon_config_rr(client_addr, non_client_addr, PATHVECTORD_GRPC_PORT);
         let daemon_config_path = daemon_config.path().to_str().unwrap().to_owned();
 
-        let pathvectord = GenericImage::new(PATHVECTORD_IMAGE, "latest")
+        let pathvectord = pathvectord_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/pathvectord.toml"])
             .with_network(&network_name)
@@ -5033,7 +5109,7 @@ impl GrIpv6ObserverHarness {
             .expect("daemon config path is valid UTF-8")
             .to_owned();
 
-        let pathvectord = GenericImage::new(PATHVECTORD_IMAGE, "latest")
+        let pathvectord = pathvectord_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/pathvectord.toml"])
             .with_network(&network_name)
@@ -5146,7 +5222,7 @@ impl Ipv6TransportHarness {
             .expect("pathvectord config path is valid UTF-8")
             .to_owned();
 
-        let pathvectord = GenericImage::new(PATHVECTORD_IMAGE, "latest")
+        let pathvectord = pathvectord_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/pathvectord.toml"])
             .with_network(&network_name)
@@ -5443,7 +5519,7 @@ impl RrHarness {
             write_daemon_config_rr_nhs(client_addr, non_client_addr, PATHVECTORD_GRPC_PORT);
         let daemon_config_path = daemon_config.path().to_str().unwrap().to_owned();
 
-        let pathvectord = GenericImage::new(PATHVECTORD_IMAGE, "latest")
+        let pathvectord = pathvectord_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/pathvectord.toml"])
             .with_network(&network_name)
@@ -7119,7 +7195,7 @@ impl SelectionDeferralHarness {
         );
         let daemon_config_path = daemon_config.path().to_str().unwrap().to_owned();
 
-        let pathvectord = GenericImage::new(PATHVECTORD_IMAGE, "latest")
+        let pathvectord = pathvectord_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/pathvectord.toml"])
             .with_network(&network_name)
@@ -7370,7 +7446,7 @@ impl TwoSourceSelectionDeferralHarness {
         );
         let daemon_config_path = daemon_config.path().to_str().unwrap().to_owned();
 
-        let pathvectord = GenericImage::new(PATHVECTORD_IMAGE, "latest")
+        let pathvectord = pathvectord_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/pathvectord.toml"])
             .with_network(&network_name)
@@ -7538,7 +7614,7 @@ impl UnknownTransitiveAttrHarness {
         );
         let daemon_config_path = daemon_config.path().to_str().unwrap().to_owned();
 
-        let pathvectord = GenericImage::new(PATHVECTORD_IMAGE, "latest")
+        let pathvectord = pathvectord_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/pathvectord.toml"])
             .with_network(&network_name)
@@ -7698,7 +7774,7 @@ impl As4PathConfedHarness {
             write_daemon_config_as4path_confed(source_addr, SOURCE_AS, observer_addr, OBSERVER_AS);
         let daemon_config_path = daemon_config.path().to_str().unwrap().to_owned();
 
-        let pathvectord = GenericImage::new(PATHVECTORD_IMAGE, "latest")
+        let pathvectord = pathvectord_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/pathvectord.toml"])
             .with_network(&network_name)
@@ -7817,7 +7893,7 @@ impl DynamicPeerHarness {
         let pathvectord_config = write_daemon_config(&[]);
         let pathvectord_config_path = pathvectord_config.path().to_str().unwrap().to_owned();
 
-        let pathvectord = GenericImage::new(PATHVECTORD_IMAGE, "latest")
+        let pathvectord = pathvectord_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/pathvectord.toml"])
             .with_network(&network_name)
