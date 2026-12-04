@@ -134,7 +134,7 @@ pub(super) async fn gr_expiry(
         let mut spawn = |set: &mut tokio::task::JoinSet<_>,
                          permit: tokio::sync::OwnedSemaphorePermit| {
             let fut = change_pair(
-                client.clone(),
+                super::ChangeApi::Pathvectord(client.clone()),
                 vec![Arc::clone(&w1)],
                 (0, t0),
                 change_prefix(k),
@@ -404,7 +404,7 @@ pub(super) async fn watch_during_changes(
                 break;
             }
             let fut = change_pair(
-                client.clone(),
+                super::ChangeApi::Pathvectord(client.clone()),
                 watches.clone(),
                 (0, t0),
                 change_prefix(k),
