@@ -8,10 +8,20 @@
 //! table (issue #106: the management API used to do that scan once per peer
 //! per call).
 //!
+//! It also keeps the same prefixes in ascending order ([`BestTable::after`]),
+//! so a walk over the table can stop, release the daemon's state lock, and
+//! resume where it left off however the table changes in between (#281). The
+//! prefix tree has no "resume after this prefix" lookup; the ordered set does,
+//! in O(log n).
+//!
 //! The invariant — `wins[p] == |{ prefix : winners[prefix] == p }|`, with no
-//! zero entries — is checked against a full recount by
+//! zero entries, and `order` holding exactly the prefixes of `winners` — is
+//! checked against a full recount by
 //! [`BestTable::recount`] in this module's tests and in the property tests of
 //! [`LocRib`](crate::LocRib).
+
+use std::collections::BTreeSet;
+use std::ops::Bound;
 
 use ahash::AHashMap;
 use ipnetx::interfaces::IpAddress;
@@ -28,6 +38,9 @@ pub(crate) struct BestTable<A: IpAddress> {
     /// has no entry (counts never sit at zero), so the map is bounded by the
     /// number of peers, not by table size.
     wins: AHashMap<PeerId, usize>,
+    /// The prefixes of `winners`, in ascending order: what a resumable walk
+    /// steps through ([`after`](Self::after)).
+    order: BTreeSet<CanonicalNlri<A>>,
 }
 
 impl<A: IpAddress> BestTable<A> {
@@ -35,6 +48,7 @@ impl<A: IpAddress> BestTable<A> {
         Self {
             winners: RouteMap::new(),
             wins: AHashMap::new(),
+            order: BTreeSet::new(),
         }
     }
 
@@ -64,14 +78,15 @@ impl<A: IpAddress> BestTable<A> {
         if let Some(old) = previous {
             self.decrement(old);
         }
-        match winner {
-            Some(new) => {
-                self.winners.insert(key.prefix(), new);
-                *self.wins.entry(new).or_insert(0) += 1;
+        if let Some(new) = winner {
+            self.winners.insert(key.prefix(), new);
+            *self.wins.entry(new).or_insert(0) += 1;
+            if previous.is_none() {
+                self.order.insert(key);
             }
-            None => {
-                self.winners.remove(key.prefix());
-            }
+        } else {
+            self.winners.remove(key.prefix());
+            self.order.remove(&key);
         }
     }
 
@@ -87,6 +102,26 @@ impl<A: IpAddress> BestTable<A> {
     /// Number of prefixes for which `peer` is the winner. O(1).
     pub(crate) fn win_count(&self, peer: PeerId) -> usize {
         self.wins.get(&peer).copied().unwrap_or(0)
+    }
+
+    /// The number of prefixes with a winner. O(1).
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    /// The prefixes with a winner that sort after `after` (all of them if
+    /// `None`), in ascending order. O(log n) to start.
+    pub(crate) fn after(
+        &self,
+        after: Option<CanonicalNlri<A>>,
+    ) -> impl Iterator<Item = CanonicalNlri<A>> + '_ {
+        let start = after.map_or(Bound::Unbounded, Bound::Excluded);
+        self.order.range((start, Bound::Unbounded)).copied()
+    }
+
+    /// The prefix with a winner that sorts last.
+    pub(crate) fn last(&self) -> Option<CanonicalNlri<A>> {
+        self.order.last().copied()
     }
 
     /// Every `(key, winner)` pair, in prefix-tree order.
@@ -115,8 +150,11 @@ impl<A: IpAddress> BestTable<A> {
         counts
     }
 
-    /// `true` when the incremental counts equal a full recount.
+    /// `true` when the incremental counts equal a full recount, and the
+    /// ordered prefixes are exactly those with a winner.
     pub(crate) fn counts_consistent(&self) -> bool {
         self.recount() == self.wins
+            && self.order.len() == self.winners.len()
+            && self.iter().all(|(key, _)| self.order.contains(&key))
     }
 }

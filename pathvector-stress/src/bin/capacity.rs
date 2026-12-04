@@ -10,11 +10,38 @@
 //! 1. `originate` — the whole set through the API, no session up.
 //! 2. `advertise` — both receivers start; time from Established until each
 //!    holds exactly N routes.
-//! 3. `reset` — receiver 1 restarts its session; time until it holds N again,
+//!    The lock window: `pathvectord_state_lock_{hold,wait}_seconds` scraped
+//!    just before the receivers start and once every receiver is full; the
+//!    difference, per lock kind, is reported as count, sum and bucket bounds.
+//! 3. `change-during-dump` (pathvectord only) — `--change-dumps` times,
+//!    every receiver drops its session (`disable dut` on a second BIRD CLI
+//!    socket) and empties, then reconnects (`enable dut`) and takes a full
+//!    dump. Once every receiver's CLI shows its session Established,
+//!    block/unblock pairs start
+//!    every `--change-interval-ms` (at most `--change-concurrency` in flight)
+//!    on /32s from 100.64.0.0/10, until the daemon has sent every receiver
+//!    End-of-RIB; then `--change-after` pairs as a control. A pair is a
+//!    single-route `OriginateRoute`, a wait until every receiver shows the
+//!    prefix, `WithdrawOriginatedRoute`, a wait until every receiver shows it
+//!    gone. Per call: API latency (start to response) and, per receiver,
+//!    visibility latency (start until the receiver's reading that shows the
+//!    change returned) with its resolution. One long-lived CLI connection
+//!    per receiver polls only the prefixes in flight (`show route <p>/32`),
+//!    so the resolution is a few milliseconds; it is reported. A change is
+//!    mid-dump if some receiver's CLI showed its session Established in a
+//!    reading that returned before the call, and a daemon scrape launched
+//!    after the call showed End-of-RIB not yet sent to that receiver;
+//!    after-dump if a scrape that returned before it showed every End-of-RIB
+//!    sent; otherwise boundary. Each class is reported apart. A change not seen by the
+//!    deadline, seen before its call, a session that drops, or a receiver not
+//!    back at exactly N fails the phase, as does a dump with no mid-dump
+//!    change. Its own lock window runs from every session down to every
+//!    receiver full again, excluding the controls.
+//! 4. `reset` — receiver 1 restarts its session; time until it holds N again,
 //!    while receiver 2 must stay Established with N routes throughout.
-//! 4. `burst` — on the full table, announce then withdraw K extra prefixes;
+//! 5. `burst` — on the full table, announce then withdraw K extra prefixes;
 //!    time until both receivers hold N+K, then N.
-//! 5. `replay` (pathvectord only) — restart pathvectord with its replay gate,
+//! 6. `replay` (pathvectord only) — restart pathvectord with its replay gate,
 //!    stream the set back, `CompleteReplay`, time until both receivers hold N;
 //!    reports the lowest count each receiver showed meanwhile.
 //!
@@ -151,6 +178,9 @@ impl Dut {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Phase {
     Advertise,
+    /// pathvectord only: block/unblock changes through the API during a
+    /// fresh table dump (see `change_during_dump`).
+    ChangeDuringDump,
     Reset,
     Burst,
     Replay,
@@ -169,7 +199,9 @@ struct Args {
     /// Runs per daemon and scale.
     #[arg(long, default_value_t = 2)]
     runs: u32,
-    /// Phases after origination (origination always runs).
+    /// Phases after origination (origination always runs, and so does
+    /// advertise unless `--sessions-first`): advertise, change-during-dump
+    /// (pathvectord only), reset, burst, replay.
     #[arg(
         long,
         value_delimiter = ',',
@@ -223,6 +255,26 @@ struct Args {
     /// in the advertise phase, which must then fail at the deadline.
     #[arg(long, default_value_t = 0, hide = true)]
     expect_extra: u64,
+    /// change-during-dump: table dumps per run, each with its own changes.
+    #[arg(long, default_value_t = 3)]
+    change_dumps: u32,
+    /// change-during-dump: milliseconds between the starts of two changes.
+    #[arg(long, default_value_t = 20)]
+    change_interval_ms: u64,
+    /// change-during-dump: most block/unblock pairs in flight at once (each
+    /// is one prefix the receiver observers poll).
+    #[arg(long, default_value_t = 16)]
+    change_concurrency: usize,
+    /// change-during-dump: most pairs started during one dump.
+    #[arg(long, default_value_t = 1000)]
+    change_max: u32,
+    /// change-during-dump: pairs started after each dump ended, as a control.
+    #[arg(long, default_value_t = 10)]
+    change_after: u32,
+    /// Harness validation only: the first block of each run is not sent, but
+    /// its prefix is still awaited, so the phase must fail at the deadline.
+    #[arg(long, hide = true)]
+    change_ghost: bool,
     /// pathvectord's `RUST_LOG`.
     #[arg(long, default_value = "info")]
     daemon_log: String,
@@ -364,10 +416,11 @@ async fn remove_container(name: &str) -> Res<()> {
 
 // ── Receivers ─────────────────────────────────────────────────────────────────
 
-fn bird_config(i: usize, extended: bool) -> String {
+fn bird_config(i: usize, extended: bool, cli: bool) -> String {
     format!(
         "router id 10.255.255.{rid};\n\
          log stderr {{ info, warning, error, fatal }};\n\
+         {cli}\
          protocol device {{ }}\n\
          # Host routes, so the recursive next hop resolves via the default route. Nothing exported.\n\
          protocol kernel {{ ipv4 {{ import all; export none; }}; learn; }}\n\
@@ -389,32 +442,51 @@ fn bird_config(i: usize, extended: bool) -> String {
         dut_port = DUT_BGP_PORT,
         dut_as = DUT_AS,
         ext = if extended { "on" } else { "off" },
+        cli = if cli {
+            format!("cli \"{CLI_IN_CONTAINER}\";\n")
+        } else {
+            String::new()
+        },
     )
 }
 
 async fn start_receiver(args: &Args, i: usize, dir: &Path) -> Res<()> {
     let conf = dir.join(format!("bird-r{i}.conf"));
-    std::fs::write(&conf, bird_config(i, args.extended_messages)).map_err(|e| e.to_string())?;
+    let cli = wants_cli(args);
+    std::fs::write(&conf, bird_config(i, args.extended_messages, cli))
+        .map_err(|e| e.to_string())?;
     let conf = std::fs::canonicalize(conf).map_err(|e| e.to_string())?;
     let mount = format!("{}:/etc/bird/bird.conf:ro", conf.display());
     let name = receiver_container(i);
-    run_cmd(
-        docker(&[
-            "run",
-            "-d",
-            "--rm",
-            "--network",
-            "host",
-            "--name",
-            &name,
-            "-v",
-            &mount,
-            &args.bird_image,
-        ]),
-        Duration::from_secs(60),
-    )
-    .await
-    .map(|_| ())
+    let mut argv = vec![
+        "run".to_string(),
+        "-d".into(),
+        "--rm".into(),
+        "--network".into(),
+        "host".into(),
+        "--name".into(),
+        name.clone(),
+        "-v".into(),
+        mount,
+    ];
+    if cli {
+        // A second CLI socket on a host directory, for the route observers.
+        let dir = cli_dir(i);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let parent = Path::new(CLI_IN_CONTAINER).parent().expect("has a parent");
+        argv.extend([
+            "-v".into(),
+            format!("{}:{}", dir.display(), parent.display()),
+        ]);
+    }
+    argv.push(args.bird_image.clone());
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    run_cmd(docker(&argv), Duration::from_secs(60)).await?;
+    if cli {
+        open_cli_socket(i).await?;
+    }
+    Ok(())
 }
 
 /// One reading of a receiver's `dut` protocol.
@@ -1097,6 +1169,7 @@ struct RunOutcome {
     scale: u32,
     run: u32,
     metrics: RunMetrics,
+    detail: RunDetail,
     error: Option<String>,
 }
 
@@ -1617,7 +1690,11 @@ fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
 }
 
-#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::too_many_arguments
+)]
 async fn one_run(
     args: &Args,
     dut_kind: Dut,
@@ -1625,6 +1702,7 @@ async fn one_run(
     dir: &Path,
     guard: &Guard,
     m: &mut RunMetrics,
+    detail: &mut RunDetail,
     dut_slot: &mut Option<DutHandle>,
 ) -> Res<()> {
     let deadline = Duration::from_secs(args.timeout_secs);
@@ -1767,6 +1845,8 @@ async fn one_run(
             for i in 0..receivers() {
                 upd0.push(updates_sent(dut, i).await.unwrap_or(0));
             }
+            // Lock holds from here to every receiver full are the dump's.
+            let lock0 = lock_scrape(dut).await;
             let t0 = Instant::now();
             for i in 0..receivers() {
                 start_receiver(args, i, dir).await?;
@@ -1804,6 +1884,11 @@ async fn one_run(
             }
             m.insert("advertise.secs".into(), worst);
             m.insert("advertise.cpu_secs".into(), st.cpu());
+            if let (Some(a), Some(b)) = (lock_scrape(dut).await, lock0) {
+                let h = lock_diff(&b, &a);
+                record_lock_summary(m, "advertise", &h);
+                detail.locks.push(("advertise".into(), h));
+            }
             sleep(Duration::from_secs(2)).await;
             record_mem(m, pid, "advertised");
             if let (Some(rss), Some(base)) =
@@ -1818,6 +1903,20 @@ async fn one_run(
                 "  advertise to {} receivers: {worst:.2} s after Established",
                 receivers()
             );
+        }
+
+        // ── 2b. Changes during a fresh dump (pathvectord) ───────────────────
+        if args.phases.contains(&Phase::ChangeDuringDump) {
+            if dut_kind == Dut::Pathvectord {
+                change_during_dump(args, dut, &mon, guard, pid, n, dir, m, detail)
+                    .await
+                    .map_err(|e| format!("change-during-dump: {e}"))?;
+            } else {
+                println!(
+                    "  change-during-dump: skipped ({} has no such API)",
+                    dut_kind.name()
+                );
+            }
         }
 
         // ── 3. Bursts ───────────────────────────────────────────────────────
@@ -2136,6 +2235,1207 @@ async fn replay(
     Ok(())
 }
 
+// ── Changes during a dump (pathvectord) ──────────────────────────────────────
+//
+// What a blocking controller sees while a peer takes the full table: it blocks
+// a prefix (`OriginateRoute`), waits until the receiver shows it, and unblocks
+// it (`WithdrawOriginatedRoute`). Each dump is fresh: every receiver drops its
+// session (`disable dut`), empties, and reconnects (`enable dut`). Changes
+// start on a fixed cadence once every receiver shows its session Established
+// (read on the receiver's CLI, as `/metrics` can stall during a dump), on /32s
+// from 100.64.0.0/10. One long-lived connection per receiver to a second BIRD
+// CLI socket polls exactly the prefixes in flight (`show route <p>/32`, tens of
+// microseconds each), so a change is timed to a few milliseconds. Whether the
+// dump was still running when a change was made is read from the daemon's
+// End-of-RIB histogram (`pathvectord_bgp_initial_export_seconds`), scraped
+// every few milliseconds; those are the daemon's own account, used only to
+// classify changes, never for a verdict.
+
+/// BIRD's second CLI socket inside each receiver container.
+const CLI_IN_CONTAINER: &str = "/pvsock/bird.ctl";
+/// Pause between two rounds of a receiver's route observer.
+const PROBE_GAP: Duration = Duration::from_millis(1);
+/// Pause between two scrapes of the daemon's dump state.
+const DUMP_PROBE_GAP: Duration = Duration::from_millis(5);
+/// Longest wait for one BIRD CLI reply.
+const CLI_LIMIT: Duration = Duration::from_secs(10);
+
+fn wants_cli(args: &Args) -> bool {
+    args.phases.contains(&Phase::ChangeDuringDump)
+}
+
+/// Host directory holding the receivers' CLI sockets. Short, because a socket
+/// path is limited to 108 bytes.
+fn cli_root() -> PathBuf {
+    std::env::temp_dir().join(format!("pvcap-{}", std::process::id()))
+}
+
+fn cli_dir(i: usize) -> PathBuf {
+    cli_root().join(format!("r{i}"))
+}
+
+/// The `k`-th change prefix: a /32 from 100.64.0.0/10, disjoint from the base
+/// set (16.0.0.0 up and 128.0.0.0/7) and the burst set (64.0.0.0 up).
+fn change_prefix(k: u32) -> Ipv4Addr {
+    assert!(k < (1 << 22) - 1, "change prefixes exhausted");
+    Ipv4Addr::from(0x6440_0001_u32 + k)
+}
+
+/// Makes receiver `i`'s CLI socket usable from the host: BIRD creates it as
+/// root with mode 0660.
+async fn open_cli_socket(i: usize) -> Res<()> {
+    let mut last = String::new();
+    for _ in 0..100 {
+        match run_cmd(
+            docker(&[
+                "exec",
+                &receiver_container(i),
+                "chmod",
+                "666",
+                CLI_IN_CONTAINER,
+            ]),
+            Duration::from_secs(10),
+        )
+        .await
+        {
+            Ok(_) => return Ok(()),
+            Err(e) => last = e,
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    Err(format!("receiver {i}: CLI socket not ready: {last}"))
+}
+
+/// A BIRD reply line's code and whether it ends the reply: `"0000 "` is
+/// `(0, true)`, `"1007-…"` is `(1007, false)`, a continuation (`" …"`) has none.
+fn reply_code(l: &str) -> Option<(u32, bool)> {
+    let code = l.get(..4)?;
+    if !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let code = code.parse().ok()?;
+    match l.as_bytes().get(4) {
+        None | Some(b' ') => Some((code, true)),
+        Some(b'-') => Some((code, false)),
+        _ => None,
+    }
+}
+
+/// Whether a `show route <a>/32` reply lists the route. BIRD answers
+/// `8001 Network not found` when it holds none.
+fn shows_route(lines: &[String], a: Ipv4Addr) -> bool {
+    let want = format!("{a}/32");
+    lines.iter().any(|l| {
+        let body = if reply_code(l).is_some() {
+            l.get(5..).unwrap_or("")
+        } else {
+            l.as_str()
+        };
+        body.split_whitespace().next() == Some(want.as_str())
+    })
+}
+
+/// One connection to a receiver's CLI socket, speaking BIRD's numbered replies.
+struct BirdCli {
+    r: tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
+    w: tokio::net::unix::OwnedWriteHalf,
+}
+
+impl BirdCli {
+    async fn connect(i: usize) -> Res<Self> {
+        let path = cli_dir(i).join("bird.ctl");
+        let stream = tokio::net::UnixStream::connect(&path)
+            .await
+            .map_err(|e| format!("receiver {i} CLI socket: {e}"))?;
+        let (r, w) = stream.into_split();
+        let mut cli = Self {
+            r: tokio::io::BufReader::new(r),
+            w,
+        };
+        cli.reply().await?;
+        Ok(cli)
+    }
+
+    /// Runs `cmd`; a reply ending in an error code (8xxx, 9xxx) is an
+    /// error, except `8001 Network not found`, the answer for no route.
+    async fn cmd(&mut self, cmd: &str) -> Res<Vec<String>> {
+        self.w
+            .write_all(format!("{cmd}\n").as_bytes())
+            .await
+            .map_err(|e| format!("BIRD CLI: {e}"))?;
+        self.reply().await
+    }
+
+    async fn reply(&mut self) -> Res<Vec<String>> {
+        use tokio::io::AsyncBufReadExt as _;
+        let read = async {
+            let mut lines = Vec::new();
+            loop {
+                let mut l = String::new();
+                if self
+                    .r
+                    .read_line(&mut l)
+                    .await
+                    .map_err(|e| format!("BIRD CLI: {e}"))?
+                    == 0
+                {
+                    return Err("BIRD closed the CLI socket".to_string());
+                }
+                let l = l.trim_end_matches(['\n', '\r']).to_string();
+                let code = reply_code(&l);
+                lines.push(l);
+                if let Some((c, true)) = code {
+                    return if c >= 8000 && c != 8001 {
+                        Err(format!("BIRD: {}", lines.last().expect("pushed")))
+                    } else {
+                        Ok(lines)
+                    };
+                }
+            }
+        };
+        tokio::time::timeout(CLI_LIMIT, read)
+            .await
+            .map_err(|_| format!("BIRD CLI: no reply within {CLI_LIMIT:?}"))?
+    }
+}
+
+/// One reading of whether a receiver holds a change prefix.
+#[derive(Clone, Copy, Debug)]
+struct Probe {
+    /// When the query was sent; the route state it shows is no earlier.
+    at: Instant,
+    /// When the reply arrived; the route state it shows is no later.
+    done: Instant,
+    present: bool,
+}
+
+/// The prefixes one receiver's observer polls, and what it saw.
+#[derive(Default)]
+struct RouteWatch {
+    probes: Mutex<BTreeMap<Ipv4Addr, Vec<Probe>>>,
+    /// Return of the first reading of the `dut` protocol that showed it
+    /// Established: the session was up no later than this.
+    established: Mutex<Option<Instant>>,
+    error: Mutex<Option<String>>,
+}
+
+impl RouteWatch {
+    fn add(&self, a: Ipv4Addr) {
+        self.probes.lock().expect("lock").insert(a, Vec::new());
+    }
+    fn remove(&self, a: Ipv4Addr) {
+        self.probes.lock().expect("lock").remove(&a);
+    }
+    fn of(&self, a: Ipv4Addr) -> Vec<Probe> {
+        self.probes
+            .lock()
+            .expect("lock")
+            .get(&a)
+            .cloned()
+            .unwrap_or_default()
+    }
+    fn failed(&self) -> Option<String> {
+        self.error.lock().expect("lock").clone()
+    }
+    fn established(&self) -> Option<Instant> {
+        *self.established.lock().expect("lock")
+    }
+}
+
+/// Whether a `show protocols dut` reply shows the session Established.
+fn shows_established(lines: &[String]) -> bool {
+    lines.iter().any(|l| {
+        let body = if reply_code(l).is_some() {
+            l.get(5..).unwrap_or("")
+        } else {
+            l.as_str()
+        };
+        let w: Vec<&str> = body.split_whitespace().collect();
+        w.first() == Some(&"dut") && w.contains(&"Established")
+    })
+}
+
+/// Polls every prefix in `w` at receiver `i`, one query at a time over one
+/// connection, `PROBE_GAP` between rounds, until `stop`. Each probe is
+/// stamped with when its query was sent and when its reply arrived. Until the
+/// session is first seen Established, each round also reads the protocol.
+async fn watch_routes(i: usize, w: Arc<RouteWatch>, stop: Arc<AtomicBool>) {
+    let res: Res<()> = async {
+        let mut cli = BirdCli::connect(i).await?;
+        while !stop.load(Ordering::Relaxed) {
+            if w.established().is_none() {
+                let lines = cli.cmd("show protocols dut").await?;
+                let done = Instant::now();
+                if shows_established(&lines) {
+                    *w.established.lock().expect("lock") = Some(done);
+                }
+            }
+            let addrs: Vec<Ipv4Addr> = w.probes.lock().expect("lock").keys().copied().collect();
+            for a in addrs {
+                let at = Instant::now();
+                let lines = cli.cmd(&format!("show route {a}/32")).await?;
+                let done = Instant::now();
+                let present = shows_route(&lines, a);
+                if let Some(v) = w.probes.lock().expect("lock").get_mut(&a) {
+                    v.push(Probe { at, done, present });
+                }
+            }
+            sleep(PROBE_GAP).await;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = res {
+        *w.error.lock().expect("lock") = Some(format!("receiver {i} route observer: {e}"));
+    }
+}
+
+/// When a receiver showed a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seen {
+    /// Launch of the probe that showed it.
+    at: Instant,
+    /// Return of that probe: the change was visible no later than this.
+    done: Instant,
+    /// How long before `done` the change may have become visible: since the
+    /// call, or since the last probe that did not show it was launched,
+    /// whichever is later.
+    resolution: Duration,
+}
+
+/// Judges when probes `probes` (in time order) first showed the prefix
+/// `want` (present for a block, absent for an unblock) after a call made at
+/// `t`. A probe that returned at or before `t` must still show the prior
+/// state: a change seen before it was made is a fault (a stale prefix, a lost
+/// route). A first showing in a probe that returned after `t + deadline`
+/// fails, however soon it is inspected; so does a probe launched after the
+/// deadline that still shows the prior state. `Pending` otherwise.
+fn judge_change(probes: &[Probe], t: Instant, want: bool, deadline: Duration) -> Verdict<Seen> {
+    let end = t + deadline;
+    let state = |p: bool| if p { "present" } else { "absent" };
+    let mut prev_at: Option<Instant> = None;
+    for p in probes {
+        if p.present == want {
+            if p.done <= t {
+                return Verdict::Failed(format!(
+                    "already {} in a reading that returned before the call",
+                    state(want)
+                ));
+            }
+            if p.done > end {
+                return Verdict::Failed(format!(
+                    "first {} in a reading that returned {:.3} s after the call, past the \
+                     deadline {deadline:?}",
+                    state(want),
+                    secs(p.done - t)
+                ));
+            }
+            let from = prev_at.map_or(t, |a| a.max(t));
+            return Verdict::Done(Seen {
+                at: p.at,
+                done: p.done,
+                resolution: p.done.saturating_duration_since(from),
+            });
+        }
+        if p.at > end {
+            return Verdict::Failed(format!(
+                "still {} {:.3} s after the call, past the deadline {deadline:?}",
+                state(!want),
+                secs(p.at - t)
+            ));
+        }
+        prev_at = Some(p.at);
+    }
+    Verdict::Pending
+}
+
+/// Waits until every receiver shows `want` for `a` after a call at `t`; see
+/// `judge_change`. For an unblock, `from[i]` is the launch of the probe that
+/// showed the block at receiver `i`: earlier probes are not considered.
+async fn await_change(
+    watches: &[Arc<RouteWatch>],
+    a: Ipv4Addr,
+    t: Instant,
+    want: bool,
+    deadline: Duration,
+    from: Option<&[Instant]>,
+) -> Res<Vec<Seen>> {
+    let mut out = Vec::with_capacity(watches.len());
+    for (i, w) in watches.iter().enumerate() {
+        loop {
+            if let Some(e) = w.failed() {
+                return Err(e);
+            }
+            let probes: Vec<Probe> = w
+                .of(a)
+                .into_iter()
+                .filter(|p| from.is_none_or(|f| p.at >= f[i]))
+                .collect();
+            match judge_change(&probes, t, want, deadline) {
+                Verdict::Done(s) => {
+                    out.push(s);
+                    break;
+                }
+                Verdict::Failed(e) => return Err(format!("receiver {i}: {e}")),
+                Verdict::Pending if t.elapsed() > deadline + OBSERVER_GRACE => {
+                    return Err(format!(
+                        "receiver {i}: no reading reached the deadline within \
+                         {OBSERVER_GRACE:?} after it (observer stalled)"
+                    ));
+                }
+                Verdict::Pending => sleep(PROBE_GAP).await,
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the dump was running when a change was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DumpClass {
+    /// Some receiver was Established and not yet sent End-of-RIB.
+    Mid,
+    /// Every receiver had been sent End-of-RIB.
+    After,
+    /// Neither shown (the dump ended within a scrape of the call).
+    Boundary,
+}
+
+impl DumpClass {
+    fn name(self) -> &'static str {
+        match self {
+            DumpClass::Mid => "mid-dump",
+            DumpClass::After => "after-dump",
+            DumpClass::Boundary => "boundary",
+        }
+    }
+}
+
+/// One scrape of the daemon's per-receiver session and End-of-RIB state.
+#[derive(Clone, Debug)]
+struct DumpProbe {
+    at: Instant,
+    done: Instant,
+    /// End-of-RIB sent since the dump began, per receiver.
+    eor: Vec<bool>,
+}
+
+/// Classifies a change made at `t`. Mid-dump needs proof that some
+/// receiver `i` was being sent its dump at `t`: its own CLI showed its session
+/// Established in a reading that returned by `t` (`up[i]`), and a daemon
+/// scrape launched at or after `t` showed End-of-RIB not yet sent to it
+/// (End-of-RIB happens once per session, so that dump was running at `t`).
+/// After-dump needs a scrape that returned by `t` showing every receiver's
+/// End-of-RIB. Anything else is boundary.
+fn classify(probes: &[DumpProbe], up: &[Option<Instant>], t: Instant) -> DumpClass {
+    let dumping = |i: usize| {
+        up.get(i).copied().flatten().is_some_and(|u| u <= t)
+            && probes
+                .iter()
+                .any(|p| p.at >= t && p.eor.get(i).is_some_and(|&e| !e))
+    };
+    if (0..up.len()).any(dumping) {
+        DumpClass::Mid
+    } else if probes
+        .iter()
+        .any(|p| p.done <= t && !p.eor.is_empty() && p.eor.iter().all(|&e| e))
+    {
+        DumpClass::After
+    } else {
+        DumpClass::Boundary
+    }
+}
+
+fn eor_counts(text: &str) -> Vec<f64> {
+    let s = parse_prom(text);
+    all_receivers()
+        .iter()
+        .map(|&i| {
+            prom_value(
+                &s,
+                "pathvectord_bgp_initial_export_seconds_count",
+                &[("peer", &receiver_addr(i).to_string()), ("afi", "ipv4")],
+            )
+            .unwrap_or(0.0)
+        })
+        .collect()
+}
+
+fn sessions_up(text: &str) -> Vec<bool> {
+    let s = parse_prom(text);
+    all_receivers()
+        .iter()
+        .map(|&i| {
+            prom_value(
+                &s,
+                "pathvectord_bgp_session_up",
+                &[("peer", &receiver_addr(i).to_string())],
+            ) == Some(1.0)
+        })
+        .collect()
+}
+
+/// Scrapes the daemon's session and End-of-RIB state every
+/// `DUMP_PROBE_GAP` until `stop`; End-of-RIB counts beyond `eor_base`.
+/// A failed scrape is skipped (it proves nothing either way).
+async fn probe_dump(eor_base: Vec<f64>, out: Arc<Mutex<Vec<DumpProbe>>>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
+        let at = Instant::now();
+        if let Ok(text) = scrape_metrics().await {
+            let done = Instant::now();
+            let eor = eor_counts(&text)
+                .iter()
+                .zip(&eor_base)
+                .map(|(c, b)| c > b)
+                .collect();
+            out.lock().expect("lock").push(DumpProbe { at, done, eor });
+        }
+        sleep(DUMP_PROBE_GAP).await;
+    }
+}
+
+fn dump_ended(probes: &Mutex<Vec<DumpProbe>>) -> bool {
+    probes
+        .lock()
+        .expect("lock")
+        .last()
+        .is_some_and(|p| p.eor.iter().all(|&e| e))
+}
+
+/// One block or unblock call.
+#[derive(Clone, Debug)]
+struct ChangeRecord {
+    /// Which dump of the run (from 1).
+    dump: u32,
+    prefix: Ipv4Addr,
+    block: bool,
+    /// Call start.
+    start: Instant,
+    /// Call start, after the receivers were told to reconnect.
+    after_enable: Duration,
+    /// Call start to response.
+    api: Duration,
+    /// Per receiver: call start until the probe that showed the change returned.
+    vis: Vec<Duration>,
+    /// Per receiver: that probe's resolution (see `Seen`).
+    res: Vec<Duration>,
+    class: DumpClass,
+}
+
+/// Blocks `a`, waits until every receiver shows it, unblocks it, and waits
+/// until every receiver shows it gone. With `ghost`, the block is not sent:
+/// the harness check that a change never seen fails the phase.
+async fn change_pair(
+    mut client: PathvectorClient,
+    watches: Vec<Arc<RouteWatch>>,
+    (dump, t_on): (u32, Instant),
+    a: Ipv4Addr,
+    deadline: Duration,
+    ghost: bool,
+) -> Res<Vec<ChangeRecord>> {
+    for w in &watches {
+        w.add(a);
+    }
+    let res = async {
+        let prefix = format!("{a}/32");
+        let record = |block, start: Instant, api, seen: &[Seen]| ChangeRecord {
+            dump,
+            prefix: a,
+            block,
+            start,
+            after_enable: start.saturating_duration_since(t_on),
+            api,
+            vis: seen.iter().map(|s| s.done - start).collect(),
+            res: seen.iter().map(|s| s.resolution).collect(),
+            class: DumpClass::Boundary,
+        };
+        let t_b = Instant::now();
+        if !ghost {
+            client
+                .originate_route(pv_route((a, 32)))
+                .await
+                .map_err(|e| format!("OriginateRoute {prefix}: {e}"))?;
+        }
+        let api_b = t_b.elapsed();
+        let seen_b = await_change(&watches, a, t_b, true, deadline, None)
+            .await
+            .map_err(|e| format!("block of {prefix}: {e}"))?;
+        let t_u = Instant::now();
+        client
+            .withdraw_originated_route(&prefix)
+            .await
+            .map_err(|e| format!("WithdrawOriginatedRoute {prefix}: {e}"))?;
+        let api_u = t_u.elapsed();
+        let from: Vec<Instant> = seen_b.iter().map(|s| s.at).collect();
+        let seen_u = await_change(&watches, a, t_u, false, deadline, Some(&from))
+            .await
+            .map_err(|e| format!("unblock of {prefix}: {e}"))?;
+        Ok(vec![
+            record(true, t_b, api_b, &seen_b),
+            record(false, t_u, api_u, &seen_u),
+        ])
+    }
+    .await;
+    for w in &watches {
+        w.remove(a);
+    }
+    res
+}
+
+/// Judges whether receiver `i` kept one session from its first Established
+/// reading launched at or after `from` up to its first reading launched at or
+/// after `to`: every reading in that span succeeded, was Established with the
+/// same "since", and left at most `MAX_GAP` unobserved. An unblock shown as
+/// absent proves nothing if the session dropped meanwhile. `Pending` until a
+/// reading at or after `to` exists.
+fn judge_session_held(i: usize, samples: &[Sample], from: Instant, to: Instant) -> Verdict<()> {
+    let Some(first) = samples.iter().position(|s| s.at >= from && s.established()) else {
+        return if samples.iter().any(|s| s.at >= to) {
+            Verdict::Failed(format!("receiver {i}: never seen Established"))
+        } else {
+            Verdict::Pending
+        };
+    };
+    let anchor = &samples[first];
+    let mut prev = anchor;
+    for s in &samples[first..] {
+        if unobserved(prev, s) > MAX_GAP {
+            return Verdict::Failed(format!(
+                "receiver {i}: unobserved from +{:.2} s to +{:.2} s",
+                offset(prev, from),
+                secs(s.done.saturating_duration_since(from))
+            ));
+        }
+        if s.state == "?" {
+            return Verdict::Failed(format!(
+                "receiver {i}: reading failed at +{:.2} s",
+                offset(s, from)
+            ));
+        }
+        if !s.established() || s.since != anchor.since {
+            return Verdict::Failed(format!(
+                "receiver {i}: session dropped or replaced ({} since {}) at +{:.2} s",
+                s.state,
+                s.since,
+                offset(s, from)
+            ));
+        }
+        if s.at >= to {
+            return Verdict::Done(());
+        }
+        prev = s;
+    }
+    Verdict::Pending
+}
+
+fn alive(guard: &Guard, pid: u32) -> Res<()> {
+    guard.check()?;
+    if Path::new(&format!("/proc/{pid}")).exists() {
+        Ok(())
+    } else {
+        Err("the daemon under test exited".into())
+    }
+}
+
+/// Waits until every receiver shows, in a reading launched after `t`, its
+/// session down and no routes.
+async fn wait_receivers_empty(mon: &Monitor, t: Instant, deadline: Duration) -> Res<()> {
+    for i in all_receivers() {
+        loop {
+            if mon
+                .since(i, t)
+                .iter()
+                .any(|s| s.state != "?" && !s.established() && s.imported == 0)
+            {
+                break;
+            }
+            if t.elapsed() > deadline {
+                return Err(format!(
+                    "receiver {i}: not down and empty within {deadline:?} of `disable dut`"
+                ));
+            }
+            sleep(POLL / 4).await;
+        }
+    }
+    Ok(())
+}
+
+/// Scrapes until `ok` holds for the daemon's metrics; returns that scrape.
+async fn wait_metrics(
+    what: &str,
+    deadline: Duration,
+    guard: &Guard,
+    pid: u32,
+    ok: impl Fn(&str) -> bool,
+) -> Res<String> {
+    let t = Instant::now();
+    loop {
+        alive(guard, pid)?;
+        if let Ok(text) = scrape_metrics().await
+            && ok(&text)
+        {
+            return Ok(text);
+        }
+        if t.elapsed() > deadline {
+            return Err(format!("{what}: not within {deadline:?}"));
+        }
+        sleep(DUMP_PROBE_GAP).await;
+    }
+}
+
+/// Joins every task in `set`, collecting records; the first failure aborts
+/// the rest and is returned.
+async fn join_changes(
+    set: &mut tokio::task::JoinSet<Res<Vec<ChangeRecord>>>,
+    out: &mut Vec<ChangeRecord>,
+) -> Res<()> {
+    while let Some(r) = set.join_next().await {
+        match r {
+            Ok(Ok(v)) => out.extend(v),
+            Ok(Err(e)) => {
+                set.abort_all();
+                return Err(e);
+            }
+            Err(e) => {
+                set.abort_all();
+                return Err(format!("change task: {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The change-during-dump phase; see the section comment. Every change must
+/// be seen at every receiver within `--timeout-secs`, every session must hold
+/// from its first Established reading until the receiver is back to exactly N,
+/// and at least one change must land mid-dump.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn change_during_dump(
+    args: &Args,
+    dut: &mut DutHandle,
+    mon: &Monitor,
+    guard: &Guard,
+    pid: u32,
+    n: u64,
+    dir: &Path,
+    m: &mut RunMetrics,
+    detail: &mut RunDetail,
+) -> Res<()> {
+    let DutHandle::Pathvectord { client, .. } = dut else {
+        return Err("pathvectord only".into());
+    };
+    let client = client.clone();
+    let deadline = Duration::from_secs(args.timeout_secs);
+    let interval = Duration::from_millis(args.change_interval_ms);
+    let mut clis = Vec::new();
+    for i in all_receivers() {
+        clis.push(BirdCli::connect(i).await?);
+    }
+    let mut window = LockHists::new();
+    let mut records: Vec<ChangeRecord> = Vec::new();
+    let mut probe_log = String::from("dump\tsecs\tdone_secs\teor\n");
+    let mut k = 0_u32;
+    let mut ghost = args.change_ghost;
+    for dump in 1..=args.change_dumps {
+        // Every receiver drops its session and empties.
+        let t_off = Instant::now();
+        for (i, c) in clis.iter_mut().enumerate() {
+            c.cmd("disable dut")
+                .await
+                .map_err(|e| format!("receiver {i}: disable: {e}"))?;
+        }
+        wait_receivers_empty(mon, t_off, deadline).await?;
+        let before = wait_metrics(
+            "every session down at the daemon",
+            deadline,
+            guard,
+            pid,
+            |t| sessions_up(t).iter().all(|u| !u),
+        )
+        .await?;
+        let eor_base = eor_counts(&before);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let watches: Vec<Arc<RouteWatch>> =
+            all_receivers().iter().map(|_| Arc::default()).collect();
+        let observers: Vec<_> = all_receivers()
+            .into_iter()
+            .map(|i| tokio::spawn(watch_routes(i, Arc::clone(&watches[i]), Arc::clone(&stop))))
+            .collect();
+        let dump_probes = Arc::new(Mutex::new(Vec::new()));
+        let prober = tokio::spawn(probe_dump(
+            eor_base,
+            Arc::clone(&dump_probes),
+            Arc::clone(&stop),
+        ));
+        let first_record = records.len();
+
+        let phase = async {
+            // A fresh session at every receiver: a full table dump.
+            let t_on = Instant::now();
+            for (i, c) in clis.iter_mut().enumerate() {
+                c.cmd("enable dut")
+                    .await
+                    .map_err(|e| format!("receiver {i}: enable: {e}"))?;
+            }
+            while !watches.iter().all(|w| w.established().is_some()) {
+                alive(guard, pid)?;
+                if let Some(e) = watches.iter().find_map(|w| w.failed()) {
+                    return Err(e);
+                }
+                if t_on.elapsed() > deadline {
+                    return Err(format!("sessions not Established within {deadline:?}"));
+                }
+                sleep(PROBE_GAP).await;
+            }
+            // Changes on a cadence while the dump runs.
+            let sem = Arc::new(tokio::sync::Semaphore::new(args.change_concurrency.max(1)));
+            let mut set = tokio::task::JoinSet::new();
+            let mut started = 0_u32;
+            let mut spawn = |set: &mut tokio::task::JoinSet<_>,
+                             permit: tokio::sync::OwnedSemaphorePermit,
+                             ghost: bool| {
+                let fut = change_pair(
+                    client.clone(),
+                    watches.clone(),
+                    (dump, t_on),
+                    change_prefix(k),
+                    deadline,
+                    ghost,
+                );
+                k += 1;
+                set.spawn(async move {
+                    let r = fut.await;
+                    drop(permit);
+                    r
+                });
+            };
+            loop {
+                let permit = Arc::clone(&sem).acquire_owned().await.expect("open");
+                if dump_ended(&dump_probes) || started >= args.change_max {
+                    break;
+                }
+                alive(guard, pid)?;
+                spawn(&mut set, permit, std::mem::take(&mut ghost));
+                started += 1;
+                sleep(interval).await;
+            }
+            while !dump_ended(&dump_probes) {
+                alive(guard, pid)?;
+                if t_on.elapsed() > deadline {
+                    return Err(format!("End-of-RIB not sent within {deadline:?}"));
+                }
+                sleep(PROBE_GAP).await;
+            }
+            join_changes(&mut set, &mut records).await?;
+            // Every receiver holds exactly N again, on the session it got.
+            let t_full = Instant::now();
+            let reached = wait_receivers(
+                mon,
+                guard,
+                &all_receivers(),
+                n,
+                t_full,
+                deadline,
+                None,
+                false,
+                pid,
+            )
+            .await?;
+            for (i, r) in reached.iter().enumerate() {
+                let to = r.full_done.expect("full");
+                loop {
+                    match judge_session_held(i, &mon.since(i, t_on), t_on, to) {
+                        Verdict::Done(()) => break,
+                        Verdict::Failed(e) => return Err(e),
+                        Verdict::Pending if to.elapsed() > OBSERVER_GRACE => {
+                            return Err(format!(
+                                "receiver {i}: no reading within {OBSERVER_GRACE:?} after it \
+                                 was full (observer stalled)"
+                            ));
+                        }
+                        Verdict::Pending => sleep(POLL).await,
+                    }
+                }
+            }
+            // The lock window ends before the after-dump controls.
+            let after = scrape_metrics().await?;
+            for ((metric, kind), h) in lock_diff(&before, &after) {
+                let e = window.entry((metric, kind)).or_default();
+                *e = hist_add(e, &h);
+            }
+            let (s, s0) = (parse_prom(&after), parse_prom(&before));
+            for i in all_receivers() {
+                let peer = receiver_addr(i).to_string();
+                let sum = |s: &[PromSample]| {
+                    prom_value(
+                        s,
+                        "pathvectord_bgp_initial_export_seconds_sum",
+                        &[("peer", &peer), ("afi", "ipv4")],
+                    )
+                    .unwrap_or(0.0)
+                };
+                m.insert(
+                    format!("change.dump{dump}.r{i}.daemon_dump_secs"),
+                    sum(&s) - sum(&s0),
+                );
+            }
+            // Controls: the same changes once the dump is over.
+            for _ in 0..args.change_after {
+                let permit = Arc::clone(&sem).acquire_owned().await.expect("open");
+                alive(guard, pid)?;
+                spawn(&mut set, permit, false);
+                sleep(interval).await;
+            }
+            join_changes(&mut set, &mut records).await?;
+            Ok::<_, String>(())
+        }
+        .await;
+        stop.store(true, Ordering::Relaxed);
+        for o in observers {
+            let _ = o.await;
+        }
+        let _ = prober.await;
+        let probes = dump_probes.lock().expect("lock").clone();
+        if let Some(t0) = probes.first().map(|p| p.at) {
+            for p in &probes {
+                let _ = writeln!(
+                    probe_log,
+                    "{dump}\t{:.4}\t{:.4}\t{:?}",
+                    secs(p.at - t0),
+                    secs(p.done - t0),
+                    p.eor
+                );
+            }
+        }
+        let up: Vec<Option<Instant>> = watches.iter().map(|w| w.established()).collect();
+        for r in &mut records[first_record..] {
+            r.class = classify(&probes, &up, r.start);
+        }
+        let _ = std::fs::write(dir.join("dump-probes.tsv"), &probe_log);
+        write_changes(dir, &records);
+        phase?;
+        let count = |c| {
+            records[first_record..]
+                .iter()
+                .filter(|r| r.class == c)
+                .count()
+        };
+        println!(
+            "  change-during-dump #{dump}: {} changes mid-dump, {} after, {} at the boundary",
+            count(DumpClass::Mid),
+            count(DumpClass::After),
+            count(DumpClass::Boundary)
+        );
+    }
+    #[allow(clippy::cast_precision_loss)]
+    for c in [DumpClass::Mid, DumpClass::After, DumpClass::Boundary] {
+        let v = records.iter().filter(|r| r.class == c).count();
+        m.insert(format!("change.{}.count", c.name()), v as f64);
+    }
+    record_lock_summary(m, "change", &window);
+    detail.locks.push(("change-during-dump".into(), window));
+    let mid = records.iter().filter(|r| r.class == DumpClass::Mid).count();
+    detail.changes.extend(records);
+    if mid == 0 {
+        return Err("no change landed mid-dump (see dump-probes.tsv)".into());
+    }
+    Ok(())
+}
+
+fn write_changes(dir: &Path, records: &[ChangeRecord]) {
+    let mut out = String::from("dump\tprefix\top\tclass\tsecs_after_enable\tapi_ms");
+    for i in all_receivers() {
+        let _ = write!(out, "\tvis_r{i}_ms\tres_r{i}_ms");
+    }
+    out.push('\n');
+    for r in records {
+        let _ = write!(
+            out,
+            "{}\t{}/32\t{}\t{}\t{:.4}\t{:.3}",
+            r.dump,
+            r.prefix,
+            if r.block { "block" } else { "unblock" },
+            r.class.name(),
+            secs(r.after_enable),
+            ms(r.api)
+        );
+        for (v, s) in r.vis.iter().zip(&r.res) {
+            let _ = write!(out, "\t{:.3}\t{:.3}", ms(*v), ms(*s));
+        }
+        out.push('\n');
+    }
+    let _ = std::fs::write(dir.join("changes.tsv"), out);
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+/// Nearest-rank quantile of `v` (sorted in place); `None` if empty.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn quantile(v: &mut [f64], q: f64) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let rank = ((q * v.len() as f64) - 1e-9).ceil().max(1.0) as usize;
+    Some(v[rank.min(v.len()) - 1])
+}
+
+// ── Prometheus text ──────────────────────────────────────────────────────────
+
+/// One sample line of the Prometheus text format.
+#[derive(Clone, Debug, PartialEq)]
+struct PromSample {
+    name: String,
+    labels: BTreeMap<String, String>,
+    value: f64,
+}
+
+fn parse_prom_f64(s: &str) -> Option<f64> {
+    match s {
+        "+Inf" | "Inf" => Some(f64::INFINITY),
+        "-Inf" => Some(f64::NEG_INFINITY),
+        "NaN" => Some(f64::NAN),
+        _ => s.parse().ok(),
+    }
+}
+
+/// Parses the sample lines of a scrape; other lines (HTTP headers, comments)
+/// are skipped.
+fn parse_prom(text: &str) -> Vec<PromSample> {
+    text.lines().filter_map(parse_prom_line).collect()
+}
+
+fn parse_prom_line(l: &str) -> Option<PromSample> {
+    let l = l.trim();
+    if l.is_empty() || l.starts_with('#') {
+        return None;
+    }
+    let name_end = l.find(['{', ' '])?;
+    let name = &l[..name_end];
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+    {
+        return None;
+    }
+    let mut labels = BTreeMap::new();
+    let mut rest = &l[name_end..];
+    if let Some(mut r) = rest.strip_prefix('{') {
+        loop {
+            r = r.trim_start_matches([',', ' ']);
+            if let Some(after) = r.strip_prefix('}') {
+                rest = after;
+                break;
+            }
+            let eq = r.find('=')?;
+            let key = r[..eq].trim().to_string();
+            let quoted = r[eq + 1..].strip_prefix('"')?;
+            let mut value = String::new();
+            let mut it = quoted.char_indices();
+            let end = loop {
+                let (j, c) = it.next()?;
+                match c {
+                    '\\' => {
+                        let (_, e) = it.next()?;
+                        value.push(if e == 'n' { '\n' } else { e });
+                    }
+                    '"' => break j,
+                    c => value.push(c),
+                }
+            };
+            labels.insert(key, value);
+            r = &quoted[end + 1..];
+        }
+    }
+    let value = parse_prom_f64(rest.split_whitespace().next()?)?;
+    Some(PromSample {
+        name: name.to_string(),
+        labels,
+        value,
+    })
+}
+
+/// The first sample named `name` carrying every label in `want`.
+fn prom_value(samples: &[PromSample], name: &str, want: &[(&str, &str)]) -> Option<f64> {
+    samples
+        .iter()
+        .find(|s| {
+            s.name == name
+                && want
+                    .iter()
+                    .all(|(k, v)| s.labels.get(*k).map(String::as_str) == Some(*v))
+        })
+        .map(|s| s.value)
+}
+
+/// A Prometheus histogram: cumulative counts by upper bound (`le`), sorted.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Hist {
+    buckets: Vec<(f64, f64)>,
+    sum: f64,
+    count: f64,
+}
+
+impl Hist {
+    /// The cumulative count at `le`: that of the largest bound not above it.
+    fn cum_at(&self, le: f64) -> f64 {
+        self.buckets
+            .iter()
+            .take_while(|(b, _)| *b <= le)
+            .last()
+            .map_or(0.0, |(_, c)| *c)
+    }
+
+    /// The smallest bucket bound holding at least a `q` share of the
+    /// observations (nearest rank); `None` without observations. `q = 1`
+    /// gives the bound of the largest observation.
+    fn bound(&self, q: f64) -> Option<f64> {
+        if self.count <= 0.0 {
+            return None;
+        }
+        let need = ((q * self.count) - 1e-9).ceil().max(1.0);
+        Some(
+            self.buckets
+                .iter()
+                .find(|(_, c)| *c >= need)
+                .map_or(f64::INFINITY, |(le, _)| *le),
+        )
+    }
+}
+
+/// Every series of histogram `name`, by its `kind` label.
+fn histograms(samples: &[PromSample], name: &str) -> BTreeMap<String, Hist> {
+    let (bucket, sum, count) = (
+        format!("{name}_bucket"),
+        format!("{name}_sum"),
+        format!("{name}_count"),
+    );
+    let mut out: BTreeMap<String, Hist> = BTreeMap::new();
+    for s in samples {
+        let Some(kind) = s.labels.get("kind") else {
+            continue;
+        };
+        if s.name == bucket {
+            if let Some(le) = s.labels.get("le").and_then(|v| parse_prom_f64(v)) {
+                out.entry(kind.clone())
+                    .or_default()
+                    .buckets
+                    .push((le, s.value));
+            }
+        } else if s.name == sum {
+            out.entry(kind.clone()).or_default().sum = s.value;
+        } else if s.name == count {
+            out.entry(kind.clone()).or_default().count = s.value;
+        }
+    }
+    for h in out.values_mut() {
+        h.buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    out
+}
+
+/// `after` minus `before`: the observations made between two scrapes.
+fn hist_sub(after: &Hist, before: Option<&Hist>) -> Hist {
+    let Some(b) = before else {
+        return after.clone();
+    };
+    Hist {
+        buckets: after
+            .buckets
+            .iter()
+            .map(|&(le, c)| (le, c - b.cum_at(le)))
+            .collect(),
+        sum: after.sum - b.sum,
+        count: after.count - b.count,
+    }
+}
+
+/// The observations of both, over the union of their bucket bounds.
+fn hist_add(a: &Hist, b: &Hist) -> Hist {
+    let mut les: Vec<f64> = a.buckets.iter().chain(&b.buckets).map(|x| x.0).collect();
+    les.sort_by(f64::total_cmp);
+    les.dedup();
+    Hist {
+        buckets: les
+            .into_iter()
+            .map(|le| (le, a.cum_at(le) + b.cum_at(le)))
+            .collect(),
+        sum: a.sum + b.sum,
+        count: a.count + b.count,
+    }
+}
+
+const LOCK_HOLD: &str = "pathvectord_state_lock_hold_seconds";
+const LOCK_WAIT: &str = "pathvectord_state_lock_wait_seconds";
+
+/// Lock histograms observed in a window, by (`hold` or `wait`, kind).
+type LockHists = BTreeMap<(String, String), Hist>;
+
+/// The lock holds and waits observed between two scrapes, per kind (kinds
+/// with none left out).
+fn lock_diff(before: &str, after: &str) -> LockHists {
+    let (b, a) = (parse_prom(before), parse_prom(after));
+    let mut out = LockHists::new();
+    for (label, name) in [("hold", LOCK_HOLD), ("wait", LOCK_WAIT)] {
+        let hb = histograms(&b, name);
+        for (kind, h) in histograms(&a, name) {
+            let d = hist_sub(&h, hb.get(&kind));
+            if d.count > 0.0 {
+                out.insert((label.to_string(), kind), d);
+            }
+        }
+    }
+    out
+}
+
+/// The merged histogram of `metric` over the kinds `keep` accepts.
+fn lock_merged(h: &LockHists, metric: &str, keep: impl Fn(&str) -> bool) -> Hist {
+    h.iter()
+        .filter(|((m, k), _)| m == metric && keep(k))
+        .fold(Hist::default(), |acc, (_, x)| hist_add(&acc, x))
+}
+
+/// Run metrics for a lock window: hold p99 and max over every kind; wait p99
+/// and max over the `grpc_` kinds (bucket upper bounds, seconds).
+fn record_lock_summary(m: &mut RunMetrics, window: &str, h: &LockHists) {
+    let hold = lock_merged(h, "hold", |_| true);
+    let wait = lock_merged(h, "wait", |k| k.starts_with("grpc_"));
+    for (key, v) in [
+        ("hold_p99_s", hold.bound(0.99)),
+        ("hold_max_s", hold.bound(1.0)),
+        ("grpc_wait_p99_s", wait.bound(0.99)),
+        ("grpc_wait_max_s", wait.bound(1.0)),
+    ] {
+        if let Some(v) = v {
+            m.insert(format!("locks.{window}.{key}"), v);
+        }
+    }
+}
+
+/// A scrape for a lock window, or `None` for a daemon without the metrics.
+async fn lock_scrape(dut: &DutHandle) -> Option<String> {
+    match dut {
+        DutHandle::Pathvectord { .. } => scrape_metrics().await.ok(),
+        DutHandle::Gobgp { .. } => None,
+    }
+}
+
+/// Run detail beyond the per-run metrics: kept whole for the report.
+#[derive(Default)]
+struct RunDetail {
+    changes: Vec<ChangeRecord>,
+    /// Lock histograms per window (`advertise`, `change-during-dump`).
+    locks: Vec<(String, LockHists)>,
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 async fn cleanup_all(dir: &Path, dut: Option<DutHandle>) {
@@ -2158,6 +3458,7 @@ async fn cleanup_all(dir: &Path, dut: Option<DutHandle>) {
         }
     }
     stop_dut(dut, dir).await;
+    let _ = std::fs::remove_dir_all(cli_root());
 }
 
 /// The run's result once every phase has returned: failures latched while
@@ -2299,6 +3600,9 @@ fn render(outcomes: &[RunOutcome], args: &Args, power: &str, context: &str) -> S
             v.len()
         );
     }
+    render_changes(&mut s, outcomes);
+    render_locks(&mut s, outcomes);
+    render_csv(&mut s, outcomes);
     let _ = writeln!(s, "\n## Raw\n\n```");
     for o in outcomes {
         for (k, v) in &o.metrics {
@@ -2307,6 +3611,222 @@ fn render(outcomes: &[RunOutcome], args: &Args, power: &str, context: &str) -> S
     }
     let _ = writeln!(s, "```");
     s
+}
+
+/// Outcomes grouped by daemon and scale, in run order.
+fn by_point(outcomes: &[RunOutcome]) -> Vec<((Dut, u32), Vec<&RunOutcome>)> {
+    let mut out: Vec<((Dut, u32), Vec<&RunOutcome>)> = Vec::new();
+    for o in outcomes {
+        match out.iter_mut().find(|(k, _)| *k == (o.dut, o.scale)) {
+            Some((_, v)) => v.push(o),
+            None => out.push(((o.dut, o.scale), vec![o])),
+        }
+    }
+    out
+}
+
+/// `p50 / p99 / max` of `v`, in milliseconds.
+fn pct3(mut v: Vec<f64>) -> String {
+    let fmt = |x: Option<f64>| x.map_or_else(|| "–".to_string(), |x| format!("{x:.1}"));
+    let (p50, p99, max) = (
+        quantile(&mut v, 0.5),
+        quantile(&mut v, 0.99),
+        quantile(&mut v, 1.0),
+    );
+    format!("{} / {} / {}", fmt(p50), fmt(p99), fmt(max))
+}
+
+/// The change-during-dump table: every change of every run of a point,
+/// pooled, split by whether the dump was running when it was made.
+fn render_changes(s: &mut String, outcomes: &[RunOutcome]) {
+    if outcomes.iter().all(|o| o.detail.changes.is_empty()) {
+        return;
+    }
+    let nrx = outcomes
+        .iter()
+        .flat_map(|o| &o.detail.changes)
+        .map(|c| c.vis.len())
+        .max()
+        .unwrap_or(0);
+    let _ = writeln!(
+        s,
+        "\n## Changes during a dump (ms, p50 / p99 / max, pooled over runs)\n\n\
+         API: call start to response. Visible at rI: call start until a reading of \
+         receiver I that shows the change returned; resolution: the most that reading \
+         can be late. Mid-dump: some receiver Established and not yet sent End-of-RIB \
+         when the call started; after-dump: every End-of-RIB sent; boundary: neither shown.\n"
+    );
+    let mut head = String::from("| daemon | scale | class | op | n | API |");
+    let mut rule = String::from("|---|---|---|---|---|---|");
+    for i in 0..nrx {
+        let _ = write!(head, " visible at r{i} |");
+        rule.push_str("---|");
+    }
+    head.push_str(" worst resolution |");
+    rule.push_str("---|");
+    let _ = writeln!(s, "{head}\n{rule}");
+    for ((dut, scale), os) in by_point(outcomes) {
+        let all: Vec<&ChangeRecord> = os.iter().flat_map(|o| &o.detail.changes).collect();
+        if all.is_empty() {
+            continue;
+        }
+        for (class, op) in [
+            (DumpClass::Mid, None),
+            (DumpClass::Mid, Some(true)),
+            (DumpClass::Mid, Some(false)),
+            (DumpClass::After, None),
+            (DumpClass::Boundary, None),
+        ] {
+            let v: Vec<&&ChangeRecord> = all
+                .iter()
+                .filter(|c| c.class == class && op.is_none_or(|b| c.block == b))
+                .collect();
+            let mut row = format!(
+                "| {} | {scale} | {} | {} | {} | {} |",
+                dut.name(),
+                class.name(),
+                op.map_or("all", |b| if b { "block" } else { "unblock" }),
+                v.len(),
+                pct3(v.iter().map(|c| ms(c.api)).collect())
+            );
+            for i in 0..nrx {
+                let _ = write!(
+                    row,
+                    " {} |",
+                    pct3(
+                        v.iter()
+                            .filter_map(|c| c.vis.get(i))
+                            .map(|d| ms(*d))
+                            .collect()
+                    )
+                );
+            }
+            let worst = v
+                .iter()
+                .flat_map(|c| &c.res)
+                .map(|d| ms(*d))
+                .fold(None, |a: Option<f64>, x| Some(a.map_or(x, |a| a.max(x))));
+            let _ = write!(
+                row,
+                " {} |",
+                worst.map_or_else(|| "–".to_string(), |w| format!("{w:.1}"))
+            );
+            let _ = writeln!(s, "{row}");
+        }
+    }
+}
+
+fn fmt_le(v: Option<f64>) -> String {
+    match v {
+        None => "–".into(),
+        Some(x) if x.is_infinite() => "+Inf".into(),
+        Some(x) => format!("≤ {x}"),
+    }
+}
+
+/// Per run and window, each lock kind's holds and waits (bucket bounds, s).
+fn render_locks(s: &mut String, outcomes: &[RunOutcome]) {
+    if outcomes.iter().all(|o| o.detail.locks.is_empty()) {
+        return;
+    }
+    let _ = writeln!(
+        s,
+        "\n## State lock (seconds; p50, p99 and max are histogram bucket upper bounds)\n\n\
+         Each window is the difference of two `/metrics` scrapes: advertise from just \
+         before the receivers start until every receiver is full; change-during-dump \
+         from every session down until every receiver is full again, summed over its \
+         dumps (the after-dump controls excluded).\n\n\
+         | daemon | scale | run | window | metric | kind | count | sum | p50 | p99 | max |\n\
+         |---|---|---|---|---|---|---|---|---|---|---|"
+    );
+    for o in outcomes {
+        for (window, h) in &o.detail.locks {
+            for ((metric, kind), x) in h {
+                let _ = writeln!(
+                    s,
+                    "| {} | {} | {} | {window} | {metric} | {kind} | {} | {:.4} | {} | {} | {} |",
+                    o.dut.name(),
+                    o.scale,
+                    o.run,
+                    x.count,
+                    x.sum,
+                    fmt_le(x.bound(0.5)),
+                    fmt_le(x.bound(0.99)),
+                    fmt_le(x.bound(1.0)),
+                );
+            }
+        }
+    }
+}
+
+/// The values for the change and lock columns of `results/capacity.csv`,
+/// in its column order, per daemon and scale.
+fn render_csv(s: &mut String, outcomes: &[RunOutcome]) {
+    let _ = writeln!(
+        s,
+        "\n## CSV fields (change and lock columns of results/capacity.csv)\n\n```\n\
+         tool,routes,chg_mid_count,chg_after_count,chg_api_p50_ms,chg_api_p99_ms,\
+         chg_api_max_ms,chg_vis_p50_ms,chg_vis_p99_ms,chg_vis_max_ms,\
+         chg_vis_resolution_max_ms,chg_after_api_p50_ms,chg_after_vis_p50_ms,\
+         lock_hold_p99_s,lock_hold_max_s,chg_lock_hold_max_s,chg_grpc_wait_p99_s,\
+         chg_grpc_wait_max_s"
+    );
+    for ((dut, scale), os) in by_point(outcomes) {
+        let all: Vec<&ChangeRecord> = os.iter().flat_map(|o| &o.detail.changes).collect();
+        let class = |c| all.iter().filter(move |r| r.class == c);
+        let f = |x: Option<f64>, p: usize| x.map_or_else(String::new, |x| format!("{x:.p$}"));
+        let api: Vec<f64> = class(DumpClass::Mid).map(|c| ms(c.api)).collect();
+        let vis: Vec<f64> = class(DumpClass::Mid)
+            .flat_map(|c| c.vis.iter().map(|d| ms(*d)))
+            .collect();
+        let res = class(DumpClass::Mid)
+            .flat_map(|c| c.res.iter().map(|d| ms(*d)))
+            .fold(None, |a: Option<f64>, x| Some(a.map_or(x, |a| a.max(x))));
+        let mut after_api: Vec<f64> = class(DumpClass::After).map(|c| ms(c.api)).collect();
+        let mut after_vis: Vec<f64> = class(DumpClass::After)
+            .flat_map(|c| c.vis.iter().map(|d| ms(*d)))
+            .collect();
+        let q = |v: &[f64], x| quantile(&mut v.to_vec(), x);
+        let med = |key: &str| {
+            let mut v: Vec<f64> = os
+                .iter()
+                .filter_map(|o| o.metrics.get(key).copied())
+                .collect();
+            if v.is_empty() {
+                None
+            } else {
+                Some(median_range(&mut v).0)
+            }
+        };
+        let cols = [
+            if all.is_empty() {
+                String::new()
+            } else {
+                class(DumpClass::Mid).count().to_string()
+            },
+            if all.is_empty() {
+                String::new()
+            } else {
+                class(DumpClass::After).count().to_string()
+            },
+            f(q(&api, 0.5), 1),
+            f(q(&api, 0.99), 1),
+            f(q(&api, 1.0), 1),
+            f(q(&vis, 0.5), 1),
+            f(q(&vis, 0.99), 1),
+            f(q(&vis, 1.0), 1),
+            f(res, 1),
+            f(quantile(&mut after_api, 0.5), 1),
+            f(quantile(&mut after_vis, 0.5), 1),
+            f(med("locks.advertise.hold_p99_s"), 4),
+            f(med("locks.advertise.hold_max_s"), 4),
+            f(med("locks.change.hold_max_s"), 4),
+            f(med("locks.change.grpc_wait_p99_s"), 4),
+            f(med("locks.change.grpc_wait_max_s"), 4),
+        ];
+        let _ = writeln!(s, "{},{scale},{}", dut.name(), cols.join(","));
+    }
+    let _ = writeln!(s, "```");
 }
 
 #[tokio::main]
@@ -2343,8 +3863,19 @@ async fn main() -> std::process::ExitCode {
                 guard.tripped.store(false, Ordering::Relaxed);
                 guard.min_avail_kib.store(u32::MAX, Ordering::Relaxed);
                 let mut metrics = RunMetrics::new();
+                let mut detail = RunDetail::default();
                 let mut slot = None;
-                let res = one_run(&args, dut, scale, &dir, &guard, &mut metrics, &mut slot).await;
+                let res = one_run(
+                    &args,
+                    dut,
+                    scale,
+                    &dir,
+                    &guard,
+                    &mut metrics,
+                    &mut detail,
+                    &mut slot,
+                )
+                .await;
                 // Peak of the last daemon process, before it is stopped.
                 if let Some(d) = &slot {
                     record_mem(&mut metrics, d.pid(), "final");
@@ -2367,6 +3898,7 @@ async fn main() -> std::process::ExitCode {
                     scale,
                     run,
                     metrics,
+                    detail,
                     error: res.err(),
                 });
                 let report = render(&outcomes, &args, &power, &context);
@@ -3013,5 +4545,292 @@ mod tests {
         assert_eq!(run_verdict(Ok(()), false, false), Ok(()));
         let e = run_verdict(Err("phase".into()), true, false).expect_err("failed");
         assert!(e.contains("memory guard") && e.contains("phase"), "{e}");
+    }
+
+    // ── Changes during a dump ───────────────────────────────────────────────
+    //
+    // Expected outcomes follow from what the probes show: a change counts as
+    // seen at the first probe showing it, its latency runs to when that probe
+    // returned, and it is only as precise as the span since the last probe
+    // that did not show it was launched.
+
+    fn probe(t0: Instant, at_ms: u64, done_ms: u64, present: bool) -> Probe {
+        Probe {
+            at: at(t0, at_ms),
+            done: at(t0, done_ms),
+            present,
+        }
+    }
+
+    const DL: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_block_is_seen_at_the_return_of_the_first_probe_showing_it() {
+        let t0 = Instant::now();
+        // Call at 100 ms; absent at 98–99, 102–103; present at 105–106.
+        let p = [
+            probe(t0, 98, 99, false),
+            probe(t0, 102, 103, false),
+            probe(t0, 105, 106, true),
+        ];
+        let v = judge_change(&p, at(t0, 100), true, DL);
+        assert_eq!(
+            v,
+            Verdict::Done(Seen {
+                at: at(t0, 105),
+                done: at(t0, 106),
+                resolution: Duration::from_millis(4),
+            })
+        );
+    }
+
+    #[test]
+    fn a_change_shown_by_the_first_probe_is_only_bounded_by_the_call() {
+        let t0 = Instant::now();
+        let v = judge_change(&[probe(t0, 90, 130, true)], at(t0, 100), true, DL);
+        let Verdict::Done(s) = v else { panic!("{v:?}") };
+        assert_eq!(s.resolution, Duration::from_millis(30));
+    }
+
+    #[test]
+    fn a_change_shown_before_its_call_fails() {
+        let t0 = Instant::now();
+        // A block already present before it was sent (a stale prefix), or an
+        // unblock already absent before it was sent (a lost route).
+        for want in [true, false] {
+            let p = [probe(t0, 10, 20, want), probe(t0, 110, 120, want)];
+            assert!(failed(&judge_change(&p, at(t0, 100), want, DL)), "{want}");
+        }
+    }
+
+    #[test]
+    fn a_change_never_seen_fails_once_a_probe_passes_the_deadline() {
+        let t0 = Instant::now();
+        let mut p: Vec<Probe> = (0..10)
+            .map(|k| probe(t0, 100 + k * 100, 101 + k * 100, false))
+            .collect();
+        assert_eq!(judge_change(&p, at(t0, 50), true, DL), Verdict::Pending);
+        p.push(probe(t0, 1100, 1101, false));
+        assert!(failed(&judge_change(&p, at(t0, 50), true, DL)));
+    }
+
+    #[test]
+    fn a_change_first_seen_in_a_probe_returning_after_the_deadline_fails() {
+        let t0 = Instant::now();
+        // Launched in time, returned 1.05 s after the call.
+        let p = [probe(t0, 0, 10, false), probe(t0, 900, 1050, true)];
+        assert!(failed(&judge_change(&p, at(t0, 0), true, DL)));
+    }
+
+    fn dprobe(t0: Instant, at_ms: u64, done_ms: u64, eor: bool) -> DumpProbe {
+        DumpProbe {
+            at: at(t0, at_ms),
+            done: at(t0, done_ms),
+            eor: vec![eor, eor],
+        }
+    }
+
+    #[test]
+    fn a_change_is_mid_dump_only_between_session_up_and_end_of_rib() {
+        let t0 = Instant::now();
+        // Both receivers showed Established by 10 ms.
+        let up = [Some(at(t0, 8)), Some(at(t0, 10))];
+        let p = [
+            dprobe(t0, 0, 2, false),
+            dprobe(t0, 20, 22, false),
+            dprobe(t0, 30, 32, true),
+        ];
+        assert_eq!(classify(&p, &up, at(t0, 15)), DumpClass::Mid);
+        // One receiver Established and dumping is enough.
+        assert_eq!(classify(&p, &up, at(t0, 9)), DumpClass::Mid);
+        assert_eq!(
+            classify(&p, &[Some(at(t0, 8)), None], at(t0, 15)),
+            DumpClass::Mid
+        );
+        // No receiver shown Established before the call.
+        assert_eq!(classify(&p, &up, at(t0, 7)), DumpClass::Boundary);
+        assert_eq!(classify(&p, &[None, None], at(t0, 15)), DumpClass::Boundary);
+        // The dump ended between the last scrape showing it running and the
+        // first showing it over: not provably either.
+        assert_eq!(classify(&p, &up, at(t0, 25)), DumpClass::Boundary);
+        assert_eq!(classify(&p, &up, at(t0, 40)), DumpClass::After);
+        // A scrape launched before the call may have read the state before
+        // it, so it cannot show the dump still running at the call.
+        let straddle = [dprobe(t0, 12, 30, false)];
+        assert_eq!(classify(&straddle, &up, at(t0, 25)), DumpClass::Boundary);
+        // Receiver 0 done, receiver 1 still dumping: mid-dump.
+        let mixed = [
+            DumpProbe {
+                at: at(t0, 20),
+                done: at(t0, 22),
+                eor: vec![true, false],
+            },
+            dprobe(t0, 40, 42, true),
+        ];
+        assert_eq!(classify(&mixed, &up, at(t0, 15)), DumpClass::Mid);
+        // Only receiver 1 still dumping, but not Established before the call.
+        assert_eq!(
+            classify(&mixed, &[Some(at(t0, 8)), Some(at(t0, 16))], at(t0, 15)),
+            DumpClass::Boundary
+        );
+        // Between the two End-of-RIBs with no scrape after the call showing
+        // receiver 1's dump running: boundary, not after-dump.
+        assert_eq!(classify(&mixed, &up, at(t0, 30)), DumpClass::Boundary);
+    }
+
+    #[test]
+    fn a_session_must_hold_from_its_first_established_reading() {
+        let t0 = Instant::now();
+        let mut r = vec![down(t0, 0, "Active")];
+        r.extend(every(200, 2000, |ms| up(t0, ms, "t1", 0)));
+        assert_eq!(
+            judge_session_held(0, &r, t0, at(t0, 1500)),
+            Verdict::Done(())
+        );
+        assert_eq!(
+            judge_session_held(0, &r, t0, at(t0, 2500)),
+            Verdict::Pending
+        );
+        let mut flap = r.clone();
+        flap[5] = up(t0, 1000, "t2", 0);
+        assert!(failed(&judge_session_held(0, &flap, t0, at(t0, 1500))));
+        let mut gap = r.clone();
+        gap.retain(|s| s.at < at(t0, 600) || s.at > at(t0, 1800));
+        assert!(failed(&judge_session_held(0, &gap, t0, at(t0, 1900))));
+        let mut lost = r;
+        lost[4] = unread(t0, 800);
+        assert!(failed(&judge_session_held(0, &lost, t0, at(t0, 1500))));
+    }
+
+    #[test]
+    fn bird_route_replies_are_read_by_prefix() {
+        let a = Ipv4Addr::new(100, 64, 0, 1);
+        let present: Vec<String> = [
+            "1007-Table master4:",
+            " 100.64.0.1/32        unicast [dut 21:42:05.410] * (100) [AS65002i]",
+            " \tvia 127.0.0.1 on lo",
+            "0000 ",
+        ]
+        .map(String::from)
+        .into();
+        assert!(shows_route(&present, a));
+        assert!(!shows_route(&present, Ipv4Addr::new(100, 64, 0, 10)));
+        assert!(!shows_route(&["8001 Network not found".to_string()], a));
+        let proto = |info: &str| {
+            vec![
+                "2002-Name       Proto      Table      State  Since         Info".to_string(),
+                format!("1002-dut        BGP        ---        up     21:46:21.398  {info}"),
+                "0000 ".to_string(),
+            ]
+        };
+        assert!(shows_established(&proto("Established")));
+        assert!(!shows_established(&proto("Connect")));
+        assert_eq!(reply_code("0000 "), Some((0, true)));
+        assert_eq!(reply_code("1007-Table master4:"), Some((1007, false)));
+        assert_eq!(reply_code(" 100.64.0.1/32 x"), None);
+        assert_eq!(reply_code("9001 syntax error"), Some((9001, true)));
+    }
+
+    #[test]
+    fn quantiles_are_nearest_rank() {
+        let mut v: Vec<f64> = (1..=100).map(f64::from).collect();
+        assert_eq!(quantile(&mut v, 0.5), Some(50.0));
+        assert_eq!(quantile(&mut v, 0.99), Some(99.0));
+        assert_eq!(quantile(&mut v, 1.0), Some(100.0));
+        assert_eq!(quantile(&mut [7.0], 0.99), Some(7.0));
+        assert_eq!(quantile(&mut [], 0.5), None);
+    }
+
+    // ── Lock histograms ─────────────────────────────────────────────────────
+
+    /// A scrape with `counts` observations per bucket (not cumulative) of
+    /// `kind`'s hold histogram, bounds as the #379 build has them.
+    fn hold_scrape(kind: &str, counts: &[u32]) -> String {
+        let les = [
+            "0.0001", "0.0005", "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5",
+            "1", "2.5", "5", "10", "30", "+Inf",
+        ];
+        let mut s = String::from("HTTP/1.1 200 OK\r\n\r\n# TYPE x histogram\n");
+        let mut cum = 0;
+        for (i, le) in les.iter().enumerate() {
+            cum += counts.get(i).copied().unwrap_or(0);
+            let _ = writeln!(s, "{LOCK_HOLD}_bucket{{kind=\"{kind}\",le=\"{le}\"}} {cum}");
+        }
+        let _ = writeln!(s, "{LOCK_HOLD}_sum{{kind=\"{kind}\"}} 1.5");
+        let _ = writeln!(s, "{LOCK_HOLD}_count{{kind=\"{kind}\"}} {cum}");
+        s
+    }
+
+    #[test]
+    fn prometheus_lines_parse_with_labels_and_infinity() {
+        let s = parse_prom(
+            "HTTP/1.1 200 OK\n# HELP x\nx_bucket{kind=\"a\\\"b\",le=\"+Inf\"} 3\nup 1\n",
+        );
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].name, "x_bucket");
+        assert_eq!(s[0].labels["kind"], "a\"b");
+        assert_eq!(parse_prom_f64(&s[0].labels["le"]), Some(f64::INFINITY));
+        assert_eq!(prom_value(&s, "up", &[]), Some(1.0));
+        assert_eq!(prom_value(&s, "x_bucket", &[("kind", "a\"b")]), Some(3.0));
+        assert_eq!(prom_value(&s, "x_bucket", &[("kind", "a")]), None);
+    }
+
+    #[test]
+    fn lock_bounds_are_the_buckets_holding_the_rank() {
+        // 98 holds ≤ 0.1 ms, one ≤ 5 ms, one ≤ 2.5 s.
+        let h = &histograms(
+            &parse_prom(&hold_scrape(
+                "event_batch",
+                &[98, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1],
+            )),
+            LOCK_HOLD,
+        )["event_batch"];
+        assert_eq!(h.count, 100.0);
+        assert_eq!(h.bound(0.5), Some(0.0001));
+        assert_eq!(h.bound(0.98), Some(0.0001));
+        assert_eq!(h.bound(0.99), Some(0.005));
+        assert_eq!(h.bound(1.0), Some(2.5));
+        assert_eq!(Hist::default().bound(0.5), None);
+    }
+
+    #[test]
+    fn a_lock_window_excludes_what_came_before_it() {
+        // Before: 5 short holds. After: those plus 10 of up to 0.25 s.
+        let before = hold_scrape("event_batch", &[5]);
+        let after = hold_scrape("event_batch", &[5, 0, 0, 0, 0, 0, 0, 0, 10])
+            + &hold_scrape("outbound_pump", &[0, 0, 3]);
+        let d = lock_diff(&before, &after);
+        let g = &d[&("hold".to_string(), "event_batch".to_string())];
+        assert_eq!(g.count, 10.0);
+        assert_eq!(g.bound(0.5), Some(0.25));
+        assert_eq!(g.bound(1.0), Some(0.25));
+        // A kind first seen in the window counts whole.
+        let p = &d[&("hold".to_string(), "outbound_pump".to_string())];
+        assert_eq!(p.bound(1.0), Some(0.001));
+        // Unchanged kinds are left out; merged kinds keep every observation.
+        let unchanged = lock_diff(&before, &before);
+        assert!(unchanged.is_empty());
+        let all = lock_merged(&d, "hold", |_| true);
+        assert_eq!(all.count, 13.0);
+        assert_eq!(all.bound(0.2), Some(0.001));
+        assert_eq!(all.bound(1.0), Some(0.25));
+    }
+
+    #[test]
+    fn histograms_with_different_bounds_add_up() {
+        let a = Hist {
+            buckets: vec![(0.001, 2.0), (f64::INFINITY, 2.0)],
+            sum: 0.0,
+            count: 2.0,
+        };
+        let b = Hist {
+            buckets: vec![(0.0005, 1.0), (0.01, 3.0), (f64::INFINITY, 3.0)],
+            sum: 0.0,
+            count: 3.0,
+        };
+        let c = hist_add(&a, &b);
+        assert_eq!(c.count, 5.0);
+        assert_eq!(c.bound(0.6), Some(0.001));
+        assert_eq!(c.bound(1.0), Some(0.01));
     }
 }

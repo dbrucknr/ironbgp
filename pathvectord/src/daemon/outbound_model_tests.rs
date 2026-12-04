@@ -13,9 +13,24 @@
 //   update; never more. So when it comes, every prefix of the initial update
 //   (`initial`, below) not changed since has been sent. §4: it "MUST be sent
 //   by a BGP speaker to its peer once it completes the initial routing
-//   update". So once every prefix of the initial update has been sent, the
-//   next message is End-of-RIB. Changes made after the dump may go out before
-//   it, between initial-update UPDATEs.
+//   update". The initial routing update is complete once the initial walk
+//   (below) has visited its last prefix and every UPDATE it marked has been
+//   accepted; from then on, End-of-RIB is the next UPDATE. That is checked
+//   on the daemon's side, at each UPDATE it sends: a peer cannot tell when
+//   the walk has finished. Changes made after the dump may go out before it,
+//   between initial-update UPDATEs.
+// - The initial update is a walk over the table (#281, `outbound_queue`): it
+//   carries each prefix the table has when the walk reaches it. A change to
+//   a prefix the walk has yet to reach is a change like any other: it must
+//   not wait for the walk (a block made during a dump), nor be sent again by
+//   it. A prefix withdrawn before the walk reached it, and never sent, is not
+//   part of the initial update. Where the walk is (its cursor and end) is
+//   read from the daemon's state; what "ahead" means is computed here from
+//   those two fields, not by the daemon's own test.
+// - RFC 2918 §4: after a ROUTE-REFRESH "the BGP speaker shall re-advertise to
+//   that peer the Adj-RIB-Out". So at quiescence every prefix the peer holds
+//   was sent again after the last refresh of the session, even one the
+//   initial update had already sent (#281 amendment 5).
 // - RFC 4271 §3.1, §9.2: an UPDATE carries a change; a prefix is sent at most
 //   once per change to it (the initial update counts as one), so the two
 //   queues never both send it.
@@ -26,8 +41,14 @@
 // were originated, in which version, and the export policy), and the peer's
 // table from the UPDATEs alone. Room is given in steps of 0 to 3 messages, so
 // the queue is full most of the time and changes land while earlier work
-// still waits. Bounded memory: what is owed never exceeds the prefixes there
-// are.
+// still waits. Each hold of the lock may handle as few as one prefix, so a
+// walk takes many steps and changes land ahead of its cursor and behind it.
+// Bounded memory: what is owed never exceeds the prefixes there are. And at
+// every step, the Adj-RIB-Out holds nothing the Loc-RIB does not (what lets a
+// refresh walk the Loc-RIB alone).
+//
+// Negative controls: with a deliberate defect switched on (`mutants`), the
+// same property must fail.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
@@ -40,7 +61,11 @@ use pathvector_types::{AfiSafi, AsPath, NextHop, Nlri, Origin, PeerType};
 use proptest::prelude::*;
 use tokio::sync::mpsc;
 
+use std::time::Duration;
+
 use super::DaemonState;
+use super::mutants::{self, Mutant};
+use super::outbound_queue::{HoldLimits, WalkMode};
 use crate::config;
 
 const LOCAL_AS: u32 = 65001;
@@ -78,6 +103,8 @@ enum Step {
     Room(usize),
     /// The peer sends a ROUTE-REFRESH for IPv4 unicast.
     Refresh,
+    /// The event loop's heartbeat pumps every session.
+    Heartbeat,
     /// The export policy toward the peer flips.
     FlipExport,
     /// The session ends and the next one is Established.
@@ -90,6 +117,7 @@ fn step() -> impl Strategy<Value = Step> {
         2 => (0..PREFIXES).prop_map(Step::Withdraw),
         5 => (0..=QUEUE).prop_map(Step::Room),
         1 => Just(Step::Refresh),
+        1 => Just(Step::Heartbeat),
         1 => Just(Step::FlipExport),
         1 => Just(Step::Reconnect),
     ]
@@ -112,6 +140,9 @@ struct ModelPeer {
     /// and how many UPDATEs carried it.
     changes: HashMap<Nlri<Ipv4Addr>, usize>,
     sends: HashMap<Nlri<Ipv4Addr>, usize>,
+    /// Since the last ROUTE-REFRESH of this session, if there was one: the
+    /// prefixes sent.
+    refreshed: Option<BTreeSet<Nlri<Ipv4Addr>>>,
     /// The first broken guarantee seen, if any.
     violation: Option<String>,
 }
@@ -126,6 +157,7 @@ impl ModelPeer {
             sent_initial: BTreeSet::new(),
             changes: HashMap::new(),
             sends: HashMap::new(),
+            refreshed: None,
             violation: None,
         }
     }
@@ -170,13 +202,12 @@ impl ModelPeer {
                 self.end_of_ribs += 1;
                 continue;
             }
-            if self.end_of_ribs == 0 && self.sent_initial.len() == self.initial.len() {
-                // (ii) The whole initial update was out: End-of-RIB is next.
-                self.violated(|| "an UPDATE went between the initial update and End-of-RIB".into());
-            }
             for p in update.withdrawn.iter().chain(&update.announced) {
                 if self.end_of_ribs == 0 && self.initial.contains(p) {
                     self.sent_initial.insert(*p);
+                }
+                if let Some(refreshed) = &mut self.refreshed {
+                    refreshed.insert(*p);
                 }
                 // (iii) Once per change.
                 let sends = self.sends.entry(*p).or_default();
@@ -218,6 +249,14 @@ struct World {
     originated: Table,
     /// Every prefix ever originated.
     known: BTreeSet<Nlri<Ipv4Addr>>,
+    /// The prefixes the last ROUTE-REFRESH has been counted as a change to.
+    /// Prefixes whose send by the refresh pass now under way (or about to
+    /// start) is already counted as a change, and the same for the follow-up
+    /// refresh pass queued behind it: each pass sends a prefix at most once.
+    refresh_counted: BTreeSet<Nlri<Ipv4Addr>>,
+    follow_up_counted: BTreeSet<Nlri<Ipv4Addr>>,
+    /// A follow-up refresh pass was queued when last looked at.
+    follow_up_seen: bool,
     exporting: bool,
 }
 
@@ -225,6 +264,12 @@ impl World {
     /// One session with a queue of `queue` messages, Established once
     /// `initial` is originated, so that its initial update carries it.
     fn new(queue: usize, initial: &Table) -> Self {
+        Self::with_hold(queue, initial, HoldLimits::default().prefixes)
+    }
+
+    /// [`World::new`], each hold of the lock handling at most `hold`
+    /// prefixes.
+    fn with_hold(queue: usize, initial: &Table, hold: usize) -> Self {
         let cfg: config::Config = toml::from_str(&format!(
             "[daemon]\nlocal_as = {LOCAL_AS}\nbgp_id = \"{LOCAL_ID}\"\n\
              [[peers]]\naddress = \"{PEER}\"\nremote_as = {LOCAL_AS}\n\
@@ -242,6 +287,11 @@ impl World {
             HashMap::from([(PEER, tx)]),
             vec![],
         );
+        // Deterministic: by count only.
+        state.hold_limits = HoldLimits {
+            prefixes: hold,
+            time: Duration::from_secs(3600),
+        };
         state.originate_routes(initial.iter().map(|(p, &m)| route_for(*p, m)).collect());
         establish(&mut state);
         Self {
@@ -250,7 +300,80 @@ impl World {
             queue,
             originated: initial.clone(),
             known: initial.keys().copied().collect(),
+            refresh_counted: BTreeSet::new(),
+            follow_up_counted: BTreeSet::new(),
+            follow_up_seen: false,
             exporting: true,
+        }
+    }
+
+    /// Whether the session's initial walk has yet to reach `p`: it sorts
+    /// after the walk's cursor and not after its end. From the walk's two
+    /// fields, not from the daemon's own test of them.
+    fn ahead_of_initial_walk(&self, p: Nlri<Ipv4Addr>) -> bool {
+        let Some(walk) = self.state.outbound.get(&PEER).and_then(|q| q.v4.walk) else {
+            return false;
+        };
+        walk.mode == WalkMode::Initial
+            && walk.cursor.is_none_or(|c| p > c)
+            && walk.end.is_some_and(|e| p <= e)
+    }
+
+    /// Whether a refresh pass asked for earlier will still visit `p`: one is
+    /// queued to follow the current pass, or under way and yet to reach `p`.
+    fn follow_up_refresh(&self) -> bool {
+        self.state
+            .outbound
+            .get(&PEER)
+            .is_some_and(|q| q.v4.follow_up == Some(WalkMode::Refresh))
+    }
+
+    /// Whether the refresh pass under way has yet to reach `p`.
+    fn refresh_ahead(&self, p: Nlri<Ipv4Addr>) -> bool {
+        self.state
+            .outbound
+            .get(&PEER)
+            .and_then(|q| q.v4.walk)
+            .is_some_and(|w| {
+                w.mode == WalkMode::Refresh
+                    && w.cursor.is_none_or(|c| p > c)
+                    && w.end.is_some_and(|e| p <= e)
+            })
+    }
+
+    /// A queued follow-up refresh that has since started is the pass under
+    /// way: what was counted for it moves with it.
+    fn sync_passes(&mut self) {
+        let queued = self.follow_up_refresh();
+        if self.follow_up_seen && !queued {
+            self.refresh_counted = std::mem::take(&mut self.follow_up_counted);
+        }
+        self.follow_up_seen = queued;
+    }
+
+    /// A change to `p` is about to be made, after which the peer is to hold
+    /// it if `exported`: part of the initial update if the initial walk has
+    /// yet to reach it, else a change after it. A ROUTE-REFRESH re-advertises
+    /// the Adj-RIB-Out as it is when it is answered (RFC 2918 §4): so a prefix
+    /// added after the request, before the pass that answers it gets there,
+    /// may be sent for the change and again for the refresh.
+    fn change(&mut self, p: Nlri<Ipv4Addr>, exported: bool) {
+        // A change ahead of the initial walk is a change like any other: it
+        // must not wait for the walk, nor be sent again by it. A prefix
+        // withdrawn before the walk reached it, and not sent, is not part
+        // of the initial update.
+        if self.ahead_of_initial_walk(p) && !exported && !self.peer.sends.contains_key(&p) {
+            self.peer.initial.remove(&p);
+        }
+        self.peer.changed(p);
+        // Each refresh pass that has yet to reach `p` sends it once more: the
+        // one under way, if it is ahead of the cursor, and a follow-up.
+        self.sync_passes();
+        if self.refresh_ahead(p) && self.refresh_counted.insert(p) {
+            self.peer.changed(p);
+        }
+        if self.follow_up_refresh() && self.follow_up_counted.insert(p) {
+            self.peer.changed(p);
         }
     }
 
@@ -259,6 +382,36 @@ impl World {
         for &p in &self.known {
             self.peer.changed(p);
         }
+    }
+
+    /// A ROUTE-REFRESH: a change to every prefix known now; and, see
+    /// [`World::change`], to one added before the pass answering it reaches
+    /// it.
+    fn refresh(&mut self) {
+        self.sync_passes();
+        let under_way = self
+            .state
+            .outbound
+            .get(&PEER)
+            .is_some_and(|q| q.v4.walk.is_some());
+        if under_way {
+            // It is a follow-up pass, once the one under way ends; requests
+            // queued behind the same pass are one follow-up.
+            let known: Vec<_> = self.known.iter().copied().collect();
+            for p in known {
+                if self.follow_up_counted.insert(p) {
+                    self.peer.changed(p);
+                }
+            }
+            // Queued by the request below; if it starts before the step
+            // ends, `sync_passes` after the step sees it go.
+            self.follow_up_seen = true;
+        } else {
+            // It starts now, over everything.
+            self.change_all();
+            self.refresh_counted = self.known.clone();
+        }
+        self.peer.refreshed = Some(BTreeSet::new());
     }
 
     /// What the event loop does when it is told there is room.
@@ -271,13 +424,13 @@ impl World {
     fn apply(&mut self, step: &Step) {
         match *step {
             Step::Announce(i, med) => {
-                self.peer.changed(prefix(i));
+                self.change(prefix(i), self.exporting);
                 self.known.insert(prefix(i));
                 self.state.originate_routes(vec![route(i, med)]);
                 self.originated.insert(prefix(i), med);
             }
             Step::Withdraw(i) => {
-                self.peer.changed(prefix(i));
+                self.change(prefix(i), false);
                 self.state.withdraw_originated_routes(&[prefix(i)]);
                 self.originated.remove(&prefix(i));
             }
@@ -286,11 +439,16 @@ impl World {
                 self.room();
             }
             Step::Refresh => {
-                self.change_all();
+                self.refresh();
                 self.state.on_route_refresh(PEER, AfiSafi::IPV4_UNICAST);
             }
+            Step::Heartbeat => self.state.pump_all(),
             Step::FlipExport => {
-                self.change_all();
+                let known: Vec<_> = self.known.iter().copied().collect();
+                for p in known {
+                    let exported = !self.exporting && self.originated.contains_key(&p);
+                    self.change(p, exported);
+                }
                 self.exporting = !self.exporting;
                 let action = if self.exporting {
                     DefaultAction::Accept
@@ -307,15 +465,19 @@ impl World {
                 let (tx, rx) = mpsc::channel(self.queue);
                 self.state.update_senders.insert(PEER, tx);
                 self.peer = ModelPeer::new(rx, &self.expected());
+                self.refresh_counted.clear();
+                self.follow_up_counted.clear();
+                self.follow_up_seen = false;
                 establish(&mut self.state);
             }
         }
         self.state.flush_pending();
+        self.sync_passes();
     }
 
     /// Room until nothing is owed and the peer has read everything.
     fn quiesce(&mut self) {
-        for _ in 0..1000 {
+        for _ in 0..100_000 {
             let read = self.peer.read(usize::MAX);
             self.room();
             if read == 0 && !self.state.has_outbound_work() && self.peer.rx.is_empty() {
@@ -345,9 +507,34 @@ impl World {
             !self.state.closing.is_closing(PEER),
             "the session was closed"
         );
+        // (ii) End-of-RIB is the next UPDATE once it is ready: the initial
+        // walk has visited its last prefix and every UPDATE of what it
+        // marked has been accepted. (Not "once every prefix of the initial
+        // update is out": the walk may still have prefixes ahead to visit
+        // that changes already sent.)
+        prop_assert!(
+            !self
+                .state
+                .outbound
+                .get(&PEER)
+                .is_some_and(|q| q.v4.end_of_rib_overtaken),
+            "an UPDATE went ahead of a ready End-of-RIB"
+        );
+        let loc_rib = &self.state.rib.loc_rib;
+        if let Some(stray) = self.state.adj_ribs_out[&PEER]
+            .routes()
+            .map(|(n, _)| *n)
+            .find(|n| loc_rib.best(n).is_none())
+        {
+            return Err(TestCaseError::fail(format!(
+                "the Adj-RIB-Out holds {stray}, which the Loc-RIB does not"
+            )));
+        }
         if let Some(queue) = self.state.outbound.get(&PEER) {
-            prop_assert!(queue.v4.dirty.len() <= usize::from(PREFIXES));
-            prop_assert!(queue.v4.dirty.order_len() <= 2 * usize::from(PREFIXES) + 64 + 1);
+            prop_assert!(queue.v4.pending() <= usize::from(PREFIXES));
+            for set in [&queue.v4.walked, &queue.v4.changes] {
+                prop_assert!(set.order_len() <= 2 * usize::from(PREFIXES) + 64 + 1);
+            }
         }
         Ok(())
     }
@@ -365,30 +552,98 @@ fn establish(state: &mut DaemonState) {
     );
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(512))]
+/// The steps of one case: the table at Established, the most prefixes a
+/// hold may handle, and what happens next.
+fn case() -> impl Strategy<Value = (Table, usize, Vec<Step>)> {
+    (
+        prop::collection::btree_map(0..PREFIXES, 1..1000u32, 0..usize::from(PREFIXES)),
+        prop_oneof![1..=4usize, Just(HoldLimits::default().prefixes)],
+        prop::collection::vec(step(), 1..60),
+    )
+        .prop_map(|(initial, hold, steps)| {
+            let initial = initial.into_iter().map(|(i, m)| (prefix(i), m)).collect();
+            (initial, hold, steps)
+        })
+}
 
-    /// At quiescence the peer holds export(Loc-RIB), with one End-of-RIB, and
-    /// nothing in between closed the session, let the work owed grow past the
-    /// prefixes there are, sent End-of-RIB before the initial update or not
-    /// at once after it (RFC 4724 §2, §4), or sent a prefix more often than
-    /// it changed.
+/// At quiescence the peer holds export(Loc-RIB), with one End-of-RIB, and
+/// nothing in between closed the session, let the work owed grow past the
+/// prefixes there are, let the Adj-RIB-Out hold what the Loc-RIB does not,
+/// sent End-of-RIB before the initial update or not at once after it
+/// (RFC 4724 §2, §4), or sent a prefix more often than it changed; and after
+/// a ROUTE-REFRESH, everything the peer holds was sent again (RFC 2918 §4).
+fn converges(initial: &Table, hold: usize, steps: &[Step]) -> Result<(), TestCaseError> {
+    let mut world = World::with_hold(QUEUE, initial, hold);
+    for step in steps {
+        world.apply(step);
+        world.check_step()?;
+    }
+    world.quiesce();
+    world.check_step()?;
+    prop_assert_eq!(&world.peer.table, &world.expected());
+    prop_assert_eq!(world.peer.end_of_ribs, 1);
+    if let Some(refreshed) = &world.peer.refreshed {
+        let stale: Vec<_> = world
+            .peer
+            .table
+            .keys()
+            .filter(|p| !refreshed.contains(p))
+            .collect();
+        prop_assert!(
+            stale.is_empty(),
+            "not re-advertised after the refresh: {stale:?}"
+        );
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1024))]
+
     #[test]
     fn at_quiescence_the_peer_holds_the_export_of_the_loc_rib(
-        initial in prop::collection::btree_map(0..PREFIXES, 1..1000u32, 0..usize::from(PREFIXES)),
-        steps in prop::collection::vec(step(), 1..60)
+        (initial, hold, steps) in case()
     ) {
-        let initial: Table = initial.into_iter().map(|(i, m)| (prefix(i), m)).collect();
-        let mut world = World::new(QUEUE, &initial);
-        for step in &steps {
-            world.apply(step);
-            world.check_step()?;
-        }
-        world.quiesce();
-        world.check_step()?;
-        prop_assert_eq!(&world.peer.table, &world.expected());
-        prop_assert_eq!(world.peer.end_of_ribs, 1);
+        converges(&initial, hold, &steps)?;
     }
+}
+
+/// Runs [`converges`] with `mutant` on, and returns the failure it finds.
+fn finds_a_failure_with(mutant: Mutant) -> String {
+    let _on = mutants::activate(mutant);
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: 4096,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    match runner.run(&case(), |(initial, hold, steps)| {
+        converges(&initial, hold, &steps)
+    }) {
+        Ok(()) => panic!("the model passed with {mutant:?} on"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Negative control: if a change to a prefix the initial walk has already
+/// passed were not marked, the peer would keep the version the walk sent.
+/// The model must catch it.
+#[test]
+fn the_model_catches_a_change_behind_the_cursor_left_unmarked() {
+    let failure = finds_a_failure_with(Mutant::NothingBehindTheCursor);
+    eprintln!("{failure}");
+}
+
+/// Negative control (RFC 2918 §4, #281 amendment 5): if a ROUTE-REFRESH
+/// during a walk joined it at its cursor, what the walk had already sent
+/// would not be sent again. The model must catch it.
+#[test]
+fn the_model_catches_a_refresh_that_joins_the_walk_at_its_cursor() {
+    let failure = finds_a_failure_with(Mutant::RefreshJoinsTheWalk);
+    eprintln!("{failure}");
+    assert!(
+        failure.contains("not re-advertised after the refresh"),
+        "caught, but not by the refresh check: {failure}"
+    );
 }
 
 /// RFC 4724 §4: End-of-RIB "MUST be sent ... once it completes the initial
@@ -396,10 +651,10 @@ proptest! {
 /// is made after the dump at every step, keeps the queue full of later work.
 /// End-of-RIB must still follow the initial update at once, not wait for the
 /// later work to run out (it never does here). Later changes take turns with
-/// the initial update, one UPDATE per `INITIAL_RUN` of it.
+/// the initial update, one UPDATE per `WALK_RUN` of it.
 #[test]
 fn end_of_rib_is_not_starved_by_changes_made_after_the_dump() {
-    use super::outbound_queue::INITIAL_RUN;
+    use super::outbound_queue::WALK_RUN;
 
     const DUMP: u8 = 5;
     let initial: Table = (0..DUMP)
@@ -418,10 +673,10 @@ fn end_of_rib_is_not_starved_by_changes_made_after_the_dump() {
         }
         assert_eq!(world.peer.violation, None);
     }
-    // The dump's UPDATEs, a later change's after each `INITIAL_RUN` of them
+    // The dump's UPDATEs, a later change's after each `WALK_RUN` of them
     // (and one first, as none was waiting), then End-of-RIB.
     let dump = usize::from(DUMP);
-    let next = dump + dump.div_ceil(INITIAL_RUN) + 1;
+    let next = dump + dump.div_ceil(WALK_RUN) + 1;
     match end_of_rib_at {
         Some(at) => assert!(at <= next, "End-of-RIB was message {at}, not {next}"),
         None => panic!("End-of-RIB never sent in {read} messages"),
@@ -433,7 +688,7 @@ fn end_of_rib_is_not_starved_by_changes_made_after_the_dump() {
 /// messages, not after the whole dump and its End-of-RIB.
 #[test]
 fn a_change_made_during_a_long_dump_is_not_held_back_by_it() {
-    use super::outbound_queue::INITIAL_RUN;
+    use super::outbound_queue::WALK_RUN;
 
     const DUMP: u8 = 200;
     let initial: Table = (0..DUMP)
@@ -461,8 +716,8 @@ fn a_change_made_during_a_long_dump_is_not_held_back_by_it() {
         world.room();
     }
     assert_eq!(world.peer.violation, None);
-    // What was already queued, then at most `INITIAL_RUN` more of the dump.
-    let bound = QUEUE + INITIAL_RUN + 1;
+    // What was already queued, then at most `WALK_RUN` more of the dump.
+    let bound = QUEUE + WALK_RUN + 1;
     assert!(
         read <= bound,
         "the change was message {read} after it was made, not within {bound}"
@@ -561,13 +816,13 @@ fn one_familys_later_changes_do_not_hold_back_the_other_familys_end_of_rib() {
         .unwrap_or_else(|| panic!("no IPv6 End-of-RIB in {} messages", received.len()));
     // The IPv4 End-of-RIB (the IPv4 table was empty), the IPv6 initial
     // update (one UPDATE per route) with a later IPv4 change after each
-    // `INITIAL_RUN` of it (and one first), then the IPv6 End-of-RIB.
+    // `WALK_RUN` of it (and one first), then the IPv6 End-of-RIB.
     let dump = usize::from(DUMP);
     let later_v4 = received[..v6_eor]
         .iter()
         .filter(|u| !u.announced.is_empty())
         .count();
-    assert_eq!(later_v4, dump.div_ceil(super::outbound_queue::INITIAL_RUN));
+    assert_eq!(later_v4, dump.div_ceil(super::outbound_queue::WALK_RUN));
     assert!(
         v6_eor <= 1 + dump + later_v4,
         "IPv6 End-of-RIB was message {}, after {} later IPv4 changes",
@@ -577,6 +832,121 @@ fn one_familys_later_changes_do_not_hold_back_the_other_familys_end_of_rib() {
             .filter(|u| !u.announced.is_empty())
             .count()
     );
+}
+
+/// Later changes of both families get their share during a walk, whatever
+/// the room per wake-up. A single rotation of which family goes first, shared
+/// by walked prefixes and later changes, can phase-lock with the 3:1 share
+/// when the room is a multiple of the share's cycle (4 UPDATEs): then every
+/// later-change turn starts with the same family, and the other's changes
+/// wait for the whole walk.
+#[test]
+fn both_families_later_changes_are_served_during_a_walk() {
+    use pathvector_session::message::{Capability, PathAttribute};
+    use std::net::Ipv6Addr;
+
+    const DUMP: u16 = 100;
+    let v6_route = |i: u16, med: u32| {
+        RouteBuilder::new(
+            Nlri::new(Ipv6Addr::new(0x2001, 0xdb8, i, 0, 0, 0, 0, 0), 48).unwrap(),
+            Origin::Igp,
+            AsPath::from_sequence(vec![]),
+        )
+        .next_hop(NextHop::V6("2001:db8::99".parse().unwrap()))
+        .med(med.into())
+        .peer_type(PeerType::Local)
+        .build()
+    };
+    let is_v6 = |u: &UpdateMessage| {
+        u.attributes
+            .iter()
+            .any(|a| matches!(a, PathAttribute::MpReachNlri(_)))
+    };
+    for room in [4_usize, 8, 12] {
+        let cfg: config::Config = toml::from_str(&format!(
+            "[daemon]\nlocal_as = {LOCAL_AS}\nbgp_id = \"{LOCAL_ID}\"\n\
+             [[peers]]\naddress = \"{PEER}\"\nremote_as = {LOCAL_AS}\n\
+             import_default = \"accept\"\nexport_default = \"accept\"\n"
+        ))
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(room);
+        let mut state = DaemonState::new(
+            LOCAL_AS,
+            LOCAL_ID,
+            None,
+            None,
+            None,
+            &cfg.peers,
+            HashMap::from([(PEER, tx)]),
+            vec![],
+        );
+        std::sync::Arc::make_mut(&mut state.rib).local_ipv6 = Some("2001:db8::1".parse().unwrap());
+        // Both tables, one UPDATE per route.
+        state.originate_routes(
+            (0..DUMP)
+                .map(|i| {
+                    route_for(
+                        Nlri::new(Ipv4Addr::new(10, 0, u8::try_from(i).unwrap(), 0), 24).unwrap(),
+                        1000 + u32::from(i),
+                    )
+                })
+                .collect(),
+        );
+        state.originate_routes_v6(
+            (0..DUMP)
+                .map(|i| v6_route(i, 1000 + u32::from(i)))
+                .collect(),
+        );
+        state.on_established(
+            PEER,
+            Ipv4Addr::new(10, 0, 0, 2),
+            PeerType::Internal,
+            LOCAL_AS,
+            90,
+            &[
+                Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+                Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+            ],
+            None,
+        );
+        // Later changes in both families at every step, with their own
+        // attributes (one UPDATE each), sorting after both walks' ends.
+        let (mut later_v4, mut later_v6) = (0, 0);
+        for step in 0..12_u16 {
+            state.originate_routes(vec![route(
+                200 + u8::try_from(step).unwrap(),
+                1 + u32::from(step),
+            )]);
+            state.originate_routes_v6(vec![v6_route(0x1000 + step, 1 + u32::from(step))]);
+            state.flush_pending();
+            for _ in 0..room {
+                let Ok(update) = rx.try_recv() else { break };
+                let med = update.attributes.iter().find_map(|a| match a {
+                    PathAttribute::Med(m) => Some(*m),
+                    _ => None,
+                });
+                if med.is_some_and(|m| m < 1000) {
+                    if is_v6(&update) {
+                        later_v6 += 1;
+                    } else {
+                        later_v4 += 1;
+                    }
+                }
+            }
+            for request in state.room.take() {
+                state.on_room(request.peer, request.generation);
+            }
+        }
+        let queue = &state.outbound[&PEER];
+        assert!(
+            queue.v4.walk.is_some() || queue.v6.walk.is_some(),
+            "room {room}: precondition: still walking"
+        );
+        assert!(
+            later_v4 >= 3 && later_v6 >= 3,
+            "room {room}: later changes served: IPv4 {later_v4}, IPv6 {later_v6}"
+        );
+    }
 }
 
 // ── Both families' later changes during a dump ──────────────────────────────
@@ -808,4 +1178,135 @@ proptest! {
         prop_assert_eq!(count(Kind::Later { v6: true }), usize::from(v6_later));
         prop_assert_eq!(count(Kind::EndOfRib), 2);
     }
+}
+
+// ── A walk that visits only what it need not send ───────────────────────────
+
+/// Later changes of both families are sent within a few holds while each
+/// family's walk is visiting routes its export rejects (here NO_ADVERTISE,
+/// RFC 1997: "All routes received carrying a communities attribute
+/// containing this value MUST NOT be advertised to other BGP peers"). Each
+/// step then visits a hold's worth of prefixes and leaves nothing pending to
+/// send; if it may spend the whole hold, so does every hold after it until
+/// the walk ends, and the later changes wait for that with room in the
+/// session's queue. Codex's review of #386 found it; the same holds for a
+/// re-evaluation that finds routes unchanged.
+#[test]
+fn later_changes_are_sent_while_the_walks_visit_only_rejected_routes() {
+    use pathvector_session::message::Capability;
+    use pathvector_types::Community;
+
+    const DUMP: u16 = 2_000;
+    const HOLD: usize = 64;
+    // Each walk needs DUMP / HOLD = 31 holds to reach its end; a later
+    // change must not wait for that.
+    const MOST_HOLDS: usize = 4;
+
+    // The initial routes of `v4_route` and `v6_route`, each with its own
+    // attributes, tagged NO_ADVERTISE.
+    let rejected_v4 = |i: u16| {
+        let [hi, lo] = i.to_be_bytes();
+        RouteBuilder::new(
+            Nlri::new(Ipv4Addr::new(11, hi, lo, 0), 24).unwrap(),
+            Origin::Igp,
+            AsPath::from_sequence(vec![]),
+        )
+        .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)))
+        .med((V4_INITIAL + u32::from(i)).into())
+        .community(Community::NO_ADVERTISE)
+        .peer_type(PeerType::Local)
+        .build()
+    };
+    let rejected_v6 = |i: u16| {
+        RouteBuilder::new(
+            Nlri::new(std::net::Ipv6Addr::new(0x2001, 0xdb8, 3, i, 0, 0, 0, 0), 64).unwrap(),
+            Origin::Igp,
+            AsPath::from_sequence(vec![]),
+        )
+        .next_hop(NextHop::V6("2001:db8::99".parse().unwrap()))
+        .med((V6_INITIAL + u32::from(i)).into())
+        .community(Community::NO_ADVERTISE)
+        .peer_type(PeerType::Local)
+        .build()
+    };
+    let cfg: config::Config = toml::from_str(&format!(
+        "[daemon]\nlocal_as = {LOCAL_AS}\nbgp_id = \"{LOCAL_ID}\"\n\
+         [[peers]]\naddress = \"{PEER}\"\nremote_as = {LOCAL_AS}\n\
+         import_default = \"accept\"\nexport_default = \"accept\"\n"
+    ))
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut state = DaemonState::new(
+        LOCAL_AS,
+        LOCAL_ID,
+        None,
+        None,
+        None,
+        &cfg.peers,
+        HashMap::from([(PEER, tx)]),
+        vec![],
+    );
+    std::sync::Arc::make_mut(&mut state.rib).local_ipv6 = Some("2001:db8::1".parse().unwrap());
+    state.hold_limits = HoldLimits {
+        prefixes: HOLD,
+        time: Duration::from_secs(3600),
+    };
+    state.originate_routes((0..DUMP).map(rejected_v4).collect());
+    state.originate_routes_v6((0..DUMP).map(rejected_v6).collect());
+    state.on_established(
+        PEER,
+        Ipv4Addr::new(10, 0, 0, 2),
+        PeerType::Internal,
+        LOCAL_AS,
+        90,
+        &[
+            Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+            Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+        ],
+        None,
+    );
+    // One later change in each family, sorting after both walks' ends.
+    later_changes(&mut state, 1, 1);
+
+    let mut sent = Vec::new();
+    let mut holds = 1;
+    loop {
+        while let Ok(update) = rx.try_recv() {
+            sent.push(kind(&update));
+        }
+        let both =
+            sent.contains(&Kind::Later { v6: false }) && sent.contains(&Kind::Later { v6: true });
+        if both {
+            break;
+        }
+        let queue = &state.outbound[&PEER];
+        assert!(
+            queue.v4.walk.is_some() && queue.v6.walk.is_some(),
+            "precondition: both walks still under way after {holds} holds; sent {sent:?}"
+        );
+        assert!(
+            holds < MOST_HOLDS,
+            "later changes not both sent within {MOST_HOLDS} holds; sent {sent:?}"
+        );
+        // Each wake-up of the event loop is one hold.
+        for request in state.room.take() {
+            state.on_room(request.peer, request.generation);
+        }
+        holds += 1;
+    }
+    assert!(
+        !sent.iter().any(|k| matches!(k, Kind::Initial { .. })),
+        "a rejected route was sent: {sent:?}"
+    );
+}
+
+/// The check above fails when a walk step may spend the whole hold and is
+/// taken before a later-change turn that is owed.
+#[test]
+fn the_rejected_walk_check_fails_when_walk_steps_starve_sending() {
+    let _mutant = mutants::activate(Mutant::WalkStepsStarveSending);
+    let failed =
+        std::panic::catch_unwind(later_changes_are_sent_while_the_walks_visit_only_rejected_routes)
+            .is_err();
+    assert!(failed, "the check passed with the mutant on");
 }

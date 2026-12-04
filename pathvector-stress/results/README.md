@@ -20,6 +20,9 @@ Runs so far:
 - [2026-12-03-intern-originated-attrs.md](2026-12-03-intern-originated-attrs.md):
   1M and 3M routes, 1 receiver, `main` against originated attribute
   interning (ADR-025): −598 MiB after originating 3M.
+- [2026-12-03-outbound-walk.md](2026-12-03-outbound-walk.md): #281 part 3
+  (paced table walk) against #379, 220k–3M routes, 1 BIRD receiver, with
+  changes during the dump and state-lock holds.
 
 ## Adding a run
 
@@ -86,3 +89,13 @@ measured.
 | `replay_until_full_s`, `replay_short_s`, `replay_min_count` | pathvectord restart: process start until every receiver is full; how long a receiver held fewer than N (worst receiver); its lowest count |
 | `outcome` | `pass`, `fail`, `partial` (some phases failed) or `control-ok` (a negative control failed as required) |
 | `notes` | Why a row failed, with its issue |
+| `chg_mid_count`, `chg_after_count` | change-during-dump: block and unblock calls made mid-dump and after the dump, summed over runs |
+| `chg_api_p50_ms`, `chg_api_p99_ms`, `chg_api_max_ms` | Mid-dump calls: call start to response, milliseconds, pooled over runs (not medians) |
+| `chg_vis_p50_ms`, `chg_vis_p99_ms`, `chg_vis_max_ms` | Mid-dump calls: call start until a receiver shows the change, every receiver pooled |
+| `chg_vis_resolution_max_ms` | The most any of those visibility readings can be late |
+| `chg_after_api_p50_ms`, `chg_after_vis_p50_ms` | The same for calls made after the dump ended (the control) |
+| `lock_hold_p99_s`, `lock_hold_max_s` | State lock holds of every kind during the advertise dump: bucket upper bounds, median over runs |
+| `chg_lock_hold_max_s`, `chg_grpc_wait_p99_s`, `chg_grpc_wait_max_s` | During the change-during-dump dumps: longest hold of any kind; wait of the `grpc_*` kinds |
+
+The harness prints these columns, in this order, under "CSV fields" in
+`results.md`.
