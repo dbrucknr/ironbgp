@@ -14,20 +14,24 @@
 //! - RFC 4360 §2, "Each Extended Community is encoded as an 8-octet quantity":
 //!   a converted route carries its extended communities unchanged, and only if
 //!   each is 8 octets.
+//! - The payload rules the schema states on `RouteEvent`, `PeerEvent` and
+//!   `RouteResponse`: which fields each carries and which it must not.
+//! - The schema's "CIDR notation" for prefixes: an address `str::parse`
+//!   accepts, `/`, and a decimal length within the family.
 //! - `str::parse::<IpAddr>` for address strings. A converted address is the
 //!   one the wire string names; the route peer `"local"` (documented on
 //!   `Route.peer_address` in the schema) and an empty `next_hop` are absent.
 //!
 //! The conversions do not have to accept everything these sources allow: an
 //! `UNSPECIFIED` value may be rejected. They must not accept anything else,
-//! or change what they accept.
+//! or change what they accept. Events are held to both: one is rejected only
+//! if its type, its payload's presence or its nested value is wrong.
 //!
 //! A message that holds other converted messages (an event's route or peer,
 //! a route's AS_PATH segments, aggregator and advertised next hops, an
 //! origination result's next hops) is checked through what *it* produced:
 //! each nested value it returns is compared with its own wire message, field
-//! by field, and must be one the nested type's own conversion accepts. An
-//! event is rejected only if its type or its nested value is.
+//! by field, and must be one the nested type's own conversion accepts.
 
 use std::net::IpAddr;
 
@@ -38,9 +42,8 @@ use crate::{
     proto,
     types::{
         AdvertisedNextHop, Aggregator, AsSegment, AsSegmentType, LargeCommunity, Origin,
-        OriginatedNextHop, OriginatedPrefix, PeerEvent, PeerEventType, PeerState, PeerType,
-        PolicyDirection, ReplayOutcome, RoaValidity, Route, RouteEvent, RouteEventType, RpkiStatus,
-        SessionState, StoredPolicy,
+        OriginatedNextHop, OriginatedPrefix, PeerEvent, PeerState, PeerType, PolicyDirection,
+        ReplayOutcome, RoaValidity, Route, RouteEvent, RpkiStatus, SessionState, StoredPolicy,
     },
 };
 
@@ -59,6 +62,7 @@ pub fn convert_responses(data: &[u8]) {
     }
     if let Ok(m) = proto::RouteResponse::decode(data) {
         m.route.iter().for_each(route);
+        route_response(&m);
     }
     if let Ok(m) = proto::ListRoutesResponse::decode(data) {
         m.routes.iter().for_each(route);
@@ -98,6 +102,17 @@ pub fn convert_responses(data: &[u8]) {
 /// Formats a rejection: `Display` must not panic on any input either.
 fn rejected<T>(result: Result<T, ConvertError>) -> Option<T> {
     result.map_err(|e| e.to_string()).ok()
+}
+
+/// Whether `s` is CIDR notation.
+fn is_cidr(s: &str) -> bool {
+    s.split_once('/').is_some_and(|(address, length)| {
+        address.parse::<IpAddr>().is_ok_and(|address| {
+            let longest = if address.is_ipv4() { 32 } else { 128 };
+            length.chars().all(|c| c.is_ascii_digit())
+                && length.parse::<u32>().is_ok_and(|length| length <= longest)
+        })
+    })
 }
 
 /// The address `s` names, by the standard library's parser.
@@ -185,9 +200,8 @@ fn roa_validity(raw: i32) {
     let expected = match declared {
         proto::RoaValidityState::Valid => RoaValidity::Valid,
         proto::RoaValidityState::Invalid => RoaValidity::Invalid,
-        proto::RoaValidityState::Unspecified | proto::RoaValidityState::NotFound => {
-            RoaValidity::NotFound
-        }
+        proto::RoaValidityState::Unspecified => panic!("accepted an unspecified ROA state"),
+        proto::RoaValidityState::NotFound => RoaValidity::NotFound,
     };
     assert_eq!(converted, expected, "RoaValidityState {raw}");
 }
@@ -248,7 +262,13 @@ fn check_route(wire: &proto::Route, r: &Route) {
         advertised_next_hops,
         next_hop_required,
     } = r;
+    assert!(is_cidr(&wire.prefix), "accepted prefix {:?}", wire.prefix);
     assert_eq!(prefix, &wire.prefix);
+    assert_eq!(
+        wire.peer_address == "local",
+        wire.peer_type == proto::PeerType::Unspecified as i32,
+        "a route is local by address and by type, or by neither"
+    );
     if wire.peer_address == "local" {
         assert_eq!(*peer_address, None, "route peer \"local\"");
     } else {
@@ -331,6 +351,7 @@ fn check_originated_prefix(wire: &proto::OriginatedRouteResult, o: &OriginatedPr
         prefix,
         advertised_next_hops,
     } = o;
+    assert!(is_cidr(&wire.prefix), "accepted prefix {:?}", wire.prefix);
     assert_eq!(prefix, &wire.prefix);
     check_each(
         &wire.advertised_next_hops,
@@ -367,12 +388,14 @@ fn check_peer_state(wire: &proto::PeerState, p: &PeerState) {
     } = p;
     assert_eq!(*peer_address, address(&wire.address));
     session_state(wire.session_state, *state);
-    // A peer is never local; an undeclared or unspecified type is unknown.
-    let expected_type = match proto::PeerType::try_from(wire.peer_type) {
-        Ok(proto::PeerType::External) => Some(PeerType::External),
-        Ok(proto::PeerType::Internal) => Some(PeerType::Internal),
-        Ok(proto::PeerType::ConfedMember) => Some(PeerType::ConfedMember),
-        Ok(proto::PeerType::Unspecified) | Err(_) => None,
+    // A peer is never local, and UNSPECIFIED says there is no session. A
+    // value outside the schema is not the same as that.
+    let declared = proto::PeerType::try_from(wire.peer_type);
+    let expected_type = match declared.expect("accepted an undeclared PeerType") {
+        proto::PeerType::External => Some(PeerType::External),
+        proto::PeerType::Internal => Some(PeerType::Internal),
+        proto::PeerType::ConfedMember => Some(PeerType::ConfedMember),
+        proto::PeerType::Unspecified => None,
     };
     assert_eq!(*peer_type, expected_type, "PeerType {}", wire.peer_type);
     assert_eq!(
@@ -428,46 +451,55 @@ fn route_event(wire: &proto::RouteEvent) {
     if let Some(e) = rejected(RouteEvent::try_from(wire.clone())) {
         check_route_event(wire, &e);
     } else {
-        let route_ok = wire
-            .route
-            .as_ref()
-            .is_none_or(|w| Route::try_from(w.clone()).is_ok());
         assert!(
-            route_event_type(wire.r#type).is_none() || !route_ok,
-            "rejected a RouteEvent whose type and route are accepted"
+            !route_event_is_in_contract(wire),
+            "rejected a RouteEvent the schema allows: {wire:?}"
         );
     }
 }
 
-/// The domain type of a declared, specified `RouteEventType`.
-fn route_event_type(raw: i32) -> Option<RouteEventType> {
+/// Whether the schema allows this event: "`route`: Present for CURRENT and
+/// ANNOUNCED; absent for WITHDRAWN and END_INITIAL. `withdrawn_prefix`:
+/// Present for WITHDRAWN; absent otherwise."
+fn route_event_is_in_contract(wire: &proto::RouteEvent) -> bool {
     use proto::RouteEventType as W;
-    match W::try_from(raw).ok()? {
-        W::Unspecified => None,
-        W::Current => Some(RouteEventType::Current),
-        W::EndInitial => Some(RouteEventType::EndInitial),
-        W::Announced => Some(RouteEventType::Announced),
-        W::Withdrawn => Some(RouteEventType::Withdrawn),
+    let route_ok = |w: &proto::Route| Route::try_from(w.clone()).is_ok();
+    match (
+        W::try_from(wire.r#type),
+        &wire.route,
+        &wire.withdrawn_prefix,
+    ) {
+        (Ok(W::Current | W::Announced), Some(route), None) => route_ok(route),
+        (Ok(W::Withdrawn), None, Some(prefix)) => is_cidr(prefix),
+        (Ok(W::EndInitial), None, None) => true,
+        _ => false,
     }
 }
 
 fn check_route_event(wire: &proto::RouteEvent, e: &RouteEvent) {
-    let RouteEvent {
-        event_type,
-        route,
-        withdrawn_prefix,
-    } = e;
-    let expected = route_event_type(wire.r#type)
-        .expect("accepted an undeclared or unspecified RouteEventType");
-    assert_eq!(*event_type, expected, "RouteEventType {}", wire.r#type);
-    assert_eq!(withdrawn_prefix, &wire.withdrawn_prefix);
-    match (&wire.route, route) {
-        (None, None) => {}
-        (Some(w), Some(r)) => {
+    use proto::RouteEventType as W;
+    assert!(
+        route_event_is_in_contract(wire),
+        "accepted a RouteEvent the schema rules out: {wire:?}"
+    );
+    let kind = W::try_from(wire.r#type).expect("RouteEventType not in the schema");
+    match e {
+        RouteEvent::Current(r) | RouteEvent::Announced(r) => {
+            let expected = if matches!(e, RouteEvent::Current(_)) {
+                W::Current
+            } else {
+                W::Announced
+            };
+            assert_eq!(kind, expected, "RouteEventType {}", wire.r#type);
+            let w = wire.route.as_ref().expect("route presence changed");
             accepted_alone::<_, Route>(w, "route");
             check_route(w, r);
         }
-        _ => panic!("route presence changed"),
+        RouteEvent::Withdrawn(prefix) => {
+            assert_eq!(kind, W::Withdrawn, "RouteEventType {}", wire.r#type);
+            assert_eq!(Some(prefix.as_str()), wire.withdrawn_prefix.as_deref());
+        }
+        RouteEvent::EndInitial => assert_eq!(kind, W::EndInitial),
     }
 }
 
@@ -475,41 +507,67 @@ fn peer_event(wire: &proto::PeerEvent) {
     if let Some(e) = rejected(PeerEvent::try_from(wire.clone())) {
         check_peer_event(wire, &e);
     } else {
-        let peer_ok = wire
-            .peer
-            .as_ref()
-            .is_none_or(|w| PeerState::try_from(w.clone()).is_ok());
         assert!(
-            peer_event_type(wire.r#type).is_none() || !peer_ok,
-            "rejected a PeerEvent whose type and peer are accepted"
+            !peer_event_is_in_contract(wire),
+            "rejected a PeerEvent the schema allows: {wire:?}"
         );
     }
 }
 
-/// The domain type of a declared, specified `PeerEventType`.
-fn peer_event_type(raw: i32) -> Option<PeerEventType> {
+/// Whether the schema allows this event: `peer` is "Present for CURRENT,
+/// CHANGED and REMOVED; absent for END_INITIAL."
+fn peer_event_is_in_contract(wire: &proto::PeerEvent) -> bool {
     use proto::PeerEventType as W;
-    match W::try_from(raw).ok()? {
-        W::Unspecified => None,
-        W::Current => Some(PeerEventType::Current),
-        W::EndInitial => Some(PeerEventType::EndInitial),
-        W::Changed => Some(PeerEventType::Changed),
-        W::Removed => Some(PeerEventType::Removed),
+    match (W::try_from(wire.r#type), &wire.peer) {
+        (Ok(W::Current | W::Changed | W::Removed), Some(peer)) => {
+            PeerState::try_from(peer.clone()).is_ok()
+        }
+        (Ok(W::EndInitial), None) => true,
+        _ => false,
     }
 }
 
 fn check_peer_event(wire: &proto::PeerEvent, e: &PeerEvent) {
-    let PeerEvent { event_type, peer } = e;
-    let expected =
-        peer_event_type(wire.r#type).expect("accepted an undeclared or unspecified PeerEventType");
-    assert_eq!(*event_type, expected, "PeerEventType {}", wire.r#type);
-    match (&wire.peer, peer) {
-        (None, None) => {}
-        (Some(w), Some(p)) => {
-            accepted_alone::<_, PeerState>(w, "peer");
-            check_peer_state(w, p);
+    use proto::PeerEventType as W;
+    assert!(
+        peer_event_is_in_contract(wire),
+        "accepted a PeerEvent the schema rules out: {wire:?}"
+    );
+    let (expected, peer) = match e {
+        PeerEvent::Current(p) => (W::Current, Some(p)),
+        PeerEvent::Changed(p) => (W::Changed, Some(p)),
+        PeerEvent::Removed(p) => (W::Removed, Some(p)),
+        PeerEvent::EndInitial => (W::EndInitial, None),
+    };
+    assert_eq!(
+        W::try_from(wire.r#type),
+        Ok(expected),
+        "PeerEventType {}",
+        wire.r#type
+    );
+    if let Some(p) = peer {
+        let w = wire.peer.as_ref().expect("peer presence changed");
+        accepted_alone::<_, PeerState>(w, "peer");
+        check_peer_state(w, p);
+    }
+}
+
+/// `route` is "present only when found is true".
+fn route_response(wire: &proto::RouteResponse) {
+    let route_ok = wire
+        .route
+        .as_ref()
+        .is_some_and(|w| Route::try_from(w.clone()).is_ok());
+    match crate::convert::best_route(wire.clone()) {
+        Ok(Some(r)) => {
+            assert!(wire.found && route_ok, "accepted {wire:?}");
+            check_route(wire.route.as_ref().expect("found a route"), &r);
         }
-        _ => panic!("peer presence changed"),
+        Ok(None) => assert!(!wire.found && wire.route.is_none(), "dropped a route"),
+        Err(_) => assert!(
+            wire.found != wire.route.is_some() || (wire.found && !route_ok),
+            "rejected a RouteResponse the schema allows: {wire:?}"
+        ),
     }
 }
 
@@ -552,7 +610,11 @@ mod tests {
         proto::Route {
             prefix: "192.0.2.0/24".into(),
             peer_address: peer_address.into(),
-            peer_type: proto::PeerType::External as i32,
+            peer_type: if peer_address == "local" {
+                proto::PeerType::Unspecified
+            } else {
+                proto::PeerType::External
+            } as i32,
             next_hop: "192.0.2.1".into(),
             as_path: vec![proto::AsSegment {
                 r#type: proto::as_segment::Type::Sequence as i32,
@@ -608,17 +670,24 @@ mod tests {
         let good = RouteEvent::try_from(route_wire.clone()).unwrap();
         check_route_event(&route_wire, &good);
         let corruptions: [fn(&mut Route); 5] = [
-            |r| r.prefix = "CORRUPTED".into(),
+            |r| r.prefix = "203.0.113.0/24".parse().unwrap(),
             |r| r.next_hop = None,
             |r| r.advertised_next_hops[0].next_hop = "192.0.2.253".parse().unwrap(),
             |r| r.aggregator.as_mut().unwrap().asn += 1,
             |r| r.next_hop_required = !r.next_hop_required,
         ];
+        let RouteEvent::Announced(route) = &good else {
+            panic!("{good:?}");
+        };
         for corrupt in corruptions {
-            let mut bad = good.clone();
-            corrupt(bad.route.as_mut().unwrap());
+            let mut bad = route.clone();
+            corrupt(&mut bad);
+            let bad = RouteEvent::Announced(bad);
             assert!(detects(|| check_route_event(&route_wire, &bad)), "{bad:?}");
         }
+        // The right payload under another event's name.
+        let renamed = RouteEvent::Current(route.clone());
+        assert!(detects(|| check_route_event(&route_wire, &renamed)));
 
         let peer_wire = proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
@@ -632,11 +701,17 @@ mod tests {
             |p| p.originated_next_hop_v4 = OriginatedNextHop::Rewrite,
             |p| p.negotiated_role = None,
         ];
+        let PeerEvent::Changed(peer) = &good else {
+            panic!("{good:?}");
+        };
         for corrupt in corruptions {
-            let mut bad = good.clone();
-            corrupt(bad.peer.as_mut().unwrap());
+            let mut bad = peer.clone();
+            corrupt(&mut bad);
+            let bad = PeerEvent::Changed(bad);
             assert!(detects(|| check_peer_event(&peer_wire, &bad)), "{bad:?}");
         }
+        let renamed = PeerEvent::Removed(peer.clone());
+        assert!(detects(|| check_peer_event(&peer_wire, &renamed)));
 
         let result_wire = proto::OriginatedRouteResult {
             prefix: "192.0.2.0/24".into(),
@@ -668,8 +743,31 @@ mod tests {
             ..wire.clone()
         })
         .unwrap();
-        lenient.route.as_mut().unwrap().origin = Origin::Incomplete;
+        let RouteEvent::Announced(route) = &mut lenient else {
+            panic!("{lenient:?}");
+        };
+        route.origin = Origin::Incomplete;
         assert!(detects(|| check_route_event(&wire, &lenient)));
+    }
+
+    /// A conversion that let a payload the schema rules out through, by
+    /// dropping the extra field, fails the oracle.
+    #[test]
+    fn a_dropped_extra_payload_fails_the_oracle() {
+        let wire = proto::RouteEvent {
+            r#type: proto::RouteEventType::EndInitial as i32,
+            route: Some(route_with(vec![], "192.0.2.1")),
+            withdrawn_prefix: None,
+        };
+        assert!(detects(|| check_route_event(
+            &wire,
+            &RouteEvent::EndInitial
+        )));
+        let wire = proto::PeerEvent {
+            r#type: proto::PeerEventType::EndInitial as i32,
+            peer: Some(peer_with("192.0.2.9")),
+        };
+        assert!(detects(|| check_peer_event(&wire, &PeerEvent::EndInitial)));
     }
 
     /// Well-formed responses of every kind pass the checks.
@@ -755,8 +853,16 @@ mod tests {
             next_hop in prop::sample::select(vec!["", "0.0.0.0", "fe80::1%eth0", "198.51.100.1", "x"]),
             extended in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 6..11), 0..3),
             with_route in any::<bool>(),
+            withdrawn in prop::sample::select(vec![
+                None,
+                Some("192.0.2.0/24"),
+                Some("2001:db8::/129"),
+                Some("not-a-prefix"),
+            ]),
+            prefix in prop::sample::select(vec!["192.0.2.0/24", "192.0.2.0", "::/0"]),
         ) {
             let route = proto::Route {
+                prefix: prefix.into(),
                 peer_type: enums[0],
                 origin: enums[1],
                 next_hop: next_hop.into(),
@@ -766,7 +872,7 @@ mod tests {
             let event = proto::RouteEvent {
                 r#type: enums[3],
                 route: with_route.then_some(route),
-                withdrawn_prefix: (!with_route).then(|| "192.0.2.0/24".into()),
+                withdrawn_prefix: withdrawn.map(str::to_owned),
             };
             convert_responses(&event.encode_to_vec());
         }
@@ -794,6 +900,11 @@ mod tests {
                 peer: with_peer.then_some(peer),
             };
             convert_responses(&event.encode_to_vec());
+            let response = proto::RouteResponse {
+                found: with_peer,
+                route: (remote_as % 2 == 0).then(|| route_with(vec![], address)),
+            };
+            convert_responses(&response.encode_to_vec());
         }
 
         /// And origination results, whose next hops must both parse.

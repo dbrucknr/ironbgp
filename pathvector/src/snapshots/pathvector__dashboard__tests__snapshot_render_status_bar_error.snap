@@ -2,4 +2,4 @@
 source: pathvector/src/dashboard.rs
 expression: output
 ---
-" error: connection refused | q: quit                                            "
+" error: connection refused | not updating | q: quit                             "

@@ -207,13 +207,14 @@ will be sent for egress validation. Validation itself lives in `pathvector-rpki`
 
 ## RFC 8092 — BGP Large Communities Attribute
 
-**Owns:** The `LargeCommunity` type (12-byte value: global-admin:local-data-1:local-data-2).  
+**Owns:** The `LargeCommunity` type (12-byte value: global-admin:local-data-1:local-data-2) and the `LargeCommunities` set.  
 **Boundary:** Wire encoding in `pathvector-session`. Policy match/action in `pathvector-policy`.  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc8092
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
 | LARGE_COMMUNITY (type 32): 12-byte value, `global:local1:local2` display | `src/community.rs` | ✅ | `test_large_community_new`, `test_large_community_bytes_roundtrip`, `test_large_community_display` |
+| §3: a route's large communities hold no duplicate value (`LargeCommunities`) | `src/community/large_set.rs` | ✅ | `holds_first_occurrences_however_built`, `repeats_are_dropped_either_side_of_the_scan_limit` |
 
 ---
 

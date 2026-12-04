@@ -4,8 +4,11 @@ mod as_rules_tests;
 mod asn_width;
 #[cfg(test)]
 mod asn_width_tests;
+mod attr_frame;
+mod decode_failure;
 mod error;
 mod header;
+mod mp_attr;
 #[cfg(test)]
 mod mp_nlri_order_tests;
 mod notification;
@@ -14,11 +17,19 @@ mod open;
 mod outbound_bounds_tests;
 #[cfg(test)]
 mod prop_tests;
+#[cfg(test)]
+mod rfc7606_attribute_tests;
+#[cfg(test)]
+mod rfc7606_length_tests;
+#[cfg(test)]
+mod rfc7606_mp_tests;
 mod route_refresh;
+mod shutdown;
 mod size;
 mod update;
 
 pub use asn_width::AsnWidth;
+pub use decode_failure::{DecodeFailure, DecodeFailureClass};
 pub use error::CodecError;
 pub use header::{MAX_LEN, MAX_LEN_EXTENDED, MessageType};
 pub use notification::{
@@ -28,6 +39,7 @@ pub use notification::{
 pub(crate) use open::encode_capability_value;
 pub use open::{Capability, GracefulRestartFamily, OpenMessage};
 pub use route_refresh::{RouteRefreshMessage, RouteRefreshSubtype};
+pub use shutdown::ShutdownCommunication;
 pub use size::{EncodeError, MessageSizeLimit};
 pub use update::{
     AttributeDecodeError, AttributeErrorPolicy, MpReachNlri, MpUnreachNlri, PathAttribute, Prefix,
@@ -265,7 +277,10 @@ impl BgpMessage {
         let mut cur = Cursor::new(buf);
         let (msg_type, total_len) = decode_header(&mut cur, max_len)?;
 
-        if buf.len() != total_len as usize {
+        // RFC 4271 §6.1: a Length below "the minimum length" of an OPEN or an
+        // UPDATE is Bad Message Length, not an error in its body. A short
+        // NOTIFICATION is not refused here: it is never answered (§6.4).
+        if buf.len() != total_len as usize || usize::from(total_len) < msg_type.min_len() {
             return Err(CodecError::InvalidLength(total_len));
         }
 
@@ -648,14 +663,39 @@ mod tests {
         ));
     }
 
+    /// RFC 4271 §6.1: a Length below the minimum of an UPDATE (23) or an OPEN
+    /// (29) is Bad Message Length, so the body is not read at all.
     #[test]
-    fn test_truncated_read_u16_update_one_byte_body() {
-        // UPDATE with 1-byte body → read_u16 for withdrawn_len fails.
-        let raw = make_raw_message(2, &[0x00]);
-        assert!(matches!(
-            BgpMessage::decode(&raw),
-            Err(CodecError::Truncated { .. })
-        ));
+    fn test_length_below_the_type_minimum_is_invalid_length() {
+        for (msg_type, body, length) in [
+            (2, &[0x00][..], 20),
+            (1, &[4][..], 20),
+            (1, &[4, 0xFF, 0x00, 0x00, 0x5A, 0x0A][..], 25),
+        ] {
+            assert_eq!(
+                BgpMessage::decode(&make_raw_message(msg_type, body)),
+                Err(CodecError::InvalidLength(length))
+            );
+        }
+    }
+
+    #[test]
+    fn test_cursor_read_u16_and_bytes_truncated() {
+        let mut cur = Cursor::new(&[0x00]);
+        assert_eq!(
+            cur.read_u16(),
+            Err(CodecError::Truncated {
+                needed: 2,
+                available: 1
+            })
+        );
+        assert_eq!(
+            cur.read_ipv4addr(),
+            Err(CodecError::Truncated {
+                needed: 4,
+                available: 1
+            })
+        );
     }
 
     #[test]
@@ -670,29 +710,6 @@ mod tests {
                 needed: 4,
                 available: 3
             })
-        ));
-    }
-
-    #[test]
-    fn test_truncated_read_u32_open_short_body() {
-        // OPEN: version(1) + my_as(2) + hold_time(2) + bgp_id — cut off inside bgp_id.
-        // read_ipv4addr calls read_bytes(4) which in turn calls read_u32 equivalent logic.
-        // With only 6 body bytes, bgp_id read fails.
-        let body: &[u8] = &[4, 0xFF, 0x00, 0x00, 0x5A, 0x0A]; // 6 bytes, need 9
-        let raw = make_raw_message(1, body);
-        assert!(matches!(
-            BgpMessage::decode(&raw),
-            Err(CodecError::Truncated { .. })
-        ));
-    }
-
-    #[test]
-    fn test_truncated_read_bytes_open_body() {
-        // OPEN with only version byte → my_as read fails (needs 2 bytes).
-        let raw = make_raw_message(1, &[4]);
-        assert!(matches!(
-            BgpMessage::decode(&raw),
-            Err(CodecError::Truncated { .. })
         ));
     }
 

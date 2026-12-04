@@ -291,6 +291,9 @@ impl<R: BgpRoute> Action<R> for SetCommunities {
 }
 
 /// Adds a large community (RFC 8092) to the route and falls through.
+///
+/// Large communities are a set: RFC 8092 §3 says duplicate values must not be
+/// transmitted. A route that already carries the value is left as it is.
 pub struct AddLargeCommunity(LargeCommunity);
 
 impl AddLargeCommunity {
@@ -303,9 +306,13 @@ impl AddLargeCommunity {
 
 impl<R: BgpRoute> Action<R> for AddLargeCommunity {
     fn apply(&self, route: &mut R) -> Decision {
-        let mut communities = route.large_communities().to_vec();
-        communities.push(self.0);
-        route.set_large_communities(communities);
+        // Not writing when the value is present also leaves attributes that
+        // routes share (ADR-025) shared.
+        if !route.large_communities().contains(&self.0) {
+            let mut communities = route.large_communities().to_vec();
+            communities.push(self.0);
+            route.set_large_communities(communities);
+        }
         Decision::Next
     }
 }
@@ -554,6 +561,21 @@ mod tests {
         let mut route = TestRoute::new("10.0.0.0/8");
         AddLargeCommunity::new(lc).apply(&mut route);
         assert_eq!(route.large_communities, vec![lc]);
+    }
+
+    /// RFC 8092 §3 forbids transmitting a duplicate value, so adding one the
+    /// route already carries changes nothing.
+    #[test]
+    fn test_add_large_community_is_idempotent() {
+        use pathvector_types::LargeCommunity;
+        let first = LargeCommunity::new(65000, 1, 1);
+        let added = LargeCommunity::new(65000, 1, 2);
+        let mut route = TestRoute::new("10.0.0.0/8");
+        route.large_communities = vec![first, added];
+        let action = AddLargeCommunity::new(added);
+        action.apply(&mut route);
+        action.apply(&mut route);
+        assert_eq!(route.large_communities, [first, added]);
     }
 
     #[test]

@@ -95,8 +95,6 @@
 
 use std::{future::Future, net::IpAddr};
 
-use tokio_stream::StreamExt as _;
-
 use crate::{
     BoxStream, PathvectorClient,
     error::ClientError,
@@ -160,6 +158,11 @@ pub trait DaemonClient {
     ) -> impl Future<Output = Result<Vec<Route>, ClientError>> + Send;
 
     /// Return the best route for a CIDR prefix, or `None` if absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Convert`] if the response says a route was found
+    /// and carries none, or the reverse.
     fn get_best_route(
         &mut self,
         prefix: &str,
@@ -268,22 +271,19 @@ pub trait DaemonClient {
     /// Subscribe to live Loc-RIB changes.
     ///
     /// The returned stream first delivers the current best routes as
-    /// [`RouteEventType::Current`] events, then a single
-    /// [`RouteEventType::EndInitial`] sentinel, then live
-    /// [`RouteEventType::Announced`] / [`RouteEventType::Withdrawn`] deltas.
+    /// [`RouteEvent::Current`] events, then a single
+    /// [`RouteEvent::EndInitial`] sentinel, then live
+    /// [`RouteEvent::Announced`] / [`RouteEvent::Withdrawn`] deltas.
     ///
     /// Pass `peer` (an IP address, or `"local"` for originated routes) to
     /// filter the initial snapshot to routes that peer won. The live deltas
     /// are not filtered.
     ///
-    /// If the reader falls too far behind, the stream yields one
-    /// [`ClientError::Rpc`] with `DATA_LOSS` and ends; open a new stream for a
-    /// fresh snapshot. The stream cannot be resumed.
-    ///
-    /// [`RouteEventType::Current`]: crate::types::RouteEventType::Current
-    /// [`RouteEventType::EndInitial`]: crate::types::RouteEventType::EndInitial
-    /// [`RouteEventType::Announced`]: crate::types::RouteEventType::Announced
-    /// [`RouteEventType::Withdrawn`]: crate::types::RouteEventType::Withdrawn
+    /// The first error ends the stream, since a view built from it would be
+    /// wrong from then on; open a new stream for a fresh snapshot. The stream
+    /// cannot be resumed. The errors are [`ClientError::Rpc`] (`DATA_LOSS`
+    /// when the reader fell too far behind) and [`ClientError::Convert`] for a
+    /// message that breaks the schema's rules.
     fn watch_routes(
         &mut self,
         peer: Option<&str>,
@@ -292,13 +292,13 @@ pub trait DaemonClient {
     /// Subscribe to live peer session changes.
     ///
     /// The returned stream first delivers the current state of every configured
-    /// peer as [`PeerEventType::Current`] events, then a single
-    /// [`PeerEventType::EndInitial`] sentinel, then live
-    /// [`PeerEventType::Changed`] events as sessions transition.
+    /// peer as [`PeerEvent::Current`] events, then a single
+    /// [`PeerEvent::EndInitial`] sentinel, then live
+    /// [`PeerEvent::Changed`] events as sessions transition and
+    /// [`PeerEvent::Removed`] events as peers are removed.
     ///
-    /// [`PeerEventType::Current`]: crate::types::PeerEventType::Current
-    /// [`PeerEventType::EndInitial`]: crate::types::PeerEventType::EndInitial
-    /// [`PeerEventType::Changed`]: crate::types::PeerEventType::Changed
+    /// The first error ends the stream, as for
+    /// [`watch_routes`](Self::watch_routes).
     fn watch_peers(
         &mut self,
     ) -> impl Future<Output = Result<BoxStream<PeerEvent>, ClientError>> + Send;
@@ -379,7 +379,8 @@ pub trait DaemonClient {
     ///
     /// Returns [`ClientError::Rpc`] with `FAILED_PRECONDITION` if RPKI is not
     /// configured on the daemon, or `INVALID_ARGUMENT` if `prefix` is not
-    /// valid CIDR notation.
+    /// valid CIDR notation. Returns [`ClientError::Convert`] if the response
+    /// names none of the three states.
     fn validate_roa(
         &mut self,
         prefix: &str,
@@ -518,14 +519,7 @@ impl DaemonClient for PathvectorClient {
             .await?
             .into_inner();
 
-        if resp.found {
-            let route = resp
-                .route
-                .ok_or_else(|| tonic::Status::internal("found=true but route field was absent"))?;
-            Route::try_from(route).map(Some).map_err(ClientError::from)
-        } else {
-            Ok(None)
-        }
+        Ok(crate::convert::best_route(resp)?)
     }
 
     /// Return all candidate routes (from every peer) for a single prefix.
@@ -709,10 +703,7 @@ impl DaemonClient for PathvectorClient {
             .await?
             .into_inner();
 
-        Ok(Box::pin(stream.map(|msg| {
-            let event = msg?;
-            RouteEvent::try_from(event).map_err(ClientError::from)
-        })))
+        Ok(crate::watch::until_first_error(stream))
     }
 
     async fn watch_peers(&mut self) -> Result<BoxStream<PeerEvent>, ClientError> {
@@ -722,10 +713,7 @@ impl DaemonClient for PathvectorClient {
             .await?
             .into_inner();
 
-        Ok(Box::pin(stream.map(|msg| {
-            let event = msg?;
-            PeerEvent::try_from(event).map_err(ClientError::from)
-        })))
+        Ok(crate::watch::until_first_error(stream))
     }
 
     async fn add_peer(&mut self, params: AddPeerParams) -> Result<(), ClientError> {

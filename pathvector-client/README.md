@@ -138,22 +138,29 @@ address only.
 
 `watch_routes` returns a `BoxStream` of `RouteEvent` values. The stream opens with a
 snapshot of the current best routes (`Current` events), then signals `EndInitial`, then
-streams `Announced` and `Withdrawn` events as the Loc-RIB changes.
+streams `Announced` and `Withdrawn` events as the Loc-RIB changes. `watch_peers` has
+the same shape, with `Changed` and `Removed` after `EndInitial`. Each variant carries its
+payload: a `Route`, the withdrawn `Prefix`, or a `PeerState`.
 
 - **The peer filter applies to the snapshot only.** `watch_routes(Some(peer))` limits the
   `Current` events to routes that peer won (`"local"` selects originated routes); the
   live deltas after `EndInitial` are for every peer. Filter them yourself.
 - **Deltas can repeat the snapshot.** The daemon subscribes to changes before it takes
   the snapshot, so a change made in between appears in both.
+- **The first error ends the stream.** A view that has missed a change is wrong from
+  then on, so nothing follows an error. Discard the view, open a new stream and rebuild it
+  from the new snapshot. The error is a `ClientError::Rpc` from the daemon or the
+  connection, or a `ClientError::Convert` for a message that breaks the schema's rules
+  (a missing or extra payload, a prefix that is not CIDR, an unknown enum value).
 - **A slow reader is cut off.** The daemon keeps the last 1024 changes for its
   subscribers. A reader that falls further behind gets one `ClientError::Rpc` with code
-  `DATA_LOSS`, and the stream ends. Open a new stream to get a fresh snapshot.
+  `DATA_LOSS`.
 - **A stream is not a durable log.** It cannot be resumed: after a reconnect or a daemon
   restart, start again from the new snapshot. `watch_peers` behaves the same way.
 
 ```rust,no_run
 use futures::StreamExt;
-use pathvector_client::{DaemonClient, PathvectorClient, types::RouteEventType};
+use pathvector_client::{DaemonClient, PathvectorClient, types::RouteEvent};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -161,19 +168,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut stream = client.watch_routes(None).await?;
 
     while let Some(event) = stream.next().await {
-        let event = event?;
-        match event.event_type {
-            RouteEventType::Current | RouteEventType::Announced => {
-                if let Some(route) = event.route {
-                    println!("+ {} via {:?}", route.prefix, route.next_hop);
-                }
+        match event? {
+            RouteEvent::Current(route) | RouteEvent::Announced(route) => {
+                println!("+ {} via {:?}", route.prefix, route.next_hop);
             }
-            RouteEventType::Withdrawn => {
-                println!("- {}", event.withdrawn_prefix.unwrap_or_default());
-            }
-            RouteEventType::EndInitial => {
-                println!("--- initial snapshot complete ---");
-            }
+            RouteEvent::Withdrawn(prefix) => println!("- {prefix}"),
+            RouteEvent::EndInitial => println!("--- initial snapshot complete ---"),
             _ => {}
         }
     }

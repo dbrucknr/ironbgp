@@ -61,7 +61,7 @@ use clap::Parser;
 use futures::StreamExt as _;
 use pathvector_client::{
     DaemonClient, PathvectorClient,
-    types::{RouteEventType, SessionState},
+    types::{RouteEvent, SessionState},
 };
 use pathvector_loadtest::{
     config::{Topology, preflight},
@@ -496,10 +496,8 @@ async fn snapshot(
     let mut routes = Vec::new();
     loop {
         match stream.next().await {
-            Some(Ok(ev)) if ev.event_type == RouteEventType::Current => {
-                routes.extend(ev.route);
-            }
-            Some(Ok(ev)) if ev.event_type == RouteEventType::EndInitial => break,
+            Some(Ok(RouteEvent::Current(route))) => routes.push(route),
+            Some(Ok(RouteEvent::EndInitial)) => break,
             Some(Ok(_)) => {}
             Some(Err(e)) => return Err(format!("watch_routes: {e}")),
             None => return Err("watch_routes ended before its initial snapshot did".into()),

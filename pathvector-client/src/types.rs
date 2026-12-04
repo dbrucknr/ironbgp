@@ -9,6 +9,7 @@
 
 use std::net::IpAddr;
 
+pub use crate::prefix::{InvalidPrefix, Prefix};
 pub use pathvector_credentials::{Md5Password, Md5PasswordError};
 
 #[cfg(feature = "serde")]
@@ -274,12 +275,14 @@ pub struct PeerState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Route {
-    /// Advertised prefix in CIDR notation, e.g. `"10.0.0.0/8"`.
-    pub prefix: String,
+    /// Advertised prefix, e.g. `"10.0.0.0/8"`.
+    pub prefix: Prefix,
     /// IP address of the peer that sent this route, or [`None`] for locally
     /// originated routes (injected via the `OriginationService` gRPC API).
     pub peer_address: Option<IpAddr>,
-    /// Whether the peer is iBGP or eBGP.
+    /// Whether the peer is iBGP, eBGP or a confederation member.
+    /// [`PeerType::Local`] exactly when [`peer_address`](Self::peer_address)
+    /// is [`None`].
     pub peer_type: PeerType,
     /// Forwarding next-hop; [`None`] if the attribute was absent. For an IPv6
     /// next hop that also carries a link-local address, the global address.
@@ -347,7 +350,7 @@ pub struct AdvertisedNextHop {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct OriginatedPrefix {
     /// The prefix in canonical form (host bits cleared).
-    pub prefix: String,
+    pub prefix: Prefix,
     /// See [`Route::advertised_next_hops`].
     pub advertised_next_hops: Vec<AdvertisedNextHop>,
 }
@@ -544,73 +547,56 @@ pub struct AddPeerParams {
 
 // ── Streaming watch events ────────────────────────────────────────────────────
 
-/// Discriminant for events on the [`WatchRoutes`] stream.
-///
-/// [`WatchRoutes`]: crate::DaemonClient::watch_routes
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[non_exhaustive]
-pub enum RouteEventType {
-    /// Snapshot phase: the current best route for one prefix.
-    Current,
-    /// Snapshot complete; live deltas follow.
-    EndInitial,
-    /// A prefix was announced or its best-path changed.
-    Announced,
-    /// A prefix was withdrawn from the Loc-RIB.
-    Withdrawn,
-}
-
 /// A single event on the [`WatchRoutes`] stream.
+///
+/// Each variant carries exactly what the event says: a message whose payload
+/// does not match its type is a [`ConvertError`](crate::error::ConvertError),
+/// not an event, and ends the stream.
 ///
 /// [`WatchRoutes`]: crate::DaemonClient::watch_routes
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub struct RouteEvent {
-    pub event_type: RouteEventType,
-    /// Present for [`RouteEventType::Current`] and [`RouteEventType::Announced`].
-    pub route: Option<Route>,
-    /// Present for [`RouteEventType::Withdrawn`].
-    pub withdrawn_prefix: Option<String>,
-}
-
-/// Discriminant for events on the [`WatchPeers`] stream.
-///
-/// [`WatchPeers`]: crate::DaemonClient::watch_peers
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
-pub enum PeerEventType {
-    /// Snapshot phase: the current state of one peer.
-    Current,
+// Boxing the route would cost an allocation for nearly every event.
+#[allow(clippy::large_enum_variant)]
+pub enum RouteEvent {
+    /// Snapshot phase: the current best route for one prefix.
+    Current(Route),
     /// Snapshot complete; live deltas follow.
     EndInitial,
-    /// A peer's session state changed.
-    Changed,
-    /// A peer was removed from the daemon (via `RemovePeer` or config reload).
-    ///
-    /// The `peer` field on the accompanying [`PeerEvent`] carries the last
-    /// known state of the removed peer (address, remote AS, etc.) so consumers
-    /// can identify which peer was removed without maintaining their own index.
-    Removed,
+    /// A prefix was announced or its best path changed.
+    Announced(Route),
+    /// A prefix was withdrawn from the Loc-RIB.
+    Withdrawn(Prefix),
 }
 
 /// A single event on the [`WatchPeers`] stream.
 ///
+/// Each variant carries exactly what the event says: a message whose payload
+/// does not match its type is a [`ConvertError`](crate::error::ConvertError),
+/// not an event, and ends the stream.
+///
 /// [`WatchPeers`]: crate::DaemonClient::watch_peers
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub struct PeerEvent {
-    pub event_type: PeerEventType,
-    /// Present for [`PeerEventType::Current`], [`PeerEventType::Changed`], and
-    /// [`PeerEventType::Removed`].
+#[non_exhaustive]
+// Boxing the peer would cost an allocation for nearly every event.
+#[allow(clippy::large_enum_variant)]
+pub enum PeerEvent {
+    /// Snapshot phase: the current state of one peer.
+    Current(PeerState),
+    /// Snapshot complete; live deltas follow.
+    EndInitial,
+    /// A peer's session state changed.
+    Changed(PeerState),
+    /// A peer was removed from the daemon (via `RemovePeer` or config reload).
     ///
-    /// For `Removed`: `address`, `remote_as`, and `local_as` are populated with
-    /// the last-known values captured before the peer was erased from daemon
-    /// state.  Session-level fields (`session_state`, `hold_time`, `uptime_seconds`,
-    /// prefix counters) are zero — the session was already torn down before the
-    /// removal event fires.
-    pub peer: Option<PeerState>,
+    /// `address`, `remote_as` and `local_as` are the last-known values,
+    /// captured before the peer was erased. Session-level fields
+    /// (`session_state`, `hold_time`, `uptime_seconds`, prefix counters) are
+    /// zero, so `session_state` reads as [`SessionState::Idle`] and
+    /// `peer_type` as [`None`].
+    Removed(PeerState),
 }
 
 // ── RPKI ──────────────────────────────────────────────────────────────────────

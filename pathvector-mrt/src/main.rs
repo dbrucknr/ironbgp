@@ -50,7 +50,7 @@ use clap::Parser;
 use futures::StreamExt as _;
 use pathvector_client::{
     DaemonClient, PathvectorClient,
-    types::{RouteEventType, SessionState},
+    types::{RouteEvent, SessionState},
 };
 use tokio::time::sleep;
 
@@ -369,10 +369,11 @@ async fn loc_rib_prefixes(client: &mut PathvectorClient) -> Res<BTreeSet<String>
     let mut stream = client.watch_routes(None).await?;
     let mut prefixes = BTreeSet::new();
     while let Some(ev) = stream.next().await {
-        let ev = ev?;
-        match ev.event_type {
-            RouteEventType::Current => prefixes.extend(ev.route.map(|r| r.prefix)),
-            RouteEventType::EndInitial => return Ok(prefixes),
+        match ev? {
+            RouteEvent::Current(route) => {
+                prefixes.insert(route.prefix.into());
+            }
+            RouteEvent::EndInitial => return Ok(prefixes),
             _ => {}
         }
     }

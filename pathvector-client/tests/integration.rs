@@ -10,7 +10,7 @@ use futures::StreamExt as _;
 
 use pathvector_client::{
     DaemonClient, PathvectorClient,
-    error::{ClientError, ConnectError},
+    error::{ClientError, ConnectError, ConvertError},
     types::{Origin, PeerType, SessionState},
 };
 use tokio_stream::wrappers::TcpListenerStream;
@@ -241,6 +241,10 @@ impl RibService for MockRib {
                 found: true,
                 route: Some(proto_route("10.0.0.0/8")),
             })),
+            "contradiction/0" => Ok(Response::new(RouteResponse {
+                found: false,
+                route: Some(proto_route("10.0.0.0/8")),
+            })),
             // Simulate a misbehaving server: found=true but route absent.
             "buggy/0" => Ok(Response::new(RouteResponse {
                 found: true,
@@ -289,10 +293,24 @@ impl RibService for MockRib {
 
     async fn watch_routes(
         &self,
-        _req: Request<proto::WatchRoutesRequest>,
+        req: Request<proto::WatchRoutesRequest>,
     ) -> Result<Response<Self::WatchRoutesStream>, Status> {
-        let stream = futures::stream::empty();
-        Ok(Response::new(Box::pin(stream)))
+        // Under the filter "198.51.100.1": a message the client cannot read,
+        // with a good one behind it.
+        let events = if req.into_inner().peer_address == "198.51.100.1" {
+            [99, proto::RouteEventType::EndInitial as i32]
+                .map(|r#type| {
+                    Ok(RouteEvent {
+                        r#type,
+                        route: None,
+                        withdrawn_prefix: None,
+                    })
+                })
+                .to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok(Response::new(Box::pin(futures::stream::iter(events))))
     }
 }
 
@@ -496,7 +514,9 @@ impl PeerService for MockPeerRemoveOk {
         &self,
         _req: Request<proto::WatchPeersRequest>,
     ) -> Result<Response<Self::WatchPeersStream>, Status> {
-        Ok(Response::new(Box::pin(futures::stream::empty())))
+        let events = [99, proto::PeerEventType::EndInitial as i32]
+            .map(|r#type| Ok(PeerEvent { r#type, peer: None }));
+        Ok(Response::new(Box::pin(futures::stream::iter(events))))
     }
 
     async fn add_peer(
@@ -701,6 +721,16 @@ async fn get_best_route_unknown_prefix_returns_none() {
     assert!(result.is_none());
 }
 
+/// `RouteResponse.route` is "present only when found is true".
+#[tokio::test]
+async fn get_best_route_found_false_with_a_route_is_error() {
+    let addr = start_server().await;
+    let mut client = client_for(addr);
+
+    let result = client.get_best_route("contradiction/0").await;
+    assert!(matches!(result, Err(ClientError::Convert(_))), "{result:?}");
+}
+
 #[tokio::test]
 async fn get_best_route_found_true_but_null_route_is_error() {
     // The mock returns found=true with route=None for "buggy/0".
@@ -710,8 +740,11 @@ async fn get_best_route_found_true_but_null_route_is_error() {
 
     let err = client.get_best_route("buggy/0").await.unwrap_err();
     assert!(
-        matches!(&err, ClientError::Rpc(s) if s.code() == tonic::Code::Internal),
-        "expected Internal error for found=true+route=None, got {err}"
+        matches!(
+            err,
+            ClientError::Convert(ConvertError::MissingField { field: "route", .. })
+        ),
+        "{err}"
     );
 }
 
@@ -1004,6 +1037,35 @@ async fn watch_peers_conversion_closure_executes() {
     // One EndInitial event from the mock — conversion closure ran.
     assert_eq!(items.len(), 1);
     assert!(items[0].is_ok());
+}
+
+/// A change that cannot be read leaves a replicated view wrong, so nothing
+/// follows it on the stream.
+#[tokio::test]
+async fn watch_routes_ends_after_a_message_it_cannot_convert() {
+    let addr = start_server().await;
+    let mut client = client_for(addr);
+    let stream = client
+        .watch_routes(Some("198.51.100.1"))
+        .await
+        .expect("watch_routes call");
+    let items: Vec<_> = stream.collect().await;
+    assert!(
+        matches!(items[..], [Err(ClientError::Convert(_))]),
+        "{items:?}"
+    );
+}
+
+#[tokio::test]
+async fn watch_peers_ends_after_a_message_it_cannot_convert() {
+    let addr = start_server_remove_peer_ok().await;
+    let mut client = client_for(addr);
+    let stream = client.watch_peers().await.expect("watch_peers call");
+    let items: Vec<_> = stream.collect().await;
+    assert!(
+        matches!(items[..], [Err(ClientError::Convert(_))]),
+        "{items:?}"
+    );
 }
 
 // ── add_peer() ───────────────────────────────────────────────────────────────
