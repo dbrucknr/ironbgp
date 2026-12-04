@@ -698,7 +698,7 @@ one of them security-relevant.
 | Role-pair correctness: if both sides advertise, pair MUST be one of {Provider↔Customer, RS↔RS-Client, Peer↔Peer}, else MUST reject with Role Mismatch (code 2, subcode 11) | Confirmed correct | `validate_open` (`fsm/mod.rs:704-723`), `test_role_pair_matrix` (25 combinations) | Existing test suite |
 | Backward compatibility: Role sent but not received (or vice versa) is not a mismatch by default | Confirmed correct | `test_role_absent_on_peer_side_is_not_a_mismatch`, `test_role_absent_locally_is_not_a_mismatch` | Existing test suite |
 | Multiple **identical** Role Capabilities from peer ⇒ treat as one, proceed. Multiple Role Capabilities with **differing** values ⇒ MUST reject with Role Mismatch | **Confirmed gap. Fixed 2026-07-18 — see TODO.md #18** (`fix/rfc4724-rfc9234-capability-duplicates`). Also checked `resolve_as()`'s `Capability::FourByteAsn` extraction (`fsm/mod.rs`) for the same shape, as suggested below — **not a gap**: RFC 6793 has no text at all about multiple `FourByteAsn` instances, and RFC 5492's general rule explicitly defers duplicate-handling entirely to the capability-specific RFC (see the RFC 5492 finding further down) rather than imposing a universal first/last rule. | `validate_open`'s peer-role extraction (`fsm/mod.rs:712-715`) is `peer.capabilities.iter().find_map(\|c\| match c { Capability::Role(r) => Some(*r), _ => None })` — takes the **first** `Capability::Role` instance and never looks at any subsequent ones. A peer sending two *different* Role values (e.g. `Role(Customer)` then `Role(Provider)`) would silently have only the first honored — the RFC-mandated detection-and-reject for conflicting duplicates never happens. **This is the exact same code shape as the RFC 4724 GR "first instance wins" bug found in the prior audit pass** (`peer.rs`'s GR capability `find_map`) — worth noting as a recurring pattern across this codebase: whenever a capability is theoretically singular but the wire format allows repetition, the natural `find_map`/`.iter().find(...)` idiom silently takes "whichever comes first" rather than validating uniqueness. A future pass auditing *other* capability types for the same shape (RFC 5492's capability negotiation in general) would be worthwhile. | A test with two `Capability::Role` entries carrying different values in one peer OPEN, asserting Role Mismatch NOTIFICATION rather than silent use of the first |
-| Strict mode (require peer to advertise Role) | Already correctly tracked as deferred | `pathvector-session/RFC.md` already documents this as an explicit, non-default, RFC-optional deferral — not re-litigated here | Already tracked |
+| Strict mode (require peer to advertise Role) | Already correctly tracked as deferred | `pathvector-session/RFC.md` already documents this as an explicit, non-default, RFC-optional deferral — not re-litigated here. *2026-12-04: the session crate applies it for `RequiredCapability::Role`; pathvectord has no setting.* | `TODO.md` |
 
 **§4.1/§4.2 summary:** 6 clauses reviewed — 5 confirmed correct, 1 confirmed
 gap (which directly echoes a pattern already found once in RFC 4724).
@@ -1531,4 +1531,25 @@ and is not updated. Every production site that builds a Cease was listed with
 | Equal identifiers kept the existing connection in a collision; two real speakers with equal identifiers each closed the other's connection and neither reached Established | Confirmed gap (failing-first two-session tests) | Fixed: `candidate_wins_collision` orders (identifier, AS) pairs; the AS is the four-octet one when both OPENs carry the capability, otherwise `my_as`. Four `equal_identifiers_*` two-session tests (both arrival orders, two- and four-octet ASes) |
 | The four-octet AS capability may repeat with different values; neither RFC says which counts | Interpretation (AGENTS.md rule 4) | The tie-break uses the first, the instance validated against the expected peer AS. `collision_as_numbers_use_the_validated_instance_of_a_repeated_capability` |
 | Two other internal peers sharing an identifier ("should be unique within an AS") | Found while reading | Not detected: §2.2 only requires comparing with our own identifier |
+
+---
+
+## RFC 5492 — required capabilities (2026-12-04, issue #103)
+
+**Method:** fetched RFC 5492, RFC 4760, RFC 4724, RFC 6793 and RFC 9234 from
+rfc-editor.org.
+
+* RFC 5492 §3: a speaker may refuse a peer that "doesn't support" a capability;
+  "The message MUST contain the capability or capabilities that cause the speaker
+  to send the message."
+* RFC 4760 §8: "A speaker that supports multiple <AFI, SAFI> tuples includes
+  them as multiple Capabilities in the Capabilities Optional Parameter."
+* RFC 9234 §4.2: in strict mode "the connection is rejected using the Role
+  Mismatch Notification (code 2, subcode 11)."
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| `validate_open` compared capability codes only, so a required IPv6 unicast was met by IPv4 unicast alone | Confirmed gap (failing test over TCP; a GoBGP 4.5.0 peer with IPv4 unicast only reached Established) | Fixed: `RequiredCapability`; policy per capability in `pathvector-session/RFC.md` |
+| A required Role would have been refused with Unsupported Capability, not RFC 9234's Role Mismatch | Found while reading | Fixed with it |
+| A required unassigned-value Role (`Capability::Unknown`, code 9) met a required Role by its code | Found while reading | Fixed: only an assigned Role meets it |
 
