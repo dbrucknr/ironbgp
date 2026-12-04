@@ -388,10 +388,19 @@ advertised (or the router's lower cap) and `ST` the router's stale timer:
 | Longest a wanted block is missing | 0 if `R < RT` and `R + E < ST`; else from `min(RT, ST)` to `R + U` | about `U`, from `R` (from `RT` if `R ≥ RT`) | from the stop to `R + U` |
 | Longest a withdrawn block lingers | `min(R + E, ST)` if `R < RT`, else `min(RT, ST)` | `min(R, RT, ST)` | 0 |
 
-Measured (`pathvector-e2e/tests/forwarding_state_bird.rs`, BIRD 3.4.1, three blocks, 2 s down;
-and the `capacity` replay phase at 3M): see the table at the end of this section.
+Measured on 2026-12-04, BIRD 3.4.1 as the router, under the shared bench lock (load average
+0.4–4.4):
 
-<!-- GR282-MEASUREMENTS -->
+| Run | Setting, stop | Wanted blocks missing | Withdrawn block gone after the stop |
+|---|---|---|---|
+| e2e, 3 blocks, 2 s down (`forwarding_state_bird`) | on, planned | never: BIRD logged no removal | 2.50 s (End-of-RIB) |
+| | off, planned | removed at reconnection, back after 0.21 ms (BIRD's log) | 2.48 s (the flush) |
+| | on, crash | removed at reconnection, back after 0.25 ms | 2.48 s (the flush) |
+| `capacity`, 3M, 1 receiver, 2 runs each | on, planned | never: minimum 3,000,000 | not measured (bounded by `R + E`; process start to full was 9.7 and 10.3 s) |
+| | off, planned (`retain`) | to 0, short of 3M for 6.63 and 8.25 s | not measured |
+
+At three blocks `E` is a few milliseconds, so the withdrawn block goes at End-of-RIB almost as soon
+as the flush would have removed it. At 3M the difference is the dump, about 5 s here.
 
 ## The sidecar
 

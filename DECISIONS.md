@@ -1363,8 +1363,13 @@ Times are measured from the stop (for a crash, from when the router detects it):
 
 So the setting trades a shorter missing interval for a longer obsolete one: by `E`, the time
 the initial update takes, at most `ST`. A longer `RT` or `ST` lengthens both the window in which
-the restart can succeed and how long an obsolete block can stay. Measured values are in the PR
-for this ADR and in `PERSISTENCE.md`.
+the restart can succeed and how long an obsolete block can stay.
+
+Measured with BIRD 3.4.1 (2026-12-04; details in `PERSISTENCE.md`). At 3M routes, one receiver,
+2 runs each: the setting on never left the receiver short (minimum 3,000,000); off, with `retain`,
+it fell to 0 and was short for 6.63 and 8.25 s. With three blocks and 2 s down, the block withdrawn
+while down was gone 2.50 s after the stop with the setting (End-of-RIB) and 2.48 s without (the
+flush), and BIRD logged no removal of a wanted block only with the setting after a planned stop.
 
 **The budget.** `D + S + P + C` must fit comfortably inside `RT` (validation refuses
 `replay_timeout ≥ RT` with the setting on, but cannot know `D`, `S` or `C`), and `R + E` inside
