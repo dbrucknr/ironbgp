@@ -1533,8 +1533,9 @@ coverage job also ran only on `main`, so a PR showed no coverage of the lines it
    crates) and **tooling** (`pathvector-e2e`, `-fuzz`, `-loadtest`, `-mrt`, `-stress`).
    Tooling coverage is still uploaded and shown; it is not ignored.
 2. The headline `codecov/project` status covers product paths only. A separate
-   `codecov/project/tooling` status is informational. The README badge shows the product
-   component.
+   `codecov/project/tooling` status is informational. The README badge still shows the
+   whole workspace; switch it to `badge.svg?component=product` once Codecov reports the
+   product component for `main` (until then that badge reads "unknown").
 3. The coverage job runs on pull requests, and `codecov/patch` reports coverage of the
    changed lines. It is informational: it always passes.
 

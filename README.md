@@ -8,7 +8,7 @@
 [![Publish](https://github.com/dbrucknr/pathvector/actions/workflows/publish.yml/badge.svg)](https://github.com/dbrucknr/pathvector/actions/workflows/publish.yml)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![codecov](https://codecov.io/gh/dbrucknr/pathvector/graph/badge.svg?component=product)](https://codecov.io/gh/dbrucknr/pathvector)
+[![codecov](https://codecov.io/gh/dbrucknr/pathvector/graph/badge.svg)](https://codecov.io/gh/dbrucknr/pathvector)
 
 A BGP implementation in Rust. Usable as a standalone daemon or embedded directly
 into an application. It is under active development; see
