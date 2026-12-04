@@ -723,7 +723,7 @@ of the deadline are operational choices, configurable, and not RFC requirements.
 - `SessionEvent::Retired` carries a `NotificationDelivery`, and is emitted only after the
   closing connection has written its NOTIFICATION or given up.
 - Retain without N cannot preserve the peer's routes (RFC 4724 §4: a NOTIFICATION means the
-  normal procedures); a close without NOTIFICATION for that case is #340.
+  normal procedures); a close without NOTIFICATION for that case is #340, decided in ADR-026.
 - Real-kernel evidence (IPv4, IPv6, blackholes, retain and restart cleanup, failed writes,
   journal contents) remains a deployment gate in `PRODUCTION_READINESS.md`.
 
@@ -1215,3 +1215,70 @@ The two RFCs pull in different directions when a message is configured:
   Should that be needed, a per-call reason on `RemovePeer` would have to choose option 2
   for that call; nothing asks for it yet.
 
+
+---
+
+## ADR-026 — A `retain` shutdown closes a Graceful Restart peer without "N" with no NOTIFICATION
+
+**Date:** 2026-12-03  
+**Status:** Accepted (issue #340). Amends ADR-017's `retain` policy for one kind of peer.
+
+### Context
+
+`shutdown_mode = "retain"` is for a planned restart: the kernel routes stay, and peers should
+keep our routes for it. ADR-017 had `retain` send a plain Cease / Administrative Shutdown. A
+peer that exchanged the RFC 8538 "N" bit keeps the routes after it (RFC 8538 §4), but one that
+negotiated Graceful Restart without "N" does not: RFC 4724 §4, "the normal BGP procedures MUST
+be followed when the TCP session terminates due to the sending or receiving of a BGP
+NOTIFICATION message". For that peer `retain` was no gentler than `withdraw`.
+
+### Decision
+
+1. `pathvector-session` gets `SessionCommand::StopForRestart(notification)`. By the OPENs of
+   the last session to reach Established (as for `HardStop`; RFC 8538 §2), it either sends the
+   NOTIFICATION as given or, where Graceful Restart was negotiated and "N" was not exchanged,
+   closes the TCP connection **without any NOTIFICATION** (`FsmInput::CloseWithoutNotification`).
+   "Negotiated" means our last Graceful Restart capability lists at least one family with a
+   non-zero Restart Time and the peer's OPEN carries the capability.
+2. `FsmInput::CloseWithoutNotification` is RFC 4271 §8.2.2's `ManualStop` (Event 2) without
+   "sends the NOTIFICATION message with a Cease": every timer running in the state is stopped,
+   the connection dropped, `SessionTerminated` reported from Established only, Idle, and no
+   automatic restart.
+3. `retain` uses `StopForRestart`. `withdraw` and `RemovePeer` are unchanged.
+
+| `shutdown_mode` | GR peer with "N" | GR peer without "N" | peer without GR |
+|---|---|---|---|
+| `withdraw` | Hard Reset carrying Cease 6/2 (flushes) | Cease 6/2 (flushes) | Cease 6/2 (flushes) |
+| `retain` | Cease 6/2 (retains, RFC 8538 §4) | no NOTIFICATION (retains, RFC 4724 §4.2) | Cease 6/2 (flushes) |
+
+### Rationale
+
+- RFC 4724 §4.2: "When the Receiving Speaker detects termination of the TCP session for a BGP
+  session with a peer that has advertised the Graceful Restart Capability, it MUST retain the
+  routes received from the peer for all the address families that were previously received in
+  the Graceful Restart Capability and MUST mark them as stale routing information." §5 puts it
+  in the FSM: on `TcpConnectionFails` (Event 18), "if ... the Graceful Restart Capability with
+  one or more AFIs/SAFIs has been received for the session", the peer "retains all routes
+  associated with this connection".
+- RFC 8538 §4: with "N" exchanged a NOTIFICATION other than a Hard Reset already invokes the
+  Receiving Speaker rules, so there the Cease, and with it the operator's RFC 9003 message, is
+  kept.
+- RFC 4486 §4 says a speaker that administratively shuts down a peering "SHOULD send" Cease /
+  Administrative Shutdown. Here it is not sent, deliberately: sending it defeats the purpose of
+  `retain` for exactly this peer, and RFC 4724 §4.2 itself closes a connection this way ("no
+  NOTIFICATION message should be sent -- the previous TCP session is simply closed"). The cost
+  is that this peer gets no shutdown message and logs a lost connection, not an administrative
+  stop.
+- The session decides, not the daemon, because only it knows what the connection it is
+  closing negotiated, including after a reconnection the daemon has not yet seen.
+
+### Consequences
+
+- A Graceful Restart peer without "N" keeps our routes stale across a `retain` stop, until
+  the session returns, the Restart Time this run advertised passes, or its stale timer fires.
+  Shown with GoBGP (e2e `retain_shutdown_leaves_a_graceful_restart_peer_without_n_holding_our_routes_stale`,
+  which fails against `main` before this change); not shown on the target router.
+- That retention ends when the new process's session comes up with the Forwarding State bit
+  clear (RFC 4724 §4.2): this change does not close the restart gap of #282.
+- In `retain`, `SessionEvent::Retired` reports `NotOwed` for such a peer; the shutdown counts
+  it clean once the connection is closed.

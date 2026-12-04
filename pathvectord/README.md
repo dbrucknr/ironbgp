@@ -124,7 +124,7 @@ remote_as = 65001
 | `fib_journal` | path | `<config file>.fib-journal` | Record of the kernel routes this daemon added. Must be writable and used by one daemon only. See [Routes the daemon did not add](#routes-the-daemon-did-not-add) |
 | `restarting` | `bool` | `false` | Set to `true` when restarting pathvectord to set the RFC 4724 Restart State (R) bit, so peers do not wait for our End-of-RIB before advertising to us. It does not affect the Forwarding State bit. Remove after restart. Ignored when `graceful_restart_time = 0` |
 | `shutdown_deadline` | `u16` | `5` | Seconds, 1 to 300, that stopping on SIGINT or SIGTERM may take in all. Peers get half of it, the kernel routes the rest. The default is below the ten seconds a container runtime waits. See [Stopping pathvectord](#stopping-pathvectord) |
-| `shutdown_mode` | `"withdraw"` \| `"retain"` | `"withdraw"` | What happens to the routes the daemon installed in the kernel when it stops: removed, or left. Also what a peer that exchanged the RFC 8538 "N" bit is told. See [Stopping pathvectord](#stopping-pathvectord) |
+| `shutdown_mode` | `"withdraw"` \| `"retain"` | `"withdraw"` | What happens to the routes the daemon installed in the kernel when it stops: removed, or left. Also what a Graceful Restart peer is told, and so whether it keeps our routes. See [Stopping pathvectord](#stopping-pathvectord) |
 | `shutdown_message` | string | — | The reason sent to every peer without a `shutdown_message` of its own, at most 128 bytes, no control characters (RFC 9003 §2, §6). Omitted: none is sent |
 | `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux, IPv6 peer). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
 
@@ -501,24 +501,38 @@ SIGTERM and SIGINT are the same request. The daemon does this, in this order, in
    sent to a peer after the NOTIFICATION, so waiting for the queue would only keep it
    forwarding to a router that is going away; whatever the peer needs it learns again
    when this daemon, or another speaker, comes back.
-4. **Every session is closed at once** with a NOTIFICATION, and the daemon waits until each
-   session has written it to the connection and closed it, or given up: a peer that does not
-   take it within 5 seconds has its connection reset. Written means handed to the operating
-   system before the close (RFC 4271 §3 assumes TCP then delivers it), not that the peer has
-   read it:
+4. **Every session is closed at once**, with a NOTIFICATION or (one case, below) without, and
+   the daemon waits until each session has written what it owed to the connection and closed
+   it, or given up: a peer that does not take it within 5 seconds has its connection reset.
+   Written means handed to the operating system before the close (RFC 4271 §3 assumes TCP then
+   delivers it), not that the peer has read it:
 
-   | `shutdown_mode` | A peer that did **not** exchange the "N" bit | A peer that did |
-   |---|---|---|
-   | `withdraw` (default) | Cease / Administrative Shutdown (6/2) | Cease / Hard Reset (6/9) carrying 6/2 |
-   | `retain` | Cease / Administrative Shutdown (6/2) | Cease / Administrative Shutdown (6/2) |
+   | `shutdown_mode` | Graceful Restart peer **with** "N" | Graceful Restart peer **without** "N" | Peer without Graceful Restart |
+   |---|---|---|---|
+   | `withdraw` (default) | Cease / Hard Reset (6/9) carrying 6/2: the peer flushes | Cease / Administrative Shutdown (6/2): the peer flushes | Cease 6/2: the peer flushes |
+   | `retain` | Cease 6/2: the peer keeps our routes as stale | **No NOTIFICATION**, the connection is closed: the peer keeps our routes as stale | Cease 6/2: the peer flushes |
+
+   "Graceful Restart peer" means that on the last established session the peer's OPEN carried
+   the Graceful Restart capability and ours listed the address families, which it does when
+   `graceful_restart_time` is not 0 (with 0, every column is the last one). pathvectord sets
+   "N" whenever it lists the families, so "with N" means the peer set it too. The session
+   decides from the OPENs it exchanged, and logs `closing without a NOTIFICATION` when it
+   takes the middle column.
 
    The reason (RFC 9003) follows `shutdown_message` of the peer, then of `[daemon]`, and is
    left out if neither is set. RFC 4486 §4: a Cease with subcode 2 is what to send "when the
    BGP speaker administratively shuts down its peering"; RFC 8538 §3.1: where "N" is
    exchanged, "a Hard Reset message is used to indicate to the peer that the session is to
    be fully terminated", and a NOTIFICATION that is not one leaves the peer to keep what it
-   learned as stale. A peer without "N" flushes either way, as RFC 4724 §4 has it when it
-   receives a NOTIFICATION.
+   learned as stale (§4). A Graceful Restart peer without "N" flushes on **any**
+   NOTIFICATION (RFC 4724 §4: "the normal BGP procedures MUST be followed when the TCP
+   session terminates due to the sending or receiving of a BGP NOTIFICATION message"), and
+   keeps the routes when the connection simply ends (§4.2: on detecting "termination of the
+   TCP session" it "MUST retain the routes received from the peer"). So `retain` sends it no
+   NOTIFICATION, and no shutdown message reaches it: that is the one place the daemon does
+   not do what RFC 4486 §4 says it SHOULD (ADR-026). The peer keeps the routes until the
+   session returns, until the `graceful_restart_time` this run advertised has passed, or
+   until its own stale timer fires, whichever comes first.
 5. **The kernel routes** (Linux), after the sessions:
 
    | `shutdown_mode` | Kernel routes |
@@ -552,9 +566,11 @@ close.
 (see [Health and supervision](#health-and-supervision)) stops at once, without a NOTIFICATION,
 and leaves its kernel routes for the next start ([#343](https://github.com/dbrucknr/pathvector/issues/343)). So do SIGKILL and a crash. SIGHUP is not handled.
 
-A peer that negotiated Graceful Restart **without** the "N" bit flushes what it learned on any
-NOTIFICATION (RFC 4724 §4), so `retain` keeps only the kernel routes for it
-([#340](https://github.com/dbrucknr/pathvector/issues/340)).
+What a peer keeps across a `retain` stop is kept only until the new process's session comes up:
+its first OPEN has the Forwarding State bit clear, so a peer following RFC 4724 §4.2 removes the
+stale routes then, before the replay arrives
+([#282](https://github.com/dbrucknr/pathvector/issues/282)); see
+[`PERSISTENCE.md`](PERSISTENCE.md#graceful-restart-does-not-preserve-originated-routes).
 
 ---
 

@@ -131,6 +131,8 @@ enum Told {
     Notification(NotificationMessage),
     /// `SessionCommand::HardStop`.
     HardStop(NotificationMessage),
+    /// `SessionCommand::StopForRestart`.
+    StopForRestart(NotificationMessage),
     Retire,
     Other,
 }
@@ -182,6 +184,7 @@ fn mock_sessions_recording() -> (
                     }
                     SessionCommand::Notification(n) => Told::Notification(n),
                     SessionCommand::HardStop(n) => Told::HardStop(n),
+                    SessionCommand::StopForRestart(n) => Told::StopForRestart(n),
                     SessionCommand::Retire => Told::Retire,
                     _ => Told::Other,
                 };
@@ -1427,7 +1430,7 @@ impl Daemon {
 fn administrative_shutdown(told: &Told) -> Option<(bool, Option<String>)> {
     let (hard, n) = match told {
         Told::HardStop(n) => (true, n),
-        Told::Notification(n) => (false, n),
+        Told::Notification(n) | Told::StopForRestart(n) => (false, n),
         _ => return None,
     };
     (n.error == NotificationError::Cease(CeaseError::AdministrativeShutdown))
@@ -1527,10 +1530,11 @@ async fn sigint_stops_the_daemon_like_sigterm() {
     assert!(done(&stopped).complete());
 }
 
-/// `retain`: the daemon leaves the kernel as it is and closes the session
-/// with a plain NOTIFICATION. RFC 8538 §3.1: only a Hard Reset makes a
-/// restarting peer flush, so the one that is not a Hard Reset leaves its
-/// routes to be retained.
+/// `retain`: the daemon leaves the kernel as it is and stops the session for
+/// a restart. RFC 8538 §3.1: only a Hard Reset makes a peer that exchanged "N"
+/// flush, so a plain Cease leaves its routes to be retained; the session
+/// itself closes without any NOTIFICATION where Graceful Restart was
+/// negotiated without "N" (RFC 4724 §4, §4.2; issue #340).
 #[tokio::test]
 async fn retain_mode_keeps_the_kernel_routes_and_sends_no_hard_reset() {
     let (daemon, _) = start_tuned("shutdown_mode = \"retain\"", |_| {}).await;
@@ -1551,6 +1555,11 @@ async fn retain_mode_keeps_the_kernel_routes_and_sends_no_hard_reset() {
     );
     assert_eq!(kernel.routes().len(), 1);
     let told = told.lock().unwrap().clone();
+    assert!(
+        matches!(told[0].1, Told::StopForRestart(_)),
+        "{:?}",
+        told[0].1
+    );
     assert_eq!(administrative_shutdown(&told[0].1), Some((false, None)));
     assert_eq!(told[1].1, Told::Retire);
 }

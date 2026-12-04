@@ -254,7 +254,9 @@ it could not. No session is started until every required listener is bound.
 
 **Not covered, and tracked:** a daemon that exits because a required task was lost (#343), SIGKILL
 and a crash still end abruptly (the journal cleans up at the next start); a Graceful Restart
-peer without the "N" bit flushes on any NOTIFICATION, so `retain` does not keep its routes (#340);
+peer without the "N" bit flushed on any NOTIFICATION, so `retain` did not keep its routes: since
+#340 `retain` closes that peer's connection with no NOTIFICATION, and GoBGP is shown to keep the
+routes stale (e2e `retain_shutdown_*`; the target router is not);
 per-peer `shutdown_message` is not validated like the daemon's (#341); removal of kernel routes
 is not yet proved on a real kernel (#342); and unread data at close could turn the NOTIFICATION
 into a RST (#344). SIGHUP is not handled.
