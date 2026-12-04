@@ -2028,7 +2028,10 @@ the one or few next hops the controller uses.
    than the one the tokens were read at (a block between a change and its notification)
    marks its prefix dirty, and the next re-resolution owes it a re-run. Without this, a
    change undone before the next re-resolution would leave the token as cached and the
-   prefix as evaluated in between.
+   prefix as evaluated in between. For the same reason a token is cached only if it was
+   read with no change in between at the generation the cache describes (the first
+   read sets it); a token read at any other generation is cached as unknown, so the
+   next re-resolution queues its next hop.
 5. **Bounded holds.** The owed prefixes are re-run one at a time against the live oracle
    and candidates, at most 4,096 or 2 ms per hold (the outbound walk's bound,
    ADR-022), and what changed is programmed and propagated in the same hold. The event
