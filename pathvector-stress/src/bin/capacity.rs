@@ -86,10 +86,10 @@ mod api {
 }
 
 use api::{
-    AddPathStreamRequest, AsPathAttribute, Attribute, CommunitiesAttribute, Family,
-    GetTableRequest, IpAddressPrefix, ListPeerRequest, NextHopAttribute, Nlri, OriginAttribute,
-    Path as GoPath, attribute::Attr, go_bgp_service_client::GoBgpServiceClient,
-    nlri::Nlri as NlriOneof,
+    AddPathRequest, AddPathStreamRequest, AsPathAttribute, Attribute, CommunitiesAttribute,
+    DeletePathRequest, Family, GetTableRequest, IpAddressPrefix, ListPeerRequest, NextHopAttribute,
+    Nlri, OriginAttribute, Path as GoPath, attribute::Attr,
+    go_bgp_service_client::GoBgpServiceClient, nlri::Nlri as NlriOneof,
 };
 
 type Res<T> = Result<T, String>;
@@ -97,7 +97,15 @@ type Res<T> = Result<T, String>;
 // ── Topology ──────────────────────────────────────────────────────────────────
 
 const DUT_AS: u32 = 65_002;
-const DUT_ADDR: Ipv4Addr = Ipv4Addr::LOCALHOST;
+/// The daemon's address as the receivers see it: loopback, or the gateway of
+/// `--receiver-network`.
+static DUT_ADDR: std::sync::OnceLock<Ipv4Addr> = std::sync::OnceLock::new();
+/// The first receiver's address.
+static RECEIVER_BASE: std::sync::OnceLock<Ipv4Addr> = std::sync::OnceLock::new();
+
+fn dut_addr() -> Ipv4Addr {
+    *DUT_ADDR.get_or_init(|| Ipv4Addr::LOCALHOST)
+}
 const DUT_BGP_PORT: u16 = 1179;
 const PV_GRPC_PORT: u16 = 59_372;
 const GO_GRPC_PORT: u16 = 59_373;
@@ -122,7 +130,8 @@ const NEXT_HOP: &str = "192.0.2.1";
 const POLL: Duration = Duration::from_millis(200);
 
 fn receiver_addr(i: usize) -> Ipv4Addr {
-    Ipv4Addr::new(127, 0, 0, 2 + u8::try_from(i).expect("few receivers"))
+    let base = *RECEIVER_BASE.get_or_init(|| Ipv4Addr::new(127, 0, 0, 2));
+    Ipv4Addr::from(u32::from(base) + u32::try_from(i).expect("few receivers"))
 }
 fn receiver_port(i: usize) -> u16 {
     1791 + u16::try_from(i).expect("few receivers")
@@ -243,6 +252,25 @@ struct Args {
     gobgp_image: String,
     #[arg(long, default_value = "h2h-bird:3.4.1")]
     bird_image: String,
+    /// The Docker network of the receivers. `host` puts them on loopback;
+    /// any other network needs `--receiver-base` and `--dut-address` in it.
+    #[arg(long, default_value = "host")]
+    receiver_network: String,
+    /// The first receiver's address (the next one is one higher).
+    #[arg(long, default_value = "127.0.0.2")]
+    receiver_base: Ipv4Addr,
+    /// The daemon's address as the receivers reach it.
+    #[arg(long, default_value = "127.0.0.1")]
+    dut_address: Ipv4Addr,
+    /// Delay added to everything a receiver sends (`tc netem`, in the
+    /// receiver container's own network namespace), so the round-trip time
+    /// to it grows by this much. Needs a `--receiver-network` other than
+    /// `host`.
+    #[arg(long)]
+    receiver_delay_ms: Option<u32>,
+    /// The image whose `tc` adds `--receiver-delay-ms`.
+    #[arg(long, default_value = "nicolaka/netshoot:v0.17")]
+    netem_image: String,
     /// Downstream receivers (1 or 2).
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
     receivers: u8,
@@ -271,6 +299,11 @@ struct Args {
     /// change-during-dump: pairs started after each dump ended, as a control.
     #[arg(long, default_value_t = 10)]
     change_after: u32,
+    /// change-during-dump: blocks made, one every `--change-interval-ms`,
+    /// from the moment the receivers drop their sessions, while the daemon
+    /// tears them down (their call latency; withdrawn before the next dump).
+    #[arg(long, default_value_t = 100)]
+    teardown_changes: u32,
     /// Harness validation only: the first block of each run is not sent, but
     /// its prefix is still awaited, so the phase must fail at the deadline.
     #[arg(long, hide = true)]
@@ -442,7 +475,7 @@ fn bird_config(i: usize, extended: bool, cli: bool) -> String {
         addr = receiver_addr(i),
         port = receiver_port(i),
         asn = receiver_as(i),
-        dut = DUT_ADDR,
+        dut = dut_addr(),
         dut_port = DUT_BGP_PORT,
         dut_as = DUT_AS,
         ext = if extended { "on" } else { "off" },
@@ -467,12 +500,15 @@ async fn start_receiver(args: &Args, i: usize, dir: &Path) -> Res<()> {
         "-d".into(),
         "--rm".into(),
         "--network".into(),
-        "host".into(),
+        args.receiver_network.clone(),
         "--name".into(),
         name.clone(),
         "-v".into(),
         mount,
     ];
+    if args.receiver_network != "host" {
+        argv.extend(["--ip".into(), receiver_addr(i).to_string()]);
+    }
     if cli {
         // A second CLI socket on a host directory, for the route observers.
         let dir = cli_dir(i);
@@ -487,6 +523,35 @@ async fn start_receiver(args: &Args, i: usize, dir: &Path) -> Res<()> {
     argv.push(args.bird_image.clone());
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
     run_cmd(docker(&argv), Duration::from_secs(60)).await?;
+    if let Some(ms) = args.receiver_delay_ms {
+        // In the receiver's own namespace, so it goes with the container.
+        let ns = format!("container:{name}");
+        let delay = format!("{ms}ms");
+        run_cmd(
+            docker(&[
+                "run",
+                "--rm",
+                "--network",
+                &ns,
+                "--cap-add",
+                "NET_ADMIN",
+                &args.netem_image,
+                "tc",
+                "qdisc",
+                "add",
+                "dev",
+                "eth0",
+                "root",
+                "netem",
+                "delay",
+                &delay,
+                "limit",
+                "100000",
+            ]),
+            Duration::from_secs(60),
+        )
+        .await?;
+    }
     if cli {
         open_cli_socket(i).await?;
     }
@@ -797,9 +862,10 @@ fn pathvectord_config(extra: &[String]) -> String {
 }
 
 fn gobgp_config() -> String {
+    let dut = dut_addr();
     let mut s = format!(
         "[global.config]\n  as = {DUT_AS}\n  router-id = \"10.255.255.1\"\n  port = {DUT_BGP_PORT}\n\
-         \x20 local-address-list = [\"{DUT_ADDR}\"]\n\
+         \x20 local-address-list = [\"{dut}\"]\n\
          [global.apply-policy.config]\n  default-import-policy = \"accept-route\"\n\
          \x20 default-export-policy = \"accept-route\"\n"
     );
@@ -807,7 +873,7 @@ fn gobgp_config() -> String {
         let _ = write!(
             s,
             "\n[[neighbors]]\n  [neighbors.config]\n    neighbor-address = \"{}\"\n    peer-as = {}\n\
-             \x20 [neighbors.transport.config]\n    local-address = \"{DUT_ADDR}\"\n    remote-port = {}\n\
+             \x20 [neighbors.transport.config]\n    local-address = \"{dut}\"\n    remote-port = {}\n\
              \x20 [neighbors.ebgp-multihop.config]\n    enabled = true\n    multihop-ttl = 2\n\
              \x20 [neighbors.timers.config]\n    connect-retry = 5\n",
             receiver_addr(i),
@@ -1915,16 +1981,9 @@ async fn one_run(
 
         // ── 2b. Changes during a fresh dump (pathvectord) ───────────────────
         if args.phases.contains(&Phase::ChangeDuringDump) {
-            if dut_kind == Dut::Pathvectord {
-                change_during_dump(args, dut, &mon, guard, pid, n, dir, m, detail)
-                    .await
-                    .map_err(|e| format!("change-during-dump: {e}"))?;
-            } else {
-                println!(
-                    "  change-during-dump: skipped ({} has no such API)",
-                    dut_kind.name()
-                );
-            }
+            change_during_dump(args, dut, &mon, guard, pid, n, dir, m, detail)
+                .await
+                .map_err(|e| format!("change-during-dump: {e}"))?;
         }
 
         // ── 3. Bursts ───────────────────────────────────────────────────────
@@ -2686,8 +2745,13 @@ fn sessions_up(text: &str) -> Vec<bool> {
 /// Scrapes the daemon's session and End-of-RIB state every
 /// `DUMP_PROBE_GAP` until `stop`; End-of-RIB counts beyond `eor_base`.
 /// A failed scrape is skipped (it proves nothing either way).
-async fn probe_dump(eor_base: Vec<f64>, out: Arc<Mutex<Vec<DumpProbe>>>, stop: Arc<AtomicBool>) {
-    while !stop.load(Ordering::Relaxed) {
+async fn probe_dump(
+    eor_base: Vec<f64>,
+    out: Arc<Mutex<Vec<DumpProbe>>>,
+    stop: Arc<AtomicBool>,
+    daemon_eor: bool,
+) {
+    while daemon_eor && !stop.load(Ordering::Relaxed) {
         let at = Instant::now();
         if let Ok(text) = scrape_metrics().await {
             let done = Instant::now();
@@ -2700,6 +2764,36 @@ async fn probe_dump(eor_base: Vec<f64>, out: Arc<Mutex<Vec<DumpProbe>>>, stop: A
         }
         sleep(DUMP_PROBE_GAP).await;
     }
+}
+
+/// For a DUT without an End-of-RIB metric (`GoBGP`): the monitor's readings
+/// since `t_on`, with "End-of-RIB" meaning the receiver has imported at least
+/// `n` routes on an Established session. Later than the DUT's own End-of-RIB
+/// by the receiver's import lag and up to one `POLL`.
+fn receiver_probes(mon: &Monitor, t_on: Instant, n: u64) -> Vec<DumpProbe> {
+    let per: Vec<Vec<Sample>> = all_receivers()
+        .iter()
+        .map(|&i| mon.since(i, t_on))
+        .collect();
+    let mut out = Vec::new();
+    // One probe per reading of receiver 0, with every receiver's latest
+    // reading up to it.
+    for s0 in per.first().into_iter().flatten() {
+        let eor = per
+            .iter()
+            .map(|v| {
+                v.iter()
+                    .filter(|s| s.done <= s0.done)
+                    .any(|s| s.established() && s.imported >= n)
+            })
+            .collect();
+        out.push(DumpProbe {
+            at: s0.at,
+            done: s0.done,
+            eor,
+        });
+    }
+    out
 }
 
 fn dump_ended(probes: &Mutex<Vec<DumpProbe>>) -> bool {
@@ -2730,11 +2824,95 @@ struct ChangeRecord {
     class: DumpClass,
 }
 
+/// The API a change is made through: pathvectord's origination service, or
+/// `GoBGP`'s `AddPath`/`DeletePath` (one path per call, as a controller would).
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)] // one per change task; never stored in bulk
+enum ChangeApi {
+    Pathvectord(PathvectorClient),
+    Gobgp(GoBgpServiceClient<Channel>),
+}
+
+/// Awaits `fut`, giving up after `limit`: a daemon that keeps its API
+/// connection open but never answers must fail the run, not hang it.
+async fn within<T>(limit: Duration, what: &str, fut: impl Future<Output = Res<T>>) -> Res<T> {
+    tokio::time::timeout(limit, fut)
+        .await
+        .unwrap_or_else(|_| Err(format!("{what}: no answer within {limit:?}")))
+}
+
+/// Joins `task`, aborting it after `limit`.
+async fn join_within<T>(
+    limit: Duration,
+    what: &str,
+    task: tokio::task::JoinHandle<Res<T>>,
+) -> Res<T> {
+    let abort = task.abort_handle();
+    let Ok(joined) = tokio::time::timeout(limit, task).await else {
+        abort.abort();
+        return Err(format!("{what}: not done within {limit:?}"));
+    };
+    joined.map_err(|e| format!("{what}: {e}"))?
+}
+
+impl ChangeApi {
+    /// Originates (or adds) `a`/32; fails if the daemon has not answered
+    /// within `limit`.
+    async fn block(&mut self, a: Ipv4Addr, limit: Duration) -> Res<()> {
+        within(limit, &format!("block {a}/32"), self.block_unbounded(a)).await
+    }
+
+    /// Withdraws (or deletes) `a`/32; fails if the daemon has not answered
+    /// within `limit`.
+    async fn unblock(&mut self, a: Ipv4Addr, limit: Duration) -> Res<()> {
+        within(limit, &format!("unblock {a}/32"), self.unblock_unbounded(a)).await
+    }
+
+    async fn block_unbounded(&mut self, a: Ipv4Addr) -> Res<()> {
+        match self {
+            Self::Pathvectord(c) => c
+                .originate_route(pv_route((a, 32)))
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("OriginateRoute {a}/32: {e}")),
+            Self::Gobgp(c) => c
+                .add_path(AddPathRequest {
+                    table_type: 1,
+                    vrf_id: String::new(),
+                    path: Some(go_path((a, 32), false)),
+                })
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("AddPath {a}/32: {e}")),
+        }
+    }
+
+    async fn unblock_unbounded(&mut self, a: Ipv4Addr) -> Res<()> {
+        match self {
+            Self::Pathvectord(c) => c
+                .withdraw_originated_route(&format!("{a}/32"))
+                .await
+                .map_err(|e| format!("WithdrawOriginatedRoute {a}/32: {e}")),
+            Self::Gobgp(c) => c
+                .delete_path(DeletePathRequest {
+                    table_type: 1,
+                    vrf_id: String::new(),
+                    family: Some(Family { afi: 1, safi: 1 }),
+                    path: Some(go_path((a, 32), false)),
+                    uuid: Vec::new(),
+                })
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("DeletePath {a}/32: {e}")),
+        }
+    }
+}
+
 /// Blocks `a`, waits until every receiver shows it, unblocks it, and waits
 /// until every receiver shows it gone. With `ghost`, the block is not sent:
 /// the harness check that a change never seen fails the phase.
 async fn change_pair(
-    mut client: PathvectorClient,
+    mut client: ChangeApi,
     watches: Vec<Arc<RouteWatch>>,
     (dump, t_on): (u32, Instant),
     a: Ipv4Addr,
@@ -2759,20 +2937,14 @@ async fn change_pair(
         };
         let t_b = Instant::now();
         if !ghost {
-            client
-                .originate_route(pv_route((a, 32)))
-                .await
-                .map_err(|e| format!("OriginateRoute {prefix}: {e}"))?;
+            client.block(a, deadline).await?;
         }
         let api_b = t_b.elapsed();
         let seen_b = await_change(&watches, a, t_b, true, deadline, None)
             .await
             .map_err(|e| format!("block of {prefix}: {e}"))?;
         let t_u = Instant::now();
-        client
-            .withdraw_originated_route(&prefix)
-            .await
-            .map_err(|e| format!("WithdrawOriginatedRoute {prefix}: {e}"))?;
+        client.unblock(a, deadline).await?;
         let api_u = t_u.elapsed();
         let from: Vec<Instant> = seen_b.iter().map(|s| s.at).collect();
         let seen_u = await_change(&watches, a, t_u, false, deadline, Some(&from))
@@ -2929,10 +3101,14 @@ async fn change_during_dump(
     m: &mut RunMetrics,
     detail: &mut RunDetail,
 ) -> Res<()> {
-    let DutHandle::Pathvectord { client, .. } = dut else {
-        return Err("pathvectord only".into());
+    // `GoBGP` has no End-of-RIB metric: its dump ends, for classifying
+    // changes, when the receiver's imported count first reaches N (read by
+    // the monitor, every `POLL`). See `receiver_probes`.
+    let client = match dut {
+        DutHandle::Pathvectord { client, .. } => ChangeApi::Pathvectord(client.clone()),
+        DutHandle::Gobgp { client, .. } => ChangeApi::Gobgp(client.clone()),
     };
-    let client = client.clone();
+    let daemon_eor = matches!(client, ChangeApi::Pathvectord(_));
     let deadline = Duration::from_secs(args.timeout_secs);
     let interval = Duration::from_millis(args.change_interval_ms);
     let mut clis = Vec::new();
@@ -2942,6 +3118,8 @@ async fn change_during_dump(
     let mut window = LockHists::new();
     let mut records: Vec<ChangeRecord> = Vec::new();
     let mut probe_log = String::from("dump\tsecs\tdone_secs\teor\n");
+    let mut teardown_log = String::from("dump\tprefix\tsecs_after_disable\tapi_ms\n");
+    let mut teardown_api: Vec<f64> = Vec::new();
     let mut k = 0_u32;
     let mut ghost = args.change_ghost;
     for dump in 1..=args.change_dumps {
@@ -2952,15 +3130,57 @@ async fn change_during_dump(
                 .await
                 .map_err(|e| format!("receiver {i}: disable: {e}"))?;
         }
+        // Blocks made while the daemon tears the sessions down: how long
+        // the call takes (the session is down, so nothing reaches a peer).
+        let tear = {
+            let mut api = client.clone();
+            let count = args.teardown_changes;
+            tokio::spawn(async move {
+                let mut out = Vec::new();
+                for j in 0..count {
+                    let prefix = Ipv4Addr::from(0x647f_0000_u32 + (dump << 10) + j);
+                    let start = Instant::now();
+                    api.block(prefix, deadline).await?;
+                    out.push((
+                        prefix,
+                        start.saturating_duration_since(t_off),
+                        start.elapsed(),
+                    ));
+                    sleep(interval).await;
+                }
+                Ok::<_, String>(out)
+            })
+        };
         wait_receivers_empty(mon, t_off, deadline).await?;
-        let before = wait_metrics(
-            "every session down at the daemon",
-            deadline,
-            guard,
-            pid,
-            |t| sessions_up(t).iter().all(|u| !u),
-        )
-        .await?;
+        let before = if daemon_eor {
+            wait_metrics(
+                "every session down at the daemon",
+                deadline,
+                guard,
+                pid,
+                |t| sessions_up(t).iter().all(|u| !u),
+            )
+            .await?
+        } else {
+            // The receiver has closed the session; give the DUT a moment to
+            // see it before reconnecting.
+            sleep(Duration::from_secs(1)).await;
+            String::new()
+        };
+        // Each call is bounded; so is the wait for the task, which is
+        // aborted if the daemon stops answering.
+        let tear = join_within(deadline, "teardown blocks", tear).await?;
+        for (prefix, after, took) in &tear {
+            client.clone().unblock(*prefix, deadline).await?;
+            let _ = writeln!(
+                teardown_log,
+                "{dump}\t{prefix}/32\t{:.4}\t{:.3}",
+                secs(*after),
+                ms(*took)
+            );
+            teardown_api.push(ms(*took));
+        }
+        let _ = std::fs::write(dir.join("teardown.tsv"), &teardown_log);
         let eor_base = eor_counts(&before);
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -2975,12 +3195,16 @@ async fn change_during_dump(
             eor_base,
             Arc::clone(&dump_probes),
             Arc::clone(&stop),
+            daemon_eor,
         ));
+        // Set once the dump starts, for the receiver-side End-of-RIB.
+        let mut t_dump: Option<Instant> = None;
         let first_record = records.len();
 
         let phase = async {
             // A fresh session at every receiver: a full table dump.
             let t_on = Instant::now();
+            t_dump = Some(t_on);
             for (i, c) in clis.iter_mut().enumerate() {
                 c.cmd("enable dut")
                     .await
@@ -3018,9 +3242,15 @@ async fn change_during_dump(
                     r
                 });
             };
+            let ended = || {
+                if !daemon_eor {
+                    *dump_probes.lock().expect("lock") = receiver_probes(mon, t_on, n);
+                }
+                dump_ended(&dump_probes)
+            };
             loop {
                 let permit = Arc::clone(&sem).acquire_owned().await.expect("open");
-                if dump_ended(&dump_probes) || started >= args.change_max {
+                if ended() || started >= args.change_max {
                     break;
                 }
                 alive(guard, pid)?;
@@ -3028,7 +3258,7 @@ async fn change_during_dump(
                 started += 1;
                 sleep(interval).await;
             }
-            while !dump_ended(&dump_probes) {
+            while !ended() {
                 alive(guard, pid)?;
                 if t_on.elapsed() > deadline {
                     return Err(format!("End-of-RIB not sent within {deadline:?}"));
@@ -3067,7 +3297,11 @@ async fn change_during_dump(
                 }
             }
             // The lock window ends before the after-dump controls.
-            let after = scrape_metrics().await?;
+            let after = if daemon_eor {
+                scrape_metrics().await?
+            } else {
+                String::new()
+            };
             for ((metric, kind), h) in lock_diff(&before, &after) {
                 let e = window.entry((metric, kind)).or_default();
                 *e = hist_add(e, &h);
@@ -3104,6 +3338,9 @@ async fn change_during_dump(
             let _ = o.await;
         }
         let _ = prober.await;
+        if !daemon_eor && let Some(t_on) = t_dump {
+            *dump_probes.lock().expect("lock") = receiver_probes(mon, t_on, n);
+        }
         let probes = dump_probes.lock().expect("lock").clone();
         if let Some(t0) = probes.first().map(|p| p.at) {
             for p in &probes {
@@ -3141,6 +3378,20 @@ async fn change_during_dump(
         let v = records.iter().filter(|r| r.class == c).count();
         m.insert(format!("change.{}.count", c.name()), v as f64);
     }
+    for (q, name) in [(0.5, "p50"), (0.99, "p99"), (1.0, "max")] {
+        if let Some(v) = quantile(&mut teardown_api, q) {
+            m.insert(format!("change.teardown_api_{name}_ms"), v);
+        }
+    }
+    if !teardown_api.is_empty() {
+        println!(
+            "  blocks during teardown: {} calls, p50 {:.1} ms, p99 {:.1} ms, max {:.1} ms",
+            teardown_api.len(),
+            quantile(&mut teardown_api, 0.5).unwrap_or(f64::NAN),
+            quantile(&mut teardown_api, 0.99).unwrap_or(f64::NAN),
+            quantile(&mut teardown_api, 1.0).unwrap_or(f64::NAN)
+        );
+    }
     record_lock_summary(m, "change", &window);
     detail.locks.push(("change-during-dump".into(), window));
     let mid = records.iter().filter(|r| r.class == DumpClass::Mid).count();
@@ -3152,11 +3403,18 @@ async fn change_during_dump(
 }
 
 fn write_changes(dir: &Path, records: &[ChangeRecord]) {
+    // Wall-clock call start, to match receiver-side captures (tcpdump).
+    let (now, wall) = (Instant::now(), std::time::SystemTime::now());
+    let unix = |t: Instant| {
+        wall.checked_sub(now.saturating_duration_since(t))
+            .and_then(|w| w.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0.0, |d| d.as_secs_f64())
+    };
     let mut out = String::from("dump\tprefix\top\tclass\tsecs_after_enable\tapi_ms");
     for i in all_receivers() {
         let _ = write!(out, "\tvis_r{i}_ms\tres_r{i}_ms");
     }
-    out.push('\n');
+    out.push_str("\tstart_unix\n");
     for r in records {
         let _ = write!(
             out,
@@ -3171,6 +3429,7 @@ fn write_changes(dir: &Path, records: &[ChangeRecord]) {
         for (v, s) in r.vis.iter().zip(&r.res) {
             let _ = write!(out, "\t{:.3}\t{:.3}", ms(*v), ms(*s));
         }
+        let _ = write!(out, "\t{:.6}", unix(r.start));
         out.push('\n');
     }
     let _ = std::fs::write(dir.join("changes.tsv"), out);
@@ -3841,6 +4100,12 @@ fn render_csv(s: &mut String, outcomes: &[RunOutcome]) {
 async fn main() -> std::process::ExitCode {
     let args = Args::parse();
     RECEIVER_COUNT.store(usize::from(args.receivers), Ordering::Relaxed);
+    if args.receiver_delay_ms.is_some() && args.receiver_network == "host" {
+        eprintln!("--receiver-delay-ms needs a --receiver-network other than host");
+        return std::process::ExitCode::FAILURE;
+    }
+    let _ = DUT_ADDR.set(args.dut_address);
+    let _ = RECEIVER_BASE.set(args.receiver_base);
     let power = cpu_power_settings();
     println!("CPU power: {power}");
     let context = run_context(&args);
@@ -4793,7 +5058,7 @@ mod tests {
             )),
             LOCK_HOLD,
         )["event_batch"];
-        assert_eq!(h.count, 100.0);
+        assert_count(h, 100.0);
         assert_eq!(h.bound(0.5), Some(0.0001));
         assert_eq!(h.bound(0.98), Some(0.0001));
         assert_eq!(h.bound(0.99), Some(0.005));
@@ -4809,7 +5074,7 @@ mod tests {
             + &hold_scrape("outbound_pump", &[0, 0, 3]);
         let d = lock_diff(&before, &after);
         let g = &d[&("hold".to_string(), "event_batch".to_string())];
-        assert_eq!(g.count, 10.0);
+        assert_count(g, 10.0);
         assert_eq!(g.bound(0.5), Some(0.25));
         assert_eq!(g.bound(1.0), Some(0.25));
         // A kind first seen in the window counts whole.
@@ -4819,7 +5084,7 @@ mod tests {
         let unchanged = lock_diff(&before, &before);
         assert!(unchanged.is_empty());
         let all = lock_merged(&d, "hold", |_| true);
-        assert_eq!(all.count, 13.0);
+        assert_count(&all, 13.0);
         assert_eq!(all.bound(0.2), Some(0.001));
         assert_eq!(all.bound(1.0), Some(0.25));
     }
@@ -4837,8 +5102,109 @@ mod tests {
             count: 3.0,
         };
         let c = hist_add(&a, &b);
-        assert_eq!(c.count, 5.0);
+        assert_count(&c, 5.0);
         assert_eq!(c.bound(0.6), Some(0.001));
         assert_eq!(c.bound(1.0), Some(0.01));
+    }
+
+    /// A histogram's count is a whole number of observations, carried as
+    /// the `f64` Prometheus exposes; it must match `want` exactly, within
+    /// rounding.
+    fn assert_count(h: &Hist, want: f64) {
+        assert!((h.count - want).abs() < 1e-9, "count {} != {want}", h.count);
+    }
+
+    // ── A daemon that stops answering its API ────────────────────────────
+
+    /// The bound the tests give each call: well above a loopback answer,
+    /// well below the outer limit that proves the call ended.
+    const LIMIT: Duration = Duration::from_millis(300);
+    const OUTER: Duration = Duration::from_secs(5);
+
+    /// A gRPC endpoint that accepts connections and holds them open without
+    /// ever writing a byte: the daemon is up, but no call is ever answered.
+    async fn silent_daemon() -> ChangeApi {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let ch = Channel::from_shared(format!("http://{addr}"))
+            .expect("endpoint")
+            .connect_lazy();
+        ChangeApi::Gobgp(GoBgpServiceClient::new(ch))
+    }
+
+    /// Negative control: unbounded, the call to the silent daemon is still
+    /// waiting long after the bound the tests below rely on. Without this,
+    /// a fast refusal could pass them for the wrong reason.
+    #[tokio::test]
+    async fn an_unbounded_call_to_a_silent_daemon_never_ends() {
+        let mut api = silent_daemon().await;
+        let waited =
+            tokio::time::timeout(4 * LIMIT, api.block_unbounded(Ipv4Addr::LOCALHOST)).await;
+        assert!(waited.is_err(), "the silent daemon answered: {waited:?}");
+    }
+
+    #[tokio::test]
+    async fn a_block_the_daemon_never_answers_fails_within_its_bound() {
+        let mut api = silent_daemon().await;
+        let t = Instant::now();
+        let r = tokio::time::timeout(OUTER, api.block(Ipv4Addr::LOCALHOST, LIMIT))
+            .await
+            .expect("the bounded call ended");
+        assert!(r.is_err(), "a block nobody answered succeeded");
+        assert!(t.elapsed() < 4 * LIMIT, "took {:?}", t.elapsed());
+    }
+
+    #[tokio::test]
+    async fn an_unblock_the_daemon_never_answers_fails_within_its_bound() {
+        let mut api = silent_daemon().await;
+        let r = tokio::time::timeout(OUTER, api.unblock(Ipv4Addr::LOCALHOST, LIMIT))
+            .await
+            .expect("the bounded call ended");
+        assert!(r.is_err(), "an unblock nobody answered succeeded");
+    }
+
+    /// The teardown task as the change phase spawns it, against a daemon
+    /// that never answers: the wait for it fails within the bound and the
+    /// task is aborted, so the run's cleanup still runs.
+    #[tokio::test]
+    async fn a_teardown_task_the_daemon_stalls_is_aborted_within_its_bound() {
+        let mut api = silent_daemon().await;
+        // Unbounded inside, so only the join's bound can end the wait.
+        let task = tokio::spawn(async move { api.block_unbounded(Ipv4Addr::LOCALHOST).await });
+        let abort = task.abort_handle();
+        let t = Instant::now();
+        let r = tokio::time::timeout(OUTER, join_within(LIMIT, "teardown blocks", task))
+            .await
+            .expect("the bounded join ended");
+        assert!(r.is_err(), "a stalled teardown task joined Ok");
+        assert!(t.elapsed() < 4 * LIMIT, "took {:?}", t.elapsed());
+        tokio::time::timeout(OUTER, async {
+            while !abort.is_finished() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stalled task was aborted");
+    }
+
+    /// Negative control for the join: a task that finishes in time is
+    /// joined with its own result.
+    #[tokio::test]
+    async fn a_teardown_task_that_finishes_is_joined_with_its_result() {
+        let task = tokio::spawn(async { Ok::<_, String>(7) });
+        assert_eq!(join_within(LIMIT, "teardown blocks", task).await, Ok(7));
+        let task = tokio::spawn(async { Err::<u32, _>("refused".to_owned()) });
+        assert_eq!(
+            join_within(LIMIT, "teardown blocks", task).await,
+            Err("refused".to_owned())
+        );
     }
 }

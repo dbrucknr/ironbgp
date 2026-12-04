@@ -1310,3 +1310,81 @@ fn the_rejected_walk_check_fails_when_walk_steps_starve_sending() {
             .is_err();
     assert!(failed, "the check passed with the mutant on");
 }
+
+/// Bounded holds (#281, `outbound_queue`'s "Bounded holds"): a pump reads the
+/// clock every `TIME_CHECK` prefixes of its work, and building an UPDATE's
+/// decisions (an Adj-RIB-Out lookup and a route copy per prefix) is most of
+/// that work. With the hold's time already up, a pump whose window holds
+/// 1,000 pending prefixes may build at most `TIME_CHECK` of them before it
+/// stops: the rest wait for the next hold. Built untimed, the whole window
+/// goes into the first UPDATE (some 800 /32s in 4,096 octets) before the
+/// clock is read.
+fn first_pump_with_time_up() -> usize {
+    let cfg: config::Config = toml::from_str(&format!(
+        "[daemon]\nlocal_as = {LOCAL_AS}\nbgp_id = \"{LOCAL_ID}\"\n\
+         [[peers]]\naddress = \"{PEER}\"\nremote_as = {LOCAL_AS}\n\
+         import_default = \"accept\"\nexport_default = \"accept\"\n"
+    ))
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut state = DaemonState::new(
+        LOCAL_AS,
+        LOCAL_ID,
+        None,
+        None,
+        None,
+        &cfg.peers,
+        HashMap::from([(PEER, tx)]),
+        vec![],
+    );
+    state.hold_limits = HoldLimits {
+        prefixes: usize::MAX,
+        time: Duration::from_secs(3600),
+    };
+    establish(&mut state);
+    // The empty table's End-of-RIB.
+    assert!(rx.try_recv().is_ok_and(|u| u.announced.is_empty()));
+    assert!(rx.try_recv().is_err());
+    // A pump that found 1,000 prefixes per UPDATE last time sizes its window
+    // for the whole queue; its time is up from the start.
+    state.hold_limits.time = Duration::ZERO;
+    state
+        .outbound
+        .get_mut(&PEER)
+        .unwrap()
+        .v4
+        .prefixes_per_update = 1_000;
+    let hosts: Vec<_> = (0..1_000u32)
+        .map(|i| route_for(Nlri::new(Ipv4Addr::from(0x6440_0000 + i), 32).unwrap(), 1))
+        .collect();
+    state.originate_routes(hosts);
+    let mut sent = 0;
+    while let Ok(update) = rx.try_recv() {
+        sent += update.announced.len();
+    }
+    assert!(sent > 0, "a hold always sends something");
+    sent
+}
+
+#[test]
+fn a_hold_whose_time_is_up_stops_building_its_updates() {
+    use super::outbound_queue::TIME_CHECK;
+    let sent = first_pump_with_time_up();
+    assert!(
+        sent <= TIME_CHECK,
+        "{sent} prefixes went in the hold, past {TIME_CHECK} after its time was up"
+    );
+}
+
+/// Negative control: with the decisions built untimed, the same pump sends
+/// the first UPDATE's worth of the window, and the check above fails.
+#[test]
+fn the_hold_time_check_fails_when_decisions_are_untimed() {
+    use super::outbound_queue::TIME_CHECK;
+    let _on = mutants::activate(Mutant::DecisionsUntimed);
+    let sent = first_pump_with_time_up();
+    assert!(
+        sent > TIME_CHECK,
+        "only {sent} sent with the decisions untimed"
+    );
+}
