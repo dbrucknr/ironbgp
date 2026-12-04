@@ -310,13 +310,17 @@ impl Soak {
             {
                 s.backed_up = Some(now);
             }
-            if self
-                .daemon_uptime(&mut client, Role::SlowPeer)
-                .await?
-                .is_none()
-            {
-                s.ended = Some(now);
-                ended_at = Some(Instant::now());
+            // Stamped once, when the poll returned: the deadline for the
+            // close and the verdict are both judged from this one reading.
+            let (uptime, at, since) = observe(
+                Instant::now,
+                stopped,
+                self.daemon_uptime(&mut client, Role::SlowPeer),
+            )
+            .await;
+            if uptime?.is_none() {
+                s.ended = Some(since);
+                ended_at = Some(at);
                 break;
             }
             if now >= watch_until(s.backed_up) {

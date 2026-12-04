@@ -27,7 +27,10 @@
 //!   Expired\") as part of their operational state".
 //! - §9: the Error Code is 8.
 
-use std::{fmt::Write as _, time::Duration};
+use std::{
+    fmt::Write as _,
+    time::{Duration, Instant},
+};
 
 use crate::promtext::Snapshot;
 
@@ -57,6 +60,21 @@ pub(super) const SEND_HOLD_MARGIN: Duration = Duration::from_secs(30);
 /// closing follows the NOTIFICATION at once in the state machine (RFC 4271
 /// §8.2.2), so this only absorbs a loaded host and the once-a-second polling.
 pub(super) const CLOSE_AFTER_END: Duration = Duration::from_secs(10);
+
+/// Awaits `poll` and stamps what it observed once, after it returned: the
+/// instant `clock` gives then, and the same instant measured from `stopped`.
+/// One observation, one clock reading, so a deadline fixed from the instant
+/// and a verdict judged from the duration cannot disagree however long the
+/// poll took.
+pub(super) async fn observe<T>(
+    clock: impl Fn() -> Instant,
+    stopped: Instant,
+    poll: impl Future<Output = T>,
+) -> (T, Instant, Duration) {
+    let value = poll.await;
+    let at = clock();
+    (value, at, at.saturating_duration_since(stopped))
+}
 
 /// How long after a peer stopped reading the harness watches its session, as
 /// a function of when its queue was first seen backed up: one `SendHoldTime`
@@ -465,6 +483,34 @@ mod tests {
             ..at(20)
         };
         assert!(long_stall_verdict(&notified_later).is_err());
+    }
+
+    /// One observation, one clock reading: an end seen through a poll that
+    /// took 12 s (started at 480 s, returned at 492 s), with the connection
+    /// closed right as the end was seen, passes.
+    #[tokio::test]
+    async fn an_end_seen_through_a_slow_poll_is_stamped_once() {
+        let stopped = Instant::now();
+        let clock = std::cell::Cell::new(stopped + Duration::from_secs(480));
+        let slow_poll = async {
+            clock.set(clock.get() + Duration::from_secs(12));
+            None::<u64>
+        };
+        let (uptime, ended_at, ended) = observe(|| clock.get(), stopped, slow_poll).await;
+        assert_eq!(uptime, None);
+        // The end-of-file recorded at the observation itself.
+        let closed = ended_at.saturating_duration_since(stopped);
+        let s = LongStall {
+            ended: Some(ended),
+            closed: Some(closed),
+            ..long_ok()
+        };
+        assert!(
+            long_stall_verdict(&s).is_ok(),
+            "{:?}",
+            long_stall_verdict(&s)
+        );
+        assert_eq!(ended, Duration::from_secs(492));
     }
 
     fn long_ok() -> LongStall {

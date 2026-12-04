@@ -131,7 +131,7 @@ mod steps;
 
 use outbound::{
     CLOSE_AFTER_END, LongStall, Outbound, SEND_HOLD_LOGGED, ShortStall, long_stall_verdict,
-    send_hold_time, short_stall_verdict, watch_until,
+    observe, send_hold_time, short_stall_verdict, watch_until,
 };
 
 type Res<T = ()> = Result<T, String>;
