@@ -26,6 +26,10 @@ pub(crate) enum Mutant {
     /// need not send (export-rejected, unchanged) leaves nothing for sending,
     /// so what is pending waits for the rest of the walk.
     WalkStepsStarveSending,
+    /// A Graceful Restart Restart Time expiry re-propagates, and reports to
+    /// `WatchRoutes`, every prefix of the Loc-RIB, as it did before #107,
+    /// instead of only those whose best route it changed.
+    WholeTableOnExpiry,
 }
 
 thread_local! {
