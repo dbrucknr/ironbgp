@@ -73,7 +73,7 @@ impl Params {
             rpc_batch: 500,
             probe_rounds: 40,
             probe_window_ms: 5_000,
-            // More than the 256 UPDATEs a session's channel holds.
+            // More than the 256 UPDATEs a session's queue holds.
             distinct_batch: 1000,
             dump_attempts: 3,
             hook_recovery_secs: 15,
@@ -135,11 +135,6 @@ impl Params {
                 return Err(format!("{name} must be in {min}..={limit}"));
             }
         }
-        // More distinct attribute sets per flush would trip the very defect
-        // the distinct-batch hook isolates.
-        if self.burst_routes > 200 {
-            return Err("burst_routes must be at most 200".to_string());
-        }
         if !(100..POOL_CAPACITY).contains(&self.distinct_batch)
             || !self.distinct_batch.is_multiple_of(100)
         {
@@ -162,12 +157,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn presets_are_valid_and_the_burst_limit_is_enforced() {
+    fn presets_are_valid_and_limits_are_enforced() {
         assert_eq!(Params::smoke(1).validate(), Ok(()));
         assert_eq!(Params::long(1).validate(), Ok(()));
+        // No longer capped at 200: a full queue waits since PR #379.
         let mut p = Params::smoke(1);
-        p.burst_routes = 201;
-        assert!(p.validate().is_err());
+        p.burst_routes = 1000;
+        assert_eq!(p.validate(), Ok(()));
+        p.burst_routes = POOL_CAPACITY;
+        assert!(p.validate().is_err(), "beyond the pool");
         p = Params::smoke(1);
         p.source_routes = 1_000_000;
         assert!(p.validate().is_err());

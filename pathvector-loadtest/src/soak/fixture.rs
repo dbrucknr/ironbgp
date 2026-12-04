@@ -131,6 +131,7 @@ mod tests {
             hooks::MANAGEMENT_OVERFLOW,
             hooks::BATCH_OVERFLOW,
             hooks::DUMP_OVERFLOW,
+            hooks::SEND_HOLD,
             hooks::RESTRICTION,
             hooks::FIB_TABLE,
         ];

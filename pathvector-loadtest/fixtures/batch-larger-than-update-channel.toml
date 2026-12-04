@@ -2,8 +2,8 @@
 hook = "batch-larger-than-update-channel"
 issue = "#281"
 summary = "One OriginateRoutes call with 1000 routes whose attributes all differ, so each needs its own UPDATE, to three observers that are reading."
-expected = "Every observer receives all 1000 routes and no session is reset."
-observed = "observer-ebgp's session stayed up with 744 of the 1000 routes missing."
+expected = "Every observer receives all 1000 routes on the session it already had, none of which is reset, and the daemon's queues are full at least once meanwhile, which shows the batch exceeded them (PR #379: the batch waits for room)."
+observed = "At 2c7709a: observer-ebgp's session stayed up with 744 of the 1000 routes missing."
 daemon_config = """
 [daemon]
 local_as = 64500
