@@ -26,6 +26,7 @@ use super::{
     parse_prom, quantile, receiver_container, receivers, record_lock_summary, run_cmd,
     scrape_metrics, secs, sleep, start_receiver, wait_receivers, watch_routes,
 };
+use pathvector_client::PathvectorClient;
 use std::fmt::Write as _;
 
 /// How long the changes go on after the expiry was seen.
@@ -301,6 +302,63 @@ pub(super) async fn gr_expiry(
 /// phase, one after another.
 const WATCHES: u32 = 3;
 
+/// A task aborted when this is dropped: a phase that ends early, by error or
+/// deadline, does not leave its reader running.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// `count` `WatchRoutes` snapshots read to `EndInitial`, the first after
+/// `lead`, one second apart: each one's start, end and number of routes.
+///
+/// Opening each watch and reading its snapshot must end by `until`. Past it
+/// the call is dropped, which cancels it, and the reader fails: a daemon
+/// that stalls before `EndInitial` cannot hold the phase beyond
+/// `--timeout-secs`.
+async fn read_watch_snapshots(
+    mut client: PathvectorClient,
+    count: u32,
+    lead: Duration,
+    until: Instant,
+) -> Result<Vec<(Instant, Instant, u64)>, String> {
+    use pathvector_client::{DaemonClient as _, types::RouteEvent};
+    use tokio_stream::StreamExt as _;
+    let until = tokio::time::Instant::from_std(until);
+    sleep(lead).await;
+    let mut spans = Vec::new();
+    for j in 0..count {
+        let t = Instant::now();
+        let snapshot = async {
+            let mut stream = client
+                .watch_routes(None)
+                .await
+                .map_err(|e| format!("WatchRoutes: {e}"))?;
+            let mut current = 0_u64;
+            loop {
+                match stream.next().await {
+                    Some(Ok(RouteEvent::Current(_))) => current += 1,
+                    Some(Ok(RouteEvent::EndInitial)) => return Ok(current),
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => return Err(format!("WatchRoutes: {e}")),
+                    None => return Err("WatchRoutes ended before EndInitial".to_string()),
+                }
+            }
+        };
+        let current = tokio::time::timeout_at(until, snapshot)
+            .await
+            .map_err(|_| format!("watch {j}: no EndInitial by the phase's deadline"))??;
+        spans.push((t, Instant::now(), current));
+        if j + 1 < count {
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+    Ok(spans)
+}
+
 /// The `watch-during-changes` phase (pathvectord only): block/unblock pairs
 /// as in `gr-expiry`, judged at every receiver, while a client opens
 /// `WatchRoutes` and reads its initial snapshot of the full table
@@ -323,9 +381,6 @@ pub(super) async fn watch_during_changes(
     m: &mut RunMetrics,
     detail: &mut RunDetail,
 ) -> Res<()> {
-    use pathvector_client::{DaemonClient as _, types::RouteEvent};
-    use tokio_stream::StreamExt as _;
-
     let DutHandle::Pathvectord { client, .. } = dut else {
         return Err("pathvectord only".into());
     };
@@ -368,39 +423,19 @@ pub(super) async fn watch_during_changes(
         let before = scrape_metrics().await?;
         let sem = Arc::new(tokio::sync::Semaphore::new(args.change_concurrency.max(1)));
         let mut set = tokio::task::JoinSet::new();
-        // The snapshots, read by a client of their own, while the changes run.
-        let reader = {
-            let mut c = client.clone();
-            tokio::spawn(async move {
-                sleep(GR_LEAD).await;
-                let mut spans = Vec::new();
-                for _ in 0..WATCHES {
-                    let t = Instant::now();
-                    let mut stream = c
-                        .watch_routes(None)
-                        .await
-                        .map_err(|e| format!("WatchRoutes: {e}"))?;
-                    let mut current = 0_u64;
-                    loop {
-                        match stream.next().await {
-                            Some(Ok(RouteEvent::Current(_))) => current += 1,
-                            Some(Ok(RouteEvent::EndInitial)) => break,
-                            Some(Ok(_)) => {}
-                            Some(Err(e)) => return Err(format!("WatchRoutes: {e}")),
-                            None => return Err("WatchRoutes ended before EndInitial".into()),
-                        }
-                    }
-                    spans.push((t, Instant::now(), current));
-                    drop(stream);
-                    sleep(Duration::from_secs(1)).await;
-                }
-                Ok::<_, String>(spans)
-            })
-        };
+        // The snapshots, read by a client of their own, while the changes
+        // run. Bounded by the phase's deadline, and stopped if the phase
+        // ends first.
+        let mut reader = AbortOnDrop(tokio::spawn(read_watch_snapshots(
+            client.clone(),
+            WATCHES,
+            GR_LEAD,
+            t0 + deadline,
+        )));
         loop {
             let permit = Arc::clone(&sem).acquire_owned().await.expect("open");
             alive(guard, pid)?;
-            if reader.is_finished() {
+            if reader.0.is_finished() {
                 break;
             }
             let fut = change_pair(
@@ -419,7 +454,7 @@ pub(super) async fn watch_during_changes(
             });
             sleep(interval).await;
         }
-        spans = reader.await.map_err(|e| e.to_string())??;
+        spans = (&mut reader.0).await.map_err(|e| e.to_string())??;
         join_changes(&mut set, &mut records).await?;
         let after = scrape_metrics().await?;
         window = Some(lock_diff(&before, &after));
@@ -513,4 +548,30 @@ pub(super) async fn watch_during_changes(
     );
     detail.locks.push(("watch-during-changes".into(), h));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A daemon that accepts `WatchRoutes` and never sends `EndInitial` fails
+    /// the reader at its deadline instead of holding it forever.
+    #[tokio::test]
+    async fn a_watch_that_never_ends_its_snapshot_fails_at_the_deadline() {
+        let addr = pathvector_client::test_server::spawn_quiet_watch_server().await;
+        let client = PathvectorClient::connect(format!("http://{addr}")).unwrap();
+        let started = Instant::now();
+        let until = started + Duration::from_millis(500);
+
+        let read = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_watch_snapshots(client, 3, Duration::ZERO, until),
+        )
+        .await
+        .expect("the reader outlived its deadline");
+
+        let err = read.expect_err("a snapshot without EndInitial");
+        assert!(err.contains("no EndInitial"), "{err}");
+        assert!(started.elapsed() >= Duration::from_millis(500));
+    }
 }
