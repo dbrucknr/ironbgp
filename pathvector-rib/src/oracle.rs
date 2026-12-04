@@ -1,6 +1,6 @@
 //! Next-hop reachability oracle for RFC 4271 §9.1 decision steps 1 and 8.
 
-use std::net::IpAddr;
+use std::{any::Any, fmt, net::IpAddr, sync::Arc};
 
 use pathvector_types::NextHop;
 
@@ -69,6 +69,76 @@ pub trait NextHopOracle {
     /// (RFC 4271 §9.1.2.2 step 8). When one or both are `None`, step 8
     /// is skipped for that comparison.
     fn igp_metric(&self, next_hop: &NextHop) -> Option<u32>;
+
+    /// A count of the changes to what this oracle answers from, or `None` if
+    /// the oracle does not keep one.
+    ///
+    /// It must never decrease, and must increase with every change that can
+    /// alter an answer, before that answer can be observed. A
+    /// [`LocRib`](crate::LocRib) uses it, with
+    /// [`resolution_token`](Self::resolution_token), to re-run selection after
+    /// a change only for the prefixes whose next hops it touched (#421). With
+    /// `None`, the default, every prefix with a next hop is re-run instead.
+    fn generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// Everything this oracle's answers about `next_hop` depend on, apart from
+    /// the destination passed to [`is_resolvable_for`](Self::is_resolvable_for).
+    ///
+    /// Two equal tokens for one next hop, taken at two moments, promise that
+    /// [`is_reachable`](Self::is_reachable), [`igp_metric`](Self::igp_metric)
+    /// and `is_resolvable_for`, for every destination, answered the same at
+    /// both. RFC 4271 §9.1.2: "If either the immediate next-hop or the IGP
+    /// cost to the `NEXT_HOP` [...] changes, Phase 2 Route Selection MUST be
+    /// performed again", so a token should also change with the immediate next
+    /// hop. `None`, the default, means the oracle cannot tell, and the next hop
+    /// is treated as changed every time. Used only when
+    /// [`generation`](Self::generation) is `Some`.
+    fn resolution_token(&self, next_hop: &NextHop) -> Option<ResolutionToken> {
+        let _ = next_hop;
+        None
+    }
+}
+
+/// What a [`NextHopOracle`]'s answers about one next hop depend on, compared
+/// for equality only. See [`NextHopOracle::resolution_token`].
+#[derive(Clone)]
+pub struct ResolutionToken(Arc<dyn TokenValue>);
+
+impl ResolutionToken {
+    /// Wraps `value`. Tokens made from different types are never equal.
+    pub fn new<T: PartialEq + fmt::Debug + Send + Sync + 'static>(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+}
+
+impl PartialEq for ResolutionToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.equals(other.0.as_any())
+    }
+}
+
+impl fmt::Debug for ResolutionToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A token's value, behind the type erasure.
+trait TokenValue: fmt::Debug + Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+    fn equals(&self, other: &dyn Any) -> bool;
+}
+
+impl<T: PartialEq + fmt::Debug + Send + Sync + 'static> TokenValue for T {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn equals(&self, other: &dyn Any) -> bool {
+        other.downcast_ref::<T>() == Some(self)
+    }
 }
 
 /// A no-op oracle that marks every next-hop reachable and returns no IGP
@@ -86,5 +156,28 @@ impl NextHopOracle for AlwaysReachable {
 
     fn igp_metric(&self, _: &NextHop) -> Option<u32> {
         None
+    }
+
+    /// Nothing ever changes.
+    fn generation(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn resolution_token(&self, _: &NextHop) -> Option<ResolutionToken> {
+        Some(ResolutionToken::new(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ResolutionToken;
+
+    #[test]
+    fn tokens_are_equal_only_for_equal_values_of_one_type() {
+        assert_eq!(ResolutionToken::new(1_u32), ResolutionToken::new(1_u32));
+        assert_ne!(ResolutionToken::new(1_u32), ResolutionToken::new(2_u32));
+        assert_ne!(ResolutionToken::new(1_u32), ResolutionToken::new(1_u64));
+        let t = ResolutionToken::new((true, Some(5_u32)));
+        assert_eq!(t.clone(), t);
     }
 }

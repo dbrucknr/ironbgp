@@ -115,6 +115,9 @@ pub(crate) async fn run_event_loop_quiescable(
     // for room in them. Each resolves to the peer and session it was for.
     let room_requests = Arc::clone(&state.read().await.room);
     let mut room: FuturesUnordered<BoxFuture<'static, (IpAddr, u64)>> = FuturesUnordered::new();
+    // Re-runs of selection a kernel routing-table change still owes (#421),
+    // one bounded hold at a time; a loop that replaces another picks them up.
+    let mut fib_recompute_owed = state.read().await.fib_recompute_owed();
 
     loop {
         heartbeat.beat();
@@ -151,7 +154,13 @@ pub(crate) async fn run_event_loop_quiescable(
                 batch::on_session_events(peer_ip, event, &mut event_rx, &state, &stop_senders, batch::MAX_BATCH_HOLD).await;
             }
 
-            Ok(()) = fib_changed => timers::on_fib_change(&state).await,
+            Ok(()) = fib_changed => fib_recompute_owed = timers::on_fib_change(&state).await,
+
+            // Ready at once while owed: `select!` picks among ready branches
+            // at random, so sessions' events and timers interleave.
+            () = std::future::ready(()), if fib_recompute_owed => {
+                fib_recompute_owed = timers::on_fib_recompute(&state).await;
+            }
 
             // A pump, here or under a management request, left work owed to a
             // session whose queue is full: wait for room in it.

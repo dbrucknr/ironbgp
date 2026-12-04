@@ -3,6 +3,14 @@
 use super::*;
 use pathvector_types::IpAddress;
 
+/// The most owed prefixes one [`DaemonState::step_fib_recompute`] re-runs.
+pub(crate) const FIB_RECOMPUTE_PREFIXES: usize = 4096;
+
+/// How long one [`DaemonState::step_fib_recompute`] re-runs prefixes before it
+/// stops, checked every 64. Sending what changed comes on top. The outbound
+/// walk's step uses the same bound (ADR-022).
+pub(crate) const FIB_RECOMPUTE_TIME: std::time::Duration = std::time::Duration::from_millis(2);
+
 /// Which port calls a batch of [`RibEffects`] translates to.
 ///
 /// The kernel route for a prefix is either the Loc-RIB's forwarding route or an
@@ -192,12 +200,94 @@ impl DaemonState {
         Arc::make_mut(&mut self.rib)
     }
 
-    /// Syncs the derived `prefixes_received` count for `peer_ip` from the
-    /// current `adj_ribs_in` length.
+    /// The kernel routing table next hops resolve against changed (#421).
+    ///
+    /// Queues a re-run of selection for the prefixes whose next hops now
+    /// resolve differently, and only those ([`LocRib::reresolve`]; RFC 4271
+    /// §9.1.2: "If either the immediate next-hop or the IGP cost to the
+    /// NEXT_HOP [...] changes, Phase 2 Route Selection MUST be performed
+    /// again"), then runs the first [`step_fib_recompute`](Self::step_fib_recompute).
+    /// The event loop runs the rest, one bounded step per hold, while
+    /// [`fib_recompute_owed`](Self::fib_recompute_owed).
+    ///
+    /// [`LocRib::reresolve`]: pathvector_rib::LocRib::reresolve
     pub(crate) fn on_fib_change(&mut self) {
-        let fib_changes_v4 = self.rib_recompute_all_v4();
-        let fib_changes_v6 = self.rib_recompute_all_v6();
+        #[cfg(test)]
+        let (all, nothing) = (
+            super::mutants::active(super::mutants::Mutant::FibChangeRecomputesAll),
+            super::mutants::active(super::mutants::Mutant::FibChangeRecomputesNothing),
+        );
+        #[cfg(not(test))]
+        let (all, nothing) = (false, false);
+        if all {
+            let v4 = self.rib_recompute_all_v4();
+            let v6 = self.rib_recompute_all_v6();
+            self.apply_recomputed(v4, v6);
+        } else if !nothing {
+            let oracle_v4 = Arc::clone(&self.oracle_v4);
+            let oracle_v6 = Arc::clone(&self.oracle_v6);
+            let rib = self.rib_mut();
+            rib.loc_rib.reresolve(&*oracle_v4);
+            rib.loc_rib_v6.reresolve(&*oracle_v6);
+        }
+        // A route whose best path stands may still forward elsewhere now
+        // (RFC 4271 §9.1.2: a changed immediate next hop).
+        if let Some(fm) = &self.fib_manager {
+            fm.on_routing_change();
+        }
+        self.step_fib_recompute();
+    }
 
+    /// Whether re-runs queued by [`on_fib_change`](Self::on_fib_change) are
+    /// still owed.
+    pub(crate) fn fib_recompute_owed(&self) -> bool {
+        self.rib.loc_rib.owes_recompute() || self.rib.loc_rib_v6.owes_recompute()
+    }
+
+    /// Re-runs selection for at most [`FIB_RECOMPUTE_PREFIXES`] owed prefixes,
+    /// or for [`FIB_RECOMPUTE_TIME`], and sends what changed: one hold's work.
+    ///
+    /// Each prefix is run against the oracle and candidates as they are when
+    /// it is reached, and its change is propagated in the same hold, so a
+    /// block or withdrawal made between steps is never undone by a later
+    /// step. Prefixes not yet reached keep their selection until then; a new
+    /// kernel change restarts the walk of every next hop it touches.
+    pub(crate) fn step_fib_recompute(&mut self) {
+        if !self.fib_recompute_owed() {
+            return;
+        }
+        let started = Instant::now();
+        #[cfg(test)]
+        let unbounded = super::mutants::active(super::mutants::Mutant::FibRecomputeInOneHold);
+        #[cfg(not(test))]
+        let unbounded = false;
+        let mut run = 0_usize;
+        let mut more = || {
+            if !unbounded
+                && (run >= FIB_RECOMPUTE_PREFIXES
+                    || (run > 0
+                        && run.is_multiple_of(64)
+                        && started.elapsed() >= FIB_RECOMPUTE_TIME))
+            {
+                return false;
+            }
+            run += 1;
+            true
+        };
+        let oracle_v4 = Arc::clone(&self.oracle_v4);
+        let oracle_v6 = Arc::clone(&self.oracle_v6);
+        let rib = self.rib_mut();
+        let v4 = rib.loc_rib.recompute_owed(&*oracle_v4, &mut more);
+        let v6 = rib.loc_rib_v6.recompute_owed(&*oracle_v6, &mut more);
+        self.apply_recomputed(v4, v6);
+    }
+
+    /// Programs and propagates the changes a recompute made.
+    fn apply_recomputed(
+        &mut self,
+        fib_changes_v4: Vec<BestPathChange<Ipv4Addr>>,
+        fib_changes_v6: Vec<BestPathChange<Ipv6Addr>>,
+    ) {
         let changed_nlris_v4 = changed_nlris(&fib_changes_v4);
         let changed_nlris_v6 = changed_nlris(&fib_changes_v6);
 
@@ -213,11 +303,6 @@ impl DaemonState {
         // must not replace a null route the book still holds for the prefix.
         self.program_fib_v4(RibEffects::from_best(fib_changes_v4));
         self.program_fib_v6(RibEffects::from_best(fib_changes_v6));
-        // A route whose best path stands may still forward elsewhere now
-        // (RFC 4271 §9.1.2: a changed immediate next hop).
-        if let Some(fm) = &self.fib_manager {
-            fm.on_routing_change();
-        }
 
         if !changed_nlris_v4.is_empty() {
             self.propagate_to_all_peers(&changed_nlris_v4);

@@ -7,15 +7,19 @@ mod best_table;
 mod canonical;
 mod intern;
 pub mod loc_rib;
+mod mutants;
 pub mod next_hop;
 pub mod oracle;
 pub mod outbound;
 
 mod peer;
+mod resolution_watch;
 mod route;
 
 #[cfg(test)]
 mod prop_tests;
+#[cfg(test)]
+mod reresolve_tests;
 
 pub use adj_rib_in::AdjRibIn;
 pub use adj_rib_out::{AdjRibOut, InsertOutcome};
