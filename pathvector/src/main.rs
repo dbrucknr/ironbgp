@@ -808,6 +808,35 @@ mod tests {
         .unwrap();
     }
 
+    /// `--exact-next-hop` (cli.rs: "have the command fail, originating
+    /// nothing, when an established peer would be sent another next hop")
+    /// asks the daemon for `NEXT_HOP_REQUIREMENT_EXACT`; without it the
+    /// request uses normal export policy. Dropping the flag would silently
+    /// let the daemon advertise a rewritten next hop.
+    #[tokio::test]
+    async fn route_originate_exact_next_hop_asks_for_exact() {
+        for (extra, expected) in [
+            (None, NextHopRequirement::ExportPolicy),
+            (Some("--exact-next-hop"), NextHopRequirement::Exact),
+        ] {
+            let mock = MockDaemonClient::new();
+            let calls = std::sync::Arc::clone(&mock.originate_calls);
+            let mut args = vec![
+                "pv",
+                "route",
+                "originate",
+                "192.0.2.0/24",
+                "--next-hop",
+                "10.0.0.1",
+            ];
+            args.extend(extra);
+            run_cmd(&args, mock).await.unwrap();
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].next_hop_requirement, expected, "{extra:?}");
+        }
+    }
+
     #[tokio::test]
     async fn route_originate_egp_origin() {
         run_cmd(

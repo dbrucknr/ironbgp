@@ -156,3 +156,33 @@ async fn a_daemon_that_keeps_restarting_is_an_error() {
         "{error}"
     );
 }
+
+/// Code written against the [`DaemonClient`] trait (a controller generic
+/// over its client, for example) gets the same restart-safe inventory: the
+/// trait method must not fall back to a single page or skip the instance
+/// check.
+///
+/// [`DaemonClient`]: pathvector_client::DaemonClient
+#[tokio::test]
+async fn the_trait_method_reads_every_page_of_one_process() {
+    async fn via_trait<C: pathvector_client::DaemonClient>(
+        client: &mut C,
+    ) -> Result<pathvector_client::types::OriginatedRoutes, ClientError> {
+        client.originated_routes().await
+    }
+    let (mut client, pages) = serve(&[
+        ("a", "10.0.0.0/8", "10.0.0.0/8"),
+        ("b", "11.0.0.0/8", ""),
+        ("b", "12.0.0.0/8", ""),
+    ])
+    .await;
+
+    let listed = via_trait(&mut client).await.unwrap();
+
+    assert_eq!(
+        listed.daemon_instance_id,
+        Some(DaemonInstanceId("b".into()))
+    );
+    assert_eq!(prefixes(&listed.routes), ["12.0.0.0/8"]);
+    assert_eq!(*pages.asked.lock().unwrap(), ["", "10.0.0.0/8", ""]);
+}
