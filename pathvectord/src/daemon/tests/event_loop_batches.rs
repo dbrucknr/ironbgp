@@ -2245,22 +2245,15 @@ async fn run_events(
 }
 
 /// An Established peer's removal delivers `Terminated` and then `Retired`.
-/// The teardown must run for only one of them: `WatchRoutes` subscribers see
-/// what one teardown emits, not the same events twice.
+/// `WatchRoutes` subscribers see what one teardown emits, not the same events
+/// twice: the removed peer's route withdrawn once, and nothing about the
+/// other peer's, which did not change.
 #[tokio::test]
 async fn removing_an_established_peer_tears_it_down_once() {
     let (state, _rxs, stop_senders) = make_state(&[(REMOVED, 65099), (BYSTANDER, 65099)], 8);
     let mut route_rx = {
         let mut s = state.write().await;
-        s.on_established(
-            REMOVED,
-            Ipv4Addr::new(10, 0, 0, 2),
-            PeerType::External,
-            65099,
-            90,
-            &[],
-            None,
-        );
+        establish_and_announce(&mut s, REMOVED, &[], "198.51.100.0/24");
         establish_and_announce(&mut s, BYSTANDER, &[], "192.0.2.0/24");
         s.pending_removal.insert(REMOVED);
         s.route_tx.subscribe()
@@ -2281,10 +2274,16 @@ async fn removing_an_established_peer_tears_it_down_once() {
     while let Ok(event) = route_rx.try_recv() {
         events.push(event);
     }
+    // The removed peer's route is withdrawn, once. The other peer's route
+    // did not change, so nothing is said about it (RFC 4271 §9.2, #405).
+    let withdrawn: Vec<_> = events
+        .iter()
+        .map(|e| e.withdrawn_prefix.clone().unwrap_or_default())
+        .collect();
     assert_eq!(
-        events.len(),
-        1,
-        "the other peer's route must be reported once; got {events:?}"
+        withdrawn,
+        ["198.51.100.0/24"],
+        "the removed peer's route must be reported once; got {events:?}"
     );
     assert!(!state.read().await.adj_ribs_in.contains_key(&REMOVED));
 }

@@ -1214,3 +1214,62 @@ async fn exact_ipv6_with_a_peers_own_address_and_no_local_ipv6_is_refused() {
     assert!(message.contains("nothing was originated"), "{message}");
     assert!(state.read().await.rib.originated_routes_v6.is_empty());
 }
+
+// ── Another peer's session loss (#405) ───────────────────────────────────────
+
+/// Another peer's session loss changes nothing a preserving peer was sent.
+/// `EBGP_REWRITE` would rewrite, but its export policy keeps the routes from
+/// it, so EXACT succeeds; `EBGP_PRESERVE` holds an EXACT route and an
+/// export-policy one, both with the given next hop; `IBGP` holds both too.
+/// When the rewriting peer's session ends, no route changed in the Loc-RIB
+/// (RFC 4271 §9.2 has nothing to advertise), so neither of the others is sent
+/// anything, and what they hold keeps the given next hop (ADR-018).
+#[tokio::test]
+async fn another_peers_session_loss_leaves_a_preserving_peer_unchanged() {
+    use pathvector_session::transport::TerminationReason;
+    const EXACT_V4: &str = "198.51.100.0/25";
+    let (state, mut receivers) = daemon(Some(LOCAL_V6), &[EBGP_REWRITE, EBGP_PRESERVE, IBGP]);
+    state
+        .write()
+        .await
+        .set_export_default(EBGP_REWRITE, pathvector_policy::DefaultAction::Reject);
+    originate(&state, EXACT_V4, THIRD_PARTY_V4, EXACT)
+        .await
+        .unwrap();
+    originate(&state, PREFIX_V4, THIRD_PARTY_V4, POLICY)
+        .await
+        .unwrap();
+    for peer in [EBGP_PRESERVE, IBGP] {
+        let before = sent(&state, &mut receivers, peer).await;
+        for prefix in [EXACT_V4, PREFIX_V4] {
+            assert_eq!(
+                announced(&before, prefix),
+                vec![ip(THIRD_PARTY_V4)],
+                "precondition: {peer} holds {prefix}"
+            );
+        }
+    }
+    sent(&state, &mut receivers, EBGP_REWRITE).await;
+
+    state
+        .write()
+        .await
+        .on_terminated(EBGP_REWRITE, TerminationReason::Unclean, true);
+
+    for peer in [EBGP_PRESERVE, IBGP] {
+        let after = sent(&state, &mut receivers, peer).await;
+        assert!(after.is_empty(), "{peer} was sent {after:?}");
+        let state = state.read().await;
+        for prefix in [EXACT_V4, PREFIX_V4] {
+            let nlri: Nlri<Ipv4Addr> = prefix.parse().unwrap();
+            let held = state.adj_ribs_out[&peer]
+                .get(&nlri)
+                .unwrap_or_else(|| panic!("{peer} no longer holds {prefix}"));
+            assert_eq!(
+                held.next_hop,
+                Some(NextHop::V4(THIRD_PARTY_V4.parse().unwrap())),
+                "{peer} {prefix}"
+            );
+        }
+    }
+}
