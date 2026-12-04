@@ -97,7 +97,15 @@ type Res<T> = Result<T, String>;
 // ── Topology ──────────────────────────────────────────────────────────────────
 
 const DUT_AS: u32 = 65_002;
-const DUT_ADDR: Ipv4Addr = Ipv4Addr::LOCALHOST;
+/// The daemon's address as the receivers see it: loopback, or the gateway of
+/// `--receiver-network`.
+static DUT_ADDR: std::sync::OnceLock<Ipv4Addr> = std::sync::OnceLock::new();
+/// The first receiver's address.
+static RECEIVER_BASE: std::sync::OnceLock<Ipv4Addr> = std::sync::OnceLock::new();
+
+fn dut_addr() -> Ipv4Addr {
+    *DUT_ADDR.get_or_init(|| Ipv4Addr::LOCALHOST)
+}
 const DUT_BGP_PORT: u16 = 1179;
 const PV_GRPC_PORT: u16 = 59_372;
 const GO_GRPC_PORT: u16 = 59_373;
@@ -122,7 +130,8 @@ const NEXT_HOP: &str = "192.0.2.1";
 const POLL: Duration = Duration::from_millis(200);
 
 fn receiver_addr(i: usize) -> Ipv4Addr {
-    Ipv4Addr::new(127, 0, 0, 2 + u8::try_from(i).expect("few receivers"))
+    let base = *RECEIVER_BASE.get_or_init(|| Ipv4Addr::new(127, 0, 0, 2));
+    Ipv4Addr::from(u32::from(base) + u32::try_from(i).expect("few receivers"))
 }
 fn receiver_port(i: usize) -> u16 {
     1791 + u16::try_from(i).expect("few receivers")
@@ -243,6 +252,25 @@ struct Args {
     gobgp_image: String,
     #[arg(long, default_value = "h2h-bird:3.4.1")]
     bird_image: String,
+    /// The Docker network of the receivers. `host` puts them on loopback;
+    /// any other network needs `--receiver-base` and `--dut-address` in it.
+    #[arg(long, default_value = "host")]
+    receiver_network: String,
+    /// The first receiver's address (the next one is one higher).
+    #[arg(long, default_value = "127.0.0.2")]
+    receiver_base: Ipv4Addr,
+    /// The daemon's address as the receivers reach it.
+    #[arg(long, default_value = "127.0.0.1")]
+    dut_address: Ipv4Addr,
+    /// Delay added to everything a receiver sends (`tc netem`, in the
+    /// receiver container's own network namespace), so the round-trip time
+    /// to it grows by this much. Needs a `--receiver-network` other than
+    /// `host`.
+    #[arg(long)]
+    receiver_delay_ms: Option<u32>,
+    /// The image whose `tc` adds `--receiver-delay-ms`.
+    #[arg(long, default_value = "nicolaka/netshoot:v0.17")]
+    netem_image: String,
     /// Downstream receivers (1 or 2).
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
     receivers: u8,
@@ -443,7 +471,7 @@ fn bird_config(i: usize, extended: bool, cli: bool) -> String {
         addr = receiver_addr(i),
         port = receiver_port(i),
         asn = receiver_as(i),
-        dut = DUT_ADDR,
+        dut = dut_addr(),
         dut_port = DUT_BGP_PORT,
         dut_as = DUT_AS,
         ext = if extended { "on" } else { "off" },
@@ -468,12 +496,15 @@ async fn start_receiver(args: &Args, i: usize, dir: &Path) -> Res<()> {
         "-d".into(),
         "--rm".into(),
         "--network".into(),
-        "host".into(),
+        args.receiver_network.clone(),
         "--name".into(),
         name.clone(),
         "-v".into(),
         mount,
     ];
+    if args.receiver_network != "host" {
+        argv.extend(["--ip".into(), receiver_addr(i).to_string()]);
+    }
     if cli {
         // A second CLI socket on a host directory, for the route observers.
         let dir = cli_dir(i);
@@ -488,6 +519,35 @@ async fn start_receiver(args: &Args, i: usize, dir: &Path) -> Res<()> {
     argv.push(args.bird_image.clone());
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
     run_cmd(docker(&argv), Duration::from_secs(60)).await?;
+    if let Some(ms) = args.receiver_delay_ms {
+        // In the receiver's own namespace, so it goes with the container.
+        let ns = format!("container:{name}");
+        let delay = format!("{ms}ms");
+        run_cmd(
+            docker(&[
+                "run",
+                "--rm",
+                "--network",
+                &ns,
+                "--cap-add",
+                "NET_ADMIN",
+                &args.netem_image,
+                "tc",
+                "qdisc",
+                "add",
+                "dev",
+                "eth0",
+                "root",
+                "netem",
+                "delay",
+                &delay,
+                "limit",
+                "100000",
+            ]),
+            Duration::from_secs(60),
+        )
+        .await?;
+    }
     if cli {
         open_cli_socket(i).await?;
     }
@@ -795,9 +855,10 @@ fn pathvectord_config() -> String {
 }
 
 fn gobgp_config() -> String {
+    let dut = dut_addr();
     let mut s = format!(
         "[global.config]\n  as = {DUT_AS}\n  router-id = \"10.255.255.1\"\n  port = {DUT_BGP_PORT}\n\
-         \x20 local-address-list = [\"{DUT_ADDR}\"]\n\
+         \x20 local-address-list = [\"{dut}\"]\n\
          [global.apply-policy.config]\n  default-import-policy = \"accept-route\"\n\
          \x20 default-export-policy = \"accept-route\"\n"
     );
@@ -805,7 +866,7 @@ fn gobgp_config() -> String {
         let _ = write!(
             s,
             "\n[[neighbors]]\n  [neighbors.config]\n    neighbor-address = \"{}\"\n    peer-as = {}\n\
-             \x20 [neighbors.transport.config]\n    local-address = \"{DUT_ADDR}\"\n    remote-port = {}\n\
+             \x20 [neighbors.transport.config]\n    local-address = \"{dut}\"\n    remote-port = {}\n\
              \x20 [neighbors.ebgp-multihop.config]\n    enabled = true\n    multihop-ttl = 2\n\
              \x20 [neighbors.timers.config]\n    connect-retry = 5\n",
             receiver_addr(i),
@@ -3995,6 +4056,12 @@ fn render_csv(s: &mut String, outcomes: &[RunOutcome]) {
 async fn main() -> std::process::ExitCode {
     let args = Args::parse();
     RECEIVER_COUNT.store(usize::from(args.receivers), Ordering::Relaxed);
+    if args.receiver_delay_ms.is_some() && args.receiver_network == "host" {
+        eprintln!("--receiver-delay-ms needs a --receiver-network other than host");
+        return std::process::ExitCode::FAILURE;
+    }
+    let _ = DUT_ADDR.set(args.dut_address);
+    let _ = RECEIVER_BASE.set(args.receiver_base);
     let power = cpu_power_settings();
     println!("CPU power: {power}");
     let context = run_context(&args);
