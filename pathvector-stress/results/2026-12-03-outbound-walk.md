@@ -208,7 +208,7 @@ profile's model is 61 B per route per peer, 176 MiB at 3M). B adds the
 Loc-RIB's sorted prefix index, shared by all sessions, which shows in
 `rss_originated_mib`: +47 MiB at 3M.
 
-**No dump-time outliers in 36 runs.** The memory profile had found an
+**No dump-time outliers in 18 runs.** The memory profile had found an
 occasional 10× slower 3M reset or dump on #379's code. Neither build showed
 one here: A's 3M resets took 5.43–5.63 s, B's 4.02–4.02 s. Three more 3M runs
 of A under `perf` did not reproduce it either. In B the walk's pending set is
