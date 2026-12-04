@@ -9,7 +9,7 @@ use std::io;
 use bytes::{BufMut, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 
-use crate::message::{AsnWidth, BgpMessage, CodecError, MessageSizeLimit};
+use crate::message::{AsnWidth, BgpMessage, CodecError, DecodeFailure, MessageSizeLimit};
 
 /// Total size of the BGP message header in bytes (marker + length + type).
 const HEADER_LEN: usize = 19;
@@ -23,8 +23,8 @@ const LEN_OFFSET: usize = 16;
 pub enum FramingError {
     /// Underlying I/O error from the transport.
     Io(io::Error),
-    /// A complete frame arrived but failed BGP-level decoding.
-    Codec(CodecError),
+    /// A message failed BGP-level decoding, either its header or its body.
+    Codec(DecodeFailure),
 }
 
 impl std::fmt::Display for FramingError {
@@ -51,8 +51,8 @@ impl From<io::Error> for FramingError {
     }
 }
 
-impl From<CodecError> for FramingError {
-    fn from(e: CodecError) -> Self {
+impl From<DecodeFailure> for FramingError {
+    fn from(e: DecodeFailure) -> Self {
         Self::Codec(e)
     }
 }
@@ -161,7 +161,8 @@ impl Decoder for BgpCodec {
         // means the framing is broken and the connection must be closed.
         let max_msg_len = self.receive_limit.octets();
         if !(HEADER_LEN..=max_msg_len).contains(&msg_len) {
-            return Err(FramingError::Codec(CodecError::InvalidLength(raw_len)));
+            let error = CodecError::InvalidLength(raw_len);
+            return Err(DecodeFailure::classify(src, error).into());
         }
 
         if src.len() < msg_len {
@@ -170,11 +171,9 @@ impl Decoder for BgpCodec {
         }
 
         let frame = src.split_to(msg_len);
-        Ok(Some(BgpMessage::decode_with_limit_and_caps(
-            &frame,
-            max_msg_len,
-            self.asn_width,
-        )?))
+        BgpMessage::decode_with_limit_and_caps(&frame, max_msg_len, self.asn_width)
+            .map(Some)
+            .map_err(|error| DecodeFailure::classify(&frame, error).into())
     }
 }
 
@@ -205,7 +204,7 @@ mod tests {
     use tokio_util::codec::{Decoder, Encoder};
 
     use super::*;
-    use crate::message::{Capability, OpenMessage};
+    use crate::message::{Capability, CodecError, DecodeFailure, OpenMessage};
 
     fn keepalive_bytes() -> BytesMut {
         BytesMut::from(BgpMessage::Keepalive.encode().as_slice())
@@ -223,6 +222,18 @@ mod tests {
     }
 
     // ── Decoder ───────────────────────────────────────────────────────────────
+
+    /// What the codec found wrong with the next message.
+    fn refused(codec: &mut BgpCodec, buf: &mut BytesMut) -> CodecError {
+        match codec.decode(buf) {
+            Err(FramingError::Codec(failure)) => failure.error().clone(),
+            other => panic!("expected a codec error, got {other:?}"),
+        }
+    }
+
+    fn bad_marker() -> FramingError {
+        DecodeFailure::classify(&[0; HEADER_LEN], CodecError::InvalidMarker).into()
+    }
 
     #[test]
     fn test_partial_header_returns_none() {
@@ -295,10 +306,7 @@ mod tests {
         let mut buf = BytesMut::from([0xFF_u8; 16].as_slice());
         buf.extend_from_slice(&10_u16.to_be_bytes()); // length = 10
         buf.extend_from_slice(&[4_u8]); // type = Keepalive
-        assert!(matches!(
-            codec.decode(&mut buf),
-            Err(FramingError::Codec(CodecError::InvalidLength(10)))
-        ));
+        assert_eq!(refused(&mut codec, &mut buf), CodecError::InvalidLength(10));
     }
 
     #[test]
@@ -307,10 +315,10 @@ mod tests {
         let mut buf = BytesMut::from([0xFF_u8; 16].as_slice());
         buf.extend_from_slice(&4097_u16.to_be_bytes()); // length = 4097
         buf.extend_from_slice(&[4_u8]);
-        assert!(matches!(
-            codec.decode(&mut buf),
-            Err(FramingError::Codec(CodecError::InvalidLength(4097)))
-        ));
+        assert_eq!(
+            refused(&mut codec, &mut buf),
+            CodecError::InvalidLength(4097)
+        );
     }
 
     #[test]
@@ -319,10 +327,7 @@ mod tests {
         let mut bytes = BgpMessage::Keepalive.encode();
         bytes[0] = 0x00; // corrupt the first marker byte
         let mut buf = BytesMut::from(bytes.as_slice());
-        assert!(matches!(
-            codec.decode(&mut buf),
-            Err(FramingError::Codec(CodecError::InvalidMarker))
-        ));
+        assert_eq!(refused(&mut codec, &mut buf), CodecError::InvalidMarker);
     }
 
     // ── Encoder ───────────────────────────────────────────────────────────────
@@ -353,7 +358,7 @@ mod tests {
 
     #[test]
     fn test_framing_error_codec_display() {
-        let e = FramingError::Codec(CodecError::InvalidMarker);
+        let e = bad_marker();
         assert_eq!(e.to_string(), "BGP codec: BGP marker is not all 0xFF");
     }
 
@@ -367,7 +372,7 @@ mod tests {
     #[test]
     fn test_framing_error_codec_source() {
         use std::error::Error;
-        let e = FramingError::Codec(CodecError::InvalidMarker);
+        let e = bad_marker();
         assert!(e.source().is_some());
     }
 
@@ -379,10 +384,8 @@ mod tests {
     }
 
     #[test]
-    fn test_framing_error_from_codec_error() {
-        let codec_err = CodecError::InvalidMarker;
-        let framing_err = FramingError::from(codec_err);
-        assert!(matches!(framing_err, FramingError::Codec(_)));
+    fn test_framing_error_from_decode_failure() {
+        assert!(matches!(bad_marker(), FramingError::Codec(_)));
     }
 
     #[test]

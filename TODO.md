@@ -2436,7 +2436,6 @@ What remains as optional future work:
 - Timer jitter (RFC 4271 §10 SHOULD): multiply the KeepaliveTimer and ConnectRetryTimer by a fresh random factor in 0.75–1.0 each time they are set (issue #102 audit)
 - A staged collision candidate that is waiting when the primary connection ends in Idle is installed as the session's connection although the FSM ignores `TcpConnected` there. It gets nothing and stays open until the next redial replaces it (up to `connect_retry_time`). RFC 4271 §8.2.2 Idle refuses connections, so it should be dropped (`try_resolve_pending_candidate`; related to #108; found with #164)
 - Untested: `close_candidate` keeps the closing slot for a connection still flushing the caller's NOTIFICATION (`farewell == Pending`) and resets the candidate instead, so `Retired` cannot report a candidate's flush as that NOTIFICATION's delivery. Reaching it needs a restart and a §6.8 collision inside the 5 s close-flush window (`CLOSE_FLUSH_TIMEOUT`); a test would have to hold both connections' send buffers full (added in the #349 sync with #365)
-- An OPEN whose version is not 4 is dropped without the NOTIFICATION RFC 4271 §6.2 requires (Unsupported Version Number): the decoder rejects it before the FSM's version check, and `header_error_notification` has no mapping for it (found with #164)
 - A session stopped by the RFC 4486 §4 bound on consecutive refused restarts (ADR-023) is not shown as such in `ListPeers`/`WatchPeers`; only an error log and `pathvector_session_automatic_restarts_stopped_total` show it
 - The maximum-prefix restart count (`automatic_retry_limit`) starts again only when a session ends for another reason or on `StartPeer`, not after a long stable session
 - `pathvectord` has no `send_hold_time` setting; sessions use the RFC 9687 default. RFC 9687 §6 allows a per-peer value, and `SendHoldTime::from_secs` already validates one
@@ -2519,7 +2518,6 @@ If we do coerce: the fix is a small fallback in `parse_nlri` / `parse_nlri_v6` i
   dynamic peer has the 180 s default. The setting is not shown by `ListPeers` either.
 - *A received NOTIFICATION can be missed.* If a write fails before the NOTIFICATION is read, the
   reason is `Unclean` (read from the `select!` order in `transport/mod.rs`, not reproduced).
-  Likewise a NOTIFICATION too short to decode.
 - *e2e.* The sent-NOTIFICATION paths and the consecutive restart have no GoBGP / FRR / BIRD test.
 - *Forwarding state is not retained across our own restart (RFC 4724 §4.1 "MUST retain, if
   possible").* Startup removes the `RTPROT_BGP` routes, so the F bit is clear in the first OPEN to
@@ -2983,11 +2981,6 @@ applies here. A `bench/` crate (or a standalone binary) could:
   OPEN-exchange truncation, malformed UPDATE, and mid-session TCP reset, plus
   two real bugs found and fixed along the way (RFC 4271 §6.1 NOTIFICATION,
   hold-timer-expiry reconnect). Follow-ups deferred from that work:
-  - **No mapping for non-header `CodecError` variants** (`Truncated`,
-    `InvalidCapability`, `UnsupportedVersion`, etc. — reachable when an OPEN or
-    NOTIFICATION body itself fails to decode) to the RFC-precise
-    `NotificationError`; currently silently dropped. A larger audit-level task
-    since each needs its own correct subcode.
 - **Backpressure / sustained churn tests** — verify the channel-full stall
   detection and recovery under sustained route churn, not just a single crafted
   test case. Candidate scenario: ExaBGP replaying a partial MRT dump at high
