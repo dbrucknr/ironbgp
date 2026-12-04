@@ -265,10 +265,12 @@ async fn serial_notifies_do_not_hold_the_deadline_open() {
 }
 
 /// A cache whose every read is immediately another Serial Notify: the client
-/// never has to wait, so no timer ever gets to fire. Writes are swallowed.
+/// never has to wait. It closes after `until`, so that a client which never
+/// gives up fails the test instead of hanging it. Writes are swallowed.
 struct NotifyFlood {
     notify: Vec<u8>,
     sent: usize,
+    until: std::time::Instant,
 }
 
 impl AsyncRead for NotifyFlood {
@@ -277,6 +279,9 @@ impl AsyncRead for NotifyFlood {
         _: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if std::time::Instant::now() >= self.until {
+            return Poll::Ready(Ok(())); // end of stream
+        }
         while buf.remaining() > 0 {
             let from = self.sent % self.notify.len();
             let n = buf.remaining().min(self.notify.len() - from);
@@ -306,7 +311,9 @@ impl AsyncWrite for NotifyFlood {
 }
 
 /// The deadline holds even against a cache that sends non-progress without a
-/// pause. Real time: the clock must move while the client is busy.
+/// pause. Real time: the clock must move while the client is busy. The client
+/// runs outside tokio's cooperative budget, which would otherwise let a timer
+/// fire now and then, so only its own accounting can stop the flood.
 #[tokio::test]
 async fn a_flood_of_serial_notifies_does_not_outrun_the_deadline() {
     let shared = Arc::new(Shared::new());
@@ -324,9 +331,11 @@ async fn a_flood_of_serial_notifies_does_not_outrun_the_deadline() {
                 },
             ),
             sent: 0,
+            until: std::time::Instant::now() + Duration::from_secs(3),
         })
     };
-    let client = tokio::spawn(run(RtrConfig::default(), limits, shared, connect));
+    let client = run(RtrConfig::default(), limits, shared, connect);
+    let client = tokio::spawn(tokio::task::unconstrained(client));
     wait_for("the flood to be abandoned", || {
         handle.status().last_error.is_some()
     })
