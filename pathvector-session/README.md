@@ -197,7 +197,10 @@ Capabilities are advertised in the OPEN message as optional parameters. They all
 `SessionConfig::required_capabilities` refuses a peer that does not advertise what the session cannot do without. Each `RequiredCapability` holds only what is compared: `MultiProtocol` an `<AFI, SAFI>`, so a required IPv6 unicast is not met by IPv4 unicast; the others the capability's presence, whatever its value. A refusal is Unsupported Capability naming what is missing (RFC 5492 §3), except a missing `Role`, which is Role Mismatch (RFC 9234 strict mode). [RFC.md](RFC.md#rfc-5492--capabilities-advertisement-with-bgp-4) has the full table.
 
 ```rust
-required_capabilities: vec![RequiredCapability::MultiProtocol(AfiSafi::IPV6_UNICAST)],
+use pathvector_session::fsm::RequiredCapability;
+use pathvector_types::AfiSafi;
+
+let required_capabilities = vec![RequiredCapability::MultiProtocol(AfiSafi::IPV6_UNICAST)];
 ```
 
 ### Message size limits
