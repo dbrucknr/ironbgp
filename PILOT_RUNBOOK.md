@@ -494,6 +494,9 @@ owns). Otherwise the setting cannot work. Before relying on it, check all of the
   (`pathvectord_health_degraded{reason="planned_restart_record_unwritable"}` is 0).
 
 After a planned restart, the start logs `the previous process stopped for a planned restart`.
+A start that finds a record it cannot remove exits 1 with `planned_restart_record_stuck` before
+opening any session. Fix the directory's permissions, or remove the file. A removed file only
+means the next restart is treated as unplanned.
 
 `pathvectord check` refuses `forwarding_state_after_restart` with `replay_timeout` not below the
 advertised Restart Time; it cannot know the rest. A longer Restart Time or stale timer widens the

@@ -13,7 +13,9 @@ stop records the restart in `[daemon] planned_restart_record` (by default
 `<config file>.planned-restart`); every start removes that file before any session, so a crash, a
 kill or any other stop leaves F clear. If the record's directory is not writable, startup warns
 and `/readyz` reports `planned_restart_record_unwritable` as degraded; the daemon still runs, as
-with the setting off.
+with the setting off. A record that exists and cannot be removed stops the start before any
+session (`planned_restart_record_stuck`), so that a later crash cannot be taken for a planned
+restart. A record older than the Restart Time is not believed.
 
 The replay hold makes End-of-RIB follow the controller's replay, so the router's End-of-RIB sweep
 (§4.2) removes exactly the blocks not replayed. The cost: a block withdrawn while the daemon was

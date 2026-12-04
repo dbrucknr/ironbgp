@@ -225,6 +225,40 @@ impl Observed {
         Duration::from_secs_f64(longest.max(0.0))
     }
 
+    /// Fails the test unless the log covers the whole restart: BIRD's lines
+    /// for the session closing, the session established again, and the
+    /// removal of the block withdrawn while the daemon was down, in that
+    /// order. Only then is the absence of a removal line evidence; a log that
+    /// was cut short, empty or never read must not pass as "no gap".
+    fn assert_window_retrieved(&self) {
+        let lines: Vec<&str> = self.log.lines().collect();
+        let mut from = 0;
+        let window: [(&str, &[&str]); 3] = [
+            ("the session closing", &["pathvectord: BGP session closed"]),
+            (
+                "the session established again",
+                &["pathvectord: BGP session established"],
+            ),
+            (
+                "the removal of the block withdrawn while down",
+                &["removed", WITHDRAWN_WHILE_DOWN],
+            ),
+        ];
+        for (what, needles) in window {
+            let Some(at) = lines[from..]
+                .iter()
+                .position(|l| needles.iter().all(|n| l.contains(n)))
+            else {
+                panic!(
+                    "BIRD's log does not show {what} after what came before; it does not \
+                     cover the restart:\n{}",
+                    self.log
+                );
+            };
+            from += at + 1;
+        }
+    }
+
     /// BIRD's log lines that remove a kept block. BIRD logs every route it
     /// removes from the protocol's table (`debug { routes }`), so this sees a
     /// removal the sampler could miss between two readings.
@@ -479,17 +513,7 @@ fn chrono_now(container: &str) -> String {
 #[tokio::test]
 async fn with_the_setting_a_planned_restart_leaves_no_gap_at_bird() {
     let observed = restart(true, Stop::Planned).await;
-    // The log covers the restart: it records the sweep of the block withdrawn
-    // while the daemon was down, so an absent removal of a kept block is
-    // evidence, not a log that was never read.
-    assert!(
-        observed
-            .log
-            .lines()
-            .any(|l| l.contains("removed") && l.contains(WITHDRAWN_WHILE_DOWN)),
-        "BIRD's log does not show the End-of-RIB sweep; log:\n{}",
-        observed.log
-    );
+    observed.assert_window_retrieved();
     assert!(
         observed.kept_removals().is_empty(),
         "BIRD removed a kept block:\n{}",
@@ -515,6 +539,7 @@ async fn with_the_setting_a_planned_restart_leaves_no_gap_at_bird() {
 #[tokio::test]
 async fn without_the_setting_a_planned_restart_flushes_at_bird() {
     let observed = restart(false, Stop::Planned).await;
+    observed.assert_window_retrieved();
     assert!(
         !observed.kept_removals().is_empty(),
         "BIRD did not remove the kept blocks at reconnection; log:\n{}",
@@ -529,6 +554,7 @@ async fn without_the_setting_a_planned_restart_flushes_at_bird() {
 #[tokio::test]
 async fn with_the_setting_a_crash_still_flushes_at_bird() {
     let observed = restart(true, Stop::Crash).await;
+    observed.assert_window_retrieved();
     assert!(
         !observed.kept_removals().is_empty(),
         "BIRD did not remove the kept blocks at reconnection; log:\n{}",

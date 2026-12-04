@@ -1335,14 +1335,26 @@ implementation's behaviour, and nothing here or in the operator documentation re
    - a record serves at most one start, so a crash after that start is unplanned again;
    - a start that exits before any session has still removed the record, so the next start has
      F = 0;
-   - a start that cannot remove the record does not believe it. The record then stays, and a
-     later start that can remove it would otherwise take a crash in between for a planned
-     restart. So a record is believed only if it is no older than the Restart Time this
-     configuration advertises (from its modification time; a time in the future is not
-     believed). Past that time RFC 4724 §4.2 has the router delete the stale routes, so an
-     older record could not preserve anything. The remaining window is a crash within the
-     Restart Time of the planned stop, after a start that could not remove the record. That
-     start has already been reported, as below.
+   - **a start that cannot remove the record stops before opening any session**: exit 1,
+     startup code `planned_restart_record_stuck`. If that process ran sessions and then
+     crashed, a later start able to remove the record would take the crash for a planned
+     restart. The record cannot be marked used, because the directory write is what failed.
+     Two alternatives were considered:
+     - binding the record to the start that may use it (a nonce, or boot id, PID and start
+       time). That needs the start to persist "I have seen it", which also writes to the
+       directory, so it fails in exactly this case;
+     - believing it with the start running anyway. That makes the contract depend on a
+       transient condition.
+
+     So no process runs sessions while a record is stuck. The record belongs to the first start
+     that *opens sessions* after the planned stop, and to no other. That start may set F
+     honestly: no session ran in between, so the peer has held our routes as stale since the
+     planned stop. A process that can never remove the record keeps failing to start, which
+     the operator fixes by making the directory writable or removing the file;
+   - a record is also believed only if it is no older than the Restart Time this configuration
+     advertises (from its modification time; a time in the future is not believed). Past that
+     time RFC 4724 §4.2 has the router delete the stale routes, so an older record could not
+     preserve anything. This bounds, for example, a planned stop followed by days down.
 
    Errors fall to the old behaviour, never to a claim.
 3. **Validation refuses the setting** (`pathvectord check` and startup alike, ADR-015) unless

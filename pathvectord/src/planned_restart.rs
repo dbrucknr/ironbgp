@@ -16,8 +16,13 @@
 //! - **Removed** by every start, the setting on or off, before any session
 //!   exists (`take`). So a record is used by at most one start, and a crash
 //!   after that start leaves none: the next start finds nothing and clears F.
-//! - **Anything uncertain counts as unplanned**: a record that cannot be
-//!   removed is not believed, since a later crash would find it again.
+//! - **A record that cannot be removed stops the start**, before any
+//!   session. A process that ran sessions over a record it could not remove
+//!   would leave it for the start after its own crash, which would take that
+//!   crash for a planned restart. Nothing can mark the record used without
+//!   writing to its directory, which is what failed, so no process runs
+//!   sessions while one is stuck: the record belongs to the first start that
+//!   opens sessions after the planned stop, and to no other.
 //! - **A record older than the Restart Time is not believed.** Such a record
 //!   was left by a start that could not remove it, then outlived a later
 //!   process: a crash of that process must not read as planned. Nor can an
@@ -60,7 +65,12 @@ pub(crate) fn beside_config(config: &Path) -> PathBuf {
 /// Called once per start, before any session is spawned, whatever the
 /// configuration: a record left by an earlier process must not be found again
 /// after a later crash.
-pub(crate) fn take(path: &Path, restart_time: Duration) -> PreviousStop {
+///
+/// # Errors
+///
+/// Something is at `path` and could not be removed. The start must not go on
+/// to open sessions (see the module documentation).
+pub(crate) fn take(path: &Path, restart_time: Duration) -> io::Result<PreviousStop> {
     let age = std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
@@ -72,7 +82,7 @@ pub(crate) fn take(path: &Path, restart_time: Duration) -> PreviousStop {
                     path = %path.display(),
                     "the previous process stopped for a planned restart"
                 );
-                PreviousStop::Planned
+                Ok(PreviousStop::Planned)
             }
             age => {
                 tracing::warn!(
@@ -82,19 +92,11 @@ pub(crate) fn take(path: &Path, restart_time: Duration) -> PreviousStop {
                     "a planned-restart record older than the Restart Time, or of unknown \
                      age, is not believed: this start counts as unplanned"
                 );
-                PreviousStop::Unknown
+                Ok(PreviousStop::Unknown)
             }
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => PreviousStop::Unknown,
-        Err(e) => {
-            tracing::error!(
-                path = %path.display(),
-                error = %e,
-                "cannot remove the planned-restart record: this start counts as \
-                 unplanned, so the Forwarding State bit stays clear"
-            );
-            PreviousStop::Unknown
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(PreviousStop::Unknown),
+        Err(e) => Err(e),
     }
 }
 
@@ -159,7 +161,10 @@ mod tests {
     #[test]
     fn no_record_is_not_a_planned_restart() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(take(&dir.path().join("x"), HOUR), PreviousStop::Unknown);
+        assert_eq!(
+            take(&dir.path().join("x"), HOUR).unwrap(),
+            PreviousStop::Unknown
+        );
     }
 
     /// One record, one start: the start that uses it removes it, so a crash
@@ -170,9 +175,9 @@ mod tests {
         let path = dir.path().join("pathvectord.toml.planned-restart");
         record(&path).unwrap();
         assert!(path.exists());
-        assert_eq!(take(&path, HOUR), PreviousStop::Planned);
+        assert_eq!(take(&path, HOUR).unwrap(), PreviousStop::Planned);
         assert!(!path.exists());
-        assert_eq!(take(&path, HOUR), PreviousStop::Unknown);
+        assert_eq!(take(&path, HOUR).unwrap(), PreviousStop::Unknown);
     }
 
     #[test]
@@ -206,15 +211,15 @@ mod tests {
         }
     }
 
-    /// A record that cannot be removed would be found again after a crash,
-    /// so it is not believed. Here it is a directory, which `remove_file`
+    /// Something at the record's path that cannot be removed is an error,
+    /// for the start to stop on. Here it is a directory, which `remove_file`
     /// refuses.
     #[test]
-    fn a_record_that_cannot_be_removed_is_not_believed() {
+    fn a_record_that_cannot_be_removed_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pathvectord.toml.planned-restart");
         std::fs::create_dir(&path).unwrap();
-        assert_eq!(take(&path, HOUR), PreviousStop::Unknown);
+        assert!(take(&path, HOUR).is_err());
     }
 
     /// A start that could not remove a record leaves it behind; if that
@@ -233,11 +238,17 @@ mod tests {
             .unwrap()
             .set_modified(written)
             .unwrap();
-        assert_eq!(take(&path, Duration::from_secs(300)), PreviousStop::Unknown);
+        assert_eq!(
+            take(&path, Duration::from_secs(300)).unwrap(),
+            PreviousStop::Unknown
+        );
         assert!(!path.exists());
 
         record(&path).unwrap();
-        assert_eq!(take(&path, Duration::from_secs(300)), PreviousStop::Planned);
+        assert_eq!(
+            take(&path, Duration::from_secs(300)).unwrap(),
+            PreviousStop::Planned
+        );
     }
 
     /// A record written "in the future" (the clock went back) has no
@@ -254,6 +265,6 @@ mod tests {
             .unwrap()
             .set_modified(written)
             .unwrap();
-        assert_eq!(take(&path, HOUR), PreviousStop::Unknown);
+        assert_eq!(take(&path, HOUR).unwrap(), PreviousStop::Unknown);
     }
 }

@@ -367,7 +367,10 @@ End-of-RIB follow the replayed set:
 with the setting off there is no record, F is clear, and the router flushes at reconnection as
 before (RFC 4724 §4.1: "set the Forwarding State bit to 1 after a planned restart, and to 0 in all
 other cases"). A record is used by one start only; every start removes it, the setting on or off.
-If it cannot be written or removed, the start counts as unplanned. A record older than the Restart
+If it cannot be written, the next start counts as unplanned. If one exists and cannot be
+removed, the start stops before opening any session (exit 1, `planned_restart_record_stuck`): a
+process that ran sessions over it would leave it for the start after its own crash. A record
+older than the Restart
 Time this configuration advertises is removed but not believed: one that a start could not remove
 must not turn a later crash into a planned restart. Past that time the router has deleted the
 stale routes anyway (RFC 4724 §4.2).
@@ -384,7 +387,8 @@ starts rather than after a restart:
   if that fails, and reports `planned_restart_record_unwritable` as degraded on `/readyz` and in
   `pathvectord_health_degraded{reason="planned_restart_record_unwritable"}`.
 
-The daemon still starts and stays ready, and behaves as with the setting off. This is a warning
+The daemon still starts and stays ready, and behaves as with the setting off. The exception is
+a record that already exists there and cannot be removed: that start stops, as above. This is a warning
 and not a refusal on purpose. Failing to record only costs the restart gap the setting exists to
 remove: F is cleared, which is RFC 4724's default. Refusing to start would instead withdraw
 everything the daemon originates. A record path that is also the configuration file, the

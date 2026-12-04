@@ -262,8 +262,9 @@ Nothing is restarted here: each session task retries its own protocol failures.
 | A configured peer's session task | degraded until `RemovePeer` | `peer_session_task_dead` |
 
 Startup failures are coded `management_server_bind_failed`,
-`health_listener_bind_failed`, `no_bgp_listener`, `fib_writer_unavailable` and
-`fib_journal_unusable`.
+`health_listener_bind_failed`, `no_bgp_listener`, `fib_writer_unavailable`,
+`fib_journal_unusable` and `planned_restart_record_stuck` (a planned-restart record exists and
+cannot be removed, so no sessions are opened over it: ADR-027).
 
 ### Conditions that do not end the process
 

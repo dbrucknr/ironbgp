@@ -182,7 +182,24 @@ where
     if let Some(record) = &cfg.planned_restart_record {
         let restart_time =
             std::time::Duration::from_secs(u64::from(cfg.daemon.graceful_restart_time.min(4095)));
-        cfg.previous_stop = planned_restart::take(record, restart_time);
+        match planned_restart::take(record, restart_time) {
+            Ok(previous) => cfg.previous_stop = previous,
+            // Sessions over a record that cannot be removed would leave it
+            // for the start after a crash, which would take the crash for a
+            // planned restart (ADR-027).
+            Err(e) => {
+                return Exit::Failed(startup_failed(
+                    &health,
+                    Startup::PlannedRestartRecord,
+                    format!(
+                        "the planned-restart record {} cannot be removed ({e}); every start \
+                         removes it before opening sessions, so none are opened. Make its \
+                         directory writable by the daemon's user, or remove the file",
+                        record.display()
+                    ),
+                ));
+            }
+        }
     }
     // Said now, not found after the next restart: a record the stop cannot
     // write turns the setting into a no-op (ADR-027).

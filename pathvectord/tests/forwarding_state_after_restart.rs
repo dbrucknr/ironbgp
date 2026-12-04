@@ -277,6 +277,64 @@ async fn an_unwritable_record_directory_is_reported_at_startup() {
     assert_eq!(session.forwarding_state_bits(), [false, false]);
 }
 
+/// Codex's sequence on #394: a start that cannot remove the record, then a
+/// crash, then a start that can. If the middle process ran sessions, its
+/// crash would be read as the planned restart. So a record that cannot be
+/// removed stops the start before any session (`planned_restart_record_stuck`,
+/// exit 1), and there is no session for a crash to end. The record then
+/// still belongs to the first start that opens sessions after the planned
+/// stop. That start may set F: no session ran in between, so the peer has
+/// held our routes as stale since that stop, within the Restart Time. After
+/// it, a crash is unplanned again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_record_that_cannot_be_removed_stops_the_start_before_any_session() {
+    let state = tempfile::tempdir().unwrap();
+    let dir = state.path().join("state");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("planned-restart");
+
+    let peer = RoutePeer::bind().await;
+    let mut site = site(&peer, true);
+    writeln!(
+        site.daemon_lines,
+        "planned_restart_record = \"{}\"",
+        path.display()
+    )
+    .unwrap();
+    let (daemon, _session) = first_run(&site, &peer).await;
+    stop(daemon).await;
+    assert!(path.exists());
+
+    set_mode(&dir, 0o500);
+    if std::fs::remove_file(&path).is_ok() {
+        // Root ignores the mode bits; there is nothing to observe.
+        set_mode(&dir, 0o700);
+        eprintln!("skipped: permission bits do not bind for this user");
+        return;
+    }
+    let refused = site.run_to_exit();
+    set_mode(&dir, 0o700);
+    let text = String::from_utf8_lossy(&refused.stdout).into_owned()
+        + &String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{text}");
+    assert!(text.contains("planned_restart_record_stuck"), "{text}");
+    assert!(path.exists(), "still there for the next start");
+
+    // The first start that opens sessions since the planned stop.
+    let mut daemon = site.start().await;
+    assert!(!path.exists());
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(session.forwarding_state_bits(), [true, true]);
+    drop(session);
+    daemon.kill();
+
+    // And the crash of that one is unplanned.
+    let mut daemon = site.start().await;
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(session.forwarding_state_bits(), [false, false]);
+}
+
 /// `planned_restart_record` moves the record out of the configuration's
 /// directory: a planned restart works with it there, and nothing is written
 /// beside the configuration file.
