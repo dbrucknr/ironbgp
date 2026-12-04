@@ -44,7 +44,7 @@ const ORIGIN_IGP: [u8; 4] = [0x40, 0x01, 0x01, 0x00];
 const AS_PATH: [u8; 3] = [0x40, 0x02, 0x00];
 const NEXT_HOP: [u8; 7] = [0x40, 0x03, 0x04, 192, 0, 2, 1];
 /// The classic NLRI field announcing 198.51.100.0/24.
-const NLRI: [u8; 4] = [24, 198, 51, 100];
+pub(super) const NLRI: [u8; 4] = [24, 198, 51, 100];
 /// The Withdrawn Routes field retracting 192.0.2.0/24.
 const WITHDRAWN: [u8; 4] = [24, 192, 0, 2];
 /// MP_REACH_NLRI announcing 2001:db8:1::/48 via 2001:db8::1.
@@ -60,11 +60,11 @@ const MP_UNREACH: [u8; 13] = [
 /// COMMUNITY claiming eight octets with four present.
 const COMMUNITY_OVERRUN: [u8; 7] = [0xC0, 0x08, 8, 0xFD, 0xE9, 0x00, 0x01];
 
-fn mandatory() -> Vec<u8> {
+pub(super) fn mandatory() -> Vec<u8> {
     [&ORIGIN_IGP[..], &AS_PATH, &NEXT_HOP].concat()
 }
 
-fn frame(withdrawn: &[u8], attrs: &[u8], nlri: &[u8]) -> Vec<u8> {
+pub(super) fn frame(withdrawn: &[u8], attrs: &[u8], nlri: &[u8]) -> Vec<u8> {
     let mut body = u16::try_from(withdrawn.len())
         .unwrap()
         .to_be_bytes()
@@ -107,12 +107,12 @@ fn established() -> Fsm {
 
 /// What an Established session does with one received frame.
 #[derive(Debug, PartialEq)]
-enum Response {
+pub(super) enum Response {
     Processed(UpdateMessage),
     Reset(NotificationMessage),
 }
 
-fn respond(bytes: &[u8]) -> Response {
+pub(super) fn respond(bytes: &[u8]) -> Response {
     let msg = BgpMessage::decode(bytes).expect("an attribute error is not a framing error");
     let out = established().process(FsmInput::MessageReceived(msg));
     out.into_iter()
@@ -136,7 +136,7 @@ fn v6_unreach(s: &str) -> PathAttribute {
 }
 
 /// Treat-as-withdraw of an UPDATE whose classic NLRI is 198.51.100.0/24.
-fn classic_route_withdrawn() -> Response {
+pub(super) fn classic_route_withdrawn() -> Response {
     Response::Processed(UpdateMessage {
         withdrawn: vec![v4("198.51.100.0/24")],
         attributes: vec![],
@@ -144,7 +144,7 @@ fn classic_route_withdrawn() -> Response {
     })
 }
 
-fn malformed_attribute_list() -> Response {
+pub(super) fn malformed_attribute_list() -> Response {
     Response::Reset(NotificationMessage {
         error: NotificationError::UpdateMessage(UpdateMsgError::MalformedAttributeList),
         data: vec![],
@@ -166,8 +166,7 @@ fn rfc7606_4_overrunning_attribute_is_treat_as_withdraw() {
         ("no value at all", &[0xC0, 0x08, 4]),
         ("extended length", &[0xD0, 0x08, 0x01, 0x00, 0xFD, 0xE9]),
         ("unknown optional attribute", &[0x80, 200, 9, 1]),
-        // Not an unrecognized well-known attribute: it was never parsed.
-        ("garbage with the Optional bit clear", &[0x00, 0x00, 9]),
+        ("recognized well-known attribute", &[0x40, 0x01, 9, 0]),
     ];
     for (case, broken) in cases {
         let attrs = [&mandatory()[..], broken].concat();
@@ -306,15 +305,87 @@ fn rfc7606_4_a_more_severe_error_still_wins() {
         malformed_attribute_list()
     );
 
-    // RFC 4271 §6.3: unrecognized well-known attribute 210.
+    // RFC 4271 §6.3: unrecognized well-known attribute 210. The Data field
+    // is "the unrecognized attribute (type, length, and value)", the type
+    // being the flags and type code octets (§4.3).
     let attrs = [&mandatory()[..], &[0x40, 210, 1, 7], &COMMUNITY_OVERRUN].concat();
     assert_eq!(
         respond(&frame(&[], &attrs, &NLRI)),
         Response::Reset(NotificationMessage {
             error: NotificationError::UpdateMessage(UpdateMsgError::UnrecognizedWellKnownAttribute),
-            data: vec![210, 1, 7],
+            data: vec![0x40, 210, 1, 7],
         })
     );
+}
+
+fn unrecognized_well_known(data: &[u8]) -> Response {
+    Response::Reset(NotificationMessage {
+        error: NotificationError::UpdateMessage(UpdateMsgError::UnrecognizedWellKnownAttribute),
+        data: data.to_vec(),
+    })
+}
+
+/// §4: "unless some other, more severe error is encountered". The flags and
+/// type code of an overrunning attribute have been read, and an unrecognized
+/// attribute with the Optional bit clear resets the session (RFC 4271 §6.3).
+#[test]
+fn rfc7606_4_an_overrunning_unrecognized_well_known_attribute_resets_the_session() {
+    let cases: [(&str, &[u8]); 4] = [
+        ("one-octet length", &[0x40, 210, 9, 7]),
+        ("no value at all", &[0x40, 210, 4]),
+        ("extended length", &[0x50, 210, 0x01, 0x00, 7]),
+        ("Transitive bit clear too", &[0x00, 0x00, 9]),
+    ];
+    for (case, broken) in cases {
+        let attrs = [&mandatory()[..], broken].concat();
+        assert_eq!(
+            respond(&frame(&[], &attrs, &NLRI)),
+            unrecognized_well_known(broken),
+            "{case}"
+        );
+    }
+}
+
+/// §4, second case: with too few octets to hold an attribute there is no
+/// attribute to be unrecognized, so the leftover is treat-as-withdraw.
+#[test]
+fn rfc7606_4_leftover_octets_are_not_an_unrecognized_attribute() {
+    for leftover in [&[0x40, 210][..], &[0x50, 210, 0x00]] {
+        let attrs = [&mandatory()[..], leftover].concat();
+        assert_eq!(
+            respond(&frame(&[], &attrs, &NLRI)),
+            classic_route_withdrawn(),
+            "{leftover:02x?}"
+        );
+    }
+}
+
+/// §3(g): later occurrences of an attribute "SHALL be discarded", so a broken
+/// second occurrence is not judged as an unrecognized attribute.
+#[test]
+fn rfc7606_3_g_an_overrunning_duplicate_is_only_a_length_error() {
+    let attrs = [&mandatory()[..], &[0x80, 210, 1, 7], &[0x40, 210, 9, 7]].concat();
+    assert_eq!(
+        respond(&frame(&[], &attrs, &NLRI)),
+        classic_route_withdrawn()
+    );
+}
+
+/// §3(g): a second MP_REACH_NLRI or MP_UNREACH_NLRI is Malformed Attribute
+/// List, whether or not its length can be framed.
+#[test]
+fn rfc7606_3_g_an_overrunning_second_mp_attribute_is_a_duplicate() {
+    for (first, second) in [
+        (&MP_REACH[..], &MP_REACH[..30]),
+        (&MP_UNREACH[..], &MP_UNREACH[..2]),
+    ] {
+        let attrs = [first, &mandatory(), second].concat();
+        assert_eq!(
+            respond(&frame(&[], &attrs, &NLRI)),
+            malformed_attribute_list(),
+            "{second:02x?}"
+        );
+    }
 }
 
 /// Cut a correct attribute block at every possible point, adjusting the Total

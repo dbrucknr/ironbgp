@@ -379,18 +379,68 @@ fn multiprotocol_error(type_code: u8, wire: &[u8], error: MpAttrError) -> Attrib
     }
 }
 
+/// RFC 7606 §3(g): a second `MP_REACH_NLRI` or `MP_UNREACH_NLRI` is "a
+/// NOTIFICATION message ... with the Error Subcode 'Malformed Attribute
+/// List'".
+const fn duplicate_multiprotocol() -> AttributeErrorPolicy {
+    AttributeErrorPolicy::SessionReset {
+        error: NotificationError::UpdateMessage(UpdateMsgError::MalformedAttributeList),
+        data: Vec::new(),
+    }
+}
+
+/// An attribute this decoder does not know, sent with the Optional bit clear,
+/// is one its sender calls well-known (RFC 4271 §4.3).
+fn is_unrecognized_well_known(flags: u8, type_code: u8) -> bool {
+    flags & FLAG_OPTIONAL == 0 && expected_optional_transitive(type_code).is_none()
+}
+
+/// RFC 4271 §6.3: "Unrecognized Well-known Attribute. The Data field MUST
+/// contain the unrecognized attribute (type, length, and value)", the type
+/// being the flags and type code octets (§4.3). RFC 7606 does not amend it.
+fn unrecognized_well_known(wire: &[u8]) -> AttributeErrorPolicy {
+    AttributeErrorPolicy::SessionReset {
+        error: NotificationError::UpdateMessage(UpdateMsgError::UnrecognizedWellKnownAttribute),
+        data: wire.to_vec(),
+    }
+}
+
 /// RFC 7606 §4: an attribute length that conflicts with the Total Attribute
 /// Length is treat-as-withdraw, "unless some other, more severe error is
-/// encountered". A broken attribute that names itself `MP_REACH_NLRI` or
-/// `MP_UNREACH_NLRI` is that error: it was not "successfully parsed", so
-/// §3(j) rules treat-as-withdraw out.
-fn length_conflict(conflict: LengthConflict<'_>) -> AttributeDecodeError {
-    let policy = match conflict.type_code {
-        Some(type_code) if is_multiprotocol(type_code) => incorrect_multiprotocol(conflict.wire),
+/// encountered dictating a stronger approach". What was read of the broken
+/// attribute decides that:
+///
+/// * `MP_REACH_NLRI` / `MP_UNREACH_NLRI`: a second one is a duplicate
+///   (§3(g)); otherwise it was not "successfully parsed", so §3(j) rules
+///   treat-as-withdraw out.
+/// * An unrecognized well-known attribute with a whole header (RFC 4271 §6.3).
+///   Leftover octets too few for a header are not an attribute, and a later
+///   occurrence of a type already seen is discarded (§3(g)), so neither is
+///   judged this way.
+fn length_conflict(conflict: LengthConflict<'_>, seen: &[bool; 256]) -> AttributeDecodeError {
+    let (type_code, flags, wire) = match conflict {
+        LengthConflict::Overrun {
+            flags,
+            type_code,
+            wire,
+        } => (Some(type_code), Some(flags), wire),
+        LengthConflict::Truncated { type_code, wire } => (type_code, None, wire),
+    };
+    let policy = match type_code {
+        Some(code) if is_multiprotocol(code) && seen[usize::from(code)] => {
+            duplicate_multiprotocol()
+        }
+        Some(code) if is_multiprotocol(code) => incorrect_multiprotocol(wire),
+        Some(code)
+            if !seen[usize::from(code)]
+                && flags.is_some_and(|f| is_unrecognized_well_known(f, code)) =>
+        {
+            unrecognized_well_known(wire)
+        }
         _ => AttributeErrorPolicy::TreatAsWithdraw,
     };
     AttributeDecodeError {
-        type_code: conflict.type_code.unwrap_or(ATTR_TYPE_UNREAD),
+        type_code: type_code.unwrap_or(ATTR_TYPE_UNREAD),
         policy,
         detail: "attribute length conflicts with the Total Attribute Length",
     }
@@ -424,22 +474,15 @@ fn decode_path_attributes(
         } = match attribute {
             Ok(attribute) => attribute,
             Err(conflict) => {
-                errors.push(length_conflict(conflict));
+                errors.push(length_conflict(conflict, &seen));
                 break;
             }
         };
 
         // Duplicate attribute detection (RFC 7606 §3(g)).
         if seen[type_code as usize] {
-            let policy = if type_code == ATTR_MP_REACH_NLRI || type_code == ATTR_MP_UNREACH_NLRI {
-                // "If the MP_REACH_NLRI attribute or the MP_UNREACH_NLRI
-                // attribute appears more than once in the UPDATE message,
-                // then a NOTIFICATION message MUST be sent with the Error
-                // Subcode 'Malformed Attribute List'."
-                AttributeErrorPolicy::SessionReset {
-                    error: NotificationError::UpdateMessage(UpdateMsgError::MalformedAttributeList),
-                    data: vec![],
-                }
+            let policy = if is_multiprotocol(type_code) {
+                duplicate_multiprotocol()
             } else {
                 // "If any other attribute (whether recognized or
                 // unrecognized) appears more than once in an UPDATE message,
@@ -488,30 +531,16 @@ fn decode_path_attributes(
                 });
                 continue;
             }
-        } else if flags & FLAG_OPTIONAL == 0 {
-            // RFC 4271 §6.3: "If any of the well-known mandatory attributes
-            // are not recognized, then the Error Subcode MUST be set to
-            // Unrecognized Well-known Attribute. The Data field MUST
-            // contain the unrecognized attribute (type, length, and
-            // value)." Not amended by RFC 7606 — its §3 revisions are an
-            // exhaustive list (a)-(j) and never mention this subcode — so
-            // this remains a full session reset, unlike the
-            // treat-as-withdraw/discard policies RFC 7606 now assigns to
-            // most other attribute-level errors. The sender's Optional bit
-            // (not our own recognition of the type code) is what tells us
-            // whether they intended this as well-known; an unrecognized
-            // *optional* attribute (Optional bit=1) is legitimate and
-            // handled below via the ordinary `Unknown` fallback.
-            // Everything but the flags octet.
-            let data = wire[1..].to_vec();
+        } else if is_unrecognized_well_known(flags, type_code) {
+            // A full session reset, unlike the treat-as-withdraw/discard
+            // policies RFC 7606 assigns to most other attribute errors. The
+            // sender's Optional bit (not our own recognition of the type
+            // code) tells us whether it was meant as well-known; an
+            // unrecognized *optional* attribute is legitimate and handled
+            // below by the ordinary `Unknown` fallback.
             errors.push(AttributeDecodeError {
                 type_code,
-                policy: AttributeErrorPolicy::SessionReset {
-                    error: NotificationError::UpdateMessage(
-                        UpdateMsgError::UnrecognizedWellKnownAttribute,
-                    ),
-                    data,
-                },
+                policy: unrecognized_well_known(wire),
                 detail: "unrecognized well-known attribute (Optional bit not set)",
             });
             continue;
@@ -2757,7 +2786,8 @@ mod tests {
                     error: NotificationError::UpdateMessage(
                         UpdateMsgError::UnrecognizedWellKnownAttribute
                     ),
-                    data: vec![210, 3, 1, 2, 3], // type, length, value
+                    // §4.3: the type is the flags and type code octets.
+                    data: vec![0x40, 210, 3, 1, 2, 3], // type, length, value
                 },
                 detail: "unrecognized well-known attribute (Optional bit not set)",
             }]
@@ -2782,7 +2812,7 @@ mod tests {
                     error: NotificationError::UpdateMessage(
                         UpdateMsgError::UnrecognizedWellKnownAttribute
                     ),
-                    data: vec![211, 0, 4, 9, 9, 9, 9], // type, 2-byte length, value
+                    data: vec![0x50, 211, 0, 4, 9, 9, 9, 9], // type, 2-byte length, value
                 },
                 detail: "unrecognized well-known attribute (Optional bit not set)",
             }]

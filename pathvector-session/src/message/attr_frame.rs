@@ -18,15 +18,25 @@ pub(super) struct RawAttribute<'a> {
     pub(super) wire: &'a [u8],
 }
 
-/// The two RFC 7606 §4 cases: the last attribute's length runs past the end of
-/// the field, or too few octets are left to hold an attribute header.
+/// The two RFC 7606 §4 cases. They differ in what can be said about the broken
+/// attribute: only the first has a whole header to judge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct LengthConflict<'a> {
-    /// The type code the broken attribute names, if an octet is left for it.
-    pub(super) type_code: Option<u8>,
-    /// Everything from the start of the broken attribute to the end of the
-    /// field.
-    pub(super) wire: &'a [u8],
+pub(super) enum LengthConflict<'a> {
+    /// The header is complete, and the length it gives runs past the end of
+    /// the field.
+    Overrun {
+        flags: u8,
+        type_code: u8,
+        /// Everything from the start of the attribute to the end of the field.
+        wire: &'a [u8],
+    },
+    /// Too few octets are left to hold an attribute header.
+    Truncated {
+        /// The type code, if an octet is left for it.
+        type_code: Option<u8>,
+        /// The octets left over.
+        wire: &'a [u8],
+    },
 }
 
 /// The attributes of one Path Attributes field, in order. A [`LengthConflict`]
@@ -49,10 +59,6 @@ impl<'a> Iterator for Attributes<'a> {
         if wire.is_empty() {
             return None;
         }
-        let conflict = LengthConflict {
-            type_code: wire.get(1).copied(),
-            wire,
-        };
         let header = match *wire {
             [flags, type_code, hi, lo, ..] if flags & FLAG_EXT_LEN != 0 => Some((
                 flags,
@@ -66,10 +72,17 @@ impl<'a> Iterator for Attributes<'a> {
             _ => None,
         };
         let Some((flags, type_code, len, header_len)) = header else {
-            return Some(Err(conflict));
+            return Some(Err(LengthConflict::Truncated {
+                type_code: wire.get(1).copied(),
+                wire,
+            }));
         };
         let Some((attribute, rest)) = wire.split_at_checked(header_len + len) else {
-            return Some(Err(conflict));
+            return Some(Err(LengthConflict::Overrun {
+                flags,
+                type_code,
+                wire,
+            }));
         };
         self.rest = rest;
         Some(Ok(RawAttribute {
