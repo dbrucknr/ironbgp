@@ -347,3 +347,79 @@ async fn update_write_failure_ends_the_session_uncleanly() {
         "the ended session's UPDATE queue must close"
     );
 }
+
+/// RFC 7606 §3(g): "If the `MP_REACH_NLRI` attribute or the `MP_UNREACH_NLRI`
+/// \[RFC4760\] attribute appears more than once in the UPDATE message, then a
+/// NOTIFICATION message MUST be sent with the Error Subcode \"Malformed
+/// Attribute List\"." Driven through the real receive path: the bytes go
+/// over TCP to an Established session, so the decoder, not the test, decides
+/// what the UPDATE is. The session sends the NOTIFICATION (Error Code UPDATE
+/// Message Error, RFC 4271 §4.5) and ends with it.
+#[tokio::test]
+async fn duplicate_mp_unreach_on_the_wire_resets_the_session() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = test_config();
+    config.peer_addr = listener.local_addr().unwrap();
+    let mut handle = spawn(config);
+    handle.start().await;
+    let (stream, _) = listener.accept().await.unwrap();
+    let stream = stream.into_std().unwrap();
+    let mut raw = TcpStream::from_std(stream.try_clone().unwrap()).unwrap();
+    let mut peer = FramedBgpTransport::from_stream(TcpStream::from_std(stream).unwrap());
+
+    let open = tokio::time::timeout(STEP, peer.recv()).await.unwrap();
+    assert!(matches!(open, Some(Ok(BgpMessage::Open(_)))), "{open:?}");
+    peer.send(peer_open()).await.unwrap();
+    let keepalive = tokio::time::timeout(STEP, peer.recv()).await.unwrap();
+    assert!(
+        matches!(keepalive, Some(Ok(BgpMessage::Keepalive))),
+        "{keepalive:?}"
+    );
+    peer.send(BgpMessage::Keepalive).await.unwrap();
+    let event = tokio::time::timeout(STEP, handle.next_event())
+        .await
+        .unwrap();
+    assert!(
+        matches!(event, Some(SessionEvent::Established(_))),
+        "{event:?}"
+    );
+
+    // One UPDATE (RFC 4271 §4.3): no withdrawn routes, two MP_UNREACH_NLRI
+    // attributes (optional, type 15, AFI 1 / SAFI 1, nothing withdrawn),
+    // no NLRI.
+    let mp_unreach = [0x80, 15, 3, 0, 1, 1];
+    let attributes = [mp_unreach, mp_unreach].concat();
+    let mut body = vec![0, 0];
+    body.extend_from_slice(&u16::try_from(attributes.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(&attributes);
+    let mut update = vec![0xFF; 16];
+    update.extend_from_slice(&u16::try_from(19 + body.len()).unwrap().to_be_bytes());
+    update.push(2);
+    update.extend_from_slice(&body);
+    raw.write_all(&update).await.unwrap();
+
+    let reply = loop {
+        match tokio::time::timeout(STEP, peer.recv()).await.unwrap() {
+            Some(Ok(BgpMessage::Keepalive)) => {}
+            other => break other,
+        }
+    };
+    let Some(Ok(BgpMessage::Notification(notification))) = reply else {
+        panic!("expected a NOTIFICATION, got {reply:?}")
+    };
+    assert_eq!(
+        notification.error,
+        NotificationError::UpdateMessage(UpdateMsgError::MalformedAttributeList)
+    );
+    let event = tokio::time::timeout(STEP, handle.next_event())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &event,
+            Some(SessionEvent::Terminated(TerminationReason::NotificationSent(n)))
+                if n.error == NotificationError::UpdateMessage(UpdateMsgError::MalformedAttributeList)
+        ),
+        "{event:?}"
+    );
+}

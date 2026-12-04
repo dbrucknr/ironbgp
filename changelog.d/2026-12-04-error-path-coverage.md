@@ -10,6 +10,9 @@ closes before its OPEN, sends something other than an OPEN (FSM Error, RFC
 connection stays up. A further connection while one is staged is closed
 silently. A failed ROUTE-REFRESH or UPDATE write ends the session uncleanly.
 Teardown closes a staged Graceful Restart candidate without a NOTIFICATION.
+Two MP_UNREACH_NLRI attributes in one UPDATE, sent over TCP to an
+Established session, get a Malformed Attribute List NOTIFICATION and end the
+session (RFC 7606 §3(g)).
 For the TCP MD5 listener: refusal messages, a best-effort deferred key the
 host cannot enforce, and a queued connection from an unchanged peer kept
 across a socket replacement.

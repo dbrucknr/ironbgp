@@ -25,6 +25,11 @@
 //!   (or in the MP_UNREACH_NLRI attribute if appropriate)". So an IPv6 route
 //!   the peer announced earlier leaves the Adj-RIB-In and the Loc-RIB, and
 //!   no NOTIFICATION is sent.
+//!
+//! Every fixture is an UPDATE the session's decoder can hand to
+//! `handle_update`: at most one MP_REACH_NLRI and one MP_UNREACH_NLRI (RFC
+//! 7606 §3(g) resets the session otherwise), and the mandatory attributes an
+//! announcement needs.
 
 use super::*;
 
@@ -133,20 +138,27 @@ fn mp_unreach_for_ipv4_multicast_leaves_the_unicast_route() {
     assert_eq!(ari.len(), 1, "the unicast Adj-RIB-In entry must remain");
 }
 
-/// RFC 4760 §4 again, for the IPv6 table: an IPv4-multicast MP_UNREACH must
-/// not touch IPv6 routes either, and an IPv6-unicast MP_UNREACH in the same
-/// UPDATE still takes effect.
+/// RFC 4760 §4, alongside the classic fields: one UPDATE withdraws an IPv4
+/// unicast route in WITHDRAWN ROUTES and carries a single MP_UNREACH_NLRI
+/// for IPv4 multicast naming another prefix. The unicast withdrawal takes
+/// effect; the multicast one leaves the unicast route for its prefix.
+///
+/// Only one MP_UNREACH_NLRI: RFC 7606 §3(g) — "If the MP_REACH_NLRI
+/// attribute or the MP_UNREACH_NLRI [RFC4760] attribute appears more than
+/// once in the UPDATE message, then a NOTIFICATION message MUST be sent
+/// with the Error Subcode \"Malformed Attribute List\"" — so an UPDATE with
+/// two never reaches `handle_update` (the decoder resets the session; see
+/// `transport::tests::error_paths::duplicate_mp_unreach_on_the_wire_resets_the_session`).
 #[test]
-fn mp_unreach_for_unsupported_family_does_not_block_a_supported_one() {
+fn mp_unreach_for_ipv4_multicast_beside_a_classic_withdrawal() {
     let p = peer();
     let mut ari = AdjRibIn::new(p);
     let mut rib = LocRib::new();
     let mut ari_v6 = AdjRibIn::new(p);
     let mut rib_v6 = LocRib::new();
-
-    for prefix in ["2001:db8:1::/48", "2001:db8:2::/48"] {
+    for prefix in ["10.0.0.0/8", "10.1.0.0/16"] {
         let n = apply(
-            v6_announcement(prefix, AsPath::from_sequence(vec![Asn::new(65009)])),
+            unicast_v4_announcement(prefix),
             &mut ari,
             &mut rib,
             &mut ari_v6,
@@ -154,21 +166,14 @@ fn mp_unreach_for_unsupported_family_does_not_block_a_supported_one() {
         );
         assert!(n.is_none(), "setup announcement was refused: {n:?}");
     }
-    assert_eq!(rib_v6.len(), 2);
 
     let n = apply(
         UpdateMessage {
-            withdrawn: vec![],
-            attributes: vec![
-                PathAttribute::MpUnreachNlri(MpUnreachNlri {
-                    afi_safi: AfiSafi::IPV4_MULTICAST,
-                    prefixes: vec![Prefix::V4(nlri("10.0.0.0/8"))],
-                }),
-                PathAttribute::MpUnreachNlri(MpUnreachNlri {
-                    afi_safi: AfiSafi::IPV6_UNICAST,
-                    prefixes: vec![Prefix::V6(nlri_v6("2001:db8:1::/48"))],
-                }),
-            ],
+            withdrawn: vec![nlri("10.1.0.0/16")],
+            attributes: vec![PathAttribute::MpUnreachNlri(MpUnreachNlri {
+                afi_safi: AfiSafi::IPV4_MULTICAST,
+                prefixes: vec![Prefix::V4(nlri("10.0.0.0/8"))],
+            })],
             announced: vec![],
         },
         &mut ari,
@@ -178,10 +183,13 @@ fn mp_unreach_for_unsupported_family_does_not_block_a_supported_one() {
     );
 
     assert!(n.is_none(), "{n:?}");
-    assert!(rib_v6.best(&nlri_v6("2001:db8:1::/48")).is_none());
     assert!(
-        rib_v6.best(&nlri_v6("2001:db8:2::/48")).is_some(),
-        "only the withdrawn IPv6 route may leave"
+        rib.best(&nlri("10.1.0.0/16")).is_none(),
+        "the classic withdrawal must take effect"
+    );
+    assert!(
+        rib.best(&nlri("10.0.0.0/8")).is_some(),
+        "the IPv4 multicast withdrawal removed the IPv4 unicast route"
     );
 }
 
