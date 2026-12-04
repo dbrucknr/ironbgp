@@ -298,10 +298,14 @@ impl Shared {
     /// Applies one notification to the live snapshot. Returns the slot to
     /// re-read, if any (see [`apply_update`]).
     fn apply(&self, update: &impl RouteUpdate) -> Option<RouteSlotV6> {
-        let (changed, reread) = apply_update(
-            &mut self.snapshot.write().expect("FibSnapshot poisoned"),
-            update,
-        );
+        let (changed, reread) = {
+            let mut snapshot = self.snapshot.write().expect("FibSnapshot poisoned");
+            let (changed, reread) = apply_update(&mut snapshot, update);
+            if changed {
+                snapshot.bump();
+            }
+            (changed, reread)
+        };
         if changed {
             let _ = self.change_tx.send(());
         }
@@ -314,7 +318,7 @@ impl Shared {
     /// The comparison runs under a read lock (this task is the only writer),
     /// the swap is a move under the write lock, and the old snapshot is freed
     /// after the lock is released.
-    fn install(&self, fresh: FibSnapshot) {
+    fn install(&self, mut fresh: FibSnapshot) {
         let first = self.status_tx.borrow().resyncs == 0;
         // Only tracked routes matter to lookups: a full BGP table that moved
         // between dumps must not wake every watcher.
@@ -324,10 +328,11 @@ impl Shared {
                 .read()
                 .expect("FibSnapshot poisoned")
                 .same_tracked(&fresh);
-        let old = mem::replace(
-            &mut *self.snapshot.write().expect("FibSnapshot poisoned"),
-            fresh,
-        );
+        let old = {
+            let mut snapshot = self.snapshot.write().expect("FibSnapshot poisoned");
+            fresh.generation = snapshot.generation + u64::from(changed);
+            mem::replace(&mut *snapshot, fresh)
+        };
         drop(old);
         self.status_tx.send_modify(|s| s.resyncs += 1);
         if changed {
@@ -623,9 +628,14 @@ async fn reread_sets<F: RouteFeed>(
             continue;
         };
         let mut snapshot = shared.snapshot.write().expect("FibSnapshot poisoned");
+        let mut redescribed = false;
         for set in sets {
-            changed |= snapshot.v6.redescribe(set);
+            redescribed |= snapshot.v6.redescribe(set);
         }
+        if redescribed {
+            snapshot.bump();
+        }
+        changed |= redescribed;
     }
     if changed {
         let _ = shared.change_tx.send(());

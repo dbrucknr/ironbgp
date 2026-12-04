@@ -26,7 +26,7 @@
 //   Histograms (control-plane stall instrumentation — PRODUCTION_READINESS.md PR-1)
 //     pathvectord_state_lock_wait_seconds{kind}                     — time queued for the DaemonState lock
 //     pathvectord_state_lock_hold_seconds{kind}                     — time the guard was held; kind names the call site
-//                                                                      (event_batch|rpki_reeval|rpki_install|fib_change|gr_deadline|
+//                                                                      (event_batch|rpki_reeval|rpki_install|fib_change|fib_recompute|gr_deadline|
 //                                                                       selection_deferral|max_prefix_idle|mrai|outbound_pump|
 //                                                                       outbound_heartbeat|grpc_* writes|grpc_read_* reads);
 //                                                                      buckets from 50 µs to 30 s, finer around a few ms

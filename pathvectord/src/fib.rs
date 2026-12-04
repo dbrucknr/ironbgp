@@ -96,7 +96,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pathvector_rib::{BestPathChange, oracle::NextHopOracle};
+use pathvector_rib::{
+    BestPathChange,
+    oracle::{NextHopOracle, ResolutionToken},
+};
 use pathvector_sys::{
     FibStatus, FibWrite, Forwarding, KernelOracle as SysOracle, RouteLedger, SnapshotHealth,
     fib::{Change, DegradedCause, ImmediateNextHop, Resolution, is_unrecorded},
@@ -274,6 +277,38 @@ impl NextHopOracle for DaemonOracle {
             log_recursive_next_hop(destination, prefix_len, target);
         }
         !recursive
+    }
+
+    /// The kernel snapshot's: raised under its write lock by every change to
+    /// the routes lookups use, each of which is then signalled to the event
+    /// loop, which calls `on_fib_change`.
+    fn generation(&self) -> Option<u64> {
+        Some(self.0.generation())
+    }
+
+    /// What every answer above is computed from: the reachability and metric
+    /// lookups, and the resolution (resolving route's length, table and
+    /// metric, whether it is attached, and the immediate next hop) of each
+    /// address `next_hop` carries. The install slot, the other input of
+    /// [`is_resolvable_for`](Self::is_resolvable_for), is fixed at start-up.
+    fn resolution_token(&self, next_hop: &NextHop) -> Option<ResolutionToken> {
+        let resolutions = match next_hop {
+            NextHop::V4(addr) => [self.0.resolve_v4(*addr), None],
+            NextHop::V6(addr) => [self.0.resolve_v6(*addr), None],
+            NextHop::V6WithLinkLocal { global, link_local } => [
+                (!global.is_unspecified())
+                    .then(|| self.0.resolve_v6(*global))
+                    .flatten(),
+                (!link_local.is_unspecified())
+                    .then(|| self.0.resolve_v6(*link_local))
+                    .flatten(),
+            ],
+        };
+        Some(ResolutionToken::new((
+            self.is_reachable(next_hop),
+            self.igp_metric(next_hop),
+            resolutions,
+        )))
     }
 
     fn igp_metric(&self, next_hop: &NextHop) -> Option<u32> {
