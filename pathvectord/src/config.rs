@@ -46,6 +46,14 @@ pub struct Config {
     /// What the sidecar added. Set by `persistence::restore`.
     #[serde(skip)]
     pub(crate) restored: crate::persistence::Restored,
+    /// Where a planned restart is recorded (`planned_restart.rs`). Not
+    /// present in TOML: `preflight` sets it beside the configuration file.
+    #[serde(skip)]
+    pub(crate) planned_restart_record: Option<PathBuf>,
+    /// How the previous process stopped. Set at startup, before any session,
+    /// from `planned_restart_record`.
+    #[serde(skip)]
+    pub(crate) previous_stop: crate::planned_restart::PreviousStop,
 }
 
 /// The two routing tables of the kernel integration.
@@ -97,6 +105,9 @@ impl DaemonConfig {
     }
 }
 
+// Each bool is a separate TOML key an operator sets; they are not a state
+// machine in disguise.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Deserialize)]
 pub struct DaemonConfig {
     /// This speaker's AS number. AS 0 and AS_TRANS are refused by
@@ -322,7 +333,8 @@ pub struct DaemonConfig {
     /// startup removes the kernel routes of a previous run (RFC 4724 §4.1), and
     /// set afterwards. So a lost session does not flap our routes at the peer,
     /// but a restart of pathvectord does: the peer removes them when the new
-    /// session establishes and learns them again.
+    /// session establishes and learns them again. After a planned restart,
+    /// `forwarding_state_after_restart` sets it on the first OPEN too.
     ///
     /// Set to `0` (the default) to list no address family.  Peers
     /// will still receive the GracefulRestart capability (required for EOR
@@ -418,6 +430,67 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub replay_timeout: u16,
+    /// Set the Forwarding State (F) bit for IPv4 and IPv6 unicast in the
+    /// first OPEN to each peer after a **planned** restart, so that a peer
+    /// that kept our routes across the restart keeps them until our
+    /// End-of-RIB instead of removing them when the session returns (RFC 4724
+    /// §4.2). Off by default. See ADR-027 and `PERSISTENCE.md`.
+    ///
+    /// A planned restart is one whose previous process stopped on SIGTERM or
+    /// SIGINT with `shutdown_mode = "retain"` while this was on: that stop
+    /// leaves a record at `planned_restart_record` (by default beside the
+    /// configuration file), and the next start removes it. After a
+    /// crash, a kill or any other stop there is no record and F stays clear,
+    /// as without this setting (RFC 4724 §4.1: "set the Forwarding State bit
+    /// to 1 after a planned restart, and to 0 in all other cases").
+    ///
+    /// F says the forwarding of our routes was preserved across the restart.
+    /// That is true only when it does not depend on this host, so the setting
+    /// is refused unless all of these hold:
+    ///
+    /// - `graceful_restart_time > 0` (otherwise no family is listed);
+    /// - `replay_timeout > 0`, so that End-of-RIB follows the controller's
+    ///   replay, and the peer's sweep at End-of-RIB removes exactly what was
+    ///   not replayed;
+    /// - `fib_install = false`, since startup removes the routes a previous
+    ///   run installed;
+    /// - `shutdown_mode = "retain"`.
+    ///
+    /// The operator must also check that the next hops of the advertised
+    /// routes forward without this host. A route withdrawn while the daemon
+    /// was down stays at the peer, stale, until our End-of-RIB.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as                       = 65001
+    /// bgp_id                         = "10.0.0.1"
+    /// fib_install                    = false
+    /// graceful_restart_time          = 300
+    /// replay_timeout                 = 60
+    /// shutdown_mode                  = "retain"
+    /// forwarding_state_after_restart = true
+    /// ```
+    #[serde(default)]
+    pub forwarding_state_after_restart: bool,
+    /// Where a planned restart is recorded for `forwarding_state_after_restart`
+    /// (ADR-027). Unset, it is the configuration file's path with
+    /// `.planned-restart` appended. Its directory must be writable by the
+    /// daemon's user: the stop writes the file and the next start removes it.
+    /// Where the configuration directory is not writable (often `/etc`), set
+    /// this to a path in a state directory the daemon owns. Startup warns,
+    /// and `/readyz` reports `planned_restart_record_unwritable`, if the
+    /// directory cannot be written while the setting is on; every restart
+    /// then clears the Forwarding State bit, as with the setting off.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as                       = 65001
+    /// bgp_id                         = "10.0.0.1"
+    /// forwarding_state_after_restart = true
+    /// planned_restart_record         = "/var/lib/pathvectord/planned-restart"
+    /// ```
+    #[serde(default)]
+    pub planned_restart_record: Option<PathBuf>,
     /// RPKI Route Origin Validation via the RTR protocol (RFC 8210 / RFC 6810).
     ///
     /// When present, pathvectord connects to an external RPKI validator

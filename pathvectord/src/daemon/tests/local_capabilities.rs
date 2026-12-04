@@ -1,8 +1,8 @@
 //! ── build_local_capabilities — RFC 4724 §3 graceful restart advertisement ────
 
-use crate::daemon::gr_local::{LocalRestartBits, RestartState, SessionHistory};
+use crate::daemon::gr_local::{ForwardingState, LocalRestartBits, RestartState, SessionHistory};
 use crate::daemon::*;
-use pathvector_session::message::{Capability, GracefulRestartFamily};
+use pathvector_session::message::{BgpMessage, Capability, GracefulRestartFamily, OpenMessage};
 use pathvector_types::AfiSafi;
 
 fn find_gr(caps: &[Capability]) -> Option<(u8, u16, Vec<GracefulRestartFamily>)> {
@@ -73,7 +73,11 @@ fn test_build_local_capabilities_gr_clamps_at_4095() {
 
 /// A first OPEN to a peer, by whether the process counts as restarted.
 fn first_open(restart: RestartState) -> LocalRestartBits {
-    LocalRestartBits::for_open(SessionHistory::NeverEstablished, restart)
+    LocalRestartBits::for_open(
+        SessionHistory::NeverEstablished,
+        restart,
+        ForwardingState::NotPreserved,
+    )
 }
 
 /// RFC 4724 §4.1: the F bit "can be set only if the forwarding state has
@@ -109,7 +113,11 @@ fn test_build_local_capabilities_r_bit_set_when_restarting() {
     let caps = build_local_capabilities(
         65001,
         120,
-        LocalRestartBits::for_open(SessionHistory::NeverEstablished, RestartState::Restarted),
+        LocalRestartBits::for_open(
+            SessionHistory::NeverEstablished,
+            RestartState::Restarted,
+            ForwardingState::NotPreserved,
+        ),
         None,
     );
     let (flags, _, _) = find_gr(&caps).expect("GracefulRestart capability must be present");
@@ -140,7 +148,11 @@ fn test_build_local_capabilities_r_bit_ignored_when_gr_disabled() {
     let caps = build_local_capabilities(
         65001,
         0,
-        LocalRestartBits::for_open(SessionHistory::NeverEstablished, RestartState::Restarted),
+        LocalRestartBits::for_open(
+            SessionHistory::NeverEstablished,
+            RestartState::Restarted,
+            ForwardingState::NotPreserved,
+        ),
         None,
     );
     let (flags, _, _) = find_gr(&caps).expect("GracefulRestart capability must be present");
@@ -188,6 +200,7 @@ fn spawn_cfg(gr_time: u16, configured_restarting: bool, age: std::time::Duration
         configured_restarting,
         confederation_id: None,
         startup_instant: std::time::Instant::now().checked_sub(age).unwrap(),
+        first_open_forwarding: ForwardingState::NotPreserved,
         md5_enforcement: Md5Enforcement::Required,
     }
 }
@@ -264,4 +277,71 @@ fn spawn_config_capabilities_includes_role_when_configured() {
             .any(|c| matches!(c, Capability::Role(Role::Provider))),
         "Capability::Role(Provider) must be present"
     );
+}
+
+/// The Graceful Restart capability of the first OPEN, on the wire.
+fn first_open_gr_bytes(first_open_forwarding: ForwardingState) -> Vec<u8> {
+    let mut cfg = spawn_cfg(300, false, std::time::Duration::from_secs(0));
+    cfg.first_open_forwarding = first_open_forwarding;
+    let open = BgpMessage::Open(OpenMessage {
+        version: 4,
+        my_as: 65001,
+        hold_time: 90,
+        bgp_id: std::net::Ipv4Addr::new(10, 0, 0, 1),
+        capabilities: first_caps(&cfg, None),
+    })
+    .encode();
+    // RFC 5492 §4: capability code 64 (RFC 4724 §3), length 10: two octets
+    // of Restart Flags and Restart Time, then two <AFI, SAFI, Flags> tuples.
+    let at = open
+        .windows(2)
+        .position(|w| w == [64, 10])
+        .unwrap_or_else(|| panic!("no Graceful Restart capability in {open:02x?}"));
+    open[at..at + 12].to_vec()
+}
+
+/// RFC 4724 §3, the bytes derived from the figure, not from the encoder:
+/// Restart Flags are the top 4 bits, R the most significant, and RFC 8538 §2
+/// puts "N" in the next one, so N alone is 0x4 and with Restart Time 300
+/// (0x12c) the first two octets are 0x41 0x2c. Each family is AFI (2
+/// octets), SAFI (1), then its Flags, whose most significant bit is F:
+/// IPv4 unicast 00 01 01, IPv6 unicast 00 02 01.
+#[test]
+fn first_open_gr_capability_on_the_wire_by_forwarding_state() {
+    assert_eq!(
+        first_open_gr_bytes(ForwardingState::NotPreserved),
+        [64, 10, 0x41, 0x2c, 0, 1, 1, 0x00, 0, 2, 1, 0x00],
+        "F clear for both families"
+    );
+    assert_eq!(
+        first_open_gr_bytes(ForwardingState::Preserved),
+        [64, 10, 0x41, 0x2c, 0, 1, 1, 0x80, 0, 2, 1, 0x80],
+        "F set for both families"
+    );
+}
+
+/// ADR-027: `first_open_forwarding` governs the first OPEN only. The OPEN
+/// that re-establishes a session this process had keeps F set (RFC 8538 §4),
+/// and R is still decided by `restarting` alone.
+#[test]
+fn spawn_config_first_open_forwarding_reaches_the_first_open_only() {
+    for (first_open_forwarding, expected) in [
+        (ForwardingState::Preserved, true),
+        (ForwardingState::NotPreserved, false),
+    ] {
+        let mut cfg = spawn_cfg(120, false, std::time::Duration::from_secs(0));
+        cfg.first_open_forwarding = first_open_forwarding;
+        let caps = cfg.capabilities(None, 65001, SessionHistory::NeverEstablished);
+        let (flags, _, families) = find_gr(&caps.open).expect("GracefulRestart must be present");
+        assert_eq!(flags & 0x08, 0, "R bit, {first_open_forwarding:?}");
+        assert!(
+            families.iter().all(|f| f.forwarding_preserved == expected),
+            "first OPEN, {first_open_forwarding:?}: {families:?}"
+        );
+        let (_, _, families) = find_gr(&caps.reconnect).expect("GracefulRestart must be present");
+        assert!(
+            families.iter().all(|f| f.forwarding_preserved),
+            "reconnect OPEN, {first_open_forwarding:?}"
+        );
+    }
 }
