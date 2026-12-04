@@ -43,8 +43,8 @@ pub(super) fn handle_session_retired(
         .get(&peer_ip)
         .copied()
         .map(|remote_as| (remote_as, s.rib.local_as));
-    // Each teardown walks the whole Loc-RIB, so skip it if `Terminated` has
-    // done it and no later session has been Established since.
+    // Skip the teardown if `Terminated` has done it and no later session has
+    // been Established since: it would find nothing left to change.
     let torn_down =
         s.removal_torn_down.remove(&peer_ip) && !s.rib.peer_types.contains_key(&peer_ip);
     if !torn_down {
