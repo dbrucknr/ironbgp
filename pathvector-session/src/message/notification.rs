@@ -1,5 +1,6 @@
 use super::error::CodecError;
 use super::header::{MessageType, encode_header};
+use super::shutdown::ShutdownCommunication;
 use super::{Cursor, Writer};
 
 /// A BGP NOTIFICATION message (type 3).
@@ -113,7 +114,7 @@ impl NotificationError {
         }
     }
 
-    fn as_codes(&self) -> (u8, u8) {
+    pub(super) fn as_codes(&self) -> (u8, u8) {
         match self {
             Self::MessageHeader(s) => (1, s.as_u8()),
             Self::OpenMessage(s) => (2, s.as_u8()),
@@ -328,13 +329,16 @@ pub fn encode_shutdown_message(msg: &str) -> Vec<u8> {
 
 /// Decode a RFC 9003 shutdown reason from the `data` field of a CEASE NOTIFICATION.
 ///
-/// Returns `None` if the data is empty, the length byte is out of range, or the
-/// bytes are not valid UTF-8.
+/// Returns `None` if the data is empty, the Length is more than the octets that
+/// follow it, or those it covers are not valid UTF-8. A Length of zero is the
+/// empty string. [`ShutdownCommunication`] tells these apart.
 #[must_use]
 pub fn decode_shutdown_message(data: &[u8]) -> Option<String> {
-    let (&len, rest) = data.split_first()?;
-    let end = (len as usize).min(rest.len());
-    String::from_utf8(rest[..end].to_vec()).ok()
+    match ShutdownCommunication::parse(data) {
+        ShutdownCommunication::Text(text) => Some(text.to_owned()),
+        ShutdownCommunication::Absent => (!data.is_empty()).then(String::new),
+        ShutdownCommunication::Truncated { .. } | ShutdownCommunication::InvalidUtf8(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -627,14 +631,6 @@ mod tests {
     #[test]
     fn test_rfc9003_empty_data_returns_none() {
         assert!(decode_shutdown_message(&[]).is_none());
-    }
-
-    #[test]
-    fn test_rfc9003_length_byte_exceeds_remaining_data() {
-        // length byte says 10 bytes but only 3 follow — should clamp gracefully
-        let data = vec![10u8, b'h', b'i', b'!'];
-        let decoded = decode_shutdown_message(&data).unwrap();
-        assert_eq!(decoded, "hi!");
     }
 
     #[test]

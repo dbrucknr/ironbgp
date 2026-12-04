@@ -72,6 +72,11 @@ Log levels: `error`, `warn`, `info`, `debug`, `trace`. Use `info` in production 
 shows session lifecycle events and UPDATE processing counts. Use `debug` for per-attribute
 parsing detail.
 
+When a peer ends a session with a shutdown message (RFC 9003), also inside a Hard Reset,
+it is logged at `info` as `the peer sent a shutdown communication`, with the peer and
+the message. The text is the peer's and is written escaped. A malformed one is a `warn`
+with the bytes in hexadecimal.
+
 On startup you should see:
 
 ```

@@ -16,6 +16,7 @@ mod outbound_bounds_tests;
 #[cfg(test)]
 mod prop_tests;
 mod route_refresh;
+mod shutdown;
 mod size;
 mod update;
 
@@ -30,6 +31,7 @@ pub use notification::{
 pub(crate) use open::encode_capability_value;
 pub use open::{Capability, GracefulRestartFamily, OpenMessage};
 pub use route_refresh::{RouteRefreshMessage, RouteRefreshSubtype};
+pub use shutdown::ShutdownCommunication;
 pub use size::{EncodeError, MessageSizeLimit};
 pub use update::{
     AttributeDecodeError, AttributeErrorPolicy, MpReachNlri, MpUnreachNlri, PathAttribute, Prefix,

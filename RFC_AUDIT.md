@@ -1374,7 +1374,8 @@ Administrative Reset setting, there being nothing that sends it.
 |---|---|---|
 | `RemovePeer` deleted the peer's routes and sent a plain Cease, so an N-bit peer retained ours | Confirmed gap (reproduced) | Fixed: `SessionCommand::HardStop` |
 | `encode_shutdown_message` cut at 128 octets without regard to character boundaries, so a long non-ASCII message could be sent as invalid UTF-8 (RFC 9003 §2) | ~~Found while reading~~ **Confirmed gap, fixed 2026-11-30** (pull 274) | Cut to the whole characters that fit in 128 octets |
-| A received shutdown communication, plain or inside a Hard Reset (§5.2), is not decoded or reported as text | Found while reading | Open, `TODO.md` |
+| A received shutdown communication, plain or inside a Hard Reset (§5.2), is not decoded or reported as text | ~~Found while reading~~ **Confirmed gap, fixed 2026-12-04** (issue #104) | Logged by `pathvector-session` (`transport/shutdown_log.rs`) |
+| `decode_shutdown_message` accepted a Length longer than the data and returned what was there (RFC 9003 §2); its test asserted it | **Confirmed gap, fixed 2026-12-04** (issue #104) | `ShutdownCommunication::parse` reports it as truncated; `decode_shutdown_message` returns `None` |
 
 ---
 
