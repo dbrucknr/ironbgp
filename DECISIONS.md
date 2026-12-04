@@ -1290,3 +1290,46 @@ NOTIFICATION message". For that peer `retain` was no gentler than `withdraw`.
   clear (RFC 4724 §4.2): this change does not close the restart gap of #282.
 - In `retain`, `SessionEvent::Retired` reports `NotOwed` for such a peer; the shutdown counts
   it clean once the connection is closed.
+
+---
+
+## ADR-030 — An incorrect multiprotocol attribute resets the session
+
+**Date:** 2026-12-04  
+**Status:** Accepted (issue #353).
+
+### Context
+
+RFC 7606 §3(j) allows treat-as-withdraw only when the NLRI and any `MP_REACH_NLRI` /
+`MP_UNREACH_NLRI` were successfully parsed. Otherwise "the "session reset" approach (or the
+"AFI/SAFI disable" approach) MUST be followed", and §7.11 says the same of an unexpected
+next-hop length. The RFC leaves the choice between the two.
+
+### Decision
+
+1. Reset the session, with UPDATE Message Error / Optional Attribute Error and the attribute
+   as Data (RFC 4760 §7, RFC 4271 §6.3).
+2. Judge the next hop and NLRI only for the families whose encodings are implemented
+   (AFI 1 and 2, SAFI 1 and 2). For another family the attribute does not reset the session:
+   nothing of that family is ever installed, so there is no route to protect, and its
+   encoding being unknown here is not evidence that the peer is wrong. Framing and attribute
+   flags are common to every family and are judged for all.
+
+### Why not AFI/SAFI disable
+
+It would keep the other families up, but needs per-family state in the session and the RIB:
+remove that family's routes from this peer, ignore its later UPDATEs until the session
+restarts, stop advertising to it, and decide how this interacts with Graceful Restart,
+Route Refresh and End-of-RIB. RFC 4760 §7 also permits ending the session, and a reset
+reuses a path that is already tested.
+
+### Consequences
+
+* One broken IPv6 attribute also takes down the IPv4 routes of that session.
+* A peer that sends the same attribute after every reconnect makes the session cycle,
+  paced by the IdleHoldTimer (ADR-023).
+* Where Graceful Restart with the RFC 8538 "N" bit was negotiated, routes may be retained
+  across the reset, as after any other error NOTIFICATION.
+* AFI/SAFI disable can be added later without changing which UPDATEs are judged incorrect:
+  `MpAttrError` already separates the verdict from the reaction.
+
