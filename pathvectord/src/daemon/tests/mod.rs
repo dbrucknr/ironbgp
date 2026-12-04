@@ -504,7 +504,7 @@ fn propagate_and_flush(
         local_as,
         local_as,
         bgp_id,
-        false,
+        pathvector_rib::next_hop::NextHopTreatment::from(false),
         false,
     );
     flush_updates(peer_ip, vec![decision], MAX_LEN, tx, peer_type, true).is_ok()

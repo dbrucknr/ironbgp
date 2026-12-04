@@ -130,7 +130,9 @@ impl NextHopTreatment {
 }
 
 /// `next_hop_self` alone, for callers and tests that have no originated-route
-/// setting.
+/// setting. It always rewrites originated routes, so a daemon path must not
+/// rely on it: `pathvectord`'s propagation takes a `NextHopTreatment`, built
+/// from the peer's settings, not a `bool` (#405).
 impl From<bool> for NextHopTreatment {
     fn from(next_hop_self: bool) -> Self {
         Self::new(next_hop_self, OriginatedNextHop::Rewrite)

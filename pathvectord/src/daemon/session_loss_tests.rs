@@ -512,3 +512,51 @@ fn gr_end_of_rib_prune_of_v6_emits_withdrawn_route_event() {
     assert!(withdraws_v6(&sent_to(&mut state, &mut rx, PEER_B)));
     assert_eq!(route_events(&mut events, n6()), withdrawn_event());
 }
+
+// ── What a session loss says about other peers' IPv4 routes (#405, #107) ────
+
+fn other_n4() -> Nlri<std::net::Ipv4Addr> {
+    "172.16.0.0/12".parse().unwrap()
+}
+
+fn v4_route_events(
+    events: &mut broadcast::Receiver<proto::RouteEvent>,
+) -> Vec<(proto::RouteEventType, String)> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .map(|e| {
+            let kind = proto::RouteEventType::try_from(e.r#type).unwrap();
+            let prefix = e
+                .route
+                .map(|r| r.prefix)
+                .or(e.withdrawn_prefix)
+                .unwrap_or_default();
+            (kind, prefix)
+        })
+        .collect()
+}
+
+/// RFC 4271 §9.2: a session loss advertises the newly unfeasible and newly
+/// installed routes. A prefix the lost peer never supplied has not changed:
+/// a `watch_routes` subscriber hears about the lost peer's prefix only, as
+/// the IPv6 test above checks for IPv6.
+#[test]
+fn session_loss_emits_route_events_only_for_changed_v4_prefixes() {
+    let (mut state, mut rx) = established();
+    feed(&mut state, PEER_A, announce_v4(&[AS_A]));
+    let mut other = announce_v4(&[AS_C]);
+    other.announced = vec![other_n4()];
+    feed(&mut state, PEER_C, other);
+    drain(&mut state, &mut rx);
+    let mut events = state.route_tx.subscribe();
+
+    state.on_terminated(IpAddr::V4(PEER_A), TerminationReason::Unclean, true);
+
+    assert_eq!(
+        v4_route_events(&mut events),
+        [(proto::RouteEventType::Withdrawn, n4().to_string())]
+    );
+    for msg in sent_to(&mut state, &mut rx, PEER_B) {
+        assert!(!msg.announced.contains(&other_n4()), "{msg:?}");
+        assert!(!msg.withdrawn.contains(&other_n4()), "{msg:?}");
+    }
+}
