@@ -419,6 +419,56 @@ async fn sets_no_route_uses_are_freed() {
     assert!(state.read().await.originated_attrs.is_empty());
 }
 
+/// Re-originating routes with no rare attribute at all also frees the sets
+/// they used, in both families, however many there were.
+#[tokio::test]
+async fn sets_replaced_by_routes_without_rare_attributes_are_freed() {
+    for distinct in [3_u32, 2_000] {
+        let (state, _receivers) = make_state_configured(LOCAL_AS, &[], |_| {});
+        let state = Arc::new(RwLock::new(state));
+        let service = origination_service(Arc::clone(&state));
+        let routes = |with_community: bool| -> Vec<OriginateRouteRequest> {
+            (0..distinct)
+                .flat_map(|i| {
+                    let [_, _, b, c] = i.to_be_bytes();
+                    let communities = if with_community { vec![i] } else { vec![] };
+                    [
+                        OriginateRouteRequest {
+                            prefix: format!("10.100.{b}.{c}/32"),
+                            communities: communities.clone(),
+                            ..Req::v4("unused").into_proto()
+                        },
+                        OriginateRouteRequest {
+                            prefix: format!("2001:db8:{b:x}{c:02x}::/48"),
+                            communities,
+                            ..Req::v6("unused").into_proto()
+                        },
+                    ]
+                })
+                .collect()
+        };
+        service
+            .originate_routes(Request::new(OriginateRoutesRequest {
+                routes: routes(true),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(state.read().await.originated_attrs.len(), distinct as usize);
+        service
+            .originate_routes(Request::new(OriginateRoutesRequest {
+                routes: routes(false),
+            }))
+            .await
+            .unwrap();
+        let state = state.read().await;
+        assert!(
+            state.originated_attrs.is_empty(),
+            "{distinct} sets: {} left",
+            state.originated_attrs.len()
+        );
+    }
+}
+
 /// Churn through many more distinct sets than are ever originated at once,
 /// with a peer that is sent every change: the interner stays bounded, and
 /// is empty once every route is withdrawn and the peer has been told.

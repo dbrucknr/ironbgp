@@ -29,8 +29,9 @@ const ALWAYS_SWEEP_BELOW: usize = 1024;
 ///
 /// The interner holds a strong reference to each value. An entry is unused
 /// once that reference is the only one left, and a sweep frees it. The caller
-/// reports work through [`intern`](Self::intern) and
-/// [`released`](Self::released) and calls [`maybe_sweep`](Self::maybe_sweep)
+/// reports work through [`intern`](Self::intern), called for every route it
+/// stores, with or without rare attributes, and [`released`](Self::released),
+/// for every route it drops, and calls [`maybe_sweep`](Self::maybe_sweep)
 /// after each batch. A sweep runs when fewer than 1,024 entries are held, or
 /// once the operations since the last sweep reach the number of entries it
 /// left. So:
@@ -66,9 +67,12 @@ impl RareAttrsInterner {
     /// The shared allocation equal to `rare`, or `rare` itself, now shared,
     /// when no equal value is held. `None` (a route with no rare attribute)
     /// stays `None`.
+    ///
+    /// Every call counts toward the next sweep, `None` included: the route
+    /// may replace one whose set it no longer uses.
     pub fn intern(&mut self, rare: Option<Arc<RareAttrs>>) -> Option<Arc<RareAttrs>> {
+        self.ops_since_sweep = self.ops_since_sweep.saturating_add(1);
         let rare = rare?;
-        self.ops_since_sweep += 1;
         if let Some(shared) = self.entries.get(&*rare) {
             return Some(Arc::clone(shared));
         }
@@ -77,8 +81,8 @@ impl RareAttrsInterner {
     }
 
     /// Records that `routes` routes stopped using whatever set they held:
-    /// they were withdrawn. A route replaced through [`intern`](Self::intern)
-    /// needs no separate report.
+    /// they were withdrawn. A route replaced through [`intern`](Self::intern),
+    /// with or without rare attributes, needs no separate report.
     pub fn released(&mut self, routes: usize) {
         self.ops_since_sweep = self.ops_since_sweep.saturating_add(routes);
     }
@@ -269,6 +273,25 @@ mod tests {
         drop(held);
         interner.released(1);
         assert!(interner.maybe_sweep());
+        assert!(interner.is_empty());
+    }
+
+    /// A route replaced by one with no rare attribute (`None`) also stops
+    /// using its set, and must count toward the next sweep.
+    #[test]
+    fn a_replacement_without_rare_attributes_counts_toward_the_sweep() {
+        let mut interner = RareAttrsInterner::new();
+        drop(interner.intern(with_community(1)));
+        interner.sweep();
+        assert_eq!(interner.len(), 0, "precondition: swept");
+        let held = interner.intern(with_community(2));
+        interner.maybe_sweep();
+        drop(held);
+        assert!(interner.intern(None).is_none());
+        assert!(
+            interner.maybe_sweep(),
+            "the replacement is work since the sweep"
+        );
         assert!(interner.is_empty());
     }
 

@@ -1186,7 +1186,11 @@ built one by one from management requests, so nothing shared them.
 4. **Eviction.** The interner holds a strong reference. A sweep drops entries it alone
    references, and shrinks the table after a large release. After each origination or
    withdrawal batch it sweeps if it holds fewer than 1,024 entries, or once the routes
-   interned and withdrawn since the last sweep reach the number of entries that sweep kept.
+   originated and withdrawn since the last sweep reach the number of entries that sweep
+   kept. Every originated route counts, with or without rare attributes: one with none
+   (`rare` is `None`) may replace a route whose set is now unused. Only these four batch
+   functions add, replace or remove originated routes; peer paths cannot, since no peer
+   may have the unspecified address that keys them.
    So after any batch it holds fewer than 1,024 entries or fewer than twice the sets in use
    at the last sweep, and the sweep costs O(1) per route, amortized. A set still referenced
    elsewhere (a reader's snapshot, an Adj-RIB-Out the pump has not reached) is kept until a
