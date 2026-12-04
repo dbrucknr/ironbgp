@@ -27,13 +27,7 @@ fn router_open() -> Vec<u8> {
 }
 
 fn peer_up_with(sent: &[u8], received: &[u8]) -> Vec<u8> {
-    peer_up(
-        &peer(),
-        "192.0.2.254".parse().unwrap(),
-        sent,
-        received,
-        &[],
-    )
+    peer_up(&peer(), "192.0.2.254".parse().unwrap(), sent, received, &[])
 }
 
 /// RFC 7854 §4.10: "Sent OPEN Message: The full OPEN message transmitted by
