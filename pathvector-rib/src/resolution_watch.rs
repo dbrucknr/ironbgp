@@ -23,6 +23,11 @@
 //!   tokens will not show: the change may be undone before the next
 //!   `reresolve`, which then finds every token as it was. Such an evaluation
 //!   marks its prefix `dirty`, and the next `reresolve` owes it a re-run.
+//! - A token is cached only if it was read, with no change in between, at
+//!   the generation `synced` names; otherwise it is cached as unknown, and
+//!   the next `reresolve` queues its next hop. A change that makes the
+//!   generation differ is one the oracle has signalled, so that `reresolve`
+//!   follows.
 //! - An oracle without a generation is not tracked: every `reresolve` re-runs
 //!   every prefix with a next hop, as `recompute_all` did before.
 
@@ -88,14 +93,47 @@ impl<A: IpAddress> ResolutionWatch<A> {
         next_hop: NextHop,
         oracle: &dyn NextHopOracle,
     ) {
-        let tokens = &mut self.tokens;
-        self.dependents
-            .entry(next_hop)
-            .or_insert_with(|| {
-                tokens.insert(next_hop, oracle.resolution_token(&next_hop));
-                BTreeSet::new()
-            })
-            .insert(key);
+        if let Some(keys) = self.dependents.get_mut(&next_hop) {
+            keys.insert(key);
+            return;
+        }
+        let token = self.read_token(&next_hop, oracle);
+        self.tokens.insert(next_hop, token);
+        self.dependents.insert(next_hop, BTreeSet::from([key]));
+    }
+
+    /// `next_hop`'s token, if it was read at the generation the cache
+    /// describes (`synced`, which a first read sets); otherwise `None`, which
+    /// the next [`reresolve`](Self::reresolve) treats as changed.
+    ///
+    /// A token read at another generation would be cached as if the cache
+    /// described it. A first evaluation then sets `synced` at its own
+    /// generation and counts as in sync with that token, so a change between
+    /// the read and the evaluation, undone before the next `reresolve`, would
+    /// leave the prefix as it was evaluated with no token showing it. Every
+    /// read that can generation-mismatch goes through here; the reads in
+    /// `reresolve` are bracketed by its own generation check.
+    fn read_token(
+        &mut self,
+        next_hop: &NextHop,
+        oracle: &dyn NextHopOracle,
+    ) -> Option<ResolutionToken> {
+        if crate::mutants::active(crate::mutants::Mutant::TokenReadOutsideGenerationCheck) {
+            return oracle.resolution_token(next_hop);
+        }
+        let before = oracle.generation()?;
+        let token = oracle.resolution_token(next_hop);
+        if oracle.generation() != Some(before) {
+            return None;
+        }
+        match self.synced {
+            Synced::Never => {
+                self.synced = Synced::At(before);
+                token
+            }
+            Synced::At(g) if g == before => token,
+            Synced::At(_) | Synced::Untracked | Synced::Unsettled => None,
+        }
     }
 
     /// `key` no longer has a candidate through `next_hop`.

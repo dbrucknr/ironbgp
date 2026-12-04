@@ -13,6 +13,9 @@ pub(crate) enum Mutant {
     /// A next hop that changes again while its dependents are being walked
     /// keeps its cursor: the prefixes already walked are not run again.
     ChangeDuringWalkKeepsCursor,
+    /// A next hop's first token is read without the generation check, and
+    /// cached as if read at the generation the cache describes.
+    TokenReadOutsideGenerationCheck,
 }
 
 #[cfg(test)]

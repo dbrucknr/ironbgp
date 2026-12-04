@@ -51,6 +51,18 @@ struct Kernel {
     /// Without a generation: an oracle that cannot say what changed.
     tracked: bool,
     asked: RefCell<BTreeMap<IpAddr, usize>>,
+    /// A change to make in the middle of a `LocRib` call; see [`Kernel::arm`].
+    armed: RefCell<Option<Armed>>,
+}
+
+/// A change the kernel makes at a chosen moment inside a `LocRib` call.
+struct Armed {
+    /// Still waiting for a token read before counting generation reads.
+    after_token: bool,
+    /// Generation reads to let through, then the change is made at the
+    /// start of the next one (before it is answered).
+    skip: u32,
+    change: Box<dyn FnOnce(&Kernel)>,
 }
 
 fn covers(net: Ipv4Addr, len: u8, addr: Ipv4Addr) -> bool {
@@ -65,6 +77,7 @@ impl Kernel {
             generation: Cell::new(0),
             tracked: true,
             asked: RefCell::new(BTreeMap::new()),
+            armed: RefCell::new(None),
         };
         for (prefix, kind) in routes {
             kernel.add(prefix, *kind);
@@ -115,6 +128,38 @@ impl Kernel {
         }
     }
 
+    /// Makes `change` at the start of a later `generation()` read: after
+    /// `skip` reads have been answered, counted from the next token read if
+    /// `after_token`, or from now.
+    fn arm(&self, after_token: bool, skip: u32, change: impl FnOnce(&Kernel) + 'static) {
+        *self.armed.borrow_mut() = Some(Armed {
+            after_token,
+            skip,
+            change: Box::new(change),
+        });
+    }
+
+    fn fire_if_due(&self) {
+        let due = {
+            let mut armed = self.armed.borrow_mut();
+            match armed.as_mut() {
+                Some(a) if !a.after_token && a.skip == 0 => armed.take(),
+                Some(a) if !a.after_token => {
+                    a.skip -= 1;
+                    None
+                }
+                _ => None,
+            }
+        };
+        if let Some(a) = due {
+            (a.change)(self);
+        }
+    }
+
+    fn is_armed(&self) -> bool {
+        self.armed.borrow().is_some()
+    }
+
     fn asked(&self, destination: &str) -> usize {
         let nlri: Nlri<Ipv4Addr> = destination.parse().unwrap();
         let dest = IpAddr::V4(nlri.prefix().ip());
@@ -160,12 +205,18 @@ impl NextHopOracle for Kernel {
     }
 
     fn generation(&self) -> Option<u64> {
+        self.fire_if_due();
         self.tracked.then(|| self.generation.get())
     }
 
     fn resolution_token(&self, next_hop: &NextHop) -> Option<ResolutionToken> {
-        self.tracked
-            .then(|| ResolutionToken::new(self.matching(Self::v4(next_hop))))
+        let token = self
+            .tracked
+            .then(|| ResolutionToken::new(self.matching(Self::v4(next_hop))));
+        if let Some(a) = self.armed.borrow_mut().as_mut() {
+            a.after_token = false;
+        }
+        token
     }
 }
 
@@ -355,6 +406,260 @@ fn a_route_selected_while_a_change_was_undone_is_run_again() {
 fn negative_control_the_undone_change_check_fails_without_dirty_marking() {
     let _on = activate(Mutant::NoDirtyMarking);
     assert!(check_change_undone_before_reresolve().is_err());
+}
+
+/// The first route through X, in a fresh Loc-RIB: the route that resolves X
+/// goes at a chosen moment after X's first token is read (`skip` generation
+/// reads later), comes back before the change is seen, and the change is then
+/// seen. §9.1.2: X is resolvable again, so the route MUST be selected.
+///
+/// `skip` 0 is the ordering Codex found on #427: the token was read before
+/// anything read the generation, and the first evaluation took the
+/// generation after the change as the one the token was read at.
+fn check_change_around_the_first_token_read(skip: u32) -> Result<(), String> {
+    let k = Kernel::new(&[("10.0.0.0/8", FWD)]);
+    let mut rib = LocRib::new();
+    k.arm(true, skip, |k| k.remove("10.0.0.0/8"));
+    insert(&mut rib, 1, "198.18.0.0/24", X, &k);
+    if k.is_armed() {
+        return Err(format!("skip {skip}: the change was never made"));
+    }
+    k.add("10.0.0.0/8", FWD);
+    let _ = settle(&mut rib, &k);
+    if rib.best(&nlri("198.18.0.0/24")).is_none() {
+        return Err(format!(
+            "skip {skip}: 198.18.0.0/24 is not selected, though X resolves"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_change_undone_around_a_next_hops_first_token_read_is_seen() {
+    for skip in 0..3 {
+        check_change_around_the_first_token_read(skip).unwrap();
+    }
+}
+
+#[test]
+fn negative_control_the_first_token_check_fails_when_the_read_is_not_bracketed() {
+    let _on = activate(Mutant::TokenReadOutsideGenerationCheck);
+    let err = check_change_around_the_first_token_read(0).unwrap_err();
+    assert!(err.contains("is not selected"), "{err}");
+}
+
+/// The same, when X's dependents all went and a route through X comes back:
+/// its token is read afresh, after the cache was synced.
+fn check_change_around_a_relink(skip: u32) -> Result<(), String> {
+    let k = Kernel::new(&[("10.0.0.0/8", FWD)]);
+    let mut rib = LocRib::new();
+    insert(&mut rib, 1, "198.18.0.0/24", Y, &k);
+    insert(&mut rib, 2, "198.18.1.0/24", X, &k);
+    let _ = settle(&mut rib, &k);
+    let _ = rib.withdraw(&peer(2), &nlri("198.18.1.0/24"), &k);
+    k.arm(true, skip, |k| k.remove("10.0.0.0/8"));
+    // Replacing peer 1's route through Y with one through X.
+    insert(&mut rib, 1, "198.18.0.0/24", X, &k);
+    // Fewer generation reads than `skip`: the change comes after the call.
+    if let Some(a) = k.armed.borrow_mut().take() {
+        (a.change)(&k);
+    }
+    k.add("10.0.0.0/8", FWD);
+    let _ = settle(&mut rib, &k);
+    if rib.best(&nlri("198.18.0.0/24")).is_none() {
+        return Err(format!("skip {skip}: 198.18.0.0/24 is not selected"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_change_undone_around_a_relinked_next_hops_token_read_is_seen() {
+    for skip in 0..3 {
+        check_change_around_a_relink(skip).unwrap();
+    }
+}
+
+/// One step of [`incremental_selection_matches_a_full_recompute`].
+#[derive(Debug, Clone)]
+enum Op {
+    Insert {
+        peer: u8,
+        prefix: usize,
+        next_hop: usize,
+    },
+    Withdraw {
+        peer: u8,
+        prefix: usize,
+    },
+    /// Add or remove kernel route `route`, now.
+    Toggle {
+        route: usize,
+    },
+    /// Add or remove kernel route `route` at the start of a generation read
+    /// inside the next `Insert` or `Withdraw`.
+    ToggleDuring {
+        route: usize,
+        skip: u32,
+        after_token: bool,
+    },
+    /// The change is seen; at most `steps` owed prefixes are run.
+    Reresolve {
+        steps: usize,
+    },
+}
+
+const PREFIXES: [&str; 6] = [
+    "198.18.0.0/24",
+    "198.18.1.0/24",
+    "198.19.0.0/24",
+    "10.1.1.0/26",
+    "10.1.1.0/25",
+    "172.16.1.0/28",
+];
+const NEXT_HOPS: [&str; 3] = [X, Y, "10.1.1.9"];
+const KERNEL_ROUTES: [(&str, Kind); 6] = [
+    ("10.0.0.0/8", Kind::Forward { metric: 50 }),
+    ("10.1.0.0/16", FWD),
+    ("10.1.1.0/24", Kind::Reject),
+    ("172.16.0.0/12", FWD),
+    ("172.16.1.0/24", Kind::Forward { metric: 5 }),
+    ("10.1.1.0/27", Kind::Forward { metric: 7 }),
+];
+
+fn toggle(k: &Kernel, route: usize) {
+    let (prefix, kind) = KERNEL_ROUTES[route];
+    let (net, len) = Kernel::parse(prefix);
+    let present = k.routes.borrow().iter().any(|r| (r.0, r.1) == (net, len));
+    if present {
+        k.remove(prefix);
+    } else {
+        k.add(prefix, kind);
+    }
+}
+
+fn op() -> impl proptest::strategy::Strategy<Value = Op> {
+    use proptest::prelude::*;
+    prop_oneof![
+        3 => (1u8..4, 0..PREFIXES.len(), 0..NEXT_HOPS.len())
+            .prop_map(|(peer, prefix, next_hop)| Op::Insert { peer, prefix, next_hop }),
+        1 => (1u8..4, 0..PREFIXES.len()).prop_map(|(peer, prefix)| Op::Withdraw { peer, prefix }),
+        2 => (0..KERNEL_ROUTES.len()).prop_map(|route| Op::Toggle { route }),
+        2 => (0..KERNEL_ROUTES.len(), 0u32..4, any::<bool>())
+            .prop_map(|(route, skip, after_token)| Op::ToggleDuring { route, skip, after_token }),
+        1 => (0usize..4).prop_map(|steps| Op::Reresolve { steps }),
+    ]
+}
+
+/// Op sequences, half of them starting with a kernel change armed for the
+/// first insert into the fresh Loc-RIB: the first evaluation is where the
+/// cache's generation is set, and a random sequence seldom puts a change
+/// there.
+fn ops() -> impl proptest::strategy::Strategy<Value = Vec<Op>> {
+    use proptest::prelude::*;
+    let armed_first = (0..KERNEL_ROUTES.len(), 0u32..4).prop_map(|(route, skip)| {
+        vec![Op::ToggleDuring {
+            route,
+            skip,
+            after_token: true,
+        }]
+    });
+    (
+        prop_oneof![Just(Vec::new()), armed_first],
+        proptest::collection::vec(op(), 0..40),
+    )
+        .prop_map(|(mut head, tail)| {
+            head.extend(tail);
+            head
+        })
+}
+
+/// After any interleaving of route changes, kernel changes (some made in the
+/// middle of an insert or withdrawal) and partly run re-resolutions, one more
+/// re-resolution run to the end leaves the Loc-RIB as selection from scratch
+/// against the kernel as it is: the oracle for the whole of ADR-034.
+fn check_incremental_matches_full(ops: &[Op]) -> Result<(), String> {
+    let k = Kernel::new(&[KERNEL_ROUTES[0], KERNEL_ROUTES[3]]);
+    let mut rib = LocRib::new();
+    for op in ops {
+        match *op {
+            Op::Insert {
+                peer: p,
+                prefix,
+                next_hop,
+            } => {
+                insert(&mut rib, p, PREFIXES[prefix], NEXT_HOPS[next_hop], &k);
+            }
+            Op::Withdraw { peer: p, prefix } => {
+                let _ = rib.withdraw(&peer(p), &nlri(PREFIXES[prefix]), &k);
+            }
+            Op::Toggle { route } => toggle(&k, route),
+            Op::ToggleDuring {
+                route,
+                skip,
+                after_token,
+            } => {
+                k.arm(after_token, skip, move |k| toggle(k, route));
+            }
+            Op::Reresolve { steps } => {
+                rib.reresolve(&k);
+                let mut left = steps;
+                let _ = rib.recompute_owed(&k, &mut || {
+                    let go = left > 0;
+                    left = left.saturating_sub(1);
+                    go
+                });
+            }
+        }
+    }
+    // A change still armed is made now, as a plain change.
+    if let Some(a) = k.armed.borrow_mut().take() {
+        (a.change)(&k);
+    }
+    let _ = settle(&mut rib, &k);
+    let mut fresh = rib.clone();
+    let _ = fresh.recompute_all(&k);
+    let got: Vec<_> = rib.best_routes().map(|(n, r)| (n, r.clone())).collect();
+    let want: Vec<_> = fresh.best_routes().map(|(n, r)| (n, r.clone())).collect();
+    if got != want {
+        return Err(format!("incremental {got:?}\nfrom scratch {want:?}"));
+    }
+    Ok(())
+}
+
+fn run_incremental_property(cases: u32) -> Result<(), String> {
+    use proptest::test_runner::{Config, TestCaseError, TestRunner};
+    let mut runner = TestRunner::new_with_rng(
+        Config {
+            cases,
+            failure_persistence: None,
+            ..Config::default()
+        },
+        proptest::test_runner::TestRng::deterministic_rng(
+            proptest::test_runner::RngAlgorithm::ChaCha,
+        ),
+    );
+    runner
+        .run(&ops(), |ops| {
+            check_incremental_matches_full(&ops).map_err(TestCaseError::fail)
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn incremental_selection_matches_a_full_recompute() {
+    run_incremental_property(2_000).unwrap();
+}
+
+#[test]
+fn negative_control_the_full_recompute_property_fails_without_the_bracketed_read() {
+    let _on = activate(Mutant::TokenReadOutsideGenerationCheck);
+    assert!(run_incremental_property(2_000).is_err());
+}
+
+#[test]
+fn negative_control_the_full_recompute_property_fails_without_dirty_marking() {
+    let _on = activate(Mutant::NoDirtyMarking);
+    assert!(run_incremental_property(2_000).is_err());
 }
 
 /// Two changes to X; the second comes when half of X's dependents have been
