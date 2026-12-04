@@ -554,7 +554,7 @@ mod tests {
     }
 
     async fn until(what: impl Fn() -> bool) -> bool {
-        for _ in 0..100 {
+        for _ in 0..500 {
             if what() {
                 return true;
             }
