@@ -13,7 +13,7 @@ pub use afi::{Afi, AfiSafi, Safi};
 pub use asn::{Asn, ReservedAsZero, SpeakerAsn};
 pub use aspath::{As4Path, AsPath, AsPathSegment};
 pub use attr::{Aggregator, AtomicAggregate, LocalPref, Med, NextHop, Origin, UnknownAttribute};
-pub use community::{Community, ExtendedCommunity, LargeCommunity};
+pub use community::{Community, ExtendedCommunity, LargeCommunities, LargeCommunity};
 pub use nlri::{InvalidPrefixLen, Nlri, ParsePrefixError};
 pub use peer_type::PeerType;
 pub use role::Role;

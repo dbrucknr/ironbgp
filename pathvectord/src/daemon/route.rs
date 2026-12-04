@@ -1030,7 +1030,7 @@ pub(super) fn process_update(
     let mut local_pref: Option<LocalPref> = None;
     let mut med: Option<Med> = None;
     let mut communities = Vec::new();
-    let mut large_communities = Vec::new();
+    let mut large_communities = pathvector_types::LargeCommunities::new();
     let mut extended_communities = Vec::new();
     let mut atomic_aggregate = false;
     let mut aggregator = None;

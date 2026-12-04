@@ -58,7 +58,7 @@ green even if a future change special-cased well-known communities.
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
 | Match condition: route carries a specific large community (global:local1:local2) | `src/condition.rs` | ✅ | `test_large_community_condition` |
-| Action: add large community to route | `src/action.rs` | ✅ | `test_add_large_community` |
+| Action: add large community to route; adding a value already held changes nothing (§3) | `src/action.rs` | ✅ | `test_add_large_community`, `test_add_large_community_is_idempotent` |
 | Action: remove large community from route | `src/action.rs` | ✅ | `test_remove_large_community` |
 
 ---

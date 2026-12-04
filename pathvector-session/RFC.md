@@ -35,7 +35,9 @@ Decision-making on received routes lives in `pathvector-rib`.
 | AGGREGATOR (type 7) encode/decode | `src/message/` | ✅ | `test_attr_aggregator_roundtrip` |
 | COMMUNITY (type 8) encode/decode — RFC 1997 | `src/message/` | ✅ | `test_attr_community_roundtrip` |
 | EXTENDED_COMMUNITIES (type 16) encode/decode — RFC 4360 | `src/message/` | ✅ | `test_attr_extended_community_roundtrip` |
-| LARGE_COMMUNITY (type 32) encode/decode — RFC 8092 | `src/message/` | ✅ | `test_attr_large_community_roundtrip` |
+| LARGE_COMMUNITY (type 32) encode/decode — RFC 8092 | `src/message/` | ✅ | `test_large_communities_roundtrip` |
+| RFC 8092 §3: redundant large communities are silently removed on receipt, and a duplicate cannot be encoded | `src/message/update.rs` | ✅ | `tests/large_community_duplicates.rs` |
+| RFC 8092 §6: a malformed LARGE_COMMUNITY (length not a non-zero multiple of 12) is handled as treat-as-withdraw | `src/message/update.rs` | ❌ | Not met: the attribute is discarded, and a zero length is accepted |
 | Unknown optional transitive attributes preserved in Partial flag | `src/message/` | ✅ | `test_unknown_optional_transitive_preserved` — codec round-trip only (decode a message, re-encode the *same* message object); the separate RIB-pipeline question of whether an unknown attribute survives being *relayed* through this router to a different peer is `pathvector-rib`/`pathvectord`'s concern, tracked in their own `RFC.md`s (fixed 2026-08-03, see `RFC_AUDIT.md` §5) |
 
 **§4.1 padding rejection — fixed 2026-08-03** (`fix/rfc4271-message-padding-rejection`).
