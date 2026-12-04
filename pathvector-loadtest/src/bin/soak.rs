@@ -25,6 +25,8 @@ enum Mode {
     Long,
 }
 
+// Each bool is an independent command-line switch.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Parser, Debug)]
 #[command(
     name = "soak",
@@ -82,6 +84,11 @@ struct Args {
     /// Also fail when a behaviour expected to fail unexpectedly works
     #[arg(long)]
     strict_xfail: bool,
+
+    /// Stop at the first failed check or hook, keeping the evidence. For
+    /// negative controls against a deliberately broken daemon
+    #[arg(long)]
+    fail_fast: bool,
 
     /// Require a hook to work, by name or issue (`164`); repeatable
     #[arg(long, value_name = "NAME|ISSUE")]
@@ -234,6 +241,7 @@ async fn main() -> ExitCode {
         allow_kernel_routes: args.allow_kernel_routes,
         required,
         only: only.clone(),
+        fail_fast: args.fail_fast,
     };
     let outcome = match runner::run(params.clone(), options).await {
         Ok(o) => o,

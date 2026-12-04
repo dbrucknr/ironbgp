@@ -323,16 +323,18 @@ impl Soak {
         Ok(())
     }
 
-    pub(super) async fn daemon_peer_established(
+    /// How long the daemon reports `i`'s session Established, or `None` if it
+    /// is not.
+    pub(super) async fn daemon_uptime(
         &self,
         client: &mut PathvectorClient,
         i: Role,
-    ) -> Res<bool> {
+    ) -> Res<Option<u64>> {
         let addr = IpAddr::V4(self.peers[i].spec.addr);
         tokio::time::timeout(RPC_LIMIT, client.get_peer(addr))
             .await
             .map_err(|_| "get_peer: no answer".to_string())?
-            .map(|p| p.session_state == SessionState::Established)
+            .map(|p| (p.session_state == SessionState::Established).then_some(p.uptime_seconds))
             .map_err(|e| format!("get_peer: {e}"))
     }
 
@@ -347,7 +349,7 @@ impl Soak {
     pub(super) async fn burst_round(&mut self, generation: u32) -> Res {
         self.remove_burst();
         for n in 0..self.params.burst_routes {
-            let index = u32::try_from(n).expect("at most 200");
+            let index = u32::try_from(n).expect("within the pool");
             let slot = (generation as usize * self.params.burst_routes + n) % POOL_CAPACITY;
             self.controller.desired.insert(
                 prefix(Pool::Burst, slot),
@@ -357,30 +359,32 @@ impl Soak {
         self.controller.reconcile().await.map(|_| ())
     }
 
-    /// An UPDATE that changes nothing: source 2 withdraws a prefix it never
-    /// announced.
-    pub(super) async fn bgp_tick(&self) -> Res {
-        let never = prefix(Pool::Probe, POOL_CAPACITY - 1);
-        self.peers[Role::Source2]
-            .send(wire::withdraw(&[never]), SEND_LIMIT)
-            .await
-    }
-
-    /// One observer stops reading while large routes keep changing. Everyone
-    /// else must be served on time, the daemon must give up on the stopped
-    /// one, and it must get a correct table once it comes back.
+    /// One observer stops reading while large routes keep changing, for much
+    /// less than its `SendHoldTime`. Since PR #379 a full queue is no reason
+    /// to end a session: the daemon keeps it and everything it owes, everyone
+    /// else is served on time, and once the peer reads again it reaches the
+    /// current table, withdrawals included, on the same session. Its end at
+    /// the `SendHoldTime` is the `stalled-peer-closed-by-send-hold-timer`
+    /// hook's.
     pub(super) async fn slow_peer(&mut self) -> Res {
+        /// Rounds still run once the queue is seen backed up: changes made
+        /// while work is already waiting.
+        const ROUNDS_WHILE_FULL: u32 = 5;
         let mut client = connect_management(self.endpoint())?;
         let resets_before = self.out.book.tally(Check::NoUnexpectedReset).failed;
         let received_before = self.peers[Role::ObserverExternal].link().bytes_rx;
-        self.judge_session(Role::SlowPeer, "before it stopped reading");
-        self.drop_obligations(Role::SlowPeer);
-        self.peers[Role::SlowPeer].set_reading(false);
-        self.stalled = true;
+        let start = self.outbound(Role::SlowPeer).await?;
+        let stopped = self.stop_reading("before it stopped reading");
         let mut healthy = true;
-        let mut cut = false;
+        let mut kept = true;
+        let mut backed_up: Option<u32> = None;
         let mut rounds = 0;
-        while rounds < self.params.burst_max_rounds && !cut && self.unconverged < GIVE_UP_AFTER {
+        while rounds < self.params.burst_max_rounds
+            && backed_up.is_none_or(|r| rounds < r + ROUNDS_WHILE_FULL)
+            && stopped.elapsed() < send_hold_time() / 2
+            && kept
+            && self.unconverged < GIVE_UP_AFTER
+        {
             let before = self.expected_now();
             let issued = Instant::now();
             self.burst_round(rounds).await?;
@@ -388,26 +392,62 @@ impl Soak {
                 .settle("burst past a stopped reader", before, issued)
                 .await;
             rounds += 1;
-            cut = !self
-                .daemon_peer_established(&mut client, Role::SlowPeer)
-                .await?;
+            kept = self.peers[Role::SlowPeer].is_up()
+                && self
+                    .daemon_uptime(&mut client, Role::SlowPeer)
+                    .await?
+                    .is_some();
+            if backed_up.is_none() && self.outbound(Role::SlowPeer).await?.backed_up_since(&start) {
+                backed_up = Some(rounds);
+            }
         }
+        // The last round is still owed: in its place in the queue.
+        let stalled = self.outbound(Role::SlowPeer).await?;
+        let stall = stopped.elapsed();
         let sent_per_peer = self.peers[Role::ObserverExternal].link().bytes_rx - received_before;
         let note = format!(
-            "slow peer: {} after {rounds} rounds; a healthy external peer received {} KiB \
-             meanwhile",
-            if cut { "cut off" } else { "NOT cut off" },
+            "slow peer: {} after {rounds} rounds ({stall:?}), queue backed up {}; a healthy \
+             external peer received {} KiB meanwhile",
+            if kept { "kept" } else { "ENDED" },
+            backed_up.map_or_else(|| "NEVER".to_string(), |r| format!("at round {r}")),
             sent_per_peer / 1024
         );
         self.log.log(&note);
         self.out.notes.push(note);
-        if cut {
-            self.up[Role::SlowPeer.index()] = false;
-        }
-        self.peers[Role::SlowPeer].set_reading(true);
-        self.stalled = false;
+        self.resume_reading();
 
-        // The burst goes before the peer returns.
+        // Every burst but the last was withdrawn while it was not reading, and
+        // the last stays: it must end with a table it never had.
+        let mrai = MRAI + MRAI / 2;
+        let caught_up = self
+            .caught_up(Role::SlowPeer, self.params.converge_deadline() + mrai)
+            .await;
+        let pending_after = self
+            .drained(Role::SlowPeer, self.params.probe_window())
+            .await?;
+        let caught_up = match caught_up {
+            Ok(()) => self.caught_up(Role::SlowPeer, Duration::ZERO).await,
+            e => e,
+        };
+        let uptime = self.daemon_uptime(&mut client, Role::SlowPeer).await?;
+        let link = self.peers[Role::SlowPeer].link();
+        let s = ShortStall {
+            kept_while_stalled: kept,
+            kept_after: link.up && uptime.is_some_and(|u| Duration::from_secs(u) >= stall),
+            notification: link.notification,
+            start,
+            stalled,
+            caught_up,
+            pending_after,
+        };
+        let verdict = short_stall_verdict(&s);
+        self.log.log(&format!("slow peer recovery: {verdict:?}"));
+        let held = s.kept_while_stalled
+            && s.kept_after
+            && s.notification.is_none()
+            && s.stalled.backed_up_since(&s.start);
+
+        // The burst goes, with the peer reading.
         let before = self.expected_now();
         let issued = Instant::now();
         self.remove_burst();
@@ -415,29 +455,20 @@ impl Soak {
         healthy &= self.settle("burst withdrawn", before, issued).await;
         healthy &= self.out.book.tally(Check::NoUnexpectedReset).failed == resets_before;
         self.out.book.record(
-            Check::SlowPeerCutOff,
-            if cut && healthy {
+            Check::SlowPeerHeld,
+            if held && healthy {
                 Ok(())
             } else {
                 Err(format!(
-                    "cut off: {cut} after {rounds} rounds; others converged without resets: {healthy}"
+                    "kept: {held} after {rounds} rounds (queue backed up: {}); others converged \
+                     without resets: {healthy}",
+                    backed_up.is_some()
                 ))
             },
         );
-
-        let recovered = if cut {
-            // Its backlog drains and the connection ends.
-            self.ends(Role::SlowPeer).await;
-            self.take_down(Role::SlowPeer).await;
-            let before = self.expected_now();
-            let issued = self.bring_up(Role::SlowPeer, "slow peer").await?;
-            self.settle("slow peer return", before, issued).await
-        } else {
-            let before = self.expected_now();
-            self.settle("slow peer resumes", before, Instant::now())
-                .await
-        };
-        self.judge_step(Check::SlowPeerRecovery, "slow peer recovery", recovered);
+        self.out
+            .book
+            .record(Check::SlowPeerRecovery, verdict.map(|_| ()));
         Ok(())
     }
 }

@@ -25,7 +25,7 @@ gh workflow run soak.yml -f mode=smoke
 ```
 
 ```bash
-gh workflow run soak.yml -f mode=long -f duration_secs=14400 -f require="231 281"
+gh workflow run soak.yml -f mode=long -f duration_secs=14400 -f require="231"
 ```
 
 It has never run. Its YAML parses, and `run-bounded.sh` has been exercised with

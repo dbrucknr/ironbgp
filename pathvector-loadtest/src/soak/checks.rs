@@ -39,7 +39,7 @@ pub enum Check {
     RpkiRevalidation,
     ControllerMissedEvents,
     ControllerAmbiguousRpc,
-    SlowPeerCutOff,
+    SlowPeerHeld,
     SlowPeerRecovery,
 }
 
@@ -68,7 +68,7 @@ impl Check {
         Self::RpkiRevalidation,
         Self::ControllerMissedEvents,
         Self::ControllerAmbiguousRpc,
-        Self::SlowPeerCutOff,
+        Self::SlowPeerHeld,
         Self::SlowPeerRecovery,
     ];
 
@@ -98,7 +98,7 @@ impl Check {
             Self::RpkiRevalidation => "rpki-change-revalidates",
             Self::ControllerMissedEvents => "controller-corrects-missed-events",
             Self::ControllerAmbiguousRpc => "controller-recovers-ambiguous-rpc",
-            Self::SlowPeerCutOff => "slow-peer-cut-off-others-unaffected",
+            Self::SlowPeerHeld => "slow-peer-held-others-unaffected",
             Self::SlowPeerRecovery => "slow-peer-recovers",
         }
     }
@@ -209,6 +209,28 @@ impl CheckBook {
             (_, true) => "FAIL",
             (outcome, false) => outcome.label(),
         }
+    }
+
+    /// The first failure recorded so far, for `--fail-fast`: a required check
+    /// that failed, or a hook that would fail the run.
+    #[must_use]
+    pub fn first_failure(&self) -> Option<String> {
+        let check = Check::ALL.iter().find_map(|&c| {
+            let t = self.tallies.get(&c)?;
+            (t.failed > 0).then(|| {
+                format!(
+                    "{}: {}",
+                    c.name(),
+                    t.details.first().map_or("", String::as_str)
+                )
+            })
+        });
+        check.or_else(|| {
+            self.hooks
+                .iter()
+                .find(|h| self.label(h) == "FAIL")
+                .map(|h| format!("{}: {:?}", h.name, h.outcome))
+        })
     }
 
     #[must_use]
@@ -563,6 +585,27 @@ mod tests {
     }
 
     /// A promoted hook is a check like any other.
+    /// `--fail-fast` stops on the first failed check, or a hook that fails
+    /// the run, and on nothing else.
+    #[test]
+    fn the_first_failure_is_a_failed_check_or_a_failing_hook() {
+        let mut book = CheckBook::default();
+        book.pass(Check::DownstreamMissing);
+        book.hook(hooks::LOCAL_PREF, HookOutcome::Xfail("expected".into()));
+        assert_eq!(book.first_failure(), None);
+        book.fail(Check::SlowPeerRecovery, "100 missing");
+        let why = book.first_failure().unwrap();
+        assert!(why.starts_with("slow-peer-recovers: 100 missing"), "{why}");
+
+        let mut hooked = CheckBook {
+            required: Requirements::new(&[]).unwrap(),
+            ..CheckBook::default()
+        };
+        hooked.hook(hooks::SEND_HOLD, HookOutcome::Fail("never closed".into()));
+        let why = hooked.first_failure().unwrap();
+        assert!(why.starts_with(hooks::SEND_HOLD), "{why}");
+    }
+
     #[test]
     fn a_required_hook_must_run_and_work() {
         let required = Requirements::new(&[hooks::BATCH_OVERFLOW.to_string()]).unwrap();
