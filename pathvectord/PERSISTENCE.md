@@ -34,6 +34,7 @@ Every mutating RPC, what its response reports in `persistence`, and what the nex
 | `SetExportDefault` | `DURABLE` (saved before the reply) | the same | same, and `a_config_file_restriction_added_later_wins_over_a_stored_permission` |
 | `ClearStoredPolicy` | `DURABLE` (saved before the reply) | stays cleared | `an_acknowledged_restriction_survives_a_restart` |
 | `SoftReset` | `NONE` | nothing to keep | |
+| `StartPeer` | `EPHEMERAL` | the release of a held-down session | A restarted daemon starts every session anyway |
 | `CompleteReplay` | `EPHEMERAL` | sessions are held again (with `replay_timeout`) | `a_replay_completed_for_an_earlier_process_releases_nothing` ([`tests/replay_gate.rs`](tests/replay_gate.rs)) |
 | `OriginateRoute` | `EPHEMERAL` | **not originated** | `originated_routes_are_lost_and_the_instance_id_changes` |
 | `OriginateRoutes` | `EPHEMERAL` | **not originated** | same |

@@ -31,6 +31,8 @@ pub(super) enum Timer {
     Hold,
     /// RFC 4271 §8.1.3 Event 9.
     ConnectRetry,
+    /// RFC 4271 §8.1.3 Event 13.
+    IdleHold,
     /// Waiting for a staged collision candidate's OPEN.
     CandidateOpen,
     /// Waiting for a closing connection to take its last bytes.
@@ -38,11 +40,12 @@ pub(super) enum Timer {
 }
 
 impl Timer {
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::SendHold,
         Self::Keepalive,
         Self::Hold,
         Self::ConnectRetry,
+        Self::IdleHold,
         Self::CandidateOpen,
         Self::CloseFlush,
     ];
@@ -307,7 +310,7 @@ mod tests {
     fn a_zero_interval_rearm_can_delay_an_overdue_timer_by_one_turn() {
         let base = Instant::now();
         let mut d = Deadlines::default();
-        for (t, off) in Timer::ALL.into_iter().zip([6, 6, 0, 0, 0, 96]) {
+        for (t, off) in Timer::ALL.into_iter().zip([6, 6, 0, 0, 0, 0, 96]) {
             d.arm(t, at(base, off));
         }
         assert_eq!(

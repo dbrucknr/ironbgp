@@ -28,6 +28,9 @@ pub(crate) struct PeerContext {
     pub(crate) confederation_id: Option<u32>,
     /// What happens to a peer whose TCP MD5 key the host cannot enforce.
     pub(crate) md5_enforcement: TcpMd5EnforcementConfig,
+    /// The RFC 4724 Restart Time this speaker advertises, in seconds (`0`:
+    /// peers keep none of our routes after a loss).
+    pub(crate) graceful_restart_time: u16,
 }
 
 impl PeerContext {
@@ -36,6 +39,7 @@ impl PeerContext {
             local_as: daemon.local_as,
             confederation_id: daemon.confederation_id,
             md5_enforcement: daemon.tcp_md5_enforcement,
+            graceful_restart_time: daemon.graceful_restart_time,
         }
     }
 }
@@ -66,6 +70,7 @@ pub(super) fn check(peer: &PeerConfig, context: &PeerContext, report: &mut Repor
     }
     check_remote_as(peer, report);
     check_timers(peer, report);
+    check_idle_hold(peer, context, report);
     check_md5(peer, context, report);
     check_peer_type(peer, context, report);
     check_limits(peer, report);
@@ -121,6 +126,46 @@ fn check_timers(peer: &PeerConfig, report: &mut Report) {
             field(peer, "connect_retry_time"),
             "0 would redial in a loop, so the session raises it to 1 second; set at least 1 \
              (RFC 4271 §8.2.2: the value SHOULD be large enough to allow TCP initialization)",
+        );
+    }
+}
+
+/// The automatic-restart wait (RFC 4271 §8.1.1 `IdleHoldTime`).
+fn check_idle_hold(peer: &PeerConfig, context: &PeerContext, report: &mut Report) {
+    for (name, value) in [
+        ("idle_hold_time", peer.idle_hold_time),
+        ("max_idle_hold_time", peer.max_idle_hold_time),
+    ] {
+        if value == Some(0) {
+            report.error(
+                field(peer, name),
+                "0 would restart in a loop, so the session raises it to 1 second; set at least 1",
+            );
+        }
+    }
+    let policy = peer.idle_hold_policy();
+    if let (Some(initial), Some(max)) = (peer.idle_hold_time, peer.max_idle_hold_time)
+        && max < initial
+    {
+        report.error(
+            field(peer, "max_idle_hold_time"),
+            format!("{max} is below idle_hold_time ({initial}); damping only lengthens the wait"),
+        );
+    }
+    // RFC 4724 §4.2: "If the session does not get re-established within the
+    // "Restart Time" that the peer advertised previously, the Receiving
+    // Speaker MUST delete all the stale routes from the peer that it is
+    // retaining." The first restart after a loss must come before that.
+    let restart_time = u64::from(context.graceful_restart_time.min(4095));
+    if restart_time > 0 && policy.initial.as_secs() >= restart_time {
+        report.error(
+            field(peer, "idle_hold_time"),
+            format!(
+                "{}s is not under graceful_restart_time ({restart_time}s): the peer would \
+                 delete the routes it keeps for us before the session could start again \
+                 (RFC 4724 §4.2)",
+                policy.initial.as_secs()
+            ),
         );
     }
 }

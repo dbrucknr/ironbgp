@@ -100,6 +100,7 @@ async fn reconnect_set_is_what_the_new_connection_negotiates() {
         public_as: 65001,
         peer_addr,
         tcp_md5: None,
+        idle_hold: pathvector_session::transport::IdleHoldPolicy::default(),
         connect_retry_time: Duration::from_millis(100),
         send_hold_time: pathvector_session::fsm::SendHoldTime::default(),
     });

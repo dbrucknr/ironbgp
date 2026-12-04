@@ -22,7 +22,7 @@ Sessions are either **iBGP** (internal — both routers are in the same AS) or *
 
 | State | Meaning |
 |---|---|
-| **Idle** | No connection is being attempted. The session enters this state on startup and after any error. After an error the `ConnectRetryTimer` brings it back to Connect (see [Retry policy](#retry-policy)). Incoming connections are refused. |
+| **Idle** | No connection is being attempted. The session enters this state on startup and after any error. After an error the `IdleHoldTimer` brings it back to Connect (see [Retry policy](#retry-policy)). Incoming connections are refused. |
 | **Connect** | A TCP connection is being dialled. If it succeeds, an OPEN is sent and the state advances to `OpenSent`. If it fails, the state moves to Active. |
 | **Active** | The TCP dial failed; the router is actively retrying. When the `ConnectRetryTimer` expires the state returns to Connect for another attempt. |
 | **`OpenSent`** | TCP is established and an OPEN message has been sent. The router is waiting for the peer's OPEN. |
@@ -35,7 +35,7 @@ Sessions are either **iBGP** (internal — both routers are in the same AS) or *
                                 ▼
                   ┌─────────── Idle ◄───────────────────────────────┐
                   │                                                 │
-              ConnectRetry                                       any error /
+              IdleHold                                           any error /
                   │                                             NOTIFICATION
                   ▼
                Connect ──── TCP ok ──────► OpenSent ── OPEN rx ──► OpenConfirm
@@ -54,7 +54,7 @@ An error this speaker detects in **`OpenSent`**, **`OpenConfirm`** or **`Establi
 
 ### Retry policy
 
-RFC 4271 §8.2.2 leaves a failed session in Idle and §8.1.1 leaves restarting it to local policy. Here the session restarts itself: **every teardown the caller did not ask for is retried** after `SessionConfig::connect_retry_time` (default 120 s). Nothing above the session needs to send `Start` to recover from one.
+RFC 4271 §8.2.2 leaves a failed session in Idle and §8.1.1 leaves restarting it to local policy. Here the session restarts itself: **every teardown the caller did not ask for is retried** after the `IdleHoldTimer` (§8.1.1 `IdleHoldTime`, set by `SessionConfig::idle_hold`; 1 s by default). Nothing above the session needs to send `Start` to recover from one. The `ConnectRetryTimer` (`SessionConfig::connect_retry_time`, default 120 s) only paces dials in Connect and Active, and Idle ignores its expiry (§8.2.2, Event 9).
 
 | Why the session ended | What happens next |
 |---|---|
@@ -68,7 +68,11 @@ RFC 4271 §8.2.2 leaves a failed session in Idle and §8.1.1 leaves restarting i
 
 A connection lost in `OpenSent`, including one the session closes for a message that does not decode, leaves it waiting in Active rather than Idle, so it also accepts a connection from the peer.
 
-The interval is fixed. There is no backoff, retry limit or peer oscillation damping (RFC 4271 §8.1.1 `DampPeerOscillations`), so a peer that keeps refusing the session is dialled once per interval indefinitely. The interval has a floor of `MIN_CONNECT_RETRY_TIME` (1 s): `connect_retry_time = 0` retries after one second.
+Restarts are damped (§8.1.1 `DampPeerOscillations`): each one after a session that lasted under `DAMPING_RESET_AFTER` (60 s), or never established, doubles the `IdleHoldTime`, up to `IdleHoldPolicy::max` (60 s by default). A session that stays Established that long brings it back to `IdleHoldPolicy::initial`. Neither interval goes below 1 s (`MIN_IDLE_HOLD_TIME`, `MIN_CONNECT_RETRY_TIME`).
+
+RFC 4486 §4 also bounds retries after the peer refuses the session: "An implementation SHOULD impose an upper bound on the number of consecutive automatic retries." After `IdleHoldPolicy::cease_retry_limit` (10 by default) consecutive restarts that the peer ends with a Cease of subcode Administrative Shutdown, Peer De-configured, Connection Rejected or Out of Resources (judged by the wrapped NOTIFICATION for a Hard Reset), the session stays in Idle until `Start`. An Established session clears the count, and `Start` clears it and the damping.
+
+The first restart after a stable session comes 1 s after the loss, well inside a Graceful Restart peer's Restart Time (RFC 4724 §4.2). A dial that then fails waits `connect_retry_time` in Active, still accepting the peer's connection, before the next one.
 
 ---
 

@@ -152,6 +152,13 @@ impl PeerService for MockPeer {
     ) -> Result<Response<proto::SoftResetResponse>, Status> {
         Ok(Response::new(proto::SoftResetResponse::default()))
     }
+
+    async fn start_peer(
+        &self,
+        _req: Request<proto::StartPeerRequest>,
+    ) -> Result<Response<proto::StartPeerResponse>, Status> {
+        Ok(Response::new(proto::StartPeerResponse::default()))
+    }
 }
 
 struct MockPeerWithEvents;
@@ -213,6 +220,13 @@ impl PeerService for MockPeerWithEvents {
         _req: Request<proto::SoftResetRequest>,
     ) -> Result<Response<proto::SoftResetResponse>, Status> {
         Ok(Response::new(proto::SoftResetResponse::default()))
+    }
+
+    async fn start_peer(
+        &self,
+        _req: Request<proto::StartPeerRequest>,
+    ) -> Result<Response<proto::StartPeerResponse>, Status> {
+        Ok(Response::new(proto::StartPeerResponse::default()))
     }
 }
 
@@ -511,6 +525,13 @@ impl PeerService for MockPeerRemoveOk {
         _req: Request<proto::SoftResetRequest>,
     ) -> Result<Response<proto::SoftResetResponse>, Status> {
         Ok(Response::new(proto::SoftResetResponse::default()))
+    }
+
+    async fn start_peer(
+        &self,
+        _req: Request<proto::StartPeerRequest>,
+    ) -> Result<Response<proto::StartPeerResponse>, Status> {
+        Ok(Response::new(proto::StartPeerResponse::default()))
     }
 }
 
