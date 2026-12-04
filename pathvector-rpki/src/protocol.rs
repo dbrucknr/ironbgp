@@ -28,7 +28,7 @@
 //! [`Violation`], or says to ignore it.
 
 use crate::{
-    error::{PduError, RecordConflict, RtrError, VrpError},
+    error::{PduError, RecordConflict, RtrError, RtrWait, VrpError},
     frame::FrameError,
     pdu::{EndOfDataIntervals, Pdu, RtrVersion},
 };
@@ -418,6 +418,14 @@ impl Exchange {
         }
     }
 
+    /// What the client is waiting for now, to name it if it gives up.
+    pub(crate) fn waiting_for(&self) -> RtrWait {
+        match self.phase {
+            Phase::AwaitingResponse => RtrWait::Response,
+            Phase::Transfer { .. } => RtrWait::Transfer,
+        }
+    }
+
     /// The negotiation state after the PDUs processed so far. The caller
     /// carries it into the next exchange on the same connection.
     pub(crate) fn negotiation(&self) -> Negotiation {
@@ -606,6 +614,13 @@ impl Exchange {
             Negotiation::Proposed(p) => Err(Violation::unexpected_version(p, wire)),
         }
     }
+}
+
+/// Whether a PDU an [`Exchange`] accepted moves it forward, and so restarts the
+/// response deadline. A Serial Notify does not: a cache may send it at any time
+/// (§5.2), and it says nothing about the query in progress.
+pub(crate) fn moves_exchange_on(pdu: &Pdu) -> bool {
+    !matches!(pdu, Pdu::SerialNotify { .. })
 }
 
 /// Decides about a PDU that could not be decoded. `Ok(())` means the protocol

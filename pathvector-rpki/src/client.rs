@@ -14,7 +14,9 @@
 //!   and how to react (`Violation`). No sockets, no clocks.
 //! * `cache.rs` — the publication boundary: staging, atomic commit, flush and
 //!   expiry; what `validate_*`, `status()` and `subscribe()` read.
-//! * `timers.rs` — RFC 8210 §6 interval ranges and the effective timers.
+//! * `timers.rs` — RFC 8210 §6 interval ranges, the configured limits and the
+//!   effective timers.
+//! * `deadline.rs` — how long to wait on a cache that has stopped moving.
 //! * `frame.rs` — pure incremental decoder: bytes in, PDUs out.
 //! * `transport.rs` — the socket adapter around it; cancellation-safe reads.
 //! * this module — the I/O loop that connects them: reads PDUs, feeds them to
@@ -37,30 +39,38 @@ use tracing::warn;
 use crate::cache::table_from;
 use crate::{
     cache::{RtrStatus, Shared, Staged},
+    deadline::Watchdog,
     error::{RtrConfigError, RtrError},
     frame::Frame,
     pdu::{self, Pdu, RtrVersion},
     protocol::{self, Consequence, Exchange, Negotiation, Query, Resume, Step, Violation},
     table::{RoaValidity, VrpOp},
-    timers::Timers,
+    timers::{Limits, Timers},
     transport::{Connection, ReadError},
 };
 
 /// Configuration for an RTR session.
 ///
-/// The three intervals are *defaults*: they apply to the first sync, to every
-/// RFC 6810 (v0) session (whose End of Data carries no intervals), and until
-/// a v1 cache advertises its own in End of Data, which then take precedence
-/// (clamped to the RFC 8210 §6 ranges, see below). [`RtrConfig::validate`]
-/// checks them against those ranges; `RtrClient::spawn` does not reject a
-/// configuration that fails it (it has no error channel), so callers that
-/// accept operator input should call it first.
+/// The three intervals are *defaults*: they apply until a v1 cache advertises
+/// its own in End of Data, and after any RFC 6810 (v0) sync (whose End of Data
+/// carries none). Advertised values take precedence, clamped to the RFC 8210 §6
+/// ranges, and are kept across reconnects.
 ///
-/// | Field | RFC 8210 §6 range | Recommended |
+/// The two timeouts are this client's, not RFC 8210's: how long it waits on a
+/// cache that is not moving.
+///
+/// | Field | Supported range | Default |
 /// |---|---|---|
-/// | `refresh_interval` | 1 s ..= 86 400 s | 3 600 s |
-/// | `retry_interval` | 1 s ..= 7 200 s | 600 s |
-/// | `expire_interval` | 600 s ..= 172 800 s | 7 200 s |
+/// | `refresh_interval` | 1 s ..= 86 400 s (§6) | 3 600 s |
+/// | `retry_interval` | 1 s ..= 7 200 s (§6) | 600 s |
+/// | `expire_interval` | 600 s ..= 172 800 s (§6) | 7 200 s |
+/// | `connect_timeout` | 1 s ..= 86 400 s | 30 s |
+/// | `response_timeout` | 1 s ..= 86 400 s | 60 s |
+///
+/// [`RtrConfig::validate`] checks these ranges. `RtrClient::spawn` does not
+/// reject a configuration that fails it (it has no error channel): it uses the
+/// nearest end of the range and logs a warning. Callers that accept operator
+/// input should call `validate` first.
 #[derive(Debug, Clone)]
 pub struct RtrConfig {
     pub host: String,
@@ -82,20 +92,28 @@ pub struct RtrConfig {
     /// reports `expired`, and subscribers are notified. Overridden by the
     /// server's `EndOfData` interval on a v1 session; applies as-is to v0.
     pub expire_interval: Duration,
+    /// How long a connection attempt may take before it is abandoned.
+    pub connect_timeout: Duration,
+    /// How long a query may go without progress before the session is
+    /// dropped: from the query to the cache's reply, then from each PDU of the
+    /// answer to the next. A Serial Notify is not progress. It bounds silence,
+    /// not the transfer, so a large load that keeps arriving is never cut off.
+    pub response_timeout: Duration,
     /// Protocol version to attempt first. Falls back to `V0` automatically on
     /// an `ErrorReport` indicating unsupported version.
     pub initial_version: RtrVersion,
 }
 
 impl RtrConfig {
-    /// Checks the timer defaults against the ranges RFC 8210 §6 allows a cache
-    /// to advertise, and the requirement that Expire exceed Refresh and Retry.
+    /// Checks the intervals against the ranges RFC 8210 §6 allows a cache to
+    /// advertise and its requirement that Expire exceed Refresh and Retry, and
+    /// the timeouts against the range this client supports.
     ///
     /// # Errors
     ///
     /// The first violated constraint.
     pub fn validate(&self) -> Result<(), RtrConfigError> {
-        use crate::timers::{EXPIRE_SECS, REFRESH_SECS, RETRY_SECS};
+        use crate::timers::{EXPIRE_SECS, REFRESH_SECS, RETRY_SECS, TIMEOUT_SECS};
 
         fn check(
             field: &'static str,
@@ -120,6 +138,8 @@ impl RtrConfig {
         check("refresh_interval", self.refresh_interval, &REFRESH_SECS)?;
         check("retry_interval", self.retry_interval, &RETRY_SECS)?;
         check("expire_interval", self.expire_interval, &EXPIRE_SECS)?;
+        check("connect_timeout", self.connect_timeout, &TIMEOUT_SECS)?;
+        check("response_timeout", self.response_timeout, &TIMEOUT_SECS)?;
         if self.expire_interval <= self.refresh_interval.max(self.retry_interval) {
             return Err(RtrConfigError::ExpireNotAfterPollIntervals {
                 expire: self.expire_interval,
@@ -128,6 +148,32 @@ impl RtrConfig {
             });
         }
         Ok(())
+    }
+
+    /// The durations the client will actually use.
+    fn limits(&self) -> Limits {
+        let (limits, held) = Limits::new(
+            self.configured_timers(),
+            self.connect_timeout,
+            self.response_timeout,
+        );
+        for h in held {
+            warn!(
+                field = h.name,
+                configured = ?h.configured,
+                used = ?h.used,
+                "RTR configuration is outside its supported range"
+            );
+        }
+        limits
+    }
+
+    fn configured_timers(&self) -> Timers {
+        Timers::new(
+            self.refresh_interval,
+            self.retry_interval,
+            self.expire_interval,
+        )
     }
 }
 
@@ -143,6 +189,8 @@ impl Default for RtrConfig {
             refresh_interval: Duration::from_secs(3600),
             retry_interval: Duration::from_secs(600),
             expire_interval: Duration::from_secs(7200),
+            connect_timeout: Duration::from_secs(30),
+            response_timeout: Duration::from_secs(60),
             initial_version: RtrVersion::V1,
         }
     }
@@ -155,6 +203,11 @@ impl Default for RtrConfig {
 pub struct RtrHandle(Arc<Shared>);
 
 impl RtrHandle {
+    #[cfg(test)]
+    pub(crate) fn from_shared(shared: Arc<Shared>) -> Self {
+        Self(shared)
+    }
+
     #[must_use]
     pub fn validate_v4(&self, prefix: Ipv4Addr, prefix_len: u8, origin_asn: u32) -> RoaValidity {
         self.0.table().validate_v4(prefix, prefix_len, origin_asn)
@@ -200,11 +253,27 @@ impl RtrClient {
     /// block on connection setup.
     #[must_use]
     pub fn spawn(config: RtrConfig) -> (RtrHandle, tokio::task::JoinHandle<()>) {
+        let limits = config.limits();
+        Self::spawn_with(config, limits)
+    }
+
+    /// [`RtrClient::spawn`] without holding the durations to their ranges.
+    #[cfg(test)]
+    pub(crate) fn spawn_unclamped(config: RtrConfig) -> (RtrHandle, tokio::task::JoinHandle<()>) {
+        let limits = Limits::unclamped(
+            config.configured_timers(),
+            config.connect_timeout,
+            config.response_timeout,
+        );
+        Self::spawn_with(config, limits)
+    }
+
+    fn spawn_with(config: RtrConfig, limits: Limits) -> (RtrHandle, tokio::task::JoinHandle<()>) {
         let shared = Arc::new(Shared::new());
         let handle = RtrHandle(Arc::clone(&shared));
         let (host, port) = (config.host.clone(), config.port);
         let connect = move || TcpStream::connect((host.clone(), port));
-        let join = tokio::spawn(run(config, shared, connect));
+        let join = tokio::spawn(run(config, limits, shared, connect));
         (handle, join)
     }
 }
@@ -261,21 +330,25 @@ impl RtrHandle {
 ///
 /// `connect` opens a transport connection to the cache; it is a parameter so
 /// that tests can drive the session over in-memory streams on a paused clock.
-async fn run<S, C, F>(config: RtrConfig, shared: Arc<Shared>, connect: C)
+pub(crate) async fn run<S, C, F>(config: RtrConfig, limits: Limits, shared: Arc<Shared>, connect: C)
 where
     S: AsyncRead + AsyncWrite + Unpin,
     C: FnMut() -> F,
     F: Future<Output = std::io::Result<S>>,
 {
     tokio::select! {
-        () = run_session_loop(config, Arc::clone(&shared), connect) => {}
+        () = run_session_loop(config, limits, Arc::clone(&shared), connect) => {}
         () = shared.watch_expiry() => {}
     }
 }
 
 /// Outer reconnect loop. Never returns except via task cancellation.
-async fn run_session_loop<S, C, F>(config: RtrConfig, shared: Arc<Shared>, mut connect: C)
-where
+async fn run_session_loop<S, C, F>(
+    config: RtrConfig,
+    limits: Limits,
+    shared: Arc<Shared>,
+    mut connect: C,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
     C: FnMut() -> F,
     F: Future<Output = std::io::Result<S>>,
@@ -290,15 +363,30 @@ where
     // session ID, serial) lives in `Shared`, not here, so every path that
     // invalidates it does so in one place.
     let mut negotiated_version = config.initial_version;
+    // The RFC 8210 §6 timers in force. As configured until a completed v1 sync
+    // replaces them with the cache's own, which then outlive the connection
+    // that taught them: "The router SHOULD NOT retry sooner than" the
+    // advertised Retry Interval, and most retries follow a lost connection.
+    let mut timers = limits.timers();
 
     loop {
-        match connect().await {
+        let connected = Watchdog::new(limits.connect())
+            .guard(connect())
+            .await
+            .unwrap_or_else(|| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("RTR connect timed out after {:?}", limits.connect()),
+                ))
+            });
+        match connected {
             Ok(stream) => {
                 let result = run_one_connection(
                     &mut Connection::new(stream),
-                    &config,
+                    limits,
                     &shared,
                     &mut negotiated_version,
+                    &mut timers,
                 )
                 .await;
                 if let Err(e) = result {
@@ -327,7 +415,9 @@ where
                 shared.set_disconnected(e.to_string());
             }
         }
-        tokio::time::sleep(config.retry_interval).await;
+        // §6: "Countdown for this timer starts upon failure of the query and
+        // restarts after each subsequent failure until a query succeeds."
+        tokio::time::sleep(timers.retry).await;
     }
 }
 
@@ -336,23 +426,11 @@ where
 /// point control returns to `run_session_loop` for backoff-and-reconnect.
 async fn run_one_connection<S: AsyncRead + AsyncWrite + Unpin>(
     connection: &mut Connection<S>,
-    config: &RtrConfig,
+    limits: Limits,
     shared: &Arc<Shared>,
     version_hint: &mut RtrVersion,
+    timers: &mut Timers,
 ) -> Result<(), RtrError> {
-    // RFC 8210 §6 timers. Start as configured (used for the very first sync,
-    // before any cache has told us otherwise, and for every v0 session —
-    // RFC 6810 End of Data carries no intervals); each completed v1 sync
-    // replaces them with the cache's own (clamped) values. "The router SHOULD
-    // NOT retry sooner than [the cache's advertised Retry Interval]." The
-    // Expire Interval is consumed at commit time (see `sync`), where it
-    // starts the data's expiry countdown.
-    let defaults = Timers::new(
-        config.refresh_interval,
-        config.retry_interval,
-        config.expire_interval,
-    );
-    let mut timers = defaults;
     // §7: every connection starts a fresh negotiation. A remembered session
     // is resumed at the version it was learned at; otherwise start from the
     // last version known to work with this cache.
@@ -360,12 +438,12 @@ async fn run_one_connection<S: AsyncRead + AsyncWrite + Unpin>(
         Negotiation::Proposed(shared.resume().map_or(*version_hint, |r| r.version));
 
     loop {
-        timers = sync(
+        sync(
             connection,
             shared,
             &mut negotiation,
             version_hint,
-            defaults,
+            limits,
             timers,
         )
         .await?;
@@ -395,9 +473,24 @@ async fn run_one_connection<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-/// Runs query/response/transfer exchanges until one completes, returning the
-/// timers in force after that End of Data (the cache's, for v1; `defaults`
-/// for v0).
+/// RFC 8210 §5: a v0-only cache receiving a v1 query may simply "respond with
+/// a version 0 response" instead of an `ErrorReport`. §7: the router MUST then
+/// "either downgrade to version 0 or terminate the connection". This client
+/// downgrades, and says so.
+fn warn_downgrade(downgraded_from: Option<RtrVersion>, answered: RtrVersion) {
+    if let Some(proposed) = downgraded_from {
+        warn!(
+            sent = ?proposed,
+            got = ?answered,
+            "RTR server answered at a lower protocol version than requested; downgrading"
+        );
+    }
+}
+
+/// Runs query/response/transfer exchanges until one completes, leaving in
+/// `timers` those in force after that End of Data (the cache's, for v1; the
+/// configured ones for v0). The Expire Interval is consumed at commit, where it
+/// starts the data's expiry countdown.
 ///
 /// Handles, without dropping the connection: one round of v1→v0 fallback
 /// (RFC 8210 §7), Cache Reset (§8.3 — forget the resume state and issue a
@@ -409,9 +502,9 @@ async fn sync<S: AsyncRead + AsyncWrite + Unpin>(
     shared: &Arc<Shared>,
     negotiation: &mut Negotiation,
     version_hint: &mut RtrVersion,
-    defaults: Timers,
-    timers: Timers,
-) -> Result<Timers, RtrError> {
+    limits: Limits,
+    timers: &mut Timers,
+) -> Result<(), RtrError> {
     // Forces the *next* query to be a `ResetQuery` regardless of remembered
     // serial/session state. Set by Cache Reset and by Error Code 2.
     // Deliberately does not touch the installed VRPs: they stay valid until
@@ -429,12 +522,20 @@ async fn sync<S: AsyncRead + AsyncWrite + Unpin>(
         // (see `cache.rs`). If the exchange ends any other way the staged
         // records are dropped with it.
         let mut staged = Staged::for_query(query, epoch);
-        connection
-            .write_pdu(negotiation.version(), &query.pdu())
-            .await?;
+        // Everything from here to End of Data is on a deadline that moves with
+        // each PDU of the answer.
+        let mut watchdog = Watchdog::new(limits.response());
+        let pdu = query.pdu();
+        watchdog
+            .guard(connection.write_pdu(negotiation.version(), &pdu))
+            .await
+            .ok_or_else(|| timed_out(&exchange, limits))??;
 
         loop {
-            let read = connection.read_frame().await;
+            let read = watchdog
+                .guard(connection.read_frame())
+                .await
+                .ok_or_else(|| timed_out(&exchange, limits))?;
             let Some(frame) = received(connection, shared, *negotiation, read).await? else {
                 continue;
             };
@@ -458,22 +559,14 @@ async fn sync<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             };
 
+            if protocol::moves_exchange_on(&frame.pdu) {
+                watchdog.progress();
+            }
+
             match step {
-                // RFC 8210 §5: a v0-only cache receiving a v1 query may
-                // simply "respond with a version 0 response" instead of an
-                // ErrorReport. §7: the router MUST then "either downgrade to
-                // version 0 or terminate the connection".
                 Step::Accepted {
                     downgraded_from, ..
-                } => {
-                    if let Some(proposed) = downgraded_from {
-                        warn!(
-                            sent = ?proposed,
-                            got = ?negotiation.version(),
-                            "RTR server answered at a lower protocol version than requested; downgrading"
-                        );
-                    }
-                }
+                } => warn_downgrade(downgraded_from, negotiation.version()),
                 // A Prefix PDU's record was staged by `judge`.
                 Step::Prefix | Step::Ignore => {}
                 Step::Complete {
@@ -486,8 +579,10 @@ async fn sync<S: AsyncRead + AsyncWrite + Unpin>(
                         session,
                         serial,
                     };
+                    let defaults = limits.timers();
                     if let Some(effective) = publish(shared, staged, resume, defaults, intervals) {
-                        return Ok(effective);
+                        *timers = effective;
+                        return Ok(());
                     }
                     // The generation this delta was relative to was
                     // invalidated (the cache expired) while it was in flight.
@@ -551,6 +646,15 @@ async fn sync<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
         }
+    }
+}
+
+/// The error for a cache that let the response deadline pass. Nothing is sent:
+/// an Error Report answers a PDU, and there is none to answer.
+fn timed_out(exchange: &Exchange, limits: Limits) -> RtrError {
+    RtrError::TimedOut {
+        waiting_for: exchange.waiting_for(),
+        after: limits.response(),
     }
 }
 
@@ -1113,7 +1217,7 @@ mod tests {
         // before resending the query.
         config.retry_interval = Duration::from_millis(20);
 
-        let (handle, _join) = RtrClient::spawn(config);
+        let (handle, _join) = RtrClient::spawn_unclamped(config);
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if handle.status().connected {
@@ -1279,7 +1383,7 @@ mod tests {
         .await;
         config.retry_interval = Duration::from_millis(20);
 
-        let (handle, _join) = RtrClient::spawn(config);
+        let (handle, _join) = RtrClient::spawn_unclamped(config);
 
         // Wait until the mock has observed the forced Reset Query — this is
         // the one point in time that actually proves the retry window
