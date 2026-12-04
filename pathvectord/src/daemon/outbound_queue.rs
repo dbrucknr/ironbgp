@@ -270,6 +270,17 @@ impl HoldBudget {
         }
     }
 
+    /// Counts `n` units of work that are not prefixes handled (building an
+    /// UPDATE's decisions), so that the clock is still read every
+    /// [`TIME_CHECK`] of them. Returns whether the hold is over.
+    pub(crate) fn pace(&mut self, n: usize) -> bool {
+        self.since_check += n;
+        if self.since_check >= TIME_CHECK {
+            self.check();
+        }
+        self.spent
+    }
+
     /// Half of what is left of this hold, prefixes and time, for a walk step
     /// that must leave the rest for sending: a step can visit nothing it need
     /// send and would otherwise spend the whole hold. Hand it back with
