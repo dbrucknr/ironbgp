@@ -1180,6 +1180,137 @@ proptest! {
     }
 }
 
+// ── A walk that visits only what it need not send ───────────────────────────
+
+/// Later changes of both families are sent within a few holds while each
+/// family's walk is visiting routes its export rejects (here NO_ADVERTISE,
+/// RFC 1997: "All routes received carrying a communities attribute
+/// containing this value MUST NOT be advertised to other BGP peers"). Each
+/// step then visits a hold's worth of prefixes and leaves nothing pending to
+/// send; if it may spend the whole hold, so does every hold after it until
+/// the walk ends, and the later changes wait for that with room in the
+/// session's queue. Codex's review of #386 found it; the same holds for a
+/// re-evaluation that finds routes unchanged.
+#[test]
+fn later_changes_are_sent_while_the_walks_visit_only_rejected_routes() {
+    use pathvector_session::message::Capability;
+    use pathvector_types::Community;
+
+    const DUMP: u16 = 2_000;
+    const HOLD: usize = 64;
+    // Each walk needs DUMP / HOLD = 31 holds to reach its end; a later
+    // change must not wait for that.
+    const MOST_HOLDS: usize = 4;
+
+    // The initial routes of `v4_route` and `v6_route`, each with its own
+    // attributes, tagged NO_ADVERTISE.
+    let rejected_v4 = |i: u16| {
+        let [hi, lo] = i.to_be_bytes();
+        RouteBuilder::new(
+            Nlri::new(Ipv4Addr::new(11, hi, lo, 0), 24).unwrap(),
+            Origin::Igp,
+            AsPath::from_sequence(vec![]),
+        )
+        .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)))
+        .med((V4_INITIAL + u32::from(i)).into())
+        .community(Community::NO_ADVERTISE)
+        .peer_type(PeerType::Local)
+        .build()
+    };
+    let rejected_v6 = |i: u16| {
+        RouteBuilder::new(
+            Nlri::new(std::net::Ipv6Addr::new(0x2001, 0xdb8, 3, i, 0, 0, 0, 0), 64).unwrap(),
+            Origin::Igp,
+            AsPath::from_sequence(vec![]),
+        )
+        .next_hop(NextHop::V6("2001:db8::99".parse().unwrap()))
+        .med((V6_INITIAL + u32::from(i)).into())
+        .community(Community::NO_ADVERTISE)
+        .peer_type(PeerType::Local)
+        .build()
+    };
+    let cfg: config::Config = toml::from_str(&format!(
+        "[daemon]\nlocal_as = {LOCAL_AS}\nbgp_id = \"{LOCAL_ID}\"\n\
+         [[peers]]\naddress = \"{PEER}\"\nremote_as = {LOCAL_AS}\n\
+         import_default = \"accept\"\nexport_default = \"accept\"\n"
+    ))
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut state = DaemonState::new(
+        LOCAL_AS,
+        LOCAL_ID,
+        None,
+        None,
+        None,
+        &cfg.peers,
+        HashMap::from([(PEER, tx)]),
+        vec![],
+    );
+    std::sync::Arc::make_mut(&mut state.rib).local_ipv6 = Some("2001:db8::1".parse().unwrap());
+    state.hold_limits = HoldLimits {
+        prefixes: HOLD,
+        time: Duration::from_secs(3600),
+    };
+    state.originate_routes((0..DUMP).map(rejected_v4).collect());
+    state.originate_routes_v6((0..DUMP).map(rejected_v6).collect());
+    state.on_established(
+        PEER,
+        Ipv4Addr::new(10, 0, 0, 2),
+        PeerType::Internal,
+        LOCAL_AS,
+        90,
+        &[
+            Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+            Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+        ],
+        None,
+    );
+    // One later change in each family, sorting after both walks' ends.
+    later_changes(&mut state, 1, 1);
+
+    let mut sent = Vec::new();
+    let mut holds = 1;
+    loop {
+        while let Ok(update) = rx.try_recv() {
+            sent.push(kind(&update));
+        }
+        let both =
+            sent.contains(&Kind::Later { v6: false }) && sent.contains(&Kind::Later { v6: true });
+        if both {
+            break;
+        }
+        let queue = &state.outbound[&PEER];
+        assert!(
+            queue.v4.walk.is_some() && queue.v6.walk.is_some(),
+            "precondition: both walks still under way after {holds} holds; sent {sent:?}"
+        );
+        assert!(
+            holds < MOST_HOLDS,
+            "later changes not both sent within {MOST_HOLDS} holds; sent {sent:?}"
+        );
+        // Each wake-up of the event loop is one hold.
+        for request in state.room.take() {
+            state.on_room(request.peer, request.generation);
+        }
+        holds += 1;
+    }
+    assert!(
+        !sent.iter().any(|k| matches!(k, Kind::Initial { .. })),
+        "a rejected route was sent: {sent:?}"
+    );
+}
+
+/// The check above fails when a walk step may spend the whole hold and is
+/// taken before a later-change turn that is owed.
+#[test]
+fn the_rejected_walk_check_fails_when_walk_steps_starve_sending() {
+    let _mutant = mutants::activate(Mutant::WalkStepsStarveSending);
+    let failed =
+        std::panic::catch_unwind(later_changes_are_sent_while_the_walks_visit_only_rejected_routes)
+            .is_err();
+    assert!(failed, "the check passed with the mutant on");
+}
+
 /// Bounded holds (#281, `outbound_queue`'s "Bounded holds"): a pump reads the
 /// clock every `TIME_CHECK` prefixes of its work, and building an UPDATE's
 /// decisions (an Adj-RIB-Out lookup and a route copy per prefix) is most of

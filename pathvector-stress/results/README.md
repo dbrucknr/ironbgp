@@ -14,6 +14,12 @@ Runs so far:
 
 - [2026-12-02-capacity-3m.md](2026-12-02-capacity-3m.md): 100k–4M routes,
   pathvectord against GoBGP 4.12, 1 and 2 BIRD receivers.
+- [2026-12-03-adj-rib-out-aspath.md](2026-12-03-adj-rib-out-aspath.md): 3M
+  routes, 1 and 2 receivers, memory of `main` against the shared exported
+  `AS_PATH` and pre-sized Adj-RIB-Out.
+- [2026-12-03-intern-originated-attrs.md](2026-12-03-intern-originated-attrs.md):
+  1M and 3M routes, 1 receiver, `main` against originated attribute
+  interning (ADR-025): −598 MiB after originating 3M.
 - [2026-12-03-outbound-walk.md](2026-12-03-outbound-walk.md): #281 part 3
   (paced table walk) against #379, 220k–3M routes, 1 BIRD receiver, with
   changes during the dump and state-lock holds.

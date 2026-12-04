@@ -693,8 +693,9 @@ impl AsPath {
 
     /// Returns a new `AsPath` with all confederation segments removed.
     ///
-    /// RFC 5065 §5.1 requires that `AS_CONFED_SEQUENCE` and `AS_CONFED_SET`
-    /// segments are stripped before a route is advertised to an eBGP peer.
+    /// RFC 5065 §4.1 (c)(1) and §5 require that `AS_CONFED_SEQUENCE` and
+    /// `AS_CONFED_SET` segments are stripped before a route is advertised to
+    /// an eBGP peer.
     /// Confederation topology is an internal implementation detail — external
     /// peers must not see it.
     ///
@@ -1048,11 +1049,11 @@ mod tests {
         assert_eq!(path.origin_as(Asn::new(65000)), None);
     }
 
-    // ── strip_confed_segments (RFC 5065 §5.1) ────────────────────────────────
+    // ── strip_confed_segments (RFC 5065 §4.1 (c)(1), §5) ─────────────────────
 
     #[test]
     fn test_strip_confed_segments_removes_confed_sequence_and_set() {
-        // RFC 5065 §5.1: both AS_CONFED_SEQUENCE and AS_CONFED_SET must be
+        // RFC 5065 §4.1 (c)(1): both AS_CONFED_SEQUENCE and AS_CONFED_SET must be
         // removed; plain Sequence segments must be preserved.
         let path = AsPath::from_segments(vec![
             AsPathSegment::ConfedSequence(vec![Asn::new(65001), Asn::new(65002)]),

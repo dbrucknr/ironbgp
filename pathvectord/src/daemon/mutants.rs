@@ -28,6 +28,11 @@ pub(crate) enum Mutant {
     /// A peer's old Adj-RIB-Out is dropped where it is replaced, under the
     /// state lock, as before #281 part 4: half a second at 3M routes.
     RetiredInline,
+    /// A walk step may spend the whole hold, and is taken before a
+    /// later-change turn that is owed: a step that visits only prefixes it
+    /// need not send (export-rejected, unchanged) leaves nothing for sending,
+    /// so what is pending waits for the rest of the walk.
+    WalkStepsStarveSending,
 }
 
 thread_local! {

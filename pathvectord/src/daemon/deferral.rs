@@ -329,13 +329,13 @@ impl DaemonState {
         }
         let end = self.rib.loc_rib.last_best_prefix();
         // The walk adds the table to the Adj-RIB-Out a few prefixes per hold.
-        // Each time a hash table grows it moves every entry, in one hold:
-        // 9 ms at 115,000 routes, some 200 ms at 3M. Reserved now, while the
-        // Adj-RIB-Out is empty (it is cleared at Established), that is one
-        // allocation.
+        // Each time a hash table grows it moves every entry, in one hold (9 ms
+        // at 115,000 routes, some 200 ms at 3M) and holds the old and the new
+        // table at once. Reserved now, that is one allocation. See
+        // `reserve_for_walk` for when the old session's table is freed.
         let table = self.rib.loc_rib.best_len();
         if let Some(adj) = self.adj_ribs_out.get_mut(&peer_ip) {
-            adj.reserve(table);
+            reserve_for_walk(adj, table);
         }
         if let Some(queue) = self.peer_queue(peer_ip) {
             queue.v4.start_initial_walk(end);
@@ -354,13 +354,13 @@ impl DaemonState {
         }
         let end = self.rib.loc_rib_v6.last_best_prefix();
         // The walk adds the table to the Adj-RIB-Out a few prefixes per hold.
-        // Each time a hash table grows it moves every entry, in one hold:
-        // 9 ms at 115,000 routes, some 200 ms at 3M. Reserved now, while the
-        // Adj-RIB-Out is empty (it is cleared at Established), that is one
-        // allocation.
+        // Each time a hash table grows it moves every entry, in one hold (9 ms
+        // at 115,000 routes, some 200 ms at 3M) and holds the old and the new
+        // table at once. Reserved now, that is one allocation. See
+        // `reserve_for_walk` for when the old session's table is freed.
         let table = self.rib.loc_rib_v6.best_len();
         if let Some(adj) = self.adj_ribs_out_v6.get_mut(&peer_ip) {
-            adj.reserve(table);
+            reserve_for_walk(adj, table);
         }
         if let Some(queue) = self.peer_queue(peer_ip) {
             queue.v6.start_initial_walk(end);
@@ -368,6 +368,20 @@ impl DaemonState {
         self.pump_peer(peer_ip);
         self.sync_advertised(peer_ip);
     }
+}
+
+/// Sizes a session's Adj-RIB-Out for an initial walk over `table` best
+/// prefixes, the most the walk can store (an export policy may store fewer).
+///
+/// `on_established` replaces the previous session's Adj-RIB-Out with an empty
+/// one before any walk starts, so the old table is freed first and its memory
+/// can be reused; on a Graceful Restart re-establishment too. Room already
+/// there is counted, so a table that is not empty is not reserved twice.
+fn reserve_for_walk<A: pathvector_types::IpAddress>(
+    adj: &mut pathvector_rib::AdjRibOut<A>,
+    table: usize,
+) {
+    adj.reserve(table.saturating_sub(adj.len()));
 }
 
 #[cfg(test)]
