@@ -291,9 +291,12 @@ async fn readyz_with(port: u16, code: &str) -> Option<String> {
 
 /// The owner's rule for a record that cannot be removed (ADR-027): the
 /// daemon starts anyway, with F = 0 and `planned_restart_record_stuck` on
-/// `/readyz` for its lifetime, naming the path and the error; and the record
-/// is never again evidence of a planned restart, even for the start that can
-/// finally remove it.
+/// `/readyz` for its lifetime, naming the path and the error; and, once
+/// tainted, the record is not reused as evidence of a planned restart by a
+/// later start, the one that can finally remove it included. Here the
+/// directory is read-only and the file writable, so the taint (a rewrite in
+/// place) succeeds; a record that can be neither removed nor tainted is the
+/// accepted limit in ADR-027, which this test does not cover.
 ///
 /// The sequence:
 /// 1. A planned stop writes the record, and its directory becomes read-only.
@@ -303,7 +306,7 @@ async fn readyz_with(port: u16, code: &str) -> Option<String> {
 /// 4. A new planned stop and start give F = 1 again.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_record_that_cannot_be_removed_is_never_believed_again() {
+async fn a_record_that_cannot_be_removed_is_not_reused_once_tainted() {
     const STUCK: &str = "planned_restart_record_stuck";
     let state = tempfile::tempdir().unwrap();
     let dir = state.path().join("state");

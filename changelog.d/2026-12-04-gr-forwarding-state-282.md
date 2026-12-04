@@ -15,7 +15,9 @@ kill or any other stop leaves F clear. If the record's directory is not writable
 and `/readyz` reports `planned_restart_record_unwritable` as degraded; the daemon still runs, as
 with the setting off. A record that exists and cannot be removed does not stop the daemon: that
 start clears F, reports `planned_restart_record_stuck` as degraded for its lifetime, and taints
-the record in place so that no later start believes it. A record older than the Restart Time is
+the record in place so that a later start does not reuse it. If neither removal nor taint works
+(a read-only filesystem), the reason says "NOT tainted" and an operator must delete the record:
+ADR-027 records this as an accepted limitation. A record older than the Restart Time is
 not believed. The record's path and its temporary file may not be the configuration file, the
 sidecar or the FIB journal, whatever the setting, compared on resolved paths.
 

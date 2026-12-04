@@ -438,10 +438,25 @@ named and reported as such.
 
 **Still open:**
 
-- Graceful Restart: after a restart a peer following RFC 4724 still removes
-  originated routes as the session returns. Holding sessions shortens the gap
-  to the first update; it does not remove it, and the daemon's downtime plus the
-  hold must stay within the peer's Restart Time. No preservation is claimed.
+- Graceful Restart: by default, after a restart a peer following RFC 4724 still
+  removes originated routes as the session returns. Holding sessions shortens
+  the gap to the first update; it does not remove it, and the daemon's downtime
+  plus the hold must stay within the peer's Restart Time. The opt-in
+  `forwarding_state_after_restart` (ADR-027) claims preserved forwarding after a
+  planned restart only; it is not verified against the target router.
+- Operational boundary for `forwarding_state_after_restart` (ADR-027,
+  "Accepted limitation"):
+  - **Condition.** A start cannot remove or taint the planned-restart record (a
+    read-only filesystem, or a file the daemon neither owns nor can write).
+  - **Consequence.** A later start that can remove the record within the
+    Restart Time sets F = 1 wrongly, which can cause a temporary forwarding
+    blackhole.
+  - **Duration.** It is not bounded by the Restart Time. It lasts until our
+    updates or End-of-RIB arrive, or until the router's stale timer, which may
+    be absent or disabled.
+  - **Mitigation.** The runbook's (delete the record before the next start
+    when `planned_restart_record_stuck` says "NOT tainted") **needs an operator
+    to act**; nothing automatic covers it.
 - `AddPeer` and `RemovePeer` answer before the sidecar is written
   ([#182](https://github.com/dbrucknr/pathvector/issues/182)).
 - Rolling back to an earlier release drops stored policy (see PR-8).

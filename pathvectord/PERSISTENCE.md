@@ -374,11 +374,19 @@ OPEN, runs as a cold start, and reports `planned_restart_record_stuck` as degrad
 and in `pathvectord_health_degraded` for as long as it runs. The detail names the path, the error
 and what was done to the record. A record that a start could not remove is evidence for no later
 start, so that start taints it without needing the directory: it rewrites the file in place to
-`state = untrusted`, or failing that sets its modification time to the epoch. Only a record
+`state = untrusted`, or failing that sets its modification time to the epoch. Reuse is
+prevented when either the removal or the taint succeeds. Only a record
 holding `state = planned` (written only by the stop) and no older than the advertised Restart Time
-is believed. Past that time the router has deleted the stale routes anyway (RFC 4724 §4.2). If
-neither taint is possible (a read-only filesystem, say), the detail says "NOT tainted". Remove the
-record before the next start then, or the next start able to remove it would believe it. F = 0
+is believed. Past that time the router has deleted the stale routes anyway (RFC 4724 §4.2).
+
+**The accepted limitation** (ADR-027). Suppose neither removal nor taint works: a read-only
+filesystem, or a file the daemon neither owns nor can write. The detail then says "NOT tainted",
+and a later start that can remove the record within the Restart Time believes it and sets F = 1
+wrongly. That can cause a **temporary forwarding blackhole**: the router keeps the routes of the
+process in between as if forwarding had been preserved. The Restart Time bounds only how long the
+record is accepted. The disruption lasts until our updates replace the stale routes, until
+End-of-RIB, or until the router's stale-route timer, which RFC 4724 makes optional and RFC 8538
+lets an operator disable. An operator must act: delete the record before the next start. F = 0
 makes the router remove the routes it kept (RFC 4724 §4.2), so blocking can lapse until the
 replay arrives, as in any restart without the setting.
 

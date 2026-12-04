@@ -12,9 +12,11 @@
 //! planned_restart_record` (by default the configuration file's path with
 //! `.planned-restart` appended).
 //!
-//! **The invariant: a record is evidence of a planned restart for the first
-//! start after that stop, and for no other.** F = 1 needs positive evidence;
-//! anything missing, damaged, old or doubtful gives F = 0, the RFC's default.
+//! **The intent: a record is evidence of a planned restart for the first
+//! start after that stop.** Reuse by a later start is prevented when either
+//! the removal or the taint (below) succeeds; when both fail, it is not (see
+//! "The limit"). F = 1 needs positive evidence; anything missing, damaged,
+//! old or doubtful gives F = 0, the RFC's default.
 //! The rules:
 //!
 //! - **Written** at the end of a requested `retain` stop, only while the
@@ -24,18 +26,19 @@
 //!   exists (`take`). A record this start removed is believed only if it
 //!   holds [`PLANNED`] and is no older than the Restart Time.
 //! - **A record that cannot be removed is not believed, and is tainted** so
-//!   that no later start believes it either: the start that found it is the
-//!   first after the stop, and every later start is not. Removing it needs
+//!   that a later start does not believe it: the start that found it is the
+//!   first after the stop, and a later one is not. Removing it needs
 //!   the directory; tainting does not. The record is rewritten in place
 //!   (which needs only write permission on the file) to [`UNTRUSTED`], or
 //!   failing that its modification time is set to the epoch (which needs
 //!   only ownership), past any Restart Time. The start runs with F = 0 and
 //!   reports `planned_restart_record_stuck` as degraded for its lifetime.
-//! - **The limit.** A start that can neither remove the record nor change
-//!   the file (a read-only filesystem, say) can leave no trace without a
-//!   second writable location, and then a later start that can remove it,
-//!   within the Restart Time, believes it. That start reports the failure,
-//!   including that the record could not be tainted (ADR-027).
+//! - **The limit, accepted (ADR-027).** A start that can neither remove the
+//!   record nor change the file (a read-only filesystem, or a file the daemon
+//!   neither owns nor can write) leaves no trace, and a later start that can
+//!   remove it within the Restart Time believes it and sets F = 1 wrongly.
+//!   That can blackhole traffic for a while, not only keep old blocks. The
+//!   stuck start reports "NOT tainted" in its degraded reason.
 //! - **A record older than the Restart Time is not believed.** RFC 4724 §4.2:
 //!   "If the session does not get re-established within the "Restart Time"
 //!   that the peer advertised previously, the Receiving Speaker MUST delete
@@ -78,7 +81,7 @@ pub(crate) enum Taken {
     Stuck {
         /// Why it could not be removed.
         error: io::Error,
-        /// What was done so that no later start believes it.
+        /// What was done so that a later start does not believe it.
         taint: Taint,
     },
 }
@@ -189,8 +192,8 @@ fn taint(path: &Path) -> Taint {
         .and_then(|mut file| {
             file.write_all(
                 format!(
-                    "# A start could not remove this record, so no later start may \
-                     believe it (ADR-027).\n{UNTRUSTED}\n"
+                    "# A start could not remove this record, so it is no longer evidence \
+                     of a planned restart (ADR-027).\n{UNTRUSTED}\n"
                 )
                 .as_bytes(),
             )?;

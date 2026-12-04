@@ -1418,19 +1418,19 @@ implementation's behaviour, and nothing here or in the operator documentation re
      retaining for that address family"). So blocking can lapse until the replayed routes
      arrive. That is the same cost as a restart without the setting, and the daemon stays up to
      repair it;
-   - **the invariant: a record is evidence for the first start after its planned stop, and
-     for no other.** A start that could not remove the record is that first start, so no
-     later start may believe the record, including the one that finally removes it. The
-     failing start must leave a trace that later starts see. It cannot write to the record's
-     directory (that is what failed), so it changes the record file itself, which needs no
-     directory permission:
+   - **the intent: a record is evidence for the first start after its planned stop.** A start
+     that could not remove the record is that first start, so a later start must not believe
+     the record, including the one that finally removes it. The failing start must leave a
+     trace that later starts see. It cannot write to the record's directory (that is what
+     failed), so it changes the record file itself, which needs no directory permission:
      - it rewrites the file in place to `state = untrusted`, which needs write permission on
        the file. Only a record holding the line `state = planned`, which only the stop writes,
        is believed;
      - failing that, it sets the file's modification time to the epoch, which needs only
        ownership. That puts it past any Restart Time.
 
-     Other mechanisms were considered:
+     So reuse is prevented when either the removal or one of the taints succeeds, and only
+     then. Other mechanisms were considered:
      - a nonce or boot-id binding checked against "seen" state needs that state written
        somewhere;
      - a taint marker in a second directory needs a second location that is writable when
@@ -1439,13 +1439,8 @@ implementation's behaviour, and nothing here or in the operator documentation re
      - comparing with evidence of a later start needs a write the daemon does not otherwise
        make at each start.
 
-     All of these need some write, and the in-place taint needs the least: the file, not the
-     directory;
-   - **the limit.** A start for which neither taint works can leave no trace, for example on a
-     read-only filesystem, or with a file it neither owns nor can write. A later start that
-     can remove the record, within the Restart Time, would then believe it. That start says so:
-     the degraded detail and the log line read "NOT tainted". The operator should then remove
-     the record before the next start, or turn the setting off until it is removed;
+     When neither removal nor taint works, reuse is not prevented: see "Accepted limitation"
+     below;
    - a record is also believed only if it is no older than the Restart Time this configuration
      advertises (from its modification time; a time in the future is not believed). RFC 4724
      §4.2: "If the session does not get re-established within the "Restart Time" that the peer
@@ -1453,7 +1448,7 @@ implementation's behaviour, and nothing here or in the operator documentation re
      peer that it is retaining." So an older record could not preserve anything. This bounds,
      for example, a planned stop followed by days down.
 
-   Errors fall to the old behaviour, never to a claim.
+   Errors fall to the old behaviour, F = 0, except in the accepted limitation below.
 3. **Validation refuses the setting** (`pathvectord check` and startup alike, ADR-015) unless
    all of the following hold, with one error for each that does not:
    - `graceful_restart_time > 0`, or no family is listed and there is no bit to set;
@@ -1578,6 +1573,43 @@ flush), and BIRD logged no removal of a wanted block only with the setting after
   For stronger continuity the preferred direction is **two speakers fed the same authoritative
   state, withdrawals included** (#285), so that a restart of one is covered by the other. Not
   implemented here.
+
+### Accepted limitation: a record that can be neither removed nor tainted
+
+Accepted by the owner. It is recorded here and as an operational boundary in
+`PRODUCTION_READINESS.md` (PR-7).
+
+- **Condition.** A start finds a record and can neither remove it nor taint it: a read-only
+  filesystem, or a file the daemon neither owns nor can write. That start runs with F = 0 and
+  reports `planned_restart_record_stuck` with "NOT tainted" in the detail. A later start that
+  *can* remove the record, while it is still within the Restart Time, believes it and sets F = 1
+  on its first OPEN.
+- **Consequence.** That F = 1 is false. It tells the router that forwarding state was preserved
+  across a restart that was not the planned one. The routes the router then keeps as stale are
+  those of the process in between, which ended without a planned stop. Their next hops may no
+  longer forward. The result can be a **temporary forwarding blackhole**, not only obsolete
+  blocks staying too long.
+- **Duration.** The Restart Time bounds only how long a record is *accepted*. It does not bound
+  the disruption that follows. Once the session is back, the router keeps the stale routes until
+  updates replace them, until our End-of-RIB, or until its stale-route timer, whichever comes
+  first. RFC 4724 §4.2: "The Receiving Speaker MUST replace the stale routes by the routing
+  updates received from the peer. Once the End-of-RIB marker for an address family is received
+  from the peer, it MUST immediately remove any routes from the peer that are still marked as
+  stale for that address family. To put an upper bound on the amount of time a router retains
+  the stale routes, an implementation MAY support a (configurable) timer that imposes this upper
+  bound." RFC 8538 §4.1 changes that MAY to "MUST support a (configurable) timer, called the
+  "stale timer"", default 180 s, which "MAY provide the option to disable the timer". So the
+  timer may be absent (a router following only RFC 4724) or disabled. The disruption then lasts
+  until our updates and End-of-RIB arrive: the replay hold plus the initial update, normally,
+  and longer if the controller does not replay.
+- **Why a second writable location was not required.** None is guaranteed. The FIB journal
+  and the sidecar default to the configuration's directory, which is often the read-only one.
+  A runtime directory does not survive a reboot. Requiring one would add a configuration
+  dependency for a case that needs a read-only filesystem or broken ownership, and that already
+  raises an alarm.
+- **Mitigation.** It needs an operator to act. On `planned_restart_record_stuck` with "NOT
+  tainted", delete the record before the next start, or turn the setting off until it is gone
+  (`PILOT_RUNBOOK.md` section 5).
 
 ### Consequences
 

@@ -498,8 +498,12 @@ A start that finds a record it cannot remove still starts, with the F bit clear.
 `planned_restart_record_stuck` as degraded until it exits; the detail names the path, the error
 and the taint. Expect the router to flush what it kept and relearn it from the replay, so
 blocking can lapse briefly, as in a restart without the setting. Fix the directory's permissions.
-The record has been made untrusted, so the next start will not set F either. If the detail says
-"NOT tainted", remove the file before the next start.
+If the detail says the record was rewritten or backdated, the next start will not set F from it.
+If it says **"NOT tainted"**, delete the file before the next start, or turn
+`forwarding_state_after_restart` off until it is gone. Otherwise a start that can remove it
+within the Restart Time sets F wrongly. That can blackhole traffic until our updates and
+End-of-RIB replace the stale routes, or until the router's stale timer, if it has one enabled
+(ADR-027, "Accepted limitation").
 
 `pathvectord check` refuses `forwarding_state_after_restart` with `replay_timeout` not below the
 advertised Restart Time; it cannot know the rest. A longer Restart Time or stale timer widens the

@@ -276,7 +276,7 @@ Startup failures are coded `management_server_bind_failed`,
 | RPKI holds no usable data: not synchronized, expired (RFC 8210 §6) or flushed (§5.1) | `rpki_data_unavailable` | RPKI required |
 | RPKI cache disconnected | `rpki_cache_disconnected` | never; usable data is retained |
 | `forwarding_state_after_restart` is on but its record's directory cannot be written, so every restart clears the F bit (ADR-027); found at startup | `planned_restart_record_unwritable` | never |
-| A planned-restart record exists and could not be removed: this start cleared the F bit, and the record was tainted so later starts do not believe it (ADR-027). Set for the life of the process; the detail names the path, the error and the taint | `planned_restart_record_stuck` | never |
+| A planned-restart record exists and could not be removed: this start cleared the F bit, and the record was tainted, if possible, so that a later start does not believe it; the detail says "NOT tainted" when it was not (ADR-027). Set for the life of the process; the detail names the path, the error and the taint | `planned_restart_record_stuck` | never |
 
 The route journal is recovered by the FIB writer itself: it rewrites it on a backoff and
 then applies what waited (`pathvectord/README.md`, "The route journal").
