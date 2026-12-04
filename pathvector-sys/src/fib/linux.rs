@@ -1165,6 +1165,10 @@ fn route_message(route: &OwnedRoute) -> io::Result<RouteMessage> {
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[path = "linux_error_path_tests.rs"]
+mod error_path_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
