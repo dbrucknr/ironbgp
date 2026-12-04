@@ -81,10 +81,10 @@ pub struct RtrConfig {
     pub refresh_interval: Duration,
     /// How long to wait after a connection failure before reconnecting,
     /// until a version 1 cache advertises its own Retry Interval, which then
-    /// applies across reconnects (§6). Also reused as the pause before retrying a query on the *same*
-    /// connection after an RFC 8210 §12 Error Code 2 ("No Data Available")
-    /// response — the one non-fatal error code, where a fresh connection
-    /// isn't warranted.
+    /// applies across reconnects (§6). Also reused as the pause before
+    /// retrying a query on the *same* connection after an RFC 8210 §12 Error
+    /// Code 2 ("No Data Available") response — the one non-fatal error code,
+    /// where a fresh connection isn't warranted.
     pub retry_interval: Duration,
     /// RFC 8210 §6 Expire Interval: how long, from receipt of End of Data, the
     /// data may be retained without another *completed* sync. **Enforced**:
