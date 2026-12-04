@@ -41,6 +41,10 @@ pub(crate) mod tests {
                 Result<pathvector_client::types::RouteEvent, pathvector_client::error::ClientError>,
             >,
         >,
+        /// Every `originate_route` request, shared so a test can read it after
+        /// the mock has been moved into `run_with`.
+        pub originate_calls:
+            std::sync::Arc<std::sync::Mutex<Vec<pathvector_client::types::OriginateRouteParams>>>,
     }
 
     impl MockDaemonClient {
@@ -55,6 +59,7 @@ pub(crate) mod tests {
                 export_calls: Vec::new(),
                 peer_events: std::collections::VecDeque::new(),
                 route_events: std::collections::VecDeque::new(),
+                originate_calls: std::sync::Arc::default(),
             }
         }
 
@@ -183,11 +188,12 @@ pub(crate) mod tests {
 
         async fn originate_route(
             &mut self,
-            _params: pathvector_client::types::OriginateRouteParams,
+            params: pathvector_client::types::OriginateRouteParams,
         ) -> Result<
             Vec<pathvector_client::types::AdvertisedNextHop>,
             pathvector_client::error::ClientError,
         > {
+            self.originate_calls.lock().unwrap().push(params);
             if let Some(e) = self.check_error() {
                 return Err(e);
             }

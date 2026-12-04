@@ -1939,10 +1939,21 @@ Peers added over gRPC (`AddPeer`) have the default; `AddPeer` does not carry the
 
 ## Outbound queue overflow and recovery
 
-Each peer has a bounded queue of 256 outgoing UPDATE messages. An UPDATE that does
-not fit is dropped, so pathvectord resets that peer's session with Cease / Out of
-Resources (RFC 4486 §4) and sends the whole table again on the next session. Other
-peers are not affected.
+Each Established session has its own queue of 256 outgoing UPDATE messages. A full
+queue does not reset the session (it did before
+[#379](https://github.com/dbrucknr/pathvector/pull/379)). The daemon keeps, per session
+and address family, the prefixes the peer is owed, and builds each UPDATE from the
+Adj-RIB-Out when there is room for it, so the peer is always sent the current
+route. A peer that reads slowly gets its changes late, never stale, and other peers
+are not affected.
+
+A whole-table send (the initial update, an export-policy change, a ROUTE-REFRESH)
+walks the table in prefix order, a few UPDATEs ahead of what the peer has taken.
+Each hold of the daemon's state lock is bounded to 4,096 prefixes or 2 ms
+([#281](https://github.com/dbrucknr/pathvector/issues/281), ADR-022 in
+[`DECISIONS.md`](../DECISIONS.md)). A change made during a dump is sent within a few
+UPDATEs, without waiting for the dump: walked prefixes and changes take turns, three
+UPDATEs to one. End-of-RIB follows the last prefix of the initial update.
 
 **A successful management request is not evidence of delivery.** `OriginateRoute`
 and the other mutating calls return success when the daemon's own tables have
@@ -1950,21 +1961,11 @@ changed, whether or not the peers have been sent the change.
 
 ### How long recovery takes
 
-| Step | What bounds it |
+| Situation | What bounds it |
 |---|---|
-| The overflow is noticed | At once, as part of making the change. |
-| The reset is issued | When the event loop is next free: after the session events already queued have been handled. It does not depend on further traffic or timers. There is no wall-clock limit for a loop that is busy. |
-| The old connection closes | The Cease is queued behind data already being written. After 5 s the connection is dropped whether or not it was sent. This does not delay the next step. |
-| pathvectord reconnects | After the peer's `idle_hold_time`, **1 s by default**, doubling up to `max_idle_hold_time` (60 s) while resets keep coming within a minute of each other. Connections from the peer are refused until then. If the dial then fails, the next waits `connect_retry_time` (120 s by default) unless the peer connects first. |
-| The table is correct again | When the new session's table dump has arrived. |
-
-So a peer that is reading again is correct after about `idle_hold_time` plus
-the time to open the session and send the table.
-
-There is **no bound** if the table itself cannot be sent without filling the
-queue, which routes with many differing attributes can cause: the new session is
-reset as well, and so on
-([#281](https://github.com/dbrucknr/pathvector/issues/281)).
+| The queue is full | Nothing is dropped. The session's work waits for room and resumes when the peer reads. |
+| A peer that reads nothing | The RFC 9687 SendHoldTimer closes the session after "the greater of: 8 minutes or 2 times the negotiated HoldTime". This is the only rule that closes a stuck peer's session. It is not configurable ([#205](https://github.com/dbrucknr/pathvector/issues/205)). |
+| After that close | pathvectord reconnects after the peer's `idle_hold_time`, **1 s by default**, doubling up to `max_idle_hold_time` (60 s) while sessions keep ending within a minute of each other. Connections from the peer are refused until then. If the dial then fails, the next waits `connect_retry_time` (120 s by default) unless the peer connects first. The new session receives the whole table again. |
 
 A peer that negotiated Graceful Restart with the RFC 8538 "N" bit may keep the old
 routes, withdrawn ones included, until the new session. End-of-RIB removes any
@@ -1974,15 +1975,17 @@ that were not sent again.
 
 | Signal | What it shows |
 |---|---|
-| Log, `ERROR`: `closing session: outbound UPDATE channel overflowed` | An overflow reset, with the `peer`. This is the only signal specific to overflow. |
-| `pathvectord_bgp_sessions_terminated_total{reason="notification_sent"}` | The session was ended by pathvectord. Other errors it detects count here too. |
-| `pathvectord_bgp_session_up` | `0` while the peer is down. |
-| `pathvectord_bgp_sessions_established_total` | Rises when the peer is back. Rising repeatedly with the above means the table cannot be sent. |
-| `GetPeer` / `ListPeers`: `session_state`, `uptime_seconds`, `prefixes_advertised` | Idle while down; afterwards Established with a new, small uptime. A poller can miss a short outage, so compare uptime or the counter rather than the state alone. |
-| `WatchPeers` | An event for each change of session state. |
+| `pathvectord_bgp_outbound_pending_prefixes{peer,afi}` | Prefixes owed to the session that it has not yet been sent. Returns to 0 after each change. |
+| `pathvectord_bgp_outbound_oldest_pending_seconds{peer,afi}` | Age of the oldest of them: a leading indicator of delivery delay. |
+| `pathvectord_bgp_outbound_queue_full_total{peer}` | Times a pump found the session's queue full and waited for room. |
+| `pathvectord_bgp_outbound_walk_prefixes_walked{peer,afi}`, `..._remaining{peer,afi}` | Progress of a whole-table walk under way. |
+| `pathvectord_bgp_initial_export_seconds{peer,afi}` | Established to End-of-RIB, per session. |
+| `pathvectord_state_lock_hold_seconds{kind}`, `pathvectord_state_lock_wait_seconds{kind}` | How long each kind of work held, or waited for, the daemon's state lock (`outbound_pump`, `event_batch`, `grpc_*`, ...). |
+| `pathvectord_bgp_sessions_terminated_total{peer,reason}` | Sessions ended, by reason; a SendHoldTimer close is `reason="send_hold_timer_expired"`. |
+| `pathvectord_bgp_session_up`, `GetPeer` / `ListPeers` / `WatchPeers` | Session state; compare `uptime_seconds` rather than the state alone, as a poller can miss a short outage. |
 
-`prefixes_advertised` counts what pathvectord has put in the peer's Adj-RIB-Out. Between
-an overflow and the reset it includes changes that were dropped.
+`prefixes_advertised` counts what pathvectord has put in the peer's Adj-RIB-Out,
+including what is still waiting to be sent.
 
 ---
 

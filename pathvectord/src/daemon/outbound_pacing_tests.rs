@@ -395,7 +395,7 @@ impl Daemon {
         loop {
             let state = self.state.write().await;
             if let Some(queue) = state.outbound.get(&peer) {
-                if queue.v4.dirty.contains(&prefix) {
+                if queue.v4.owes(&prefix) {
                     return state;
                 }
                 assert!(
@@ -502,10 +502,7 @@ async fn churn_during_the_dump_reaches_the_peer_as_the_latest_version() {
     {
         let mut state = daemon.while_owed(FIRST_PEER, unsent_withdrawn).await;
         assert!(
-            state.outbound[&FIRST_PEER]
-                .v4
-                .dirty
-                .contains(&unsent_replaced),
+            state.outbound[&FIRST_PEER].v4.owes(&unsent_replaced),
             "precondition: not yet sent"
         );
         state.withdraw_originated_routes(&[unsent_withdrawn]);
@@ -831,7 +828,330 @@ async fn stopping_the_event_loop_mid_dump_discards_what_is_owed() {
     assert!(
         daemon.state.read().await.outbound[&FIRST_PEER]
             .v4
-            .dirty
-            .contains(&last)
+            .owes(&last)
+    );
+}
+
+// ── Bounded holds of the state lock during a large dump (#281 part 3) ────
+
+/// Routes in the large dump: enough that evaluating them all in one hold, as
+/// the one-pass mark before #281 part 3 did, takes far longer than a hold may.
+const LARGE_DUMP: u32 = 200_000;
+
+/// The `i`th host route of the large dump, in 10.0.0.0/8.
+fn host(i: u32) -> Nlri<Ipv4Addr> {
+    Nlri::new(Ipv4Addr::from(0x0a00_0000 + i), 32).unwrap()
+}
+
+/// [`route`] with 200 communities: about 850 octets of attributes.
+fn dump_route(prefix: Nlri<Ipv4Addr>, med: u32) -> pathvector_rib::Route<Ipv4Addr> {
+    let mut builder = RouteBuilder::new(prefix, Origin::Igp, AsPath::from_sequence(vec![]))
+        .next_hop(NextHop::V4(NEXT_HOP))
+        .med(med.into())
+        .peer_type(PeerType::Local);
+    for k in 0..200 {
+        builder = builder.community(pathvector_types::Community::new((LOCAL_AS << 16) | k));
+    }
+    builder.build()
+}
+
+/// What a large dump showed, from the lock's own metrics and the peer.
+struct LargeDump {
+    /// The longest hold of the state lock, and where it was taken.
+    longest_hold: (f64, String),
+    /// The longest a management request (a write every 2 ms through the
+    /// dump, from another thread) waited for the lock.
+    longest_wait: f64,
+    /// A block and its unblock made during the dump: how long each call took
+    /// (wait and hold), and how long until the peer saw it.
+    block: (Duration, Duration),
+    unblock: (Duration, Duration),
+    /// End-of-RIB had not yet come when the block reached the peer.
+    block_mid_dump: bool,
+    /// The initial walk had yet to reach the block's prefix when it was made.
+    block_ahead: bool,
+    /// The longest the walk's pending list (its order list, stale items
+    /// included) was: what one window search looks through.
+    walked_peak: usize,
+    /// Prefixes of the dump the peer had received when the block was made,
+    /// and when it arrived.
+    block_received: (usize, usize),
+}
+
+/// Every sample of the histogram `name`, by its `kind` label.
+fn samples_by_kind(
+    snapshot: metrics_util::debugging::Snapshot,
+    name: &str,
+) -> BTreeMap<String, Vec<f64>> {
+    use metrics_util::debugging::DebugValue;
+    let mut out = BTreeMap::<String, Vec<f64>>::new();
+    for (key, _, _, value) in snapshot.into_vec() {
+        if key.key().name() != name {
+            continue;
+        }
+        let kind = key
+            .key()
+            .labels()
+            .find(|l| l.key() == "kind")
+            .map(|l| l.value().to_string())
+            .unwrap_or_default();
+        if let DebugValue::Histogram(v) = value {
+            out.entry(kind)
+                .or_default()
+                .extend(v.iter().map(|f| f.into_inner()));
+        }
+    }
+    out
+}
+
+/// Sends a [`LARGE_DUMP`]-route table, 50 routes per attribute set, to a peer that reads
+/// as fast as it can, with the daemon's own hold limits, while a management
+/// writer takes the lock every 2 ms; blocks and unblocks a prefix once the
+/// dump is under way. The lock's hold and wait times are read from its
+/// metrics (`lock_timing`), recorded on this thread: the test's runtime runs
+/// the event loop, the sessions and the peer on it.
+async fn large_dump() -> LargeDump {
+    large_dump_or_its_start(false)
+        .await
+        .expect("the whole dump")
+}
+
+/// The longest hold of the state lock in `snapshotter`'s holds, and its kind.
+fn longest_hold(snapshotter: &metrics_util::debugging::Snapshotter) -> (f64, String) {
+    samples_by_kind(
+        snapshotter.snapshot(),
+        "pathvectord_state_lock_hold_seconds",
+    )
+    .iter()
+    .flat_map(|(kind, v)| v.iter().map(move |&s| (s, kind.clone())))
+    .fold((0.0, String::new()), |a, b| if b.0 > a.0 { b } else { a })
+}
+
+/// [`large_dump`]; or, if `start_only`, the longest hold until the peer has
+/// its first prefixes, and `None` (a negative control's whole-table hold
+/// comes first, and the rest of such a dump can outlast the test peer's hold
+/// timer on a slow machine).
+async fn large_dump_or_its_start(start_only: bool) -> Option<LargeDump> {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _recording = metrics::set_default_local_recorder(&recorder);
+
+    let daemon = Daemon::start(&[FIRST_PEER], |_| {}).await;
+    {
+        let mut state = daemon.state.write().await;
+        state.hold_limits = super::outbound_queue::HoldLimits::DAEMON;
+        // 10 routes an attribute set of about 850 octets: some 20,000
+        // UPDATEs and 17 MB, so that neither the session's queue (256
+        // UPDATEs) nor the connection's buffers hold more than a small part
+        // of the dump.
+        state.originate_routes(
+            (0..LARGE_DUMP)
+                .map(|i| dump_route(host(i), 1000 + i / 10))
+                .collect(),
+        );
+    }
+    let mut peer = daemon.accept(0).await;
+    if start_only {
+        while peer.table.len() < 1000 {
+            peer.next_update().await;
+        }
+        let (hold, kind) = longest_hold(&snapshotter);
+        eprintln!("one pass: a {hold} s hold, at {kind}");
+        let bound = (super::outbound_queue::HOLD_TIME + HOLD_TOLERANCE).as_secs_f64();
+        assert!(hold > bound, "the check missed a {hold} s hold at {kind}");
+        return None;
+    }
+
+    // A management request every 2 ms, from its own thread and runtime, as
+    // gRPC's would be on the daemon's multi-threaded runtime: its wait is the
+    // lock's, not this test runtime's scheduling of the event loop and the
+    // peer on one thread.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let manager = {
+        let (state, stop) = (Arc::clone(&daemon.state), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let mut longest = Duration::ZERO;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let asked = Instant::now();
+                    drop(state.write().await);
+                    longest = longest.max(asked.elapsed());
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                longest
+            })
+        })
+    };
+
+    // The dump is under way: a block, then its unblock, as gRPC makes them.
+    while peer.table.len() < LARGE_DUMP as usize / 10 {
+        peer.next_update().await;
+    }
+    // A new prefix inside the dump's range, which the walk has yet to reach:
+    // the case of a block made during a dump, whose prefix sorts anywhere.
+    let blocked = Nlri::new(Ipv4Addr::new(10, 3, 0, 0), 24).unwrap();
+    let received_before = peer.table.len();
+    let at = Instant::now();
+    let ahead = {
+        let mut state = crate::lock_timing::write_timed(&daemon.state, "grpc_originate").await;
+        let ahead = state.outbound.values().any(|q| {
+            q.v4.walk.is_some_and(|w| {
+                w.mode == super::outbound_queue::WalkMode::Initial && w.is_ahead(blocked)
+            })
+        });
+        state.originate_routes(vec![route(blocked, 7)]);
+        ahead
+    };
+    let call = at.elapsed();
+    while !peer.table.contains_key(&blocked) {
+        peer.next_update().await;
+    }
+    let block = (call, at.elapsed());
+    let block_mid_dump = peer.end_of_ribs == 0;
+    let block_received = (received_before, peer.table.len() - 1);
+    let at = Instant::now();
+    crate::lock_timing::write_timed(&daemon.state, "grpc_withdraw")
+        .await
+        .withdraw_originated_routes(&[blocked]);
+    let call = at.elapsed();
+    while peer.table.contains_key(&blocked) {
+        peer.next_update().await;
+    }
+    let unblock = (call, at.elapsed());
+
+    peer.read_initial_update().await;
+    assert_eq!(peer.table.len(), LARGE_DUMP as usize, "table at End-of-RIB");
+    let walked_peak = daemon
+        .state
+        .read()
+        .await
+        .outbound
+        .values()
+        .map(|q| q.v4.walked.peak_order)
+        .max()
+        .unwrap_or_default();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let longest_wait = manager.join().unwrap().as_secs_f64();
+
+    let holds = samples_by_kind(
+        snapshotter.snapshot(),
+        "pathvectord_state_lock_hold_seconds",
+    );
+    let longest_hold = longest_hold(&snapshotter);
+    eprintln!(
+        "holds per kind (count, max s, total s): {:?}",
+        holds
+            .iter()
+            .map(|(k, v)| (
+                k,
+                v.len(),
+                v.iter().copied().fold(0.0, f64::max),
+                v.iter().sum::<f64>()
+            ))
+            .collect::<Vec<_>>()
+    );
+    Some(LargeDump {
+        longest_hold,
+        longest_wait,
+        block,
+        unblock,
+        block_mid_dump,
+        block_ahead: ahead,
+        walked_peak,
+        block_received,
+    })
+}
+
+/// How far past `HOLD_TIME` a hold may run in these tests: the clock is read
+/// every 64 prefixes and after each UPDATE, and an unoptimised test build on
+/// a shared machine is slow and noisy. Still two orders of magnitude below
+/// what one pass over the table takes (see the negative control below).
+const HOLD_TOLERANCE: Duration = Duration::from_millis(40);
+
+/// #281 part 3: no hold of the state lock during a large dump lasts longer
+/// than `HOLD_TIME` plus [`HOLD_TOLERANCE`], so a management request queued
+/// behind the dump waits no longer than that either (tokio's `RwLock` is
+/// fair: a queued writer gets the lock before the event loop takes it
+/// again). And a block made during the dump, and its unblock, reach the peer
+/// well before the dump would otherwise end.
+#[tokio::test]
+async fn no_hold_of_the_state_lock_during_a_large_dump_outlasts_its_bound() {
+    let bound = (super::outbound_queue::HOLD_TIME + HOLD_TOLERANCE).as_secs_f64();
+    let dump = large_dump().await;
+    let (hold, kind) = &dump.longest_hold;
+    assert!(
+        *hold <= bound,
+        "a {hold} s hold, at {kind}; bound {bound} s"
+    );
+    assert!(
+        dump.longest_wait <= bound,
+        "a management write waited {} s; bound {bound} s",
+        dump.longest_wait
+    );
+    eprintln!(
+        "block: call {:?}, at the peer after {:?}, with {:?} of {LARGE_DUMP} dump prefixes \
+         received before it was made and when it arrived; unblock: call {:?}, at the peer after {:?}",
+        dump.block.0, dump.block.1, dump.block_received, dump.unblock.0, dump.unblock.1
+    );
+    for (what, (call, _)) in [("block", dump.block), ("unblock", dump.unblock)] {
+        assert!(call.as_secs_f64() <= bound, "the {what} call took {call:?}");
+    }
+    // Not held back by the dump: it arrives before End-of-RIB, behind what
+    // the connection had buffered and a few of the walk's UPDATEs, not
+    // behind the rest of the dump.
+    // The work of a window search is bounded by a hold's worth, not by the
+    // table: the walk's pending list never held more than a few holds of
+    // prefixes (here a table of 200,000). With #379's one dirty set for the
+    // whole dump, it held the table.
+    let bound = 2 * super::outbound_queue::HOLD_PREFIXES + 64;
+    assert!(
+        dump.walked_peak <= bound,
+        "the walk's pending list reached {} items; bound {bound}",
+        dump.walked_peak
+    );
+    assert!(
+        dump.block_ahead,
+        "precondition: the walk had yet to reach the block"
+    );
+    assert!(dump.block_mid_dump, "the block waited for the whole dump");
+    let (before, arrived) = dump.block_received;
+    assert!(
+        arrived - before < LARGE_DUMP as usize / 2,
+        "{} dump prefixes went out between the block and its arrival",
+        arrived - before
+    );
+}
+
+/// Negative control: with each walk step visiting the whole table in one
+/// hold, as the one-pass mark did, the same check fails.
+#[tokio::test]
+async fn the_hold_bound_check_fails_against_a_one_pass_mark() {
+    let _on = super::mutants::activate(super::mutants::Mutant::WholeTableInOneStep);
+    assert!(large_dump_or_its_start(true).await.is_none());
+}
+
+/// Negative control: with a change ahead of the initial walk left to the
+/// walk, the block waits for the walk to reach its prefix, near the end of
+/// the dump, and the latency check fails.
+#[tokio::test]
+async fn the_latency_check_fails_when_changes_ahead_wait_for_the_walk() {
+    let _on = super::mutants::activate(super::mutants::Mutant::ChangesAheadWaitForTheWalk);
+    let dump = large_dump().await;
+    let (before, arrived) = dump.block_received;
+    eprintln!(
+        "ahead left to the walk: {} dump prefixes went out before the block",
+        arrived - before
+    );
+    assert!(
+        dump.block_ahead,
+        "precondition: the walk had yet to reach the block"
+    );
+    assert!(
+        arrived - before >= LARGE_DUMP as usize / 2,
+        "the check missed a block that waited for the walk"
     );
 }
