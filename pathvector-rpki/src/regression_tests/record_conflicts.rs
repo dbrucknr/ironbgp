@@ -255,9 +255,9 @@ async fn legal_record_sequences_are_accepted() {
     ])
     .await;
     let (handle, _join) = RtrClient::spawn(cache.config.clone());
-    wait_for("the third generation", || {
-        handle.status().serial == Some(3)
-            || !handle.status().connected && handle.status().last_error.is_some()
+    wait_for("the third generation, or a failure", || {
+        let status = handle.status();
+        status.serial == Some(3) || status.last_error.is_some()
     })
     .await;
     let status = handle.status();
