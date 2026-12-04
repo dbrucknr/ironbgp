@@ -2506,10 +2506,6 @@ If we do coerce: the fix is a small fallback in `parse_nlri` / `parse_nlri_v6` i
 - *Administrative Reset (RFC 8538 §5.1: "Provide user control"),
   [#217](https://github.com/dbrucknr/pathvector/issues/217).* pathvectord has no administrative
   reset operation. If one is added, the operator should choose whether it is a Hard Reset.
-- *Received shutdown communications.* One is not decoded for the log, including one
-  inside a Hard Reset (RFC 8538 §5.2). `decode_shutdown_message` also accepts a declared
-  length longer than the data
-  ([#104](https://github.com/dbrucknr/pathvector/issues/104)).
 - *The stale timer cannot be set over gRPC.* `AddPeer` does not carry `stale_route_time`, so a
   dynamic peer has the 180 s default. The setting is not shown by `ListPeers` either.
 - *A received NOTIFICATION can be missed.* If a write fails before the NOTIFICATION is read, the

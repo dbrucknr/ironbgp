@@ -168,8 +168,10 @@ fn open_error(error: &CodecError) -> NotificationMessage {
 ///
 /// RFC 4271 §6.3, kept by RFC 7606 §3 (b): lengths that exceed the message are
 /// a Malformed Attribute List. §6.3 and RFC 7606 §3 (i): a syntactically
-/// incorrect NLRI or Withdrawn Routes field is an Invalid Network Field. What
-/// remains is the attribute block itself.
+/// incorrect NLRI or Withdrawn Routes field is an Invalid Network Field.
+/// Nothing else in an UPDATE fails to decode: what is wrong inside the
+/// attribute block is judged under RFC 7606. Malformed Attribute List is the
+/// answer should that change.
 fn update_subcode(body: &[u8]) -> UpdateMsgError {
     let Some((withdrawn, rest)) = split_length_prefixed(body) else {
         return UpdateMsgError::MalformedAttributeList;
