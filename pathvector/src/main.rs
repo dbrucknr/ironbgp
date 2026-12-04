@@ -454,7 +454,7 @@ mod tests {
 
     fn make_route() -> Route {
         Route {
-            prefix: "192.0.2.0/24".to_owned(),
+            prefix: "192.0.2.0/24".parse().unwrap(),
             peer_address: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
             peer_type: PeerType::External,
             next_hop: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),

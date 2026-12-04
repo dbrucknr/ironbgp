@@ -8,9 +8,8 @@ use crate::{
     types::{
         AddPeerParams, AdvertisedNextHop, Aggregator, AsSegment, AsSegmentType, LargeCommunity,
         Md5Password, NextHopRequirement, Origin, OriginateRouteParams, OriginatedNextHop,
-        OriginatedPrefix, PeerEvent, PeerEventType, PeerState, PeerType, PolicyDirection,
-        ReplayOutcome, RoaValidity, Route, RouteEvent, RouteEventType, RpkiStatus, SessionState,
-        StoredPolicy,
+        OriginatedPrefix, PeerEvent, PeerState, PeerType, PolicyDirection, Prefix, ReplayOutcome,
+        RoaValidity, Route, RouteEvent, RpkiStatus, SessionState, StoredPolicy,
     },
 };
 
@@ -67,6 +66,31 @@ fn parse_addr_opt(s: &str) -> Result<Option<IpAddr>, ConvertError> {
     }
 }
 
+fn parse_prefix(s: String) -> Result<Prefix, ConvertError> {
+    Prefix::try_from(s).map_err(|e| ConvertError::InvalidPrefix(e.0))
+}
+
+/// A field `message` must carry.
+fn required<T>(
+    value: Option<T>,
+    message: &'static str,
+    field: &'static str,
+) -> Result<T, ConvertError> {
+    value.ok_or(ConvertError::MissingField { message, field })
+}
+
+/// A field `message` must not carry.
+fn forbidden<T>(
+    value: Option<&T>,
+    message: &'static str,
+    field: &'static str,
+) -> Result<(), ConvertError> {
+    match value {
+        None => Ok(()),
+        Some(_) => Err(ConvertError::UnexpectedField { message, field }),
+    }
+}
+
 /// Parse a route peer address: "local" → None (locally originated route),
 /// any other string → Some(IpAddr) or an error.
 fn parse_route_peer(s: &str) -> Result<Option<IpAddr>, ConvertError> {
@@ -112,12 +136,14 @@ impl TryFrom<i32> for SessionState {
 
 // ── PeerType ──────────────────────────────────────────────────────────────────
 
-fn peer_type_from_i32(value: i32) -> Option<PeerType> {
-    match value {
-        1 => Some(PeerType::External),
-        2 => Some(PeerType::Internal),
-        3 => Some(PeerType::ConfedMember),
-        _ => None,
+/// A configured peer's type: `None` when the schema's UNSPECIFIED says there
+/// is no session to have one. A value this client does not know is an error,
+/// not an absent type.
+fn session_peer_type(value: i32) -> Result<Option<PeerType>, ConvertError> {
+    match PeerType::try_from(value)? {
+        // A configured peer is never local.
+        PeerType::Local => Ok(None),
+        known => Ok(Some(known)),
     }
 }
 
@@ -243,10 +269,19 @@ impl TryFrom<proto::Route> for Route {
             .map(AdvertisedNextHop::try_from)
             .collect::<Result<Vec<_>, _>>()?;
 
+        let peer_address = parse_route_peer(&p.peer_address)?;
+        let peer_type = PeerType::try_from(p.peer_type)?;
+        if peer_address.is_none() != (peer_type == PeerType::Local) {
+            return Err(ConvertError::RoutePeerMismatch {
+                peer_address: p.peer_address,
+                peer_type: p.peer_type,
+            });
+        }
+
         Ok(Self {
-            prefix: p.prefix,
-            peer_address: parse_route_peer(&p.peer_address)?,
-            peer_type: PeerType::try_from(p.peer_type)?,
+            prefix: parse_prefix(p.prefix)?,
+            peer_address,
+            peer_type,
             next_hop: parse_addr_opt(&p.next_hop)?,
             as_path,
             origin: Origin::try_from(p.origin)?,
@@ -279,7 +314,7 @@ impl TryFrom<proto::OriginatedRouteResult> for OriginatedPrefix {
 
     fn try_from(p: proto::OriginatedRouteResult) -> Result<Self, Self::Error> {
         Ok(Self {
-            prefix: p.prefix,
+            prefix: parse_prefix(p.prefix)?,
             advertised_next_hops: p
                 .advertised_next_hops
                 .into_iter()
@@ -329,7 +364,7 @@ impl TryFrom<proto::PeerState> for PeerState {
             remote_as: p.remote_as,
             local_as: p.local_as,
             session_state: SessionState::try_from(p.session_state)?,
-            peer_type: peer_type_from_i32(p.peer_type),
+            peer_type: session_peer_type(p.peer_type)?,
             hold_time: p.hold_time,
             uptime_seconds: p.uptime_seconds,
             prefixes_received: p.prefixes_received,
@@ -409,62 +444,84 @@ impl From<OriginateRouteParams> for proto::OriginateRouteRequest {
     }
 }
 
-// ── RouteEventType ────────────────────────────────────────────────────────────
-
-impl TryFrom<i32> for RouteEventType {
-    type Error = ConvertError;
-
-    fn try_from(value: i32) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::Current),
-            2 => Ok(Self::EndInitial),
-            3 => Ok(Self::Announced),
-            4 => Ok(Self::Withdrawn),
-            other => Err(ConvertError::UnknownEnumValue("RouteEventType", other)),
-        }
-    }
-}
-
 // ── RouteEvent ────────────────────────────────────────────────────────────────
 
+/// The payload rules are the schema's: `route` is present for CURRENT and
+/// ANNOUNCED and `withdrawn_prefix` for WITHDRAWN, each absent otherwise.
 impl TryFrom<proto::RouteEvent> for RouteEvent {
     type Error = ConvertError;
 
     fn try_from(p: proto::RouteEvent) -> Result<Self, Self::Error> {
-        Ok(Self {
-            event_type: RouteEventType::try_from(p.r#type)?,
-            route: p.route.map(Route::try_from).transpose()?,
-            withdrawn_prefix: p.withdrawn_prefix,
-        })
-    }
-}
+        use proto::RouteEventType as Type;
 
-// ── PeerEventType ─────────────────────────────────────────────────────────────
-
-impl TryFrom<i32> for PeerEventType {
-    type Error = ConvertError;
-
-    fn try_from(value: i32) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::Current),
-            2 => Ok(Self::EndInitial),
-            3 => Ok(Self::Changed),
-            4 => Ok(Self::Removed),
-            other => Err(ConvertError::UnknownEnumValue("PeerEventType", other)),
+        let kind = match Type::try_from(p.r#type) {
+            Ok(Type::Unspecified) | Err(_) => {
+                return Err(ConvertError::UnknownEnumValue("RouteEventType", p.r#type));
+            }
+            Ok(kind) => kind,
+        };
+        let route_only = |event: fn(Route) -> Self, message| {
+            forbidden(p.withdrawn_prefix.as_ref(), message, "withdrawn_prefix")?;
+            let route = required(p.route.clone(), message, "route")?;
+            Ok(event(Route::try_from(route)?))
+        };
+        match kind {
+            Type::Current => route_only(Self::Current, "CURRENT RouteEvent"),
+            Type::Announced => route_only(Self::Announced, "ANNOUNCED RouteEvent"),
+            Type::Withdrawn => {
+                let message = "WITHDRAWN RouteEvent";
+                forbidden(p.route.as_ref(), message, "route")?;
+                let prefix = required(p.withdrawn_prefix, message, "withdrawn_prefix")?;
+                Ok(Self::Withdrawn(parse_prefix(prefix)?))
+            }
+            Type::EndInitial => {
+                let message = "END_INITIAL RouteEvent";
+                forbidden(p.route.as_ref(), message, "route")?;
+                forbidden(p.withdrawn_prefix.as_ref(), message, "withdrawn_prefix")?;
+                Ok(Self::EndInitial)
+            }
+            Type::Unspecified => unreachable!("rejected above"),
         }
     }
 }
 
 // ── PeerEvent ─────────────────────────────────────────────────────────────────
 
+/// The payload rules are the schema's: `peer` is present for CURRENT, CHANGED
+/// and REMOVED, and absent for END_INITIAL.
 impl TryFrom<proto::PeerEvent> for PeerEvent {
     type Error = ConvertError;
 
     fn try_from(p: proto::PeerEvent) -> Result<Self, Self::Error> {
-        Ok(Self {
-            event_type: PeerEventType::try_from(p.r#type)?,
-            peer: p.peer.map(PeerState::try_from).transpose()?,
-        })
+        use proto::PeerEventType as Type;
+
+        let (event, message): (fn(PeerState) -> Self, _) = match Type::try_from(p.r#type) {
+            Ok(Type::Current) => (Self::Current, "CURRENT PeerEvent"),
+            Ok(Type::Changed) => (Self::Changed, "CHANGED PeerEvent"),
+            Ok(Type::Removed) => (Self::Removed, "REMOVED PeerEvent"),
+            Ok(Type::EndInitial) => {
+                forbidden(p.peer.as_ref(), "END_INITIAL PeerEvent", "peer")?;
+                return Ok(Self::EndInitial);
+            }
+            Ok(Type::Unspecified) | Err(_) => {
+                return Err(ConvertError::UnknownEnumValue("PeerEventType", p.r#type));
+            }
+        };
+        let peer = required(p.peer, message, "peer")?;
+        Ok(event(PeerState::try_from(peer)?))
+    }
+}
+
+// ── RouteResponse ─────────────────────────────────────────────────────────────
+
+/// `route` is "present only when found is true".
+pub(crate) fn best_route(p: proto::RouteResponse) -> Result<Option<Route>, ConvertError> {
+    if p.found {
+        let route = required(p.route, "RouteResponse with found", "route")?;
+        Route::try_from(route).map(Some)
+    } else {
+        forbidden(p.route.as_ref(), "RouteResponse without found", "route")?;
+        Ok(None)
     }
 }
 
@@ -479,11 +536,10 @@ impl TryFrom<i32> for RoaValidity {
             1 => Ok(Self::Valid),
             // ROA_VALIDITY_STATE_INVALID = 2
             2 => Ok(Self::Invalid),
-            // ROA_VALIDITY_STATE_UNSPECIFIED = 0 (treat as NotFound — a
-            // well-behaved server never sends this, but a query against an
-            // unsynced cache has the same practical meaning to the caller)
             // ROA_VALIDITY_STATE_NOT_FOUND = 3
-            0 | 3 => Ok(Self::NotFound),
+            3 => Ok(Self::NotFound),
+            // ROA_VALIDITY_STATE_UNSPECIFIED = 0 is what proto3 reads from an
+            // unset field. It is no RFC 6811 state, so it is not a result.
             other => Err(ConvertError::UnknownEnumValue("RoaValidityState", other)),
         }
     }
@@ -513,6 +569,153 @@ mod tests {
 
     use super::*;
     use crate::error::ConvertError;
+
+    // ── Response contract (issue #117) ────────────────────────────────────────
+    //
+    // Expected results come from the schema: the comments on `RouteEvent`,
+    // `PeerEvent`, `Route`, `RoaValidityState` and `PeerState.peer_type`.
+
+    #[derive(Debug, Clone, Copy)]
+    enum Payload {
+        Nothing,
+        Route,
+        Prefix,
+        Both,
+    }
+
+    /// Schema: `route` is "Present for CURRENT and ANNOUNCED; absent for
+    /// WITHDRAWN and END_INITIAL", `withdrawn_prefix` is "Present for
+    /// WITHDRAWN; absent otherwise". Every type against every combination.
+    #[test]
+    fn route_event_payload_must_match_its_type() {
+        use proto::RouteEventType as T;
+        for kind in [T::Current, T::EndInitial, T::Announced, T::Withdrawn] {
+            for payload in [
+                Payload::Nothing,
+                Payload::Route,
+                Payload::Prefix,
+                Payload::Both,
+            ] {
+                let valid = matches!(
+                    (kind, payload),
+                    (T::Current | T::Announced, Payload::Route)
+                        | (T::Withdrawn, Payload::Prefix)
+                        | (T::EndInitial, Payload::Nothing)
+                );
+                let event = proto::RouteEvent {
+                    r#type: kind as i32,
+                    route: matches!(payload, Payload::Route | Payload::Both)
+                        .then(minimal_proto_route),
+                    withdrawn_prefix: matches!(payload, Payload::Prefix | Payload::Both)
+                        .then(|| "10.0.0.0/8".to_owned()),
+                };
+                assert_eq!(
+                    RouteEvent::try_from(event).is_ok(),
+                    valid,
+                    "{kind:?} with {payload:?}"
+                );
+            }
+        }
+    }
+
+    /// Schema: `peer` is present for CURRENT, CHANGED and REMOVED, and absent
+    /// for END_INITIAL.
+    #[test]
+    fn peer_event_payload_must_match_its_type() {
+        use proto::PeerEventType as T;
+        for kind in [T::Current, T::EndInitial, T::Changed, T::Removed] {
+            for with_peer in [false, true] {
+                let event = proto::PeerEvent {
+                    r#type: kind as i32,
+                    peer: with_peer.then(minimal_proto_peer_state),
+                };
+                assert_eq!(
+                    PeerEvent::try_from(event).is_ok(),
+                    with_peer != (kind == T::EndInitial),
+                    "{kind:?}, peer present: {with_peer}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_route_prefix_must_be_cidr() {
+        for bad in [
+            "",
+            "not-a-prefix",
+            "10.0.0.0",
+            "10.0.0.0/33",
+            "2001:db8::/129",
+        ] {
+            let mut route = minimal_proto_route();
+            route.prefix = bad.into();
+            assert!(Route::try_from(route).is_err(), "route {bad:?}");
+
+            let withdrawal = proto::RouteEvent {
+                r#type: proto::RouteEventType::Withdrawn as i32,
+                route: None,
+                withdrawn_prefix: Some(bad.into()),
+            };
+            assert!(
+                RouteEvent::try_from(withdrawal).is_err(),
+                "withdrawn {bad:?}"
+            );
+
+            let originated = proto::OriginatedRouteResult {
+                prefix: bad.into(),
+                advertised_next_hops: vec![],
+            };
+            assert!(
+                OriginatedPrefix::try_from(originated).is_err(),
+                "originated {bad:?}"
+            );
+        }
+    }
+
+    /// Schema: UNSPECIFIED is not one of the three RFC 6811 states.
+    #[test]
+    fn unspecified_validity_is_not_a_result() {
+        assert!(matches!(
+            RoaValidity::try_from(proto::RoaValidityState::Unspecified as i32),
+            Err(ConvertError::UnknownEnumValue("RoaValidityState", 0))
+        ));
+    }
+
+    /// Schema: `PeerState.peer_type` is UNSPECIFIED when there is no session.
+    /// A value the client does not know is not the same as none.
+    #[test]
+    fn an_unknown_peer_type_is_not_read_as_absent() {
+        for unknown in [-1, 4, 99] {
+            let mut peer = minimal_proto_peer_state();
+            peer.peer_type = unknown;
+            assert!(
+                matches!(
+                    PeerState::try_from(peer),
+                    Err(ConvertError::UnknownEnumValue("PeerType", v)) if v == unknown
+                ),
+                "{unknown}"
+            );
+        }
+    }
+
+    /// Schema: `Route.peer_address` is "local" for originated routes, and only
+    /// those have no peer type.
+    #[test]
+    fn a_local_route_and_only_a_local_route_has_no_peer_type() {
+        use proto::PeerType as T;
+        for peer_address in ["local", "192.0.2.1"] {
+            for kind in [T::Unspecified, T::External, T::Internal, T::ConfedMember] {
+                let mut route = minimal_proto_route();
+                route.peer_address = peer_address.into();
+                route.peer_type = kind as i32;
+                assert_eq!(
+                    Route::try_from(route).is_ok(),
+                    (peer_address == "local") == (kind == T::Unspecified),
+                    "{peer_address} {kind:?}"
+                );
+            }
+        }
+    }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -673,8 +876,8 @@ mod tests {
     }
 
     /// Discriminant 0 is PEER_TYPE_UNSPECIFIED. For routes, this maps to
-    /// `PeerType::Local` (locally originated). For `PeerState`, the
-    /// `peer_type_from_i32` helper still returns `None` for unspecified.
+    /// `PeerType::Local` (locally originated). A `PeerState` reads it as no
+    /// type.
     #[test]
     fn peer_type_unspecified_maps_to_local_via_try_from() {
         assert_eq!(PeerType::try_from(0).unwrap(), PeerType::Local);
@@ -693,29 +896,15 @@ mod tests {
         }
     }
 
-    /// `peer_type_from_i32` is the fallible-to-option variant used for
-    /// `PeerState`, where unspecified is valid (session not yet established).
     #[test]
-    fn peer_type_from_i32_unspecified_is_none() {
-        assert_eq!(peer_type_from_i32(0), None);
-    }
-
-    #[test]
-    fn peer_type_from_i32_known_values() {
-        assert_eq!(peer_type_from_i32(1), Some(PeerType::External));
-        assert_eq!(peer_type_from_i32(2), Some(PeerType::Internal));
-        assert_eq!(peer_type_from_i32(3), Some(PeerType::ConfedMember));
-    }
-
-    #[test]
-    fn peer_type_from_i32_unknown_is_none() {
-        for v in [4, 99, -1, i32::MAX] {
-            assert_eq!(
-                peer_type_from_i32(v),
-                None,
-                "expected None for unknown discriminant {v}"
-            );
-        }
+    fn session_peer_type_values() {
+        assert!(matches!(session_peer_type(0), Ok(None)));
+        assert!(matches!(session_peer_type(1), Ok(Some(PeerType::External))));
+        assert!(matches!(session_peer_type(2), Ok(Some(PeerType::Internal))));
+        assert!(matches!(
+            session_peer_type(3),
+            Ok(Some(PeerType::ConfedMember))
+        ));
     }
 
     // ── Origin ────────────────────────────────────────────────────────────────
@@ -1025,6 +1214,7 @@ mod tests {
     fn route_local_peer_address_maps_to_none() {
         let mut p = minimal_proto_route();
         p.peer_address = "local".into();
+        p.peer_type = proto::PeerType::Unspecified as i32;
         let r = Route::try_from(p).unwrap();
         assert_eq!(r.peer_address, None);
     }
@@ -1044,6 +1234,7 @@ mod tests {
         // Proto PeerType::Unspecified (0) is emitted for locally originated
         // routes. It maps to PeerType::Local on the client side.
         let mut p = minimal_proto_route();
+        p.peer_address = "local".into();
         p.peer_type = 0;
         let route = Route::try_from(p).unwrap();
         assert_eq!(route.peer_type, PeerType::Local);
@@ -1179,16 +1370,6 @@ mod tests {
         ));
     }
 
-    /// Unknown peer_type discriminants in PeerState silently map to None
-    /// (not an error) because the peer_type field is optional.
-    #[test]
-    fn peer_state_unknown_peer_type_maps_to_none() {
-        let mut p = minimal_proto_peer_state();
-        p.peer_type = 99;
-        let ps = PeerState::try_from(p).unwrap();
-        assert_eq!(ps.peer_type, None);
-    }
-
     // ── Error Display ─────────────────────────────────────────────────────────
 
     #[test]
@@ -1274,16 +1455,17 @@ mod tests {
             }
         }
 
-        /// peer_type_from_i32 must never panic; returns None for anything
-        /// other than 1, 2, 3.
+        /// session_peer_type never panics, and accepts exactly the schema's
+        /// four values.
         #[test]
-        fn prop_peer_type_from_i32_total(v: i32) {
-            let result = peer_type_from_i32(v);
+        fn prop_session_peer_type_total(v: i32) {
+            let result = session_peer_type(v);
             match v {
-                1 => prop_assert_eq!(result, Some(PeerType::External)),
-                2 => prop_assert_eq!(result, Some(PeerType::Internal)),
-                3 => prop_assert_eq!(result, Some(PeerType::ConfedMember)),
-                _ => prop_assert_eq!(result, None),
+                0 => prop_assert!(matches!(result, Ok(None))),
+                1 => prop_assert!(matches!(result, Ok(Some(PeerType::External)))),
+                2 => prop_assert!(matches!(result, Ok(Some(PeerType::Internal)))),
+                3 => prop_assert!(matches!(result, Ok(Some(PeerType::ConfedMember)))),
+                _ => prop_assert!(result.is_err()),
             }
         }
 
@@ -1445,99 +1627,52 @@ mod tests {
         assert_eq!(req.med, Some(50));
     }
 
-    // ── RouteEventType ────────────────────────────────────────────────────────
-
-    #[test]
-    fn route_event_type_all_valid_values() {
-        assert_eq!(
-            RouteEventType::try_from(1).unwrap(),
-            RouteEventType::Current
-        );
-        assert_eq!(
-            RouteEventType::try_from(2).unwrap(),
-            RouteEventType::EndInitial
-        );
-        assert_eq!(
-            RouteEventType::try_from(3).unwrap(),
-            RouteEventType::Announced
-        );
-        assert_eq!(
-            RouteEventType::try_from(4).unwrap(),
-            RouteEventType::Withdrawn
-        );
-    }
-
-    #[test]
-    fn route_event_type_unknown_is_error() {
-        for v in [0, 5, 99, -1, i32::MAX] {
-            assert!(
-                matches!(
-                    RouteEventType::try_from(v),
-                    Err(ConvertError::UnknownEnumValue("RouteEventType", _))
-                ),
-                "expected Err for RouteEventType discriminant {v}"
-            );
-        }
-    }
-
     // ── RouteEvent ────────────────────────────────────────────────────────────
 
+    fn route_event(r#type: i32, route: Option<proto::Route>, prefix: Option<&str>) -> RouteEvent {
+        RouteEvent::try_from(proto::RouteEvent {
+            r#type,
+            route,
+            withdrawn_prefix: prefix.map(str::to_owned),
+        })
+        .unwrap()
+    }
+
+    /// Each type becomes the variant of the same name, holding its payload.
     #[test]
-    fn route_event_current_with_route() {
-        let ev = proto::RouteEvent {
-            r#type: 1, // Current
-            route: Some(minimal_proto_route()),
-            withdrawn_prefix: None,
-        };
-        let result = RouteEvent::try_from(ev).unwrap();
-        assert_eq!(result.event_type, RouteEventType::Current);
-        assert!(result.route.is_some());
-        assert!(result.withdrawn_prefix.is_none());
+    fn route_events_carry_their_payload() {
+        let route = Route::try_from(minimal_proto_route()).unwrap();
+        assert_eq!(
+            route_event(1, Some(minimal_proto_route()), None),
+            RouteEvent::Current(route.clone())
+        );
+        assert_eq!(route_event(2, None, None), RouteEvent::EndInitial);
+        assert_eq!(
+            route_event(3, Some(minimal_proto_route()), None),
+            RouteEvent::Announced(route)
+        );
+        assert_eq!(
+            route_event(4, None, Some("192.0.2.0/24")),
+            RouteEvent::Withdrawn("192.0.2.0/24".parse().unwrap())
+        );
     }
 
     #[test]
-    fn route_event_end_initial_no_route() {
-        let ev = proto::RouteEvent {
-            r#type: 2, // EndInitial
-            route: None,
-            withdrawn_prefix: None,
-        };
-        let result = RouteEvent::try_from(ev).unwrap();
-        assert_eq!(result.event_type, RouteEventType::EndInitial);
-        assert!(result.route.is_none());
-    }
-
-    #[test]
-    fn route_event_announced() {
-        let ev = proto::RouteEvent {
-            r#type: 3, // Announced
-            route: Some(minimal_proto_route()),
-            withdrawn_prefix: None,
-        };
-        let result = RouteEvent::try_from(ev).unwrap();
-        assert_eq!(result.event_type, RouteEventType::Announced);
-    }
-
-    #[test]
-    fn route_event_withdrawn_with_prefix() {
-        let ev = proto::RouteEvent {
-            r#type: 4, // Withdrawn
-            route: None,
-            withdrawn_prefix: Some("192.0.2.0/24".to_owned()),
-        };
-        let result = RouteEvent::try_from(ev).unwrap();
-        assert_eq!(result.event_type, RouteEventType::Withdrawn);
-        assert_eq!(result.withdrawn_prefix.as_deref(), Some("192.0.2.0/24"));
-    }
-
-    #[test]
-    fn route_event_invalid_type_is_error() {
-        let ev = proto::RouteEvent {
-            r#type: 99,
-            route: None,
-            withdrawn_prefix: None,
-        };
-        assert!(RouteEvent::try_from(ev).is_err());
+    fn route_event_unknown_type_is_error() {
+        for v in [0, 5, 99, -1, i32::MAX] {
+            let event = proto::RouteEvent {
+                r#type: v,
+                route: None,
+                withdrawn_prefix: None,
+            };
+            assert!(
+                matches!(
+                    RouteEvent::try_from(event),
+                    Err(ConvertError::UnknownEnumValue("RouteEventType", got)) if got == v
+                ),
+                "{v}"
+            );
+        }
     }
 
     #[test]
@@ -1549,88 +1684,45 @@ mod tests {
             route: Some(bad_route),
             withdrawn_prefix: None,
         };
-        assert!(RouteEvent::try_from(ev).is_err());
-    }
-
-    // ── PeerEventType ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn peer_event_type_all_valid_values() {
-        assert_eq!(PeerEventType::try_from(1).unwrap(), PeerEventType::Current);
-        assert_eq!(
-            PeerEventType::try_from(2).unwrap(),
-            PeerEventType::EndInitial
-        );
-        assert_eq!(PeerEventType::try_from(3).unwrap(), PeerEventType::Changed);
-        assert_eq!(PeerEventType::try_from(4).unwrap(), PeerEventType::Removed);
-    }
-
-    #[test]
-    fn peer_event_type_unknown_is_error() {
-        for v in [0, 5, 99, -1, i32::MAX] {
-            assert!(
-                matches!(
-                    PeerEventType::try_from(v),
-                    Err(ConvertError::UnknownEnumValue("PeerEventType", _))
-                ),
-                "expected Err for PeerEventType discriminant {v}"
-            );
-        }
-    }
-
-    #[test]
-    fn peer_event_removed_with_peer() {
-        let ev = proto::PeerEvent {
-            r#type: 4, // Removed
-            peer: Some(minimal_proto_peer_state()),
-        };
-        let result = PeerEvent::try_from(ev).unwrap();
-        assert_eq!(result.event_type, PeerEventType::Removed);
-        assert!(result.peer.is_some());
+        assert!(matches!(
+            RouteEvent::try_from(ev),
+            Err(ConvertError::InvalidAddress(_))
+        ));
     }
 
     // ── PeerEvent ─────────────────────────────────────────────────────────────
 
     #[test]
-    fn peer_event_current_with_peer() {
-        let ev = proto::PeerEvent {
-            r#type: 1, // Current
-            peer: Some(minimal_proto_peer_state()),
+    fn peer_events_carry_their_payload() {
+        let peer = PeerState::try_from(minimal_proto_peer_state()).unwrap();
+        let event = |r#type: i32, with_peer: bool| {
+            PeerEvent::try_from(proto::PeerEvent {
+                r#type,
+                peer: with_peer.then(minimal_proto_peer_state),
+            })
+            .unwrap()
         };
-        let result = PeerEvent::try_from(ev).unwrap();
-        assert_eq!(result.event_type, PeerEventType::Current);
-        assert!(result.peer.is_some());
+        assert_eq!(event(1, true), PeerEvent::Current(peer.clone()));
+        assert_eq!(event(2, false), PeerEvent::EndInitial);
+        assert_eq!(event(3, true), PeerEvent::Changed(peer.clone()));
+        assert_eq!(event(4, true), PeerEvent::Removed(peer));
     }
 
     #[test]
-    fn peer_event_end_initial_no_peer() {
-        let ev = proto::PeerEvent {
-            r#type: 2, // EndInitial
-            peer: None,
-        };
-        let result = PeerEvent::try_from(ev).unwrap();
-        assert_eq!(result.event_type, PeerEventType::EndInitial);
-        assert!(result.peer.is_none());
-    }
-
-    #[test]
-    fn peer_event_changed_with_peer() {
-        let ev = proto::PeerEvent {
-            r#type: 3, // Changed
-            peer: Some(minimal_proto_peer_state()),
-        };
-        let result = PeerEvent::try_from(ev).unwrap();
-        assert_eq!(result.event_type, PeerEventType::Changed);
-        assert!(result.peer.is_some());
-    }
-
-    #[test]
-    fn peer_event_invalid_type_is_error() {
-        let ev = proto::PeerEvent {
-            r#type: 99,
-            peer: None,
-        };
-        assert!(PeerEvent::try_from(ev).is_err());
+    fn peer_event_unknown_type_is_error() {
+        for v in [0, 5, 99, -1, i32::MAX] {
+            let event = proto::PeerEvent {
+                r#type: v,
+                peer: None,
+            };
+            assert!(
+                matches!(
+                    PeerEvent::try_from(event),
+                    Err(ConvertError::UnknownEnumValue("PeerEventType", got)) if got == v
+                ),
+                "{v}"
+            );
+        }
     }
 
     #[test]
@@ -1641,7 +1733,10 @@ mod tests {
             r#type: 1,
             peer: Some(bad_peer),
         };
-        assert!(PeerEvent::try_from(ev).is_err());
+        assert!(matches!(
+            PeerEvent::try_from(ev),
+            Err(ConvertError::InvalidAddress(_))
+        ));
     }
 
     // ── RoaValidity / RpkiStatus ─────────────────────────────────────────────
@@ -1659,14 +1754,6 @@ mod tests {
     #[test]
     fn roa_validity_not_found() {
         assert_eq!(RoaValidity::try_from(3).unwrap(), RoaValidity::NotFound);
-    }
-
-    #[test]
-    fn roa_validity_unspecified_maps_to_not_found() {
-        // Proto ROA_VALIDITY_STATE_UNSPECIFIED = 0. A well-behaved server
-        // never sends this, but treat it the same as NotFound rather than
-        // erroring — matches SessionState's forward-compatibility policy.
-        assert_eq!(RoaValidity::try_from(0).unwrap(), RoaValidity::NotFound);
     }
 
     #[test]

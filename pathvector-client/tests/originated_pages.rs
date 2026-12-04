@@ -46,7 +46,7 @@ impl OriginationService for Pages {
             routes: vec![proto::Route {
                 prefix: prefix.to_owned(),
                 peer_address: "local".to_owned(),
-                peer_type: proto::PeerType::Internal as i32,
+                peer_type: proto::PeerType::Unspecified as i32,
                 ..Default::default()
             }],
             daemon_instance_id: instance.to_owned(),
