@@ -127,7 +127,12 @@ pub(crate) fn prepare(path: &Path, host: &dyn Host) -> Result<Prepared, Refused>
         ),
     }
     cfg.sidecar_path = Some(store.path().to_path_buf());
-    cfg.planned_restart_record = Some(crate::planned_restart::beside_config(path));
+    cfg.planned_restart_record = Some(
+        cfg.daemon
+            .planned_restart_record
+            .clone()
+            .unwrap_or_else(|| crate::planned_restart::beside_config(path)),
+    );
 
     // The file's peers and the sidecar's, together: the daemon will run the
     // union, so that is what must hold.
@@ -141,11 +146,19 @@ pub(crate) fn prepare(path: &Path, host: &dyn Host) -> Result<Prepared, Refused>
     } else {
         None
     };
+    // Only while it is used: with the setting off the record is only removed,
+    // and a start that cannot remove one does not believe it.
+    let planned_restart_record = if cfg.daemon.forwarding_state_after_restart {
+        cfg.planned_restart_record.as_deref()
+    } else {
+        None
+    };
     validation::check_paths(
         &Paths {
             config_file: path,
             sidecar: Replaced::sidecar(store.path()),
             fib_journal: journal.map(Replaced::fib_journal),
+            planned_restart_record: planned_restart_record.map(Replaced::planned_restart_record),
         },
         host,
         &mut report,

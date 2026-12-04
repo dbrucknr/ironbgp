@@ -355,8 +355,8 @@ our End-of-RIB, instead of removing them as the session returns, and the replay 
 End-of-RIB follow the replayed set:
 
 1. SIGTERM with `shutdown_mode = "retain"`: the router keeps our blocks stale (with "N" exchanged,
-   through the Cease; without, because no NOTIFICATION is sent). The stop writes
-   `<config file>.planned-restart`.
+   through the Cease; without, because no NOTIFICATION is sent). The stop writes the record:
+   `[daemon] planned_restart_record`, by default `<config file>.planned-restart`.
 2. The next start removes that file before any session exists, and holds the sessions.
 3. The controller replays and calls `CompleteReplay`. The session's first OPEN has F set; the
    router keeps the stale blocks, replaces each as its UPDATE arrives, and at End-of-RIB removes
@@ -367,7 +367,28 @@ End-of-RIB follow the replayed set:
 with the setting off there is no record, F is clear, and the router flushes at reconnection as
 before (RFC 4724 §4.1: "set the Forwarding State bit to 1 after a planned restart, and to 0 in all
 other cases"). A record is used by one start only; every start removes it, the setting on or off.
-If it cannot be written or removed, the next start counts as unplanned.
+If it cannot be written or removed, the start counts as unplanned. A record older than the Restart
+Time this configuration advertises is removed but not believed: one that a start could not remove
+must not turn a later crash into a planned restart. Past that time the router has deleted the
+stale routes anyway (RFC 4724 §4.2).
+
+**Where the record goes.** The daemon's user must be able to create and remove files in the
+record's directory. A configuration directory owned by root (often `/etc/pathvectord/`) does not
+allow that for a daemon running as another user, so set `planned_restart_record` to a path in a
+directory the daemon owns, such as `/var/lib/pathvectord/planned-restart`. If the directory cannot
+be written while the setting is on, the setting cannot work, and the daemon says so when it
+starts rather than after a restart:
+
+- `pathvectord check` and startup print a warning on the record's path;
+- startup tries the directory (it creates and removes the record's temporary file), logs a WARN
+  if that fails, and reports `planned_restart_record_unwritable` as degraded on `/readyz` and in
+  `pathvectord_health_degraded{reason="planned_restart_record_unwritable"}`.
+
+The daemon still starts and stays ready, and behaves as with the setting off. This is a warning
+and not a refusal on purpose. Failing to record only costs the restart gap the setting exists to
+remove: F is cleared, which is RFC 4724's default. Refusing to start would instead withdraw
+everything the daemon originates. A record path that is also the configuration file, the
+sidecar or the FIB journal **is** refused, since every start removes the record.
 
 **Refused** at startup and by `pathvectord check`, one error each, unless: `graceful_restart_time
 > 0`; `replay_timeout > 0` and below the advertised Restart Time; `fib_install = false`;

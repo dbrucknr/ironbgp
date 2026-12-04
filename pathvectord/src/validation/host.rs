@@ -73,6 +73,9 @@ pub(crate) struct Paths<'a> {
     pub(crate) sidecar: Replaced<'a>,
     /// The FIB journal, where routes are to be installed (and so recorded).
     pub(crate) fib_journal: Option<Replaced<'a>>,
+    /// The planned-restart record, while `forwarding_state_after_restart` is
+    /// on (ADR-027).
+    pub(crate) planned_restart_record: Option<Replaced<'a>>,
 }
 
 /// A file the daemon reads and then replaces: it writes the new contents to
@@ -103,6 +106,11 @@ impl<'a> Replaced<'a> {
             temporary: crate::fib::journal::temporary_path(path),
             leftover: Leftover::Truncated,
         }
+    }
+
+    /// The planned-restart record, as `planned_restart::record` writes it.
+    pub(crate) fn planned_restart_record(path: &'a Path) -> Self {
+        Self::sidecar(path)
     }
 
     /// The sidecar, as `OwnerOnlyFile::replace` replaces it.
@@ -155,6 +163,10 @@ pub(crate) fn check_paths(paths: &Paths<'_>, host: &dyn Host, report: &mut Repor
         }
     }
 
+    if let Some(record) = &paths.planned_restart_record {
+        check_planned_restart_record(paths, record, host, report);
+    }
+
     let at = subject("the sidecar", paths.sidecar.path);
     match host.state(paths.sidecar.path) {
         PathState::Directory { .. } | PathState::Other => {
@@ -174,6 +186,52 @@ pub(crate) fn check_paths(paths: &Paths<'_>, host: &dyn Host, report: &mut Repor
                 );
             }
         }
+    }
+}
+
+/// The planned-restart record (ADR-027). Sharing a path with another file is
+/// refused, since every start removes the record. A record that cannot be
+/// written is a warning, not a refusal: the daemon then runs as with the
+/// setting off (F clear after every restart, the behaviour RFC 4724 §4.1
+/// asks for by default), which costs the restart gap but nothing else, while
+/// refusing to start would stop every route this daemon originates. Startup
+/// also tries the directory itself and reports the result on `/readyz`.
+fn check_planned_restart_record(
+    paths: &Paths<'_>,
+    record: &Replaced<'_>,
+    host: &dyn Host,
+    report: &mut Report,
+) {
+    let at = subject("the planned-restart record", record.path);
+    let journal = paths.fib_journal.as_ref().map(|j| j.path);
+    if record.path == paths.config_file
+        || record.path == paths.sidecar.path
+        || Some(record.path) == journal
+    {
+        report.error(
+            at,
+            "is also the configuration file, the sidecar or the FIB journal; every start \
+             removes the record, so it needs a file of its own",
+        );
+        return;
+    }
+    let usable = match host.state(record.path) {
+        PathState::Directory { .. } | PathState::Other => {
+            Err("exists but is not a file".to_owned())
+        }
+        PathState::Unreadable(why) => Err(format!("cannot be inspected: {why}")),
+        _ => replaceable(record, host),
+    };
+    if let Err(why) = usable {
+        report.warning(
+            at,
+            format!(
+                "{why}, so forwarding_state_after_restart cannot take effect: every restart \
+                 will clear the Forwarding State bit, as with the setting off. Make the \
+                 directory writable by the daemon's user or set [daemon] \
+                 planned_restart_record to a path in a directory it owns"
+            ),
+        );
     }
 }
 
@@ -282,6 +340,7 @@ mod tests {
                 config_file: Path::new("/etc/pv/config.toml"),
                 sidecar: Replaced::sidecar(Path::new("/etc/pv/dynamic_peers.toml")),
                 fib_journal: journal.map(|j| Replaced::fib_journal(Path::new(j))),
+                planned_restart_record: None,
             },
             fake,
             &mut report,
@@ -390,6 +449,80 @@ mod tests {
         }
     }
 
+    const RECORD: &str = "/etc/pv/config.toml.planned-restart";
+
+    fn run_record(fake: &Fake, record: &str, journal: Option<&str>) -> Report {
+        let mut report = Report::default();
+        check_paths(
+            &Paths {
+                config_file: Path::new("/etc/pv/config.toml"),
+                sidecar: Replaced::sidecar(Path::new("/etc/pv/dynamic_peers.toml")),
+                fib_journal: journal.map(|j| Replaced::fib_journal(Path::new(j))),
+                planned_restart_record: Some(Replaced::planned_restart_record(Path::new(record))),
+            },
+            fake,
+            &mut report,
+        );
+        report
+    }
+
+    fn record_warnings(report: &Report) -> Vec<String> {
+        report
+            .warning_lines()
+            .into_iter()
+            .filter(|w| w.contains("planned-restart record"))
+            .collect()
+    }
+
+    #[test]
+    fn a_record_in_a_writable_directory_is_fine() {
+        assert!(run_record(&base(), RECORD, None).issues().next().is_none());
+        let elsewhere = base().with("/var/lib/pv", DIR_OK);
+        let report = run_record(&elsewhere, "/var/lib/pv/planned-restart", None);
+        assert!(report.issues().next().is_none(), "{report}");
+    }
+
+    /// The case of a root-owned configuration directory: the setting would
+    /// have no effect, which is said at startup rather than found after a
+    /// restart. A warning, not a refusal: see `check_planned_restart_record`.
+    #[test]
+    fn a_record_that_cannot_be_written_is_a_warning_naming_the_way_out() {
+        let cases = [
+            (Fake::default().with("/etc/pv", DIR_READ_ONLY), RECORD),
+            (base(), "/nonexistent/planned-restart"),
+            (base().with(RECORD, DIR_OK), RECORD),
+            (base().with("/etc/pv/config.toml.tmp", DIR_OK), RECORD),
+        ];
+        for (fake, record) in cases {
+            let report = run_record(&fake, record, None);
+            assert!(report.is_valid(), "{record}: {report}");
+            let warnings = record_warnings(&report);
+            assert_eq!(warnings.len(), 1, "{record}: {report}");
+            assert!(
+                warnings[0].contains("cannot take effect")
+                    && warnings[0].contains("planned_restart_record"),
+                "{}",
+                warnings[0]
+            );
+        }
+    }
+
+    /// Every start removes the record, so it must not be another file.
+    #[test]
+    fn a_record_sharing_another_files_path_is_refused() {
+        let fake = base().with("/var/lib/pv", DIR_OK);
+        for shared in ["/etc/pv/config.toml", "/etc/pv/dynamic_peers.toml", JOURNAL] {
+            let report = run_record(&fake, shared, Some(JOURNAL));
+            assert!(
+                report
+                    .error_lines()
+                    .iter()
+                    .any(|e| e.contains("planned-restart record") && e.contains("its own")),
+                "{shared}: {report}"
+            );
+        }
+    }
+
     #[test]
     fn a_sidecar_that_cannot_be_saved_is_only_a_warning() {
         let cases = [
@@ -447,6 +580,7 @@ mod tests {
                     config_file: &config,
                     sidecar: Replaced::sidecar(&sidecar),
                     fib_journal: Some(Replaced::fib_journal(journal)),
+                    planned_restart_record: None,
                 },
                 &OsHost,
                 &mut report,

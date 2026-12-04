@@ -25,6 +25,8 @@
 
 mod common;
 
+use std::fmt::Write as _;
+
 use common::*;
 use pathvector_client::{DaemonClient as _, types::ReplayOutcome};
 
@@ -182,6 +184,145 @@ async fn a_planned_restart_that_cannot_be_recorded_claims_nothing() {
     std::fs::remove_dir(&in_the_way).unwrap();
 
     let mut daemon = site.start().await;
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(session.forwarding_state_bits(), [false, false]);
+}
+
+/// `/readyz`'s status line and body, or `None` if nothing answered.
+fn readyz(port: u16) -> Option<String> {
+    use std::io::{Read as _, Write as _};
+    let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(200))
+            .ok()?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .ok()?;
+    stream
+        .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    Some(response)
+}
+
+#[cfg(unix)]
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The record's directory cannot be written by the daemon's user, as when
+/// the configuration sits in a root-owned `/etc` directory: the setting
+/// cannot work, and the daemon says so at startup (a validation warning, a
+/// WARN log line and `planned_restart_record_unwritable` on `/readyz`)
+/// instead of only at the stop. It still starts and stays ready, and the
+/// next restart clears F, as with the setting off.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unwritable_record_directory_is_reported_at_startup() {
+    let state = tempfile::tempdir().unwrap();
+    let read_only = state.path().join("ro");
+    std::fs::create_dir(&read_only).unwrap();
+    set_mode(&read_only, 0o500);
+    if std::fs::write(read_only.join("probe"), "").is_ok() {
+        // Root ignores the mode bits; there is nothing to observe.
+        set_mode(&read_only, 0o700);
+        eprintln!("skipped: permission bits do not bind for this user");
+        return;
+    }
+    let path = read_only.join("planned-restart");
+
+    let peer = RoutePeer::bind().await;
+    let mut site = site(&peer, true);
+    writeln!(
+        site.daemon_lines,
+        "planned_restart_record = \"{}\"",
+        path.display()
+    )
+    .unwrap();
+    site.choose_health_port = true;
+    let mut daemon = site.start().await;
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    drop(session);
+
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let health = loop {
+        match readyz(daemon.health_port) {
+            Some(r) if r.contains("planned_restart_record_unwritable") => break r,
+            last => assert!(
+                tokio::time::Instant::now() < deadline,
+                "never reported: {last:?}"
+            ),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert!(
+        health.starts_with("HTTP/1.1 200"),
+        "degraded, not unready: {health}"
+    );
+    assert!(health.contains("\"status\":\"degraded\""), "{health}");
+    let log = daemon.log_text();
+    assert!(
+        log.contains("cannot take effect")
+            && log.contains("forwarding_state_after_restart has no effect"),
+        "the validation warning and the startup WARN: {log}"
+    );
+
+    stop(daemon).await;
+    assert!(!path.exists());
+    set_mode(&read_only, 0o700);
+    let mut daemon = site.start().await;
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(session.forwarding_state_bits(), [false, false]);
+}
+
+/// `planned_restart_record` moves the record out of the configuration's
+/// directory: a planned restart works with it there, and nothing is written
+/// beside the configuration file.
+#[tokio::test]
+async fn a_record_elsewhere_serves_the_planned_restart() {
+    let state = tempfile::tempdir().unwrap();
+    let path = state.path().join("planned-restart");
+    let peer = RoutePeer::bind().await;
+    let mut site = site(&peer, true);
+    writeln!(
+        site.daemon_lines,
+        "planned_restart_record = \"{}\"",
+        path.display()
+    )
+    .unwrap();
+    let (daemon, _session) = first_run(&site, &peer).await;
+    stop(daemon).await;
+    assert!(path.exists());
+    assert!(!record(&site).exists());
+
+    let mut daemon = site.start().await;
+    assert!(!path.exists(), "the start removes it");
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(session.forwarding_state_bits(), [true, true]);
+}
+
+/// A record older than the advertised Restart Time (300 s here) is removed
+/// but not believed. Such a record is one an earlier start could not remove,
+/// which a later crash would otherwise find; and past the Restart Time the
+/// router has deleted the stale routes anyway (RFC 4724 §4.2).
+#[tokio::test]
+async fn a_record_older_than_the_restart_time_claims_nothing() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, true);
+    let (daemon, _session) = first_run(&site, &peer).await;
+    stop(daemon).await;
+    let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(301);
+    std::fs::File::options()
+        .write(true)
+        .open(record(&site))
+        .unwrap()
+        .set_modified(stale)
+        .unwrap();
+
+    let mut daemon = site.start().await;
+    assert!(!record(&site).exists(), "removed all the same");
     let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
     assert_eq!(session.forwarding_state_bits(), [false, false]);
 }

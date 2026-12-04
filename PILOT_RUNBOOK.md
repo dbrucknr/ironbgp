@@ -126,7 +126,7 @@ and community. Their exact form and behaviour on the target router is **unverifi
 | The router's own stale timer | What bounds the router's retention of **our** routes overall, before and after reconnection: [RFC 8538] §4.1 makes it mandatory, "A suggested default value for the stale timer is 180 seconds". It is configured on the router, not here | the router's | Its value for this session (section 6) |
 | `stale_route_time` (`[[peers]]`) | `pathvectord`'s own RFC 8538 §4.1 stale timer, for routes **it learned from that peer**. It does not affect how long the router keeps our routes ([README](pathvectord/README.md#the-stale-timer-rfc-8538-41)) | `180`; `AddPeer` peers always get the default | Does the null-routing peer send routes to this speaker at all? If not, it has no effect |
 | `restarting` | Sets the Restart State bit after a restart; does not affect the Forwarding State bit | `false` | Leave `false` unless the router needs it |
-| `forwarding_state_after_restart` | Sets the Forwarding State bit in the first OPEN after a **planned** restart (SIGTERM with `shutdown_mode = "retain"`), so a router that follows [RFC 4724] §4.2 keeps the retained blocks until End-of-RIB instead of flushing them as the session returns. Refused unless `graceful_restart_time > 0`, `replay_timeout` is above 0 and below the advertised Restart Time, `fib_install = false` and `shutdown_mode = "retain"`. A crash still clears the bit (ADR-027; *test* `pathvectord/tests/forwarding_state_after_restart.rs`; BIRD e2e `forwarding_state_bird`) | `false` | Is the router a Graceful Restart helper that reads the bit and flushes when it is clear? Do the advertised next hops forward without the speaker host? See the restart budget in section 5 and the questions in section 6 |
+| `forwarding_state_after_restart` | Sets the Forwarding State bit in the first OPEN after a **planned** restart (SIGTERM with `shutdown_mode = "retain"`), so a router that follows [RFC 4724] §4.2 keeps the retained blocks until End-of-RIB instead of flushing them as the session returns. Refused unless `graceful_restart_time > 0`, `replay_timeout` is above 0 and below the advertised Restart Time, `fib_install = false` and `shutdown_mode = "retain"`. A crash still clears the bit. The record's directory must be writable by the daemon's user: see `planned_restart_record` and "Where the record goes" in section 5 (ADR-027; *test* `pathvectord/tests/forwarding_state_after_restart.rs`; BIRD e2e `forwarding_state_bird`) | `false` | Is the router a Graceful Restart helper that reads the bit and flushes when it is clear? Do the advertised next hops forward without the speaker host? See the restart budget in section 5 and the questions in section 6 |
 
 Two consequences for this pilot, both from ADR-019 and the profile's
 [restart evidence](ROUTE_ORIGINATION_PROFILE.md#restart-evidence):
@@ -481,6 +481,19 @@ stale timer ([RFC 8538] §4.1) ends retention whatever happens. So, comfortably:
 > downtime + process startup + replay hold (≤ `replay_timeout`) + connect retries and session
 > establishment < the router's effective Restart Time, and
 > all of that + the initial update through End-of-RIB < the router's stale timer.
+
+**Where the record goes.** The stop writes the planned-restart record and the next start removes
+it, so its directory must be writable by the daemon's user. With the configuration in a
+root-owned directory and the daemon running as another user, set
+`planned_restart_record = "/var/lib/pathvectord/planned-restart"` (or any directory the daemon
+owns). Otherwise the setting cannot work. Before relying on it, check all of these:
+
+- `pathvectord check` prints no warning for "the planned-restart record";
+- the startup log has no `the planned-restart record cannot be written` WARN;
+- `/readyz` does not list `planned_restart_record_unwritable`
+  (`pathvectord_health_degraded{reason="planned_restart_record_unwritable"}` is 0).
+
+After a planned restart, the start logs `the previous process stopped for a planned restart`.
 
 `pathvectord check` refuses `forwarding_state_after_restart` with `replay_timeout` not below the
 advertised Restart Time; it cannot know the rest. A longer Restart Time or stale timer widens the

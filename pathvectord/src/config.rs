@@ -438,8 +438,8 @@ pub struct DaemonConfig {
     ///
     /// A planned restart is one whose previous process stopped on SIGTERM or
     /// SIGINT with `shutdown_mode = "retain"` while this was on: that stop
-    /// leaves a record beside the configuration file
-    /// (`<config>.planned-restart`), and the next start removes it. After a
+    /// leaves a record at `planned_restart_record` (by default beside the
+    /// configuration file), and the next start removes it. After a
     /// crash, a kill or any other stop there is no record and F stays clear,
     /// as without this setting (RFC 4724 §4.1: "set the Forwarding State bit
     /// to 1 after a planned restart, and to 0 in all other cases").
@@ -472,6 +472,25 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub forwarding_state_after_restart: bool,
+    /// Where a planned restart is recorded for `forwarding_state_after_restart`
+    /// (ADR-027). Unset, it is the configuration file's path with
+    /// `.planned-restart` appended. Its directory must be writable by the
+    /// daemon's user: the stop writes the file and the next start removes it.
+    /// Where the configuration directory is not writable (often `/etc`), set
+    /// this to a path in a state directory the daemon owns. Startup warns,
+    /// and `/readyz` reports `planned_restart_record_unwritable`, if the
+    /// directory cannot be written while the setting is on; every restart
+    /// then clears the Forwarding State bit, as with the setting off.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as                       = 65001
+    /// bgp_id                         = "10.0.0.1"
+    /// forwarding_state_after_restart = true
+    /// planned_restart_record         = "/var/lib/pathvectord/planned-restart"
+    /// ```
+    #[serde(default)]
+    pub planned_restart_record: Option<PathBuf>,
     /// RPKI Route Origin Validation via the RTR protocol (RFC 8210 / RFC 6810).
     ///
     /// When present, pathvectord connects to an external RPKI validator

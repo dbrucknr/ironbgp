@@ -275,6 +275,7 @@ Startup failures are coded `management_server_bind_failed`,
 | Kernel route changes cannot be recorded, so none are made | `kernel_fib_journal_unwritable` | routes are installed (`fib_install`) |
 | RPKI holds no usable data: not synchronized, expired (RFC 8210 §6) or flushed (§5.1) | `rpki_data_unavailable` | RPKI required |
 | RPKI cache disconnected | `rpki_cache_disconnected` | never; usable data is retained |
+| `forwarding_state_after_restart` is on but its record's directory cannot be written, so every restart clears the F bit (ADR-027); found at startup | `planned_restart_record_unwritable` | never |
 
 The route journal is recovered by the FIB writer itself: it rewrites it on a backoff and
 then applies what waited (`pathvectord/README.md`, "The route journal").

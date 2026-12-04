@@ -180,7 +180,29 @@ where
     // Before any session exists, and whatever the configuration: a record of
     // a planned restart is used by this start or by none (ADR-027).
     if let Some(record) = &cfg.planned_restart_record {
-        cfg.previous_stop = planned_restart::take(record);
+        let restart_time =
+            std::time::Duration::from_secs(u64::from(cfg.daemon.graceful_restart_time.min(4095)));
+        cfg.previous_stop = planned_restart::take(record, restart_time);
+    }
+    // Said now, not found after the next restart: a record the stop cannot
+    // write turns the setting into a no-op (ADR-027).
+    if let Some(record) = cfg
+        .planned_restart_record
+        .as_ref()
+        .filter(|_| cfg.daemon.forwarding_state_after_restart)
+        && let Err(e) = planned_restart::probe(record)
+    {
+        tracing::warn!(
+            path = %record.display(),
+            error = %e,
+            "the planned-restart record cannot be written: forwarding_state_after_restart \
+             has no effect, and every restart clears the Forwarding State bit. Make the \
+             directory writable or set [daemon] planned_restart_record"
+        );
+        health.degrade(
+            Condition::PlannedRestartRecordUnwritable,
+            format!("{}: {e}", record.display()),
+        );
     }
     let policy = ShutdownPolicy {
         deadline: cfg.daemon.shutdown_deadline,

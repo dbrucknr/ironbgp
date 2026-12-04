@@ -1326,14 +1326,25 @@ implementation's behaviour, and nothing here or in the operator documentation re
    decided by `restarting` alone.
 2. **Planned restarts only.** A planned restart is a stop on SIGTERM or SIGINT, with
    `shutdown_mode = "retain"` and the setting on, that ran its shutdown sequence. The stopping
-   process records it in `<config file>.planned-restart`. Every start removes that file before
+   process records it in a file, `[daemon] planned_restart_record`, by default
+   `<config file>.planned-restart`. Every start removes that file before
    any session exists, whether the setting is on or off, and believes it only if the removal
    succeeded. So:
    - a crash, a SIGKILL, an abandoned stop (a second signal), a `withdraw` stop or a stop with
      the setting off leaves no record, and the next first OPEN has F = 0;
    - a record serves at most one start, so a crash after that start is unplanned again;
-   - a start that cannot remove the record, or that exits before any session, loses it, and the
-     next start has F = 0. Errors fall to the old behaviour, never to a claim.
+   - a start that exits before any session has still removed the record, so the next start has
+     F = 0;
+   - a start that cannot remove the record does not believe it. The record then stays, and a
+     later start that can remove it would otherwise take a crash in between for a planned
+     restart. So a record is believed only if it is no older than the Restart Time this
+     configuration advertises (from its modification time; a time in the future is not
+     believed). Past that time RFC 4724 §4.2 has the router delete the stale routes, so an
+     older record could not preserve anything. The remaining window is a crash within the
+     Restart Time of the planned stop, after a start that could not remove the record. That
+     start has already been reported, as below.
+
+   Errors fall to the old behaviour, never to a claim.
 3. **Validation refuses the setting** (`pathvectord check` and startup alike, ADR-015) unless
    all of the following hold, with one error for each that does not:
    - `graceful_restart_time > 0`, or no family is listed and there is no bit to set;
@@ -1462,7 +1473,12 @@ flush), and BIRD logged no removal of a wanted block only with the setting after
 ### Consequences
 
 - With the setting off, behaviour is unchanged, except that every start removes a stale
-  `<config>.planned-restart` if one exists.
+  record if one exists.
+- A record directory the daemon cannot write makes the setting a no-op. That is reported at
+  startup, but it is not refused, because the fallback is F = 0 and refusing would stop all
+  origination. Specifically: a validation warning, a WARN, and
+  `planned_restart_record_unwritable` as degraded on `/readyz` and the metrics. A record path
+  shared with another file is refused.
 - The router must be a Graceful Restart helper that reads the bit, and accept our Restart Time;
   neither is verified on the target router.
 - Open questions for the owner and the router's operators: should a crash also set the bit; does

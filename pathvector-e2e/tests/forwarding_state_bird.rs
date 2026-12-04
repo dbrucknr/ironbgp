@@ -432,12 +432,21 @@ fn spawn_sampler(
 }
 
 /// BIRD's log since `since` (its own clock).
+/// BIRD's log since `since`. A failed `docker logs` fails the test: an empty
+/// or error-text log would read as "no kept block was removed".
 fn bird_log(bird: &str, since: &str) -> String {
     let log = Command::new("docker")
         .args(["logs", "--timestamps", "--since", since, bird])
         .output()
         .unwrap();
-    String::from_utf8_lossy(&log.stdout).into_owned() + &String::from_utf8_lossy(&log.stderr)
+    let text =
+        String::from_utf8_lossy(&log.stdout).into_owned() + &String::from_utf8_lossy(&log.stderr);
+    assert!(
+        log.status.success(),
+        "docker logs {bird}: {}\n{text}",
+        log.status
+    );
+    text
 }
 
 fn network_name(network: &DockerNetwork) -> String {
@@ -470,6 +479,17 @@ fn chrono_now(container: &str) -> String {
 #[tokio::test]
 async fn with_the_setting_a_planned_restart_leaves_no_gap_at_bird() {
     let observed = restart(true, Stop::Planned).await;
+    // The log covers the restart: it records the sweep of the block withdrawn
+    // while the daemon was down, so an absent removal of a kept block is
+    // evidence, not a log that was never read.
+    assert!(
+        observed
+            .log
+            .lines()
+            .any(|l| l.contains("removed") && l.contains(WITHDRAWN_WHILE_DOWN)),
+        "BIRD's log does not show the End-of-RIB sweep; log:\n{}",
+        observed.log
+    );
     assert!(
         observed.kept_removals().is_empty(),
         "BIRD removed a kept block:\n{}",

@@ -9,8 +9,11 @@ New `[daemon] forwarding_state_after_restart`, off by default. When on, the firs
 peer after a **planned** restart (a SIGTERM/SIGINT stop with `shutdown_mode = "retain"`) sets F
 for IPv4 and IPv6 unicast. RFC 4724 §4.1 allows this "via configuration", and names the split:
 "set the Forwarding State bit to 1 after a planned restart, and to 0 in all other cases". The
-stop records the restart in `<config file>.planned-restart`; every start removes that file before
-any session, so a crash, a kill or any other stop leaves F clear.
+stop records the restart in `[daemon] planned_restart_record` (by default
+`<config file>.planned-restart`); every start removes that file before any session, so a crash, a
+kill or any other stop leaves F clear. If the record's directory is not writable, startup warns
+and `/readyz` reports `planned_restart_record_unwritable` as degraded; the daemon still runs, as
+with the setting off.
 
 The replay hold makes End-of-RIB follow the controller's replay, so the router's End-of-RIB sweep
 (§4.2) removes exactly the blocks not replayed. The cost: a block withdrawn while the daemon was

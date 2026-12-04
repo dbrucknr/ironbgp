@@ -169,6 +169,7 @@ fn config_with(static_peers: Vec<config::PeerConfig>) -> config::Config {
             selection_deferral_time: 0,
             replay_timeout: 0,
             forwarding_state_after_restart: false,
+            planned_restart_record: None,
             rpki: None,
             tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
             shutdown_deadline: Default::default(),

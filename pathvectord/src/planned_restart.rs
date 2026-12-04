@@ -17,12 +17,21 @@
 //!   exists (`take`). So a record is used by at most one start, and a crash
 //!   after that start leaves none: the next start finds nothing and clears F.
 //! - **Anything uncertain counts as unplanned**: a record that cannot be
-//!   removed is not believed, since a later crash would find it again. Only
-//!   the file's existence matters; its text is for people.
+//!   removed is not believed, since a later crash would find it again.
+//! - **A record older than the Restart Time is not believed.** Such a record
+//!   was left by a start that could not remove it, then outlived a later
+//!   process: a crash of that process must not read as planned. Nor can an
+//!   older record matter to the router: RFC 4724 §4.2, "If the session does
+//!   not get re-established within the "Restart Time" that the peer
+//!   advertised previously, the Receiving Speaker MUST delete all the stale
+//!   routes from the peer". Its age is from its modification time; one in the
+//!   future is not believed either. Only the file's existence and age matter;
+//!   its text is for people.
 
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::owner_only_file::OwnerOnlyFile;
 
@@ -45,20 +54,37 @@ pub(crate) fn beside_config(config: &Path) -> PathBuf {
     path.into()
 }
 
-/// Removes the record at `path`, and says whether there was one.
+/// Removes the record at `path`, and says whether there was one no older
+/// than `restart_time`, the Restart Time this configuration advertises.
 ///
 /// Called once per start, before any session is spawned, whatever the
 /// configuration: a record left by an earlier process must not be found again
 /// after a later crash.
-pub(crate) fn take(path: &Path) -> PreviousStop {
+pub(crate) fn take(path: &Path, restart_time: Duration) -> PreviousStop {
+    let age = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .map(|written| written.elapsed());
     match std::fs::remove_file(path) {
-        Ok(()) => {
-            tracing::info!(
-                path = %path.display(),
-                "the previous process stopped for a planned restart"
-            );
-            PreviousStop::Planned
-        }
+        Ok(()) => match age {
+            Some(Ok(age)) if age <= restart_time => {
+                tracing::info!(
+                    path = %path.display(),
+                    "the previous process stopped for a planned restart"
+                );
+                PreviousStop::Planned
+            }
+            age => {
+                tracing::warn!(
+                    path = %path.display(),
+                    ?age,
+                    restart_time_secs = restart_time.as_secs(),
+                    "a planned-restart record older than the Restart Time, or of unknown \
+                     age, is not believed: this start counts as unplanned"
+                );
+                PreviousStop::Unknown
+            }
+        },
         Err(e) if e.kind() == io::ErrorKind::NotFound => PreviousStop::Unknown,
         Err(e) => {
             tracing::error!(
@@ -92,9 +118,35 @@ pub(crate) fn record(path: &Path) -> io::Result<()> {
     )
 }
 
+/// Tries now what [`record`] will do at the stop: creates a file at the
+/// record's temporary path, beside it, and removes it again.
+///
+/// The temporary path is used, never the record's own, so a crash between
+/// the two steps leaves nothing a later start would believe.
+///
+/// # Errors
+///
+/// The directory cannot be written, so the next start will clear the
+/// Forwarding State bit whatever the stop.
+pub(crate) fn probe(path: &Path) -> io::Result<()> {
+    let temporary = crate::owner_only_file::temporary_path(path);
+    match std::fs::remove_file(&temporary) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    std::fs::remove_file(&temporary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HOUR: Duration = Duration::from_secs(3600);
 
     #[test]
     fn the_record_is_beside_the_config_file() {
@@ -107,7 +159,7 @@ mod tests {
     #[test]
     fn no_record_is_not_a_planned_restart() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(take(&dir.path().join("x")), PreviousStop::Unknown);
+        assert_eq!(take(&dir.path().join("x"), HOUR), PreviousStop::Unknown);
     }
 
     /// One record, one start: the start that uses it removes it, so a crash
@@ -118,9 +170,40 @@ mod tests {
         let path = dir.path().join("pathvectord.toml.planned-restart");
         record(&path).unwrap();
         assert!(path.exists());
-        assert_eq!(take(&path), PreviousStop::Planned);
+        assert_eq!(take(&path, HOUR), PreviousStop::Planned);
         assert!(!path.exists());
-        assert_eq!(take(&path), PreviousStop::Unknown);
+        assert_eq!(take(&path, HOUR), PreviousStop::Unknown);
+    }
+
+    #[test]
+    fn the_probe_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pathvectord.toml.planned-restart");
+        probe(&path).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_probe_fails_where_the_record_could_not_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing").join("planned-restart");
+        assert!(probe(&missing).is_err());
+        assert!(record(&missing).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let read_only = dir.path().join("ro");
+            std::fs::create_dir(&read_only).unwrap();
+            std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let path = read_only.join("planned-restart");
+            let probed = probe(&path);
+            let recorded = record(&path);
+            std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // As root the bits do not bind; then both succeed, which is the
+            // agreement this test is about.
+            assert_eq!(probed.is_ok(), recorded.is_ok(), "{probed:?} {recorded:?}");
+        }
     }
 
     /// A record that cannot be removed would be found again after a crash,
@@ -131,6 +214,46 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pathvectord.toml.planned-restart");
         std::fs::create_dir(&path).unwrap();
-        assert_eq!(take(&path), PreviousStop::Unknown);
+        assert_eq!(take(&path, HOUR), PreviousStop::Unknown);
+    }
+
+    /// A start that could not remove a record leaves it behind; if that
+    /// process then crashes, the next start must not take the crash for a
+    /// planned restart. The Restart Time bounds how old a believed record
+    /// can be, since past it the router keeps nothing (RFC 4724 §4.2).
+    #[test]
+    fn a_record_older_than_the_restart_time_is_not_believed_but_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pathvectord.toml.planned-restart");
+        record(&path).unwrap();
+        let written = std::time::SystemTime::now() - Duration::from_secs(301);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(written)
+            .unwrap();
+        assert_eq!(take(&path, Duration::from_secs(300)), PreviousStop::Unknown);
+        assert!(!path.exists());
+
+        record(&path).unwrap();
+        assert_eq!(take(&path, Duration::from_secs(300)), PreviousStop::Planned);
+    }
+
+    /// A record written "in the future" (the clock went back) has no
+    /// trustworthy age.
+    #[test]
+    fn a_record_from_the_future_is_not_believed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pathvectord.toml.planned-restart");
+        record(&path).unwrap();
+        let written = std::time::SystemTime::now() + Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(written)
+            .unwrap();
+        assert_eq!(take(&path, HOUR), PreviousStop::Unknown);
     }
 }
