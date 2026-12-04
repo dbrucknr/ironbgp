@@ -41,6 +41,10 @@ pub(crate) mod tests {
                 Result<pathvector_client::types::RouteEvent, pathvector_client::error::ClientError>,
             >,
         >,
+        /// Every `originate_route` request, shared so a test can read it after
+        /// the mock has been moved into `run_with`.
+        pub originate_calls:
+            std::sync::Arc<std::sync::Mutex<Vec<pathvector_client::types::OriginateRouteParams>>>,
     }
 
     impl MockDaemonClient {
@@ -55,6 +59,7 @@ pub(crate) mod tests {
                 export_calls: Vec::new(),
                 peer_events: std::collections::VecDeque::new(),
                 route_events: std::collections::VecDeque::new(),
+                originate_calls: std::sync::Arc::default(),
             }
         }
 
@@ -183,11 +188,12 @@ pub(crate) mod tests {
 
         async fn originate_route(
             &mut self,
-            _params: pathvector_client::types::OriginateRouteParams,
+            params: pathvector_client::types::OriginateRouteParams,
         ) -> Result<
             Vec<pathvector_client::types::AdvertisedNextHop>,
             pathvector_client::error::ClientError,
         > {
+            self.originate_calls.lock().unwrap().push(params);
             if let Some(e) = self.check_error() {
                 return Err(e);
             }
@@ -385,13 +391,9 @@ pub(crate) mod tests {
     /// `watch_routes` returns the queued event batch and drains it.
     #[tokio::test]
     async fn watch_routes_yields_queued_events() {
-        use pathvector_client::types::{RouteEvent, RouteEventType};
+        use pathvector_client::types::RouteEvent;
         let mut mock = MockDaemonClient::new();
-        let event = RouteEvent {
-            event_type: RouteEventType::EndInitial,
-            route: None,
-            withdrawn_prefix: None,
-        };
+        let event = RouteEvent::EndInitial;
         mock.route_events.push_back(vec![Ok(event)]);
 
         let mut stream = mock.watch_routes(None).await.unwrap();
@@ -410,12 +412,9 @@ pub(crate) mod tests {
     /// `watch_peers` returns the queued event batch and drains it.
     #[tokio::test]
     async fn watch_peers_yields_queued_events() {
-        use pathvector_client::types::{PeerEvent, PeerEventType};
+        use pathvector_client::types::PeerEvent;
         let mut mock = MockDaemonClient::new();
-        let event = PeerEvent {
-            event_type: PeerEventType::EndInitial,
-            peer: None,
-        };
+        let event = PeerEvent::EndInitial;
         mock.peer_events.push_back(vec![Ok(event)]);
 
         let mut stream = mock.watch_peers().await.unwrap();

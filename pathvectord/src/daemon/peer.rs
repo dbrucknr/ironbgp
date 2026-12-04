@@ -223,20 +223,6 @@ impl DaemonState {
         }
     }
 
-    /// Sizes `peer_ip`'s Adj-RIB-Outs for the initial table dump: room for
-    /// every Loc-RIB prefix, the most the dump can store, so that filling them
-    /// does not grow them step by step, each step holding the old and the new
-    /// hash table at once. For the new tables of a session, after the previous
-    /// session's have been dropped, so that their memory can be reused.
-    fn reserve_for_initial_dump(&mut self, peer_ip: IpAddr) {
-        if let Some(aro) = self.adj_ribs_out.get_mut(&peer_ip) {
-            aro.reserve(self.rib.loc_rib.len());
-        }
-        if let Some(aro) = self.adj_ribs_out_v6.get_mut(&peer_ip) {
-            aro.reserve(self.rib.loc_rib_v6.len());
-        }
-    }
-
     /// Called when a BGP session reaches Established.
     ///
     /// Records the negotiated peer type, resets the peer's `AdjRibOut` to a
@@ -309,10 +295,10 @@ impl DaemonState {
             self.adj_ribs_in_v6.insert(peer_ip, AdjRibIn::new(peer_id));
         }
         self.adj_ribs_out_v6.insert(peer_ip, new_aro_v6);
-        self.reserve_for_initial_dump(peer_ip);
 
-        let rib_prefixes =
-            self.rib.loc_rib.best_routes().count() + self.rib.loc_rib_v6.best_routes().count();
+        // O(1): counting `best_routes()` walked the whole table under the
+        // lock on every Established (#281).
+        let rib_prefixes = self.rib.loc_rib.best_len() + self.rib.loc_rib_v6.best_len();
 
         if !self.export_policies.contains_key(&peer_ip) {
             tracing::error!(peer = %peer_ip, "export_policies missing peer — skipping Established event");
@@ -1003,7 +989,9 @@ pub(super) async fn run_command_processor<H, F, P>(
                     .insert(peer.address, handle.incoming_sender());
 
                 // Register all per-peer RIB / policy state.
-                state.write().await.add_defined_peer(&peer, update_sender);
+                crate::lock_timing::write_timed(&state, "peer_add")
+                    .await
+                    .add_defined_peer(&peer, update_sender);
                 // Pre-register metrics gauges before the session-event forwarding
                 // task (spawned below) can possibly deliver an Established event —
                 // see metrics.rs's `register_peer` doc comment for why this matters.
@@ -1031,7 +1019,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                 // a dead session's `Retired` has been handled already; handled
                 // after this, that event completes the removal.
                 let marked = {
-                    let mut s = state.write().await;
+                    let mut s = crate::lock_timing::write_timed(&state, "peer_remove").await;
                     (s.adj_ribs_in.contains_key(&peer_ip) && s.pending_removal.insert(peer_ip))
                         .then(|| stop_senders.lock().unwrap().get(&peer_ip).cloned())
                 };

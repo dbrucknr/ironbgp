@@ -41,11 +41,13 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep};
 
 use crate::framing::FramingError;
-use crate::fsm::{Fsm, FsmConfig, FsmInput, FsmOutput, SessionInfo, UpdateRecovery};
+use crate::fsm::{
+    Fsm, FsmConfig, FsmInput, FsmOutput, RequiredCapability, SessionInfo, UpdateRecovery,
+};
 pub use crate::fsm::{InvalidSendHoldTime, SendHoldTime, UpdateSender};
 use crate::message::{
-    AsnWidth, BgpMessage, Capability, CeaseError, CodecError, MessageSizeLimit, MsgHeaderError,
-    NotificationError, NotificationMessage, OpenMessage, OpenMsgError, UpdateMessage,
+    AsnWidth, BgpMessage, Capability, CeaseError, DecodeFailureClass, MessageSizeLimit,
+    NotificationError, NotificationMessage, OpenMessage, UpdateMessage,
 };
 
 use crate::fsm::{Damping, refuses_retry};
@@ -296,9 +298,9 @@ pub struct SessionConfig {
     pub send_hold_time: SendHoldTime,
     /// Capabilities advertised in the OPEN message.
     pub capabilities: Vec<Capability>,
-    /// Capabilities the peer MUST advertise. If absent, the session is rejected
-    /// with NOTIFICATION code 2 subcode 7 (RFC 5492). Empty by default.
-    pub required_capabilities: Vec<Capability>,
+    /// Capabilities the peer MUST advertise. See
+    /// [`FsmConfig::required_capabilities`]. Empty by default.
+    pub required_capabilities: Vec<RequiredCapability>,
     /// Expected peer AS. `None` accepts any AS.
     pub peer_as: Option<u32>,
     /// Whether the peer is a fellow BGP confederation Member-AS (RFC 5065).
@@ -424,6 +426,9 @@ pub enum TerminationReason {
     /// NOTIFICATION. RFC 4724 §4.2 retention applies to a GR-capable peer.
     Unclean,
     /// The peer sent a NOTIFICATION.
+    ///
+    /// A malformed one counts, carrying only what could be read of it (see
+    /// [`DecodeFailureClass::Notification`]).
     ///
     /// RFC 8538: when both sides have negotiated the N-bit in their
     /// `GracefulRestart` capability, the daemon MUST still retain stale routes
@@ -737,7 +742,6 @@ struct Session<T: BgpTransport> {
     termination_reason: TerminationReason,
     // The NOTIFICATION `handle_primary_message` generated for the input it
     // returned. The FSM sees only the `TcpFailed` that follows.
-    header_error: Option<NotificationMessage>,
     // Set once the task is to end, after the stop that goes with it.
     exit: Option<Exit>,
     // What became of the NOTIFICATION the caller last asked for, for
@@ -812,7 +816,6 @@ impl<T: BgpTransport> Session<T> {
             collision_candidate_open_timeout: COLLISION_CANDIDATE_OPEN_TIMEOUT,
             update_rx: None,
             termination_reason: TerminationReason::Unclean,
-            header_error: None,
             exit: None,
             farewell: Farewell::Settled(NotificationDelivery::NotOwed),
         };
@@ -827,7 +830,6 @@ impl<T: BgpTransport> Session<T> {
             // carries the right reason.  Only relevant when Established; the
             // FSM only emits SessionTerminated from that state.
             let established = self.fsm.is_established();
-            let header_error = self.header_error.take();
             let reason_from_input = established.then(|| match &input {
                 // Peer sent a NOTIFICATION — carry it so the daemon can
                 // apply RFC 8538 logic (HardReset vs. non-HardReset).
@@ -839,6 +841,13 @@ impl<T: BgpTransport> Session<T> {
                 | FsmInput::NotificationToSend(_)
                 | FsmInput::CloseWithoutNotification => Some(TerminationReason::OperatorStop),
                 FsmInput::SendHoldTimerExpired => Some(TerminationReason::SendHoldTimerExpired),
+                // A NOTIFICATION was received, if only in part (RFC 4724 §4).
+                FsmInput::DecodeFailed(failure) => match failure.class() {
+                    DecodeFailureClass::Notification(n) => {
+                        Some(TerminationReason::Notification(n.clone()))
+                    }
+                    _ => None,
+                },
                 // Depends on what this side sends in response.
                 _ => None,
             });
@@ -896,8 +905,7 @@ impl<T: BgpTransport> Session<T> {
             let outputs = self.fsm.process(input);
             // Set before `execute`, which puts it in the event.
             if let Some(reason) = reason_from_input {
-                self.termination_reason =
-                    reason.unwrap_or_else(|| local_reason(header_error, &outputs));
+                self.termination_reason = reason.unwrap_or_else(|| local_reason(&outputs));
             }
             if !self.execute(outputs) {
                 // A TCP send failed; feed TcpFailed back into the FSM.
@@ -1749,16 +1757,7 @@ impl<T: BgpTransport> Session<T> {
                 return;
             }
             Some(Err(e)) => {
-                tracing::debug!(
-                    peer = %self.config.peer_addr,
-                    error = %e,
-                    "codec error reading collision candidate's OPEN; dropping it"
-                );
-                // As for the session's own connection: a header error has
-                // its RFC 4271 §6.1 NOTIFICATION, anything else is dropped.
-                if let Some(notification) = header_error_notification(&e) {
-                    self.close_candidate(candidate, notification);
-                }
+                self.close_unreadable_candidate(candidate, &e);
                 return;
             }
             None => {
@@ -1854,6 +1853,23 @@ impl<T: BgpTransport> Session<T> {
             let _ = validated.send(());
         }
         self.try_resolve_pending_candidate();
+    }
+
+    /// Close a candidate whose first message could not be read.
+    ///
+    /// Our OPEN is out and this was the first thing back, so a decode error
+    /// gets what it would on the session's own connection in `OpenSent`.
+    fn close_unreadable_candidate(&mut self, candidate: CollisionCandidate<T>, e: &FramingError) {
+        tracing::debug!(
+            peer = %self.config.peer_addr,
+            error = %e,
+            "could not read the collision candidate's OPEN; dropping it"
+        );
+        if let FramingError::Codec(failure) = e
+            && let Some(notification) = failure.reply_in_open_sent()
+        {
+            self.close_candidate(candidate, notification);
+        }
     }
 
     /// Attempts to resolve a staged, already-validated collision candidate
@@ -2299,16 +2315,21 @@ impl<T: BgpTransport> Session<T> {
                 FsmInput::MalformedUpdate(UpdateRecovery::classify(m))
             }
             Some(Ok(m)) => FsmInput::MessageReceived(m),
-            Some(Err(e)) => {
-                tracing::warn!(peer = %self.config.peer_addr, error = %e, "codec error on received message");
-                self.header_error = header_error_notification(&e);
-                if let Some(notif) = self.header_error.clone()
-                    && self.send_message(BgpMessage::Notification(notif))
-                {
-                    self.close_connection();
-                } else {
-                    self.drop_connection();
-                }
+            // RFC 4271 §6: a message that does not decode is a protocol
+            // error with its own FSM events, not a failed connection. The FSM
+            // picks the NOTIFICATION for the state it is in.
+            Some(Err(FramingError::Codec(failure))) => {
+                tracing::warn!(
+                    peer = %self.config.peer_addr,
+                    error = %failure,
+                    class = ?failure.class(),
+                    "received a message that does not decode"
+                );
+                FsmInput::DecodeFailed(failure)
+            }
+            Some(Err(e @ FramingError::Io(_))) => {
+                tracing::warn!(peer = %self.config.peer_addr, error = %e, "error reading from the peer");
+                self.drop_connection();
                 FsmInput::TcpFailed
             }
             None => {
@@ -2444,64 +2465,19 @@ fn candidate_wins_collision(
     }
 }
 
-/// The reason for a teardown nobody asked for, from the NOTIFICATION this side
-/// generates for it: the one already sent for a header error, or the one among
-/// the FSM's `outputs`.
-fn local_reason(
-    header_error: Option<NotificationMessage>,
-    outputs: &[FsmOutput],
-) -> TerminationReason {
-    header_error
-        .or_else(|| {
-            outputs.iter().find_map(|output| match output {
-                FsmOutput::SendMessage(BgpMessage::Notification(n)) => Some(n.clone()),
-                _ => None,
-            })
+/// The reason for a teardown nobody asked for, from the NOTIFICATION among the
+/// FSM's `outputs`, if it generates one.
+fn local_reason(outputs: &[FsmOutput]) -> TerminationReason {
+    outputs
+        .iter()
+        .find_map(|output| match output {
+            FsmOutput::SendMessage(BgpMessage::Notification(n)) => Some(n.clone()),
+            _ => None,
         })
         .map_or(
             TerminationReason::Unclean,
             TerminationReason::NotificationSent,
         )
-}
-
-/// Map an RFC 4271 message-header or OPEN-body framing error to the
-/// NOTIFICATION that must be sent before the connection is torn down.
-///
-/// Returns `None` for `CodecError` variants not mapped below (other
-/// malformed OPEN/NOTIFICATION message bodies) — those aren't RFC
-/// 7606-eligible (that policy only applies to UPDATE attribute errors) and
-/// mapping each to its RFC-precise `NotificationError`/subcode is a separate
-/// follow-up (see TODO.md).
-fn header_error_notification(e: &FramingError) -> Option<NotificationMessage> {
-    let FramingError::Codec(codec_err) = e else {
-        return None;
-    };
-    let (error, data) = match codec_err {
-        CodecError::InvalidMarker => (
-            NotificationError::MessageHeader(MsgHeaderError::ConnectionNotSynchronized),
-            vec![],
-        ),
-        CodecError::InvalidLength(len) => (
-            NotificationError::MessageHeader(MsgHeaderError::BadMessageLength),
-            len.to_be_bytes().to_vec(),
-        ),
-        CodecError::UnknownMessageType(t) => (
-            NotificationError::MessageHeader(MsgHeaderError::BadMessageType),
-            vec![*t],
-        ),
-        // RFC 4271 §6.2: an OPEN optional parameter whose Parameter Type
-        // isn't recognized (only type 2, Capabilities, is understood) must
-        // be rejected with Unsupported Optional Parameter. §6.2 doesn't
-        // require a Data field for this subcode (unlike Unsupported
-        // Version Number's fallback-version requirement), so `data` stays
-        // empty.
-        CodecError::UnsupportedOptionalParameter { .. } => (
-            NotificationError::OpenMessage(OpenMsgError::UnsupportedOptionalParameter),
-            vec![],
-        ),
-        _ => return None,
-    };
-    Some(NotificationMessage { error, data })
 }
 
 // ── TCP connect helper ────────────────────────────────────────────────────────
@@ -2620,6 +2596,8 @@ async fn drain_pending<W: BgpWriter>(out: Option<&mut Outbound<W>>) -> io::Resul
 
 #[cfg(test)]
 mod tests {
+    mod error_paths;
+
     use std::io;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
@@ -2645,8 +2623,8 @@ mod tests {
     use crate::fsm::FsmInput;
     use crate::message::{
         AttributeDecodeError, AttributeErrorPolicy, BgpMessage, Capability, CeaseError, CodecError,
-        MalformedUpdate, MsgHeaderError, NotificationError, NotificationMessage, OpenMessage,
-        OpenMsgError, PathAttribute, UpdateMessage, UpdateMsgError,
+        DecodeFailure, MalformedUpdate, MsgHeaderError, NotificationError, NotificationMessage,
+        OpenMessage, OpenMsgError, PathAttribute, UpdateMessage, UpdateMsgError,
     };
 
     // ── MockTransport ─────────────────────────────────────────────────────────
@@ -2822,6 +2800,17 @@ mod tests {
             connect_retry_time: DEFAULT_CONNECT_RETRY_TIME,
             send_hold_time: crate::fsm::SendHoldTime::default(),
         }
+    }
+
+    /// The error the codec reports for a message of `message_type` that
+    /// failed with `error`.
+    fn codec_error(message_type: u8, error: CodecError) -> FramingError {
+        let mut header = [0xFF; 19];
+        header[18] = message_type;
+        if error == CodecError::InvalidMarker {
+            header[0] = 0;
+        }
+        DecodeFailure::classify(&header, error).into()
     }
 
     fn peer_open() -> BgpMessage {
@@ -3008,6 +2997,88 @@ mod tests {
             closed.is_none(),
             "the candidate must close after its NOTIFICATION, got {closed:?}"
         );
+    }
+
+    /// Stages a candidate on a session in `OpenConfirm`, sends `bytes` on it
+    /// as its first message, and returns what it gets back before the close.
+    async fn candidate_reply_to(bytes: &[u8]) -> Option<BgpMessage> {
+        let existing_peer_id = Ipv4Addr::new(10, 0, 0, 2);
+        let (mut handle, mut existing_peer) = spawn_to_open_confirm(existing_peer_id).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (incoming, accepted) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let mut raw = accepted.unwrap().0;
+        handle
+            .incoming_sender()
+            .send(SessionCommand::IncomingConnection(incoming.unwrap()))
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut raw, bytes)
+            .await
+            .unwrap();
+        let mut candidate_peer = FramedBgpTransport::from_stream(raw);
+        expect_our_open_on_candidate(&mut candidate_peer).await;
+
+        let mut replies = Vec::new();
+        while let Some(msg) = tokio::time::timeout(Duration::from_secs(1), candidate_peer.recv())
+            .await
+            .expect("the candidate was left open")
+        {
+            replies.push(msg.expect("decode error"));
+        }
+        assert!(replies.len() <= 1, "{replies:?}");
+
+        // RFC 4271 §6.8: the existing connection is not disturbed.
+        existing_peer.send(BgpMessage::Keepalive).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), handle.next_event())
+            .await
+            .expect("timed out waiting for Established");
+        assert!(
+            matches!(event, Some(SessionEvent::Established(_))),
+            "{event:?}"
+        );
+        replies.pop()
+    }
+
+    /// A header with the all-ones Marker, the given Length and Type, then `body`.
+    fn raw_message(length: u16, message_type: u8, body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0xFF; 16];
+        bytes.extend(length.to_be_bytes());
+        bytes.push(message_type);
+        bytes.extend(body);
+        bytes
+    }
+
+    /// A candidate is in `OpenSent`: our OPEN is on it. Its decode errors are
+    /// answered as RFC 4271 §8.2.2 `OpenSent` and §6 say.
+    #[tokio::test]
+    async fn candidate_decode_errors_are_answered_as_in_open_sent() {
+        let notification = |error, data: &[u8]| {
+            Some(BgpMessage::Notification(NotificationMessage {
+                error,
+                data: data.to_vec(),
+            }))
+        };
+
+        // §6.2: version 3, with the fallback version 4 as Data.
+        let version_3 = raw_message(29, 1, &[3, 0xFD, 0xEA, 0, 90, 10, 0, 0, 2, 0]);
+        assert_eq!(
+            candidate_reply_to(&version_3).await,
+            notification(
+                NotificationError::OpenMessage(OpenMsgError::UnsupportedVersionNumber),
+                &[0, 4],
+            )
+        );
+        // Event 28 before Established: FSM Error, data the UPDATE type.
+        let bad_update = raw_message(23, 2, &[0, 9, 0, 0]);
+        assert_eq!(
+            candidate_reply_to(&bad_update).await,
+            notification(NotificationError::FsmErrorOpenSent, &[2])
+        );
+        // §6.4: a NOTIFICATION too short to read is not answered.
+        assert_eq!(candidate_reply_to(&raw_message(20, 3, &[6])).await, None);
     }
 
     /// Drives a real-TCP `existing_peer` connection through a full OPEN/
@@ -3269,7 +3340,7 @@ mod tests {
         drive_to_established(&mut handle, &mut peer).await;
 
         peer.recv_tx
-            .send(Err(FramingError::Codec(CodecError::InvalidMarker)))
+            .send(Err(codec_error(4, CodecError::InvalidMarker)))
             .unwrap();
 
         assert_eq!(
@@ -3779,7 +3850,7 @@ mod tests {
         drive_to_established(&mut handle, &mut peer).await;
 
         peer.recv_tx
-            .send(Err(FramingError::Codec(CodecError::InvalidMarker)))
+            .send(Err(codec_error(4, CodecError::InvalidMarker)))
             .unwrap();
 
         let msg = tokio::time::timeout(Duration::from_secs(1), peer.send_rx.recv())
@@ -3804,7 +3875,7 @@ mod tests {
         drive_to_established(&mut handle, &mut peer).await;
 
         peer.recv_tx
-            .send(Err(FramingError::Codec(CodecError::InvalidLength(5000))))
+            .send(Err(codec_error(4, CodecError::InvalidLength(5000))))
             .unwrap();
 
         let msg = tokio::time::timeout(Duration::from_secs(1), peer.send_rx.recv())
@@ -3830,7 +3901,7 @@ mod tests {
         drive_to_established(&mut handle, &mut peer).await;
 
         peer.recv_tx
-            .send(Err(FramingError::Codec(CodecError::UnknownMessageType(99))))
+            .send(Err(codec_error(99, CodecError::UnknownMessageType(99))))
             .unwrap();
 
         let msg = tokio::time::timeout(Duration::from_secs(1), peer.send_rx.recv())
@@ -3854,12 +3925,16 @@ mod tests {
     #[tokio::test]
     async fn test_unsupported_optional_parameter_sends_open_message_notification() {
         let (mock, mut peer) = MockTransport::pair();
-        let mut handle = spawn_with(test_config(), mock);
+        let handle = spawn_with(test_config(), mock);
 
-        drive_to_established(&mut handle, &mut peer).await;
+        // In OpenSent, where an OPEN is awaited.
+        handle.start().await;
+        let ours = tokio::time::timeout(Duration::from_secs(1), peer.send_rx.recv()).await;
+        assert!(matches!(ours, Ok(Some(BgpMessage::Open(_)))), "{ours:?}");
 
         peer.recv_tx
-            .send(Err(FramingError::Codec(
+            .send(Err(codec_error(
+                1,
                 CodecError::UnsupportedOptionalParameter { param_type: 42 },
             )))
             .unwrap();
@@ -3876,44 +3951,6 @@ mod tests {
             }),
             "expected an OPEN Message Error / Unsupported Optional Parameter \
              NOTIFICATION, got {msg:?}"
-        );
-    }
-
-    /// Documents the explicit scope boundary: a `CodecError` below the header
-    /// layer (e.g. a malformed OPEN/NOTIFICATION body) is not yet mapped to a
-    /// NOTIFICATION — the connection is dropped silently, matching
-    /// pre-existing behavior. See `header_error_notification`'s doc comment.
-    #[tokio::test]
-    async fn test_other_codec_errors_drop_connection_without_notification() {
-        let (mock, mut peer) = MockTransport::pair();
-        let mut handle = spawn_with(test_config(), mock);
-
-        drive_to_established(&mut handle, &mut peer).await;
-
-        peer.recv_tx
-            .send(Err(FramingError::Codec(CodecError::Truncated {
-                needed: 4,
-                available: 1,
-            })))
-            .unwrap();
-
-        // The connection is dropped without sending anything, which closes
-        // the mock's send channel — `recv()` therefore returns `Ok(None)`
-        // rather than timing out. Either that or a timeout is acceptable;
-        // only an actual sent message (`Ok(Some(_))`) is a failure.
-        let result = tokio::time::timeout(Duration::from_millis(100), peer.send_rx.recv()).await;
-        assert!(
-            !matches!(result, Ok(Some(_))),
-            "no message should be sent for a non-header CodecError, got {result:?}"
-        );
-
-        let event = tokio::time::timeout(Duration::from_secs(1), handle.next_event())
-            .await
-            .expect("timed out waiting for Terminated")
-            .expect("session channel closed before Terminated");
-        assert!(
-            matches!(event, SessionEvent::Terminated(_)),
-            "expected Terminated after a non-header CodecError, got {event:?}"
         );
     }
 

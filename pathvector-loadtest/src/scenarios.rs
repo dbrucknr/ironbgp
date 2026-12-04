@@ -21,7 +21,7 @@ use std::{
 use futures::StreamExt as _;
 use pathvector_client::{
     DaemonClient, PathvectorClient,
-    types::{RouteEventType, SessionState},
+    types::{RouteEvent, SessionState},
 };
 use pathvector_mrt::{
     mrt::RibEntry,
@@ -502,7 +502,7 @@ pub async fn cow_snapshot(ctx: &Ctx) -> Res<Vec<WindowReport>> {
                 };
                 while let Some(ev) = s.next().await {
                     match ev {
-                        Ok(e) if e.event_type == RouteEventType::EndInitial => break,
+                        Ok(RouteEvent::EndInitial) => break,
                         Ok(_) => {}
                         Err(_) => return,
                     }

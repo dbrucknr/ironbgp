@@ -308,6 +308,9 @@ Events are printed as they arrive. The stream opens with `Current` events for ev
 already in the RIB, followed by an `EndInitial` marker, then `Announced` and `Withdrawn`
 events for subsequent changes.
 
+Both watch commands stop at the first error, including a daemon message that breaks the
+schema's rules.
+
 ---
 
 ### `watch peers`
@@ -317,6 +320,8 @@ Stream live peer state changes.
 ```bash
 pathvector watch peers
 ```
+
+Each line is `CURRENT`, `CHANGED` or `REMOVED` with the peer, or `END_INITIAL`.
 
 ---
 

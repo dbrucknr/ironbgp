@@ -727,15 +727,21 @@ impl DaemonState {
     /// decision overtakes an older one; and what is sent is built from the
     /// Adj-RIB-Out when it is sent, which each decision has already updated.
     fn flush_peer(&mut self, peer_ip: IpAddr) {
-        let decisions = self.pending_decisions.remove(&peer_ip).unwrap_or_default();
-        let decisions_v6 = self
-            .pending_decisions_v6
-            .remove(&peer_ip)
-            .unwrap_or_default();
-        if decisions.is_empty() && decisions_v6.is_empty() {
-            return;
+        let buffered = self
+            .pending_decisions
+            .get(&peer_ip)
+            .is_some_and(|d| !d.is_empty())
+            || self
+                .pending_decisions_v6
+                .get(&peer_ip)
+                .is_some_and(|d| !d.is_empty());
+        if buffered {
+            // The pump marks the buffers first.
+            self.pump_peer(peer_ip);
+        } else {
+            self.pending_decisions.remove(&peer_ip);
+            self.pending_decisions_v6.remove(&peer_ip);
         }
-        self.mark_and_pump(peer_ip, &decisions, &decisions_v6);
     }
 }
 
@@ -1030,7 +1036,7 @@ pub(super) fn process_update(
     let mut local_pref: Option<LocalPref> = None;
     let mut med: Option<Med> = None;
     let mut communities = Vec::new();
-    let mut large_communities = Vec::new();
+    let mut large_communities = pathvector_types::LargeCommunities::new();
     let mut extended_communities = Vec::new();
     let mut atomic_aggregate = false;
     let mut aggregator = None;

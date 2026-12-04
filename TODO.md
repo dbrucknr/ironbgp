@@ -1776,12 +1776,9 @@ were applied to the live table while the serial and notification waited for End 
 Data, and several invalidation paths cleared the table silently (#88); and the
 Expire Interval was never enforced (#86). All four are fixed in one series (state
 machine in `protocol.rs`, publication boundary in `cache.rs`, timers in `timers.rs`);
-see CHANGELOG 2026-11-24 and `pathvector-rpki/RFC.md`. Follow-ups still open and
-tracked as their own issues: #89, #91, #92, #93, #94. Interactions worth knowing
-about: #93 (application-level query deadline) is what bounds a *stalled* sync — expiry
-now bounds how stale the data can get meanwhile; #92 will want the staged transfer
-(`Staged`) as the place to detect duplicate/unknown records before anything is
-published; `pathvectord` should call
+see CHANGELOG 2026-11-24 and `pathvector-rpki/RFC.md`. (#92 was fixed
+2026-12-04, see `DECISIONS.md` ADR-028; #93 the same day, see ADR-029.) Follow-ups
+tracked as their own issues: #89, #91, #94. Also: `pathvectord` should call
 `RtrConfig::validate()` when loading `[daemon.rpki]` timers (not done here — outside
 the crate).
 
@@ -1802,7 +1799,7 @@ the crate).
   - A version 0 Router Key is ignored; RFC 6810 defines no type 9, so it should be
     code 5.
   - A fixed-size PDU declaring too long a Length is refused only once that many bytes
-    arrive (at most 64 KiB; nothing bounds the wait until #93).
+    arrive (at most 64 KiB; the wait is bounded by the response deadline, ADR-029).
   - Not tested: closing with unread input (a refused record early in a large load) can
     make TCP send a reset that destroys the Error Report before the cache reads it.
 - `RtrHandle::validate_v4`/`validate_v6` take a bare `(address, prefix_len)`, so a
@@ -2436,7 +2433,6 @@ What remains as optional future work:
 - Timer jitter (RFC 4271 §10 SHOULD): multiply the KeepaliveTimer and ConnectRetryTimer by a fresh random factor in 0.75–1.0 each time they are set (issue #102 audit)
 - A staged collision candidate that is waiting when the primary connection ends in Idle is installed as the session's connection although the FSM ignores `TcpConnected` there. It gets nothing and stays open until the next redial replaces it (up to `connect_retry_time`). RFC 4271 §8.2.2 Idle refuses connections, so it should be dropped (`try_resolve_pending_candidate`; related to #108; found with #164)
 - Untested: `close_candidate` keeps the closing slot for a connection still flushing the caller's NOTIFICATION (`farewell == Pending`) and resets the candidate instead, so `Retired` cannot report a candidate's flush as that NOTIFICATION's delivery. Reaching it needs a restart and a §6.8 collision inside the 5 s close-flush window (`CLOSE_FLUSH_TIMEOUT`); a test would have to hold both connections' send buffers full (added in the #349 sync with #365)
-- An OPEN whose version is not 4 is dropped without the NOTIFICATION RFC 4271 §6.2 requires (Unsupported Version Number): the decoder rejects it before the FSM's version check, and `header_error_notification` has no mapping for it (found with #164)
 - A session stopped by the RFC 4486 §4 bound on consecutive refused restarts (ADR-023) is not shown as such in `ListPeers`/`WatchPeers`; only an error log and `pathvector_session_automatic_restarts_stopped_total` show it
 - The maximum-prefix restart count (`automatic_retry_limit`) starts again only when a session ends for another reason or on `StartPeer`, not after a long stable session
 - `pathvectord` has no `send_hold_time` setting; sessions use the RFC 9687 default. RFC 9687 §6 allows a per-peer value, and `SendHoldTime::from_secs` already validates one
@@ -2444,10 +2440,9 @@ What remains as optional future work:
 - The `SendHoldTimer` counts from the last message the socket accepted in full, so an idle session behind a closed window is only detected once the kernel send buffer fills. `TCP_NOTSENT_LOWAT` or `TCP_USER_TIMEOUT` would tighten this
 - A session task that dies (a panic) while its peer is not being removed leaves the peer registered, with its routes, until `RemovePeer`. Nothing runs the termination handling or starts a new session
 - BGP-SEC (RFC 8205) — cryptographic path validation; further out, but worth noting alongside MD5 as the broader authentication story
-- RFC 9234 strict mode — reject a session at OPEN when only one side advertises the
-  Role capability. The RFC makes this optional and non-default (absence on either
-  side is not a mismatch); implemented behavior matches the non-strict default.
-  Add if an operator needs to enforce Role negotiation as a hard requirement.
+- RFC 9234 strict mode has no daemon setting. `pathvector-session` applies it for
+  `RequiredCapability::Role`; pathvectord requires no capability. The RFC makes it
+  optional and non-default. Add a per-peer setting if an operator needs it.
 - IPv6 peer MD5 authentication — currently `Unsupported` in `pathvector-sys`; would need a separate ABI path (`sockaddr_in6` in the `TcpMd5Sig` struct)
 - Metric for unauthenticated MD5 connects — under `tcp_md5_enforcement = "best-effort"` an unenforced connect is logged (`warn!`) and returned as `Md5Protection::Unenforced`, but not counted; a `pathvectord_bgp_tcp_md5_unenforced_total{peer,reason}` counter would make it alertable (issue #58 follow-up)
 
@@ -2515,7 +2510,6 @@ If we do coerce: the fix is a small fallback in `parse_nlri` / `parse_nlri_v6` i
   dynamic peer has the 180 s default. The setting is not shown by `ListPeers` either.
 - *A received NOTIFICATION can be missed.* If a write fails before the NOTIFICATION is read, the
   reason is `Unclean` (read from the `select!` order in `transport/mod.rs`, not reproduced).
-  Likewise a NOTIFICATION too short to decode.
 - *e2e.* The sent-NOTIFICATION paths and the consecutive restart have no GoBGP / FRR / BIRD test.
 - *Forwarding state is not retained across our own restart (RFC 4724 §4.1 "MUST retain, if
   possible").* Startup removes the `RTPROT_BGP` routes, so the F bit is clear in the first OPEN to
@@ -2799,16 +2793,12 @@ prefixes to every peer, a per-(prefix, peer) Loc-RIB table whose resize held
 the lock for up to 1 s, per-prefix `RareAttrs` copies, and quadratic UPDATE
 grouping in full dumps. Still open, in rough order of size:
 
-- **A full-table dump to a peer cannot complete (issue #281)** — tracked as a
-  production gate under PR-1, with the design requirements recorded there
-  (paced, resumable, bounded per-peer dumps). About 170k
-  UPDATEs against the 256-message outbound channel: the peer receives 19 and is
-  reset with Cease / Out of Resources, then re-dumped on reconnect. This hits
-  `set_export_default` to accept and, through `dump_family_v4`, the initial dump
-  to any newly established peer whose export policy accepts a full table.
-  Reproduce: `loadtest --loaders 2 --scenarios converge,teardown,reconverge,export`
-  (the `export` window reports `MISMATCH`, the daemon log "outbound UPDATE
-  channel overflowed").
+- **Full-table dumps (issue #281).** Fixed in parts: PR #379 made delivery
+  paced per session, so a full queue waits for room instead of resetting the
+  session; part 3 walks the table with bounded state-lock holds (ADR-022).
+  What remains is PR-1's: other whole-table work under the lock (peer
+  teardown propagation, GR stale marking, RPKI re-evaluation), and a
+  deployment-scale soak.
 - **Next-hop resolution per candidate.** `select_best_among` asks the oracle
   whether each candidate's `NEXT_HOP` is resolvable on every recompute, and
   `FibSnapshot::select` answers by scanning every tracked kernel route (plus a
@@ -2983,11 +2973,6 @@ applies here. A `bench/` crate (or a standalone binary) could:
   OPEN-exchange truncation, malformed UPDATE, and mid-session TCP reset, plus
   two real bugs found and fixed along the way (RFC 4271 §6.1 NOTIFICATION,
   hold-timer-expiry reconnect). Follow-ups deferred from that work:
-  - **No mapping for non-header `CodecError` variants** (`Truncated`,
-    `InvalidCapability`, `UnsupportedVersion`, etc. — reachable when an OPEN or
-    NOTIFICATION body itself fails to decode) to the RFC-precise
-    `NotificationError`; currently silently dropped. A larger audit-level task
-    since each needs its own correct subcode.
 - **Backpressure / sustained churn tests** — verify the channel-full stall
   detection and recovery under sustained route churn, not just a single crafted
   test case. Candidate scenario: ExaBGP replaying a partial MRT dump at high

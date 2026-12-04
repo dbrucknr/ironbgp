@@ -191,7 +191,8 @@ mod tests {
                     global_administrator: 1,
                     local_data_1: 2,
                     local_data_2: 3,
-                }],
+                }]
+                .into(),
                 ..base.clone()
             },
             RareAttrs {

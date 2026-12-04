@@ -1,4 +1,5 @@
 // daemon/policy.rs — Import/export default policy management.
+use super::outbound_queue::WalkMode;
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::persistence::PerFamily;
@@ -208,8 +209,9 @@ impl DaemonState {
     /// families, since there is no separate `export_default_v6` config knob
     /// (leaving any installed terms — e.g. RFC 9234 OTC block/attach —
     /// untouched in either) — and re-evaluates the entire Loc-RIB against
-    /// the updated policy for that peer. Newly accepted prefixes are sent as
-    /// UPDATEs; newly rejected ones trigger WITHDRAWs.
+    /// the updated policy for that peer, a walk at a time (#281). Newly
+    /// accepted prefixes are sent as UPDATEs; newly rejected ones trigger
+    /// WITHDRAWs.
     ///
     /// Has no effect on the wire if the peer is not currently established — the
     /// new policy will be applied on the next session's opening table dump.
@@ -241,95 +243,28 @@ impl DaemonState {
             return;
         }
 
-        let peer_type = self
-            .rib
-            .peer_types
-            .get(&peer_ip)
-            .copied()
-            .unwrap_or(PeerType::External);
-
-        // Collect all Loc-RIB NLRIs; the borrow is dropped after the collect.
-        let nlris: Vec<Nlri<Ipv4Addr>> = self.rib.loc_rib.best_routes().map(|(n, _)| n).collect();
-
-        let local_as = self.rib.local_as;
-        // RFC 5065: the AS number prepended for genuinely external peers —
-        // the confederation identifier when confederations are configured,
-        // or `local_as` again when they are not.
-        let public_as = self.rib.confederation_id.unwrap_or(local_as);
-        // RFC 4271 §5.1.3: our NEXT_HOP is the address of this session's
-        // interface, as in incremental propagation and the table dump. The
-        // router ID stands in only when the session has no local IPv4 address.
-        let local_next_hop = self
-            .rib
-            .local_addrs
-            .get(&peer_ip)
-            .and_then(|a| match a {
-                IpAddr::V4(v4) => Some(*v4),
-                IpAddr::V6(_) => None,
-            })
-            .unwrap_or(self.rib.local_bgp_id);
-        let next_hop_treatment = self.rib.next_hop_treatment_v4(&peer_ip);
-        let v4_deferred = self.selection_deferral.v4_deferred();
-        let v6_deferred = self.selection_deferral.v6_deferred();
-
-        if let (Some(export_policy), Some(adj_rib_out), true) = (
-            self.export_policies.get(&peer_ip),
-            self.adj_ribs_out.get_mut(&peer_ip),
-            self.update_senders.contains_key(&peer_ip),
-        ) {
-            let decisions: Vec<PrefixDecision> = nlris
-                .into_iter()
-                .map(|nlri| {
-                    propagate_prefix(
-                        nlri,
-                        &self.rib.loc_rib,
-                        adj_rib_out,
-                        &self.rib.rr_clients,
-                        export_policy,
-                        peer_type,
-                        local_as,
-                        public_as,
-                        local_next_hop,
-                        next_hop_treatment,
-                        v4_deferred,
-                    )
-                })
-                .collect();
-            self.send_decisions(peer_ip, decisions);
+        // A re-evaluation walk per family (#281, see `outbound_queue`): each
+        // prefix is evaluated under the new policy as the walk reaches it,
+        // and what changes is sent. During another pass, a follow-up pass
+        // once it ends. A family still deferred (RFC 4724 §4.1) has sent
+        // nothing; its gate-open walk applies the new policy.
+        let (end, end_v6) = (
+            self.rib.loc_rib.last_best_prefix(),
+            self.rib.loc_rib_v6.last_best_prefix(),
+        );
+        if !self.selection_deferral.v4_deferred()
+            && self.walkable_v4(peer_ip)
+            && let Some(queue) = self.peer_queue(peer_ip)
+        {
+            queue.v4.request_walk(WalkMode::Reevaluate, end);
         }
-
-        if self.ipv6_capable_peers.contains(&peer_ip) {
-            let nlris_v6: Vec<Nlri<Ipv6Addr>> =
-                self.rib.loc_rib_v6.best_routes().map(|(n, _)| n).collect();
-            let local_ipv6 = self.rib.local_ipv6;
-            let next_hop_treatment_v6 = self.rib.next_hop_treatment_v6(&peer_ip);
-            if let (Some(export_policy_v6), Some(adj_rib_out_v6), true) = (
-                self.export_policies_v6.get(&peer_ip),
-                self.adj_ribs_out_v6.get_mut(&peer_ip),
-                self.update_senders.contains_key(&peer_ip),
-            ) {
-                let decisions_v6: Vec<PrefixDecisionV6> = nlris_v6
-                    .into_iter()
-                    .map(|nlri| {
-                        propagate_prefix_v6(
-                            nlri,
-                            &self.rib.loc_rib_v6,
-                            adj_rib_out_v6,
-                            &self.rib.rr_clients,
-                            export_policy_v6,
-                            peer_type,
-                            local_as,
-                            public_as,
-                            local_ipv6,
-                            next_hop_treatment_v6,
-                            v6_deferred,
-                        )
-                    })
-                    .collect();
-                self.send_decisions_v6(peer_ip, decisions_v6);
-            }
+        if !self.selection_deferral.v6_deferred()
+            && self.walkable_v6(peer_ip)
+            && let Some(queue) = self.peer_queue(peer_ip)
+        {
+            queue.v6.request_walk(WalkMode::Reevaluate, end_v6);
         }
-
+        self.pump_peer(peer_ip);
         self.sync_advertised(peer_ip);
     }
 }

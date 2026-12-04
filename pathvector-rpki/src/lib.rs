@@ -13,8 +13,10 @@
 //! notifications are published together at End of Data; a failed transfer leaves the
 //! previous generation intact; the negotiated protocol version and Session ID are
 //! enforced on every PDU; and the data is discarded when the cache's Expire Interval
-//! elapses without a completed sync (after which every validation is `NotFound`). See
-//! the crate README for the details and the cost of staging.
+//! elapses without a completed sync (after which every validation is `NotFound`). A
+//! cache that stops answering is abandoned after a deadline and retried after the Retry
+//! Interval it last advertised. See the crate README for the details and the cost of
+//! staging.
 //!
 //! Input handling: PDUs are delimited by their Length field however the bytes arrive, and
 //! a partly received PDU survives the refresh timer. A PDU that cannot be accepted — an
@@ -22,10 +24,13 @@
 //! §§5.1, 5.6 and 5.7 — is answered with the matching §12 Error Report (never when it is
 //! itself an Error Report, §5.11) and ends the session without publishing any of that
 //! transfer. The one exception: a Serial Notify of an unknown version during version
-//! negotiation is ignored (§7).
+//! negotiation is ignored (§7). A well-formed Prefix PDU that contradicts the records
+//! already held — a duplicate announcement or the withdrawal of an unknown record — is
+//! refused the same way, with Error Report 7 or 6 (§§5.6, 12).
 
 mod cache;
 mod client;
+mod deadline;
 mod error;
 mod frame;
 mod pdu;
@@ -40,7 +45,7 @@ mod regression_tests;
 
 pub use cache::RtrStatus;
 pub use client::{RtrClient, RtrConfig, RtrHandle};
-pub use error::{PduError, RtrConfigError, RtrError, VrpError};
+pub use error::{PduError, RecordConflict, RtrConfigError, RtrError, RtrWait, VrpError};
 pub use pdu::RtrVersion;
 pub use table::{RoaTable, RoaValidity};
 

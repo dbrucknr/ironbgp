@@ -724,6 +724,52 @@ proptest! {
     }
 }
 
+// ── LocRib: the ordered walk (#281) ─────────────────────────────────────────
+//
+// `best_prefixes_after` is how the daemon walks the table in steps, releasing
+// its lock between them. The oracle is a sort of `best_routes` (which comes
+// from the prefix tree, not the ordered set): from the start it yields every
+// prefix with a best route once, ascending; resumed after any prefix, present
+// or not, it yields exactly the ones that sort after it.
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn prop_loc_rib_walk_resumes_after_any_prefix(
+        ops in proptest::collection::vec(arb_rib_op(), 1..=60usize),
+        probe in arb_nlri(),
+    ) {
+        let mut rib: LocRib<Ipv4Addr> = LocRib::new();
+        let mut oracle = ReachabilityOracle([true; 3]);
+        for op in ops {
+            match op {
+                RibOp::Insert(peer, route) => { rib.insert(peer, route, &oracle); }
+                RibOp::Withdraw(peer, nlri) => { rib.withdraw(&peer, &nlri, &oracle); }
+                RibOp::WithdrawPeer(peer) => { rib.withdraw_peer(&peer, &oracle); }
+                RibOp::SetReachable(i, reachable) => {
+                    oracle.0[i] = reachable;
+                    rib.recompute_all(&oracle);
+                }
+            }
+            let mut sorted: Vec<Nlri<Ipv4Addr>> = rib.best_routes().map(|(n, _)| n).collect();
+            sorted.sort();
+            let walked: Vec<_> = rib.best_prefixes_after(None).collect();
+            prop_assert_eq!(&walked, &sorted);
+            prop_assert_eq!(rib.best_len(), sorted.len());
+            prop_assert_eq!(rib.last_best_prefix(), sorted.last().copied());
+            for (i, &at) in sorted.iter().enumerate() {
+                let rest: Vec<_> = rib.best_prefixes_after(Some(at)).collect();
+                prop_assert_eq!(&rest[..], &sorted[i + 1..]);
+            }
+            let probe = probe.masked();
+            let rest: Vec<_> = rib.best_prefixes_after(Some(probe)).collect();
+            let want: Vec<_> = sorted.iter().copied().filter(|&n| n > probe).collect();
+            prop_assert_eq!(rest, want);
+        }
+    }
+}
+
 // ── AdjRibIn ────────────────────────────────────────────────────────────────
 
 proptest! {

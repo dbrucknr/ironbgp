@@ -70,7 +70,7 @@ pub(super) async fn start_initial(state: &RwLock<DaemonState>, stop_senders: &St
 
 /// Starts the replay timeout of a daemon that is holding its sessions.
 pub(super) async fn begin_holding(state: &RwLock<DaemonState>) -> Option<tokio::time::Instant> {
-    let mut s = state.write().await;
+    let mut s = crate::lock_timing::write_timed(state, "replay_begin").await;
     let now = tokio::time::Instant::now();
     let deadline = s.startup_gate.start_timer(now)?;
     crate::metrics::register_replay_timeouts();
@@ -90,7 +90,7 @@ pub(super) async fn complete_replay(
     stop_senders: &StopSenders,
 ) -> ReplayOutcome {
     let (outcome, sessions) = {
-        let mut s = state.write().await;
+        let mut s = crate::lock_timing::write_timed(state, "replay_complete").await;
         let outcome = s.startup_gate.complete();
         let sessions = if outcome == ReplayOutcome::Released {
             tracing::info!("replay complete: starting BGP sessions");
@@ -108,7 +108,7 @@ pub(super) async fn complete_replay(
 /// replayed.
 pub(super) async fn expire_replay_timeout(state: &RwLock<DaemonState>, stop_senders: &StopSenders) {
     let sessions = {
-        let mut s = state.write().await;
+        let mut s = crate::lock_timing::write_timed(state, "replay_timeout").await;
         if !s.startup_gate.expire() {
             return;
         }

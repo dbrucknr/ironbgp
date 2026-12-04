@@ -5,7 +5,8 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::message::{
-    BgpMessage, NotificationError, NotificationMessage, OpenMessage, UpdateMessage,
+    BgpMessage, CodecError, DecodeFailure, NotificationError, NotificationMessage, OpenMessage,
+    UpdateMessage,
 };
 
 fn default_config() -> FsmConfig {
@@ -46,6 +47,22 @@ fn arb_bgp_message() -> impl Strategy<Value = BgpMessage> {
     ]
 }
 
+/// One message that does not decode, of each [`crate::message::DecodeFailureClass`]:
+/// OPEN, UPDATE, NOTIFICATION and header.
+fn arb_decode_failure() -> impl Strategy<Value = FsmInput> {
+    prop_oneof![
+        Just((1, CodecError::InvalidOrigin(9))),
+        Just((2, CodecError::InvalidOrigin(9))),
+        Just((3, CodecError::InvalidOrigin(9))),
+        Just((4, CodecError::InvalidLength(19))),
+    ]
+    .prop_map(|(message_type, error)| {
+        let mut received = vec![0xff; 16];
+        received.extend_from_slice(&[0, 19, message_type]);
+        FsmInput::DecodeFailed(DecodeFailure::classify(&received, error))
+    })
+}
+
 fn arb_fsm_input() -> impl Strategy<Value = FsmInput> {
     prop_oneof![
         Just(FsmInput::ManualStart),
@@ -57,6 +74,7 @@ fn arb_fsm_input() -> impl Strategy<Value = FsmInput> {
         Just(FsmInput::HoldTimerExpired),
         Just(FsmInput::KeepaliveTimerExpired),
         arb_bgp_message().prop_map(FsmInput::MessageReceived),
+        arb_decode_failure(),
     ]
 }
 
@@ -73,6 +91,7 @@ fn arb_non_start_input() -> impl Strategy<Value = FsmInput> {
         Just(FsmInput::HoldTimerExpired),
         Just(FsmInput::KeepaliveTimerExpired),
         arb_bgp_message().prop_map(FsmInput::MessageReceived),
+        arb_decode_failure(),
     ]
 }
 

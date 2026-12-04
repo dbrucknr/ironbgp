@@ -3,8 +3,8 @@ use std::{net::Ipv4Addr, sync::Arc};
 use ipnetx::interfaces::IpAddress;
 use pathvector_policy::BgpRoute;
 use pathvector_types::{
-    Aggregator, AsPath, Asn, Community, ExtendedCommunity, LargeCommunity, LocalPref, Med, NextHop,
-    Nlri, Origin, PeerType, UnknownAttribute,
+    Aggregator, AsPath, Asn, Community, ExtendedCommunity, LargeCommunities, LargeCommunity,
+    LocalPref, Med, NextHop, Nlri, Origin, PeerType, UnknownAttribute,
 };
 
 /// Whether a route is current or is being retained across a peer restart,
@@ -217,8 +217,8 @@ impl EffectiveRouterId {
 pub struct RareAttrs {
     /// Standard BGP communities (RFC 1997).
     pub communities: Vec<Community>,
-    /// Large communities (RFC 8092).
-    pub large_communities: Vec<LargeCommunity>,
+    /// Large communities (RFC 8092). A set, as §3 requires.
+    pub large_communities: LargeCommunities,
     /// Extended communities (RFC 4360).
     pub extended_communities: Vec<ExtendedCommunity>,
     /// Ordered list of cluster IDs this route has passed through
@@ -407,7 +407,7 @@ impl<A: IpAddress> Route<A> {
 
 static RARE_DEFAULT: RareAttrs = RareAttrs {
     communities: Vec::new(),
-    large_communities: Vec::new(),
+    large_communities: LargeCommunities::new(),
     extended_communities: Vec::new(),
     cluster_list: Vec::new(),
     atomic_aggregate: false,
@@ -485,7 +485,7 @@ impl<A: IpAddress> BgpRoute for Route<A> {
                 Arc::make_mut(r).large_communities.clear();
             }
         } else {
-            self.rare_mut().large_communities = c;
+            self.rare_mut().large_communities = c.into();
         }
     }
     fn set_extended_communities(&mut self, c: Vec<ExtendedCommunity>) {
@@ -561,6 +561,10 @@ pub struct RouteBuilder<A: IpAddress> {
     received_at: u32,
     peer_bgp_id: Option<Ipv4Addr>,
     rare: Option<Arc<RareAttrs>>,
+    /// Added by [`large_community`](Self::large_community), and merged into
+    /// `rare` by [`build`](Self::build): repeats are then removed once, not
+    /// searched for on every addition.
+    large_communities: Vec<LargeCommunity>,
 }
 
 impl<A: IpAddress> RouteBuilder<A> {
@@ -587,6 +591,7 @@ impl<A: IpAddress> RouteBuilder<A> {
             received_at: now_unix_secs(),
             peer_bgp_id: None,
             rare: None,
+            large_communities: Vec::new(),
         }
     }
 
@@ -607,6 +612,7 @@ impl<A: IpAddress> RouteBuilder<A> {
             received_at: now_unix_secs(),
             peer_bgp_id: None,
             rare: None,
+            large_communities: Vec::new(),
         }
     }
 
@@ -638,10 +644,27 @@ impl<A: IpAddress> RouteBuilder<A> {
         self
     }
 
-    /// Appends a large community.
+    /// Adds a large community. Adding a value the route already has changes
+    /// nothing (RFC 8092 §3).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pathvector_policy::BgpRoute;
+    /// use pathvector_rib::RouteBuilder;
+    /// use pathvector_types::{AsPath, LargeCommunity, Nlri, Origin};
+    ///
+    /// let nlri: Nlri<std::net::Ipv4Addr> = "10.0.0.0/8".parse().unwrap();
+    /// let community = LargeCommunity::new(65000, 1, 100);
+    /// let route = RouteBuilder::new(nlri, Origin::Igp, AsPath::new())
+    ///     .large_community(community)
+    ///     .large_community(community)
+    ///     .build();
+    /// assert_eq!(route.large_communities(), [community]);
+    /// ```
     #[must_use]
     pub fn large_community(mut self, lc: LargeCommunity) -> Self {
-        self.rare_mut().large_communities.push(lc);
+        self.large_communities.push(lc);
         self
     }
 
@@ -723,6 +746,7 @@ impl<A: IpAddress> RouteBuilder<A> {
     #[must_use]
     pub fn shared_rare(mut self, rare: Option<Arc<RareAttrs>>) -> Self {
         self.rare = rare;
+        self.large_communities.clear();
         self
     }
 
@@ -751,7 +775,16 @@ impl<A: IpAddress> RouteBuilder<A> {
 
     /// Consumes the builder and returns a [`Route<A>`].
     #[must_use]
-    pub fn build(self) -> Route<A> {
+    pub fn build(mut self) -> Route<A> {
+        if !self.large_communities.is_empty() {
+            let added = std::mem::take(&mut self.large_communities);
+            let held = &mut self.rare_mut().large_communities;
+            if held.is_empty() {
+                *held = added.into();
+            } else {
+                held.extend(added);
+            }
+        }
         Route {
             nlri: self.nlri,
             origin: self.origin,
@@ -895,6 +928,64 @@ mod tests {
             route.rare.is_none(),
             "setting OTC to None on a route with no rare attrs must not allocate"
         );
+    }
+
+    /// RFC 8092 §3: however a route is built or rewritten, it holds each large
+    /// community once.
+    #[test]
+    fn large_communities_are_a_set_however_they_are_written() {
+        use pathvector_types::LargeCommunity;
+        let [a, b, c] = [1, 2, 3].map(|n| LargeCommunity::new(65000, 1, n));
+        let builder = || RouteBuilder::new(nlri("10.0.0.0/8"), Origin::Igp, AsPath::new());
+
+        let mut route = builder()
+            .large_community(a)
+            .large_community(b)
+            .large_community(a)
+            .build();
+        assert_eq!(route.large_communities(), [a, b]);
+
+        route.set_large_communities(vec![c, c, a]);
+        assert_eq!(route.large_communities(), [c, a]);
+
+        let shared = RareAttrs {
+            large_communities: vec![a, b].into(),
+            ..RareAttrs::default()
+        }
+        .into_shared();
+        // Added after the shared attributes: merged with them.
+        let merged = builder()
+            .shared_rare(shared.clone())
+            .large_community(b)
+            .large_community(c)
+            .build();
+        assert_eq!(merged.large_communities(), [a, b, c]);
+        assert_eq!(shared.as_ref().unwrap().large_communities[..], [a, b]);
+        // Added before: replaced, as `shared_rare` documents.
+        let replaced = builder().large_community(c).shared_rare(shared).build();
+        assert_eq!(replaced.large_communities(), [a, b]);
+    }
+
+    /// Adding a community a route already has writes nothing, so attributes
+    /// that routes share stay shared (ADR-025).
+    #[test]
+    fn adding_a_held_large_community_keeps_attributes_shared() {
+        use pathvector_policy::{Action, AddLargeCommunity};
+        use pathvector_types::LargeCommunity;
+        let held = LargeCommunity::new(65000, 1, 1);
+        let shared = RareAttrs {
+            large_communities: vec![held].into(),
+            ..RareAttrs::default()
+        }
+        .into_shared();
+        let mut route = RouteBuilder::new(nlri("10.0.0.0/8"), Origin::Igp, AsPath::new())
+            .shared_rare(shared.clone())
+            .build();
+        AddLargeCommunity::new(held).apply(&mut route);
+        assert!(Arc::ptr_eq(
+            route.rare.as_ref().unwrap(),
+            shared.as_ref().unwrap()
+        ));
     }
 
     #[test]

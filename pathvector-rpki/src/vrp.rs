@@ -30,7 +30,7 @@ use crate::error::VrpError;
 ///
 /// Invariants: `prefix.mask() <= max_len <= A::BITS`, and the prefix address
 /// has no bits set beyond `prefix.mask()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Vrp<A: IpAddress> {
     prefix: IpPrefix<A>,
     max_len: u8,

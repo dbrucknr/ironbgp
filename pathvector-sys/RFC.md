@@ -48,6 +48,7 @@ caller's policy (`pathvector-session::transport::tcp_md5`, configured by `pathve
 | Matching keys connect and exchange data | `src/tcp/linux.rs` | ✅ | `matching_keys_connect_and_exchange_data` (live, CI) |
 | Unsigned, wrongly signed and unexpectedly signed SYNs dropped without reply (RFC 2385 §2.0, §4.1) | kernel | ✅ | `unsigned_client_cannot_reach_keyed_listener`, `wrong_key_cannot_connect`, `signed_client_cannot_reach_unkeyed_listener` (live, CI) |
 | Re-installing replaces the key (rotation) | kernel | ✅ | `reinstalling_replaces_the_key` (live, CI) |
+| The `setsockopt` argument is the UAPI `struct tcp_md5sig`: `__u16 tcpm_keylen` in native byte order at offset 130, 216 bytes (issue #60) | `src/tcp/linux.rs` | ✅ | compile-time offset checks, `the_key_length_is_a_native_endian_u16_at_offset_130`, `prop_every_byte_is_where_the_header_puts_it`, `keys_of_1_and_80_bytes_are_enforced_at_their_length` (live, CI) |
 | Key redacted from `Debug` | `src/tcp/key.rs` | ✅ | `debug_output_redacts_the_key` |
 | IPv6 peers | — | ⚠️ | reported as `Unsupported(Ipv6Peer)` |
 

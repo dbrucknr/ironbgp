@@ -1,4 +1,5 @@
 // daemon/route_refresh.rs — answering a peer's ROUTE-REFRESH (RFC 2918).
+use super::outbound_queue::WalkMode;
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
@@ -12,13 +13,15 @@ impl DaemonState {
     /// is a request: its Reserved octet is "ignored by the receiver"
     /// (RFC 2918 §3), as Enhanced Route Refresh (RFC 7313) is not supported.
     ///
-    /// Each route is re-evaluated under the peer's current export policy, and
-    /// the whole Adj-RIB-Out of the family is marked owed to the session, as a
-    /// follow-up full pass (#281): a prefix already pending stays where it is,
-    /// and every other one, including those sent before the request, is sent
-    /// again, built from the Adj-RIB-Out when it goes. So a request during the
-    /// initial dump re-advertises what the dump already sent too, not only
-    /// the rest. No End-of-RIB follows, because none is required: RFC 2918
+    /// A refresh walk over the family's table (#281, see `outbound_queue`):
+    /// each route is re-evaluated under the peer's current export policy as
+    /// the walk reaches it, and what the Adj-RIB-Out then holds is sent again,
+    /// or withdrawn if the peer held it and no longer may; a prefix already
+    /// pending stays where it is. A request while another pass is under way
+    /// (the initial walk, say) is a follow-up full pass once it ends, never
+    /// the rest of the current one: so a request during the initial update
+    /// re-advertises what it already sent too, not only the rest. No
+    /// End-of-RIB follows, because none is required: RFC 2918
     /// defines no completion marker, and RFC 4724 §2 defines End-of-RIB for
     /// "the initial routing update" (it does not forbid one later; we just do
     /// not send it). With Enhanced Route Refresh (RFC 7313), which is not
@@ -44,13 +47,23 @@ impl DaemonState {
                 if self.selection_deferral.v4_deferred() {
                     return;
                 }
-                self.mark_table_v4(peer_ip)
+                let end = self.rib.loc_rib.last_best_prefix();
+                self.walkable_v4(peer_ip)
+                    && self
+                        .peer_queue(peer_ip)
+                        .map(|q| q.v4.request_walk(WalkMode::Refresh, end))
+                        .is_some()
             }
             AfiSafi::IPV6_UNICAST => {
                 if self.selection_deferral.v6_deferred() {
                     return;
                 }
-                self.mark_table_v6(peer_ip)
+                let end = self.rib.loc_rib_v6.last_best_prefix();
+                self.walkable_v6(peer_ip)
+                    && self
+                        .peer_queue(peer_ip)
+                        .map(|q| q.v6.request_walk(WalkMode::Refresh, end))
+                        .is_some()
             }
             _ => false,
         };

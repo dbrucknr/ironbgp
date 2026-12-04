@@ -118,7 +118,7 @@ pub(super) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
     if !state.read().await.has_outbound_work() {
         return;
     }
-    let mut s = crate::lock_timing::write_timed(state, "outbound_pump").await;
+    let mut s = crate::lock_timing::write_timed(state, "outbound_heartbeat").await;
     s.pump_all();
     s.publish_outbound_metrics();
 }
