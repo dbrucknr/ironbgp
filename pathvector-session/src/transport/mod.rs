@@ -343,6 +343,26 @@ pub enum SessionCommand {
     /// is sent as given. The session decides, from the OPENs it exchanged, so a
     /// caller need not know whether the session is up.
     HardStop(crate::message::NotificationMessage),
+    /// Like [`Self::Notification`], for a caller that is stopping for a
+    /// planned restart and wants the peer to keep our routes as stale for it,
+    /// such as a daemon shutting down with its routes retained.
+    ///
+    /// Where the last established session negotiated Graceful Restart (our
+    /// OPEN listed a family, with a non-zero Restart Time, and the peer's
+    /// carried the capability) and the RFC 8538 "N" bit was **not** exchanged,
+    /// the session closes the TCP connection **without sending any
+    /// NOTIFICATION** ([`FsmInput::CloseWithoutNotification`]): RFC 4724 §4
+    /// has such a peer flush on any NOTIFICATION, and retain on a TCP failure
+    /// (§4.2). Otherwise the NOTIFICATION is sent as given, which a peer that
+    /// exchanged "N" treats as "Graceful" (RFC 8538 §3, §4). The session
+    /// decides, from the OPENs it exchanged, as for [`Self::HardStop`].
+    /// Before any session has been established the NOTIFICATION is sent.
+    ///
+    /// Either way the session stays down until [`Self::Start`], and an
+    /// Established session reports [`TerminationReason::OperatorStop`]. A
+    /// [`SessionEvent::Retired`] that follows reports
+    /// [`NotificationDelivery::NotOwed`] when nothing was sent.
+    StopForRestart(crate::message::NotificationMessage),
     /// Reset an Established session on the caller's own authority: send the
     /// NOTIFICATION, drop the connection, and reconnect after
     /// [`SessionConfig::connect_retry_time`]. Ignored in other states.
@@ -417,7 +437,8 @@ pub enum TerminationReason {
     /// follow the rules for the Receiving Speaker."
     NotificationSent(crate::message::NotificationMessage),
     /// The caller stopped the session to keep it down:
-    /// [`SessionCommand::Stop`], [`SessionCommand::Notification`] or
+    /// [`SessionCommand::Stop`], [`SessionCommand::Notification`],
+    /// [`SessionCommand::HardStop`], [`SessionCommand::StopForRestart`] or
     /// [`SessionCommand::Retire`].  Always flushes routes immediately.
     OperatorStop,
     /// The RFC 9687 `SendHoldTimer` expired: nothing could be sent to the peer.
@@ -458,8 +479,9 @@ pub enum SessionEvent {
 }
 
 /// What became of the NOTIFICATION the caller last asked a session to send
-/// ([`SessionCommand::Notification`] or [`SessionCommand::HardStop`]), as
-/// reported by [`SessionEvent::Retired`].
+/// ([`SessionCommand::Notification`], [`SessionCommand::HardStop`] or
+/// [`SessionCommand::StopForRestart`]), as reported by
+/// [`SessionEvent::Retired`].
 ///
 /// RFC 4271 §3: "The error notification mechanism used in BGP assumes that TCP
 /// supports a 'graceful' close (i.e., that all outstanding data will be
@@ -468,8 +490,9 @@ pub enum SessionEvent {
 /// connection was closed. It is not proof that the peer received them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationDelivery {
-    /// None was owed: none was asked for, or there was no connection to send
-    /// it on when it was.
+    /// None was owed: none was asked for, there was no connection to send it
+    /// on when it was, or [`SessionCommand::StopForRestart`] closed the
+    /// connection without one.
     NotOwed,
     /// Every byte queued on the connection, the NOTIFICATION last, was
     /// written before it was closed.
@@ -810,9 +833,9 @@ impl<T: BgpTransport> Session<T> {
                     Some(TerminationReason::Notification(n.clone()))
                 }
                 // The caller keeps the session down; always flush.
-                FsmInput::ManualStop | FsmInput::NotificationToSend(_) => {
-                    Some(TerminationReason::OperatorStop)
-                }
+                FsmInput::ManualStop
+                | FsmInput::NotificationToSend(_)
+                | FsmInput::CloseWithoutNotification => Some(TerminationReason::OperatorStop),
                 FsmInput::SendHoldTimerExpired => Some(TerminationReason::SendHoldTimerExpired),
                 // Depends on what this side sends in response.
                 _ => None,
@@ -842,6 +865,13 @@ impl<T: BgpTransport> Session<T> {
             {
                 self.close_candidate(candidate, notification);
             }
+            // A candidate goes without a NOTIFICATION too when the session's
+            // own connection does: the peer is to see the connections fail.
+            if matches!(input, FsmInput::CloseWithoutNotification)
+                && self.pending_collision_candidate.take().is_some()
+            {
+                self.deadlines.cancel(Timer::CandidateOpen);
+            }
             // RFC 9687 §4.3: send the NOTIFICATION only if that does not
             // delay dropping the connection.
             self.abort_on_close = matches!(input, FsmInput::SendHoldTimerExpired);
@@ -853,6 +883,9 @@ impl<T: BgpTransport> Session<T> {
                 } else {
                     Farewell::Settled(NotificationDelivery::NotOwed)
                 };
+            }
+            if matches!(input, FsmInput::CloseWithoutNotification) {
+                self.farewell = Farewell::Settled(NotificationDelivery::NotOwed);
             }
             self.refused_by_peer = matches!(
                 &input,
@@ -1099,6 +1132,17 @@ impl<T: BgpTransport> Session<T> {
             Some(SessionCommand::HardStop(msg)) => Some(FsmInput::NotificationToSend(
                 self.fsm.hard_reset_if_negotiated(msg),
             )),
+            Some(SessionCommand::StopForRestart(msg)) => {
+                let input = self.fsm.stop_for_restart(msg);
+                if matches!(input, FsmInput::CloseWithoutNotification) {
+                    tracing::info!(
+                        peer = %self.config.peer_addr,
+                        "closing without a NOTIFICATION: Graceful Restart without the \"N\" bit, \
+                         so the peer keeps our routes as stale (RFC 4724 §4.2)"
+                    );
+                }
+                Some(input)
+            }
             Some(SessionCommand::AutomaticStop(msg)) => Some(FsmInput::AutomaticStop(msg)),
             // `None` when the incoming connection is rejected or staged.
             Some(SessionCommand::IncomingConnection(stream)) => {

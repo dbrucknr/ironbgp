@@ -23,12 +23,15 @@
 //! `ConnectRetryTimer_Expires` (Event 9) among the events that do "not cause
 //! change in the state of the local system".
 //!
-//! Three things stay down until [`FsmInput::ManualStart`]:
+//! Four things stay down until [`FsmInput::ManualStart`]:
 //!
 //! * [`FsmInput::ManualStop`];
 //! * [`FsmInput::NotificationToSend`], which also cancels a retry that is
 //!   already pending (peer removal, or a maximum-prefix limit the caller holds
 //!   the session down for);
+//! * [`FsmInput::CloseWithoutNotification`], the same stop without the
+//!   NOTIFICATION, for a planned restart a Graceful Restart peer should ride
+//!   out;
 //! * a peer rejected for lacking a required capability. RFC 5492 §3: "If
 //!   terminated, such peering SHOULD NOT be re-established automatically."
 //!
@@ -146,6 +149,37 @@ fn sets_n_bit(capabilities: &[Capability]) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a peer that loses the TCP connection keeps our routes as stale
+/// (RFC 4724 §4.2), going by the last Graceful Restart capability of each OPEN
+/// (RFC 4724 §3: "ignore all but the last instance").
+///
+/// Ours must list at least one family with a non-zero Restart Time: §4.2 has
+/// the peer retain "the routes received from the peer for all the address
+/// families that were previously received in the Graceful Restart
+/// Capability", and §5's Established-state change applies when "the Graceful
+/// Restart Capability with one or more AFIs/SAFIs has been received". A
+/// Restart Time of zero would have it delete them at once ("If the session
+/// does not get re-established within the "Restart Time" ..."). The peer's
+/// must be present: §4 makes the procedures conditional on the capability
+/// being "understood by the Receiving Speaker", and advertising it is how a
+/// speaker says it supports them (§3, an empty list "supports procedures for
+/// the Receiving Speaker").
+fn retains_on_tcp_failure(ours: &[Capability], peers: &[Capability]) -> bool {
+    let last = |capabilities: &[Capability]| {
+        capabilities
+            .iter()
+            .rev()
+            .find(|c| matches!(c, Capability::GracefulRestart { .. }))
+            .cloned()
+    };
+    let ours_lists_families = matches!(
+        last(ours),
+        Some(Capability::GracefulRestart { restart_time, families, .. })
+            if restart_time > 0 && !families.is_empty()
+    );
+    ours_lists_families && last(peers).is_some()
+}
+
 /// Events that drive FSM state transitions.
 #[derive(Debug, Clone)]
 pub enum FsmInput {
@@ -190,6 +224,32 @@ pub enum FsmInput {
     /// caller owns), such as a maximum-prefix limit. For a teardown that should
     /// reconnect, use [`FsmInput::AutomaticStop`].
     NotificationToSend(crate::message::NotificationMessage),
+    /// Stop and stay stopped, closing the TCP connection **without** a
+    /// NOTIFICATION. Like [`FsmInput::NotificationToSend`] in every other
+    /// respect: it applies in every state, the session goes to Idle, and only
+    /// [`FsmInput::ManualStart`] restarts it.
+    ///
+    /// RFC 4271 has no event for this. It is §8.2.2's `ManualStop` (Event 2)
+    /// less "sends the NOTIFICATION message with a Cease": in each state the
+    /// FSM stops the timers it has running (`ConnectRetryTimer` in Connect and
+    /// Active; `HoldTimer` in [`State::OpenSent`]; `HoldTimer` and
+    /// `KeepaliveTimer` in [`State::OpenConfirm`] and Established; the RFC
+    /// 9687 `SendHoldTimer` on leaving Established; a pending `IdleHoldTimer`
+    /// in Idle), drops the connection,
+    /// reports [`FsmOutput::SessionTerminated`] if it was Established, and
+    /// starts nothing. The peer sees the connection close with no NOTIFICATION
+    /// before it: a `TcpConnectionFails` (Event 18), on which a peer that
+    /// received our Graceful Restart capability "MUST retain the routes" as
+    /// stale (RFC 4724 §4.2, §5). Any NOTIFICATION would instead have it follow
+    /// "the normal BGP procedures" (§4) and flush, unless both speakers set the
+    /// RFC 8538 "N" bit. `SessionCommand::StopForRestart` picks between the two.
+    ///
+    /// Closing without a NOTIFICATION departs from RFC 4486 §4, which says a
+    /// speaker that administratively shuts down a peering "SHOULD send" Cease /
+    /// Administrative Shutdown. That is what this input is for: RFC 4724 §4.2
+    /// closes a connection the same way ("no NOTIFICATION message should be
+    /// sent -- the previous TCP session is simply closed").
+    CloseWithoutNotification,
     /// The local system tears down an Established session by its own logic:
     /// send the given NOTIFICATION, close, and reconnect after the
     /// `IdleHoldTimer`.
@@ -384,11 +444,21 @@ pub struct Fsm {
     reconnect_capabilities: Option<Vec<Capability>>,
     /// Whether this session has ever reached [`State::Established`].
     has_been_established: bool,
-    /// Whether both speakers set the RFC 8538 "N" bit on the last session to
-    /// reach [`State::Established`]. Kept after it ends: RFC 8538 §2, new
-    /// Graceful Restart parameters "apply once the session has transitioned
-    /// into ESTABLISHED state".
+    /// What the last session to reach [`State::Established`] negotiated about
+    /// Graceful Restart. Kept after it ends: RFC 8538 §2, new Graceful Restart
+    /// parameters "apply once the session has transitioned into ESTABLISHED
+    /// state".
+    last_established: Negotiated,
+}
+
+/// See [`Fsm`]'s `last_established`.
+#[derive(Debug, Clone, Copy, Default)]
+struct Negotiated {
+    /// Both speakers set the RFC 8538 "N" bit.
     n_bit_exchanged: bool,
+    /// The peer would keep our routes if the connection failed
+    /// ([`retains_on_tcp_failure`]).
+    retains_on_tcp_failure: bool,
 }
 
 impl Fsm {
@@ -403,7 +473,7 @@ impl Fsm {
             send_hold_running: false,
             reconnect_capabilities: None,
             has_been_established: false,
-            n_bit_exchanged: false,
+            last_established: Negotiated::default(),
         }
     }
 
@@ -482,10 +552,41 @@ impl Fsm {
         notification: NotificationMessage,
     ) -> NotificationMessage {
         let already = notification.error == NotificationError::Cease(CeaseError::HardReset);
-        if self.n_bit_exchanged && !already {
+        if self.last_established.n_bit_exchanged && !already {
             notification.into_hard_reset()
         } else {
             notification
+        }
+    }
+
+    /// How to stop the session for a planned restart, so that the peer keeps
+    /// our routes as stale where the RFCs let it: the input that stops it.
+    ///
+    /// Decided by the last session to reach Established, as
+    /// [`Self::hard_reset_if_negotiated`] is:
+    ///
+    /// - both speakers set the RFC 8538 "N" bit: `notification`, as
+    ///   [`FsmInput::NotificationToSend`]. It is not a Hard Reset, so it is
+    ///   "Graceful" (§3), and the peer "MUST follow the rules for the Receiving
+    ///   Speaker" (§4);
+    /// - no "N", and the peer would retain our routes on a TCP failure
+    ///   (Graceful Restart negotiated, with families in ours; see
+    ///   [`retains_on_tcp_failure`]): [`FsmInput::CloseWithoutNotification`].
+    ///   A NOTIFICATION would make it flush: RFC 4724 §4, "the normal BGP
+    ///   procedures MUST be followed when the TCP session terminates due to the
+    ///   sending or receiving of a BGP NOTIFICATION message";
+    /// - otherwise, or before any session has been established: `notification`.
+    ///   Nothing would keep the routes, and RFC 4486 §4's Cease is owed.
+    #[must_use]
+    pub(crate) fn stop_for_restart(&self, notification: NotificationMessage) -> FsmInput {
+        let Negotiated {
+            n_bit_exchanged,
+            retains_on_tcp_failure,
+        } = self.last_established;
+        if retains_on_tcp_failure && !n_bit_exchanged {
+            FsmInput::CloseWithoutNotification
+        } else {
+            FsmInput::NotificationToSend(notification)
         }
     }
 
@@ -578,7 +679,9 @@ impl Fsm {
             // An automatic restart may be pending here (the IdleHoldTimer
             // started on the way into Idle). An operator stop cancels it:
             // only `ManualStart` brings the session back.
-            FsmInput::ManualStop | FsmInput::NotificationToSend(_) => {
+            FsmInput::ManualStop
+            | FsmInput::NotificationToSend(_)
+            | FsmInput::CloseWithoutNotification => {
                 vec![FsmOutput::StopIdleHoldTimer]
             }
             // Including `ConnectRetryTimerExpired` (Event 9): "Any other
@@ -599,7 +702,10 @@ impl Fsm {
                 FsmOutput::InitiateTcpConnect,
                 FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
             ],
-            FsmInput::ManualStop | FsmInput::NotificationToSend(_) => self.do_stop_pre_open(),
+            // No NOTIFICATION is sent before an OPEN, so the two stops are one.
+            FsmInput::ManualStop
+            | FsmInput::NotificationToSend(_)
+            | FsmInput::CloseWithoutNotification => self.do_stop_pre_open(),
             // RFC 4271 §8.2.2 Connect: "In response to any other events
             // (Events 8, 10-11, 13, 19, 23, 25-28)": stop the
             // ConnectRetryTimer, drop the TCP connection, → Idle. No
@@ -622,7 +728,10 @@ impl Fsm {
                     FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
                 ]
             }
-            FsmInput::ManualStop | FsmInput::NotificationToSend(_) => self.do_stop_pre_open(),
+            // No NOTIFICATION is sent before an OPEN, so the two stops are one.
+            FsmInput::ManualStop
+            | FsmInput::NotificationToSend(_)
+            | FsmInput::CloseWithoutNotification => self.do_stop_pre_open(),
             // RFC 4271 §8.2.2 Active: "In response to any other event
             // (Events 8, 10-11, 13, 19, 23, 25-28)" — as Connect above.
             FsmInput::MessageReceived(BgpMessage::Update(_)) | FsmInput::MalformedUpdate(_) => {
@@ -632,6 +741,7 @@ impl Fsm {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn on_open_sent(&mut self, input: FsmInput) -> Vec<FsmOutput> {
         match input {
             FsmInput::MessageReceived(BgpMessage::Open(peer_open)) => {
@@ -700,6 +810,11 @@ impl Fsm {
                     FsmOutput::CloseTcpConnection,
                 ]
             }
+            // As below, without the NOTIFICATION.
+            FsmInput::CloseWithoutNotification => {
+                self.state = State::Idle;
+                vec![FsmOutput::StopHoldTimer, FsmOutput::CloseTcpConnection]
+            }
             // RFC 4271 §8.2.2 OpenSent, Events 2 and 8: "sends the
             // NOTIFICATION with a Cease", drops the connection, Idle.
             FsmInput::NotificationToSend(msg) => {
@@ -767,8 +882,14 @@ impl Fsm {
                 };
                 self.state = State::Established;
                 self.has_been_established = true;
-                self.n_bit_exchanged =
-                    sets_n_bit(&self.config.capabilities) && sets_n_bit(&info.peer_capabilities);
+                self.last_established = Negotiated {
+                    n_bit_exchanged: sets_n_bit(&self.config.capabilities)
+                        && sets_n_bit(&info.peer_capabilities),
+                    retains_on_tcp_failure: retains_on_tcp_failure(
+                        &self.config.capabilities,
+                        &info.peer_capabilities,
+                    ),
+                };
                 let mut out = vec![FsmOutput::SessionEstablished(info)];
                 if self.negotiated_hold_time > 0 {
                     let ht = hold_duration(self.negotiated_hold_time);
@@ -836,6 +957,17 @@ impl Fsm {
                         error: NotificationError::Cease(CeaseError::AdministrativeShutdown),
                         data: vec![],
                     })),
+                    FsmOutput::CloseTcpConnection,
+                ]
+            }
+            // As below, without the NOTIFICATION.
+            FsmInput::CloseWithoutNotification => {
+                self.peer_open = None;
+                self.negotiated_hold_time = 0;
+                self.state = State::Idle;
+                vec![
+                    FsmOutput::StopHoldTimer,
+                    FsmOutput::StopKeepaliveTimer,
                     FsmOutput::CloseTcpConnection,
                 ]
             }
@@ -1021,8 +1153,20 @@ impl Fsm {
                     FsmOutput::SessionTerminated,
                 ]
             }
+            // As above, without the NOTIFICATION: the peer sees a TCP failure
+            // (Event 18) and, with our Graceful Restart capability, retains
+            // our routes (RFC 4724 §4.2, §5). No automatic reconnect.
+            FsmInput::CloseWithoutNotification => {
+                self.state = State::Idle;
+                vec![
+                    FsmOutput::StopHoldTimer,
+                    FsmOutput::StopKeepaliveTimer,
+                    FsmOutput::CloseTcpConnection,
+                    FsmOutput::SessionTerminated,
+                ]
+            }
             // The local system's own teardown (Event 8, or an Event 28 the
-            // caller detected) — unlike the two arms above, reconnect.
+            // caller detected) — unlike the three arms above, reconnect.
             FsmInput::AutomaticStop(msg) => self.notify_and_restart(msg),
             _ => vec![],
         }
@@ -1406,6 +1550,9 @@ fn push_timer_actions(out: &mut Vec<FsmOutput>, negotiated: u16) {
 
 #[cfg(test)]
 mod hard_reset_tests;
+
+#[cfg(test)]
+mod stop_for_restart_tests;
 
 #[cfg(test)]
 mod reconnect_capabilities_tests;
