@@ -65,7 +65,7 @@ fn defect(family: AfiSafi, detail: &'static str) -> MpAttrError {
 ///
 /// The framing up to the Reserved octet is the same for every family, so a
 /// value that breaks it is [`MpAttrError::Unparsed`] whatever it names. That
-/// includes RFC 7606 §5.3's "the length of the MP_REACH_NLRI attribute is less
+/// includes RFC 7606 §5.3's "the length of the `MP_REACH_NLRI` attribute is less
 /// than 5": AFI, SAFI, next-hop length and Reserved are those five octets.
 pub(super) fn decode_reach(value: &[u8]) -> Result<MpReachNlri, MpAttrError> {
     let mut cur = Cursor::new(value);

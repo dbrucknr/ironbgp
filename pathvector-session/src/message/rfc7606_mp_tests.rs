@@ -31,6 +31,8 @@
 //! Every attribute below is written out by hand from RFC 4271 §4.3 and RFC
 //! 4760 §3 / §4, and every UPDATE is decoded by the production codec.
 
+#![allow(clippy::doc_markdown)] // quoted RFC prose, not identifiers
+
 use pathvector_types::Nlri;
 
 use super::{
