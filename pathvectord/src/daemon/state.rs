@@ -31,7 +31,7 @@ use super::{
     deferral::SelectionDeferral,
     gr::GracefulRestartState,
     gr_local::EstablishedPeers,
-    outbound_queue::PeerQueue,
+    outbound_queue::{HoldLimits, PeerQueue},
     peering::{
         base_export_policy, config_peer_type, effective_role, import_policy_pair,
         install_rov_import_term, make_adj_ribs_out_pair, peer_blackhole, policy_defaults,
@@ -111,6 +111,9 @@ pub(crate) struct DaemonState {
     /// Sessions whose queue filled with work still owed, for the event loop to
     /// wait on (see `pump`).
     pub(crate) room: Arc<RoomRequests>,
+    /// How much one pump, walk steps included, may do under the lock (see
+    /// `outbound_queue`).
+    pub(crate) hold_limits: HoldLimits,
     /// Hold-down stops decided but not yet queued to their session; see
     /// `unqueued_stops.rs` for the ordering contract `StartPeer` relies on.
     pub(crate) unqueued_stops: super::unqueued_stops::UnqueuedStops,
@@ -469,6 +472,7 @@ impl DaemonState {
             outbound: HashMap::new(),
             outbound_generation: 0,
             room: Arc::default(),
+            hold_limits: HoldLimits::default(),
             unqueued_stops: Default::default(),
             pending_decisions: HashMap::new(),
             pending_decisions_v6: HashMap::new(),

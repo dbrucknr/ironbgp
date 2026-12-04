@@ -660,7 +660,7 @@ fn test_on_established_unknown_peer_is_noop() {
 }
 
 /// The initial table dump fills a peer's new Adj-RIB-Out: it is sized for the
-/// whole Loc-RIB when the session is established, again for the new table of
+/// whole Loc-RIB when the walk starts (here, at Established), again for the new table of
 /// a session that comes back after a reset, and at the Loc-RIB's size then.
 /// The peer's export policy rejects everything, so the size can only come
 /// from the reservation, not from routes stored.

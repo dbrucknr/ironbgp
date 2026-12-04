@@ -412,6 +412,39 @@ impl<A: IpAddress> LocRib<A> {
         })
     }
 
+    /// The prefixes that have a best route and sort after `after` (every one,
+    /// if `None`), in ascending order of network address, then prefix length
+    /// ([`Nlri`]'s `Ord`).
+    ///
+    /// For a walk over the table that stops and resumes (#281): remember the
+    /// last prefix handed out and pass it back. Prefixes added or removed in
+    /// between are seen, or not, according to where they sort: one that sorts
+    /// after `after` is yielded if it is present when the walk gets there, one
+    /// that sorts before it never is. O(log n) to start, then O(1) a prefix.
+    /// `after` need not be in the table, nor canonical.
+    pub fn best_prefixes_after(
+        &self,
+        after: Option<Nlri<A>>,
+    ) -> impl Iterator<Item = Nlri<A>> + '_ {
+        self.best
+            .after(after.map(CanonicalNlri::new))
+            .map(CanonicalNlri::nlri)
+    }
+
+    /// The prefix with a best route that sorts last (see
+    /// [`best_prefixes_after`](Self::best_prefixes_after)), if any. O(log n).
+    #[must_use]
+    pub fn last_best_prefix(&self) -> Option<Nlri<A>> {
+        self.best.last().map(CanonicalNlri::nlri)
+    }
+
+    /// The number of prefixes with a best route: what
+    /// [`best_routes`](Self::best_routes) yields. O(1).
+    #[must_use]
+    pub fn best_len(&self) -> usize {
+        self.best.len()
+    }
+
     /// Returns the best route whose prefix most specifically covers `addr`.
     ///
     /// This is the forwarding lookup — the same route the data plane would use

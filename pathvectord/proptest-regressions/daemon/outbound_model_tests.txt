@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 858d5ad8162c18b3ffc42cfcd249c04dc2640d4f81c02b961e01ad3af2ed51ec # shrinks to initial = {0: 2, 2: 106, 3: 1, 4: 1}, steps = [Refresh, Announce(0, 1), Room(0)]
+cc 5c19e001eb82433fc9c56bf61783418a564f2aa91dec7953e09f7ae6974f317f # shrinks to (initial, hold, steps) = ({}, 4096, [Announce(0, 1), Announce(0, 1), Announce(4, 1), Announce(4, 2), FlipExport, Room(3), FlipExport, Refresh, Announce(1, 1), Room(1)])
+cc 213c8caaddca55d5a29014bde440aa610ee6b395ba2c40bf99ff3f34b5b39ee6 # shrinks to (initial, hold, steps) = ({Nlri { prefix: IpPrefix { ip: 10.0.0.0, mask: 16 } }: 1, Nlri { prefix: IpPrefix { ip: 10.1.0.0, mask: 16 } }: 1, Nlri { prefix: IpPrefix { ip: 10.2.0.0, mask: 16 } }: 1, Nlri { prefix: IpPrefix { ip: 10.4.0.0, mask: 16 } }: 2, Nlri { prefix: IpPrefix { ip: 10.5.0.0, mask: 16 } }: 1}, 4, [Announce(6, 1), Announce(4, 2), Refresh, Room(1), Withdraw(4), Room(2), Refresh, Announce(3, 1), Announce(0, 1), Announce(0, 1), Room(0), Room(0), Announce(0, 1), Room(1), Announce(0, 1), Announce(0, 1), Room(0)])
+cc 21988ea712ee36968f9ae27acf70ef436b8c22dda95ce1ea5cc9c21b2c1fe305 # shrinks to (initial, hold, steps) = ({Nlri { prefix: IpPrefix { ip: 10.0.0.0, mask: 16 } }: 1, Nlri { prefix: IpPrefix { ip: 10.1.0.0, mask: 16 } }: 1, Nlri { prefix: IpPrefix { ip: 10.2.0.0, mask: 16 } }: 1}, 2, [Refresh, Room(1), Announce(1, 2), Announce(3, 1), Room(1), Room(2), Withdraw(0), Room(2), FlipExport, Room(1), Announce(4, 1), Room(3), FlipExport, Refresh])
+cc 328ab71e9fccc7e77cef56dc89b750cc0c4ce5286b5de841c821b92e3271cc8d # shrinks to (initial, hold, steps) = ({Nlri { prefix: IpPrefix { ip: 10.0.0.0, mask: 16 } }: 2, Nlri { prefix: IpPrefix { ip: 10.4.0.0, mask: 16 } }: 1}, 4096, [Announce(1, 3), Announce(2, 4), Reconnect, FlipExport, FlipExport, Announce(0, 1), Room(0)])

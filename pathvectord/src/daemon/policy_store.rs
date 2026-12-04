@@ -182,7 +182,10 @@ pub(super) async fn forget_removed_peer(
              the peer returns at the next start, with its stored policy changes"
         );
     } else if saved.is_ok() {
-        state.write().await.policy_ledger.forget_dynamic(peer);
+        crate::lock_timing::write_timed(state, "policy_forget")
+            .await
+            .policy_ledger
+            .forget_dynamic(peer);
     }
     report_unsaved_change(peer, saved);
 }
