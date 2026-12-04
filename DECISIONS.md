@@ -1168,6 +1168,47 @@ events and every management request waited (PR-1, ADR-020).
   stale marking, RPKI re-evaluation and dropping an Adj-RIB-Out. These remain PR-1 work
   (#281 part 4, #107).
 
+### Amendment (2026-12-04): what may wait ahead of a change, outside the daemon
+
+The walk lets a change made during a dump go before the rest of the dump. On its own that
+did not get the change to the wire. With a 3M-route dump to a receiver that reads slower
+than the daemon writes, a block went into the session's queue within milliseconds. It
+then reached the wire 0.5 s (p50) to 3.9 s (p99) after the call, in tcpdump. Two FIFOs it
+cannot pass sat ahead of it:
+
+- the session's UPDATE queue, 256 deep;
+- the kernel send buffer, which autotuned to `tcp_wmem`'s 4 MiB maximum.
+
+**Decision.**
+- The kernel may hold at most 128 KiB of unsent data on a BGP connection
+  (`TCP_NOTSENT_LOWAT`, Linux; `pathvector-session` `link::NOTSENT_LOWAT`).
+- The session's UPDATE queue is 32 deep (`UPDATE_CHANNEL`). A wait for room asks for half
+  of it.
+- The rest of the dump stays pending in the daemon, where changes take turns with it.
+
+Most of what is still ahead of a change is the receiver's own socket buffer, which the
+sender cannot shrink.
+
+**Trade-offs.**
+- *Throughput.* The bounds leave 128 KiB plus 32 UPDATEs (about 256 KiB) in flight. That
+  is enough to keep a loopback or LAN session busy between two pumps; at 3M the dump time
+  was unchanged, because the receiver bounds it. On a long, fat path, 128 KiB unsent does
+  not limit the congestion window (only unsent data counts), but a pump that runs late can
+  now leave the socket idle sooner. Both are constants and can be raised.
+- *Latency at smaller scale.* At 1M routes, the p50 delay of a mid-dump block rose from
+  about 19 ms to 23–29 ms, while the p99 fell from about 660 ms to 230–260 ms: the
+  shallower queue is refilled more often, so a change more often finds it non-empty.
+- *Teardown.* The Adj-RIB-Out a session replaces, at teardown or at establishment, is
+  freed on a blocking thread (`retire_off_lock`). That was half a second of a 1.0 s
+  teardown hold at 3M. Collecting the whole Loc-RIB for teardown propagation (#405) is
+  the other half.
+
+**Alternatives not taken.**
+- A priority lane for live changes. To keep per-prefix order (a later change must never
+  be overtaken by an earlier one), it needs sequence tracking of what is in flight.
+- jemalloc background threads. They did not shorten holds in a 3M run, and more pump
+  holds went over 4 ms.
+
 ---
 
 ## ADR-024 — `RemovePeer` sends Cease / Peer De-configured, without the shutdown message
