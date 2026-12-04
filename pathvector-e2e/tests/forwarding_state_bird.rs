@@ -198,6 +198,33 @@ impl Observed {
             .map(|s| s.at)
     }
 
+    /// The longest a kept block was missing by BIRD's own log: from the line
+    /// that removed it to the next that added it back. `docker logs
+    /// --timestamps` prefixes each line with the time Docker received it,
+    /// which is closer than a reading of the table can get.
+    fn kept_gap_from_log(&self) -> Duration {
+        let mut removed_at = std::collections::BTreeMap::<&str, f64>::new();
+        let mut longest = 0.0_f64;
+        for line in self.log.lines() {
+            let Some(at) = seconds_of_day(line) else {
+                continue;
+            };
+            for kept in KEPT {
+                if !line.contains(kept) {
+                    continue;
+                }
+                if line.contains("removed") {
+                    removed_at.entry(kept).or_insert(at);
+                } else if line.contains("added")
+                    && let Some(from) = removed_at.remove(kept)
+                {
+                    longest = longest.max(at - from);
+                }
+            }
+        }
+        Duration::from_secs_f64(longest.max(0.0))
+    }
+
     /// BIRD's log lines that remove a kept block. BIRD logs every route it
     /// removes from the protocol's table (`debug { routes }`), so this sees a
     /// removal the sampler could miss between two readings.
@@ -340,10 +367,11 @@ async fn restart(setting: bool, stop: Stop) -> Observed {
         log,
     };
     eprintln!(
-        "setting = {setting}, stop = {stop:?}: {} samples; longest kept gap {:?}; \
-         withdrawn block gone {:?} after the stop; kept removals logged: {}",
+        "setting = {setting}, stop = {stop:?}: {} samples; longest kept gap {:?} sampled, \
+         {:?} by BIRD's log; withdrawn block gone {:?} after the stop; kept removals logged: {}",
         observed.samples.len(),
         observed.longest_kept_gap(),
+        observed.kept_gap_from_log(),
         observed.withdrawn_gone_at(),
         observed.kept_removals().len()
     );
@@ -406,7 +434,7 @@ fn spawn_sampler(
 /// BIRD's log since `since` (its own clock).
 fn bird_log(bird: &str, since: &str) -> String {
     let log = Command::new("docker")
-        .args(["logs", "--since", since, bird])
+        .args(["logs", "--timestamps", "--since", since, bird])
         .output()
         .unwrap();
     String::from_utf8_lossy(&log.stdout).into_owned() + &String::from_utf8_lossy(&log.stderr)
@@ -414,6 +442,17 @@ fn bird_log(bird: &str, since: &str) -> String {
 
 fn network_name(network: &DockerNetwork) -> String {
     network.name().to_owned()
+}
+
+/// The time of day of a `docker logs --timestamps` line
+/// (`2026-12-04T15:20:40.123456789Z ...`), in seconds.
+fn seconds_of_day(line: &str) -> Option<f64> {
+    let time = line.split_once('T')?.1.split_once('Z')?.0;
+    let mut parts = time.split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let s: f64 = parts.next()?.parse().ok()?;
+    Some(h * 3600.0 + m * 60.0 + s)
 }
 
 /// The container's clock, for `docker logs --since`.
