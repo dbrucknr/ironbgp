@@ -1217,7 +1217,12 @@ fn first_pump_with_time_up() -> usize {
     // A pump that found 1,000 prefixes per UPDATE last time sizes its window
     // for the whole queue; its time is up from the start.
     state.hold_limits.time = Duration::ZERO;
-    state.outbound.get_mut(&PEER).unwrap().v4.prefixes_per_update = 1_000;
+    state
+        .outbound
+        .get_mut(&PEER)
+        .unwrap()
+        .v4
+        .prefixes_per_update = 1_000;
     let hosts: Vec<_> = (0..1_000u32)
         .map(|i| route_for(Nlri::new(Ipv4Addr::from(0x6440_0000 + i), 32).unwrap(), 1))
         .collect();
@@ -1247,5 +1252,8 @@ fn the_hold_time_check_fails_when_decisions_are_untimed() {
     use super::outbound_queue::TIME_CHECK;
     let _on = mutants::activate(Mutant::DecisionsUntimed);
     let sent = first_pump_with_time_up();
-    assert!(sent > TIME_CHECK, "only {sent} sent with the decisions untimed");
+    assert!(
+        sent > TIME_CHECK,
+        "only {sent} sent with the decisions untimed"
+    );
 }
