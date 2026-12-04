@@ -208,7 +208,8 @@ async fn a_query_never_answered_ends_the_session() {
     assert_eq!(query(&h, &mut s).await, (0, Pdu::ResetQuery));
     assert_eq!(closed(&h, &mut s).await, 60);
     assert!(!h.handle.status().connected);
-    assert!(h.handle.status().last_error.is_some());
+    let error = h.handle.status().last_error.expect("a reason");
+    assert!(error.contains("did not answer the query"), "{error}");
     let (at, mut s) = h.accept().await;
     assert_eq!(at, 660);
     assert_eq!(query(&h, &mut s).await.1, Pdu::ResetQuery);
@@ -245,7 +246,15 @@ async fn serial_notifies_do_not_hold_the_deadline_open() {
             sent += 1;
         }
         assert_eq!(sent, 2, "transfer begun: {transfer_begun}");
-        assert!(!h.handle.status().connected);
+        let status = h.handle.status();
+        assert!(!status.connected);
+        let error = status.last_error.expect("a reason");
+        let expected = if transfer_begun {
+            "stopped part way through its answer"
+        } else {
+            "did not answer the query"
+        };
+        assert!(error.contains(expected), "{error}");
     }
 }
 
@@ -421,6 +430,36 @@ async fn before_any_successful_query_the_configured_retry_applies() {
     for expected in [0, 90, 180] {
         assert_eq!(h.attempt().await.at, expected);
     }
+}
+
+/// §6: "a protocol version mismatch overrides this interval": a cache that now
+/// answers at version 0 is reconnected to at once. Version 0 carries no
+/// intervals (RFC 6810), so after its End of Data the configured ones apply
+/// again, not those learned at version 1.
+#[tokio::test(start_paused = true)]
+async fn a_version_mismatch_overrides_retry_and_v0_restores_the_configured_one() {
+    let mut h = Harness::start(RtrConfig::default(), &[]);
+    let (_, mut s) = h.accept().await;
+    query(&h, &mut s).await;
+    answer(&mut s, 1, Some((3600, 1800, 7200))).await;
+    sleep_secs(1).await;
+    drop(s); // t = 1
+    let (at, mut s) = h.accept().await;
+    assert_eq!(at, 1801);
+    assert_eq!(query(&h, &mut s).await.1, SERIAL_1);
+    let response = Pdu::CacheResponse { session_id: 1 };
+    write_pdu(&mut s, RtrVersion::V0, &response).await.unwrap();
+
+    let (at, mut s) = h.accept().await;
+    assert_eq!(at, 1801, "no Retry Interval before the new session");
+    assert_eq!(query(&h, &mut s).await.1, Pdu::ResetQuery);
+    write_pdu(&mut s, RtrVersion::V0, &response).await.unwrap();
+    write_pdu(&mut s, RtrVersion::V0, &end_of_data(RtrVersion::V0, 1))
+        .await
+        .unwrap();
+    sleep_secs(1).await;
+    drop(s); // t = 1802
+    assert_eq!(h.attempt().await.at, 1802 + 600);
 }
 
 // ── Configured values that would spin ────────────────────────────────────
