@@ -1177,3 +1177,40 @@ async fn exact_does_not_bind_a_better_learned_route_ipv6() {
     )
     .await;
 }
+
+/// §5.1.3's SHALL NOT when there is nothing to send instead: the required
+/// IPv6 next hop is the eBGP peer's own address, and the daemon has no IPv6
+/// address of its own configured (`local_ipv6` unset) to substitute. The
+/// route cannot be sent to that peer as required, so EXACT is refused before
+/// anything is committed (ADR-018), and the refusal says why. The session
+/// has its own local address, as a real IPv6 session always does.
+#[tokio::test]
+async fn exact_ipv6_with_a_peers_own_address_and_no_local_ipv6_is_refused() {
+    let v6_peer: IpAddr = "2001:db8::3".parse().unwrap();
+    let (mut state, _receivers) = make_state_configured(LOCAL_AS, &[(v6_peer, 65003)], |peer| {
+        peer.originated_next_hop_v6 = Preserve;
+    });
+    state.set_oracles(AllReachable, AllReachable);
+    assert_eq!(state.rib.local_ipv6, None);
+    state.on_established(
+        v6_peer,
+        Ipv4Addr::new(10, 0, 0, 77),
+        PeerType::External,
+        65003,
+        90,
+        &[Capability::MultiProtocol(AfiSafi::IPV6_UNICAST)],
+        Some("2001:db8::9".parse().unwrap()),
+    );
+    let state = Arc::new(RwLock::new(state));
+
+    let status = originate(&state, PREFIX_V6, &v6_peer.to_string(), EXACT)
+        .await
+        .expect_err("the peer's own address cannot be sent to that peer");
+
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    let message = status.message();
+    assert!(message.contains(&v6_peer.to_string()), "{message}");
+    assert!(message.contains("own address"), "{message}");
+    assert!(message.contains("nothing was originated"), "{message}");
+    assert!(state.read().await.rib.originated_routes_v6.is_empty());
+}
