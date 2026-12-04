@@ -78,7 +78,7 @@ mod import;
 mod ingress;
 mod max_prefix_cease;
 #[cfg(test)]
-mod mutants;
+pub(crate) mod mutants;
 mod origination;
 mod outbound_queue;
 mod peer;

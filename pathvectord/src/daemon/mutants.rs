@@ -30,6 +30,9 @@ pub(crate) enum Mutant {
     /// `WatchRoutes`, every prefix of the Loc-RIB, as it did before #107,
     /// instead of only those whose best route it changed.
     WholeTableOnExpiry,
+    /// A whole-table gRPC listing holds a clone of the RIB snapshot from its
+    /// start to its end, as before #107: a write meanwhile copies the RIB.
+    ListingHoldsSnapshot,
 }
 
 thread_local! {

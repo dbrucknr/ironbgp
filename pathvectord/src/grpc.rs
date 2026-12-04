@@ -188,21 +188,93 @@ pub(crate) fn route_to_proto(
     }
 }
 
-/// A Loc-RIB best route, by reference, for `list_routes` to page through:
-/// only the routes a page returns are converted to proto. A full table is
-/// over a million routes, and converting all of them for every page made
-/// listing one quadratic.
-enum Best<'a> {
-    V4(
+/// A Loc-RIB prefix, for `list_routes` to page through.
+#[derive(Clone, Copy)]
+enum Key {
+    V4(pathvector_types::Nlri<Ipv4Addr>),
+    V6(pathvector_types::Nlri<Ipv6Addr>),
+}
+
+/// Best routes per read-guard hold of a whole-table listing (#107).
+const LIST_CHUNK: usize = 2048;
+
+/// Maps every Loc-RIB best route, IPv4 then IPv6, each family in prefix
+/// order, through `v4` / `v6`, `chunk` routes per hold of the read lock.
+///
+/// The walk never holds a clone of the RIB snapshot. One held across a
+/// listing of a full table makes the next write, a block for instance, copy
+/// both Loc-RIBs under the write lock (`Arc::make_mut`): about 0.5 s at 3M
+/// routes (#107). Between chunks, writes change the RIB in place.
+///
+/// So the result is not one atomic view: a prefix changed during the walk
+/// appears as it was when its chunk was read, or not at all if it was
+/// removed before. Each prefix appears at most once (the walk resumes after
+/// the last prefix it read).
+pub(crate) async fn best_routes_chunked<T>(
+    state: &tokio::sync::RwLock<DaemonState>,
+    chunk: usize,
+    mut v4: impl FnMut(
         PeerId,
         pathvector_types::Nlri<Ipv4Addr>,
-        &'a pathvector_rib::Route<Ipv4Addr>,
-    ),
-    V6(
+        &pathvector_rib::Route<Ipv4Addr>,
+    ) -> Option<T>,
+    mut v6: impl FnMut(
         PeerId,
         pathvector_types::Nlri<Ipv6Addr>,
-        &'a pathvector_rib::Route<Ipv6Addr>,
-    ),
+        &pathvector_rib::Route<Ipv6Addr>,
+    ) -> Option<T>,
+) -> Vec<T> {
+    let chunk = chunk.max(1);
+    // Negative control: the snapshot a listing held across its walk before.
+    #[cfg(test)]
+    let _held =
+        if crate::daemon::mutants::active(crate::daemon::mutants::Mutant::ListingHoldsSnapshot) {
+            Some(state.read().await.snapshot())
+        } else {
+            None
+        };
+    let mut out = Vec::new();
+    let mut after = None;
+    loop {
+        let guard = crate::lock_timing::read_timed(state, "grpc_read").await;
+        let rib = &guard.rib;
+        let mut read = 0;
+        for nlri in rib.loc_rib.best_prefixes_after(after).take(chunk) {
+            read += 1;
+            after = Some(nlri);
+            if let (Some(peer), Some(route)) =
+                (rib.loc_rib.best_peer(&nlri), rib.loc_rib.best(&nlri))
+            {
+                out.extend(v4(peer, nlri, route));
+            }
+        }
+        drop(guard);
+        if read < chunk {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let mut after = None;
+    loop {
+        let guard = crate::lock_timing::read_timed(state, "grpc_read").await;
+        let rib = &guard.rib;
+        let mut read = 0;
+        for nlri in rib.loc_rib_v6.best_prefixes_after(after).take(chunk) {
+            read += 1;
+            after = Some(nlri);
+            if let (Some(peer), Some(route)) =
+                (rib.loc_rib_v6.best_peer(&nlri), rib.loc_rib_v6.best(&nlri))
+            {
+                out.extend(v6(peer, nlri, route));
+            }
+        }
+        drop(guard);
+        if read < chunk {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    out
 }
 
 pub(crate) fn route_v6_to_proto(
@@ -854,9 +926,10 @@ impl RibService for RibServiceImpl {
         request: Request<GetBestRouteRequest>,
     ) -> Result<Response<RouteResponse>, Status> {
         let prefix = request.into_inner().prefix;
-        let snap = crate::lock_timing::read_timed(&self.state, "grpc_read")
-            .await
-            .snapshot();
+        // Read under the guard: a clone of the snapshot outliving it would
+        // make the next write copy the whole RIB (#107).
+        let guard = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
+        let snap = &guard.rib;
 
         // Try IPv4 first; if parsing fails, try IPv6.
         if let Ok(nlri) = prefix.parse::<pathvector_types::Nlri<Ipv4Addr>>() {
@@ -921,35 +994,18 @@ impl RibService for RibServiceImpl {
             Some(PeerId::from(addr))
         };
 
-        // Clone the Arc, release the lock, iterate without holding it.
-        let snap = crate::lock_timing::read_timed(&self.state, "grpc_read")
-            .await
-            .snapshot();
-
-        let to_proto = |b: &Best<'_>| match *b {
-            Best::V4(peer, nlri, route) => route_to_proto(peer, nlri, route),
-            Best::V6(peer, nlri, route) => route_v6_to_proto(peer, nlri, route),
-        };
-        let v4_routes = snap.loc_rib.best_routes().filter_map(|(nlri, route)| {
-            let peer_id = snap.loc_rib.best_peer(&nlri)?;
-            peer_filter
-                .is_none_or(|f| f == peer_id)
-                .then(|| (nlri.to_string(), Best::V4(peer_id, nlri, route)))
-        });
-        let v6_routes = snap.loc_rib_v6.best_routes().filter_map(|(nlri, route)| {
-            let peer_id = snap.loc_rib_v6.best_peer(&nlri)?;
-            peer_filter
-                .is_none_or(|f| f == peer_id)
-                .then(|| (nlri.to_string(), Best::V6(peer_id, nlri, route)))
-        });
-        let mut all: Vec<(String, Best<'_>)> = v4_routes.chain(v6_routes).collect();
-
+        let keep = |peer: PeerId| peer_filter.is_none_or(|f| f == peer);
         let (routes, next_page_token) = if page_size == 0 {
-            // No pagination requested — return everything, unsorted.
-            (
-                all.iter().map(|(_, b)| to_proto(b)).collect(),
-                String::new(),
+            // No pagination requested — return everything, unsorted, read a
+            // chunk at a time (see `best_routes_chunked`).
+            let routes = best_routes_chunked(
+                &self.state,
+                LIST_CHUNK,
+                |peer, nlri, route| keep(peer).then(|| route_to_proto(peer, nlri, route)),
+                |peer, nlri, route| keep(peer).then(|| route_v6_to_proto(peer, nlri, route)),
             )
+            .await;
+            (routes, String::new())
         } else {
             // Sorted by prefix so the cursor (the last prefix returned) orders
             // the pages. The page starts at the first prefix after the cursor,
@@ -957,6 +1013,18 @@ impl RibService for RibServiceImpl {
             // cursor up: a cursor whose route has since left the table then
             // still resumes in the right place, instead of starting over and
             // returning every route again.
+            //
+            // Only the keys are collected; only the page's routes are
+            // converted to proto. A full table is over a million routes, and
+            // converting all of them for every page made listing one
+            // quadratic.
+            let mut all: Vec<(String, Key)> = best_routes_chunked(
+                &self.state,
+                LIST_CHUNK,
+                |peer, nlri, _| keep(peer).then(|| (nlri.to_string(), Key::V4(nlri))),
+                |peer, nlri, _| keep(peer).then(|| (nlri.to_string(), Key::V6(nlri))),
+            )
+            .await;
             all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             let start = if page_token.is_empty() {
                 0
@@ -964,7 +1032,25 @@ impl RibService for RibServiceImpl {
                 all.partition_point(|(prefix, _)| prefix.as_str() <= page_token.as_str())
             };
             let end = start.saturating_add(page_size).min(all.len());
-            let page: Vec<Route> = all[start..end].iter().map(|(_, b)| to_proto(b)).collect();
+            // The page's routes as they are now: one that left the table since
+            // its key was read is left out.
+            let page: Vec<Route> = {
+                let guard = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
+                let rib = &guard.rib;
+                all[start..end]
+                    .iter()
+                    .filter_map(|(_, key)| match *key {
+                        Key::V4(nlri) => {
+                            let peer = rib.loc_rib.best_peer(&nlri).filter(|&p| keep(p))?;
+                            Some(route_to_proto(peer, nlri, rib.loc_rib.best(&nlri)?))
+                        }
+                        Key::V6(nlri) => {
+                            let peer = rib.loc_rib_v6.best_peer(&nlri).filter(|&p| keep(p))?;
+                            Some(route_v6_to_proto(peer, nlri, rib.loc_rib_v6.best(&nlri)?))
+                        }
+                    })
+                    .collect()
+            };
             let next_token = if end < all.len() {
                 all[end - 1].0.clone()
             } else {
@@ -1003,35 +1089,23 @@ impl RibService for RibServiceImpl {
             .route_tx
             .subscribe();
 
-        // Clone the Arc, release the lock, build snapshot without holding it.
-        let snap = crate::lock_timing::read_timed(&self.state, "grpc_read")
-            .await
-            .snapshot();
-        let v4_events = snap.loc_rib.best_routes().filter_map(|(nlri, route)| {
-            let peer_id = snap.loc_rib.best_peer(&nlri)?;
-            if peer_filter.is_none_or(|f| f == peer_id) {
-                Some(RouteEvent {
-                    r#type: RouteEventType::Current as i32,
-                    route: Some(route_to_proto(peer_id, nlri, route)),
-                    withdrawn_prefix: None,
-                })
-            } else {
-                None
-            }
-        });
-        let v6_events = snap.loc_rib_v6.best_routes().filter_map(|(nlri, route)| {
-            let peer_id = snap.loc_rib_v6.best_peer(&nlri)?;
-            if peer_filter.is_none_or(|f| f == peer_id) {
-                Some(RouteEvent {
-                    r#type: RouteEventType::Current as i32,
-                    route: Some(route_v6_to_proto(peer_id, nlri, route)),
-                    withdrawn_prefix: None,
-                })
-            } else {
-                None
-            }
-        });
-        let mut events: Vec<RouteEvent> = v4_events.chain(v6_events).collect();
+        // The current table, a chunk at a time (`best_routes_chunked`). A
+        // change made while it is read is also in the live stream, which was
+        // subscribed to first and is replayed after it, so a subscriber that
+        // applies events in order ends with the table as it is.
+        let keep = |peer: PeerId| peer_filter.is_none_or(|f| f == peer);
+        let current = |route| RouteEvent {
+            r#type: RouteEventType::Current as i32,
+            route: Some(route),
+            withdrawn_prefix: None,
+        };
+        let mut events: Vec<RouteEvent> = best_routes_chunked(
+            &self.state,
+            LIST_CHUNK,
+            |peer, nlri, route| keep(peer).then(|| current(route_to_proto(peer, nlri, route))),
+            |peer, nlri, route| keep(peer).then(|| current(route_v6_to_proto(peer, nlri, route))),
+        )
+        .await;
         events.push(RouteEvent {
             r#type: RouteEventType::EndInitial as i32,
             route: None,
@@ -1067,9 +1141,9 @@ impl RibService for RibServiceImpl {
         let prefix = request.into_inner().prefix;
         let nlri = parse_nlri(&prefix)?;
 
-        let snap = crate::lock_timing::read_timed(&self.state, "grpc_read")
-            .await
-            .snapshot();
+        // Under the guard, as in `get_best_route`.
+        let guard = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
+        let snap = &guard.rib;
         let routes: Vec<Route> = snap
             .loc_rib
             .candidates(&nlri)
@@ -1747,16 +1821,25 @@ impl OriginationService for OriginationServiceImpl {
         let after = OriginCursor::parse(&req.page_token)?;
 
         if page_size == 0 {
-            // Everything at once, converted without holding the lock.
-            let (snap, daemon_instance_id, advertised) = {
+            // Everything at once, a chunk per hold of the read lock: no
+            // snapshot held across the listing (see `best_routes_chunked`),
+            // and no one hold that reads every peer's Adj-RIB-Out for every
+            // originated prefix.
+            let mut routes = Vec::new();
+            let mut cursor = after;
+            let daemon_instance_id = loop {
                 let s = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
-                (
-                    s.snapshot(),
-                    s.instance_id.to_string(),
-                    s.originated_advertised(),
-                )
+                let (page, more) = originated_page(&s.rib, &*s, cursor, LIST_CHUNK, usize::MAX);
+                if let Some(last) = page.last() {
+                    cursor = OriginCursor::parse(&last.prefix)?;
+                }
+                routes.extend(page);
+                if !more {
+                    break s.instance_id.to_string();
+                }
+                drop(s);
+                tokio::task::yield_now().await;
             };
-            let (routes, _) = originated_page(&snap, &advertised, after, usize::MAX, usize::MAX);
             return Ok(Response::new(ListOriginatedRoutesResponse {
                 routes,
                 daemon_instance_id,
@@ -1793,22 +1876,6 @@ impl AdvertisedLookup for DaemonState {
     }
     fn v6(&self, nlri: &pathvector_types::Nlri<Ipv6Addr>) -> Vec<proto::AdvertisedNextHop> {
         self.advertised_next_hops_v6(nlri)
-    }
-}
-
-/// [`AdvertisedLookup`] read ahead, so that a long listing is converted
-/// without holding the daemon's lock.
-pub(crate) struct AdvertisedIndex {
-    pub(crate) v4: HashMap<pathvector_types::Nlri<Ipv4Addr>, Vec<proto::AdvertisedNextHop>>,
-    pub(crate) v6: HashMap<pathvector_types::Nlri<Ipv6Addr>, Vec<proto::AdvertisedNextHop>>,
-}
-
-impl AdvertisedLookup for AdvertisedIndex {
-    fn v4(&self, nlri: &pathvector_types::Nlri<Ipv4Addr>) -> Vec<proto::AdvertisedNextHop> {
-        self.v4.get(nlri).cloned().unwrap_or_default()
-    }
-    fn v6(&self, nlri: &pathvector_types::Nlri<Ipv6Addr>) -> Vec<proto::AdvertisedNextHop> {
-        self.v6.get(nlri).cloned().unwrap_or_default()
     }
 }
 
@@ -2110,6 +2177,10 @@ mod persistence_tests;
 #[cfg(test)]
 #[path = "grpc_error_path_tests.rs"]
 mod error_path_tests;
+
+#[cfg(test)]
+#[path = "grpc_listing_tests.rs"]
+mod listing_tests;
 
 #[cfg(test)]
 mod tests {
