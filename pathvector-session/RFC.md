@@ -218,7 +218,7 @@ the attribute, when to reset the session.
 ## RFC 9003 — Extended BGP Administrative Shutdown Communication
 
 **Owns:** Encoding and decoding the UTF-8 shutdown reason string in the CEASE
-NOTIFICATION `data` field.  
+NOTIFICATION `data` field, and logging one received.  
 **Boundary:** The `AdministrativeShutdown` subcode and NOTIFICATION framing live in
 RFC 4486 / RFC 4271; this RFC only governs the `data` payload format.  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc9003
@@ -228,7 +228,15 @@ RFC 4486 / RFC 4271; this RFC only governs the `data` payload format.
 | `data` field: 1-byte length prefix + UTF-8 string, max 128 bytes | `src/message/notification.rs` | ✅ | `test_rfc9003_encode_decode_roundtrip` |
 | §2, §3: a longer string is cut to the whole characters that fit in 128 octets, so the field stays valid UTF-8. §3 allows 255 only toward a peer known to support RFC 9003, which nothing tells us | `src/message/notification.rs` | ✅ | `test_rfc9003_message_truncated_to_128_bytes`, `test_rfc9003_truncation_does_not_split_a_character`, `test_rfc9003_truncation_at_every_offset_into_a_character`, `prop_rfc9003_encode_keeps_longest_whole_character_prefix` |
 | Empty `data` returns `None` (not an error) | `src/message/notification.rs` | ✅ | `test_rfc9003_empty_data_returns_none` |
-| Length byte exceeding remaining data handled safely | `src/message/notification.rs` | ✅ | `test_rfc9003_length_byte_exceeds_remaining_data` |
+| §2: the Length "represents the length of the Shutdown Communication field in octets", so one past the data is not a communication — **fixed 2026-12-04 (issue #104)**: the octets there were returned as the message | `src/message/shutdown.rs` | ✅ | `rfc9003_2_a_length_past_the_data_is_not_a_communication`, `rfc9003_2_the_length_covers_exactly_that_many_octets` |
+| §2: "When the length value is zero, no Shutdown Communication field follows" | `src/message/shutdown.rs` | ✅ | `rfc9003_2_no_data_and_a_zero_length_mean_no_communication` |
+| §2: "A receiving BGP speaker MUST NOT interpret invalid UTF-8 sequences"; shortest form required | `src/message/shutdown.rs` | ✅ | `rfc9003_2_invalid_and_overlong_utf8_is_not_interpreted`, `rfc9003_2_multibyte_text_is_counted_in_octets` |
+| §2: only subcodes 2 and 4 carry one | `src/message/shutdown.rs` | ✅ | `rfc9003_2_shutdown_and_reset_carry_a_communication` |
+| §2 reporting "SHOULD include methods such as syslog": a received communication is logged at info, from any receive path of the session — **added 2026-12-04 (issue #104)** | `src/transport/shutdown_log.rs` | ✅ | `tests/shutdown_communication_log.rs` (the session connection and a collision candidate) |
+| §4: invalid UTF-8 is logged as an event, in hexadecimal; the same for a Length past the data | `src/transport/shutdown_log.rs` | ✅ | `tests/shutdown_communication_log.rs` |
+| §6: the text is the peer's and could imitate further log lines, so it is logged escaped | `src/transport/shutdown_log.rs` | ✅ | `tests/shutdown_communication_log.rs` |
+| RFC 8538 §5.2: a communication inside a Hard Reset "MUST subsequently be processed" | `src/message/shutdown.rs` | ✅ | `rfc8538_5_2_a_hard_reset_carries_the_encapsulated_communication` |
+| Octets after those the Length covers | `src/message/shutdown.rs` | ⚠️ local choice | Ignored; RFC 9003 gives them no meaning |
 | `AdministrativeShutdown` NOTIFICATION with reason round-trips | `src/message/notification.rs` | ✅ | `test_rfc9003_shutdown_notification_roundtrips` |
 | `AdministrativeReset` NOTIFICATION with reason round-trips | `src/message/notification.rs` | ✅ | `test_rfc9003_admin_reset_roundtrips` |
 
