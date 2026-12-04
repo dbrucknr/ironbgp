@@ -297,7 +297,12 @@ impl DaemonState {
         if gr_verdict.is_none_or(|v| v.ipv6_unicast == StaleRoutes::Remove) {
             self.adj_ribs_in_v6.insert(peer_ip, AdjRibIn::new(peer_id));
         }
-        self.adj_ribs_out_v6.insert(peer_ip, new_aro_v6);
+        // Freed off the lock, as IPv4's above: on Graceful Restart
+        // re-establishment the old table is full, and a 3M-route IPv6 one
+        // takes about 250 ms to free.
+        if let Some(old) = self.adj_ribs_out_v6.insert(peer_ip, new_aro_v6) {
+            retire_off_lock(old);
+        }
 
         // O(1): counting `best_routes()` walked the whole table under the
         // lock on every Established (#281).
