@@ -22,7 +22,9 @@ use pathvector_client::{
     DaemonClient,
     types::{Origin, OriginateRouteParams},
 };
-use pathvector_e2e::{FibHarness, docker_output, wait_for_gobgp_rib_entry, wait_for_route};
+use pathvector_e2e::{
+    FibHarness, docker_output, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn, wait_for_route,
+};
 
 /// Resolved only by `100.64.0.0/16`.
 const NEXT_HOP: &str = "100.64.1.1";
@@ -122,4 +124,54 @@ async fn an_originated_route_installed_beside_the_resolving_table_is_advertised(
         .expect("selected");
     assert_eq!(best.peer_address, None, "not the originated route");
     assert_listed(&mut h, COVERING).await;
+}
+
+fn ip_route(h: &FibHarness, args: &[&str]) {
+    let out = docker_output(&h.pathvectord_id, &[&["ip", "route"][..], args].concat());
+    assert!(!out.contains("Error"), "ip route {args:?}: {out}");
+}
+
+/// A kernel change re-runs selection for the routes whose next hop it
+/// re-resolves (#421, RFC 4271 §9.1.2: a route whose `NEXT_HOP` "is not
+/// resolvable [...] MUST be excluded", and selection "MUST be performed again"
+/// when the next hop's resolution changes), and a change elsewhere leaves them
+/// alone.
+///
+/// - A route elsewhere comes and goes: `BEFORE` stays at the peer.
+/// - A reject route more specific than `100.64.0.0/16` covers `NEXT_HOP`:
+///   `BEFORE` is withdrawn. It goes: `BEFORE` is sent again.
+/// - The resolving `100.64.0.0/16` goes, leaving the `100.64.0.0/10`
+///   blackhole: withdrawn. It comes back: sent again.
+#[tokio::test]
+async fn kernel_route_changes_withdraw_and_resend_the_routes_whose_next_hop_they_touch() {
+    let mut h = FibHarness::new().await;
+    resolve_by_a_shorter_route(&h);
+    let via = h.gobgp_ip.to_string();
+    originate(&mut h, BEFORE).await;
+    wait_at_peer(&h, BEFORE).await;
+    let gone = |h: &FibHarness| {
+        let id = h.gobgpd_id.clone();
+        async move {
+            wait_for_gobgp_rib_withdrawn(&id, BEFORE, Duration::from_secs(15))
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+    };
+
+    ip_route(&h, &["add", "198.18.0.0/15", "via", &via]);
+    ip_route(&h, &["del", "198.18.0.0/15", "via", &via]);
+    // Withdrawal would follow at once; give it time to show.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let at_peer = docker_output(&h.gobgpd_id, &["gobgp", "global", "rib"]);
+    assert!(at_peer.contains(BEFORE), "withdrawn after an unrelated change:\n{at_peer}");
+
+    ip_route(&h, &["add", "blackhole", "100.64.1.0/24"]);
+    gone(&h).await;
+    ip_route(&h, &["del", "blackhole", "100.64.1.0/24"]);
+    wait_at_peer(&h, BEFORE).await;
+
+    ip_route(&h, &["del", "100.64.0.0/16", "via", &via]);
+    gone(&h).await;
+    ip_route(&h, &["add", "100.64.0.0/16", "via", &via]);
+    wait_at_peer(&h, BEFORE).await;
 }

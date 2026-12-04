@@ -1685,3 +1685,90 @@ Rejected:
 - The death of the forwarding task that relays a session's events (not the session
   task) is not covered: it holds no state and has no code path that can panic, so it is
   not supervised.
+
+## ADR-034 — A kernel routing-table change re-runs selection only where a next hop resolves differently, in bounded holds
+
+**Date:** 2026-12-04  
+**Status:** Accepted (issue #421, part of #107)
+
+### Context
+
+Every Linux daemon tracks the kernel table next hops resolve against, whether or not it
+installs routes. Each change to that table woke `on_fib_change`, which re-ran best-path
+selection for every Loc-RIB prefix (`LocRib::recompute_all`) in one hold of the state
+write lock: 1.7–2.2 s at 3M originated routes, for any route change on the host, even
+one no next hop resolves through. A block made meanwhile waited for all of it; the
+steady-state budget is a p99 of 100 ms.
+
+RFC 4271 §9.1.2 says what has to happen: "If either the immediate next-hop or the IGP
+cost to the NEXT_HOP (where the NEXT_HOP is resolved through an IGP route) changes,
+Phase 2 Route Selection MUST be performed again", and a route whose NEXT_HOP "is not
+resolvable, or [...] would become unresolvable if the route was installed in the routing
+table [...] MUST be excluded from the Phase 2 decision function". Selection for a prefix
+reads nothing about the kernel table except its candidates' next hops, so a change that
+does not alter how any of those resolve owes it nothing. None of the RFCs that update
+RFC 4271 (4724, 6286, 6608, 6793, 7606, 7607, 7705, 8212, 8654, 9072, 9687, 9774)
+amends §9.1.2 or §9.1.2.1.
+
+Originated routes are not exempt: their `NEXT_HOP` comes from the request (ADR-018) and
+is resolved like any other, so in the origination-only profile every route depends on
+the one or few next hops the controller uses.
+
+### Decision
+
+1. **What a next hop's answers depend on.** `NextHopOracle` gains two optional methods:
+   - `generation()`: a counter that never falls and is raised by every change that can
+     alter an answer, before that answer can be read. The kernel snapshot raises it under
+     its own write lock, together with the change, exactly when it signals the change.
+   - `resolution_token(next_hop)`: a value, compared for equality only, that covers
+     everything the oracle's answers about the next hop depend on except the
+     destination. For the daemon's oracle: the reachability and metric lookups and the
+     full resolution (resolving route's length, table and metric, whether it is
+     attached, the immediate next hop) of each address the next hop carries. The
+     immediate next hop is included because §9.1.2 asks for selection to run again when
+     it changes, even though selection's result cannot change with it.
+2. **Index.** The Loc-RIB keeps, per next hop, the set of prefixes with a candidate
+   through it, maintained where candidates are inserted, replaced and removed, and the
+   token of each next hop as of the last re-resolution.
+3. **Re-resolution.** On a kernel change, `reresolve` reads one token per distinct next
+   hop and queues the dependents of every next hop whose token changed. It evaluates
+   nothing. A next hop that changes again while its dependents are being walked starts
+   its walk again.
+4. **Changes undone before they are seen.** An evaluation made at a generation other
+   than the one the tokens were read at (a block between a change and its notification)
+   marks its prefix dirty, and the next re-resolution owes it a re-run. Without this, a
+   change undone before the next re-resolution would leave the token as cached and the
+   prefix as evaluated in between.
+5. **Bounded holds.** The owed prefixes are re-run one at a time against the live oracle
+   and candidates, at most 4,096 or 2 ms per hold (the outbound walk's bound,
+   ADR-022), and what changed is programmed and propagated in the same hold. The event
+   loop takes the next step through an always-ready `select!` branch while work is
+   owed, so session events, timers and management writes interleave, and a loop that
+   replaces another picks the work up.
+6. **Oracles that cannot tell.** An oracle without a generation (test oracles, any
+   future one) re-runs every prefix with a next hop on every change, still paged.
+
+Rejected:
+
+- **Paging the whole recompute without an index** (the issue's alternative): it bounds
+  the holds but still re-runs 3M prefixes for a change that touches none of them, and
+  keeps the daemon busy for seconds after every host route change.
+- **Indexing by the kernel prefix that changed**, from netlink: it needs the change set
+  carried through the coalescing watch channel, and the longest-match rules (a new more
+  specific route, a reject route, the self-resolution check) would be computed a second
+  time outside the oracle. Comparing the oracle's own answers per next hop is exact by
+  construction, and the number of distinct next hops is small.
+- **Re-reading a token on every insert** instead of the generation check: one more
+  longest-prefix match per route on the origination path.
+
+### Consequences
+
+- A kernel change no next hop resolves through costs one token per distinct next hop
+  and re-runs nothing.
+- A change that alters the resolution of the deployment's next hop still re-runs every
+  route through it, but in holds of a few milliseconds; routes not yet reached keep
+  their previous selection until the walk gets to them (about 2 s at 3M in total).
+- The index costs memory per route; see the measurements in the PR for #421.
+- The token is only as complete as the oracle makes it. `DaemonOracle` builds it from
+  the same lookups `is_reachable`, `igp_metric` and `is_resolvable_for` use; the install
+  slot, their only other input, is fixed at start-up.
