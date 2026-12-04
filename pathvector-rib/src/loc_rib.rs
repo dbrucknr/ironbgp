@@ -5,8 +5,12 @@ use ipnetx::interfaces::IpAddress;
 use pathvector_types::Nlri;
 
 use crate::{
-    best_path::select_best_among, best_table::BestTable, canonical::CanonicalNlri,
-    oracle::NextHopOracle, peer::PeerId, route::Route,
+    best_path::select_best_among,
+    best_table::{BestTable, Candidates},
+    canonical::CanonicalNlri,
+    oracle::NextHopOracle,
+    peer::PeerId,
+    route::Route,
 };
 
 /// Describes how the best path for a prefix changed after a `LocRib` mutation.
@@ -143,15 +147,16 @@ impl<A: IpAddress> RibView<A> for LocRib<A> {
 /// made each time it doubles, grows with the number of prefixes rather than
 /// prefixes × peers, and a prefix's candidates sit together for best-path
 /// selection instead of costing a hash lookup each. Each list is kept at
-/// exactly its length (see [`LocRib::insert`]), since most prefixes have only
-/// a few candidates.
+/// exactly its length, since most prefixes have only a few candidates. The
+/// entry also records which candidate won ([`Candidates`]), so the winner
+/// needs no table of its own.
 ///
 /// Uses `AHashMap` (non-cryptographic hasher) — ~15–20% faster than std's
 /// `SipHash` for internal keys that are not attacker-controlled.
 ///
 /// Each route is an `Arc`, shared with the peer's Adj-RIB-In when import
 /// policy left it unchanged (see [`LocRib::insert`]).
-type CandidateMap<A> = AHashMap<CanonicalNlri<A>, Vec<(PeerId, Arc<Route<A>>)>>;
+type CandidateMap<A> = AHashMap<CanonicalNlri<A>, Candidates<A>>;
 
 /// The local routing table — best-path selected, post-import-policy.
 ///
@@ -206,14 +211,13 @@ type CandidateMap<A> = AHashMap<CanonicalNlri<A>, Vec<(PeerId, Arc<Route<A>>)>>;
 /// ```
 #[derive(Clone)]
 pub struct LocRib<A: IpAddress> {
-    /// All candidate routes, grouped by prefix.
+    /// All candidate routes, grouped by prefix, each group with the index
+    /// of its winner. The winner is one of the candidates, not a second
+    /// clone of the route.
     candidates: CandidateMap<A>,
-    /// Winning peer per prefix.  Stores only the `PeerId` — the actual Route
-    /// is always available among the prefix's `candidates`.  This avoids
-    /// keeping a second full clone of every best route in memory.
-    ///
-    /// Also counts, per peer, how many prefixes it wins ([`BestTable`]), so
-    /// [`LocRib::best_win_count`] is O(1).
+    /// Per-peer win counts and the prefixes with a winner in order
+    /// ([`BestTable`]), so [`LocRib::best_win_count`] is O(1) and a walk can
+    /// resume. Changes with every winner, through [`BestTable::set`].
     best: BestTable<A>,
 }
 
@@ -271,19 +275,10 @@ impl<A: IpAddress> LocRib<A> {
         if route.nlri != key.nlri() {
             Arc::make_mut(&mut route).nlri = key.nlri();
         }
-        let previous = self.best.get(key);
-
-        let routes = self.candidates.entry(key).or_default();
-        if let Some(slot) = routes.iter_mut().find(|(p, _)| *p == peer) {
-            slot.1 = route;
-        } else {
-            // A first `push` would reserve room for four.
-            routes.reserve_exact(1);
-            routes.push((peer, route));
-        }
-        self.recompute_best(key, previous, oracle);
-
-        let next = self.best.get(key);
+        let entry = self.candidates.entry(key).or_default();
+        let previous = entry.winner();
+        entry.upsert(peer, route);
+        let next = self.recompute_best(key, previous, oracle);
         self.change_for(key, BestTransition::between(previous, next, Some(peer)))
     }
 
@@ -316,26 +311,23 @@ impl<A: IpAddress> LocRib<A> {
         key: CanonicalNlri<A>,
         oracle: &dyn NextHopOracle,
     ) -> BestPathChange<A> {
-        let previous = self.best.get(key);
-
-        let Some(routes) = self.candidates.get_mut(&key) else {
+        let Some(entry) = self.candidates.get_mut(&key) else {
             return BestPathChange::Unchanged;
         };
-        let Some(i) = routes.iter().position(|(p, _)| *p == peer) else {
+        let previous = entry.winner();
+        if entry.remove(peer).is_none() {
             return BestPathChange::Unchanged;
-        };
-        routes.swap_remove(i);
-        if routes.is_empty() {
-            self.candidates.remove(&key);
-            self.best.set(key, previous, None);
-        } else {
-            routes.shrink_to_fit();
-            self.recompute_best(key, previous, oracle);
         }
+        let next = if entry.is_empty() {
+            self.best.set(key, entry, previous, None);
+            self.candidates.remove(&key);
+            None
+        } else {
+            self.recompute_best(key, previous, oracle)
+        };
 
         // `peer`'s candidate is gone, so it cannot be the next winner: no
         // route was replaced in place.
-        let next = self.best.get(key);
         self.change_for(key, BestTransition::between(previous, next, None))
     }
 
@@ -355,7 +347,7 @@ impl<A: IpAddress> LocRib<A> {
         let affected: Vec<CanonicalNlri<A>> = self
             .candidates
             .iter()
-            .filter(|(_, routes)| routes.iter().any(|(p, _)| p == peer))
+            .filter(|(_, entry)| entry.routes().iter().any(|(p, _)| p == peer))
             .map(|(key, _)| *key)
             .collect();
 
@@ -369,14 +361,16 @@ impl<A: IpAddress> LocRib<A> {
     #[must_use]
     pub fn best(&self, nlri: &Nlri<A>) -> Option<&Route<A>> {
         let key = CanonicalNlri::new(*nlri);
-        let peer = self.best.get(key)?;
-        self.candidate(key, peer)
+        self.candidates
+            .get(&key)?
+            .selected()
+            .map(|(_, route)| route)
     }
 
     /// Returns the peer whose route is currently best for `nlri`.
     #[must_use]
     pub fn best_peer(&self, nlri: &Nlri<A>) -> Option<PeerId> {
-        self.best.get(CanonicalNlri::new(*nlri))
+        self.winner(CanonicalNlri::new(*nlri))
     }
 
     /// Returns how many prefixes currently have `peer` as their best-path
@@ -398,16 +392,18 @@ impl<A: IpAddress> LocRib<A> {
     /// drift through the public API, and this is how that is verified.
     #[must_use]
     pub fn best_win_counts_consistent(&self) -> bool {
-        self.best.counts_consistent()
+        self.best.consistent_with(&self.candidates)
     }
 
-    /// Iterates over all `(prefix, best_route)` pairs.
+    /// Iterates over all `(prefix, best_route)` pairs, in the order of
+    /// [`best_prefixes_after`](Self::best_prefixes_after): ascending network
+    /// address, then prefix length.
     ///
     /// Useful for building `AdjRibOut` — iterate this, apply export policy,
     /// and insert accepted routes into the peer's outbound table.
     pub fn best_routes(&self) -> impl Iterator<Item = (Nlri<A>, &Route<A>)> {
-        self.best.iter().filter_map(|(key, peer)| {
-            let route = self.candidate(key, *peer)?;
+        self.best.after(None).filter_map(|key| {
+            let (_, route) = self.candidates.get(&key)?.selected()?;
             Some((key.nlri(), route))
         })
     }
@@ -449,10 +445,17 @@ impl<A: IpAddress> LocRib<A> {
     ///
     /// This is the forwarding lookup — the same route the data plane would use
     /// to forward a packet destined for `addr`.
+    ///
+    /// One hash probe per prefix length, longest first: up to 33 for IPv4
+    /// and 129 for IPv6. Nothing in the daemon forwards through the Loc-RIB,
+    /// so the table keeps no prefix tree for this (ADR-050).
     #[must_use]
     pub fn longest_match(&self, addr: A) -> Option<&Route<A>> {
-        let (key, peer) = self.best.longest_match_entry(addr)?;
-        self.candidate(key, *peer)
+        (0..=A::BITS).rev().find_map(|len| {
+            let nlri = Nlri::new(addr, len).ok()?;
+            let entry = self.candidates.get(&CanonicalNlri::new(nlri))?;
+            entry.selected().map(|(_, route)| route)
+        })
     }
 
     /// Returns all candidate routes for `nlri`, keyed by peer.
@@ -464,6 +467,7 @@ impl<A: IpAddress> LocRib<A> {
         let routes: AHashMap<PeerId, &Route<A>> = self
             .candidates
             .get(&key)?
+            .routes()
             .iter()
             .map(|(p, r)| (*p, r.as_ref()))
             .collect();
@@ -497,9 +501,8 @@ impl<A: IpAddress> LocRib<A> {
 
         keys.into_iter()
             .filter_map(|key| {
-                let previous = self.best.get(key);
-                self.recompute_best(key, previous, oracle);
-                let next = self.best.get(key);
+                let previous = self.winner(key);
+                let next = self.recompute_best(key, previous, oracle);
                 match self.change_for(key, BestTransition::between(previous, next, None)) {
                     BestPathChange::Unchanged => None,
                     change => Some(change),
@@ -508,13 +511,14 @@ impl<A: IpAddress> LocRib<A> {
             .collect()
     }
 
+    /// The peer winning `key`, if any.
+    fn winner(&self, key: CanonicalNlri<A>) -> Option<PeerId> {
+        self.candidates.get(&key).and_then(Candidates::winner)
+    }
+
     /// `peer`'s candidate for `key`, if it has one.
     fn candidate(&self, key: CanonicalNlri<A>, peer: PeerId) -> Option<&Route<A>> {
-        self.candidates
-            .get(&key)?
-            .iter()
-            .find(|(p, _)| *p == peer)
-            .map(|(_, r)| r.as_ref())
+        self.candidates.get(&key)?.get(peer)
     }
 
     /// Maps a [`BestTransition`] for `key` to the public [`BestPathChange`].
@@ -535,26 +539,33 @@ impl<A: IpAddress> LocRib<A> {
         }
     }
 
-    /// `previous` is the prefix's winner as the caller just read it.
+    /// Re-runs selection for `key` and returns its winner. `previous` is
+    /// the prefix's winner as the caller read it before changing its
+    /// candidates.
     fn recompute_best(
         &mut self,
         key: CanonicalNlri<A>,
         previous: Option<PeerId>,
         oracle: &dyn NextHopOracle,
-    ) {
+    ) -> Option<PeerId> {
+        let Some(entry) = self.candidates.get_mut(&key) else {
+            debug_assert!(previous.is_none(), "a winner without candidates");
+            return None;
+        };
         // The prefix's candidates are compared in place: this runs on every
         // insert and withdrawal, and copying k routes each time made a
         // full-table load cost O(k²) per prefix.
-        let winner = select_best_among(
-            self.candidates
-                .get(&key)
-                .into_iter()
-                .flatten()
-                .map(|(p, r)| (p, r.as_ref())),
-            oracle,
-        )
-        .map(|(peer, _)| peer);
-        self.best.set(key, previous, winner);
+        let routes = entry.routes();
+        let winner = select_best_among(routes.iter().map(|(p, r)| (p, r.as_ref())), oracle).map(
+            |(peer, _)| {
+                routes
+                    .iter()
+                    .position(|(p, _)| *p == peer)
+                    .expect("the winner is a candidate")
+            },
+        );
+        self.best.set(key, entry, previous, winner);
+        entry.winner()
     }
 }
 
@@ -770,13 +781,13 @@ mod tests {
         assert!(rib.best(&n).is_some());
 
         let key = CanonicalNlri::new(n);
-        rib.candidates
-            .get_mut(&key)
-            .unwrap()
-            .retain(|(p, _)| *p != peer(1));
-        rib.recompute_best(key, rib.best_peer(&n), &AlwaysReachable);
+        let previous = rib.best_peer(&n);
+        rib.candidates.get_mut(&key).unwrap().remove(peer(1));
+        rib.recompute_best(key, previous, &AlwaysReachable);
 
         assert!(rib.best(&n).is_none());
+        assert_eq!(rib.best_len(), 0);
+        assert!(rib.best_win_counts_consistent());
     }
 
     #[test]

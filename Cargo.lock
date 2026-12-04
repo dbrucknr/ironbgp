@@ -2577,6 +2577,7 @@ version = "0.1.0"
 dependencies = [
  "ahash",
  "criterion",
+ "dhat",
  "ipnetx",
  "pathvector-policy",
  "pathvector-types",
