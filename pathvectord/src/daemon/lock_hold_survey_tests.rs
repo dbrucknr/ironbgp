@@ -195,9 +195,13 @@ fn lock_hold_survey_originated() {
     timed("GR Restart Time expiry of A (gr_deadline)", n, || {
         state.on_gr_deadline_expired(a());
     });
-    let mut emitted = 0;
-    while events.try_recv().is_ok() {
-        emitted += 1;
+    let mut emitted = 0_u64;
+    loop {
+        match events.try_recv() {
+            Ok(_) => emitted += 1,
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => emitted += skipped,
+            Err(_) => break,
+        }
     }
     println!("SURVEY n={n} route events from the expiry: {emitted}");
     let started = Instant::now();
