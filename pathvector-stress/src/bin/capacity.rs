@@ -44,6 +44,12 @@
 //! 6. `replay` (pathvectord only) — restart pathvectord with its replay gate,
 //!    stream the set back, `CompleteReplay`, time until both receivers hold N;
 //!    reports the lowest count each receiver showed meanwhile.
+//! 7. `gr-expiry` (pathvectord only, two receivers) — block/unblock changes
+//!    while receiver 0's session is lost and its Graceful Restart Time runs
+//!    out; see `capacity/events.rs`.
+//! 8. `watch-during-changes` (pathvectord only) — block/unblock changes while
+//!    a client reads `WatchRoutes` snapshots of the full table; see
+//!    `capacity/events.rs`.
 //!
 //! Any receiver that does not reach its exact target by the deadline, a
 //! session that drops when it should not, or memory falling below the guard
@@ -93,6 +99,9 @@ use api::{
 };
 
 type Res<T> = Result<T, String>;
+
+#[path = "capacity/events.rs"]
+mod events;
 
 // ── Topology ──────────────────────────────────────────────────────────────────
 
@@ -272,6 +281,12 @@ enum Phase {
     Reset,
     Burst,
     Replay,
+    /// pathvectord only, two receivers: block/unblock changes while the
+    /// daemon handles receiver 0's Graceful Restart expiry (`events.rs`).
+    GrExpiry,
+    /// pathvectord only: block/unblock changes while a client reads
+    /// `WatchRoutes` snapshots of the full table (`events.rs`).
+    WatchDuringChanges,
 }
 
 #[derive(Parser)]
@@ -390,6 +405,9 @@ struct Args {
     /// its prefix is still awaited, so the phase must fail at the deadline.
     #[arg(long, hide = true)]
     change_ghost: bool,
+    /// gr-expiry: the Restart Time receiver 0 advertises, in seconds.
+    #[arg(long, default_value_t = 20)]
+    gr_restart_time: u32,
     /// pathvectord's `RUST_LOG`.
     #[arg(long, default_value = "info")]
     daemon_log: String,
@@ -579,8 +597,11 @@ fn bird_config(i: usize, extended: bool, cli: bool) -> String {
 async fn start_receiver(args: &Args, i: usize, dir: &Path) -> Res<()> {
     let conf = dir.join(format!("bird-r{i}.conf"));
     let cli = wants_cli(args);
-    std::fs::write(&conf, bird_config(i, args.extended_messages, cli))
-        .map_err(|e| e.to_string())?;
+    let text = bird_config(i, args.extended_messages, cli).replace(
+        "protocol bgp dut {\n",
+        &format!("protocol bgp dut {{\n{}", events::bird_gr_lines(args, i)),
+    );
+    std::fs::write(&conf, text).map_err(|e| e.to_string())?;
     let conf = std::fs::canonicalize(conf).map_err(|e| e.to_string())?;
     let mount = format!("{}:/etc/bird/bird.conf:ro", conf.display());
     let name = receiver_container(i);
@@ -2084,6 +2105,34 @@ async fn one_run(
                 .map_err(|e| format!("change-during-dump: {e}"))?;
         }
 
+        // ── 2c. WatchRoutes snapshots during changes (pathvectord) ──────────
+        if args.phases.contains(&Phase::WatchDuringChanges) {
+            if dut_kind == Dut::Pathvectord {
+                events::watch_during_changes(args, dut, guard, pid, n, dir, m, detail)
+                    .await
+                    .map_err(|e| format!("watch-during-changes: {e}"))?;
+            } else {
+                println!(
+                    "  watch-during-changes: skipped ({} only)",
+                    Dut::Pathvectord.name()
+                );
+            }
+        }
+
+        // ── 2d. A Graceful Restart expiry (pathvectord) ─────────────────────
+        if args.phases.contains(&Phase::GrExpiry) {
+            if dut_kind == Dut::Pathvectord {
+                events::gr_expiry(args, dut, &mon, guard, pid, n, dir, m, detail)
+                    .await
+                    .map_err(|e| format!("gr-expiry: {e}"))?;
+            } else {
+                println!(
+                    "  gr-expiry: skipped ({} has no lock metrics)",
+                    dut_kind.name()
+                );
+            }
+        }
+
         // ── 3. Bursts ───────────────────────────────────────────────────────
         if args.phases.contains(&Phase::Burst) && args.burst_scales.contains(&scale) {
             for &k in &args.bursts {
@@ -2426,7 +2475,12 @@ const DUMP_PROBE_GAP: Duration = Duration::from_millis(5);
 const CLI_LIMIT: Duration = Duration::from_secs(10);
 
 fn wants_cli(args: &Args) -> bool {
-    args.phases.contains(&Phase::ChangeDuringDump)
+    args.phases.iter().any(|p| {
+        matches!(
+            p,
+            Phase::ChangeDuringDump | Phase::GrExpiry | Phase::WatchDuringChanges
+        )
+    })
 }
 
 /// Host directory holding the receivers' CLI sockets. Short, because a socket

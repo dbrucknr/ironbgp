@@ -1975,3 +1975,61 @@ Rejected:
 - The death of the forwarding task that relays a session's events (not the session
   task) is not covered: it holds no state and has no code path that can panic, so it is
   not supervised.
+
+---
+
+## ADR-033 — Whole-table management reads walk the RIB in chunks, without a held snapshot
+
+**Date:** 2026-12-04  
+**Status:** Accepted (issue #107).
+
+### Context
+
+The daemon keeps both Loc-RIBs in an `Arc<RibSnapshot>` and changes them with
+`Arc::make_mut`. A handler that clones the `Arc` can read the table without the lock, but
+while that clone lives, the next write copies both Loc-RIBs under the write lock. `ListRoutes`,
+`WatchRoutes` and `ListOriginatedRoutes` with `page_size = 0` held such a clone while they
+walked the whole table. At 3M routes the copy takes 0.47–0.54 s
+(`lock_hold_survey_originated`), and the write that pays for it is whatever comes next:
+in the deployment profile, a block.
+
+### Decision
+
+1. Those listings, and the pages of a paginated `ListRoutes` or `ListOriginatedRoutes`,
+   read the table 2,048 entries per hold of the read lock, whatever `page_size` asks for.
+   One reader, `read_in_chunks`, takes every such hold. It releases the guard, grows the
+   result and yields between chunks. Each chunk resumes after the last entry read. No
+   clone of the snapshot is kept across a listing. Writes go between chunks and change the
+   RIB in place.
+2. `GetBestRoute` and `ListCandidates` read under the guard rather than from a clone.
+3. A listing is no longer one atomic view of the table. A prefix changed while the listing
+   runs appears as it was when its chunk was read, and one removed before its chunk is
+   absent. No prefix appears twice.
+4. Pagination keeps its guarantees across pages and across the chunks of a page:
+   - pages follow the listing's order: prefix string for `ListRoutes`, address (IPv4,
+     then IPv6) for `ListOriginatedRoutes`;
+   - the page token is the last prefix returned, and the next page starts at the first
+     prefix after it, whether or not the token's prefix still exists;
+   - a prefix present for the whole listing appears in exactly one page;
+   - a prefix added or removed meanwhile may or may not appear, at most once.
+
+   Tests in `grpc_listing_tests.rs` check this while another thread adds and removes
+   prefixes interleaved with the listed ones.
+
+### Consequences
+
+* A block's hold no longer depends on whether a client is reading the table.
+* `WatchRoutes` subscribes before it reads, so every change made during the read is also in
+  the live stream that follows `EndInitial`. A subscriber that applies events in order ends
+  with the current table, as before. Its initial snapshot may already include some of those
+  changes, so the same change can be reported twice.
+* A paged `ListRoutes` call reads every key to sort by prefix string, then converts its page
+  a chunk per hold. A route removed in between is left out of the page.
+* Other users of `snapshot()` that keep the clone only while the read guard is held (route
+  refresh, metrics) never overlap a write and are unchanged.
+
+### Alternative rejected
+
+A persistent (structurally shared) map for the Loc-RIB would make the copy cheap and keep
+listings atomic, but changes the RIB's core data structure and its memory profile at 3M
+routes. Chunked reads fix the hold with a change confined to the handlers.
