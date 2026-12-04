@@ -424,11 +424,14 @@ async fn a_refresh_larger_than_the_channel_is_bounded_like_a_table_dump() {
     let queued = std::iter::from_fn(|| b_rx.try_recv().ok()).count();
     assert_eq!(queued, capacity, "the channel, and nothing past it");
     assert!(b_commands.try_recv().is_err(), "B was sent a command");
-    assert_eq!(
-        state.read().await.outbound[&b()].v4.dirty.len(),
-        usize::from(routes) - capacity,
-        "the rest is owed"
-    );
+    let state = state.read().await;
+    let owed = state
+        .rib
+        .loc_rib
+        .best_prefixes_after(None)
+        .filter(|p| state.outbound[&b()].v4.owes(p))
+        .count();
+    assert_eq!(owed, usize::from(routes) - capacity, "the rest is owed");
 }
 
 /// The same path with room to spare: through the event loop, B receives its

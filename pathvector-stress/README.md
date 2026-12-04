@@ -147,6 +147,7 @@ images built for `headtohead` (see `pathvector-loadtest/HEADTOHEAD.md`).
 |---|---|
 | originate | API wall time until the daemon's own table holds N (GoBGP answers `AddPathStream` before applying it); RSS, peak (`VmHWM`), CPU |
 | advertise | receivers start; Established until each holds exactly N; UPDATEs sent and NLRI per UPDATE (daemon counters) |
+| change-during-dump | pathvectord only: every receiver drops its session and takes a fresh dump, `--change-dumps` times; during each, single-route block (`OriginateRoute`) and unblock (`WithdrawOriginatedRoute`) pairs on /32s from 100.64.0.0/10; per change, API latency and visibility latency at each receiver, p50/p99/max, mid-dump and after-dump reported apart |
 | burst | on the full table, announce then withdraw K extra prefixes; time until every receiver holds N+K, then N |
 | reset | receiver 0 restarts its session; time from the new session to N; receiver 1 must keep its session, its N routes and see no withdrawal |
 | replay | pathvectord only: SIGTERM, restart with `replay_timeout`, stream the set back, `CompleteReplay`; time from process start to every receiver holding N, and the lowest count each receiver showed |
@@ -183,6 +184,55 @@ generated configs, daemon and BIRD logs, and every receiver reading
 `docker exec`, so times under about 0.3 s are at the resolution of the poll.
 The report starts with a `Run context:` line (commit, CPU, RAM, kernel, OS,
 Docker, image tags) so runs on different commits or hosts can be compared.
+
+### Changes during a dump
+
+`change-during-dump` measures what a blocking controller sees while a peer
+takes the full table. Each dump is fresh: every receiver disables its BGP
+protocol on a second BIRD CLI socket (bind-mounted from a short temporary
+directory), waits until it is down and empty, and re-enables it. Once every
+receiver's CLI shows its session Established, a block/unblock pair starts every `--change-interval-ms` (default 20), at most
+`--change-concurrency` (16) in flight and `--change-max` (1000) per dump, until
+`pathvectord_bgp_initial_export_seconds` shows End-of-RIB sent to every
+receiver; `--change-after` (10) pairs follow as an after-dump control. A pair
+blocks a /32 from 100.64.0.0/10 with `OriginateRoute` (the attributes of the
+base set), waits until every receiver shows it, unblocks it with
+`WithdrawOriginatedRoute`, and waits until every receiver shows it gone.
+
+Visibility is read from BIRD, not the daemon: one long-lived connection per
+receiver to its CLI socket polls each prefix in flight with `show route
+<p>/32` (tens of microseconds per query), 1 ms between rounds. A change's
+visibility latency runs from the call's start to the return of the first
+reading that shows it; its resolution, reported as "worst resolution", is
+the span from the later of the call and the last reading that did not show
+it. A change is mid-dump if some receiver's CLI showed its session
+Established in a reading that returned before the call, and a daemon
+`/metrics` scrape (every 5 ms) launched after the call shows End-of-RIB not
+yet sent to that receiver (with two receivers the dumps need not overlap); after-dump if a scrape that returned before it shows every End-of-RIB
+sent; otherwise boundary. The daemon's metrics only classify changes, never
+decide a verdict. A scrape can stall while the daemon is busy with the dump
+(about 0.25 s at 220k routes on the #379 build), which delays the end of the
+cadence but not the classification. The
+report pools every run's changes per daemon and scale and gives p50, p99 and
+max (nearest rank) per class; every call is in the run directory's
+`changes.tsv`, and the scrapes in `dump-probes.tsv`.
+
+The phase fails if a change is not seen within `--timeout-secs`, is seen
+before its call, a session drops or is replaced (per the 200 ms receiver
+readings), a receiver is not back at exactly N afterwards, or no change landed
+mid-dump. `--change-ghost` is its negative control: the first block is never
+sent but still awaited, so every run must fail at the deadline.
+
+### State lock
+
+For pathvectord the report also gives, per run, the
+`pathvectord_state_lock_hold_seconds` and `pathvectord_state_lock_wait_seconds`
+histograms per lock kind over two windows, each the difference of two
+`/metrics` scrapes so origination is left out: `advertise` (just before the
+receivers start until every receiver is full) and `change-during-dump` (every
+session down until every receiver is full again, summed over the dumps,
+controls excluded). p50, p99 and max are the bucket upper bounds holding that
+rank, so they are only as fine as the daemon's buckets.
 
 Recorded runs, with their full context, are in [`results/`](results/README.md):
 one report per run and a [`capacity.csv`](results/capacity.csv) to compare

@@ -3,14 +3,17 @@
 //! # State contract (#281)
 //!
 //! - **Desired state.** A peer's Adj-RIB-Out (`adj_ribs_out*`) is what the
-//!   peer is to hold: every producer (UPDATE processing, origination, export
-//!   and import policy changes, Graceful Restart, the initial dump, ROUTE-
-//!   REFRESH, deferral release) changes it at once, under the state lock.
-//! - **Pending work.** A [`DirtySet`] lists the prefixes whose state at the
-//!   peer may differ from the Adj-RIB-Out, in the order they were first marked,
-//!   each with whether the peer held the prefix when it was marked
-//!   ([`Entry::was_advertised`]). A prefix is listed once however often it
-//!   changes before it is sent.
+//!   peer is to hold, for every prefix a walk has visited (below): every
+//!   producer (UPDATE processing, origination, import policy changes,
+//!   Graceful Restart, a walk's visit) changes it at once, under the state
+//!   lock.
+//! - **Pending work.** Two [`DirtySet`]s list the prefixes whose state at the
+//!   peer may differ from the Adj-RIB-Out, each in the order they were first
+//!   marked, each with whether the peer held the prefix when it was marked
+//!   ([`Entry::was_advertised`]): [`FamilyQueue::walked`], what a walk found
+//!   owed, and [`FamilyQueue::changes`], what changed outside a walk. A
+//!   prefix is in at most one of them, once, however often it changes before
+//!   it is sent.
 //! - **Built at send time.** The UPDATE for a prefix is built from the
 //!   Adj-RIB-Out as it is when the UPDATE is handed to the session, never from
 //!   a copy taken when the prefix was marked: announce what the Adj-RIB-Out
@@ -18,62 +21,284 @@
 //!   change that comes while the prefix is waiting is not overwritten by an
 //!   older version of it (RFC 4271 §3.1: a peer keeps the route it was sent
 //!   last).
-//! - **Removed only once accepted.** A prefix leaves the set only when the
+//! - **Removed only once accepted.** A prefix leaves its set only when the
 //!   session's queue has accepted the UPDATE that carries it. A full queue
 //!   (`TrySendError::Full`) means wait, with everything still pending. A
 //!   closed one (`TrySendError::Closed`) means that session is over: its work
-//!   is dropped, as the session's own routes are (RFC 4271 §3.1), and the next
-//!   session starts from a fresh dump.
+//!   is dropped, walks included, as the session's own routes are (RFC 4271
+//!   §3.1), and the next session starts from a fresh initial walk.
 //! - **One session.** A [`PeerQueue`] belongs to one Established session
 //!   ([`PeerQueue::generation`]) and to that session's UPDATE queue
 //!   (`pathvector_session::transport::UpdateSender`): it is made when the
 //!   session is Established and dropped when it ends. Nothing marked for one
-//!   session, no End-of-RIB state and no wake-up, outlives it.
-//! - **End-of-RIB.** Once per session and family (RFC 4724 §2: "the completion
-//!   of the initial routing update after the session is established"), after
-//!   every prefix of the initial dump has been sent ([`EndOfRib::Due`]), and
-//!   then at once (§4: it "MUST be sent ... once it completes the initial
-//!   routing update"): it is the family's next UPDATE, ahead of any later
-//!   change still pending, or the session's next once there is room.
-//! - **Later changes are not held back by the dump.** While End-of-RIB is
-//!   owed, a change marked after the dump does not wait for the whole initial
-//!   update (some 11 s for 3M routes): the initial update and later changes
-//!   share the session's queue ([`Work`]). While both are pending, every
-//!   [`INITIAL_RUN`] (3) initial-update UPDATEs, of either family, are
-//!   followed by one of later changes ([`PeerQueue::initial_run`]); while only
-//!   one is pending it gets all the room, and the first later change after a
-//!   quiet spell goes next. So a later change reaches the session's queue
-//!   behind at most 3 initial-update UPDATEs per later-change UPDATE ahead of
-//!   it, while the dump keeps at least three quarters of the room: it is
-//!   slowed by at most a third, and only while later changes are pending.
-//!   A blocking controller's changes are a few prefixes each, so they cost
-//!   the dump little and do not wait for it. The share is counted in UPDATEs,
-//!   across pumps, so it holds however little room each pump finds. A prefix
-//!   has one entry: a prefix of the initial update changed before it is sent
-//!   is sent once, in the initial update, as the Adj-RIB-Out then holds it;
-//!   one changed after it is sent is a later change. No prefix is sent twice
-//!   for one change, or out of order.
-//! - **Both families get their turns.** Each kind of work keeps its own
-//!   rotation between the families ([`PeerQueue::next_first`]): a turn starts
-//!   with the family that was not served last in a turn of that kind. A later
-//!   turn sends one UPDATE, so while both families have later changes pending
-//!   they get every other later-change UPDATE, whichever family is dumping:
-//!   a family's later changes wait at most one later-change UPDATE of the
-//!   other's, so at most 2 × 4 UPDATEs. Nothing else steers the rotation: it
-//!   moves only when a family is served, never by turn or pump, so neither
-//!   the room each pump finds nor the order of the turns can lock one family
-//!   out. The rotation and the share are per session.
-//! - **Bounded.** A set holds at most one entry per prefix of the table and of
-//!   the Adj-RIB-Out, and its order list at most a constant factor more
-//!   ([`DirtySet::compact`]).
+//!   session, no walk, no End-of-RIB state and no wake-up, outlives it.
+//! - **Both families get their turns.** Each kind of work (walked prefixes,
+//!   later changes) keeps its own rotation between the families
+//!   ([`PeerQueue::next_first`]): a turn starts with the family that was not
+//!   served last in a turn of that kind. A later turn sends one UPDATE, so
+//!   while both families have later changes pending they get every other
+//!   later-change UPDATE, whichever family is walking: a family's later
+//!   changes wait at most one later-change UPDATE of the other's, so at most
+//!   2 × 4 UPDATEs. Nothing else steers the rotation: it moves only when a
+//!   family is served, never by turn or pump, so neither the room each pump
+//!   finds nor the order of the turns can lock one family out. The rotation
+//!   and the share are per session.
 //!
-//! The pump that sends this work is in `pump.rs`.
+//! # Table walks
+//!
+//! The whole-table producers (the initial update, at Established or when
+//! selection deferral releases the family; an export policy change; a
+//! ROUTE-REFRESH) do not evaluate the table in one pass under the lock. Each
+//! starts a [`TableWalk`]: a mode ([`WalkMode`]) and a cursor, the last
+//! prefix visited. Nothing else: no copy of the table or of its prefixes.
+//!
+//! - **Order.** Ascending network address, then prefix length (the `Ord` of
+//!   `Nlri`): the order of the Loc-RIB's sorted index of prefixes with a best
+//!   route (`LocRib::best_prefixes_after`), which resumes after any prefix in
+//!   O(log n) whatever was added or removed meanwhile. The prefix tree's own
+//!   order cannot be resumed without walking it again from the start.
+//! - **A step** visits the next prefixes after the cursor, in that order: it
+//!   evaluates export policy for each as the table is now, updates the
+//!   Adj-RIB-Out, marks the prefix in `walked` if anything is owed (below),
+//!   and moves the cursor past it. Steps run from the pump (`pump.rs`), only
+//!   when `walked` holds less than the walk's next share of the session's
+//!   room ([`WALK_RUN`] UPDATEs) can carry, so `walked` stays a few UPDATEs'
+//!   worth instead of the whole table.
+//! - **What a visit owes.** Initial: the route, if export policy accepts it
+//!   (the peer holds nothing yet). Refresh: the route the Adj-RIB-Out then
+//!   holds, changed or not, or a withdrawal if the peer held the prefix and
+//!   no longer may (RFC 2918 §4: "re-advertise to that peer the Adj-RIB-Out
+//!   ..., based on its outbound route filtering policy"). Re-evaluate: what
+//!   re-evaluation changed, announcement or withdrawal.
+//! - **Changes during an initial walk.** Every change is marked, ahead of
+//!   the cursor or behind it, so it does not wait for the walk: a block made
+//!   during a dump sorts anywhere in the table, and would otherwise wait for
+//!   the walk to reach it, most of a dump (measured: 2.6 s at 1M routes).
+//!   A change ahead of the cursor is also recorded (`changed_ahead`), so the
+//!   walk does not send the prefix again when it gets there: if the change's
+//!   UPDATE is still pending it moves to `walked`, to go before End-of-RIB;
+//!   if it has gone, the walk skips the prefix
+//!   ([`FamilyQueue::reach_changed_ahead`]). Each prefix is sent once per
+//!   change, and every prefix of the initial update before End-of-RIB.
+//!   Ahead of the cursor the peer holds only what a change sent, so such a
+//!   change's withdrawal is sent only if one was.
+//! - **Changes during a re-evaluation or refresh.** These start only after
+//!   the initial walk, when the Adj-RIB-Out is what the peer holds (or has
+//!   pending), everywhere. Every change is marked as usual, ahead of the
+//!   cursor or behind it. A withdrawal of a prefix the peer holds is marked
+//!   by the change that removes it from the Loc-RIB, so the walk need not
+//!   look for Adj-RIB-Out entries outside the Loc-RIB: there are none at a
+//!   lock release, because every Loc-RIB change is propagated to every
+//!   Adj-RIB-Out in the same hold (the outbound model test checks this after
+//!   every step).
+//! - **Follow-ups.** One pass at a time per family. A ROUTE-REFRESH or export
+//!   policy change during a pass is a follow-up pass over the whole table
+//!   once it ends ([`FamilyQueue::request_walk`]), never the rest of the
+//!   current one: RFC 2918 §4 asks for everything again, including what this
+//!   pass already sent. Several coalesce into one; a refresh covers a
+//!   re-evaluation.
+//!
+//! # End-of-RIB
+//!
+//! RFC 4724 §2: End-of-RIB indicates "the completion of the initial routing
+//! update after the session is established"; §4: it "MUST be sent by a BGP
+//! speaker to its peer once it completes the initial routing update
+//! (including the case when there is no update to send) for an address
+//! family after the BGP session is established".
+//!
+//! Here the initial routing update is the initial walk: for each prefix in the
+//! Loc-RIB when the cursor reaches it, the route export policy then gives.
+//! It is complete once the walk has visited the last prefix and the session's
+//! queue has accepted the UPDATE of every prefix it marked. So End-of-RIB is
+//! owed once per session and family ([`EndOfRib::Due`]), when the initial walk
+//! finishes, after what the walk marked; and then it goes at once: it is the
+//! family's next UPDATE, ahead of any later change still pending, or the
+//! session's next once there is room. A follow-up pass does not delay it.
+//!
+//! # Walks and later changes share the session
+//!
+//! A later change does not wait for a whole walk (some 11 s for 3M routes):
+//! walked prefixes and later changes share the session's queue ([`Work`]).
+//! While both are pending, every [`WALK_RUN`] (3) UPDATEs of walked prefixes,
+//! of either family, are followed by one of later changes
+//! ([`PeerQueue::walk_run`]); while only one is pending it gets all the room,
+//! and the first later change after a quiet spell goes next. So a later
+//! change reaches the session's queue behind at most 3 walk UPDATEs per
+//! later-change UPDATE ahead of it, while the walk keeps at least three
+//! quarters of the room. The share is counted in UPDATEs, across pumps, so it
+//! holds however little room each pump finds. A prefix has one entry: a
+//! prefix the walk marked and changed before it is sent is sent once, as the
+//! Adj-RIB-Out then holds it; one changed after it is sent is a later change.
+//! No prefix is sent twice for one change, or out of order.
+//!
+//! # Bounded holds
+//!
+//! Every pump, and the walk steps in it, stops after
+//! [`HoldLimits::prefixes`] prefixes (visited by the walk plus put in UPDATEs)
+//! or [`HoldLimits::time`] under the lock, whichever comes first, and asks the
+//! event loop for another turn (`pump.rs`). The event loop takes the lock
+//! again for it, behind anyone already queued for the lock: tokio's
+//! `RwLock` is fair ("a first-in, first-out queue for the tasks awaiting the
+//! lock; a read lock will not be given out until all write lock requests that
+//! were queued before it have been acquired and released"). So a management
+//! request waits for at most one such hold, not for a whole table.
+//!
+//! - **T = [`HOLD_TIME`] (2 ms).** A blocking controller's change waits for at
+//!   most one hold, so a hold is a small part of its latency budget, and a
+//!   lock wait of a few ms is invisible to a gRPC caller. Shorter holds would
+//!   spend more of each on the event loop's own turn (taking the lock, the
+//!   `select!`), for no gain a caller would see.
+//! - **K = [`HOLD_PREFIXES`] (4,096).** A backstop for the clock: time is read
+//!   every [`TIME_CHECK`] prefixes, and K bounds what one hold can do even if
+//!   a step is unexpectedly slow per prefix. Measured in a release build
+//!   (200,000 routes of 200 communities each, 10 per UPDATE, to a loopback
+//!   peer), a prefix walked and sent costs about 1.1 µs, so 4,096 take some
+//!   4 ms and T is the bound that applies; the longest hold was 2.05 ms. For
+//!   lighter routes the two meet.
+//!
+//! Both are internal constants: nothing yet shows a deployment needs others.
+//!
+//! One cost is not per prefix: a hash table that grows moves every entry in
+//! one hold. The Adj-RIB-Out is therefore sized for the table when the
+//! initial walk starts, while it is still empty (`deferral.rs`); a
+//! re-evaluation that grows a non-empty one still pays for that once.
+//!
+//! # Bounded memory
+//!
+//! `walked` holds at most what one hold marks plus a few UPDATEs' worth (it
+//! is refilled only below [`WALK_RUN`] UPDATEs at the last packing density),
+//! not the table;
+//! `changes` at most one entry per prefix of the table and of the Adj-RIB-Out.
+//! Each order list is at most a constant factor more ([`DirtySet::compact`]),
+//! and a set that empties gives back what a burst made it take.
+//! A walk is a few words. The Loc-RIB's sorted index is shared by every
+//! session (one entry per prefix with a best route).
+//!
+//! The pump that sends this work is in `pump.rs`; walk steps are in `walk.rs`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pathvector_types::{IpAddress, Nlri};
+
+/// T: the longest a pump, walk steps included, keeps the state lock. See the
+/// module documentation.
+pub(crate) const HOLD_TIME: Duration = Duration::from_millis(2);
+
+/// K: the most prefixes a pump visits (walk steps) and puts in UPDATEs, in
+/// all, in one hold. See the module documentation.
+pub(crate) const HOLD_PREFIXES: usize = 4_096;
+
+/// How many prefixes pass between readings of the clock.
+pub(crate) const TIME_CHECK: usize = 64;
+
+/// What one hold of the state lock may do: [`HOLD_TIME`] and
+/// [`HOLD_PREFIXES`] in the daemon. Tests set others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HoldLimits {
+    pub(crate) prefixes: usize,
+    pub(crate) time: Duration,
+}
+
+impl HoldLimits {
+    /// The daemon's: [`HOLD_PREFIXES`] and [`HOLD_TIME`].
+    pub(crate) const DAEMON: Self = Self {
+        prefixes: HOLD_PREFIXES,
+        time: HOLD_TIME,
+    };
+}
+
+impl Default for HoldLimits {
+    /// [`HoldLimits::DAEMON`]. In unit tests, which call the daemon's state
+    /// directly with no event loop to give a pump its next turn, by count
+    /// only: an unoptimised build can take more than [`HOLD_TIME`] for what
+    /// a test expects one flush to send. Tests of the bound set
+    /// [`HoldLimits::DAEMON`] themselves.
+    fn default() -> Self {
+        #[cfg(test)]
+        return Self {
+            time: Duration::from_secs(3600),
+            ..Self::DAEMON
+        };
+        #[cfg(not(test))]
+        Self::DAEMON
+    }
+}
+
+/// What is left of one hold's [`HoldLimits`].
+#[derive(Debug)]
+pub(crate) struct HoldBudget {
+    deadline: Instant,
+    left: usize,
+    since_check: usize,
+    spent: bool,
+}
+
+impl HoldBudget {
+    pub(crate) fn new(limits: HoldLimits) -> Self {
+        let now = Instant::now();
+        Self {
+            deadline: now
+                .checked_add(limits.time)
+                .unwrap_or(now + Duration::from_secs(86_400)),
+            left: limits.prefixes,
+            since_check: 0,
+            spent: limits.prefixes == 0,
+        }
+    }
+
+    /// Prefixes this hold may still handle: 0 once it is spent.
+    pub(crate) fn left(&self) -> usize {
+        if self.spent { 0 } else { self.left }
+    }
+
+    /// Whether the hold is over: it has handled its prefixes, or its time is
+    /// up (read every [`TIME_CHECK`] prefixes, and by [`check`](Self::check)).
+    pub(crate) fn spent(&self) -> bool {
+        self.spent
+    }
+
+    /// Counts `n` prefixes handled.
+    pub(crate) fn spend(&mut self, n: usize) {
+        self.left = self.left.saturating_sub(n);
+        self.since_check += n;
+        if self.left == 0 {
+            self.spent = true;
+        } else if self.since_check >= TIME_CHECK {
+            self.check();
+        }
+    }
+
+    /// Half of what is left of this hold, prefixes and time, for a walk step
+    /// that must leave the rest for sending: a step can visit nothing it need
+    /// send and would otherwise spend the whole hold. Hand it back with
+    /// [`absorb`](Self::absorb).
+    pub(crate) fn half(&self) -> Self {
+        let now = Instant::now();
+        let left = self.left();
+        Self {
+            deadline: now + self.deadline.saturating_duration_since(now) / 2,
+            left: left / 2,
+            since_check: 0,
+            spent: left / 2 == 0 || now >= self.deadline,
+        }
+    }
+
+    /// Counts what `part`, taken by [`half`](Self::half), handled.
+    pub(crate) fn absorb(&mut self, part: &Self, taken: usize) {
+        self.spend(taken.saturating_sub(part.left()));
+        self.check();
+    }
+
+    /// Reads the clock now.
+    pub(crate) fn check(&mut self) {
+        self.since_check = 0;
+        if Instant::now() >= self.deadline {
+            self.spent = true;
+        }
+    }
+}
 
 /// One pending prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +329,10 @@ pub(crate) struct DirtySet<A: IpAddress> {
     /// When marks were made: the first `seq` of each batch, and its time. For
     /// the age of the oldest pending prefix without a time per prefix.
     marked_at: VecDeque<(u64, Instant)>,
+    /// The longest the order list has been: what one window search may have
+    /// to look through (tests' measure of the work per pump).
+    #[cfg(test)]
+    pub(crate) peak_order: usize,
 }
 
 impl<A: IpAddress> Default for DirtySet<A> {
@@ -113,6 +342,8 @@ impl<A: IpAddress> Default for DirtySet<A> {
             entries: HashMap::new(),
             next_seq: 0,
             marked_at: VecDeque::new(),
+            #[cfg(test)]
+            peak_order: 0,
         }
     }
 }
@@ -150,20 +381,43 @@ impl<A: IpAddress> DirtySet<A> {
         );
         self.order.push_back((seq, nlri));
         self.compact();
+        #[cfg(test)]
+        {
+            self.peak_order = self.peak_order.max(self.order.len());
+        }
     }
 
     /// Takes `nlri` out: its UPDATE was accepted, or none is owed.
     pub(crate) fn remove(&mut self, nlri: &Nlri<A>) -> Option<Entry> {
         let removed = self.entries.remove(nlri);
-        self.compact();
+        if removed.is_some() && self.entries.is_empty() {
+            self.release();
+        } else {
+            self.compact();
+        }
         removed
+    }
+
+    /// Nothing is pending: every item of the order is stale. Drops them, and
+    /// gives back the memory a large burst left behind (a hash map keeps its
+    /// capacity when emptied: 61 B per prefix of a 3M-route table, kept for
+    /// the session's life, before the walk).
+    fn release(&mut self) {
+        const KEEP: usize = 1024;
+        self.order.clear();
+        self.marked_at.clear();
+        if self.entries.capacity() > KEEP {
+            self.entries = HashMap::new();
+        }
+        if self.order.capacity() > KEEP {
+            self.order = VecDeque::new();
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
-    #[cfg(test)]
     pub(crate) fn contains(&self, nlri: &Nlri<A>) -> bool {
         self.entries.contains_key(nlri)
     }
@@ -217,25 +471,16 @@ impl<A: IpAddress> DirtySet<A> {
 
     /// Up to `n` pending prefixes, oldest first, with their entries. They stay
     /// pending.
-    #[cfg(test)]
     pub(crate) fn window(&mut self, n: usize) -> Vec<(Nlri<A>, Entry)> {
-        self.window_range(n, 0, None)
+        self.window_before(n, None)
     }
 
     /// Up to `n` pending prefixes, oldest first, with their entries, of those
-    /// marked from `from` on and, if `before` is given, before it. The order
-    /// is by `seq`, so these are a run of it, found by binary search. They
-    /// stay pending.
-    pub(crate) fn window_range(
-        &mut self,
-        n: usize,
-        from: u64,
-        before: Option<u64>,
-    ) -> Vec<(Nlri<A>, Entry)> {
+    /// marked before `before` if it is given. They stay pending.
+    pub(crate) fn window_before(&mut self, n: usize, before: Option<u64>) -> Vec<(Nlri<A>, Entry)> {
         self.trim_front();
-        let start = self.order.partition_point(|&(seq, _)| seq < from);
         self.order
-            .range(start..)
+            .iter()
             .take_while(|&&(seq, _)| before.is_none_or(|before| seq < before))
             .filter_map(|&(seq, nlri)| {
                 self.entries
@@ -267,108 +512,311 @@ impl<A: IpAddress> DirtySet<A> {
 /// Where a session is with one family's End-of-RIB (RFC 4724 §2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EndOfRib {
-    /// No initial dump has been made for the family yet (it may be deferred,
-    /// RFC 4724 §4.1, or not negotiated).
+    /// The initial walk has not finished yet, or never started (the family
+    /// may be deferred, RFC 4724 §4.1, or not negotiated).
     NotDue,
-    /// Owed once no prefix marked before `seq` is pending: the initial dump
-    /// marked every prefix with a lower one.
+    /// Owed once no prefix the walk marked before `seq` is pending: the
+    /// initial walk finished, having marked every prefix with a lower one.
     Due {
         after: u64,
     },
     Sent,
 }
 
-/// Which of a family's pending prefixes: while End-of-RIB is owed, those the
-/// initial dump marked and those marked after it are served in turn
-/// ([`PeerQueue::initial_run`]).
+/// Which of a family's pending prefixes: while both are pending, those a
+/// walk marked and later changes are served in turn
+/// ([`PeerQueue::walk_run`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Work {
-    /// The initial update: what the dump marked, while End-of-RIB is owed.
-    Initial,
-    /// Everything else: changes marked after the dump, and, once End-of-RIB
-    /// is no longer owed, all that is pending.
+    /// What a walk marked ([`FamilyQueue::walked`]): the initial update, or a
+    /// refresh or re-evaluation pass.
+    Walk,
+    /// Changes made outside a walk ([`FamilyQueue::changes`]).
     Later,
+}
+
+/// What a pass over the table is for. A follow-up pass is the larger of
+/// those asked for: a refresh re-evaluates as it goes, so it covers a
+/// re-evaluation too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum WalkMode {
+    /// The initial update (RFC 4724 §2; RFC 4271 §9.1.3): every route export
+    /// policy accepts, to a peer that holds nothing. Its End-of-RIB follows
+    /// it.
+    Initial,
+    /// The export policy changed: re-evaluates every prefix and sends what
+    /// changed.
+    Reevaluate,
+    /// ROUTE-REFRESH (RFC 2918 §4): re-evaluates every prefix and re-sends
+    /// what the Adj-RIB-Out then holds, changed or not, and the withdrawal of
+    /// anything the peer held that it no longer does.
+    Refresh,
+}
+
+/// A pass over one family's Loc-RIB, resumed where it stopped. See the
+/// module documentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TableWalk<A: IpAddress> {
+    pub(crate) mode: WalkMode,
+    /// The last prefix visited, in canonical form; `None` before the first.
+    /// The walk resumes with the first prefix of the table after it.
+    pub(crate) cursor: Option<Nlri<A>>,
+    /// The last prefix of the table when the walk began (`None` if it was
+    /// empty): the walk ends after it. A prefix that sorts after it is not
+    /// the walk's, whenever it is added: it is a later change.
+    pub(crate) end: Option<Nlri<A>>,
+    /// Prefixes visited so far, for the progress metrics.
+    pub(crate) walked: usize,
+}
+
+impl<A: IpAddress> TableWalk<A> {
+    /// A walk over the table whose last prefix is now `end`.
+    pub(crate) fn new(mode: WalkMode, end: Option<Nlri<A>>) -> Self {
+        Self {
+            mode,
+            cursor: None,
+            end: end.map(Nlri::masked),
+            walked: 0,
+        }
+    }
+
+    /// Whether the walk has yet to visit `nlri` (any spelling of it): it sorts
+    /// after the cursor, and not after the end.
+    pub(crate) fn is_ahead(&self, nlri: Nlri<A>) -> bool {
+        let nlri = nlri.masked();
+        self.cursor.is_none_or(|cursor| nlri > cursor) && self.end.is_some_and(|end| nlri <= end)
+    }
+
+    /// Whether `nlri` is in the walk's range, visited or not.
+    pub(crate) fn covers(&self, nlri: Nlri<A>) -> bool {
+        self.end.is_some_and(|end| nlri.masked() <= end)
+    }
 }
 
 /// One family's share of a [`PeerQueue`].
 #[derive(Debug)]
 pub(crate) struct FamilyQueue<A: IpAddress> {
-    pub(crate) dirty: DirtySet<A>,
+    /// Prefixes a walk found owed, not yet sent.
+    pub(crate) walked: DirtySet<A>,
+    /// Prefixes changed outside a walk, not yet sent.
+    pub(crate) changes: DirtySet<A>,
+    /// The pass under way, if any.
+    pub(crate) walk: Option<TableWalk<A>>,
+    /// The pass to start once this one ends: a ROUTE-REFRESH or an export
+    /// policy change that came during it.
+    pub(crate) follow_up: Option<WalkMode>,
+    /// Prefixes changed, and so marked as changes, while the initial walk had
+    /// yet to reach them. When it does, it does not send them again: one
+    /// still pending moves to `walked`, so it goes before End-of-RIB; one
+    /// already sent is skipped. Only during the initial walk; at most one
+    /// entry per prefix of its range.
+    pub(crate) changed_ahead: HashSet<Nlri<A>>,
     pub(crate) end_of_rib: EndOfRib,
     /// Prefixes per UPDATE in the last pump, to size the next one's window.
     pub(crate) prefixes_per_update: usize,
-    /// While End-of-RIB is owed: every prefix marked after the dump with a
-    /// lower `seq` than this has been sent. Saves scanning them again.
-    later_from: u64,
+    /// An UPDATE other than End-of-RIB went while End-of-RIB was ready
+    /// (tests' oracle for RFC 4724 §4's "once it completes").
+    #[cfg(test)]
+    pub(crate) end_of_rib_overtaken: bool,
 }
 
 impl<A: IpAddress> Default for FamilyQueue<A> {
     fn default() -> Self {
         Self {
-            dirty: DirtySet::default(),
+            walked: DirtySet::default(),
+            changes: DirtySet::default(),
+            walk: None,
+            follow_up: None,
+            changed_ahead: HashSet::new(),
             end_of_rib: EndOfRib::NotDue,
             prefixes_per_update: 1,
-            later_from: 0,
+            #[cfg(test)]
+            end_of_rib_overtaken: false,
         }
     }
 }
 
 impl<A: IpAddress> FamilyQueue<A> {
-    /// The initial dump has marked every prefix it will: End-of-RIB follows
-    /// them. Only the first call per session counts.
-    pub(crate) fn initial_dump_marked(&mut self) {
-        if self.end_of_rib == EndOfRib::NotDue {
-            self.end_of_rib = EndOfRib::Due {
-                after: self.dirty.next_seq(),
-            };
+    /// Starts the initial walk over a table whose last prefix is `end`, if
+    /// this session has had none. Only the first call per session counts.
+    pub(crate) fn start_initial_walk(&mut self, end: Option<Nlri<A>>) {
+        if self.end_of_rib == EndOfRib::NotDue
+            && self.walk.is_none_or(|w| w.mode != WalkMode::Initial)
+        {
+            // A pass already under way (none can be, before the initial
+            // update, but if so) is redone after it.
+            if let Some(walk) = self.walk.take() {
+                self.queue_follow_up(walk.mode);
+            }
+            self.walk = Some(TableWalk::new(WalkMode::Initial, end));
         }
     }
 
-    /// Whether End-of-RIB may go now: it is owed, and nothing the initial dump
+    /// Asks for a pass over the whole table: at once if none is under way,
+    /// else as a follow-up once it ends (RFC 2918 §4: a refresh during a pass
+    /// re-sends what that pass has already sent too, so it cannot just join
+    /// it at its cursor).
+    /// `end` is the last prefix of the table now.
+    pub(crate) fn request_walk(&mut self, mode: WalkMode, end: Option<Nlri<A>>) {
+        debug_assert_ne!(mode, WalkMode::Initial, "use start_initial_walk");
+        match self.walk.as_mut() {
+            None => self.walk = Some(TableWalk::new(mode, end)),
+            #[cfg(test)]
+            // The defect: the rest of the current pass answers the refresh.
+            Some(walk)
+                if mode == WalkMode::Refresh
+                    && super::mutants::active(super::mutants::Mutant::RefreshJoinsTheWalk) =>
+            {
+                if walk.mode == WalkMode::Reevaluate {
+                    walk.mode = WalkMode::Refresh;
+                }
+            }
+            Some(_) => self.queue_follow_up(mode),
+        }
+    }
+
+    fn queue_follow_up(&mut self, mode: WalkMode) {
+        let mode = mode.max(WalkMode::Reevaluate);
+        self.follow_up = Some(self.follow_up.map_or(mode, |f| f.max(mode)));
+    }
+
+    /// Marks `nlri`, changed outside a walk, as owed, unless a walk already
+    /// has it pending. A change ahead of the initial walk's cursor is marked
+    /// too, so that it does not wait for the walk (a block made during a
+    /// dump), and recorded in `changed_ahead`, so that the walk does not
+    /// send it a second time.
+    pub(crate) fn mark_change(&mut self, nlri: Nlri<A>) {
+        let nlri = nlri.masked();
+        if self.walked.contains(&nlri) {
+            return;
+        }
+        // Whether the peer held the prefix is not known from a change, so
+        // `true` (see `Entry::was_advertised`); except ahead of the initial
+        // walk, where it holds only what an earlier change sent.
+        let mut was_advertised = true;
+        if let Some(walk) = self.walk.filter(|w| w.mode == WalkMode::Initial) {
+            if walk.is_ahead(nlri) {
+                #[cfg(test)]
+                if super::mutants::active(super::mutants::Mutant::ChangesAheadWaitForTheWalk) {
+                    return;
+                }
+                was_advertised = !self.changed_ahead.insert(nlri);
+            } else {
+                #[cfg(test)]
+                // The defect: a change the walk has passed is left to it.
+                if walk.covers(nlri)
+                    && super::mutants::active(super::mutants::Mutant::NothingBehindTheCursor)
+                {
+                    return;
+                }
+            }
+        }
+        self.changes.mark(nlri, was_advertised);
+    }
+
+    /// The initial walk has reached `nlri`, which was changed while it was
+    /// ahead (see `changed_ahead`): whether the change has dealt with it.
+    /// If its UPDATE is still pending it moves to `walked`, to go before
+    /// End-of-RIB; if it has gone, there is nothing more to send.
+    pub(crate) fn reach_changed_ahead(&mut self, nlri: Nlri<A>) -> bool {
+        let nlri = nlri.masked();
+        if !self.changed_ahead.remove(&nlri) {
+            return false;
+        }
+        if let Some(entry) = self.changes.remove(&nlri) {
+            self.walked.mark(nlri, entry.was_advertised);
+        }
+        true
+    }
+
+    /// Marks `nlri`, visited by the walk, as owed; `held` says whether the
+    /// peer held it before the visit. A prefix already pending as a change
+    /// stays there: one UPDATE, built when it goes, serves both.
+    pub(crate) fn mark_walked(&mut self, nlri: Nlri<A>, held: bool) {
+        let nlri = nlri.masked();
+        if !self.changes.contains(&nlri) {
+            self.walked.mark(nlri, held);
+        }
+    }
+
+    /// The walk has visited every prefix of its range: End-of-RIB is owed
+    /// after what it marked if it was the initial walk, and the follow-up, if
+    /// any, starts, over a table whose last prefix is now `end`.
+    pub(crate) fn finish_walk(&mut self, end: Option<Nlri<A>>) {
+        if let Some(walk) = self.walk.take()
+            && walk.mode == WalkMode::Initial
+            && self.end_of_rib == EndOfRib::NotDue
+        {
+            // Withdrawn from the Loc-RIB before the walk reached them.
+            self.changed_ahead.clear();
+            self.end_of_rib = EndOfRib::Due {
+                after: self.walked.next_seq(),
+            };
+        }
+        self.walk = self.follow_up.take().map(|mode| TableWalk::new(mode, end));
+    }
+
+    /// Whether End-of-RIB may go now: it is owed, and nothing the initial walk
     /// marked is still pending.
     pub(crate) fn end_of_rib_ready(&mut self) -> bool {
         match self.end_of_rib {
-            EndOfRib::Due { after } => self.dirty.oldest_seq().is_none_or(|seq| seq >= after),
+            EndOfRib::Due { after } => self.walked.oldest_seq().is_none_or(|seq| seq >= after),
             EndOfRib::NotDue | EndOfRib::Sent => false,
         }
     }
 
     /// Up to `n` pending prefixes of `work`, oldest first. They stay pending.
     ///
-    /// A prefix has one entry, so it is in one of the two however often it
-    /// changes: a prefix of the initial update changed before it is sent is
-    /// sent once, in the initial update, as it is then.
+    /// While End-of-RIB is owed, only what the initial walk marked: a
+    /// follow-up pass's prefixes wait for it, so none can share an UPDATE
+    /// with the last of the initial update and go out ahead of End-of-RIB.
     pub(crate) fn window(&mut self, work: Work, n: usize) -> Vec<(Nlri<A>, Entry)> {
         match (work, self.end_of_rib) {
-            (Work::Initial, EndOfRib::Due { after }) => self.dirty.window_range(n, 0, Some(after)),
-            (Work::Initial, EndOfRib::NotDue | EndOfRib::Sent) => Vec::new(),
-            (Work::Later, EndOfRib::Due { after }) => {
-                let window = self.dirty.window_range(n, self.later_from.max(after), None);
-                // Every item before the first pending one is stale for good:
-                // a `seq` is never given out twice.
-                self.later_from = window
-                    .first()
-                    .map_or_else(|| self.dirty.next_seq(), |(_, e)| e.seq);
-                window
-            }
-            (Work::Later, EndOfRib::NotDue | EndOfRib::Sent) => self.dirty.window_range(n, 0, None),
+            (Work::Walk, EndOfRib::Due { after }) => self.walked.window_before(n, Some(after)),
+            (Work::Walk, _) => self.walked.window(n),
+            (Work::Later, _) => self.changes.window(n),
+        }
+    }
+
+    /// Takes `nlri` out of whichever set has it: its UPDATE was accepted, or
+    /// none is owed.
+    pub(crate) fn remove(&mut self, nlri: &Nlri<A>) {
+        if self.walked.remove(nlri).is_none() {
+            self.changes.remove(nlri);
         }
     }
 
     /// Whether any prefix of `work` is pending.
-    pub(crate) fn has(&mut self, work: Work) -> bool {
-        !self.window(work, 1).is_empty()
+    pub(crate) fn has(&self, work: Work) -> bool {
+        match work {
+            Work::Walk => !self.walked.is_empty(),
+            Work::Later => !self.changes.is_empty(),
+        }
     }
 
-    /// Whether anything is owed: a prefix, or End-of-RIB.
+    /// Prefixes pending, of either kind.
+    pub(crate) fn pending(&self) -> usize {
+        self.walked.len() + self.changes.len()
+    }
+
+    /// Whether anything is owed: a prefix, a walk, or End-of-RIB.
     pub(crate) fn has_work(&self) -> bool {
-        !self.dirty.is_empty() || matches!(self.end_of_rib, EndOfRib::Due { .. })
+        self.pending() > 0 || self.walk.is_some() || matches!(self.end_of_rib, EndOfRib::Due { .. })
+    }
+
+    /// Whether `nlri` is pending, or ahead of the walk (owed if the walk finds
+    /// it in the table).
+    #[cfg(test)]
+    pub(crate) fn owes(&self, nlri: &Nlri<A>) -> bool {
+        self.walked.contains(nlri)
+            || self.changes.contains(nlri)
+            || self.walk.is_some_and(|w| w.is_ahead(*nlri))
     }
 }
 
-/// While both are pending, how many initial-update UPDATEs a session is sent
-/// for each UPDATE of later changes. See [`PeerQueue::initial_run`].
-pub(crate) const INITIAL_RUN: usize = 3;
+/// While both are pending, how many UPDATEs of a walk's prefixes a session is
+/// sent for each UPDATE of later changes. See [`PeerQueue::walk_run`].
+pub(crate) const WALK_RUN: usize = 3;
 
 /// What one Established session still owes its peer. See the module
 /// documentation.
@@ -380,18 +828,19 @@ pub(crate) struct PeerQueue {
     pub(crate) established_at: Instant,
     pub(crate) v4: FamilyQueue<Ipv4Addr>,
     pub(crate) v6: FamilyQueue<Ipv6Addr>,
-    /// A wait for room in the session's queue is registered with the event
-    /// loop and has not fired yet.
+    /// A wait for room in the session's queue, or for the next turn after a
+    /// hold's budget ran out, is registered with the event loop and has not
+    /// fired yet.
     pub(crate) waiting: bool,
     /// Per [`Work`] kind, whether its next turn serves IPv6 first: the
     /// family that was not served last in a turn of that kind. See
     /// [`PeerQueue::next_first`].
     v6_first: [bool; 2],
-    /// Initial-update UPDATEs sent, across both families, since the last
+    /// UPDATEs of walked prefixes sent, across both families, since the last
     /// UPDATE of later changes. While both are pending, later changes get the
-    /// next UPDATE once this reaches [`INITIAL_RUN`]; while none are pending
-    /// it stays there, so the first change after a quiet spell goes next.
-    pub(crate) initial_run: usize,
+    /// next UPDATE once this reaches [`WALK_RUN`]; while none are pending it
+    /// stays there, so the first change after a quiet spell goes next.
+    pub(crate) walk_run: usize,
     /// The session's queue was found closed: the session is over, and what it
     /// was owed has been dropped.
     pub(crate) closed: bool,
@@ -406,7 +855,7 @@ impl PeerQueue {
             v6: FamilyQueue::default(),
             waiting: false,
             v6_first: [false; 2],
-            initial_run: INITIAL_RUN,
+            walk_run: WALK_RUN,
             closed: false,
         }
     }
@@ -433,7 +882,7 @@ impl PeerQueue {
         !self.closed && (self.v4.has_work() || self.v6.has_work())
     }
 
-    /// The session is over: drop what it was owed.
+    /// The session is over: drop what it was owed, walks included.
     pub(crate) fn close(&mut self) {
         self.closed = true;
         self.v4 = FamilyQueue::default();
@@ -491,58 +940,153 @@ mod tests {
 
     /// RFC 4724 §2: after the initial update, not before, and once.
     #[test]
-    fn end_of_rib_waits_for_the_initial_dump_only() {
+    fn end_of_rib_waits_for_the_initial_walk_only() {
         let mut family = FamilyQueue::<Ipv4Addr>::default();
-        assert!(!family.end_of_rib_ready(), "no dump yet");
-        family.dirty.mark(p(1), false);
-        family.dirty.mark(p(2), false);
-        family.initial_dump_marked();
-        family.dirty.mark(p(3), true); // a change after the dump
+        assert!(!family.end_of_rib_ready(), "no walk yet");
+        family.start_initial_walk(Some(p(9)));
+        family.mark_walked(p(1), false);
+        family.mark_walked(p(2), false);
+        assert!(!family.end_of_rib_ready(), "the walk is not over");
+        family.walk.as_mut().unwrap().cursor = Some(p(2));
+        family.finish_walk(Some(p(9)));
+        assert!(family.walk.is_none());
+        family.mark_change(p(3)); // a change after the walk
         assert!(!family.end_of_rib_ready());
-        family.dirty.remove(&p(2));
+        family.remove(&p(2));
         assert!(!family.end_of_rib_ready());
-        family.dirty.remove(&p(1));
-        assert!(family.end_of_rib_ready(), "p(3) came after the dump");
-        // A prefix of the dump marked again after it was sent comes after the
-        // dump too.
-        family.dirty.mark(p(1), true);
+        family.remove(&p(1));
+        assert!(family.end_of_rib_ready(), "p(3) came after the walk");
+        // A prefix of the walk changed again after it was sent comes after
+        // the walk too.
+        family.mark_change(p(1));
         assert!(family.end_of_rib_ready());
         family.end_of_rib = EndOfRib::Sent;
-        family.initial_dump_marked();
+        family.start_initial_walk(Some(p(9)));
         assert_eq!(family.end_of_rib, EndOfRib::Sent, "only once per session");
+        assert!(family.walk.is_none(), "one initial walk per session");
         assert!(!family.end_of_rib_ready());
     }
 
-    /// Each pending prefix is in one of the two windows, never both: one of
-    /// the initial update changed before it is sent stays in it (sent once,
-    /// as it is then); one sent and changed again is a later change.
+    /// A change the initial walk has yet to reach is a change like any
+    /// other: marked at once, so a block made during a dump does not wait
+    /// for the walk. When the walk reaches it, it does not send it again: if
+    /// the change's UPDATE is still pending it moves to the walk's set, to go
+    /// before End-of-RIB; if it has gone, the walk skips it. A change the
+    /// walk has passed is a later change; one it has marked and not yet sent
+    /// stays where it is.
     #[test]
-    fn a_prefix_is_initial_or_later_never_both() {
+    fn a_change_ahead_of_the_initial_walk_is_sent_once_and_does_not_wait() {
         let names =
             |w: Vec<(Nlri<Ipv4Addr>, Entry)>| w.into_iter().map(|(n, _)| n).collect::<Vec<_>>();
         let mut family = FamilyQueue::<Ipv4Addr>::default();
+        family.start_initial_walk(Some(p(9)));
         for i in 1..=3 {
-            family.dirty.mark(p(i), false);
+            family.mark_walked(p(i), false);
         }
-        family.initial_dump_marked();
-        family.dirty.mark(p(2), true); // changed before it was sent
-        family.dirty.mark(p(9), true); // a new prefix
-        family.dirty.remove(&p(1)); // sent
-        family.dirty.mark(p(1), true); // and changed again
-        assert_eq!(names(family.window(Work::Initial, 10)), vec![p(2), p(3)]);
-        assert_eq!(names(family.window(Work::Later, 10)), vec![p(9), p(1)]);
-        family.dirty.remove(&p(9));
-        assert_eq!(names(family.window(Work::Later, 10)), vec![p(1)]);
-        family.dirty.remove(&p(1));
-        assert!(!family.has(Work::Later));
-        family.dirty.mark(p(9), true);
-        assert_eq!(names(family.window(Work::Later, 10)), vec![p(9)]);
-        family.dirty.remove(&p(2));
-        family.dirty.remove(&p(3));
-        assert!(family.end_of_rib_ready());
-        family.end_of_rib = EndOfRib::Sent;
-        assert!(!family.has(Work::Initial));
-        assert_eq!(names(family.window(Work::Later, 10)), vec![p(9)]);
+        family.walk.as_mut().unwrap().cursor = Some(p(3));
+        family.mark_change(p(7)); // ahead
+        family.mark_change(p(8)); // ahead
+        family.mark_change(p(200)); // beyond the walk's end: added since it began
+        family.mark_change(Nlri::new(Ipv4Addr::new(10, 3, 9, 9), 16).unwrap()); // p(3), spelled otherwise
+        family.mark_change(p(2)); // marked by the walk, not yet sent
+        assert_eq!(
+            names(family.window(Work::Later, 10)),
+            vec![p(7), p(8), p(200)]
+        );
+        let ahead = family.window(Work::Later, 10);
+        assert!(
+            !ahead[0].1.was_advertised,
+            "the peer was sent nothing for a prefix ahead of the initial walk"
+        );
+        family.remove(&p(7)); // sent
+        family.mark_change(p(7)); // and changed again
+        assert!(
+            family
+                .changes
+                .window(10)
+                .iter()
+                .any(|(n, e)| *n == p(7) && e.was_advertised),
+            "now it holds it"
+        );
+        family.remove(&p(7)); // sent again
+        family.remove(&p(1)); // sent
+        family.mark_change(p(1)); // and changed again
+        assert_eq!(names(family.window(Work::Walk, 10)), vec![p(2), p(3)]);
+        // The walk reaches p(7), sent: nothing more; and p(8), still pending:
+        // it joins the walk's set, ahead of End-of-RIB.
+        assert!(family.reach_changed_ahead(p(7)));
+        assert!(family.reach_changed_ahead(p(8)));
+        assert!(
+            !family.reach_changed_ahead(p(5)),
+            "unchanged: the walk evaluates it"
+        );
+        assert_eq!(names(family.window(Work::Walk, 10)), vec![p(2), p(3), p(8)]);
+        assert_eq!(names(family.window(Work::Later, 10)), vec![p(200), p(1)]);
+        family.finish_walk(Some(p(9)));
+        assert!(family.changed_ahead.is_empty());
+        family.mark_change(p(7));
+        assert_eq!(
+            names(family.window(Work::Later, 10)),
+            vec![p(200), p(1), p(7)]
+        );
+    }
+
+    /// RFC 2918 §4 (#281 amendment 5): a refresh during a pass is a follow-up
+    /// pass from the start, not the rest of this one. Several coalesce into
+    /// one, and a refresh covers a re-evaluation.
+    #[test]
+    fn a_refresh_during_a_walk_is_a_follow_up_pass_from_the_start() {
+        let mut family = FamilyQueue::<Ipv4Addr>::default();
+        family.start_initial_walk(Some(p(9)));
+        family.walk.as_mut().unwrap().cursor = Some(p(4));
+        family.request_walk(WalkMode::Reevaluate, Some(p(9)));
+        assert_eq!(family.follow_up, Some(WalkMode::Reevaluate));
+        family.request_walk(WalkMode::Refresh, Some(p(9)));
+        family.request_walk(WalkMode::Reevaluate, Some(p(9)));
+        assert_eq!(family.follow_up, Some(WalkMode::Refresh));
+        assert_eq!(family.walk.unwrap().cursor, Some(p(4)), "the walk goes on");
+        family.finish_walk(Some(p(9)));
+        assert!(matches!(family.end_of_rib, EndOfRib::Due { .. }));
+        let walk = family.walk.unwrap();
+        assert_eq!((walk.mode, walk.cursor), (WalkMode::Refresh, None));
+        assert_eq!(family.follow_up, None);
+        family.finish_walk(Some(p(9)));
+        assert!(family.walk.is_none());
+        family.request_walk(WalkMode::Refresh, Some(p(9)));
+        assert_eq!(
+            family.walk.unwrap().mode,
+            WalkMode::Refresh,
+            "none under way: at once"
+        );
+    }
+
+    /// Bounded memory: once a burst has been sent, the set gives back what
+    /// it took for it.
+    #[test]
+    fn an_emptied_set_gives_its_memory_back() {
+        let mut set = DirtySet::<Ipv4Addr>::default();
+        let burst: Vec<_> = (0..100_000_u32)
+            .map(|i| Nlri::new(Ipv4Addr::from(0x0a00_0000 + i), 32).unwrap())
+            .collect();
+        for &nlri in &burst {
+            set.mark(nlri, false);
+        }
+        assert!(set.entries.capacity() >= 100_000);
+        for nlri in &burst {
+            set.remove(nlri);
+        }
+        assert!(set.is_empty());
+        assert!(
+            set.entries.capacity() <= 1024 && set.order.capacity() <= 1024,
+            "kept {} entries' and {} order items' room",
+            set.entries.capacity(),
+            set.order.capacity()
+        );
+        // And it still works, in order, after.
+        set.mark(burst[1], false);
+        set.mark(burst[0], false);
+        assert_eq!(set.window(10).len(), 2);
+        assert_eq!(set.oldest_seq(), Some(100_000));
     }
 
     #[test]

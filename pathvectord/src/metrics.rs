@@ -18,12 +18,18 @@
 //                                                                      handed to its UPDATE queue (#281)
 //     pathvectord_bgp_outbound_oldest_pending_seconds{peer, afi}     — how long the oldest of them has waited (0 if none);
 //                                                                      refreshed at each pump and heartbeat
+//     pathvectord_bgp_outbound_walk_prefixes_walked{peer, afi}       — prefixes the session's current pass over the table
+//                                                                      (initial update, refresh, re-evaluation) has visited
+//     pathvectord_bgp_outbound_walk_prefixes_remaining{peer, afi}    — about how many it has left (table size now less
+//                                                                      visited); both 0 while no pass is under way
 //
 //   Histograms (control-plane stall instrumentation — PRODUCTION_READINESS.md PR-1)
-//     pathvectord_state_lock_wait_seconds{kind}                     — time queued for the DaemonState write lock
-//     pathvectord_state_lock_hold_seconds{kind}                     — time the write guard was held; kind names the call site
+//     pathvectord_state_lock_wait_seconds{kind}                     — time queued for the DaemonState lock
+//     pathvectord_state_lock_hold_seconds{kind}                     — time the guard was held; kind names the call site
 //                                                                      (event_batch|rpki_reeval|rpki_install|fib_change|gr_deadline|
-//                                                                       selection_deferral|max_prefix_idle|mrai|outbound_pump|grpc_*)
+//                                                                       selection_deferral|max_prefix_idle|mrai|outbound_pump|
+//                                                                       outbound_heartbeat|grpc_* writes|grpc_read_* reads);
+//                                                                      buckets from 50 µs to 30 s, finer around a few ms
 //     pathvectord_event_loop_batch_events                           — events coalesced under one `event_batch` lock hold
 //     pathvector_session_event_send_blocked_seconds{peer}           — time a session task was parked on a full event channel
 //                                                                      (count = times blocked; absent while never blocked)
@@ -85,6 +91,14 @@ const LATENCY_BUCKETS: &[f64] = &[
     0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
 ];
 
+/// Bucket upper bounds (seconds) for the state lock's hold and wait times:
+/// finer than [`LATENCY_BUCKETS`] around the few milliseconds a pump may hold
+/// it (#281, `outbound_queue::HOLD_TIME`), so a bound can be read off them.
+const LOCK_BUCKETS: &[f64] = &[
+    0.000_05, 0.0001, 0.000_25, 0.0005, 0.001, 0.002, 0.003, 0.004, 0.005, 0.0075, 0.01, 0.015,
+    0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+
 /// Bucket upper bounds (seconds) for the time to send an initial table: from
 /// an empty table to millions of routes to a slow peer.
 const EXPORT_BUCKETS: &[f64] = &[
@@ -135,6 +149,14 @@ fn build(bind: SocketAddr) -> Result<(PrometheusRecorder, ExporterFuture), Build
         .set_buckets_for_metric(
             Matcher::Full("pathvectord_bgp_initial_export_seconds".to_string()),
             EXPORT_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("pathvectord_state_lock_hold_seconds".to_string()),
+            LOCK_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("pathvectord_state_lock_wait_seconds".to_string()),
+            LOCK_BUCKETS,
         )?
         .build()
 }
@@ -217,10 +239,23 @@ pub fn set_outbound_pending(peer: IpAddr, afi: &'static str, pending: usize, old
         .set(oldest_seconds);
 }
 
+/// Where `peer`'s session's pass over the `afi` table is (#281): `walked`
+/// prefixes visited, about `remaining` left (the table's size now, less what
+/// was visited). Both 0 while no pass is under way.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_outbound_walk(peer: IpAddr, afi: &'static str, walked: usize, remaining: usize) {
+    let p = peer.to_string();
+    metrics::gauge!("pathvectord_bgp_outbound_walk_prefixes_walked", "peer" => p.clone(), "afi" => afi)
+        .set(walked as f64);
+    metrics::gauge!("pathvectord_bgp_outbound_walk_prefixes_remaining", "peer" => p, "afi" => afi)
+        .set(remaining as f64);
+}
+
 /// `peer`'s session owes nothing: it has ended, or has just begun.
 pub fn clear_outbound(peer: IpAddr) {
     for afi in ["ipv4", "ipv6"] {
         set_outbound_pending(peer, afi, 0, 0.0);
+        set_outbound_walk(peer, afi, 0, 0);
     }
 }
 
