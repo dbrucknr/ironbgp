@@ -208,7 +208,12 @@ impl EffectiveRouterId {
 /// these attributes pay only 8 bytes (a null pointer) instead of 96+ bytes of
 /// inline empty `Vec`s, and routes with the same ones can share them. They
 /// are allocated lazily — only when at least one field is non-default.
-#[derive(Debug, Clone, PartialEq, Default)]
+///
+/// `Eq` and `Hash` are derived, so they cover every field: a
+/// [`RareAttrsInterner`](crate::RareAttrsInterner) shares one allocation
+/// only between values equal in all of them (ADR-025). A field added here
+/// must keep both derivable.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct RareAttrs {
     /// Standard BGP communities (RFC 1997).
     pub communities: Vec<Community>,
