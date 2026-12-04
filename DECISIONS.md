@@ -1180,24 +1180,49 @@ cannot pass sat ahead of it:
 - the kernel send buffer, which autotuned to `tcp_wmem`'s 4 MiB maximum.
 
 **Decision.**
-- The kernel may hold at most 128 KiB of unsent data on a BGP connection
+- The kernel may hold at most 64 KiB of unsent data on a BGP connection
   (`TCP_NOTSENT_LOWAT`, Linux; `pathvector-session` `link::NOTSENT_LOWAT`).
-- The session's UPDATE queue is 32 deep (`UPDATE_CHANNEL`). A wait for room asks for half
+- The session's UPDATE queue is 16 deep (`UPDATE_CHANNEL`). A wait for room asks for half
   of it.
+- Nagle's algorithm is off (`TCP_NODELAY`). The session batches its own writes, and with
+  Nagle on, a lone UPDATE waited up to a round trip for the ACK of earlier data.
 - The rest of the dump stays pending in the daemon, where changes take turns with it.
 
 Most of what is still ahead of a change is the receiver's own socket buffer, which the
 sender cannot shrink.
 
+**Measurements.** 3M routes, 4,096-octet messages, one BIRD receiver, delay to the wire
+in tcpdump from the call's start. Added round-trip time was netem delay in the
+receiver container's own namespace, on a Docker bridge. Dump time is first UPDATE to
+End-of-RIB on the wire, re-dumps to a receiver that already held the table.
+
+| Added RTT (srtt) | Queue / unsent | Runs | Re-dump, median | Mid-dump block p50 | p99 | Steady-state p99 |
+|---|---|---|---|---|---|---|
+| +1 ms (8.6 ms) | 32 / 128 KiB | 2 | 11.4 s | 110-161 ms | 381-421 ms | 1.2-6.1 ms |
+| +1 ms (8.6 ms) | 16 / 64 KiB | 2 | 11.8 s | 95-102 ms | 275-323 ms | 8.2-8.9 ms |
+| +10 ms (21 ms) | 32 / 128 KiB | 2 | 11.4 s | 133-137 ms | 329-407 ms | 10.2-10.4 ms |
+| +10 ms (21 ms) | 16 / 64 KiB | 2 | 11.7 s | 87-100 ms | 270-273 ms | 3.6-10.2 ms |
+| +30 ms (39 ms) | 32 / 128 KiB | 4 | 11.3 s | 128-141 ms | 323-905 ms | 27.0-27.7 ms |
+| +30 ms (39 ms) | 16 / 64 KiB | 4 | 11.5 s | 68-85 ms | 246-316 ms | 27.1-27.9 ms |
+| +30 ms (44 ms) | 16 / 64 KiB, no Nagle | 1 | 10.0 s | 77 ms | (see below) | 0.6 ms |
+
+- At +30 ms, the first dump to an empty receiver took a median of 2.90 s at 32 / 128 KiB
+  and 2.99 s at 16 / 64 KiB.
+- In every +30 ms run, about one change per dump was made between the receiver's
+  Established and the daemon's. It became part of the table and went out at its place
+  in the walk, up to 14 s later. It sets the max and, in one run, the p99.
+
 **Trade-offs.**
-- *Throughput.* The bounds leave 128 KiB plus 32 UPDATEs (about 256 KiB) in flight. That
-  is enough to keep a loopback or LAN session busy between two pumps; at 3M the dump time
-  was unchanged, because the receiver bounds it. On a long, fat path, 128 KiB unsent does
-  not limit the congestion window (only unsent data counts), but a pump that runs late can
-  now leave the socket idle sooner. Both are constants and can be raised.
-- *Latency at smaller scale.* At 1M routes, the p50 delay of a mid-dump block rose from
-  about 19 ms to 23–29 ms, while the p99 fell from about 660 ms to 230–260 ms: the
-  shallower queue is refilled more often, so a change more often finds it non-empty.
+- *Throughput.* Only unsent data is bounded, so the congestion window is not. But a pump
+  that runs late can leave the socket idle sooner. With the receiver at 30 ms, re-dumps
+  were 2% and first dumps 3% slower in median at 16 / 64 KiB, within the run-to-run
+  spread (re-dumps 9.5-12.3 s). Longer paths were not measured. Both values are
+  constants; if a deployment needs more, they can become settings, or the unsent bound
+  can scale with the measured round-trip time.
+- *Latency at smaller scale.* At 32 / 128 KiB and 1M routes, the p50 delay of a mid-dump
+  block rose from about 19 ms to 23-29 ms while the p99 fell from about 660 ms to
+  230-260 ms. The shallower queue is refilled more often, so a change more often finds it
+  non-empty.
 - *Teardown.* The Adj-RIB-Out a session replaces, at teardown or at establishment, is
   freed on a blocking thread (`retire_off_lock`). That was half a second of a 1.0 s
   teardown hold at 3M. Collecting the whole Loc-RIB for teardown propagation (#405) is
