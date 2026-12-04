@@ -17,6 +17,11 @@
 //!   - N-bit negotiated on both sides + GoBGP HardReset → GR window bypassed (immediate flush)
 //!   - N-bit negotiated on both sides + FRR non-HardReset CEASE → GR window opens
 //!   - N-bit negotiated on both sides + `RemovePeer` → GoBGP drops our routes
+//!
+//! And pathvectord's own stop, seen from GoBGP (issue #340): `retain` leaves a
+//! Graceful Restart peer holding our routes stale with or without the N bit
+//! (without it, by closing with no NOTIFICATION); `withdraw` makes it drop
+//! them.
 
 use std::{process::Command, time::Duration};
 
@@ -25,7 +30,7 @@ use pathvector_client::{
     types::{Origin, OriginateRouteParams},
 };
 use pathvector_e2e::{
-    FrrHarness, GR_DROPPED_PREFIX, GR_KEPT_PREFIX, GrReconnectHarness, Harness,
+    FrrHarness, GR_DROPPED_PREFIX, GR_KEPT_PREFIX, GrReconnectHarness, Harness, docker_output,
     wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn, wait_for_log_lines, wait_for_route,
     wait_for_route_withdrawn,
 };
@@ -317,4 +322,134 @@ async fn gr_phase2_rfc8538_remove_peer_makes_gobgp_drop_our_route() {
     wait_for_gobgp_rib_withdrawn(&h.gobgpd_id, PREFIX, Duration::from_secs(15))
         .await
         .expect("GoBGP retained our route after the peer was removed");
+}
+
+// ── Our shutdown, as a Graceful Restart peer sees it (issue #340) ───────────
+
+/// What GoBGP holds for `prefix`: `None` if nothing, else whether every path
+/// is marked stale. From `gobgp global rib -j`, a map from prefix to its paths,
+/// each with a `stale` flag (`pkg/apiutil` `Path`). An observation that cannot
+/// be read is an error, not an answer.
+fn gobgp_stale(container_id: &str, prefix: &str) -> Result<Option<bool>, String> {
+    let out = Command::new("docker")
+        .args(["exec", container_id, "gobgp", "global", "rib", "-j"])
+        .output()
+        .map_err(|e| format!("docker exec: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "gobgp global rib failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let rib: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("{e}: {}", String::from_utf8_lossy(&out.stdout)))?;
+    let Some(paths) = rib.get(prefix) else {
+        return Ok(None);
+    };
+    let paths = paths
+        .as_array()
+        .or_else(|| paths.get("paths").and_then(serde_json::Value::as_array))
+        .ok_or_else(|| format!("no paths for {prefix}: {paths}"))?;
+    Ok(Some(paths.iter().all(|path| {
+        path.get("stale").and_then(serde_json::Value::as_bool) == Some(true)
+    })))
+}
+
+const RETAINED: &str = "198.51.100.0/24";
+
+/// A harness whose daemon originates [`RETAINED`] and GoBGP has learned it.
+async fn originated(restart_secs: u16, shutdown_mode: &'static str, peer_n_bit: bool) -> Harness {
+    let h = Harness::new_gr_shutdown(restart_secs, shutdown_mode, peer_n_bit).await;
+    h.client
+        .clone()
+        .originate_route(OriginateRouteParams {
+            prefix: RETAINED.to_owned(),
+            next_hop: "10.0.0.1".parse().unwrap(),
+            origin: Origin::Igp,
+            communities: vec![],
+            large_communities: vec![],
+            extended_communities: vec![],
+            local_pref: None,
+            med: None,
+            next_hop_requirement: pathvector_client::types::NextHopRequirement::default(),
+        })
+        .await
+        .expect("originate_route failed");
+    wait_for_gobgp_rib_entry(&h.gobgpd_id, RETAINED, Duration::from_secs(10))
+        .await
+        .expect("GoBGP never received the route");
+    assert_eq!(gobgp_stale(&h.gobgpd_id, RETAINED), Ok(Some(false)));
+    h
+}
+
+/// SIGTERM to pathvectord, and the wait for it to exit.
+fn stop_pathvectord(h: &Harness) {
+    let status = Command::new("docker")
+        .args(["stop", "-t", "10", &h.pathvectord_id])
+        .status()
+        .expect("docker stop pathvectord");
+    assert!(status.success(), "docker stop failed: {status}");
+}
+
+/// Issue #340, the proof: `shutdown_mode = "retain"`, Graceful Restart
+/// negotiated, **no** RFC 8538 "N" bit (GoBGP's `notification-enabled` off).
+///
+/// RFC 4724 §4: "the normal BGP procedures MUST be followed when the TCP
+/// session terminates due to the sending or receiving of a BGP NOTIFICATION
+/// message", so any Cease would have GoBGP drop the route. §4.2: "When the
+/// Receiving Speaker detects termination of the TCP session for a BGP session
+/// with a peer that has advertised the Graceful Restart Capability, it MUST
+/// retain the routes received from the peer ... and MUST mark them as stale
+/// routing information." So pathvectord closes the connection without a
+/// NOTIFICATION (shown on the wire by `pathvectord/tests/shutdown.rs`), and
+/// GoBGP keeps the route, stale, while pathvectord is gone.
+/// The Restart Time (120 s) is far longer than the test watches.
+///
+/// Before #340 `retain` sent a Cease here and GoBGP flushed the route: this
+/// test fails on that code.
+#[tokio::test]
+async fn retain_shutdown_leaves_a_graceful_restart_peer_without_n_holding_our_routes_stale() {
+    let h = originated(120, "retain", false).await;
+
+    stop_pathvectord(&h);
+
+    // Long enough for a flush to have shown, several times over.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        gobgp_stale(&h.gobgpd_id, RETAINED),
+        Ok(Some(true)),
+        "GoBGP should hold our route as stale after the stop"
+    );
+    let state = docker_output(&h.gobgpd_id, &["gobgp", "neighbor"]);
+    assert!(!state.contains("Establ"), "the session is down: {state}");
+}
+
+/// The same peer with `withdraw`, the default: the Cease is sent and GoBGP
+/// drops our route at once (RFC 4724 §4). Shows that the observation above
+/// can see a flush, and that `withdraw` is unchanged.
+#[tokio::test]
+async fn withdraw_shutdown_makes_a_graceful_restart_peer_without_n_drop_our_routes() {
+    let h = originated(120, "withdraw", false).await;
+
+    stop_pathvectord(&h);
+
+    wait_for_gobgp_rib_withdrawn(&h.gobgpd_id, RETAINED, Duration::from_secs(10))
+        .await
+        .expect("GoBGP retained our route after a Cease");
+}
+
+/// RFC 8538 §4, unchanged by #340: with "N" exchanged `retain` sends the plain
+/// Cease, which is "Graceful", and GoBGP keeps the route stale.
+#[tokio::test]
+async fn retain_shutdown_leaves_a_peer_that_exchanged_n_holding_our_routes_stale() {
+    let h = originated(120, "retain", true).await;
+
+    stop_pathvectord(&h);
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        gobgp_stale(&h.gobgpd_id, RETAINED),
+        Ok(Some(true)),
+        "GoBGP should hold our route as stale after a Graceful Cease"
+    );
 }
