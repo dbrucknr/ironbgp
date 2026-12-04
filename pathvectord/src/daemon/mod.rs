@@ -121,6 +121,8 @@ mod tests;
 #[cfg(test)]
 mod as_content_tests;
 #[cfg(test)]
+mod fib_change_tests;
+#[cfg(test)]
 mod ingress_drop_tests;
 #[cfg(test)]
 mod last_feasible_tests;

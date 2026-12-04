@@ -138,6 +138,19 @@ What is shown, with peer-observed checks:
   - the change was visible at the receiver after 1.7 s (p50), against 2.9 s;
   - RSS after the dump was 143 MiB lower.
 
+Re-evaluation after a kernel routing-table change (#421, ADR-034) re-runs
+selection only for the prefixes whose next hop resolves differently, 4,096
+prefixes or 2 ms per hold. With pathvectord in an unprivileged network
+namespace at 3M originated routes, 2 interleaved runs per build:
+
+- a kernel change no next hop resolves through, or one that re-resolves the
+  next hop without changing a selection: longest hold ≤ 2 ms, against 2.9–4.1
+  s; a block made meanwhile returned in ≤ 2 ms (p99), against 2.7–7.7 s;
+- a blackhole that makes every route unresolvable, and its removal (1 run per
+  build): longest hold 31 ms, against 24.7 s. The re-run is bounded, but the
+  propagation of 3M withdrawals or re-advertisements is built in the same
+  holds; bounding it stays with #107.
+
 Still open:
 
 - at 3M, a change made mid-dump still takes 1.7 s (p50) to reach the

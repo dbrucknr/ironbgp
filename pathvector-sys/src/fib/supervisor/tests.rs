@@ -1398,6 +1398,32 @@ fn check_ready_means_agreement(h: &Harness, step: &str) {
     }
 }
 
+/// The generation a Loc-RIB relies on (#421): a snapshot whose lookups can
+/// answer differently has a higher generation, and a higher generation has
+/// been signalled on the change channel.
+fn check_generation(h: &mut Harness, seen: &FibSnapshot, step: &str) -> FibSnapshot {
+    let now = h.snapshot();
+    assert!(
+        now.generation() >= seen.generation(),
+        "generation fell after {step}"
+    );
+    if !now.same_tracked(seen) {
+        assert!(
+            now.generation() > seen.generation(),
+            "tracked routes changed at generation {} after {step}",
+            now.generation()
+        );
+    }
+    if now.generation() > seen.generation() {
+        assert!(
+            h.changes.has_changed().unwrap(),
+            "generation raised without a change signal after {step}"
+        );
+    }
+    let _ = h.changes.borrow_and_update();
+    now
+}
+
 async fn run_model(initial: Vec<usize>, ops: Vec<Op>) {
     let routes = universe();
     let kernel = FakeKernel::with(
@@ -1407,6 +1433,8 @@ async fn run_model(initial: Vec<usize>, ops: Vec<Op>) {
             .collect::<Vec<_>>(),
     );
     let mut h = Harness::ready(&kernel).await;
+    let _ = h.changes.borrow_and_update();
+    let mut seen = h.snapshot();
     for (step, op) in ops.iter().enumerate() {
         match op {
             Op::Toggle(i) => {
@@ -1428,6 +1456,7 @@ async fn run_model(initial: Vec<usize>, ops: Vec<Op>) {
         }
         h.quiesce(Duration::from_millis(1)).await;
         check_ready_means_agreement(&h, &format!("step {step} ({op:?})"));
+        seen = check_generation(&mut h, &seen, &format!("step {step} ({op:?})"));
     }
 
     // Faults are finite, so the supervisor must converge. A scripted fault
