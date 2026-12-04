@@ -1168,6 +1168,72 @@ events and every management request waited (PR-1, ADR-020).
   stale marking, RPKI re-evaluation and dropping an Adj-RIB-Out. These remain PR-1 work
   (#281 part 4, #107).
 
+### Amendment (2026-12-04): what may wait ahead of a change, outside the daemon
+
+The walk lets a change made during a dump go before the rest of the dump. On its own that
+did not get the change to the wire. With a 3M-route dump to a receiver that reads slower
+than the daemon writes, a block went into the session's queue within milliseconds. It
+then reached the wire 0.5 s (p50) to 3.9 s (p99) after the call, in tcpdump. Two FIFOs it
+cannot pass sat ahead of it:
+
+- the session's UPDATE queue, 256 deep;
+- the kernel send buffer, which autotuned to `tcp_wmem`'s 4 MiB maximum.
+
+**Decision.**
+- The kernel may hold at most 64 KiB of unsent data on a BGP connection
+  (`TCP_NOTSENT_LOWAT`, Linux; `pathvector-session` `link::NOTSENT_LOWAT`).
+- The session's UPDATE queue is 16 deep (`UPDATE_CHANNEL`). A wait for room asks for half
+  of it.
+- Nagle's algorithm is off (`TCP_NODELAY`). The session batches its own writes, and with
+  Nagle on, a lone UPDATE waited up to a round trip for the ACK of earlier data.
+- The rest of the dump stays pending in the daemon, where changes take turns with it.
+
+Most of what is still ahead of a change is the receiver's own socket buffer, which the
+sender cannot shrink.
+
+**Measurements.** 3M routes, 4,096-octet messages, one BIRD receiver, delay to the wire
+in tcpdump from the call's start. Added round-trip time was netem delay in the
+receiver container's own namespace, on a Docker bridge. Dump time is first UPDATE to
+End-of-RIB on the wire, re-dumps to a receiver that already held the table.
+
+| Added RTT (srtt) | Queue / unsent | Runs | Re-dump, median | Mid-dump block p50 | p99 | Steady-state p99 |
+|---|---|---|---|---|---|---|
+| +1 ms (8.6 ms) | 32 / 128 KiB | 2 | 11.4 s | 110-161 ms | 381-421 ms | 1.2-6.1 ms |
+| +1 ms (8.6 ms) | 16 / 64 KiB | 2 | 11.8 s | 95-102 ms | 275-323 ms | 8.2-8.9 ms |
+| +10 ms (21 ms) | 32 / 128 KiB | 2 | 11.4 s | 133-137 ms | 329-407 ms | 10.2-10.4 ms |
+| +10 ms (21 ms) | 16 / 64 KiB | 2 | 11.7 s | 87-100 ms | 270-273 ms | 3.6-10.2 ms |
+| +30 ms (39 ms) | 32 / 128 KiB | 4 | 11.3 s | 128-141 ms | 323-905 ms | 27.0-27.7 ms |
+| +30 ms (39 ms) | 16 / 64 KiB | 4 | 11.5 s | 68-85 ms | 246-316 ms | 27.1-27.9 ms |
+| +30 ms (44 ms) | 16 / 64 KiB, no Nagle | 1 | 10.0 s | 77 ms | (see below) | 0.6 ms |
+
+- At +30 ms, the first dump to an empty receiver took a median of 2.90 s at 32 / 128 KiB
+  and 2.99 s at 16 / 64 KiB.
+- In every +30 ms run, about one change per dump was made between the receiver's
+  Established and the daemon's. It became part of the table and went out at its place
+  in the walk, up to 14 s later. It sets the max and, in one run, the p99.
+
+**Trade-offs.**
+- *Throughput.* Only unsent data is bounded, so the congestion window is not. But a pump
+  that runs late can leave the socket idle sooner. With the receiver at 30 ms, re-dumps
+  were 2% and first dumps 3% slower in median at 16 / 64 KiB, within the run-to-run
+  spread (re-dumps 9.5-12.3 s). Longer paths were not measured. Both values are
+  constants; if a deployment needs more, they can become settings, or the unsent bound
+  can scale with the measured round-trip time.
+- *Latency at smaller scale.* At 32 / 128 KiB and 1M routes, the p50 delay of a mid-dump
+  block rose from about 19 ms to 23-29 ms while the p99 fell from about 660 ms to
+  230-260 ms. The shallower queue is refilled more often, so a change more often finds it
+  non-empty.
+- *Teardown.* The Adj-RIB-Out a session replaces, at teardown or at establishment, is
+  freed on a blocking thread (`retire_off_lock`). That was half a second of a 1.0 s
+  teardown hold at 3M. Collecting the whole Loc-RIB for teardown propagation (#405) is
+  the other half.
+
+**Alternatives not taken.**
+- A priority lane for live changes. To keep per-prefix order (a later change must never
+  be overtaken by an earlier one), it needs sequence tracking of what is in flight.
+- jemalloc background threads. They did not shorten holds in a 3M run, and more pump
+  holds went over 4 ms.
+
 ---
 
 ## ADR-024 — `RemovePeer` sends Cease / Peer De-configured, without the shutdown message
