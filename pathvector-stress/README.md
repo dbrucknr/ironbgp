@@ -133,7 +133,8 @@ faster.
 ## `capacity`: origination capacity with receiving peers
 
 A second binary, `capacity`, sizes a daemon used as a large route-origination
-speaker. It originates N IPv4 prefixes through each daemon's API
+speaker. It originates N IPv4 (or, with `--family ipv6`, IPv6) prefixes
+through each daemon's API
 (pathvectord `OriginateRoutes`, GoBGP `AddPathStream`), almost all of them
 /32 host routes and one in 32 a /24, every one with the same attributes, and
 advertises them over eBGP to one or two BIRD receivers. Each verdict is read
@@ -173,17 +174,28 @@ receivers up on an empty table so routes go out as they are originated
 instead of in a table dump. `--extended-messages` makes the receivers offer
 RFC 8654 Extended Messages.
 
+`--family ipv6` (pathvectord only) originates IPv6 routes instead, carried
+in `MP_REACH_NLRI` (RFC 4760) over the same IPv4 sessions. Of every 32
+prefixes, 24 are /128s (`2a00::/16`, each in its own /64), 7 are /64s
+(`2b00::/16`) and one is a /48 (`2c00::/16`). Change prefixes are /128s
+from `fd64::/16`. The routes are originated with the daemon as next hop and
+sent its `local_ipv6`, so the host needs no IPv6 route; the receivers resolve
+it through a static `::/0`.
+
 ```bash
 just capacity --scales 1000000,3000000 --runs 2
 just capacity --receivers 1 --extended-messages --daemons pathvectord
 ```
 
 Results go to `target/capacity/results.md`; each run's directory holds the
-generated configs, daemon and BIRD logs, and every receiver reading
-(`receiver-r<i>.tsv`). Receivers are polled every 200 ms through
+generated configs, daemon and BIRD logs, every receiver reading
+(`receiver-r<i>.tsv`), and `run.txt` naming the daemon, address family,
+scale and run. Receivers are polled every 200 ms through
 `docker exec`, so times under about 0.3 s are at the resolution of the poll.
 The report starts with a `Run context:` line (commit, CPU, RAM, kernel, OS,
-Docker, image tags) so runs on different commits or hosts can be compared.
+Docker, image tags, address family) so runs on different commits or hosts can
+be compared. The settings line, the metrics and raw rows, and the CSV fields
+also name the family.
 
 ### Changes during a dump
 
