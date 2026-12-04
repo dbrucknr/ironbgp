@@ -26,7 +26,11 @@ use std::{
     time::Duration,
 };
 
-use tokio::{net::TcpStream, sync::watch};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    sync::watch,
+};
 use tracing::warn;
 
 #[cfg(any(test, feature = "test-util"))]
@@ -198,7 +202,9 @@ impl RtrClient {
     pub fn spawn(config: RtrConfig) -> (RtrHandle, tokio::task::JoinHandle<()>) {
         let shared = Arc::new(Shared::new());
         let handle = RtrHandle(Arc::clone(&shared));
-        let join = tokio::spawn(run(config, shared));
+        let (host, port) = (config.host.clone(), config.port);
+        let connect = move || TcpStream::connect((host.clone(), port));
+        let join = tokio::spawn(run(config, shared, connect));
         (handle, join)
     }
 }
@@ -252,15 +258,28 @@ impl RtrHandle {
 /// The client task: the reconnecting session loop, and — as an independent
 /// sibling future in the same task, so both stop together when the task is
 /// aborted — the expiry watcher. Neither ever completes.
-async fn run(config: RtrConfig, shared: Arc<Shared>) {
+///
+/// `connect` opens a transport connection to the cache; it is a parameter so
+/// that tests can drive the session over in-memory streams on a paused clock.
+async fn run<S, C, F>(config: RtrConfig, shared: Arc<Shared>, connect: C)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    C: FnMut() -> F,
+    F: Future<Output = std::io::Result<S>>,
+{
     tokio::select! {
-        () = run_session_loop(config, Arc::clone(&shared)) => {}
+        () = run_session_loop(config, Arc::clone(&shared), connect) => {}
         () = shared.watch_expiry() => {}
     }
 }
 
 /// Outer reconnect loop. Never returns except via task cancellation.
-async fn run_session_loop(config: RtrConfig, shared: Arc<Shared>) {
+async fn run_session_loop<S, C, F>(config: RtrConfig, shared: Arc<Shared>, mut connect: C)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    C: FnMut() -> F,
+    F: Future<Output = std::io::Result<S>>,
+{
     // `negotiated_version` persists across reconnects: once a server is known
     // to speak (or not speak) v1, later reconnect attempts reuse that
     // knowledge rather than re-running the v1-attempt-then-fallback dance
@@ -273,7 +292,7 @@ async fn run_session_loop(config: RtrConfig, shared: Arc<Shared>) {
     let mut negotiated_version = config.initial_version;
 
     loop {
-        match TcpStream::connect((config.host.as_str(), config.port)).await {
+        match connect().await {
             Ok(stream) => {
                 let result = run_one_connection(
                     &mut Connection::new(stream),
@@ -315,8 +334,8 @@ async fn run_session_loop(config: RtrConfig, shared: Arc<Shared>) {
 /// One TCP connection's lifecycle: repeated sync-then-idle cycles until an
 /// error occurs (malformed PDU, protocol violation, EOF, ...), at which
 /// point control returns to `run_session_loop` for backoff-and-reconnect.
-async fn run_one_connection(
-    connection: &mut Connection<TcpStream>,
+async fn run_one_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    connection: &mut Connection<S>,
     config: &RtrConfig,
     shared: &Arc<Shared>,
     version_hint: &mut RtrVersion,
@@ -385,8 +404,8 @@ async fn run_one_connection(
 /// Reset Query), and Error Code 2 (§8.4 — retry with a Reset Query). What
 /// each received PDU *means* is decided by [`Exchange`]; this function only
 /// performs the I/O and table effects the verdicts call for.
-async fn sync(
-    connection: &mut Connection<TcpStream>,
+async fn sync<S: AsyncRead + AsyncWrite + Unpin>(
+    connection: &mut Connection<S>,
     shared: &Arc<Shared>,
     negotiation: &mut Negotiation,
     version_hint: &mut RtrVersion,
@@ -604,8 +623,8 @@ const ERROR_REPORT_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Carries out the RFC-mandated reaction to a protocol [`Violation`]: send the
 /// Error Report (best effort), apply the consequence to the cached data, and
 /// return the error that ends the session.
-async fn reject(
-    connection: &mut Connection<TcpStream>,
+async fn reject<S: AsyncRead + AsyncWrite + Unpin>(
+    connection: &mut Connection<S>,
     shared: &Arc<Shared>,
     version: RtrVersion,
     violation: Violation,
@@ -640,8 +659,8 @@ async fn reject(
 /// Takes the *outcome* rather than doing the read, so the idle loop can race
 /// only the (cancellation-safe) read against its timer: once bytes are being
 /// rejected, nothing can interrupt the Error Report or its consequence.
-async fn received(
-    connection: &mut Connection<TcpStream>,
+async fn received<S: AsyncRead + AsyncWrite + Unpin>(
+    connection: &mut Connection<S>,
     shared: &Arc<Shared>,
     negotiation: Negotiation,
     read: Result<Frame, ReadError>,
