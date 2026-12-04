@@ -4,6 +4,7 @@ mod as_rules_tests;
 mod asn_width;
 #[cfg(test)]
 mod asn_width_tests;
+mod attr_frame;
 mod error;
 mod header;
 mod mp_attr;
@@ -15,6 +16,8 @@ mod open;
 mod outbound_bounds_tests;
 #[cfg(test)]
 mod prop_tests;
+#[cfg(test)]
+mod rfc7606_length_tests;
 #[cfg(test)]
 mod rfc7606_mp_tests;
 mod route_refresh;

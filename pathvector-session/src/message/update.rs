@@ -7,6 +7,7 @@ use pathvector_types::{
 
 use super::as_rules::apply_receive_rules;
 use super::asn_width::AsnWidth;
+use super::attr_frame::{Attributes, LengthConflict, RawAttribute};
 use super::error::CodecError;
 use super::header::{MessageType, encode_header};
 use super::mp_attr::{self, MpAttrError};
@@ -50,9 +51,10 @@ pub struct AttributeDecodeError {
 
 /// Outcome of decoding a BGP UPDATE message.
 ///
-/// Structural errors (truncated withdrawn-routes block, truncated attribute
-/// header) still return `Err(CodecError)` and require a session reset.
-/// Per-attribute decode errors produce a `Partial` outcome instead.
+/// Structural errors (a Withdrawn Routes or Total Attribute Length past the
+/// end of the message, a bad classic NLRI) still return `Err(CodecError)` and
+/// require a session reset. Anything wrong inside the Path Attributes field,
+/// lengths included, produces a `Partial` outcome instead.
 #[derive(Debug, PartialEq)]
 pub(super) enum UpdateDecodeOutcome {
     /// All attributes decoded without error.
@@ -157,6 +159,9 @@ const FLAGS_OT: u8 = FLAG_OPTIONAL | FLAG_TRANSITIVE;
 
 // ── Path attribute type codes ────────────────────────────────────────────────
 
+/// Recorded as the type code of an attribute so short that it has none (IANA
+/// reserves type 0).
+const ATTR_TYPE_UNREAD: u8 = 0;
 const ATTR_ORIGIN: u8 = 1;
 const ATTR_AS_PATH: u8 = 2;
 const ATTR_NEXT_HOP: u8 = 3;
@@ -217,11 +222,12 @@ impl UpdateMessage {
         let mut wd_cur = cur.fork(withdrawn_len)?;
         let withdrawn = decode_nlri_list_v4(&mut wd_cur)?;
 
-        // Path attributes — structural errors → session reset;
-        // per-attribute errors collected for RFC 7606 handling.
+        // Path attributes. Only a Total Attribute Length past the end of the
+        // message is structural (RFC 7606 §3(b)); what is inside the field is
+        // collected for RFC 7606 handling.
         let attrs_len = cur.read_u16()? as usize;
-        let mut attrs_cur = cur.fork(attrs_len)?;
-        let (attributes, attr_errors) = decode_path_attributes(&mut attrs_cur, asn_width)?;
+        let (attributes, attr_errors) =
+            decode_path_attributes(cur.read_bytes(attrs_len)?, asn_width);
 
         // Announced NLRIs — structural error → session reset.
         let announced = decode_nlri_list_v4(cur)?;
@@ -373,41 +379,55 @@ fn multiprotocol_error(type_code: u8, wire: &[u8], error: MpAttrError) -> Attrib
     }
 }
 
-/// Decode all path attributes from `cur`.
+/// RFC 7606 §4: an attribute length that conflicts with the Total Attribute
+/// Length is treat-as-withdraw, "unless some other, more severe error is
+/// encountered". A broken attribute that names itself `MP_REACH_NLRI` or
+/// `MP_UNREACH_NLRI` is that error: it was not "successfully parsed", so
+/// §3(j) rules treat-as-withdraw out.
+fn length_conflict(conflict: LengthConflict<'_>) -> AttributeDecodeError {
+    let policy = match conflict.type_code {
+        Some(type_code) if is_multiprotocol(type_code) => incorrect_multiprotocol(conflict.wire),
+        _ => AttributeErrorPolicy::TreatAsWithdraw,
+    };
+    AttributeDecodeError {
+        type_code: conflict.type_code.unwrap_or(ATTR_TYPE_UNREAD),
+        policy,
+        detail: "attribute length conflicts with the Total Attribute Length",
+    }
+}
+
+/// Decode all path attributes of one Path Attributes field.
 ///
-/// Structural errors (truncated header, can't advance past attribute bytes)
-/// return `Err(CodecError)` and require a session reset. Per-attribute value
-/// errors are recorded in the returned `Vec<AttributeDecodeError>` per
-/// RFC 7606 §5 — the bad attribute is skipped and parsing continues.
+/// Errors are recorded in the returned `Vec<AttributeDecodeError>` per
+/// RFC 7606 — a bad attribute is skipped and parsing continues, except after a
+/// length that conflicts with the field's (§4), where nothing further can be
+/// found.
 ///
 /// Duplicate type codes are also detected, per RFC 7606 §3(g): a duplicated
 /// `MP_REACH_NLRI` or `MP_UNREACH_NLRI` requires a full session reset; any
 /// other duplicated attribute (recognized or not) is silently discarded — the
 /// first occurrence is kept, later ones are dropped with no error at all.
 fn decode_path_attributes(
-    cur: &mut Cursor<'_>,
+    field: &[u8],
     asn_width: AsnWidth,
-) -> Result<(Vec<PathAttribute>, Vec<AttributeDecodeError>), CodecError> {
+) -> (Vec<PathAttribute>, Vec<AttributeDecodeError>) {
     let mut attrs = Vec::new();
     let mut errors: Vec<AttributeDecodeError> = Vec::new();
     let mut seen = [false; 256];
 
-    while cur.remaining() > 0 {
-        // Structural reads — any failure here means the attribute block is
-        // unsalvageable; propagate as session reset.
-        let start = cur.pos;
-        let flags = cur.read_u8()?;
-        let type_code = cur.read_u8()?;
-        let len = if (flags & FLAG_EXT_LEN) != 0 {
-            cur.read_u16()? as usize
-        } else {
-            cur.read_u8()? as usize
+    for attribute in Attributes::new(field) {
+        let RawAttribute {
+            flags,
+            type_code,
+            value,
+            wire,
+        } = match attribute {
+            Ok(attribute) => attribute,
+            Err(conflict) => {
+                errors.push(length_conflict(conflict));
+                break;
+            }
         };
-        // fork advances the outer cursor past this attribute's bytes
-        // unconditionally, so inner decode errors don't corrupt the stream.
-        let mut val = cur.fork(len)?;
-        // The whole attribute as received, for a NOTIFICATION's Data field.
-        let wire = &cur.data[start..cur.pos];
 
         // Duplicate attribute detection (RFC 7606 §3(g)).
         if seen[type_code as usize] {
@@ -482,14 +502,8 @@ fn decode_path_attributes(
             // whether they intended this as well-known; an unrecognized
             // *optional* attribute (Optional bit=1) is legitimate and
             // handled below via the ordinary `Unknown` fallback.
-            let mut data = vec![type_code];
-            if (flags & FLAG_EXT_LEN) != 0 {
-                data.extend_from_slice(&u16::try_from(len).unwrap_or(u16::MAX).to_be_bytes());
-            } else {
-                #[allow(clippy::cast_possible_truncation)]
-                data.push(len as u8);
-            }
-            data.extend_from_slice(val.read_remaining());
+            // Everything but the flags octet.
+            let data = wire[1..].to_vec();
             errors.push(AttributeDecodeError {
                 type_code,
                 policy: AttributeErrorPolicy::SessionReset {
@@ -504,19 +518,19 @@ fn decode_path_attributes(
         }
 
         let decoded = match type_code {
-            ATTR_MP_REACH_NLRI => mp_attr::decode_reach(val.read_remaining())
+            ATTR_MP_REACH_NLRI => mp_attr::decode_reach(value)
                 .map(PathAttribute::MpReachNlri)
                 .map_err(|e| multiprotocol_error(type_code, wire, e)),
-            ATTR_MP_UNREACH_NLRI => mp_attr::decode_unreach(val.read_remaining())
+            ATTR_MP_UNREACH_NLRI => mp_attr::decode_unreach(value)
                 .map(PathAttribute::MpUnreachNlri)
                 .map_err(|e| multiprotocol_error(type_code, wire, e)),
-            _ => decode_attr_value(flags, type_code, &mut val, asn_width).map_err(|e| {
-                AttributeDecodeError {
+            _ => decode_attr_value(flags, type_code, &mut Cursor::new(value), asn_width).map_err(
+                |e| AttributeDecodeError {
                     type_code,
                     policy: rfc7606_policy(type_code),
                     detail: error_detail(&e),
-                }
-            }),
+                },
+            ),
         };
         match decoded {
             Ok(attr) => attrs.push(attr),
@@ -527,7 +541,7 @@ fn decode_path_attributes(
     apply_receive_rules(&mut attrs, &mut errors);
     reconcile_as4_attributes(&mut attrs, &mut errors, asn_width);
 
-    Ok((attrs, errors))
+    (attrs, errors)
 }
 
 #[allow(clippy::too_many_lines)]
