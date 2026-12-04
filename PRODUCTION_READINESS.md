@@ -148,7 +148,19 @@ Still open:
 - other whole-table work under the lock is not walked: peer teardown
   propagation (dropping a 3M-route Adj-RIB-Out), GR stale marking and RPKI
   re-evaluation; nor is growing a non-empty Adj-RIB-Out during
-  re-evaluation;
+  re-evaluation. The #107 survey (`daemon/lock_hold_survey_tests.rs`, 3M
+  routes) measured the state of this list on 2026-12-04:
+  - fixed:
+    - GR Restart Time expiry: 4.25 s → 70–77 ms in-process, 3.2–3.4 s →
+      0.06 s in the capacity harness;
+    - the RIB copy that a write paid while a route listing or watch held a
+      snapshot: 0.5 s → none (ADR-033);
+  - in the origination profile, within budget: stale marking 5–15 ms, RPKI
+    re-evaluation with nothing received ~0 ms;
+  - still over budget:
+    - with 3M *received* routes, RPKI re-evaluation takes 9.2 s, GR stale
+      marking 6.4 s, the End-of-RIB stale sweep 6.9 s, and expiry 5.4 s;
+    - any kernel routing-table change takes 1.7 s (#421);
 - no deployment-scale soak has been run.
 
 Teardown, GR recovery, route refresh, RPKI cache replacement and export
@@ -350,7 +362,7 @@ Its passing runs are not readiness evidence.
 |---|---|
 | Harness implemented | yes |
 | Smoke and bounded runs | smoke and 5- and 15-minute long runs pass against `main` at `d07b3d1c` with formerly expected failures required. Earlier passes stay invalid for the re-advertisement check and did not check some message lengths or the RSS peak after the cycles. Remaining known failures are reported as expected failures and preserved as fixtures |
-| Combined candidate verified, expected failures required | partly: recovery after protocol errors (#164), the reset of a stalled peer, a persisted import restriction (#237) and next-hop resolution apart from `fib_table` (#300, by fixture) are required. Since #281 part 2 a full queue no longer resets a peer, so the stalled-peer hook (`overflow-from-management-changes-acted-on`), which expects that reset, has to be revised before the next run. #281 is open; TLS and RIB/FIB are not exercised |
+| Combined candidate verified, expected failures required | partly: recovery after protocol errors (#164), a persisted import restriction (#237), next-hop resolution apart from `fib_table` (#300, by fixture) and the #281 part 2 outbound contract are required. The stalled-peer checks were revised for #281 part 2 (PR #379), which removed the reset of a peer with a full queue: a stalled peer's session must now be kept, with nothing it is owed lost, until its RFC 9687 `SendHoldTime`, and closed then (new hook `stalled-peer-closed-by-send-hold-timer`); the batch and table-dump hooks require delivery. No soak has been run with the revised checks yet. #281 is open for part 3; TLS and RIB/FIB are not exercised |
 | **Release gate:** uninterrupted soak of at least 24 hours, and a longer one, run by hand on a dedicated machine, results retained | **outstanding** |
 
 No CI workflow runs the harness yet (one with a pull-request smoke run and

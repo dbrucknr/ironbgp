@@ -560,3 +560,123 @@ fn session_loss_emits_route_events_only_for_changed_v4_prefixes() {
         assert!(!msg.withdrawn.contains(&other_n4()), "{msg:?}");
     }
 }
+
+// ── What a Graceful Restart expiry says about other peers' routes (#107) ────
+//
+// RFC 4724 §4.2: "If the session does not get re-established within the
+// "Restart Time" that the peer advertised previously, the Receiving Speaker
+// MUST delete all the stale routes from the peer that it is retaining."
+// RFC 8538 §4.1 amends the consecutive-restart sentence of that section, not
+// this one. What the deletion changes is advertised as any other change is
+// (RFC 4271 §9.2): the newly unfeasible and newly installed routes, so only
+// the prefixes whose best route was the expired peer's.
+
+/// A (Graceful Restart for both families) supplies `n4()` and `n6()`; C
+/// supplies `other_n4()` and `other_n6()`, which A never announced. A's
+/// session has been lost and its routes are held as stale.
+fn expiring_a() -> (DaemonState, Receivers) {
+    let (mut state, mut rx) = established();
+    establish_a_with_gr(&mut state, &[AfiSafi::IPV4_UNICAST, AfiSafi::IPV6_UNICAST]);
+    feed(&mut state, PEER_A, announce_v4(&[AS_A]));
+    feed(&mut state, PEER_A, announce(n6(), &[AS_A]));
+    let mut other = announce_v4(&[AS_C]);
+    other.announced = vec![other_n4()];
+    feed(&mut state, PEER_C, other);
+    feed(&mut state, PEER_C, announce(other_n6(), &[AS_C]));
+    state.on_terminated(IpAddr::V4(PEER_A), TerminationReason::Unclean, true);
+    drain(&mut state, &mut rx);
+    (state, rx)
+}
+
+/// The `RouteEvent`s A's Restart Time expiry emits, as `(type, prefix)`.
+fn expiry_events(state: &mut DaemonState) -> Vec<(proto::RouteEventType, String)> {
+    let mut events = state.route_tx.subscribe();
+    state.on_gr_deadline_expired(IpAddr::V4(PEER_A));
+    v4_route_events(&mut events)
+}
+
+/// A `watch_routes` subscriber hears that A's two stale routes were
+/// withdrawn, and nothing about C's, which did not change.
+#[test]
+fn gr_restart_time_expiry_emits_route_events_only_for_the_stale_routes_it_removes() {
+    let (mut state, _rx) = expiring_a();
+
+    assert_eq!(
+        expiry_events(&mut state),
+        [
+            (proto::RouteEventType::Withdrawn, n4().to_string()),
+            (proto::RouteEventType::Withdrawn, n6().to_string()),
+        ]
+    );
+}
+
+/// Negative control for the test above: an expiry that re-announces the
+/// whole Loc-RIB, as it did before #107, reports C's unchanged prefix too,
+/// and the check fails.
+#[test]
+fn the_expiry_event_check_fails_when_the_whole_table_is_re_propagated() {
+    let _mutant = super::mutants::activate(super::mutants::Mutant::WholeTableOnExpiry);
+    let (mut state, _rx) = expiring_a();
+
+    let events = expiry_events(&mut state);
+
+    assert!(
+        events.contains(&(proto::RouteEventType::Announced, other_n4().to_string())),
+        "{events:?}"
+    );
+}
+
+/// The other peers are sent the withdrawal of A's routes, in both families,
+/// and nothing about C's.
+#[test]
+fn gr_restart_time_expiry_withdraws_the_stale_routes_and_nothing_else() {
+    let (mut state, mut rx) = expiring_a();
+
+    state.on_gr_deadline_expired(IpAddr::V4(PEER_A));
+
+    let to_b = sent_to(&mut state, &mut rx, PEER_B);
+    assert!(withdraws_v4(&to_b) && withdraws_v6(&to_b), "{to_b:?}");
+    for msg in &to_b {
+        assert!(!msg.announced.contains(&other_n4()), "{msg:?}");
+        assert!(!msg.withdrawn.contains(&other_n4()), "{msg:?}");
+        assert!(
+            !msg.attributes.iter().any(|a| matches!(a,
+                PathAttribute::MpReachNlri(r) if r.prefixes.contains(&Prefix::V6(other_n6())))
+                || matches!(a,
+                PathAttribute::MpUnreachNlri(u) if u.prefixes.contains(&Prefix::V6(other_n6())))),
+            "{msg:?}"
+        );
+    }
+}
+
+/// An IPv4 prefix C also holds, by a longer path, is replaced at B by C's
+/// route when A's stale one expires (the newly installed route, RFC 4271
+/// §9.2), and reported as such.
+#[test]
+fn gr_restart_time_expiry_replaces_a_v4_route_with_the_alternative() {
+    let (mut state, mut rx) = established();
+    establish_a_with_gr(&mut state, &[AfiSafi::IPV4_UNICAST]);
+    feed(&mut state, PEER_A, announce_v4(&[AS_A]));
+    feed(&mut state, PEER_C, announce_v4(&[AS_C, 65300, 65301]));
+    state.on_terminated(IpAddr::V4(PEER_A), TerminationReason::Unclean, true);
+    drain(&mut state, &mut rx);
+
+    let events = expiry_events(&mut state);
+
+    assert_eq!(
+        events,
+        [(proto::RouteEventType::Announced, n4().to_string())]
+    );
+    let to_b = sent_to(&mut state, &mut rx, PEER_B);
+    let replacement = to_b
+        .iter()
+        .find(|m| m.announced.contains(&n4()))
+        .expect("C's route for n4 is announced to B");
+    assert!(
+        replacement.attributes.iter().any(|a| matches!(a,
+            PathAttribute::AsPath(p) if p.segments().iter()
+                .flat_map(|s| s.asns().iter().map(|a| a.as_u32()))
+                .eq([LOCAL_AS, AS_C, 65300, 65301]))),
+        "{replacement:?}"
+    );
+}
