@@ -9,6 +9,8 @@
 # Their coverage answers different questions, so they are reported as
 # separate components. Tooling coverage stays visible, but it no longer moves
 # the headline `codecov/project` status, which tracks product crates only.
+# Codecov posts the project statuses only on a plan that includes project
+# coverage (DECISIONS.md ADR-031); components and patch status work without.
 # A new workspace crate must be added to one of the two path lists below
 # (anchored at the project statuses, reused by the components).
 

@@ -1559,3 +1559,9 @@ blocking later is a one-line change once a target has been chosen from observed 
 * Each PR runs the coverage job (about ten minutes, in parallel with the other jobs).
 * A new workspace crate must be added to one of the two path lists in `codecov.yml`, or it
   counts toward neither component nor the headline status.
+* In the negative controls Codecov did not post any `codecov/project` status. Its pricing
+  page lists project coverage only on the Pro plan, which is the likely reason. The controls
+  on #416 confirmed that components and the informational patch status work, and that the
+  product component dropped from 96.90% to 94.27% when untested product code was added,
+  but no project status was posted to pass or fail. The status configuration takes effect
+  only on a plan that includes project coverage.
