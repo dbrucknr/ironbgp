@@ -163,6 +163,29 @@ async fn a_crash_after_a_planned_restart_claims_nothing() {
     assert_eq!(session.forwarding_state_bits(), [false, false]);
 }
 
+/// A planned stop that cannot write its record (here the temporary file it
+/// writes first is in the way as a directory) is logged, the stop still
+/// succeeds, and the next start counts as unplanned: the failure falls back
+/// to F = 0, never to a claim.
+#[tokio::test]
+async fn a_planned_restart_that_cannot_be_recorded_claims_nothing() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, true);
+    let (daemon, _session) = first_run(&site, &peer).await;
+    let in_the_way = site.dir.path().join("config.toml.tmp");
+    std::fs::create_dir(&in_the_way).unwrap();
+    let log = daemon.log.clone();
+    stop(daemon).await;
+    assert!(!record(&site).exists());
+    let text = std::fs::read_to_string(log).unwrap();
+    assert!(text.contains("cannot record the planned restart"), "{text}");
+    std::fs::remove_dir(&in_the_way).unwrap();
+
+    let mut daemon = site.start().await;
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(session.forwarding_state_bits(), [false, false]);
+}
+
 /// With the setting off, the same planned restart is unchanged from before
 /// ADR-027: no record is written, and F is 0 (RFC 4724 §4.1, "Unless allowed
 /// via configuration").
