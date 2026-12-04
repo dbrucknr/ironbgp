@@ -17,6 +17,13 @@ pub const HOLD: u16 = 9;
 /// The daemon's `connect_retry_time` for every peer, so that a reset peer is
 /// accepted again within seconds.
 const CONNECT_RETRY_SECS: u16 = 2;
+/// The daemon's `max_idle_hold_time` for every peer. Since PR #383 the daemon
+/// refuses a peer while its `IdleHoldTimer` runs (RFC 4271 §8.2.2), and damps
+/// a peer whose sessions keep ending within a minute by doubling that hold up
+/// to 60 s (§8.1.1 `DampPeerOscillations`). The workload resets the same
+/// peers every cycle on purpose, so with the default a reconnect would wait
+/// out the damping, longer than any step's deadline.
+const MAX_IDLE_HOLD_SECS: u16 = 2;
 
 /// One simulated peer's part in the workload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -176,9 +183,11 @@ pub fn daemon_config_template() -> String {
         let _ = write!(
             s,
             // Port 1: the daemon's own dials are refused, so every session is
-            // the one the simulated peer opens.
+            // the one the simulated peer opens. No bound on restarts after a
+            // Cease (RFC 4486 §4): sources are reset with one every cycle.
             "\n[[peers]]\naddress = \"{}\"\nport = 1\nremote_as = {}\nhold_time = {HOLD}\n\
-             connect_retry_time = {CONNECT_RETRY_SECS}\nimport_default = \"{import}\"\n\
+             connect_retry_time = {CONNECT_RETRY_SECS}\nmax_idle_hold_time = {MAX_IDLE_HOLD_SECS}\n\
+             automatic_retry_limit = 0\nimport_default = \"{import}\"\n\
              export_default = \"{export}\"\n",
             spec.addr, spec.asn
         );
@@ -239,5 +248,11 @@ mod tests {
         assert_eq!(toml.matches("[[peers]]").count(), Role::ALL.len());
         assert_eq!(toml.matches("export_default = \"accept\"").count(), 3);
         assert_eq!(toml.matches("import_default = \"accept\"").count(), 5);
+        assert_eq!(
+            toml.matches("max_idle_hold_time = 2\nautomatic_retry_limit = 0\n")
+                .count(),
+            Role::ALL.len(),
+            "every peer can come back within seconds, however often it is reset"
+        );
     }
 }

@@ -601,6 +601,14 @@ stopped and 510 s after the queue was first seen full. Each verdict is
 also a pure function (`src/soak/runner/outbound.rs`), with unit tests that
 reject each of these failures and a close too early or too late.
 
+Full `smoke` runs, seed 236, same host (functional, not a baseline):
+
+| Daemon | Verdict | Elapsed | What failed |
+|---|---|---|---|
+| `main` at `5e34e4f` | PASS | 777 s | nothing: 25 of 25 checks, the six required hooks |
+| `main` at `4c20663`, before #379 | FAIL | 286 s | `slow-peer-held-others-unaffected`, `slow-peer-recovers`, `no-unexpected-session-reset`, `downstream-no-missing-routes`, `withdraw-latency-bounded`, and the four #281 hooks, each with NOTIFICATION 6/8 |
+SMOKE_ROWS_PLACEHOLDER
+
 `readiness-endpoints` and `task-metrics` are not required: they would pass with
 the #235 supervision wrong, as long as `/readyz` answered and a task series
 existed.
@@ -667,7 +675,7 @@ meaningful and must go when its issue is fixed:
 |---|---|---|
 | The main workload uses few distinct attribute sets | #281 part 3 (the dump still marks the whole table in one pass under the write lock) | give originated routes distinct attributes. The cap of 200 on `burst_routes`, which kept a burst from overflowing the queue, was removed with PR #379, after which an overflow only waits |
 | `LOCAL_PREF` missing toward internal peers is tolerated per route, and judged once by the hook | #231 | replace `LocalPrefRule::KnownGap` in `workload.rs` with a required value |
-| `connect_retry_time = 2` and reconnects that retry | #108 (120 s default, and connections accepted while Idle) | add a run with default timers |
+| `connect_retry_time = 2`, `max_idle_hold_time = 2`, `automatic_retry_limit = 0`, and reconnects that retry | the restart timing of PR #383 (#108): a peer refused during its `IdleHoldTimer`, damped up to 60 s when its sessions keep ending within a minute, and left Idle after 10 consecutive refusing Ceases (RFC 4486 §4). The workload resets the same peers every cycle, so with the defaults a reconnect waits longer than any step's deadline | add a run with default timers whose resets are spaced, or whose deadlines allow for damping |
 | The harness restarts the daemon itself before the controller replays | #237 instance ID | make the controller detect the restart |
 
 The no-op UPDATE the slow-peer step used to send, standing in for ongoing BGP
