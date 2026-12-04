@@ -11,6 +11,17 @@
 //! (§4). So `withdraw` mode, which ends the peering for good, sends a Hard
 //! Reset that carries the Cease; `retain` sends the Cease alone.
 //!
+//! Issue #340: a Graceful Restart peer **without** "N" flushes on any
+//! NOTIFICATION (RFC 4724 §4: "the normal BGP procedures MUST be followed when
+//! the TCP session terminates due to the sending or receiving of a BGP
+//! NOTIFICATION message") and retains on a TCP failure (§4.2: "When the
+//! Receiving Speaker detects termination of the TCP session for a BGP session
+//! with a peer that has advertised the Graceful Restart Capability, it MUST
+//! retain the routes"). So `retain` closes its connection with no NOTIFICATION
+//! at all. That a real Graceful Restart implementation then keeps the routes
+//! is shown with GoBGP in `pathvector-e2e`
+//! (`graceful_restart_phase2.rs`, `retain_shutdown_*`).
+//!
 //! What these cannot show: that the daemon removes the kernel routes it
 //! installed. That needs `CAP_NET_ADMIN`, which `common` refuses to run with
 //! (it would write the main routing table), and a kernel to write to. It is
@@ -23,7 +34,7 @@ use std::time::Duration;
 use common::*;
 use pathvector_client::{DaemonClient as _, types::SessionState};
 use pathvector_session::message::{
-    CeaseError, NotificationError, NotificationMessage, decode_shutdown_message,
+    BgpMessage, CeaseError, NotificationError, NotificationMessage, decode_shutdown_message,
 };
 
 /// RFC 8538 §2: the Restart Flags' "N" bit.
@@ -212,6 +223,77 @@ async fn retain_mode_sends_no_hard_reset_to_a_peer_that_exchanged_the_n_bit() {
         "{}",
         daemon.log_text()
     );
+}
+
+/// What [`retain_mode_sends_no_hard_reset_to_a_peer_that_exchanged_the_n_bit`]
+/// shows for a peer with "N", for one without: Graceful Restart negotiated
+/// (the test peer always advertises it; the daemon lists both families with
+/// `graceful_restart_time = 120`), so the connection ends with nothing before
+/// it, and the process still exits 0 (nothing was owed).
+#[tokio::test]
+async fn retain_mode_closes_without_a_notification_to_a_graceful_restart_peer_without_n() {
+    let peer = FakePeer::bind().await;
+    let site = site(
+        &peer,
+        &format!("shutdown_mode = \"retain\"\nshutdown_message = \"{REASON}\""),
+    );
+    let mut daemon = site.start().await;
+    let mut session = peer.accept_with(0).await;
+    assert_eq!(session.restart_flags() & N_BIT, N_BIT, "the daemon sets N");
+
+    daemon.signal("TERM");
+
+    let sent = session.messages_until_closed().await;
+    assert!(
+        sent.iter()
+            .all(|m| !matches!(m, BgpMessage::Notification(_))),
+        "a NOTIFICATION was sent: {sent:?}"
+    );
+    let status = daemon.exit_status(within_the_deadline()).await;
+    assert_eq!(status.code(), Some(0), "{}", daemon.log_text());
+    let log = daemon.log_text();
+    assert!(log.contains("closing without a NOTIFICATION"), "{log}");
+}
+
+/// A peer without Graceful Restart keeps nothing whatever the daemon does, so
+/// `retain` tells it, as RFC 4486 §4 asks.
+#[tokio::test]
+async fn retain_mode_sends_the_cease_to_a_peer_without_graceful_restart() {
+    let peer = FakePeer::bind().await;
+    let site = site(
+        &peer,
+        &format!("shutdown_mode = \"retain\"\nshutdown_message = \"{REASON}\""),
+    );
+    let mut daemon = site.start().await;
+    let mut session = peer.accept_without_graceful_restart().await;
+
+    daemon.signal("TERM");
+
+    assert_administrative_shutdown(&session.notification().await, REASON);
+    let status = daemon.exit_status(within_the_deadline()).await;
+    assert_eq!(status.code(), Some(0), "{}", daemon.log_text());
+}
+
+/// With `graceful_restart_time = 0` the daemon's capability lists no family, so
+/// the peer has nothing to retain (RFC 4724 §4.2: "for all the address families
+/// that were previously received in the Graceful Restart Capability"): the
+/// Cease is sent.
+#[tokio::test]
+async fn retain_mode_sends_the_cease_when_the_daemon_lists_no_family() {
+    let peer = FakePeer::bind().await;
+    let mut site = site(
+        &peer,
+        &format!("shutdown_mode = \"retain\"\nshutdown_message = \"{REASON}\""),
+    );
+    site.graceful_restart_time = 0;
+    let mut daemon = site.start().await;
+    let mut session = peer.accept_with(0).await;
+
+    daemon.signal("TERM");
+
+    assert_administrative_shutdown(&session.notification().await, REASON);
+    let status = daemon.exit_status(within_the_deadline()).await;
+    assert_eq!(status.code(), Some(0), "{}", daemon.log_text());
 }
 
 async fn received(daemon: &mut Daemon) -> u32 {

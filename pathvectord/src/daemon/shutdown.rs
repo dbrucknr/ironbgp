@@ -10,7 +10,9 @@
 //! - the event loop stops after the event it is on, so no route is learned,
 //!   withdrawn or advertised on account of what happens next;
 //! - UPDATEs the event loop had already handed to a session may still be
-//!   written ahead of the NOTIFICATION, and none are produced after it;
+//!   written ahead of the NOTIFICATION (or, in `retain` mode for a Graceful
+//!   Restart peer without the "N" bit, ahead of the close that replaces it),
+//!   and none are produced after it;
 //! - prefixes still owed to a session (`daemon::pump`) stay owed: the waits
 //!   for room in its queue belong to the event loop and stop with it, so a
 //!   dump in progress is abandoned, not finished;
@@ -154,6 +156,8 @@ impl Sessions for DaemonSessions {
         // A session emits `Retired` once the connection it was closing has
         // written its NOTIFICATION or given up, and says which (RFC 4271 §3
         // assumes a graceful close: what was written before it is delivered).
+        // One closed without a NOTIFICATION (`retain`, Graceful Restart
+        // without "N") owed none, and counts as clean once closed.
         let mut events = self.events.lock().await.take();
         let mut discarded = 0_usize;
         if let Some(events) = events.as_mut() {
@@ -280,7 +284,7 @@ mod tests {
             let first = receiver.recv().await;
             assert!(matches!(
                 first,
-                Some(SessionCommand::HardStop(_) | SessionCommand::Notification(_))
+                Some(SessionCommand::HardStop(_) | SessionCommand::StopForRestart(_))
             ));
             drop(receiver);
         });
