@@ -1640,7 +1640,10 @@ associated with this connection".
    one (`peer_session`), with the Graceful Restart bits that `AddPeer` would use for a
    peer this process has been Established with. It is not started while the startup
    gate holds sessions or a maximum-prefix hold-down is in force: whatever releases those
-   starts it, as it would the original.
+   starts it, as it would the original. That is decided when its command sender is
+   installed, under the state write lock that releasing a hold also takes, not when it
+   is built: a hold that expired in between would otherwise find no sender and leave the
+   replacement stopped for good (review of #419).
 
 4. **Backoff.** The delay is 1 s after the first death, doubling with each death in a
    row up to 5 min. A death more than 10 min after the previous one starts a new run.
