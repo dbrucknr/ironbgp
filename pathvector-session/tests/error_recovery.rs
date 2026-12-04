@@ -13,8 +13,8 @@
 //!   unexpected message."
 //! * RFC 4271 §8.2.2 leaves each of these in Idle. When it is started again is
 //!   local policy (§8.1.1 `AllowAutomaticStart`): here, after the
-//!   `ConnectRetry` interval. `ManualStop` and a stop carrying a NOTIFICATION
-//!   are not undone.
+//!   `IdleHoldTimer` (`tests/reconnect_timing.rs` has its timing). `ManualStop`
+//!   and a stop carrying a NOTIFICATION are not undone.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -57,6 +57,7 @@ fn config(peer_addr: SocketAddr, connect_retry_time: Duration) -> SessionConfig 
         public_as: 65001,
         peer_addr,
         tcp_md5: None,
+        idle_hold: pathvector_session::transport::IdleHoldPolicy::default(),
         connect_retry_time,
         send_hold_time: pathvector_session::fsm::SendHoldTime::default(),
     }

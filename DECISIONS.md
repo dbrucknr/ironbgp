@@ -1048,6 +1048,60 @@ with every other network on the host; the fixed pools keep test networks apart f
 - Whole-test retries are not a remedy for setup collisions. The e2e retry in
   `.config/nextest.toml` stays for the host-port race it documents.
 
+## ADR-023 — Automatic restarts: a damped IdleHoldTimer, bounded per RFC 4486 §4
+
+**Date:** 2026-12-03  
+**Status:** Accepted (issues #108, #225)
+
+### Context
+
+RFC 4271 leaves restarting a session that has gone to Idle to local policy (§8.1.1
+`AllowAutomaticStart`), with an `IdleHoldTime` "the BGP peer is held in the Idle state
+prior to allowing the next automatic restart" and optional `DampPeerOscillations`. The
+session used the ConnectRetryTimer for this, so it waited `connect_retry_time` (120 s by
+default, the §10 suggestion) in Idle, refusing the peer's connections. For a blocking
+controller with one eBGP peer, that is two minutes without its routes after any reset,
+and it can exceed the Restart Time a Graceful Restart peer keeps them for (RFC 4724
+§4.2). Lowering `connect_retry_time` would also shorten the pace of failing dials, which
+§8.2.2 says "SHOULD be sufficiently large to allow TCP initialization", and would retry
+a refusing peer quickly forever. RFC 4486 §4 recommends damping and "an upper bound on
+the number of consecutive automatic retries" after a refusing Cease.
+
+### Decision
+
+- The FSM starts an IdleHoldTimer, never the ConnectRetryTimer, on every teardown to Idle
+  that should come back; its expiry is the AutomaticStart. Idle ignores ConnectRetry
+  expiry (§8.2.2). ConnectRetry paces only Connect and Active.
+- The transport owns the hold's length (`IdleHoldPolicy`, `Damping`): 1 s, doubling per
+  restart after a session shorter than 60 s (or none), capped at 60 s; reset by 60 s
+  Established or `ManualStart`. Floor 1 s.
+- RFC 4486 §4 bound: after `cease_retry_limit` (10) consecutive restarts ended by the
+  peer's Cease Administrative Shutdown, Peer De-configured, Connection Rejected or Out of
+  Resources (Hard Reset judged by its inner subcode), the session stays Idle until `Start`.
+  Other ends (connection loss, hold expiry, Administrative Reset) are retried without
+  bound: they are the losses the blocking controller must recover from.
+- The daemon applies the same knob (`automatic_retry_limit`) to `max_prefixes_restart`.
+- `StartPeer` is the administrative intervention: `ManualStart` plus release of a
+  maximum-prefix hold-down, keeping the peer's settings. Its `Start` must reach the
+  session after any hold-down stop the event loop has already decided, which it sends
+  after releasing the state lock: such a stop is registered (`UnqueuedStops`) under the
+  lock until its send returns, and `StartPeer` returns `UNAVAILABLE` meanwhile. Queued
+  first, the `Start` would be ignored by the still-Established session.
+
+Rejected: retrying immediately (no hold): a peer that rejects every OPEN would be dialled
+in a loop. Unbounded retries after a refusing Cease: contrary to RFC 4486 §4's SHOULD.
+Jitter on the hold: §10 asks it for ConnectRetry, not IdleHold; left with the ConnectRetry
+jitter item in `TODO.md`.
+
+### Consequences
+
+- A lost session redials after about 1 s; a dial that then fails waits
+  `connect_retry_time` in Active, accepting the peer's connection.
+- A peer that answers every OPEN with Administrative Shutdown stops being dialled after
+  10 tries until `StartPeer`; `automatic_retry_limit = 0` disables the bound.
+- The session-level stop is visible only as an error log and
+  `pathvector_session_automatic_restarts_stopped_total`, not in `ListPeers`.
+
 ---
 
 ## ADR-024 — `RemovePeer` sends Cease / Peer De-configured, without the shutdown message

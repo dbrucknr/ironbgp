@@ -26,6 +26,8 @@ pub(crate) const RPC_ACCESS: &[(&str, RpcAccess)] = {
         ("/pathvector.v1.PeerService/RemovePeer", Write),
         // Changes no configuration, but makes the peer re-send its routes.
         ("/pathvector.v1.PeerService/SoftReset", Write),
+        // Starts a session that is held down.
+        ("/pathvector.v1.PeerService/StartPeer", Write),
         ("/pathvector.v1.PeerService/CompleteReplay", Write),
         ("/pathvector.v1.RibService/GetBestRoute", Read),
         ("/pathvector.v1.RibService/ListRoutes", Read),
@@ -312,6 +314,7 @@ mod tests {
                 "AddPeer",
                 "RemovePeer",
                 "SoftReset",
+                "StartPeer",
                 "CompleteReplay",
                 "SetImportDefault",
                 "SetExportDefault",

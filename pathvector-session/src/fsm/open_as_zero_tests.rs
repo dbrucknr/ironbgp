@@ -69,7 +69,7 @@ fn assert_bad_peer_as(config: FsmConfig, peer: OpenMessage) {
             FsmOutput::StopHoldTimer,
             FsmOutput::CloseTcpConnection,
             // A later connection is judged on its own OPEN.
-            FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+            FsmOutput::StartIdleHoldTimer,
         ],
         "{what}"
     );
@@ -180,7 +180,7 @@ fn no_open_is_sent_if_the_reconnect_capabilities_claim_as_zero() {
         let mut fsm = Fsm::new(config());
         fsm.set_reconnect_capabilities(vec![Capability::FourByteAsn(0)]);
         super::reconnect_capabilities_tests::establish_and_lose(&mut fsm);
-        fsm.process(FsmInput::ConnectRetryTimerExpired);
+        fsm.process(FsmInput::IdleHoldTimerExpired);
         if via_active {
             fsm.process(FsmInput::TcpFailed);
         }

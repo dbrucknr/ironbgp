@@ -51,6 +51,7 @@ fn config(peer_addr: SocketAddr) -> SessionConfig {
         public_as: 65001,
         peer_addr,
         tcp_md5: None,
+        idle_hold: pathvector_session::transport::IdleHoldPolicy::default(),
         connect_retry_time: CONNECT_RETRY,
         send_hold_time: pathvector_session::fsm::SendHoldTime::default(),
     }
@@ -243,6 +244,7 @@ async fn notification_before_established_stops_the_session() {
         public_as: 65001,
         peer_addr: listener.local_addr().unwrap(),
         tcp_md5: None,
+        idle_hold: pathvector_session::transport::IdleHoldPolicy::default(),
         connect_retry_time: CONNECT_RETRY,
         send_hold_time: pathvector_session::fsm::SendHoldTime::default(),
     });

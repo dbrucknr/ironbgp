@@ -204,6 +204,32 @@ service PeerService {
   ///   FAILED_PRECONDITION — session is not currently established
   rpc SoftReset(SoftResetRequest) returns (SoftResetResponse);
 
+  /// Starts a peer's BGP session that the daemon is holding down, keeping
+  /// the peer's settings: RFC 4271 §8.1.2 ManualStart.
+  ///
+  /// A session is held down after a maximum-prefix limit (timed with
+  /// max_prefixes_restart, or for good without it), and after
+  /// automatic_retry_limit consecutive automatic restarts: of a peer that
+  /// keeps refusing the session with a Cease (Administrative Shutdown, Peer
+  /// De-configured, Connection Rejected or Out of Resources), or of one that
+  /// keeps exceeding its prefix limit. RFC 4486 §4 stops retries there "until
+  /// some administrative intervention"; this is it. The counts of restarts
+  /// start again from zero.
+  ///
+  /// A session that is not held down is unaffected: one that is up stays up,
+  /// and one waiting to restart by itself starts now. A daemon restart starts
+  /// every session too, so the effect needs no repeating after one.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT    — address is not a valid IP address
+  ///   NOT_FOUND           — address is not a configured peer
+  ///   FAILED_PRECONDITION — the peer is being removed, the daemon is holding
+  ///                         every session until CompleteReplay, or the peer
+  ///                         has no session task (it needs RemovePeer)
+  ///   UNAVAILABLE         — the session is busy, or a stop the daemon decided
+  ///                         for it is not yet queued; nothing changed, retry
+  rpc StartPeer(StartPeerRequest) returns (StartPeerResponse);
+
   /// Starts the BGP sessions that a daemon configured with `replay_timeout`
   /// holds back at startup. A controller calls it once its whole set of
   /// originated routes is in. Peer changes made before the call are applied
@@ -412,6 +438,17 @@ message SoftResetRequest {
 
 message SoftResetResponse {
   /// Always NONE.
+  Persistence persistence = 1;
+}
+
+message StartPeerRequest {
+  /// IPv4 or IPv6 address of the peer to start.
+  string address = 1;
+}
+
+message StartPeerResponse {
+  /// Always EPHEMERAL: what was released is not saved, and a restarted
+  /// daemon starts every session anyway.
   Persistence persistence = 1;
 }
 
