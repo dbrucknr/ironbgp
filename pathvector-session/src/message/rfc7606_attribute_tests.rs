@@ -24,12 +24,43 @@ use super::rfc7606_length_tests::{
 use super::{BgpMessage, PathAttribute, UpdateMessage};
 use pathvector_types::Origin;
 
-/// (name, flags, type code, malformed lengths, well-formed lengths)
-const ATTRIBUTES: [(&str, u8, u8, &[u8], &[u8]); 4] = [
-    ("MULTI_EXIT_DISC", 0x80, 4, &[0, 3, 5, 8], &[4]),
-    ("Community", 0xC0, 8, &[0, 3, 5], &[4, 8]),
-    ("Extended Community", 0xC0, 16, &[0, 4, 7, 9], &[8, 16]),
-    ("Large Community", 0xC0, 32, &[0, 8, 11, 13], &[12, 24]),
+struct Attribute {
+    name: &'static str,
+    flags: u8,
+    type_code: u8,
+    malformed: &'static [u8],
+    well_formed: &'static [u8],
+}
+
+const ATTRIBUTES: [Attribute; 4] = [
+    Attribute {
+        name: "MULTI_EXIT_DISC",
+        flags: 0x80,
+        type_code: 4,
+        malformed: &[0, 3, 5, 8],
+        well_formed: &[4],
+    },
+    Attribute {
+        name: "Community",
+        flags: 0xC0,
+        type_code: 8,
+        malformed: &[0, 3, 5],
+        well_formed: &[4, 8],
+    },
+    Attribute {
+        name: "Extended Community",
+        flags: 0xC0,
+        type_code: 16,
+        malformed: &[0, 4, 7, 9],
+        well_formed: &[8, 16],
+    },
+    Attribute {
+        name: "Large Community",
+        flags: 0xC0,
+        type_code: 32,
+        malformed: &[0, 8, 11, 13],
+        well_formed: &[12, 24],
+    },
 ];
 
 fn attribute(flags: u8, type_code: u8, length: u8) -> Vec<u8> {
@@ -40,7 +71,14 @@ fn attribute(flags: u8, type_code: u8, length: u8) -> Vec<u8> {
 
 #[test]
 fn rfc7606_7_a_malformed_length_is_treat_as_withdraw() {
-    for (name, flags, type_code, malformed, _) in ATTRIBUTES {
+    for Attribute {
+        name,
+        flags,
+        type_code,
+        malformed,
+        ..
+    } in ATTRIBUTES
+    {
         for &length in malformed {
             let attrs = [mandatory(), attribute(flags, type_code, length)].concat();
             assert_eq!(
@@ -56,7 +94,14 @@ fn rfc7606_7_a_malformed_length_is_treat_as_withdraw() {
 /// the attribute is delivered with the route.
 #[test]
 fn rfc7606_7_a_well_formed_length_is_accepted() {
-    for (name, flags, type_code, _, well_formed) in ATTRIBUTES {
+    for Attribute {
+        name,
+        flags,
+        type_code,
+        well_formed,
+        ..
+    } in ATTRIBUTES
+    {
         for &length in well_formed {
             let attrs = [mandatory(), attribute(flags, type_code, length)].concat();
             let Ok(BgpMessage::Update(update)) = BgpMessage::decode(&frame(&[], &attrs, &NLRI))
@@ -107,7 +152,7 @@ fn rfc7606_7_an_empty_community_list_is_not_sent() {
         PathAttribute::Origin(Origin::Igp),
         PathAttribute::Communities(Vec::new()),
         PathAttribute::ExtendedCommunities(Vec::new()),
-        PathAttribute::LargeCommunities(Default::default()),
+        PathAttribute::LargeCommunities(std::iter::empty().collect()),
     ]);
     assert_eq!(
         BgpMessage::decode(&BgpMessage::Update(sent).encode()).unwrap(),

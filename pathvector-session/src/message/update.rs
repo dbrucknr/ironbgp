@@ -93,7 +93,7 @@ fn rfc7606_policy(type_code: u8) -> AttributeErrorPolicy {
         | ATTR_LOCAL_PREF
         | ATTR_COMMUNITY
         | ATTR_EXTENDED_COMMUNITIES
-        | ATTR_LARGE_COMMUNITY => AttributeErrorPolicy::TreatAsWithdraw,
+        | ATTR_LARGE_COMMUNITY
         // MP_REACH_NLRI: only reached for a family whose encoding is not
         // implemented (see `MpAttrError`); an incorrect attribute of any
         // other family resets the session.
@@ -106,7 +106,8 @@ fn rfc7606_policy(type_code: u8) -> AttributeErrorPolicy {
         // through to the generic AttributeDiscard arm would let a route
         // with a deliberately malformed OTC pass through untagged instead
         // of being withdrawn.
-        ATTR_MP_REACH_NLRI | ATTR_ONLY_TO_CUSTOMER => AttributeErrorPolicy::TreatAsWithdraw,
+        | ATTR_MP_REACH_NLRI
+        | ATTR_ONLY_TO_CUSTOMER => AttributeErrorPolicy::TreatAsWithdraw,
         // Everything else (optional): attribute discard
         _ => AttributeErrorPolicy::AttributeDiscard,
     }
