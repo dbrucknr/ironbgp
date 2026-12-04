@@ -2056,9 +2056,15 @@ Rejected:
 - A kernel change no next hop resolves through costs one token per distinct next hop
   and re-runs nothing.
 - A change that alters the resolution of the deployment's next hop still re-runs every
-  route through it, but in holds of a few milliseconds; routes not yet reached keep
-  their previous selection until the walk gets to them (about 2 s at 3M in total).
-- The index costs memory per route; see the measurements in the PR for #421.
+  route through it, in holds of a few milliseconds; routes not yet reached keep their
+  previous selection until the walk gets to them (about 1 s at 3M for a change that
+  changes no selection, 5–8 s for one that withdraws or restores them all).
+- The re-run is bounded, but what it changed is propagated in the same hold. When a
+  change withdraws or restores every route, building that outbound work made a hold of
+  up to 31 ms in the daemon and up to about 100 ms in the in-process survey, against
+  single holds of 7–25 s before. Bounding that propagation is part of #107.
+- The index costs about 45 MiB at 3M originated routes (RSS +2,074 MiB after
+  origination, against +2,029 MiB before).
 - The token is only as complete as the oracle makes it. `DaemonOracle` builds it from
   the same lookups `is_reachable`, `igp_metric` and `is_resolvable_for` use; the install
   slot, their only other input, is fixed at start-up.

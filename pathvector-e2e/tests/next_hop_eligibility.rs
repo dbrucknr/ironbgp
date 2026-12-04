@@ -23,7 +23,8 @@ use pathvector_client::{
     types::{Origin, OriginateRouteParams},
 };
 use pathvector_e2e::{
-    FibHarness, docker_output, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn, wait_for_route,
+    FibHarness, docker_output, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn,
+    wait_for_route,
 };
 
 /// Resolved only by `100.64.0.0/16`.
@@ -163,7 +164,10 @@ async fn kernel_route_changes_withdraw_and_resend_the_routes_whose_next_hop_they
     // Withdrawal would follow at once; give it time to show.
     tokio::time::sleep(Duration::from_secs(3)).await;
     let at_peer = docker_output(&h.gobgpd_id, &["gobgp", "global", "rib"]);
-    assert!(at_peer.contains(BEFORE), "withdrawn after an unrelated change:\n{at_peer}");
+    assert!(
+        at_peer.contains(BEFORE),
+        "withdrawn after an unrelated change:\n{at_peer}"
+    );
 
     ip_route(&h, &["add", "blackhole", "100.64.1.0/24"]);
     gone(&h).await;
