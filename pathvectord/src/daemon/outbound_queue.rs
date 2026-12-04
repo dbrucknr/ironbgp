@@ -270,6 +270,17 @@ impl HoldBudget {
         }
     }
 
+    /// Counts `n` units of work that are not prefixes handled (building an
+    /// UPDATE's decisions), so that the clock is still read every
+    /// [`TIME_CHECK`] of them. Returns whether the hold is over.
+    pub(crate) fn pace(&mut self, n: usize) -> bool {
+        self.since_check += n;
+        if self.since_check >= TIME_CHECK {
+            self.check();
+        }
+        self.spent
+    }
+
     /// Reads the clock now.
     pub(crate) fn check(&mut self) {
         self.since_check = 0;

@@ -576,8 +576,18 @@ where
         if batch.is_empty() {
             break;
         }
+        #[cfg(test)]
+        let timed = !super::mutants::active(super::mutants::Mutant::DecisionsUntimed);
+        #[cfg(not(test))]
+        let timed = true;
         let mut decisions = Vec::with_capacity(batch.len());
         for (nlri, entry) in batch {
+            // Building the decisions is most of an UPDATE's cost (a lookup
+            // in a table-sized Adj-RIB-Out per prefix), so it is timed too:
+            // what is left of the window stays pending for the next hold.
+            if timed && !decisions.is_empty() && budget.pace(1) {
+                break;
+            }
             match adj.get(&nlri) {
                 Some(route) => decisions.push((family.announce)(route.clone())),
                 None if entry.was_advertised => decisions.push((family.withdraw)(nlri)),

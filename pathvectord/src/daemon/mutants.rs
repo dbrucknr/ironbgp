@@ -21,6 +21,10 @@ pub(crate) enum Mutant {
     /// A walk step visits the whole table in one hold, as the one-pass mark
     /// before #281 part 3 did.
     WholeTableInOneStep,
+    /// A pump builds every decision of its window before it reads the clock
+    /// again, as part 3 first did: a hold can outlast its time by a whole
+    /// window of Adj-RIB-Out lookups.
+    DecisionsUntimed,
 }
 
 thread_local! {
