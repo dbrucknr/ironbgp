@@ -64,3 +64,15 @@ Also:
   is left to the walk.
 - **Both families.** A test checks that both families' later changes are
   served during a walk, at room sizes that are multiples of the share cycle.
+
+**Capacity.** Against #379 on the same host (3 interleaved runs per build;
+see `pathvector-stress/results/2026-12-03-outbound-walk.md`), at 3M routes:
+
+- the longest state-lock hold during a dump fell from up to 5 s to 4 ms or
+  less;
+- a block made mid-dump returned from the API in 3 ms (p50) and reached the
+  receiver in 1.7 s, against 2.9 s;
+- the dump took 4.0 s, against 5.2 s;
+- RSS after the dump was 143 MiB lower.
+
+Part of #281; the PR-1 gate stays open.

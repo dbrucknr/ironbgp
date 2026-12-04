@@ -14,6 +14,9 @@ Runs so far:
 
 - [2026-12-02-capacity-3m.md](2026-12-02-capacity-3m.md): 100k–4M routes,
   pathvectord against GoBGP 4.12, 1 and 2 BIRD receivers.
+- [2026-12-03-outbound-walk.md](2026-12-03-outbound-walk.md): #281 part 3
+  (paced table walk) against #379, 220k–3M routes, 1 BIRD receiver, with
+  changes during the dump and state-lock holds.
 
 ## Adding a run
 

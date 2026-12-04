@@ -105,25 +105,50 @@ duration.
 full-table dump to one peer overflowed the 256-message outbound queue and
 reset the session. This happened on the initial dump to a peer whose export
 policy accepts a full table, and when an export policy was changed to accept.
-Delivery is now paced (#281 part 2): each session has its own queue (#373),
-the daemon keeps the prefixes owed to it and builds each UPDATE from the
-Adj-RIB-Out when it is sent, and a full queue waits for room instead of
-resetting the session. End-of-RIB follows the dump once.
+Delivery is now paced (#281 part 2, PR #379): each session has its own queue
+(#373), the daemon keeps the prefixes owed to it and builds each UPDATE from
+the Adj-RIB-Out when it is sent, and a full queue waits for room instead of
+resetting the session. End-of-RIB follows the dump once. Part 3 (PR #386,
+ADR-022) replaces the one-pass mark with a walk over the table in prefix
+order. The walk is stepped a few UPDATEs ahead of what is sent, and each
+hold of the state lock is bounded to 4,096 prefixes or 2 ms. The initial
+update, export-policy re-evaluation and ROUTE-REFRESH all walk.
 
 What is shown, with peer-observed checks:
 
-- by tests, for initial dumps, export changes, route refresh, slow and
-  non-reading peers (the latter closed only by the RFC 9687 SendHoldTimer),
-  churn during the dump and reconnect, with a stale-snapshot negative control;
-- by the capacity harness, against BIRD receivers at 4,096-octet messages
-  (see the PR for the numbers).
+- by tests:
+  - initial dumps, export changes, route refresh, and slow and non-reading
+    peers (the latter closed only by the RFC 9687 SendHoldTimer);
+  - churn during the dump, and reconnect;
+  - a model proptest of bounded walk steps with changes ahead of and behind
+    the cursor;
+  - a 200,000-route dump to a loopback peer in which no hold exceeds the
+    bound plus 40 ms, and a block made mid-dump arrives before End-of-RIB.
+
+  Each check has a negative control (a stale snapshot, a one-pass mark, a
+  change left to the walk);
+- by the capacity harness, A/B against #379 on the same host
+  ([results](pathvector-stress/results/2026-12-03-outbound-walk.md)): 3
+  interleaved runs per build at 220k, 1M and 3M, with 4,096-octet messages
+  and one BIRD receiver. At 3M:
+  - the longest state-lock hold during a dump fell from ≤ 5 s to ≤ 4 ms;
+  - a gRPC call made mid-dump waited ≤ 15 ms, against up to 5 s;
+  - such a call returned in 3 ms (p50) and ≤ 71 ms (max), against up to
+    4.1 s;
+  - the change was visible at the receiver after 1.7 s (p50), against 2.9 s;
+  - RSS after the dump was 143 MiB lower.
 
 Still open:
 
-- the initial dump still marks the whole table in one pass under the write
-  lock, so a full-table dump holds the lock for that pass (a paced walk is
-  the next part of #281);
-- work and memory are bounded by the table, not by a fixed budget;
+- at 3M, a change made mid-dump still takes 1.7 s (p50) to reach the
+  receiver: it queues behind the session's 256-UPDATE queue, the socket
+  buffers and the receiver's own import;
+- rare holds of up to 10–25 ms (one or two per 3M run, against
+  p99 ≤ 4 ms), cause not yet identified;
+- other whole-table work under the lock is not walked: peer teardown
+  propagation (dropping a 3M-route Adj-RIB-Out), GR stale marking and RPKI
+  re-evaluation; nor is growing a non-empty Adj-RIB-Out during
+  re-evaluation;
 - no deployment-scale soak has been run.
 
 Teardown, GR recovery, route refresh, RPKI cache replacement and export

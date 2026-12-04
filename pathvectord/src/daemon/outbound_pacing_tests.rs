@@ -911,6 +911,27 @@ fn samples_by_kind(
 /// metrics (`lock_timing`), recorded on this thread: the test's runtime runs
 /// the event loop, the sessions and the peer on it.
 async fn large_dump() -> LargeDump {
+    large_dump_or_its_start(false)
+        .await
+        .expect("the whole dump")
+}
+
+/// The longest hold of the state lock in `snapshotter`'s holds, and its kind.
+fn longest_hold(snapshotter: &metrics_util::debugging::Snapshotter) -> (f64, String) {
+    samples_by_kind(
+        snapshotter.snapshot(),
+        "pathvectord_state_lock_hold_seconds",
+    )
+    .iter()
+    .flat_map(|(kind, v)| v.iter().map(move |&s| (s, kind.clone())))
+    .fold((0.0, String::new()), |a, b| if b.0 > a.0 { b } else { a })
+}
+
+/// [`large_dump`]; or, if `start_only`, the longest hold until the peer has
+/// its first prefixes, and `None` (a negative control's whole-table hold
+/// comes first, and the rest of such a dump can outlast the test peer's hold
+/// timer on a slow machine).
+async fn large_dump_or_its_start(start_only: bool) -> Option<LargeDump> {
     let recorder = metrics_util::debugging::DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _recording = metrics::set_default_local_recorder(&recorder);
@@ -930,6 +951,16 @@ async fn large_dump() -> LargeDump {
         );
     }
     let mut peer = daemon.accept(0).await;
+    if start_only {
+        while peer.table.len() < 1000 {
+            peer.next_update().await;
+        }
+        let (hold, kind) = longest_hold(&snapshotter);
+        eprintln!("one pass: a {hold} s hold, at {kind}");
+        let bound = (super::outbound_queue::HOLD_TIME + HOLD_TOLERANCE).as_secs_f64();
+        assert!(hold > bound, "the check missed a {hold} s hold at {kind}");
+        return None;
+    }
 
     // A management request every 2 ms, from its own thread and runtime, as
     // gRPC's would be on the daemon's multi-threaded runtime: its wait is the
@@ -1006,12 +1037,11 @@ async fn large_dump() -> LargeDump {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let longest_wait = manager.join().unwrap().as_secs_f64();
 
-    let snapshot = snapshotter.snapshot();
-    let holds = samples_by_kind(snapshot, "pathvectord_state_lock_hold_seconds");
-    let longest_hold = holds
-        .iter()
-        .flat_map(|(kind, v)| v.iter().map(move |&s| (s, kind.clone())))
-        .fold((0.0, String::new()), |a, b| if b.0 > a.0 { b } else { a });
+    let holds = samples_by_kind(
+        snapshotter.snapshot(),
+        "pathvectord_state_lock_hold_seconds",
+    );
+    let longest_hold = longest_hold(&snapshotter);
     eprintln!(
         "holds per kind (count, max s, total s): {:?}",
         holds
@@ -1024,7 +1054,7 @@ async fn large_dump() -> LargeDump {
             ))
             .collect::<Vec<_>>()
     );
-    LargeDump {
+    Some(LargeDump {
         longest_hold,
         longest_wait,
         block,
@@ -1033,7 +1063,7 @@ async fn large_dump() -> LargeDump {
         block_ahead: ahead,
         walked_peak,
         block_received,
-    }
+    })
 }
 
 /// How far past `HOLD_TIME` a hold may run in these tests: the clock is read
@@ -1101,11 +1131,7 @@ async fn no_hold_of_the_state_lock_during_a_large_dump_outlasts_its_bound() {
 #[tokio::test]
 async fn the_hold_bound_check_fails_against_a_one_pass_mark() {
     let _on = super::mutants::activate(super::mutants::Mutant::WholeTableInOneStep);
-    let bound = (super::outbound_queue::HOLD_TIME + HOLD_TOLERANCE).as_secs_f64();
-    let dump = large_dump().await;
-    let (hold, kind) = &dump.longest_hold;
-    eprintln!("one pass: a {hold} s hold, at {kind}");
-    assert!(*hold > bound, "the check missed a {hold} s hold at {kind}");
+    assert!(large_dump_or_its_start(true).await.is_none());
 }
 
 /// Negative control: with a change ahead of the initial walk left to the
