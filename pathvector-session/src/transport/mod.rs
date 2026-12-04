@@ -25,6 +25,7 @@ mod outbox;
 #[cfg(test)]
 mod prop_tests;
 mod schedule;
+mod shutdown_log;
 mod sink;
 pub mod tcp_md5;
 
@@ -56,6 +57,7 @@ use outbox::Outbox;
 use schedule::{
     CLOSE_FLUSH_TIMEOUT, Deadlines, EventBacklogLimit, HoldGrace, Timer, Turns, WriteBatch,
 };
+use shutdown_log::log_shutdown_communication;
 
 /// Capacity of each session's outbound UPDATE queue ([`UpdateSender`]).
 ///
@@ -1684,6 +1686,16 @@ impl<T: BgpTransport> Session<T> {
         );
     }
 
+    /// Notes the NOTIFICATION with which the peer closes a collision candidate.
+    fn log_candidate_notification(&self, notification: &NotificationMessage) {
+        log_shutdown_communication(self.config.peer_addr, notification);
+        tracing::debug!(
+            peer = %self.config.peer_addr,
+            notification = ?notification,
+            "collision candidate closed with a NOTIFICATION; dropping it"
+        );
+    }
+
     /// Handles the first message read from a staged collision candidate
     /// (called from `wait_for_input`'s select loop once
     /// `pending_collision_candidate` produces one — only fires while
@@ -1714,11 +1726,7 @@ impl<T: BgpTransport> Session<T> {
             Some(Ok(BgpMessage::Open(open))) => open,
             // The peer is closing this connection itself.
             Some(Ok(BgpMessage::Notification(n))) => {
-                tracing::debug!(
-                    peer = %self.config.peer_addr,
-                    notification = ?n,
-                    "collision candidate closed with a NOTIFICATION; dropping it"
-                );
+                self.log_candidate_notification(&n);
                 drop(candidate);
                 return;
             }
@@ -2286,7 +2294,12 @@ impl<T: BgpTransport> Session<T> {
                 }
                 FsmInput::MalformedUpdate(UpdateRecovery::classify(m))
             }
-            Some(Ok(m)) => FsmInput::MessageReceived(m),
+            Some(Ok(m)) => {
+                if let BgpMessage::Notification(notification) = &m {
+                    log_shutdown_communication(self.config.peer_addr, notification);
+                }
+                FsmInput::MessageReceived(m)
+            }
             Some(Err(e)) => {
                 tracing::warn!(peer = %self.config.peer_addr, error = %e, "codec error on received message");
                 self.header_error = header_error_notification(&e);
