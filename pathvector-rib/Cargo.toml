@@ -16,6 +16,7 @@ pathvector-types  = { workspace = true }
 pathvector-policy = { workspace = true }
 ipnetx            = { workspace = true }
 ahash             = { workspace = true }
+hashbrown         = { workspace = true }
 
 [dev-dependencies]
 criterion         = { workspace = true }

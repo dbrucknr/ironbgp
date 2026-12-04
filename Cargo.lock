@@ -2578,6 +2578,7 @@ dependencies = [
  "ahash",
  "criterion",
  "dhat",
+ "hashbrown 0.17.1",
  "ipnetx",
  "pathvector-policy",
  "pathvector-types",

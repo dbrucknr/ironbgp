@@ -1,4 +1,4 @@
-//! Heap bytes the Loc-RIB spends per prefix, excluding the routes themselves.
+//! Heap bytes the Loc-RIB and an Adj-RIB-Out spend per prefix.
 //!
 //! The winner of each prefix used to live in a stride-4 prefix tree without
 //! path compression. A /128 with its own interface ID cost a chain of about
@@ -14,6 +14,10 @@
 //! is counted is the Loc-RIB's own state: the candidate map, each prefix's
 //! candidate list, and the ordered set of prefixes with a winner.
 //!
+//! An Adj-RIB-Out stores each route by value, keyed by the route's own NLRI.
+//! It used to be a map from NLRI to route, which held every prefix twice; it
+//! is checked against a map of that shape, filled with the same routes.
+//!
 //! Negative controls: the old structure, a `RouteMap` of winners, measured
 //! the same way, exceeds the IPv6 budget tenfold; and an extra allocation per
 //! prefix made inside the window is counted.
@@ -23,8 +27,9 @@ use std::{
     sync::Arc,
 };
 
-use pathvector_rib::{LocRib, PeerId, Route, RouteBuilder, oracle::AlwaysReachable};
-use pathvector_types::{AsPath, IpAddress, Nlri, Origin};
+use ahash::AHashMap;
+use pathvector_rib::{AdjRibOut, LocRib, PeerId, Route, RouteBuilder, oracle::AlwaysReachable};
+use pathvector_types::{AsPath, IpAddress, Nlri, Origin, PeerType};
 use routemap::RouteMap;
 
 #[global_allocator]
@@ -107,6 +112,20 @@ fn loc_rib<A: IpAddress>(routes: &[Arc<Route<A>>]) -> LocRib<A> {
     rib
 }
 
+fn adj_rib_out<A: IpAddress>(routes: &[Arc<Route<A>>]) -> AdjRibOut<A> {
+    let mut out = AdjRibOut::new(origin(), PeerType::External);
+    for route in routes {
+        out.insert(Route::clone(route));
+    }
+    assert_eq!(out.len(), routes.len());
+    out
+}
+
+/// The old Adj-RIB-Out table: the key held beside the route.
+fn old_adj_rib_out<A: IpAddress>(routes: &[Arc<Route<A>>]) -> AHashMap<Nlri<A>, Route<A>> {
+    routes.iter().map(|r| (r.nlri, Route::clone(r))).collect()
+}
+
 /// The old winner table alone, as main kept it before ADR-050.
 fn old_tree<A: IpAddress>(routes: &[Arc<Route<A>>]) -> RouteMap<A, PeerId> {
     let mut tree = RouteMap::new();
@@ -156,6 +175,26 @@ fn loc_rib_bytes_per_prefix_stay_within_budget() {
             "{name}: the old tree measured {per:.1} bytes a prefix; the count is not seeing it"
         );
     }
+
+    // The Adj-RIB-Out holds each prefix once. Both tables grow the same way,
+    // so the difference is the key: 17 bytes of IPv6 NLRI, padded to 24, per
+    // bucket, of which there are more than prefixes.
+    for (name, routes) in [("IPv6 mix", &mix), ("IPv6 random", &random)] {
+        let new = bytes_per_prefix(n, || adj_rib_out(routes));
+        let old = bytes_per_prefix(n, || old_adj_rib_out(routes));
+        println!("Adj-RIB-Out, {name}: {new:.1} bytes a prefix, keyed map {old:.1}");
+        assert!(
+            new + 24.0 <= old,
+            "{name}: Adj-RIB-Out {new:.1}, keyed map {old:.1}"
+        );
+    }
+    let new = bytes_per_prefix(n, || adj_rib_out(&v4));
+    let old = bytes_per_prefix(n, || old_adj_rib_out(&v4));
+    println!("Adj-RIB-Out, IPv4: {new:.1} bytes a prefix, keyed map {old:.1}");
+    assert!(
+        new + 8.0 <= old,
+        "IPv4: Adj-RIB-Out {new:.1}, keyed map {old:.1}"
+    );
 
     // Negative control: one more allocation per prefix, made while the
     // Loc-RIB is built, is counted.
