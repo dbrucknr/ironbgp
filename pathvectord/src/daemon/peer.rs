@@ -830,11 +830,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                     .session_restarts
                     .take_due(std::time::Instant::now());
                 for peer in due {
-                    let Some(Replacement {
-                        session,
-                        reconnect,
-                        start,
-                    }) =
+                    let Some(Replacement { session, reconnect }) =
                         dead_session_replacement(peer, &state, &stop_senders, &cfg).await
                     else {
                         continue;
@@ -846,7 +842,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                         peer,
                         handle,
                         reconnect,
-                        start,
+                        &state,
                         &stop_senders,
                         &incoming_senders,
                         &event_tx,
@@ -1052,26 +1048,19 @@ async fn restart_due(state: &RwLock<DaemonState>, scheduled: &tokio::sync::Notif
 }
 
 /// What a replacement for a dead session task is spawned with.
-struct Replacement {
-    session: SessionConfig,
-    reconnect: Vec<Capability>,
-    /// Started now, or left to what holds the peer.
-    start: bool,
+pub(super) struct Replacement {
+    pub(super) session: SessionConfig,
+    pub(super) reconnect: Vec<Capability>,
 }
 
 /// The replacement for `peer`'s dead session task (ADR-032), built as `AddPeer`
 /// builds a session; `None` if the peer has been removed or is being removed
 /// since, or already has a session.
 ///
-/// The replacement is started unless the startup gate holds sessions or a
-/// maximum-prefix hold-down holds the peer: what releases those starts it
-/// through its command sender, as it would have started the session it
-/// replaces.
-///
-/// Only the command processor spawns sessions and handles `RemovePeer`, and the
-/// dead session has delivered its last event, so nothing else changes the
-/// peer's senders until the replacement is installed.
-async fn dead_session_replacement(
+/// Whether it is started is not decided here but when it is installed (see
+/// [`install_replacement`]): a hold that applies now may be released before
+/// then.
+pub(super) async fn dead_session_replacement(
     peer: IpAddr,
     state: &RwLock<DaemonState>,
     stop_senders: &Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>,
@@ -1082,33 +1071,52 @@ async fn dead_session_replacement(
     if s.pending_removal.contains(&peer) || stop_senders.lock().unwrap().contains_key(&peer) {
         return None;
     }
-    let start = !s.startup_gate.is_holding() && !s.is_max_prefix_held(peer);
     let (session, reconnect) = peer_session(peer_cfg, cfg, s.established_peers.history(peer));
-    Some(Replacement {
-        session,
-        reconnect,
-        start,
-    })
+    Some(Replacement { session, reconnect })
 }
 
-/// Registers a spawned replacement session and forwards its events.
-async fn install_replacement<H: SessionHandle + 'static>(
+/// Registers a spawned replacement session, starts it unless something holds
+/// the peer, and forwards its events.
+///
+/// The command sender is installed, and the holds are read, under the state
+/// write lock. What releases a hold (the max-prefix idle-hold expiry, the
+/// startup gate opening, `StartPeer`) takes the same lock and starts the
+/// session through that sender. So either the hold is released first and is
+/// seen released here, or it is released later and finds the sender: the
+/// replacement is never left stopped with nothing to start it (review of
+/// #419). The `Start` is queued before the lock is released, as the idle-hold
+/// expiry queues its own, so no stop decided later can be overtaken by it.
+///
+/// A peer removed, or being removed, by then is not given the replacement:
+/// dropping the handle ends its task, which has not been started.
+pub(super) async fn install_replacement<H: SessionHandle + 'static>(
     peer: IpAddr,
     handle: H,
     reconnect: Vec<Capability>,
-    start: bool,
+    state: &RwLock<DaemonState>,
     stop_senders: &Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>,
     incoming_senders: &RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>,
     event_tx: &mpsc::Sender<(IpAddr, SessionEvent)>,
 ) {
     handle.set_reconnect_capabilities(reconnect).await;
-    if start {
-        handle.start().await;
-    }
-    stop_senders
-        .lock()
-        .unwrap()
-        .insert(peer, handle.stop_sender());
+    let commands = handle.stop_sender();
+    let started = {
+        let s = crate::lock_timing::write_timed(state, "session_replace").await;
+        if !s.session_peers.contains_key(&peer) || s.pending_removal.contains(&peer) {
+            tracing::info!(%peer, "peer removed before its replacement session was installed");
+            return;
+        }
+        stop_senders.lock().unwrap().insert(peer, commands.clone());
+        let start = !s.startup_gate.is_holding() && !s.is_max_prefix_held(peer);
+        // A new session's queue holds at most the capabilities above.
+        start
+            && commands
+                .try_send(SessionCommand::Start)
+                .inspect_err(|e| {
+                    tracing::error!(%peer, error = %e, "could not start the replacement session");
+                })
+                .is_ok()
+    };
     incoming_senders
         .write()
         .await
@@ -1117,7 +1125,7 @@ async fn install_replacement<H: SessionHandle + 'static>(
     tokio::spawn(forward_events(handle, peer, event_tx.clone()));
     tracing::warn!(
         %peer,
-        started = start,
+        started,
         "replacement session spawned for a dead session task"
     );
 }

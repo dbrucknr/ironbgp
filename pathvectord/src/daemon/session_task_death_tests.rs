@@ -720,3 +720,205 @@ async fn a_session_that_dies_before_establishing_is_replaced() {
         .await;
     assert!(daemon.dead_sessions().await.is_empty());
 }
+
+// ── A hold released while the replacement is being built (review of #419) ────
+//
+// The replacement is built from a snapshot of the state, then spawned and
+// installed. A max-prefix idle-hold that applies at the snapshot can expire
+// before the install; its expiry starts the session through its command
+// sender, and finds none. The install must then start it itself. These tests
+// run the three steps in that order, with the expiry handler between them.
+
+/// A handle that records the commands its session is sent; `start` is a
+/// `Start` command, as for a real session.
+struct Recorded {
+    commands: mpsc::Sender<transport::SessionCommand>,
+    _events: mpsc::Receiver<transport::SessionEvent>,
+}
+
+impl transport::SessionHandle for Recorded {
+    async fn start(&self) {
+        let _ = self.commands.send(transport::SessionCommand::Start).await;
+    }
+    async fn next_event(&mut self) -> Option<transport::SessionEvent> {
+        std::future::pending().await
+    }
+    fn stop_sender(&self) -> mpsc::Sender<transport::SessionCommand> {
+        self.commands.clone()
+    }
+    fn incoming_sender(&self) -> mpsc::Sender<transport::SessionCommand> {
+        self.commands.clone()
+    }
+    async fn send_route_refresh(&self, _: pathvector_session::message::RouteRefreshMessage) {}
+    async fn set_reconnect_capabilities(&self, _: Vec<Capability>) {}
+}
+
+/// How many `Start`s the session has been sent so far.
+fn starts(commands: &mut mpsc::Receiver<transport::SessionCommand>) -> usize {
+    std::iter::from_fn(|| commands.try_recv().ok())
+        .filter(|c| matches!(c, transport::SessionCommand::Start))
+        .count()
+}
+
+/// The dead peer's state, with a max-prefix idle-hold of `hold` from now.
+async fn held_dead_peer(
+    hold: Duration,
+) -> (
+    Arc<RwLock<DaemonState>>,
+    Arc<super::event_loop::StopSenders>,
+) {
+    let cfg = daemon_config(0);
+    let state = DaemonState::new(
+        LOCAL_AS,
+        LOCAL_ID,
+        None,
+        None,
+        None,
+        &cfg.peers,
+        HashMap::new(),
+        vec![],
+    );
+    let state = Arc::new(RwLock::new(state));
+    state
+        .write()
+        .await
+        .max_prefix_idle
+        .insert(DOOMED, Instant::now() + hold);
+    (state, Arc::default())
+}
+
+fn replacement_spawn_config() -> SpawnConfig {
+    SpawnConfig {
+        local_as: LOCAL_AS,
+        local_bgp_id: LOCAL_ID,
+        hold_time: 90,
+        graceful_restart_time: 0,
+        configured_restarting: false,
+        confederation_id: None,
+        startup_instant: std::time::Instant::now(),
+        md5_enforcement: transport::tcp_md5::Md5Enforcement::Required,
+    }
+}
+
+/// Snapshot under the hold, expiry, then install: the install starts it.
+/// Fails if the install trusts the snapshot's view of the hold.
+#[tokio::test]
+async fn a_hold_released_before_the_install_still_starts_the_replacement() {
+    let hold = Duration::from_millis(50);
+    let (state, stop_senders) = held_dead_peer(hold).await;
+    let incoming = RwLock::new(HashMap::new());
+    let (event_tx, _event_rx) = mpsc::channel(8);
+
+    let built = super::peer::dead_session_replacement(
+        DOOMED,
+        &state,
+        &stop_senders,
+        &replacement_spawn_config(),
+    )
+    .await
+    .expect("a replacement is owed");
+    assert!(
+        state.read().await.is_max_prefix_held(DOOMED),
+        "control: held"
+    );
+
+    tokio::time::sleep(hold).await;
+    super::event_loop::on_max_prefix_idle_expired(&state, &stop_senders).await;
+    assert!(!state.read().await.is_max_prefix_held(DOOMED));
+
+    let (commands, mut command_rx) = mpsc::channel(8);
+    let (_events_tx, events) = mpsc::channel(1);
+    super::peer::install_replacement(
+        DOOMED,
+        Recorded {
+            commands,
+            _events: events,
+        },
+        built.reconnect,
+        &state,
+        &stop_senders,
+        &incoming,
+        &event_tx,
+    )
+    .await;
+    assert_eq!(
+        starts(&mut command_rx),
+        1,
+        "the replacement was left stopped"
+    );
+}
+
+/// The other order: installed under the hold, not started; the expiry then
+/// finds the sender and starts it. Control for the test above: the install
+/// does not start a held session.
+#[tokio::test]
+async fn a_hold_released_after_the_install_starts_the_replacement() {
+    let hold = Duration::from_millis(200);
+    let (state, stop_senders) = held_dead_peer(hold).await;
+    let incoming = RwLock::new(HashMap::new());
+    let (event_tx, _event_rx) = mpsc::channel(8);
+
+    let built = super::peer::dead_session_replacement(
+        DOOMED,
+        &state,
+        &stop_senders,
+        &replacement_spawn_config(),
+    )
+    .await
+    .unwrap();
+    let (commands, mut command_rx) = mpsc::channel(8);
+    let (_events_tx, events) = mpsc::channel(1);
+    super::peer::install_replacement(
+        DOOMED,
+        Recorded {
+            commands,
+            _events: events,
+        },
+        built.reconnect,
+        &state,
+        &stop_senders,
+        &incoming,
+        &event_tx,
+    )
+    .await;
+    assert_eq!(starts(&mut command_rx), 0, "a held session was started");
+
+    tokio::time::sleep(hold).await;
+    super::event_loop::on_max_prefix_idle_expired(&state, &stop_senders).await;
+    assert_eq!(starts(&mut command_rx), 1, "the expiry did not start it");
+}
+
+/// A peer removed between the snapshot and the install gets no session.
+#[tokio::test]
+async fn a_peer_removed_before_the_install_gets_no_replacement() {
+    let (state, stop_senders) = held_dead_peer(Duration::ZERO).await;
+    let incoming = RwLock::new(HashMap::new());
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let built = super::peer::dead_session_replacement(
+        DOOMED,
+        &state,
+        &stop_senders,
+        &replacement_spawn_config(),
+    )
+    .await
+    .unwrap();
+    state.write().await.pending_removal.insert(DOOMED);
+
+    let (commands, mut command_rx) = mpsc::channel(8);
+    let (_events_tx, events) = mpsc::channel(1);
+    super::peer::install_replacement(
+        DOOMED,
+        Recorded {
+            commands,
+            _events: events,
+        },
+        built.reconnect,
+        &state,
+        &stop_senders,
+        &incoming,
+        &event_tx,
+    )
+    .await;
+    assert!(!stop_senders.lock().unwrap().contains_key(&DOOMED));
+    assert_eq!(starts(&mut command_rx), 0);
+}
