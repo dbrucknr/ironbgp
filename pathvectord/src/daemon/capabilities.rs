@@ -224,3 +224,39 @@ pub(super) fn build_local_capabilities(
     }
     caps
 }
+
+/// The session `peer` is spawned with, and the capabilities it reconnects
+/// with once it has been Established: for the static peers, `AddPeer`, and the replacement of a dead
+/// session task (ADR-032), which must not differ.
+pub(super) fn peer_session(
+    peer: &config::PeerConfig,
+    cfg: &SpawnConfig,
+    history: SessionHistory,
+) -> (SessionConfig, Vec<Capability>) {
+    let confed_member = effective_confederation_member(peer, cfg.confederation_id);
+    let peer_type = config_peer_type(cfg.local_as, peer.remote_as, confed_member);
+    let public_as = effective_session_as(cfg.local_as, cfg.confederation_id, peer_type);
+    let SessionCapabilities { open, reconnect } =
+        cfg.capabilities(effective_role(peer, cfg.local_as), public_as, history);
+    let session_cfg = SessionConfig {
+        local_as: cfg.local_as,
+        public_as,
+        local_bgp_id: cfg.local_bgp_id,
+        hold_time: peer.hold_time.unwrap_or(cfg.hold_time),
+        capabilities: open,
+        required_capabilities: vec![],
+        peer_as: Some(peer.remote_as),
+        confederation_member: confed_member,
+        peer_addr: SocketAddr::new(peer.address, peer.port),
+        tcp_md5: session_tcp_md5(peer, cfg.md5_enforcement),
+        connect_retry_time: peer
+            .connect_retry_time
+            .map_or(DEFAULT_CONNECT_RETRY_TIME, |s| {
+                std::time::Duration::from_secs(u64::from(s))
+            }),
+        idle_hold: peer.idle_hold_policy(),
+        // RFC 9687 §6 RECOMMENDS enabling it without configuration.
+        send_hold_time: SendHoldTime::RECOMMENDED,
+    };
+    (session_cfg, reconnect)
+}
