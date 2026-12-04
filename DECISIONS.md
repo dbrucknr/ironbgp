@@ -1578,3 +1578,110 @@ reuses a path that is already tested.
   across the reset, as after any other error NOTIFICATION.
 * AFI/SAFI disable can be added later without changing which UPDATEs are judged incorrect:
   `MpAttrError` already separates the verdict from the reaction.
+
+---
+
+## ADR-032 — A dead session task is a lost connection, and is replaced after a backoff
+
+**Date:** 2026-12-04  
+**Status:** Accepted (issue #223)
+
+### Context
+
+A peer's session task can end without being retired: it panics, or returns where it
+should not. Before this decision the daemon only noticed (`peer_session_task_dead`,
+issue #235): the peer stayed registered with every route it had sent, the peer was
+still treated as having been sent what its Adj-RIB-Out held, and no session was started
+until `RemovePeer`. For an origination-only deployment that means the blocks stop
+changing and nothing recovers by itself.
+
+When the task dies its socket is dropped without a NOTIFICATION. To the peer, that is a
+TCP connection that closed. To this daemon, it is the same: RFC 4271 §8.2.2 Event 18
+(`TcpConnectionFails`) in Established, where the local system "deletes all routes
+associated with this connection".
+
+### Decision
+
+1. **Routes: the same teardown as a lost connection.** If the session was Established,
+   the event loop runs `handle_session_terminated` with `TerminationReason::Unclean`,
+   the path a connection that drops without a NOTIFICATION takes. That includes Graceful
+   Restart. RFC 4724 §4.2: "When the Receiving Speaker detects termination of the TCP
+   session for a BGP session with a peer that has advertised the Graceful Restart
+   Capability, it MUST retain the routes received from the peer for all the address
+   families that were previously received in the Graceful Restart Capability and MUST
+   mark them as stale routing information." RFC 8538 §1 gives the same reasoning for a
+   reset this side chooses: "When a BGP session is reset, both speakers operate as
+   "Receiving Speakers" according to [RFC4724], meaning they retain each other's routes",
+   so that the speaker can "continue forwarding while the BGP speaker restarts the session
+   to handle errors detected in BGP".
+
+   Retention is honest here. Graceful Restart protects the *peer's* routes against a
+   break in the session, and the peer did not fail: its forwarding is unaffected, which
+   is the case retention is meant for. What the peer had sent was applied by the event
+   loop, not by the dead task, so the Adj-RIB-In is exactly what the peer advertised up
+   to the last UPDATE the session forwarded; anything lost in flight is lost as on a
+   dropped connection, and the replacement session's End-of-RIB sweeps it (§4.2). The
+   retention is bounded as for any loss: by the Restart Time the peer advertised, by
+   RFC 8538 §4.1's stale timer, and without the "N" bit by deleting still-stale routes on
+   a further loss. The peer sees a TCP close without a NOTIFICATION and may retain this
+   daemon's routes in turn, which is what it would do for any unplanned loss.
+
+   If the session was not Established there is nothing to tear down: any earlier session
+   has already reported its end. A Graceful Restart window that is open stays open with
+   its original deadline (as in issue #218).
+
+2. **Adj-RIB-Out.** The non-GR teardown resets the peer's Adj-RIB-Out, as after any
+   loss; with GR the replacement's `Established` resets it. Either way the replacement
+   session is sent the whole table.
+
+3. **Restart: the command processor spawns a replacement.** It owns session spawning
+   (`AddPeer`), so it is the one place a peer's session is created; the event loop only
+   schedules. The replacement is built from the peer's configuration as `AddPeer` builds
+   one (`peer_session`), with the Graceful Restart bits that `AddPeer` would use for a
+   peer this process has been Established with. It is not started while the startup
+   gate holds sessions or a maximum-prefix hold-down is in force: whatever releases those
+   starts it, as it would the original. That is decided when its command sender is
+   installed, under the state write lock that releasing a hold also takes, not when it
+   is built: a hold that expired in between would otherwise find no sender and leave the
+   replacement stopped for good (review of #419).
+
+4. **Backoff.** The delay is 1 s after the first death, doubling with each death in a
+   row up to 5 min. A death more than 10 min after the previous one starts a new run.
+   So a session that panics on every restart is replaced at most a dozen times an hour
+   once the cap is reached, and never in a loop.
+
+5. **Reporting.** The existing machinery, unchanged in shape: the death is counted in
+   `pathvectord_task_failures_total{task="peer_session"}`, the peer is listed in the
+   degraded reason `peer_session_task_dead` (`/readyz` stays ready; the reason is
+   optional) until its replacement is Established or the peer is removed, and each
+   replacement is counted in `pathvectord_task_restarts_total{task="peer_session"}`.
+   Each death is logged at error level with its count in the run and the delay.
+
+Rejected:
+
+- **Flushing the peer's routes even with Graceful Restart** ("a panic is not a planned
+  restart"). RFC 4724 §4.2 does not depend on why the connection ended, and the peer
+  cannot be told otherwise: there is no NOTIFICATION, so the Hard Reset that RFC 8538
+  provides for a full reset cannot be sent. Flushing would make a local fault cost the
+  peer's routes, which GR exists to prevent, while the peer keeps ours.
+- **Restarting from the event loop.** It cannot spawn sessions; giving it the spawner
+  would create a second place sessions are made.
+- **Giving up after N deaths.** The deployment needs the session back; the capped
+  backoff bounds the cost, and the degraded reason and counters make a crash loop
+  visible.
+- **Clearing the degraded reason when the replacement is spawned.** The fault is
+  recovered only once the replacement is Established; a peer that never comes back stays
+  reported.
+
+### Consequences
+
+- A session that dies is withdrawn from (or retained for) the other peers within one
+  event, and is back after about 1 s plus its handshake.
+- A peer that never re-establishes after its task died stays degraded until
+  `RemovePeer`.
+- A session that had stopped retrying under RFC 4486 §4 (ADR-023) and then dies is
+  started again by its replacement, as `StartPeer` would. The bound is per session task;
+  the backoff here is the bound across them.
+- The death of the forwarding task that relays a session's events (not the session
+  task) is not covered: it holds no state and has no code path that can panic, so it is
+  not supervised.

@@ -128,7 +128,9 @@ impl Task {
                 Condition::KernelFibTrackingUnavailable,
             ),
             Self::MetricsExporter => Degrade(Condition::MetricsExporterDown),
-            // Detected and reported only; recovery is GH #223.
+            // The event loop tears it down and the command processor
+            // replaces it (ADR-032); degraded until the replacement is
+            // Established.
             Self::PeerSession => Degrade(Condition::PeerSessionTaskDead),
         }
     }
