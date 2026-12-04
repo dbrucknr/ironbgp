@@ -1777,12 +1777,8 @@ Data, and several invalidation paths cleared the table silently (#88); and the
 Expire Interval was never enforced (#86). All four are fixed in one series (state
 machine in `protocol.rs`, publication boundary in `cache.rs`, timers in `timers.rs`);
 see CHANGELOG 2026-11-24 and `pathvector-rpki/RFC.md`. (#92 was fixed
-2026-12-04, see `DECISIONS.md` ADR-028.) Follow-ups still open and
-tracked as their own issues: #89, #91, #92, #93, #94. Interactions worth knowing
-about: #93 (application-level query deadline) is what bounds a *stalled* sync — expiry
-now bounds how stale the data can get meanwhile; #92 will want the staged transfer
-(`Staged`) as the place to detect duplicate/unknown records before anything is
-published; `pathvectord` should call
+2026-12-04, see `DECISIONS.md` ADR-028; #93 the same day, see ADR-029.) Follow-ups
+tracked as their own issues: #89, #91, #94. Also: `pathvectord` should call
 `RtrConfig::validate()` when loading `[daemon.rpki]` timers (not done here — outside
 the crate).
 
@@ -1803,7 +1799,7 @@ the crate).
   - A version 0 Router Key is ignored; RFC 6810 defines no type 9, so it should be
     code 5.
   - A fixed-size PDU declaring too long a Length is refused only once that many bytes
-    arrive (at most 64 KiB; nothing bounds the wait until #93).
+    arrive (at most 64 KiB; the wait is bounded by the response deadline, ADR-029).
   - Not tested: closing with unread input (a refused record early in a large load) can
     make TCP send a reset that destroys the Error Report before the cache reads it.
 - `RtrHandle::validate_v4`/`validate_v6` take a bare `(address, prefix_len)`, so a

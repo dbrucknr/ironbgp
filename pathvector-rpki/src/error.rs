@@ -102,8 +102,8 @@ impl std::fmt::Display for VrpError {
 
 impl std::error::Error for VrpError {}
 
-/// An [`RtrConfig`](crate::RtrConfig) timer is outside what RFC 8210 §6
-/// permits a cache to advertise.
+/// An [`RtrConfig`](crate::RtrConfig) duration is outside its supported range:
+/// RFC 8210 §6's for the intervals, this client's for the timeouts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RtrConfigError {
     /// `field` is outside `min..=max`.
@@ -134,10 +134,7 @@ impl std::fmt::Display for RtrConfigError {
                 max,
             } => write!(
                 f,
-                "RTR {field} of {}s is outside the RFC 8210 §6 range {}s..={}s",
-                value.as_secs(),
-                min.as_secs(),
-                max.as_secs()
+                "RTR {field} of {value:?} is outside the supported range {min:?}..={max:?}"
             ),
             Self::ExpireNotAfterPollIntervals {
                 expire,
@@ -183,6 +180,15 @@ impl std::fmt::Display for RecordConflict {
     }
 }
 
+/// What the client was waiting for when it gave up on a cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtrWait {
+    /// The Cache Response (or other reply) to a query.
+    Response,
+    /// The next PDU of an answer already begun.
+    Transfer,
+}
+
 /// Errors produced by an RTR client session.
 #[derive(Debug)]
 pub enum RtrError {
@@ -222,6 +228,12 @@ pub enum RtrError {
     },
     /// The TCP connection closed unexpectedly.
     Closed,
+    /// The cache made no progress for
+    /// [`response_timeout`](crate::RtrConfig::response_timeout).
+    TimedOut {
+        waiting_for: RtrWait,
+        after: Duration,
+    },
 }
 
 impl std::fmt::Display for RtrError {
@@ -251,6 +263,13 @@ impl std::fmt::Display for RtrError {
                  resynchronising from scratch at {answered:?}"
             ),
             Self::Closed => write!(f, "RTR connection closed"),
+            Self::TimedOut { waiting_for, after } => {
+                let what = match waiting_for {
+                    RtrWait::Response => "did not answer the query",
+                    RtrWait::Transfer => "stopped part way through its answer",
+                };
+                write!(f, "RTR cache {what}: no progress for {after:?}")
+            }
         }
     }
 }

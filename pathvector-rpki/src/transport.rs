@@ -78,6 +78,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         }
     }
 
+    /// The next PDU if all of it has already been received, without waiting
+    /// for the peer. A caller with a deadline need not arm it for these.
+    /// Cancellation safe, as [`read_frame`](Self::read_frame) is.
+    pub(crate) async fn buffered_frame(&mut self) -> Option<Result<Frame, ReadError>> {
+        tokio::task::consume_budget().await;
+        self.decoder
+            .next_frame()
+            .map_err(ReadError::Malformed)
+            .transpose()
+    }
+
     /// Steps over a PDU [`read_frame`](Self::read_frame) rejected that the
     /// protocol says to ignore.
     pub(crate) fn skip(&mut self, rejected: &FrameError) {

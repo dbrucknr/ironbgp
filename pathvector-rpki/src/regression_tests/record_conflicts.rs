@@ -136,7 +136,7 @@ async fn bad_full_load(version: RtrVersion, records: Vec<Pdu>, offence: Pdu) -> 
     .await;
     cache.config.initial_version = version;
 
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     let changed = handle.subscribe();
     let reply = tokio::time::timeout(Duration::from_secs(5), reply_rx.recv())
         .await
@@ -254,7 +254,7 @@ async fn legal_record_sequences_are_accepted() {
         vec![v4("192.0.2.0", 24, 65002)],
     ])
     .await;
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     wait_for("the third generation, or a failure", || {
         let status = handle.status();
         status.serial == Some(3) || status.last_error.is_some()
@@ -307,7 +307,7 @@ async fn replay_after_an_interrupted_update_is_not_a_conflict() {
         }
     })
     .await;
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     cache.next_seen("Reset Query").await;
     wait_for("first sync", || handle.status().serial == Some(1)).await;
     go.open();
@@ -355,6 +355,9 @@ async fn withdrawal_after_expiry_mid_transfer_is_not_reported_as_unknown() {
         }
     })
     .await;
+    // The scenario is data expiring while a query is still outstanding, so
+    // keep this client's response deadline out of the way.
+    cache.config.response_timeout = Duration::from_secs(10_000);
     let (handle, _changed) = spawn_synced_and_paused(&mut cache).await;
     assert!(matches!(
         cache.next_seen("Serial Query").await.pdu,

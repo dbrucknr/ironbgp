@@ -8,6 +8,7 @@
 //! Expected behaviour is derived from the RFC 8210 text quoted on each test,
 //! not from what the implementation does.
 
+mod deadlines;
 mod record_conflicts;
 
 use std::{
@@ -143,7 +144,9 @@ fn eod(session_id: u16, serial: u32) -> Pdu {
         serial,
         intervals: Some(EndOfDataIntervals {
             refresh: 3600,
-            retry: 600,
+            // The §6 minimum: the client honours it across reconnects, and
+            // these tests wait for reconnects in real time.
+            retry: 1,
             expire: 7200,
         }),
     }
@@ -252,7 +255,7 @@ async fn cache_reset_in_reply_to_serial_query_triggers_reset_query_on_same_conne
     })
     .await;
 
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     let mut changed = handle.subscribe();
 
     let first = cache.next_seen("initial Reset Query").await;
@@ -343,7 +346,7 @@ async fn reconnect_after_cache_reset_opens_with_reset_query_not_serial_query() {
     })
     .await;
 
-    let (_handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (_handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     assert_eq!(cache.next_seen("Reset Query").await.pdu, Pdu::ResetQuery);
     assert!(matches!(
         cache.next_seen("Serial Query").await.pdu,
@@ -462,7 +465,7 @@ async fn cache_response_with_other_session_id_to_serial_query_is_rejected_and_fl
     })
     .await;
 
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     let mut changed = handle.subscribe();
     cache.next_seen("Reset Query").await;
     wait_for("first sync", || handle.status().serial == Some(1)).await;
@@ -527,7 +530,7 @@ async fn cache_response_at_other_version_after_negotiation_drops_session_with_er
     })
     .await;
 
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     cache.next_seen("Reset Query").await;
     wait_for("first sync", || handle.status().serial == Some(1)).await;
     go.open();
@@ -579,7 +582,7 @@ async fn prefix_pdu_at_other_version_mid_transfer_drops_session_with_error_8() {
     })
     .await;
 
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     cache.next_seen("Reset Query").await;
     wait_for("first sync", || handle.status().serial == Some(1)).await;
     go.open();
@@ -618,7 +621,7 @@ async fn idle_serial_notify_at_other_version_drops_session_with_error_8() {
     })
     .await;
 
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     cache.next_seen("Reset Query").await;
     wait_for("first sync", || handle.status().serial == Some(1)).await;
     go.open();
@@ -654,7 +657,7 @@ async fn idle_serial_notify_with_other_session_id_flushes_with_error_0() {
     })
     .await;
 
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     let mut changed = handle.subscribe();
     cache.next_seen("Reset Query").await;
     wait_for("first sync", || handle.status().serial == Some(1)).await;
@@ -690,7 +693,7 @@ async fn serial_notify_during_version_negotiation_is_ignored() {
     })
     .await;
 
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     cache.next_seen("Reset Query").await;
     wait_for("sync despite startup notifies", || {
         handle.status().serial == Some(1)
@@ -760,7 +763,7 @@ async fn resume_answered_at_lower_version_is_a_new_session_and_forces_full_resyn
     })
     .await;
 
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     cache.next_seen("initial Reset Query").await;
     let resume = cache.next_seen("Serial Query on reconnect").await;
     assert_eq!(resume.version, RtrVersion::V1);
@@ -903,7 +906,7 @@ async fn failed_incremental_transfer_publishes_nothing(failure: Failure) {
     })
     .await;
 
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     let mut changed = handle.subscribe();
     cache.next_seen("Reset Query").await;
     wait_for("first sync", || handle.status().serial == Some(1)).await;
@@ -1013,7 +1016,7 @@ async fn interrupted_full_load_keeps_previous_vrps_and_publishes_nothing() {
     })
     .await;
 
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     let mut changed = handle.subscribe();
     cache.next_seen("Reset Query").await;
     wait_for("first sync", || handle.status().serial == Some(1)).await;
@@ -1077,7 +1080,7 @@ async fn transfer_is_published_atomically_at_end_of_data(full_reload: bool) {
     })
     .await;
 
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     let changed = handle.subscribe();
     cache.next_seen("Reset Query").await;
     wait_for("first sync", || handle.status().serial == Some(1)).await;
@@ -1152,7 +1155,7 @@ async fn end_of_data_session_mismatch_flushes_old_and_staged_data_with_one_notif
     })
     .await;
 
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     let changed = handle.subscribe();
     cache.next_seen("Reset Query").await;
     wait_for("first sync", || handle.status().serial == Some(1)).await;
@@ -1238,7 +1241,7 @@ async fn advance_secs(secs: u64) {
 async fn spawn_synced_and_paused(
     cache: &mut MockCache,
 ) -> (RtrHandle, tokio::sync::watch::Receiver<u64>) {
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     let changed = handle.subscribe();
     cache.next_seen("Reset Query").await;
     wait_for("first sync", || handle.status().serial == Some(1)).await;
@@ -1336,6 +1339,8 @@ async fn stalled_query_and_notifications_do_not_extend_expiry() {
         }
     })
     .await;
+    // Long enough that the stalled query is still outstanding at expiry.
+    cache.config.response_timeout = Duration::from_secs(10_000);
     let (handle, changed) = spawn_synced_and_paused(&mut cache).await;
     let before = generation(&changed);
 
@@ -1448,6 +1453,9 @@ async fn completed_update_renews_the_deadline() {
         hold_open().await;
     })
     .await;
+    // The scenario is data expiring while a query is still outstanding, so
+    // keep this client's response deadline out of the way.
+    cache.config.response_timeout = Duration::from_secs(10_000);
     let (handle, _changed) = spawn_synced_and_paused(&mut cache).await;
 
     advance_secs(3600).await;
@@ -1568,6 +1576,9 @@ async fn incremental_transfer_in_flight_at_expiry_is_not_applied_to_the_flushed_
         }
     })
     .await;
+    // The scenario is data expiring while a query is still outstanding, so
+    // keep this client's response deadline out of the way.
+    cache.config.response_timeout = Duration::from_secs(10_000);
     let (handle, _changed) = spawn_synced_and_paused(&mut cache).await;
 
     go.open();
@@ -1662,7 +1673,7 @@ async fn refresh_with_partial_notify_keeps_the_session(version: RtrVersion, spli
         cache.config.refresh_interval = Duration::from_millis(200);
     }
 
-    let (handle, join) = RtrClient::spawn(cache.config.clone());
+    let (handle, join) = RtrClient::spawn_unclamped(cache.config.clone());
     let ctx = format!("{version:?}, split at byte {split}");
     cache.next_seen("Reset Query").await;
     let query = cache.next_seen("timer-driven Serial Query").await;
@@ -1830,7 +1841,7 @@ async fn corrupt_record_in_an_update(version: RtrVersion, bad: RawPrefix) {
     cache.config.initial_version = version;
 
     let ctx = format!("{version:?} {bad:?}");
-    let (handle, join) = RtrClient::spawn(cache.config.clone());
+    let (handle, join) = RtrClient::spawn_unclamped(cache.config.clone());
     let changed = handle.subscribe();
     cache.next_seen("Reset Query").await;
     wait_for("first sync", || handle.status().serial == Some(1)).await;
@@ -1935,7 +1946,7 @@ async fn boundary_prefix_tuples_and_reserved_bits_are_accepted() {
         hold_open().await;
     })
     .await;
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     cache.next_seen("Reset Query").await;
     wait_for("the sync", || handle.status().serial == Some(1)).await;
     assert_eq!(handle.status().roa_count, cases.len());
@@ -1975,7 +1986,7 @@ async fn impossible_tuple_in_the_initial_load_publishes_nothing() {
         hold_open().await;
     })
     .await;
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     cache.next_seen("Reset Query").await;
     let report = cache.next_seen("Error Report").await;
     assert_eq!(error_report(&report), (0, bad.bytes(RtrVersion::V1)));
@@ -2016,7 +2027,7 @@ async fn impossible_tuple_while_idle_is_reported_as_corrupt_data() {
         hold_open().await;
     })
     .await;
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     cache.next_seen("Reset Query").await;
     let report = cache.next_seen("Error Report").await;
     assert_eq!(error_report(&report), (0, bad.bytes(RtrVersion::V1)));
@@ -2055,7 +2066,7 @@ async fn trailing_address_bits_do_not_affect_a_vrp_or_its_withdrawal() {
         }
     })
     .await;
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     cache.next_seen("Reset Query").await;
     wait_for("first sync", || handle.status().serial == Some(1)).await;
     assert_eq!(validate(&handle, a(), 65001), RoaValidity::Valid);
@@ -2203,7 +2214,7 @@ async fn offend(version: RtrVersion, when: When, offence: Vec<u8>) -> Reaction {
     .await;
     cache.config.initial_version = version;
 
-    let (handle, join) = RtrClient::spawn(cache.config.clone());
+    let (handle, join) = RtrClient::spawn_unclamped(cache.config.clone());
     let reply = tokio::time::timeout(Duration::from_secs(5), reply_rx.recv())
         .await
         .unwrap_or_else(|_| panic!("{version:?} {when:?}: the session was not dropped"))
@@ -2544,7 +2555,7 @@ async fn serial_notify_of_unknown_version_during_negotiation_is_ignored() {
         })
         .await;
         cache.config.initial_version = session;
-        let (handle, join) = RtrClient::spawn(cache.config.clone());
+        let (handle, join) = RtrClient::spawn_unclamped(cache.config.clone());
         cache.next_seen("Reset Query").await;
         wait_for("the sync, or a failure", || {
             handle.status().serial == Some(1) || handle.status().last_error.is_some()
@@ -2659,7 +2670,7 @@ async fn fallback_survives_a_cache_that_closes_after_rejecting_v1() {
         hold_open().await;
     })
     .await;
-    let (handle, _join) = RtrClient::spawn(cache.config.clone());
+    let (handle, _join) = RtrClient::spawn_unclamped(cache.config.clone());
     wait_for("a version 0 sync", || handle.status().serial == Some(1)).await;
     assert_eq!(handle.status().version, Some(RtrVersion::V0));
     let mut last = cache.next_seen("v1 Reset Query").await;

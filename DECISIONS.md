@@ -1412,3 +1412,61 @@ duplicate rule is a SHOULD; departing from it needs a reason.
 
 Keep deduplicating and only log. It ignores a SHOULD for no gain with the validators checked, and
 leaves it unknown which of two announcements a later single withdrawal was meant to leave behind.
+
+---
+
+## ADR-029 — RTR: deadlines on a silent cache, and timers that outlive the connection
+
+**Date:** 2026-12-04  
+**Status:** Accepted (issue #93).
+
+### Context
+
+A connection attempt that never completed, a query that was never answered and an answer that
+stopped part way through were all waited on forever. The data still expired on time, but the client
+never left that cache to try again. Separately, the intervals a cache advertised were dropped with
+the connection, so the retry after a lost connection used the configured Retry Interval. RFC 8210
+§6: "The router SHOULD NOT retry sooner than indicated by this parameter. ... Countdown for this
+timer starts upon failure of the query and restarts after each subsequent failure until a query
+succeeds."
+
+RFC 8210 and RFC 6810 set no time limit on a response. The deadlines below are this project's.
+
+### Decision
+
+1. A connection attempt has 30 s (`RtrConfig::connect_timeout`).
+2. A query has 60 s without progress (`response_timeout`). Progress is a complete PDU of the answer,
+   so a large load that keeps arriving has no total limit. A Serial Notify may arrive at any time
+   (§5.2) and is not progress; the allowance is also checked after each one, so a cache that never
+   pauses cannot outrun it.
+3. Between queries there is no deadline: silence is normal until the Refresh Interval.
+4. A timeout drops the connection without an Error Report (no received PDU is at fault), keeps the
+   completed data and the serial, and is a failed query for the Retry Interval.
+5. The intervals learned from the last completed version 1 sync stay in force across connections.
+   Before the first, and after a version 0 sync, which carries none, the configured ones apply.
+   The wait after any lost connection is that Retry Interval, including one lost while idle.
+6. A cache that answers a version 1 resume at version 0 is still reconnected to at once: §6 says a
+   protocol version mismatch overrides the interval ("MAY send the first Serial Query or Reset
+   Query immediately").
+7. Configured intervals and timeouts are held to their supported ranges at spawn, with a warning,
+   so a zero cannot become a busy loop. `RtrConfig::validate` still reports them as errors.
+
+### Consequences
+
+- A cache that takes more than 60 s to produce the first PDU of an answer, or pauses that long
+  inside one, needs a larger `response_timeout`. `pathvectord` does not expose either timeout; it
+  uses the defaults. No live validator was run against this change.
+- There is no limit on the total length of an answer. A cache that keeps sending distinct records
+  and never sends End of Data is not stopped by these deadlines.
+- A cache may advertise a Retry Interval of up to 2 h, and it is now honoured after a lost
+  connection too. If its Expire Interval is not longer, which §6 requires of it, the data expires
+  before the retry. The one downgrade left waiting is a cache that rejects version 1 outright and
+  then closes: the override above is a MAY.
+- The response deadline is armed only for reads from the socket, not for PDUs already received. A
+  10 000-record full load still got slower: best of 101 runs 2.24–2.30 ms against 2.10–2.15 ms
+  without deadlines (three alternating runs each, M2 Max, loaded machine).
+
+### Alternative rejected
+
+A limit on the whole exchange. No value suits both a small cache over a fast link and a full table
+over a slow one, and a load cut off for being large would be cut off again on every retry.
