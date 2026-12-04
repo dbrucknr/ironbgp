@@ -14,6 +14,9 @@ Runs so far:
 
 - [2026-12-02-capacity-3m.md](2026-12-02-capacity-3m.md): 100k–4M routes,
   pathvectord against GoBGP 4.12, 1 and 2 BIRD receivers.
+- [2026-12-03-intern-originated-attrs.md](2026-12-03-intern-originated-attrs.md):
+  1M and 3M routes, 1 receiver, `main` against originated attribute
+  interning (ADR-025): −598 MiB after originating 3M.
 
 ## Adding a run
 
