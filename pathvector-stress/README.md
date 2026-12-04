@@ -188,11 +188,14 @@ just capacity --receivers 1 --extended-messages --daemons pathvectord
 ```
 
 Results go to `target/capacity/results.md`; each run's directory holds the
-generated configs, daemon and BIRD logs, and every receiver reading
-(`receiver-r<i>.tsv`). Receivers are polled every 200 ms through
+generated configs, daemon and BIRD logs, every receiver reading
+(`receiver-r<i>.tsv`), and `run.txt` naming the daemon, address family,
+scale and run. Receivers are polled every 200 ms through
 `docker exec`, so times under about 0.3 s are at the resolution of the poll.
 The report starts with a `Run context:` line (commit, CPU, RAM, kernel, OS,
-Docker, image tags) so runs on different commits or hosts can be compared.
+Docker, image tags, address family) so runs on different commits or hosts can
+be compared. The settings line, the metrics and raw rows, and the CSV fields
+also name the family.
 
 ### Changes during a dump
 

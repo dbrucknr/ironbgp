@@ -176,12 +176,20 @@ fn afi() -> Afi {
     *AFI.get_or_init(|| Afi::Ipv4)
 }
 
+impl Afi {
+    /// The family's name: pathvectord's `afi` metric label, and the
+    /// `family` column of the report and `results/capacity.csv`.
+    fn label(self) -> &'static str {
+        match self {
+            Afi::Ipv4 => "ipv4",
+            Afi::Ipv6 => "ipv6",
+        }
+    }
+}
+
 /// The family's `afi` label in pathvectord's metrics.
 fn afi_label() -> &'static str {
-    match afi() {
-        Afi::Ipv4 => "ipv4",
-        Afi::Ipv6 => "ipv6",
-    }
+    afi().label()
 }
 
 /// The family's host-route length: the length of every change prefix.
@@ -3907,8 +3915,11 @@ fn run_context(args: &Args) -> String {
         cmd("docker", &["version", "--format", "{{.Server.Version}}"]).unwrap_or_else(unknown);
     format!(
         "Run context: commit {commit}; CPU {cpu}, {threads} threads; RAM {mem}; \
-         kernel {kernel}; OS {os}; Docker {docker}; GoBGP image {}; BIRD image {}.",
-        args.gobgp_image, args.bird_image,
+         kernel {kernel}; OS {os}; Docker {docker}; GoBGP image {}; BIRD image {}; \
+         address family {}.",
+        args.gobgp_image,
+        args.bird_image,
+        args.family.label(),
     )
 }
 
@@ -3924,12 +3935,13 @@ fn median_range(v: &mut [f64]) -> (f64, f64, f64) {
 }
 
 fn render(outcomes: &[RunOutcome], args: &Args, power: &str, context: &str) -> String {
+    let family = args.family.label();
     let mut s = String::new();
     let _ = writeln!(s, "# capacity results\n");
     let _ = writeln!(s, "{context}\n");
     let _ = writeln!(
         s,
-        "CPU: {power}. Receivers: {} x BIRD ({}), extended messages {}. Batch {}. Sessions first: {}.\n",
+        "Address family: {family}. CPU: {power}. Receivers: {} x BIRD ({}), extended messages {}. Batch {}. Sessions first: {}.\n",
         args.receivers,
         args.bird_image,
         if args.extended_messages { "on" } else { "off" },
@@ -3941,7 +3953,13 @@ fn render(outcomes: &[RunOutcome], args: &Args, power: &str, context: &str) -> S
     for o in outcomes {
         if let Some(e) = &o.error {
             any = true;
-            let _ = writeln!(s, "- {} {} run {}: {e}", o.dut.name(), o.scale, o.run);
+            let _ = writeln!(
+                s,
+                "- {} {family} {} run {}: {e}",
+                o.dut.name(),
+                o.scale,
+                o.run
+            );
         }
     }
     if !any {
@@ -3961,23 +3979,32 @@ fn render(outcomes: &[RunOutcome], args: &Args, power: &str, context: &str) -> S
     }
     let _ = writeln!(
         s,
-        "| daemon | scale | metric | median | range | n |\n|---|---|---|---|---|---|"
+        "| daemon | family | scale | metric | median | range | n |\n|---|---|---|---|---|---|---|"
     );
     for ((d, sc, k), mut v) in keys {
         let (med, lo, hi) = median_range(&mut v);
         let _ = writeln!(
             s,
-            "| {d} | {sc} | {k} | {med:.2} | {lo:.2}–{hi:.2} | {} |",
+            "| {d} | {family} | {sc} | {k} | {med:.2} | {lo:.2}–{hi:.2} | {} |",
             v.len()
         );
     }
     render_changes(&mut s, outcomes);
     render_locks(&mut s, outcomes);
-    render_csv(&mut s, outcomes);
-    let _ = writeln!(s, "\n## Raw\n\n```");
+    render_csv(&mut s, outcomes, args.family);
+    let _ = writeln!(
+        s,
+        "\n## Raw (daemon, family, scale, run, metric, value)\n\n```"
+    );
     for o in outcomes {
         for (k, v) in &o.metrics {
-            let _ = writeln!(s, "{}\t{}\t{}\t{k}\t{v:.4}", o.dut.name(), o.scale, o.run);
+            let _ = writeln!(
+                s,
+                "{}\t{family}\t{}\t{}\t{k}\t{v:.4}",
+                o.dut.name(),
+                o.scale,
+                o.run
+            );
         }
     }
     let _ = writeln!(s, "```");
@@ -4130,17 +4157,18 @@ fn render_locks(s: &mut String, outcomes: &[RunOutcome]) {
     }
 }
 
-/// The values for the change and lock columns of `results/capacity.csv`,
-/// in its column order, per daemon and scale.
-fn render_csv(s: &mut String, outcomes: &[RunOutcome]) {
+/// The values for the change, lock and family columns of
+/// `results/capacity.csv`, in its column order, per daemon and scale. A row
+/// is identified by `tool`, `routes` and `family`.
+fn render_csv(s: &mut String, outcomes: &[RunOutcome], family: Afi) {
     let _ = writeln!(
         s,
-        "\n## CSV fields (change and lock columns of results/capacity.csv)\n\n```\n\
+        "\n## CSV fields (change, lock and family columns of results/capacity.csv)\n\n```\n\
          tool,routes,chg_mid_count,chg_after_count,chg_api_p50_ms,chg_api_p99_ms,\
          chg_api_max_ms,chg_vis_p50_ms,chg_vis_p99_ms,chg_vis_max_ms,\
          chg_vis_resolution_max_ms,chg_after_api_p50_ms,chg_after_vis_p50_ms,\
          lock_hold_p99_s,lock_hold_max_s,chg_lock_hold_max_s,chg_grpc_wait_p99_s,\
-         chg_grpc_wait_max_s"
+         chg_grpc_wait_max_s,family"
     );
     for ((dut, scale), os) in by_point(outcomes) {
         let all: Vec<&ChangeRecord> = os.iter().flat_map(|o| &o.detail.changes).collect();
@@ -4195,7 +4223,13 @@ fn render_csv(s: &mut String, outcomes: &[RunOutcome]) {
             f(med("locks.change.grpc_wait_p99_s"), 4),
             f(med("locks.change.grpc_wait_max_s"), 4),
         ];
-        let _ = writeln!(s, "{},{scale},{}", dut.name(), cols.join(","));
+        let _ = writeln!(
+            s,
+            "{},{scale},{},{}",
+            dut.name(),
+            cols.join(","),
+            family.label()
+        );
     }
     let _ = writeln!(s, "```");
 }
@@ -4241,7 +4275,15 @@ async fn main() -> std::process::ExitCode {
                     .join(format!("{}-{scale}-run{run}", dut.name()));
                 let _ = std::fs::remove_dir_all(&dir);
                 std::fs::create_dir_all(&dir).expect("run dir");
-                println!("━━ {} {scale} run {run}", dut.name());
+                let family = args.family.label();
+                let _ = std::fs::write(
+                    dir.join("run.txt"),
+                    format!(
+                        "daemon {}\nfamily {family}\nscale {scale}\nrun {run}\n",
+                        dut.name()
+                    ),
+                );
+                println!("━━ {} {family} {scale} run {run}", dut.name());
                 guard.tripped.store(false, Ordering::Relaxed);
                 guard.min_avail_kib.store(u32::MAX, Ordering::Relaxed);
                 let mut metrics = RunMetrics::new();
@@ -5082,6 +5124,53 @@ mod tests {
         let mut lost = r;
         lost[4] = unread(t0, 800);
         assert!(failed(&judge_session_held(0, &lost, t0, at(t0, 1500))));
+    }
+
+    /// A saved report must say which family its numbers are for: the
+    /// settings line, every metrics and raw row, and the family column of
+    /// the CSV block, which is part of a row's identity with `tool` and
+    /// `routes`.
+    #[test]
+    fn a_report_and_its_csv_rows_name_the_address_family() {
+        for (flag, label, other) in [("ipv4", "ipv4", "ipv6"), ("ipv6", "ipv6", "ipv4")] {
+            let args = Args::parse_from(["capacity", "--family", flag]);
+            let outcome = RunOutcome {
+                dut: Dut::Pathvectord,
+                scale: 1000,
+                run: 1,
+                metrics: RunMetrics::from([("originate.wall_s".to_string(), 1.0)]),
+                detail: RunDetail::default(),
+                error: Some("boom".into()),
+            };
+            let report = render(&[outcome], &args, "power", "context");
+            assert!(
+                report.contains(&format!("Address family: {label}.")),
+                "{report}"
+            );
+            assert!(report.contains(&format!("- pathvectord {label} 1000 run 1: boom")));
+            assert!(report.contains(&format!(
+                "| pathvectord | {label} | 1000 | originate.wall_s |"
+            )));
+            assert!(report.contains(&format!(
+                "pathvectord\t{label}\t1000\t1\toriginate.wall_s\t"
+            )));
+            let csv = report
+                .split("## CSV fields")
+                .nth(1)
+                .and_then(|b| b.split("```").nth(1))
+                .expect("CSV block");
+            let mut lines = csv.trim().lines();
+            let header: Vec<&str> = lines.next().expect("header").split(',').collect();
+            let rows: Vec<Vec<&str>> = lines.map(|l| l.split(',').collect()).collect();
+            assert_eq!(rows.len(), 1, "{csv}");
+            assert_eq!(header.len(), rows[0].len(), "{csv}");
+            let col = header
+                .iter()
+                .position(|h| *h == "family")
+                .expect("family column");
+            assert_eq!(rows[0][col], label);
+            assert!(!report.contains(other), "{report}");
+        }
     }
 
     #[test]
