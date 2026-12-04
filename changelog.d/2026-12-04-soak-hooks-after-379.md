@@ -1,4 +1,4 @@
-## 2026-12-03 (pathvector-loadtest: stalled-peer checks follow the no-reset outbound contract — #281)
+## 2026-12-04 (pathvector-loadtest: stalled-peer checks follow the no-reset outbound contract — #281)
 
 PR #379 (#281 part 2) removed the reset of a peer whose outbound queue is full:
 the work now waits for room, and only the RFC 9687 `SendHoldTimer` closes a peer
@@ -24,8 +24,16 @@ Revised from that contract and RFC 9687 §4.3, §5, §6, §7 and §9:
   an error logged and the reason reported; the others are unaffected. It adds
   about 8.5 minutes to each full run.
 - The cap of 200 on `burst_routes`, which avoided the old reset, is removed.
+- The harness configuration caps `max_idle_hold_time` at 2 s and sets
+  `automatic_retry_limit = 0`: since PR #383 the daemon damps a peer whose
+  sessions keep ending, and the workload resets the same peers every cycle, so
+  a smoke run on `main` aborted waiting for one. Recorded with the other timer
+  workarounds.
+- `soak --fail-fast` ends a run at its first failed check or hook, so that a
+  negative control against a broken daemon holds a host for minutes, not a
+  whole run.
 
 Each verdict is a pure function with unit tests that reject the pre-#379 reset,
 dropped pending work, a missing `SendHoldTimer`, a wrong NOTIFICATION and a late
-or early close. The fixtures record runs against a daemon built from `main`, and
-against copies with each defect put back.
+or early close. Recorded with `--reproduce` and full smoke runs against `main`
+and against copies with each defect put back; see the harness README.

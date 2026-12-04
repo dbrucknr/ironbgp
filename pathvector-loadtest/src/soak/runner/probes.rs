@@ -552,9 +552,11 @@ impl Soak {
         self.log.log("hooks: rejected OPEN (#164)");
         let outcome = self.hook_rejected_open().await;
         self.out.book.hook(hooks::REJECTED_OPEN, outcome);
+        self.stop_if_failed()?;
         self.log.log("hooks: FSM error (#164)");
         let outcome = self.hook_fsm_error().await;
         self.out.book.hook(hooks::FSM_ERROR, outcome);
+        self.stop_if_failed()?;
         // Neither may have disturbed anyone else.
         let before = self.expected_now();
         self.settle("rejected peers", before, Instant::now()).await;
@@ -562,23 +564,28 @@ impl Soak {
         self.hook_unavailable().await?;
         let outcome = self.local_pref_outcome();
         self.out.book.hook(hooks::LOCAL_PREF, outcome);
+        self.stop_if_failed()?;
 
         self.log
             .log("hooks: overflow from management changes alone");
         let outcome = self.hook_management_overflow().await?;
         self.out.book.hook(hooks::MANAGEMENT_OVERFLOW, outcome);
+        self.stop_if_failed()?;
         self.log.log("hooks: distinct-attribute batch");
         let outcome = self.hook_distinct_batch().await?;
         self.out.book.hook(hooks::BATCH_OVERFLOW, outcome);
+        self.stop_if_failed()?;
         self.log.log("hooks: distinct-attribute table dump");
         let outcome = self.hook_distinct_dump().await?;
         self.out.book.hook(hooks::DUMP_OVERFLOW, outcome);
+        self.stop_if_failed()?;
         self.log.log(&format!(
             "hooks: a peer that stops reading for good (SendHoldTime {:?})",
             send_hold_time()
         ));
         let outcome = self.hook_send_hold().await?;
         self.out.book.hook(hooks::SEND_HOLD, outcome);
+        self.stop_if_failed()?;
         Ok(())
     }
 

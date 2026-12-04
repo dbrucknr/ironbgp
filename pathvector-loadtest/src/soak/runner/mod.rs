@@ -163,6 +163,8 @@ struct Soak {
     up: [bool; Role::ALL.len()],
     /// The slow peer while it is not reading.
     stalled: bool,
+    /// See [`Options::fail_fast`].
+    fail_fast: bool,
     /// Advertisements owed under the daemon's rate limit.
     deferred: Deferred,
     /// Steps in a row that did not converge.
@@ -652,6 +654,15 @@ impl Soak {
 
     // ── Workload ─────────────────────────────────────────────────────────────
 
+    /// With `--fail-fast`, ends the run at the first failure, which the
+    /// evidence keeps.
+    fn stop_if_failed(&self) -> Res {
+        match self.out.book.first_failure() {
+            Some(why) if self.fail_fast => Err(format!("--fail-fast: {why}")),
+            _ => Ok(()),
+        }
+    }
+
     fn give_up_if_stuck(&self) -> Res {
         if self.unconverged >= GIVE_UP_AFTER {
             return Err(format!(
@@ -767,6 +778,7 @@ impl Soak {
                 8 => self.controller_missed_events().await?,
                 _ => self.controller_ambiguous_rpc().await?,
             }
+            self.stop_if_failed()?;
         }
         // Quiet, then check nothing moved after convergence was declared.
         sleep(Duration::from_secs(1)).await;
@@ -802,7 +814,9 @@ impl Soak {
         };
         judge_resources(&mut self.out.book, &settled, &bounds);
         self.drain_deferred().await;
+        self.stop_if_failed()?;
         self.hooks().await?;
+        self.stop_if_failed()?;
         self.log.log("daemon restart and controller replay");
         self.daemon_restart().await?;
         // Nothing may be left owed and unjudged when the run ends.
@@ -869,6 +883,9 @@ pub struct Options {
     /// Hooks that must work.
     pub required: Requirements,
     pub only: Option<Only>,
+    /// Stop at the first failure: for negative controls, which only need to
+    /// show that something fails, and should not hold a host for a whole run.
+    pub fail_fast: bool,
 }
 
 /// Runs the workload. Never panics on a daemon failure: whatever stopped the
@@ -931,6 +948,7 @@ pub async fn run(params: Params, options: Options) -> Res<Outcome> {
         peers: Peers::default(),
         up: [false; Role::ALL.len()],
         stalled: false,
+        fail_fast: options.fail_fast,
         unconverged: 0,
         deferred: Deferred::default(),
         holdings: BTreeMap::new(),

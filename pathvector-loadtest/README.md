@@ -345,6 +345,7 @@ just soak --mode long --duration-secs 3600  # bounded long run
 ./target/release/soak --list-hooks          # what is not yet required
 ./target/release/soak --require 164         # require the hooks waiting on an issue
 ./target/release/soak --reproduce pathvector-loadtest/fixtures/batch-larger-than-update-channel.toml
+./target/release/soak --fail-fast --daemon-bin <broken daemon>  # a negative control: stop at the first failure
 ./target/release/soak --help                # every option
 ```
 
@@ -607,7 +608,9 @@ Full `smoke` runs, seed 236, same host (functional, not a baseline):
 |---|---|---|---|
 | `main` at `5e34e4f` | PASS | 777 s | nothing: 25 of 25 checks, the six required hooks |
 | `main` at `4c20663`, before #379 | FAIL | 286 s | `slow-peer-held-others-unaffected`, `slow-peer-recovers`, `no-unexpected-session-reset`, `downstream-no-missing-routes`, `withdraw-latency-bounded`, and the four #281 hooks, each with NOTIFICATION 6/8 |
-SMOKE_ROWS_PLACEHOLDER
+| `main` at `642c6ae` (with #383), harness capping the idle hold (below) | PASS | 773 s | nothing: 25 of 25 checks, the seven required hooks. Load average 13 to 24 (other test suites running) |
+| `main` at `642c6ae`, without that cap | FAIL, aborted at 188 s | 188 s | `faulty-source` refused past the 30 s deadline after repeated header errors: the #383 damping, not the stalled-peer checks |
+| `642c6ae` dropping pending work | FAIL; stopped by hand at 4367 s | 4367 s | `slow-peer-recovers` at its first exercise (100 missing, 85 stale, session up), `slow-peer-held-others-unaffected`, and the convergence checks of every later step, since the slow peer stays stale. A negative control now runs with `--fail-fast`, which ends at the first failure |
 
 `readiness-endpoints` and `task-metrics` are not required: they would pass with
 the #235 supervision wrong, as long as `/readyz` answered and a task series
