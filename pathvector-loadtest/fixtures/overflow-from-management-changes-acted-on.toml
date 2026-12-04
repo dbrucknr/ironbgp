@@ -1,9 +1,9 @@
 # Re-run: soak --reproduce pathvector-loadtest/fixtures/overflow-from-management-changes-acted-on.toml
 hook = "overflow-from-management-changes-acted-on"
-issue = "unfiled"
-summary = "A peer stops reading while only the management API changes originated routes (40 rounds of 100 large routes, no BGP message from anyone), then reads again. The harness first waits 46 s so that the daemon holds nothing back under MRAI."
-expected = "The peer ends with an exact table, or the daemon resets its session without needing anything else to happen."
-observed = "5 s after reading resumed the slow peer's session was up, the daemon reported it Established, and its table held 1 stale route (45 in a long-size run). One unrelated UPDATE from another peer then reset it."
+issue = "#281"
+summary = "A peer stops reading while only the management API changes originated routes: 40 rounds of 100 large routes, each round withdrawing the one before, and no BGP message from anyone. It reads again well inside its SendHoldTime (480 s). The last round stays, so the table it must end with is not the one it had when it stopped. The harness first waits 46 s so that the daemon holds nothing back under MRAI."
+expected = "PR #379: a full queue never ends a session, and what is owed is not lost. The session stays up throughout, with no NOTIFICATION; the daemon's queue for the peer backs up (pathvectord_bgp_outbound_queue_full_total rises). Once it reads again it reaches the exact current table, withdrawals included, on the same session, and the daemon then reports nothing pending for it."
+observed = "At 4c20663, main just before PR #379: the session ended during a stall of well under a second, far short of its SendHoldTime, with NOTIFICATION 6/8 (Cease, Out of Resources) read. In this hook's earlier form, at 2c7709a before #297, the session instead stayed up with a stale route until one unrelated UPDATE reset it."
 daemon_config = """
 [daemon]
 local_as = 64500
@@ -92,9 +92,9 @@ export_default = "reject"
 """
 
 [reproduced]
-date = "2026-11-30"
-platform = "Linux 7.0.14-linuxkit aarch64 (Docker VM, 12 vCPUs, 10 GiB) on an Apple M2 Max"
-daemon_commit = "2c7709a"
+date = "2026-12-03"
+platform = "Linux 7.2.15 x86_64 (32 threads, 125 GiB), a host shared with other builds and benchmarks"
+daemon_commit = "4c20663"
 
 [workload]
 mode = "reproduce"

@@ -2,8 +2,8 @@
 hook = "table-dump-larger-than-update-channel"
 issue = "#281"
 summary = "1000 routes with distinct attributes are originated in batches of 100, then one external observer reconnects, three times."
-expected = "Each new session receives the whole table."
-observed = "3 of 3 reconnections failed: the session ended and the table (1800 routes) was never received."
+expected = "Each new session receives the whole table and stays up, and the daemon's queue for it is full at least once meanwhile, which shows the dump exceeded it (PR #379: the dump waits for room)."
+observed = "At 2c7709a: 3 of 3 reconnections failed: the session ended and the table (1800 routes) was never received."
 daemon_config = """
 [daemon]
 local_as = 64500
