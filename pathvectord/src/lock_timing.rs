@@ -25,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::{RwLock, RwLockWriteGuard};
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// A `RwLockWriteGuard` that records how long it was held when dropped.
 ///
@@ -84,6 +84,46 @@ pub(crate) async fn write_timed<'a, T>(
     let start = Instant::now();
     let guard = lock.write().await;
     TimedWriteGuard::new(guard, kind, start.elapsed())
+}
+
+/// A `RwLockReadGuard` that records how long it was held when dropped. A
+/// read hold does not block other readers, but it does block every writer
+/// (the event loop included), so it is measured the same way.
+pub(crate) struct TimedReadGuard<'a, T> {
+    guard: RwLockReadGuard<'a, T>,
+    kind: &'static str,
+    acquired: Instant,
+}
+
+impl<T> Deref for TimedReadGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> Drop for TimedReadGuard<'_, T> {
+    fn drop(&mut self) {
+        metrics::histogram!("pathvectord_state_lock_hold_seconds", "kind" => self.kind)
+            .record(self.acquired.elapsed().as_secs_f64());
+    }
+}
+
+/// Acquires `lock` for reading, recording wait and (on drop) hold time under
+/// the given `kind` label.
+pub(crate) async fn read_timed<'a, T>(
+    lock: &'a RwLock<T>,
+    kind: &'static str,
+) -> TimedReadGuard<'a, T> {
+    let start = Instant::now();
+    let guard = lock.read().await;
+    metrics::histogram!("pathvectord_state_lock_wait_seconds", "kind" => kind)
+        .record(start.elapsed().as_secs_f64());
+    TimedReadGuard {
+        guard,
+        kind,
+        acquired: Instant::now(),
+    }
 }
 
 #[cfg(test)]
@@ -191,6 +231,28 @@ mod tests {
         guard.push(4);
         assert_eq!(guard.len(), 4);
         assert_eq!(*guard, vec![1, 2, 3, 4]);
+    }
+
+    /// A read guard records one wait and, at drop, one hold.
+    #[test]
+    fn read_guard_records_wait_and_hold() {
+        let lock = RwLock::new(1_u32);
+        let snap = capture(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let guard = runtime.block_on(read_timed(&lock, "reader"));
+            assert_eq!(*guard, 1);
+            std::thread::sleep(Duration::from_millis(5));
+            drop(guard);
+        });
+        let key = |name: &str| (name.to_string(), kind_label("reader"));
+        assert_eq!(
+            histogram_samples(&snap[&key("pathvectord_state_lock_wait_seconds")]).len(),
+            1
+        );
+        let holds = histogram_samples(&snap[&key("pathvectord_state_lock_hold_seconds")]);
+        assert!(holds.len() == 1 && holds[0] >= 0.005, "{holds:?}");
     }
 
     /// `write_timed` still provides mutual exclusion: a second writer queues

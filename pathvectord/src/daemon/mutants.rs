@@ -1,0 +1,53 @@
+//! Deliberate defects, for negative controls (#281): a test switches one on
+//! for its own thread and shows that the checks it relies on then fail.
+//! Compiled into test builds only; a daemon never has one on.
+
+use std::cell::Cell;
+
+/// A defect a negative control can switch on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mutant {
+    /// A change during the initial walk to a prefix the walk has already
+    /// passed is left to the walk, as one ahead of it would be once: never
+    /// marked, so never sent.
+    NothingBehindTheCursor,
+    /// A ROUTE-REFRESH during a walk joins it at its cursor instead of being
+    /// a follow-up pass from the start: the rest of the walk answers it (a
+    /// re-evaluation becomes a refresh from there on).
+    RefreshJoinsTheWalk,
+    /// A change ahead of the initial walk's cursor is left to the walk, which
+    /// sends it when it gets there: a block made during a dump waits for it.
+    ChangesAheadWaitForTheWalk,
+    /// A walk step visits the whole table in one hold, as the one-pass mark
+    /// before #281 part 3 did.
+    WholeTableInOneStep,
+    /// A walk step may spend the whole hold, and is taken before a
+    /// later-change turn that is owed: a step that visits only prefixes it
+    /// need not send (export-rejected, unchanged) leaves nothing for sending,
+    /// so what is pending waits for the rest of the walk.
+    WalkStepsStarveSending,
+}
+
+thread_local! {
+    static ACTIVE: Cell<Option<Mutant>> = const { Cell::new(None) };
+}
+
+/// Whether `mutant` is on for this thread.
+pub(crate) fn active(mutant: Mutant) -> bool {
+    ACTIVE.with(|a| a.get() == Some(mutant))
+}
+
+/// Switches `mutant` on for this thread until the guard is dropped.
+pub(crate) fn activate(mutant: Mutant) -> Guard {
+    ACTIVE.with(|a| a.set(Some(mutant)));
+    Guard
+}
+
+/// See [`activate`].
+pub(crate) struct Guard;
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        ACTIVE.with(|a| a.set(None));
+    }
+}
