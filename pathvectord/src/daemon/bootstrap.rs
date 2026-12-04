@@ -1013,6 +1013,7 @@ where
                 .map_or(DEFAULT_CONNECT_RETRY_TIME, |s| {
                     std::time::Duration::from_secs(u64::from(s))
                 }),
+            idle_hold: peer.idle_hold_policy(),
             // RFC 9687 §6 RECOMMENDS enabling it without configuration.
             send_hold_time: SendHoldTime::RECOMMENDED,
         };

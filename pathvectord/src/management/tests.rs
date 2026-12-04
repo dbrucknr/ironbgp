@@ -343,6 +343,7 @@ async fn every_mutation(client: &mut PathvectorClient) -> Outcomes {
             "SoftReset",
             client.soft_reset(IpAddr::V4(PEER), "ipv4").await,
         ),
+        ("StartPeer", client.start_peer(IpAddr::V4(PEER)).await),
         (
             "AddPeer",
             DaemonClient::add_peer(
@@ -472,8 +473,8 @@ async fn permitted_mutations_are_visible() {
     let emitted = daemon.emitted();
     // AddPeer and RemovePeer.
     assert_eq!(emitted.peer_commands, 2);
-    // SoftReset.
-    assert_eq!(emitted.session_commands, 1);
+    // SoftReset and StartPeer.
+    assert_eq!(emitted.session_commands, 2);
     assert!(emitted.updates > 0, "export accept advertises routes");
 }
 
@@ -622,7 +623,7 @@ async fn every_raw_mutation(
     use crate::proto::{
         AddPeerRequest, ClearStoredPolicyRequest, CompleteReplayRequest, OriginateRouteRequest,
         OriginateRoutesRequest, PolicyAction, PolicyDirection, RemovePeerRequest,
-        SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest,
+        SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest, StartPeerRequest,
         WithdrawOriginatedRouteRequest, WithdrawOriginatedRoutesRequest,
     };
 
@@ -673,6 +674,12 @@ async fn every_raw_mutation(
         SoftResetRequest {
             address: PEER_ADDRESS.into(),
             afi_safi: "ipv4".into(),
+        }
+    );
+    call!(
+        "/pathvector.v1.PeerService/StartPeer",
+        StartPeerRequest {
+            address: PEER_ADDRESS.into(),
         }
     );
     // Not this process's ID: a caller let through is told so, and nothing

@@ -1,0 +1,378 @@
+//! How long a session stays in Idle before it starts again by itself.
+//!
+//! RFC 4271 §8.1.1, Group 1: "If the BGP implementation supports
+//! `AllowAutomaticStart`, the peer may be repeatedly restarted. Three other
+//! options control the rate at which the automatic restart occurs:
+//! `DampPeerOscillations`, `IdleHoldTime`, and the `IdleHoldTimer`." "`IdleHoldTime`
+//! specifies the length of time the BGP peer is held in the Idle state prior
+//! to allowing the next automatic restart." "An example of `DampPeerOscillations`
+//! logic is an increase of the `IdleHoldTime` value if a BGP peer oscillates
+//! connectivity (connected/disconnected) repeatedly within a time period."
+//!
+//! This session always damps (`DampPeerOscillations` is TRUE): each automatic
+//! restart that follows a short-lived or failed session doubles the
+//! `IdleHoldTime`, up to `IdleHoldPolicy::max`. A session that stays
+//! Established for [`DAMPING_RESET_AFTER`] has not oscillated, so the next
+//! restart waits `IdleHoldPolicy::initial` again.
+//!
+//! RFC 4486 §4 adds a bound for peers that refuse the session: "It is
+//! RECOMMENDED that a BGP speaker behave as though the `DampPeerOscillations`
+//! attribute [BGP-4] were true for this peer when re-trying a BGP connection
+//! after the speaker receives a Cease NOTIFICATION message with a subcode of
+//! "Administrative Shutdown", "Peer De-configured", "Connection Rejected", or
+//! "Out of Resources". An implementation SHOULD impose an upper bound on the
+//! number of consecutive automatic retries. Once this bound is reached, the
+//! implementation would stop re-trying any BGP connections until some
+//! administrative intervention". Here that intervention is a `ManualStart`.
+//!
+//! Pure: the caller passes the time in.
+
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use crate::message::{CeaseError, NotificationError, NotificationMessage};
+
+/// The shortest `IdleHoldTime`, whatever [`IdleHoldPolicy`] says.
+///
+/// Every failure enters Idle again, so a zero hold would let a peer that
+/// refuses each session at once drive a busy loop of dials before damping
+/// has doubled anything.
+pub const MIN_IDLE_HOLD_TIME: Duration = Duration::from_secs(1);
+
+/// How long a session must stay Established for the next automatic restart
+/// to wait only `IdleHoldPolicy::initial` again.
+///
+/// A session that ends sooner counts as an oscillation (RFC 4271 §8.1.1:
+/// "connected/disconnected repeatedly within a time period").
+pub const DAMPING_RESET_AFTER: Duration = Duration::from_secs(60);
+
+/// The automatic-restart policy of one session (RFC 4271 §8.1.1
+/// `IdleHoldTime` with `DampPeerOscillations`, and RFC 4486 §4's retry bound).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleHoldPolicy {
+    /// The `IdleHoldTime` before the first automatic restart after a stable
+    /// session, and after a `ManualStart`. Raised to [`MIN_IDLE_HOLD_TIME`]
+    /// if lower.
+    pub initial: Duration,
+    /// The largest `IdleHoldTime` damping grows to. Raised to `initial` if
+    /// lower.
+    pub max: Duration,
+    /// RFC 4486 §4: the most consecutive automatic restarts after the peer
+    /// ends the session with a Cease of subcode Administrative Shutdown, Peer
+    /// De-configured, Connection Rejected or Out of Resources. Once that many
+    /// have been made and the peer refuses again, the session stays in Idle
+    /// until a `ManualStart`. `None` retries without bound.
+    pub cease_retry_limit: Option<NonZeroU32>,
+}
+
+impl IdleHoldPolicy {
+    /// Default `IdleHoldPolicy::initial`.
+    pub const DEFAULT_INITIAL: Duration = Duration::from_secs(1);
+    /// Default `IdleHoldPolicy::max`.
+    pub const DEFAULT_MAX: Duration = Duration::from_secs(60);
+    /// Default `IdleHoldPolicy::cease_retry_limit`.
+    pub const DEFAULT_CEASE_RETRY_LIMIT: NonZeroU32 = NonZeroU32::new(10).unwrap();
+
+    fn initial(&self) -> Duration {
+        self.initial.max(MIN_IDLE_HOLD_TIME)
+    }
+
+    fn max(&self) -> Duration {
+        self.max.max(self.initial())
+    }
+}
+
+impl Default for IdleHoldPolicy {
+    fn default() -> Self {
+        Self {
+            initial: Self::DEFAULT_INITIAL,
+            max: Self::DEFAULT_MAX,
+            cease_retry_limit: Some(Self::DEFAULT_CEASE_RETRY_LIMIT),
+        }
+    }
+}
+
+/// Whether `notification`, received from the peer, is one RFC 4486 §4 asks to
+/// damp and bound retries after: a Cease with subcode Administrative Shutdown,
+/// Peer De-configured, Connection Rejected or Out of Resources.
+///
+/// A Cease / Hard Reset is judged by the NOTIFICATION it carries: RFC 8538
+/// §3.1, its data field holds the "`ErrCode`" and "Subcode" of the message it
+/// wraps.
+#[must_use]
+pub fn refuses_retry(notification: &NotificationMessage) -> bool {
+    let subcode = match &notification.error {
+        NotificationError::Cease(CeaseError::HardReset) => match notification.data.as_slice() {
+            [code, subcode, ..] => match NotificationError::from_codes(*code, *subcode) {
+                NotificationError::Cease(inner) => inner,
+                _ => return false,
+            },
+            _ => return false,
+        },
+        NotificationError::Cease(subcode) => *subcode,
+        _ => return false,
+    };
+    matches!(
+        subcode,
+        CeaseError::AdministrativeShutdown
+            | CeaseError::PeerDeconfigured
+            | CeaseError::ConnectionRejected
+            | CeaseError::OutOfResources
+    )
+}
+
+/// The damping state of one session.
+#[derive(Debug)]
+pub(crate) struct Damping {
+    policy: IdleHoldPolicy,
+    /// The `IdleHoldTime` of the next automatic restart.
+    next: Duration,
+    /// When the current or last session reached Established, until the next
+    /// automatic restart looks at it.
+    established_at: Option<Instant>,
+    /// Consecutive automatic restarts after a Cease [`refuses_retry`]
+    /// matches, since the last Established session or `ManualStart`.
+    refused: u32,
+}
+
+impl Damping {
+    pub(crate) fn new(policy: IdleHoldPolicy) -> Self {
+        Self {
+            next: policy.initial(),
+            policy,
+            established_at: None,
+            refused: 0,
+        }
+    }
+
+    /// A `ManualStart`: the administrative intervention RFC 4486 §4 ends the
+    /// retry bound with. Damping starts over too.
+    pub(crate) fn manual_start(&mut self) {
+        self.next = self.policy.initial();
+        self.established_at = None;
+        self.refused = 0;
+    }
+
+    /// The session reached Established. Retries after it are no longer
+    /// consecutive with those before.
+    pub(crate) fn established(&mut self, now: Instant) {
+        self.established_at = Some(now);
+        self.refused = 0;
+    }
+
+    /// The session has gone to Idle and wants to start again by itself. The
+    /// `IdleHoldTime` to wait, or `None` if RFC 4486 §4's bound is reached
+    /// and it must stay in Idle until a `ManualStart`.
+    ///
+    /// `refused` is whether the session ended with a NOTIFICATION from the
+    /// peer that [`refuses_retry`] matches.
+    pub(crate) fn idle_hold(&mut self, now: Instant, refused: bool) -> Option<Duration> {
+        if let Some(at) = self.established_at.take()
+            && now.saturating_duration_since(at) >= DAMPING_RESET_AFTER
+        {
+            self.next = self.policy.initial();
+        }
+        if refused {
+            self.refused = self.refused.saturating_add(1);
+            if self
+                .policy
+                .cease_retry_limit
+                .is_some_and(|limit| self.refused > limit.get())
+            {
+                return None;
+            }
+        }
+        let hold = self.next;
+        self.next = self.next.saturating_mul(2).min(self.policy.max());
+        Some(hold)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    fn cease(subcode: CeaseError) -> NotificationMessage {
+        NotificationMessage {
+            error: NotificationError::Cease(subcode),
+            data: vec![],
+        }
+    }
+
+    /// RFC 4271 §8.1.1: "An example of `DampPeerOscillations` logic is an
+    /// increase of the `IdleHoldTime` value if a BGP peer oscillates
+    /// connectivity (connected/disconnected) repeatedly within a time
+    /// period." Each restart with no stable session in between doubles the
+    /// hold, up to the configured maximum.
+    #[test]
+    fn repeated_failures_double_the_hold_up_to_the_maximum() {
+        let mut d = Damping::new(IdleHoldPolicy {
+            initial: secs(1),
+            max: secs(10),
+            cease_retry_limit: None,
+        });
+        let now = Instant::now();
+        let holds: Vec<_> = (0..6).map(|_| d.idle_hold(now, false).unwrap()).collect();
+        assert_eq!(
+            holds,
+            [secs(1), secs(2), secs(4), secs(8), secs(10), secs(10)]
+        );
+    }
+
+    /// A session that stayed Established for `DAMPING_RESET_AFTER` did not
+    /// oscillate: the next restart is prompt again. One that ended sooner did.
+    #[test]
+    fn a_stable_session_resets_damping_and_a_short_one_does_not() {
+        let mut d = Damping::new(IdleHoldPolicy::default());
+        let t0 = Instant::now();
+        for _ in 0..4 {
+            d.idle_hold(t0, false);
+        }
+        d.established(t0);
+        assert_eq!(
+            d.idle_hold(t0 + DAMPING_RESET_AFTER - Duration::from_millis(1), false),
+            Some(secs(16)),
+            "a session shorter than DAMPING_RESET_AFTER is an oscillation"
+        );
+        d.established(t0);
+        assert_eq!(
+            d.idle_hold(t0 + DAMPING_RESET_AFTER, false),
+            Some(IdleHoldPolicy::DEFAULT_INITIAL)
+        );
+    }
+
+    /// The default first restart after a stable session is prompt, and the
+    /// default maximum stays well inside a 120 s Restart Time: RFC 4724 §4.2,
+    /// "If the session does not get re-established within the "Restart Time"
+    /// that the peer advertised previously, the Receiving Speaker MUST delete
+    /// all the stale routes from the peer that it is retaining."
+    #[test]
+    fn defaults_are_prompt_and_bounded() {
+        let mut d = Damping::new(IdleHoldPolicy::default());
+        let now = Instant::now();
+        assert_eq!(d.idle_hold(now, false), Some(secs(1)));
+        let worst = (0..20).filter_map(|_| d.idle_hold(now, false)).max();
+        assert_eq!(worst, Some(secs(60)));
+    }
+
+    /// The hold is never below `MIN_IDLE_HOLD_TIME`, and a maximum below the
+    /// initial value does not shorten it.
+    #[test]
+    fn zero_and_inverted_settings_are_raised() {
+        let mut d = Damping::new(IdleHoldPolicy {
+            initial: Duration::ZERO,
+            max: Duration::ZERO,
+            cease_retry_limit: None,
+        });
+        let now = Instant::now();
+        assert_eq!(d.idle_hold(now, false), Some(MIN_IDLE_HOLD_TIME));
+        assert_eq!(d.idle_hold(now, false), Some(MIN_IDLE_HOLD_TIME));
+    }
+
+    /// RFC 4486 §4: "An implementation SHOULD impose an upper bound on the
+    /// number of consecutive automatic retries. Once this bound is reached,
+    /// the implementation would stop re-trying any BGP connections until some
+    /// administrative intervention". A limit of 3 allows three retries; the
+    /// fourth refusal stops them, and a `ManualStart` lifts the bound.
+    #[test]
+    fn consecutive_refusals_stop_retries_until_a_manual_start() {
+        let mut d = Damping::new(IdleHoldPolicy {
+            cease_retry_limit: NonZeroU32::new(3),
+            ..IdleHoldPolicy::default()
+        });
+        let now = Instant::now();
+        for retry in 1..=3 {
+            assert!(d.idle_hold(now, true).is_some(), "retry {retry}");
+        }
+        assert_eq!(d.idle_hold(now, true), None);
+        assert_eq!(d.idle_hold(now, true), None, "stays stopped");
+        d.manual_start();
+        assert_eq!(
+            d.idle_hold(now, true),
+            Some(IdleHoldPolicy::DEFAULT_INITIAL)
+        );
+    }
+
+    /// The bound counts *consecutive* retries: an Established session in
+    /// between starts the count again. Failures of other kinds do not count
+    /// towards it.
+    #[test]
+    fn the_bound_counts_only_consecutive_refusals() {
+        let mut d = Damping::new(IdleHoldPolicy {
+            cease_retry_limit: NonZeroU32::new(2),
+            ..IdleHoldPolicy::default()
+        });
+        let now = Instant::now();
+        assert!(d.idle_hold(now, true).is_some());
+        assert!(d.idle_hold(now, false).is_some());
+        assert!(d.idle_hold(now, true).is_some());
+        d.established(now);
+        assert!(d.idle_hold(now, true).is_some());
+        assert!(d.idle_hold(now, true).is_some());
+        assert_eq!(d.idle_hold(now, true), None);
+    }
+
+    /// Without a limit, refusals are damped but never stop retries.
+    #[test]
+    fn no_limit_never_stops() {
+        let mut d = Damping::new(IdleHoldPolicy {
+            cease_retry_limit: None,
+            ..IdleHoldPolicy::default()
+        });
+        let now = Instant::now();
+        assert!((0..1000).all(|_| d.idle_hold(now, true).is_some()));
+    }
+
+    /// RFC 4486 §4 names four subcodes; no other Cease, and no other error,
+    /// starts the bound. RFC 8538 §3.1: a Hard Reset carries the "`ErrCode`"
+    /// and "Subcode" of the message it wraps, which decides.
+    #[test]
+    fn only_the_four_rfc4486_subcodes_refuse_retry() {
+        for subcode in [
+            CeaseError::AdministrativeShutdown,
+            CeaseError::PeerDeconfigured,
+            CeaseError::ConnectionRejected,
+            CeaseError::OutOfResources,
+        ] {
+            assert!(refuses_retry(&cease(subcode)), "{subcode:?}");
+            assert!(
+                refuses_retry(&cease(subcode).into_hard_reset()),
+                "Hard Reset wrapping {subcode:?}"
+            );
+        }
+        for subcode in [
+            CeaseError::MaximumNumberOfPrefixesReached,
+            CeaseError::AdministrativeReset,
+            CeaseError::OtherConfigurationChange,
+            CeaseError::ConnectionCollisionResolution,
+            CeaseError::HardReset,
+            CeaseError::BfdDown,
+            CeaseError::Unknown(77),
+        ] {
+            assert!(!refuses_retry(&cease(subcode)), "{subcode:?}");
+            assert!(
+                !refuses_retry(&cease(subcode).into_hard_reset()),
+                "Hard Reset wrapping {subcode:?}"
+            );
+        }
+        assert!(!refuses_retry(&NotificationMessage {
+            error: NotificationError::HoldTimerExpired,
+            data: vec![],
+        }));
+        let hard_reset_of = |data: Vec<u8>| NotificationMessage {
+            error: NotificationError::Cease(CeaseError::HardReset),
+            data,
+        };
+        assert!(!refuses_retry(&hard_reset_of(vec![])), "empty Hard Reset");
+        assert!(
+            !refuses_retry(&hard_reset_of(vec![4, 0])),
+            "Hard Reset of a non-Cease"
+        );
+    }
+}

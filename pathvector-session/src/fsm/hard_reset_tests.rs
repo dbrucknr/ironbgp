@@ -114,7 +114,7 @@ fn the_last_established_session_decides() {
         let of_first = fsm.hard_reset_if_negotiated(cease());
         assert_eq!(of_first == hard_reset(), first == N, "after the loss");
 
-        fsm.process(FsmInput::ConnectRetryTimerExpired);
+        fsm.process(FsmInput::IdleHoldTimerExpired);
         open_confirm(&mut fsm, &[gr(second)]);
         assert_eq!(
             fsm.hard_reset_if_negotiated(cease()),

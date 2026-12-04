@@ -119,7 +119,7 @@ fn send_hold_expiry_in_established_notifies_closes_and_goes_idle() {
             FsmOutput::CloseTcpConnection,
             FsmOutput::SessionTerminated,
             // Local restart policy (§8.1.1), as after Hold Timer expiry.
-            FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
+            FsmOutput::StartIdleHoldTimer,
         ]
     );
 }

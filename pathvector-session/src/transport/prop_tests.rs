@@ -17,6 +17,7 @@ fn arb_config() -> impl Strategy<Value = SessionConfig> {
             public_as: local_as,
             peer_addr: "127.0.0.1:0".parse().unwrap(),
             tcp_md5: None,
+            idle_hold: crate::fsm::IdleHoldPolicy::default(),
             connect_retry_time: DEFAULT_CONNECT_RETRY_TIME,
             send_hold_time: crate::fsm::SendHoldTime::default(),
         },
@@ -61,6 +62,7 @@ proptest! {
                 public_as: local_as,
                 peer_addr: "127.0.0.1:0".parse().unwrap(),
                 tcp_md5: None,
+                idle_hold: crate::fsm::IdleHoldPolicy::default(),
                 connect_retry_time: DEFAULT_CONNECT_RETRY_TIME, send_hold_time: crate::fsm::SendHoldTime::default(),
             });
             handle.start().await;
