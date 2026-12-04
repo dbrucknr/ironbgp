@@ -2946,13 +2946,11 @@ async fn join_within<T>(
     task: tokio::task::JoinHandle<Res<T>>,
 ) -> Res<T> {
     let abort = task.abort_handle();
-    match tokio::time::timeout(limit, task).await {
-        Ok(joined) => joined.map_err(|e| format!("{what}: {e}"))?,
-        Err(_) => {
-            abort.abort();
-            Err(format!("{what}: not done within {limit:?}"))
-        }
-    }
+    let Ok(joined) = tokio::time::timeout(limit, task).await else {
+        abort.abort();
+        return Err(format!("{what}: not done within {limit:?}"));
+    };
+    joined.map_err(|e| format!("{what}: {e}"))?
 }
 
 impl ChangeApi {
@@ -5196,7 +5194,7 @@ mod tests {
             )),
             LOCK_HOLD,
         )["event_batch"];
-        assert_eq!(h.count, 100.0);
+        assert_count(h, 100.0);
         assert_eq!(h.bound(0.5), Some(0.0001));
         assert_eq!(h.bound(0.98), Some(0.0001));
         assert_eq!(h.bound(0.99), Some(0.005));
@@ -5212,7 +5210,7 @@ mod tests {
             + &hold_scrape("outbound_pump", &[0, 0, 3]);
         let d = lock_diff(&before, &after);
         let g = &d[&("hold".to_string(), "event_batch".to_string())];
-        assert_eq!(g.count, 10.0);
+        assert_count(g, 10.0);
         assert_eq!(g.bound(0.5), Some(0.25));
         assert_eq!(g.bound(1.0), Some(0.25));
         // A kind first seen in the window counts whole.
@@ -5222,7 +5220,7 @@ mod tests {
         let unchanged = lock_diff(&before, &before);
         assert!(unchanged.is_empty());
         let all = lock_merged(&d, "hold", |_| true);
-        assert_eq!(all.count, 13.0);
+        assert_count(&all, 13.0);
         assert_eq!(all.bound(0.2), Some(0.001));
         assert_eq!(all.bound(1.0), Some(0.25));
     }
@@ -5240,9 +5238,16 @@ mod tests {
             count: 3.0,
         };
         let c = hist_add(&a, &b);
-        assert_eq!(c.count, 5.0);
+        assert_count(&c, 5.0);
         assert_eq!(c.bound(0.6), Some(0.001));
         assert_eq!(c.bound(1.0), Some(0.01));
+    }
+
+    /// A histogram's count is a whole number of observations, carried as
+    /// the `f64` Prometheus exposes; it must match `want` exactly, within
+    /// rounding.
+    fn assert_count(h: &Hist, want: f64) {
+        assert!((h.count - want).abs() < 1e-9, "count {} != {want}", h.count);
     }
 
     // ── A daemon that stops answering its API ────────────────────────────

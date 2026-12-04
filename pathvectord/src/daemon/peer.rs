@@ -679,15 +679,14 @@ impl DaemonState {
             return;
         }
 
-        // Snapshot affected IPv4 prefixes before withdrawal so we can propagate
-        // the changes to other established peers below.
-        let prev_prefixes: Vec<Nlri<Ipv4Addr>> =
-            self.rib.loc_rib.best_routes().map(|(n, _)| n).collect();
-
         // The Loc-RIB withdrawals and the peer's blackhole claims leave the
         // FIB as one batch.
         let (fx_v4, fx_v6) = self.delete_connection_routes(peer_ip);
-        // IPv6 prefixes whose best path this teardown removed or replaced.
+        // The prefixes whose best path this teardown removed or replaced: the
+        // only ones that can have changed (RFC 4271 §9.2). Not the whole
+        // Loc-RIB (#405, #107).
+        let mut changed_v4 = changed_nlris(&fx_v4.best);
+        changed_v4.sort_unstable();
         let mut changed_v6 = changed_nlris(&fx_v6.best);
         changed_v6.sort_unstable();
         self.program_fib_v4(fx_v4);
@@ -714,78 +713,14 @@ impl DaemonState {
         //
         // RFC 4271 §3.1 / §8.2.2 delete the lost peer's routes; §9.2 requires
         // the newly unfeasible and newly installed ones to be advertised. That
-        // holds per address family: IPv4 below, IPv6 after it.
+        // holds per address family: IPv4, then IPv6. Each peer's next hops are
+        // treated as on every other path, by its own settings (ADR-018, #405).
         //
-        // WARNING: this loop runs synchronously while holding the DaemonState
-        // write lock.  For a peer with a large route table the loop can stall
-        // BGP event processing (including KEEPALIVE handling) for tens of
-        // milliseconds.  A stall warning is emitted below if the loop exceeds
-        // 100 ms.  See TODO.md (dynamic peer gap #5) for the tracking item.
-        let other_peers: Vec<IpAddr> = self
-            .rib
-            .peer_types
-            .keys()
-            .copied()
-            .filter(|&ip| ip != peer_ip)
-            .collect();
-
-        let local_as = self.rib.local_as;
-        let public_as = self.rib.confederation_id.unwrap_or(local_as);
-        let local_bgp_id = self.rib.local_bgp_id;
-        let v4_deferred = self.selection_deferral.v4_deferred();
+        // This runs under the DaemonState write lock, in time proportional to
+        // the lost peer's routes; a stall warning is emitted past 100 ms.
         let propagation_start = std::time::Instant::now();
-        let prefix_count = prev_prefixes.len() + changed_v6.len();
-        for other_ip in other_peers {
-            let other_type = self
-                .rib
-                .peer_types
-                .get(&other_ip)
-                .copied()
-                .unwrap_or(PeerType::External);
-            let Some(export_policy) = self.export_policies.get(&other_ip) else {
-                tracing::error!(peer = %other_ip, "export_policies missing peer — skipping propagation on Terminated");
-                continue;
-            };
-            let Some(adj_rib_out) = self.adj_ribs_out.get_mut(&other_ip) else {
-                tracing::error!(peer = %other_ip, "adj_ribs_out missing peer — skipping propagation on Terminated");
-                continue;
-            };
-            if !self.update_senders.contains_key(&other_ip) {
-                tracing::error!(peer = %other_ip, "update_senders missing peer — skipping propagation on Terminated");
-                continue;
-            }
-
-            let decisions: Vec<PrefixDecision> = prev_prefixes
-                .iter()
-                .map(|&nlri| {
-                    let other_next_hop_self = self.rib.next_hop_self_peers.contains(&other_ip);
-                    let local_next_hop = self
-                        .rib
-                        .local_addrs
-                        .get(&other_ip)
-                        .and_then(|a| match a {
-                            IpAddr::V4(v4) => Some(*v4),
-                            IpAddr::V6(_) => None,
-                        })
-                        .unwrap_or(local_bgp_id);
-                    propagate_prefix(
-                        nlri,
-                        &self.rib.loc_rib,
-                        adj_rib_out,
-                        &self.rib.rr_clients,
-                        export_policy,
-                        other_type,
-                        local_as,
-                        public_as,
-                        local_next_hop,
-                        other_next_hop_self,
-                        v4_deferred,
-                    )
-                })
-                .collect();
-            self.send_decisions(other_ip, decisions);
-            self.sync_advertised(other_ip);
-        }
+        let prefix_count = changed_v4.len() + changed_v6.len();
+        self.repropagate_peer_prefixes_v4(peer_ip, &changed_v4);
         self.repropagate_peer_prefixes_v6(peer_ip, &changed_v6);
 
         let elapsed = propagation_start.elapsed();
@@ -801,9 +736,10 @@ impl DaemonState {
         }
 
         // Emit Withdrawn RouteEvents for every NLRI that lost its best path
-        // (or Announced if another peer's route was promoted). Without this,
-        // the dashboard shows stale routes after a peer disconnects.
-        self.emit_route_events(&prev_prefixes);
+        // (or Announced if another peer's route was promoted), and for no
+        // other. Without this, the dashboard shows stale routes after a peer
+        // disconnects.
+        self.emit_route_events(&changed_v4);
         self.emit_route_events_v6(&changed_v6);
 
         if notify {

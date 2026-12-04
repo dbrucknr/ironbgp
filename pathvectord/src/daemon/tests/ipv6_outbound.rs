@@ -33,7 +33,7 @@ fn test_propagate_prefix_v6_ibgp_announces_route() {
         65001,
         65001,
         None, // no local_ipv6 — OK for iBGP
-        false,
+        pathvector_rib::next_hop::NextHopTreatment::from(false),
         false,
     );
 
@@ -64,7 +64,7 @@ fn test_propagate_prefix_v6_ebgp_with_local_ipv6_rewrites_nexthop() {
         65001,
         65001,
         Some(local_v6),
-        false,
+        pathvector_rib::next_hop::NextHopTreatment::from(false),
         false,
     );
 
@@ -100,7 +100,7 @@ fn test_propagate_prefix_v6_ebgp_without_local_ipv6_is_no_announce() {
         65001,
         65001,
         None, // no local_ipv6 — eBGP must NOT announce
-        false,
+        pathvector_rib::next_hop::NextHopTreatment::from(false),
         false,
     );
 
@@ -131,7 +131,7 @@ fn test_propagate_prefix_v6_withdraw_when_best_disappears() {
         65001,
         65001,
         None,
-        false,
+        pathvector_rib::next_hop::NextHopTreatment::from(false),
         false,
     );
 
@@ -147,7 +147,7 @@ fn test_propagate_prefix_v6_withdraw_when_best_disappears() {
         65001,
         65001,
         None,
-        false,
+        pathvector_rib::next_hop::NextHopTreatment::from(false),
         false,
     );
 
