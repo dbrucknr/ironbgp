@@ -79,8 +79,9 @@ pub struct RtrConfig {
     /// before polling again. Overridden by the server's `EndOfData` interval
     /// on a v1 session.
     pub refresh_interval: Duration,
-    /// How long to wait after a connection failure before reconnecting.
-    /// Also reused as the pause before retrying a query on the *same*
+    /// How long to wait after a connection failure before reconnecting,
+    /// until a version 1 cache advertises its own Retry Interval, which then
+    /// applies across reconnects (§6). Also reused as the pause before retrying a query on the *same*
     /// connection after an RFC 8210 §12 Error Code 2 ("No Data Available")
     /// response — the one non-fatal error code, where a fresh connection
     /// isn't warranted.

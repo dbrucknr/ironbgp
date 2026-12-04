@@ -1507,6 +1507,17 @@ and is not updated. Every production site that builds a Cease was listed with
 | `RemovePeer` sent Administrative Shutdown (2), plain and inside a Hard Reset | Confirmed gap (failing-first daemon tests) | Fixed: Peer De-configured (3). `removal_is_a_hard_reset_exactly_when_the_n_bit_was_exchanged`, `remove_peer_with_shutdown_message_sends_peer_deconfigured_without_it` and two `session_retire_tests` asserted subcode 2 and were corrected |
 | A configured `shutdown_message` cannot go with subcode 3 (RFC 9003 §2) | Interpretation | Not sent on removal; still sent by the coordinated shutdown. `DECISIONS.md` ADR-024 |
 
+**Update 2026-12-04 — #93 (deadlines, Retry Interval across reconnects).**
+RFC 8210 §6 re-read: "Countdown for this timer starts upon failure of the query
+and restarts after each subsequent failure until a query succeeds"; the router
+"SHOULD NOT retry sooner than indicated"; on a version downgrade it "MAY send
+the first Serial Query or Reset Query immediately". The advertised interval was
+dropped with the connection that carried it; it now outlives it. Neither RFC
+8210 nor RFC 6810 limits how long a response may take, so the connect and
+response deadlines are a design choice (`DECISIONS.md` ADR-029), not a
+compliance fix. The issue's third point, that Expire was not enforced, was
+already fixed by #86.
+
 ## RFC 6286 — the BGP Identifier (2026-12-03, issues #99, #367)
 
 **Method:** fetched RFC 6286, RFC 4271 (§4.2, §6.2, §6.8), RFC 6793 §4 and RFC

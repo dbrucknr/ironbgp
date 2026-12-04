@@ -294,14 +294,29 @@ retaining it past the interval is not allowed.
 
 **Timer ranges.** Advertised intervals are clamped to RFC 8210 §6 (Refresh 1 s – 1 day,
 Retry 1 s – 2 h, Expire 10 min – 2 days). `RtrConfig::validate()` checks the configured
-defaults against the same ranges and the "Expire larger than Refresh and Retry" rule;
-`RtrClient::spawn` does not reject a bad config, so callers taking operator input should
-call it.
+values against the same ranges, the two timeouts below against 1 s – 1 day, and the
+"Expire larger than Refresh and Retry" rule. `RtrClient::spawn` does not reject a bad
+config: it holds each value to its range and warns, so callers taking operator input should
+call `validate()`.
 
-**Not (yet) handled** — tracked separately: application-level query/connect deadlines and
-retaining the advertised retry interval across reconnects (#93), an Error Report for a
-well-formed PDU that arrives where it is not allowed and a few wrong Lengths the decoder
-still accepts (#229, `TODO.md` 21a), and TCP keep-alive (RFC 8210 §9 SHOULD).
+**Which intervals are in force.** The configured ones until a version 1 cache completes a
+sync, then the cache's, across reconnects, until the next completed sync. A version 0 sync
+carries none and restores the configured ones. So after a lost connection the client waits
+the cache's Retry Interval. The exception is a cache that now answers at a lower version:
+it is reconnected to at once (§6).
+
+**A cache that stops answering.** RFC 8210 sets no response timeout; these are this
+client's. A connection attempt has `connect_timeout` (30 s). A query has `response_timeout`
+(60 s) without progress, where progress is a complete PDU of the answer: a load that keeps
+arriving is never cut off, and Serial Notify does not count. Nothing is timed while the
+session is idle between queries. On a timeout the client drops the connection without an
+Error Report, keeps its data and serial, retries after the Retry Interval, and
+`status().last_error` says what stalled. See `DECISIONS.md` ADR-029.
+
+**Not (yet) handled** — tracked separately: an Error Report for a well-formed PDU that
+arrives where it is not allowed and a few wrong Lengths the decoder still accepts (#229,
+`TODO.md` 21a), and TCP keep-alive (RFC 8210 §9 SHOULD). There is no limit on the total
+length of an answer.
 
 **Scope.** Protocol versions 0 and 1 only (version 2 is an Internet-Draft), over plain
 TCP only, to a single cache: no TCP-AO, SSH or TLS transport and no failover between
