@@ -67,6 +67,7 @@ impl DaemonState {
             self.peer_max_prefixes_restart.insert(peer.address, restart);
         }
         self.prefix_restarts.configure(peer);
+        self.session_peers.insert(peer.address, peer.clone());
         let rib = Arc::make_mut(&mut self.rib);
         rib.peer_remote_as.insert(peer.address, peer.remote_as);
         if peer.next_hop_self {
@@ -83,10 +84,8 @@ impl DaemonState {
 
     /// Records that `peer_ip`'s session task has died while the peer stays
     /// configured. Health reports it as degraded until
-    /// [`clear_dead_session`](Self::clear_dead_session).
-    ///
-    /// Detection only. Recovering the session (GH #223) hooks in here, and
-    /// clears the record once the replacement session is running.
+    /// [`clear_dead_session`](Self::clear_dead_session): the replacement's
+    /// `Established`, or the peer's removal (ADR-032).
     pub(crate) fn record_dead_session(&mut self, peer_ip: IpAddr) {
         crate::metrics::on_task_failure(crate::supervision::Task::PeerSession);
         self.dead_sessions.send_modify(|dead| {
@@ -95,7 +94,7 @@ impl DaemonState {
     }
 
     /// The peer no longer has a dead session task: it was removed, or its
-    /// session was replaced.
+    /// replacement session is Established.
     pub(crate) fn clear_dead_session(&mut self, peer_ip: IpAddr) {
         self.dead_sessions
             .send_if_modified(|dead| dead.remove(&peer_ip));
@@ -111,6 +110,8 @@ impl DaemonState {
             return false;
         }
         self.clear_dead_session(peer_ip);
+        self.session_restarts.remove(peer_ip);
+        self.session_peers.remove(&peer_ip);
         self.adj_ribs_in.remove(&peer_ip);
         self.adj_ribs_in_v6.remove(&peer_ip);
         self.adj_ribs_out.remove(&peer_ip);
@@ -244,6 +245,8 @@ impl DaemonState {
         self.closing.forget(peer_ip);
         // From here on our OPENs to this peer may claim preserved forwarding.
         self.established_peers.record(peer_ip);
+        // A replacement for a dead session task has recovered (ADR-032).
+        self.clear_dead_session(peer_ip);
 
         // RFC 4724 §3: the capability this session's OPEN carried, if any.
         let peer_gr = PeerGracefulRestart::from_capabilities(peer_capabilities);
@@ -794,6 +797,8 @@ pub(super) async fn run_command_processor<H, F, P>(
     // `Some` while sessions are held for the controller's replay.
     let mut replay_deadline_at = replay::begin_holding(&state).await;
     let mut closed = false;
+    // Woken when a dead session task's replacement is scheduled (ADR-032).
+    let restarts_scheduled = state.read().await.session_restarts.wake();
 
     loop {
         let cmd = tokio::select! {
@@ -814,6 +819,40 @@ pub(super) async fn run_command_processor<H, F, P>(
                     closed = true;
                     continue;
                 }
+            }
+            // Never polled once the management server is gone: in production
+            // it never is, and tests that close it expect this task to end.
+            () = restart_due(&state, &restarts_scheduled), if !closed => {
+                let due = state
+                    .write()
+                    .await
+                    .session_restarts
+                    .take_due(std::time::Instant::now());
+                for peer in due {
+                    let Some(Replacement {
+                        session,
+                        reconnect,
+                        start,
+                    }) =
+                        dead_session_replacement(peer, &state, &stop_senders, &cfg).await
+                    else {
+                        continue;
+                    };
+                    // Called here, not in a helper holding a borrow of it
+                    // across an await, which would require it to be `Sync`.
+                    let handle = spawn_fn(session);
+                    install_replacement(
+                        peer,
+                        handle,
+                        reconnect,
+                        start,
+                        &stop_senders,
+                        &incoming_senders,
+                        &event_tx,
+                    )
+                    .await;
+                }
+                continue;
             }
             else => break,
         };
@@ -874,31 +913,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                     None => None,
                 };
 
-                let confed_member = effective_confederation_member(&peer, cfg.confederation_id);
-                let peer_type = config_peer_type(cfg.local_as, peer.remote_as, confed_member);
-                let public_as = effective_session_as(cfg.local_as, cfg.confederation_id, peer_type);
-                let capabilities =
-                    cfg.capabilities(effective_role(&peer, cfg.local_as), public_as, history);
-                let session_cfg = SessionConfig {
-                    local_as: cfg.local_as,
-                    public_as,
-                    local_bgp_id: cfg.local_bgp_id,
-                    hold_time: peer.hold_time.unwrap_or(cfg.hold_time),
-                    capabilities: capabilities.open,
-                    required_capabilities: vec![],
-                    peer_as: Some(peer.remote_as),
-                    confederation_member: confed_member,
-                    peer_addr: SocketAddr::new(peer.address, peer.port),
-                    tcp_md5: session_tcp_md5(&peer, cfg.md5_enforcement),
-                    connect_retry_time: peer
-                        .connect_retry_time
-                        .map_or(DEFAULT_CONNECT_RETRY_TIME, |s| {
-                            std::time::Duration::from_secs(u64::from(s))
-                        }),
-                    idle_hold: peer.idle_hold_policy(),
-                    // RFC 9687 §6 RECOMMENDS enabling it without configuration.
-                    send_hold_time: SendHoldTime::RECOMMENDED,
-                };
+                let (session_cfg, reconnect) = peer_session(&peer, &cfg, history);
 
                 // Before the peer can appear in incoming_senders (below).
                 if let Some(auth) = &session_cfg.tcp_md5 {
@@ -906,9 +921,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                 }
 
                 let handle = spawn_fn(session_cfg);
-                handle
-                    .set_reconnect_capabilities(capabilities.reconnect)
-                    .await;
+                handle.set_reconnect_capabilities(reconnect).await;
                 // A held session is started with the rest.
                 if !held {
                     handle.start().await;
@@ -1020,6 +1033,92 @@ pub(super) async fn run_command_processor<H, F, P>(
             }
         }
     }
+}
+
+/// Resolves once a dead session task's replacement is due.
+async fn restart_due(state: &RwLock<DaemonState>, scheduled: &tokio::sync::Notify) {
+    loop {
+        let earliest = state.read().await.session_restarts.earliest_due();
+        match earliest {
+            Some(at) => tokio::select! {
+                () = tokio::time::sleep_until(at.into()) => return,
+                // Rescheduled: read the earliest again.
+                () = scheduled.notified() => {}
+            },
+            None => scheduled.notified().await,
+        }
+    }
+}
+
+/// What a replacement for a dead session task is spawned with.
+struct Replacement {
+    session: SessionConfig,
+    reconnect: Vec<Capability>,
+    /// Started now, or left to what holds the peer.
+    start: bool,
+}
+
+/// The replacement for `peer`'s dead session task (ADR-032), built as `AddPeer`
+/// builds a session; `None` if the peer has been removed or is being removed
+/// since, or already has a session.
+///
+/// The replacement is started unless the startup gate holds sessions or a
+/// maximum-prefix hold-down holds the peer: what releases those starts it
+/// through its command sender, as it would have started the session it
+/// replaces.
+///
+/// Only the command processor spawns sessions and handles `RemovePeer`, and the
+/// dead session has delivered its last event, so nothing else changes the
+/// peer's senders until the replacement is installed.
+async fn dead_session_replacement(
+    peer: IpAddr,
+    state: &RwLock<DaemonState>,
+    stop_senders: &Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>,
+    cfg: &SpawnConfig,
+) -> Option<Replacement> {
+    let s = state.read().await;
+    let peer_cfg = s.session_peers.get(&peer)?;
+    if s.pending_removal.contains(&peer) || stop_senders.lock().unwrap().contains_key(&peer) {
+        return None;
+    }
+    let start = !s.startup_gate.is_holding() && !s.is_max_prefix_held(peer);
+    let (session, reconnect) = peer_session(peer_cfg, cfg, s.established_peers.history(peer));
+    Some(Replacement {
+        session,
+        reconnect,
+        start,
+    })
+}
+
+/// Registers a spawned replacement session and forwards its events.
+async fn install_replacement<H: SessionHandle + 'static>(
+    peer: IpAddr,
+    handle: H,
+    reconnect: Vec<Capability>,
+    start: bool,
+    stop_senders: &Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>,
+    incoming_senders: &RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>,
+    event_tx: &mpsc::Sender<(IpAddr, SessionEvent)>,
+) {
+    handle.set_reconnect_capabilities(reconnect).await;
+    if start {
+        handle.start().await;
+    }
+    stop_senders
+        .lock()
+        .unwrap()
+        .insert(peer, handle.stop_sender());
+    incoming_senders
+        .write()
+        .await
+        .insert(peer, handle.incoming_sender());
+    crate::metrics::on_task_restart(crate::supervision::Task::PeerSession);
+    tokio::spawn(forward_events(handle, peer, event_tx.clone()));
+    tracing::warn!(
+        %peer,
+        started = start,
+        "replacement session spawned for a dead session task"
+    );
 }
 
 /// Binds the listener for `bind_addr`'s address family, ready for

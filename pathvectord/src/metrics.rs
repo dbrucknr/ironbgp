@@ -41,7 +41,8 @@
 //     pathvectord_health_ready                       — gauge, 1 while `/readyz` would pass
 //     pathvectord_health_degraded{reason}            — gauge, 1 while that optional impairment holds
 //     pathvectord_health_unmet_requirement{reason}   — gauge, 1 while that requirement is unmet (not ready)
-//     pathvectord_task_failures_total{task}          — counter, long-lived tasks lost (nothing is restarted)
+//     pathvectord_task_failures_total{task}          — counter, long-lived tasks lost
+//     pathvectord_task_restarts_total{task}          — counter, lost tasks replaced (only peer_session: ADR-032)
 //
 //   Counters
 //     pathvectord_bgp_sessions_established_total{peer}
@@ -167,11 +168,18 @@ pub fn init_task_failures() {
     for task in Task::ALL {
         metrics::counter!("pathvectord_task_failures_total", "task" => task.label()).increment(0);
     }
+    metrics::counter!("pathvectord_task_restarts_total", "task" => Task::PeerSession.label())
+        .increment(0);
 }
 
 /// Counts the loss of a long-lived task.
 pub fn on_task_failure(task: Task) {
     metrics::counter!("pathvectord_task_failures_total", "task" => task.label()).increment(1);
+}
+
+/// Counts the replacement of a lost task.
+pub fn on_task_restart(task: Task) {
+    metrics::counter!("pathvectord_task_restarts_total", "task" => task.label()).increment(1);
 }
 
 /// Sets the health gauges from `report`.
