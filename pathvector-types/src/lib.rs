@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 
+#[doc(hidden)]
+pub mod negative_control;
 mod afi;
 mod asn;
 mod aspath;
