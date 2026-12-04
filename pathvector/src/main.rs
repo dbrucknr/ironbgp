@@ -810,7 +810,7 @@ mod tests {
 
     /// `--exact-next-hop` (cli.rs: "have the command fail, originating
     /// nothing, when an established peer would be sent another next hop")
-    /// asks the daemon for NEXT_HOP_REQUIREMENT_EXACT; without it the
+    /// asks the daemon for `NEXT_HOP_REQUIREMENT_EXACT`; without it the
     /// request uses normal export policy. Dropping the flag would silently
     /// let the daemon advertise a rewritten next hop.
     #[tokio::test]
