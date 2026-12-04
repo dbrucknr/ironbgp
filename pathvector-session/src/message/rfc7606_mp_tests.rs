@@ -453,10 +453,8 @@ proptest::proptest! {
                 BgpMessage::Update(_) => {}
                 BgpMessage::MalformedUpdate(m) => {
                     let recovery = UpdateRecovery::classify(m);
-                    proptest::prop_assert_eq!(
-                        recovery.notification(),
-                        Some(&optional_attribute_error(&broken))
-                    );
+                    let expected = optional_attribute_error(&broken);
+                    proptest::prop_assert_eq!(recovery.notification(), Some(&expected));
                 }
                 other => proptest::prop_assert!(false, "{other:?}"),
             }

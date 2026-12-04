@@ -10,7 +10,6 @@
 
 mod common;
 
-use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -57,25 +56,46 @@ async fn send(session: &mut Session, frame: &[u8]) {
     session.writer.get_mut().write_all(frame).await.unwrap();
 }
 
-/// Waits until the daemon's best routes are exactly `expected`.
+/// The IPv4 prefixes these tests announce, and the one IPv6 prefix.
+const V4_PREFIXES: [&str; 3] = ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"];
+const V6_PREFIX: &str = "2001:db8:1::/48";
+
+/// Waits until the daemon's Adj-RIB-In and Loc-RIB hold exactly the routes in
+/// `expected`.
+///
+/// Not by best routes: on Linux a route whose next hop the kernel table does
+/// not cover is held without being selected. The management API looks up
+/// candidates for IPv4 prefixes only, so the IPv6 prefix is told by the
+/// peer's Adj-RIB-In count, which covers both families.
 async fn wait_for_routes(daemon: &mut Daemon, expected: &[&str]) {
-    let expected: BTreeSet<String> = expected.iter().map(ToString::to_string).collect();
+    let v4_expected: Vec<&str> = V4_PREFIXES
+        .into_iter()
+        .filter(|p| expected.contains(p))
+        .collect();
+    let count = v4_expected.len() + usize::from(expected.contains(&V6_PREFIX));
+    assert_eq!(count, expected.len(), "unknown prefix in {expected:?}");
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        let routes: BTreeSet<String> = daemon
-            .client
-            .list_routes(None)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|r| r.prefix)
-            .collect();
-        if routes == expected {
+        let mut v4_held = Vec::new();
+        for prefix in V4_PREFIXES {
+            if !daemon
+                .client
+                .list_candidates(prefix)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                v4_held.push(prefix);
+            }
+        }
+        let received = daemon.client.get_peer(LOOPBACK).await.unwrap();
+        let received = usize::try_from(received.prefixes_received).unwrap();
+        if v4_held == v4_expected && received == count {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "routes are {routes:?}, expected {expected:?}\n{}",
+            "IPv4 routes are {v4_held:?} of {received} received, expected {expected:?}\n{}",
             daemon.log_text()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
