@@ -482,7 +482,7 @@ impl std::fmt::Display for Aggregator {
 /// assert_eq!(attr.type_code, 128);
 /// assert_eq!(attr.value, vec![0xDE, 0xAD]);
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UnknownAttribute {
     /// The BGP path attribute type code.
     pub type_code: u8,
