@@ -195,21 +195,68 @@ enum Key {
     V6(pathvector_types::Nlri<Ipv6Addr>),
 }
 
-/// Best routes per read-guard hold of a whole-table listing (#107).
+/// Entries per read-guard hold of a whole-table listing (#107).
 const LIST_CHUNK: usize = 2048;
 
+/// The one place a listing takes the read lock: `step` runs under
+/// successive holds, each told to read at most `chunk` entries into the
+/// page it is given, and returns whether more remain. Between holds the
+/// guard is released, the page appended to the result and the task yields,
+/// so writes go in between. However large the request, no hold reads more
+/// than `chunk` entries (#107, #424).
+///
+/// No clone of the RIB snapshot is held across the listing. One held while a
+/// full table is read makes the next write, a block for instance, copy both
+/// Loc-RIBs under the write lock (`Arc::make_mut`): about 0.5 s at 3M routes.
+/// The result is grown outside the lock: at 3M routes growing it copies
+/// hundreds of MiB.
+///
+/// So a listing is not one atomic view of the table (ADR-033).
+async fn read_in_chunks<T>(
+    state: &tokio::sync::RwLock<DaemonState>,
+    chunk: usize,
+    mut step: impl FnMut(&DaemonState, usize, &mut Vec<T>) -> bool,
+) -> Vec<T> {
+    let chunk = chunk.max(1);
+    // Negative control: the snapshot a listing held across its walk before.
+    #[cfg(test)]
+    let _held =
+        if crate::daemon::mutants::active(crate::daemon::mutants::Mutant::ListingHoldsSnapshot) {
+            Some(state.read().await.snapshot())
+        } else {
+            None
+        };
+    let mut out = Vec::new();
+    let mut page = Vec::new();
+    loop {
+        let guard = crate::lock_timing::read_timed(state, "grpc_read").await;
+        let more = step(&guard, chunk, &mut page);
+        drop(guard);
+        out.append(&mut page);
+        if !more {
+            return out;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The chunk a page of a paginated listing is read in.
+fn page_chunk() -> usize {
+    // Negative control: the whole page in one hold.
+    #[cfg(test)]
+    if crate::daemon::mutants::active(crate::daemon::mutants::Mutant::PageInOneHold) {
+        return usize::MAX;
+    }
+    LIST_CHUNK
+}
+
 /// Maps every Loc-RIB best route, IPv4 then IPv6, each family in prefix
-/// order, through `v4` / `v6`, `chunk` routes per hold of the read lock.
+/// order, through `v4` / `v6`, `chunk` prefixes per hold of the read lock
+/// (see [`read_in_chunks`]).
 ///
-/// The walk never holds a clone of the RIB snapshot. One held across a
-/// listing of a full table makes the next write, a block for instance, copy
-/// both Loc-RIBs under the write lock (`Arc::make_mut`): about 0.5 s at 3M
-/// routes (#107). Between chunks, writes change the RIB in place.
-///
-/// So the result is not one atomic view: a prefix changed during the walk
-/// appears as it was when its chunk was read, or not at all if it was
-/// removed before. Each prefix appears at most once (the walk resumes after
-/// the last prefix it read).
+/// A prefix changed during the walk appears as it was when its chunk was
+/// read, or not at all if it was removed before. Each prefix appears at most
+/// once: the walk resumes after the last prefix it read.
 pub(crate) async fn best_routes_chunked<T>(
     state: &tokio::sync::RwLock<DaemonState>,
     chunk: usize,
@@ -224,63 +271,38 @@ pub(crate) async fn best_routes_chunked<T>(
         &pathvector_rib::Route<Ipv6Addr>,
     ) -> Option<T>,
 ) -> Vec<T> {
-    let chunk = chunk.max(1);
-    // Negative control: the snapshot a listing held across its walk before.
-    #[cfg(test)]
-    let _held =
-        if crate::daemon::mutants::active(crate::daemon::mutants::Mutant::ListingHoldsSnapshot) {
-            Some(state.read().await.snapshot())
-        } else {
-            None
-        };
-    let mut out = Vec::new();
-    // Each chunk is gathered into `page` under the guard and appended to `out`
-    // after it is released: growing `out` (hundreds of MiB at 3M routes)
-    // copies it, and must not happen under the lock.
-    let mut page = Vec::with_capacity(chunk);
-    let mut after = None;
-    loop {
-        let guard = crate::lock_timing::read_timed(state, "grpc_read").await;
-        let rib = &guard.rib;
+    let mut after_v4 = None;
+    let mut after_v6 = None;
+    let mut v4_done = false;
+    read_in_chunks(state, chunk, |s, limit, page| {
+        let rib = &s.rib;
         let mut read = 0;
-        for nlri in rib.loc_rib.best_prefixes_after(after).take(chunk) {
+        if v4_done {
+            for nlri in rib.loc_rib_v6.best_prefixes_after(after_v6).take(limit) {
+                read += 1;
+                after_v6 = Some(nlri);
+                if let (Some(peer), Some(route)) =
+                    (rib.loc_rib_v6.best_peer(&nlri), rib.loc_rib_v6.best(&nlri))
+                {
+                    page.extend(v6(peer, nlri, route));
+                }
+            }
+            return read == limit;
+        }
+        for nlri in rib.loc_rib.best_prefixes_after(after_v4).take(limit) {
             read += 1;
-            after = Some(nlri);
+            after_v4 = Some(nlri);
             if let (Some(peer), Some(route)) =
                 (rib.loc_rib.best_peer(&nlri), rib.loc_rib.best(&nlri))
             {
                 page.extend(v4(peer, nlri, route));
             }
         }
-        drop(guard);
-        out.append(&mut page);
-        if read < chunk {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    let mut after = None;
-    loop {
-        let guard = crate::lock_timing::read_timed(state, "grpc_read").await;
-        let rib = &guard.rib;
-        let mut read = 0;
-        for nlri in rib.loc_rib_v6.best_prefixes_after(after).take(chunk) {
-            read += 1;
-            after = Some(nlri);
-            if let (Some(peer), Some(route)) =
-                (rib.loc_rib_v6.best_peer(&nlri), rib.loc_rib_v6.best(&nlri))
-            {
-                page.extend(v6(peer, nlri, route));
-            }
-        }
-        drop(guard);
-        out.append(&mut page);
-        if read < chunk {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    out
+        // IPv6 starts in the next hold.
+        v4_done = read < limit;
+        true
+    })
+    .await
 }
 
 pub(crate) fn route_v6_to_proto(
@@ -1038,25 +1060,33 @@ impl RibService for RibServiceImpl {
                 all.partition_point(|(prefix, _)| prefix.as_str() <= page_token.as_str())
             };
             let end = start.saturating_add(page_size).min(all.len());
-            // The page's routes as they are now: one that left the table since
-            // its key was read is left out.
-            let page: Vec<Route> = {
-                let guard = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
-                let rib = &guard.rib;
-                all[start..end]
-                    .iter()
-                    .filter_map(|(_, key)| match *key {
-                        Key::V4(nlri) => {
-                            let peer = rib.loc_rib.best_peer(&nlri).filter(|&p| keep(p))?;
-                            Some(route_to_proto(peer, nlri, rib.loc_rib.best(&nlri)?))
-                        }
-                        Key::V6(nlri) => {
-                            let peer = rib.loc_rib_v6.best_peer(&nlri).filter(|&p| keep(p))?;
-                            Some(route_v6_to_proto(peer, nlri, rib.loc_rib_v6.best(&nlri)?))
-                        }
-                    })
-                    .collect()
-            };
+            // The page's routes as they are now, a chunk per hold whatever
+            // `page_size` asks for: one that left the table since its key was
+            // read is left out.
+            let keys = &all[start..end];
+            let chunk = page_chunk();
+            let mut next = 0;
+            let page: Vec<Route> = read_in_chunks(&self.state, chunk, |s, limit, page| {
+                let rib = &s.rib;
+                let take = limit.min(keys.len() - next);
+                page.extend(
+                    keys[next..next + take]
+                        .iter()
+                        .filter_map(|(_, key)| match *key {
+                            Key::V4(nlri) => {
+                                let peer = rib.loc_rib.best_peer(&nlri).filter(|&p| keep(p))?;
+                                Some(route_to_proto(peer, nlri, rib.loc_rib.best(&nlri)?))
+                            }
+                            Key::V6(nlri) => {
+                                let peer = rib.loc_rib_v6.best_peer(&nlri).filter(|&p| keep(p))?;
+                                Some(route_v6_to_proto(peer, nlri, rib.loc_rib_v6.best(&nlri)?))
+                            }
+                        }),
+                );
+                next += take;
+                next < keys.len()
+            })
+            .await;
             let next_token = if end < all.len() {
                 all[end - 1].0.clone()
             } else {
@@ -1826,47 +1856,52 @@ impl OriginationService for OriginationServiceImpl {
         let page_size = req.page_size as usize;
         let after = OriginCursor::parse(&req.page_token)?;
 
-        if page_size == 0 {
-            // Everything at once, a chunk per hold of the read lock: no
-            // snapshot held across the listing (see `best_routes_chunked`),
-            // and no one hold that reads every peer's Adj-RIB-Out for every
-            // originated prefix.
-            let mut routes = Vec::new();
-            let mut cursor = after;
-            let daemon_instance_id = loop {
-                let s = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
-                let (page, more) = originated_page(&s.rib, &*s, cursor, LIST_CHUNK, usize::MAX);
-                if let Some(last) = page.last() {
-                    cursor = OriginCursor::parse(&last.prefix)?;
+        // Everything at once (`page_size` 0), or one page, bounded in encoded
+        // bytes: either way a chunk per hold of the read lock (see
+        // `read_in_chunks`), never one hold that reads every peer's
+        // Adj-RIB-Out for a whole page.
+        let (want, budget) = if page_size == 0 {
+            (usize::MAX, usize::MAX)
+        } else {
+            (page_size, ORIGINATED_PAGE_BYTES)
+        };
+        let chunk = page_chunk();
+        let mut cursor = after;
+        let mut taken = 0_usize;
+        let mut bytes = 0_usize;
+        let mut more = false;
+        let mut daemon_instance_id = String::new();
+        let mut bad_cursor = None;
+        let routes = read_in_chunks(&self.state, chunk, |s, limit, page| {
+            daemon_instance_id = s.instance_id.to_string();
+            let limit = limit.min(want - taken);
+            let read = originated_page(&s.rib, s, cursor, limit, budget, &mut bytes, taken == 0);
+            more = read.more;
+            taken += read.routes.len();
+            if let Some(last) = read.routes.last() {
+                match OriginCursor::parse(&last.prefix) {
+                    Ok(c) => cursor = c,
+                    Err(e) => {
+                        bad_cursor = Some(e);
+                        return false;
+                    }
                 }
-                let id = (!more).then(|| s.instance_id.to_string());
-                // Grown after the guard is released (see `best_routes_chunked`).
-                drop(s);
-                routes.extend(page);
-                if let Some(id) = id {
-                    break id;
-                }
-                tokio::task::yield_now().await;
-            };
-            return Ok(Response::new(ListOriginatedRoutesResponse {
-                routes,
-                daemon_instance_id,
-                next_page_token: String::new(),
-            }));
+            }
+            page.extend(read.routes);
+            more && !read.full && taken < want
+        })
+        .await;
+        if let Some(e) = bad_cursor {
+            return Err(e);
         }
-        // A page costs O(log n + its size), so it is built under the lock
-        // rather than holding a snapshot, which would make a concurrent write
-        // copy the tables.
-        let s = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
-        let (routes, more) = originated_page(&s.rib, &*s, after, page_size, ORIGINATED_PAGE_BYTES);
         let next_page_token = routes
             .last()
-            .filter(|_| more)
+            .filter(|_| more && page_size != 0)
             .map(|r| r.prefix.clone())
             .unwrap_or_default();
         Ok(Response::new(ListOriginatedRoutesResponse {
             routes,
-            daemon_instance_id: s.instance_id.to_string(),
+            daemon_instance_id,
             next_page_token,
         }))
     }
@@ -1913,9 +1948,10 @@ impl OriginCursor {
 /// room for the rest of the response.
 const ORIGINATED_PAGE_BYTES: usize = 3 << 20;
 
-/// Up to `limit` originated routes after `after`, and whether more follow. The
-/// page also ends before `byte_budget` is passed, but is never empty while
-/// routes remain.
+/// Up to `limit` originated routes after `after`, and whether more follow.
+/// The read also ends before `bytes` (what the page already holds) passes
+/// `byte_budget`, except that the first route of a page (`first_of_page`) is
+/// always taken: a page is never empty while routes remain.
 ///
 /// Each is the route that was originated, with the attributes it was given,
 /// whether or not it is the best path for its prefix.
@@ -1925,7 +1961,9 @@ fn originated_page(
     after: OriginCursor,
     limit: usize,
     byte_budget: usize,
-) -> (Vec<Route>, bool) {
+    bytes: &mut usize,
+    first_of_page: bool,
+) -> OriginatedRead {
     use prost::Message as _;
     use std::ops::Bound::{Excluded, Unbounded};
 
@@ -1960,21 +1998,38 @@ fn originated_page(
 
     let mut routes = v4.chain(v6).peekable();
     let mut page = Vec::new();
-    let mut bytes = 0_usize;
+    let mut full = false;
     while page.len() < limit {
         let fits = |route: &Route| {
             // As one element of the repeated field: tag, length, message.
             let size = route.encoded_len();
-            bytes = bytes.saturating_add(1 + prost::length_delimiter_len(size) + size);
-            page.is_empty() || bytes <= byte_budget
+            let total = bytes.saturating_add(1 + prost::length_delimiter_len(size) + size);
+            let fits = (first_of_page && page.is_empty()) || total <= byte_budget;
+            if fits {
+                *bytes = total;
+            }
+            fits
         };
         let Some(route) = routes.next_if(fits) else {
+            full = routes.peek().is_some();
             break;
         };
         page.push(route);
     }
-    let more = routes.peek().is_some();
-    (page, more)
+    OriginatedRead {
+        more: routes.peek().is_some(),
+        routes: page,
+        full,
+    }
+}
+
+/// One chunk of originated routes read by [`originated_page`].
+struct OriginatedRead {
+    routes: Vec<Route>,
+    /// Routes remain after these.
+    more: bool,
+    /// The page's byte budget stopped the read: the page is complete.
+    full: bool,
 }
 
 // ── RpkiService ────────────────────────────────────────────────────────────────

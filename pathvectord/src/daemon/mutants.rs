@@ -40,6 +40,9 @@ pub(crate) enum Mutant {
     /// A whole-table gRPC listing holds a clone of the RIB snapshot from its
     /// start to its end, as before #107: a write meanwhile copies the RIB.
     ListingHoldsSnapshot,
+    /// A page of a paginated listing is read in one hold of the read lock,
+    /// however large the requested `page_size`, as before #424's review.
+    PageInOneHold,
 }
 
 thread_local! {

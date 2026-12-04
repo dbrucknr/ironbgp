@@ -1705,14 +1705,26 @@ in the deployment profile, a block.
 
 ### Decision
 
-1. Those listings read the table 2,048 prefixes per hold of the read lock
-   (`best_routes_chunked`, and `originated_page` in a loop), resuming after the last prefix
-   read. No clone of the snapshot is kept across a listing. Writes go between chunks and
-   change the RIB in place.
+1. Those listings, and the pages of a paginated `ListRoutes` or `ListOriginatedRoutes`,
+   read the table 2,048 entries per hold of the read lock, whatever `page_size` asks for.
+   One reader, `read_in_chunks`, takes every such hold. It releases the guard, grows the
+   result and yields between chunks. Each chunk resumes after the last entry read. No
+   clone of the snapshot is kept across a listing. Writes go between chunks and change the
+   RIB in place.
 2. `GetBestRoute` and `ListCandidates` read under the guard rather than from a clone.
 3. A listing is no longer one atomic view of the table. A prefix changed while the listing
    runs appears as it was when its chunk was read, and one removed before its chunk is
    absent. No prefix appears twice.
+4. Pagination keeps its guarantees across pages and across the chunks of a page:
+   - pages follow the listing's order: prefix string for `ListRoutes`, address (IPv4,
+     then IPv6) for `ListOriginatedRoutes`;
+   - the page token is the last prefix returned, and the next page starts at the first
+     prefix after it, whether or not the token's prefix still exists;
+   - a prefix present for the whole listing appears in exactly one page;
+   - a prefix added or removed meanwhile may or may not appear, at most once.
+
+   Tests in `grpc_listing_tests.rs` check this while another thread adds and removes
+   prefixes interleaved with the listed ones.
 
 ### Consequences
 
@@ -1722,7 +1734,7 @@ in the deployment profile, a block.
   with the current table, as before. Its initial snapshot may already include some of those
   changes, so the same change can be reported twice.
 * A paged `ListRoutes` call reads every key to sort by prefix string, then converts its page
-  under one read hold. A route removed in between is left out of the page.
+  a chunk per hold. A route removed in between is left out of the page.
 * Other users of `snapshot()` that keep the clone only while the read guard is held (route
   refresh, metrics) never overlap a write and are unchanged.
 
