@@ -1422,3 +1422,117 @@ NOTIFICATION message". For that peer `retain` was no gentler than `withdraw`.
   clear (RFC 4724 §4.2): this change does not close the restart gap of #282.
 - In `retain`, `SessionEvent::Retired` reports `NotOwed` for such a peer; the shutdown counts
   it clean once the connection is closed.
+
+---
+
+## ADR-028 — RTR: a contradictory record ends the session, and the resume point is the last completed serial
+
+**Date:** 2026-12-04  
+**Status:** Accepted (issue #92).
+
+### Context
+
+RFC 8210 §5.6 (RFC 6810 §5.6 for version 0): "Should the router client receive an IPvX PDU with a
+{Prefix, Len, Max-Len, ASN} identical to one it already has active, it SHOULD raise a Duplicate
+Announcement Received error." §12 defines that as code 7 and the withdrawal of a record the
+receiver does not hold as code 6, both fatal. The client deduplicated the first and ignored the
+second, so a router and cache that disagreed about the data carried on as if they agreed. The
+duplicate rule is a SHOULD; departing from it needs a reason.
+
+### Decision
+
+1. Follow it. A duplicate announcement (code 7) or unknown withdrawal (code 6) is answered with an
+   Error Report carrying the PDU, the session is dropped, and nothing of that transfer is
+   published. A withdrawal in a Reset Query response of a record that response announced breaks
+   §5.5 ("MUST have the value 1 (announce)") and has no code of its own: code 0.
+2. "Active" means: for a Reset Query response, the records of that response so far; for a Serial
+   Query response, the installed set as changed by the response so far.
+3. **Resume policy.** A Serial Query always names the serial of the last *completed* transfer,
+   and records staged by an unfinished one are discarded. A replay of the same changes is judged
+   against the same set as the first attempt, so recovery cannot produce a false duplicate.
+4. After a conflict the completed data stays in use and the serial is forgotten: the next query
+   is a Reset Query (§8.1, for a router that "fears that it has otherwise lost its way"). The same
+   Serial Query would draw the same change set.
+5. An update whose base data expired or was flushed while it was in flight is not judged. It was
+   relative to a table that is gone, and it is discarded and replaced by a full load.
+
+### Consequences
+
+- A cache that persistently serves a duplicate cannot update the router. The last completed data is
+  used until its Expire Interval runs out, then every route is `NotFound`; a cache that does so
+  from the start never provides any data. `status().last_error` and the log name the record, and
+  attempts are spaced by the Retry Interval.
+- Routinator and StayRTR deduplicate before serving (source read 2026-12-04; StayRTR 0.5.0 shipped a
+  bug that served one record twice, its issue 93). Other validators were not checked, and no live
+  validator was run against this change.
+- Two PDUs that differ only in address bits beyond the Prefix Length are one record (RFC 6811 §2),
+  so announcing both is a duplicate.
+- An update is staged as its net change set: one entry per distinct record, one installed-table
+  lookup per Prefix PDU. Applying 20 000 changes to a 500 000-record table held the write locks for
+  2.7–3.0 ms on an M2 Max, against 2.0–2.8 ms for the previous ordered list (three runs each, on a
+  loaded machine); staging them took about 1.8 ms outside the write locks. Full-load sync time did
+  not measurably change.
+- Router Keys are decoded and discarded, so codes 6 and 7 do not apply to them here.
+
+### Alternative rejected
+
+Keep deduplicating and only log. It ignores a SHOULD for no gain with the validators checked, and
+leaves it unknown which of two announcements a later single withdrawal was meant to leave behind.
+
+---
+
+## ADR-029 — RTR: deadlines on a silent cache, and timers that outlive the connection
+
+**Date:** 2026-12-04  
+**Status:** Accepted (issue #93).
+
+### Context
+
+A connection attempt that never completed, a query that was never answered and an answer that
+stopped part way through were all waited on forever. The data still expired on time, but the client
+never left that cache to try again. Separately, the intervals a cache advertised were dropped with
+the connection, so the retry after a lost connection used the configured Retry Interval. RFC 8210
+§6: "The router SHOULD NOT retry sooner than indicated by this parameter. ... Countdown for this
+timer starts upon failure of the query and restarts after each subsequent failure until a query
+succeeds."
+
+RFC 8210 and RFC 6810 set no time limit on a response. The deadlines below are this project's.
+
+### Decision
+
+1. A connection attempt has 30 s (`RtrConfig::connect_timeout`).
+2. A query has 60 s without progress (`response_timeout`). Progress is a complete PDU of the answer,
+   so a large load that keeps arriving has no total limit. A Serial Notify may arrive at any time
+   (§5.2) and is not progress; the allowance is also checked after each one, so a cache that never
+   pauses cannot outrun it.
+3. Between queries there is no deadline: silence is normal until the Refresh Interval.
+4. A timeout drops the connection without an Error Report (no received PDU is at fault), keeps the
+   completed data and the serial, and is a failed query for the Retry Interval.
+5. The intervals learned from the last completed version 1 sync stay in force across connections.
+   Before the first, and after a version 0 sync, which carries none, the configured ones apply.
+   The wait after any lost connection is that Retry Interval, including one lost while idle.
+6. A cache that answers a version 1 resume at version 0 is still reconnected to at once: §6 says a
+   protocol version mismatch overrides the interval ("MAY send the first Serial Query or Reset
+   Query immediately").
+7. Configured intervals and timeouts are held to their supported ranges at spawn, with a warning,
+   so a zero cannot become a busy loop. `RtrConfig::validate` still reports them as errors.
+
+### Consequences
+
+- A cache that takes more than 60 s to produce the first PDU of an answer, or pauses that long
+  inside one, needs a larger `response_timeout`. `pathvectord` does not expose either timeout; it
+  uses the defaults. No live validator was run against this change.
+- There is no limit on the total length of an answer. A cache that keeps sending distinct records
+  and never sends End of Data is not stopped by these deadlines.
+- A cache may advertise a Retry Interval of up to 2 h, and it is now honoured after a lost
+  connection too. If its Expire Interval is not longer, which §6 requires of it, the data expires
+  before the retry. The one downgrade left waiting is a cache that rejects version 1 outright and
+  then closes: the override above is a MAY.
+- The response deadline is armed only for reads from the socket, not for PDUs already received. A
+  10 000-record full load still got slower: best of 101 runs 2.24–2.30 ms against 2.10–2.15 ms
+  without deadlines (three alternating runs each, M2 Max, loaded machine).
+
+### Alternative rejected
+
+A limit on the whole exchange. No value suits both a small cache over a fast link and a full table
+over a slow one, and a load cut off for being large would be cut off again on every retry.

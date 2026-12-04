@@ -20,7 +20,7 @@ Decision-making on received routes lives in `pathvector-rib`.
 |---|---|---|---|
 | 19-byte header: 16-byte all-ones marker, 2-byte length, 1-byte type | `src/message/` | ✅ | `test_header_roundtrip`, `test_header_bad_marker` |
 | OPEN message encode/decode: version, my-as, hold-time, bgp-id, optional-params | `src/message/` | ✅ | `test_open_roundtrip`, `test_open_invalid_version`, interop:gobgp |
-| §6.2: an OPEN optional parameter whose Parameter Type isn't recognized (only type 2, Capabilities, is understood) → NOTIFICATION(OPEN Error, Unsupported Optional Parameter) | `src/message/open.rs`, `src/transport/mod.rs` | ✅ | Fixed 2026-07-31 (`fix/rfc4271-unrecognized-optional-parameter-and-attribute`). `decode_capabilities` returns `CodecError::UnsupportedOptionalParameter`; `header_error_notification` maps it to the NOTIFICATION. Confirmed via direct RFC 5492 read that it doesn't revise this clause — RFC 5492's own Unsupported Capability subcode (7) is for a *recognized* Capabilities parameter carrying an unsupported capability, a distinct case. `test_unknown_opt_param_type_is_rejected`, `test_authentication_opt_param_type_1_is_rejected`, `test_unrecognized_opt_param_after_valid_capabilities_still_rejected`, `test_unsupported_optional_parameter_sends_open_message_notification` |
+| §6.2: an OPEN optional parameter whose Parameter Type isn't recognized (only type 2, Capabilities, is understood) → NOTIFICATION(OPEN Error, Unsupported Optional Parameter) | `src/message/open.rs`, `src/transport/mod.rs` | ✅ | Fixed 2026-07-31 (`fix/rfc4271-unrecognized-optional-parameter-and-attribute`). `decode_capabilities` returns `CodecError::UnsupportedOptionalParameter`; `DecodeFailure::classify` maps it to the NOTIFICATION. Confirmed via direct RFC 5492 read that it doesn't revise this clause — RFC 5492's own Unsupported Capability subcode (7) is for a *recognized* Capabilities parameter carrying an unsupported capability, a distinct case. `test_unknown_opt_param_type_is_rejected`, `test_authentication_opt_param_type_1_is_rejected`, `test_unrecognized_opt_param_after_valid_capabilities_still_rejected`, `test_unsupported_optional_parameter_sends_open_message_notification` |
 | UPDATE message encode/decode: withdrawn-routes, path-attributes, NLRI | `src/message/` | ✅ | `test_update_roundtrip`, `test_update_empty`, interop:gobgp |
 | NOTIFICATION message encode/decode: error-code, error-subcode, data | `src/message/` | ✅ | `test_notification_roundtrip`, `test_notification_cease` |
 | KEEPALIVE message encode/decode (header only, no body) | `src/message/` | ✅ | `test_keepalive_roundtrip` |
@@ -35,7 +35,9 @@ Decision-making on received routes lives in `pathvector-rib`.
 | AGGREGATOR (type 7) encode/decode | `src/message/` | ✅ | `test_attr_aggregator_roundtrip` |
 | COMMUNITY (type 8) encode/decode — RFC 1997 | `src/message/` | ✅ | `test_attr_community_roundtrip` |
 | EXTENDED_COMMUNITIES (type 16) encode/decode — RFC 4360 | `src/message/` | ✅ | `test_attr_extended_community_roundtrip` |
-| LARGE_COMMUNITY (type 32) encode/decode — RFC 8092 | `src/message/` | ✅ | `test_attr_large_community_roundtrip` |
+| LARGE_COMMUNITY (type 32) encode/decode — RFC 8092 | `src/message/` | ✅ | `test_large_communities_roundtrip` |
+| RFC 8092 §3: redundant large communities are silently removed on receipt, and a duplicate cannot be encoded | `src/message/update.rs` | ✅ | `tests/large_community_duplicates.rs` |
+| RFC 8092 §6: a malformed LARGE_COMMUNITY (length not a non-zero multiple of 12) is handled as treat-as-withdraw | `src/message/update.rs` | ❌ | Not met: the attribute is discarded, and a zero length is accepted |
 | Unknown optional transitive attributes preserved in Partial flag | `src/message/` | ✅ | `test_unknown_optional_transitive_preserved` — codec round-trip only (decode a message, re-encode the *same* message object); the separate RIB-pipeline question of whether an unknown attribute survives being *relayed* through this router to a different peer is `pathvector-rib`/`pathvectord`'s concern, tracked in their own `RFC.md`s (fixed 2026-08-03, see `RFC_AUDIT.md` §5) |
 
 **§4.1 padding rejection — fixed 2026-08-03** (`fix/rfc4271-message-padding-rejection`).
@@ -66,16 +68,32 @@ UPDATE.
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
-| Bad marker (not all-ones) → NOTIFICATION(Message Header Error, Connection Not Synchronized) before close | `src/transport/mod.rs` | ✅ | `test_invalid_marker_sends_message_header_notification`; e2e:fault_injection `bad_marker_daemon_stays_healthy` |
-| Bad length (outside 19..=4096, or inconsistent) → NOTIFICATION(Message Header Error, Bad Message Length), Data = erroneous length | `src/transport/mod.rs` | ✅ | `test_invalid_length_sends_message_header_notification_with_length_in_data`; e2e:fault_injection `bad_length_daemon_stays_healthy` |
-| Unrecognized message type → NOTIFICATION(Message Header Error, Bad Message Type), Data = erroneous type | `src/transport/mod.rs` | ✅ | `test_unknown_message_type_sends_message_header_notification_with_type_in_data`; e2e:fault_injection `bad_type_daemon_stays_healthy` |
+| Bad marker (not all-ones) → NOTIFICATION(Message Header Error, Connection Not Synchronized) before close | `src/message/decode_failure.rs` | ✅ | `test_invalid_marker_sends_message_header_notification`; e2e:fault_injection `bad_marker_daemon_stays_healthy` |
+| Bad length (outside 19..=4096, or inconsistent) → NOTIFICATION(Message Header Error, Bad Message Length), Data = erroneous length | `src/message/decode_failure.rs` | ✅ | `test_invalid_length_sends_message_header_notification_with_length_in_data`; e2e:fault_injection `bad_length_daemon_stays_healthy` |
+| Unrecognized message type → NOTIFICATION(Message Header Error, Bad Message Type), Data = erroneous type | `src/message/decode_failure.rs` | ✅ | `test_unknown_message_type_sends_message_header_notification_with_type_in_data`; e2e:fault_injection `bad_type_daemon_stays_healthy` |
 | A fault on one peer's connection must not affect any other peer's session (one `tokio::spawn`ed task per peer) | `src/transport/mod.rs` | ✅ | e2e:fault_injection — every scenario asserts the control peer stays Established throughout |
 
-**Deferred:** most `CodecError` variants below the header layer (malformed OPEN/NOTIFICATION
-bodies — not RFC 7606-eligible, since that policy is UPDATE-only) are not yet mapped to a
-NOTIFICATION; the connection is dropped silently, matching prior behavior. See TODO.md.
-One exception is now handled: `CodecError::UnsupportedOptionalParameter` (RFC 4271 §6.2,
-see the §4 table above) — the rest remain deferred.
+## RFC 4271 §6.2–§6.4 — Messages That Do Not Decode
+
+**Owns:** What is sent, and how the session ends, when a message's body cannot be read
+(issue #101). `DecodeFailure::classify` pairs the codec's error with the message it came
+from; `FsmInput::DecodeFailed` chooses by state. An UPDATE with only malformed attributes
+is RFC 7606's, below.
+**Datatracker:** https://datatracker.ietf.org/doc/html/rfc4271#section-6
+
+| Requirement | File | Status | Verified by |
+|---|---|---|---|
+| §6.2 Unsupported Version Number, Data = the 2-octet fallback version (here 4) | `src/message/decode_failure.rs` | ✅ | `unsupported_version_is_answered_with_version_4` |
+| §6.2: a recognized but malformed Optional Parameter (a short capability, or a length that overruns) → OPEN Message Error, subcode 0 | `src/message/decode_failure.rs` | ✅ | `malformed_capability_is_open_error_unspecific`, `truncated_optional_parameters_are_open_error_unspecific` |
+| §6.1: a Length below an OPEN's (29) or UPDATE's (23) minimum → Bad Message Length with the Length. A ROUTE-REFRESH under 23 likewise (local choice, see RFC 2918) | `src/message/mod.rs` | ✅ | `short_open_is_bad_message_length`, `short_update_is_bad_message_length`, `short_route_refresh_is_bad_message_length`, `each_type_has_its_minimum_length` |
+| §6.3 (RFC 7606 §3 (b)): Withdrawn Routes or Total Attribute Length past the message → Malformed Attribute List | `src/message/decode_failure.rs` | ✅ | `update_lengths_past_the_message_are_malformed_attribute_list` |
+| §6.3, RFC 7606 §5.3: a syntactically incorrect NLRI or Withdrawn Routes field → Invalid Network Field | `src/message/decode_failure.rs` | ✅ | `syntactically_incorrect_nlri_is_invalid_network_field`, `prop_update_subcode_matches_the_rfc` |
+| RFC 7606 §4: an attribute that overruns Total Attribute Length → treat-as-withdraw | `src/message/update.rs` | ❌ open (#354) | Resets with Malformed Attribute List: `attribute_overrun_is_malformed_attribute_list` |
+| §6.4: a malformed NOTIFICATION is logged and not answered; the session ends as one that received a NOTIFICATION (RFC 4724 §4) | `src/message/decode_failure.rs`, `src/transport/mod.rs` | ✅ | `malformed_notification_is_not_answered`, `malformed_notification_ends_the_session_as_a_received_one`; daemon `truncated_notification_retains_only_with_the_n_bit` |
+| §8.2.2 `OpenSent`/`OpenConfirm`: header and OPEN errors send their own NOTIFICATION; an UpdateMsgErr (Event 28) is an FSM Error | `src/fsm/mod.rs` | ✅ | `open_sent_replies`, `open_confirm_replies`, `undecodable_update_before_established_is_an_fsm_error`, `undecodable_open_in_open_confirm_is_an_open_error` |
+| §8.2.2 Established: an undecodable UPDATE sends its UPDATE error; an undecodable OPEN (Event 22) is an FSM Error | `src/fsm/mod.rs` | ✅ | `established_replies`, `undecodable_open_in_established_is_an_fsm_error` |
+| §8.2.2 Established lists a header error (Event 21) with the FSM Error events too | `src/fsm/mod.rs` | ⚠️ deliberate | §6.1's "MUST be indicated by sending the NOTIFICATION message with the Error Code Message Header Error" is followed instead |
+| §6.2: a staged collision candidate is answered as a connection in `OpenSent` | `src/transport/mod.rs` | ✅ | `candidate_decode_errors_are_answered_as_in_open_sent` |
 
 ---
 
@@ -247,8 +265,24 @@ list; NOTIFICATION for unsupported capabilities.
 | Multiple Capabilities Optional Parameters in one OPEN (not just one) MUST be accepted and processed identically to a single parameter | `src/message/open.rs` `decode_capabilities` | ✅ | Added 2026-07-16 by `RFC_AUDIT.md` — the outer loop over optional parameters appends every type-2 parameter's capability TLVs into the same flat `Vec`, regardless of how many separate type-2 parameters there are |
 | Peer capability we don't recognize MUST be silently ignored — no NOTIFICATION, no session termination | `src/message/open.rs`, `src/fsm/mod.rs` | ✅ | Added 2026-07-16 — unrecognized capability codes decode to `Capability::Unknown` (not an error); grepped the FSM/daemon for any special-casing of `Capability::Unknown` — none exists, it's inert data |
 | NOTIFICATION error code 2 subcode 7 (Unsupported Capability) on mismatch | `src/message/` | ✅ | `test_unsupported_capability_notification` |
+| §3: a required capability is one the peer "doesn't support" unless it advertises *that* capability — **fixed 2026-12-04 (issue #103)**: the code alone was compared, so a required IPv6 unicast was met by IPv4 unicast. `RequiredCapability` holds only what is compared; see the table below | `src/fsm/required_capability.rs` | ✅ | `rfc4760_8_another_family_does_not_meet_a_required_one`, `rfc4760_8_both_the_afi_and_the_safi_count`, `rfc5492_3_only_the_missing_capabilities_are_named`, `prop_required_families_are_a_subset_of_the_offered_ones`; over TCP `tests/required_capability.rs` |
+| §4: identical instances "do not change the meaning" and MUST be accepted | `src/fsm/required_capability.rs` | ✅ | `rfc5492_4_identical_copies_change_nothing` |
 | §5: Data field of an Unsupported Capability NOTIFICATION MUST encode each capability "in the same way as it would be encoded in the OPEN message" (full Code/Length/Value, not just the code) | `src/fsm/mod.rs` `encode_unsupported_capabilities` | ✅ | Fixed 2026-07-30 (`fix/rfc5492-unsupported-capability-notification-data`, GH PR #43). `encode_unsupported_capabilities` now reuses `open::encode_capability_value` (made `pub(crate)`, re-exported via `message::mod.rs`) to emit the real `code(1) + length(1) + value` TLV for each capability, matching the OPEN-message encoding exactly rather than a `[code, 0x00]` placeholder. `test_unsupported_capability_notification_encodes_full_capability_tlv` uses `MultiProtocol(IPv6 unicast)` specifically because `RouteRefresh` (the existing test's capability) has a zero-length value and can't distinguish the old placeholder from the correct encoding. |
 | Retry without capabilities (when peer's TCP response indicates it doesn't support capabilities advertisement at all) | `src/fsm/mod.rs` | ❌ | — corrected citation 2026-07-16: this deferred item previously described the trigger as "NOTIFICATION error 2/7" (Unsupported Capability), but that's the *wrong* scenario — subcode 7 is what *we* send when *we* require a capability the peer lacks, and RFC 5492 §3 says explicitly "If terminated, such peering SHOULD NOT be re-established automatically" for that case. The retry-without-capabilities behavior is actually keyed on receiving subcode **4** (Unsupported Optional Parameter — RFC 4271's own pre-existing mechanism, triggered when the *peer* doesn't understand the Capabilities Optional Parameter at all): "the speaker SHOULD attempt to re-establish a BGP connection with the peer without sending... the Capabilities Optional Parameter." Still unimplemented either way, but the description now points at the right trigger for whoever picks this up. |
+
+**When a requirement is met, and what repeated instances mean:**
+
+| Requirement | Met when the peer advertises | Several instances (RFC 5492 §4 leaves this to each capability) | Named in Unsupported Capability as |
+|---|---|---|---|
+| `MultiProtocol(<AFI, SAFI>)` | code 1 with that AFI and SAFI; the reserved octet is ignored (RFC 4760 §8) | one per tuple (RFC 4760 §8); any match counts | that tuple |
+| `RouteRefresh`, `ExtendedMessage` | the code (no value) | identical | the empty capability |
+| `FourOctetAs` | code 65, any AS. The AS is checked against `peer_as` (RFC 6793) | RFC 6793 says nothing. The first value is the peer's AS and a zero in any is refused (local choice) | our own, else our AS |
+| `GracefulRestart` | code 64, whatever its flags, time and families | "ignore all but the last instance" (RFC 4724 §3); presence is unaffected | our own, else empty |
+| `Role` | code 9 with an assigned value (RFC 9234 §4.1) | identical are one; differing values are Role Mismatch (§4.2) | not named: Role Mismatch (§4.2 strict mode) |
+
+A required family says nothing about what this side advertises: configure both.
+A peer with no Multiprotocol capability does not meet a required IPv4 unicast.
+pathvectord requires no capability and has no setting to.
 
 **Deferred:** Retry-without-capabilities path (see corrected description above,
 keyed on subcode 4, not 7) — not yet implemented.
@@ -502,8 +536,10 @@ enforces role-pair compatibility at session-establishment time.
 | Malformed-length OTC handling: RFC 9234 §5, "The OTC Attribute is considered malformed if the length value is not 4. An UPDATE message with a malformed OTC Attribute SHALL be handled using the approach of 'treat-as-withdraw' [RFC7606]" | `src/message/update.rs` (`rfc7606_policy`) | ✅ | Fixed 2026-07-17 (this row said ❌ from the 2026-07-16 `RFC_AUDIT.md` correction until 2026-12-02): `ATTR_ONLY_TO_CUSTOMER` maps to `TreatAsWithdraw`. `test_only_to_customer_wrong_length_is_treat_as_withdraw`, `test_only_to_customer_too_long_is_error_not_silently_truncated` |
 | Peer sends multiple BGP Role Capability instances: RFC 9234 §4.2, identical values "considers them to be a single BGP Role Capability"; "not all of them have the same value" → "MUST reject the connection using the Role Mismatch Notification" | `src/fsm/mod.rs` `validate_open` | ✅ | Fixed 2026-07-18 (this row said ❌ from the 2026-07-16 `RFC_AUDIT.md` finding until 2026-12-02): every peer Role is compared, and differing values are rejected before the role-pair check. `test_role_identical_duplicates_are_not_a_mismatch`, `test_role_differing_duplicates_are_a_mismatch_even_if_first_is_compatible` |
 
-**Deferred:** Strict mode (reject when only one side advertises Role) — the RFC makes
-this optional and non-default; tracked as a non-blocking follow-up in `TODO.md`.
+**Strict mode** (§4.2, optional and not the default): this crate applies it when
+`RequiredCapability::Role` is configured, sending Role Mismatch to a peer without a
+Role (`rfc9234_4_2_strict_mode_refuses_a_missing_role_with_role_mismatch`).
+pathvectord has no setting for it; see `TODO.md`.
 AS-confederation-aware OTC — the RFC itself says NOT RECOMMENDED, matching this
 project's existing confederation scope boundary.
 

@@ -43,6 +43,8 @@ assert_is_empty          = "allow"
 unused_async_trait_impl  = "allow"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# For `struct tcp_md5sig`, generated from the kernel's UAPI headers.
+linux-raw-sys        = { version = "0.12", default-features = false, features = ["net", "std"] }
 rtnetlink            = "0.21"
 netlink-packet-route = "0.30"
 netlink-packet-core  = "0.8"

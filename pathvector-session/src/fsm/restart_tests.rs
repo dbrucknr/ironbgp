@@ -159,7 +159,7 @@ fn every_rejected_open_but_unsupported_capability_is_retried() {
 fn rfc5492_3_unsupported_capability_is_not_retried() {
     let mut fsm = drive(
         FsmConfig {
-            required_capabilities: vec![Capability::RouteRefresh],
+            required_capabilities: vec![RequiredCapability::RouteRefresh],
             ..config()
         },
         State::OpenSent,

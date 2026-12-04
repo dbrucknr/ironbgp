@@ -65,6 +65,12 @@ enum Loss {
     /// The peer sends an UPDATE with two `MP_REACH_NLRI` attributes
     /// (RFC 7606 §3 (g): session reset).
     UpdateError,
+    /// The peer sends an UPDATE too broken to take apart (RFC 4271 §6.3, kept
+    /// by RFC 7606 §3 (b)).
+    UndecodableUpdate,
+    /// The peer sends a NOTIFICATION with no Error Subcode, which is not
+    /// answered (RFC 4271 §6.4).
+    TruncatedNotification,
     /// The daemon resets the session itself and lets it reconnect.
     AutomaticReset,
     /// The TCP connection closes with no NOTIFICATION.
@@ -333,6 +339,17 @@ async fn lose(loss: Loss, n_bit: bool) -> Routes {
             }))
             .await;
         }
+        Loss::UndecodableUpdate => {
+            // 23 octets whose Withdrawn Routes Length is 9.
+            let mut bytes = vec![0xFF; 16];
+            bytes.extend([0, 23, 2, 0, 9, 0, 0]);
+            peer.send_raw(&bytes).await;
+        }
+        Loss::TruncatedNotification => {
+            let mut bytes = vec![0xFF; 16];
+            bytes.extend([0, 20, 3, 6]);
+            peer.send_raw(&bytes).await;
+        }
         Loss::AutomaticReset => session
             .stop_sender()
             .send(SessionCommand::AutomaticStop(cease(
@@ -361,6 +378,7 @@ async fn lose(loss: Loss, n_bit: bool) -> Routes {
             | Loss::HeaderError
             | Loss::UnexpectedMessage
             | Loss::UpdateError
+            | Loss::UndecodableUpdate
             | Loss::AutomaticReset
             | Loss::OperatorStop
     );
@@ -409,6 +427,25 @@ async fn unexpected_message_retains_only_with_the_n_bit() {
 #[tokio::test]
 async fn update_error_reset_retains_only_with_the_n_bit() {
     assert_losses(Loss::UpdateError, Routes::Flushed, Routes::Retained).await;
+}
+
+/// An UPDATE that does not decode draws an UPDATE Message Error, so the loss
+/// is one this side's NOTIFICATION caused.
+#[tokio::test]
+async fn undecodable_update_retains_only_with_the_n_bit() {
+    assert_losses(Loss::UndecodableUpdate, Routes::Flushed, Routes::Retained).await;
+}
+
+/// A NOTIFICATION was received, however little of it can be read: RFC 4724 §4
+/// without the "N" bit. With it, nothing says it was a Hard Reset.
+#[tokio::test]
+async fn truncated_notification_retains_only_with_the_n_bit() {
+    assert_losses(
+        Loss::TruncatedNotification,
+        Routes::Flushed,
+        Routes::Retained,
+    )
+    .await;
 }
 
 /// The converse, for a reset the local system decides on (RFC 8538 §5.1
