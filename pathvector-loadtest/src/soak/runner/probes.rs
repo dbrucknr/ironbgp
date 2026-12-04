@@ -312,9 +312,10 @@ impl Soak {
         }
         s.watched = stopped.elapsed();
         self.resume_reading();
-        // Whatever it can still read, then the end of the connection: seen by
-        // the peer, before the harness closes anything itself.
-        s.connection_closed = self.ends(Role::SlowPeer).await;
+        // Whatever it can still read, then the end of the connection itself:
+        // end-of-file or a reset on the peer's socket, seen before the harness
+        // closes anything. A NOTIFICATION read on a socket left open is not it.
+        s.connection_closed = self.connection_closes(Role::SlowPeer).await;
         s.notification = self.peers[Role::SlowPeer].link().notification;
         s.send_hold_expired =
             self.outbound(Role::SlowPeer).await?.send_hold_expired - start.send_hold_expired;

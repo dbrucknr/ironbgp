@@ -130,8 +130,8 @@ mod probes;
 mod steps;
 
 use outbound::{
-    LongStall, Outbound, SEND_HOLD_LOGGED, ShortStall, long_stall_verdict, send_hold_time,
-    short_stall_verdict, watch_until,
+    CLOSE_AFTER_END, LongStall, Outbound, SEND_HOLD_LOGGED, ShortStall, long_stall_verdict,
+    send_hold_time, short_stall_verdict, watch_until,
 };
 
 type Res<T = ()> = Result<T, String>;
@@ -501,6 +501,23 @@ impl Soak {
         let started = Instant::now();
         while self.peers[i].is_up() {
             if started.elapsed() >= self.params.converge_deadline() {
+                return false;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+
+    /// Whether the peer's session ends and then, within [`CLOSE_AFTER_END`],
+    /// its TCP connection does: a read of the socket returns end-of-file or
+    /// fails. A NOTIFICATION alone ends the session but not the connection.
+    async fn connection_closes(&self, i: Role) -> bool {
+        if !self.ends(i).await {
+            return false;
+        }
+        let ended = Instant::now();
+        while !self.peers[i].transport_closed() {
+            if ended.elapsed() >= CLOSE_AFTER_END {
                 return false;
             }
             sleep(Duration::from_millis(20)).await;

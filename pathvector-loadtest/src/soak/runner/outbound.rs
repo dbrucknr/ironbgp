@@ -49,6 +49,12 @@ pub(super) const SEND_HOLD_LOGGED: &str = "Send Hold Timer Expired";
 /// polling and a loaded host.
 pub(super) const SEND_HOLD_MARGIN: Duration = Duration::from_secs(30);
 
+/// How long after the session ends, by a NOTIFICATION or otherwise, the
+/// peer may wait to see its TCP connection end (RFC 9687 §5: it MUST be
+/// closed). RFC 9687 gives no time; closing follows the NOTIFICATION at once
+/// in the state machine (RFC 4271 §8.2.2), so this only absorbs a loaded host.
+pub(super) const CLOSE_AFTER_END: Duration = Duration::from_secs(10);
+
 /// How long after a peer stopped reading the harness watches its session, as
 /// a function of when its queue was first seen backed up: one `SendHoldTime`
 /// and the margin after that. A queue never seen backed up gets the bound it
@@ -210,8 +216,10 @@ pub(super) struct LongStall {
     pub backed_up: Option<Duration>,
     /// When the daemon stopped reporting it Established, from the same point.
     pub ended: Option<Duration>,
-    /// Whether the harness then saw the TCP connection itself end, once it
-    /// read again: what the peer sees, not the daemon's own report.
+    /// Whether the peer then saw the TCP connection itself end, within
+    /// [`CLOSE_AFTER_END`] of the session ending, once it read again:
+    /// end-of-file or a reset on its socket. Reading a NOTIFICATION does not
+    /// count: the daemon could send one and leave the connection open.
     pub connection_closed: bool,
     /// How long the harness watched for that.
     pub watched: Duration,
@@ -240,8 +248,9 @@ pub(super) fn long_stall_verdict(s: &LongStall) -> Result<String, String> {
         && !s.connection_closed
     {
         return Err(format!(
-            "the daemon stopped reporting it Established after {ended:?}, but the connection \
-             stayed open (RFC 9687 §5: the BGP connection MUST be closed)"
+            "the daemon stopped reporting it Established after {ended:?} (NOTIFICATION \
+             {notification}), but the connection stayed open: the peer saw no end-of-file or \
+             reset within {CLOSE_AFTER_END:?} (RFC 9687 §5: the BGP connection MUST be closed)"
         ));
     }
     // An early end is the failure whatever else was seen: a daemon that resets
@@ -474,13 +483,18 @@ mod tests {
             ..long_ok()
         };
         assert!(long_stall_verdict(&edge).is_ok());
-        // Reported ended at the right time, but the socket stayed open.
-        let open = LongStall {
-            connection_closed: false,
-            ..long_ok()
-        };
-        let why = long_stall_verdict(&open).unwrap_err();
-        assert!(why.contains("connection stayed open"), "{why}");
+        // Ended at the right time, but the socket stayed open: with no
+        // NOTIFICATION, and with the right one, 8/0, read on a connection the
+        // daemon then left open.
+        for notification in [None, Some(SEND_HOLD_NOTIFICATION)] {
+            let open = LongStall {
+                connection_closed: false,
+                notification,
+                ..long_ok()
+            };
+            let why = long_stall_verdict(&open).unwrap_err();
+            assert!(why.contains("connection stayed open"), "{why}");
+        }
         // A queue never seen backed up, and a session never closed: the
         // watch ended at its fixed bound, and the run fails.
         let idle = LongStall {

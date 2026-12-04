@@ -20,7 +20,9 @@ Revised from that contract and RFC 9687 §4.3, §5, §6, §7 and §9:
   are required: delivery on a session that stays up, with a full queue shown.
 - New required hook `stalled-peer-closed-by-send-hold-timer`: a peer that stops
   reading for good stays up until its `SendHoldTime` (480 s here) and is closed
-  then, with NOTIFICATION 8/0 if one is read and never Cease / Out of Resources,
+  then, as the peer sees on its own socket (end-of-file or a reset; reading a
+  NOTIFICATION on a connection left open is not a close), with NOTIFICATION
+  8/0 if one is read and never Cease / Out of Resources,
   an error logged and the reason reported; the others are unaffected. It adds
   about 8.5 minutes to each full run.
 - The cap of 200 on `burst_routes`, which avoided the old reset, is removed.
