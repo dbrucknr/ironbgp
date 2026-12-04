@@ -86,10 +86,10 @@ mod api {
 }
 
 use api::{
-    AddPathStreamRequest, AsPathAttribute, Attribute, CommunitiesAttribute, Family,
-    GetTableRequest, IpAddressPrefix, ListPeerRequest, NextHopAttribute, Nlri, OriginAttribute,
-    Path as GoPath, attribute::Attr, go_bgp_service_client::GoBgpServiceClient,
-    nlri::Nlri as NlriOneof,
+    AddPathRequest, AddPathStreamRequest, AsPathAttribute, Attribute, CommunitiesAttribute,
+    DeletePathRequest, Family, GetTableRequest, IpAddressPrefix, ListPeerRequest, NextHopAttribute,
+    Nlri, OriginAttribute, Path as GoPath, attribute::Attr,
+    go_bgp_service_client::GoBgpServiceClient, nlri::Nlri as NlriOneof,
 };
 
 type Res<T> = Result<T, String>;
@@ -1907,16 +1907,9 @@ async fn one_run(
 
         // ── 2b. Changes during a fresh dump (pathvectord) ───────────────────
         if args.phases.contains(&Phase::ChangeDuringDump) {
-            if dut_kind == Dut::Pathvectord {
-                change_during_dump(args, dut, &mon, guard, pid, n, dir, m, detail)
-                    .await
-                    .map_err(|e| format!("change-during-dump: {e}"))?;
-            } else {
-                println!(
-                    "  change-during-dump: skipped ({} has no such API)",
-                    dut_kind.name()
-                );
-            }
+            change_during_dump(args, dut, &mon, guard, pid, n, dir, m, detail)
+                .await
+                .map_err(|e| format!("change-during-dump: {e}"))?;
         }
 
         // ── 3. Bursts ───────────────────────────────────────────────────────
@@ -2678,8 +2671,13 @@ fn sessions_up(text: &str) -> Vec<bool> {
 /// Scrapes the daemon's session and End-of-RIB state every
 /// `DUMP_PROBE_GAP` until `stop`; End-of-RIB counts beyond `eor_base`.
 /// A failed scrape is skipped (it proves nothing either way).
-async fn probe_dump(eor_base: Vec<f64>, out: Arc<Mutex<Vec<DumpProbe>>>, stop: Arc<AtomicBool>) {
-    while !stop.load(Ordering::Relaxed) {
+async fn probe_dump(
+    eor_base: Vec<f64>,
+    out: Arc<Mutex<Vec<DumpProbe>>>,
+    stop: Arc<AtomicBool>,
+    daemon_eor: bool,
+) {
+    while daemon_eor && !stop.load(Ordering::Relaxed) {
         let at = Instant::now();
         if let Ok(text) = scrape_metrics().await {
             let done = Instant::now();
@@ -2692,6 +2690,36 @@ async fn probe_dump(eor_base: Vec<f64>, out: Arc<Mutex<Vec<DumpProbe>>>, stop: A
         }
         sleep(DUMP_PROBE_GAP).await;
     }
+}
+
+/// For a DUT without an End-of-RIB metric (`GoBGP`): the monitor's readings
+/// since `t_on`, with "End-of-RIB" meaning the receiver has imported at least
+/// `n` routes on an Established session. Later than the DUT's own End-of-RIB
+/// by the receiver's import lag and up to one `POLL`.
+fn receiver_probes(mon: &Monitor, t_on: Instant, n: u64) -> Vec<DumpProbe> {
+    let per: Vec<Vec<Sample>> = all_receivers()
+        .iter()
+        .map(|&i| mon.since(i, t_on))
+        .collect();
+    let mut out = Vec::new();
+    // One probe per reading of receiver 0, with every receiver's latest
+    // reading up to it.
+    for s0 in per.first().into_iter().flatten() {
+        let eor = per
+            .iter()
+            .map(|v| {
+                v.iter()
+                    .filter(|s| s.done <= s0.done)
+                    .any(|s| s.established() && s.imported >= n)
+            })
+            .collect();
+        out.push(DumpProbe {
+            at: s0.at,
+            done: s0.done,
+            eor,
+        });
+    }
+    out
 }
 
 fn dump_ended(probes: &Mutex<Vec<DumpProbe>>) -> bool {
@@ -2722,11 +2750,61 @@ struct ChangeRecord {
     class: DumpClass,
 }
 
+/// The API a change is made through: pathvectord's origination service, or
+/// `GoBGP`'s `AddPath`/`DeletePath` (one path per call, as a controller would).
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)] // one per change task; never stored in bulk
+enum ChangeApi {
+    Pathvectord(PathvectorClient),
+    Gobgp(GoBgpServiceClient<Channel>),
+}
+
+impl ChangeApi {
+    async fn block(&mut self, a: Ipv4Addr) -> Res<()> {
+        match self {
+            Self::Pathvectord(c) => c
+                .originate_route(pv_route((a, 32)))
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("OriginateRoute {a}/32: {e}")),
+            Self::Gobgp(c) => c
+                .add_path(AddPathRequest {
+                    table_type: 1,
+                    vrf_id: String::new(),
+                    path: Some(go_path((a, 32), false)),
+                })
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("AddPath {a}/32: {e}")),
+        }
+    }
+
+    async fn unblock(&mut self, a: Ipv4Addr) -> Res<()> {
+        match self {
+            Self::Pathvectord(c) => c
+                .withdraw_originated_route(&format!("{a}/32"))
+                .await
+                .map_err(|e| format!("WithdrawOriginatedRoute {a}/32: {e}")),
+            Self::Gobgp(c) => c
+                .delete_path(DeletePathRequest {
+                    table_type: 1,
+                    vrf_id: String::new(),
+                    family: Some(Family { afi: 1, safi: 1 }),
+                    path: Some(go_path((a, 32), false)),
+                    uuid: Vec::new(),
+                })
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("DeletePath {a}/32: {e}")),
+        }
+    }
+}
+
 /// Blocks `a`, waits until every receiver shows it, unblocks it, and waits
 /// until every receiver shows it gone. With `ghost`, the block is not sent:
 /// the harness check that a change never seen fails the phase.
 async fn change_pair(
-    mut client: PathvectorClient,
+    mut client: ChangeApi,
     watches: Vec<Arc<RouteWatch>>,
     (dump, t_on): (u32, Instant),
     a: Ipv4Addr,
@@ -2751,20 +2829,14 @@ async fn change_pair(
         };
         let t_b = Instant::now();
         if !ghost {
-            client
-                .originate_route(pv_route((a, 32)))
-                .await
-                .map_err(|e| format!("OriginateRoute {prefix}: {e}"))?;
+            client.block(a).await?;
         }
         let api_b = t_b.elapsed();
         let seen_b = await_change(&watches, a, t_b, true, deadline, None)
             .await
             .map_err(|e| format!("block of {prefix}: {e}"))?;
         let t_u = Instant::now();
-        client
-            .withdraw_originated_route(&prefix)
-            .await
-            .map_err(|e| format!("WithdrawOriginatedRoute {prefix}: {e}"))?;
+        client.unblock(a).await?;
         let api_u = t_u.elapsed();
         let from: Vec<Instant> = seen_b.iter().map(|s| s.at).collect();
         let seen_u = await_change(&watches, a, t_u, false, deadline, Some(&from))
@@ -2921,10 +2993,14 @@ async fn change_during_dump(
     m: &mut RunMetrics,
     detail: &mut RunDetail,
 ) -> Res<()> {
-    let DutHandle::Pathvectord { client, .. } = dut else {
-        return Err("pathvectord only".into());
+    // `GoBGP` has no End-of-RIB metric: its dump ends, for classifying
+    // changes, when the receiver's imported count first reaches N (read by
+    // the monitor, every `POLL`). See `receiver_probes`.
+    let client = match dut {
+        DutHandle::Pathvectord { client, .. } => ChangeApi::Pathvectord(client.clone()),
+        DutHandle::Gobgp { client, .. } => ChangeApi::Gobgp(client.clone()),
     };
-    let client = client.clone();
+    let daemon_eor = matches!(client, ChangeApi::Pathvectord(_));
     let deadline = Duration::from_secs(args.timeout_secs);
     let interval = Duration::from_millis(args.change_interval_ms);
     let mut clis = Vec::new();
@@ -2945,14 +3021,21 @@ async fn change_during_dump(
                 .map_err(|e| format!("receiver {i}: disable: {e}"))?;
         }
         wait_receivers_empty(mon, t_off, deadline).await?;
-        let before = wait_metrics(
-            "every session down at the daemon",
-            deadline,
-            guard,
-            pid,
-            |t| sessions_up(t).iter().all(|u| !u),
-        )
-        .await?;
+        let before = if daemon_eor {
+            wait_metrics(
+                "every session down at the daemon",
+                deadline,
+                guard,
+                pid,
+                |t| sessions_up(t).iter().all(|u| !u),
+            )
+            .await?
+        } else {
+            // The receiver has closed the session; give the DUT a moment to
+            // see it before reconnecting.
+            sleep(Duration::from_secs(1)).await;
+            String::new()
+        };
         let eor_base = eor_counts(&before);
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -2967,12 +3050,16 @@ async fn change_during_dump(
             eor_base,
             Arc::clone(&dump_probes),
             Arc::clone(&stop),
+            daemon_eor,
         ));
+        // Set once the dump starts, for the receiver-side End-of-RIB.
+        let mut t_dump: Option<Instant> = None;
         let first_record = records.len();
 
         let phase = async {
             // A fresh session at every receiver: a full table dump.
             let t_on = Instant::now();
+            t_dump = Some(t_on);
             for (i, c) in clis.iter_mut().enumerate() {
                 c.cmd("enable dut")
                     .await
@@ -3010,9 +3097,15 @@ async fn change_during_dump(
                     r
                 });
             };
+            let ended = || {
+                if !daemon_eor {
+                    *dump_probes.lock().expect("lock") = receiver_probes(mon, t_on, n);
+                }
+                dump_ended(&dump_probes)
+            };
             loop {
                 let permit = Arc::clone(&sem).acquire_owned().await.expect("open");
-                if dump_ended(&dump_probes) || started >= args.change_max {
+                if ended() || started >= args.change_max {
                     break;
                 }
                 alive(guard, pid)?;
@@ -3020,7 +3113,7 @@ async fn change_during_dump(
                 started += 1;
                 sleep(interval).await;
             }
-            while !dump_ended(&dump_probes) {
+            while !ended() {
                 alive(guard, pid)?;
                 if t_on.elapsed() > deadline {
                     return Err(format!("End-of-RIB not sent within {deadline:?}"));
@@ -3059,7 +3152,11 @@ async fn change_during_dump(
                 }
             }
             // The lock window ends before the after-dump controls.
-            let after = scrape_metrics().await?;
+            let after = if daemon_eor {
+                scrape_metrics().await?
+            } else {
+                String::new()
+            };
             for ((metric, kind), h) in lock_diff(&before, &after) {
                 let e = window.entry((metric, kind)).or_default();
                 *e = hist_add(e, &h);
@@ -3096,6 +3193,9 @@ async fn change_during_dump(
             let _ = o.await;
         }
         let _ = prober.await;
+        if !daemon_eor && let Some(t_on) = t_dump {
+            *dump_probes.lock().expect("lock") = receiver_probes(mon, t_on, n);
+        }
         let probes = dump_probes.lock().expect("lock").clone();
         if let Some(t0) = probes.first().map(|p| p.at) {
             for p in &probes {
@@ -3144,11 +3244,18 @@ async fn change_during_dump(
 }
 
 fn write_changes(dir: &Path, records: &[ChangeRecord]) {
+    // Wall-clock call start, to match receiver-side captures (tcpdump).
+    let (now, wall) = (Instant::now(), std::time::SystemTime::now());
+    let unix = |t: Instant| {
+        wall.checked_sub(now.saturating_duration_since(t))
+            .and_then(|w| w.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0.0, |d| d.as_secs_f64())
+    };
     let mut out = String::from("dump\tprefix\top\tclass\tsecs_after_enable\tapi_ms");
     for i in all_receivers() {
         let _ = write!(out, "\tvis_r{i}_ms\tres_r{i}_ms");
     }
-    out.push('\n');
+    out.push_str("\tstart_unix\n");
     for r in records {
         let _ = write!(
             out,
@@ -3163,6 +3270,7 @@ fn write_changes(dir: &Path, records: &[ChangeRecord]) {
         for (v, s) in r.vis.iter().zip(&r.res) {
             let _ = write!(out, "\t{:.3}\t{:.3}", ms(*v), ms(*s));
         }
+        let _ = write!(out, "\t{:.6}", unix(r.start));
         out.push('\n');
     }
     let _ = std::fs::write(dir.join("changes.tsv"), out);
