@@ -13,8 +13,9 @@
 //! not ask for starts the `IdleHoldTimer`** ([`FsmOutput::StartIdleHoldTimer`]),
 //! and its expiry ([`FsmInput::IdleHoldTimerExpired`], §8.1.3 Event 13) is an
 //! `AutomaticStart` (Event 3) into Connect. That covers a rejected OPEN, a
-//! Finite State Machine Error, an UPDATE error, a received NOTIFICATION, a
-//! failed connection and an expired hold or send-hold timer. The session owns
+//! Finite State Machine Error, an UPDATE error, a message that does not
+//! decode, a received NOTIFICATION, a failed connection and an expired hold or
+//! send-hold timer. The session owns
 //! this restart; nothing above it needs to send `ManualStart` to recover from a
 //! protocol failure.
 //!

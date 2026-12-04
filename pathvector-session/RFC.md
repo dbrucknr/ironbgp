@@ -20,7 +20,7 @@ Decision-making on received routes lives in `pathvector-rib`.
 |---|---|---|---|
 | 19-byte header: 16-byte all-ones marker, 2-byte length, 1-byte type | `src/message/` | ✅ | `test_header_roundtrip`, `test_header_bad_marker` |
 | OPEN message encode/decode: version, my-as, hold-time, bgp-id, optional-params | `src/message/` | ✅ | `test_open_roundtrip`, `test_open_invalid_version`, interop:gobgp |
-| §6.2: an OPEN optional parameter whose Parameter Type isn't recognized (only type 2, Capabilities, is understood) → NOTIFICATION(OPEN Error, Unsupported Optional Parameter) | `src/message/open.rs`, `src/transport/mod.rs` | ✅ | Fixed 2026-07-31 (`fix/rfc4271-unrecognized-optional-parameter-and-attribute`). `decode_capabilities` returns `CodecError::UnsupportedOptionalParameter`; `header_error_notification` maps it to the NOTIFICATION. Confirmed via direct RFC 5492 read that it doesn't revise this clause — RFC 5492's own Unsupported Capability subcode (7) is for a *recognized* Capabilities parameter carrying an unsupported capability, a distinct case. `test_unknown_opt_param_type_is_rejected`, `test_authentication_opt_param_type_1_is_rejected`, `test_unrecognized_opt_param_after_valid_capabilities_still_rejected`, `test_unsupported_optional_parameter_sends_open_message_notification` |
+| §6.2: an OPEN optional parameter whose Parameter Type isn't recognized (only type 2, Capabilities, is understood) → NOTIFICATION(OPEN Error, Unsupported Optional Parameter) | `src/message/open.rs`, `src/transport/mod.rs` | ✅ | Fixed 2026-07-31 (`fix/rfc4271-unrecognized-optional-parameter-and-attribute`). `decode_capabilities` returns `CodecError::UnsupportedOptionalParameter`; `DecodeFailure::classify` maps it to the NOTIFICATION. Confirmed via direct RFC 5492 read that it doesn't revise this clause — RFC 5492's own Unsupported Capability subcode (7) is for a *recognized* Capabilities parameter carrying an unsupported capability, a distinct case. `test_unknown_opt_param_type_is_rejected`, `test_authentication_opt_param_type_1_is_rejected`, `test_unrecognized_opt_param_after_valid_capabilities_still_rejected`, `test_unsupported_optional_parameter_sends_open_message_notification` |
 | UPDATE message encode/decode: withdrawn-routes, path-attributes, NLRI | `src/message/` | ✅ | `test_update_roundtrip`, `test_update_empty`, interop:gobgp |
 | NOTIFICATION message encode/decode: error-code, error-subcode, data | `src/message/` | ✅ | `test_notification_roundtrip`, `test_notification_cease` |
 | KEEPALIVE message encode/decode (header only, no body) | `src/message/` | ✅ | `test_keepalive_roundtrip` |
@@ -66,16 +66,32 @@ UPDATE.
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
-| Bad marker (not all-ones) → NOTIFICATION(Message Header Error, Connection Not Synchronized) before close | `src/transport/mod.rs` | ✅ | `test_invalid_marker_sends_message_header_notification`; e2e:fault_injection `bad_marker_daemon_stays_healthy` |
-| Bad length (outside 19..=4096, or inconsistent) → NOTIFICATION(Message Header Error, Bad Message Length), Data = erroneous length | `src/transport/mod.rs` | ✅ | `test_invalid_length_sends_message_header_notification_with_length_in_data`; e2e:fault_injection `bad_length_daemon_stays_healthy` |
-| Unrecognized message type → NOTIFICATION(Message Header Error, Bad Message Type), Data = erroneous type | `src/transport/mod.rs` | ✅ | `test_unknown_message_type_sends_message_header_notification_with_type_in_data`; e2e:fault_injection `bad_type_daemon_stays_healthy` |
+| Bad marker (not all-ones) → NOTIFICATION(Message Header Error, Connection Not Synchronized) before close | `src/message/decode_failure.rs` | ✅ | `test_invalid_marker_sends_message_header_notification`; e2e:fault_injection `bad_marker_daemon_stays_healthy` |
+| Bad length (outside 19..=4096, or inconsistent) → NOTIFICATION(Message Header Error, Bad Message Length), Data = erroneous length | `src/message/decode_failure.rs` | ✅ | `test_invalid_length_sends_message_header_notification_with_length_in_data`; e2e:fault_injection `bad_length_daemon_stays_healthy` |
+| Unrecognized message type → NOTIFICATION(Message Header Error, Bad Message Type), Data = erroneous type | `src/message/decode_failure.rs` | ✅ | `test_unknown_message_type_sends_message_header_notification_with_type_in_data`; e2e:fault_injection `bad_type_daemon_stays_healthy` |
 | A fault on one peer's connection must not affect any other peer's session (one `tokio::spawn`ed task per peer) | `src/transport/mod.rs` | ✅ | e2e:fault_injection — every scenario asserts the control peer stays Established throughout |
 
-**Deferred:** most `CodecError` variants below the header layer (malformed OPEN/NOTIFICATION
-bodies — not RFC 7606-eligible, since that policy is UPDATE-only) are not yet mapped to a
-NOTIFICATION; the connection is dropped silently, matching prior behavior. See TODO.md.
-One exception is now handled: `CodecError::UnsupportedOptionalParameter` (RFC 4271 §6.2,
-see the §4 table above) — the rest remain deferred.
+## RFC 4271 §6.2–§6.4 — Messages That Do Not Decode
+
+**Owns:** What is sent, and how the session ends, when a message's body cannot be read
+(issue #101). `DecodeFailure::classify` pairs the codec's error with the message it came
+from; `FsmInput::DecodeFailed` chooses by state. An UPDATE with only malformed attributes
+is RFC 7606's, below.
+**Datatracker:** https://datatracker.ietf.org/doc/html/rfc4271#section-6
+
+| Requirement | File | Status | Verified by |
+|---|---|---|---|
+| §6.2 Unsupported Version Number, Data = the 2-octet fallback version (here 4) | `src/message/decode_failure.rs` | ✅ | `unsupported_version_is_answered_with_version_4` |
+| §6.2: a recognized but malformed Optional Parameter (a short capability, or a length that overruns) → OPEN Message Error, subcode 0 | `src/message/decode_failure.rs` | ✅ | `malformed_capability_is_open_error_unspecific`, `truncated_optional_parameters_are_open_error_unspecific` |
+| §6.1: a Length below an OPEN's (29) or UPDATE's (23) minimum → Bad Message Length with the Length. A ROUTE-REFRESH under 23 likewise (local choice, see RFC 2918) | `src/message/mod.rs` | ✅ | `short_open_is_bad_message_length`, `short_update_is_bad_message_length`, `short_route_refresh_is_bad_message_length`, `each_type_has_its_minimum_length` |
+| §6.3 (RFC 7606 §3 (b)): Withdrawn Routes or Total Attribute Length past the message → Malformed Attribute List | `src/message/decode_failure.rs` | ✅ | `update_lengths_past_the_message_are_malformed_attribute_list` |
+| §6.3, RFC 7606 §5.3: a syntactically incorrect NLRI or Withdrawn Routes field → Invalid Network Field | `src/message/decode_failure.rs` | ✅ | `syntactically_incorrect_nlri_is_invalid_network_field`, `prop_update_subcode_matches_the_rfc` |
+| RFC 7606 §4: an attribute that overruns Total Attribute Length → treat-as-withdraw | `src/message/update.rs` | ❌ open (#354) | Resets with Malformed Attribute List: `attribute_overrun_is_malformed_attribute_list` |
+| §6.4: a malformed NOTIFICATION is logged and not answered; the session ends as one that received a NOTIFICATION (RFC 4724 §4) | `src/message/decode_failure.rs`, `src/transport/mod.rs` | ✅ | `malformed_notification_is_not_answered`, `malformed_notification_ends_the_session_as_a_received_one`; daemon `truncated_notification_retains_only_with_the_n_bit` |
+| §8.2.2 `OpenSent`/`OpenConfirm`: header and OPEN errors send their own NOTIFICATION; an UpdateMsgErr (Event 28) is an FSM Error | `src/fsm/mod.rs` | ✅ | `open_sent_replies`, `open_confirm_replies`, `undecodable_update_before_established_is_an_fsm_error`, `undecodable_open_in_open_confirm_is_an_open_error` |
+| §8.2.2 Established: an undecodable UPDATE sends its UPDATE error; an undecodable OPEN (Event 22) is an FSM Error | `src/fsm/mod.rs` | ✅ | `established_replies`, `undecodable_open_in_established_is_an_fsm_error` |
+| §8.2.2 Established lists a header error (Event 21) with the FSM Error events too | `src/fsm/mod.rs` | ⚠️ deliberate | §6.1's "MUST be indicated by sending the NOTIFICATION message with the Error Code Message Header Error" is followed instead |
+| §6.2: a staged collision candidate is answered as a connection in `OpenSent` | `src/transport/mod.rs` | ✅ | `candidate_decode_errors_are_answered_as_in_open_sent` |
 
 ---
 

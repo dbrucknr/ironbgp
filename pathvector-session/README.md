@@ -50,7 +50,7 @@ Sessions are either **iBGP** (internal — both routers are in the same AS) or *
                   └──► Connect
 ```
 
-An error this speaker detects in **`OpenSent`**, **`OpenConfirm`** or **`Established`** is sent to the peer in a NOTIFICATION before the TCP connection closes, giving it a machine-readable reason for the teardown. Some OPENs that do not decode, such as one with the wrong version, are still dropped without one (see `TODO.md`).
+An error this speaker detects in **`OpenSent`**, **`OpenConfirm`** or **`Established`** is sent to the peer in a NOTIFICATION before the TCP connection closes, giving it a machine-readable reason for the teardown. That includes a message that does not decode, with one exception: a malformed NOTIFICATION is logged and never answered (RFC 4271 §6.4). Which NOTIFICATION a decode failure draws depends on the state; the table is on `FsmInput::DecodeFailed`.
 
 ### Retry policy
 
@@ -58,7 +58,7 @@ RFC 4271 §8.2.2 leaves a failed session in Idle and §8.1.1 leaves restarting i
 
 | Why the session ended | What happens next |
 |---|---|
-| Rejected OPEN (§6.2), Finite State Machine Error (RFC 6608), message that does not decode (§6.1) | Retried |
+| Rejected OPEN (§6.2), Finite State Machine Error (RFC 6608), message that does not decode (§6) | Retried |
 | UPDATE error that resets the session (§6.3, RFC 7606), NOTIFICATION received, connection lost, hold or send-hold timer expiry | Retried |
 | `SessionCommand::AutomaticStop` (Established only) | Retried |
 | `SessionCommand::Stop` | Stays down until `Start` |
@@ -66,7 +66,7 @@ RFC 4271 §8.2.2 leaves a failed session in Idle and §8.1.1 leaves restarting i
 | We rejected the peer for lacking a required capability | Stays down until `Start`: RFC 5492 §3, "such peering SHOULD NOT be re-established automatically" |
 | Local AS configured as 0 | Not started (RFC 7607 §2) |
 
-A connection lost in `OpenSent`, including one the session closes for a message that does not decode, leaves it waiting in Active rather than Idle, so it also accepts a connection from the peer.
+A connection lost in `OpenSent` leaves the session waiting in Active rather than Idle, so it also accepts a connection from the peer. A protocol error, including a message that does not decode, goes to Idle.
 
 Restarts are damped (§8.1.1 `DampPeerOscillations`): each one after a session that lasted under `DAMPING_RESET_AFTER` (60 s), or never established, doubles the `IdleHoldTime`, up to `IdleHoldPolicy::max` (60 s by default). A session that stays Established that long brings it back to `IdleHoldPolicy::initial`. Neither interval goes below 1 s (`MIN_IDLE_HOLD_TIME`, `MIN_CONNECT_RETRY_TIME`).
 

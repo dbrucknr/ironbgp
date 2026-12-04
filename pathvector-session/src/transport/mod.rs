@@ -423,6 +423,9 @@ pub enum TerminationReason {
     Unclean,
     /// The peer sent a NOTIFICATION.
     ///
+    /// A malformed one counts, carrying only what could be read of it (see
+    /// [`DecodeFailureClass::Notification`]).
+    ///
     /// RFC 8538: when both sides have negotiated the N-bit in their
     /// `GracefulRestart` capability, the daemon MUST still retain stale routes
     /// unless the notification is `CEASE`/`HardReset` (subcode 9).  The daemon
