@@ -51,9 +51,12 @@ never failed hasn't been shown to work.
 - **A metric read after it was drained.** The pacing test read a histogram
   twice. `metrics-util`'s `snapshot()` drains histograms, so the longest hold
   always read 0. A 46 ms hold over a 42 ms bound passed. (#444)
-- **A deadline checked after it had passed.** The stuck-peer test slept past
-  SendHoldTime + 2 s, then checked that the session had closed "before
-  SendHoldTime". A watcher now records the close time. (#445)
+- **A lower bound guaranteed by the test's own sleep.** The stuck-peer test
+  must reject a session closed *too early*, before its SendHoldTime has run.
+  But it slept for SendHoldTime + 2 s and then asserted that the elapsed time
+  was at least SendHoldTime, which the sleep alone guaranteed, whenever the
+  session actually closed. A watcher now records when the close happened, and
+  the test asserts on that. (#445)
 - **A dropped session that looked like a withdrawal.** In the containerlab
   lab, a speaker that dropped the session instead of withdrawing passed every
   absence and traffic check, because losing the session also removes the
@@ -70,22 +73,32 @@ never failed hasn't been shown to work.
 **Check.** For each assertion, ask: "What would make this fail, and has
 anyone seen it fail?" Distinguish *failed* from *missing* or *not run*.
 
-## 3. Compare what's on the wire, not the whole struct
+## 3. Choose equality for the property under test
 
-**The rule.** When a test or the daemon asks "is this the same route?",
-compare only the fields that define it, such as the attributes sent to a
-peer. Derived `PartialEq` on a whole struct also compares bookkeeping:
-receipt times, peer identifiers, staleness flags.
+**The rule.** Derived `PartialEq` on a whole struct also compares
+bookkeeping fields, such as receipt times, peer identifiers and staleness
+flags. Decide which fields the property you are checking depends on:
+
+- **"Would a peer see a change?"** Compare what is advertised (in the daemon,
+  `Route::advertises_same`).
+- **Internal RIB or best-path behaviour.** Keep whole-struct equality: those
+  fields matter there. `received_at` and the peer identifier break ties in
+  `pathvector-rib/src/best_path.rs`, so wire equality could hide a wrong
+  winner. Instead, make fields that vary between runs deterministic (for
+  example, pin `received_at`).
 
 **What happened.** `Route`'s derived `PartialEq` includes `received_at`. In
-the daemon, that resent unchanged routes (#440; fixed with
-`Route::advertises_same`). Then the same mistake turned up in a test oracle:
-`pathvector-rib`'s `canonical_prefix` test compared whole routes, so the test
-failed whenever it crossed a second boundary (#445).
+the daemon's Adj-RIB-Out "unchanged" check, the property was "would the peer
+see a change", so whole-struct equality was wrong, and the daemon resent
+unchanged routes (#440; fixed with `Route::advertises_same`). In
+`pathvector-rib`'s `canonical_prefix` test, whole-route comparison was right,
+but the routes it built took `received_at` from the clock, so the test failed
+whenever it crossed a second boundary. #445 pins `received_at` and keeps the
+whole-route comparison.
 
-**Check.** `assert_eq!` on a whole `Route` or similar struct: does the
-comparison include a timestamp or a counter? If the struct has a
-domain-specific equality method, use it.
+**Check.** `==` or `assert_eq!` on a whole `Route` or a similar struct:
+which property is being tested, and do the fields that vary between runs
+either matter to it or have fixed values?
 
 ## 4. A test peer must behave like a real peer
 
