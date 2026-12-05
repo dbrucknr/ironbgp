@@ -14,7 +14,10 @@ use pathvector_lab::evidence::RunDir;
 use pathvector_lab::frr::Frr;
 use pathvector_lab::lab::Lab;
 use pathvector_lab::router::Receiver;
-use pathvector_lab::scenario::{self, Control, Fault, Params, Run, Settings};
+use pathvector_lab::scenario::{
+    self, Control, Expect, Fault, Params, Run, Settings, describe_failures, judge_case,
+};
+use pathvector_lab::verdict::Failure;
 
 #[derive(Parser)]
 #[command(name = "pathvector-lab", about)]
@@ -185,7 +188,7 @@ async fn shutdown_signal() -> String {
     }
 }
 
-/// One run. `Ok(report passed, failed assertion ids)`, or an error before
+/// One run. `Ok(report passed, its failures with their kinds)`, or an error before
 /// anything was deployed.
 #[allow(clippy::too_many_lines)]
 async fn one_run(
@@ -193,7 +196,7 @@ async fn one_run(
     control: Control,
     fault: Option<Fault>,
     tag: &str,
-) -> Result<(bool, Vec<String>, PathBuf), String> {
+) -> Result<(bool, Vec<Failure>, PathBuf), String> {
     let repo = repo_root()?;
     preflight(common).await?;
     // The default is found from the repository root, so the runner works
@@ -305,11 +308,6 @@ async fn one_run(
         }
     };
     print_measurements(&run.dir.path("results.json"));
-    let failed: Vec<String> = report
-        .failures
-        .iter()
-        .filter_map(|f| f.assertion().map(str::to_owned))
-        .collect();
     println!(
         "run {name}: {}",
         if report.passed { "PASS" } else { "FAIL" }
@@ -317,7 +315,7 @@ async fn one_run(
     for f in &report.failures {
         println!("  {}", serde_json::to_string(f).unwrap_or_default());
     }
-    Ok((report.passed, failed, run.dir.root.clone()))
+    Ok((report.passed, report.failures.clone(), run.dir.root.clone()))
 }
 
 async fn drive<R: Receiver + Sync>(run: &mut Run, router: &R) -> pathvector_lab::verdict::Report {
@@ -358,8 +356,8 @@ async fn main() -> ExitCode {
 /// and on the assertion named for it: failing for some other reason would
 /// not show that the oracle for that defect works.
 async fn controls(common: &Common) -> ExitCode {
-    let mut cases: Vec<(String, Control, Option<Fault>, Option<&'static str>)> =
-        vec![("baseline".into(), Control::None, None, None)];
+    let mut cases: Vec<(String, Control, Option<Fault>)> =
+        vec![("baseline".into(), Control::None, None)];
     for c in [
         Control::DenyImport,
         Control::NoFibInstall,
@@ -372,7 +370,7 @@ async fn controls(common: &Common) -> ExitCode {
             .to_possible_value()
             .map(|v| v.get_name().to_owned())
             .unwrap_or_default();
-        cases.push((name, c, None, c.must_fail()));
+        cases.push((name, c, None));
     }
     for f in [
         Fault::KillSender,
@@ -385,11 +383,12 @@ async fn controls(common: &Common) -> ExitCode {
             .to_possible_value()
             .map(|v| v.get_name().to_owned())
             .unwrap_or_default();
-        cases.push((name, Control::None, Some(f), Some(f.must_fail())));
+        cases.push((name, Control::None, Some(f)));
     }
     let mut table = Vec::new();
     let mut ok = true;
-    for (name, control, fault, must_fail) in cases {
+    for (name, control, fault) in cases {
+        let expect = Expect::of(control, fault);
         let tag = format!("-{}", &name[..name.len().min(12)]);
         // Resolved as one_run resolves it, from the repository root, so the
         // answer does not depend on the working directory.
@@ -429,23 +428,24 @@ async fn controls(common: &Common) -> ExitCode {
                 ok = false;
                 format!("{name}: ERROR {e}")
             }
-            Ok((passed, failed, dir)) => {
-                let good = match must_fail {
-                    None => passed,
-                    Some(id) => !passed && failed.iter().any(|f| f == id),
+            Ok((passed, failures, dir)) => {
+                let judged = judge_case(expect, passed, &failures);
+                ok &= judged.is_ok();
+                let expected = match expect {
+                    Expect::Pass => "pass".to_owned(),
+                    Expect::Fail(id) => format!("{id} to run and fail"),
+                    Expect::Missing(id) => format!("only {id} missing"),
                 };
-                ok &= good;
                 format!(
-                    "{name}: {} (run {}, expected {}, failed: {})",
-                    if good { "as expected" } else { "UNEXPECTED" },
-                    if passed { "passed" } else { "failed" },
-                    must_fail.map_or("pass".to_owned(), |id| format!("{id} to fail")),
-                    if failed.is_empty() {
-                        "-".to_owned()
-                    } else {
-                        dedup(&failed).join(", ")
+                    "{name}: {} (run {}, expected {expected}, got: {}); {}",
+                    match &judged {
+                        Ok(()) => "as expected".to_owned(),
+                        Err(why) => format!("UNEXPECTED: {why}"),
                     },
-                ) + &format!("; {}", dir.display())
+                    if passed { "passed" } else { "failed" },
+                    describe_failures(&failures),
+                    dir.display()
+                )
             }
         };
         println!("{line}");
@@ -494,14 +494,4 @@ fn print_measurements(results: &Path) {
             f(m, "traffic_restored_within"),
         );
     }
-}
-
-fn dedup(v: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for s in v {
-        if !out.contains(s) {
-            out.push(s.clone());
-        }
-    }
-    out
 }
