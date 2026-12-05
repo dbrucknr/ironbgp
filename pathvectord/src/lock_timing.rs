@@ -35,6 +35,9 @@ pub(crate) struct TimedWriteGuard<'a, T> {
     guard: RwLockWriteGuard<'a, T>,
     kind: &'static str,
     acquired: Instant,
+    /// Set when a test traces the lock ([`trace::start`]).
+    #[cfg(test)]
+    traced: Option<trace::Start>,
 }
 
 impl<'a, T> TimedWriteGuard<'a, T> {
@@ -51,6 +54,8 @@ impl<'a, T> TimedWriteGuard<'a, T> {
             guard,
             kind,
             acquired: Instant::now(),
+            #[cfg(test)]
+            traced: None,
         }
     }
 }
@@ -70,6 +75,10 @@ impl<T> DerefMut for TimedWriteGuard<'_, T> {
 
 impl<T> Drop for TimedWriteGuard<'_, T> {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(start) = self.traced.take() {
+            trace::end(start, self.kind, self.acquired);
+        }
         metrics::histogram!("pathvectord_state_lock_hold_seconds", "kind" => self.kind)
             .record(self.acquired.elapsed().as_secs_f64());
     }
@@ -83,7 +92,13 @@ pub(crate) async fn write_timed<'a, T>(
 ) -> TimedWriteGuard<'a, T> {
     let start = Instant::now();
     let guard = lock.write().await;
-    TimedWriteGuard::new(guard, kind, start.elapsed())
+    #[allow(unused_mut, reason = "set only in test builds")]
+    let mut timed = TimedWriteGuard::new(guard, kind, start.elapsed());
+    #[cfg(test)]
+    {
+        timed.traced = trace::begin(lock);
+    }
+    timed
 }
 
 /// A `RwLockReadGuard` that records how long it was held when dropped. A
@@ -93,6 +108,9 @@ pub(crate) struct TimedReadGuard<'a, T> {
     guard: RwLockReadGuard<'a, T>,
     kind: &'static str,
     acquired: Instant,
+    /// Set when a test traces the lock ([`trace::start`]).
+    #[cfg(test)]
+    traced: Option<trace::Start>,
 }
 
 impl<T> Deref for TimedReadGuard<'_, T> {
@@ -104,6 +122,10 @@ impl<T> Deref for TimedReadGuard<'_, T> {
 
 impl<T> Drop for TimedReadGuard<'_, T> {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(start) = self.traced.take() {
+            trace::end(start, self.kind, self.acquired);
+        }
         metrics::histogram!("pathvectord_state_lock_hold_seconds", "kind" => self.kind)
             .record(self.acquired.elapsed().as_secs_f64());
     }
@@ -123,6 +145,151 @@ pub(crate) async fn read_timed<'a, T>(
         guard,
         kind,
         acquired: Instant::now(),
+        #[cfg(test)]
+        traced: trace::begin(lock),
+    }
+}
+
+/// Test-only: a record of every timed hold of a lock a test traces, with when
+/// it began and ended, the CPU time the holding thread spent in it, and (on
+/// Linux) how long the thread was blocked in it.
+///
+/// A hold's wall-clock time includes any time its runnable thread waited for
+/// a CPU: on a loaded machine, tens of milliseconds that no code of the
+/// daemon spent (#253). The CPU time does not, so a test can bound the work
+/// done under the lock without a real-time tolerance; and the begin and end
+/// times let it count the holds that another task waited through. What is
+/// left of the wall-clock time once CPU time and time waiting for a CPU are
+/// taken out is time the thread was blocked (sleeping, or waiting for I/O or
+/// a kernel lock), which would be the daemon's doing.
+#[cfg(test)]
+pub(crate) mod trace {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+    use std::thread::ThreadId;
+    use std::time::{Duration, Instant};
+
+    use tokio::sync::RwLock;
+
+    /// One timed hold of a traced lock.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Hold {
+        pub(crate) kind: &'static str,
+        pub(crate) acquired: Instant,
+        /// Wall-clock time from acquisition to release.
+        pub(crate) wall: Duration,
+        /// The CPU time the holding thread spent from acquisition to release;
+        /// `None` if the guard was released on another thread (a hold across
+        /// an `.await` on a multi-threaded runtime).
+        pub(crate) cpu: Option<Duration>,
+        /// Linux: the time the holding thread was blocked in the hold: its
+        /// wall-clock time less its CPU time and its time waiting for a CPU
+        /// (`/proc/thread-self/schedstat`). `None` elsewhere, or if released
+        /// on another thread.
+        pub(crate) blocked: Option<Duration>,
+    }
+
+    /// The holds of each traced lock, by its address.
+    static TRACED: LazyLock<Mutex<HashMap<usize, Vec<Hold>>>> = LazyLock::new(Default::default);
+
+    fn traced() -> std::sync::MutexGuard<'static, HashMap<usize, Vec<Hold>>> {
+        TRACED.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn address<T>(lock: &RwLock<T>) -> usize {
+        std::ptr::from_ref(lock) as usize
+    }
+
+    /// Records every timed hold of `lock` until the result is dropped.
+    pub(crate) fn start<T>(lock: &RwLock<T>) -> Tracing {
+        let addr = address(lock);
+        traced().insert(addr, Vec::new());
+        Tracing { addr }
+    }
+
+    /// A lock being traced; see [`start`].
+    pub(crate) struct Tracing {
+        addr: usize,
+    }
+
+    impl Tracing {
+        /// The holds released so far, in the order they were released.
+        pub(crate) fn holds(&self) -> Vec<Hold> {
+            traced().get(&self.addr).cloned().unwrap_or_default()
+        }
+    }
+
+    impl Drop for Tracing {
+        fn drop(&mut self) {
+            traced().remove(&self.addr);
+        }
+    }
+
+    /// Where a hold of a traced lock began.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Start {
+        addr: usize,
+        thread: ThreadId,
+        cpu: Duration,
+        queued: Option<Duration>,
+    }
+
+    /// For a hold of `lock` just acquired: `Some` if it is traced.
+    pub(super) fn begin<T>(lock: &RwLock<T>) -> Option<Start> {
+        let addr = address(lock);
+        if !traced().contains_key(&addr) {
+            return None;
+        }
+        Some(Start {
+            addr,
+            thread: std::thread::current().id(),
+            queued: waiting_for_a_cpu(),
+            cpu: thread_cpu(),
+        })
+    }
+
+    /// Records the hold that `start` began, of `kind`, acquired at `acquired`.
+    pub(super) fn end(start: Start, kind: &'static str, acquired: Instant) {
+        let (cpu, queued, released) = (thread_cpu(), waiting_for_a_cpu(), Instant::now());
+        let wall = released - acquired;
+        let same = std::thread::current().id() == start.thread;
+        let cpu = same.then(|| cpu.saturating_sub(start.cpu));
+        let blocked = match (cpu, start.queued, queued) {
+            (Some(cpu), Some(before), Some(after)) => Some(
+                wall.saturating_sub(cpu)
+                    .saturating_sub(after.saturating_sub(before)),
+            ),
+            _ => None,
+        };
+        let hold = Hold {
+            kind,
+            acquired,
+            wall,
+            cpu,
+            blocked,
+        };
+        if let Some(holds) = traced().get_mut(&start.addr) {
+            holds.push(hold);
+        }
+    }
+
+    /// The CPU time this thread has used.
+    pub(crate) fn thread_cpu() -> Duration {
+        use nix::time::{ClockId, clock_gettime};
+        let t = clock_gettime(ClockId::CLOCK_THREAD_CPUTIME_ID)
+            .expect("clock_gettime(CLOCK_THREAD_CPUTIME_ID)");
+        Duration::from(t)
+    }
+
+    /// How long this thread has waited, runnable, for a CPU (the second
+    /// field of `/proc/thread-self/schedstat`, in nanoseconds), on Linux.
+    fn waiting_for_a_cpu() -> Option<Duration> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+        let nanos = stat.split_whitespace().nth(1)?.parse().ok()?;
+        Some(Duration::from_nanos(nanos))
     }
 }
 
@@ -280,5 +447,51 @@ mod tests {
             queue_time >= Duration::from_millis(25),
             "waiter should have queued behind the holder, waited {queue_time:?}"
         );
+    }
+
+    /// A traced lock records each hold with its thread's CPU time, which
+    /// leaves out time the thread was off the CPU (here asleep, standing in
+    /// for being descheduled) and counts time it worked; an untraced lock
+    /// records nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_trace_separates_work_from_time_off_the_cpu() {
+        let lock = RwLock::new(());
+        let untraced = RwLock::new(());
+        let tracing = trace::start(&lock);
+
+        let guard = write_timed(&lock, "asleep").await;
+        std::thread::sleep(Duration::from_millis(30));
+        drop(guard);
+        let guard = read_timed(&lock, "working").await;
+        let start = trace::thread_cpu();
+        while trace::thread_cpu().saturating_sub(start) < Duration::from_millis(30) {}
+        drop(guard);
+        drop(write_timed(&untraced, "untraced").await);
+
+        let holds = tracing.holds();
+        assert_eq!(
+            holds.iter().map(|h| h.kind).collect::<Vec<_>>(),
+            ["asleep", "working"]
+        );
+        let (asleep, working) = (&holds[0], &holds[1]);
+        assert!(asleep.wall >= Duration::from_millis(30), "{asleep:?}");
+        assert!(
+            asleep.cpu.unwrap() < Duration::from_millis(15),
+            "{asleep:?}"
+        );
+        assert!(
+            working.cpu.unwrap() >= Duration::from_millis(30),
+            "{working:?}"
+        );
+        if cfg!(target_os = "linux") {
+            assert!(
+                asleep.blocked.unwrap() >= Duration::from_millis(25),
+                "{asleep:?}"
+            );
+            assert!(
+                working.blocked.unwrap() < Duration::from_millis(15),
+                "{working:?}"
+            );
+        }
     }
 }
