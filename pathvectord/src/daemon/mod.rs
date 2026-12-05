@@ -78,7 +78,7 @@ mod import;
 mod ingress;
 mod max_prefix_cease;
 #[cfg(test)]
-mod mutants;
+pub(crate) mod mutants;
 mod origination;
 mod outbound_queue;
 mod peer;
@@ -95,6 +95,7 @@ mod rib_snapshot;
 mod route;
 mod route_refresh;
 mod rpki_feed;
+mod session_restarts;
 mod shutdown;
 mod stale_timer;
 mod start_peer;
@@ -119,6 +120,8 @@ mod tests;
 // peer's older route.
 #[cfg(test)]
 mod as_content_tests;
+#[cfg(test)]
+mod fib_change_tests;
 #[cfg(test)]
 mod ingress_drop_tests;
 #[cfg(test)]
@@ -151,6 +154,9 @@ mod oversized_route_tests;
 mod blackhole_tests;
 #[cfg(test)]
 mod issue_81_82_tests;
+// Hold times of whole-table operations at scale (#107); ignored by default.
+#[cfg(test)]
+mod lock_hold_survey_tests;
 // Issue #68: conventional-GR stale routes keep their ordinary preference.
 #[cfg(test)]
 mod gr_preference_tests;
@@ -193,6 +199,9 @@ mod max_prefix_hard_reset_tests;
 // Issue #216: the RFC 8538 stale timer.
 #[cfg(test)]
 mod gr_stale_timer_tests;
+// Re-establishment frees the replaced Adj-RIBs-Out off the state lock.
+#[cfg(test)]
+mod retire_on_establish_tests;
 // Issue #237: sessions held until the controller has replayed.
 #[cfg(test)]
 mod replay_tests;
@@ -217,6 +226,9 @@ mod session_retire_tests;
 // A new session is sent nothing built for the one it replaced (#281).
 #[cfg(test)]
 mod session_isolation_tests;
+// Issue #223: a session task that dies while its peer stays configured.
+#[cfg(test)]
+mod session_task_death_tests;
 // Peers get the whole, latest table whatever the queue holds (#281).
 #[cfg(test)]
 mod outbound_model_tests;
@@ -237,7 +249,7 @@ pub(crate) use state::DaemonState;
 // Re-exports so that sibling submodules using `use super::*` can call
 // items defined in other sibling submodules.
 use blackhole::{BlackholeBook, BlackholeBooks, BlackholeChange, PeerBlackhole};
-use capabilities::{Md5Keys, SpawnConfig, remove_listener_key, session_tcp_md5, set_listener_key};
+use capabilities::{Md5Keys, SpawnConfig, peer_session, remove_listener_key, set_listener_key};
 use event_loop::forward_events;
 use fib::changed_nlris;
 use import::{

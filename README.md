@@ -96,11 +96,19 @@ gRPC API, and GoBGP/BIRD interop guide.
 
 ## Performance
 
-Each section names the machine it was measured on. The full-table figures cover
+Each section names the machine it was measured on. The real-table figures cover
 **inbound** processing only: one machine, one workload, kernel route installation
-off. They do not establish production readiness. The head-to-head below compares
-pathvectord with BIRD, FRR and GoBGP on the same kind of workload. Full-table
-outbound is not qualified yet ([#281](https://github.com/dbrucknr/pathvector/issues/281)).
+off. The head-to-head below compares pathvectord with BIRD, FRR and GoBGP on the
+same kind of workload. [Origination capacity](#origination-capacity-sending-a-full-table)
+covers the other direction: originating up to 3M IPv4 or IPv6 routes and sending
+them to a peer, which works since
+[#379](https://github.com/dbrucknr/pathvector/pull/379),
+[#386](https://github.com/dbrucknr/pathvector/pull/386) and
+[#411](https://github.com/dbrucknr/pathvector/pull/411). None of these figures
+establishes production readiness: there is no deployment-scale soak yet
+([#236](https://github.com/dbrucknr/pathvector/issues/236),
+[#286](https://github.com/dbrucknr/pathvector/issues/286)) and no run against the
+target router software ([#287](https://github.com/dbrucknr/pathvector/issues/287)).
 See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) for the remaining gates.
 
 ### Full-table inbound processing: real internet table
@@ -189,8 +197,9 @@ behind the figures above, so you can check them or rerun them:
 
 #### What these numbers do not show
 
-- **Outbound.** Sending a full table to a newly connected peer is not qualified
-  ([#281](https://github.com/dbrucknr/pathvector/issues/281)).
+- **Outbound.** These runs measure taking a table in. Sending one is measured
+  separately, with originated routes, under
+  [Origination capacity](#origination-capacity-sending-a-full-table).
 - **Real networks.** Loopback has no network latency, packet loss or slow peers.
 - **Kernel FIB programming**, which is disabled for these runs.
 - **Other hardware.** The figures come from one machine, and nobody else has
@@ -212,6 +221,55 @@ just equivalence ./bview.20260712.1600.gz main       # same results as main?
 
 To compare against a baseline, check it out and run the same commands. Don't
 measure anything else on the machine at the same time.
+
+### Origination capacity: sending a full table
+
+A controller originates N routes through the gRPC API (`OriginateRoutes`). The
+daemon then sends them over eBGP to one BIRD 3.4.1 receiver on loopback, while
+the controller blocks and unblocks single prefixes. The routes are synthetic
+and share one set of attributes. Measured on `main` at `3197a95` (after
+[#429](https://github.com/dbrucknr/pathvector/pull/429)), i9-13900K with the
+CPU at `performance`, 4,096-octet messages. Each figure is the median of 3
+interleaved runs.
+
+Block latency runs from the API call to the UPDATE on the wire, read from a
+packet capture, not from the daemon. "During a full send" means a change made
+while the peer is taking the whole table.
+
+| Family | Routes | Steady RSS | Bytes/route | Originate → End-of-RIB | Block p99, during a full send | Block p99, steady |
+|---|---|---|---|---|---|---|
+| IPv4 | 1M | 473 MiB | 478 | 2.41 s | 136 ms | 0.53 ms |
+| IPv4 | 3M | 1,102 MiB | 379 | 7.54 s | 286 ms | 0.58 ms |
+| IPv6 | 1M | 551 MiB | 560 | 2.50 s | 94.5 ms | 0.65 ms |
+| IPv6 | 3M | 1,285 MiB | 443 | 7.84 s | 248 ms | 0.57 ms |
+
+- **Provisional targets met in every run:** block p99 ≤ 500 ms during a full
+  send (highest 290 ms) and ≤ 100 ms in steady state (highest 0.67 ms).
+- **Memory.** Before #429, IPv6 at 3M held 9.5 GiB. IPv4 then held 1.4 GiB.
+- **Tail.** A steady-state *unblock* can still take up to about 150 ms; the
+  cause is not identified.
+
+These runs are not production evidence:
+
+- loopback, one host;
+- a BIRD receiver, not the target router
+  ([#287](https://github.com/dbrucknr/pathvector/issues/287));
+- runs of about two minutes, not a soak
+  ([#236](https://github.com/dbrucknr/pathvector/issues/236),
+  [#286](https://github.com/dbrucknr/pathvector/issues/286)).
+
+Full tables, method, run context and caveats:
+[`2026-12-04-capacity-ipv4-ipv6.md`](pathvector-stress/results/2026-12-04-capacity-ipv4-ipv6.md).
+Earlier runs: [`pathvector-stress/results/`](pathvector-stress/results/README.md).
+
+```bash
+just capacity --daemons pathvectord --family ipv6 --scales 1000000,3000000 \
+    --receivers 1 --phases advertise,change-during-dump --change-after 100
+```
+
+The harness reports memory, times and lock holds itself. The wire latencies
+also need a packet capture on loopback during the run; the report describes
+how it was taken and joined to the harness's `changes.tsv`.
 
 ### Head-to-head on a real table — BIRD, FRR, GoBGP
 
@@ -239,7 +297,10 @@ FRR's times are with `bgp input-queue-limit` raised; at its default the input
 queue stalls reading for about 28 s per run (36 / 46 / 63 s). Measured with the
 CPU at its `performance` setting: under a balanced power profile pathvectord
 took 2.81 s for one peer and BIRD 1.41 s (issue #357). Outbound is not
-compared: pathvectord cannot yet send a full table to a peer (issue #281).
+compared here: this harness has not been re-run since full-table sends began to
+work (#379, #386, #411). The capacity harness compares sending against GoBGP
+([2026-12-02 results](pathvector-stress/results/2026-12-02-capacity-3m.md),
+[#411](https://github.com/dbrucknr/pathvector/pull/411)).
 
 ```bash
 just headtohead ./latest-bview.gz --peers 1,4,8 --runs 3

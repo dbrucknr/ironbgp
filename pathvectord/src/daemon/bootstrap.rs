@@ -11,8 +11,8 @@ use std::{
 use pathvector_session::{
     message::UpdateMessage,
     transport::{
-        self, DEFAULT_CONNECT_RETRY_TIME, SendHoldTime, SessionCommand, SessionConfig,
-        SessionEvent, SessionHandle, listener::ListenerKeys, tcp_md5::Md5Enforcement,
+        self, SessionCommand, SessionConfig, SessionEvent, SessionHandle, listener::ListenerKeys,
+        tcp_md5::Md5Enforcement,
     },
 };
 use pathvector_sys::{FibWrite, SnapshotHealth};
@@ -25,17 +25,14 @@ use tokio::{
 use super::{
     DaemonCommand, DaemonState,
     capabilities::{
-        Md5Keys, SpawnConfig, build_local_capabilities, session_tcp_md5, set_listener_key,
-        warn_if_md5_best_effort,
+        Md5Keys, SpawnConfig, build_local_capabilities, peer_session, session_tcp_md5,
+        set_listener_key, warn_if_md5_best_effort,
     },
     deferral::SelectionDeferral,
     event_loop::{forward_events, run_event_loop_quiescable},
     gr_local::{LocalRestartBits, SessionHistory},
     peer::{bind_bgp_listener, run_command_processor, serve_bgp_listener},
-    peering::{
-        config_peer_type, effective_confederation_member, effective_role, effective_session_as,
-        policy_defaults,
-    },
+    peering::policy_defaults,
     rpki_feed::install_rpki,
     shutdown::{DaemonSessions, KernelRoutes},
     startup_gate::StartupGate,
@@ -45,6 +42,7 @@ use crate::persistence::{DynamicPeerStore, PeerPersistence};
 use crate::{
     config, fib as crate_fib, grpc,
     management::ManagementListener,
+    planned_restart,
     shutdown::{self, ShutdownDeadline, ShutdownMessage, ShutdownMode, Signal, StopRequests},
     supervision::{
         FatalFailure, Startup, Supervisor, Task,
@@ -175,10 +173,91 @@ where
     F: Fn(SessionConfig) -> H + Clone + Send + Sync + 'static,
     W: FibWrite + Send + Sync + 'static,
 {
+    let mut cfg = cfg;
+    // Before any session exists, and whatever the configuration: a record of
+    // a planned restart is used by this start or by none (ADR-027).
+    if let Some(record) = &cfg.planned_restart_record {
+        let restart_time =
+            std::time::Duration::from_secs(u64::from(cfg.daemon.graceful_restart_time.min(4095)));
+        let taken = planned_restart::take(record, restart_time);
+        cfg.previous_stop = taken.previous_stop();
+        // F stays 0 (above) and the start goes on: only the claim of
+        // preserved forwarding depends on the record (ADR-027).
+        if let planned_restart::Taken::Stuck { error, taint } = &taken {
+            tracing::error!(
+                reason = Condition::PlannedRestartRecordStuck.code(),
+                path = %record.display(),
+                %error,
+                %taint,
+                "the planned-restart record cannot be removed: this start clears the \
+                 Forwarding State bit; `taint` says whether a later start could still \
+                 believe it. Make its directory writable by the daemon's user"
+            );
+            health.degrade(
+                Condition::PlannedRestartRecordStuck,
+                format!("{}: cannot be removed: {error}; {taint}", record.display()),
+            );
+        }
+        if let planned_restart::Taken::NotAFile { kind } = &taken {
+            tracing::error!(
+                reason = Condition::PlannedRestartRecordNotAFile.code(),
+                path = %record.display(),
+                kind,
+                "the planned-restart record path is not a regular file, so it is not a \
+                 record: it is left as it is, and this start clears the Forwarding State \
+                 bit. Remove it, or set [daemon] planned_restart_record to a plain path"
+            );
+            health.degrade(
+                Condition::PlannedRestartRecordNotAFile,
+                format!("{} is {kind}; left untouched", record.display()),
+            );
+        }
+        if let planned_restart::Taken::NotDurable { error } = &taken {
+            tracing::error!(
+                reason = Condition::PlannedRestartRecordNotDurable.code(),
+                path = %record.display(),
+                %error,
+                "the planned-restart record was removed but its directory could not be \
+                 flushed, so it could come back after a power loss: this start clears the \
+                 Forwarding State bit"
+            );
+            health.degrade(
+                Condition::PlannedRestartRecordNotDurable,
+                format!(
+                    "{}: removed, but the directory could not be flushed: {error}",
+                    record.display()
+                ),
+            );
+        }
+    }
+    // Said now, not found after the next restart: a record the stop cannot
+    // write turns the setting into a no-op (ADR-027).
+    if let Some(record) = cfg
+        .planned_restart_record
+        .as_ref()
+        .filter(|_| cfg.daemon.forwarding_state_after_restart)
+        && let Err(e) = planned_restart::probe(record)
+    {
+        tracing::warn!(
+            path = %record.display(),
+            error = %e,
+            "the planned-restart record cannot be written: forwarding_state_after_restart \
+             has no effect, and every restart clears the Forwarding State bit. Make the \
+             directory writable or set [daemon] planned_restart_record"
+        );
+        health.degrade(
+            Condition::PlannedRestartRecordUnwritable,
+            format!("{}: {e}", record.display()),
+        );
+    }
     let policy = ShutdownPolicy {
         deadline: cfg.daemon.shutdown_deadline,
         mode: cfg.daemon.shutdown_mode,
         message: cfg.daemon.shutdown_message.clone(),
+        planned_restart_record: cfg.planned_restart_record.clone().filter(|_| {
+            cfg.daemon.forwarding_state_after_restart
+                && cfg.daemon.shutdown_mode == ShutdownMode::Retain
+        }),
     };
     let booted = match boot(cfg, management, spawn_fn, &health, kernel, &mut stop).await {
         Ok(booted) => booted,
@@ -220,6 +299,22 @@ where
             StopOutcome::Abandoned
         }
     };
+    // A `retain` stop that ran is a planned restart: the next start may set
+    // the Forwarding State bit (ADR-027). An abandoned one is not recorded.
+    if let (StopOutcome::Done(_), Some(record)) = (&outcome, &policy.planned_restart_record) {
+        match planned_restart::record(record) {
+            Ok(()) => tracing::info!(
+                path = %record.display(),
+                "planned restart recorded: the next start sets the Forwarding State bit"
+            ),
+            Err(e) => tracing::error!(
+                path = %record.display(),
+                error = %e,
+                "cannot record the planned restart: the next start clears the \
+                 Forwarding State bit, and peers remove our routes when the sessions return"
+            ),
+        }
+    }
     Exit::Stopped(Stopped { signal, outcome })
 }
 
@@ -228,6 +323,9 @@ struct ShutdownPolicy {
     deadline: ShutdownDeadline,
     mode: ShutdownMode,
     message: Option<ShutdownMessage>,
+    /// Where a finished stop records a planned restart: set only with
+    /// `forwarding_state_after_restart` and `shutdown_mode = "retain"`.
+    planned_restart_record: Option<std::path::PathBuf>,
 }
 
 /// A started daemon: what watches it, and what stops it.
@@ -432,6 +530,7 @@ where
                 configured_restarting: cfg.daemon.restarting,
                 confederation_id: cfg.daemon.confederation_id,
                 startup_instant: daemon_start, // R-bit expires after graceful_restart_time secs
+                first_open_forwarding: SpawnConfig::first_open_forwarding(&cfg),
                 md5_enforcement: cfg.daemon.tcp_md5_enforcement.into(),
             },
             peer_store,
@@ -979,6 +1078,7 @@ where
         configured_restarting: cfg.daemon.restarting,
         confederation_id: cfg.daemon.confederation_id,
         startup_instant: std::time::Instant::now(),
+        first_open_forwarding: SpawnConfig::first_open_forwarding(cfg),
         md5_enforcement,
     };
 
@@ -988,35 +1088,9 @@ where
     warn_if_replay_timeout_outlasts_restart_time(&cfg.daemon);
 
     for peer in &cfg.peers {
-        let confed_member = effective_confederation_member(peer, cfg.daemon.confederation_id);
-        let peer_type = config_peer_type(local_as, peer.remote_as, confed_member);
-        let public_as = effective_session_as(local_as, cfg.daemon.confederation_id, peer_type);
         // No peer has had a session with a process that is only now starting.
-        let capabilities = spawn_config.capabilities(
-            effective_role(peer, local_as),
-            public_as,
-            SessionHistory::NeverEstablished,
-        );
-        let session_cfg = SessionConfig {
-            local_as,
-            public_as,
-            local_bgp_id,
-            hold_time: peer.hold_time.unwrap_or(cfg.daemon.hold_time),
-            capabilities: capabilities.open,
-            required_capabilities: vec![],
-            peer_as: Some(peer.remote_as),
-            confederation_member: confed_member,
-            peer_addr: SocketAddr::new(peer.address, peer.port),
-            tcp_md5: session_tcp_md5(peer, md5_enforcement),
-            connect_retry_time: peer
-                .connect_retry_time
-                .map_or(DEFAULT_CONNECT_RETRY_TIME, |s| {
-                    std::time::Duration::from_secs(u64::from(s))
-                }),
-            idle_hold: peer.idle_hold_policy(),
-            // RFC 9687 §6 RECOMMENDS enabling it without configuration.
-            send_hold_time: SendHoldTime::RECOMMENDED,
-        };
+        let (session_cfg, reconnect) =
+            peer_session(peer, &spawn_config, SessionHistory::NeverEstablished);
 
         // The listener key is configured before the peer can appear in
         // incoming_senders.
@@ -1027,9 +1101,7 @@ where
         // Not started here: nothing dials out until everything the daemon
         // must listen on is bound (see `start_sessions`).
         let handle = spawn_fn(session_cfg);
-        handle
-            .set_reconnect_capabilities(capabilities.reconnect)
-            .await;
+        handle.set_reconnect_capabilities(reconnect).await;
 
         update_senders.insert(peer.address, super::pump::no_session_queue());
         stop_senders

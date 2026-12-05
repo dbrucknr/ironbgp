@@ -49,10 +49,12 @@ ipnetx     = "0.3.1"
 routemap   = "0.1.4"
 tokio      = { version = "1", features = ["net", "time", "sync", "rt-multi-thread", "macros", "signal"] }
 tokio-util = { version = "0.7", features = ["codec"] }
-socket2    = "0.6"
+socket2    = { version = "0.6", features = ["all"] }
 proptest   = "1"
 criterion  = { version = "0.8.2", features = ["html_reports"] }
 ahash      = "0.8"
+# `HashTable`, for maps whose key is a field of the value.
+hashbrown  = { version = "0.17", default-features = false }
 smallvec   = { version = "1", features = ["union"] }
 libc       = "0.2"
 tikv-jemallocator = "0.7"

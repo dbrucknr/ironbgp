@@ -19,7 +19,7 @@ pathvector-client = { workspace = true }
 clap              = { workspace = true }
 futures           = { workspace = true }
 ratatui           = "0.30"
-crossterm         = "0.28"
+crossterm         = { version = "0.28", features = ["event-stream"] }
 tokio             = { workspace = true }
 tonic             = { workspace = true }
 
@@ -28,6 +28,8 @@ insta = "1"
 pathvector-client = { workspace = true, features = ["test-util"] }
 tonic             = { workspace = true }
 tempfile          = "3"
+tokio             = { workspace = true, features = ["test-util"] }
+portable-pty      = "0.9"
 
 [lints]
 workspace = true

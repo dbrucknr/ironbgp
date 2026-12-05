@@ -21,11 +21,36 @@ pub(crate) enum Mutant {
     /// A walk step visits the whole table in one hold, as the one-pass mark
     /// before #281 part 3 did.
     WholeTableInOneStep,
+    /// A pump builds every decision of its window before it reads the clock
+    /// again, as part 3 first did: a hold can outlast its time by a whole
+    /// window of Adj-RIB-Out lookups.
+    DecisionsUntimed,
+    /// A peer's old Adj-RIB-Out is dropped where it is replaced, under the
+    /// state lock, as before #281 part 4: half a second at 3M routes.
+    RetiredInline,
     /// A walk step may spend the whole hold, and is taken before a
     /// later-change turn that is owed: a step that visits only prefixes it
     /// need not send (export-rejected, unchanged) leaves nothing for sending,
     /// so what is pending waits for the rest of the walk.
     WalkStepsStarveSending,
+    /// A kernel routing-table change re-runs selection for every Loc-RIB
+    /// prefix in one hold, as before #421.
+    FibChangeRecomputesAll,
+    /// A kernel routing-table change re-runs selection for no prefix.
+    FibChangeRecomputesNothing,
+    /// The re-runs a kernel routing-table change owes all run in its first
+    /// hold.
+    FibRecomputeInOneHold,
+    /// A Graceful Restart Restart Time expiry re-propagates, and reports to
+    /// `WatchRoutes`, every prefix of the Loc-RIB, as it did before #107,
+    /// instead of only those whose best route it changed.
+    WholeTableOnExpiry,
+    /// A whole-table gRPC listing holds a clone of the RIB snapshot from its
+    /// start to its end, as before #107: a write meanwhile copies the RIB.
+    ListingHoldsSnapshot,
+    /// A page of a paginated listing is read in one hold of the read lock,
+    /// however large the requested `page_size`, as before #424's review.
+    PageInOneHold,
 }
 
 thread_local! {

@@ -301,6 +301,7 @@ per-family retention decision, deadline timer, and EOR-triggered prune.
 | GracefulRestart capability advertised so peers send EOR | `src/daemon.rs` | ✅ | `eor_ipv4_received_from_gobgp_is_recorded` |
 | §3 helper role: advertise `restart_time > 0` + IPv4/IPv6 unicast families when `graceful_restart_time` is configured | `src/daemon/capabilities.rs`, `src/config.rs` | ✅ | `test_build_local_capabilities_gr_enabled`, `test_build_local_capabilities_gr_disabled`, `test_build_local_capabilities_gr_clamps_at_4095` |
 | §4.1: F bit "can be set only if the forwarding state has indeed been preserved" — clear until this process has had an Established session with the peer (startup removes the kernel routes), whatever `restarting` says; an attempt that never establishes changes nothing | `src/daemon/gr_local.rs`, `src/daemon/capabilities.rs`, `src/daemon/bootstrap.rs`, `src/daemon/peer.rs` (`AddPeer`) | ✅ | `daemon::gr_f_bit_tests::{first_open_after_start_does_not_claim_preserved_forwarding, attempt_that_never_established_leaves_the_bits_unchanged, added_peer_not_yet_established_does_not_claim_preserved_forwarding}`, `daemon::gr_local::tests` |
+| §4.1: "Unless allowed via configuration" and "set the Forwarding State bit to 1 after a planned restart, and to 0 in all other cases" — opt-in `forwarding_state_after_restart` sets F on the first OPEN after a planned (`retain`, SIGTERM) stop only, recorded in `<config>.planned-restart` and removed by every start; refused unless GR, the replay hold below the Restart Time, `fib_install = false` and `retain` (ADR-027) | `src/planned_restart.rs`, `src/daemon/gr_local.rs` (`first_open_forwarding`), `src/daemon/bootstrap.rs`, `src/validation/daemon.rs` | ✅ | `tests/forwarding_state_after_restart.rs`, `daemon::gr_local::tests`, `daemon::tests::local_capabilities::first_open_gr_capability_on_the_wire_by_forwarding_state`, `validation::tests::forwarding_state_after_restart_*`, e2e `forwarding_state_bird` |
 | §4.1 MUST retain forwarding state "if possible" across our own restart and mark it stale | — | ❌ | Startup removes the `RTPROT_BGP` routes; see `TODO.md` |
 | §3 helper role: F-bit correctly encoded in OPEN wire bytes | `pathvector-session/src/message/open.rs` | ✅ | `test_gr_family_forwarding_preserved_roundtrip` |
 | §3 R-bit set only within the restart window (`startup_instant.elapsed() < graceful_restart_time`), judged when the session is spawned. The expiry is local policy: RFC 4724 states none (issue #174) | `src/daemon/capabilities.rs` — `SpawnConfig::capabilities()` | ✅ | `spawn_config_r_bit_set_within_restart_window`, `spawn_config_r_bit_cleared_after_restart_window` |
@@ -636,7 +637,8 @@ Route struct fields for carrying the attributes live in `pathvector-rib`.
 
 ## RFC 9003 — Extended BGP Administrative Shutdown Communication (Daemon Integration)
 
-**Owns:** Reading `shutdown_message: Option<String>` from `PeerConfig`; sending the encoded
+**Owns:** Reading `shutdown_message: Option<ShutdownMessage>` from `PeerConfig` (at most 128
+octets, no control characters; refused when the file is read, issue #341); sending the encoded
 payload in the `Cease/AdministrativeShutdown` NOTIFICATION of the coordinated shutdown
 (`src/shutdown/policy.rs`). `RemovePeer` sends `Cease/PeerDeconfigured` without it
 (ADR-024).  
@@ -646,7 +648,8 @@ payload in the `Cease/AdministrativeShutdown` NOTIFICATION of the coordinated sh
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
-| `shutdown_message: Option<String>` in `PeerConfig` | `src/config.rs` | ✅ | `test_sidecar_round_trips_all_fields` |
+| `shutdown_message: Option<ShutdownMessage>` in `PeerConfig` | `src/config.rs` | ✅ | `test_sidecar_round_trips_all_fields` |
+| §3 "SHOULD NOT be longer than 128 octets" toward a peer not known to support RFC 9003, counted in UTF-8 octets (§2); §6 control characters could forge syslog lines: a `[[peers]] shutdown_message` that breaks either is refused when the file is read and by `pathvectord check`, as `[daemon] shutdown_message` is — **changed 2026-12-04 (issue #341)**; it used to be cut at 128 bytes, or sent with the control character | `src/config.rs`, `src/shutdown/policy.rs` | ✅ | `a_peers_shutdown_message_is_at_most_128_octets`, `a_peers_shutdown_message_is_measured_in_utf8_octets`, `a_peers_shutdown_message_cannot_carry_a_control_character`, `a_peers_shutdown_message_that_rfc_9003_allows_is_kept_as_written`, `a_peers_shutdown_message_that_rfc_9003_rules_out_is_refused_by_both` |
 | §2 "The Error Subcode value MUST be one of the following values: 2 ("Administrative Shutdown") or 4 ("Administrative Reset")": `RemovePeer` sends `Cease/PeerDeconfigured` (RFC 4486 §4), so a configured message is not sent with it, with or without the RFC 8538 N bit — **changed 2026-12-03 (issue #226, ADR-024)**; it used to send `Cease/AdministrativeShutdown` with the message | `src/daemon/peer.rs` | ✅ | `remove_peer_with_shutdown_message_sends_peer_deconfigured_without_it`, `remove_peer_without_shutdown_message_sends_a_bare_cease`, `removal_is_a_hard_reset_exactly_when_the_n_bit_was_exchanged` |
 
 ---

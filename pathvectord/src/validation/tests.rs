@@ -459,11 +459,8 @@ fn limits_that_do_nothing_or_everything_are_warnings() {
         "no limit to restart"
     ));
     assert!(warnings("", &["max_prefixes_v4 = 10\nmax_prefixes_restart = 30"]).is_empty());
-    let long = "x".repeat(129);
-    assert!(mentions(
-        &warnings("", &[&format!("shutdown_message = \"{long}\"")]),
-        "RFC 9003"
-    ));
+    // A `shutdown_message` over RFC 9003 §3's 128 octets is no longer a
+    // warning: it does not parse (issue #341, tested in `config.rs`).
 }
 
 #[test]
@@ -498,4 +495,110 @@ fn a_peer_is_judged_the_same_alone_as_in_a_file() {
         .collect();
     assert_eq!(alone, cfg.validate().error_lines());
     assert_eq!(alone.len(), 2, "{alone:?}");
+}
+
+/// ADR-027: everything `forwarding_state_after_restart` needs, so that each
+/// refusal test below removes exactly one condition.
+const HONEST_F_BIT: &str = "forwarding_state_after_restart = true\n\
+                            graceful_restart_time = 300\nreplay_timeout = 60\n\
+                            fib_install = false\nshutdown_mode = \"retain\"";
+
+#[test]
+fn forwarding_state_after_restart_is_accepted_when_every_condition_holds() {
+    assert!(errors(HONEST_F_BIT, &[""]).is_empty());
+    // Off, none of the conditions is asked for.
+    assert!(errors("forwarding_state_after_restart = false", &[""]).is_empty());
+}
+
+/// RFC 4724 §3: with Restart Time 0 no family is listed, so there is no F bit.
+#[test]
+fn forwarding_state_after_restart_is_refused_without_graceful_restart() {
+    assert_one_error(
+        &HONEST_F_BIT.replace("graceful_restart_time = 300", "graceful_restart_time = 0"),
+        &[""],
+        "needs graceful_restart_time > 0",
+    );
+}
+
+/// RFC 4724 §4.2: at End-of-RIB the peer removes what is still stale, so
+/// End-of-RIB must follow the replay; only the replay hold orders them.
+#[test]
+fn forwarding_state_after_restart_is_refused_without_the_replay_hold() {
+    assert_one_error(
+        &HONEST_F_BIT.replace("replay_timeout = 60", "replay_timeout = 0"),
+        &[""],
+        "needs replay_timeout > 0",
+    );
+}
+
+/// RFC 4724 §4.2: "If the session does not get re-established within the
+/// "Restart Time" that the peer advertised previously, the Receiving Speaker
+/// MUST delete all the stale routes". The hold alone must fit inside it, so a
+/// hold as long as the Restart Time is refused, not just warned about.
+#[test]
+fn forwarding_state_after_restart_is_refused_when_the_hold_outlasts_the_restart_time() {
+    let cfg = HONEST_F_BIT.replace("replay_timeout = 60", "replay_timeout = 300");
+    assert_one_error(&cfg, &[""], "below the advertised Restart Time (300)");
+    // Clamped to the 12-bit field (RFC 4724 §3): 5000 advertises 4095.
+    let cfg = HONEST_F_BIT
+        .replace(
+            "graceful_restart_time = 300",
+            "graceful_restart_time = 5000",
+        )
+        .replace("replay_timeout = 60", "replay_timeout = 4095");
+    assert_one_error(&cfg, &[""], "below the advertised Restart Time (4095)");
+    let cfg = HONEST_F_BIT.replace("replay_timeout = 60", "replay_timeout = 299");
+    assert!(errors(&cfg, &[""]).is_empty());
+}
+
+/// RFC 4724 §4.1: F "can be set only if the forwarding state has indeed been
+/// preserved"; startup removes the kernel routes a previous run installed.
+#[test]
+fn forwarding_state_after_restart_is_refused_with_kernel_route_installation() {
+    assert_one_error(
+        &HONEST_F_BIT.replace("fib_install = false", "fib_install = true"),
+        &[""],
+        "needs fib_install = false",
+    );
+    // `fib_install` defaults to true.
+    assert_one_error(
+        &HONEST_F_BIT.replace("fib_install = false", ""),
+        &[""],
+        "needs fib_install = false",
+    );
+}
+
+/// RFC 4724 §4.1: F "to 1 after a planned restart, and to 0 in all other
+/// cases"; a planned restart is a `retain` stop.
+#[test]
+fn forwarding_state_after_restart_is_refused_without_a_retain_shutdown() {
+    assert_one_error(
+        &HONEST_F_BIT.replace("shutdown_mode = \"retain\"", "shutdown_mode = \"withdraw\""),
+        &[""],
+        "needs shutdown_mode = \"retain\"",
+    );
+    // `withdraw` is the default.
+    assert_one_error(
+        &HONEST_F_BIT.replace("shutdown_mode = \"retain\"", ""),
+        &[""],
+        "needs shutdown_mode = \"retain\"",
+    );
+}
+
+/// One run names every missing condition.
+#[test]
+fn forwarding_state_after_restart_alone_is_refused_for_every_reason() {
+    let found = errors("forwarding_state_after_restart = true", &[""]);
+    assert_eq!(found.len(), 4, "{found:?}");
+    for needle in [
+        "graceful_restart_time > 0",
+        "replay_timeout > 0",
+        "fib_install = false",
+        "shutdown_mode = \"retain\"",
+    ] {
+        assert!(
+            mentions(&found, needle),
+            "{needle:?} missing from {found:?}"
+        );
+    }
 }

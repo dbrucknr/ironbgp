@@ -153,8 +153,11 @@ Compared after each phase: every Loc-RIB best route with its attributes, and
 every peer's received / accepted / advertised counters. With `--observer`, a
 peer with an accepting export policy also records every UPDATE it is sent, and
 its byte-exact final view is compared (it must also hold exactly the
-Loc-RIB's prefixes). The observer needs a small `--limit` (a few hundred
-prefixes) until issue #281 lets a flush exceed the 256-message outbound queue.
+Loc-RIB's prefixes). The observer was limited to a small `--limit` (a few
+hundred prefixes) because a flush larger than the outbound queue reset its
+session. Since #379 a full queue waits for room instead, but `equivalence`
+has not been re-run with a full-table observer; if the observer's session
+ends, the harness still says to lower `--limit`.
 
 Each phase ends when the daemon reports it done (a sentinel route sent after
 the phase's UPDATEs reaches the Loc-RIB; a session reported down), never on a
@@ -185,7 +188,7 @@ separate, and the issue and the gate stay open until the last two are done:
 |---|---|---|
 | Harness implemented | seeded workload, tested assertions | yes |
 | Smoke and bounded runs pass | today's required checks, with known failures reported as expected | passes against today's `main`; says nothing about readiness |
-| Combined candidate verified | the open fixes merged, their hooks required, runs passing | outstanding: #164, #237 and the overflow fix are required; see [the release gate](#c-release-gate-the-uninterrupted-soak) |
+| Combined candidate verified | the open fixes merged, their hooks required, runs passing | outstanding: #164, #237 and, since PR #379, the four #281 hooks are required; see [the release gate](#c-release-gate-the-uninterrupted-soak) |
 | [Release gate](#c-release-gate-the-uninterrupted-soak) | an uninterrupted soak of at least 24 hours, and a longer one, by hand on a dedicated machine | outstanding |
 
 No MRT file is needed: the workload is synthetic
@@ -271,8 +274,8 @@ not start. Judging resource growth needs at least 5 cycles.
 | `rpki-change-revalidates` | validity changes do not reach observers without a new BGP UPDATE | |
 | `controller-corrects-missed-events` | drift is not shown downstream, not corrected, or not exactly what the controller redid | |
 | `controller-recovers-ambiguous-rpc` | the tables do not end up exact after any of the four cases, or the controller redid the wrong amount | 2 s RPC timeout |
-| `slow-peer-cut-off-others-unaffected` | the daemon keeps a peer that stopped reading, or others suffer | 100 rounds |
-| `slow-peer-recovers` | the peer does not get an exact table afterwards | |
+| `slow-peer-held-others-unaffected` | the daemon ends the session of a peer that stopped reading for less than its `SendHoldTime`, the peer's queue never backs up, or others suffer | 5 rounds after it backs up; at most 100 rounds or half the `SendHoldTime` |
+| `slow-peer-recovers` | once it reads again, the peer does not reach the current table, withdrawals included, on the same session, or the daemon still reports work pending for it | converge deadline + 45 s |
 
 **MRAI.** `pathvectord` holds back another advertisement of a prefix to an
 external peer for 30 s, flushing every 15 s (RFC 4271 §9.2.1.1 allows this;
@@ -296,7 +299,19 @@ more than the daemon needs. A daemon that wrongly repeated the old value in
 that span would be allowed the same wait.
 
 **Slow peer.** Each round replaces 100 large originated routes while the slow
-peer does not read.
+peer does not read. Since PR #379 (#281 part 2) a full outbound queue never ends
+a session: the work waits for room, built from the Adj-RIB-Out when it is sent,
+and only the RFC 9687 `SendHoldTimer` closes a peer that stops reading. Its
+default is the greater of 8 minutes and twice the negotiated `HoldTime` (§6),
+480 s here, and `pathvectord` has no setting for it. So the step keeps the
+stall far shorter than that and asserts that the session is kept: the daemon
+still reports it Established, its queue backs up
+(`pathvectord_bgp_outbound_queue_full_total` rises), and the others converge on
+time. The last round stays when the peer reads again, so the table it must
+reach is not the one it had when it stopped: matching it shows that what was
+owed arrived, withdrawals included, on the same session (the daemon's uptime
+for it covers the stall). The end of a stall that lasts is the
+`stalled-peer-closed-by-send-hold-timer` hook's.
 
 **Timing of verdicts.** Latency, lateness and the re-advertisement deadline are
 judged by when each UPDATE arrived, never by when the harness looked at the
@@ -328,11 +343,12 @@ On Linux they are. On macOS add `lo0` aliases first (needs sudo), or run in a
 Linux container:
 
 ```bash
-just soak                                   # smoke: a few minutes
+just soak                                   # smoke: about 12 minutes
 just soak --mode long --duration-secs 3600  # bounded long run
 ./target/release/soak --list-hooks          # what is not yet required
 ./target/release/soak --require 164         # require the hooks waiting on an issue
 ./target/release/soak --reproduce pathvector-loadtest/fixtures/batch-larger-than-update-channel.toml
+./target/release/soak --fail-fast --daemon-bin <broken daemon>  # a negative control: stop at the first failure
 ./target/release/soak --help                # every option
 ```
 
@@ -524,15 +540,18 @@ port (both `38363` in that run's configuration). See "Ports" under "Running".
 
 ### (b) Required since their fixes merged
 
-These were expected failures until #292, #295, #297 and #304 merged. Each is now
-a check like any other: anything but `PASS` fails the run, so a daemon from
-before those changes fails.
+These were expected failures until #292, #295, #297, #304 and #379 merged. Each
+is now a check like any other: anything but `PASS` fails the run, so a daemon
+from before those changes fails.
 
 | Hook | Issue | What passing shows |
 |---|---|---|
 | `recovery-after-rejected-open` | [#164](https://github.com/dbrucknr/pathvector/issues/164) | after a NOTIFICATION for a wrong AS, a corrected OPEN from the same peer establishes within 15 s |
 | `recovery-after-fsm-error` | #164 | the same after a second OPEN in Established. Inbound connections only: what the daemon dials is not watched |
-| `overflow-from-management-changes-acted-on` | none filed; fixed by #297 | with only management-API changes and no workaround traffic, the session of a peer that stopped reading ends. An exact table on a live session does not count, since nothing then shows an overflow |
+| `overflow-from-management-changes-acted-on` | [#281](https://github.com/dbrucknr/pathvector/issues/281) (PR #379); first #297 | a peer stops reading while only the management API changes routes, for far less than its `SendHoldTime`, then reads again. Its session stays up with no NOTIFICATION, its queue backs up, and it reaches the exact current table, withdrawals included, on the same session; the daemon then reports nothing pending for it. Until #379 this hook required the opposite, that the session end |
+| `batch-larger-than-update-channel` | #281 (PR #379) | one originate batch of 1000 routes with distinct attributes, more UPDATEs than a session's queue holds, reaches every reading observer on the session it already had; some queue is full meanwhile, which shows the batch exceeded it |
+| `table-dump-larger-than-update-channel` | #281 (PR #379) | with 1000 distinct attribute sets in the table, each of 3 new sessions receives the whole table and stays up; its queue is full meanwhile |
+| `stalled-peer-closed-by-send-hold-timer` | #281 (PR #379), RFC 9687 | a peer that stops reading for good stays Established until its `SendHoldTime` (480 s here) runs out, then is closed, as the peer itself sees once it reads again (end-of-file or a reset on its socket, recorded within 10 s of the first recorded sign of the end; a NOTIFICATION on a connection left open fails): NOTIFICATION 8/0 if one is read, never Cease / Out of Resources; an error naming Send Hold Timer Expired is logged and the reason reported. The others receive every change meanwhile, and the peer, reconnected, the current table. It adds about 8.5 minutes to every full run |
 | `restart-keeps-acknowledged-restriction` | [#237](https://github.com/dbrucknr/pathvector/issues/237) | an acknowledged import rejection still holds after the daemon is killed and started again. Failed writes and a changed config file are not covered |
 | `empty-fib-table-advertises-nothing` (`--reproduce` only) | [#300](https://github.com/dbrucknr/pathvector/issues/300) | with routes installed into a table of their own and next hops resolved with `next_hop_table`, observers receive every route and `ListOriginatedRoutes` lists every origination. Installation into that table is not checked |
 
@@ -545,13 +564,15 @@ fix or an `XPASS` was not taken as enough.
 |---|---|---|---|
 | `recovery-after-rejected-open` | no `ConnectRetryTimer` after rejecting an OPEN | passed 3 of 3 | failed 3 of 3, and in a full `smoke` run |
 | `recovery-after-fsm-error` | no `ConnectRetryTimer` after an FSM error in Established | passed 3 of 3 | failed 3 of 3, and in a full run |
-| `overflow-from-management-changes-acted-on` | recording a stalled peer wakes nothing | passed 3 of 3 | failed 3 of 3, and in a full run, with five other checks |
+| `overflow-from-management-changes-acted-on` (its pre-#379 form: the session must end) | recording a stalled peer wakes nothing | passed 3 of 3 | failed 3 of 3, and in a full run, with five other checks |
 | `restart-keeps-acknowledged-restriction` | stored policy not applied at startup | passed 3 of 3 | failed 3 of 3, and in a full run |
 
-In the full runs the other three hooks still passed. The overflow check accepts
-any end of the stalled session. Passing runs usually read NOTIFICATION 6/8
-(Cease, Out of Resources) from the daemon, but in some the connection ended
-without the harness reading one, so the check does not require it.
+In the full runs the other three hooks still passed. The overflow check then
+accepted any end of the stalled session. Passing runs usually read NOTIFICATION
+6/8 (Cease, Out of Resources) from the daemon, but in some the connection ended
+without the harness reading one, so the check did not require it. PR #379
+removed that reset, and the hook now requires the opposite: see "Revised for
+PR #379" below.
 
 **Confirmed again on `main` at `d07b3d1c`** (harness `4c9f6d40`), after #302 and
 #304. The four above passed 3 of 3 and failed 3 of 3 with their defects put back
@@ -561,6 +582,38 @@ hops against `fib_table` again; and failed on `2c7709a`, where it was recorded.
 On the first of those the daemon advertised nothing but still listed all 300
 originations, so that the check also rejects an incomplete inventory is shown by
 a unit test only.
+
+**Revised for PR #379** (#281 part 2). With `--reproduce`, against a daemon
+built from `main` at `5e34e4f`, and against three daemons that each break the
+contract: one that drops what is pending when a queue is full instead of
+waiting, one with no `SendHoldTimer`, and `main` at `4c20663`, just before
+#379, which resets a peer whose queue is full. 2026-12-03, an x86_64 Linux host
+shared with other builds and benchmarks. Functional results, not a baseline.
+
+| Hook | `main` | Drops pending work | No `SendHoldTimer` | Before #379 |
+|---|---|---|---|---|
+| `overflow-from-management-changes-acted-on` | passed 3 of 3 | failed: session up, 100 missing and 85 stale | not run | failed: session ended, NOTIFICATION 6/8 |
+| `batch-larger-than-update-channel` | passed 2 of 2 | failed: 744 missing, session up | not run | failed: session ended, NOTIFICATION 6/8 |
+| `table-dump-larger-than-update-channel` | passed 2 of 2 | failed 3 of 3 connections: 793 missing, session up | not run | failed 3 of 3: session ended, NOTIFICATION 6/8 |
+| `stalled-peer-closed-by-send-hold-timer` | passed 1 of 1: closed 550.6 s after the peer stopped reading, its queue first seen full at 91.3 s; no NOTIFICATION read; reason and error recorded | not run | failed: still Established at 601.9 s | failed 2 of 2: ended at 91.3 s, NOTIFICATION 6/8. The first run reported only that no full queue was seen (the metric is newer than that daemon); an early end is now reported first |
+
+On `main` the stalled peer's queue backs up only once its socket buffer is
+full, at 100 large routes every 10 s; the close at 550.6 s fits a last write
+about 70 s after reading stopped. The harness cannot see that write, so it
+bounds the close between 480 s, less one KEEPALIVE interval, after reading
+stopped and 510 s after the queue was first seen full. Each verdict is
+also a pure function (`src/soak/runner/outbound.rs`), with unit tests that
+reject each of these failures and a close too early or too late.
+
+Full `smoke` runs, seed 236, same host (functional, not a baseline):
+
+| Daemon | Verdict | Elapsed | What failed |
+|---|---|---|---|
+| `main` at `5e34e4f` | PASS | 777 s | nothing: 25 of 25 checks, the six required hooks |
+| `main` at `4c20663`, before #379 | FAIL | 286 s | `slow-peer-held-others-unaffected`, `slow-peer-recovers`, `no-unexpected-session-reset`, `downstream-no-missing-routes`, `withdraw-latency-bounded`, and the four #281 hooks, each with NOTIFICATION 6/8 |
+| `main` at `642c6ae` (with #383), harness capping the idle hold (below) | PASS | 773 s | nothing: 25 of 25 checks, the seven required hooks. Load average 13 to 24 (other test suites running) |
+| `main` at `642c6ae`, without that cap | FAIL, aborted at 188 s | 188 s | `faulty-source` refused past the 30 s deadline after repeated header errors: the #383 damping, not the stalled-peer checks |
+| `642c6ae` dropping pending work | FAIL; stopped by hand at 4367 s | 4367 s | `slow-peer-recovers` at its first exercise (100 missing, 85 stale, session up), `slow-peer-held-others-unaffected`, and the convergence checks of every later step, since the slow peer stays stale. A negative control now runs with `--fail-fast`, which ends at the first failure |
 
 `readiness-endpoints` and `task-metrics` are not required: they would pass with
 the #235 supervision wrong, as long as `/readyz` answered and a task series
@@ -579,18 +632,19 @@ None of these passes silently: each is reported as `XFAIL` (failed as expected),
 | `secure-management-connection` | [#232](https://github.com/dbrucknr/pathvector/issues/232) | `SKIPPED`: the daemon has mutual TLS since #293; the harness connects over loopback plaintext only | add mutual TLS in `connect_management` and run once with it |
 | `rib-fib-divergence` | [#240](https://github.com/dbrucknr/pathvector/issues/240), Linux | `SKIPPED`: no kernel table is read | in a network namespace with `CAP_NET_ADMIN`, compare the kernel table with the expected set |
 | `local-pref-toward-internal-peers` | [#231](https://github.com/dbrucknr/pathvector/issues/231) | `XFAIL`: no `LOCAL_PREF` unless one was set (RFC 4271 §5.1.5; recorded in `RFC_AUDIT.md`) | require it |
-| `batch-larger-than-update-channel` | [#281](https://github.com/dbrucknr/pathvector/issues/281) | `XFAIL`: one originate batch of 1000 routes with distinct attributes is not delivered to peers that are reading normally | require delivery |
-| `table-dump-larger-than-update-channel` | #281 | `XFAIL`: with 1000 distinct attribute sets in the table, 3 of 3 dumps to a connecting peer failed | require delivery |
 
 The **fixtures** in [`fixtures/`](fixtures/README.md) preserve each failing
 workload (parameters, seed, topology, config, expected, observed, issue and
 platform) so that it can be re-run alone with `--reproduce`.
 
-**Overflow not acted on** (fixed by #297). An outbound-channel overflow caused
-by gRPC originations or withdrawals did not reset the peer until unrelated BGP
-traffic arrived: the session stayed Established and the table stayed wrong. The
-hook waits until the daemon can hold no advertisement back, so that no MRAI tick
-issues the reset for it. #281 describes the overflow itself, which is still open.
+**Overflow not acted on** (fixed by #297, then superseded by PR #379). An
+outbound-channel overflow caused by gRPC originations or withdrawals did not
+reset the peer until unrelated BGP traffic arrived: the session stayed
+Established and the table stayed wrong. Since PR #379 nothing resets a peer for a
+full queue; the same hook now requires that the work owed reaches the peer once
+it reads again, still with no BGP traffic to prompt the daemon. It still waits
+first until the daemon can hold no advertisement back, so that MRAI does not
+decide when routes arrive. #281 stays open for part 3, a paced dump walk.
 
 The expected `NEXT_HOP` toward external peers is the daemon's own address, the
 RFC 4271 §5.1.3 default, also for originated routes. If
@@ -625,9 +679,9 @@ meaningful and must go when its issue is fixed:
 
 | Workaround | Would mask | When fixed |
 |---|---|---|
-| The main workload uses few distinct attribute sets, and `burst_routes` is capped at 200 | #281 | remove the cap in `params.rs`, and give originated routes distinct attributes |
+| The main workload uses few distinct attribute sets | #281 part 3 (the dump still marks the whole table in one pass under the write lock) | give originated routes distinct attributes. The cap of 200 on `burst_routes`, which kept a burst from overflowing the queue, was removed with PR #379, after which an overflow only waits |
 | `LOCAL_PREF` missing toward internal peers is tolerated per route, and judged once by the hook | #231 | replace `LocalPrefRule::KnownGap` in `workload.rs` with a required value |
-| `connect_retry_time = 2` and reconnects that retry | #108 (120 s default, and connections accepted while Idle) | add a run with default timers |
+| `connect_retry_time = 2`, `max_idle_hold_time = 2`, `automatic_retry_limit = 0`, and reconnects that retry | the restart timing of PR #383 (#108): a peer refused during its `IdleHoldTimer`, damped up to 60 s when its sessions keep ending within a minute, and left Idle after 10 consecutive refusing Ceases (RFC 4486 §4). The workload resets the same peers every cycle, so with the defaults a reconnect waits longer than any step's deadline | add a run with default timers whose resets are spaced, or whose deadlines allow for damping |
 | The harness restarts the daemon itself before the controller replays | #237 instance ID | make the controller detect the restart |
 
 The no-op UPDATE the slow-peer step used to send, standing in for ongoing BGP
@@ -635,10 +689,12 @@ traffic so that the daemon acted on an overflow, is gone: it would mask a
 regression of #297. Against a daemon without that change other checks fail along
 with the hook. On `c47222b` those were `downstream-no-missing-routes`,
 `announce-latency-bounded`, `withdraw-latency-bounded`,
-`no-unexpected-session-reset` and `slow-peer-cut-off-others-unaffected`.
+`no-unexpected-session-reset` and `slow-peer-cut-off-others-unaffected`, the
+check `slow-peer-held-others-unaffected` replaces.
 
-If #281 is fixed by bounding the queue differently, the slow-peer check (which
-expects the stalled session to be ended) may need revising with it. If
+PR #379 bounded the queue differently from the reset these checks were written
+for, and they were revised with it: a stalled peer's session must now be kept
+until its `SendHoldTime`, and closed then. If
 [#280](https://github.com/dbrucknr/pathvector/issues/280) changes the next hop
 sent to external peers, change `workload::expected`.
 
@@ -648,8 +704,8 @@ sent to external peers, change `workload::expected`.
 do not satisfy it. It is run **by hand on a dedicated machine** (a GitHub-hosted
 job ends after [6 hours](https://docs.github.com/en/actions/reference/limits)).
 
-First, what the combined candidate still needs: #281 fixed and its hooks
-required, mutual TLS (#232) in one run, the RIB/FIB comparison (#240) in a
+First, what the combined candidate still needs: #281 fixed (its hooks are
+required since PR #379; part 3, a paced dump walk, is open), mutual TLS (#232) in one run, the RIB/FIB comparison (#240) in a
 network namespace, and real readiness and task-metric assertions (#235). Until
 those last exist, their `XPASS` fails a `--strict-xfail` run.
 
@@ -679,7 +735,9 @@ Pass criteria, all of them:
   re-advertisements within 55 s, healthy-peer silence at most 6 s of a 9 s hold
   time, RSS growth at most 128 MiB and peak at most 2 GiB at the `long` sizes,
   descriptor and thread growth at most 4;
-- no panic in any daemon log, and every `ERROR` line explained.
+- no panic in any daemon log, and every `ERROR` line explained. One is
+  expected per run: the Send Hold Timer Expired that RFC 9687 §5 requires when
+  `stalled-peer-closed-by-send-hold-timer` stalls a peer for good.
 
 ### Not covered
 

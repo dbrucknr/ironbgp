@@ -79,11 +79,23 @@ pub(crate) enum Condition {
     KernelFibJournalUnwritable,
     MetricsExporterDown,
     PeerSessionTaskDead,
+    /// `forwarding_state_after_restart` is on but its record cannot be
+    /// written, so every restart clears the Forwarding State bit (ADR-027).
+    PlannedRestartRecordUnwritable,
+    /// A planned-restart record exists and could not be removed: this start
+    /// cleared the Forwarding State bit (ADR-027).
+    PlannedRestartRecordStuck,
+    /// The planned-restart record path is a symlink or another non-file: not
+    /// a record, left untouched; this start cleared the F bit (ADR-027).
+    PlannedRestartRecordNotAFile,
+    /// The record was removed but its directory could not be flushed: this
+    /// start cleared the F bit (ADR-027).
+    PlannedRestartRecordNotDurable,
 }
 
 impl Condition {
     /// Every condition, so that each has a metric series from the start.
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 16] = [
         Self::BgpListenerDown(ListenerFamily::Ipv4),
         Self::BgpListenerDown(ListenerFamily::Ipv6),
         Self::RpkiCacheDisconnected,
@@ -96,6 +108,10 @@ impl Condition {
         Self::KernelFibJournalUnwritable,
         Self::MetricsExporterDown,
         Self::PeerSessionTaskDead,
+        Self::PlannedRestartRecordUnwritable,
+        Self::PlannedRestartRecordStuck,
+        Self::PlannedRestartRecordNotAFile,
+        Self::PlannedRestartRecordNotDurable,
     ];
 
     /// The stable, machine-readable reason code.
@@ -113,6 +129,10 @@ impl Condition {
             Self::KernelFibJournalUnwritable => "kernel_fib_journal_unwritable",
             Self::MetricsExporterDown => "metrics_exporter_down",
             Self::PeerSessionTaskDead => "peer_session_task_dead",
+            Self::PlannedRestartRecordUnwritable => "planned_restart_record_unwritable",
+            Self::PlannedRestartRecordStuck => "planned_restart_record_stuck",
+            Self::PlannedRestartRecordNotAFile => "planned_restart_record_not_a_file",
+            Self::PlannedRestartRecordNotDurable => "planned_restart_record_not_durable",
         }
     }
 }

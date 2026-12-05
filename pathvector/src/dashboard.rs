@@ -15,17 +15,21 @@
 //! ```
 //!
 //! The dashboard subscribes to the daemon's `WatchPeers` and `WatchRoutes`
-//! streaming RPCs and updates the TUI as events arrive — no polling.
+//! streaming RPCs and reads the keyboard as crossterm's [`EventStream`], so
+//! all three inputs are streams awaited in one `select!`: nothing polls.
+//! Events are applied as they arrive; the screen is redrawn at most once per
+//! [`FRAME`], and only when something changed, so a burst such as a full
+//! table load costs a few redraws rather than one per route.
 //! Press `q` or `Ctrl-C` to exit and restore the terminal.
 
-use std::time::Duration;
+use std::{collections::BTreeMap, io, net::IpAddr, time::Duration};
 
 use crossterm::{
-    event::{self, Event, KeyCode, KeyModifiers},
+    event::{Event, EventStream, KeyCode, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use futures::StreamExt as _;
+use futures::{Stream, StreamExt as _};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -34,12 +38,12 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Cell, Paragraph, Row, Table},
 };
-use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
 
 use pathvector_client::{
     PathvectorClient,
     error::ClientError,
-    types::{PeerEvent, PeerState, Route, RouteEvent, SessionState},
+    types::{PeerEvent, PeerState, Prefix, Route, RouteEvent, SessionState},
 };
 
 use crate::{
@@ -48,8 +52,8 @@ use crate::{
     output::{format_as_path, format_opt_u32, format_uptime},
 };
 
-/// Crossterm keyboard polling interval inside the blocking thread.
-const KEY_POLL: Duration = Duration::from_millis(50);
+/// The shortest time between two redraws: about 30 frames a second.
+const FRAME: Duration = Duration::from_millis(33);
 
 // ── Terminal guard ────────────────────────────────────────────────────────────
 
@@ -74,20 +78,50 @@ impl Drop for TerminalGuard {
 
 // ── Dashboard state ───────────────────────────────────────────────────────────
 
+/// Orders the routes pane: by address family and address, then by length.
+/// The prefix's text comes last so that two spellings of one IPv6 prefix stay
+/// two entries, as [`Prefix`] equality compares text.
+pub(crate) type RouteKey = (IpAddr, u8, Prefix);
+
+fn route_key(prefix: Prefix) -> RouteKey {
+    (prefix.address(), prefix.length(), prefix)
+}
+
 pub(crate) struct DashboardState {
     pub(crate) peers: Vec<PeerState>,
-    pub(crate) routes: Vec<Route>,
+    /// Keyed by prefix, so an update or withdrawal is a lookup rather than a
+    /// scan: a full table holds hundreds of thousands of routes.
+    pub(crate) routes: BTreeMap<RouteKey, Route>,
     /// Set when a stream failed. A watch stream ends at its first error, so
     /// the pane it fed is out of date from then on and this is never cleared.
     pub(crate) last_error: Option<String>,
+    /// Set when the `WatchPeers` stream ended, cleanly or after an error. The
+    /// peers pane no longer updates from then on.
+    pub(crate) peer_stream_ended: bool,
+    /// Set when the `WatchRoutes` stream ended, cleanly or after an error. The
+    /// routes pane no longer updates from then on.
+    pub(crate) route_stream_ended: bool,
 }
 
 impl DashboardState {
     pub(crate) fn new() -> Self {
         Self {
             peers: Vec::new(),
-            routes: Vec::new(),
+            routes: BTreeMap::new(),
             last_error: None,
+            peer_stream_ended: false,
+            route_stream_ended: false,
+        }
+    }
+
+    /// Names the watch streams that have ended, for the status bar, or `None`
+    /// while both still deliver events.
+    pub(crate) fn ended_streams(&self) -> Option<&'static str> {
+        match (self.peer_stream_ended, self.route_stream_ended) {
+            (false, false) => None,
+            (true, false) => Some("peer stream ended"),
+            (false, true) => Some("route stream ended"),
+            (true, true) => Some("peer and route streams ended"),
         }
     }
 
@@ -122,13 +156,11 @@ impl DashboardState {
         match event {
             Err(e) => self.last_error = Some(e.to_string()),
             Ok(RouteEvent::Current(r) | RouteEvent::Announced(r)) => {
-                if let Some(slot) = self.routes.iter_mut().find(|x| x.prefix == r.prefix) {
-                    *slot = r;
-                } else {
-                    self.routes.push(r);
-                }
+                self.routes.insert(route_key(r.prefix.clone()), r);
             }
-            Ok(RouteEvent::Withdrawn(prefix)) => self.routes.retain(|r| r.prefix != prefix),
+            Ok(RouteEvent::Withdrawn(prefix)) => {
+                self.routes.remove(&route_key(prefix));
+            }
             Ok(_) => {}
         }
     }
@@ -146,42 +178,126 @@ pub async fn run_dashboard(mut client: PathvectorClient, addr: String) -> Result
     let mut peer_stream = client.watch_peers().await?;
     let mut route_stream = client.watch_routes(None).await?;
 
-    let mut state = DashboardState::new();
-
-    // Keyboard events arrive from a dedicated blocking thread via a channel.
-    let (key_tx, mut key_rx) = mpsc::channel::<event::KeyEvent>(16);
-    tokio::task::spawn_blocking(move || {
-        loop {
-            if event::poll(KEY_POLL).is_ok_and(|ready| ready)
-                && let Ok(Event::Key(k)) = event::read()
-                && key_tx.blocking_send(k).is_err()
-            {
-                break;
-            }
-        }
-    });
-
     let _guard = TerminalGuard::enter()?;
-    let backend = CrosstermBackend::new(std::io::stdout());
+    // Declared after the guard so it is dropped first: dropping it stops
+    // crossterm's reader before the terminal leaves raw mode, and nothing is
+    // left running that the runtime's shutdown would wait for (issue #418).
+    let mut keys = EventStream::new();
+    let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
-    loop {
-        terminal.draw(|f| render(f, &state, &addr))?;
+    run_loop(
+        &mut DashboardState::new(),
+        &mut keys,
+        &mut peer_stream,
+        &mut route_stream,
+        |state| {
+            terminal.draw(|f| render(f, state, &addr))?;
+            Ok(())
+        },
+    )
+    .await
+}
 
+/// Applies inputs to `state` until the user quits, calling `draw` at most
+/// once per [`FRAME`] and only after something changed.
+///
+/// The frame timer is awaited only while a change is waiting to be drawn, so
+/// an idle dashboard does not wake up. After an idle spell the first change is
+/// drawn at once; within a burst, changes are drawn together.
+async fn run_loop<K, P, R, D>(
+    state: &mut DashboardState,
+    keys: &mut K,
+    peer_stream: &mut P,
+    route_stream: &mut R,
+    mut draw: D,
+) -> Result<(), CliError>
+where
+    K: Stream<Item = io::Result<Event>> + Unpin,
+    P: Stream<Item = Result<PeerEvent, ClientError>> + Unpin,
+    R: Stream<Item = Result<RouteEvent, ClientError>> + Unpin,
+    D: FnMut(&DashboardState) -> Result<(), CliError>,
+{
+    let mut frames = tokio::time::interval(FRAME);
+    frames.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut dirty = true;
+
+    loop {
         tokio::select! {
-            Some(key) = key_rx.recv() => {
-                match (key.code, key.modifiers) {
-                    (KeyCode::Char('q'), _)
-                    | (KeyCode::Char('c'), KeyModifiers::CONTROL) => break,
-                    _ => {}
-                }
+            // Drawing first: a stream that is always ready must not starve it.
+            biased;
+            _ = frames.tick(), if dirty => {
+                draw(state)?;
+                dirty = false;
             }
-            Some(event) = peer_stream.next() => state.apply_peer_event(event),
-            Some(event) = route_stream.next() => state.apply_route_event(event),
+            flow = next_step(state, keys, peer_stream, route_stream) => match flow? {
+                Flow::Quit => return Ok(()),
+                Flow::Changed => dirty = true,
+                Flow::Unchanged => {}
+            },
         }
     }
+}
 
-    Ok(())
+/// What a step did.
+#[derive(Debug, PartialEq, Eq)]
+enum Flow {
+    /// The screen is out of date.
+    Changed,
+    /// Nothing visible changed.
+    Unchanged,
+    /// The user asked to quit, or the keyboard is gone.
+    Quit,
+}
+
+/// Waits for the next terminal event or watch event and applies it to `state`.
+///
+/// A watch stream that ends (`None`) is recorded in `state` and not polled
+/// again, so the status bar stops claiming the dashboard is live (issue #409).
+/// When the keyboard stream ends nothing could quit the dashboard any more, so
+/// it quits; a keyboard read error is returned. Generic over the streams so
+/// tests can drive it without a daemon or a terminal. Every branch is
+/// cancel-safe, so [`run_loop`] may drop a pending step to draw.
+async fn next_step<K, P, R>(
+    state: &mut DashboardState,
+    keys: &mut K,
+    peer_stream: &mut P,
+    route_stream: &mut R,
+) -> Result<Flow, CliError>
+where
+    K: Stream<Item = io::Result<Event>> + Unpin,
+    P: Stream<Item = Result<PeerEvent, ClientError>> + Unpin,
+    R: Stream<Item = Result<RouteEvent, ClientError>> + Unpin,
+{
+    let flow = tokio::select! {
+        event = keys.next() => match event {
+            Some(Ok(Event::Key(key))) => match (key.code, key.modifiers) {
+                (KeyCode::Char('q'), _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                    Flow::Quit
+                }
+                _ => Flow::Unchanged,
+            },
+            Some(Ok(Event::Resize(..))) => Flow::Changed,
+            Some(Ok(_)) => Flow::Unchanged,
+            Some(Err(e)) => return Err(e.into()),
+            None => Flow::Quit,
+        },
+        event = peer_stream.next(), if !state.peer_stream_ended => {
+            match event {
+                Some(event) => state.apply_peer_event(event),
+                None => state.peer_stream_ended = true,
+            }
+            Flow::Changed
+        }
+        event = route_stream.next(), if !state.route_stream_ended => {
+            match event {
+                Some(event) => state.apply_route_event(event),
+                None => state.route_stream_ended = true,
+            }
+            Flow::Changed
+        }
+    };
+    Ok(flow)
 }
 
 // ── Rendering ─────────────────────────────────────────────────────────────────
@@ -276,9 +392,14 @@ fn render_routes(f: &mut Frame, state: &DashboardState, area: ratatui::layout::R
     ])
     .style(header_style);
 
+    // Only the rows that fit: the table does not scroll, and a full table
+    // would otherwise build hundreds of thousands of rows per frame. Two
+    // border lines and the header take the rest of the area.
+    let visible = usize::from(area.height.saturating_sub(3));
     let rows: Vec<Row> = state
         .routes
-        .iter()
+        .values()
+        .take(visible)
         .map(|r| {
             let next_hop = r
                 .next_hop
@@ -320,7 +441,7 @@ fn render_status_bar(
     addr: &str,
     area: ratatui::layout::Rect,
 ) {
-    let text = build_status_bar_line(addr, state.last_error.as_deref());
+    let text = build_status_bar_line(addr, state.last_error.as_deref(), state.ended_streams());
     let paragraph = Paragraph::new(text).style(Style::default().fg(Color::DarkGray));
     f.render_widget(paragraph, area);
 }
@@ -330,13 +451,27 @@ fn render_status_bar(
 /// Build the status-bar [`Line`] from pure inputs.
 ///
 /// Extracted from `render_status_bar` so the render path can be tested without
-/// terminal I/O.
-pub(crate) fn build_status_bar_line(addr: &str, error: Option<&str>) -> Line<'static> {
+/// terminal I/O. An error takes precedence over `ended`, the names of the
+/// watch streams that ended (from [`DashboardState::ended_streams`]); either
+/// one replaces the "Live" indicator.
+pub(crate) fn build_status_bar_line(
+    addr: &str,
+    error: Option<&str>,
+    ended: Option<&str>,
+) -> Line<'static> {
     if let Some(err) = error {
         Line::from(vec![
             Span::styled(" error: ", Style::default().fg(Color::Red)),
             Span::raw(err.to_owned()),
             Span::raw(" | not updating | q: quit"),
+        ])
+    } else if let Some(ended) = ended {
+        Line::from(vec![
+            Span::raw(format!(" Daemon: {addr} | ")),
+            Span::styled(format!("○ {ended}"), Style::default().fg(Color::Yellow)),
+            Span::raw(" | "),
+            Span::styled("q", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(": quit"),
         ])
     } else {
         Line::from(vec![
@@ -471,6 +606,10 @@ mod tests {
         Ok(RouteEvent::EndInitial)
     }
 
+    fn first_route(state: &DashboardState) -> &Route {
+        state.routes.values().next().expect("a route")
+    }
+
     fn rpc_error() -> ClientError {
         ClientError::Rpc(tonic::Status::unavailable("daemon down"))
     }
@@ -483,6 +622,7 @@ mod tests {
         assert!(s.peers.is_empty());
         assert!(s.routes.is_empty());
         assert!(s.last_error.is_none());
+        assert!(s.ended_streams().is_none());
     }
 
     // ── apply_peer_event ─────────────────────────────────────────────────────
@@ -640,7 +780,7 @@ mod tests {
 
         // Same prefix — updated in place, not duplicated.
         assert_eq!(state.routes.len(), 1);
-        assert_eq!(state.routes[0].med, Some(100));
+        assert_eq!(first_route(&state).med, Some(100));
     }
 
     #[test]
@@ -682,7 +822,7 @@ mod tests {
         )));
         state.apply_route_event(route_withdrawn("10.0.0.0/8"));
         assert_eq!(state.routes.len(), 1);
-        assert_eq!(state.routes[0].prefix, "172.16.0.0/12");
+        assert_eq!(first_route(&state).prefix, "172.16.0.0/12");
     }
 
     #[test]
@@ -762,7 +902,7 @@ mod tests {
 
     #[test]
     fn status_bar_live_contains_addr_and_live_indicator() {
-        let line = build_status_bar_line("http://localhost:50051", None);
+        let line = build_status_bar_line("http://localhost:50051", None, None);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(
             text.contains("Daemon: http://localhost:50051"),
@@ -774,7 +914,7 @@ mod tests {
 
     #[test]
     fn status_bar_live_indicator_is_green() {
-        let line = build_status_bar_line("http://127.0.0.1:50051", None);
+        let line = build_status_bar_line("http://127.0.0.1:50051", None, None);
         let live_span = line
             .spans
             .iter()
@@ -785,7 +925,8 @@ mod tests {
 
     #[test]
     fn status_bar_error_shows_message() {
-        let line = build_status_bar_line("http://localhost:50051", Some("connection refused"));
+        let line =
+            build_status_bar_line("http://localhost:50051", Some("connection refused"), None);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("error:"), "error label: {text}");
         assert!(text.contains("connection refused"), "error message: {text}");
@@ -793,8 +934,415 @@ mod tests {
 
     #[test]
     fn status_bar_error_first_span_is_red() {
-        let line = build_status_bar_line("http://localhost:50051", Some("oops"));
+        let line = build_status_bar_line("http://localhost:50051", Some("oops"), None);
         assert_eq!(line.spans[0].style.fg, Some(Color::Red));
+    }
+
+    // ── next_step: watch streams that end (issue #409) ───────────────────────
+
+    use crossterm::event::KeyEvent;
+    use futures::{channel::mpsc, stream};
+
+    /// Terminal events, as a test feeds them; stays open while the sender lives.
+    type KeyStream = mpsc::UnboundedReceiver<io::Result<Event>>;
+
+    fn key_stream() -> (mpsc::UnboundedSender<io::Result<Event>>, KeyStream) {
+        mpsc::unbounded()
+    }
+
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::from(code))
+    }
+
+    /// A peer stream that delivers `events`, then ends.
+    fn peers_then_end(
+        events: Vec<Result<PeerEvent, ClientError>>,
+    ) -> impl Stream<Item = Result<PeerEvent, ClientError>> + Unpin {
+        stream::iter(events)
+    }
+
+    /// A route stream that delivers `events`, then ends.
+    fn routes_then_end(
+        events: Vec<Result<RouteEvent, ClientError>>,
+    ) -> impl Stream<Item = Result<RouteEvent, ClientError>> + Unpin {
+        stream::iter(events)
+    }
+
+    /// Runs `next_step` until `done` holds, failing after `MAX_STEPS` steps or
+    /// five seconds. Without the fix a stream's end was never recorded, so
+    /// `done` never held. A finished stream answers at once on every poll, so
+    /// that loop never yields to the timer: the step limit is what ends it.
+    async fn step_until<P, R>(
+        state: &mut DashboardState,
+        keys: &mut KeyStream,
+        peers: &mut P,
+        routes: &mut R,
+        done: impl Fn(&DashboardState) -> bool,
+    ) where
+        P: Stream<Item = Result<PeerEvent, ClientError>> + Unpin,
+        R: Stream<Item = Result<RouteEvent, ClientError>> + Unpin,
+    {
+        const MAX_STEPS: usize = 100;
+        let run = async {
+            for _ in 0..MAX_STEPS {
+                if done(state) {
+                    return;
+                }
+                assert_eq!(
+                    next_step(state, keys, peers, routes).await.unwrap(),
+                    Flow::Changed
+                );
+            }
+            assert!(done(state), "not recorded within {MAX_STEPS} steps");
+        };
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the dashboard records the stream's end");
+    }
+
+    fn status_text(state: &DashboardState) -> String {
+        build_status_bar_line(
+            "http://127.0.0.1:50051",
+            state.last_error.as_deref(),
+            state.ended_streams(),
+        )
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn peer_stream_ending_cleanly_stops_showing_live() {
+        let (_key_tx, mut keys) = key_stream();
+        let peer = make_peer(Ipv4Addr::new(10, 0, 0, 1), SessionState::Established, None);
+        let mut peers = peers_then_end(vec![
+            peer_event(PeerEvent::Current, peer),
+            end_initial_peer(),
+        ]);
+        let mut routes = stream::pending();
+        let mut state = DashboardState::new();
+
+        step_until(&mut state, &mut keys, &mut peers, &mut routes, |s| {
+            s.peer_stream_ended
+        })
+        .await;
+
+        // The events before the end were applied; only the peer stream ended.
+        assert_eq!(state.peers.len(), 1);
+        assert!(!state.route_stream_ended);
+        assert!(state.last_error.is_none());
+        let text = status_text(&state);
+        assert!(!text.contains("Live"), "still claims live: {text}");
+        assert!(
+            text.contains("peer stream ended"),
+            "names the stream: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn route_stream_ending_cleanly_stops_showing_live() {
+        let (_key_tx, mut keys) = key_stream();
+        let mut peers = stream::pending();
+        let mut routes = routes_then_end(vec![route_announced(make_route(
+            "192.0.2.0/24",
+            Ipv4Addr::new(10, 0, 0, 1),
+        ))]);
+        let mut state = DashboardState::new();
+
+        step_until(&mut state, &mut keys, &mut peers, &mut routes, |s| {
+            s.route_stream_ended
+        })
+        .await;
+
+        assert_eq!(state.routes.len(), 1);
+        assert!(!state.peer_stream_ended);
+        let text = status_text(&state);
+        assert!(!text.contains("Live"), "still claims live: {text}");
+        assert!(
+            text.contains("route stream ended"),
+            "names the stream: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn both_streams_ending_names_both() {
+        let (_key_tx, mut keys) = key_stream();
+        let mut peers = peers_then_end(vec![]);
+        let mut routes = routes_then_end(vec![]);
+        let mut state = DashboardState::new();
+
+        step_until(&mut state, &mut keys, &mut peers, &mut routes, |s| {
+            s.peer_stream_ended && s.route_stream_ended
+        })
+        .await;
+
+        let text = status_text(&state);
+        assert!(!text.contains("Live"), "still claims live: {text}");
+        assert!(
+            text.contains("peer and route streams ended"),
+            "names both: {text}"
+        );
+    }
+
+    /// The keyboard still works once both streams have ended: the user must
+    /// be able to quit a dashboard that no longer updates.
+    #[tokio::test]
+    async fn quit_key_works_after_both_streams_end() {
+        let (key_tx, mut keys) = key_stream();
+        let mut peers = peers_then_end(vec![]);
+        let mut routes = routes_then_end(vec![]);
+        let mut state = DashboardState::new();
+        step_until(&mut state, &mut keys, &mut peers, &mut routes, |s| {
+            s.peer_stream_ended && s.route_stream_ended
+        })
+        .await;
+
+        key_tx.unbounded_send(Ok(key(KeyCode::Char('q')))).unwrap();
+        let flow = tokio::time::timeout(
+            Duration::from_secs(5),
+            next_step(&mut state, &mut keys, &mut peers, &mut routes),
+        )
+        .await
+        .expect("the key press is read");
+        assert_eq!(flow.unwrap(), Flow::Quit);
+    }
+
+    /// A stream that fails then ends: the error, not the end, is what the
+    /// status bar reports.
+    #[tokio::test]
+    async fn error_before_end_is_still_shown() {
+        let (_key_tx, mut keys) = key_stream();
+        let mut peers = peers_then_end(vec![Err(rpc_error())]);
+        let mut routes = stream::pending();
+        let mut state = DashboardState::new();
+
+        step_until(&mut state, &mut keys, &mut peers, &mut routes, |s| {
+            s.peer_stream_ended
+        })
+        .await;
+
+        let text = status_text(&state);
+        assert!(text.contains("daemon down"), "error shown: {text}");
+        assert!(!text.contains("Live"), "still claims live: {text}");
+    }
+
+    #[test]
+    fn status_bar_stopped_indicator_is_yellow() {
+        let line = build_status_bar_line("http://127.0.0.1:50051", None, Some("peer stream ended"));
+        let span = line
+            .spans
+            .iter()
+            .find(|s| s.content.contains("ended"))
+            .unwrap();
+        assert_eq!(span.style.fg, Some(Color::Yellow));
+    }
+
+    // ── next_step: the keyboard (issue #418) ─────────────────────────────────
+
+    /// One step with only `events` on the keyboard and both watch streams open.
+    async fn key_step(events: Vec<io::Result<Event>>) -> Result<Flow, CliError> {
+        let mut keys = stream::iter(events);
+        let mut peers = stream::pending();
+        let mut routes = stream::pending();
+        let mut state = DashboardState::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            next_step(&mut state, &mut keys, &mut peers, &mut routes),
+        )
+        .await
+        .expect("a ready key event is read")
+    }
+
+    #[tokio::test]
+    async fn q_and_ctrl_c_quit() {
+        assert_eq!(
+            key_step(vec![Ok(key(KeyCode::Char('q')))]).await.unwrap(),
+            Flow::Quit
+        );
+        let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(key_step(vec![Ok(ctrl_c)]).await.unwrap(), Flow::Quit);
+    }
+
+    #[tokio::test]
+    async fn other_keys_change_nothing() {
+        for code in [KeyCode::Char('x'), KeyCode::Char('c'), KeyCode::Enter] {
+            assert_eq!(
+                key_step(vec![Ok(key(code))]).await.unwrap(),
+                Flow::Unchanged,
+                "{code:?}"
+            );
+        }
+    }
+
+    /// The layout depends on the terminal's size, so a resize is redrawn.
+    #[tokio::test]
+    async fn resize_needs_a_redraw() {
+        assert_eq!(
+            key_step(vec![Ok(Event::Resize(120, 40))]).await.unwrap(),
+            Flow::Changed
+        );
+    }
+
+    /// With no keyboard nothing could quit the dashboard, so it quits.
+    #[tokio::test]
+    async fn keyboard_ending_quits() {
+        assert_eq!(key_step(vec![]).await.unwrap(), Flow::Quit);
+    }
+
+    #[tokio::test]
+    async fn keyboard_error_is_returned() {
+        let failed = io::Error::new(io::ErrorKind::BrokenPipe, "tty gone");
+        let err = key_step(vec![Err(failed)]).await.unwrap_err();
+        assert!(err.to_string().contains("tty gone"), "{err}");
+    }
+
+    // ── Route ordering ───────────────────────────────────────────────────────
+
+    /// The routes pane lists IPv4 before IPv6, each by numeric address and
+    /// then by length. Text order would put "10." before "9." and "2001:"
+    /// between them.
+    #[test]
+    fn routes_are_ordered_by_address_then_length() {
+        let mut state = DashboardState::new();
+        let peer = Ipv4Addr::new(10, 0, 0, 1);
+        for prefix in [
+            "2001:db8::/32",
+            "10.0.0.0/8",
+            "9.0.0.0/8",
+            "10.0.0.0/16",
+            "192.0.2.0/24",
+        ] {
+            state.apply_route_event(route_announced(make_route(prefix, peer)));
+        }
+        let order: Vec<&str> = state.routes.values().map(|r| &*r.prefix).collect();
+        assert_eq!(
+            order,
+            [
+                "9.0.0.0/8",
+                "10.0.0.0/8",
+                "10.0.0.0/16",
+                "192.0.2.0/24",
+                "2001:db8::/32"
+            ]
+        );
+    }
+
+    // ── run_loop: redraws ────────────────────────────────────────────────────
+
+    /// A burst of route events, as a full table load produces, is drawn a
+    /// few times, not once per route, and the last draw shows all of them.
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_of_events_is_drawn_a_few_times() {
+        const ROUTES: u32 = 1000;
+        let peer = Ipv4Addr::new(10, 0, 0, 1);
+        let events: Vec<_> = (0..ROUTES)
+            .map(|i| {
+                let prefix = format!("10.{}.{}.0/24", i / 256, i % 256);
+                route_announced(make_route(&prefix, peer))
+            })
+            .collect();
+        let mut routes = stream::iter(events).chain(stream::pending());
+        let mut peers = stream::pending();
+        // The quit key arrives well after the burst.
+        let mut keys = stream::once(async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(key(KeyCode::Char('q')))
+        })
+        .chain(stream::pending())
+        .boxed();
+
+        let mut drawn = Vec::new();
+        let mut state = DashboardState::new();
+        run_loop(&mut state, &mut keys, &mut peers, &mut routes, |s| {
+            drawn.push(s.routes.len());
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        assert!(drawn.len() <= 3, "drawn {} times: {drawn:?}", drawn.len());
+        assert_eq!(drawn.last(), Some(&(ROUTES as usize)), "{drawn:?}");
+    }
+
+    /// An idle dashboard draws once and then waits: the frame timer is not
+    /// awaited while nothing changed.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_dashboard_draws_once() {
+        let mut keys = stream::once(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(key(KeyCode::Char('q')))
+        })
+        .chain(stream::pending())
+        .boxed();
+        let mut peers = stream::pending();
+        let mut routes = stream::pending();
+        let mut draws = 0;
+        run_loop(
+            &mut DashboardState::new(),
+            &mut keys,
+            &mut peers,
+            &mut routes,
+            |_| {
+                draws += 1;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(draws, 1);
+    }
+
+    /// A change after an idle spell is drawn at once, not a frame later.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_after_idle_is_drawn_without_delay() {
+        let peer = make_peer(Ipv4Addr::new(10, 0, 0, 1), SessionState::Established, None);
+        let mut peers = stream::once(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            peer_event(PeerEvent::Changed, peer)
+        })
+        .chain(stream::pending())
+        .boxed();
+        let mut routes = stream::pending();
+        let mut keys = stream::once(async {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            Ok(key(KeyCode::Char('q')))
+        })
+        .chain(stream::pending())
+        .boxed();
+        let start = tokio::time::Instant::now();
+        let mut drawn_at = Vec::new();
+        run_loop(
+            &mut DashboardState::new(),
+            &mut keys,
+            &mut peers,
+            &mut routes,
+            |s| {
+                drawn_at.push((start.elapsed(), s.peers.len()));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(drawn_at.len(), 2, "{drawn_at:?}");
+        assert_eq!(drawn_at[1], (Duration::from_secs(10), 1), "{drawn_at:?}");
+    }
+
+    /// A failed draw ends the dashboard with that error.
+    #[tokio::test]
+    async fn a_draw_error_is_returned() {
+        let mut keys = stream::pending();
+        let mut peers = stream::pending();
+        let mut routes = stream::pending();
+        let mut state = DashboardState::new();
+        let result = run_loop(&mut state, &mut keys, &mut peers, &mut routes, |_| {
+            Err(io::Error::other("cannot write").into())
+        });
+        let err = tokio::time::timeout(Duration::from_secs(5), result)
+            .await
+            .expect("the first draw happens at once")
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot write"), "{err}");
     }
 
     // ── Snapshot tests (ratatui TestBackend) ─────────────────────────────────
@@ -862,7 +1410,10 @@ mod tests {
     #[test]
     fn snapshot_render_routes_with_route() {
         let mut state = DashboardState::new();
-        state.routes = vec![make_route("192.0.2.0/24", Ipv4Addr::new(10, 0, 0, 1))];
+        state.apply_route_event(route_announced(make_route(
+            "192.0.2.0/24",
+            Ipv4Addr::new(10, 0, 0, 1),
+        )));
         let output = render_to_string(90, 6, |f| {
             render_routes(f, &state, f.area());
         });
@@ -889,6 +1440,16 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_render_status_bar_stream_ended() {
+        let mut state = DashboardState::new();
+        state.route_stream_ended = true;
+        let output = render_to_string(80, 1, |f| {
+            render_status_bar(f, &state, "http://127.0.0.1:50051", f.area());
+        });
+        insta::assert_snapshot!(output);
+    }
+
+    #[test]
     fn snapshot_render_full_populated() {
         let mut state = DashboardState::new();
         let mut peer = make_peer(
@@ -901,7 +1462,10 @@ mod tests {
         peer.prefixes_accepted = 8;
         peer.prefixes_advertised = 6;
         state.peers = vec![peer];
-        state.routes = vec![make_route("192.0.2.0/24", Ipv4Addr::new(10, 0, 0, 1))];
+        state.apply_route_event(route_announced(make_route(
+            "192.0.2.0/24",
+            Ipv4Addr::new(10, 0, 0, 1),
+        )));
         let output = render_to_string(80, 20, |f| {
             render(f, &state, "http://127.0.0.1:50051");
         });

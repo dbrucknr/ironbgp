@@ -23,6 +23,10 @@ Runs so far:
 - [2026-12-03-outbound-walk.md](2026-12-03-outbound-walk.md): #281 part 3
   (paced table walk) against #379, 220k–3M routes, 1 BIRD receiver, with
   changes during the dump and state-lock holds.
+- [2026-12-04-capacity-ipv4-ipv6.md](2026-12-04-capacity-ipv4-ipv6.md): `main`
+  after #429, IPv4 and IPv6 at 1M and 3M routes, 1 BIRD receiver, 3
+  interleaved runs, block latency measured on the wire; a pre-#429 baseline
+  once per point.
 
 ## Adding a run
 
@@ -96,6 +100,7 @@ measured.
 | `chg_after_api_p50_ms`, `chg_after_vis_p50_ms` | The same for calls made after the dump ended (the control) |
 | `lock_hold_p99_s`, `lock_hold_max_s` | State lock holds of every kind during the advertise dump: bucket upper bounds, median over runs |
 | `chg_lock_hold_max_s`, `chg_grpc_wait_p99_s`, `chg_grpc_wait_max_s` | During the change-during-dump dumps: longest hold of any kind; wait of the `grpc_*` kinds |
+| `family` | Address family of the originated routes (`--family`): `ipv4` or `ipv6`. Part of a row's identity with `scenario`, `tool` and `routes`. Empty in rows recorded before the column existed; the harness originated only IPv4 then |
 
-The harness prints these columns, in this order, under "CSV fields" in
-`results.md`.
+The harness prints the `chg_`, `lock_` and `family` columns, in this order,
+under "CSV fields" in `results.md`, with `tool` and `routes` first.

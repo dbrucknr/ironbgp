@@ -862,6 +862,8 @@ the controller signals that its replay is complete, or the timeout passes.
 5. Automatic persistence is not added to imply continuity.
 6. The Forwarding State bit is not set because the controller's replay completed. Replay
    completion is not preserved forwarding state (RFC 4724 §4.1, below).
+   *Partially reversed by ADR-027:* `forwarding_state_after_restart`, opt-in, sets it after a
+   planned restart where `fib_install = false` and the replay hold is on.
 7. Release on timeout is the chosen recovery policy for a partial replay: sessions start
    with whatever the controller has sent. The hold bounds the **startup delay**, not the
    **missing-block interval**: if the controller never completes its replay, routes it has
@@ -1168,6 +1170,72 @@ events and every management request waited (PR-1, ADR-020).
   stale marking, RPKI re-evaluation and dropping an Adj-RIB-Out. These remain PR-1 work
   (#281 part 4, #107).
 
+### Amendment (2026-12-04): what may wait ahead of a change, outside the daemon
+
+The walk lets a change made during a dump go before the rest of the dump. On its own that
+did not get the change to the wire. With a 3M-route dump to a receiver that reads slower
+than the daemon writes, a block went into the session's queue within milliseconds. It
+then reached the wire 0.5 s (p50) to 3.9 s (p99) after the call, in tcpdump. Two FIFOs it
+cannot pass sat ahead of it:
+
+- the session's UPDATE queue, 256 deep;
+- the kernel send buffer, which autotuned to `tcp_wmem`'s 4 MiB maximum.
+
+**Decision.**
+- The kernel may hold at most 64 KiB of unsent data on a BGP connection
+  (`TCP_NOTSENT_LOWAT`, Linux; `pathvector-session` `link::NOTSENT_LOWAT`).
+- The session's UPDATE queue is 16 deep (`UPDATE_CHANNEL`). A wait for room asks for half
+  of it.
+- Nagle's algorithm is off (`TCP_NODELAY`). The session batches its own writes, and with
+  Nagle on, a lone UPDATE waited up to a round trip for the ACK of earlier data.
+- The rest of the dump stays pending in the daemon, where changes take turns with it.
+
+Most of what is still ahead of a change is the receiver's own socket buffer, which the
+sender cannot shrink.
+
+**Measurements.** 3M routes, 4,096-octet messages, one BIRD receiver, delay to the wire
+in tcpdump from the call's start. Added round-trip time was netem delay in the
+receiver container's own namespace, on a Docker bridge. Dump time is first UPDATE to
+End-of-RIB on the wire, re-dumps to a receiver that already held the table.
+
+| Added RTT (srtt) | Queue / unsent | Runs | Re-dump, median | Mid-dump block p50 | p99 | Steady-state p99 |
+|---|---|---|---|---|---|---|
+| +1 ms (8.6 ms) | 32 / 128 KiB | 2 | 11.4 s | 110-161 ms | 381-421 ms | 1.2-6.1 ms |
+| +1 ms (8.6 ms) | 16 / 64 KiB | 2 | 11.8 s | 95-102 ms | 275-323 ms | 8.2-8.9 ms |
+| +10 ms (21 ms) | 32 / 128 KiB | 2 | 11.4 s | 133-137 ms | 329-407 ms | 10.2-10.4 ms |
+| +10 ms (21 ms) | 16 / 64 KiB | 2 | 11.7 s | 87-100 ms | 270-273 ms | 3.6-10.2 ms |
+| +30 ms (39 ms) | 32 / 128 KiB | 4 | 11.3 s | 128-141 ms | 323-905 ms | 27.0-27.7 ms |
+| +30 ms (39 ms) | 16 / 64 KiB | 4 | 11.5 s | 68-85 ms | 246-316 ms | 27.1-27.9 ms |
+| +30 ms (44 ms) | 16 / 64 KiB, no Nagle | 1 | 10.0 s | 77 ms | (see below) | 0.6 ms |
+
+- At +30 ms, the first dump to an empty receiver took a median of 2.90 s at 32 / 128 KiB
+  and 2.99 s at 16 / 64 KiB.
+- In every +30 ms run, about one change per dump was made between the receiver's
+  Established and the daemon's. It became part of the table and went out at its place
+  in the walk, up to 14 s later. It sets the max and, in one run, the p99.
+
+**Trade-offs.**
+- *Throughput.* Only unsent data is bounded, so the congestion window is not. But a pump
+  that runs late can leave the socket idle sooner. With the receiver at 30 ms, re-dumps
+  were 2% and first dumps 3% slower in median at 16 / 64 KiB, within the run-to-run
+  spread (re-dumps 9.5-12.3 s). Longer paths were not measured. Both values are
+  constants; if a deployment needs more, they can become settings, or the unsent bound
+  can scale with the measured round-trip time.
+- *Latency at smaller scale.* At 32 / 128 KiB and 1M routes, the p50 delay of a mid-dump
+  block rose from about 19 ms to 23-29 ms while the p99 fell from about 660 ms to
+  230-260 ms. The shallower queue is refilled more often, so a change more often finds it
+  non-empty.
+- *Teardown.* The Adj-RIB-Out a session replaces, at teardown or at establishment, is
+  freed on a blocking thread (`retire_off_lock`). That was half a second of a 1.0 s
+  teardown hold at 3M. Collecting the whole Loc-RIB for teardown propagation (#405) is
+  the other half.
+
+**Alternatives not taken.**
+- A priority lane for live changes. To keep per-prefix order (a later change must never
+  be overtaken by an earlier one), it needs sequence tracking of what is in flight.
+- jemalloc background threads. They did not shorten holds in a 3M run, and more pump
+  holds went over 4 ms.
+
 ---
 
 ## ADR-024 — `RemovePeer` sends Cease / Peer De-configured, without the shutdown message
@@ -1358,6 +1426,296 @@ NOTIFICATION message". For that peer `retain` was no gentler than `withdraw`.
   it clean once the connection is closed.
 
 ---
+
+## ADR-027 — Opt-in Forwarding State bit after a planned restart
+
+**Date:** 2026-12-04  
+**Status:** **Accepted by the owner as opt-in and off by default** (issue #282, related, not
+closed). Partially reverses ADR-019 decision 6 and `PERSISTENCE.md` "Not done: setting the F bit"
+for one configuration. The answers from the router's operators are still open (below).
+
+### Context
+
+ADR-019 left a restart gap. With `shutdown_mode = "retain"` (ADR-026) a Graceful Restart router
+keeps our blocks stale while the daemon is down and held for the replay. But the new process's
+first OPEN has the Forwarding State (F) bit clear, and RFC 4724 §4.2 then has the router "MUST
+immediately remove all the stale routes from the peer that it is retaining for that address
+family". At 3M routes and one BIRD 3.4.1 receiver the router was short of the table for 6.84 s
+in each of two runs; a throwaway build that forced F = 1 left a gap of 0 s (issue #282,
+measurement of 2026-12-03).
+
+**This design assumes the router flushes when F = 0.** That is what RFC 4724 §4.2 requires, and
+RFC 8538 keeps the rule (§4: if the bit is not set "the relevant routes will be flushed").
+GoBGP 4.5.0 was seen keeping stale routes until End-of-RIB with F = 0; that is one
+implementation's behaviour, and nothing here or in the operator documentation relies on it.
+
+### Decision
+
+1. `[daemon] forwarding_state_after_restart` (bool, default `false`). When on, the first OPEN to
+   each peer after a **planned restart** sets F for IPv4 and IPv6 unicast. Every other OPEN is
+   unchanged: before this the first OPEN after any start had F = 0, and an OPEN that
+   re-establishes a session this process already had has F = 1 (RFC 8538 §4); the R bit is still
+   decided by `restarting` alone.
+2. **Planned restarts only.** A planned restart is a stop on SIGTERM or SIGINT, with
+   `shutdown_mode = "retain"` and the setting on, that ran its shutdown sequence. The stopping
+   process records it in a file, `[daemon] planned_restart_record`, by default
+   `<config file>.planned-restart`. Every start removes that file before
+   any session exists, whether the setting is on or off, and believes it only if the removal
+   succeeded. So:
+   - a crash, a SIGKILL, an abandoned stop (a second signal), a `withdraw` stop or a stop with
+     the setting off leaves no record, and the next first OPEN has F = 0;
+   - a record serves at most one start, so a crash after that start is unplanned again;
+   - a start that exits before any session has still removed the record, so the next start has
+     F = 0;
+   - **a start that cannot remove the record still starts, with F = 0, degraded** (the
+     owner's decision, replacing an earlier refuse-to-start design). F is cleared before any
+     OPEN and the start takes the normal cold-start path: the replay hold, then End-of-RIB.
+     R is unaffected: R says the speaker restarted, F says forwarding was preserved, and a
+     cleanup failure only removes the evidence for the second. The start reports
+     `planned_restart_record_stuck` as degraded for its whole life, on `/readyz` and in
+     `pathvectord_health_degraded{reason}`, with the path, the removal error and the taint
+     (below) in the detail and in a structured error log line.
+
+     Refusing to start was rejected. It turns a cleanup failure into withdrawing everything
+     the daemon originates, and blocks recovery. Starting with F = 0 has a cost: the router
+     removes the routes it kept (RFC 4724 §4.2, "if the "Forwarding State" bit for a specific
+     address family is not set in the newly received Graceful Restart Capability ... the
+     Receiving Speaker MUST immediately remove all the stale routes from the peer that it is
+     retaining for that address family"). So blocking can lapse until the replayed routes
+     arrive. That is the same cost as a restart without the setting, and the daemon stays up to
+     repair it;
+   - **the intent: a record is evidence for the first start after its planned stop.** A start
+     that could not remove the record is that first start, so a later start must not believe
+     the record, including the one that finally removes it. The failing start must leave a
+     trace that later starts see. It cannot write to the record's directory (that is what
+     failed), so it changes the record file itself, which needs no directory permission:
+     - it rewrites the file in place to `state = untrusted`, which needs write permission on
+       the file. Only a record holding the line `state = planned`, which only the stop writes,
+       is believed;
+     - failing that, it sets the file's modification time to the epoch, which needs only
+       ownership. That puts it past any Restart Time.
+
+     So reuse is prevented when either the removal or one of the taints succeeds, and only
+     then. Other mechanisms were considered:
+     - a nonce or boot-id binding checked against "seen" state needs that state written
+       somewhere;
+     - a taint marker in a second directory needs a second location that is writable when
+       the first is not, and none is guaranteed (the FIB journal and the sidecar default to the
+       configuration's directory, which is often the read-only one);
+     - comparing with evidence of a later start needs a write the daemon does not otherwise
+       make at each start.
+
+     When neither removal nor taint works, reuse is not prevented: see "Accepted limitation"
+     below;
+   - a record is also believed only if it is no older than the Restart Time this configuration
+     advertises (from its modification time; a time in the future is not believed). RFC 4724
+     §4.2: "If the session does not get re-established within the "Restart Time" that the peer
+     advertised previously, the Receiving Speaker MUST delete all the stale routes from the
+     peer that it is retaining." So an older record could not preserve anything. This bounds,
+     for example, a planned stop followed by days down.
+
+   - **the removal is made durable before the record is believed**: after the unlink, the
+     record's directory is flushed, as the stop's write is. Otherwise, after a power loss once
+     sessions are open, the record could reappear and be believed by a start after an unplanned
+     stop. A flush that fails gives F = 0 and `planned_restart_record_not_durable`, degraded;
+   - **nothing at the record's path is followed.** The path may be in a directory others can
+     write. The start checks it without following it (`lstat`) and opens it with `O_NOFOLLOW`,
+     continuing only if the opened descriptor is a regular file (`fstat`). The taint truncates and
+     backdates only through such a descriptor, never through the name. A symlink, a directory or
+     anything else that is not a regular file is not a record: it is left untouched, F = 0, and
+     the start reports `planned_restart_record_not_a_file`, degraded, whatever the setting.
+     `pathvectord check` warns on a record path that is a symlink. The stop's write and the
+     startup probe already never follow one: they unlink the temporary name, create it with
+     `O_EXCL`, and rename over the record's name.
+
+   Errors fall to the old behaviour, F = 0, except in the accepted limitation below.
+3. **Validation refuses the setting** (`pathvectord check` and startup alike, ADR-015) unless
+   all of the following hold, with one error for each that does not:
+   - `graceful_restart_time > 0`, or no family is listed and there is no bit to set;
+   - `replay_timeout > 0`, so that End-of-RIB follows the controller's replay (below);
+   - `replay_timeout` below the advertised (clamped) Restart Time: the hold alone must fit inside
+     the router's reconnection deadline. Without the setting this is still only a warning;
+   - `fib_install = false`;
+   - `shutdown_mode = "retain"`.
+4. End-of-RIB ordering is unchanged and is what makes the bit safe. The replay hold (ADR-019)
+   starts no session before `CompleteReplay` or `replay_timeout`. Each session's initial update
+   is the whole Adj-RIB-Out, and End-of-RIB is sent once every prefix of it has been sent
+   (`outbound_queue.rs`, "End-of-RIB"). So at the router, End-of-RIB follows the replayed set,
+   and its §4.2 sweep removes exactly the blocks the controller did not replay.
+
+### Rationale
+
+**The clauses**, re-read from rfc-editor.org on 2026-12-04. RFC 4724 is updated only by RFC 8538
+(rfc-editor.org metadata), which does not change the clauses below except where noted.
+
+- RFC 4724 §3 defines the bit: "the Forwarding State (F) bit, which can be used to indicate
+  whether the forwarding state for routes that were advertised with the given AFI and SAFI has
+  indeed been preserved during the previous BGP restart. When set (value 1), the bit indicates
+  that the forwarding state has been preserved."
+- RFC 4724 §4.1: "Unless allowed via configuration, the "Forwarding State" bit for an address
+  family in the capability can be set only if the forwarding state has indeed been preserved for
+  that address family during the restart."
+- RFC 4724 §4.1: "If one wants to apply graceful restart only when the restart is planned (as
+  opposed to both planned and unplanned restart), then one way to accomplish this would be to set
+  the Forwarding State bit to 1 after a planned restart, and to 0 in all other cases." Decision 2
+  is this sentence.
+- RFC 4724 §4.2: once re-established with F clear the receiver "MUST immediately remove all the
+  stale routes"; with F set it "MUST replace the stale routes by the routing updates received from
+  the peer. Once the End-of-RIB marker for an address family is received from the peer, it MUST
+  immediately remove any routes from the peer that are still marked as stale for that address
+  family." And: "If the session does not get re-established within the "Restart Time" that the
+  peer advertised previously, the Receiving Speaker MUST delete all the stale routes".
+- RFC 4724 §4: "The End-of-RIB marker MUST be sent by a BGP speaker to its peer once it completes
+  the initial routing update". Decision 4.
+- RFC 8538 §4: "Once the session is re-established, both BGP speakers SHOULD set their Forwarding
+  State bit to 1. If the Forwarding State bit is not set, then, according to the procedures in
+  Section 4.2 of [RFC4724], the relevant routes will be flushed". This SHOULD is about sessions
+  where "N" was exchanged and a NOTIFICATION other than Hard Reset ended the session.
+  **"N" is not a prerequisite for this setting**: it matters only where a NOTIFICATION ends the
+  session, and only if both peers sent it (RFC 8538 §§2–4). After a `retain` stop a router with
+  "N" exchanged retains through the Cease (RFC 8538 §4), and one without "N" retains because no
+  NOTIFICATION is sent (RFC 4724 §4.2, ADR-026). Either way the F bit is what decides the flush.
+- RFC 8538 §4.1 makes the receiver's stale timer mandatory, suggested default 180 s: a second
+  deadline, independent of the Restart Time.
+
+**Why an origination-only speaker with `fib_install = false` may set the bit.** §3 speaks of "the
+forwarding state for routes that were advertised". For a router that is its own FIB: the entries
+that carry traffic for those routes through it. pathvectord with `fib_install = false` programs
+no forwarding state at all. The host's forwarding table is not written by BGP, so a restart of
+the daemon neither removes nor changes anything in it, and the traffic for the advertised blocks
+is forwarded (or discarded) by the router and by whatever the next hops name, none of which
+depends on the daemon process. In that reading the forwarding state for the advertised routes
+is unchanged by the restart, so "has indeed been preserved" is literally true.
+
+**The weakness, stated plainly.** That reading is an interpretation. RFC 4724 was written for a
+speaker whose forwarding plane outlives its control plane; a speaker that forwards nothing makes
+the claim vacuously true rather than demonstrated. The bit also carries a second meaning to the
+receiver: "keep my old routes until my End-of-RIB", which is a statement about the **control
+plane** (the old routes are still what I mean to advertise), and a daemon that lost its
+originated routes on restart cannot know that until the controller has replayed. This decision
+relies on §4.1's "Unless allowed via configuration" for that part, and on decision 4 to make it
+true by the time it matters: End-of-RIB is sent only after the replay, so the routes the router
+keeps until then are exactly those the controller is about to confirm, and the sweep removes the
+rest. Where the advertised next hops are this host and the router forwards to it, or a block's
+meaning depends on anything that runs only with the daemon, the claim is false, and no check
+here can detect it. **So this is a deliberate, opt-in deviation from the default rule of §4.1,
+permitted by its configuration clause, for an operator who has confirmed those conditions.**
+
+**Why planned restarts only.** The §4.1 sentence above names this split. After a crash the same
+forwarding argument holds, but the stop was not chosen: nothing ensured the controller is ready
+to replay, and the restart may repeat. With F = 0 after a crash the router flushes at
+reconnection, which bounds how long a block withdrawn during the outage can stay (below). Whether
+crashes should also set the bit is an **open question for the owner**, pending the router team.
+This does not mean blocks vanish at once after a crash: a Graceful Restart router keeps them
+stale until the session returns, the Restart Time passes or its stale timer fires (the
+obsolete-block bound below, F = 0 column).
+
+### The two bounds
+
+Times are measured from the stop (for a crash, from when the router detects it):
+
+- `D` downtime, `S` startup to ready, `P` replay until `CompleteReplay` (at most `replay_timeout`,
+  then release with what was sent), `C` connect retries and session establishment, so the
+  session is back at `R = D + S + P + C`;
+- `U` from Established until a block's UPDATE is processed at the router, and `E` until
+  End-of-RIB is (`U ≤ E` for a block in the initial update);
+- `RT` the Restart Time the stopped process advertised, capped by any local limit at the router;
+  `ST` the router's stale timer. When each starts is router-specific (an operator question).
+
+| | Planned, setting on (F = 1) | Setting off, or a crash (F = 0) | `withdraw`, or no Graceful Restart |
+|---|---|---|---|
+| Longest a wanted block is missing | **0** if `R < RT` and `R + E < ST`; otherwise from `min(RT, ST)` to `R + U`. A block replayed only after a timeout release: from `R + E` to its UPDATE | from `R` to `R + U` (≈ `U`); if `R ≥ RT`, from `RT` | from the stop to `R + U` |
+| Longest an obsolete block (withdrawn while down) lingers | `min(R + E, ST)` if `R < RT`, else `min(RT, ST)` | `min(R, RT, ST)` | 0 (withdrawn at the stop) |
+
+So the setting trades a shorter missing interval for a longer obsolete one: by `E`, the time
+the initial update takes, at most `ST`. A longer `RT` or `ST` lengthens both the window in which
+the restart can succeed and how long an obsolete block can stay.
+
+Measured with BIRD 3.4.1 (2026-12-04; details in `PERSISTENCE.md`). At 3M routes, one receiver,
+2 runs each: the setting on never left the receiver short (minimum 3,000,000); off, with `retain`,
+it fell to 0 and was short for 6.63 and 8.25 s. With three blocks and 2 s down, the block withdrawn
+while down was gone 2.50 s after the stop with the setting (End-of-RIB) and 2.48 s without (the
+flush), and BIRD logged no removal of a wanted block only with the setting after a planned stop.
+
+**The budget.** `D + S + P + C` must fit comfortably inside `RT` (validation refuses
+`replay_timeout ≥ RT` with the setting on, but cannot know `D`, `S` or `C`), and `R + E` inside
+`ST`. The operator questions are in `PILOT_RUNBOOK.md` section 6.
+
+### Alternatives
+
+- **Persist the originated set and re-advertise it at startup** (issue #282 option b): a second
+  owner of origination state, older than the controller's intent; with F = 0 the flush still
+  happens. Rejected.
+- **Hold End-of-RIB alone** (option c): already done by the replay hold; without F = 1 the flush
+  happens at the OPEN, before End-of-RIB.
+- **Accept and document the gap** (option d): what the setting's default keeps.
+- **Longer stale timers** extend survival only by also extending how long obsolete blocks stay.
+  For stronger continuity the preferred direction is **two speakers fed the same authoritative
+  state, withdrawals included** (#285), so that a restart of one is covered by the other. Not
+  implemented here.
+
+### Accepted limitation: a record that can be neither removed nor tainted
+
+Accepted by the owner. It is recorded here and as an operational boundary in
+`PRODUCTION_READINESS.md` (PR-7).
+
+- **Condition.** A start finds a record and can neither remove it nor taint it: a read-only
+  filesystem, or a file the daemon neither owns nor can write. That start runs with F = 0 and
+  reports `planned_restart_record_stuck` with "NOT tainted" in the detail. A later start that
+  *can* remove the record, while it is still within the Restart Time, believes it and sets F = 1
+  on its first OPEN.
+- **Consequence.** That F = 1 is false. It tells the router that forwarding state was preserved
+  across a restart that was not the planned one. The routes the router then keeps as stale are
+  those of the process in between, which ended without a planned stop. Their next hops may no
+  longer forward. The result can be a **temporary forwarding blackhole**, not only obsolete
+  blocks staying too long.
+- **Duration.** The Restart Time bounds only how long a record is *accepted*. It does not bound
+  the disruption that follows. Once the session is back, the router keeps the stale routes until
+  updates replace them, until our End-of-RIB, or until its stale-route timer, whichever comes
+  first. RFC 4724 §4.2: "The Receiving Speaker MUST replace the stale routes by the routing
+  updates received from the peer. Once the End-of-RIB marker for an address family is received
+  from the peer, it MUST immediately remove any routes from the peer that are still marked as
+  stale for that address family. To put an upper bound on the amount of time a router retains
+  the stale routes, an implementation MAY support a (configurable) timer that imposes this upper
+  bound." RFC 8538 §4.1 changes that MAY to "MUST support a (configurable) timer, called the
+  "stale timer"", default 180 s, which "MAY provide the option to disable the timer". So the
+  timer may be absent (a router following only RFC 4724) or disabled. The disruption then lasts
+  until our updates and End-of-RIB arrive: the replay hold plus the initial update, normally,
+  and longer if the controller does not replay.
+- **Why a second writable location was not required.** None is guaranteed. The FIB journal
+  and the sidecar default to the configuration's directory, which is often the read-only one.
+  A runtime directory does not survive a reboot. Requiring one would add a configuration
+  dependency for a case that needs a read-only filesystem or broken ownership, and that already
+  raises an alarm.
+- **Mitigation.** It needs an operator to act. On `planned_restart_record_stuck` with "NOT
+  tainted", delete the record before the next start, or turn the setting off until it is gone
+  (`PILOT_RUNBOOK.md` section 5).
+
+### Consequences
+
+- With the setting off, behaviour is unchanged, except that every start removes a stale
+  record if one exists.
+- The record's path, and its temporary file, may not be the configuration file, the sidecar or
+  the FIB journal, or their temporary files. This is checked on resolved paths (relative paths,
+  `..` and symlinked directories followed), and with the setting off too, since every start
+  removes the record whatever the setting.
+- A record directory the daemon cannot write makes the setting a no-op. That is reported at
+  startup, but it is not refused, because the fallback is F = 0 and refusing would stop all
+  origination. Specifically: a validation warning, a WARN, and
+  `planned_restart_record_unwritable` as degraded on `/readyz` and the metrics. A record path
+  shared with another file is refused.
+- The router must be a Graceful Restart helper that reads the bit, and accept our Restart Time;
+  neither is verified on the target router.
+- Open questions for the owner and the router's operators: should a crash also set the bit; does
+  the router honour F (flushing at F = 0); its local restart-time cap and stale timer and when
+  each starts; whether the advertised next hops forward without this host.
+- Evidence: `pathvectord/tests/forwarding_state_after_restart.rs` (the bit on the wire after a
+  planned stop, a crash, a crash after a planned restart, and with the setting off; End-of-RIB
+  after exactly the replayed set); `pathvector-e2e/tests/forwarding_state_bird.rs` (BIRD
+  receives F set after a planned restart with the setting, keeps the blocks and ends the restart
+  at End-of-RIB; it receives F clear without the setting or after a crash and ends the restart at
+  establishment, before End-of-RIB; the withdrawn block goes by End-of-RIB); unit tests for the
+  encoding and each refusal.
 
 ## ADR-028 — RTR: a contradictory record ends the session, and the resume point is the last completed serial
 
@@ -1565,3 +1923,339 @@ blocking later is a one-line change once a target has been chosen from observed 
   product component dropped from 96.90% to 94.27% when untested product code was added,
   but no project status was posted to pass or fail. The status configuration takes effect
   only on a plan that includes project coverage.
+
+---
+
+## ADR-032 — A dead session task is a lost connection, and is replaced after a backoff
+
+**Date:** 2026-12-04  
+**Status:** Accepted (issue #223)
+
+### Context
+
+A peer's session task can end without being retired: it panics, or returns where it
+should not. Before this decision the daemon only noticed (`peer_session_task_dead`,
+issue #235): the peer stayed registered with every route it had sent, the peer was
+still treated as having been sent what its Adj-RIB-Out held, and no session was started
+until `RemovePeer`. For an origination-only deployment that means the blocks stop
+changing and nothing recovers by itself.
+
+When the task dies its socket is dropped without a NOTIFICATION. To the peer, that is a
+TCP connection that closed. To this daemon, it is the same: RFC 4271 §8.2.2 Event 18
+(`TcpConnectionFails`) in Established, where the local system "deletes all routes
+associated with this connection".
+
+### Decision
+
+1. **Routes: the same teardown as a lost connection.** If the session was Established,
+   the event loop runs `handle_session_terminated` with `TerminationReason::Unclean`,
+   the path a connection that drops without a NOTIFICATION takes. That includes Graceful
+   Restart. RFC 4724 §4.2: "When the Receiving Speaker detects termination of the TCP
+   session for a BGP session with a peer that has advertised the Graceful Restart
+   Capability, it MUST retain the routes received from the peer for all the address
+   families that were previously received in the Graceful Restart Capability and MUST
+   mark them as stale routing information." RFC 8538 §1 gives the same reasoning for a
+   reset this side chooses: "When a BGP session is reset, both speakers operate as
+   "Receiving Speakers" according to [RFC4724], meaning they retain each other's routes",
+   so that the speaker can "continue forwarding while the BGP speaker restarts the session
+   to handle errors detected in BGP".
+
+   Retention is honest here. Graceful Restart protects the *peer's* routes against a
+   break in the session, and the peer did not fail: its forwarding is unaffected, which
+   is the case retention is meant for. What the peer had sent was applied by the event
+   loop, not by the dead task, so the Adj-RIB-In is exactly what the peer advertised up
+   to the last UPDATE the session forwarded; anything lost in flight is lost as on a
+   dropped connection, and the replacement session's End-of-RIB sweeps it (§4.2). The
+   retention is bounded as for any loss: by the Restart Time the peer advertised, by
+   RFC 8538 §4.1's stale timer, and without the "N" bit by deleting still-stale routes on
+   a further loss. The peer sees a TCP close without a NOTIFICATION and may retain this
+   daemon's routes in turn, which is what it would do for any unplanned loss.
+
+   If the session was not Established there is nothing to tear down: any earlier session
+   has already reported its end. A Graceful Restart window that is open stays open with
+   its original deadline (as in issue #218).
+
+2. **Adj-RIB-Out.** The non-GR teardown resets the peer's Adj-RIB-Out, as after any
+   loss; with GR the replacement's `Established` resets it. Either way the replacement
+   session is sent the whole table.
+
+3. **Restart: the command processor spawns a replacement.** It owns session spawning
+   (`AddPeer`), so it is the one place a peer's session is created; the event loop only
+   schedules. The replacement is built from the peer's configuration as `AddPeer` builds
+   one (`peer_session`), with the Graceful Restart bits that `AddPeer` would use for a
+   peer this process has been Established with. It is not started while the startup
+   gate holds sessions or a maximum-prefix hold-down is in force: whatever releases those
+   starts it, as it would the original. That is decided when its command sender is
+   installed, under the state write lock that releasing a hold also takes, not when it
+   is built: a hold that expired in between would otherwise find no sender and leave the
+   replacement stopped for good (review of #419).
+
+4. **Backoff.** The delay is 1 s after the first death, doubling with each death in a
+   row up to 5 min. A death more than 10 min after the previous one starts a new run.
+   So a session that panics on every restart is replaced at most a dozen times an hour
+   once the cap is reached, and never in a loop.
+
+5. **Reporting.** The existing machinery, unchanged in shape: the death is counted in
+   `pathvectord_task_failures_total{task="peer_session"}`, the peer is listed in the
+   degraded reason `peer_session_task_dead` (`/readyz` stays ready; the reason is
+   optional) until its replacement is Established or the peer is removed, and each
+   replacement is counted in `pathvectord_task_restarts_total{task="peer_session"}`.
+   Each death is logged at error level with its count in the run and the delay.
+
+Rejected:
+
+- **Flushing the peer's routes even with Graceful Restart** ("a panic is not a planned
+  restart"). RFC 4724 §4.2 does not depend on why the connection ended, and the peer
+  cannot be told otherwise: there is no NOTIFICATION, so the Hard Reset that RFC 8538
+  provides for a full reset cannot be sent. Flushing would make a local fault cost the
+  peer's routes, which GR exists to prevent, while the peer keeps ours.
+- **Restarting from the event loop.** It cannot spawn sessions; giving it the spawner
+  would create a second place sessions are made.
+- **Giving up after N deaths.** The deployment needs the session back; the capped
+  backoff bounds the cost, and the degraded reason and counters make a crash loop
+  visible.
+- **Clearing the degraded reason when the replacement is spawned.** The fault is
+  recovered only once the replacement is Established; a peer that never comes back stays
+  reported.
+
+### Consequences
+
+- A session that dies is withdrawn from (or retained for) the other peers within one
+  event, and is back after about 1 s plus its handshake.
+- A peer that never re-establishes after its task died stays degraded until
+  `RemovePeer`.
+- A session that had stopped retrying under RFC 4486 §4 (ADR-023) and then dies is
+  started again by its replacement, as `StartPeer` would. The bound is per session task;
+  the backoff here is the bound across them.
+- The death of the forwarding task that relays a session's events (not the session
+  task) is not covered: it holds no state and has no code path that can panic, so it is
+  not supervised.
+
+---
+
+## ADR-033 — Whole-table management reads walk the RIB in chunks, without a held snapshot
+
+**Date:** 2026-12-04  
+**Status:** Accepted (issue #107).
+
+### Context
+
+The daemon keeps both Loc-RIBs in an `Arc<RibSnapshot>` and changes them with
+`Arc::make_mut`. A handler that clones the `Arc` can read the table without the lock, but
+while that clone lives, the next write copies both Loc-RIBs under the write lock. `ListRoutes`,
+`WatchRoutes` and `ListOriginatedRoutes` with `page_size = 0` held such a clone while they
+walked the whole table. At 3M routes the copy takes 0.47–0.54 s
+(`lock_hold_survey_originated`), and the write that pays for it is whatever comes next:
+in the deployment profile, a block.
+
+### Decision
+
+1. Those listings, and the pages of a paginated `ListRoutes` or `ListOriginatedRoutes`,
+   read the table 2,048 entries per hold of the read lock, whatever `page_size` asks for.
+   One reader, `read_in_chunks`, takes every such hold. It releases the guard, grows the
+   result and yields between chunks. Each chunk resumes after the last entry read. No
+   clone of the snapshot is kept across a listing. Writes go between chunks and change the
+   RIB in place.
+2. `GetBestRoute` and `ListCandidates` read under the guard rather than from a clone.
+3. A listing is no longer one atomic view of the table. A prefix changed while the listing
+   runs appears as it was when its chunk was read, and one removed before its chunk is
+   absent. No prefix appears twice.
+4. Pagination keeps its guarantees across pages and across the chunks of a page:
+   - pages follow the listing's order: prefix string for `ListRoutes`, address (IPv4,
+     then IPv6) for `ListOriginatedRoutes`;
+   - the page token is the last prefix returned, and the next page starts at the first
+     prefix after it, whether or not the token's prefix still exists;
+   - a prefix present for the whole listing appears in exactly one page;
+   - a prefix added or removed meanwhile may or may not appear, at most once.
+
+   Tests in `grpc_listing_tests.rs` check this while another thread adds and removes
+   prefixes interleaved with the listed ones.
+
+### Consequences
+
+* A block's hold no longer depends on whether a client is reading the table.
+* `WatchRoutes` subscribes before it reads, so every change made during the read is also in
+  the live stream that follows `EndInitial`. A subscriber that applies events in order ends
+  with the current table, as before. Its initial snapshot may already include some of those
+  changes, so the same change can be reported twice.
+* A paged `ListRoutes` call reads every key to sort by prefix string, then converts its page
+  a chunk per hold. A route removed in between is left out of the page.
+* Other users of `snapshot()` that keep the clone only while the read guard is held (route
+  refresh, metrics) never overlap a write and are unchanged.
+
+### Alternative rejected
+
+A persistent (structurally shared) map for the Loc-RIB would make the copy cheap and keep
+listings atomic, but changes the RIB's core data structure and its memory profile at 3M
+routes. Chunked reads fix the hold with a change confined to the handlers.
+
+---
+
+## ADR-034 — A kernel routing-table change re-runs selection only where a next hop resolves differently, in bounded holds
+
+**Date:** 2026-12-04  
+**Status:** Accepted (issue #421, part of #107)
+
+### Context
+
+Every Linux daemon tracks the kernel table next hops resolve against, whether or not it
+installs routes. Each change to that table woke `on_fib_change`, which re-ran best-path
+selection for every Loc-RIB prefix (`LocRib::recompute_all`) in one hold of the state
+write lock: 1.7–2.2 s at 3M originated routes, for any route change on the host, even
+one no next hop resolves through. A block made meanwhile waited for all of it; the
+steady-state budget is a p99 of 100 ms.
+
+RFC 4271 §9.1.2 says what has to happen: "If either the immediate next-hop or the IGP
+cost to the NEXT_HOP (where the NEXT_HOP is resolved through an IGP route) changes,
+Phase 2 Route Selection MUST be performed again", and a route whose NEXT_HOP "is not
+resolvable, or [...] would become unresolvable if the route was installed in the routing
+table [...] MUST be excluded from the Phase 2 decision function". Selection for a prefix
+reads nothing about the kernel table except its candidates' next hops, so a change that
+does not alter how any of those resolve owes it nothing. None of the RFCs that update
+RFC 4271 (4724, 6286, 6608, 6793, 7606, 7607, 7705, 8212, 8654, 9072, 9687, 9774)
+amends §9.1.2 or §9.1.2.1.
+
+Originated routes are not exempt: their `NEXT_HOP` comes from the request (ADR-018) and
+is resolved like any other, so in the origination-only profile every route depends on
+the one or few next hops the controller uses.
+
+### Decision
+
+1. **What a next hop's answers depend on.** `NextHopOracle` gains two optional methods:
+   - `generation()`: a counter that never falls and is raised by every change that can
+     alter an answer, before that answer can be read. The kernel snapshot raises it under
+     its own write lock, together with the change, exactly when it signals the change.
+   - `resolution_token(next_hop)`: a value, compared for equality only, that covers
+     everything the oracle's answers about the next hop depend on except the
+     destination. For the daemon's oracle: the reachability and metric lookups and the
+     full resolution (resolving route's length, table and metric, whether it is
+     attached, the immediate next hop) of each address the next hop carries. The
+     immediate next hop is included because §9.1.2 asks for selection to run again when
+     it changes, even though selection's result cannot change with it.
+2. **Index.** The Loc-RIB keeps, per next hop, the set of prefixes with a candidate
+   through it, maintained where candidates are inserted, replaced and removed, and the
+   token of each next hop as of the last re-resolution.
+3. **Re-resolution.** On a kernel change, `reresolve` reads one token per distinct next
+   hop and queues the dependents of every next hop whose token changed. It evaluates
+   nothing. A next hop that changes again while its dependents are being walked starts
+   its walk again.
+4. **Changes undone before they are seen.** An evaluation made at a generation other
+   than the one the tokens were read at (a block between a change and its notification)
+   marks its prefix dirty, and the next re-resolution owes it a re-run. Without this, a
+   change undone before the next re-resolution would leave the token as cached and the
+   prefix as evaluated in between. For the same reason a token is cached only if it was
+   read with no change in between at the generation the cache describes (the first
+   read sets it); a token read at any other generation is cached as unknown, so the
+   next re-resolution queues its next hop.
+5. **Bounded holds.** The owed prefixes are re-run one at a time against the live oracle
+   and candidates, at most 4,096 or 2 ms per hold (the outbound walk's bound,
+   ADR-022), and what changed is programmed and propagated in the same hold. The event
+   loop takes the next step through an always-ready `select!` branch while work is
+   owed, so session events, timers and management writes interleave, and a loop that
+   replaces another picks the work up.
+6. **Oracles that cannot tell.** An oracle without a generation (test oracles, any
+   future one) re-runs every prefix with a next hop on every change, still paged.
+
+Rejected:
+
+- **Paging the whole recompute without an index** (the issue's alternative): it bounds
+  the holds but still re-runs 3M prefixes for a change that touches none of them, and
+  keeps the daemon busy for seconds after every host route change.
+- **Indexing by the kernel prefix that changed**, from netlink: it needs the change set
+  carried through the coalescing watch channel, and the longest-match rules (a new more
+  specific route, a reject route, the self-resolution check) would be computed a second
+  time outside the oracle. Comparing the oracle's own answers per next hop is exact by
+  construction, and the number of distinct next hops is small.
+- **Re-reading a token on every insert** instead of the generation check: one more
+  longest-prefix match per route on the origination path.
+
+### Consequences
+
+- A kernel change no next hop resolves through costs one token per distinct next hop
+  and re-runs nothing.
+- A change that alters the resolution of the deployment's next hop still re-runs every
+  route through it, in holds of a few milliseconds; routes not yet reached keep their
+  previous selection until the walk gets to them (about 1 s at 3M for a change that
+  changes no selection, 5–8 s for one that withdraws or restores them all).
+- A chunked listing (ADR-033) can read between two steps of a walk, so it may show some
+  of a next hop's dependents re-selected and others not yet. That is the same
+  non-atomic view ADR-033 accepts for any write between chunks; each prefix it shows is
+  as selection last left it.
+- The re-run is bounded, but what it changed is propagated in the same hold. When a
+  change withdraws or restores every route, building that outbound work made a hold of
+  up to 31 ms in the daemon and up to about 100 ms in the in-process survey, against
+  single holds of 7–25 s before. Bounding that propagation is part of #107.
+- The index costs about 45 MiB at 3M originated routes (RSS +2,074 MiB after
+  origination, against +2,029 MiB before).
+- The token is only as complete as the oracle makes it. `DaemonOracle` builds it from
+  the same lookups `is_reachable`, `igp_metric` and `is_resolvable_for` use; the install
+  slot, their only other input, is fixed at start-up.
+
+---
+
+## ADR-050 — The Loc-RIB keeps no prefix tree; longest-prefix match probes each length
+
+**Date:** 2026-12
+**Status:** Accepted
+
+### Context
+
+The Loc-RIB kept each prefix's winning peer in a `routemap::RouteMap`, a stride-4
+tree bitmap without path compression, beside the candidate hash map and the ordered
+set of prefixes that resumable walks use (ADR-022). A /128 with its own interface ID
+built a chain of 16–20 single-child nodes. Measured on the structure alone: 143 bytes
+a prefix for IPv4, 2,850 for the capacity harness's IPv6 mix (75% /128s each in its
+own /64, 22% /64s, 3% /48s) and 5,100–5,500 for random /128s. pathvectord held 9.5 GiB
+at 3M originated IPv6 routes against 1.5 GiB for IPv4, so IPv6 could not be offered
+at the same scale.
+
+The tree's one capability that the hash map and ordered set lack is longest-prefix
+match. `LocRib::longest_match` had no caller outside tests and a benchmark: the daemon
+resolves next hops through the kernel's table (`pathvector-sys`), not the Loc-RIB, and
+the next-hop dependency tracking of #421 indexes prefixes by next hop, not by covering
+prefix.
+
+### Decision
+
+1. **The winner is an index into the prefix's candidate list**, stored in the
+   candidate map's entry (`best_table::Candidates`). It takes four bytes of what was
+   padding in the bucket, needs no key of its own, and is read by the hash lookup the
+   Loc-RIB already does for the candidates. `BestTable::set` remains the only way to
+   change a winner, and updates the per-peer win counts and the ordered set with it.
+2. **`best_routes()` walks the ordered set**, so it yields prefixes in ascending
+   order, as `best_prefixes_after` does. Before, it followed the tree's depth-first
+   order; nothing depended on that (its production caller, Graceful Restart expiry,
+   collects the prefixes; the management listings walk `best_prefixes_after`, ADR-033).
+3. **`longest_match` probes each prefix length**, longest first: at most 33 hash
+   lookups for IPv4 and 129 for IPv6. It keeps its contract and its tests.
+4. **The Adj-RIB-Out is keyed by each route's own NLRI** (a `hashbrown::HashTable`),
+   not by a copy of it, which saved 24 of an IPv6 bucket's 120 bytes and 8 of IPv4's 96.
+
+Rejected:
+
+- **A hash map from prefix to winner, beside the candidates.** 85–110 bytes a prefix
+  at 1M–3M, where the index costs 11–17, and a second hash lookup per mutation.
+- **A `BTreeMap` from prefix to winner, replacing the ordered set.** 45–68 bytes a
+  prefix, but each lookup walks the tree: 47 ns for the IPv6 mix and 200–600 ns for
+  random /128s at 1M–3M, against 27–30 ns for a hash probe, on a path taken several
+  times per insert.
+- **A path-compressed tree, kept for `longest_match`.** Nothing in production needs
+  longest-prefix match over the Loc-RIB. If something does, it can build a compressed
+  tree where it is needed.
+- **A single-candidate inline list.** Would save the 32-byte list allocation of a
+  prefix with one candidate, but grows every bucket by 8 bytes, which the map's
+  power-of-two capacity multiplies by 1.1–2.3: a net 15–20 bytes a prefix for a type
+  on the hot path (estimated from the bucket sizes, not measured). Not taken.
+
+### Consequences
+
+- At 20,000 prefixes (dhat, requested bytes, `pathvector-rib/tests/memory_per_prefix.rs`),
+  Loc-RIB state is 113 bytes a prefix for IPv4 (230 before), 161 for the IPv6 mix
+  (2,968) and 154 for random /128s (5,630). The test holds it to 200 / 250 and fails
+  on the tree.
+- IPv6 now costs about what IPv4 does per route; see the changelog for the daemon's RSS
+  at 1M and 3M.
+- `longest_match` is O(address width) rather than O(stride depth). A caller that
+  forwards through the Loc-RIB at a high rate would need its own structure.
+- `pathvector-rib` no longer depends on `routemap` (`pathvector-policy` and
+  `pathvector-rpki` still do).

@@ -7,6 +7,7 @@ use super::{
     asn::{self, is_last_asn},
 };
 use crate::config::DaemonConfig;
+use crate::shutdown::ShutdownMode;
 
 /// RFC 4724 §3: the Restart Time field is 12 bits.
 const MAX_RESTART_TIME: u16 = 4095;
@@ -46,6 +47,7 @@ pub(super) fn check(config: &DaemonConfig, report: &mut Report) {
     check_identity(config, report);
     check_timers(config, report);
     check_fib(config, report);
+    check_forwarding_state(config, report);
     if let Some(rpki) = &config.rpki {
         if rpki.host.trim().is_empty() {
             report.error(
@@ -149,6 +151,67 @@ fn check_fib(config: &DaemonConfig, report: &mut Report) {
             daemon("fib_table"),
             "255 is the Linux `local` table, which holds this host's own addresses and is \
              consulted before every other; BGP routes do not belong there",
+        );
+    }
+}
+
+/// ADR-027: `forwarding_state_after_restart` sets the Forwarding State bit,
+/// which says the forwarding of our routes "has indeed been preserved during
+/// the previous BGP restart" (RFC 4724 §3). RFC 4724 §4.1 lets configuration
+/// allow it ("Unless allowed via configuration"); this is what makes that
+/// configuration honest, and each missing condition is its own error.
+fn check_forwarding_state(config: &DaemonConfig, report: &mut Report) {
+    if !config.forwarding_state_after_restart {
+        return;
+    }
+    let field = daemon("forwarding_state_after_restart");
+    if config.graceful_restart_time == 0 {
+        report.error(
+            field.clone(),
+            "needs graceful_restart_time > 0: with 0 no address family is listed in the \
+             Graceful Restart capability, so there is no Forwarding State bit to set and peers \
+             retain nothing (RFC 4724 §3)",
+        );
+    }
+    if config.replay_timeout == 0 {
+        report.error(
+            field.clone(),
+            "needs replay_timeout > 0: without the replay hold the sessions open, and \
+             End-of-RIB goes out, before the controller has replayed, so a peer that kept our \
+             routes would remove the ones not yet replayed at End-of-RIB (RFC 4724 §4.2)",
+        );
+    }
+    let advertised = config.graceful_restart_time.min(MAX_RESTART_TIME);
+    if advertised > 0 && config.replay_timeout >= advertised {
+        report.error(
+            field.clone(),
+            format!(
+                "needs replay_timeout ({}) below the advertised Restart Time ({advertised}): \
+                 the downtime, startup, the hold and session establishment must all fit \
+                 inside it, or peers delete the retained routes before the session returns \
+                 (RFC 4724 §4.2) and the bit protects nothing",
+                config.replay_timeout
+            ),
+        );
+    }
+    if config.fib_install {
+        report.error(
+            field.clone(),
+            "needs fib_install = false: startup removes the kernel routes the previous run \
+             installed, so forwarding through this host is not preserved across a restart \
+             (RFC 4724 §4.1: the bit \"can be set only if the forwarding state has indeed been \
+             preserved\")",
+        );
+    }
+    if config.shutdown_mode != ShutdownMode::Retain {
+        report.error(
+            field,
+            format!(
+                "needs shutdown_mode = \"retain\", not \"{}\": the bit is set only after a \
+                 planned restart (RFC 4724 §4.1), which is a `retain` stop, and `withdraw` has \
+                 peers drop our routes at the stop anyway",
+                config.shutdown_mode
+            ),
         );
     }
 }

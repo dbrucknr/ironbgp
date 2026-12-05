@@ -345,10 +345,21 @@ fn is_link_local_v6(addr: Ipv6Addr) -> bool {
 /// route also covers them, because the kernel does not fall back to a shorter
 /// prefix once a negative route is selected. See the `route` module docs for
 /// the kernel source and for how `throw` is treated.
-#[derive(Debug, Default, Clone, PartialEq)]
+///
+/// Equality compares the routes only, not the [`generation`](Self::generation).
+#[derive(Debug, Default, Clone)]
 pub struct FibSnapshot {
     pub(crate) v4: RouteMirror<KernelRouteV4>,
     pub(crate) v6: RouteMirror<KernelRouteV6>,
+    /// Raised by every change that can alter a lookup, under the same write
+    /// lock as the change itself.
+    pub(crate) generation: u64,
+}
+
+impl PartialEq for FibSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.v4 == other.v4 && self.v6 == other.v6
+    }
 }
 
 impl FibSnapshot {
@@ -356,6 +367,20 @@ impl FibSnapshot {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// How many changes to tracked routes this snapshot has seen: raised,
+    /// under the write lock, by every change that is then signalled on the
+    /// change channel, and never lowered. A lookup made at one generation
+    /// answers as every other lookup made at it does.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Records a change to tracked routes.
+    pub(crate) fn bump(&mut self) {
+        self.generation += 1;
     }
 
     /// Whether both snapshots hold the same tracked routes, so every lookup
@@ -601,6 +626,19 @@ impl KernelOracle {
             .read()
             .expect("FibSnapshot RwLock poisoned")
             .igp_metric_v6(addr)
+    }
+
+    /// [`FibSnapshot::generation`] of the live snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `FibSnapshot` `RwLock` is poisoned.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.snapshot
+            .read()
+            .expect("FibSnapshot RwLock poisoned")
+            .generation()
     }
 
     /// [`FibSnapshot::resolve_v4`] on the live snapshot.

@@ -47,11 +47,18 @@ replacement route with an unresolvable `NEXT_HOP` — always yields `Withdrawn`,
 and a prefix that never had a best route never does.
 
 `LocRib::best_win_count(peer)` answers "how many prefixes does this peer
-currently win?" in O(1). The winner map and the per-peer counts live in one
-private type whose single mutator updates both, so the counts cannot drift from
-the table; a property test checks them against a full recount after every step
+currently win?" in O(1). Each prefix's winner is an index into its own
+candidate list, and the per-peer counts and the ordered set of prefixes with a
+winner live in one private type whose single mutator updates all three, so the
+counts cannot drift from the table; a property test checks them against a full recount after every step
 of arbitrary insert / withdraw / peer-down / reachability sequences. Management
 reads use it instead of scanning the table once per peer.
+
+`best_routes()` yields prefixes in ascending order (network address, then
+length), as `best_prefixes_after` does. The Loc-RIB keeps no prefix tree:
+`longest_match` probes each prefix length in the hash table, which is enough
+for its callers (tests and diagnostics; the daemon forwards through the kernel)
+and saves the 2.9–5.5 KB a /128 cost in an uncompressed tree (ADR-050).
 
 ### Adj-RIB-Out — the outbound view
 

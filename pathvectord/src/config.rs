@@ -46,6 +46,14 @@ pub struct Config {
     /// What the sidecar added. Set by `persistence::restore`.
     #[serde(skip)]
     pub(crate) restored: crate::persistence::Restored,
+    /// Where a planned restart is recorded (`planned_restart.rs`). Not
+    /// present in TOML: `preflight` sets it beside the configuration file.
+    #[serde(skip)]
+    pub(crate) planned_restart_record: Option<PathBuf>,
+    /// How the previous process stopped. Set at startup, before any session,
+    /// from `planned_restart_record`.
+    #[serde(skip)]
+    pub(crate) previous_stop: crate::planned_restart::PreviousStop,
 }
 
 /// The two routing tables of the kernel integration.
@@ -97,6 +105,9 @@ impl DaemonConfig {
     }
 }
 
+// Each bool is a separate TOML key an operator sets; they are not a state
+// machine in disguise.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Deserialize)]
 pub struct DaemonConfig {
     /// This speaker's AS number. AS 0 and AS_TRANS are refused by
@@ -322,7 +333,8 @@ pub struct DaemonConfig {
     /// startup removes the kernel routes of a previous run (RFC 4724 §4.1), and
     /// set afterwards. So a lost session does not flap our routes at the peer,
     /// but a restart of pathvectord does: the peer removes them when the new
-    /// session establishes and learns them again.
+    /// session establishes and learns them again. After a planned restart,
+    /// `forwarding_state_after_restart` sets it on the first OPEN too.
     ///
     /// Set to `0` (the default) to list no address family.  Peers
     /// will still receive the GracefulRestart capability (required for EOR
@@ -418,6 +430,67 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub replay_timeout: u16,
+    /// Set the Forwarding State (F) bit for IPv4 and IPv6 unicast in the
+    /// first OPEN to each peer after a **planned** restart, so that a peer
+    /// that kept our routes across the restart keeps them until our
+    /// End-of-RIB instead of removing them when the session returns (RFC 4724
+    /// §4.2). Off by default. See ADR-027 and `PERSISTENCE.md`.
+    ///
+    /// A planned restart is one whose previous process stopped on SIGTERM or
+    /// SIGINT with `shutdown_mode = "retain"` while this was on: that stop
+    /// leaves a record at `planned_restart_record` (by default beside the
+    /// configuration file), and the next start removes it. After a
+    /// crash, a kill or any other stop there is no record and F stays clear,
+    /// as without this setting (RFC 4724 §4.1: "set the Forwarding State bit
+    /// to 1 after a planned restart, and to 0 in all other cases").
+    ///
+    /// F says the forwarding of our routes was preserved across the restart.
+    /// That is true only when it does not depend on this host, so the setting
+    /// is refused unless all of these hold:
+    ///
+    /// - `graceful_restart_time > 0` (otherwise no family is listed);
+    /// - `replay_timeout > 0`, so that End-of-RIB follows the controller's
+    ///   replay, and the peer's sweep at End-of-RIB removes exactly what was
+    ///   not replayed;
+    /// - `fib_install = false`, since startup removes the routes a previous
+    ///   run installed;
+    /// - `shutdown_mode = "retain"`.
+    ///
+    /// The operator must also check that the next hops of the advertised
+    /// routes forward without this host. A route withdrawn while the daemon
+    /// was down stays at the peer, stale, until our End-of-RIB.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as                       = 65001
+    /// bgp_id                         = "10.0.0.1"
+    /// fib_install                    = false
+    /// graceful_restart_time          = 300
+    /// replay_timeout                 = 60
+    /// shutdown_mode                  = "retain"
+    /// forwarding_state_after_restart = true
+    /// ```
+    #[serde(default)]
+    pub forwarding_state_after_restart: bool,
+    /// Where a planned restart is recorded for `forwarding_state_after_restart`
+    /// (ADR-027). Unset, it is the configuration file's path with
+    /// `.planned-restart` appended. Its directory must be writable by the
+    /// daemon's user: the stop writes the file and the next start removes it.
+    /// Where the configuration directory is not writable (often `/etc`), set
+    /// this to a path in a state directory the daemon owns. Startup warns,
+    /// and `/readyz` reports `planned_restart_record_unwritable`, if the
+    /// directory cannot be written while the setting is on; every restart
+    /// then clears the Forwarding State bit, as with the setting off.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as                       = 65001
+    /// bgp_id                         = "10.0.0.1"
+    /// forwarding_state_after_restart = true
+    /// planned_restart_record         = "/var/lib/pathvectord/planned-restart"
+    /// ```
+    #[serde(default)]
+    pub planned_restart_record: Option<PathBuf>,
     /// RPKI Route Origin Validation via the RTR protocol (RFC 8210 / RFC 6810).
     ///
     /// When present, pathvectord connects to an external RPKI validator
@@ -981,10 +1054,12 @@ pub struct PeerConfig {
     /// a Shutdown Communication only with Administrative Shutdown or
     /// Administrative Reset (ADR-024).
     ///
-    /// At the wire layer, a longer string is cut to the whole characters that
-    /// fit in 128 bytes: RFC 9003 §3 allows up to 255 only toward a peer known
-    /// to support it, which cannot be known.
-    /// When omitted the CEASE carries no diagnostic payload.
+    /// At most 128 bytes of UTF-8 (RFC 9003 §3 allows up to 255 only toward a
+    /// peer known to support it, which cannot be known) and no control
+    /// characters (RFC 9003 §6): the same [`ShutdownMessage`] rules as
+    /// `[daemon] shutdown_message`, so a value that breaks them is refused when
+    /// the file is read rather than cut or sent as given (issue #341).
+    /// When omitted the peer gets `[daemon] shutdown_message`, if any.
     ///
     /// ```toml
     /// [[peers]]
@@ -993,7 +1068,7 @@ pub struct PeerConfig {
     /// shutdown_message = "going down for maintenance"
     /// ```
     #[serde(default)]
-    pub shutdown_message: Option<String>,
+    pub shutdown_message: Option<ShutdownMessage>,
     /// RFC 4271 §8.1 ConnectRetry timer in seconds.
     ///
     /// How long to wait before retrying a failed TCP connection to this peer.
@@ -1340,6 +1415,115 @@ mod tests {
         // RFC 9003 §3: no more than 128 octets; §6: no line breaks.
         assert!(daemon(&format!("shutdown_message = \"{}\"", "x".repeat(129))).is_err());
         assert!(daemon("shutdown_message = \"a\\nb\"").is_err());
+    }
+
+    /// A `[[peers]] shutdown_message` parsed from TOML, or the error text a
+    /// start and `pathvectord check` would print for it.
+    fn peer_message(value: &str) -> Result<Option<String>, String> {
+        let text = format!(
+            "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n\n\
+             [[peers]]\naddress = \"192.0.2.1\"\nremote_as = 65002\nshutdown_message = {value}\n"
+        );
+        toml::from_str::<Config>(&text)
+            .map(|cfg| {
+                cfg.peers[0]
+                    .shutdown_message
+                    .as_ref()
+                    .map(|m| m.as_str().to_owned())
+            })
+            .map_err(|e| describe_toml_error(&e, Some(&text)))
+    }
+
+    /// Issue #341: a peer's own `shutdown_message` is held to the rules of
+    /// `[daemon] shutdown_message` and refused when the file is read, instead
+    /// of being cut to 128 bytes or sent with a control character in it.
+    ///
+    /// RFC 9003 §3: "If it is known that the peer BGP speaker supports this
+    /// specification, then a Shutdown Communication that is not longer than
+    /// 255 octets MAY be sent. Otherwise, a Shutdown Communication MAY be
+    /// sent, but it SHOULD NOT be longer than 128 octets." Nothing tells the
+    /// daemon a peer supports RFC 9003, so 128 octets is the limit.
+    #[test]
+    fn a_peers_shutdown_message_is_at_most_128_octets() {
+        let at_limit = "x".repeat(128);
+        assert_eq!(peer_message(&format!("\"{at_limit}\"")), Ok(Some(at_limit)));
+
+        let over = peer_message(&format!("\"{}\"", "x".repeat(129))).unwrap_err();
+        assert!(over.contains("shutdown_message is 129 bytes"), "{over}");
+        assert!(over.contains("RFC 9003 §3"), "{over}");
+        assert!(
+            over.contains("(line 8)"),
+            "the error names the line: {over}"
+        );
+    }
+
+    /// RFC 9003 §2: the Length "represents the length of the Shutdown
+    /// Communication field in octets", and "when the Shutdown Communication
+    /// contains multibyte characters, the number of characters will be less
+    /// than the length value". So the limit counts UTF-8 octets, not
+    /// characters.
+    #[test]
+    fn a_peers_shutdown_message_is_measured_in_utf8_octets() {
+        // "é" is two octets, "€" three: 128 octets in 64 and 44 characters.
+        let two_byte = "é".repeat(64);
+        assert_eq!(peer_message(&format!("\"{two_byte}\"")), Ok(Some(two_byte)));
+        let three_byte = format!("{}ab", "€".repeat(42));
+        assert_eq!(three_byte.len(), 128);
+        assert_eq!(
+            peer_message(&format!("\"{three_byte}\"")),
+            Ok(Some(three_byte))
+        );
+        // 65 characters, far under 128, but 130 octets.
+        let over = peer_message(&format!("\"{}\"", "é".repeat(65))).unwrap_err();
+        assert!(over.contains("shutdown_message is 130 bytes"), "{over}");
+        let over = peer_message(&format!("\"{}abc\"", "€".repeat(42))).unwrap_err();
+        assert!(over.contains("shutdown_message is 129 bytes"), "{over}");
+    }
+
+    /// RFC 9003 §6: "there is a risk that carefully constructed Shutdown
+    /// Communication might be formatted by receiving systems in a way to make
+    /// them appear as additional syslog messages." The daemon-level rule
+    /// (`ShutdownMessage`) refuses every control character for that reason;
+    /// a peer's message gets the same rule, line breaks first among them
+    /// (U+0085 NEXT LINE is one too).
+    #[test]
+    fn a_peers_shutdown_message_cannot_carry_a_control_character() {
+        for value in [
+            r#""a\nb""#,
+            r#""a\rb""#,
+            r#""a\tb""#,
+            r#""a\u0000b""#,
+            r#""a\u001b[31mb""#,
+            r#""a\u007fb""#,
+            r#""a\u0085b""#,
+        ] {
+            let err = peer_message(value).unwrap_err();
+            assert!(
+                err.contains("must not contain control characters (RFC 9003 §6)"),
+                "{value}: {err}"
+            );
+        }
+    }
+
+    /// The negative control for the three tests above: a message RFC 9003
+    /// allows (its own §3 example, and non-ASCII text that is not a control
+    /// character) is kept exactly, and no message at all is no message.
+    #[test]
+    fn a_peers_shutdown_message_that_rfc_9003_allows_is_kept_as_written() {
+        for text in [
+            "[TICKET-1-1438367390] software upgrade; back in 2 hours",
+            "Wartung: zurück um 02:00 — 維護",
+            "",
+        ] {
+            assert_eq!(
+                peer_message(&format!("\"{text}\"")),
+                Ok(Some(text.to_owned()))
+            );
+        }
+        let text = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n\n\
+                    [[peers]]\naddress = \"192.0.2.1\"\nremote_as = 65002\n";
+        let cfg: Config = toml::from_str(text).unwrap();
+        assert!(cfg.peers[0].shutdown_message.is_none());
     }
 
     /// Issue #300. RFC 4271 §3.2 resolves next hops with the Routing Table;

@@ -79,6 +79,28 @@ pub fn pathvectord_image() -> GenericImage {
     GenericImage::new(name, tag)
 }
 
+/// The `name:tag` that `docker run` starts for `image`: `image:latest`, except
+/// that [`PATHVECTORD_IMAGE`] is replaced by the image
+/// `PATHVECTOR_E2E_DAEMON_IMAGE` names, as [`pathvectord_image`] does. Without
+/// this, the harnesses that start containers with `docker run` ran the shared
+/// `latest` image whatever the variable said.
+fn image_reference(image: &str) -> String {
+    let named = (image == PATHVECTORD_IMAGE)
+        .then(|| std::env::var(receiving_next_hop::DAEMON_IMAGE_VARIABLE).ok())
+        .flatten();
+    match named {
+        Some(named)
+            if named
+                .rsplit_once(':')
+                .is_some_and(|(_, tag)| !tag.contains('/')) =>
+        {
+            named
+        }
+        Some(named) => format!("{named}:latest"),
+        None => format!("{image}:latest"),
+    }
+}
+
 /// Mock RTR server image built by `just e2e` from `e2e/Dockerfile.mock-rtr`,
 /// used by [`RpkiHarness`]. See `src/bin/mock_rtr_server.rs` for the fixed
 /// ROA scenario it serves.
@@ -1699,7 +1721,7 @@ pub fn docker_start_with_caps(
     if let Some(host_port) = host_grpc_port {
         args.push(format!("--publish={host_port}:{PATHVECTORD_GRPC_PORT}"));
     }
-    args.push(format!("{image}:latest"));
+    args.push(image_reference(image));
     if let Some(c) = cmd {
         args.push(c.into());
     }
@@ -1747,7 +1769,7 @@ pub fn docker_start_with_metrics(
         format!("--volume={volume_src}:{volume_dst}"),
         format!("--publish={host_grpc_port}:{PATHVECTORD_GRPC_PORT}"),
         format!("--publish={host_metrics_port}:{PATHVECTORD_METRICS_PORT}"),
-        format!("{image}:latest"),
+        image_reference(image),
         cmd.into(),
     ];
 
@@ -1801,7 +1823,7 @@ pub fn docker_start_with_net_admin_and_metrics(
         format!("--volume={volume_src}:{volume_dst}"),
         format!("--publish={host_grpc_port}:{PATHVECTORD_GRPC_PORT}"),
         format!("--publish={host_metrics_port}:{PATHVECTORD_METRICS_PORT}"),
-        format!("{image}:latest"),
+        image_reference(image),
         cmd.into(),
     ];
 

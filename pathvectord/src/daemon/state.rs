@@ -23,6 +23,7 @@ use pathvector_types::{Asn, PeerType, Role};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::persistence::{DaemonInstanceId, DynamicPeerStore, PeerPersistence, PolicyLedger};
+use crate::shutdown::ShutdownMessage;
 
 use super::{
     RibSnapshot,
@@ -139,6 +140,12 @@ pub(crate) struct DaemonState {
     /// Configured peers whose session task has died, for health reporting.
     /// A watch channel so that reading it needs no lock on this struct.
     pub(crate) dead_sessions: watch::Sender<BTreeSet<IpAddr>>,
+    /// Dead session tasks and when each is replaced (GH #223, ADR-032).
+    pub(crate) session_restarts: super::session_restarts::SessionRestarts,
+    /// The configuration each peer's session was spawned from, to spawn a
+    /// replacement for one whose task died. Set with the peer, removed with
+    /// it; nothing changes a peer's session settings in between.
+    pub(super) session_peers: HashMap<IpAddr, config::PeerConfig>,
     /// Peers in `pending_removal` that `Terminated` has already torn down, so
     /// that `Retired` does not do it again.
     pub(super) removal_torn_down: HashSet<IpAddr>,
@@ -169,7 +176,7 @@ pub(crate) struct DaemonState {
     /// CEASE/AdministrativeShutdown NOTIFICATION carries the reason. Not used
     /// by `RemovePeer`, which sends CEASE/PeerDeconfigured, a subcode RFC 9003
     /// §2 gives no Shutdown Communication (ADR-024).
-    pub(crate) shutdown_messages: HashMap<IpAddr, String>,
+    pub(crate) shutdown_messages: HashMap<IpAddr, ShutdownMessage>,
     /// Per-peer IPv4 prefix limit for RFC 4486 §4 enforcement.
     ///
     /// When a peer's `adj_rib_in.len()` (IPv4 only) exceeds this value after
@@ -377,7 +384,7 @@ impl DaemonState {
 
         let peer_remote_as = peers.iter().map(|p| (p.address, p.remote_as)).collect();
 
-        let shutdown_messages: HashMap<IpAddr, String> = peers
+        let shutdown_messages: HashMap<IpAddr, ShutdownMessage> = peers
             .iter()
             .filter_map(|p| p.shutdown_message.as_ref().map(|m| (p.address, m.clone())))
             .collect();
@@ -478,6 +485,8 @@ impl DaemonState {
             pending_decisions_v6: HashMap::new(),
             pending_removal: HashSet::new(),
             dead_sessions: watch::Sender::default(),
+            session_restarts: super::session_restarts::SessionRestarts::default(),
+            session_peers: peers.iter().map(|p| (p.address, p.clone())).collect(),
             removal_torn_down: HashSet::new(),
             stale_route_times,
             gr: GracefulRestartState::new(),

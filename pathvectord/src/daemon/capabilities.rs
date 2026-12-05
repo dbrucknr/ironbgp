@@ -1,5 +1,7 @@
 // daemon/capabilities.rs — SpawnConfig and BGP capability advertisement.
-use super::gr_local::{ForwardingState, LocalRestartBits, RestartState, SessionHistory};
+use super::gr_local::{
+    ForwardingState, LocalRestartBits, RestartState, SessionHistory, first_open_forwarding,
+};
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
@@ -18,6 +20,9 @@ pub(super) struct SpawnConfig {
     pub(super) configured_restarting: bool,
     /// Instant the daemon process started; used to expire the R-bit window.
     pub(super) startup_instant: std::time::Instant,
+    /// The F bit of every OPEN to a peer this process has not yet had an
+    /// Established session with: see [`first_open_forwarding`] (ADR-027).
+    pub(super) first_open_forwarding: ForwardingState,
     /// RFC 5065 Confederation Identifier, if this daemon is a confederation
     /// Member-AS. Threaded into [`SessionConfig::confederation_member`]
     /// resolution at each session spawn via `effective_confederation_member`.
@@ -95,6 +100,12 @@ pub(super) fn warn_if_md5_best_effort(enforcement: Md5Enforcement, peers: &[conf
 }
 
 impl SpawnConfig {
+    /// The first-open F bit `cfg` asks for: `forwarding_state_after_restart`
+    /// and a planned restart, both (ADR-027).
+    pub(super) fn first_open_forwarding(cfg: &config::Config) -> ForwardingState {
+        first_open_forwarding(cfg.daemon.forwarding_state_after_restart, cfg.previous_stop)
+    }
+
     /// Build the capabilities for a session being spawned right now with a
     /// peer of the given `history`.
     ///
@@ -129,7 +140,7 @@ impl SpawnConfig {
         SessionCapabilities::new(
             advertised_as,
             self.graceful_restart_time,
-            LocalRestartBits::for_open(history, restart),
+            LocalRestartBits::for_open(history, restart, self.first_open_forwarding),
             role,
         )
     }
@@ -223,4 +234,40 @@ pub(super) fn build_local_capabilities(
         caps.push(Capability::Role(role));
     }
     caps
+}
+
+/// The session `peer` is spawned with, and the capabilities it reconnects
+/// with once it has been Established: for the static peers, `AddPeer`, and the replacement of a dead
+/// session task (ADR-032), which must not differ.
+pub(super) fn peer_session(
+    peer: &config::PeerConfig,
+    cfg: &SpawnConfig,
+    history: SessionHistory,
+) -> (SessionConfig, Vec<Capability>) {
+    let confed_member = effective_confederation_member(peer, cfg.confederation_id);
+    let peer_type = config_peer_type(cfg.local_as, peer.remote_as, confed_member);
+    let public_as = effective_session_as(cfg.local_as, cfg.confederation_id, peer_type);
+    let SessionCapabilities { open, reconnect } =
+        cfg.capabilities(effective_role(peer, cfg.local_as), public_as, history);
+    let session_cfg = SessionConfig {
+        local_as: cfg.local_as,
+        public_as,
+        local_bgp_id: cfg.local_bgp_id,
+        hold_time: peer.hold_time.unwrap_or(cfg.hold_time),
+        capabilities: open,
+        required_capabilities: vec![],
+        peer_as: Some(peer.remote_as),
+        confederation_member: confed_member,
+        peer_addr: SocketAddr::new(peer.address, peer.port),
+        tcp_md5: session_tcp_md5(peer, cfg.md5_enforcement),
+        connect_retry_time: peer
+            .connect_retry_time
+            .map_or(DEFAULT_CONNECT_RETRY_TIME, |s| {
+                std::time::Duration::from_secs(u64::from(s))
+            }),
+        idle_hold: peer.idle_hold_policy(),
+        // RFC 9687 §6 RECOMMENDS enabling it without configuration.
+        send_hold_time: SendHoldTime::RECOMMENDED,
+    };
+    (session_cfg, reconnect)
 }

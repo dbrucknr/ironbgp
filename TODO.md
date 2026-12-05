@@ -2816,8 +2816,13 @@ grouping in full dumps. Still open, in rough order of size:
   IPv6 global/link-local fallback and resync, cached against uncached. Keep
   ADR-008 (#317) and ADR-009 open; record the cache's ownership and
   invalidation in DECISIONS.md.
-- **Peer teardown is one write-lock hold** of about 2.3 s for a full-table peer
-  (`loadtest` `teardown`), the largest remaining hold.
+- **Peer teardown is one write-lock hold.** It was about 2.3 s for a peer that
+  sent a full table (`loadtest` `teardown`, 2026-12-01). Since then a teardown
+  re-propagates only the prefixes whose best path changed (#412) and frees the
+  peer's Adj-RIB-Out off the lock (#411): in the origination profile a
+  receiver's teardown now delays a block by at most about 0.12 s at 3M. A
+  full-table *sending* peer's teardown still withdraws every prefix it won in
+  one hold and has not been re-measured (#107).
 - **Concern 4 below is real.** In the `cow` scenario a client streaming
   `watch_routes` snapshots during churn raised event-loop lock time from 0.24 s
   to 1.67 s and peak RSS from 1.0 GB to 2.7 GB.

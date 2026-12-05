@@ -1115,12 +1115,15 @@ async fn a_fib_writer_panic_is_fatal_whether_or_not_the_fib_is_required() {
     }
 }
 
-/// Detected and reported, not recovered: that is GH #223.
+/// GH #223, ADR-032: a dead session task is reported, through `/readyz`'s
+/// degraded reasons, until its replacement is Established. The daemon stays
+/// ready: the reason is optional.
 #[tokio::test]
-async fn a_dead_session_task_is_reported_until_the_peer_is_removed() {
+async fn a_dead_session_task_is_reported_until_its_replacement_is_established() {
     for panics in [false, true] {
-        let (daemon, ports) = start_free(|_| String::new()).await;
+        let (daemon, _ports) = start_free(|_| String::new()).await;
         daemon.ready().await;
+        assert_eq!(daemon.starts.load(Ordering::SeqCst), 1);
 
         let session = daemon.sessions.lock().unwrap().pop().unwrap();
         if panics {
@@ -1139,15 +1142,44 @@ async fn a_dead_session_task_is_reported_until_the_peer_is_removed() {
             .unwrap();
         assert_eq!(dead.detail.as_deref(), Some(PEER));
 
-        let mut client = client(&ports);
-        let peer: IpAddr = PEER.parse().unwrap();
-        while client.remove_peer(peer).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        // The replacement is spawned and started...
+        daemon
+            .wait_for("replaced", |_| {
+                daemon.starts.load(Ordering::SeqCst) == 2
+                    && daemon.sessions.lock().unwrap().len() == 1
+            })
+            .await;
+        // ...and the peer is still reported until it is Established.
+        assert!(
+            degraded(&daemon.health.report(), "peer_session_task_dead"),
+            "panics={panics}: cleared before the replacement was Established"
+        );
+        daemon.emit(established()).await;
         daemon
             .wait_for("cleared", |r| !degraded(r, "peer_session_task_dead"))
             .await;
     }
+}
+
+/// A dead session task's peer removed before its replacement is due is no
+/// longer reported.
+#[tokio::test]
+async fn removing_a_peer_whose_session_task_died_clears_the_report() {
+    let (daemon, ports) = start_free(|_| String::new()).await;
+    daemon.ready().await;
+    drop(daemon.sessions.lock().unwrap().pop().unwrap());
+    daemon
+        .wait_for("degraded", |r| degraded(r, "peer_session_task_dead"))
+        .await;
+
+    let mut client = client(&ports);
+    let peer: IpAddr = PEER.parse().unwrap();
+    while client.remove_peer(peer).await.is_err() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    daemon
+        .wait_for("cleared", |r| !degraded(r, "peer_session_task_dead"))
+        .await;
 }
 
 // ── A backend fails ──────────────────────────────────────────────────────
@@ -1494,7 +1526,8 @@ async fn sigterm_closes_each_session_with_administrative_shutdown_and_withdraws_
 #[tokio::test]
 async fn a_peers_own_reason_is_sent_in_place_of_the_daemons() {
     let (daemon, _) = start_tuned("shutdown_message = \"daemon wide\"", |cfg| {
-        cfg.peers[0].shutdown_message = Some("just this peer".into());
+        cfg.peers[0].shutdown_message =
+            Some(crate::shutdown::ShutdownMessage::try_from("just this peer".to_owned()).unwrap());
     })
     .await;
     daemon.ready().await;

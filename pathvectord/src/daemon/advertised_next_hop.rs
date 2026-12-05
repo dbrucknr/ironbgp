@@ -142,24 +142,6 @@ impl DaemonState {
         out.into_iter().map(advertised_to_proto).collect()
     }
 
-    /// What every peer has for every originated prefix, read in one pass.
-    pub(crate) fn originated_advertised(&self) -> crate::grpc::AdvertisedIndex {
-        crate::grpc::AdvertisedIndex {
-            v4: self
-                .rib
-                .originated_routes
-                .iter()
-                .map(|nlri| (*nlri, self.advertised_next_hops_v4(nlri)))
-                .collect(),
-            v6: self
-                .rib
-                .originated_routes_v6
-                .iter()
-                .map(|nlri| (*nlri, self.advertised_next_hops_v6(nlri)))
-                .collect(),
-        }
-    }
-
     /// [`advertised_next_hops_v4`](Self::advertised_next_hops_v4) for IPv6.
     pub(crate) fn advertised_next_hops_v6(
         &self,

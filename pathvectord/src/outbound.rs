@@ -482,10 +482,9 @@ pub(crate) fn propagate_prefix(
     local_as: u32,
     public_as: u32,
     local_next_hop: Ipv4Addr,
-    treatment: impl Into<NextHopTreatment>,
+    treatment: NextHopTreatment,
     deferred: bool,
 ) -> PrefixDecision {
-    let treatment = treatment.into();
     if deferred {
         return PrefixDecision::NoChange;
     }
@@ -1097,13 +1096,13 @@ pub(crate) fn propagate_prefix_v6(
     local_as: u32,
     public_as: u32,
     local_ipv6: Option<Ipv6Addr>,
-    treatment: impl Into<NextHopTreatment>,
+    treatment: NextHopTreatment,
     deferred: bool,
 ) -> PrefixDecisionV6 {
     if deferred {
         return PrefixDecisionV6::NoChange;
     }
-    let treatment = treatment.into();
+
     // For eBGP with no local IPv6 address configured, we can't rewrite the
     // next-hop, so don't announce — but do withdraw if we previously did. A
     // route originated here that keeps its next hop toward this peer is not
@@ -3881,7 +3880,7 @@ mod propagate_tests {
             65001,
             65001,
             Ipv4Addr::new(10, 0, 0, 1),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
 
@@ -3930,7 +3929,7 @@ mod propagate_tests {
             65001,
             65001,
             Ipv4Addr::new(10, 1, 0, 1),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -3962,7 +3961,7 @@ mod propagate_tests {
             65001,
             65001,
             Some("2001:db8::ff".parse().unwrap()),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -3995,7 +3994,7 @@ mod propagate_tests {
             65001,
             65001,
             Some("2001:db8::ff".parse().unwrap()),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4029,7 +4028,7 @@ mod propagate_tests {
             65001,
             65001,
             Some("2001:db8::ff".parse().unwrap()),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(matches!(first, PrefixDecisionV6::Announce(_)));
@@ -4046,7 +4045,7 @@ mod propagate_tests {
             65001,
             65001,
             Some("2001:db8::ff".parse().unwrap()),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4077,7 +4076,7 @@ mod propagate_tests {
             65001,
             65001,
             Some("2001:db8::ff".parse().unwrap()),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
 
@@ -4092,7 +4091,7 @@ mod propagate_tests {
             65001,
             65001,
             Some("2001:db8::ff".parse().unwrap()),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4144,7 +4143,7 @@ mod propagate_tests {
             65001,
             65001,
             None,
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4181,7 +4180,7 @@ mod propagate_tests {
             65001,
             65001,
             None,
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4246,7 +4245,7 @@ mod propagate_tests {
             65001,
             65001,
             Ipv4Addr::new(10, 1, 0, 1),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4278,7 +4277,7 @@ mod propagate_tests {
             65001,
             65001,
             Ipv4Addr::new(10, 1, 0, 1),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4311,7 +4310,7 @@ mod propagate_tests {
             65001,
             65001,
             Ipv4Addr::new(10, 1, 0, 1),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4331,7 +4330,7 @@ mod propagate_tests {
             65001,
             65001,
             Ipv4Addr::new(10, 1, 0, 1),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4364,7 +4363,7 @@ mod propagate_tests {
             65001,
             65001,
             Ipv4Addr::new(10, 1, 0, 1),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4384,7 +4383,7 @@ mod propagate_tests {
             65001,
             65001,
             Ipv4Addr::new(10, 1, 0, 1),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4417,7 +4416,7 @@ mod propagate_tests {
             65001,
             65001,
             Ipv4Addr::new(10, 1, 0, 1),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(matches!(first, PrefixDecision::Announce(_)));
@@ -4438,7 +4437,7 @@ mod propagate_tests {
             65001,
             65001,
             Ipv4Addr::new(10, 1, 0, 1),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4470,7 +4469,7 @@ mod propagate_tests {
             65001,
             65001,
             Some("2001:db8::ff".parse().unwrap()),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4503,7 +4502,7 @@ mod propagate_tests {
             65001,
             65001,
             Some("2001:db8::ff".parse().unwrap()),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4523,7 +4522,7 @@ mod propagate_tests {
             65001,
             65001,
             None,
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4575,7 +4574,7 @@ mod propagate_tests {
             65001,
             65001,
             Ipv4Addr::new(10, 1, 0, 1),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4622,7 +4621,7 @@ mod propagate_tests {
             65001,
             65001,
             Ipv4Addr::new(10, 1, 0, 1),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
         assert!(
@@ -4658,7 +4657,7 @@ mod propagate_tests {
             65001,
             65001,
             Ipv4Addr::new(10, 1, 0, 1),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             true, // deferred
         );
         assert!(
@@ -4698,7 +4697,7 @@ mod propagate_tests {
             65001,
             65001,
             Ipv4Addr::new(10, 1, 0, 1),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             true, // deferred
         );
         assert!(
@@ -4735,7 +4734,7 @@ mod propagate_tests {
             65001,
             65001,
             Some("2001:db8::ff".parse().unwrap()),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             true, // deferred
         );
         assert!(matches!(decision, PrefixDecisionV6::NoChange));
@@ -4764,7 +4763,7 @@ mod propagate_tests {
             65001,
             65001,
             Some("2001:db8::ff".parse().unwrap()),
-            false,
+            pathvector_rib::next_hop::NextHopTreatment::from(false),
             true, // deferred
         );
         assert!(matches!(decision, PrefixDecisionV6::NoChange));
@@ -4833,7 +4832,7 @@ mod egress_rules_tests {
                 65001,
                 65001,
                 Ipv4Addr::new(10, 0, 0, 1),
-                false,
+                pathvector_rib::next_hop::NextHopTreatment::from(false),
                 false,
             )
         };
@@ -4860,7 +4859,7 @@ mod egress_rules_tests {
                 65001,
                 65001,
                 Some("2001:db8::ff".parse().unwrap()),
-                false,
+                pathvector_rib::next_hop::NextHopTreatment::from(false),
                 false,
             )
         };
@@ -5233,7 +5232,7 @@ mod shared_as_path_wire_tests {
                 LOCAL_AS,
                 LOCAL_AS,
                 LOCAL_NEXT_HOP,
-                false,
+                pathvector_rib::next_hop::NextHopTreatment::from(false),
                 false,
             );
             assert!(

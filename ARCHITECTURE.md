@@ -184,15 +184,15 @@ tonic server                           pathvectord/src/grpc.rs
   │  RibService   — get_best_route(), list_routes(), list_candidates()
   │
   │  Arc<RwLock<DaemonState>>::read().await
-  │    Non-blocking read lock — never contends with the BGP event loop
-  │    (write lock is held only while processing one SessionEvent)
+  │    tokio RwLock, fair: a read waits for a write hold in progress or
+  │    queued, and a write waits for the reads ahead of it (see below)
   │
   ▼
 Query DaemonState fields directly:
   peer_types, established_at, hold_times,    → PeerState proto
   peer_remote_as, adj_ribs_in (prefix counts)
   loc_rib.best(prefix)                       → Route proto
-  loc_rib.best_routes()                      → ListRoutes proto
+  Loc-RIB, 2,048 prefixes per read hold      → ListRoutes proto (ADR-033)
   loc_rib.candidates(prefix)                 → ListCandidates proto
   │
   ▼
@@ -202,9 +202,26 @@ Type conversion (domain → proto)       pathvectord/src/grpc.rs
 gRPC response
 ```
 
-The read/write lock split is deliberate: gRPC read queries never block BGP event
-processing, and BGP event processing (write lock, held briefly per event) never
-blocks waiting on slow gRPC clients.
+Reads and writes do contend. `tokio::sync::RwLock` is fair: a read queues behind
+a write that holds or awaits the lock, and a write waits until the reads ahead
+of it release. What keeps both waits short is that every hold is bounded:
+
+- the event loop coalesces session events into one write hold of at most 10 ms
+  (`MAX_BATCH_HOLD`), though a single event that touches the whole table, such
+  as tearing down a peer that sent a full table, is still one hold (#107);
+- a whole-table send walks the table, at most 4,096 prefixes or 2 ms per hold
+  (ADR-022);
+- whole-table listings (`ListRoutes`, `WatchRoutes`'s initial snapshot,
+  `ListOriginatedRoutes`) read 2,048 entries per read hold, release the lock
+  between chunks and build their response outside it, so a listing is not an
+  atomic view (ADR-033);
+- no handler keeps a clone of the RIB snapshot across a listing, so a write
+  never has to copy the table under the lock.
+
+A listing grows and sends its response outside the lock, so a slow client
+reading a long stream does not hold it. The daemon's
+`pathvectord_state_lock_hold_seconds` and `pathvectord_state_lock_wait_seconds`
+histograms measure both sides per lock kind.
 
 ---
 
@@ -233,7 +250,9 @@ See `pathvectord/README.md`, "Checking a configuration", and ADR-015.
 | **Task termination** while running, by panic, return or cancellation | required task: exit 1. Optional task: degraded |
 | **Backend failure**: the task is alive, but netlink or the RPKI cache is failing | never exits. Required: not ready until it recovers. Optional: degraded |
 
-Nothing is restarted here: each session task retries its own protocol failures.
+Each session task retries its own protocol failures. The only task the daemon
+replaces is a peer's session task that has died (ADR-032); every other lost task
+is handled as the table below says.
 
 ### What is required
 
@@ -259,7 +278,7 @@ Nothing is restarted here: each session task retries its own protocol failures.
 | Kernel route tracking | required: exit. Optional: degraded | `kernel_fib_tracking_stopped` / `kernel_fib_tracking_unavailable` |
 | RPKI client, RPKI import re-evaluation | required: exit. Optional: degraded | `rpki_client_stopped`, `rpki_reevaluation_stopped` |
 | Metrics exporter | degraded | `metrics_exporter_down` |
-| A configured peer's session task | degraded until `RemovePeer` | `peer_session_task_dead` |
+| A configured peer's session task | torn down as a lost connection and replaced after a backoff; degraded until the replacement is Established or the peer is removed (ADR-032) | `peer_session_task_dead` |
 
 Startup failures are coded `management_server_bind_failed`,
 `health_listener_bind_failed`, `no_bgp_listener`, `fib_writer_unavailable` and
@@ -275,6 +294,10 @@ Startup failures are coded `management_server_bind_failed`,
 | Kernel route changes cannot be recorded, so none are made | `kernel_fib_journal_unwritable` | routes are installed (`fib_install`) |
 | RPKI holds no usable data: not synchronized, expired (RFC 8210 §6) or flushed (§5.1) | `rpki_data_unavailable` | RPKI required |
 | RPKI cache disconnected | `rpki_cache_disconnected` | never; usable data is retained |
+| `forwarding_state_after_restart` is on but its record's directory cannot be written, so every restart clears the F bit (ADR-027); found at startup | `planned_restart_record_unwritable` | never |
+| A planned-restart record exists and could not be removed: this start cleared the F bit, and the record was tainted, if possible, so that a later start does not believe it; the detail says "NOT tainted" when it was not (ADR-027). Set for the life of the process; the detail names the path, the error and the taint | `planned_restart_record_stuck` | never |
+| The planned-restart record path is a symlink, a directory or another non-file: not a record, left untouched, and this start cleared the F bit (ADR-027) | `planned_restart_record_not_a_file` | never |
+| A planned-restart record was removed, but its directory could not be flushed, so it could reappear after a power loss: this start cleared the F bit (ADR-027) | `planned_restart_record_not_durable` | never |
 
 The route journal is recovered by the FIB writer itself: it rewrites it on a backoff and
 then applies what waited (`pathvectord/README.md`, "The route journal").

@@ -1,6 +1,6 @@
 // daemon/peer.rs — Peer lifecycle: add, remove, establish, terminate; session listener and command processor.
 use super::gr_rules::{PeerGracefulRestart, StaleRoutes, stale_routes_on_reestablishment};
-use super::peering::import_policy_pair;
+use super::peering::{import_policy_pair, retire_off_lock};
 use super::replay;
 use super::startup_gate::ReplayOutcome;
 #[allow(clippy::wildcard_imports)]
@@ -67,6 +67,7 @@ impl DaemonState {
             self.peer_max_prefixes_restart.insert(peer.address, restart);
         }
         self.prefix_restarts.configure(peer);
+        self.session_peers.insert(peer.address, peer.clone());
         let rib = Arc::make_mut(&mut self.rib);
         rib.peer_remote_as.insert(peer.address, peer.remote_as);
         if peer.next_hop_self {
@@ -83,10 +84,8 @@ impl DaemonState {
 
     /// Records that `peer_ip`'s session task has died while the peer stays
     /// configured. Health reports it as degraded until
-    /// [`clear_dead_session`](Self::clear_dead_session).
-    ///
-    /// Detection only. Recovering the session (GH #223) hooks in here, and
-    /// clears the record once the replacement session is running.
+    /// [`clear_dead_session`](Self::clear_dead_session): the replacement's
+    /// `Established`, or the peer's removal (ADR-032).
     pub(crate) fn record_dead_session(&mut self, peer_ip: IpAddr) {
         crate::metrics::on_task_failure(crate::supervision::Task::PeerSession);
         self.dead_sessions.send_modify(|dead| {
@@ -95,7 +94,7 @@ impl DaemonState {
     }
 
     /// The peer no longer has a dead session task: it was removed, or its
-    /// session was replaced.
+    /// replacement session is Established.
     pub(crate) fn clear_dead_session(&mut self, peer_ip: IpAddr) {
         self.dead_sessions
             .send_if_modified(|dead| dead.remove(&peer_ip));
@@ -111,6 +110,8 @@ impl DaemonState {
             return false;
         }
         self.clear_dead_session(peer_ip);
+        self.session_restarts.remove(peer_ip);
+        self.session_peers.remove(&peer_ip);
         self.adj_ribs_in.remove(&peer_ip);
         self.adj_ribs_in_v6.remove(&peer_ip);
         self.adj_ribs_out.remove(&peer_ip);
@@ -244,6 +245,8 @@ impl DaemonState {
         self.closing.forget(peer_ip);
         // From here on our OPENs to this peer may claim preserved forwarding.
         self.established_peers.record(peer_ip);
+        // A replacement for a dead session task has recovered (ADR-032).
+        self.clear_dead_session(peer_ip);
 
         // RFC 4724 §3: the capability this session's OPEN carried, if any.
         let peer_gr = PeerGracefulRestart::from_capabilities(peer_capabilities);
@@ -285,7 +288,7 @@ impl DaemonState {
         let (new_aro, new_aro_v6) =
             make_adj_ribs_out_pair(peer_id, peer_type, self.rib.reflector_cluster_id());
         if let Some(aro) = self.adj_ribs_out.get_mut(&peer_ip) {
-            *aro = new_aro;
+            retire_off_lock(std::mem::replace(aro, new_aro));
         }
         // What this session is owed starts empty, as its peer's table does.
         self.start_peer_queue(peer_ip);
@@ -294,7 +297,12 @@ impl DaemonState {
         if gr_verdict.is_none_or(|v| v.ipv6_unicast == StaleRoutes::Remove) {
             self.adj_ribs_in_v6.insert(peer_ip, AdjRibIn::new(peer_id));
         }
-        self.adj_ribs_out_v6.insert(peer_ip, new_aro_v6);
+        // Freed off the lock, as IPv4's above: on Graceful Restart
+        // re-establishment the old table is full, and a 3M-route IPv6 one
+        // takes about 250 ms to free.
+        if let Some(old) = self.adj_ribs_out_v6.insert(peer_ip, new_aro_v6) {
+            retire_off_lock(old);
+        }
 
         // O(1): counting `best_routes()` walked the whole table under the
         // lock on every Established (#281).
@@ -679,15 +687,14 @@ impl DaemonState {
             return;
         }
 
-        // Snapshot affected IPv4 prefixes before withdrawal so we can propagate
-        // the changes to other established peers below.
-        let prev_prefixes: Vec<Nlri<Ipv4Addr>> =
-            self.rib.loc_rib.best_routes().map(|(n, _)| n).collect();
-
         // The Loc-RIB withdrawals and the peer's blackhole claims leave the
         // FIB as one batch.
         let (fx_v4, fx_v6) = self.delete_connection_routes(peer_ip);
-        // IPv6 prefixes whose best path this teardown removed or replaced.
+        // The prefixes whose best path this teardown removed or replaced: the
+        // only ones that can have changed (RFC 4271 §9.2). Not the whole
+        // Loc-RIB (#405, #107).
+        let mut changed_v4 = changed_nlris(&fx_v4.best);
+        changed_v4.sort_unstable();
         let mut changed_v6 = changed_nlris(&fx_v6.best);
         changed_v6.sort_unstable();
         self.program_fib_v4(fx_v4);
@@ -701,11 +708,12 @@ impl DaemonState {
             .unwrap_or(PeerType::External);
         let (new_aro, new_aro_v6) =
             make_adj_ribs_out_pair(peer_id, cfg_pt, self.rib.reflector_cluster_id());
+        // Freed off the lock: at 3M routes that takes half a second.
         if let Some(aro) = self.adj_ribs_out.get_mut(&peer_ip) {
-            *aro = new_aro;
+            retire_off_lock(std::mem::replace(aro, new_aro));
         }
         if let Some(aro) = self.adj_ribs_out_v6.get_mut(&peer_ip) {
-            *aro = new_aro_v6;
+            retire_off_lock(std::mem::replace(aro, new_aro_v6));
         }
 
         // Tell all other established peers about the best-path changes caused
@@ -713,78 +721,14 @@ impl DaemonState {
         //
         // RFC 4271 §3.1 / §8.2.2 delete the lost peer's routes; §9.2 requires
         // the newly unfeasible and newly installed ones to be advertised. That
-        // holds per address family: IPv4 below, IPv6 after it.
+        // holds per address family: IPv4, then IPv6. Each peer's next hops are
+        // treated as on every other path, by its own settings (ADR-018, #405).
         //
-        // WARNING: this loop runs synchronously while holding the DaemonState
-        // write lock.  For a peer with a large route table the loop can stall
-        // BGP event processing (including KEEPALIVE handling) for tens of
-        // milliseconds.  A stall warning is emitted below if the loop exceeds
-        // 100 ms.  See TODO.md (dynamic peer gap #5) for the tracking item.
-        let other_peers: Vec<IpAddr> = self
-            .rib
-            .peer_types
-            .keys()
-            .copied()
-            .filter(|&ip| ip != peer_ip)
-            .collect();
-
-        let local_as = self.rib.local_as;
-        let public_as = self.rib.confederation_id.unwrap_or(local_as);
-        let local_bgp_id = self.rib.local_bgp_id;
-        let v4_deferred = self.selection_deferral.v4_deferred();
+        // This runs under the DaemonState write lock, in time proportional to
+        // the lost peer's routes; a stall warning is emitted past 100 ms.
         let propagation_start = std::time::Instant::now();
-        let prefix_count = prev_prefixes.len() + changed_v6.len();
-        for other_ip in other_peers {
-            let other_type = self
-                .rib
-                .peer_types
-                .get(&other_ip)
-                .copied()
-                .unwrap_or(PeerType::External);
-            let Some(export_policy) = self.export_policies.get(&other_ip) else {
-                tracing::error!(peer = %other_ip, "export_policies missing peer — skipping propagation on Terminated");
-                continue;
-            };
-            let Some(adj_rib_out) = self.adj_ribs_out.get_mut(&other_ip) else {
-                tracing::error!(peer = %other_ip, "adj_ribs_out missing peer — skipping propagation on Terminated");
-                continue;
-            };
-            if !self.update_senders.contains_key(&other_ip) {
-                tracing::error!(peer = %other_ip, "update_senders missing peer — skipping propagation on Terminated");
-                continue;
-            }
-
-            let decisions: Vec<PrefixDecision> = prev_prefixes
-                .iter()
-                .map(|&nlri| {
-                    let other_next_hop_self = self.rib.next_hop_self_peers.contains(&other_ip);
-                    let local_next_hop = self
-                        .rib
-                        .local_addrs
-                        .get(&other_ip)
-                        .and_then(|a| match a {
-                            IpAddr::V4(v4) => Some(*v4),
-                            IpAddr::V6(_) => None,
-                        })
-                        .unwrap_or(local_bgp_id);
-                    propagate_prefix(
-                        nlri,
-                        &self.rib.loc_rib,
-                        adj_rib_out,
-                        &self.rib.rr_clients,
-                        export_policy,
-                        other_type,
-                        local_as,
-                        public_as,
-                        local_next_hop,
-                        other_next_hop_self,
-                        v4_deferred,
-                    )
-                })
-                .collect();
-            self.send_decisions(other_ip, decisions);
-            self.sync_advertised(other_ip);
-        }
+        let prefix_count = changed_v4.len() + changed_v6.len();
+        self.repropagate_peer_prefixes_v4(peer_ip, &changed_v4);
         self.repropagate_peer_prefixes_v6(peer_ip, &changed_v6);
 
         let elapsed = propagation_start.elapsed();
@@ -800,9 +744,10 @@ impl DaemonState {
         }
 
         // Emit Withdrawn RouteEvents for every NLRI that lost its best path
-        // (or Announced if another peer's route was promoted). Without this,
-        // the dashboard shows stale routes after a peer disconnects.
-        self.emit_route_events(&prev_prefixes);
+        // (or Announced if another peer's route was promoted), and for no
+        // other. Without this, the dashboard shows stale routes after a peer
+        // disconnects.
+        self.emit_route_events(&changed_v4);
         self.emit_route_events_v6(&changed_v6);
 
         if notify {
@@ -858,6 +803,8 @@ pub(super) async fn run_command_processor<H, F, P>(
     // `Some` while sessions are held for the controller's replay.
     let mut replay_deadline_at = replay::begin_holding(&state).await;
     let mut closed = false;
+    // Woken when a dead session task's replacement is scheduled (ADR-032).
+    let restarts_scheduled = state.read().await.session_restarts.wake();
 
     loop {
         let cmd = tokio::select! {
@@ -878,6 +825,36 @@ pub(super) async fn run_command_processor<H, F, P>(
                     closed = true;
                     continue;
                 }
+            }
+            // Never polled once the management server is gone: in production
+            // it never is, and tests that close it expect this task to end.
+            () = restart_due(&state, &restarts_scheduled), if !closed => {
+                let due = state
+                    .write()
+                    .await
+                    .session_restarts
+                    .take_due(std::time::Instant::now());
+                for peer in due {
+                    let Some(Replacement { session, reconnect }) =
+                        dead_session_replacement(peer, &state, &stop_senders, &cfg).await
+                    else {
+                        continue;
+                    };
+                    // Called here, not in a helper holding a borrow of it
+                    // across an await, which would require it to be `Sync`.
+                    let handle = spawn_fn(session);
+                    install_replacement(
+                        peer,
+                        handle,
+                        reconnect,
+                        &state,
+                        &stop_senders,
+                        &incoming_senders,
+                        &event_tx,
+                    )
+                    .await;
+                }
+                continue;
             }
             else => break,
         };
@@ -938,31 +915,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                     None => None,
                 };
 
-                let confed_member = effective_confederation_member(&peer, cfg.confederation_id);
-                let peer_type = config_peer_type(cfg.local_as, peer.remote_as, confed_member);
-                let public_as = effective_session_as(cfg.local_as, cfg.confederation_id, peer_type);
-                let capabilities =
-                    cfg.capabilities(effective_role(&peer, cfg.local_as), public_as, history);
-                let session_cfg = SessionConfig {
-                    local_as: cfg.local_as,
-                    public_as,
-                    local_bgp_id: cfg.local_bgp_id,
-                    hold_time: peer.hold_time.unwrap_or(cfg.hold_time),
-                    capabilities: capabilities.open,
-                    required_capabilities: vec![],
-                    peer_as: Some(peer.remote_as),
-                    confederation_member: confed_member,
-                    peer_addr: SocketAddr::new(peer.address, peer.port),
-                    tcp_md5: session_tcp_md5(&peer, cfg.md5_enforcement),
-                    connect_retry_time: peer
-                        .connect_retry_time
-                        .map_or(DEFAULT_CONNECT_RETRY_TIME, |s| {
-                            std::time::Duration::from_secs(u64::from(s))
-                        }),
-                    idle_hold: peer.idle_hold_policy(),
-                    // RFC 9687 §6 RECOMMENDS enabling it without configuration.
-                    send_hold_time: SendHoldTime::RECOMMENDED,
-                };
+                let (session_cfg, reconnect) = peer_session(&peer, &cfg, history);
 
                 // Before the peer can appear in incoming_senders (below).
                 if let Some(auth) = &session_cfg.tcp_md5 {
@@ -970,9 +923,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                 }
 
                 let handle = spawn_fn(session_cfg);
-                handle
-                    .set_reconnect_capabilities(capabilities.reconnect)
-                    .await;
+                handle.set_reconnect_capabilities(reconnect).await;
                 // A held session is started with the rest.
                 if !held {
                     handle.start().await;
@@ -1084,6 +1035,104 @@ pub(super) async fn run_command_processor<H, F, P>(
             }
         }
     }
+}
+
+/// Resolves once a dead session task's replacement is due.
+async fn restart_due(state: &RwLock<DaemonState>, scheduled: &tokio::sync::Notify) {
+    loop {
+        let earliest = state.read().await.session_restarts.earliest_due();
+        match earliest {
+            Some(at) => tokio::select! {
+                () = tokio::time::sleep_until(at.into()) => return,
+                // Rescheduled: read the earliest again.
+                () = scheduled.notified() => {}
+            },
+            None => scheduled.notified().await,
+        }
+    }
+}
+
+/// What a replacement for a dead session task is spawned with.
+pub(super) struct Replacement {
+    pub(super) session: SessionConfig,
+    pub(super) reconnect: Vec<Capability>,
+}
+
+/// The replacement for `peer`'s dead session task (ADR-032), built as `AddPeer`
+/// builds a session; `None` if the peer has been removed or is being removed
+/// since, or already has a session.
+///
+/// Whether it is started is not decided here but when it is installed (see
+/// [`install_replacement`]): a hold that applies now may be released before
+/// then.
+pub(super) async fn dead_session_replacement(
+    peer: IpAddr,
+    state: &RwLock<DaemonState>,
+    stop_senders: &Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>,
+    cfg: &SpawnConfig,
+) -> Option<Replacement> {
+    let s = state.read().await;
+    let peer_cfg = s.session_peers.get(&peer)?;
+    if s.pending_removal.contains(&peer) || stop_senders.lock().unwrap().contains_key(&peer) {
+        return None;
+    }
+    let (session, reconnect) = peer_session(peer_cfg, cfg, s.established_peers.history(peer));
+    Some(Replacement { session, reconnect })
+}
+
+/// Registers a spawned replacement session, starts it unless something holds
+/// the peer, and forwards its events.
+///
+/// The command sender is installed, and the holds are read, under the state
+/// write lock. What releases a hold (the max-prefix idle-hold expiry, the
+/// startup gate opening, `StartPeer`) takes the same lock and starts the
+/// session through that sender. So either the hold is released first and is
+/// seen released here, or it is released later and finds the sender: the
+/// replacement is never left stopped with nothing to start it (review of
+/// #419). The `Start` is queued before the lock is released, as the idle-hold
+/// expiry queues its own, so no stop decided later can be overtaken by it.
+///
+/// A peer removed, or being removed, by then is not given the replacement:
+/// dropping the handle ends its task, which has not been started.
+pub(super) async fn install_replacement<H: SessionHandle + 'static>(
+    peer: IpAddr,
+    handle: H,
+    reconnect: Vec<Capability>,
+    state: &RwLock<DaemonState>,
+    stop_senders: &Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>,
+    incoming_senders: &RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>,
+    event_tx: &mpsc::Sender<(IpAddr, SessionEvent)>,
+) {
+    handle.set_reconnect_capabilities(reconnect).await;
+    let commands = handle.stop_sender();
+    let started = {
+        let s = crate::lock_timing::write_timed(state, "session_replace").await;
+        if !s.session_peers.contains_key(&peer) || s.pending_removal.contains(&peer) {
+            tracing::info!(%peer, "peer removed before its replacement session was installed");
+            return;
+        }
+        stop_senders.lock().unwrap().insert(peer, commands.clone());
+        let start = !s.startup_gate.is_holding() && !s.is_max_prefix_held(peer);
+        // A new session's queue holds at most the capabilities above.
+        start
+            && commands
+                .try_send(SessionCommand::Start)
+                .inspect_err(|e| {
+                    tracing::error!(%peer, error = %e, "could not start the replacement session");
+                })
+                .is_ok()
+    };
+    incoming_senders
+        .write()
+        .await
+        .insert(peer, handle.incoming_sender());
+    crate::metrics::on_task_restart(crate::supervision::Task::PeerSession);
+    tokio::spawn(forward_events(handle, peer, event_tx.clone()));
+    tracing::warn!(
+        %peer,
+        started,
+        "replacement session spawned for a dead session task"
+    );
 }
 
 /// Binds the listener for `bind_addr`'s address family, ready for

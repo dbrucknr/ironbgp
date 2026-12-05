@@ -11,10 +11,26 @@ use super::StopSenders;
 use crate::daemon::DaemonState;
 
 /// The kernel routing table changed: next-hop reachability may have too.
-pub(super) async fn on_fib_change(state: &Arc<RwLock<DaemonState>>) {
+/// Returns whether re-runs of selection are still owed (#421).
+pub(super) async fn on_fib_change(state: &Arc<RwLock<DaemonState>>) -> bool {
     let mut s = crate::lock_timing::write_timed(state, "fib_change").await;
     s.on_fib_change();
     s.flush_pending();
+    s.fib_recompute_owed()
+}
+
+/// One more bounded step of the re-runs a kernel change owes. Returns
+/// whether more are owed.
+pub(super) async fn on_fib_recompute(state: &Arc<RwLock<DaemonState>>) -> bool {
+    let owed = {
+        let mut s = crate::lock_timing::write_timed(state, "fib_recompute").await;
+        s.step_fib_recompute();
+        s.flush_pending();
+        s.fib_recompute_owed()
+    };
+    // Each step is ready at once: let the rest of the runtime in between.
+    tokio::task::yield_now().await;
+    owed
 }
 
 /// RFC 4724 §4.2: one or more Graceful Restart windows reached their deadline.
@@ -51,7 +67,7 @@ pub(super) async fn on_selection_deferral_expired(state: &Arc<RwLock<DaemonState
 }
 
 /// A max-prefix idle-hold expired (RFC 4271 §8.1.3 `IdleHoldTimer_Expires`).
-pub(super) async fn on_max_prefix_idle_expired(
+pub(in crate::daemon) async fn on_max_prefix_idle_expired(
     state: &Arc<RwLock<DaemonState>>,
     stop_senders: &StopSenders,
 ) {
