@@ -459,11 +459,8 @@ fn limits_that_do_nothing_or_everything_are_warnings() {
         "no limit to restart"
     ));
     assert!(warnings("", &["max_prefixes_v4 = 10\nmax_prefixes_restart = 30"]).is_empty());
-    let long = "x".repeat(129);
-    assert!(mentions(
-        &warnings("", &[&format!("shutdown_message = \"{long}\"")]),
-        "RFC 9003"
-    ));
+    // A `shutdown_message` over RFC 9003 §3's 128 octets is no longer a
+    // warning: it does not parse (issue #341, tested in `config.rs`).
 }
 
 #[test]
