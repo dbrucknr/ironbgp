@@ -1873,6 +1873,59 @@ reuses a path that is already tested.
 
 ---
 
+## ADR-031 — Coverage reports the product and the test tooling separately
+
+**Date:** 2026-12-04  
+**Status:** Accepted
+
+### Context
+
+Codecov reported one number for the whole workspace. Adding the soak harness and the
+head-to-head benchmark tooling to `pathvector-loadtest` lowered it from about 98% to about
+92%, although coverage of the daemon and its libraries did not drop (about 97%). The
+coverage job also ran only on `main`, so a PR showed no coverage of the lines it changed.
+
+### Decision
+
+1. `codecov.yml` defines two components: **product** (the daemon, the CLI and the library
+   crates) and **tooling** (`pathvector-e2e`, `-fuzz`, `-loadtest`, `-mrt`, `-stress`).
+   Tooling coverage is still uploaded and shown; it is not ignored.
+2. The headline `codecov/project` status covers product paths only. A separate
+   `codecov/project/tooling` status is informational. The README badge still shows the
+   whole workspace; switch it to `badge.svg?component=product` once Codecov reports the
+   product component for `main` (until then that badge reads "unknown").
+3. The coverage job runs on pull requests, and `codecov/patch` reports coverage of the
+   changed lines. It is informational: it always passes.
+
+### Why patch coverage is informational
+
+* Coverage measures which lines ran, not whether a test checks the right outcome
+  (ENGINEERING_PRINCIPLES.md, "Validate the tests and their oracles"). A hard gate invites
+  tests written to touch lines rather than to check behavior.
+* Some changed lines can't be run in a unit test (binary `main`, real-terminal paths,
+  Linux-only kernel calls; see TESTING.md). A blocking gate would need exclusions or
+  overrides for those.
+* With `target: auto`, the bar is the base commit's whole-workspace coverage. While the
+  tooling crates sit far below the product crates, that bar is not a meaningful threshold
+  for either.
+
+The number is shown on every PR, so a reviewer can ask about untested changes. Making it
+blocking later is a one-line change once a target has been chosen from observed values.
+
+### Consequences
+
+* Each PR runs the coverage job (about ten minutes, in parallel with the other jobs).
+* A new workspace crate must be added to one of the two path lists in `codecov.yml`, or it
+  counts toward neither component nor the headline status.
+* In the negative controls Codecov did not post any `codecov/project` status. Its pricing
+  page lists project coverage only on the Pro plan, which is the likely reason. The controls
+  on #416 confirmed that components and the informational patch status work, and that the
+  product component dropped from 96.90% to 94.27% when untested product code was added,
+  but no project status was posted to pass or fail. The status configuration takes effect
+  only on a plan that includes project coverage.
+
+---
+
 ## ADR-032 — A dead session task is a lost connection, and is replaced after a backoff
 
 **Date:** 2026-12-04  
