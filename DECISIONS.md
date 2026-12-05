@@ -1711,9 +1711,11 @@ Accepted by the owner. It is recorded here and as an operational boundary in
   each starts; whether the advertised next hops forward without this host.
 - Evidence: `pathvectord/tests/forwarding_state_after_restart.rs` (the bit on the wire after a
   planned stop, a crash, a crash after a planned restart, and with the setting off; End-of-RIB
-  after exactly the replayed set); `pathvector-e2e/tests/forwarding_state_bird.rs` (BIRD keeps
-  the blocks with the setting and flushes without it or after a crash; the withdrawn block goes
-  by End-of-RIB); unit tests for the encoding and each refusal.
+  after exactly the replayed set); `pathvector-e2e/tests/forwarding_state_bird.rs` (BIRD
+  receives F set after a planned restart with the setting, keeps the blocks and ends the restart
+  at End-of-RIB; it receives F clear without the setting or after a crash and ends the restart at
+  establishment, before End-of-RIB; the withdrawn block goes by End-of-RIB); unit tests for the
+  encoding and each refusal.
 
 ## ADR-028 — RTR: a contradictory record ends the session, and the resume point is the last completed serial
 

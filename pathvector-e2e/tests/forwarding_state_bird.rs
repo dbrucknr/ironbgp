@@ -11,12 +11,30 @@
 //! - RFC 4724 §4.2, at reconnection: "if the "Forwarding State" bit for a
 //!   specific address family is not set in the newly received Graceful
 //!   Restart Capability ... the Receiving Speaker MUST immediately remove all
-//!   the stale routes". So with F clear the kept blocks go missing until the
-//!   first update; with F set they must never go missing.
+//!   the stale routes". With F set the kept blocks must never go missing.
 //! - RFC 4724 §4.2, with F set: "Once the End-of-RIB marker for an address
 //!   family is received from the peer, it MUST immediately remove any routes
 //!   from the peer that are still marked as stale". So the withdrawn block is
 //!   gone by End-of-RIB at the latest, not kept to the Restart Time.
+//!
+//! What decides each case is the F bit BIRD received, so that is what each
+//! test asserts, from two of BIRD's own records:
+//!
+//! - the bit itself: `birdc show protocols all` lists the address families
+//!   the neighbor's Graceful Restart Capability marked preserved
+//!   ("AF preserved:");
+//! - what BIRD did with it: BIRD ends the restart ("Neighbor graceful restart
+//!   done", which ends the stale-route refresh) when the session is
+//!   established if F is clear, and only at End-of-RIB if F is set
+//!   (`bgp_conn_enter_established` and `bgp_rx_end_mark` in BIRD's
+//!   `proto/bgp`). So with F clear the restart ends before "Got END-OF-RIB",
+//!   and with F set after it.
+//!
+//! Whether a kept block is logged as removed with F clear is not asserted.
+//! BIRD removes the stale routes in a table prune that runs after the
+//! refresh ends. If the daemon's updates for the kept blocks arrive first,
+//! they replace the stale copies and nothing is removed. Which one wins
+//! depends on scheduling, not on the daemon.
 //!
 //! Each run prints the two bounds ADR-027 defines, measured at BIRD: how long
 //! a kept block was missing, and how long the withdrawn block lingered after
@@ -72,7 +90,8 @@ protocol bgp pathvectord {{
     passive;
     # RFC 4724 receiving speaker (BIRD's default, stated).
     graceful restart aware;
-    debug {{ states, routes, events }};
+    # packets: for the Got END-OF-RIB line.
+    debug {{ states, routes, events, packets }};
     ipv4 {{ import all; export none; }};
 }}
 "
@@ -158,6 +177,9 @@ struct Observed {
     samples: Vec<Sample>,
     /// BIRD's log from the stop on.
     log: String,
+    /// Whether the Graceful Restart Capability of the reconnection's OPEN, as
+    /// BIRD received it, had F set for IPv4.
+    forwarding_preserved: bool,
 }
 
 impl Observed {
@@ -225,38 +247,27 @@ impl Observed {
         Duration::from_secs_f64(longest.max(0.0))
     }
 
-    /// Fails the test unless the log covers the whole restart: BIRD's lines
-    /// for the session closing, the session established again, and the
-    /// removal of the block withdrawn while the daemon was down, in that
-    /// order. Only then is the absence of a removal line evidence; a log that
-    /// was cut short, empty or never read must not pass as "no gap".
+    /// Fails the test unless the log covers the whole restart; see
+    /// [`window`].
     fn assert_window_retrieved(&self) {
-        let lines: Vec<&str> = self.log.lines().collect();
-        let mut from = 0;
-        let window: [(&str, &[&str]); 3] = [
-            ("the session closing", &["pathvectord: BGP session closed"]),
-            (
-                "the session established again",
-                &["pathvectord: BGP session established"],
-            ),
-            (
-                "the removal of the block withdrawn while down",
-                &["removed", WITHDRAWN_WHILE_DOWN],
-            ),
-        ];
-        for (what, needles) in window {
-            let Some(at) = lines[from..]
-                .iter()
-                .position(|l| needles.iter().all(|n| l.contains(n)))
-            else {
-                panic!(
-                    "BIRD's log does not show {what} after what came before; it does not \
-                     cover the restart:\n{}",
-                    self.log
-                );
-            };
-            from += at + 1;
+        if let Err(missing) = window(&self.log) {
+            panic!(
+                "BIRD's log does not show {missing}; it does not cover the restart:\n{}",
+                self.log
+            );
         }
+    }
+
+    /// Whether BIRD ended the restart before it received End-of-RIB: at
+    /// establishment, as it does when F is clear, rather than at End-of-RIB,
+    /// as when F is set. Call after [`Self::assert_window_retrieved`].
+    fn restart_ended_before_end_of_rib(&self) -> bool {
+        let lines: Vec<&str> = self.log.lines().collect();
+        let established = established_again(&lines).expect("the window was retrieved");
+        let done = find(&lines, established, &[RESTART_DONE]).expect("the window was retrieved");
+        let end_of_rib =
+            find(&lines, established, &[END_OF_RIB]).expect("the window was retrieved");
+        done < end_of_rib
     }
 
     /// BIRD's log lines that remove a kept block. BIRD logs every route it
@@ -268,6 +279,54 @@ impl Observed {
             .filter(|l| l.contains("removed") && KEPT.iter().any(|k| l.contains(k)))
             .collect()
     }
+}
+
+/// BIRD's line for the end of a neighbor's restart, which ends the
+/// stale-route refresh (`bgp_graceful_restart_done`).
+const RESTART_DONE: &str = "pathvectord: Neighbor graceful restart done";
+/// BIRD's line for an End-of-RIB from the daemon (`debug { packets }`).
+const END_OF_RIB: &str = "pathvectord: Got END-OF-RIB";
+
+/// The first line at or after `from` that contains all of `needles`.
+fn find(lines: &[&str], from: usize, needles: &[&str]) -> Option<usize> {
+    lines[from..]
+        .iter()
+        .position(|l| needles.iter().all(|n| l.contains(n)))
+        .map(|at| from + at)
+}
+
+/// The line on which the session was established again after it closed.
+fn established_again(lines: &[&str]) -> Option<usize> {
+    let closed = find(lines, 0, &["pathvectord: BGP session closed"])?;
+    find(lines, closed, &["pathvectord: BGP session established"])
+}
+
+/// Checks that `log` covers the whole restart, or names the first thing it
+/// lacks. In order: BIRD detecting the restart, the session closing, and the
+/// session established again. After that: the end of the restart, the
+/// End-of-RIB (in either order, which is what the tests compare), the
+/// removal of the block withdrawn while the daemon was down, and the end of
+/// the table prune that removes stale routes. Only a log that covers all of
+/// it is evidence; one cut short, empty or never read must not pass as "no
+/// gap" or as either order.
+fn window(log: &str) -> Result<(), &'static str> {
+    let lines: Vec<&str> = log.lines().collect();
+    let detected = find(
+        &lines,
+        0,
+        &["pathvectord: Neighbor graceful restart detected"],
+    )
+    .ok_or("BIRD detecting the restart")?;
+    find(&lines, detected, &["pathvectord: BGP session closed"])
+        .ok_or("the session closing after BIRD detected the restart")?;
+    let established = established_again(&lines).ok_or("the session established again")?;
+    find(&lines, established, &[RESTART_DONE]).ok_or("the end of the restart")?;
+    find(&lines, established, &[END_OF_RIB]).ok_or("End-of-RIB from the daemon")?;
+    let removed = find(&lines, established, &["removed", WITHDRAWN_WHILE_DOWN])
+        .ok_or("the removal of the block withdrawn while down")?;
+    find(&lines, removed, &["table prune after refresh end"])
+        .ok_or("the end of the prune that removed it")?;
+    Ok(())
 }
 
 /// How the daemon is stopped.
@@ -330,6 +389,69 @@ async fn wait_for_bird(bird: &str, done: impl Fn(&BTreeSet<String>) -> bool, wha
     }
 }
 
+/// Whether the neighbor's Graceful Restart Capability, as BIRD received it on
+/// the current session, has F set for IPv4: `birdc show protocols all`
+/// lists the families under "AF preserved:" (`bgp_show_capabilities`).
+/// `None` until BIRD shows the session up with the capability.
+fn received_forwarding_state(bird: &str) -> Option<bool> {
+    let out = Command::new("docker")
+        .args([
+            "exec",
+            bird,
+            "birdc",
+            "show",
+            "protocols",
+            "all",
+            "pathvectord",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let neighbor = text.split_once("Neighbor capabilities")?.1;
+    let neighbor = neighbor.split_once("Session:")?.0;
+    let afs = |label: &str| {
+        neighbor
+            .lines()
+            .find_map(|l| l.trim_start().strip_prefix(label))
+            .map(|rest| rest.split_whitespace().any(|af| af == "ipv4"))
+    };
+    if afs("AF supported:")? {
+        afs("AF preserved:")
+    } else {
+        None
+    }
+}
+
+async fn wait_for_received_forwarding_state(bird: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(preserved) = received_forwarding_state(bird) {
+            return preserved;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "BIRD never showed the session's Graceful Restart Capability"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// BIRD's log since `since`, once it covers the whole restart ([`window`]),
+/// or as it is at the deadline (the test then fails on it).
+async fn wait_for_window(bird: &str, since: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let log = bird_log(bird, since);
+        if window(&log).is_ok() || Instant::now() >= deadline {
+            return log;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Runs the scenario and returns what BIRD showed.
 async fn restart(setting: bool, stop: Stop) -> Observed {
     let test_id = alloc_test_id();
@@ -388,21 +510,24 @@ async fn restart(setting: bool, stop: Stop) -> Observed {
         "the withdrawn block gone and the kept ones present",
     )
     .await;
-    // A little more, so that a late removal would be seen.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let forwarding_preserved = wait_for_received_forwarding_state(&bird.0).await;
+    // Sample until BIRD has logged the end of the prune that removes stale
+    // routes: no kept block can be removed by the restart after it.
+    let log = wait_for_window(&bird.0, &log_since).await;
     done.store(true, Ordering::Relaxed);
     let readings = sampler.join().unwrap();
-
-    let log = bird_log(&bird.0, &log_since);
 
     drop((pv, bird, network));
     let observed = Observed {
         samples: readings,
         log,
+        forwarding_preserved,
     };
     eprintln!(
-        "setting = {setting}, stop = {stop:?}: {} samples; longest kept gap {:?} sampled, \
-         {:?} by BIRD's log; withdrawn block gone {:?} after the stop; kept removals logged: {}",
+        "setting = {setting}, stop = {stop:?}: F received {}; {} samples; longest kept gap \
+         {:?} sampled, {:?} by BIRD's log; withdrawn block gone {:?} after the stop; kept \
+         removals logged: {}",
+        observed.forwarding_preserved,
         observed.samples.len(),
         observed.longest_kept_gap(),
         observed.kept_gap_from_log(),
@@ -507,13 +632,23 @@ fn chrono_now(container: &str) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-/// The planned restart with the setting: F is set, so BIRD keeps the kept
-/// blocks throughout (none is ever missing, and BIRD never logs removing
-/// one), and removes the withdrawn block at End-of-RIB.
+/// The planned restart with the setting: F is set, so BIRD ends the restart
+/// only at End-of-RIB, keeps the kept blocks throughout (none is ever
+/// missing, and BIRD never logs removing one), and removes the withdrawn
+/// block at End-of-RIB.
 #[tokio::test]
 async fn with_the_setting_a_planned_restart_leaves_no_gap_at_bird() {
     let observed = restart(true, Stop::Planned).await;
     observed.assert_window_retrieved();
+    assert!(
+        observed.forwarding_preserved,
+        "BIRD received F clear after a planned restart with the setting"
+    );
+    assert!(
+        !observed.restart_ended_before_end_of_rib(),
+        "BIRD ended the restart before End-of-RIB:\n{}",
+        observed.log
+    );
     assert!(
         observed.kept_removals().is_empty(),
         "BIRD removed a kept block:\n{}",
@@ -534,15 +669,22 @@ async fn with_the_setting_a_planned_restart_leaves_no_gap_at_bird() {
 }
 
 /// The same restart without the setting, unchanged from before ADR-027: F is
-/// clear, and BIRD removes the kept blocks at reconnection (RFC 4724 §4.2)
-/// and learns them again. Also shows that the oracle above sees a removal.
+/// clear, so BIRD ends the restart when the session is established, before
+/// End-of-RIB, which is its immediate removal of the stale routes (RFC 4724
+/// §4.2). Also the negative control for both oracles of the test above.
 #[tokio::test]
 async fn without_the_setting_a_planned_restart_flushes_at_bird() {
     let observed = restart(false, Stop::Planned).await;
+    assert_flushed(&observed);
+}
+
+/// What F clear looks like at BIRD.
+fn assert_flushed(observed: &Observed) {
     observed.assert_window_retrieved();
+    assert!(!observed.forwarding_preserved, "BIRD received F set");
     assert!(
-        !observed.kept_removals().is_empty(),
-        "BIRD did not remove the kept blocks at reconnection; log:\n{}",
+        observed.restart_ended_before_end_of_rib(),
+        "BIRD did not end the restart before End-of-RIB:\n{}",
         observed.log
     );
     assert!(observed.withdrawn_gone_at().is_some());
@@ -554,11 +696,5 @@ async fn without_the_setting_a_planned_restart_flushes_at_bird() {
 #[tokio::test]
 async fn with_the_setting_a_crash_still_flushes_at_bird() {
     let observed = restart(true, Stop::Crash).await;
-    observed.assert_window_retrieved();
-    assert!(
-        !observed.kept_removals().is_empty(),
-        "BIRD did not remove the kept blocks at reconnection; log:\n{}",
-        observed.log
-    );
-    assert!(observed.withdrawn_gone_at().is_some());
+    assert_flushed(&observed);
 }
