@@ -230,6 +230,11 @@ earlier advertisement while a newer one is held back by MRAI or still queued, an
 can be down, filtered, unresolved, withheld or not yet advertised to. Check acceptance at the
 receiving router.
 
+An IPv6 prefix is originated the same way, with an IPv6 `next_hop`, or `""` / `"::"` for the
+daemon's own `local_ipv6`; a batch may mix the families. An originated route of either family is
+reported with `peer_address: None` and `PeerType::Local` by `get_best_route`, `watch_routes` and
+`originated_routes()`.
+
 `originate_routes` returns an `OriginateRoutesOutcome` (the count and, per prefix, the same
 list). With `NextHopRequirement::Exact` a refusal is an `FAILED_PRECONDITION` status naming the
 peers. Before sending an exact request, or an `AddPeer` with a `Preserve` setting, the client asks
