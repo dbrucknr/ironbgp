@@ -446,6 +446,9 @@ Measured on 2026-12-04, BIRD 3.4.1 as the router, under the shared bench lock (l
 | e2e, 3 blocks, 2 s down (`forwarding_state_bird`) | on, planned | never: BIRD logged no removal | 2.50 s (End-of-RIB) |
 | | off, planned | removed at reconnection, back after 0.21 ms (BIRD's log) | 2.48 s (the flush) |
 | | on, crash | removed at reconnection, back after 0.25 ms | 2.48 s (the flush) |
+| Same, 20 runs each, load average 32–42, daemon image built from `main` | on, planned | never: F received set in 20 of 20 runs, no removal logged | 2.90–3.33 s, median 3.12 s |
+| | off, planned | F received clear in 20 of 20 runs; removed and back within 5.5 ms by BIRD's log in 18; no removal logged in 2 (the updates arrived before BIRD's prune) | 2.85–3.15 s, median 3.03 s |
+| | on, crash | F received clear in 20 of 20 runs; removed and back within 1.9 ms in 17; no removal logged in 3 | 2.83–3.16 s, median 2.98 s |
 | `capacity`, 3M, 1 receiver, 2 runs each | on, planned | never: minimum 3,000,000 | not measured (bounded by `R + E`; process start to full was 9.7 and 10.3 s) |
 | | off, planned (`retain`) | to 0, short of 3M for 6.63 and 8.25 s | not measured |
 
