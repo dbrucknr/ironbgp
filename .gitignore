@@ -34,3 +34,4 @@ book/
 # (`<config>.fib-journal`) unless [daemon] fib_journal says otherwise — e.g.
 # by local runs against the fixtures in pathvector-e2e/fixtures/.
 *.fib-journal
+docs/src/gen/

@@ -144,6 +144,7 @@ jobs:
           key: book
       - run: cargo install mdbook --version 0.5.4 --locked
       - run: cargo install mdbook-linkcheck2 --version 0.13.0 --locked
+      - run: ./scripts/gen-docs.py
       - run: mdbook build docs
       - run: ./scripts/check-docs.py
 

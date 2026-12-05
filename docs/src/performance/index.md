@@ -1,0 +1,103 @@
+# Performance and comparisons
+
+> **You'll need to know:** what [origination](../glossary.md#origination), a
+> [route](../glossary.md#route), [End-of-RIB](../glossary.md#end-of-rib) and a
+> receiving peer are ([Start here](../start/index.md)). Commands to rerun every
+> figure: [Benchmarks and harnesses](../commands/benchmarks.md).
+
+**In short.** On one machine, over loopback, to one receiving router, pathvectord
+has been measured originating 1M and 3M IPv4 or IPv6 routes and sending them as
+a full table, while a controller blocked and unblocked single prefixes. Several
+things a production deployment depends on have **not** been measured yet; they
+are listed below, and nothing on this page should be read as covering them.
+
+Every figure here is rendered from a file in the repository when the book is
+built, and each comes with its commit, machine, method and date. The tables
+below are copied by the build, not by hand.
+
+## Measured
+
+### Origination and sending a full table (2026-12-04)
+
+From [the 2026-12-04 report](../gen/results/2026-12-04-capacity-ipv4-ipv6.md):
+`main` at `3197a95`, Intel i9-13900K (32 threads) with the CPU at its
+`performance` setting, Linux, release build, one BIRD 3.4.1 receiver over
+loopback, 4,096-octet messages, synthetic routes sharing one set of attributes,
+3 interleaved runs per point. "Block p99" runs from the API call to the UPDATE
+seen on the wire in a packet capture, not from the daemon's own counters.
+
+{{#include ../gen/extract/capacity-2026-12-04-headline.md}}
+
+**These are bulk rates, not sustained change rates.** In that report the API
+took in 3M routes in a median of 4.68 s (IPv4) and 4.60 s (IPv6) (`originate s`),
+and the receiver had the whole table, with End-of-RIB, a median of 7.54 s
+(IPv4) and 7.84 s (IPv6) after the first call (originate → End-of-RIB).
+That is the time to load and send one table in bulk. It is **not** a rate at
+which individual changes can be made and sent continuously: the single-prefix
+block/unblock changes in the same runs were made every 20 ms, at most 16 in
+flight. A sustained change rate has not been measured (see below).
+
+### Every recorded capacity run
+
+The full `capacity.csv`, grouped by date, commit and machine, is rendered on
+[Capacity data](../gen/capacity.md). The earliest rows (2026-12-02) include
+GoBGP 4.12 as a second origination daemon, with the caveats in
+[that report](../gen/results/2026-12-02-capacity-3m.md); the later rows compare
+pathvectord builds with each other.
+
+### Inbound against BIRD, FRR and GoBGP
+
+From [HEADTOHEAD.md](../gen/results/headtohead.md), measured 2026-12-02 on the
+same machine: the same full-table workload taken **in** from 1, 4 and 8 peers.
+It does not measure sending.
+
+{{#include ../gen/extract/headtohead-results.md}}
+
+Caveats, as recorded with the results:
+
+{{#include ../gen/extract/headtohead-caveats.md}}
+
+More: [Full-table inbound processing](inbound.md) (pathvectord before and after
+its route-storage rework) and the older [synthetic stress test](stress.md).
+
+## Not yet measured
+
+None of the following has a recorded result. Do not infer them from the bulk
+figures above.
+
+| Not measured | Why it matters | Where it is tracked |
+|---|---|---|
+| **Sustained change rate.** Millions of individual changes per second, or any sustained rate above the cadence above | A controller that changes many prefixes continuously needs a per-change rate, not a bulk load time | A planned limits sweep; see [PRODUCTION_READINESS.md](https://github.com/dbrucknr/pathvector/blob/main/PRODUCTION_READINESS.md) |
+| **More than one receiving peer at scale** | The 2026-12-04 runs used one receiver; the two-receiver rows in earlier runs predate the current outbound path | [capacity.csv](../gen/capacity.md) (`Receivers` column) |
+| **Real router hardware** | The receiver was BIRD on the same host; the target router software may accept routes at a different pace | [#287](https://github.com/dbrucknr/pathvector/issues/287) |
+| **Network delay and loss** | Loopback has none | The 2026-12-04 report's caveats |
+| **Soak** (hours to days) | The runs lasted about two minutes each | [#236](https://github.com/dbrucknr/pathvector/issues/236), [#286](https://github.com/dbrucknr/pathvector/issues/286); harness: `just soak` |
+| **Outbound head-to-head** against BIRD, FRR and GoBGP with the current code | HEADTOHEAD.md measures inbound only | [HEADTOHEAD.md](../gen/results/headtohead.md) |
+
+Whether the measured envelope is enough for a deployment is decided in
+[PRODUCTION_READINESS.md](https://github.com/dbrucknr/pathvector/blob/main/PRODUCTION_READINESS.md);
+the latency targets come from
+[ROUTE_ORIGINATION_PROFILE.md](https://github.com/dbrucknr/pathvector/blob/main/ROUTE_ORIGINATION_PROFILE.md#latency-targets).
+
+## Method
+
+How to reproduce each kind of figure:
+
+| Figure | Harness and command | Method |
+|---|---|---|
+| Origination, memory, send times, block latency | `just headtohead-images`, then `just capacity …` with the command in the report's Method section | [2026-12-04 report, Method](../gen/results/2026-12-04-capacity-ipv4-ipv6.md#method); wire latencies also need a packet capture, described there |
+| Inbound head-to-head | `just headtohead ./latest-bview.gz --peers 1,4,8 --runs 3` | [HEADTOHEAD.md, Method](../gen/results/headtohead.md#method) |
+| Inbound, one peer and several | `just mrt <dump> 5`, `just loadtest <dump> --loaders 8 --scenarios converge --probe-interval-ms 0` | [Full-table inbound processing](inbound.md#how-we-measure) |
+| Behaviour unchanged by a performance change | `just equivalence <dump> main` | [pathvector-loadtest/README.md](https://github.com/dbrucknr/pathvector/blob/main/pathvector-loadtest/README.md#equivalence-does-a-change-alter-behaviour) |
+
+To add a result: follow [Adding a run](../gen/results/index.md#adding-a-run).
+The dated report and the new `capacity.csv` rows appear in this book on the next
+build.
+
+## All reports
+
+- [Results index](../gen/results/index.md) and every dated report under it
+- [Capacity data](../gen/capacity.md)
+- [Head-to-head (inbound)](../gen/results/headtohead.md)
+- Historical: [pathvector-stress baseline](https://github.com/dbrucknr/pathvector/blob/main/pathvector-stress/README.md#baseline-results-2026-06-17-apple-m2-max-release-binary),
+  [plans/performance-history.md](https://github.com/dbrucknr/pathvector/blob/main/plans/performance-history.md)

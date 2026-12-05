@@ -1,22 +1,34 @@
 name: Docs (GitHub Pages)
 
-# Builds the maintainer handbook (docs/, mdBook) and deploys it to GitHub Pages.
+# Builds the handbook (docs/, mdBook) and deploys it to GitHub Pages, at
+# https://dbrucknr.github.io/pathvector/ (Settings → Pages → Source: GitHub
+# Actions).
 #
-# Not active: it runs only when started by hand, and deploying needs Pages to
-# be enabled for the repository first. Whether to publish is the owner's
-# decision. To enable it:
+# Runs on every push to main that changes the book or a file it renders
+# (scripts/gen-docs.py lists them), and by hand:
+#   gh workflow run docs-pages.yml --ref main
 #
-#   1. Settings → Pages → Build and deployment → Source: "GitHub Actions".
-#   2. Run it once from main: `gh workflow run docs-pages.yml --ref main`.
-#   3. Optional, to deploy on every merge, add under `on:`:
-#        push:
-#          branches: [main]
-#          paths: ["docs/**", "*.md", "Justfile", ".github/workflows/ci.yml"]
-#
-# The CI workflow's Book job already builds and checks the book on every pull
-# request; this workflow only publishes it.
+# The CI workflow's Book job builds and checks the book on every pull request;
+# this workflow only publishes it.
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "scripts/gen-docs.py"
+      - "scripts/check-docs.py"
+      # Rendered pages: RFC tables, results, the API schema; and the files the
+      # book's checks read (repository links, recipes, CI commands).
+      - "*.md"
+      - "*/RFC.md"
+      - "*/README.md"
+      - "pathvector-stress/results/**"
+      - "pathvector-loadtest/HEADTOHEAD.md"
+      - "proto/**"
+      - "Justfile"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/docs-pages.yml"
   workflow_dispatch:
 
 permissions:
@@ -24,6 +36,8 @@ permissions:
   pages: write
   id-token: write
 
+# One deployment at a time; a newer push waits rather than cancelling one in
+# progress.
 concurrency:
   group: docs-pages
   cancel-in-progress: false
@@ -34,12 +48,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/configure-pages@v6
       - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
         with:
           key: book
       - run: cargo install mdbook --version 0.5.4 --locked
       - run: cargo install mdbook-linkcheck2 --version 0.13.0 --locked
+      - run: ./scripts/gen-docs.py
       - run: mdbook build docs
       - run: ./scripts/check-docs.py
       # With the linkcheck2 backend enabled, the HTML is in docs/book/html.

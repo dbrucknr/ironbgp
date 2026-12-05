@@ -36,7 +36,7 @@ does not copy them, so they stay the single source of truth.
 | Which kind of test should I write, and what does each layer cover? | [TESTING.md](https://github.com/dbrucknr/pathvector/blob/main/TESTING.md) |
 | How do I set up, and what does `just ci` run? | [CONTRIBUTING.md](https://github.com/dbrucknr/pathvector/blob/main/CONTRIBUTING.md) |
 | How is a release cut? | [RELEASING.md](https://github.com/dbrucknr/pathvector/blob/main/RELEASING.md): push a `v*.*.*` tag; `.github/workflows/publish.yml` builds the image and binaries |
-| How fast is it? | [Performance results](../performance.md) |
+| How fast is it? | [Performance and comparisons](../performance/index.md) |
 
 ## Commands for a quick status check
 

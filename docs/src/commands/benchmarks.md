@@ -4,7 +4,7 @@ Measure on a release build, with nothing else running on the machine, and
 record the context (commit, CPU, governor, kernel, image tags, exact command)
 with every number; see
 [Context every run must record](https://github.com/dbrucknr/pathvector/blob/main/pathvector-stress/results/README.md#context-every-run-must-record).
-Where results are kept is on the [Performance results](../performance.md) page.
+Where results are kept is on the [Performance and comparisons](../performance/index.md) page.
 
 Several harnesses take an MRT RIB dump. Fetch one with:
 
@@ -13,9 +13,8 @@ curl -O https://data.ris.ripe.net/rrc00/latest-bview.gz
 ```
 
 `latest-bview.gz` changes every 8 hours; for a figure you will compare later,
-download a dated file instead (the root README's
-[Reproducing](https://github.com/dbrucknr/pathvector/blob/main/README.md#reproducing)
-names the one it used).
+download a dated file instead ([Reproducing](../performance/inbound.md#reproducing)
+names the one the inbound figures used).
 
 ## Micro-benchmarks (criterion)
 

@@ -1,0 +1,81 @@
+# Testing
+
+> **You'll need to know:** how to build the workspace
+> ([Starting the daemon](daemon.md)); [Docker](../topologies/index.md) for
+> the end-to-end layer.
+
+**In short.** Most tests run with `just test`, without Docker. The end-to-end
+suite (`just e2e`) runs pathvectord against real BGP daemons in containers.
+Fuzzing, coverage, soak and the performance harnesses are separate commands.
+How to choose which test to write, and what each layer proves, is
+[TESTING.md](https://github.com/dbrucknr/pathvector/blob/main/TESTING.md); the
+testing rules (independent oracles, negative controls) are in
+[ENGINEERING_PRINCIPLES.md](https://github.com/dbrucknr/pathvector/blob/main/ENGINEERING_PRINCIPLES.md).
+
+## The layers
+
+| Layer | What it covers | Run with |
+|---|---|---|
+| Unit tests | Functions and edge cases, RFC-cited behaviour | `just test` |
+| Doc tests | Every `# Examples` block, compiled and run | `just test` (its `--doc` step) |
+| Property tests (proptest) | Invariants over many random inputs | `just test` |
+| Snapshot tests | TUI render output against golden `.snap` files | `just test` |
+| Dependency inversion | Every CLI subcommand against `MockDaemonClient`, no daemon | `just test` |
+| Kernel FIB tests | Real rtnetlink and TCP MD5 in a network namespace (Linux, privileged) | [Build and test: kernel FIB tests](../commands/build-test.md#kernel-fib-tests) |
+| Fuzz targets | Arbitrary bytes into the decoders, no panics | `just fuzz-smoke` |
+| End-to-end | Sessions and routes against GoBGP, BIRD, FRR and mock peers in Docker | `just e2e` |
+| Soak | Seeded churn across several peers, judged by what the peers receive | `just soak` |
+
+## Through the `just` recipes
+
+| Recipe | Runs |
+|---|---|
+| `just test` | `cargo nextest run --workspace --exclude pathvector-e2e`, then the doc tests |
+| `just lint` | clippy as CI runs it |
+| `just ci` | most of CI's Rust checks plus `lint-linux` (clippy in a Linux container); not the e2e suite, kernel FIB tests, fuzz or the book |
+| `just e2e` | builds every test image, then the e2e suite with 8 test threads |
+| `just fuzz-smoke` | each fuzz target for a short time (nightly toolchain) |
+| `just soak` | the soak smoke preset, about 12 minutes |
+
+Running one test, one file or a filter: [Build and test](../commands/build-test.md)
+and [End-to-end tests](../commands/e2e.md).
+
+## Soak
+
+`soak` (in `pathvector-loadtest`) runs one pathvectord against simulated peers
+and a simulated controller on loopback, applies a seeded synthetic workload
+(the seed fixes the sequence of operations, not their timing), and checks each
+observer peer's table, built from the UPDATEs it read off the wire, against
+the workload's own model. Each known failing workload is kept as a fixture in
+`pathvector-loadtest/fixtures/` that `--reproduce` re-runs alone. What it does
+not yet cover (IPv6, Graceful Restart, route reflection and more) is listed in
+its [README](https://github.com/dbrucknr/pathvector/blob/main/pathvector-loadtest/README.md#not-covered). Presets and flags:
+[Churn and soak](../commands/benchmarks.md#churn-and-soak-soak). No
+deployment-scale soak has been run yet
+([#236](https://github.com/dbrucknr/pathvector/issues/236),
+[#286](https://github.com/dbrucknr/pathvector/issues/286)).
+
+## Coverage
+
+CI's `coverage` job runs on pushes to `main` and on manual runs (not on pull
+requests):
+
+```bash
+cargo llvm-cov --workspace --exclude pathvector-e2e --exclude pathvector-stress --exclude pathvector-mrt --lcov --output-path lcov.info
+```
+
+and uploads `lcov.info` to [Codecov](https://codecov.io/gh/dbrucknr/pathvector).
+The repository's `codecov.yml` defines one Codecov *component* per crate, so
+the Codecov page shows each crate's coverage separately. Components add no
+status checks. When a crate is added, add a component for it.
+
+Locally (`cargo install cargo-llvm-cov` once):
+
+```bash
+cargo llvm-cov --workspace                                   # summary table
+cargo llvm-cov -p pathvector-policy --show-missing-lines     # one crate's gaps
+```
+
+Line coverage says which code ran, not whether a test would notice it being
+wrong. For that, break the code on purpose and show a test fails:
+[Mutation checks](../commands/fuzz-coverage.md#mutation-checks).

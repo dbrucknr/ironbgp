@@ -60,6 +60,8 @@ and commit `pathvector-fuzz/Cargo.lock`.
 
 | Command | What it does / when |
 |---|---|
-| `mdbook build docs` (`just docs-build`) | Builds the book into `docs/book/`; with `mdbook-linkcheck2` installed, also fails on a broken link between pages |
-| `./scripts/check-docs.py` | Fails if the book links to a repository file that does not exist or names a `just` recipe the `Justfile` lacks |
-| `mdbook serve docs --open` (`just docs-serve`) | Live-reloading preview at `http://localhost:3000` |
+| `./scripts/gen-docs.py` | Renders the generated pages into `docs/src/gen/`; needed before any `mdbook` command |
+| `mdbook build docs` | Builds the book into `docs/book/`; with `mdbook-linkcheck2` installed, also fails on a broken link between pages |
+| `./scripts/check-docs.py` | Fails on a broken repository link or anchor, an unknown `just` recipe, an unquoted CI command, or an incomplete rendered page ([About this book](../about.md#checks)) |
+| `just docs-build` | All three, in that order, as CI does |
+| `just docs-serve` | `gen-docs`, then a live-reloading preview at `http://localhost:3000` |

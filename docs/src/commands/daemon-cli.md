@@ -90,5 +90,5 @@ docker pull ghcr.io/dbrucknr/pathvector:latest
 ```
 
 Published on every push to `main` and on `v*.*.*` tags; a Compose example with
-GoBGP is in the root [README.md, Docker](https://github.com/dbrucknr/pathvector/blob/main/README.md#docker).
+GoBGP is in [Topologies](../topologies/index.md#pathvectord-and-gobgp-in-docker-compose).
 Releases: [RELEASING.md](https://github.com/dbrucknr/pathvector/blob/main/RELEASING.md).
