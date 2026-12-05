@@ -2206,3 +2206,86 @@ Rejected:
   forwards through the Loc-RIB at a high rate would need its own structure.
 - `pathvector-rib` no longer depends on `routemap` (`pathvector-policy` and
   `pathvector-rpki` still do).
+
+---
+
+## ADR-055 — IPv4 unicast is negotiated per session; an OPEN with no Multiprotocol capability negotiates it
+
+**Date:** 2026-12-04  
+**Status:** Accepted (issue #426)
+
+### Context
+
+pathvectord treated IPv4 unicast as negotiated with every peer. A peer whose OPEN listed
+only `<AFI=2, SAFI=1>` (a BIRD receiver with an `ipv6` channel only) was walked the IPv4
+table, sent IPv4 changes, and sent the IPv4 End-of-RIB, a 23-octet UPDATE, which was seen
+on the wire. IPv6 had been gated on the peer's capability (`ipv6_capable_peers`) all
+along.
+
+- RFC 4760 §8: "To have a bi-directional exchange of routing information for a particular
+  <AFI, SAFI> between a pair of BGP speakers, each such speaker MUST advertise to the
+  other (via the Capability Advertisement mechanism) the capability to support that
+  particular <AFI, SAFI> route."
+- RFC 5492 §3: "a given capability can be used on a peering if that capability has been
+  advertised by both peers. If either peer has not advertised it, the capability cannot
+  be used."
+- RFC 4724 §3: routes are "explicitly associated with a particular AFI and SAFI using the
+  encoding of [BGP-MP] or implicitly associated with <AFI=IPv4, SAFI=Unicast> if using the
+  encoding of [BGP-4]". IPv4 routes in the base UPDATE fields are `<1, 1>` routes, and
+  §8's MUST covers them.
+- RFC 4724 §2: "For the IPv4 unicast address family, the End-of-RIB marker is an UPDATE
+  message with the minimum length". It marks the completion of that family's initial
+  update.
+
+No later RFC amends these clauses: RFC 7606 updates RFC 4760 for error handling only,
+RFC 8538 updates RFC 4724 for NOTIFICATION handling only, and RFC 8810 updates RFC 5492
+to deprecate capability codes only.
+
+RFC 4760 does not say what a peer that lists no Multiprotocol capability at all has
+negotiated. Such a peer is a base BGP-4 speaker (RFC 4271), whose only family is IPv4
+unicast and whose routes are implicitly `<1, 1>`.
+
+### Decision
+
+1. IPv4 unicast is negotiated with a peer if its OPEN lists the Multiprotocol capability
+   for `<1, 1>`, or lists no Multiprotocol capability at all
+   (`capabilities::negotiates_ipv4_unicast`). A peer that lists only other families,
+   `<2, 1>` or `<1, 2>` for example, has not negotiated it. This is the rule the session
+   already applied to our own OPEN when answering ROUTE-REFRESH (`advertised_family`).
+   Our own OPEN always lists `<1, 1>` (`build_local_capabilities`), so the peer's OPEN
+   decides.
+2. `ipv4_capable_peers` holds the established peers with IPv4 unicast negotiated. It has
+   the same lifecycle as `ipv6_capable_peers`: set or cleared at every `on_established`
+   from that session's OPEN, and cleared by `on_terminated` (which a dead session task's
+   teardown also runs, ADR-032) and `remove_peer`. A reconnect therefore never inherits
+   the previous session's families.
+3. Every IPv4 send path checks it: the table walk (`walkable_v4`, which covers the
+   initial dump and its End-of-RIB, the selection-deferral catch-up, ROUTE-REFRESH and
+   export-policy re-walks), incremental propagation (`propagate_to_all_peers`, which
+   covers origination, import-policy changes, MRAI flushes and next-hop re-resolution),
+   a session loss's re-propagation (`repropagate_peer_prefixes_v4`), and the Graceful
+   Restart stale prune (`prune_stale_nlri`). An `EXACT` origination is judged only at
+   peers that negotiated the family (`unmet_required_next_hop_v4`).
+4. RFC 4724 §4.1's selection-deferral wait-set for IPv4 excludes peers that did not
+   negotiate IPv4 unicast, as the IPv6 wait-set already excluded peers without IPv6
+   unicast: such a peer has no IPv4 End-of-RIB to send, so waiting for it only ran the
+   Selection_Deferral_Timer out.
+
+Rejected:
+
+- **Treating a peer with no Multiprotocol capability as having negotiated nothing.**
+  RFC 4760 §8 is about Multiprotocol Extensions; a base BGP-4 speaker uses none, and
+  RFC 4724 §3 associates its routes with `<1, 1>`. Sending it nothing would break every
+  peer that does not implement RFC 4760, and it is not what other implementations do.
+- **Gating in the pump, where UPDATEs are packed.** The Adj-RIB-Out would still record
+  routes the peer was never sent, and management listings and `advertised_next_hops`
+  read it.
+
+### Consequences
+
+- A peer that lists `<2, 1>` only gets no IPv4 UPDATE and no IPv4 End-of-RIB; its IPv4
+  Adj-RIB-Out stays empty.
+- Inbound is unchanged: IPv4 NLRI from a peer that did not negotiate IPv4 unicast is
+  still accepted, as IPv6 NLRI from a peer that did not negotiate IPv6 unicast is.
+  RFC 4760 §8 states what each side must advertise, not what a receiver does with a
+  family it did not negotiate. See #426.

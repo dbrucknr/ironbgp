@@ -5612,6 +5612,14 @@ pub fn bird_pathvectord_ip(subnet: Subnet) -> String {
 /// BIRD's RFC 4271 §5.1.3 reachability check passes without conflating the
 /// router ID with the NEXT_HOP.
 fn write_daemon_config_bird(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
+    write_daemon_config_bird_with(peers, "")
+}
+
+/// [`write_daemon_config_bird`] with `daemon_settings` added to `[daemon]`.
+fn write_daemon_config_bird_with(
+    peers: &[(Ipv4Addr, u32)],
+    daemon_settings: &str,
+) -> NamedTempFile {
     let mut f = NamedTempFile::new().expect("create temp pathvectord bird config");
     write!(
         f,
@@ -5622,6 +5630,7 @@ bgp_id    = "10.0.0.2"
 hold_time = 9
 grpc_port = {PATHVECTORD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
+{daemon_settings}
 "#
     )
     .expect("write pathvectord bird config header");
@@ -5693,6 +5702,41 @@ protocol static {{
     }
 
     writeln!(f, "}}").expect("write bird config footer");
+    f
+}
+
+/// A BIRD config whose session to pathvectord has an `ipv6` channel only, so
+/// that its OPEN lists `<AFI=2, SAFI=1>` and not `<1, 1>`, and that traces the
+/// session's packets: BIRD logs `Got UPDATE` and `Got END-OF-RIB` for each one
+/// it receives.
+///
+/// # Panics
+///
+/// Panics if the temporary file cannot be created or written.
+#[must_use]
+pub fn write_bird_config_ipv6_only(pathvectord_ip: &str) -> NamedTempFile {
+    let mut f = NamedTempFile::new().expect("create temp bird config");
+    write!(
+        f,
+        r#"
+log stderr all;
+router id 1.0.0.1;
+protocol device {{}}
+
+protocol bgp pathvectord {{
+    local as 65001;
+    neighbor {pathvectord_ip} as 65002;
+    passive;
+    debug {{ states, events, packets }};
+
+    ipv6 {{
+        import all;
+        export none;
+    }};
+}}
+"#
+    )
+    .expect("write bird config");
     f
 }
 
@@ -5842,6 +5886,34 @@ impl BirdHarness {
     /// Panics if Docker is not running, either image is missing (run `just
     /// e2e-images`), or the BGP session does not reach `Established` within 30 s.
     pub async fn with_routes(routes: &[&str]) -> Self {
+        Self::with_bird_config(
+            |pv_ip| write_bird_config(routes, pv_ip),
+            write_daemon_config_bird,
+        )
+        .await
+    }
+
+    /// Stand up the environment with BIRD's session to pathvectord carrying an
+    /// `ipv6` channel only: its OPEN lists the Multiprotocol capability for
+    /// `<AFI=2, SAFI=1>` and not `<1, 1>` (issue #426). BIRD traces the
+    /// session's packets (`debug { packets }`), so its log records each UPDATE
+    /// and End-of-RIB it receives; pathvectord has `local_ipv6` set, so it can
+    /// send IPv6 routes over the IPv4 session.
+    ///
+    /// # Panics
+    ///
+    /// As [`with_routes`](Self::with_routes).
+    pub async fn ipv6_only_channel() -> Self {
+        Self::with_bird_config(write_bird_config_ipv6_only, |peers| {
+            write_daemon_config_bird_with(peers, r#"local_ipv6 = "2001:db8:426::2""#)
+        })
+        .await
+    }
+
+    async fn with_bird_config(
+        bird_config: impl FnOnce(&str) -> NamedTempFile,
+        daemon_config: impl FnOnce(&[(Ipv4Addr, u32)]) -> NamedTempFile,
+    ) -> Self {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
         let network_name = format!("pathvector-bird-test-{test_id}");
@@ -5854,7 +5926,7 @@ impl BirdHarness {
 
         // Write BIRD config — pathvectord's IP is known (fixed) before either
         // container starts, so we can set `neighbor <pv_ip>` now.
-        let bird_config = write_bird_config(routes, &pv_ip_str);
+        let bird_config = bird_config(&pv_ip_str);
         let bird_config_path = bird_config.path().to_str().unwrap().to_owned();
 
         // Start BIRD with its fixed IP and the config mounted.
@@ -5875,7 +5947,7 @@ impl BirdHarness {
 
         // Write pathvectord config referencing BIRD's per-test IP.
         // bgp_id = pv_ip so the eBGP NEXT_HOP is directly reachable from BIRD.
-        let pathvectord_config = write_daemon_config_bird(&[(bird_ip_str.parse().unwrap(), 65001)]);
+        let pathvectord_config = daemon_config(&[(bird_ip_str.parse().unwrap(), 65001)]);
         let pathvectord_config_path = pathvectord_config.path().to_str().unwrap().to_owned();
 
         // Start pathvectord with its fixed IP, mapping gRPC to the host.

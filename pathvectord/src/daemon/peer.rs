@@ -127,6 +127,7 @@ impl DaemonState {
         self.export_policies_v6.remove(&peer_ip);
         self.update_senders.remove(&peer_ip);
         self.negotiated_max_len.remove(&peer_ip);
+        self.ipv4_capable_peers.remove(&peer_ip);
         self.ipv6_capable_peers.remove(&peer_ip);
         self.four_byte_peers.remove(&peer_ip);
         self.route_refresh_peers.remove(&peer_ip);
@@ -369,6 +370,13 @@ impl DaemonState {
         } else {
             self.ipv6_capable_peers.remove(&peer_ip);
         }
+        // Likewise IPv4 unicast (RFC 4760 §8, ADR-055): no IPv4 UPDATE and no
+        // IPv4 End-of-RIB to a peer whose Multiprotocol capabilities omit <1, 1>.
+        if capabilities::negotiates_ipv4_unicast(peer_capabilities) {
+            self.ipv4_capable_peers.insert(peer_ip);
+        } else {
+            self.ipv4_capable_peers.remove(&peer_ip);
+        }
 
         // RFC 4724 §4.1: each family's initial dump is independently gated
         // by the Restarting-Speaker selection-deferral state. A deferred
@@ -607,6 +615,7 @@ impl DaemonState {
             rib.gr_peer_restarting.remove(&peer_ip);
         }
         self.negotiated_max_len.remove(&peer_ip);
+        self.ipv4_capable_peers.remove(&peer_ip);
         self.ipv6_capable_peers.remove(&peer_ip);
         self.four_byte_peers.remove(&peer_ip);
         self.route_refresh_peers.remove(&peer_ip);
