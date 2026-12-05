@@ -43,3 +43,17 @@ depends on.
     close that comes earlier than the SendHoldTime by more than the
     watcher's observation delay (a 5 ms poll, plus any scheduling delay)
     fails it.
+- `pathvector-rib` `canonical_prefix` tests: compared whole routes, including
+  `received_at`, which the builder stamps with the current second.
+  - **The failure.** An expected route built just after a second boundary
+    differed from the one in the RIB. `loc_rib_ipv4_default_route` failed
+    once this way in a workspace stress run. This is the same shape as
+    #440, but in the test oracle only.
+  - **The fix.** The helper now fixes `received_at`.
+  - **Check.** With a 600 ms sleep added to the helper, the old test fails
+    every time and the new one passes.
+- `outbound_pacing_tests::a_change_during_the_dump_reaches_the_peer_before_the_dump_ends`:
+  - **The failure.** The test peer sent no KEEPALIVEs. Under load the dump
+    outlasted the 90 s hold time, and the daemon correctly closed the
+    session with Hold Timer Expired.
+  - **The fix.** The peer now keeps the session alive.

@@ -47,10 +47,16 @@ fn v6(s: &str) -> Nlri<Ipv6Addr> {
 }
 
 fn route<A: IpAddress>(nlri: Nlri<A>, local_pref: u32) -> Route<A> {
-    RouteBuilder::new(nlri, Origin::Igp, AsPath::new())
+    let mut route = RouteBuilder::new(nlri, Origin::Igp, AsPath::new())
         .local_pref(LocalPref::new(local_pref))
         .peer_type(PeerType::External)
-        .build()
+        .build();
+    // The builder stamps the current second, and the expected routes are
+    // compared whole with the ones the RIB returns: two built either side of
+    // a second boundary differ (#253; the same shape as #440). When a route
+    // was received is not what these tests check.
+    route.received_at = 0;
+    route
 }
 
 /// The first `len` bits of `bits`, in an address `A::BITS` wide; the rest

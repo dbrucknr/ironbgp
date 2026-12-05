@@ -553,6 +553,9 @@ async fn a_change_during_the_dump_reaches_the_peer_before_the_dump_ends() {
     let initial = distinct_routes(DUMP);
     daemon.originate_large(&initial).await;
     let mut peer = daemon.accept(0).await;
+    // RFC 4271 §4.4: on a loaded machine the dump can outlast the 90 s hold
+    // time, and a peer that sends nothing is then rightly closed (#253).
+    let _alive = peer.keep_alive();
 
     // The queue fills while the peer does not read.
     drop(daemon.while_owed(FIRST_PEER, prefix(DUMP - 1)).await);
