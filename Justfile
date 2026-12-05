@@ -71,7 +71,15 @@ stress-tests filter count='50' load='':
     cargo nextest run --workspace --exclude pathvector-e2e --no-run
     pids=()
     if [ -n "{{load}}" ]; then
-        for _ in $(seq "$(nproc)"); do (while :; do :; done) & pids+=($!); done
+        # nproc is GNU coreutils (Linux); macOS has sysctl. Refuse rather than
+        # silently run without load.
+        cpus=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || true)
+        if ! [[ "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+            echo "stress-tests: cannot count CPUs for the load option" >&2
+            exit 1
+        fi
+        echo "load: $cpus busy loops"
+        for _ in $(seq "$cpus"); do (while :; do :; done) & pids+=($!); done
         trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
     fi
     uptime
