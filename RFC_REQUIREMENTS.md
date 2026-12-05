@@ -8,7 +8,7 @@ one-line-per-RFC index showing which crate(s) own each RFC and the aggregate sta
 | RFC | Title | Owner crate(s) | Status | Detail |
 |---|---|---|---|---|
 | RFC 1997 | BGP Communities Attribute | pathvector-types, pathvector-policy, pathvector-rib, pathvectord | ✅ | [types](pathvector-types/RFC.md#rfc-1997--bgp-communities-attribute) · [policy](pathvector-policy/RFC.md#rfc-1997--bgp-communities-attribute-policy-layer) · [daemon](pathvectord/RFC.md#rfc-1997--bgp-communities-attribute-outbound-enforcement) — well-known values (NO_EXPORT/NO_ADVERTISE/NO_EXPORT_SUBCONFED) are defined, decodable, and now enforced in the outbound propagation path; gap found by `RFC_AUDIT.md` 2026-07-16, fixed 2026-07-30 |
-| RFC 1930 | AS Number Guidelines (2-byte private range) | pathvector-types | ✅ | [types](pathvector-types/RFC.md#rfc-1930--as-number-guidelines-private-range-2-byte) |
+| RFC 1930 | AS Number Guidelines (2-byte private range) | pathvector-types | ✅ | [types](pathvector-types/RFC.md#rfc-1930--rfc-6996--rfc-7300--private-range-2-byte) |
 | RFC 2385 | BGP TCP MD5 Protection | pathvector-sys, pathvector-session, pathvectord | ✅ | — |
 | RFC 2439 | Route Flap Dampening | pathvectord | ❌ | — |
 | RFC 2918 | Route Refresh Capability | pathvector-session | ✅ | [session](pathvector-session/RFC.md#rfc-2918--route-refresh-capability-for-bgp-4) |
@@ -50,7 +50,7 @@ one-line-per-RFC index showing which crate(s) own each RFC and the aggregate sta
 | RFC 6396 | MRT Routing Information Export Format | pathvector-mrt | ⚠️ | Parsing (TABLE_DUMP_V2 replay) implemented; write/export side not started |
 | RFC 6810 | RPKI-to-Router Protocol v0 (RTR) | pathvector-rpki | ⚠️ | [rpki](pathvector-rpki/RFC.md#rfc-6810--the-rpki-to-router-protocol-version-0) — shares the version 1 gaps below |
 | RFC 6811 | BGP Prefix Origin Validation (ROV) | pathvector-rpki, pathvector-policy, pathvectord | ✅ | [rpki](pathvector-rpki/RFC.md#rfc-6811--bgp-prefix-origin-validation) |
-| RFC 7313 | Enhanced Route Refresh Capability | pathvector-session | ✅ | [session](pathvector-session/RFC.md#rfc-7313--enhanced-route-refresh-capability) |
+| RFC 7313 | Enhanced Route Refresh Capability | pathvector-session | ✅ | [session](pathvector-session/RFC.md#rfc-7313--enhanced-route-refresh-capability-for-bgp-4) |
 | RFC 8210 | RPKI-to-Router Protocol v1 (RTR) | pathvector-rpki | ⚠️ | [rpki](pathvector-rpki/RFC.md#rfc-8210--the-rpki-to-router-protocol-version-1) — plain TCP and one cache only; open: Error Reports for unexpected PDUs and remaining wrong Lengths (#229), TCP keep-alive |
 | RFC 8538 | NOTIFICATION Support for BGP Graceful Restart | pathvector-session, pathvectord | ✅ | [daemon](pathvectord/RFC.md#rfc-8538--enhancements-to-bgp-graceful-restart) |
 | RFC 9003 | Extended BGP Administrative Shutdown Communication | pathvector-session, pathvectord | ✅ | [session](pathvector-session/RFC.md#rfc-9003--extended-bgp-administrative-shutdown-communication) · [daemon](pathvectord/RFC.md#rfc-9003--extended-bgp-administrative-shutdown-communication-daemon-integration) |
