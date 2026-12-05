@@ -637,7 +637,8 @@ Route struct fields for carrying the attributes live in `pathvector-rib`.
 
 ## RFC 9003 — Extended BGP Administrative Shutdown Communication (Daemon Integration)
 
-**Owns:** Reading `shutdown_message: Option<String>` from `PeerConfig`; sending the encoded
+**Owns:** Reading `shutdown_message: Option<ShutdownMessage>` from `PeerConfig` (at most 128
+octets, no control characters; refused when the file is read, issue #341); sending the encoded
 payload in the `Cease/AdministrativeShutdown` NOTIFICATION of the coordinated shutdown
 (`src/shutdown/policy.rs`). `RemovePeer` sends `Cease/PeerDeconfigured` without it
 (ADR-024).  
@@ -647,7 +648,8 @@ payload in the `Cease/AdministrativeShutdown` NOTIFICATION of the coordinated sh
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
-| `shutdown_message: Option<String>` in `PeerConfig` | `src/config.rs` | ✅ | `test_sidecar_round_trips_all_fields` |
+| `shutdown_message: Option<ShutdownMessage>` in `PeerConfig` | `src/config.rs` | ✅ | `test_sidecar_round_trips_all_fields` |
+| §3 "SHOULD NOT be longer than 128 octets" toward a peer not known to support RFC 9003, counted in UTF-8 octets (§2); §6 control characters could forge syslog lines: a `[[peers]] shutdown_message` that breaks either is refused when the file is read and by `pathvectord check`, as `[daemon] shutdown_message` is — **changed 2026-12-04 (issue #341)**; it used to be cut at 128 bytes, or sent with the control character | `src/config.rs`, `src/shutdown/policy.rs` | ✅ | `a_peers_shutdown_message_is_at_most_128_octets`, `a_peers_shutdown_message_is_measured_in_utf8_octets`, `a_peers_shutdown_message_cannot_carry_a_control_character`, `a_peers_shutdown_message_that_rfc_9003_allows_is_kept_as_written`, `a_peers_shutdown_message_that_rfc_9003_rules_out_is_refused_by_both` |
 | §2 "The Error Subcode value MUST be one of the following values: 2 ("Administrative Shutdown") or 4 ("Administrative Reset")": `RemovePeer` sends `Cease/PeerDeconfigured` (RFC 4486 §4), so a configured message is not sent with it, with or without the RFC 8538 N bit — **changed 2026-12-03 (issue #226, ADR-024)**; it used to send `Cease/AdministrativeShutdown` with the message | `src/daemon/peer.rs` | ✅ | `remove_peer_with_shutdown_message_sends_peer_deconfigured_without_it`, `remove_peer_without_shutdown_message_sends_a_bare_cease`, `removal_is_a_hard_reset_exactly_when_the_n_bit_was_exchanged` |
 
 ---

@@ -1526,7 +1526,8 @@ async fn sigterm_closes_each_session_with_administrative_shutdown_and_withdraws_
 #[tokio::test]
 async fn a_peers_own_reason_is_sent_in_place_of_the_daemons() {
     let (daemon, _) = start_tuned("shutdown_message = \"daemon wide\"", |cfg| {
-        cfg.peers[0].shutdown_message = Some("just this peer".into());
+        cfg.peers[0].shutdown_message =
+            Some(crate::shutdown::ShutdownMessage::try_from("just this peer".to_owned()).unwrap());
     })
     .await;
     daemon.ready().await;

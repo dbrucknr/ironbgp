@@ -333,7 +333,9 @@ async fn sidecar_round_trips_all_fields() {
         originated_next_hop_v4: crate::config::OriginatedNextHop::Preserve,
         originated_next_hop_v6: crate::config::OriginatedNextHop::Rewrite,
         hold_time: Some(60),
-        shutdown_message: Some("planned maintenance".into()),
+        shutdown_message: Some(
+            crate::shutdown::ShutdownMessage::try_from("planned maintenance".to_owned()).unwrap(),
+        ),
         connect_retry_time: Some(5),
         max_prefixes_v4: Some(500_000),
         max_prefixes_v6: Some(100_000),
@@ -367,7 +369,12 @@ async fn sidecar_round_trips_all_fields() {
         "the originated next-hop settings must round-trip, per family"
     );
     assert_eq!(got.hold_time, Some(60));
-    assert_eq!(got.shutdown_message.as_deref(), Some("planned maintenance"));
+    assert_eq!(
+        got.shutdown_message
+            .as_ref()
+            .map(crate::shutdown::ShutdownMessage::as_str),
+        Some("planned maintenance")
+    );
     assert_eq!(
         got.max_prefixes_v4,
         Some(500_000),

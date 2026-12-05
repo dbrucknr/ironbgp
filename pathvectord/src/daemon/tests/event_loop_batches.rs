@@ -397,6 +397,107 @@ async fn terminated_first_event_refreshes_loc_rib_gauge() {
     );
 }
 
+/// An UPDATE that is the *first* event of its batch and needs a NOTIFICATION
+/// takes an early return, which used to skip `update_rib_sizes`, so
+/// `pathvectord_bgp_loc_rib_prefixes` kept its old value until something else
+/// refreshed it (GH #172).
+///
+/// The over-limit UPDATE here empties the Loc-RIB: RFC 4271 §8.2.2 says the
+/// AutomaticStop a prefix limit causes "deletes all routes associated with
+/// this connection" along with the Cease (RFC 4486 §4 subcode "Maximum
+/// Number of Prefixes Reached"). The gauge, last set to 1 by an earlier
+/// batch, must read 0 once this batch is done.
+#[tokio::test]
+async fn notification_ending_first_update_refreshes_loc_rib_gauge() {
+    let peer_ip: IpAddr = "10.0.0.2".parse().unwrap();
+    let (state, _rxs, stop_senders) = make_state(&[(peer_ip, 65002)], 64);
+    let mut commands = capture_commands(&stop_senders, peer_ip);
+    {
+        let mut s = state.write().await;
+        s.peer_max_prefixes_v4.insert(peer_ip, 1);
+        s.on_established(
+            peer_ip,
+            "10.0.0.2".parse().unwrap(),
+            PeerType::External,
+            65002,
+            90,
+            &[],
+            None,
+        );
+        assert!(
+            s.on_route_update(
+                peer_ip,
+                update_for("10.0.0.2".parse().unwrap(), 65002, "10.1.0.0/16"),
+            )
+            .is_none(),
+            "precondition: one prefix is within the limit"
+        );
+        assert_eq!(s.rib.loc_rib.len(), 1, "precondition: route installed");
+    }
+
+    // The only event, so no later batch can refresh the gauge instead.
+    let (event_tx, event_rx) = mpsc::channel(4);
+    event_tx
+        .send((
+            peer_ip,
+            SessionEvent::RouteUpdate(update_for(
+                "10.0.0.2".parse().unwrap(),
+                65002,
+                "10.2.0.0/16",
+            )),
+        ))
+        .await
+        .unwrap();
+    drop(event_tx);
+
+    let snap = capture_metrics(async {
+        // What an earlier batch left the gauges at: one IPv4 route.
+        {
+            let s = state.read().await;
+            crate::metrics::update_rib_sizes(
+                s.rib.loc_rib.len(),
+                s.rib.loc_rib_v6.len(),
+                &s.rib.prefixes_advertised,
+            );
+        }
+        run_event_loop(event_rx, Arc::clone(&state), stop_senders, None).await;
+    })
+    .await;
+
+    // The batch ended the way the issue describes: with a NOTIFICATION.
+    let command = commands.try_recv().expect("a NOTIFICATION was sent");
+    assert!(
+        matches!(
+            &command,
+            SessionCommand::Notification(n) if n.error
+                == NotificationError::Cease(CeaseError::MaximumNumberOfPrefixesReached)
+        ),
+        "{command:?}"
+    );
+    assert_eq!(
+        state.read().await.rib.loc_rib.len(),
+        0,
+        "RFC 4271 §8.2.2: the connection's routes are deleted with the Cease"
+    );
+    assert_eq!(
+        gauge(
+            &snap,
+            "pathvectord_bgp_loc_rib_prefixes",
+            vec![("afi".to_string(), "ipv4".to_string())]
+        ),
+        Some(0.0),
+        "Loc-RIB size gauge must be refreshed when a first UPDATE ends in a NOTIFICATION"
+    );
+    assert_eq!(
+        gauge(
+            &snap,
+            "pathvectord_bgp_loc_rib_prefixes",
+            vec![("afi".to_string(), "ipv6".to_string())]
+        ),
+        Some(0.0)
+    );
+}
+
 // ── Drain-loop early exit ─────────────────────────────────────────────────
 
 const DRAIN_PEER_A: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
@@ -1748,7 +1849,9 @@ async fn remove_peer_with_shutdown_message_sends_peer_deconfigured_without_it() 
         originated_next_hop_v4: Default::default(),
         originated_next_hop_v6: Default::default(),
         hold_time: None,
-        shutdown_message: Some("planned maintenance".to_string()),
+        shutdown_message: Some(
+            crate::shutdown::ShutdownMessage::try_from("planned maintenance".to_string()).unwrap(),
+        ),
         connect_retry_time: None,
         max_prefixes_v4: None,
         max_prefixes_v6: None,
