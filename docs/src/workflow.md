@@ -121,9 +121,10 @@ gh run view "$id" --json jobs \
   -q '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .name + ": " + .conclusion'
 ```
 
-Pull requests run Test, Lint, MSRV, Docs, Book and End-to-end. Fuzz and
-coverage run only on `main` and on manual runs; to run them on a branch before
-merging: `gh workflow run ci.yml --ref <topic>`.
+Pull requests run Test, Lint, MSRV, Docs, Book, End-to-end and Coverage
+(Codecov's statuses are reported, not required). Fuzz runs only on `main` and
+on manual runs; to run it on a branch before merging:
+`gh workflow run ci.yml --ref <topic>`.
 
 ## 8. Merge with a merge commit, pinned to the tested head
 

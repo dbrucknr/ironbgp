@@ -38,7 +38,7 @@ PATH="$(rustup which --toolchain nightly cargo | xargs dirname):$PATH" \
 
 | Command | What it does / when |
 |---|---|
-| `cargo llvm-cov --workspace --exclude pathvector-e2e --exclude pathvector-stress --exclude pathvector-mrt --lcov --output-path lcov.info` | What CI's coverage job runs and uploads to Codecov (on `main` and manual runs) |
+| `cargo llvm-cov --workspace --exclude pathvector-e2e --exclude pathvector-stress --exclude pathvector-mrt --lcov --output-path lcov.info` | What CI's coverage job runs and uploads to Codecov, on every pull request and push to `main` ([Testing: coverage](../dev/testing.md#coverage)) |
 | `cargo llvm-cov --workspace` | Summary table in the terminal |
 | `cargo llvm-cov -p pathvector-policy --show-missing-lines` | Uncovered lines of one crate |
 

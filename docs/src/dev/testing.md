@@ -57,17 +57,20 @@ deployment-scale soak has been run yet
 
 ## Coverage
 
-CI's `coverage` job runs on pushes to `main` and on manual runs (not on pull
-requests):
+CI's `coverage` job runs on every pull request and push to `main`:
 
 ```bash
 cargo llvm-cov --workspace --exclude pathvector-e2e --exclude pathvector-stress --exclude pathvector-mrt --lcov --output-path lcov.info
 ```
 
 and uploads `lcov.info` to [Codecov](https://codecov.io/gh/dbrucknr/pathvector).
-The repository's `codecov.yml` defines one Codecov *component* per crate, so
-the Codecov page shows each crate's coverage separately. Components add no
-status checks. When a crate is added, add a component for it.
+The repository's `codecov.yml` splits the report into two components, the
+daemon and libraries (product) and the test tooling (harnesses, fuzz targets,
+the MRT replayer), so tooling coverage stays visible without moving the
+headline status. Patch coverage (the lines a pull request changes) is shown on
+every pull request and never fails it. A new crate must be added to one of the
+two path lists in `codecov.yml`. Why:
+[ADR-031](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-031--coverage-reports-the-product-and-the-test-tooling-separately).
 
 Locally (`cargo install cargo-llvm-cov` once):
 
