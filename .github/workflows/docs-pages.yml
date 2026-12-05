@@ -1,0 +1,59 @@
+name: Docs (GitHub Pages)
+
+# Builds the maintainer handbook (docs/, mdBook) and deploys it to GitHub Pages.
+#
+# Not active: it runs only when started by hand, and deploying needs Pages to
+# be enabled for the repository first. Whether to publish is the owner's
+# decision. To enable it:
+#
+#   1. Settings → Pages → Build and deployment → Source: "GitHub Actions".
+#   2. Run it once from main: `gh workflow run docs-pages.yml --ref main`.
+#   3. Optional, to deploy on every merge, add under `on:`:
+#        push:
+#          branches: [main]
+#          paths: ["docs/**", "*.md", "Justfile", ".github/workflows/ci.yml"]
+#
+# The CI workflow's Book job already builds and checks the book on every pull
+# request; this workflow only publishes it.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: docs-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build book
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: book
+      - run: cargo install mdbook --version 0.5.4 --locked
+      - run: cargo install mdbook-linkcheck2 --version 0.13.0 --locked
+      - run: mdbook build docs
+      - run: ./scripts/check-docs.py
+      # With the linkcheck2 backend enabled, the HTML is in docs/book/html.
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs/book/html
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

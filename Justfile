@@ -144,13 +144,16 @@ fmt-check:
 doc:
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
-# Build the mdBook user guide (output in book/)
+# Build the maintainer handbook (docs/, output in docs/book/) and check its links.
+# Needs `cargo install mdbook --version 0.5.4 --locked`; also install
+# mdbook-linkcheck2 0.13.0 to check links between pages, as CI does.
 docs-build:
-    mdbook build
+    mdbook build docs
+    ./scripts/check-docs.py
 
-# Serve the mdBook guide with live reload at http://localhost:3000
+# Serve the handbook with live reload at http://localhost:3000
 docs-serve:
-    mdbook serve --open
+    mdbook serve docs --open
 
 # ── End-to-end ────────────────────────────────────────────────────────────────
 

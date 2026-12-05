@@ -441,10 +441,15 @@ so that is what the fuzz targets exercise.
 | `session_message` | Patches the 2-byte length field to match input length, then calls `BgpMessage::decode` directly. Drives body-parsing for all five message types regardless of framing. |
 | `client_convert` | Decodes the bytes as every daemon response `pathvector-client` converts and runs each conversion (`pathvector_client::fuzzing`). A faulty or compromised daemon is untrusted input to the client. Beyond not panicking, an accepted value must be declared in the `.proto` schema and map to the variant of the same name, an extended community must be 8 octets (RFC 4360 §2) and arrive unchanged, and an address must be the one `str::parse` reads from the wire string. |
 
-Targets live in `fuzz/fuzz_targets/` at the workspace root. The seed corpus in
-`fuzz/corpus/` pre-populates one valid example of each message type so the fuzzer
-starts from real message boundaries rather than discovering the `0xFF × 16` marker
-pattern from scratch.
+`rtr_pdu` (RTR PDUs, `pathvector-rpki`) and `bmp_stream` (a BMP byte stream,
+framed and applied as the station does, `pathvector-bmp`) cover the other two
+decoders that read bytes from another system.
+
+Targets live in `pathvector-fuzz/fuzz_targets/`. The seed corpus committed in
+`pathvector-fuzz/corpus/session_framing/` and `pathvector-fuzz/corpus/session_message/`
+pre-populates one valid example of each message type so the fuzzer starts from
+real message boundaries rather than discovering the `0xFF × 16` marker pattern
+from scratch.
 
 ### Nightly requirement and the macOS PATH issue
 
@@ -471,22 +476,29 @@ Install `just` once: `cargo install just`. Then from the workspace root:
 | `just fuzz-smoke` | 60 s smoke run of every target — what CI runs |
 | `just fuzz-framing` | Extended run of `session_framing` — runs until Ctrl-C |
 | `just fuzz-message` | Extended run of `session_message` — runs until Ctrl-C |
+| `just fuzz-rtr-pdu` | Extended run of `rtr_pdu` — runs until Ctrl-C |
 
-The fuzzer saves new interesting inputs to `fuzz/corpus/` automatically. Commit a
-grown corpus back to the repo so future runs start from a richer baseline.
+The fuzzer saves new interesting inputs to `pathvector-fuzz/corpus/<target>/`.
+Apart from the seed files, the corpus is not committed (see `.gitignore`); CI
+caches it between runs of the fuzz job instead.
 
-**Reproducing a crash:** inputs are saved to `fuzz/artifacts/<target>/crash-<hash>`.
-Reproduce with:
+**Reproducing a crash:** inputs are saved to
+`pathvector-fuzz/artifacts/<target>/crash-<hash>`, and CI uploads that directory
+as the `fuzz-crashes` artifact. The `fuzz-*` recipes cannot take the file (they
+`mkdir -p` their argument), so run `cargo fuzz` with nightly first on `PATH`:
 
 ```sh
-just fuzz-framing fuzz/artifacts/session_framing/crash-<hash>
+PATH="$(rustup which --toolchain nightly cargo | xargs dirname):$PATH" \
+  cargo fuzz run --fuzz-dir pathvector-fuzz session_framing \
+  pathvector-fuzz/artifacts/session_framing/crash-<hash>
 ```
 
 ### Editor support (Zed)
 
 The fuzz crate declares its own `[workspace]` (required by `cargo fuzz`) so rust-analyzer
-does not index it by default. `.zed/settings.json` adds it as a linked project for full
-LSP support. Other editors: add `"rust-analyzer.linkedProjects": ["fuzz/Cargo.toml"]`.
+does not index it by default. To have rust-analyzer index it, add
+`"rust-analyzer.linkedProjects": ["pathvector-fuzz/Cargo.toml"]` (with the workspace's
+own `Cargo.toml`) to your editor's settings.
 
 ---
 

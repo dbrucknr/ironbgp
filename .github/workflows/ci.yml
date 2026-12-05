@@ -125,6 +125,28 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
+  # ── Book ────────────────────────────────────────────────────────────────────
+  # The maintainer handbook in docs/ (mdBook). Fails on a broken link between
+  # pages (mdbook-linkcheck2, a backend in docs/book.toml), and, through
+  # scripts/check-docs.py, on a link to a repository file or heading that does
+  # not exist, a `just` recipe the Justfile lacks, or a cargo command this file
+  # runs that the book does not quote. Tool versions are pinned; rust-cache
+  # keeps ~/.cargo/bin, so a cached run skips both installs. Nothing is
+  # published from here (see .github/workflows/docs-pages.yml).
+  book:
+    name: Book
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: book
+      - run: cargo install mdbook --version 0.5.4 --locked
+      - run: cargo install mdbook-linkcheck2 --version 0.13.0 --locked
+      - run: mdbook build docs
+      - run: ./scripts/check-docs.py
+
   # ── End-to-end ──────────────────────────────────────────────────────────────
   #
   # Runs both gobgpd and pathvectord as Docker containers on a per-test bridge

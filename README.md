@@ -386,6 +386,7 @@ pathvector-credentials
 | Describe a route-origination (blackhole) deployment and its failure policy | [ROUTE_ORIGINATION_PROFILE.md](ROUTE_ORIGINATION_PROFILE.md) |
 | Pilot a route-origination deployment and roll it back | [PILOT_RUNBOOK.md](PILOT_RUNBOOK.md) |
 | Review known gaps and planned work | [TODO.md](TODO.md) |
+| Find a command, or get back up to speed | The maintainer handbook in [docs/](docs/src/README.md): `mdbook serve docs` |
 
 ---
 

@@ -1,0 +1,30 @@
+# The pathvector maintainer handbook. Build with `mdbook build docs` (or
+# `just docs-build`), preview with `mdbook serve docs` (`just docs-serve`).
+# See docs/src/about.md for how the book is organised and checked.
+
+[book]
+title = "pathvector handbook"
+description = "Commands, workflow and orientation for pathvector maintainers"
+language = "en"
+src = "src"
+
+[build]
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/dbrucknr/pathvector"
+edit-url-template = "https://github.com/dbrucknr/pathvector/edit/main/docs/{path}"
+no-section-label = true
+
+[output.html.search]
+enable = true
+
+# Fails the build on a broken link between book pages. Links to files in the
+# repository (outside the book) go to GitHub and are checked by
+# scripts/check-docs.sh instead. `optional` lets `mdbook serve` run without the
+# checker installed; CI installs it, so CI always checks.
+[output.linkcheck2]
+optional = true
+follow-web-links = false
+traverse-parent-directories = false
+warning-policy = "error"

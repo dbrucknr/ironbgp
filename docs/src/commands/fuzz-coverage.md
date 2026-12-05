@@ -1,0 +1,60 @@
+# Fuzzing, coverage and mutation checks
+
+## Fuzzing
+
+`cargo fuzz` needs a nightly toolchain (`rustup toolchain install nightly`) and
+`cargo install cargo-fuzz --locked`. The fuzz crate is `pathvector-fuzz/`, a
+separate workspace; its targets are `session_framing`, `session_message`,
+`rtr_pdu`, `bmp_stream` and `client_convert`. The `Justfile` puts the nightly
+`cargo` first on `PATH`, which is the only way to make `cargo-fuzz` use it on a
+Homebrew install ([TESTING.md, Fuzz testing](https://github.com/dbrucknr/pathvector/blob/main/TESTING.md#fuzz-testing)).
+
+| Command | What it does / when |
+|---|---|
+| `just fuzz-build` | Compile every target, no fuzzing. A quick check after changing a decode path |
+| `just fuzz-smoke` | Every target for 60 s each. What CI's Fuzz job runs (on `main` and manual runs, not on pull requests) |
+| `just fuzz-framing` | `session_framing` until Ctrl-C, growing `pathvector-fuzz/corpus/session_framing` |
+| `just fuzz-message` | `session_message` until Ctrl-C |
+| `just fuzz-rtr-pdu` | `rtr_pdu` until Ctrl-C |
+| `cargo fuzz list --fuzz-dir pathvector-fuzz` | List the targets |
+| `cargo metadata --locked --format-version 1 --manifest-path pathvector-fuzz/Cargo.toml > /dev/null` | The Lint job's check that the fuzz lockfile is current |
+
+`bmp_stream` and `client_convert` have no long-running recipe; run them the way
+`fuzz-smoke` does, without `-max_total_time`. A crash input lands under
+`pathvector-fuzz/artifacts/<target>/`; CI uploads that directory as the
+`fuzz-crashes` artifact when the job fails. To reproduce one, give the file to
+`cargo fuzz run` with the nightly `cargo` first on `PATH` (the `fuzz-*`
+recipes cannot take a file: they `mkdir -p` their argument):
+
+```sh
+PATH="$(rustup which --toolchain nightly cargo | xargs dirname):$PATH" \
+  cargo fuzz run --fuzz-dir pathvector-fuzz session_framing \
+  pathvector-fuzz/artifacts/session_framing/crash-<hash>
+```
+
+## Coverage
+
+`cargo install cargo-llvm-cov` once.
+
+| Command | What it does / when |
+|---|---|
+| `cargo llvm-cov --workspace --exclude pathvector-e2e --exclude pathvector-stress --exclude pathvector-mrt --lcov --output-path lcov.info` | What CI's coverage job runs and uploads to Codecov (on `main` and manual runs) |
+| `cargo llvm-cov --workspace` | Summary table in the terminal |
+| `cargo llvm-cov -p pathvector-policy --show-missing-lines` | Uncovered lines of one crate |
+
+## Mutation checks
+
+The repository has no `cargo-mutants` configuration and no recipe or CI job
+for it. Mutation evidence is produced by hand, as
+[ENGINEERING_PRINCIPLES.md](https://github.com/dbrucknr/pathvector/blob/main/ENGINEERING_PRINCIPLES.md#validate-the-tests-and-their-oracles)
+asks: break the code on purpose, show the test fails, and say so in the pull
+request or changelog fragment ("two mutants fail it: …"). Several harnesses
+have a built-in negative control for the same purpose (the two `capacity`
+flags are hidden from `--help`):
+
+| Negative control | Must fail |
+|---|---|
+| `capacity --expect-extra 1` | Every run, at the deadline |
+| `capacity --change-ghost` | Every run of `change-during-dump` |
+| `soak --fail-fast` against a deliberately broken daemon | At the first failed check |
+| An e2e test run against an older image via `PATHVECTOR_E2E_DAEMON_IMAGE` | Where its changelog says it fails on the old code ([e2e](e2e.md)) |
