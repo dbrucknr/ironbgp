@@ -1279,9 +1279,21 @@ struct Record<'a> {
 pub async fn environment(settings: &Settings, lab: &Lab) -> serde_json::Value {
     let repo = settings.repo.display().to_string();
     let commit = first_line("git", &["-C", &repo, "rev-parse", "HEAD"]).await;
-    let dirty = output("git", &["-C", &repo, "status", "--porcelain"])
-        .await
-        .map(|s| !s.trim().is_empty());
+    // The dirty flag and the files that make it so; an unreadable status is
+    // recorded as such, never as clean.
+    let (dirty, dirty_files) = match output("git", &["-C", &repo, "status", "--porcelain"]).await {
+        Ok(s) => {
+            let files: Vec<String> = s.lines().map(|l| l.trim().to_owned()).collect();
+            (
+                serde_json::json!(!files.is_empty()),
+                serde_json::json!(files),
+            )
+        }
+        Err(e) => (
+            serde_json::json!(format!("unknown: {e}")),
+            serde_json::json!([]),
+        ),
+    };
     let image = first_line(
         "docker",
         &["image", "inspect", "-f", "{{.Id}}", &settings.speaker_image],
@@ -1296,6 +1308,7 @@ pub async fn environment(settings: &Settings, lab: &Lab) -> serde_json::Value {
         "topology": settings.lab_dir.display().to_string(),
         "commit": commit,
         "dirty": dirty,
+        "dirty_files": dirty_files,
         "speaker_image": settings.speaker_image,
         "speaker_image_id": image,
         "control": settings.control,
