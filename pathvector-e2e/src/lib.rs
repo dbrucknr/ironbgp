@@ -5718,7 +5718,7 @@ pub fn write_bird_config_ipv6_only(pathvectord_ip: &str) -> NamedTempFile {
     let mut f = NamedTempFile::new().expect("create temp bird config");
     write!(
         f,
-        r#"
+        r"
 log stderr all;
 router id 1.0.0.1;
 protocol device {{}}
@@ -5734,7 +5734,7 @@ protocol bgp pathvectord {{
         export none;
     }};
 }}
-"#
+"
     )
     .expect("write bird config");
     f
