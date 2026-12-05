@@ -1944,7 +1944,9 @@ Peers added over gRPC (`AddPeer`) have the default; `AddPeer` does not carry the
 
 ## Outbound queue overflow and recovery
 
-Each Established session has its own queue of 256 outgoing UPDATE messages. A full
+Each Established session has its own queue of 16 outgoing UPDATE messages (256 before
+[#411](https://github.com/dbrucknr/pathvector/pull/411), which also bounds the
+connection's unsent data to 64 KiB with `TCP_NOTSENT_LOWAT`). A full
 queue does not reset the session (it did before
 [#379](https://github.com/dbrucknr/pathvector/pull/379)). The daemon keeps, per session
 and address family, the prefixes the peer is owed, and builds each UPDATE from the

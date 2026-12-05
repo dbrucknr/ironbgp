@@ -153,8 +153,11 @@ Compared after each phase: every Loc-RIB best route with its attributes, and
 every peer's received / accepted / advertised counters. With `--observer`, a
 peer with an accepting export policy also records every UPDATE it is sent, and
 its byte-exact final view is compared (it must also hold exactly the
-Loc-RIB's prefixes). The observer needs a small `--limit` (a few hundred
-prefixes) until issue #281 lets a flush exceed the 256-message outbound queue.
+Loc-RIB's prefixes). The observer was limited to a small `--limit` (a few
+hundred prefixes) because a flush larger than the outbound queue reset its
+session. Since #379 a full queue waits for room instead, but `equivalence`
+has not been re-run with a full-table observer; if the observer's session
+ends, the harness still says to lower `--limit`.
 
 Each phase ends when the daemon reports it done (a sentinel route sent after
 the phase's UPDATEs reaches the Loc-RIB; a session reported down), never on a
