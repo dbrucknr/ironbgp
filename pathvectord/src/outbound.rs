@@ -524,7 +524,10 @@ pub(crate) fn propagate_prefix(
             match sendable {
                 Some(route) => match adj_rib_out.insert(route.clone()) {
                     InsertOutcome::Accepted(prev) => {
-                        if prev.as_ref() == Some(&route) {
+                        if prev
+                            .as_ref()
+                            .is_some_and(|prev| prev.advertises_same(&route))
+                        {
                             PrefixDecision::NoChange
                         } else {
                             PrefixDecision::Announce(route)
@@ -1146,7 +1149,10 @@ pub(crate) fn propagate_prefix_v6(
             match sendable {
                 Some(route) => match adj_rib_out.insert(route.clone()) {
                     InsertOutcome::Accepted(prev) => {
-                        if prev.as_ref() == Some(&route) {
+                        if prev
+                            .as_ref()
+                            .is_some_and(|prev| prev.advertises_same(&route))
+                        {
                             PrefixDecisionV6::NoChange
                         } else {
                             PrefixDecisionV6::Announce(route)
