@@ -37,7 +37,9 @@ fn full_peer() -> PeerConfig {
         originated_next_hop_v4: Default::default(),
         originated_next_hop_v6: Default::default(),
         hold_time: Some(60),
-        shutdown_message: Some("maintenance".to_owned()),
+        shutdown_message: Some(
+            crate::shutdown::ShutdownMessage::try_from("maintenance".to_owned()).unwrap(),
+        ),
         connect_retry_time: Some(15),
         max_prefixes_v4: Some(10),
         max_prefixes_v6: Some(20),
