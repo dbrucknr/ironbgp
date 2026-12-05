@@ -484,6 +484,40 @@ fn repeating_an_announcement_does_not_re_advertise_the_reflected_route() {
     }
 }
 
+/// RFC 4271 §9.2: "A BGP speaker SHOULD NOT advertise a given feasible BGP
+/// route from its Adj-RIB-Out if it would produce an UPDATE message containing
+/// the same BGP route as was previously advertised." When a route was received
+/// is not part of the UPDATE, so a repeat received in a later second sends
+/// nothing either. The previous test met this only when both announcements
+/// fell in the same second of the clock, which made it fail about once in a
+/// thousand runs.
+#[test]
+fn a_repeat_received_in_a_later_second_is_not_re_advertised() {
+    for family in FAMILIES {
+        let (mut state, mut rxs) = rr_setup();
+        state.on_route_update(IpAddr::V4(CLIENT), announce(family));
+        advertised_to(&mut state, &mut rxs, CLIENT_2, family);
+        // As if the first announcement had arrived a second before the repeat.
+        let peer = IpAddr::V4(CLIENT_2);
+        if family == Family::V6 {
+            let adj = state.adj_ribs_out_v6.get_mut(&peer).unwrap();
+            let mut route = adj.get(&n6()).unwrap().clone();
+            route.received_at -= 1;
+            adj.insert(route);
+        } else {
+            let adj = state.adj_ribs_out.get_mut(&peer).unwrap();
+            let mut route = adj.get(&n4()).unwrap().clone();
+            route.received_at -= 1;
+            adj.insert(route);
+        }
+
+        state.on_route_update(IpAddr::V4(CLIENT), announce(family));
+
+        let msgs = sent_to(&mut state, &mut rxs, CLIENT_2);
+        assert!(msgs.is_empty(), "{family:?}: {msgs:?}");
+    }
+}
+
 /// RFC 4456 §5: only an iBGP-learned route is "reflected". The reflector's own
 /// routes and eBGP-learned routes gain neither attribute.
 #[test]
