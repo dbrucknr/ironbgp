@@ -187,7 +187,11 @@ containers share the host clock.
 
 `pathvector-lab controls` runs a passing baseline, then each of these. Each
 must fail, and on the named assertion: failing for some other reason would not
-show that the oracle for that defect works.
+show that the oracle for that defect works. The named assertion must have run
+and failed; a result that is missing (because the deploy or an earlier step
+broke) does not count, and fails the sweep with the reason. The one exception
+is `skip-assertion`, whose run must show its target missing and nothing else
+(`judge_case` in `pathvector-lab/src/scenario.rs`).
 
 | Control | Defect | Must fail on |
 |---|---|---|

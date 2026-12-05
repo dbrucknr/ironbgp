@@ -20,7 +20,7 @@ use crate::kernel::{RouteEvent, parse_monitor_log};
 use crate::lab::{Helper, Lab};
 use crate::probe::{self, Streams};
 use crate::router::{BgpRoute, Family, KernelRoute, Observed, Prefix, Receiver, check_continuity};
-use crate::verdict::{AssertionResult, Outcome, Report, Verdict};
+use crate::verdict::{AssertionResult, Failure, Outcome, Report, Verdict};
 
 /// Schema of `results.json`; provisional until #291 settles the record.
 pub const RECORD_SCHEMA: &str = "pathvector-lab.run/0";
@@ -141,6 +141,98 @@ impl Fault {
             Fault::KillCapture | Fault::KillFibmon => id::NODES_RUNNING,
             Fault::SkipAssertion => id::CONTROL_UNAFFECTED,
         }
+    }
+}
+
+/// What one case of the controls sweep must produce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    /// The run passes (the baseline).
+    Pass,
+    /// The named assertion ran and failed. Missing does not count: a run
+    /// that broke before reaching the assertion shows nothing about it.
+    Fail(&'static str),
+    /// The named assertion produced no result, and nothing else went wrong
+    /// (the `skip-assertion` fault, which proves Missing fails a run).
+    Missing(&'static str),
+}
+
+impl Expect {
+    /// The expectation for a case of the sweep.
+    #[must_use]
+    pub fn of(control: Control, fault: Option<Fault>) -> Self {
+        match (fault, control.must_fail()) {
+            (Some(Fault::SkipAssertion), _) => Expect::Missing(Fault::SkipAssertion.must_fail()),
+            (Some(f), _) => Expect::Fail(f.must_fail()),
+            (None, Some(id)) => Expect::Fail(id),
+            (None, None) => Expect::Pass,
+        }
+    }
+}
+
+/// Whether a sweep case showed what it was meant to.
+///
+/// # Errors
+///
+/// Why not: the baseline failed, the named assertion did not run and fail
+/// (it was missing, or passed), or the deliberate skip was not exactly a
+/// missing result for its target.
+pub fn judge_case(expect: Expect, passed: bool, failures: &[Failure]) -> Result<(), String> {
+    let failed_on = |id: &str| {
+        failures
+            .iter()
+            .any(|f| matches!(f, Failure::Failed { id: i, .. } if i == id))
+    };
+    let missing = |id: &str| {
+        failures
+            .iter()
+            .any(|f| matches!(f, Failure::Missing { id: i } if i == id))
+    };
+    match expect {
+        Expect::Pass if passed => Ok(()),
+        Expect::Pass => Err("the baseline failed".to_owned()),
+        Expect::Fail(_) if passed => Err("the run passed".to_owned()),
+        Expect::Fail(id) if failed_on(id) => Ok(()),
+        Expect::Fail(id) if missing(id) => Err(format!(
+            "{id} never ran (missing), so the run shows nothing about it"
+        )),
+        Expect::Fail(id) => Err(format!("{id} did not fail")),
+        Expect::Missing(id) if passed => Err(format!("the run passed; {id} was not missing")),
+        Expect::Missing(id) => {
+            let only_target = failures
+                .iter()
+                .all(|f| matches!(f, Failure::Missing { id: i } if i == id));
+            if missing(id) && only_target {
+                Ok(())
+            } else {
+                Err(format!(
+                    "expected only {id} missing, got: {}",
+                    describe_failures(failures)
+                ))
+            }
+        }
+    }
+}
+
+/// `failed id`, `missing id`, ... for a sweep line.
+#[must_use]
+pub fn describe_failures(failures: &[Failure]) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    for f in failures {
+        let s = match f {
+            Failure::Failed { id, .. } => format!("failed {id}"),
+            Failure::Missing { id } => format!("missing {id}"),
+            Failure::Undeclared { id } => format!("undeclared {id}"),
+            Failure::NothingDeclared => "nothing declared".to_owned(),
+        };
+        if !seen.contains(&s) {
+            seen.push(s);
+        }
+    }
+    if seen.is_empty() {
+        "-".to_owned()
+    } else {
+        seen.join(", ")
     }
 }
 
@@ -1544,5 +1636,72 @@ mod tests {
         assert!(r.unwrap_err().contains("no answer within"));
         let ok = grpc(async { Ok::<_, String>(7) }).await;
         assert_eq!(ok.unwrap(), 7);
+    }
+
+    fn failed(id: &str) -> Failure {
+        Failure::Failed {
+            id: id.to_owned(),
+            reason: "r".to_owned(),
+        }
+    }
+
+    fn missing(id: &str) -> Failure {
+        Failure::Missing { id: id.to_owned() }
+    }
+
+    #[test]
+    fn a_control_counts_only_when_its_assertion_ran_and_failed() {
+        let e = Expect::of(Control::DropSession, None);
+        assert_eq!(e, Expect::Fail(id::SESSION_CONTINUOUS));
+        // Ran and failed: caught.
+        assert!(judge_case(e, false, &[failed(id::SESSION_CONTINUOUS)]).is_ok());
+        // Deploy broke, so the assertion never ran: not caught.
+        let broke = [failed(id::DEPLOY), missing(id::SESSION_CONTINUOUS)];
+        let why = judge_case(e, false, &broke).unwrap_err();
+        assert!(why.contains("never ran"), "{why}");
+        // Failed for another reason only.
+        assert!(judge_case(e, false, &[failed(id::FINAL_TCP)]).is_err());
+        // Passed.
+        assert!(judge_case(e, true, &[]).is_err());
+    }
+
+    #[test]
+    fn skip_assertion_must_be_exactly_its_target_missing() {
+        let e = Expect::of(Control::None, Some(Fault::SkipAssertion));
+        assert_eq!(e, Expect::Missing(id::CONTROL_UNAFFECTED));
+        assert!(judge_case(e, false, &[missing(id::CONTROL_UNAFFECTED)]).is_ok());
+        // Recorded and failed instead of missing.
+        assert!(judge_case(e, false, &[failed(id::CONTROL_UNAFFECTED)]).is_err());
+        // Missing, but with something else broken too.
+        let more = [missing(id::CONTROL_UNAFFECTED), missing(id::FINAL_TCP)];
+        assert!(judge_case(e, false, &more).is_err());
+        assert!(
+            judge_case(
+                e,
+                false,
+                &[missing(id::CONTROL_UNAFFECTED), failed(id::DEPLOY)]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_baseline_must_pass_and_faults_must_fail_on_their_assertion() {
+        let b = Expect::of(Control::None, None);
+        assert_eq!(b, Expect::Pass);
+        assert!(judge_case(b, true, &[]).is_ok());
+        assert!(judge_case(b, false, &[failed(id::DEPLOY)]).is_err());
+        let k = Expect::of(Control::None, Some(Fault::KillSender));
+        assert!(judge_case(k, false, &[failed(id::HELPERS)]).is_ok());
+        assert!(judge_case(k, false, &[missing(id::HELPERS)]).is_err());
+        // no-session's target is the first assertion after deploy.
+        let s = Expect::of(Control::NoSession, None);
+        let ran = [
+            failed(id::SESSION),
+            missing(id::API),
+            missing(id::ORIGINATE),
+        ];
+        assert!(judge_case(s, false, &ran).is_ok());
+        assert!(judge_case(s, false, &[failed(id::DEPLOY), missing(id::SESSION)]).is_err());
     }
 }
