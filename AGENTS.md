@@ -7,6 +7,10 @@ changes. Apply its guidance on state ownership, recovery, independent test
 oracles, and evidence. Keep deployment claims and remaining gates in
 `PRODUCTION_READINESS.md`; record durable design decisions in `DECISIONS.md`.
 
+Before writing or reviewing a test that involves time, concurrency, a peer, a
+port or a negative control, read [TESTING_LESSONS.md](TESTING_LESSONS.md): the
+mistakes this project's tests actually made, and how to check for each.
+
 ## When to open an issue
 
 Reviews and fixes keep finding work that's out of scope. Put each finding in
