@@ -87,7 +87,7 @@ async fn ipv6_only_bird_receives_no_ipv4_update_or_end_of_rib() {
         .await
         .expect("originate IPv4");
     h.client
-        .originate_route(params("2001:db8:4260::/48", "2001:db8:426::2"))
+        .originate_route(params("2001:db8:4260::/48", "::"))
         .await
         .expect("originate IPv6");
     wait_for_log(
