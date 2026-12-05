@@ -4802,7 +4802,7 @@ mod tests {
         (handle, candidate_peer, validated)
     }
 
-    /// RFC 4271 §8.2.2, `OpenSent`: "If a TcpConnectionFails event (Event 18)
+    /// RFC 4271 §8.2.2, `OpenSent`: "If a `TcpConnectionFails` event (Event 18)
     /// is received, the local system: [...] continues to listen for a
     /// connection that may be initiated by the remote BGP peer, and changes
     /// its state to Active." §6.8: "a connection collision cannot be
