@@ -4466,11 +4466,9 @@ mod tests {
 
         let mut config = test_config();
         config.peer_addr = refused_addr;
-        let mut handle = spawn(config);
+        let (mut handle, _validated, mut states) = spawn_observing_candidates_and_states(config);
         handle.start().await;
-        for _ in 0..50 {
-            tokio::task::yield_now().await;
-        }
+        wait_for_fsm_state(&mut states, crate::fsm::State::Active).await;
 
         // First inbound connection: accepted directly (Active state — no
         // existing connection to protect). This is genuinely inbound.
