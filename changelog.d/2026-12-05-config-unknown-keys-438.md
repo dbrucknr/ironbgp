@@ -15,8 +15,11 @@ status `1` and nothing bound or written. The error names the key, its table and 
 failed to parse config pathvectord.toml: unknown field `max_prefixes` in [[peers]], expected one of `address`, `port`, … (line 11)
 ```
 
-A key written in an inline table (`management = { … }`) or as a dotted key is given its
-line only. As before, decoding stops at the first such error, so a file with several
+The table is found by parsing the file, so a key in an inline table (`management = { … }`)
+or written as a dotted key is named with its own table, and the name is printed from a
+fixed list of the tables pathvectord defines, never copied from the file: a line inside a
+multiline `md5_password` that looks like a table header cannot appear in the message (PR
+#441 review). As before, decoding stops at the first such error, so a file with several
 misspellings shows them one at a time. No value is quoted, so a misspelt `md5_password`
 does not reveal the password. The stale doc comment now shows `max_prefixes_v4` and
 `max_prefixes_v6`.

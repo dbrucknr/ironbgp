@@ -1362,14 +1362,20 @@ impl From<TcpMd5EnforcementConfig> for Md5Enforcement {
 /// when `text` is given, the line number.
 ///
 /// An unknown key (every table refuses one, issue #438) is also given the
-/// table it is in, such as `[[peers]]`, when the key starts its line.
+/// table it is in, such as `[[peers]]`. The table is found by parsing the
+/// document, and its name is printed only from a fixed list of the tables
+/// this file defines ([`KNOWN_TABLES`]), never copied from the text: nothing
+/// inside a value (an `md5_password` holding a line like `[secret]`) can
+/// reach the message.
 pub fn describe_toml_error(err: &toml::de::Error, text: Option<&str>) -> String {
     let message = err.message().trim_end();
     match (err.span(), text) {
         (Some(span), Some(text)) => {
-            let before = text.get(..span.start).unwrap_or("");
-            let line = before.matches('\n').count() + 1;
-            let message = match unknown_key_table(message, before) {
+            let line = text
+                .get(..span.start)
+                .map_or(0, |before| before.matches('\n').count())
+                + 1;
+            let message = match unknown_key_table(message, text, span.start) {
                 Some((key, rest, table)) => format!("{key} in {table}{rest}"),
                 None => message.to_owned(),
             };
@@ -1379,36 +1385,74 @@ pub fn describe_toml_error(err: &toml::de::Error, text: Option<&str>) -> String 
     }
 }
 
-/// For serde's "unknown field `k`, expected …" with `before` the text ahead
-/// of the key: the message split after the key, and the table header the key
-/// is under (`top level` when none). `None` for any other message, or when
-/// the key does not start its line (a dotted key or an inline table), where
-/// the last header would not name the key's table.
-fn unknown_key_table<'m>(message: &'m str, before: &str) -> Option<(&'m str, &'m str, String)> {
+/// Every table of the configuration file, by its path of keys (`[]` for an
+/// element of an array of tables), with the name an error gives it.
+const KNOWN_TABLES: &[(&[&str], &str)] = &[
+    (&[], "the top level"),
+    (&["daemon"], "[daemon]"),
+    (&["daemon", "rpki"], "[daemon.rpki]"),
+    (&["daemon", "management"], "[daemon.management]"),
+    (&["daemon", "management", "tls"], "[daemon.management.tls]"),
+    (&["peers", "[]"], "[[peers]]"),
+];
+
+/// For serde's "unknown field `k`, expected …" about the key at byte
+/// `offset` of `text`: the message split after the key, and the name of the
+/// table holding that key. `None` for any other message, when `text` does not
+/// parse, when no key's span holds `offset`, or when the key's table is not
+/// one of [`KNOWN_TABLES`].
+fn unknown_key_table<'m>(
+    message: &'m str,
+    text: &str,
+    offset: usize,
+) -> Option<(&'m str, &'m str, &'static str)> {
     const PREFIX: &str = "unknown field `";
     let name_len = message.strip_prefix(PREFIX)?.find('`')?;
     let (key, rest) = message.split_at(PREFIX.len() + name_len + 1);
-    let (earlier, this_line) = before.rsplit_once('\n').unwrap_or(("", before));
-    if !this_line.trim().is_empty() {
+    let document = toml::de::DeTable::parse(text).ok()?;
+    let mut path = Vec::new();
+    if !key_path(document.get_ref(), offset, &mut path) {
         return None;
     }
-    let is_header = |line: &&str| {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let name = line
-            .strip_prefix("[[")
-            .and_then(|l| l.strip_suffix("]]"))
-            .or_else(|| line.strip_prefix('[').and_then(|l| l.strip_suffix(']')));
-        name.is_some_and(|n| {
-            !n.trim().is_empty()
-                && n.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
-        })
-    };
-    let table = earlier.lines().rev().find(is_header).map_or_else(
-        || "the top level".to_owned(),
-        |h| h.split('#').next().unwrap_or("").trim().to_owned(),
-    );
+    let (_, table) = KNOWN_TABLES
+        .iter()
+        .find(|(known, _)| known.iter().copied().eq(path.iter().map(String::as_str)))?;
     Some((key, rest, table))
+}
+
+/// Finds the key whose span holds `offset` in `table` or below it, and leaves
+/// in `path` the keys of the table that holds it. Only key spans are
+/// compared, so a string's contents are never taken for a key or a table.
+fn key_path(table: &toml::de::DeTable<'_>, offset: usize, path: &mut Vec<String>) -> bool {
+    for (key, value) in table {
+        if key.span().contains(&offset) {
+            return true;
+        }
+        path.push(key.get_ref().to_string());
+        if value_path(value.get_ref(), offset, path) {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+fn value_path(value: &toml::de::DeValue<'_>, offset: usize, path: &mut Vec<String>) -> bool {
+    match value {
+        toml::de::DeValue::Table(table) => key_path(table, offset, path),
+        toml::de::DeValue::Array(items) => {
+            path.push("[]".to_owned());
+            if items
+                .iter()
+                .any(|item| value_path(item.get_ref(), offset, path))
+            {
+                return true;
+            }
+            path.pop();
+            false
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

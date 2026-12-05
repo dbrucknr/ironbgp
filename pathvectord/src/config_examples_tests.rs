@@ -115,11 +115,11 @@ fn the_issue_438_reproduction_is_refused() {
     assert!(shown.ends_with("(line 11)"), "{shown}");
 }
 
-/// A key in an inline table or a dotted key does not start its line, so the
-/// last header would not name its table: the message names none, and keeps
-/// the line.
+/// A key in an inline table or a dotted key is under no header of its own.
+/// The table is read from the document's structure, not from the last
+/// header, so it is still named: `[daemon.management]`, not `[daemon]`.
 #[test]
-fn an_unknown_key_off_the_start_of_its_line_names_no_table() {
+fn an_unknown_key_in_an_inline_table_or_dotted_key_names_its_own_table() {
     for line in [
         "management = { adress = \"127.0.0.1\" }",
         "management.adress = \"127.0.0.1\"",
@@ -129,9 +129,84 @@ fn an_unknown_key_off_the_start_of_its_line_names_no_table() {
             .err()
             .expect("must be refused");
         let shown = describe_toml_error(&err, Some(&text));
-        assert!(shown.starts_with("unknown field `adress`, "), "{shown}");
+        assert!(
+            shown.starts_with("unknown field `adress` in [daemon.management], "),
+            "{shown}"
+        );
         assert!(shown.ends_with("(line 4)"), "{shown}");
     }
+}
+
+/// The name printed comes only from `KNOWN_TABLES`: a key in any other table,
+/// a text that does not parse, or an offset at no key gives no table.
+#[test]
+fn a_table_outside_the_known_list_is_never_named() {
+    let message = "unknown field `x`, expected `y`";
+    let text = "[secret-table]\nx = 1\n";
+    let at_x = text.find("x =").unwrap();
+    assert_eq!(unknown_key_table(message, text, at_x), None);
+    // The same key in a known table is named.
+    let known = "[daemon]\nx = 1\n";
+    assert_eq!(
+        unknown_key_table(message, known, known.find("x =").unwrap()),
+        Some(("unknown field `x`", ", expected `y`", "[daemon]"))
+    );
+    // Not TOML, or no key there (inside a value).
+    assert_eq!(unknown_key_table(message, "[daemon\nx = 1\n", 9), None);
+    let in_value = "[daemon]\ny = \"x\"\n";
+    assert_eq!(
+        unknown_key_table(message, in_value, in_value.find("x\"").unwrap()),
+        None
+    );
+    // Through `describe_toml_error`: the line, and no table.
+    let err = toml::from_str::<toml::Table>("a = 1\na = 2\n").unwrap_err();
+    assert!(!describe_toml_error(&err, Some("a = 1\na = 2\n")).contains(" in ["));
+}
+
+/// PR #441 review: the table an unknown key is in must come from the TOML
+/// structure, never from the text. A line inside a string that looks like a
+/// table header (`[hunter2-secret]` in a multiline `md5_password`) is part of
+/// the value, and copying it into the message printed the password.
+#[test]
+fn a_header_shaped_line_inside_a_string_is_never_named_as_the_table() {
+    let peer = "[[peers]]\naddress = \"10.0.0.1\"\nremote_as = 65001\n";
+    let values = [
+        // A multiline basic string, the review's own example…
+        "md5_password = \"\"\"\n[hunter2-secret]\n\"\"\"",
+        // …a multiline literal string…
+        "md5_password = '''\n[hunter2-secret]\n'''",
+        // …and a single-line one.
+        "md5_password = \"[hunter2-secret]\"",
+    ];
+    for value in values {
+        let text = file_with(peer, &format!("{value}\nmax_prefix = 10"));
+        let err = toml::from_str::<Config>(&text)
+            .err()
+            .expect("must be refused");
+        let shown = describe_toml_error(&err, Some(&text));
+        assert!(!shown.contains("hunter2"), "secret in: {shown}");
+        assert!(
+            shown.starts_with("unknown field `max_prefix` in [[peers]], "),
+            "{shown}"
+        );
+        let line = text.lines().position(|l| l == "max_prefix = 10").unwrap() + 1;
+        assert!(shown.ends_with(&format!("(line {line})")), "{shown}");
+    }
+
+    // A header-shaped string under `[daemon]`, with the unknown key in the
+    // same table: still `[daemon]`, not the string.
+    let text = file_with(
+        "[daemon]",
+        "shutdown_message = '''\n[daemon.rpki]\n'''\nhold_tme = 30",
+    );
+    let err = toml::from_str::<Config>(&text)
+        .err()
+        .expect("must be refused");
+    let shown = describe_toml_error(&err, Some(&text));
+    assert!(
+        shown.starts_with("unknown field `hold_tme` in [daemon], "),
+        "{shown}"
+    );
 }
 
 /// An unknown key's name is shown, never a value: a misspelt `md5_password`

@@ -2289,7 +2289,11 @@ setting.
    (`#[serde(deny_unknown_fields)]` on `Config`, `DaemonConfig`, `RpkiConfig` and
    `PeerConfig`, as on the management tables). No struct is flattened or untagged, so
    the attribute covers each table. The error names the key, its table and its line,
-   and quotes no value.
+   and quotes no value. The table is found from the parsed document (which key's span
+   holds the error), not by scanning the text for a header, and its name is printed
+   only from a fixed list of this file's tables. A scan of the text read a header-shaped
+   line inside a multiline `md5_password` as the table and printed the password (PR #441
+   review); with neither the scan nor text copied into the name, a value cannot reach it.
 2. **A renamed key keeps its old spelling** with `#[serde(alias = "…")]` for at least
    one release, and the changelog names both. No key has been renamed yet (checked
    against the code, `CHANGELOG.md` and `changelog.d/`), so there is no alias today.

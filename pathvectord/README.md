@@ -188,8 +188,9 @@ error rather than a setting left at its default: `max_prefix = 10` under `[[peer
 failed to parse config pathvectord.toml: unknown field `max_prefix` in [[peers]], expected one of `address`, … (line 11)
 ```
 
-and the error names the key, its table and its line (a key written in an inline table, or
-as a dotted key, is given its line only). Once decoding
+and the error names the key, its table and its line. The table, inline tables and dotted
+keys included, is found by parsing the file and printed from the fixed list of tables
+pathvectord defines; nothing from a value is ever printed. Once decoding
 succeeds, the check collects the remaining configuration errors together: a value of the
 right type that breaks a rule (`local_as = 0`, `bgp_id = "0.0.0.0"`) is reported with
 every other problem. Invalid MD5 passwords are rejected during decoding, so that a
