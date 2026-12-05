@@ -1,0 +1,73 @@
+# Codecov configuration. Docs: https://docs.codecov.com/docs/codecovyml-reference
+#
+# The workspace holds two kinds of crate:
+#
+# - product: the daemon, the CLI and the libraries they are built from;
+# - test tooling: load, soak, stress and end-to-end harnesses, the MRT
+#   replayer used for benchmarks, and the fuzz targets.
+#
+# Their coverage answers different questions, so they are reported as
+# separate components. Tooling coverage stays visible, but it no longer moves
+# the headline `codecov/project` status, which tracks product crates only.
+# Codecov posts the project statuses only on a plan that includes project
+# coverage (DECISIONS.md ADR-031); components and patch status work without.
+# A new workspace crate must be added to one of the two path lists below
+# (anchored at the project statuses, reused by the components).
+
+codecov:
+  require_ci_to_pass: true
+
+coverage:
+  precision: 2
+  round: down
+  status:
+    project:
+      # Headline status: product crates only. `auto` compares with the base
+      # commit; the 1% threshold absorbs run-to-run noise from timing-
+      # dependent async tests.
+      default:
+        target: auto
+        threshold: 1%
+        paths: &product_paths
+          - "pathvector/**"
+          - "pathvectord/**"
+          - "pathvector-bmp/**"
+          - "pathvector-client/**"
+          - "pathvector-credentials/**"
+          - "pathvector-policy/**"
+          - "pathvector-rib/**"
+          - "pathvector-rpki/**"
+          - "pathvector-session/**"
+          - "pathvector-sys/**"
+          - "pathvector-types/**"
+      # Tooling coverage is reported but never fails.
+      tooling:
+        target: auto
+        paths: &tooling_paths
+          - "pathvector-e2e/**"
+          - "pathvector-fuzz/**"
+          - "pathvector-loadtest/**"
+          - "pathvector-mrt/**"
+          - "pathvector-stress/**"
+        informational: true
+    patch:
+      # Coverage of the lines a PR changes, against the base's project
+      # coverage. Informational: shown on every PR, never fails (see
+      # DECISIONS.md ADR-031).
+      default:
+        target: auto
+        informational: true
+
+component_management:
+  individual_components:
+    - component_id: product
+      name: daemon and libraries
+      paths: *product_paths
+    - component_id: tooling
+      name: test tooling
+      paths: *tooling_paths
+
+comment:
+  layout: "header, diff, components, files, footer"
+  behavior: default
+  require_changes: false
