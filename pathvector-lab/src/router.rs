@@ -106,6 +106,68 @@ impl KernelRoute {
     }
 }
 
+/// Which session the router has with a peer: enough to tell one session from
+/// the next. A withdrawal must arrive on the session the route was announced
+/// on; a session that closed and came back also removes the route, and would
+/// otherwise pass every absence check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionIdentity {
+    /// The router's own state name.
+    pub state: String,
+    /// How many times the session has reached Established (FRR
+    /// `connectionsEstablished`, EOS `establishedTransitions`).
+    pub established_count: u64,
+    /// The TCP connection's ports, router side and peer side.
+    pub local_port: u16,
+    pub remote_port: u16,
+    /// Seconds Established, as the router reports it.
+    pub uptime_secs: u64,
+}
+
+/// Whether `after` is the same Established session as `before`: still
+/// Established, never re-established, the same TCP connection, and an uptime
+/// that did not go back.
+///
+/// # Errors
+///
+/// Every way the two differ.
+pub fn check_continuity(
+    before: &SessionIdentity,
+    after: &SessionIdentity,
+    established: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    let mut why = Vec::new();
+    if !established(&before.state) {
+        why.push(format!("not Established before ({})", before.state));
+    }
+    if !established(&after.state) {
+        why.push(format!("not Established after ({})", after.state));
+    }
+    if after.established_count != before.established_count {
+        why.push(format!(
+            "re-established: count {} -> {}",
+            before.established_count, after.established_count
+        ));
+    }
+    if (after.local_port, after.remote_port) != (before.local_port, before.remote_port) {
+        why.push(format!(
+            "another TCP connection: ports {}/{} -> {}/{}",
+            before.local_port, before.remote_port, after.local_port, after.remote_port
+        ));
+    }
+    if after.uptime_secs < before.uptime_secs {
+        why.push(format!(
+            "uptime went back: {}s -> {}s",
+            before.uptime_secs, after.uptime_secs
+        ));
+    }
+    if why.is_empty() {
+        Ok(())
+    } else {
+        Err(why.join("; "))
+    }
+}
+
 /// A parsed answer and the raw text it came from.
 #[derive(Debug, Clone)]
 pub struct Observed<T> {
@@ -129,6 +191,12 @@ pub trait Receiver {
 
     /// Whether a session state string means Established.
     fn is_established(state: &str) -> bool;
+
+    /// Which session the router has with `peer` (see [`SessionIdentity`]).
+    fn session_identity(
+        &self,
+        peer: IpAddr,
+    ) -> impl Future<Output = Result<Observed<SessionIdentity>, String>> + Send;
 
     /// The best route for exactly `prefix` in the router's BGP table.
     fn bgp_route(

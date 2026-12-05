@@ -60,6 +60,12 @@ impl RouterKind {
         }
     }
 
+    /// Controls this router cannot express, declared so that any other
+    /// missing control configuration is a failure.
+    fn not_applicable(self, control: Control) -> bool {
+        matches!((self, control), (RouterKind::Ceos, Control::NoFibInstall))
+    }
+
     fn default_lab_dir(self) -> &'static str {
         match self {
             RouterKind::Frr => "lab/frr-block",
@@ -360,6 +366,7 @@ async fn controls(common: &Common) -> ExitCode {
         Control::NoDiscard,
         Control::NoSession,
         Control::NoCommunity,
+        Control::DropSession,
     ] {
         let name = c
             .to_possible_value()
@@ -384,16 +391,35 @@ async fn controls(common: &Common) -> ExitCode {
     let mut ok = true;
     for (name, control, fault, must_fail) in cases {
         let tag = format!("-{}", &name[..name.len().min(12)]);
-        let lab_dir = common
-            .lab_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(common.router.default_lab_dir()));
+        // Resolved as one_run resolves it, from the repository root, so the
+        // answer does not depend on the working directory.
+        let lab_dir = match &common.lab_dir {
+            Some(d) => d.clone(),
+            None => match repo_root() {
+                Ok(r) => r.join(common.router.default_lab_dir()),
+                Err(e) => {
+                    ok = false;
+                    table.push(format!("{name}: ERROR {e}"));
+                    continue;
+                }
+            },
+        };
         if let Some(conf) = control.router_conf()
             && !lab_dir.join(conf).is_file()
         {
             // Not every router can express every defect (cEOS has no
-            // equivalent of FRR's table-map filter). Listed, never hidden.
-            let line = format!("{name}: NOT APPLICABLE (no {conf} for this router)");
+            // equivalent of FRR's table-map filter). Only a control declared
+            // not applicable to this router may be skipped; any other
+            // missing configuration fails the sweep.
+            let line = if common.router.not_applicable(control) {
+                format!("{name}: NOT APPLICABLE (no {conf} for this router)")
+            } else {
+                ok = false;
+                format!(
+                    "{name}: MISSING ({conf} not found in {})",
+                    lab_dir.display()
+                )
+            };
             println!("{line}");
             table.push(line);
             continue;
