@@ -66,6 +66,8 @@ tempfile          = "3"
 tokio-util        = { workspace = true }
 tokio             = { workspace = true, features = ["test-util"] }
 metrics-util      = "0.19"
+# Thread CPU time of a lock hold (`lock_timing::trace`).
+nix               = { version = "0.31", default-features = false, features = ["time"] }
 
 # pathvectord generates code via tonic_prost_build.  The generated file
 # triggers four pedantic lints (doc_markdown, trivially_copy_pass_by_ref,

@@ -2669,6 +2669,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-util",
+ "nix 0.31.3",
  "pathvector-client",
  "pathvector-credentials",
  "pathvector-policy",
