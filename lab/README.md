@@ -9,14 +9,18 @@ Nothing here proves anything about hardware forwarding, scale, or a
 deployment's router. A container lab makes later results reproducible and
 shows that the harness can fail.
 
-## Topology: `frr-block`
+## Topologies: `frr-block` and `ceos-block`
+
+The two are the same lab with a different receiving router: FRR 10.7.1
+(`frr-block`) or Arista cEOS (`ceos-block`, tried with 4.32.0F). Node names,
+addresses, probes and sidecars are identical.
 
 ```text
                 runner (host) --gRPC--> speaker: pathvectord, AS 64496
                                           | eth1 198.51.100.2/24, 2001:db8:100::2/64
                                           |   one eBGP session, IPv4 + IPv6 unicast
                                           | eth1 198.51.100.1/24, 2001:db8:100::1/64
- source --eth1--------------eth2-- router: FRR 10.7.1, AS 64497 --eth3------------eth1-- sink
+ source --eth1--------------eth2-- router: FRR or cEOS, AS 64497 --eth3-----------eth1-- sink
  192.0.2.130/25         192.0.2.129/25                        203.0.113.1/24       203.0.113.10, .11 /24
  2001:db8:300::2/64     2001:db8:300::1/64                    2001:db8:200::1/64   2001:db8:200::10, ::11 /64
 
@@ -35,12 +39,16 @@ Files:
 
 | Path | What |
 |---|---|
-| `frr-block/topology.clab.yml` | the topology; every value can be overridden from the environment |
-| `frr-block/speaker/` | `pathvectord.toml` and the entrypoint that addresses `eth1` first |
-| `frr-block/router/frr.conf` | the receiving router |
-| `frr-block/router/controls/` | the router configurations of the negative controls |
-| `frr-block/hosts/probe.py` | sequence-numbered UDP probe sender and sink (also a TCP listener) |
-| `frr-block/hosts/capture.sh` | the capture sidecar |
+| `frr-block/topology.clab.yml`, `ceos-block/topology.clab.yml` | the topologies; every value can be overridden from the environment |
+| `frr-block/router/frr.conf`, `ceos-block/router/ceos.cfg` | the receiving router |
+| `*/router/controls/` | the router configurations of the negative controls |
+| `common/speaker/` | `pathvectord.toml` and the entrypoint that addresses `eth1` first |
+| `common/hosts/probe.py` | sequence-numbered UDP probe sender and sink (also a TCP listener) |
+| `common/hosts/capture.sh` | the capture sidecar |
+
+cEOS is not redistributable. Import your own image (`docker import
+cEOS-lab-<version>.tar.xz ceos:<version>`) and pass its tag with
+`--router-image`; the run records the image ID.
 
 ### How the router turns a route into a block
 
@@ -55,6 +63,12 @@ Everything else from the speaker is rejected. FRR needs
 `disable-connected-check` on the session, because the discard address is not
 on the link to the speaker.
 
+cEOS is configured the same way (`ip route 192.0.2.1/32 Null0` and a
+route-map that sets the next hop); it needs no connected check override.
+cEOS-lab forwards through the Linux kernel of its container, so the same
+kernel oracle and route monitor apply: it installs
+`blackhole 203.0.113.10 proto gated scope nowhere`.
+
 This is the lab's choice, not a deployment decision: how a deployment's
 router recognises a block (next hop, community, or both, and which
 community) is still open in [#279]. The well-known BLACKHOLE community of
@@ -68,6 +82,7 @@ member of the `clab_admins` group, and Rust. macOS needs a Linux VM; not tried.
 ```sh
 just lab            # build a uniquely tagged pathvectord image, one run
 just lab-controls   # the same image: a passing run, then every control
+just lab --router ceos --router-image ceos:4.32.0F --cycles 10
 ```
 
 Or by hand, after building an image:
@@ -160,6 +175,10 @@ show that the oracle for that defect works.
 | `kill-capture`, `kill-fibmon` (faults) | a sidecar is killed after the first block | `harness.nodes_running` |
 | `skip-assertion` (fault) | one declared assertion is never recorded | `traffic.control_unaffected` (missing) |
 
+A control whose router configuration does not exist for a router is listed as
+`NOT APPLICABLE`, never silently skipped: cEOS has no counterpart of FRR's
+`table-map` filter, so `no-fib-install` is FRR only.
+
 ## Evidence
 
 Each run directory holds `run.json` (commit and dirty flag, host `uname`,
@@ -178,12 +197,14 @@ The record schema is provisional until [#291].
 
 The scenario only sees the `Receiver` trait (`pathvector-lab/src/router.rs`):
 session state per family, the BGP route for a prefix, kernel routes for a
-prefix, version and diagnostics. A new router is a topology directory with
-the same node names and addresses, plus an adapter implementing the trait;
-the scenario, probes, verdict and evidence do not change. BIRD and GoBGP
-(#290) and vendor images such as XRd (#287) fit the same way; a router whose
-forwarding is not the container's Linux kernel needs its own `kernel_routes`
-and route log.
+prefix, version and diagnostics. `frr.rs` and `ceos.rs` are the two adapters.
+A new router is a topology directory with the same node names and addresses,
+its configuration and controls, plus an adapter implementing the trait; the
+scenario, probes, verdict and evidence do not change. BIRD and GoBGP (#290)
+and vendor images such as XRd (#287) fit the same way. A router whose
+forwarding is not the Linux kernel of its container (XRd's data plane may
+not be) needs its own `kernel_routes` and its own timestamped route log in
+place of the `fibmon` sidecar; the traffic oracle stays the same.
 
 [#276]: https://github.com/dbrucknr/pathvector/issues/276
 [#277]: https://github.com/dbrucknr/pathvector/issues/277
