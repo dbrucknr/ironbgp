@@ -75,27 +75,37 @@ fn free_ports_are_distinct_and_free_on_both_families() {
     }
 }
 
-/// #253: a [`ClosedPort`] refuses connections, and while it is held nothing
-/// can take the port and answer them, as a released [`free_port`] could.
+/// #253: a dial to a [`ClosedPort`] is refused at once, on every platform.
+/// Where it is [reserved](ClosedPort::RESERVED) (Linux), nothing else can take
+/// the port and answer such a dial, as it can a released [`free_port`].
 ///
 /// The intruders bind as a daemon's or a peer's listener does, with
-/// `SO_REUSEADDR` (tokio sets it on Unix).
+/// `SO_REUSEADDR` (tokio sets it on Unix). The dial is bounded so that a
+/// platform that drops the SYN, as macOS does for a bound port with no
+/// listener, fails here instead of waiting through the retransmissions.
 #[tokio::test]
 async fn a_closed_port_stays_closed() {
     let closed = ClosedPort::bind();
     let port = closed.port();
 
-    for intruder in [
-        tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await,
-        tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await,
-    ] {
-        assert_eq!(
-            intruder.as_ref().map_err(std::io::Error::kind).err(),
-            Some(ErrorKind::AddrInUse),
-            "another socket took the closed port: {intruder:?}"
-        );
+    if ClosedPort::RESERVED {
+        for intruder in [
+            tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await,
+            tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await,
+        ] {
+            assert_eq!(
+                intruder.as_ref().map_err(std::io::Error::kind).err(),
+                Some(ErrorKind::AddrInUse),
+                "another socket took the closed port: {intruder:?}"
+            );
+        }
     }
-    let dialled = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await;
+    let dialled = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
+    )
+    .await
+    .expect("a dial to the closed port was neither refused nor answered: the SYN was dropped");
     assert_eq!(
         dialled.as_ref().map_err(std::io::Error::kind).err(),
         Some(ErrorKind::ConnectionRefused),

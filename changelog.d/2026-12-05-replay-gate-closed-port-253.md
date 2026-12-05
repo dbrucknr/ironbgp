@@ -12,10 +12,15 @@ correctly. The test's premise, a refused dial, did not hold. Putting a
 listener on the port reproduces the CI panic every time
 (`common/mod.rs:849`, after 1.56 s).
 
-The test now uses a new harness helper, `ClosedPort`. It keeps the port
-bound for the whole test on both wildcard addresses, without `SO_REUSEADDR`
-and without listening, so dials to the port are refused and no other socket
-can bind it. `harness.rs::a_closed_port_stays_closed` checks both
-properties. With the helper changed to release the port, that check fails.
+The test now uses a new harness helper, `ClosedPort`. On Linux it keeps the
+port bound for the whole test on both wildcard addresses, without
+`SO_REUSEADDR` and without listening, so dials to the port are refused and
+no other socket can bind it. Elsewhere it is a released free port, as
+before. macOS drops, rather than refuses, a SYN to a port that is bound and
+not listening (TESTING.md), so holding the port there would leave the dial
+hanging in Connect. `harness.rs::a_closed_port_stays_closed` checks that the
+dial is refused within 5 s on every platform, and on Linux that the port
+cannot be bound. With the helper changed to release the port, that check
+fails.
 With the daemon changed to refuse inbound connections in Active, the replay
 test still fails with the original panic.

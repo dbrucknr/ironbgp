@@ -60,21 +60,43 @@ pub fn free_ports<const N: usize>() -> [u16; N] {
     })
 }
 
-/// A port that refuses connections for as long as this is held: bound on both
-/// wildcard addresses, without `SO_REUSEADDR`, and never listened on.
+/// A port that refuses connections: a dial to it fails at once with
+/// `ConnectionRefused`, so a daemon configured to dial it goes from Connect to
+/// Active, not to OpenSent.
 ///
-/// For a peer that must not answer. A port from [`free_port`] is released at
-/// once, so another socket can bind it before the daemon dials it: another
-/// test's daemon or peer, or a daemon's own listener when its ports are chosen
-/// next. The daemon then reaches whatever answers there instead of being
-/// refused (#253).
+/// A port from [`free_port`] alone is released at once, so another socket can
+/// bind it before the daemon dials it: another test's daemon or peer, or a
+/// daemon's own listener when its ports are chosen next. The daemon then
+/// reaches whatever answers there instead of being refused (#253).
+///
+/// How far that is ruled out depends on the platform; [`ClosedPort::RESERVED`]
+/// says which applies:
+///
+/// - **Linux:** the port is held for as long as this is, bound on both
+///   wildcard addresses, without `SO_REUSEADDR`, and never listened on. No
+///   other socket can bind it, and Linux answers a SYN to a bound port with
+///   no listener with a reset (checked by `harness.rs::a_closed_port_stays_closed`).
+/// - **Elsewhere:** the port is a released free port, as before #253, so it
+///   is not reserved. macOS drops, rather than refuses, a SYN to a port that
+///   is bound and not listening (TESTING.md, "Ports", seen 2026-12-02), so
+///   holding the socket there would turn the refusal into a dial that hangs in
+///   Connect and change what the test exercises.
 pub struct ClosedPort {
     port: u16,
-    _held: (socket2::Socket, Option<socket2::Socket>),
+    _held: Option<(socket2::Socket, Option<socket2::Socket>)>,
 }
 
 impl ClosedPort {
+    /// Whether the port is held so that no other socket can bind it.
+    pub const RESERVED: bool = cfg!(target_os = "linux");
+
     pub fn bind() -> Self {
+        if !Self::RESERVED {
+            return Self {
+                port: free_port(),
+                _held: None,
+            };
+        }
         for _ in 0..ATTEMPTS {
             let v4 =
                 socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
@@ -85,14 +107,14 @@ impl ClosedPort {
                 Ok(v6) => {
                     return Self {
                         port,
-                        _held: (v4, Some(v6)),
+                        _held: Some((v4, Some(v6))),
                     };
                 }
                 Err(e) if e.kind() == ErrorKind::AddrInUse => {}
                 Err(_) => {
                     return Self {
                         port,
-                        _held: (v4, None),
+                        _held: Some((v4, None)),
                     };
                 }
             }
