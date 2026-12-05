@@ -156,7 +156,10 @@ mod tests {
             PeerType::External,
             peer_as(idx),
             90,
-            &[Capability::MultiProtocol(AfiSafi::IPV6_UNICAST)],
+            &[
+                Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+                Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+            ],
             None,
         );
     }

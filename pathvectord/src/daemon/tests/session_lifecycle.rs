@@ -171,22 +171,27 @@ fn test_on_established_sends_full_table_dump() {
     );
 }
 
-/// RFC 4724 §2: an IPv6-capable peer must receive both the IPv4 EOR and the
-/// IPv6 EOR (empty MP_UNREACH_NLRI for IPv6 unicast) after the full-table dump.
+/// RFC 4724 §2: a peer that negotiated IPv4 and IPv6 unicast must receive
+/// both the IPv4 EOR and the IPv6 EOR (empty MP_UNREACH_NLRI for IPv6
+/// unicast) after the full-table dump. A peer that listed <2, 1> only gets no
+/// IPv4 EOR (RFC 4760 §8, #426; `ipv4_afi_gate_tests`).
 #[test]
-fn test_on_established_ipv6_capable_peer_receives_both_eors() {
+fn test_on_established_dual_family_peer_receives_both_eors() {
     let peer_ip: IpAddr = "10.0.0.2".parse().unwrap();
     let (mut state, mut receivers) = make_state(65001, &[(peer_ip, 65002)]);
     Arc::make_mut(&mut state.rib).local_ipv6 = Some("2001:db8::1".parse().unwrap());
 
-    let v6_caps = [Capability::MultiProtocol(AfiSafi::IPV6_UNICAST)];
+    let caps = [
+        Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+        Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+    ];
     state.on_established(
         peer_ip,
         must_v4(peer_ip),
         PeerType::External,
         65002,
         90,
-        &v6_caps,
+        &caps,
         None,
     );
 

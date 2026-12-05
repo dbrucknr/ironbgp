@@ -109,9 +109,11 @@ impl SelectionDeferral {
     /// its Restart State bit), and it has not yet sent that family's
     /// End-of-RIB marker. An established peer that never advertised GR at
     /// all, or that set its own Restart State bit, never blocks — excluded
-    /// per the RFC text. The v6 gate additionally excludes established
-    /// peers that never negotiated the IPv6 unicast Multi-Protocol
-    /// capability (`ipv6_capable_peers`).
+    /// per the RFC text. Each family's gate additionally excludes established
+    /// peers that did not negotiate that family (`ipv4_capable_peers`,
+    /// `ipv6_capable_peers`): RFC 4724 §4.1 defers selection "for an address
+    /// family", and a peer that does not exchange the family (RFC 4760 §8)
+    /// has no End-of-RIB to send for it (#426).
     ///
     /// Idempotent and one-way: a family already released is left untouched
     /// and always contributes `false` to the returned tuple, regardless of
@@ -125,6 +127,7 @@ impl SelectionDeferral {
         peer_types: &HashMap<IpAddr, PeerType>,
         gr_advertised_peers: &HashSet<IpAddr>,
         gr_peer_restarting: &HashSet<IpAddr>,
+        ipv4_capable_peers: &HashSet<IpAddr>,
         ipv6_capable_peers: &HashSet<IpAddr>,
         eor_received: &HashSet<IpAddr>,
         eor_received_v6: &HashSet<IpAddr>,
@@ -144,6 +147,7 @@ impl SelectionDeferral {
                     peer_types,
                     gr_advertised_peers,
                     gr_peer_restarting,
+                    ipv4_capable_peers,
                     ipv6_capable_peers,
                     eor_received,
                     eor_received_v6,
@@ -158,6 +162,7 @@ impl SelectionDeferral {
                     peer_types,
                     gr_advertised_peers,
                     gr_peer_restarting,
+                    ipv4_capable_peers,
                     ipv6_capable_peers,
                     eor_received,
                     eor_received_v6,
@@ -213,6 +218,7 @@ fn family_blocks(
     peer_types: &HashMap<IpAddr, PeerType>,
     gr_advertised_peers: &HashSet<IpAddr>,
     gr_peer_restarting: &HashSet<IpAddr>,
+    ipv4_capable_peers: &HashSet<IpAddr>,
     ipv6_capable_peers: &HashSet<IpAddr>,
     eor_received: &HashSet<IpAddr>,
     eor_received_v6: &HashSet<IpAddr>,
@@ -222,9 +228,14 @@ fn family_blocks(
         // bounded by the Selection_Deferral_Timer deadline.
         return true;
     }
-    if is_v6 && !ipv6_capable_peers.contains(&peer_ip) {
-        // Established but never negotiated IPv6 unicast — not part of the
-        // v6 wait-set at all.
+    let negotiated = if is_v6 {
+        ipv6_capable_peers
+    } else {
+        ipv4_capable_peers
+    };
+    if !negotiated.contains(&peer_ip) {
+        // Established but never negotiated this family (RFC 4760 §8) — not
+        // part of its wait-set at all: it has no End-of-RIB to send for it.
         return false;
     }
     if !gr_advertised_peers.contains(&peer_ip) {
@@ -257,6 +268,7 @@ impl DaemonState {
             &self.rib.peer_types,
             &self.rib.gr_advertised_peers,
             &self.rib.gr_peer_restarting,
+            &self.ipv4_capable_peers,
             &self.ipv6_capable_peers,
             &self.rib.eor_received,
             &self.rib.eor_received_v6,
@@ -398,6 +410,7 @@ mod tests {
         peer_types: HashMap<IpAddr, PeerType>,
         gr_advertised_peers: HashSet<IpAddr>,
         gr_peer_restarting: HashSet<IpAddr>,
+        ipv4_capable_peers: HashSet<IpAddr>,
         ipv6_capable_peers: HashSet<IpAddr>,
         eor_received: HashSet<IpAddr>,
         eor_received_v6: HashSet<IpAddr>,
@@ -410,6 +423,7 @@ mod tests {
                 peer_types: HashMap::new(),
                 gr_advertised_peers: HashSet::new(),
                 gr_peer_restarting: HashSet::new(),
+                ipv4_capable_peers: HashSet::new(),
                 ipv6_capable_peers: HashSet::new(),
                 eor_received: HashSet::new(),
                 eor_received_v6: HashSet::new(),
@@ -422,6 +436,7 @@ mod tests {
                 &self.peer_types,
                 &self.gr_advertised_peers,
                 &self.gr_peer_restarting,
+                &self.ipv4_capable_peers,
                 &self.ipv6_capable_peers,
                 &self.eor_received,
                 &self.eor_received_v6,
@@ -454,6 +469,7 @@ mod tests {
         let mut fx = Fixture::empty();
         fx.configured.push(peer(1));
         fx.peer_types.insert(peer(1), PeerType::External); // established
+        fx.ipv4_capable_peers.insert(peer(1));
         // Not in gr_advertised_peers ⇒ excluded from the wait-set entirely.
         assert_eq!(fx.recompute(&mut sd), (true, true));
     }
@@ -464,6 +480,7 @@ mod tests {
         let mut fx = Fixture::empty();
         fx.configured.push(peer(1));
         fx.peer_types.insert(peer(1), PeerType::External);
+        fx.ipv4_capable_peers.insert(peer(1));
         fx.gr_advertised_peers.insert(peer(1));
         fx.gr_peer_restarting.insert(peer(1)); // peer itself is restarting
         assert_eq!(fx.recompute(&mut sd), (true, true));
@@ -475,6 +492,7 @@ mod tests {
         let mut fx = Fixture::empty();
         fx.configured.push(peer(1));
         fx.peer_types.insert(peer(1), PeerType::External);
+        fx.ipv4_capable_peers.insert(peer(1));
         fx.gr_advertised_peers.insert(peer(1));
         fx.ipv6_capable_peers.insert(peer(1)); // also part of the v6 wait-set
         // No EOR yet (either family).
@@ -487,6 +505,7 @@ mod tests {
         let mut fx = Fixture::empty();
         fx.configured.push(peer(1));
         fx.peer_types.insert(peer(1), PeerType::External);
+        fx.ipv4_capable_peers.insert(peer(1));
         fx.gr_advertised_peers.insert(peer(1));
         fx.ipv6_capable_peers.insert(peer(1)); // also part of the v6 wait-set
         assert_eq!(fx.recompute(&mut sd), (false, false));
@@ -503,6 +522,7 @@ mod tests {
         let mut fx = Fixture::empty();
         fx.configured.push(peer(1));
         fx.peer_types.insert(peer(1), PeerType::External);
+        fx.ipv4_capable_peers.insert(peer(1));
         fx.gr_advertised_peers.insert(peer(1));
         fx.eor_received.insert(peer(1));
         // No v6 EOR and not ipv6-capable — still releases v6 since this peer
@@ -516,9 +536,28 @@ mod tests {
         let mut fx = Fixture::empty();
         fx.configured.push(peer(1));
         fx.peer_types.insert(peer(1), PeerType::External);
+        fx.ipv4_capable_peers.insert(peer(1));
         fx.gr_advertised_peers.insert(peer(1));
         fx.ipv6_capable_peers.insert(peer(1));
         fx.eor_received.insert(peer(1));
+        assert_eq!(fx.recompute(&mut sd), (true, false));
+        fx.eor_received_v6.insert(peer(1));
+        assert_eq!(fx.recompute(&mut sd), (false, true));
+    }
+
+    /// RFC 4724 §4.1 defers selection "for an address family" until the
+    /// End-of-RIB "from all its peers"; RFC 4760 §8 keeps a family a peer did
+    /// not negotiate off the session, so that peer sends no End-of-RIB for it
+    /// (#426). A GR peer that negotiated IPv6 only must not hold IPv4 back.
+    #[test]
+    fn v4_gate_excludes_peer_without_ipv4_unicast() {
+        let mut sd = SelectionDeferral::new(Instant::now(), 120);
+        let mut fx = Fixture::empty();
+        fx.configured.push(peer(1));
+        fx.peer_types.insert(peer(1), PeerType::External);
+        fx.gr_advertised_peers.insert(peer(1));
+        fx.ipv6_capable_peers.insert(peer(1)); // IPv6 only: not ipv4-capable
+        // No End-of-RIB yet for either family: IPv4 is released, IPv6 waits.
         assert_eq!(fx.recompute(&mut sd), (true, false));
         fx.eor_received_v6.insert(peer(1));
         assert_eq!(fx.recompute(&mut sd), (false, true));

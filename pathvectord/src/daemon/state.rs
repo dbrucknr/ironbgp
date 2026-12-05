@@ -80,6 +80,14 @@ pub(crate) struct DaemonState {
     /// [`MessageSizeLimit`](pathvector_session::message::MessageSizeLimit).
     /// Removed when the peer transitions out of Established.
     pub(crate) negotiated_max_len: HashMap<IpAddr, usize>,
+    /// Established peers with which IPv4 unicast is negotiated: the peer's OPEN
+    /// listed the Multiprotocol capability for <1, 1>, or listed no
+    /// Multiprotocol capability at all (ADR-055, `negotiates_ipv4_unicast`).
+    ///
+    /// Only these peers receive IPv4 UPDATEs and the IPv4 End-of-RIB
+    /// (RFC 4760 §8, RFC 5492 §3; #426). Same lifecycle as
+    /// `ipv6_capable_peers`.
+    pub(crate) ipv4_capable_peers: HashSet<IpAddr>,
     /// Peers that negotiated the IPv6 unicast Multi-Protocol capability (RFC 4760).
     ///
     /// Only these peers receive IPv6 MP_REACH_NLRI / MP_UNREACH_NLRI.
@@ -470,6 +478,7 @@ impl DaemonState {
             update_senders,
             config_capabilities,
             negotiated_max_len: HashMap::new(),
+            ipv4_capable_peers: HashSet::new(),
             ipv6_capable_peers: HashSet::new(),
             four_byte_peers: HashSet::new(),
             route_refresh_peers: HashSet::new(),

@@ -89,7 +89,10 @@ fn fresh_state_with_peers() -> DaemonState {
     );
     Arc::make_mut(&mut state.rib).local_ipv6 = Some("2001:db8::1".parse().unwrap());
 
-    let v6_caps = vec![Capability::MultiProtocol(AfiSafi::IPV6_UNICAST)];
+    let v6_caps = vec![
+        Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+        Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+    ];
     for i in 0u8..3 {
         state.on_established(
             IpAddr::V4(peer_ip(i)),
