@@ -317,7 +317,10 @@ fn every_example_configuration_in_the_repository_loads() {
         "pathvectord/tests/fib_table_next_hop/README.md",
         "pathvectord/src/config.rs",
     ] {
-        let blocks = toml_blocks(&read(path), path.ends_with(".rs"));
+        let blocks = toml_blocks(
+            &read(path),
+            Path::new(path).extension().is_some_and(|x| x == "rs"),
+        );
         for (line, block) in blocks {
             if let Err(e) = loads(&block) {
                 failures.push(format!("{path}:{line}: {e}"));
