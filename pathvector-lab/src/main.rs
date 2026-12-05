@@ -132,6 +132,44 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Images that must already exist locally, checked before anything is
+/// deployed so that a missing one fails with a message saying how to
+/// provide it, not as a pull error halfway through a deploy. The pinned
+/// FRR and host images are not checked: containerlab pulls them.
+async fn preflight(common: &Common) -> Result<(), String> {
+    let mut local = vec![(
+        common.speaker_image.clone(),
+        "the pathvectord image (--speaker-image): `just lab` builds and tags one",
+    )];
+    match (common.router, &common.router_image) {
+        (RouterKind::Ceos, None) => {
+            return Err("cEOS is not redistributable: import your own image \
+                 (docker import cEOS-lab-<version>.tar.xz ceos:<version>) and pass \
+                 its tag with --router-image"
+                .to_owned());
+        }
+        (RouterKind::Ceos, Some(image)) => local.push((
+            image.clone(),
+            "the cEOS image (--router-image): import it with \
+             docker import cEOS-lab-<version>.tar.xz <tag>",
+        )),
+        (RouterKind::Frr, _) => {}
+    }
+    for (image, what) in local {
+        let found = pathvector_lab::exec::run(
+            "docker",
+            &["image", "inspect", "--format", "{{.Id}}", &image],
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .is_ok_and(|o| o.status == Some(0));
+        if !found {
+            return Err(format!("image {image:?} is not available locally; {what}"));
+        }
+    }
+    Ok(())
+}
+
 async fn shutdown_signal() -> String {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("SIGTERM handler");
@@ -151,10 +189,13 @@ async fn one_run(
     tag: &str,
 ) -> Result<(bool, Vec<String>, PathBuf), String> {
     let repo = repo_root()?;
+    preflight(common).await?;
+    // The default is found from the repository root, so the runner works
+    // from any directory inside the checkout.
     let lab_dir = common
         .lab_dir
         .clone()
-        .unwrap_or_else(|| PathBuf::from(common.router.default_lab_dir()));
+        .unwrap_or_else(|| repo.join(common.router.default_lab_dir()));
     let lab_dir =
         std::path::absolute(&lab_dir).map_err(|e| format!("{}: {e}", lab_dir.display()))?;
     let topology = lab_dir.join("topology.clab.yml");

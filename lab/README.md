@@ -48,7 +48,19 @@ Files:
 
 cEOS is not redistributable. Import your own image (`docker import
 cEOS-lab-<version>.tar.xz ceos:<version>`) and pass its tag with
-`--router-image`; the run records the image ID.
+`--router-image`; the run records the image ID. The runner refuses to run
+cEOS without `--router-image`, and stops before deploying if that image, or
+the pathvectord image, is not available locally. The `ceos:4.32.0F` default
+in the topology is only the tag the import command above gives that version,
+for deploying by hand.
+
+Every other image is pinned by digest, and the digests are multi-platform
+indexes: FRR (`linux/amd64`, `arm64`, `ppc64le`, `s390x`) and
+`nicolaka/netshoot` (`linux/amd64`, `arm64`). containerlab pulls them on
+the first deploy.
+`pathvector-lab/tests/portable.rs` (part of `cargo test`) fails if a file
+under `lab/` or `pathvector-lab/` names a host path, or if a topology
+deploys an image that is neither pinned by digest nor supplied by the user.
 
 ### How the router turns a route into a block
 
@@ -76,8 +88,17 @@ community) is still open in [#279]. The well-known BLACKHOLE community of
 
 ## Running it
 
-Requirements: Linux, Docker, containerlab 0.83 or later run as root or as a
-member of the `clab_admins` group, and Rust. macOS needs a Linux VM; not tried.
+Requirements: Linux, Docker, containerlab run as root or as a member of the
+`clab_admins` group, and Rust. Tested with containerlab 0.83.0, Docker
+29.10.1 and Linux 7.2 (x86-64); older versions may work but are untested.
+Each run records the versions it ran with in `run.json`. macOS needs a Linux
+VM; not tried.
+
+From a fresh clone nothing else is needed: `just lab` builds the pathvectord
+image, containerlab pulls the pinned images, and evidence goes to the
+system's temporary directory unless `--out` or `PV_LAB_OUT` says otherwise.
+The runner finds the topology from the repository root, so it can be started
+from any directory in the checkout.
 
 ```sh
 just lab            # build a uniquely tagged pathvectord image, one run
@@ -194,6 +215,13 @@ and sink logs), `captures/` and the containerlab deploy and destroy output.
 The record schema is provisional until [#291].
 
 ## Adding a router
+
+The lab's types (`Family`, `Prefix`, `BgpRoute`, `KernelRoute`) are its own
+on purpose, not `pathvector-types`' or `pathvector-client`'s: the router's
+view is parsed and represented independently of pathvector's code, so a bug in
+its prefix, `AS_PATH` or community handling cannot sit on both sides of a
+comparison, and the daemon is reached only through `pathvector-client`, as a
+controller reaches it.
 
 The scenario only sees the `Receiver` trait (`pathvector-lab/src/router.rs`):
 session state per family, the BGP route for a prefix, kernel routes for a

@@ -5,6 +5,16 @@
 //! Every answer comes with the raw output it was parsed from, which the
 //! runner keeps as evidence. Output that cannot be parsed is an error, never
 //! an empty answer.
+//!
+//! These types are deliberately the lab's own, not `pathvector-types`'
+//! `Afi` and `Nlri` or `pathvector-client`'s `Prefix`. The lab is an
+//! independent oracle (`ENGINEERING_PRINCIPLES.md`: derive expected results
+//! independently of the implementation): it parses and represents the
+//! *router's* view with its own code, so a bug in pathvector's prefix,
+//! `AS_PATH` or community handling cannot sit on both sides of a comparison.
+//! It talks to the daemon only through `pathvector-client`, as a controller
+//! does. [`Family`] and [`Prefix`] are minimal value types for prefixes of
+//! either family in evidence files, not substitutes for `Nlri` or `Afi`.
 
 use std::collections::BTreeMap;
 use std::future::Future;

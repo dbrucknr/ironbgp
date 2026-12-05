@@ -5,7 +5,9 @@
 #
 # cEOS is not redistributable: import your own image (`docker import
 # cEOS-lab-<version>.tar.xz ceos:<version>`) and pass its tag in
-# PV_LAB_ROUTER_IMAGE. The runner records the image ID it ran.
+# PV_LAB_ROUTER_IMAGE. The runner records the image ID it ran. The default
+# below is only the tag that import command gives 4.32.0F; nothing provides
+# it, and the runner refuses to start without --router-image for cEOS.
 
 name: ${PV_LAB_NAME:=pv-ceos-block}
 
