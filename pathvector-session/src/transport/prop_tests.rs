@@ -7,6 +7,7 @@ use super::{DEFAULT_CONNECT_RETRY_TIME, SessionConfig, SessionHandle, spawn};
 fn arb_config() -> impl Strategy<Value = SessionConfig> {
     (1u32..=u32::MAX, 0u16..=65535u16, any::<bool>()).prop_map(
         |(local_as, hold_time, has_peer_as)| SessionConfig {
+            close_drains: crate::transport::CloseDrains::default(),
             local_as,
             local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
             hold_time,
@@ -52,6 +53,7 @@ proptest! {
             .unwrap();
         rt.block_on(async {
             let handle = spawn(SessionConfig {
+                close_drains: crate::transport::CloseDrains::default(),
                 local_as,
                 local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
                 hold_time: 90,

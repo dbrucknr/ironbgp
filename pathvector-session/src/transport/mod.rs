@@ -17,6 +17,7 @@
 //! * events that do not fit the channel are held in order, and the peer is not
 //!   read while any are held (`outbox`).
 
+mod drains;
 #[cfg(test)]
 mod late_dial_tests;
 mod link;
@@ -53,6 +54,7 @@ use crate::message::{
 use crate::fsm::{Damping, refuses_retry};
 pub use crate::fsm::{IdleHoldPolicy, MIN_IDLE_HOLD_TIME};
 
+pub use drains::CloseDrains;
 pub use link::{BgpReader, BgpTransport, BgpWriter, MessagesWritten};
 use link::{CloseStep, FramedBgpTransport, Link, Outbound, ready_now};
 use outbox::Outbox;
@@ -331,6 +333,13 @@ pub struct SessionConfig {
     /// [`Md5Enforcement::BestEffort`](tcp_md5::Md5Enforcement::BestEffort).
     /// `None` disables TCP MD5.
     pub tcp_md5: Option<tcp_md5::TcpMd5Auth>,
+    /// Owns the connection this session is still closing once it has retired
+    /// ([`SessionCommand::Retire`]), until the peer ends its side or the close
+    /// deadline passes. A caller that must not end the process before then,
+    /// such as a daemon shutting down, gives every session the same one and
+    /// waits on it ([`CloseDrains::wait`]). [`CloseDrains::default`] for a
+    /// caller that does not wait: the drain is bounded either way.
+    pub close_drains: CloseDrains,
 }
 
 /// Commands sent to a running session via [`SessionHandle`].
@@ -492,7 +501,14 @@ pub enum SessionEvent {
     ///
     /// Emitted only once the connection being closed has written what it
     /// still held or has given up ([`NotificationDelivery`]), so a consumer
-    /// that ends the process on seeing it does not cut the NOTIFICATION off.
+    /// that ends the process on seeing it does not cut the NOTIFICATION off
+    /// in this task's buffer.
+    ///
+    /// The session has ended logically: it sends nothing more and takes no
+    /// more commands. Its connection may still be closing, owned by
+    /// [`SessionConfig::close_drains`] from before this event is emitted: a
+    /// consumer about to end the process waits there for the peer to have
+    /// had the chance to read the NOTIFICATION (ADR-058).
     Retired(NotificationDelivery),
 }
 
@@ -504,8 +520,11 @@ pub enum SessionEvent {
 /// RFC 4271 §3: "The error notification mechanism used in BGP assumes that TCP
 /// supports a 'graceful' close (i.e., that all outstanding data will be
 /// delivered before the connection is closed)." [`Self::Written`] is the most
-/// a sender can know: the bytes were handed to the operating system before the
-/// connection was closed. It is not proof that the peer received them.
+/// a sender can know: the bytes were handed to the local operating system. It
+/// is not proof that they left the host, that the peer received them, or that
+/// the peer processed the NOTIFICATION. Whether the connection then closed
+/// without a reset is the business of [`CloseDrains`], which logs and counts
+/// a close it could not finish (ADR-058).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationDelivery {
     /// None was owed: none was asked for, there was no connection to send it
@@ -513,7 +532,8 @@ pub enum NotificationDelivery {
     /// connection without one.
     NotOwed,
     /// Every byte queued on the connection, the NOTIFICATION last, was
-    /// written before it was closed.
+    /// written to the local operating system, and the sending direction
+    /// ended after it. A local write only: see above.
     Written,
     /// It could not be written in full: the write failed, the connection was
     /// lost, or the close flush timed out and the connection was reset. Also
@@ -943,33 +963,46 @@ impl<T: BgpTransport> Session<T> {
 
     /// Deliver what the session still owes before the task ends.
     ///
-    /// A closing connection gets its chance to deliver the Cease, bounded by
-    /// [`CLOSE_FLUSH_TIMEOUT`]. A retired session also hands over every event,
-    /// which takes as long as the consumer does; dropping the handle ends the
-    /// wait.
+    /// A closing connection gets its chance to write the Cease, bounded by
+    /// the close deadline ([`CLOSE_FLUSH_TIMEOUT`] from the close). A retired
+    /// session also hands over every event, which takes as long as the
+    /// consumer does; dropping the handle ends the wait.
     ///
-    /// `Retired` follows the flush, and says how it went: seen any earlier, it
+    /// `Retired` follows the write, and says how it went: seen any earlier, it
     /// could let the consumer end the process while the NOTIFICATION is still
-    /// in this task's buffer. Unlike a session that carries on, a retiring
-    /// one does not wait for the peer to end the connection: it ends its own
-    /// side and discards what the peer has sent so far, so that a peer that
-    /// says nothing more sees the NOTIFICATION and the end of the stream
-    /// rather than a reset (see [`Link::close_step`]).
+    /// in this task's buffer. It does not wait for the connection to finish
+    /// closing. Once written, the sending direction is ended and the
+    /// connection handed to [`SessionConfig::close_drains`], which reads it
+    /// until the peer ends its own, within the same deadline, so that data the
+    /// peer sends meanwhile does not have the connection reset and the
+    /// NOTIFICATION discarded (see [`drains`], ADR-058). It is handed over
+    /// before `Retired` is emitted, so a consumer that sees `Retired` and then
+    /// waits on the drains waits for this one.
     async fn finish(mut self, exit: Exit) {
         // Before `Retired` can be seen, so that its receiver can tell this
         // session's senders from those of a replacement.
         self.cmd_rx.close();
         let closing = self.closing.take();
+        // The deadline `keep_closing` set when the connection began to close.
+        let deadline = self
+            .deadlines
+            .get(Timer::CloseFlush)
+            .unwrap_or_else(|| Instant::now() + CLOSE_FLUSH_TIMEOUT);
+        let drains = self.config.close_drains.clone();
+        let peer = self.config.peer_addr;
         let flush = async {
             let mut link = closing?;
             let written = !link.out.is_flushing()
                 || matches!(
-                    tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, link.close_step()).await,
+                    tokio::time::timeout_at(deadline, link.close_step()).await,
                     Ok(CloseStep::Written(Ok(())))
                 );
             if written {
                 link.out.shut_down();
-                let _ = ready_now(link.reader.discard_until_closed());
+                // Nothing to wait for if the peer has already ended its side.
+                if ready_now(link.reader.discard_until_closed()).is_none() {
+                    drains.spawn(link, peer, deadline);
+                }
             } else {
                 link.out.abort();
             }
@@ -2844,6 +2877,7 @@ mod tests {
 
     fn test_config() -> SessionConfig {
         SessionConfig {
+            close_drains: crate::transport::CloseDrains::default(),
             local_as: 65001,
             local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
             hold_time: 90,
@@ -5702,6 +5736,7 @@ mod command_flood_tests {
     #[tokio::test(start_paused = true)]
     async fn overdue_connect_retry_is_serviced_while_commands_stay_ready() {
         let config = SessionConfig {
+            close_drains: crate::transport::CloseDrains::default(),
             local_as: 65001,
             local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
             hold_time: 90,

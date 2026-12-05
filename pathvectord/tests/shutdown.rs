@@ -101,6 +101,7 @@ async fn sigint_is_the_same_stop() {
         NotificationError::Cease(CeaseError::AdministrativeShutdown)
     );
     assert!(notification.data.is_empty(), "no reason was configured");
+    assert!(session.closed_by_daemon().await);
     let status = daemon.exit_status(within_the_deadline()).await;
     assert_eq!(status.code(), Some(0), "{}", daemon.log_text());
     let log = daemon.log_text();
@@ -125,6 +126,7 @@ async fn sigterm_while_a_peer_is_still_sending_its_table() {
     daemon.signal("TERM");
 
     assert_administrative_shutdown(&session.notification().await, REASON);
+    assert!(session.closed_by_daemon().await);
     let status = daemon.exit_status(within_the_deadline()).await;
     assert_eq!(status.code(), Some(0), "{}", daemon.log_text());
 }
@@ -197,6 +199,7 @@ async fn withdraw_mode_sends_a_hard_reset_to_a_peer_that_exchanged_the_n_bit() {
         decode_shutdown_message(&hard_reset.data[2..]).as_deref(),
         Some(REASON)
     );
+    assert!(session.closed_by_daemon().await);
     let status = daemon.exit_status(within_the_deadline()).await;
     assert_eq!(status.code(), Some(0), "{}", daemon.log_text());
 }
@@ -216,6 +219,7 @@ async fn retain_mode_sends_no_hard_reset_to_a_peer_that_exchanged_the_n_bit() {
     daemon.signal("TERM");
 
     assert_administrative_shutdown(&session.notification().await, REASON);
+    assert!(session.closed_by_daemon().await);
     let status = daemon.exit_status(within_the_deadline()).await;
     assert_eq!(status.code(), Some(0), "{}", daemon.log_text());
     assert!(
@@ -270,6 +274,7 @@ async fn retain_mode_sends_the_cease_to_a_peer_without_graceful_restart() {
     daemon.signal("TERM");
 
     assert_administrative_shutdown(&session.notification().await, REASON);
+    assert!(session.closed_by_daemon().await);
     let status = daemon.exit_status(within_the_deadline()).await;
     assert_eq!(status.code(), Some(0), "{}", daemon.log_text());
 }
@@ -292,6 +297,7 @@ async fn retain_mode_sends_the_cease_when_the_daemon_lists_no_family() {
     daemon.signal("TERM");
 
     assert_administrative_shutdown(&session.notification().await, REASON);
+    assert!(session.closed_by_daemon().await);
     let status = daemon.exit_status(within_the_deadline()).await;
     assert_eq!(status.code(), Some(0), "{}", daemon.log_text());
 }

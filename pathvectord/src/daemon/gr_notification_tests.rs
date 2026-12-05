@@ -250,6 +250,7 @@ fn routes(state: &DaemonState) -> Routes {
 async fn lose(loss: Loss, n_bit: bool) -> Routes {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut session = transport::spawn(SessionConfig {
+        close_drains: pathvector_session::transport::CloseDrains::default(),
         local_as: LOCAL_AS,
         local_bgp_id: LOCAL_ID,
         hold_time: if loss == Loss::HoldTimerExpiry { 3 } else { 90 },

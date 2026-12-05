@@ -1500,7 +1500,8 @@ async fn sigterm_closes_each_session_with_administrative_shutdown_and_withdraws_
         Some(Closed {
             clean: 1,
             undelivered: 0,
-            outstanding: 0
+            outstanding: 0,
+            unconfirmed: 0,
         })
     );
     assert_eq!(
@@ -1614,7 +1615,8 @@ async fn a_notification_not_written_makes_the_exit_unclean() {
         Some(Closed {
             clean: 0,
             undelivered: 1,
-            outstanding: 0
+            outstanding: 0,
+            unconfirmed: 0,
         })
     );
     assert!(!report.complete(), "{report:?}");
@@ -1720,7 +1722,8 @@ async fn a_session_that_never_closes_is_reported_at_the_deadline() {
         Some(Closed {
             clean: 0,
             undelivered: 0,
-            outstanding: 1
+            outstanding: 1,
+            unconfirmed: 0,
         })
     );
     assert_eq!(stopped.exit_code(), 1);

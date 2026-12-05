@@ -41,6 +41,7 @@ async fn recv(reader: &mut Reader) -> Option<BgpMessage> {
 
 fn config(peer_addr: SocketAddr) -> SessionConfig {
     SessionConfig {
+        close_drains: pathvector_session::transport::CloseDrains::default(),
         local_as: 65001,
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
         hold_time: 90,
@@ -234,6 +235,7 @@ async fn notification_after_automatic_stop_cancels_the_restart() {
 async fn notification_before_established_stops_the_session() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let handle = spawn(SessionConfig {
+        close_drains: pathvector_session::transport::CloseDrains::default(),
         local_as: 65001,
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
         hold_time: 90,

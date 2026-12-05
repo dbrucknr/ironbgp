@@ -45,8 +45,8 @@ use pathvector_session::{
         UpdateMessage, UpdateMsgError,
     },
     transport::{
-        DEFAULT_CONNECT_RETRY_TIME, SendHoldTime, SessionCommand, SessionConfig, SessionEvent,
-        SessionHandle, TerminationReason,
+        CloseDrains, DEFAULT_CONNECT_RETRY_TIME, SendHoldTime, SessionCommand, SessionConfig,
+        SessionEvent, SessionHandle, TerminationReason,
         listener::{BgpListener, Inbound, ListenerKeys, ListenerProtection},
         tcp_md5::{KernelTcpMd5, Md5Enforcement, TcpMd5Auth, TcpMd5Port},
     },
@@ -225,6 +225,9 @@ mod session_restart_tests;
 // RemovePeer must end the peer's session and forwarding tasks.
 #[cfg(test)]
 mod session_retire_tests;
+// Shutdown waits for retired sessions' connections to close (ADR-058, #344).
+#[cfg(test)]
+mod shutdown_drain_tests;
 // A new session is sent nothing built for the one it replaced (#281).
 #[cfg(test)]
 mod session_isolation_tests;

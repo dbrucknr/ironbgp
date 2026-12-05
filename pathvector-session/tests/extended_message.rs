@@ -38,6 +38,7 @@ fn capabilities(asn: u32, extended: bool) -> Vec<Capability> {
 
 fn config(peer_addr: std::net::SocketAddr, extended: bool) -> SessionConfig {
     SessionConfig {
+        close_drains: pathvector_session::transport::CloseDrains::default(),
         local_as: 65001,
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
         hold_time: 90,

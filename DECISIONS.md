@@ -708,7 +708,8 @@ A service manager reads the exit status as whether the stop was clean.
   prefix left not as the Loc-RIB last chose (`retain`). Anything unknown counts as not
   done.
 - "Written" is what a sender can know: handed to the operating system before the close,
-  which RFC 4271 §3 assumes TCP then delivers. It is not proof of receipt (#344).
+  which RFC 4271 §3 assumes TCP then delivers. It is not proof of receipt (#344; how the
+  connection is then closed is ADR-058).
 
 ### Rationale
 
@@ -2399,3 +2400,94 @@ setting.
 - serde does not support `deny_unknown_fields` together with `#[serde(flatten)]`.
   A flattened or untagged configuration struct needs its own check of unknown keys;
   the per-table tests fail if one is added without it.
+
+---
+
+## ADR-058 — A retired session ends at once; its connection is drained, bounded and owned, until the peer ends it
+
+**Date:** 2026-12
+**Status:** Accepted (issue #344)
+
+### Context
+
+PR #446 (#253) made a session close write its NOTIFICATION, end its sending
+direction, and read until the peer ends the connection, within
+`CLOSE_FLUSH_TIMEOUT` (5 s). A connection dropped with received data unread is
+reset, and the reset discards what the kernel had not sent yet. RFC 9293 §3.6.1:
+"a host is permitted to continue sending data in the open direction on a
+half-closed connection", and a host that "issues a CLOSE call while received data
+is still pending in the TCP connection, or if new data is received after CLOSE is
+called, ... SHOULD send a RST to show that data was lost (SHLD-3)".
+
+Retirement (`SessionCommand::Retire`: peer removal, a configuration change, daemon
+shutdown) was left out. It ended its sending direction, discarded only what had
+already arrived, dropped the socket and reported `Retired`. The reason given was
+that 27 tests would wait 5 s and that shutdown would slow down per peer. Codex's
+review showed the premise was wrong: shutdown already sends its commands to every
+session at once and collects `Retired` under one shared deadline
+(`daemon/shutdown.rs`, `shutdown::policy`). The risk was real:
+`retire_delivers_notification` shows a peer that sends after `Retired` gets a
+reset and no Cease, with `Retired(Written)` reported.
+
+The NOTIFICATION decides what a Graceful Restart helper does with our routes.
+Without one it "MUST retain the routes ... as stale" (RFC 4724 §4.2). A Hard Reset
+has it terminate "following the standard procedures in [RFC4271]" (RFC 8538 §3.2),
+which removes them, and any other NOTIFICATION, once "N" was exchanged, has it
+retain them (§4). A lost Cease or Hard Reset on peer removal or a `withdraw` stop
+leaves our routes stale at the router: up to 3M blocking routes kept for the
+restart time, the opposite of the intent.
+
+### Decision
+
+1. **Logical retirement and transport close completion are separate.** A
+   retiring session writes the NOTIFICATION (bounded by the close deadline),
+   ends its sending direction, and reports `Retired` at once, as before: it sends
+   nothing more, takes no command, and cannot revive the removed peer. Its
+   connection is not closed then.
+2. **The drain has an owner: `CloseDrains`** (`pathvector-session`, a
+   `tokio_util` `TaskTracker`), given to every session in
+   `SessionConfig::close_drains`. Before it emits `Retired`, the session hands
+   over the connection, which is read and discarded until the peer ends it,
+   the read fails, or the close deadline passes: `CLOSE_FLUSH_TIMEOUT` from the
+   close, writing included. No new constant. A drain needs no one to wait for it,
+   and nothing is left running: it ends on its own deadline at the latest, and is
+   counted until then (`in_progress`). A drain cancelled with its runtime closes
+   its connection.
+3. **An expiry is observable.** The session logs "close drain expired,
+   NOTIFICATION delivery not confirmed" and counts
+   `pathvector_session_close_drain_expired_total{peer}`.
+4. **The daemon owns one `CloseDrains`** (`DaemonState::close_drains`), shared by
+   every session it spawns (`SpawnConfig`, `peer_session`). A removed peer's drain
+   outlives its registry entry and is still tracked. Shutdown, after collecting
+   `Retired`, waits for every drain at once until the same sessions deadline
+   (`shutdown_deadline / 2`). Drains still running then are reported as
+   `Closed::unconfirmed` and logged. They do not make the stop incomplete: the
+   NOTIFICATION was written, and waiting past the deadline is what the deadline
+   rules out.
+5. **`NotificationDelivery::Written` is a local write**: the bytes were handed to
+   the local operating system and the sending direction was ended. It does not
+   prove that they left the host, or that the peer read or processed them.
+6. **Not used:** `SO_LINGER` (a non-zero linger blocks or resets, and says nothing
+   about the peer's data), ACK accounting, or polling TCP state. Reading until the
+   peer's FIN is the only signal that unread data can no longer reset the
+   connection.
+
+The NOTIFICATION each mode sends is unchanged (ADR-026 and `shutdown::policy`).
+
+### Consequences
+
+- Shutdown can take up to the sessions' budget longer when peers do not end their
+  side. With the default 5 s deadline that is the same 2.5 s that collecting
+  `Retired` could already take, and no longer per peer:
+  `shutdown_waits_for_held_drains_together_until_the_sessions_deadline` (four
+  held peers: 2.5 s, not 4 × 5 s).
+- A test peer that stays open after the daemon's close now makes a stop wait out
+  the sessions' budget. The real-process harness's peer ends its side once it
+  has read the daemon's close (`closed_by_daemon`, `messages_until_closed`), as a
+  speaker does, so `tests/shutdown.rs` did not slow down. Tests that never wait on
+  their `CloseDrains` are not slowed at all, and the drain tests use a paused
+  clock.
+- `Closed` gains `unconfirmed`, and the exit log shows it.
+- Evidence from a real Graceful Restart helper (FRR: routes removed after a Hard
+  Reset, kept stale after a Cease with "N" or after none) belongs to the lab work in
+  #283.

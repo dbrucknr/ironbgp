@@ -193,6 +193,7 @@ fn test_build_local_capabilities_omits_role_when_none() {
 
 fn spawn_cfg(gr_time: u16, configured_restarting: bool, age: std::time::Duration) -> SpawnConfig {
     SpawnConfig {
+        close_drains: pathvector_session::transport::CloseDrains::default(),
         local_as: 65001,
         local_bgp_id: std::net::Ipv4Addr::new(10, 0, 0, 1),
         hold_time: 90,

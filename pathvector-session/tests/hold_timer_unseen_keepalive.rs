@@ -48,6 +48,7 @@ const STEP: Duration = Duration::from_secs(20);
 
 fn local_config(peer_addr: std::net::SocketAddr) -> SessionConfig {
     SessionConfig {
+        close_drains: pathvector_session::transport::CloseDrains::default(),
         local_as: 65001,
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
         hold_time: HOLD,

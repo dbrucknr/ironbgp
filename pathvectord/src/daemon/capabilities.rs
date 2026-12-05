@@ -30,6 +30,10 @@ pub(super) struct SpawnConfig {
     /// `[daemon] tcp_md5_enforcement`, applied to every dynamically added
     /// peer that has an `md5_password`.
     pub(super) md5_enforcement: Md5Enforcement,
+    /// Where every session's closing connection is drained once it retires:
+    /// the daemon's one [`DaemonState::close_drains`](super::DaemonState),
+    /// so that shutdown waits for all of them (ADR-058).
+    pub(super) close_drains: CloseDrains,
 }
 
 /// The TCP MD5 keys for inbound connections, shared between the peer-set
@@ -278,6 +282,7 @@ pub(super) fn peer_session(
     let SessionCapabilities { open, reconnect } =
         cfg.capabilities(effective_role(peer, cfg.local_as), public_as, history);
     let session_cfg = SessionConfig {
+        close_drains: cfg.close_drains.clone(),
         local_as: cfg.local_as,
         public_as,
         local_bgp_id: cfg.local_bgp_id,
