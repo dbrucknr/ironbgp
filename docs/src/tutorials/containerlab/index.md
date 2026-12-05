@@ -70,7 +70,10 @@ You need:
   binary setuid root and creates a `clab_admins` group; add yourself to it
   (`sudo usermod -aG clab_admins $USER`, then log in again) and you can run
   `containerlab` without `sudo`. Every command below ran that way.
-- **Rust**, to build the `pathvector` command-line client.
+- **Rust** and **`protoc`** 3 or later, to build the `pathvector`
+  command-line client. Its build compiles the API's `.proto` files, so it
+  needs the Protocol Buffers compiler on the host (`apt install
+  protobuf-compiler`; see the [README](https://github.com/dbrucknr/pathvector#readme)).
 
 Check the tools:
 
@@ -79,6 +82,8 @@ $ containerlab version | grep version
     version: 0.83.0
 $ docker version --format '{{.Server.Version}}'
 29.10.1
+$ protoc --version
+libprotoc 3.21.12
 ```
 
 Build the pathvectord image and the client, from the repository root:
