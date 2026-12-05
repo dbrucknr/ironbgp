@@ -43,9 +43,49 @@ exchange:
 
 # ── Standard suite ────────────────────────────────────────────────────────────
 
-# Run every check that CI runs, in the same order.  Green here = green on push.
-# Note: e2e is not included here — run `just e2e` separately (requires Docker).
-ci: check-test-bins test lint lint-linux fmt-check doc msrv
+# CI also runs e2e (`just e2e`, Docker), the fuzz smoke run and coverage;
+# those are not here.
+# Run the checks CI's Test, Lint, Docs and MSRV jobs run
+ci: check-test-bins test lint lint-e2e lint-linux fmt-check fuzz-lockfile doc msrv
+
+# `pathvector-fuzz` has its own Cargo.lock; a dependency change elsewhere in
+# the workspace can leave it stale, which only this check notices.
+# CI's "Fuzz lockfile is current" step
+fuzz-lockfile:
+    cargo metadata --locked --format-version 1 --manifest-path pathvector-fuzz/Cargo.toml > /dev/null
+
+# Part of CI's End-to-end job. Compiles the e2e crate without running it, so
+# it needs no Docker.
+# CI's "Lint pathvector-e2e" step
+lint-e2e:
+    cargo clippy -p pathvector-e2e --all-targets -- -D warnings
+
+# Flushes out timing-dependent tests before they reach CI: the flakes found
+# so far only showed under load or on slow runners.
+# Example: `just stress-tests 'test(/listing_tests/)' 30 load`.
+# Run matching tests many times, optionally with every core kept busy
+stress-tests filter count='50' load='':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Build first: compiling with every core busy takes far longer.
+    cargo nextest run --workspace --exclude pathvector-e2e --no-run
+    pids=()
+    if [ -n "{{load}}" ]; then
+        # nproc is GNU coreutils (Linux); macOS has sysctl. Refuse rather than
+        # silently run without load.
+        cpus=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || true)
+        if ! [[ "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+            echo "stress-tests: cannot count CPUs for the load option" >&2
+            exit 1
+        fi
+        echo "load: $cpus busy loops"
+        for _ in $(seq "$cpus"); do (while :; do :; done) & pids+=($!); done
+        trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
+    fi
+    uptime
+    cargo nextest run --workspace --exclude pathvector-e2e --no-fail-fast \
+        -E '{{filter}}' --stress-count {{count}}
+    uptime
 
 # Guards against a `[[bin]]` (including auto-discovered src/bin/*.rs targets)
 # that Cargo will treat as testable (the `test` field defaults to `true`) but
