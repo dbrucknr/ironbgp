@@ -738,9 +738,9 @@ fn test_rr_v6_established_dump_applies_split_horizon() {
         None,
     );
 
-    // on_established sends an IPv4 EOR (empty UpdateMessage) and for v6-capable
-    // peers an IPv6 EOR (UpdateMessage with empty MP_UNREACH_NLRI, RFC 4724 §2).
-    // Drain both EOR markers, then verify no actual route UPDATE arrived.
+    // on_established sends each negotiated family's EOR (RFC 4724 §2): here
+    // nc2 listed <2, 1> only, so the IPv6 EOR (empty MP_UNREACH_NLRI).
+    // Drain the EOR marker, then verify no actual route UPDATE arrived.
     // A route UPDATE would carry non-empty `announced` or non-empty prefixes in
     // MP_REACH_NLRI; a pure EOR has only empty MP_UNREACH_NLRI (or nothing).
     let rx = receivers.get_mut(&IpAddr::V4(nc2)).unwrap();

@@ -125,6 +125,8 @@ mod fib_change_tests;
 #[cfg(test)]
 mod ingress_drop_tests;
 #[cfg(test)]
+mod ipv4_afi_gate_tests;
+#[cfg(test)]
 mod last_feasible_tests;
 #[cfg(test)]
 mod listener_md5_tests;

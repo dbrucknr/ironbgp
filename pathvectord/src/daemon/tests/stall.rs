@@ -310,7 +310,10 @@ fn each_family_gets_one_end_of_rib_after_its_dump_one_slot_at_a_time() {
             PeerType::External,
         ),
     );
-    let v6_caps = [Capability::MultiProtocol(AfiSafi::IPV6_UNICAST)];
+    let v6_caps = [
+        Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+        Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+    ];
     state.on_established(
         peer_ip,
         must_v4(peer_ip),
@@ -359,7 +362,10 @@ fn a_queue_with_room_for_everything_sends_it_all_at_once() {
             PeerType::External,
         ),
     );
-    let v6_caps = [Capability::MultiProtocol(AfiSafi::IPV6_UNICAST)];
+    let v6_caps = [
+        Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+        Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+    ];
     state.on_established(
         peer_ip,
         must_v4(peer_ip),

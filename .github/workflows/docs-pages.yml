@@ -1,0 +1,75 @@
+name: Docs (GitHub Pages)
+
+# Builds the handbook (docs/, mdBook) and deploys it to GitHub Pages, at
+# https://dbrucknr.github.io/pathvector/ (Settings → Pages → Source: GitHub
+# Actions).
+#
+# Runs on every push to main that changes the book or a file it renders
+# (scripts/gen-docs.py lists them), and by hand:
+#   gh workflow run docs-pages.yml --ref main
+#
+# The CI workflow's Book job builds and checks the book on every pull request;
+# this workflow only publishes it.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "scripts/gen-docs.py"
+      - "scripts/check-docs.py"
+      # Rendered pages: RFC tables, results, the API schema; and the files the
+      # book's checks read (repository links, recipes, CI commands).
+      - "*.md"
+      - "*/RFC.md"
+      - "*/README.md"
+      - "pathvector-stress/results/**"
+      - "pathvector-loadtest/HEADTOHEAD.md"
+      - "proto/**"
+      - "Justfile"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/docs-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deployment at a time; a newer push waits rather than cancelling one in
+# progress.
+concurrency:
+  group: docs-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build book
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/configure-pages@v6
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: book
+      - run: cargo install mdbook --version 0.5.4 --locked
+      - run: cargo install mdbook-linkcheck2 --version 0.13.0 --locked
+      - run: ./scripts/gen-docs.py
+      - run: mdbook build docs
+      - run: ./scripts/check-docs.py
+      # With the linkcheck2 backend enabled, the HTML is in docs/book/html.
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs/book/html
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
