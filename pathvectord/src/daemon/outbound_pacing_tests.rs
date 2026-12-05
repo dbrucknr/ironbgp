@@ -554,6 +554,9 @@ async fn a_change_during_the_dump_reaches_the_peer_before_the_dump_ends() {
     let initial = distinct_routes(DUMP);
     daemon.originate_large(&initial).await;
     let mut peer = daemon.accept(0).await;
+    // RFC 4271 §4.4: on a loaded machine the dump can outlast the 90 s hold
+    // time, and a peer that sends nothing is then rightly closed (#253).
+    let _alive = peer.keep_alive();
 
     // The queue fills while the peer does not read.
     drop(daemon.while_owed(FIRST_PEER, prefix(DUMP - 1)).await);
@@ -648,17 +651,41 @@ async fn a_stuck_peer_is_closed_by_the_send_hold_timer_and_a_healthy_one_is_unaf
     daemon.state.write().await.originate_routes(routes);
 
     let caps = || vec![Capability::FourByteAsn(PEER_AS)];
+    // No later than the stuck peer's session is established.
+    let dialled = Instant::now();
     let mut stuck = daemon.accept_with(0, HOLD, caps()).await;
-    let established = Instant::now();
     let _stuck_alive = stuck.keep_alive();
+    // When the daemon is first seen with the stuck peer's session up, and
+    // then down: watched from now, while the healthy peer reads, so the close
+    // is stamped when it happens and not when the test gets round to it.
+    let watch = {
+        let state = Arc::clone(&daemon.state);
+        tokio::spawn(async move {
+            let mut up = None;
+            loop {
+                let is_up = state.read().await.rib.peer_types.contains_key(&FIRST_PEER);
+                match (is_up, up) {
+                    (true, None) => up = Some(Instant::now()),
+                    (false, Some(up)) => return (up, Instant::now()),
+                    _ => {}
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
     let mut healthy = daemon.accept_with(1, HOLD, caps()).await;
     let _healthy_alive = healthy.keep_alive();
 
     healthy.read_initial_update().await;
     assert_eq!(healthy.table, expected);
 
-    // Wait out the SendHoldTime, then read what the stuck peer was sent.
-    tokio::time::sleep(Duration::from_secs(u64::from(SEND_HOLD) + 2)).await;
+    // Until the daemon has closed the stuck peer's session, then read what
+    // it was sent. (A fixed wait of the SendHoldTime here made the bound
+    // below hold whenever the close came: #253.)
+    let (up, closed) = tokio::time::timeout(TIMEOUT, watch)
+        .await
+        .expect("the stuck peer's session was never closed")
+        .unwrap();
     let give_up = Instant::now() + TIMEOUT;
     let ended = loop {
         assert!(
@@ -691,9 +718,13 @@ async fn a_stuck_peer_is_closed_by_the_send_hold_timer_and_a_healthy_one_is_unaf
         "the stuck peer's session is still up"
     );
     drop(state);
+    // Stamped no earlier than the close and no later than establishment, so
+    // a shorter span is a close before the SendHoldTime, whatever the load.
     assert!(
-        established.elapsed() >= Duration::from_secs(u64::from(SEND_HOLD)),
-        "closed before its SendHoldTime"
+        closed - dialled >= Duration::from_secs(u64::from(SEND_HOLD)),
+        "closed before its SendHoldTime: seen up {:?} and down {:?} after the dial",
+        up - dialled,
+        closed - dialled
     );
 
     // The healthy peer: still up, still sent changes, one End-of-RIB.

@@ -225,6 +225,39 @@ async fn a_call_abandoned_before_its_write_changes_nothing() {
     assert_eq!((on_disk, running), (vec![], vec![]));
 }
 
+/// The check `an_aborted_request_leaves_what_a_restart_would_give` waits on
+/// before its abort: with a reader holding the state, a read is refused once
+/// a writer is queued behind it, and not before (tokio's `RwLock` gives a
+/// queued writer every free permit). Both directions, so the wait can
+/// neither end early nor never.
+#[tokio::test]
+async fn a_read_is_refused_exactly_when_a_writer_is_queued() {
+    let lock = Arc::new(RwLock::new(()));
+    let reader = lock.read().await;
+    assert!(
+        lock.try_read().is_ok(),
+        "no writer queued: a read is allowed"
+    );
+    let writer = tokio::spawn({
+        let lock = Arc::clone(&lock);
+        async move { drop(lock.write().await) }
+    });
+    // On this single-threaded runtime one yield polls the writer once,
+    // which queues it behind `reader`.
+    tokio::task::yield_now().await;
+    assert!(!writer.is_finished(), "precondition: the writer is waiting");
+    assert!(
+        lock.try_read().is_err(),
+        "a writer is queued: a read is refused"
+    );
+    drop(reader);
+    writer.await.unwrap();
+    assert!(
+        lock.try_read().is_ok(),
+        "the writer is done: a read is allowed"
+    );
+}
+
 /// The same with a reader holding the state and the request's task aborted:
 /// what runs must be what a restart on the same sidecar would give.
 #[tokio::test(flavor = "multi_thread")]
@@ -238,8 +271,25 @@ async fn an_aborted_request_leaves_what_a_restart_would_give() {
     while !fs::read_to_string(&path).is_ok_and(|s| s.contains("reject")) {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    // Long enough for the request to be waiting for the state.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Until the request is waiting for the state: tokio's `RwLock` gives a
+    // queued writer every permit it can, so a read is refused once one is
+    // queued behind `reader`. Not a fixed sleep: on a loaded machine the
+    // request could still be short of the lock, and the abort would test
+    // another interleaving (#253).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.try_read().is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the request never waited for the state"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // Stated again where the abort is, so a change to the wait above that
+    // aborts too early fails here instead of testing another interleaving.
+    assert!(
+        state.try_read().is_err(),
+        "precondition: the request is waiting for the state when aborted"
+    );
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
     drop(reader);
