@@ -624,12 +624,15 @@ async fn expect_only_the_winners_connection_survives(
         .await
         .expect("the connection the losing speaker initiated must be closed")
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         !initiated_by_winner.is_finished(),
         "the connection the winning speaker initiated must be kept"
     );
 
+    // That the winner's connection is kept, and not closed a moment later,
+    // is shown by what crosses it: the loser's stop reaches the winner, and
+    // the loser's own connection is already gone. (A fixed wait here proved
+    // nothing on a loaded machine: #253.)
     loser.stop().await;
     let event = next_event(&mut winner).await;
     assert!(

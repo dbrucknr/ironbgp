@@ -51,6 +51,13 @@ pub(crate) enum Mutant {
     /// A page of a paginated listing is read in one hold of the read lock,
     /// however large the requested `page_size`, as before #424's review.
     PageInOneHold,
+    /// The command processor drops `AddPeer` and `RemovePeer` without
+    /// applying them, and still answers the commands queued behind them: a
+    /// test that waits for a peer change by such an answer must then fail.
+    PeerChangesIgnored,
+    /// An inbound connection whose TCP MD5 key changed while it was being
+    /// accepted is routed to the session anyway (no `is_current` re-check).
+    StaleInboundRouted,
 }
 
 thread_local! {

@@ -34,10 +34,12 @@ use super::*;
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const CONNECT_WAIT: Duration = Duration::from_millis(1500);
 
-/// Long enough for the command processor to apply a command and for the
-/// listener to replace its socket after a key change (see
-/// `pathvector_session::transport::listener`).
-const APPLY_WAIT: Duration = Duration::from_millis(300);
+/// How long something the test waits for may take before the test fails. It
+/// waits for what it needs to see (a command applied, a socket replaced, a
+/// connection routed or closed), never for a fixed time: on a loaded machine
+/// a fixed wait can end before the daemon has acted, and a check that
+/// nothing happened then passes without testing anything (#253).
+const DEADLINE: Duration = Duration::from_secs(10);
 
 // ── test doubles ─────────────────────────────────────────────────────────────
 
@@ -102,7 +104,80 @@ impl TcpMd5Port for FakePort {
     }
 }
 
+/// A [`TcpMd5Port`] that passes every call to `P` and records it.
+struct Recorded<P> {
+    port: P,
+    calls: StdMutex<Vec<(&'static str, IpAddr)>>,
+}
+
+impl<P> Recorded<P> {
+    fn new(port: P) -> Self {
+        Self {
+            port,
+            calls: StdMutex::new(Vec::new()),
+        }
+    }
+    fn installs(&self) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(call, _)| *call == "install")
+            .count()
+    }
+}
+
+impl<P: TcpMd5Port> TcpMd5Port for Recorded<P> {
+    fn install(
+        &self,
+        socket: BorrowedFd<'_>,
+        peer: IpAddr,
+        key: &TcpMd5Key,
+    ) -> Result<(), TcpMd5Error> {
+        self.calls.lock().unwrap().push(("install", peer));
+        self.port.install(socket, peer, key)
+    }
+
+    fn remove(&self, socket: BorrowedFd<'_>, peer: IpAddr) -> Result<(), TcpMd5Error> {
+        self.calls.lock().unwrap().push(("remove", peer));
+        self.port.remove(socket, peer)
+    }
+}
+
 // ── helpers ──────────────────────────────────────────────────────────────────
+
+/// Returns once the command processor has applied every command sent on
+/// `cmd_tx` before this call: `CompleteReplay` is queued behind earlier peer
+/// changes, so they are applied before it is answered (`DaemonCommand`).
+/// With no replay gate configured it changes nothing.
+async fn applied(cmd_tx: &mpsc::Sender<DaemonCommand>) {
+    let (reply, answered) = tokio::sync::oneshot::channel();
+    cmd_tx
+        .send(DaemonCommand::CompleteReplay(reply))
+        .await
+        .unwrap();
+    tokio::time::timeout(DEADLINE, answered)
+        .await
+        .expect("the command processor never answered")
+        .expect("the command processor dropped the answer");
+}
+
+/// Returns once `installs()` reaches `n`. A key installed while the listener
+/// listens makes it replace its socket, installing every key on the new one
+/// before `listen()`; the replacement is synchronous in the listener's task,
+/// which runs on this test's single thread, so once the install is seen the
+/// new socket is listening.
+async fn installs_reach(installs: impl Fn() -> usize, n: usize) {
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while installs() < n {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} of {n} key installs: the listener never replaced its socket",
+            installs()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
 
 fn key(s: &str) -> TcpMd5Key {
     s.parse().unwrap()
@@ -262,18 +337,39 @@ async fn connect(addr: SocketAddr, md5: Option<&TcpMd5Key>) -> Option<TcpStream>
     }
 }
 
-/// Whether the session received an inbound connection within a short wait.
+/// Whether the session received an inbound connection, waiting up to
+/// [`DEADLINE`] for one.
 async fn session_got_connection(rx: &mut mpsc::Receiver<SessionCommand>) -> bool {
     matches!(
-        tokio::time::timeout(Duration::from_millis(300), rx.recv()).await,
+        tokio::time::timeout(DEADLINE, rx.recv()).await,
         Ok(Some(SessionCommand::IncomingConnection(_)))
     )
+}
+
+/// Whether the session has received an inbound connection by now. Only
+/// meaningful once the daemon has decided about every connection the test
+/// made: it closed them ([`closed_by_daemon`]), or their handshakes never
+/// completed.
+fn session_has_connection(rx: &mut mpsc::Receiver<SessionCommand>) -> bool {
+    matches!(rx.try_recv(), Ok(SessionCommand::IncomingConnection(_)))
+}
+
+/// Waits for the daemon's decision on `client`, a connection it should
+/// refuse: `true` if it closed it and the session got no connection, `false`
+/// if the session got one first (or neither happened within [`DEADLINE`]).
+/// Waiting for the close, not for a quiet spell, is what makes "nothing was
+/// routed" mean something: once closed, the connection cannot be routed.
+async fn refused(client: TcpStream, rx: &mut mpsc::Receiver<SessionCommand>) -> bool {
+    tokio::select! {
+        closed = closed_by_daemon(client) => closed && !session_has_connection(rx),
+        Some(SessionCommand::IncomingConnection(_)) = rx.recv() => false,
+    }
 }
 
 /// `true` if the daemon closed `client` without sending anything.
 async fn closed_by_daemon(mut client: TcpStream) -> bool {
     let mut buf = [0u8; 1];
-    match tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf)).await {
+    match tokio::time::timeout(DEADLINE, client.read(&mut buf)).await {
         Ok(Ok(0)) => true,
         Ok(Err(e)) => e.kind() == std::io::ErrorKind::ConnectionReset,
         Ok(Ok(_)) | Err(_) => false,
@@ -322,7 +418,9 @@ async fn add_peer_installs_listener_key_before_routing_inbound() {
         .send(DaemonCommand::AddPeer(peer_config(LOOPBACK, Some("k"))))
         .await
         .unwrap();
-    tokio::time::sleep(APPLY_WAIT).await;
+    applied(&cmd_tx).await;
+    // On the live listener, then on its replacement socket.
+    installs_reach(|| keys.port().calls().len(), 2).await;
 
     assert_eq!(*installed_before_spawn.lock().unwrap(), Some(true));
     assert_eq!(
@@ -348,15 +446,17 @@ async fn add_peer_with_unenforceable_required_key_refuses_inbound() {
         .send(DaemonCommand::AddPeer(peer_config(LOOPBACK, Some("k"))))
         .await
         .unwrap();
-    tokio::time::sleep(APPLY_WAIT).await;
+    applied(&cmd_tx).await;
     assert!(
         incoming.read().await.contains_key(&LOOPBACK),
         "the peer is configured; only its inbound path is refused"
     );
 
     let client = TcpStream::connect(addr).await.unwrap();
-    assert!(!session_got_connection(&mut session_rx).await);
-    assert!(closed_by_daemon(client).await);
+    assert!(
+        refused(client, &mut session_rx).await,
+        "the connection was routed, or never closed"
+    );
 }
 
 /// `RemovePeer` takes the key off the listener (with the remove operation)
@@ -373,12 +473,13 @@ async fn remove_peer_removes_the_listener_key() {
         .send(DaemonCommand::AddPeer(peer_config(LOOPBACK, Some("k"))))
         .await
         .unwrap();
-    tokio::time::sleep(APPLY_WAIT).await;
+    applied(&cmd_tx).await;
+    installs_reach(|| keys.port().calls().len(), 2).await;
     cmd_tx
         .send(DaemonCommand::RemovePeer(LOOPBACK))
         .await
         .unwrap();
-    tokio::time::sleep(APPLY_WAIT).await;
+    applied(&cmd_tx).await;
 
     assert_eq!(
         keys.port().calls(),
@@ -399,6 +500,20 @@ async fn remove_peer_removes_the_listener_key() {
 /// so a connection that finds the session also sees the key change.
 #[tokio::test]
 async fn connection_accepted_before_add_peer_is_not_routed_to_the_new_session() {
+    accepted_before_add_peer_body().await;
+}
+
+/// Negative control for [`refused`]: with `route_inbound`'s re-check of the
+/// connection's stamp switched off, the stale connection is routed, and the
+/// test fails at once rather than after a quiet spell.
+#[tokio::test]
+#[should_panic(expected = "the connection was routed, or never closed")]
+async fn the_refusal_check_fails_when_a_stale_connection_is_routed() {
+    let _on = super::mutants::activate(super::mutants::Mutant::StaleInboundRouted);
+    accepted_before_add_peer_body().await;
+}
+
+async fn accepted_before_add_peer_body() {
     let keys: Md5Keys<FakePort> = Arc::new(ListenerKeys::new(FakePort::new(true)));
     let mut listener =
         BgpListener::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&keys)).unwrap();
@@ -420,13 +535,29 @@ async fn connection_accepted_before_add_peer_is_not_routed_to_the_new_session() 
     incoming.write().await.insert(LOOPBACK, tx);
     super::peer::route_inbound(&listener, inbound, &incoming).await;
 
-    assert!(!session_got_connection(&mut session_rx).await);
-    assert!(closed_by_daemon(client).await);
+    assert!(
+        refused(client, &mut session_rx).await,
+        "the connection was routed, or never closed"
+    );
 }
 
 /// A peer without `md5_password` puts nothing on the listener.
 #[tokio::test]
 async fn add_peer_without_password_installs_nothing() {
+    without_password_body().await;
+}
+
+/// Negative control for [`applied`]: with the command processor dropping
+/// `AddPeer` and still answering the `CompleteReplay` behind it, the test
+/// fails on its precondition instead of finding nothing installed.
+#[tokio::test]
+#[should_panic(expected = "precondition: the peer was added")]
+async fn the_applied_wait_fails_when_add_peer_is_dropped() {
+    let _on = super::mutants::activate(super::mutants::Mutant::PeerChangesIgnored);
+    without_password_body().await;
+}
+
+async fn without_password_body() {
     let keys: Md5Keys<FakePort> = Arc::new(ListenerKeys::new(FakePort::new(true)));
     let incoming: Incoming = Arc::default();
     let _addr = start_listener(Arc::clone(&incoming), Arc::clone(&keys));
@@ -437,7 +568,11 @@ async fn add_peer_without_password_installs_nothing() {
         .send(DaemonCommand::AddPeer(peer_config(LOOPBACK, None)))
         .await
         .unwrap();
-    tokio::time::sleep(APPLY_WAIT).await;
+    applied(&cmd_tx).await;
+    assert!(
+        incoming.read().await.contains_key(&LOOPBACK),
+        "precondition: the peer was added"
+    );
     assert!(keys.port().calls().is_empty());
 }
 
@@ -464,15 +599,17 @@ async fn static_peer_inbound_requires_the_key() {
     if enforced {
         assert!(connect(addr, None).await.is_none(), "unsigned SYN dropped");
         assert!(connect(addr, Some(&key("wrong"))).await.is_none());
-        assert!(!session_got_connection(&mut session_rx).await);
+        assert!(!session_has_connection(&mut session_rx));
         let _c = connect(addr, Some(&key("static-key")))
             .await
             .expect("matching key connects");
         assert!(session_got_connection(&mut session_rx).await);
     } else {
         let client = connect(addr, None).await.expect("kernel does not check");
-        assert!(!session_got_connection(&mut session_rx).await);
-        assert!(closed_by_daemon(client).await);
+        assert!(
+            refused(client, &mut session_rx).await,
+            "the connection was routed, or never closed"
+        );
     }
 }
 
@@ -482,7 +619,8 @@ async fn static_peer_inbound_requires_the_key() {
 #[tokio::test]
 async fn dynamic_peer_inbound_requires_the_key_until_removed() {
     let enforced = host_supports_md5("dynamic_peer_inbound_requires_the_key_until_removed");
-    let keys: Md5Keys = Arc::new(ListenerKeys::default());
+    let keys: Md5Keys<Recorded<KernelTcpMd5>> =
+        Arc::new(ListenerKeys::new(Recorded::new(KernelTcpMd5)));
     let incoming: Incoming = Arc::default();
     let addr = start_listener(Arc::clone(&incoming), Arc::clone(&keys));
     let (cmd_tx, mut session_rx, _state) =
@@ -495,12 +633,14 @@ async fn dynamic_peer_inbound_requires_the_key_until_removed() {
         )))
         .await
         .unwrap();
-    tokio::time::sleep(APPLY_WAIT).await;
+    applied(&cmd_tx).await;
 
     if enforced {
+        // On the live listener, then on its replacement socket.
+        installs_reach(|| keys.port().installs(), 2).await;
         assert!(connect(addr, None).await.is_none(), "unsigned SYN dropped");
         assert!(connect(addr, Some(&key("wrong"))).await.is_none());
-        assert!(!session_got_connection(&mut session_rx).await);
+        assert!(!session_has_connection(&mut session_rx));
         let _c = connect(addr, Some(&key("dynamic-key")))
             .await
             .expect("matching key connects");
@@ -510,14 +650,16 @@ async fn dynamic_peer_inbound_requires_the_key_until_removed() {
             .send(DaemonCommand::RemovePeer(LOOPBACK))
             .await
             .unwrap();
-        tokio::time::sleep(APPLY_WAIT).await;
+        applied(&cmd_tx).await;
         assert!(
             connect(addr, Some(&key("dynamic-key"))).await.is_none(),
             "key removed from the listener"
         );
     } else {
         let client = connect(addr, None).await.expect("kernel does not check");
-        assert!(!session_got_connection(&mut session_rx).await);
-        assert!(closed_by_daemon(client).await);
+        assert!(
+            refused(client, &mut session_rx).await,
+            "the connection was routed, or never closed"
+        );
     }
 }

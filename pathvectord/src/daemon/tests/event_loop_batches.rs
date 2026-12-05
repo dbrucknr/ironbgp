@@ -2620,6 +2620,20 @@ async fn on_terminated_notify_true_sends_changed_broadcast() {
 /// the reconnect race window.
 #[tokio::test]
 async fn remove_peer_clears_incoming_senders() {
+    remove_peer_clears_incoming_senders_body().await;
+}
+
+/// Negative control for the `CompleteReplay` wait: with the command
+/// processor dropping `RemovePeer` and still answering the command behind
+/// it, the check fails.
+#[tokio::test]
+#[should_panic(expected = "incoming_senders must not contain the peer after RemovePeer")]
+async fn the_remove_peer_wait_fails_when_the_command_is_dropped() {
+    let _on = crate::daemon::mutants::activate(crate::daemon::mutants::Mutant::PeerChangesIgnored);
+    remove_peer_clears_incoming_senders_body().await;
+}
+
+async fn remove_peer_clears_incoming_senders_body() {
     struct NeverSpawned;
     impl SessionHandle for NeverSpawned {
         async fn start(&self) {}
@@ -2685,8 +2699,18 @@ async fn remove_peer_clears_incoming_senders() {
         .await
         .unwrap();
 
-    // Allow the command processor to run the handler.
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    // Until the command processor has run the handler: `CompleteReplay` is
+    // queued behind it, so its answer means `RemovePeer` was applied. Not a
+    // fixed sleep, which a loaded machine can outlast (#253).
+    let (reply, answered) = tokio::sync::oneshot::channel();
+    cmd_tx
+        .send(DaemonCommand::CompleteReplay(reply))
+        .await
+        .unwrap();
+    tokio::time::timeout(tokio::time::Duration::from_secs(10), answered)
+        .await
+        .expect("the command processor never answered")
+        .expect("the command processor dropped the answer");
 
     assert!(
         !incoming.read().await.contains_key(&peer_ip),
