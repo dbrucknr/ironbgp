@@ -389,9 +389,10 @@ jobs:
           if-no-files-found: ignore
 
   coverage:
-    # Heavy job: skipped on pull_request, runs on push to main and on
-    # workflow_dispatch. Test/Lint/MSRV/Docs still gate PRs.
-    if: github.event_name != 'pull_request'
+    # Runs on pull requests too: Codecov needs an upload for the PR head to
+    # report patch coverage (codecov.yml, DECISIONS.md ADR-031). Its statuses
+    # are reported, not required, and a superseded PR run is cancelled by the
+    # concurrency group above.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
