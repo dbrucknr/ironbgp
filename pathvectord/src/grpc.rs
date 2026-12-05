@@ -2238,6 +2238,10 @@ pub(crate) async fn serve_on(
 mod persistence_tests;
 
 #[cfg(test)]
+#[path = "grpc_origination_tests.rs"]
+mod origination_tests;
+
+#[cfg(test)]
 #[path = "grpc_error_path_tests.rs"]
 mod error_path_tests;
 

@@ -29,19 +29,13 @@ impl DaemonState {
             route.rare = self.originated_attrs.intern(route.rare.take());
             let nlri = route.nlri;
             self.rib_mut().originated_routes.insert(nlri);
-            // Borrow for the event before moving into rib_insert_v4.
-            let _ = self.route_tx.send(proto::RouteEvent {
-                r#type: proto::RouteEventType::Announced as i32,
-                route: Some(grpc::route_to_proto(
-                    PeerId::from(LOCAL_ORIGIN_PEER),
-                    nlri,
-                    &route,
-                )),
-                withdrawn_prefix: None,
-            });
             self.rib_insert_v4(PeerId::from(LOCAL_ORIGIN_PEER), route);
             nlris.push(nlri);
         }
+        // WatchRoutes streams Loc-RIB best routes: report each prefix as
+        // the table now has it, which is not this route when a learned one
+        // wins best-path (issue #120).
+        self.emit_route_events(&nlris);
         self.propagate_to_all_peers(&nlris);
         self.flush_pending();
         self.originated_attrs.maybe_sweep();
@@ -65,20 +59,14 @@ impl DaemonState {
             route.rare = self.originated_attrs.intern(route.rare.take());
             let nlri = route.nlri;
             self.rib_mut().originated_routes_v6.insert(nlri);
-            // Borrow for the event before moving into rib_insert_v6.
-            let _ = self.route_tx.send(proto::RouteEvent {
-                r#type: proto::RouteEventType::Announced as i32,
-                route: Some(grpc::route_v6_to_proto(
-                    PeerId::from(LOCAL_ORIGIN_PEER),
-                    nlri,
-                    &route,
-                )),
-                withdrawn_prefix: None,
-            });
             let fib_change = self.rib_insert_v6(PeerId::from(LOCAL_ORIGIN_PEER), route);
             self.program_fib_v6(RibEffects::from_best(vec![fib_change]));
             nlris.push(nlri);
         }
+        // WatchRoutes streams Loc-RIB best routes: report each prefix as
+        // the table now has it, which is not this route when a learned one
+        // wins best-path (issue #120).
+        self.emit_route_events_v6(&nlris);
         self.propagate_to_all_peers_v6(&nlris);
         self.flush_pending();
         self.originated_attrs.maybe_sweep();
@@ -100,16 +88,18 @@ impl DaemonState {
     pub(crate) fn withdraw_originated_routes(&mut self, nlris: &[Nlri<Ipv4Addr>]) {
         let nlris: Vec<_> = nlris.iter().map(|n| n.masked()).collect();
         self.originated_attrs.released(nlris.len());
+        let mut withdrawn = Vec::with_capacity(nlris.len());
         for nlri in &nlris {
-            self.rib_mut().originated_routes.remove(nlri);
+            if self.rib_mut().originated_routes.remove(nlri) {
+                withdrawn.push(*nlri);
+            }
             let fib_change = self.rib_withdraw_v4(&PeerId::from(LOCAL_ORIGIN_PEER), nlri);
             self.program_fib_v4(RibEffects::from_best(vec![fib_change]));
-            let _ = self.route_tx.send(proto::RouteEvent {
-                r#type: proto::RouteEventType::Withdrawn as i32,
-                route: None,
-                withdrawn_prefix: Some(nlri.to_string()),
-            });
         }
+        // As in `originate_routes`: the prefix as the table now has it,
+        // so a learned route that was best stays (issue #120). A prefix that
+        // was not originated is a no-op and reports nothing.
+        self.emit_route_events(&withdrawn);
         self.propagate_to_all_peers(&nlris);
         self.flush_pending();
         self.originated_attrs.maybe_sweep();
@@ -131,16 +121,18 @@ impl DaemonState {
     pub(crate) fn withdraw_originated_routes_v6(&mut self, nlris: &[Nlri<Ipv6Addr>]) {
         let nlris: Vec<_> = nlris.iter().map(|n| n.masked()).collect();
         self.originated_attrs.released(nlris.len());
+        let mut withdrawn = Vec::with_capacity(nlris.len());
         for nlri in &nlris {
-            self.rib_mut().originated_routes_v6.remove(nlri);
+            if self.rib_mut().originated_routes_v6.remove(nlri) {
+                withdrawn.push(*nlri);
+            }
             let fib_change = self.rib_withdraw_v6(&PeerId::from(LOCAL_ORIGIN_PEER), nlri);
             self.program_fib_v6(RibEffects::from_best(vec![fib_change]));
-            let _ = self.route_tx.send(proto::RouteEvent {
-                r#type: proto::RouteEventType::Withdrawn as i32,
-                route: None,
-                withdrawn_prefix: Some(nlri.to_string()),
-            });
         }
+        // As in `originate_routes_v6`: the prefix as the table now has it,
+        // so a learned route that was best stays (issue #120). A prefix that
+        // was not originated is a no-op and reports nothing.
+        self.emit_route_events_v6(&withdrawn);
         self.propagate_to_all_peers_v6(&nlris);
         self.flush_pending();
         self.originated_attrs.maybe_sweep();
