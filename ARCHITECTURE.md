@@ -184,15 +184,15 @@ tonic server                           pathvectord/src/grpc.rs
   │  RibService   — get_best_route(), list_routes(), list_candidates()
   │
   │  Arc<RwLock<DaemonState>>::read().await
-  │    Non-blocking read lock — never contends with the BGP event loop
-  │    (write lock is held only while processing one SessionEvent)
+  │    tokio RwLock, fair: a read waits for a write hold in progress or
+  │    queued, and a write waits for the reads ahead of it (see below)
   │
   ▼
 Query DaemonState fields directly:
   peer_types, established_at, hold_times,    → PeerState proto
   peer_remote_as, adj_ribs_in (prefix counts)
   loc_rib.best(prefix)                       → Route proto
-  loc_rib.best_routes()                      → ListRoutes proto
+  Loc-RIB, 2,048 prefixes per read hold      → ListRoutes proto (ADR-033)
   loc_rib.candidates(prefix)                 → ListCandidates proto
   │
   ▼
@@ -202,9 +202,26 @@ Type conversion (domain → proto)       pathvectord/src/grpc.rs
 gRPC response
 ```
 
-The read/write lock split is deliberate: gRPC read queries never block BGP event
-processing, and BGP event processing (write lock, held briefly per event) never
-blocks waiting on slow gRPC clients.
+Reads and writes do contend. `tokio::sync::RwLock` is fair: a read queues behind
+a write that holds or awaits the lock, and a write waits until the reads ahead
+of it release. What keeps both waits short is that every hold is bounded:
+
+- the event loop coalesces session events into one write hold of at most 10 ms
+  (`MAX_BATCH_HOLD`), though a single event that touches the whole table, such
+  as tearing down a peer that sent a full table, is still one hold (#107);
+- a whole-table send walks the table, at most 4,096 prefixes or 2 ms per hold
+  (ADR-022);
+- whole-table listings (`ListRoutes`, `WatchRoutes`'s initial snapshot,
+  `ListOriginatedRoutes`) read 2,048 entries per read hold, release the lock
+  between chunks and build their response outside it, so a listing is not an
+  atomic view (ADR-033);
+- no handler keeps a clone of the RIB snapshot across a listing, so a write
+  never has to copy the table under the lock.
+
+A listing grows and sends its response outside the lock, so a slow client
+reading a long stream does not hold it. The daemon's
+`pathvectord_state_lock_hold_seconds` and `pathvectord_state_lock_wait_seconds`
+histograms measure both sides per lock kind.
 
 ---
 

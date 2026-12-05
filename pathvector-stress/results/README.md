@@ -23,6 +23,10 @@ Runs so far:
 - [2026-12-03-outbound-walk.md](2026-12-03-outbound-walk.md): #281 part 3
   (paced table walk) against #379, 220k–3M routes, 1 BIRD receiver, with
   changes during the dump and state-lock holds.
+- [2026-12-04-capacity-ipv4-ipv6.md](2026-12-04-capacity-ipv4-ipv6.md): `main`
+  after #429, IPv4 and IPv6 at 1M and 3M routes, 1 BIRD receiver, 3
+  interleaved runs, block latency measured on the wire; a pre-#429 baseline
+  once per point.
 
 ## Adding a run
 
