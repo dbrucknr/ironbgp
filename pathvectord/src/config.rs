@@ -34,6 +34,7 @@ use crate::shutdown::{ShutdownDeadline, ShutdownMessage, ShutdownMode};
 /// remote_as = 65001
 /// ```
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub daemon: DaemonConfig,
     #[serde(default)]
@@ -109,6 +110,7 @@ impl DaemonConfig {
 // machine in disguise.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
     /// This speaker's AS number. AS 0 and AS_TRANS are refused by
     /// [`Config::validate`] (RFC 7607 §2, RFC 6793 §3), not when the file is
@@ -657,6 +659,7 @@ fn default_management_address() -> IpAddr {
 
 /// RTR server connection settings for RPKI Route Origin Validation.
 #[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct RpkiConfig {
     pub host: String,
     /// TCP port of the RTR server. Defaults to `3323`, Routinator's default
@@ -902,6 +905,7 @@ mod originated_next_hop_text {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct PeerConfig {
     /// The peer's address — either IPv4 or IPv6. Determines which TCP
     /// transport family the session dials/accepts over; independent of
@@ -1139,24 +1143,21 @@ pub struct PeerConfig {
     /// ```
     #[serde(default)]
     pub automatic_retry_limit: Option<u16>,
-    /// Maximum number of prefixes (IPv4 + IPv6 combined) accepted from this
-    /// peer before the session is torn down with a CEASE/MaximumNumberOfPrefixes
-    /// NOTIFICATION (RFC 4486 §4).
-    ///
-    /// When omitted no prefix limit is enforced. Setting this protects against
-    /// misconfigured or misbehaving peers flooding the RIB.
-    ///
-    /// ```toml
-    /// [[peers]]
-    /// address      = "10.0.0.2"
-    /// remote_as    = 65001
-    /// max_prefixes = 500000
-    /// ```
     /// Maximum IPv4 prefixes accepted from this peer (RFC 4486 §4).
     ///
     /// Checked against the IPv4 Adj-RIB-In size after each UPDATE.
     /// When exceeded, the session is torn down with a
-    /// CEASE/MaximumNumberOfPrefixesReached NOTIFICATION.
+    /// CEASE/MaximumNumberOfPrefixesReached NOTIFICATION. When omitted no
+    /// IPv4 limit is enforced. There is no combined `max_prefixes` key: a
+    /// file that sets one is refused as an unknown key (issue #438).
+    ///
+    /// ```toml
+    /// [[peers]]
+    /// address         = "10.0.0.2"
+    /// remote_as       = 65001
+    /// max_prefixes_v4 = 500000
+    /// max_prefixes_v6 = 200000
+    /// ```
     #[serde(default)]
     pub max_prefixes_v4: Option<u32>,
     /// Maximum IPv6 prefixes accepted from this peer (RFC 4486 §4).
@@ -1359,18 +1360,55 @@ impl From<TcpMd5EnforcementConfig> for Md5Enforcement {
 /// `toml::de::Error`'s `Display` prints the offending source line, which can
 /// contain an `md5_password`. This returns only the parser's message and,
 /// when `text` is given, the line number.
+///
+/// An unknown key (every table refuses one, issue #438) is also given the
+/// table it is in, such as `[[peers]]`, when the key starts its line.
 pub fn describe_toml_error(err: &toml::de::Error, text: Option<&str>) -> String {
     let message = err.message().trim_end();
     match (err.span(), text) {
         (Some(span), Some(text)) => {
-            let line = text
-                .get(..span.start)
-                .map_or(0, |before| before.matches('\n').count())
-                + 1;
+            let before = text.get(..span.start).unwrap_or("");
+            let line = before.matches('\n').count() + 1;
+            let message = match unknown_key_table(message, before) {
+                Some((key, rest, table)) => format!("{key} in {table}{rest}"),
+                None => message.to_owned(),
+            };
             format!("{message} (line {line})")
         }
         _ => message.to_owned(),
     }
+}
+
+/// For serde's "unknown field `k`, expected …" with `before` the text ahead
+/// of the key: the message split after the key, and the table header the key
+/// is under (`top level` when none). `None` for any other message, or when
+/// the key does not start its line (a dotted key or an inline table), where
+/// the last header would not name the key's table.
+fn unknown_key_table<'m>(message: &'m str, before: &str) -> Option<(&'m str, &'m str, String)> {
+    const PREFIX: &str = "unknown field `";
+    let name_len = message.strip_prefix(PREFIX)?.find('`')?;
+    let (key, rest) = message.split_at(PREFIX.len() + name_len + 1);
+    let (earlier, this_line) = before.rsplit_once('\n').unwrap_or(("", before));
+    if !this_line.trim().is_empty() {
+        return None;
+    }
+    let is_header = |line: &&str| {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let name = line
+            .strip_prefix("[[")
+            .and_then(|l| l.strip_suffix("]]"))
+            .or_else(|| line.strip_prefix('[').and_then(|l| l.strip_suffix(']')));
+        name.is_some_and(|n| {
+            !n.trim().is_empty()
+                && n.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+        })
+    };
+    let table = earlier.lines().rev().find(is_header).map_or_else(
+        || "the top level".to_owned(),
+        |h| h.split('#').next().unwrap_or("").trim().to_owned(),
+    );
+    Some((key, rest, table))
 }
 
 #[cfg(test)]
@@ -2166,3 +2204,7 @@ mod originated_next_hop_tests {
         assert!(error.contains("\"rewrite\" or \"preserve\""), "{error}");
     }
 }
+
+#[cfg(test)]
+#[path = "config_examples_tests.rs"]
+mod examples_tests;
