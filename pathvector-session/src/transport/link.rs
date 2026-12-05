@@ -119,6 +119,9 @@ pub(super) struct FramedBgpTransport {
 /// session's write batch. Only unsent data counts, so it does not cap what
 /// is in flight: at 30 ms round-trip time a 3M-route dump took as long as
 /// with twice the bound (ADR-022, amendment).
+// Only Linux and Android set the option (`bound_unsent`); elsewhere the
+// constant is still documented and referenced from docs, so keep it.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 pub(super) const NOTSENT_LOWAT: u32 = 64 * 1024;
 
 /// Bounds the unsent data the kernel may hold for `stream` (see
