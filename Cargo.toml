@@ -53,6 +53,8 @@ socket2    = { version = "0.6", features = ["all"] }
 proptest   = "1"
 criterion  = { version = "0.8.2", features = ["html_reports"] }
 ahash      = "0.8"
+# `HashTable`, for maps whose key is a field of the value.
+hashbrown  = { version = "0.17", default-features = false }
 smallvec   = { version = "1", features = ["union"] }
 libc       = "0.2"
 tikv-jemallocator = "0.7"

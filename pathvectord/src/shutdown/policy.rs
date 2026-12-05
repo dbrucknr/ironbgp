@@ -47,7 +47,7 @@ use pathvector_session::{
     message::{CeaseError, NotificationError, NotificationMessage, encode_shutdown_message},
     transport::SessionCommand,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The shutdown deadline when none is configured.
 ///
@@ -151,8 +151,12 @@ pub const MAX_MESSAGE_BYTES: usize = 128;
 /// be formatted by receiving systems in a way to make them appear as
 /// additional syslog messages", so control characters (a line break among them)
 /// are refused here rather than sent.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "String")]
+///
+/// Both `[daemon] shutdown_message` and each `[[peers]] shutdown_message` are
+/// this type, so a value that breaks either rule is refused when the file (or
+/// the sidecar) is read, never cut or sent as given (issue #341).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct ShutdownMessage(String);
 
 /// Why a string is not a [`ShutdownMessage`].
@@ -191,6 +195,12 @@ impl TryFrom<String> for ShutdownMessage {
     }
 }
 
+impl From<ShutdownMessage> for String {
+    fn from(message: ShutdownMessage) -> Self {
+        message.0
+    }
+}
+
 impl ShutdownMessage {
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -202,10 +212,10 @@ impl ShutdownMessage {
 /// the daemon's.
 #[must_use]
 pub fn reason_for<'a>(
-    peer: Option<&'a str>,
+    peer: Option<&'a ShutdownMessage>,
     daemon: Option<&'a ShutdownMessage>,
 ) -> Option<&'a str> {
-    peer.or_else(|| daemon.map(ShutdownMessage::as_str))
+    peer.or(daemon).map(ShutdownMessage::as_str)
 }
 
 /// What to tell a session, in order: the Cease (or, in `retain`, the stop for a
@@ -290,7 +300,9 @@ mod tests {
     #[test]
     fn a_peers_own_reason_is_sent_before_the_daemons() {
         let daemon = ShutdownMessage::try_from("maintenance".to_string()).unwrap();
-        assert_eq!(reason_for(Some("peer"), Some(&daemon)), Some("peer"));
+        let peer = ShutdownMessage::try_from("peer".to_string()).unwrap();
+        assert_eq!(reason_for(Some(&peer), Some(&daemon)), Some("peer"));
+        assert_eq!(reason_for(Some(&peer), None), Some("peer"));
         assert_eq!(reason_for(None, Some(&daemon)), Some("maintenance"));
         assert_eq!(reason_for(None, None), None);
     }

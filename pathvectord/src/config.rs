@@ -1054,10 +1054,12 @@ pub struct PeerConfig {
     /// a Shutdown Communication only with Administrative Shutdown or
     /// Administrative Reset (ADR-024).
     ///
-    /// At the wire layer, a longer string is cut to the whole characters that
-    /// fit in 128 bytes: RFC 9003 §3 allows up to 255 only toward a peer known
-    /// to support it, which cannot be known.
-    /// When omitted the CEASE carries no diagnostic payload.
+    /// At most 128 bytes of UTF-8 (RFC 9003 §3 allows up to 255 only toward a
+    /// peer known to support it, which cannot be known) and no control
+    /// characters (RFC 9003 §6): the same [`ShutdownMessage`] rules as
+    /// `[daemon] shutdown_message`, so a value that breaks them is refused when
+    /// the file is read rather than cut or sent as given (issue #341).
+    /// When omitted the peer gets `[daemon] shutdown_message`, if any.
     ///
     /// ```toml
     /// [[peers]]
@@ -1066,7 +1068,7 @@ pub struct PeerConfig {
     /// shutdown_message = "going down for maintenance"
     /// ```
     #[serde(default)]
-    pub shutdown_message: Option<String>,
+    pub shutdown_message: Option<ShutdownMessage>,
     /// RFC 4271 §8.1 ConnectRetry timer in seconds.
     ///
     /// How long to wait before retrying a failed TCP connection to this peer.
@@ -1413,6 +1415,115 @@ mod tests {
         // RFC 9003 §3: no more than 128 octets; §6: no line breaks.
         assert!(daemon(&format!("shutdown_message = \"{}\"", "x".repeat(129))).is_err());
         assert!(daemon("shutdown_message = \"a\\nb\"").is_err());
+    }
+
+    /// A `[[peers]] shutdown_message` parsed from TOML, or the error text a
+    /// start and `pathvectord check` would print for it.
+    fn peer_message(value: &str) -> Result<Option<String>, String> {
+        let text = format!(
+            "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n\n\
+             [[peers]]\naddress = \"192.0.2.1\"\nremote_as = 65002\nshutdown_message = {value}\n"
+        );
+        toml::from_str::<Config>(&text)
+            .map(|cfg| {
+                cfg.peers[0]
+                    .shutdown_message
+                    .as_ref()
+                    .map(|m| m.as_str().to_owned())
+            })
+            .map_err(|e| describe_toml_error(&e, Some(&text)))
+    }
+
+    /// Issue #341: a peer's own `shutdown_message` is held to the rules of
+    /// `[daemon] shutdown_message` and refused when the file is read, instead
+    /// of being cut to 128 bytes or sent with a control character in it.
+    ///
+    /// RFC 9003 §3: "If it is known that the peer BGP speaker supports this
+    /// specification, then a Shutdown Communication that is not longer than
+    /// 255 octets MAY be sent. Otherwise, a Shutdown Communication MAY be
+    /// sent, but it SHOULD NOT be longer than 128 octets." Nothing tells the
+    /// daemon a peer supports RFC 9003, so 128 octets is the limit.
+    #[test]
+    fn a_peers_shutdown_message_is_at_most_128_octets() {
+        let at_limit = "x".repeat(128);
+        assert_eq!(peer_message(&format!("\"{at_limit}\"")), Ok(Some(at_limit)));
+
+        let over = peer_message(&format!("\"{}\"", "x".repeat(129))).unwrap_err();
+        assert!(over.contains("shutdown_message is 129 bytes"), "{over}");
+        assert!(over.contains("RFC 9003 §3"), "{over}");
+        assert!(
+            over.contains("(line 8)"),
+            "the error names the line: {over}"
+        );
+    }
+
+    /// RFC 9003 §2: the Length "represents the length of the Shutdown
+    /// Communication field in octets", and "when the Shutdown Communication
+    /// contains multibyte characters, the number of characters will be less
+    /// than the length value". So the limit counts UTF-8 octets, not
+    /// characters.
+    #[test]
+    fn a_peers_shutdown_message_is_measured_in_utf8_octets() {
+        // "é" is two octets, "€" three: 128 octets in 64 and 44 characters.
+        let two_byte = "é".repeat(64);
+        assert_eq!(peer_message(&format!("\"{two_byte}\"")), Ok(Some(two_byte)));
+        let three_byte = format!("{}ab", "€".repeat(42));
+        assert_eq!(three_byte.len(), 128);
+        assert_eq!(
+            peer_message(&format!("\"{three_byte}\"")),
+            Ok(Some(three_byte))
+        );
+        // 65 characters, far under 128, but 130 octets.
+        let over = peer_message(&format!("\"{}\"", "é".repeat(65))).unwrap_err();
+        assert!(over.contains("shutdown_message is 130 bytes"), "{over}");
+        let over = peer_message(&format!("\"{}abc\"", "€".repeat(42))).unwrap_err();
+        assert!(over.contains("shutdown_message is 129 bytes"), "{over}");
+    }
+
+    /// RFC 9003 §6: "there is a risk that carefully constructed Shutdown
+    /// Communication might be formatted by receiving systems in a way to make
+    /// them appear as additional syslog messages." The daemon-level rule
+    /// (`ShutdownMessage`) refuses every control character for that reason;
+    /// a peer's message gets the same rule, line breaks first among them
+    /// (U+0085 NEXT LINE is one too).
+    #[test]
+    fn a_peers_shutdown_message_cannot_carry_a_control_character() {
+        for value in [
+            r#""a\nb""#,
+            r#""a\rb""#,
+            r#""a\tb""#,
+            r#""a\u0000b""#,
+            r#""a\u001b[31mb""#,
+            r#""a\u007fb""#,
+            r#""a\u0085b""#,
+        ] {
+            let err = peer_message(value).unwrap_err();
+            assert!(
+                err.contains("must not contain control characters (RFC 9003 §6)"),
+                "{value}: {err}"
+            );
+        }
+    }
+
+    /// The negative control for the three tests above: a message RFC 9003
+    /// allows (its own §3 example, and non-ASCII text that is not a control
+    /// character) is kept exactly, and no message at all is no message.
+    #[test]
+    fn a_peers_shutdown_message_that_rfc_9003_allows_is_kept_as_written() {
+        for text in [
+            "[TICKET-1-1438367390] software upgrade; back in 2 hours",
+            "Wartung: zurück um 02:00 — 維護",
+            "",
+        ] {
+            assert_eq!(
+                peer_message(&format!("\"{text}\"")),
+                Ok(Some(text.to_owned()))
+            );
+        }
+        let text = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n\n\
+                    [[peers]]\naddress = \"192.0.2.1\"\nremote_as = 65002\n";
+        let cfg: Config = toml::from_str(text).unwrap();
+        assert!(cfg.peers[0].shutdown_message.is_none());
     }
 
     /// Issue #300. RFC 4271 §3.2 resolves next hops with the Routing Table;
