@@ -1711,9 +1711,11 @@ Accepted by the owner. It is recorded here and as an operational boundary in
   each starts; whether the advertised next hops forward without this host.
 - Evidence: `pathvectord/tests/forwarding_state_after_restart.rs` (the bit on the wire after a
   planned stop, a crash, a crash after a planned restart, and with the setting off; End-of-RIB
-  after exactly the replayed set); `pathvector-e2e/tests/forwarding_state_bird.rs` (BIRD keeps
-  the blocks with the setting and flushes without it or after a crash; the withdrawn block goes
-  by End-of-RIB); unit tests for the encoding and each refusal.
+  after exactly the replayed set); `pathvector-e2e/tests/forwarding_state_bird.rs` (BIRD
+  receives F set after a planned restart with the setting, keeps the blocks and ends the restart
+  at End-of-RIB; it receives F clear without the setting or after a crash and ends the restart at
+  establishment, before End-of-RIB; the withdrawn block goes by End-of-RIB); unit tests for the
+  encoding and each refusal.
 
 ## ADR-028 — RTR: a contradictory record ends the session, and the resume point is the last completed serial
 
@@ -2135,3 +2137,72 @@ Rejected:
 - The token is only as complete as the oracle makes it. `DaemonOracle` builds it from
   the same lookups `is_reachable`, `igp_metric` and `is_resolvable_for` use; the install
   slot, their only other input, is fixed at start-up.
+
+---
+
+## ADR-050 — The Loc-RIB keeps no prefix tree; longest-prefix match probes each length
+
+**Date:** 2026-12
+**Status:** Accepted
+
+### Context
+
+The Loc-RIB kept each prefix's winning peer in a `routemap::RouteMap`, a stride-4
+tree bitmap without path compression, beside the candidate hash map and the ordered
+set of prefixes that resumable walks use (ADR-022). A /128 with its own interface ID
+built a chain of 16–20 single-child nodes. Measured on the structure alone: 143 bytes
+a prefix for IPv4, 2,850 for the capacity harness's IPv6 mix (75% /128s each in its
+own /64, 22% /64s, 3% /48s) and 5,100–5,500 for random /128s. pathvectord held 9.5 GiB
+at 3M originated IPv6 routes against 1.5 GiB for IPv4, so IPv6 could not be offered
+at the same scale.
+
+The tree's one capability that the hash map and ordered set lack is longest-prefix
+match. `LocRib::longest_match` had no caller outside tests and a benchmark: the daemon
+resolves next hops through the kernel's table (`pathvector-sys`), not the Loc-RIB, and
+the next-hop dependency tracking of #421 indexes prefixes by next hop, not by covering
+prefix.
+
+### Decision
+
+1. **The winner is an index into the prefix's candidate list**, stored in the
+   candidate map's entry (`best_table::Candidates`). It takes four bytes of what was
+   padding in the bucket, needs no key of its own, and is read by the hash lookup the
+   Loc-RIB already does for the candidates. `BestTable::set` remains the only way to
+   change a winner, and updates the per-peer win counts and the ordered set with it.
+2. **`best_routes()` walks the ordered set**, so it yields prefixes in ascending
+   order, as `best_prefixes_after` does. Before, it followed the tree's depth-first
+   order; nothing depended on that (its production caller, Graceful Restart expiry,
+   collects the prefixes; the management listings walk `best_prefixes_after`, ADR-033).
+3. **`longest_match` probes each prefix length**, longest first: at most 33 hash
+   lookups for IPv4 and 129 for IPv6. It keeps its contract and its tests.
+4. **The Adj-RIB-Out is keyed by each route's own NLRI** (a `hashbrown::HashTable`),
+   not by a copy of it, which saved 24 of an IPv6 bucket's 120 bytes and 8 of IPv4's 96.
+
+Rejected:
+
+- **A hash map from prefix to winner, beside the candidates.** 85–110 bytes a prefix
+  at 1M–3M, where the index costs 11–17, and a second hash lookup per mutation.
+- **A `BTreeMap` from prefix to winner, replacing the ordered set.** 45–68 bytes a
+  prefix, but each lookup walks the tree: 47 ns for the IPv6 mix and 200–600 ns for
+  random /128s at 1M–3M, against 27–30 ns for a hash probe, on a path taken several
+  times per insert.
+- **A path-compressed tree, kept for `longest_match`.** Nothing in production needs
+  longest-prefix match over the Loc-RIB. If something does, it can build a compressed
+  tree where it is needed.
+- **A single-candidate inline list.** Would save the 32-byte list allocation of a
+  prefix with one candidate, but grows every bucket by 8 bytes, which the map's
+  power-of-two capacity multiplies by 1.1–2.3: a net 15–20 bytes a prefix for a type
+  on the hot path (estimated from the bucket sizes, not measured). Not taken.
+
+### Consequences
+
+- At 20,000 prefixes (dhat, requested bytes, `pathvector-rib/tests/memory_per_prefix.rs`),
+  Loc-RIB state is 113 bytes a prefix for IPv4 (230 before), 161 for the IPv6 mix
+  (2,968) and 154 for random /128s (5,630). The test holds it to 200 / 250 and fails
+  on the tree.
+- IPv6 now costs about what IPv4 does per route; see the changelog for the daemon's RSS
+  at 1M and 3M.
+- `longest_match` is O(address width) rather than O(stride depth). A caller that
+  forwards through the Loc-RIB at a high rate would need its own structure.
+- `pathvector-rib` no longer depends on `routemap` (`pathvector-policy` and
+  `pathvector-rpki` still do).

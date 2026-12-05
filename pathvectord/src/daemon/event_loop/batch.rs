@@ -140,6 +140,15 @@ pub(in crate::daemon) async fn on_session_events(
                 // Flush pending decisions for other peers before
                 // tearing this one down so they don't starve.
                 s.flush_pending();
+                // This arm skips the end-of-batch gauge refresh in
+                // `drain_and_flush`, and the UPDATE may have changed the
+                // Loc-RIB (a max-prefix Cease deletes the connection's
+                // routes), so refresh the RIB-size gauges here (GH #172).
+                crate::metrics::update_rib_sizes(
+                    s.rib.loc_rib.len(),
+                    s.rib.loc_rib_v6.len(),
+                    &s.rib.prefixes_advertised,
+                );
                 // A maximum-prefix Cease keeps the session down: no `StartPeer`
                 // may queue its start ahead of it (`unqueued_stops.rs`).
                 let queued = s.unqueued_stops.begin(peer_ip);

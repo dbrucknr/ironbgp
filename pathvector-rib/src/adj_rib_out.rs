@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use ahash::AHashMap;
+use hashbrown::{HashTable, hash_table::Entry};
 
 use ipnetx::interfaces::IpAddress;
 use pathvector_types::{AsPath, AsPathSegment, Nlri, PeerType};
@@ -93,7 +93,7 @@ pub struct AdjRibOut<A: IpAddress> {
     /// [`insert`](AdjRibOut::insert) is bypassed: the caller has already
     /// enforced the correct split-horizon at the propagation level.
     cluster_id: Option<u32>,
-    routes: AHashMap<CanonicalNlri<A>, Route<A>>,
+    routes: RouteTable<A>,
     /// The `AS_PATH` stored by the last [`insert`](AdjRibOut::insert), shared
     /// with the next route whose path is equal (see [shared
     /// `AS_PATH`s](AdjRibOut#shared-as_paths)).
@@ -108,7 +108,7 @@ impl<A: IpAddress> AdjRibOut<A> {
             peer,
             peer_type,
             cluster_id: None,
-            routes: AHashMap::new(),
+            routes: RouteTable::default(),
             last_as_path: None,
         }
     }
@@ -128,7 +128,7 @@ impl<A: IpAddress> AdjRibOut<A> {
             peer,
             peer_type,
             cluster_id: Some(cluster_id),
-            routes: AHashMap::new(),
+            routes: RouteTable::default(),
             last_as_path: None,
         }
     }
@@ -144,7 +144,7 @@ impl<A: IpAddress> AdjRibOut<A> {
     /// Returns how many prefixes the table can hold without growing.
     #[must_use]
     pub fn capacity(&self) -> usize {
-        self.routes.capacity()
+        self.routes.table.capacity()
     }
 
     /// Returns `true` if this table was created in RR reflecting mode.
@@ -196,7 +196,7 @@ impl<A: IpAddress> AdjRibOut<A> {
             && self.peer_type == PeerType::Internal
             && route.peer_type == PeerType::Internal
         {
-            return InsertOutcome::Filtered(self.routes.remove(&key));
+            return InsertOutcome::Filtered(self.routes.remove(key));
         }
 
         if self.peer_type == PeerType::External
@@ -210,7 +210,7 @@ impl<A: IpAddress> AdjRibOut<A> {
         }
         self.share_as_path(&mut route.as_path);
 
-        InsertOutcome::Accepted(self.routes.insert(key, route))
+        InsertOutcome::Accepted(self.routes.insert(route))
     }
 
     /// Replaces `path` with the last stored `AS_PATH` if the two are equal,
@@ -232,32 +232,93 @@ impl<A: IpAddress> AdjRibOut<A> {
     /// A `Some` return value means a WITHDRAW message should be sent to the
     /// peer.
     pub fn withdraw(&mut self, nlri: &Nlri<A>) -> Option<Route<A>> {
-        self.routes.remove(&CanonicalNlri::new(*nlri))
+        self.routes.remove(CanonicalNlri::new(*nlri))
     }
 
     /// Returns the route currently advertised for `nlri`, if any.
     #[must_use]
     pub fn get(&self, nlri: &Nlri<A>) -> Option<&Route<A>> {
-        self.routes.get(&CanonicalNlri::new(*nlri))
+        self.routes.get(CanonicalNlri::new(*nlri))
     }
 
     /// Iterates over all `(prefix, route)` pairs being advertised to this peer.
     pub fn routes(&self) -> impl Iterator<Item = (&Nlri<A>, &Route<A>)> {
-        self.routes
-            .iter()
-            .map(|(key, route)| (key.as_nlri(), route))
+        self.routes.table.iter().map(|route| (&route.nlri, route))
     }
 
     /// Returns the number of prefixes currently being advertised.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.routes.len()
+        self.routes.table.len()
     }
 
     /// Returns `true` if no routes are being advertised to this peer.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.routes.is_empty()
+        self.routes.table.is_empty()
+    }
+}
+
+/// Routes keyed by their own NLRI, which [`AdjRibOut::insert`] has made
+/// canonical.
+///
+/// A map from [`CanonicalNlri`] to [`Route`] held every prefix twice, once as
+/// the key and once in the route: 24 of the 120 bytes of an IPv6 bucket, 8
+/// of IPv4's 96. Here the route is the key.
+#[derive(Clone)]
+struct RouteTable<A: IpAddress> {
+    table: HashTable<Route<A>>,
+    /// Non-cryptographic, as the maps of the other RIBs: the keys are not
+    /// chosen by an attacker who can see the seed.
+    hasher: ahash::RandomState,
+}
+
+impl<A: IpAddress> Default for RouteTable<A> {
+    fn default() -> Self {
+        Self {
+            table: HashTable::new(),
+            hasher: ahash::RandomState::new(),
+        }
+    }
+}
+
+impl<A: IpAddress> RouteTable<A> {
+    fn get(&self, key: CanonicalNlri<A>) -> Option<&Route<A>> {
+        let hash = self.hasher.hash_one(key.as_nlri());
+        self.table.find(hash, |route| route.nlri == key.nlri())
+    }
+
+    /// Stores `route` under its NLRI, which must be canonical, and returns
+    /// the route it replaces.
+    fn insert(&mut self, route: Route<A>) -> Option<Route<A>> {
+        debug_assert_eq!(route.nlri, CanonicalNlri::new(route.nlri).nlri());
+        let Self { table, hasher } = self;
+        let hash = hasher.hash_one(route.nlri);
+        match table.entry(
+            hash,
+            |stored| stored.nlri == route.nlri,
+            |stored| hasher.hash_one(stored.nlri),
+        ) {
+            Entry::Occupied(mut slot) => Some(std::mem::replace(slot.get_mut(), route)),
+            Entry::Vacant(slot) => {
+                slot.insert(route);
+                None
+            }
+        }
+    }
+
+    fn remove(&mut self, key: CanonicalNlri<A>) -> Option<Route<A>> {
+        let hash = self.hasher.hash_one(key.as_nlri());
+        let slot = self
+            .table
+            .find_entry(hash, |route| route.nlri == key.nlri())
+            .ok()?;
+        Some(slot.remove().0)
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        let Self { table, hasher } = self;
+        table.reserve(additional, |stored| hasher.hash_one(stored.nlri));
     }
 }
 

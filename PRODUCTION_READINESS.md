@@ -97,13 +97,22 @@ remained at eight peers were the Loc-RIB's per-(prefix, peer) table doubling
 under the lock; with one entry per prefix, no hold in the 1–8 loader runs
 exceeds 100 ms. The control peer kept its hold timer in every run. These are
 measurements of initial convergence only: the event batch limit is a
-coalescing budget, and a single large event — a full-table peer teardown
-(about 2.3 s), a session's initial dump — still holds the lock for its whole
-duration.
+coalescing budget, and a single large event still holds the lock for its whole
+duration. Two such events measured then have changed since:
 
-**Full-table outbound is not qualified (issue #281).** Until 2026-12-03 a
-full-table dump to one peer overflowed the 256-message outbound queue and
-reset the session. This happened on the initial dump to a peer whose export
+- a session's initial dump is walked with holds of at most 4,096 prefixes or
+  2 ms (PR #386, ADR-022);
+- a peer teardown re-propagates only the prefixes whose best path changed
+  (PR #412) and frees the peer's Adj-RIB-Out off the lock (PR #411). In the
+  origination profile at 3M routes, a block made during a receiver's teardown
+  waited at most 121 ms, against 531–579 ms before #412. The teardown of a peer
+  that *sent* a full table (about 2.3 s in the 2026-12-01 `loadtest
+  teardown` runs) still withdraws every prefix it won in one hold; it has not
+  been re-measured (#107).
+
+**Full-table outbound works but is not qualified (issue #281).** Until
+2026-12-03 a full-table dump to one peer overflowed the then 256-message
+outbound queue and reset the session. This happened on the initial dump to a peer whose export
 policy accepts a full table, and when an export policy was changed to accept.
 Delivery is now paced (#281 part 2, PR #379): each session has its own queue
 (#373), the daemon keeps the prefixes owed to it and builds each UPDATE from
@@ -137,6 +146,23 @@ What is shown, with peer-observed checks:
     4.1 s;
   - the change was visible at the receiver after 1.7 s (p50), against 2.9 s;
   - RSS after the dump was 143 MiB lower.
+- by the capacity harness on `main` at `3197a95`, after #411 (session queue
+  16, `TCP_NOTSENT_LOWAT` 64 KiB, `TCP_NODELAY`) and #429 (Loc-RIB and
+  Adj-RIB-Out memory)
+  ([results](pathvector-stress/results/2026-12-04-capacity-ipv4-ipv6.md)):
+  IPv4 and IPv6 at 1M and 3M, one BIRD receiver, 3 interleaved runs,
+  block latency read from a packet capture. At 3M:
+  - steady RSS 1,102 MiB (IPv4) and 1,285 MiB (IPv6), against 1,462 and
+    9,502 MiB before #429;
+  - originate → End-of-RIB 7.5 s (IPv4) and 7.8 s (IPv6);
+  - a block made during a full send reached the wire in 286 ms (IPv4) and
+    248 ms (IPv6) at p99, under the provisional 500 ms target; in steady
+    state, in under 1 ms (p99, target 100 ms);
+  - longest state-lock hold during a dump ≤ 5 ms.
+
+  Not covered: real network delay, the target router (#287), more than one
+  receiver, and duration (#236, #286). A steady-state unblock can still take
+  up to about 150 ms, cause not identified.
 
 Re-evaluation after a kernel routing-table change (#421, ADR-034) re-runs
 selection only for the prefixes whose next hop resolves differently, 4,096
@@ -153,9 +179,10 @@ namespace at 3M originated routes, 2 interleaved runs per build:
 
 Still open:
 
-- at 3M, a change made mid-dump still takes 1.7 s (p50) to reach the
-  receiver: it queues behind the session's 256-UPDATE queue, the socket
-  buffers and the receiver's own import;
+- at 3M, a change made mid-dump still waits behind the session's 16-UPDATE
+  queue and 64 KiB of unsent socket data: 67 ms (IPv4) and 39 ms (IPv6) at
+  p50, 286 and 248 ms at p99, on the wire (2026-12-04). It was 1.7 s (p50)
+  at the BIRD CLI before #411. The receiver's own import adds to this;
 - rare holds of up to 10–25 ms (one or two per 3M run, against
   p99 ≤ 4 ms), cause not yet identified;
 - other whole-table work under the lock is not walked: peer teardown
@@ -281,8 +308,7 @@ it could not. No session is started until every required listener is bound.
 and a crash still end abruptly (the journal cleans up at the next start); a Graceful Restart
 peer without the "N" bit flushed on any NOTIFICATION, so `retain` did not keep its routes: since
 #340 `retain` closes that peer's connection with no NOTIFICATION, and GoBGP is shown to keep the
-routes stale (e2e `retain_shutdown_*`; the target router is not);
-per-peer `shutdown_message` is not validated like the daemon's (#341); removal of kernel routes
+routes stale (e2e `retain_shutdown_*`; the target router is not); removal of kernel routes
 is not yet proved on a real kernel (#342); and unread data at close could turn the NOTIFICATION
 into a RST (#344). SIGHUP is not handled.
 

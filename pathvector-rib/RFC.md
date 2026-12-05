@@ -26,7 +26,7 @@ that sentence (RFC 7911 adds a Path Identifier, which this project does not impl
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
 | Any spelling of a prefix names one entry in `LocRib`, `AdjRibIn`, `AdjRibOut` (insert, replace, lookup, withdraw, split-horizon eviction, peer teardown), IPv4 and IPv6 | `src/canonical.rs` | ✅ | `tests/canonical_prefix.rs`; `canonical::tests` (every length of both families) |
-| Hash-keyed views (`len`, `best`, `candidates`) agree with prefix-tree views (`best_routes`, `longest_match`) after any operation sequence | `src/loc_rib.rs`, `src/best_table.rs` | ✅ | proptests: `prop_loc_rib_hash_and_tree_views_agree_v4` / `_v6`, `prop_adj_ribs_key_on_the_destination_v4` / `_v6` |
+| Point lookups (`len`, `best`, `candidates`) agree with the walks and the longest-prefix match (`best_routes`, `longest_match`) after any operation sequence | `src/loc_rib.rs`, `src/best_table.rs` | ✅ | proptests: `prop_loc_rib_hash_and_tree_views_agree_v4` / `_v6`, `prop_adj_ribs_key_on_the_destination_v4` / `_v6` |
 
 ---
 

@@ -199,6 +199,9 @@ mod max_prefix_hard_reset_tests;
 // Issue #216: the RFC 8538 stale timer.
 #[cfg(test)]
 mod gr_stale_timer_tests;
+// Re-establishment frees the replaced Adj-RIBs-Out off the state lock.
+#[cfg(test)]
+mod retire_on_establish_tests;
 // Issue #237: sessions held until the controller has replayed.
 #[cfg(test)]
 mod replay_tests;

@@ -31,9 +31,11 @@ machine, inbound only: how fast each daemon takes in full tables from 1, 4 and
   did not change (1.41 s). These results are with the CPU at `performance`;
   issue #357 tracks the difference.
 
-The comparison covers taking routes in. It does not measure advertising them:
-pathvectord cannot yet send a full table to a peer (issue #281), so outbound is
-not compared.
+The comparison covers taking routes in. It does not measure advertising them.
+When these runs were made pathvectord could not send a full table to a peer
+(issue #281); it can since #379, #386 and #411, but this harness has not been
+re-run to compare outbound. The `capacity` harness measures sending originated
+routes ([`pathvector-stress/results/`](../pathvector-stress/results/README.md)).
 
 ## Results
 

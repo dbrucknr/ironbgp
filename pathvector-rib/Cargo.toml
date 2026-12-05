@@ -15,12 +15,14 @@ keywords.workspace = true
 pathvector-types  = { workspace = true }
 pathvector-policy = { workspace = true }
 ipnetx            = { workspace = true }
-routemap          = { workspace = true }
 ahash             = { workspace = true }
+hashbrown         = { workspace = true }
 
 [dev-dependencies]
 criterion         = { workspace = true }
 proptest          = { workspace = true }
+routemap          = { workspace = true }
+dhat              = "0.3"
 tikv-jemallocator = { workspace = true }
 
 [[bench]]
