@@ -1,0 +1,161 @@
+# Health and monitoring
+
+> **You'll need to know:** what a [session](../glossary.md#session) and the
+> [FIB](../glossary.md#fib) are, and the [configuration](configuration.md) settings
+> `health_port` and `metrics_port`.
+
+`pathvectord` answers two HTTP questions: "is the process alive?" (`/livez`)
+and "is it doing its job?" (`/readyz`), each with a list of reasons when the
+answer is no. It also publishes Prometheus metrics for sessions, routes and
+the kernel. Point your supervisor at the first, your load balancer or
+orchestrator at the second, and your alerting at the third.
+
+The authoritative lists are
+[ARCHITECTURE.md, Supervision and health](https://github.com/dbrucknr/pathvector/blob/main/ARCHITECTURE.md#supervision-and-health)
+(every reason code) and
+[pathvectord/README.md, Metrics reference](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/README.md#metrics-reference).
+
+## Liveness and readiness
+
+Enable with `health_port` (the container image expects `9180`); the listener
+binds `health_address`, loopback by default, and is unauthenticated.
+
+```sh
+curl -s http://127.0.0.1:9180/livez
+curl -s http://127.0.0.1:9180/readyz
+```
+
+| State | Meaning | `/livez` | `/readyz` |
+|---|---|---|---|
+| Live | nothing fatal has happened | 200 | — |
+| Ready | live, startup complete, the event loop has made progress in the last 10 s, every requirement met | 200 | 200, `"status":"ok"` |
+| Degraded | ready, with something optional impaired | 200 | 200, `"status":"degraded"` and the reasons |
+| Not ready | a requirement is unmet, or the daemon is stopping | 200 | 503, `"status":"not_ready"` and the reasons |
+| Failed | a required task was lost; the process exits with status 1 | — | — |
+
+Both endpoints return the same JSON, keeping unmet requirements
+(`not_ready`) apart from optional impairments (`degraded`). `reason` values
+are stable; `detail` is for people.
+
+**Ready does not mean any peer is Established**, nor that the controller has
+replayed its originated routes. Watch sessions with metrics (below), and
+replay with the `replay_timeout` hold
+([PERSISTENCE.md](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)).
+
+**Nothing restarts the daemon but you.** A lost required task ends the process
+with status 1, abruptly (no NOTIFICATION; installed kernel routes stay until
+the next start removes them). Run it under systemd with
+`Restart=on-failure`, or a container restart policy.
+
+### Reason codes you are most likely to see
+
+| Code | Kind | What it means | Where to look |
+|---|---|---|---|
+| `shutting_down` | not ready | SIGTERM/SIGINT received | expected during a stop |
+| `event_loop_unresponsive` | not ready | the event loop made no progress for 10 s (busy or stuck); the daemon stays live so that sessions are not dropped | lock-hold metrics below |
+| `kernel_fib_journal_unwritable` | not ready (with `fib_install`) | kernel route changes cannot be recorded, so none are made: **the kernel is frozen** | [Troubleshooting](troubleshooting.md#fib-errors) |
+| `kernel_fib_routes_not_applied` | not ready with `fib_required`, else degraded | some prefixes' latest kernel write failed, or another route blocks them | [Troubleshooting](troubleshooting.md#fib-errors) |
+| `kernel_fib_tracking_unavailable` | not ready with `fib_required`, else degraded | the kernel route snapshot is resynchronising or not loaded | |
+| `kernel_fib_unavailable` | degraded | `fib_required = false` and the route writer could not be opened | |
+| `rpki_data_unavailable` | not ready when RPKI rejects invalid routes | no usable validation data | |
+| `rpki_cache_disconnected` | degraded | the RTR cache is unreachable; data is kept while still usable | |
+| `bgp_listener_ipv4_down` / `bgp_listener_ipv6_down` | degraded | one of the two BGP listeners is gone | |
+| `peer_session_task_dead` | degraded | a peer's session task died and is being replaced after a backoff (ADR-032) | |
+| `metrics_exporter_down` | degraded | `/metrics` is gone | |
+| `planned_restart_record_unwritable`, `_stuck`, `_not_a_file`, `_not_durable` | degraded | the planned-restart record of ADR-027 could not be used, so this start cleared the Forwarding State bit | [Troubleshooting](troubleshooting.md#degraded-start-after-a-planned-restart) |
+
+Startup failures (exit 1, never ready) are coded
+`management_server_bind_failed`, `health_listener_bind_failed`,
+`no_bgp_listener`, `fib_writer_unavailable` and `fib_journal_unusable`.
+
+## Metrics
+
+Enable with `metrics_port` (conventionally `9179`). It binds
+`metrics_address`, loopback by default, has no authentication, and its series
+name every peer: firewall any wider address
+([Where `/metrics` listens](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/README.md#where-metrics-listens)).
+
+```sh
+curl -s http://127.0.0.1:9179/metrics | grep '^pathvectord_'
+```
+
+The ones to graph first:
+
+| Metric | Labels | Read it as |
+|---|---|---|
+| `pathvectord_health_ready` | — | 1 while `/readyz` would answer 200 |
+| `pathvectord_health_unmet_requirement` | `reason` | 1 while that requirement is unmet |
+| `pathvectord_health_degraded` | `reason` | 1 while that optional impairment holds |
+| `pathvectord_bgp_session_up` | `peer` | 1 while Established |
+| `pathvectord_bgp_sessions_terminated_total` | `peer`, `reason` | why sessions ended: `unclean`, `notification` (the peer sent one), `notification_sent`, `operator_stop`, `send_hold_timer_expired` |
+| `pathvectord_bgp_adj_rib_in_prefixes` / `_adj_rib_out_prefixes` | `peer` | routes received from / sent to each peer |
+| `pathvectord_bgp_loc_rib_prefixes`, `pathvectord_bgp_originated_routes` | `afi` | best routes; routes this daemon originates |
+| `pathvectord_bgp_outbound_pending_prefixes`, `pathvectord_bgp_outbound_oldest_pending_seconds` | `peer`, `afi` | routes owed to a peer and not yet queued, and how long the oldest has waited |
+| `pathvectord_bgp_initial_export_seconds` | `peer`, `afi` | Established to [End-of-RIB](../glossary.md#end-of-rib) sent: how long a full send took |
+| `pathvectord_bgp_fib_routes_installed`, `_uninstalled`, `_blocked` | `afi` | kernel state; uninstalled routes are still advertised |
+| `pathvectord_bgp_fib_journal_failing` | — | 1 while the journal cannot be written |
+| `pathvectord_bgp_fib_write_failures_total` | `afi`, `op` | kernel writes that failed |
+| `pathvectord_sessions_held`, `pathvectord_replay_timeouts_total` | — | the replay hold is on; the hold ended by timeout instead of `CompleteReplay` |
+| `pathvectord_sidecar_write_failures_total` | — | API changes in effect but not saved |
+| `pathvectord_task_failures_total` | `task` | long-lived tasks lost |
+| `pathvectord_state_lock_hold_seconds`, `pathvectord_state_lock_wait_seconds` | `kind` | histograms of how long the routing state was held and waited for |
+
+A peer's series exist from the moment it is configured (the session gauges
+start at zero), and are zeroed, not removed, when a peer is removed.
+
+### Alerts to start from
+
+```promql
+# Not ready (page)
+pathvectord_health_ready == 0
+
+# Which requirement, and which impairment
+pathvectord_health_unmet_requirement == 1
+pathvectord_health_degraded == 1
+
+# A session is down
+pathvectord_bgp_session_up == 0
+
+# Sessions flapping
+increase(pathvectord_bgp_sessions_terminated_total[15m]) > 3
+
+# The kernel is frozen: changes cannot be recorded (treat as a forwarding fault)
+pathvectord_bgp_fib_journal_failing == 1
+
+# Kernel writes failing
+rate(pathvectord_bgp_fib_write_failures_total[5m]) > 0
+
+# A peer is owed routes that have waited too long
+pathvectord_bgp_outbound_oldest_pending_seconds > 5
+
+# Sessions started without the controller's replay
+increase(pathvectord_replay_timeouts_total[1h]) > 0
+
+# API changes not saved: a restart would undo them
+increase(pathvectord_sidecar_write_failures_total[1h]) > 0
+```
+
+The thresholds are starting points, not tested recommendations. Also alert on
+the process exiting (from your supervisor), since a required task's loss ends
+it. More queries:
+[Useful PromQL queries](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/README.md#useful-promql-queries).
+
+## Stopping
+
+SIGTERM and SIGINT are the same request; a second one ends the daemon at once
+with status 1. Within `shutdown_deadline` (default 5 s, at most 300) the
+daemon: answers `/readyz` with 503 (`shutting_down`), refuses API changes,
+stops reading events, closes every session (normally with a Cease
+NOTIFICATION), then handles its kernel routes per `shutdown_mode`:
+
+| `shutdown_mode` | Kernel routes | A [Graceful Restart](../glossary.md#graceful-restart) peer |
+|---|---|---|
+| `withdraw` (default) | every route the daemon installed is removed | is told to flush our routes |
+| `retain` | pending changes applied, routes left in place until the next start removes them | keeps our routes as stale until we return or its timers expire |
+
+Exit status 0 means every step finished in time. The full sequence, the
+NOTIFICATION each kind of peer gets, and what a stop does not cover (SIGKILL,
+a crash, a lost task):
+[Stopping pathvectord](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/README.md#stopping-pathvectord).
+Planned restarts and upgrades:
+[PILOT_RUNBOOK.md, Planned restart and upgrade](https://github.com/dbrucknr/pathvector/blob/main/PILOT_RUNBOOK.md#5-planned-restart-and-upgrade).

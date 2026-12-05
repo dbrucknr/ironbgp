@@ -253,7 +253,7 @@ them. The first, [2026-12-02](results/2026-12-02-capacity-3m.md), covers
 
 ## Baseline results (2026-06-17, Apple M2 Max, release binary)
 
-Historical figures. The [root README](../README.md#performance) has later ones,
+Historical figures. The handbook's [Performance and comparisons](https://dbrucknr.github.io/pathvector/performance/index.html) page has later ones,
 including much lower pathvectord memory use.
 
 ### Time to add routes
