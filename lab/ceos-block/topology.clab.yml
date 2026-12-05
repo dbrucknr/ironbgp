@@ -19,7 +19,7 @@ topology:
       entrypoint: sh /lab/entrypoint.sh
       binds:
         - ../common/speaker/entrypoint.sh:/lab/entrypoint.sh:ro
-        - ../common/speaker/pathvectord.toml:/lab/pathvectord.toml:ro
+        - ${PV_LAB_SPEAKER_CONF:=../common/speaker/pathvectord.toml}:/lab/pathvectord.toml:ro
       env:
         RUST_LOG: ${PV_LAB_RUST_LOG:=pathvectord=info,pathvector_session=info}
 

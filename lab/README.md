@@ -42,7 +42,7 @@ Files:
 | `frr-block/topology.clab.yml`, `ceos-block/topology.clab.yml` | the topologies; every value can be overridden from the environment |
 | `frr-block/router/frr.conf`, `ceos-block/router/ceos.cfg` | the receiving router |
 | `*/router/controls/` | the router configurations of the negative controls |
-| `common/speaker/` | `pathvectord.toml` and the entrypoint that addresses `eth1` first |
+| `common/speaker/` | `pathvectord.toml`, `pathvectord-gr.toml` (the same with Graceful Restart; `PV_LAB_SPEAKER_CONF` selects it), and the entrypoint that addresses `eth1` first |
 | `common/hosts/probe.py` | sequence-numbered UDP probe sender and sink (also a TCP listener) |
 | `common/hosts/capture.sh` | the capture sidecar |
 
@@ -120,6 +120,9 @@ Every run gets a unique lab name (`pvl-<time>-<pid>`), so runs do not
 collide, and writes its evidence to `$PV_LAB_OUT/<name>` (default
 `$TMPDIR/pathvector-lab/<name>`); a directory inside the repository is
 refused. The exit status is 0 only for a pass.
+
+The handbook's [containerlab tutorial](https://dbrucknr.github.io/pathvector/tutorials/containerlab/index.html)
+walks through this lab by hand, command by command.
 
 Deploy, test and cleanup are one command because teardown must not depend on
 the operator remembering it. To deploy by hand for debugging:
