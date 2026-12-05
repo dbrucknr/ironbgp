@@ -326,6 +326,93 @@ fn a_peer_in_both_is_a_warning_not_an_error() {
     assert!(stdout(&output).contains("1 warning"), "{}", stdout(&output));
 }
 
+/// Issue #438: a key that its table does not define is refused by `check` and
+/// by a start, with the key, its table and its line, in every kind of table.
+/// Before, only the two management tables refused one: `max_prefix = 10`
+/// under `[[peers]]` was read as no prefix limit and `check` said `ok`.
+#[test]
+fn a_misspelt_key_in_any_table_is_refused_by_both() {
+    let management_tls = "[daemon.management.tls]\ncertificate = \"c.pem\"\n\
+                          private_key = \"k.pem\"\nclient_ca = \"ca.pem\"\n";
+    // (where the key goes, the misspelt key, the table the error names)
+    let cases = [
+        ("[daemon]\n", "hold_tme = 30", "[daemon]"),
+        (
+            "[daemon.management]\n",
+            "adress = \"127.0.0.1\"",
+            "[daemon.management]",
+        ),
+        (
+            management_tls,
+            "read_client = []",
+            "[daemon.management.tls]",
+        ),
+        (
+            "[daemon.rpki]\nhost = \"127.0.0.1\"\n",
+            "rejectinvalid = false",
+            "[daemon.rpki]",
+        ),
+        (
+            "[[peers]]\naddress = \"192.0.2.1\"\nremote_as = 65002\n",
+            "max_prefix = 10",
+            "[[peers]]",
+        ),
+    ];
+    for (table, line, name) in cases {
+        let head = format!("{BASE}{}", ports());
+        // `[daemon]` keys go in the `[daemon]` table that `BASE` opens.
+        let text = if table == "[daemon]\n" {
+            format!("{head}{line}\n")
+        } else {
+            format!("{head}\n{table}{line}\n")
+        };
+        let line_no = text.lines().position(|l| l == line).unwrap() + 1;
+        let key = line.split(' ').next().unwrap();
+        let site = Site::new(&text);
+        let before = site.files();
+
+        let checked = site.check();
+        assert_eq!(
+            checked.status.code(),
+            Some(1),
+            "{name}: {}",
+            stderr(&checked)
+        );
+        let err = stderr(&checked);
+        assert!(
+            err.contains(&format!("unknown field `{key}` in {name}")),
+            "{name}: {err}"
+        );
+        assert!(
+            err.trim_end().ends_with(&format!("(line {line_no})")),
+            "{name}: {err}"
+        );
+        assert!(stdout(&checked).is_empty(), "{name}: {}", stdout(&checked));
+
+        let started = site
+            .start(Duration::from_secs(30))
+            .expect("a refused start must exit, not run");
+        assert_eq!(started.status.code(), Some(1), "{name}");
+        assert_eq!(stderr(&started), err, "{name}: check and start disagree");
+        assert_eq!(before, site.files(), "{name}: a file was written");
+    }
+
+    // The issue's own file: two typos, the first reported.
+    let site = Site::new(&format!(
+        "[daemon]\nlocal_as = 65002\nhold_tme = 30\nbgp_id = \"10.0.0.2\"\n{}\n\
+         [[peers]]\naddress = \"10.0.0.1\"\nremote_as = 65001\nimport_default = \"accept\"\n\
+         export_default = \"accept\"\nmax_prefixes = 10\n",
+        ports()
+    ));
+    let output = site.check();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("unknown field `hold_tme` in [daemon]"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn check_does_not_tighten_the_sidecars_permissions() {
