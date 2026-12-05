@@ -1873,6 +1873,59 @@ reuses a path that is already tested.
 
 ---
 
+## ADR-031 — Coverage reports the product and the test tooling separately
+
+**Date:** 2026-12-04  
+**Status:** Accepted
+
+### Context
+
+Codecov reported one number for the whole workspace. Adding the soak harness and the
+head-to-head benchmark tooling to `pathvector-loadtest` lowered it from about 98% to about
+92%, although coverage of the daemon and its libraries did not drop (about 97%). The
+coverage job also ran only on `main`, so a PR showed no coverage of the lines it changed.
+
+### Decision
+
+1. `codecov.yml` defines two components: **product** (the daemon, the CLI and the library
+   crates) and **tooling** (`pathvector-e2e`, `-fuzz`, `-loadtest`, `-mrt`, `-stress`).
+   Tooling coverage is still uploaded and shown; it is not ignored.
+2. The headline `codecov/project` status covers product paths only. A separate
+   `codecov/project/tooling` status is informational. The README badge still shows the
+   whole workspace; switch it to `badge.svg?component=product` once Codecov reports the
+   product component for `main` (until then that badge reads "unknown").
+3. The coverage job runs on pull requests, and `codecov/patch` reports coverage of the
+   changed lines. It is informational: it always passes.
+
+### Why patch coverage is informational
+
+* Coverage measures which lines ran, not whether a test checks the right outcome
+  (ENGINEERING_PRINCIPLES.md, "Validate the tests and their oracles"). A hard gate invites
+  tests written to touch lines rather than to check behavior.
+* Some changed lines can't be run in a unit test (binary `main`, real-terminal paths,
+  Linux-only kernel calls; see TESTING.md). A blocking gate would need exclusions or
+  overrides for those.
+* With `target: auto`, the bar is the base commit's whole-workspace coverage. While the
+  tooling crates sit far below the product crates, that bar is not a meaningful threshold
+  for either.
+
+The number is shown on every PR, so a reviewer can ask about untested changes. Making it
+blocking later is a one-line change once a target has been chosen from observed values.
+
+### Consequences
+
+* Each PR runs the coverage job (about ten minutes, in parallel with the other jobs).
+* A new workspace crate must be added to one of the two path lists in `codecov.yml`, or it
+  counts toward neither component nor the headline status.
+* In the negative controls Codecov did not post any `codecov/project` status. Its pricing
+  page lists project coverage only on the Pro plan, which is the likely reason. The controls
+  on #416 confirmed that components and the informational patch status work, and that the
+  product component dropped from 96.90% to 94.27% when untested product code was added,
+  but no project status was posted to pass or fail. The status configuration takes effect
+  only on a plan that includes project coverage.
+
+---
+
 ## ADR-032 — A dead session task is a lost connection, and is replaced after a backoff
 
 **Date:** 2026-12-04  
@@ -2206,3 +2259,143 @@ Rejected:
   forwards through the Loc-RIB at a high rate would need its own structure.
 - `pathvector-rib` no longer depends on `routemap` (`pathvector-policy` and
   `pathvector-rpki` still do).
+
+---
+
+## ADR-055 — IPv4 unicast is negotiated per session; an OPEN with no Multiprotocol capability negotiates it
+
+**Date:** 2026-12-04  
+**Status:** Accepted (issue #426)
+
+### Context
+
+pathvectord treated IPv4 unicast as negotiated with every peer. A peer whose OPEN listed
+only `<AFI=2, SAFI=1>` (a BIRD receiver with an `ipv6` channel only) was walked the IPv4
+table, sent IPv4 changes, and sent the IPv4 End-of-RIB, a 23-octet UPDATE, which was seen
+on the wire. IPv6 had been gated on the peer's capability (`ipv6_capable_peers`) all
+along.
+
+- RFC 4760 §8: "To have a bi-directional exchange of routing information for a particular
+  <AFI, SAFI> between a pair of BGP speakers, each such speaker MUST advertise to the
+  other (via the Capability Advertisement mechanism) the capability to support that
+  particular <AFI, SAFI> route."
+- RFC 5492 §3: "a given capability can be used on a peering if that capability has been
+  advertised by both peers. If either peer has not advertised it, the capability cannot
+  be used."
+- RFC 4724 §3: routes are "explicitly associated with a particular AFI and SAFI using the
+  encoding of [BGP-MP] or implicitly associated with <AFI=IPv4, SAFI=Unicast> if using the
+  encoding of [BGP-4]". IPv4 routes in the base UPDATE fields are `<1, 1>` routes, and
+  §8's MUST covers them.
+- RFC 4724 §2: "For the IPv4 unicast address family, the End-of-RIB marker is an UPDATE
+  message with the minimum length". It marks the completion of that family's initial
+  update.
+
+No later RFC amends these clauses: RFC 7606 updates RFC 4760 for error handling only,
+RFC 8538 updates RFC 4724 for NOTIFICATION handling only, and RFC 8810 updates RFC 5492
+to deprecate capability codes only.
+
+RFC 4760 does not say what a peer that lists no Multiprotocol capability at all has
+negotiated. Such a peer is a base BGP-4 speaker (RFC 4271), whose only family is IPv4
+unicast and whose routes are implicitly `<1, 1>`.
+
+### Decision
+
+1. IPv4 unicast is negotiated with a peer if its OPEN lists the Multiprotocol capability
+   for `<1, 1>`, or lists no Multiprotocol capability at all
+   (`capabilities::negotiates_ipv4_unicast`). A peer that lists only other families,
+   `<2, 1>` or `<1, 2>` for example, has not negotiated it. This is the rule the session
+   already applied to our own OPEN when answering ROUTE-REFRESH (`advertised_family`).
+   Our own OPEN always lists `<1, 1>` (`build_local_capabilities`), so the peer's OPEN
+   decides.
+2. `ipv4_capable_peers` holds the established peers with IPv4 unicast negotiated. It has
+   the same lifecycle as `ipv6_capable_peers`: set or cleared at every `on_established`
+   from that session's OPEN, and cleared by `on_terminated` (which a dead session task's
+   teardown also runs, ADR-032) and `remove_peer`. A reconnect therefore never inherits
+   the previous session's families.
+3. Every IPv4 send path checks it: the table walk (`walkable_v4`, which covers the
+   initial dump and its End-of-RIB, the selection-deferral catch-up, ROUTE-REFRESH and
+   export-policy re-walks), incremental propagation (`propagate_to_all_peers`, which
+   covers origination, import-policy changes, MRAI flushes and next-hop re-resolution),
+   a session loss's re-propagation (`repropagate_peer_prefixes_v4`), and the Graceful
+   Restart stale prune (`prune_stale_nlri`). An `EXACT` origination is judged only at
+   peers that negotiated the family (`unmet_required_next_hop_v4`).
+4. RFC 4724 §4.1's selection-deferral wait-set for IPv4 excludes peers that did not
+   negotiate IPv4 unicast, as the IPv6 wait-set already excluded peers without IPv6
+   unicast: such a peer has no IPv4 End-of-RIB to send, so waiting for it only ran the
+   Selection_Deferral_Timer out.
+
+Rejected:
+
+- **Treating a peer with no Multiprotocol capability as having negotiated nothing.**
+  RFC 4760 §8 is about Multiprotocol Extensions; a base BGP-4 speaker uses none, and
+  RFC 4724 §3 associates its routes with `<1, 1>`. Sending it nothing would break every
+  peer that does not implement RFC 4760, and it is not what other implementations do.
+- **Gating in the pump, where UPDATEs are packed.** The Adj-RIB-Out would still record
+  routes the peer was never sent, and management listings and `advertised_next_hops`
+  read it.
+
+### Consequences
+
+- A peer that lists `<2, 1>` only gets no IPv4 UPDATE and no IPv4 End-of-RIB; its IPv4
+  Adj-RIB-Out stays empty.
+- Inbound is unchanged: IPv4 NLRI from a peer that did not negotiate IPv4 unicast is
+  still accepted, as IPv6 NLRI from a peer that did not negotiate IPv6 unicast is.
+  RFC 4760 §8 states what each side must advertise, not what a receiver does with a
+  family it did not negotiate. See #426.
+
+---
+
+## ADR-056 — The configuration file and the sidecar refuse a key they do not define
+
+**Date:** 2026-12
+**Status:** Accepted
+
+### Context
+
+Issue #438: only `[daemon.management]` and `[daemon.management.tls]` refused an
+unknown key. The top level, `[daemon]`, `[daemon.rpki]` and `[[peers]]` dropped one,
+so `max_prefixes = 10` (the real keys are `max_prefixes_v4` and `max_prefixes_v6`)
+left a peer with no prefix limit and `pathvectord check` reported `ok`. A safety
+setting that is silently off is worse than a start that does not happen.
+
+The dynamic-peer sidecar (`persistence/format.rs`, #295) already refused an unknown
+key in an entry, and gave the format a version so that a file from a newer build is
+refused as newer rather than as corrupt.
+
+Refusing unknown keys has a cost for rollback (#238): a file that uses a key added in
+a later release is refused by an earlier binary, where it used to start without the
+setting.
+
+### Decision
+
+1. **Every table of the configuration file refuses an unknown key**
+   (`#[serde(deny_unknown_fields)]` on `Config`, `DaemonConfig`, `RpkiConfig` and
+   `PeerConfig`, as on the management tables). No struct is flattened or untagged, so
+   the attribute covers each table. The error names the key, its table and its line,
+   and quotes no value. The table is found from the parsed document (which key's span
+   holds the error), not by scanning the text for a header, and its name is printed
+   only from a fixed list of this file's tables. A scan of the text read a header-shaped
+   line inside a multiline `md5_password` as the table and printed the password (PR #441
+   review); with neither the scan nor text copied into the name, a value cannot reach it.
+2. **A renamed key keeps its old spelling** with `#[serde(alias = "…")]` for at least
+   one release, and the changelog names both. No key has been renamed yet (checked
+   against the code, `CHANGELOG.md` and `changelog.d/`), so there is no alias today.
+3. **The sidecar stays strict, as before.** Every peer entry key is listed
+   (`PEER_KEYS`) and anything else is refused; a new key needs a new format version.
+   Tolerating unknown keys there would let an earlier build rewrite the file without
+   them, losing a setting the operator made over gRPC with no error. Refusing makes a
+   rollback across a format change visible at `check`, and the operator decides.
+4. **Rollback across a new key is refused, not degraded.** An earlier binary refuses a
+   file with a key it does not know. Run `pathvectord check` with the binary being
+   rolled back to; it names the key to remove. This is preferred to starting without a
+   setting the operator wrote down.
+
+### Consequences
+
+- A file that started before can be refused after the upgrade. The changelog says how
+  to find the key; it had no effect before.
+- `config::examples_tests` loads every example configuration in the repository, so a
+  document that shows a key the parser does not define fails a test.
+- serde does not support `deny_unknown_fields` together with `#[serde(flatten)]`.
+  A flattened or untagged configuration struct needs its own check of unknown keys;
+  the per-table tests fail if one is added without it.

@@ -59,6 +59,7 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 
 use super::{DaemonState, build_daemon};
 use crate::config;
+use crate::lock_timing::trace::Hold;
 
 const LOCAL_AS: u32 = 65001;
 /// iBGP: over loopback an eBGP peer would be sent nothing (the rewritten
@@ -855,17 +856,21 @@ fn dump_route(prefix: Nlri<Ipv4Addr>, med: u32) -> pathvector_rib::Route<Ipv4Add
     builder.build()
 }
 
-/// What a large dump showed, from the lock's own metrics and the peer.
+/// What a large dump showed, from a trace of the state lock and the peer.
 struct LargeDump {
-    /// The longest hold of the state lock, and where it was taken.
-    longest_hold: (f64, String),
-    /// The longest a management request (a write every 2 ms through the
-    /// dump, from another thread) waited for the lock.
-    longest_wait: f64,
+    /// Every timed hold of the state lock from the start of the dump.
+    holds: Vec<Hold>,
+    /// Each time a management request (a write every 2 ms through the dump,
+    /// from another thread) found the lock taken: when it was queued for the
+    /// lock, and when it had it.
+    waits: Vec<(Instant, Instant)>,
     /// A block and its unblock made during the dump: how long each call took
     /// (wait and hold), and how long until the peer saw it.
     block: (Duration, Duration),
     unblock: (Duration, Duration),
+    /// When the block and the unblock were asked for, by the kind of their
+    /// holds.
+    calls: [(&'static str, Instant); 2],
     /// End-of-RIB had not yet come when the block reached the peer.
     block_mid_dump: bool,
     /// The initial walk had yet to reach the block's prefix when it was made.
@@ -907,24 +912,69 @@ fn samples_by_kind(
 /// Sends a [`LARGE_DUMP`]-route table, 50 routes per attribute set, to a peer that reads
 /// as fast as it can, with the daemon's own hold limits, while a management
 /// writer takes the lock every 2 ms; blocks and unblocks a prefix once the
-/// dump is under way. The lock's hold and wait times are read from its
-/// metrics (`lock_timing`), recorded on this thread: the test's runtime runs
-/// the event loop, the sessions and the peer on it.
+/// dump is under way. The lock's holds are traced (`lock_timing::trace`) on
+/// this thread: the test's runtime runs the event loop, the sessions and the
+/// peer on it.
 async fn large_dump() -> LargeDump {
     large_dump_or_its_start(false)
         .await
         .expect("the whole dump")
 }
 
-/// The longest hold of the state lock in `snapshotter`'s holds, and its kind.
-fn longest_hold(snapshotter: &metrics_util::debugging::Snapshotter) -> (f64, String) {
-    samples_by_kind(
-        snapshotter.snapshot(),
-        "pathvectord_state_lock_hold_seconds",
-    )
-    .iter()
-    .flat_map(|(kind, v)| v.iter().map(move |&s| (s, kind.clone())))
-    .fold((0.0, String::new()), |a, b| if b.0 > a.0 { b } else { a })
+/// How much work a hold did: the CPU time its thread spent in it. Its
+/// wall-clock time also counts any time the OS gave the CPU to another
+/// thread, which on a loaded machine can be tens of milliseconds of no work
+/// of the daemon's (#253).
+fn work(hold: &Hold) -> Duration {
+    hold.cpu
+        .expect("the test's runtime has one thread: a hold ends where it began")
+}
+
+/// The hold that did the most work, if any.
+fn most_work(holds: &[Hold]) -> Option<&Hold> {
+    holds.iter().max_by_key(|h| work(h))
+}
+
+/// The holds that did more than `bound` of work.
+///
+/// Time a hold's thread was blocked is printed, not bounded. Under load it
+/// was: a pump hold of 2.5 ms of CPU time was blocked for 179 ms, while the
+/// thread was not waiting for a CPU. Nothing in a pump sleeps or does
+/// blocking I/O. The likeliest cause is a lock shared with another thread,
+/// such as the allocator's or the kernel's memory map, held by a thread the
+/// OS had descheduled. A test cannot tell that apart from the daemon
+/// blocking, so a bound on it would fail for the machine's load (#253).
+fn over_the_bound(holds: &[Hold], bound: Duration) -> Vec<&Hold> {
+    holds.iter().filter(|h| work(h) > bound).collect()
+}
+
+/// The most holds of the event loop (every kind but the test's own `grpc_`
+/// calls) that began while one of `waits` was queued, and that wait.
+///
+/// tokio's `RwLock` queues requests in order, and the event loop, one task,
+/// asks for the lock again only after it lets it go. So a writer that queues
+/// waits for the hold under way, or for the one the event loop had queued
+/// already, and not for the one after: at most one begins while it waits.
+/// (The hold under way can be stamped after the writer queued, if its
+/// thread was descheduled in between; it is the only one then.) Counting
+/// holds needs no real-time tolerance: a writer descheduled once it is
+/// queued, or once it has the lock, waits longer but through no more holds.
+fn most_holds_waited_through(
+    holds: &[Hold],
+    waits: &[(Instant, Instant)],
+) -> (usize, Option<(Instant, Instant)>) {
+    waits
+        .iter()
+        .map(|&(queued, granted)| {
+            let n = holds
+                .iter()
+                .filter(|h| !h.kind.starts_with("grpc_"))
+                .filter(|h| h.acquired > queued && h.acquired < granted)
+                .count();
+            (n, Some((queued, granted)))
+        })
+        .max_by_key(|&(n, _)| n)
+        .unwrap_or((0, None))
 }
 
 /// [`large_dump`]; or, if `start_only`, the longest hold until the peer has
@@ -937,6 +987,7 @@ async fn large_dump_or_its_start(start_only: bool) -> Option<LargeDump> {
     let _recording = metrics::set_default_local_recorder(&recorder);
 
     let daemon = Daemon::start(&[FIRST_PEER], |_| {}).await;
+    let tracing = crate::lock_timing::trace::start(&daemon.state);
     {
         let mut state = daemon.state.write().await;
         state.hold_limits = super::outbound_queue::HoldLimits::DAEMON;
@@ -951,14 +1002,22 @@ async fn large_dump_or_its_start(start_only: bool) -> Option<LargeDump> {
         );
     }
     let mut peer = daemon.accept(0).await;
+    // RFC 4271 §4.4: a peer sends KEEPALIVEs within its hold time. On a
+    // loaded machine the dump can outlast the 90 s hold time, and a peer
+    // that only reads is then closed with Hold Timer Expired (#253).
+    let _alive = peer.keep_alive();
     if start_only {
         while peer.table.len() < 1000 {
             peer.next_update().await;
         }
-        let (hold, kind) = longest_hold(&snapshotter);
-        eprintln!("one pass: a {hold} s hold, at {kind}");
-        let bound = (super::outbound_queue::HOLD_TIME + HOLD_TOLERANCE).as_secs_f64();
-        assert!(hold > bound, "the check missed a {hold} s hold at {kind}");
+        let holds = tracing.holds();
+        let most = most_work(&holds).expect("holds were traced");
+        eprintln!("one pass: {most:?}");
+        let bound = super::outbound_queue::HOLD_TIME + HOLD_TOLERANCE;
+        assert!(
+            !over_the_bound(&holds, bound).is_empty(),
+            "the check missed {most:?}"
+        );
         return None;
     }
 
@@ -975,14 +1034,29 @@ async fn large_dump_or_its_start(start_only: bool) -> Option<LargeDump> {
                 .build()
                 .unwrap();
             runtime.block_on(async move {
-                let mut longest = Duration::ZERO;
+                let mut waits = Vec::new();
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let asked = Instant::now();
-                    drop(state.write().await);
-                    longest = longest.max(asked.elapsed());
+                    // Polled once, a request that cannot have the lock is
+                    // queued for it; the wait is timed from then.
+                    let mut write = std::pin::pin!(state.write());
+                    let ready = std::future::poll_fn(|cx| {
+                        std::task::Poll::Ready(match write.as_mut().poll(cx) {
+                            std::task::Poll::Ready(guard) => Some(guard),
+                            std::task::Poll::Pending => None,
+                        })
+                    })
+                    .await;
+                    if let Some(guard) = ready {
+                        drop(guard);
+                    } else {
+                        let queued = Instant::now();
+                        let guard = write.await;
+                        waits.push((queued, Instant::now()));
+                        drop(guard);
+                    }
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
-                longest
+                waits
             })
         })
     };
@@ -996,6 +1070,7 @@ async fn large_dump_or_its_start(start_only: bool) -> Option<LargeDump> {
     let blocked = Nlri::new(Ipv4Addr::new(10, 3, 0, 0), 24).unwrap();
     let received_before = peer.table.len();
     let at = Instant::now();
+    let block_called = at;
     let ahead = {
         let mut state = crate::lock_timing::write_timed(&daemon.state, "grpc_originate").await;
         let ahead = state.outbound.values().any(|q| {
@@ -1014,6 +1089,7 @@ async fn large_dump_or_its_start(start_only: bool) -> Option<LargeDump> {
     let block_mid_dump = peer.end_of_ribs == 0;
     let block_received = (received_before, peer.table.len() - 1);
     let at = Instant::now();
+    let unblock_called = at;
     crate::lock_timing::write_timed(&daemon.state, "grpc_withdraw")
         .await
         .withdraw_originated_routes(&[blocked]);
@@ -1035,17 +1111,17 @@ async fn large_dump_or_its_start(start_only: bool) -> Option<LargeDump> {
         .max()
         .unwrap_or_default();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let longest_wait = manager.join().unwrap().as_secs_f64();
+    let waits = manager.join().unwrap();
 
-    let holds = samples_by_kind(
+    // Wall-clock times, from the lock's metrics, for the record: they
+    // include time the OS kept a thread off the CPU, so no check uses them.
+    let wall = samples_by_kind(
         snapshotter.snapshot(),
         "pathvectord_state_lock_hold_seconds",
     );
-    let longest_hold = longest_hold(&snapshotter);
     eprintln!(
-        "holds per kind (count, max s, total s): {:?}",
-        holds
-            .iter()
+        "wall-clock holds per kind (count, max s, total s): {:?}",
+        wall.iter()
             .map(|(k, v)| (
                 k,
                 v.len(),
@@ -1054,11 +1130,20 @@ async fn large_dump_or_its_start(start_only: bool) -> Option<LargeDump> {
             ))
             .collect::<Vec<_>>()
     );
+    let longest_wait = waits.iter().map(|(q, g)| *g - *q).max();
+    eprintln!(
+        "management writes: {} waits, the longest {longest_wait:?} wall-clock",
+        waits.len()
+    );
     Some(LargeDump {
-        longest_hold,
-        longest_wait,
+        holds: tracing.holds(),
+        waits,
         block,
         unblock,
+        calls: [
+            ("grpc_originate", block_called),
+            ("grpc_withdraw", unblock_called),
+        ],
         block_mid_dump,
         block_ahead: ahead,
         walked_peak,
@@ -1066,39 +1151,73 @@ async fn large_dump_or_its_start(start_only: bool) -> Option<LargeDump> {
     })
 }
 
-/// How far past `HOLD_TIME` a hold may run in these tests: the clock is read
-/// every 64 prefixes and after each UPDATE, and an unoptimised test build on
-/// a shared machine is slow and noisy. Still two orders of magnitude below
-/// what one pass over the table takes (see the negative control below).
+/// How far past `HOLD_TIME` a hold's work (CPU time) may run in these tests:
+/// the clock is read every 64 prefixes and after each UPDATE, and an
+/// unoptimised test build is slow. Still two orders of magnitude below what
+/// one pass over the table takes (see the negative control below).
 const HOLD_TOLERANCE: Duration = Duration::from_millis(40);
 
-/// #281 part 3: no hold of the state lock during a large dump lasts longer
-/// than `HOLD_TIME` plus [`HOLD_TOLERANCE`], so a management request queued
-/// behind the dump waits no longer than that either (tokio's `RwLock` is
-/// fair: a queued writer gets the lock before the event loop takes it
-/// again). And a block made during the dump, and its unblock, reach the peer
-/// well before the dump would otherwise end.
+/// #281 part 3: no hold of the state lock during a large dump does more than
+/// `HOLD_TIME` plus [`HOLD_TOLERANCE`] of work (CPU time); and a management
+/// request queued behind the dump waits through at most one of them (tokio's
+/// `RwLock` is fair: a queued writer gets the lock before the event loop
+/// takes it again). So it waits for no more than one bounded hold. And a
+/// block made during the dump, and its unblock, reach the peer well before
+/// the dump would otherwise end.
+///
+/// Work is CPU time and waits are counted in holds, not wall-clock time: on
+/// a loaded machine the OS can keep the thread holding the lock, or the
+/// writer once it has it, off the CPU for tens of milliseconds, which is no
+/// work of the daemon's (#253: a wall-clock bound failed so, by 1.4 ms).
 #[tokio::test]
 async fn no_hold_of_the_state_lock_during_a_large_dump_outlasts_its_bound() {
-    let bound = (super::outbound_queue::HOLD_TIME + HOLD_TOLERANCE).as_secs_f64();
+    let bound = super::outbound_queue::HOLD_TIME + HOLD_TOLERANCE;
     let dump = large_dump().await;
-    let (hold, kind) = &dump.longest_hold;
-    assert!(
-        *hold <= bound,
-        "a {hold} s hold, at {kind}; bound {bound} s"
+    let most = most_work(&dump.holds).expect("holds were traced");
+    eprintln!(
+        "most work in one hold: {:?} of CPU time ({:?} wall-clock), at {}",
+        work(most),
+        most.wall,
+        most.kind
+    );
+    eprintln!(
+        "longest blocked in one hold: {:?}; longest wall-clock hold: {:?}",
+        dump.holds.iter().filter_map(|h| h.blocked).max(),
+        dump.holds.iter().map(|h| h.wall).max()
     );
     assert!(
-        dump.longest_wait <= bound,
-        "a management write waited {} s; bound {bound} s",
-        dump.longest_wait
+        dump.holds.iter().any(|h| h.kind == "outbound_pump"),
+        "precondition: the dump was pumped in holds of its own"
+    );
+    let over = over_the_bound(&dump.holds, bound);
+    assert!(over.is_empty(), "holds over the {bound:?} bound: {over:?}");
+    let (through, wait) = most_holds_waited_through(&dump.holds, &dump.waits);
+    assert!(
+        !dump.waits.is_empty(),
+        "precondition: a management write queued behind a hold"
+    );
+    assert!(
+        through <= 1,
+        "a management write waited through {through} of the event loop's holds: {wait:?}"
     );
     eprintln!(
         "block: call {:?}, at the peer after {:?}, with {:?} of {LARGE_DUMP} dump prefixes \
          received before it was made and when it arrived; unblock: call {:?}, at the peer after {:?}",
         dump.block.0, dump.block.1, dump.block_received, dump.unblock.0, dump.unblock.1
     );
-    for (what, (call, _)) in [("block", dump.block), ("unblock", dump.unblock)] {
-        assert!(call.as_secs_f64() <= bound, "the {what} call took {call:?}");
+    // Each call's own hold is among those bounded above; it waited through
+    // at most one of the event loop's.
+    for (kind, called) in dump.calls {
+        let hold = dump
+            .holds
+            .iter()
+            .find(|h| h.kind == kind)
+            .unwrap_or_else(|| panic!("no {kind} hold was traced"));
+        let (through, _) = most_holds_waited_through(&dump.holds, &[(called, hold.acquired)]);
+        assert!(
+            through <= 1,
+            "the {kind} call waited through {through} of the event loop's holds"
+        );
     }
     // Not held back by the dump: it arrives before End-of-RIB, behind what
     // the connection had buffered and a few of the walk's UPDATEs, not
@@ -1132,6 +1251,43 @@ async fn no_hold_of_the_state_lock_during_a_large_dump_outlasts_its_bound() {
 async fn the_hold_bound_check_fails_against_a_one_pass_mark() {
     let _on = super::mutants::activate(super::mutants::Mutant::WholeTableInOneStep);
     assert!(large_dump_or_its_start(true).await.is_none());
+}
+
+/// Negative control for the checks on a recorded trace: a writer the event
+/// loop took the lock ahead of twice, and a hold that did too much work, are
+/// each caught; the test's own calls are not counted against a writer, and
+/// a hold that took long only in wall-clock time (its thread off the CPU) is
+/// not over the bound.
+#[test]
+fn the_trace_checks_catch_what_they_bound() {
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    let hold = |kind, at, wall, cpu, blocked| Hold {
+        kind,
+        acquired: t0 + ms(at),
+        wall: ms(wall),
+        cpu: Some(ms(cpu)),
+        blocked: Some(ms(blocked)),
+    };
+    let holds = [
+        hold("outbound_pump", 1, 2, 2, 0),
+        hold("grpc_originate", 3, 1, 1, 0),
+        hold("outbound_pump", 5, 2, 2, 0),
+    ];
+    // Queued from 0 to 4 ms: one of the event loop's holds and the test's call.
+    assert_eq!(most_holds_waited_through(&holds, &[(t0, t0 + ms(4))]).0, 1);
+    // Queued from 0 to 6 ms: two of the event loop's holds went first.
+    assert_eq!(
+        most_holds_waited_through(&holds, &[(t0, t0 + ms(4)), (t0, t0 + ms(6))]).0,
+        2
+    );
+
+    let bound = ms(10);
+    assert!(over_the_bound(&holds, bound).is_empty());
+    let descheduled = hold("outbound_pump", 7, 500, 3, 0);
+    assert!(over_the_bound(&[descheduled], bound).is_empty());
+    let busy = hold("outbound_pump", 7, 11, 11, 0);
+    assert_eq!(over_the_bound(&[busy], bound).len(), 1);
 }
 
 /// Negative control: with a change ahead of the initial walk left to the

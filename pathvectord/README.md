@@ -180,7 +180,17 @@ same peer rules, so it cannot be added if the file would be refused for it.
 
 Syntax, type, and credential-construction errors stop decoding at the first error: a file
 that is not TOML, a value that is not of its field's type (`local_as = "x"`, `bgp_id =
-"10.0.0"`), or an `md5_password` that is empty or longer than 80 bytes. Once decoding
+"10.0.0"`), a key that its table does not define, or an `md5_password` that is empty or
+longer than 80 bytes. Every table refuses an unknown key, so a misspelt setting is an
+error rather than a setting left at its default: `max_prefix = 10` under `[[peers]]` gives
+
+```text
+failed to parse config pathvectord.toml: unknown field `max_prefix` in [[peers]], expected one of `address`, … (line 11)
+```
+
+and the error names the key, its table and its line. The table, inline tables and dotted
+keys included, is found by parsing the file and printed from the fixed list of tables
+pathvectord defines; nothing from a value is ever printed. Once decoding
 succeeds, the check collects the remaining configuration errors together: a value of the
 right type that breaks a rule (`local_as = 0`, `bgp_id = "0.0.0.0"`) is reported with
 every other problem. Invalid MD5 passwords are rejected during decoding, so that a

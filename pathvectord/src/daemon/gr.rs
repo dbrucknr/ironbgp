@@ -410,6 +410,10 @@ impl DaemonState {
         let local_bgp_id = self.rib.local_bgp_id;
         let v4_deferred = self.selection_deferral.v4_deferred();
         for other_ip in other_peers {
+            // RFC 4760 §8, ADR-055.
+            if !self.ipv4_capable_peers.contains(&other_ip) {
+                continue;
+            }
             let other_type = self
                 .rib
                 .peer_types
@@ -581,6 +585,10 @@ impl DaemonState {
                 .get(&other_ip)
                 .copied()
                 .unwrap_or(PeerType::External);
+            // RFC 4760 §8, ADR-055.
+            if !self.ipv4_capable_peers.contains(&other_ip) {
+                continue;
+            }
             let Some(export_policy) = self.export_policies.get(&other_ip) else {
                 continue;
             };

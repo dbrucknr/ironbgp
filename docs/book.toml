@@ -1,0 +1,34 @@
+# The pathvector handbook. Build with `just docs-build` (scripts/gen-docs.py,
+# then `mdbook build docs`, then scripts/check-docs.py); preview with
+# `just docs-serve`. Pages under src/gen/ are rendered from repository files by
+# scripts/gen-docs.py and are not committed. See docs/src/about.md.
+
+[book]
+title = "pathvector handbook"
+description = "pathvector, a BGP implementation in Rust: concepts, guides and reference"
+language = "en"
+src = "src"
+
+[build]
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/dbrucknr/pathvector"
+edit-url-template = "https://github.com/dbrucknr/pathvector/edit/main/docs/{path}"
+no-section-label = true
+# Published at https://dbrucknr.github.io/pathvector/ (docs-pages.yml). The
+# 404 page needs the prefix to load its styles and scripts.
+site-url = "/pathvector/"
+
+[output.html.search]
+enable = true
+
+# Fails the build on a broken link between book pages. Links to files in the
+# repository (outside the book) go to GitHub and are checked by
+# scripts/check-docs.py instead. `optional` lets `mdbook serve` run without the
+# checker installed; CI installs it, so CI always checks.
+[output.linkcheck2]
+optional = true
+follow-web-links = false
+traverse-parent-directories = false
+warning-policy = "error"

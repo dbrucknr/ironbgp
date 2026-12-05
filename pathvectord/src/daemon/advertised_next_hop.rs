@@ -59,7 +59,9 @@ impl DaemonState {
     ///
     /// Peers whose session is not established are not judged: they are sent
     /// nothing now, and when one comes up the send path withholds the route
-    /// from it if it would be sent another next hop (`Export::NotSent`).
+    /// from it if it would be sent another next hop (`Export::NotSent`). Nor
+    /// are peers that did not negotiate IPv4 unicast, which are sent no IPv4
+    /// route (RFC 4760 §8, ADR-055).
     pub(crate) fn unmet_required_next_hop_v4(&self, route: &Route<Ipv4Addr>) -> Vec<UnmetNextHop> {
         debug_assert!(route.next_hop_required());
         let local_as = self.rib.local_as;
@@ -68,6 +70,7 @@ impl DaemonState {
             .rib
             .peer_types
             .iter()
+            .filter(|(ip, _)| self.ipv4_capable_peers.contains(ip))
             .map(|(&ip, &peer_type)| (ip, peer_type))
             .collect();
         peers.sort_by_key(|&(ip, _)| ip);

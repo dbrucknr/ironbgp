@@ -190,9 +190,9 @@ fn test_on_established_sends_v6_full_table_dump() {
 
     // RFC 4724 §4.1: v4 and v6 dumps are independently gated (each family
     // sends its own EOR right after its own flush), so the v6
-    // MP_REACH_NLRI is no longer guaranteed to be the very first message
-    // — the (empty here) v4 dump's EOR precedes it. Drain messages until
-    // the MP_REACH_NLRI UPDATE is found.
+    // MP_REACH_NLRI is not guaranteed to be the very first message for a
+    // peer with both families. Drain messages until the MP_REACH_NLRI
+    // UPDATE is found.
     let rx = rxs.get_mut(&peer_ip).unwrap();
     let has_mp_reach = std::iter::from_fn(|| rx.try_recv().ok()).any(|msg| {
         msg.attributes.iter().any(
