@@ -312,8 +312,10 @@ const MAX_SHUTDOWN_COMMUNICATION_LEN: u8 = 128;
 /// Encode a UTF-8 reason string into a CEASE NOTIFICATION `data` field per RFC 9003 §2.
 ///
 /// Wire format: one length byte followed by the UTF-8 string bytes.
-/// A longer string is silently cut to the whole characters that fit in 128
-/// bytes, so the field is always the valid UTF-8 that §2 requires.
+/// A longer string is cut to the whole characters that fit in 128 bytes, so
+/// the field is always the valid UTF-8 that §2 requires. `pathvectord` never
+/// relies on the cut: every message it sends is a `ShutdownMessage`, refused
+/// when the configuration is read if over 128 bytes (issue #341).
 #[must_use]
 pub fn encode_shutdown_message(msg: &str) -> Vec<u8> {
     let mut end = msg.len().min(usize::from(MAX_SHUTDOWN_COMMUNICATION_LEN));

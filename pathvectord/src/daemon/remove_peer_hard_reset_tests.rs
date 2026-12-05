@@ -93,12 +93,10 @@ async fn daemon(graceful_restart: bool, message: Option<&str>) -> Daemon {
         Daemon::start(None, None).await
     };
     if let Some(message) = message {
-        daemon
-            .state
-            .write()
-            .await
-            .shutdown_messages
-            .insert(PEER, message.to_owned());
+        daemon.state.write().await.shutdown_messages.insert(
+            PEER,
+            crate::shutdown::ShutdownMessage::try_from(message.to_owned()).unwrap(),
+        );
     }
     daemon
 }

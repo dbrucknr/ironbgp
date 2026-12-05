@@ -23,6 +23,7 @@ use pathvector_types::{Asn, PeerType, Role};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::persistence::{DaemonInstanceId, DynamicPeerStore, PeerPersistence, PolicyLedger};
+use crate::shutdown::ShutdownMessage;
 
 use super::{
     RibSnapshot,
@@ -183,7 +184,7 @@ pub(crate) struct DaemonState {
     /// CEASE/AdministrativeShutdown NOTIFICATION carries the reason. Not used
     /// by `RemovePeer`, which sends CEASE/PeerDeconfigured, a subcode RFC 9003
     /// §2 gives no Shutdown Communication (ADR-024).
-    pub(crate) shutdown_messages: HashMap<IpAddr, String>,
+    pub(crate) shutdown_messages: HashMap<IpAddr, ShutdownMessage>,
     /// Per-peer IPv4 prefix limit for RFC 4486 §4 enforcement.
     ///
     /// When a peer's `adj_rib_in.len()` (IPv4 only) exceeds this value after
@@ -391,7 +392,7 @@ impl DaemonState {
 
         let peer_remote_as = peers.iter().map(|p| (p.address, p.remote_as)).collect();
 
-        let shutdown_messages: HashMap<IpAddr, String> = peers
+        let shutdown_messages: HashMap<IpAddr, ShutdownMessage> = peers
             .iter()
             .filter_map(|p| p.shutdown_message.as_ref().map(|m| (p.address, m.clone())))
             .collect();

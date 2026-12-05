@@ -1748,7 +1748,9 @@ async fn remove_peer_with_shutdown_message_sends_peer_deconfigured_without_it() 
         originated_next_hop_v4: Default::default(),
         originated_next_hop_v6: Default::default(),
         hold_time: None,
-        shutdown_message: Some("planned maintenance".to_string()),
+        shutdown_message: Some(
+            crate::shutdown::ShutdownMessage::try_from("planned maintenance".to_string()).unwrap(),
+        ),
         connect_retry_time: None,
         max_prefixes_v4: None,
         max_prefixes_v6: None,
