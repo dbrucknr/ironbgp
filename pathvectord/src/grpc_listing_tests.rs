@@ -55,13 +55,25 @@ fn state() -> Arc<RwLock<DaemonState>> {
     Arc::new(RwLock::new(s))
 }
 
-/// Writes made while `listing` runs, and how many of them copied the RIB.
+/// No limit on the writes `writes_during` makes.
+const UNBOUNDED: u32 = u32::MAX;
+
+/// The most writes a watch test makes. Each write is one event on the
+/// daemon's route broadcast (capacity 1024, `DaemonState::new`), and the
+/// test reads none of them until the snapshot is done. More than 1024
+/// unread events correctly end the stream with "fell behind" (`DataLoss`),
+/// which a loaded runner reached in 27 of 30 runs.
+const WATCH_WRITES: u32 = 512;
+
+/// Writes made while `listing` runs (at most `limit`), and how many of them
+/// copied the RIB.
 /// The writer runs on another worker thread, as a block's RPC would, and
 /// takes the write lock whenever the listing does not hold the read lock.
 /// (The listing runs on the test's own thread, where a mutant applies.)
 async fn writes_during<T>(
     state: &Arc<RwLock<DaemonState>>,
     listing: impl Future<Output = T>,
+    limit: u32,
 ) -> (T, u32, u32) {
     let listing_on = Arc::new(AtomicBool::new(true));
     let writer = tokio::spawn({
@@ -70,7 +82,7 @@ async fn writes_during<T>(
         async move {
             let (mut writes, mut copies) = (0, 0);
             let mut k = ROUTES * 2;
-            while listing_on.load(Ordering::Relaxed) {
+            while listing_on.load(Ordering::Relaxed) && writes < limit {
                 {
                     let mut s = state.write().await;
                     let before = Arc::as_ptr(&s.rib);
@@ -111,7 +123,7 @@ async fn list_all(state: &Arc<RwLock<DaemonState>>) -> Vec<proto::Route> {
 async fn writes_during_a_full_route_listing_do_not_copy_the_rib() {
     let state = state();
 
-    let (routes, writes, copies) = writes_during(&state, list_all(&state)).await;
+    let (routes, writes, copies) = writes_during(&state, list_all(&state), UNBOUNDED).await;
 
     assert!(writes > 0, "no write ran during the listing");
     assert_eq!(copies, 0, "{copies} of {writes} writes copied the RIB");
@@ -131,7 +143,7 @@ async fn the_copy_check_fails_when_a_listing_holds_the_snapshot() {
     let _mutant = activate(Mutant::ListingHoldsSnapshot);
     let state = state();
 
-    let (_, writes, copies) = writes_during(&state, list_all(&state)).await;
+    let (_, writes, copies) = writes_during(&state, list_all(&state), UNBOUNDED).await;
 
     assert!(writes > 0 && copies > 0, "writes {writes}, copies {copies}");
 }
@@ -148,7 +160,7 @@ async fn writes_during_a_paged_route_listing_do_not_copy_the_rib() {
         page_token: String::new(),
     }));
 
-    let (page, writes, copies) = writes_during(&state, listing).await;
+    let (page, writes, copies) = writes_during(&state, listing, UNBOUNDED).await;
 
     assert_eq!(page.unwrap().into_inner().routes.len(), 100);
     assert!(writes > 0, "no write ran during the listing");
@@ -165,7 +177,7 @@ async fn writes_during_a_watch_snapshot_do_not_copy_the_rib() {
         peer_address: String::new(),
     }));
 
-    let (stream, writes, copies) = writes_during(&state, watch).await;
+    let (stream, writes, copies) = writes_during(&state, watch, WATCH_WRITES).await;
 
     assert!(writes > 0, "no write ran during the snapshot");
     assert_eq!(copies, 0, "{copies} of {writes} writes copied the RIB");
@@ -200,7 +212,7 @@ async fn writes_during_a_full_originated_listing_do_not_copy_the_rib() {
         page_token: String::new(),
     }));
 
-    let (resp, writes, copies) = writes_during(&state, listing).await;
+    let (resp, writes, copies) = writes_during(&state, listing, UNBOUNDED).await;
 
     assert!(writes > 0, "no write ran during the listing");
     assert_eq!(copies, 0, "{copies} of {writes} writes copied the RIB");
