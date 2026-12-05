@@ -354,6 +354,18 @@ fn session_has_connection(rx: &mut mpsc::Receiver<SessionCommand>) -> bool {
     matches!(rx.try_recv(), Ok(SessionCommand::IncomingConnection(_)))
 }
 
+/// Waits for the daemon's decision on `client`, a connection it should
+/// refuse: `true` if it closed it and the session got no connection, `false`
+/// if the session got one first (or neither happened within [`DEADLINE`]).
+/// Waiting for the close, not for a quiet spell, is what makes "nothing was
+/// routed" mean something: once closed, the connection cannot be routed.
+async fn refused(client: TcpStream, rx: &mut mpsc::Receiver<SessionCommand>) -> bool {
+    tokio::select! {
+        closed = closed_by_daemon(client) => closed && !session_has_connection(rx),
+        Some(SessionCommand::IncomingConnection(_)) = rx.recv() => false,
+    }
+}
+
 /// `true` if the daemon closed `client` without sending anything.
 async fn closed_by_daemon(mut client: TcpStream) -> bool {
     let mut buf = [0u8; 1];
@@ -441,8 +453,10 @@ async fn add_peer_with_unenforceable_required_key_refuses_inbound() {
     );
 
     let client = TcpStream::connect(addr).await.unwrap();
-    assert!(closed_by_daemon(client).await);
-    assert!(!session_has_connection(&mut session_rx));
+    assert!(
+        refused(client, &mut session_rx).await,
+        "the connection was routed, or never closed"
+    );
 }
 
 /// `RemovePeer` takes the key off the listener (with the remove operation)
@@ -486,6 +500,20 @@ async fn remove_peer_removes_the_listener_key() {
 /// so a connection that finds the session also sees the key change.
 #[tokio::test]
 async fn connection_accepted_before_add_peer_is_not_routed_to_the_new_session() {
+    accepted_before_add_peer_body().await;
+}
+
+/// Negative control for [`refused`]: with `route_inbound`'s re-check of the
+/// connection's stamp switched off, the stale connection is routed, and the
+/// test fails at once rather than after a quiet spell.
+#[tokio::test]
+#[should_panic(expected = "the connection was routed, or never closed")]
+async fn the_refusal_check_fails_when_a_stale_connection_is_routed() {
+    let _on = super::mutants::activate(super::mutants::Mutant::StaleInboundRouted);
+    accepted_before_add_peer_body().await;
+}
+
+async fn accepted_before_add_peer_body() {
     let keys: Md5Keys<FakePort> = Arc::new(ListenerKeys::new(FakePort::new(true)));
     let mut listener =
         BgpListener::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&keys)).unwrap();
@@ -507,13 +535,29 @@ async fn connection_accepted_before_add_peer_is_not_routed_to_the_new_session() 
     incoming.write().await.insert(LOOPBACK, tx);
     super::peer::route_inbound(&listener, inbound, &incoming).await;
 
-    assert!(closed_by_daemon(client).await);
-    assert!(!session_has_connection(&mut session_rx));
+    assert!(
+        refused(client, &mut session_rx).await,
+        "the connection was routed, or never closed"
+    );
 }
 
 /// A peer without `md5_password` puts nothing on the listener.
 #[tokio::test]
 async fn add_peer_without_password_installs_nothing() {
+    without_password_body().await;
+}
+
+/// Negative control for [`applied`]: with the command processor dropping
+/// `AddPeer` and still answering the `CompleteReplay` behind it, the test
+/// fails on its precondition instead of finding nothing installed.
+#[tokio::test]
+#[should_panic(expected = "precondition: the peer was added")]
+async fn the_applied_wait_fails_when_add_peer_is_dropped() {
+    let _on = super::mutants::activate(super::mutants::Mutant::PeerChangesIgnored);
+    without_password_body().await;
+}
+
+async fn without_password_body() {
     let keys: Md5Keys<FakePort> = Arc::new(ListenerKeys::new(FakePort::new(true)));
     let incoming: Incoming = Arc::default();
     let _addr = start_listener(Arc::clone(&incoming), Arc::clone(&keys));
@@ -562,8 +606,10 @@ async fn static_peer_inbound_requires_the_key() {
         assert!(session_got_connection(&mut session_rx).await);
     } else {
         let client = connect(addr, None).await.expect("kernel does not check");
-        assert!(closed_by_daemon(client).await);
-        assert!(!session_has_connection(&mut session_rx));
+        assert!(
+            refused(client, &mut session_rx).await,
+            "the connection was routed, or never closed"
+        );
     }
 }
 
@@ -611,7 +657,9 @@ async fn dynamic_peer_inbound_requires_the_key_until_removed() {
         );
     } else {
         let client = connect(addr, None).await.expect("kernel does not check");
-        assert!(closed_by_daemon(client).await);
-        assert!(!session_has_connection(&mut session_rx));
+        assert!(
+            refused(client, &mut session_rx).await,
+            "the connection was routed, or never closed"
+        );
     }
 }

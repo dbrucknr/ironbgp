@@ -57,3 +57,24 @@ depends on.
     outlasted the 90 s hold time, and the daemon correctly closed the
     session with Hold Timer Expired.
   - **The fix.** The peer now keeps the session alive.
+
+Negative controls for the new waits. Each one breaks the condition a wait
+relies on and shows that the test then fails. The committed controls use
+two new `Mutant`s:
+- `the_applied_wait_fails_when_add_peer_is_dropped` and
+  `the_remove_peer_wait_fails_when_the_command_is_dropped`
+  (`Mutant::PeerChangesIgnored`). The command processor drops `AddPeer` and
+  `RemovePeer`, yet still answers the `CompleteReplay` queued behind them.
+  Both tests fail.
+- `the_refusal_check_fails_when_a_stale_connection_is_routed`
+  (`Mutant::StaleInboundRouted`). `route_inbound` skips its re-check of the
+  connection's stamp. The new `refused` helper waits for either the close or
+  a routed connection, so the test fails at once rather than after a timeout.
+- `a_read_is_refused_exactly_when_a_writer_is_queued` checks the detector
+  the policy-cancel wait uses, in both directions.
+- The policy-cancel test now asserts its precondition at the abort.
+
+Two controls were temporary source edits, recorded in #445:
+- A listener that never replaces its socket.
+- A listener that admits a connection whose required key cannot be
+  enforced.

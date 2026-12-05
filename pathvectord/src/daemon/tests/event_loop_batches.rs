@@ -2620,6 +2620,20 @@ async fn on_terminated_notify_true_sends_changed_broadcast() {
 /// the reconnect race window.
 #[tokio::test]
 async fn remove_peer_clears_incoming_senders() {
+    remove_peer_clears_incoming_senders_body().await;
+}
+
+/// Negative control for the `CompleteReplay` wait: with the command
+/// processor dropping `RemovePeer` and still answering the command behind
+/// it, the check fails.
+#[tokio::test]
+#[should_panic(expected = "incoming_senders must not contain the peer after RemovePeer")]
+async fn the_remove_peer_wait_fails_when_the_command_is_dropped() {
+    let _on = crate::daemon::mutants::activate(crate::daemon::mutants::Mutant::PeerChangesIgnored);
+    remove_peer_clears_incoming_senders_body().await;
+}
+
+async fn remove_peer_clears_incoming_senders_body() {
     struct NeverSpawned;
     impl SessionHandle for NeverSpawned {
         async fn start(&self) {}
