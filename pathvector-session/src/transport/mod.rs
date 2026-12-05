@@ -54,7 +54,7 @@ use crate::fsm::{Damping, refuses_retry};
 pub use crate::fsm::{IdleHoldPolicy, MIN_IDLE_HOLD_TIME};
 
 pub use link::{BgpReader, BgpTransport, BgpWriter, MessagesWritten};
-use link::{FramedBgpTransport, Link, Outbound, ready_now};
+use link::{CloseStep, FramedBgpTransport, Link, Outbound, ready_now};
 use outbox::Outbox;
 use schedule::{
     CLOSE_FLUSH_TIMEOUT, Deadlines, EventBacklogLimit, HoldGrace, Timer, Turns, WriteBatch,
@@ -693,7 +693,8 @@ struct Session<T: BgpTransport> {
     // Active connection — present when connected, None otherwise.
     link: Option<Link<T>>,
     // A connection that has been closed but is still taking its last bytes
-    // (normally a NOTIFICATION). Bounded by `Timer::CloseFlush`.
+    // (normally a NOTIFICATION), then waiting for the peer to end its side
+    // (see `Link::close_step`). Bounded by `Timer::CloseFlush`.
     closing: Option<Link<T>>,
     // Transport waiting to be activated on the first InitiateTcpConnect output.
     // Used by spawn_with to inject a pre-built transport without real TCP.
@@ -949,7 +950,11 @@ impl<T: BgpTransport> Session<T> {
     ///
     /// `Retired` follows the flush, and says how it went: seen any earlier, it
     /// could let the consumer end the process while the NOTIFICATION is still
-    /// in this task's buffer.
+    /// in this task's buffer. Unlike a session that carries on, a retiring
+    /// one does not wait for the peer to end the connection: it ends its own
+    /// side and discards what the peer has sent so far, so that a peer that
+    /// says nothing more sees the NOTIFICATION and the end of the stream
+    /// rather than a reset (see [`Link::close_step`]).
     async fn finish(mut self, exit: Exit) {
         // Before `Retired` can be seen, so that its receiver can tell this
         // session's senders from those of a replacement.
@@ -957,11 +962,15 @@ impl<T: BgpTransport> Session<T> {
         let closing = self.closing.take();
         let flush = async {
             let mut link = closing?;
-            let written = matches!(
-                tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, link.out.drain()).await,
-                Ok(Ok(()))
-            );
-            if !written {
+            let written = !link.out.is_flushing()
+                || matches!(
+                    tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, link.close_step()).await,
+                    Ok(CloseStep::Written(Ok(())))
+                );
+            if written {
+                link.out.shut_down();
+                let _ = ready_now(link.reader.discard_until_closed());
+            } else {
                 link.out.abort();
             }
             Some(written)
@@ -1019,6 +1028,13 @@ impl<T: BgpTransport> Session<T> {
             }
             self.restart_send_hold_timer();
             if let Some(timer) = self.turns.next(&self.deadlines, Instant::now()) {
+                // The peer's KEEPALIVE may be in the socket with the reactor
+                // yet to report it (see `HoldGrace`). `yield_now` resumes
+                // this task only after the reactor has turned, so the grace
+                // read in `on_hold_timer` sees what has arrived.
+                if timer == Timer::Hold && self.hold_grace.turn_reactor_first() {
+                    tokio::task::yield_now().await;
+                }
                 if let Some(input) = self.on_timer(timer) {
                     return input;
                 }
@@ -1040,7 +1056,7 @@ impl<T: BgpTransport> Session<T> {
                 Some(link) => (Some(&mut link.reader), Some(&mut link.out)),
                 None => (None, None),
             };
-            let closing = self.closing.as_mut().map(|l| &mut l.out);
+            let closing = self.closing.as_mut();
             // A staged candidate is read only until its OPEN has validated;
             // after that it is held pending a decision (see
             // `try_resolve_pending_candidate`). Its writer carries our OPEN
@@ -1069,11 +1085,21 @@ impl<T: BgpTransport> Session<T> {
                     }
                 }
 
-                result = drain_pending(closing) => {
-                    self.closed(result.is_ok());
-                    self.closing = None;
-                    self.deadlines.cancel(Timer::CloseFlush);
-                }
+                step = close_step(closing) => match step {
+                    // Written: the connection stays until the peer ends its
+                    // side, so that nothing of its is left unread when it is
+                    // dropped (RFC 1122 §4.2.2.13).
+                    CloseStep::Written(Ok(())) => self.closed(true),
+                    CloseStep::Written(Err(_)) => {
+                        self.closed(false);
+                        self.closing = None;
+                        self.deadlines.cancel(Timer::CloseFlush);
+                    }
+                    CloseStep::Ended => {
+                        self.closing = None;
+                        self.deadlines.cancel(Timer::CloseFlush);
+                    }
+                },
 
                 permit = reserve(blocked_events), if !reading => {
                     self.events.deliver(permit);
@@ -1343,7 +1369,11 @@ impl<T: BgpTransport> Session<T> {
                 None
             }
             Timer::CloseFlush => {
-                if let Some(mut link) = self.closing.take() {
+                // One that has written everything and is only waiting for the
+                // peer is dropped as it is: what it sent may still arrive.
+                if let Some(mut link) = self.closing.take()
+                    && link.out.is_flushing()
+                {
                     link.out.abort();
                     self.closed(false);
                 }
@@ -2351,9 +2381,16 @@ impl<T: BgpTransport> Session<T> {
     }
 
     /// Close the connection after letting it take what is already queued,
-    /// normally a NOTIFICATION. If it cannot at once, it carries on in the
-    /// background for at most [`CLOSE_FLUSH_TIMEOUT`], unless this teardown
-    /// must not wait (`abort_on_close`).
+    /// normally a NOTIFICATION. What it cannot take at once it takes in the
+    /// background, and then it waits for the peer to end the connection, for
+    /// at most [`CLOSE_FLUSH_TIMEOUT`] in all (see [`Link::close_step`]),
+    /// unless this teardown must not wait (`abort_on_close`).
+    ///
+    /// Dropped while the peer's data is still unread, the connection would
+    /// be reset, and whatever the kernel had not sent yet, the NOTIFICATION
+    /// among it, discarded (RFC 1122 §4.2.2.13). RFC 4271 §6 and §8.2.2
+    /// have the NOTIFICATION sent; RFC 9687 §4.3 excuses it only for
+    /// `SendHoldTimer_Expires`, where it may not delay the close.
     fn close_connection(&mut self) {
         if let Some(mut link) = self.link.take() {
             let flushed = if link.out.is_flushing() {
@@ -2362,23 +2399,35 @@ impl<T: BgpTransport> Session<T> {
                 Some(Ok(()))
             };
             match flushed {
+                Some(Ok(())) if !self.abort_on_close => {
+                    self.closed(true);
+                    link.out.shut_down();
+                    self.keep_closing(link);
+                }
                 Some(result) => self.closed(result.is_ok()),
                 None if self.abort_on_close => {
                     link.out.abort();
                     self.closed(false);
                 }
-                None => {
-                    // Whatever the older one was closing for, this one's
-                    // NOTIFICATION is the latest.
-                    if let Some(mut older) = self.closing.replace(link) {
-                        older.out.abort();
-                    }
-                    self.deadlines
-                        .arm(Timer::CloseFlush, Instant::now() + CLOSE_FLUSH_TIMEOUT);
-                }
+                None => self.keep_closing(link),
             }
         }
         self.drop_connection();
+    }
+
+    /// Finish closing `link` in the background (see [`Link::close_step`]),
+    /// for at most [`CLOSE_FLUSH_TIMEOUT`].
+    fn keep_closing(&mut self, link: Link<T>) {
+        // Whatever the older one was closing for, this one's NOTIFICATION is
+        // the latest. One that has written everything is only waiting for
+        // its peer and is dropped as it is.
+        if let Some(mut older) = self.closing.replace(link)
+            && older.out.is_flushing()
+        {
+            older.out.abort();
+        }
+        self.deadlines
+            .arm(Timer::CloseFlush, Instant::now() + CLOSE_FLUSH_TIMEOUT);
     }
 
     /// Closes a staged candidate the session does not keep, first sending
@@ -2418,11 +2467,10 @@ impl<T: BgpTransport> Session<T> {
                 link.out.abort();
                 return;
             }
-            if let Some(mut older) = self.closing.replace(link) {
-                older.out.abort();
-            }
-            self.deadlines
-                .arm(Timer::CloseFlush, Instant::now() + CLOSE_FLUSH_TIMEOUT);
+            self.keep_closing(link);
+        } else if self.closing.is_none() {
+            link.out.shut_down();
+            self.keep_closing(link);
         }
     }
 
@@ -2594,12 +2642,12 @@ async fn flush_pending<W: BgpWriter>(out: Option<&mut Outbound<W>>) -> io::Resul
     }
 }
 
-/// Resolves when `out` has written everything queued, or never if there is
-/// nothing to write.
-async fn drain_pending<W: BgpWriter>(out: Option<&mut Outbound<W>>) -> io::Result<()> {
-    match out {
-        Some(o) if o.is_flushing() => o.drain().await,
-        _ => std::future::pending().await,
+/// Takes the closing connection one step (see [`Link::close_step`]), or
+/// never resolves if there is none.
+async fn close_step<T: BgpTransport>(link: Option<&mut Link<T>>) -> CloseStep {
+    match link {
+        Some(link) => link.close_step().await,
+        None => std::future::pending().await,
     }
 }
 

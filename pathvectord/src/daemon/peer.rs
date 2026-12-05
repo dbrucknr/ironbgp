@@ -867,6 +867,15 @@ pub(super) async fn run_command_processor<H, F, P>(
             }
             else => break,
         };
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::PeerChangesIgnored)
+            && matches!(
+                cmd,
+                DaemonCommand::AddPeer(_) | DaemonCommand::RemovePeer(_)
+            )
+        {
+            continue;
+        }
         match cmd {
             DaemonCommand::Quiesce(reply) => {
                 // No peer changes after this: shutdown closes the sessions
@@ -1212,8 +1221,12 @@ pub(super) async fn route_inbound<P: TcpMd5Port>(
 ) {
     let peer = inbound.peer();
     let tx = incoming_senders.read().await.get(&peer.ip()).cloned();
+    #[cfg(test)]
+    let stale_routed = super::mutants::active(super::mutants::Mutant::StaleInboundRouted);
+    #[cfg(not(test))]
+    let stale_routed = false;
     match tx {
-        Some(_) if !listener.is_current(&inbound) => {
+        Some(_) if !stale_routed && !listener.is_current(&inbound) => {
             tracing::warn!(
                 %peer,
                 "rejecting inbound BGP connection: the peer's TCP MD5 key changed while it was \

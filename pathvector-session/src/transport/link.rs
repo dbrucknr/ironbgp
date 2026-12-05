@@ -50,6 +50,19 @@ pub trait BgpReader: Send + 'static {
     /// Set the width of AS numbers on this session (RFC 6793 §4) for decoding
     /// received UPDATEs. Default implementation is a no-op.
     fn set_asn_width(&mut self, _width: AsnWidth) {}
+
+    /// Read and discard whatever the peer still sends, until it ends the
+    /// connection or it fails.
+    ///
+    /// A closing connection is read this way, after [`BgpWriter::shut_down`],
+    /// until it can be dropped without data left unread: closing a socket
+    /// that has some makes the kernel reset the connection and discard what
+    /// it has not sent yet (RFC 1122 §4.2.2.13), the NOTIFICATION among it.
+    ///
+    /// Must be cancel safe. Default implementation returns at once.
+    fn discard_until_closed(&mut self) -> impl Future<Output = ()> + Send + '_ {
+        std::future::ready(())
+    }
 }
 
 /// How many whole messages one [`BgpWriter::flush`] call wrote.
@@ -97,6 +110,12 @@ pub trait BgpWriter: Send + 'static {
     /// discard it rather than leave the kernel trying to deliver it to a peer
     /// that is not reading. Default implementation is a no-op.
     fn abort(&mut self) {}
+
+    /// Everything queued has been written: end this direction of the
+    /// connection (a TCP FIN after the data), so that the peer reads to the
+    /// end of what was sent and then sees the connection end. Default
+    /// implementation is a no-op.
+    fn shut_down(&mut self) {}
 }
 
 // ── Production transport ─────────────────────────────────────────────────────
@@ -203,6 +222,13 @@ impl BgpReader for SocketReader {
     fn set_asn_width(&mut self, width: AsnWidth) {
         self.0.decoder_mut().set_asn_width(width);
     }
+
+    async fn discard_until_closed(&mut self) {
+        // Raw reads: what the peer sends now is not decoded, and need not be
+        // well formed. Cancel safe: a dropped read loses only discarded bytes.
+        let mut scratch = [0_u8; 4096];
+        while let Ok(1..) = tokio::io::AsyncReadExt::read(self.0.get_mut(), &mut scratch).await {}
+    }
 }
 
 pub(super) struct SocketWriter(MessageSink<OwnedWriteHalf>);
@@ -230,6 +256,13 @@ impl BgpWriter for SocketWriter {
         let stream: &TcpStream = self.0.io().as_ref();
         if let Err(e) = socket2::SockRef::from(stream).set_linger(Some(std::time::Duration::ZERO)) {
             tracing::debug!(error = %e, "could not set zero linger on a stalled connection");
+        }
+    }
+
+    fn shut_down(&mut self) {
+        let stream: &TcpStream = self.0.io().as_ref();
+        if let Err(e) = socket2::SockRef::from(stream).shutdown(std::net::Shutdown::Write) {
+            tracing::debug!(error = %e, "could not shut down the sending side of a closing connection");
         }
     }
 }
@@ -334,6 +367,10 @@ impl<W: BgpWriter> Outbound<W> {
     pub(super) fn abort(&mut self) {
         self.writer.abort();
     }
+
+    pub(super) fn shut_down(&mut self) {
+        self.writer.shut_down();
+    }
 }
 
 /// One connection.
@@ -350,6 +387,32 @@ impl<T: BgpTransport> Link<T> {
             out: Outbound::new(writer),
         }
     }
+
+    /// Take a closing connection one step: write what is still queued, then
+    /// end the sending direction and read until the peer ends its own, so
+    /// that the connection can be dropped with nothing unread (see
+    /// [`BgpReader::discard_until_closed`]). Cancel safe.
+    pub(super) async fn close_step(&mut self) -> CloseStep {
+        if self.out.is_flushing() {
+            let written = self.out.drain().await;
+            if written.is_ok() {
+                self.out.shut_down();
+            }
+            CloseStep::Written(written)
+        } else {
+            self.reader.discard_until_closed().await;
+            CloseStep::Ended
+        }
+    }
+}
+
+/// What [`Link::close_step`] did.
+pub(super) enum CloseStep {
+    /// Wrote everything queued, or failed to. Once written, the sending
+    /// direction is shut down and the connection waits for the peer.
+    Written(io::Result<()>),
+    /// The peer ended the connection: it can be dropped.
+    Ended,
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]

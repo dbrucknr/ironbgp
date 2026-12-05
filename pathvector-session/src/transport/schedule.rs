@@ -115,17 +115,34 @@ impl Turns {
 /// stopped reading. Reading it is how the `HoldTimer` learns the peer is alive;
 /// the bound is what keeps a peer that only sends messages which do not
 /// restart the timer (ROUTE-REFRESH) from postponing expiry for ever.
+///
+/// What counts as already received is what the runtime has seen: a socket
+/// is read only once its reactor has reported it readable. A starved process
+/// can find the timer overdue before the reactor has looked at the socket
+/// since the KEEPALIVE arrived (#253). So once per expiry the session first
+/// lets the reactor turn ([`Self::turn_reactor_first`]).
 #[derive(Debug)]
 pub(super) struct HoldGrace {
     limit: NonZeroU32,
     used: u32,
+    reactor_turned: bool,
 }
 
 impl HoldGrace {
     pub(super) const DEFAULT_LIMIT: NonZeroU32 = NonZeroU32::new(16).expect("non-zero");
 
     pub(super) fn new(limit: NonZeroU32) -> Self {
-        Self { limit, used: 0 }
+        Self {
+            limit,
+            used: 0,
+            reactor_turned: false,
+        }
+    }
+
+    /// Whether the overdue timer should wait for the reactor to turn before
+    /// it reads: `true` once after each restart of the timer.
+    pub(super) fn turn_reactor_first(&mut self) -> bool {
+        !std::mem::replace(&mut self.reactor_turned, true)
     }
 
     /// Take one read from the allowance. `false` once it is used up.
@@ -140,6 +157,7 @@ impl HoldGrace {
     /// The `HoldTimer` was restarted.
     pub(super) fn reset(&mut self) {
         self.used = 0;
+        self.reactor_turned = false;
     }
 }
 
@@ -243,6 +261,19 @@ mod tests {
         assert!(!grace.take());
         grace.reset();
         assert!(grace.take());
+    }
+
+    /// One reactor turn per expiry, not one per check: a peer that keeps the
+    /// timer overdue cannot postpone the expiry by a turn each time.
+    #[test]
+    fn hold_grace_turns_the_reactor_once_per_restart() {
+        let mut grace = HoldGrace::new(HoldGrace::DEFAULT_LIMIT);
+        assert!(grace.turn_reactor_first());
+        assert!(!grace.turn_reactor_first());
+        assert!(!grace.turn_reactor_first());
+        grace.reset();
+        assert!(grace.turn_reactor_first());
+        assert!(!grace.turn_reactor_first());
     }
 
     #[test]
