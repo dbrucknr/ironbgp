@@ -24,9 +24,11 @@ pub(super) struct Stepped {
 
 impl DaemonState {
     /// Whether `peer_ip`'s session can be walked for IPv4: it is Established,
-    /// with an export policy, an Adj-RIB-Out and a queue.
+    /// has negotiated IPv4 unicast (RFC 4760 §8, ADR-055), and has an export
+    /// policy, an Adj-RIB-Out and a queue.
     pub(super) fn walkable_v4(&mut self, peer_ip: IpAddr) -> bool {
-        self.rib.peer_types.contains_key(&peer_ip)
+        self.ipv4_capable_peers.contains(&peer_ip)
+            && self.rib.peer_types.contains_key(&peer_ip)
             && self.negotiated_max_len.contains_key(&peer_ip)
             && self.export_policies.contains_key(&peer_ip)
             && self.adj_ribs_out.contains_key(&peer_ip)

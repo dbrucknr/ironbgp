@@ -351,6 +351,46 @@ impl<A: IpAddress> Route<A> {
         Arc::make_mut(self.rare.get_or_insert_with(Arc::default))
     }
 
+    /// Whether `self` and `other` are the same route as advertised: equal in
+    /// everything an UPDATE carries for them. Local bookkeeping that is never
+    /// encoded is ignored: when the route was received (`received_at`), the
+    /// BGP Identifier of the peer it came from (`peer_bgp_id`; a reflected
+    /// route carries it as `ORIGINATOR_ID`, which is compared), and whether
+    /// it is retained across a Graceful Restart (`staleness`). `peer_type` is
+    /// compared, though not encoded: a route that changes kind of source
+    /// while keeping its attributes is rare, and sending it again is harmless.
+    ///
+    /// RFC 4271 §9.2: "A BGP speaker SHOULD NOT advertise a given feasible
+    /// BGP route from its Adj-RIB-Out if it would produce an UPDATE message
+    /// containing the same BGP route as was previously advertised." `==`
+    /// compares the bookkeeping too, so a peer that repeats a route in a
+    /// later second would have it re-advertised.
+    #[must_use]
+    pub fn advertises_same(&self, other: &Self) -> bool {
+        // Destructured so that a new field must be classified here.
+        let Self {
+            nlri,
+            origin,
+            as_path,
+            next_hop,
+            local_pref,
+            med,
+            peer_type,
+            received_at: _,
+            peer_bgp_id: _,
+            rare: _,
+            staleness: _,
+        } = self;
+        *nlri == other.nlri
+            && *origin == other.origin
+            && *as_path == other.as_path
+            && *next_hop == other.next_hop
+            && *local_pref == other.local_pref
+            && *med == other.med
+            && *peer_type == other.peer_type
+            && self.rare_or_default() == other.rare_or_default()
+    }
+
     /// The `ORIGINATOR_ID` this route carries (RFC 4456 §8), if any.
     #[must_use]
     #[inline]
@@ -820,6 +860,59 @@ mod tests {
         assert!(route.rare_or_default().communities.is_empty());
         assert!(!route.rare_or_default().atomic_aggregate);
         assert!(route.rare_or_default().aggregator.is_none());
+    }
+
+    /// RFC 4271 §9.2: a route is "the same BGP route as was previously
+    /// advertised" when the UPDATE would carry the same thing. Bookkeeping
+    /// that is never encoded does not count; every attribute does.
+    #[test]
+    fn advertises_same_ignores_only_what_is_never_encoded() {
+        use pathvector_types::{Asn, Community, LocalPref, Med, NextHop};
+        type Change = fn(&mut Route<Ipv4Addr>);
+        let route = RouteBuilder::new(
+            nlri("10.0.0.0/8"),
+            Origin::Igp,
+            AsPath::from_sequence(vec![Asn::new(65100)]),
+        )
+        .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)))
+        .local_pref(LocalPref::new(100))
+        .peer_bgp_id(Ipv4Addr::new(2, 2, 2, 2))
+        .build();
+
+        let mut later = route.clone();
+        later.received_at = route.received_at + 1;
+        later.peer_bgp_id = Some(Ipv4Addr::new(3, 3, 3, 3));
+        later.staleness = Staleness::GrStale;
+        assert_ne!(later, route, "`==` sees the bookkeeping");
+        assert!(later.advertises_same(&route));
+        // No rare attributes, stored as `None` or as their defaults.
+        later.rare = Some(Arc::default());
+        assert!(later.advertises_same(&route));
+
+        let changes: [(&str, Change); 8] = [
+            ("nlri", |r| r.nlri = "10.0.0.0/9".parse().unwrap()),
+            ("origin", |r| r.origin = Origin::Incomplete),
+            ("as_path", |r| {
+                r.as_path = Arc::new(AsPath::from_sequence(vec![Asn::new(65101)]));
+            }),
+            ("next_hop", |r| {
+                r.next_hop = Some(NextHop::V4(Ipv4Addr::new(192, 0, 2, 2)));
+            }),
+            ("local_pref", |r| r.local_pref = Some(LocalPref::new(200))),
+            ("med", |r| r.med = Some(Med::new(5))),
+            ("peer_type", |r| r.peer_type = PeerType::Internal),
+            ("communities", |r| {
+                r.rare_mut()
+                    .communities
+                    .push(Community::from_parts(65000, 1));
+            }),
+        ];
+        for (field, change) in changes {
+            let mut changed = route.clone();
+            change(&mut changed);
+            assert!(!changed.advertises_same(&route), "{field}");
+            assert!(!route.advertises_same(&changed), "{field}");
+        }
     }
 
     #[test]
