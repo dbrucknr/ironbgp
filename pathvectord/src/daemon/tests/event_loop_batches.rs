@@ -2685,8 +2685,18 @@ async fn remove_peer_clears_incoming_senders() {
         .await
         .unwrap();
 
-    // Allow the command processor to run the handler.
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    // Until the command processor has run the handler: `CompleteReplay` is
+    // queued behind it, so its answer means `RemovePeer` was applied. Not a
+    // fixed sleep, which a loaded machine can outlast (#253).
+    let (reply, answered) = tokio::sync::oneshot::channel();
+    cmd_tx
+        .send(DaemonCommand::CompleteReplay(reply))
+        .await
+        .unwrap();
+    tokio::time::timeout(tokio::time::Duration::from_secs(10), answered)
+        .await
+        .expect("the command processor never answered")
+        .expect("the command processor dropped the answer");
 
     assert!(
         !incoming.read().await.contains_key(&peer_ip),

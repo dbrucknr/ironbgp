@@ -1,0 +1,45 @@
+## 2026-12-05 (pathvectord, pathvector-session tests: wait for what is checked, not for a fixed time — issue #253)
+
+Several tests slept for a fixed time and then checked a result. On a loaded
+machine a fixed wait can end before the code under test has acted. A check
+that something happened then fails spuriously. A check that nothing happened
+passes without testing anything. Each test now waits for the event it
+depends on.
+
+- `listener_md5_tests` (seven sleeps of a fixed 300 ms `APPLY_WAIT`):
+  - **Command applied.** After `AddPeer` or `RemovePeer`, a test now sends
+    `CompleteReplay` and waits for its answer. `CompleteReplay` is queued
+    behind earlier peer changes, and with no replay gate it changes
+    nothing.
+  - **Listener socket replaced.** Tests that need the replacement wait until
+    the key has been installed on the new socket. The live-kernel test
+    records calls with a pass-through `Recorded<KernelTcpMd5>` port.
+  - **Not routed.** A check that a connection was not routed now first
+    waits for the daemon to close it, then checks that the session's
+    channel is empty. It no longer counts on 300 ms of silence.
+  - **Precondition.** `add_peer_without_password_installs_nothing` now checks
+    that the peer was added before checking that nothing was installed.
+- `event_loop_batches::remove_peer_clears_incoming_senders` (50 ms): waits
+  for the `CompleteReplay` answer.
+- `policy_cancel_tests::an_aborted_request_leaves_what_a_restart_would_give`
+  (100 ms before `abort()`):
+  - It now aborts only once the request is queued for the state lock, so it
+    tests the interleaving its name promises.
+  - The test holds a read lock. tokio's `RwLock` gives a queued writer every
+    free permit, so a `try_read` fails once a writer is queued. The test
+    polls `try_read` until it fails.
+- `late_dial_tests` (200 ms, then `!is_finished()`): the sleep is removed.
+  The fixed wait proved nothing. The test's later check proves the winner's
+  connection was kept: the loser's stop must reach the winner over that
+  connection.
+- `outbound_pacing_tests::a_stuck_peer_is_closed_by_the_send_hold_timer_and_a_healthy_one_is_unaffected`:
+  - **The bug.** Its "closed before its SendHoldTime" check was vacuous.
+    The test slept for SendHoldTime + 2 s before measuring, so the check
+    always passed.
+  - **The fix.** A watcher now stamps the close when the daemon drops the
+    session. The test checks that the span from the dial, which comes before
+    establishment, to that stamp, which comes after the close, is at least
+    the SendHoldTime. Load cannot make a correct close fail this check. A
+    close that comes earlier than the SendHoldTime by more than the
+    watcher's observation delay (a 5 ms poll, plus any scheduling delay)
+    fails it.

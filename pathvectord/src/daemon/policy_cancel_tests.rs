@@ -238,8 +238,19 @@ async fn an_aborted_request_leaves_what_a_restart_would_give() {
     while !fs::read_to_string(&path).is_ok_and(|s| s.contains("reject")) {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    // Long enough for the request to be waiting for the state.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Until the request is waiting for the state: tokio's `RwLock` gives a
+    // queued writer every permit it can, so a read is refused once one is
+    // queued behind `reader`. Not a fixed sleep: on a loaded machine the
+    // request could still be short of the lock, and the abort would test
+    // another interleaving (#253).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.try_read().is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the request never waited for the state"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
     drop(reader);
