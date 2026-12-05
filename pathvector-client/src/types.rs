@@ -377,7 +377,8 @@ pub struct OriginateRoutesOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct OriginateRouteParams {
-    /// Prefix in CIDR notation, e.g. `"1.2.3.4/32"`.
+    /// Prefix in CIDR notation, IPv4 or IPv6, e.g. `"192.0.2.0/24"` or
+    /// `"2001:db8::/32"`.
     pub prefix: String,
     /// Forwarding next-hop, an address of the prefix's family. For an IPv6
     /// prefix, `""` or `"::"` means the daemon itself: peers are sent its
