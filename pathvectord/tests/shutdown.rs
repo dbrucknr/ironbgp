@@ -184,6 +184,9 @@ async fn withdraw_mode_sends_a_hard_reset_to_a_peer_that_exchanged_the_n_bit() {
     let site = site(&peer, &format!("shutdown_message = \"{REASON}\""));
     let mut daemon = site.start().await;
     let mut session = peer.accept_with(N_BIT).await;
+    // Which NOTIFICATION is sent depends on the established session's
+    // OPENs; the handshake can finish on the peer's side first.
+    wait_until_established(&mut daemon).await;
 
     daemon.signal("TERM");
 
@@ -215,6 +218,9 @@ async fn retain_mode_sends_no_hard_reset_to_a_peer_that_exchanged_the_n_bit() {
     );
     let mut daemon = site.start().await;
     let mut session = peer.accept_with(N_BIT).await;
+    // Which NOTIFICATION is sent depends on the established session's
+    // OPENs; the handshake can finish on the peer's side first.
+    wait_until_established(&mut daemon).await;
 
     daemon.signal("TERM");
 
@@ -243,6 +249,9 @@ async fn retain_mode_closes_without_a_notification_to_a_graceful_restart_peer_wi
     );
     let mut daemon = site.start().await;
     let mut session = peer.accept_with(0).await;
+    // Which NOTIFICATION is sent depends on the established session's
+    // OPENs; the handshake can finish on the peer's side first.
+    wait_until_established(&mut daemon).await;
     assert_eq!(session.restart_flags() & N_BIT, N_BIT, "the daemon sets N");
 
     daemon.signal("TERM");
@@ -311,6 +320,22 @@ async fn wait_for_routes(daemon: &mut Daemon, routes: u32) {
     while received(daemon).await != routes {
         assert!(std::time::Instant::now() < deadline, "routes never arrived");
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The daemon has taken the session as Established. The peer's handshake
+/// ends when it reads the daemon's KEEPALIVE, which the daemon sends in
+/// OpenConfirm, before it has read the peer's: a stop in that window has no
+/// established session to choose the NOTIFICATION from (RFC 8538 §3.1 needs
+/// "N" to have been exchanged on one), and sends the plain Cease.
+async fn wait_until_established(daemon: &mut Daemon) {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while daemon.client.list_peers().await.unwrap()[0].session_state != SessionState::Established {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "session never established"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
