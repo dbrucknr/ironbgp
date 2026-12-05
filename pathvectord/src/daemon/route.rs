@@ -422,7 +422,14 @@ impl DaemonState {
     /// `on_route_update`, `set_import_default`, `set_export_default`, and the
     /// origination methods.
     pub(super) fn propagate_to_all_peers(&mut self, nlris: &[Nlri<Ipv4Addr>]) {
-        let established_peers: Vec<IpAddr> = self.rib.peer_types.keys().copied().collect();
+        // Only peers that negotiated IPv4 unicast (RFC 4760 §8, ADR-055).
+        let established_peers: Vec<IpAddr> = self
+            .rib
+            .peer_types
+            .keys()
+            .copied()
+            .filter(|ip| self.ipv4_capable_peers.contains(ip))
+            .collect();
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
         let local_bgp_id = self.rib.local_bgp_id;

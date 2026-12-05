@@ -236,6 +236,34 @@ pub(super) fn build_local_capabilities(
     caps
 }
 
+/// Whether IPv4 unicast is negotiated with a peer whose OPEN carried
+/// `peer_capabilities` (ADR-055, #426).
+///
+/// RFC 4760 §8: "To have a bi-directional exchange of routing information
+/// for a particular <AFI, SAFI> between a pair of BGP speakers, each such
+/// speaker MUST advertise to the other [...] the capability to support that
+/// particular <AFI, SAFI> route." RFC 5492 §3: "If either peer has not
+/// advertised it, the capability cannot be used." Routes in the base UPDATE
+/// fields are "implicitly associated with <AFI=IPv4, SAFI=Unicast>"
+/// (RFC 4724 §3), so that MUST covers them, and the IPv4 End-of-RIB.
+///
+/// A peer that lists any Multiprotocol capability negotiates IPv4 unicast
+/// only if one of them is <1, 1>. A peer that lists none is a base BGP-4
+/// speaker, whose only family is IPv4 unicast: it is treated as negotiated,
+/// the rule the session applies to our own OPEN (`advertised_family` in
+/// `pathvector-session`). Our side is not checked: every OPEN we send lists
+/// <1, 1> (`build_local_capabilities`).
+pub(super) fn negotiates_ipv4_unicast(peer_capabilities: &[Capability]) -> bool {
+    let mut families = peer_capabilities
+        .iter()
+        .filter_map(|c| match c {
+            Capability::MultiProtocol(f) => Some(*f),
+            _ => None,
+        })
+        .peekable();
+    families.peek().is_none() || families.any(|f| f == AfiSafi::IPV4_UNICAST)
+}
+
 /// The session `peer` is spawned with, and the capabilities it reconnects
 /// with once it has been Established: for the static peers, `AddPeer`, and the replacement of a dead
 /// session task (ADR-032), which must not differ.
@@ -270,4 +298,42 @@ pub(super) fn peer_session(
         send_hold_time: SendHoldTime::RECOMMENDED,
     };
     (session_cfg, reconnect)
+}
+
+#[cfg(test)]
+mod negotiates_ipv4_unicast_tests {
+    use super::negotiates_ipv4_unicast;
+    use pathvector_session::message::Capability;
+    use pathvector_types::AfiSafi;
+
+    /// Expectations from RFC 4760 §8, RFC 5492 §3 and RFC 4724 §3 (see the
+    /// function's doc comment), and ADR-055 for an OPEN with no
+    /// Multiprotocol capability.
+    #[test]
+    fn follows_the_multiprotocol_capabilities_the_peer_listed() {
+        let mp = Capability::MultiProtocol;
+        let cases: [(&str, Vec<Capability>, bool); 6] = [
+            ("no capabilities at all: base BGP-4", vec![], true),
+            (
+                "capabilities, none Multiprotocol",
+                vec![Capability::RouteRefresh, Capability::FourByteAsn(64496)],
+                true,
+            ),
+            ("MP(1,1) only", vec![mp(AfiSafi::IPV4_UNICAST)], true),
+            (
+                "MP(2,1) and MP(1,1)",
+                vec![mp(AfiSafi::IPV6_UNICAST), mp(AfiSafi::IPV4_UNICAST)],
+                true,
+            ),
+            ("MP(2,1) only", vec![mp(AfiSafi::IPV6_UNICAST)], false),
+            (
+                "MP(1,2) only: IPv4 multicast is another family",
+                vec![mp(AfiSafi::IPV4_MULTICAST)],
+                false,
+            ),
+        ];
+        for (case, caps, want) in cases {
+            assert_eq!(negotiates_ipv4_unicast(&caps), want, "{case}");
+        }
+    }
 }
