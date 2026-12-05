@@ -158,13 +158,14 @@ the driver; its own RIB and logs count for nothing.
 | `harness.probes_started` | the sink and sender logged their first lines |
 | `baseline.router_clean` | the router: no BGP route and no kernel route for any target or control |
 | `baseline.traffic`, `baseline.tcp` | the probes: every probe arrives for 2 s; TCP connects to all four addresses |
-| `api.originate`, `api.withdraw` | the RPC returned OK (the driver, not an oracle) |
+| `api.originate`, `api.withdraw` | the RPC returned OK within 15 s (the driver, not an oracle); a stalled daemon fails the call, and the run still collects evidence and tears down |
 | `router.bgp.block_present` | the router: `show bgp <afi> unicast <prefix> json` holds the prefix, best and valid, AS_PATH exactly `64496` (RFC 4271 §5.1.2), community `64496:666`, learned from the speaker |
 | `router.fib.discard_present` | the router's kernel: `ip -j route show exact <prefix>` is one `blackhole` route |
 | `router.control_untouched` | the router: no BGP or kernel route for the control address |
 | `deadline.fib_block`, `deadline.fib_unblock` | the `fibmon` log: the kernel event's own timestamp minus the RPC send time, within `block_latency` / `unblock_latency` (provisionally 5 s) |
 | `traffic.target_blocked` | the probes: target probes stop within `block_latency` of the RPC, and none arrives after the first loss until the withdrawal |
 | `router.bgp.block_absent`, `router.fib.discard_absent` | the router after the withdrawal |
+| `router.session_continuous` | the router (`show bgp neighbors <peer> json`, `show ip bgp neighbors <peer> \| json`), read before the block and after the route is gone: still Established, the same established count, the same TCP ports, an uptime that did not go back. Losing the session also removes the route, so without this a speaker that closed the session instead of withdrawing would pass every absence check |
 | `traffic.target_restored` | the probes: the first target probe after the withdrawal arrives within `unblock_latency`, and none after it is lost |
 | `traffic.control_unaffected` | the probes: no control probe lost, in either family, for the whole run |
 | `final.tcp` | TCP connects to all four addresses again |
@@ -173,7 +174,7 @@ the driver; its own RIB and logs count for nothing.
 | `harness.nodes_running` | every container is still running, exit code 0, no restarts |
 | `harness.captures` | both packet captures hold packets |
 | `harness.fib_monitor` | the route log parses and is not empty |
-| `harness.collection`, `harness.teardown` | every evidence file was written; `containerlab destroy` succeeded and no container of the lab remains |
+| `harness.collection`, `harness.teardown` | every evidence file was written, `results.json` included (a run whose record cannot be written fails even after the verdict); `containerlab destroy` succeeded and no container of the lab remains |
 
 Deadlines are judged from recorded event times (the kernel's netlink event,
 the probe's send and receive times), not from when the runner looked. All
@@ -192,13 +193,17 @@ show that the oracle for that defect works.
 | `no-discard` | the block is installed toward the sink, not the discard address | `traffic.target_blocked` |
 | `no-session` | the router expects another AS, so the session never establishes | `session.established` |
 | `no-community` | the block is originated without the block community | `router.bgp.block_present` |
+| `drop-session` | at each unblock the speaker's BGP connection is killed (`ss -K`) just before the withdrawal, so the route goes with the session | `router.session_continuous` |
 | `kill-sender`, `kill-sink` (faults) | a probe helper is killed after the first block | `harness.helpers` |
 | `kill-capture`, `kill-fibmon` (faults) | a sidecar is killed after the first block | `harness.nodes_running` |
 | `skip-assertion` (fault) | one declared assertion is never recorded | `traffic.control_unaffected` (missing) |
 
-A control whose router configuration does not exist for a router is listed as
-`NOT APPLICABLE`, never silently skipped: cEOS has no counterpart of FRR's
-`table-map` filter, so `no-fib-install` is FRR only.
+Only a control declared not applicable to a router may be skipped, and it is
+listed as `NOT APPLICABLE`: cEOS has no counterpart of FRR's `table-map`
+filter, so `no-fib-install` is FRR only. Any other control whose router
+configuration is missing is listed as `MISSING` and fails the sweep. The
+topology is found from the repository root, so the sweep gives the same answer
+from any directory in the checkout.
 
 ## Evidence
 

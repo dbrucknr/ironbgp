@@ -19,7 +19,7 @@ use crate::exec::{docker_exec, now, run};
 use crate::kernel::{RouteEvent, parse_monitor_log};
 use crate::lab::{Helper, Lab};
 use crate::probe::{self, Streams};
-use crate::router::{BgpRoute, Family, KernelRoute, Observed, Prefix, Receiver};
+use crate::router::{BgpRoute, Family, KernelRoute, Observed, Prefix, Receiver, check_continuity};
 use crate::verdict::{AssertionResult, Outcome, Report, Verdict};
 
 /// Schema of `results.json`; provisional until #291 settles the record.
@@ -82,6 +82,10 @@ pub enum Control {
     NoSession,
     /// The block is originated without the block community.
     NoCommunity,
+    /// At each unblock the speaker's BGP connection is killed before the
+    /// withdrawal: the route disappears with the session, not by a
+    /// withdrawal on it.
+    DropSession,
 }
 
 impl Control {
@@ -94,7 +98,7 @@ impl Control {
             Control::NoFibInstall => Some("router/controls/no-fib-install.conf"),
             Control::NoDiscard => Some("router/controls/no-discard.conf"),
             Control::NoSession => Some("router/controls/no-session.conf"),
-            Control::None | Control::NoCommunity => None,
+            Control::None | Control::NoCommunity | Control::DropSession => None,
         }
     }
 
@@ -106,6 +110,7 @@ impl Control {
             Control::DenyImport | Control::NoCommunity => Some(id::BGP_PRESENT),
             Control::NoFibInstall | Control::NoDiscard => Some(id::TARGET_BLOCKED),
             Control::NoSession => Some(id::SESSION),
+            Control::DropSession => Some(id::SESSION_CONTINUOUS),
         }
     }
 }
@@ -157,6 +162,7 @@ pub mod id {
     pub const WITHDRAW: &str = "api.withdraw";
     pub const BGP_ABSENT: &str = "router.bgp.block_absent";
     pub const FIB_ABSENT: &str = "router.fib.discard_absent";
+    pub const SESSION_CONTINUOUS: &str = "router.session_continuous";
     pub const FIB_UNBLOCK_DEADLINE: &str = "deadline.fib_unblock";
     pub const TARGET_RESTORED: &str = "traffic.target_restored";
     pub const CONTROL_UNAFFECTED: &str = "traffic.control_unaffected";
@@ -187,6 +193,7 @@ pub mod id {
         WITHDRAW,
         BGP_ABSENT,
         FIB_ABSENT,
+        SESSION_CONTINUOUS,
         FIB_UNBLOCK_DEADLINE,
         TARGET_RESTORED,
         CONTROL_UNAFFECTED,
@@ -418,10 +425,16 @@ impl Run {
         // The driver: the gRPC API, over the management network.
         let ip = self.lab.mgmt_ipv4("speaker").await?;
         let url = format!("http://{ip}:51200");
-        let mut client = PathvectorClient::connect(&url).map_err(|e| e.to_string())?;
+        let mut client = match grpc(async { PathvectorClient::connect(&url) }).await {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail(id::API, &url, e, vec![]);
+                return Err("API unreachable".into());
+            }
+        };
         let deadline = now() + 30.0;
         loop {
-            match client.list_originated_routes().await {
+            match grpc(client.list_originated_routes()).await {
                 Ok(routes) if routes.is_empty() => {
                     self.pass(id::API, &url, vec![]);
                     break;
@@ -436,7 +449,7 @@ impl Run {
                     return Err("speaker not clean".into());
                 }
                 Err(e) if now() > deadline => {
-                    self.fail(id::API, &url, e.to_string(), vec![]);
+                    self.fail(id::API, &url, e, vec![]);
                     return Err("API unreachable".into());
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
@@ -504,8 +517,9 @@ impl Run {
                     med: None,
                     next_hop_requirement: NextHopRequirement::ExportPolicy,
                 };
+                let before = router.session_identity(peer).await;
                 let t_block = now();
-                let res = client.originate_route(params).await;
+                let res = grpc(client.originate_route(params)).await;
                 let t_ret = now();
                 self.cycles.push(Cycle {
                     context: ctx.clone(),
@@ -518,7 +532,7 @@ impl Run {
                 });
                 match res {
                     Ok(_) => self.pass(id::ORIGINATE, &ctx, vec![]),
-                    Err(e) => self.fail(id::ORIGINATE, &ctx, e.to_string(), vec![]),
+                    Err(e) => self.fail(id::ORIGINATE, &ctx, e, vec![]),
                 }
                 if c == 1 && pair.family == Family::Ipv4 {
                     self.inject_fault().await;
@@ -536,7 +550,10 @@ impl Run {
 
                 println!("{ctx}: unblock {}", pair.target);
                 let t_unblock = now();
-                let res = client.withdraw_originated_route(&prefix.to_string()).await;
+                if self.settings.control == Control::DropSession {
+                    self.drop_session().await;
+                }
+                let res = grpc(client.withdraw_originated_route(&prefix.to_string())).await;
                 let t_ret = now();
                 if let Some(cy) = self.cycles.last_mut() {
                     cy.t_unblock = Some(t_unblock);
@@ -544,12 +561,22 @@ impl Run {
                 }
                 match res {
                     Ok(()) => self.pass(id::WITHDRAW, &ctx, vec![]),
-                    Err(e) => self.fail(id::WITHDRAW, &ctx, e.to_string(), vec![]),
+                    Err(e) => self.fail(id::WITHDRAW, &ctx, e, vec![]),
                 }
                 self.wait_bgp(router, prefix, &ctx, false, p.observe_timeout)
                     .await;
                 self.wait_fib(router, prefix, &ctx, false, p.observe_timeout)
                     .await;
+                // The route must have gone by a withdrawal on the session it
+                // was announced on, not with the session.
+                let after = router.session_identity(peer).await;
+                let mut ev = self.keep(id::SESSION_CONTINUOUS, &format!("{ctx} before"), &before);
+                ev.extend(self.keep(id::SESSION_CONTINUOUS, &format!("{ctx} after"), &after));
+                let r = match (&before, &after) {
+                    (Ok(b), Ok(a)) => check_continuity(&b.value, &a.value, R::is_established),
+                    (Err(e), _) | (_, Err(e)) => Err(format!("no session identity: {e}")),
+                };
+                self.check(id::SESSION_CONTINUOUS, &ctx, r, ev);
                 tokio::time::sleep(Duration::from_secs_f64(p.hold)).await;
             }
         }
@@ -663,6 +690,31 @@ impl Run {
             Ok(())
         } else {
             Err(format!("no TCP connection to {}", bad.join(", ")))
+        }
+    }
+
+    /// The `drop-session` control: kills the speaker's BGP connection, as a
+    /// speaker that closes the session instead of withdrawing would.
+    async fn drop_session(&mut self) {
+        let r = docker_exec(
+            &self.lab.container("speaker"),
+            &[
+                "ss",
+                "-K",
+                "-tn",
+                "state",
+                "established",
+                "( sport = :179 or dport = :179 )",
+            ],
+            Duration::from_secs(10),
+        )
+        .await;
+        match r {
+            Ok(o) => println!(
+                "  control drop-session: killed {}",
+                o.stdout.trim().replace('\n', " | ")
+            ),
+            Err(e) => println!("  control drop-session: ss -K failed: {e}"),
         }
     }
 
@@ -862,7 +914,7 @@ impl Run {
             results: &report.results,
         };
         self.dir.write_json("results.json", &record);
-        report
+        finish_record(report, &std::mem::take(&mut self.dir.write_errors))
     }
 
     async fn nodes_running(&mut self) {
@@ -1239,6 +1291,36 @@ fn first_line_of(s: &str) -> String {
         .to_owned()
 }
 
+/// How long any one management RPC may take. A daemon that stalls fails the
+/// call, so the run still collects its evidence and tears down.
+const GRPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Runs one RPC (or the connect) under [`GRPC_TIMEOUT`].
+async fn grpc<T, E: std::fmt::Display>(
+    call: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(GRPC_TIMEOUT, call).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!("no answer within {}s", GRPC_TIMEOUT.as_secs())),
+    }
+}
+
+/// The report after `results.json` was written: a run whose record could not
+/// be written has no evidence, so it fails, whatever the verdict was.
+fn finish_record(mut report: Report, write_errors: &[String]) -> Report {
+    if !write_errors.is_empty() {
+        let why = write_errors.join("; ");
+        println!("  FAIL {} writing the record: {why}", id::COLLECTION);
+        report.passed = false;
+        report.failures.push(crate::verdict::Failure::Failed {
+            id: id::COLLECTION.to_owned(),
+            reason: format!("writing the record: {why}"),
+        });
+    }
+    report
+}
+
 async fn wait_for_line(path: &std::path::Path, needle: &str, timeout: f64) -> Result<(), String> {
     let deadline = now() + timeout;
     loop {
@@ -1420,6 +1502,7 @@ mod tests {
             Control::NoDiscard,
             Control::NoSession,
             Control::NoCommunity,
+            Control::DropSession,
         ] {
             assert!(id::ALL.contains(&c.must_fail().unwrap()), "{c:?}");
         }
@@ -1433,5 +1516,33 @@ mod tests {
         ] {
             assert!(id::ALL.contains(&f.must_fail()), "{f:?}");
         }
+    }
+
+    #[test]
+    fn a_record_that_could_not_be_written_fails_a_passing_run() {
+        let mut v = Verdict::new();
+        v.declare("x");
+        v.record(AssertionResult {
+            id: "x".into(),
+            context: String::new(),
+            outcome: Outcome::Pass,
+            decided_at: 0.0,
+            evidence: vec![],
+        });
+        let report = v.finish();
+        assert!(report.passed);
+        assert!(finish_record(report.clone(), &[]).passed);
+        let failed = finish_record(report, &["results.json: disk full".into()]);
+        assert!(!failed.passed);
+        assert_eq!(failed.failures[0].assertion(), Some(id::COLLECTION));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_rpc_is_a_failure_not_a_hang() {
+        let stalled = std::future::pending::<Result<(), String>>();
+        let r = grpc(stalled).await;
+        assert!(r.unwrap_err().contains("no answer within"));
+        let ok = grpc(async { Ok::<_, String>(7) }).await;
+        assert_eq!(ok.unwrap(), 7);
     }
 }

@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::exec::{docker_exec, now};
 use crate::kernel::parse_ip_route_json;
-use crate::router::{BgpRoute, Family, KernelRoute, Observed, Prefix, Receiver};
+use crate::router::{BgpRoute, Family, KernelRoute, Observed, Prefix, Receiver, SessionIdentity};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -40,6 +40,14 @@ impl Receiver for Frr {
 
     fn is_established(state: &str) -> bool {
         state == "Established"
+    }
+
+    async fn session_identity(&self, peer: IpAddr) -> Result<Observed<SessionIdentity>, String> {
+        let (raw, at) = self
+            .vtysh(&format!("show bgp neighbors {peer} json"))
+            .await?;
+        let value = parse_neighbor(&raw, peer)?;
+        Ok(Observed { value, raw, at })
     }
 
     async fn bgp_route(&self, prefix: Prefix) -> Result<Observed<Option<BgpRoute>>, String> {
@@ -139,6 +147,49 @@ pub fn parse_summary(raw: &str, peer: IpAddr) -> Result<BTreeMap<Family, String>
         }
     }
     Ok(states)
+}
+
+/// `show bgp neighbors <peer> json`: which session the router has with `peer`.
+///
+/// # Errors
+///
+/// When the output does not describe `peer` with every field the identity
+/// needs.
+pub fn parse_neighbor(raw: &str, peer: IpAddr) -> Result<SessionIdentity, String> {
+    let v: Value = serde_json::from_str(raw).map_err(|e| format!("bgp neighbor: not JSON: {e}"))?;
+    let n = v
+        .get(peer.to_string())
+        .ok_or_else(|| format!("bgp neighbor: no entry for {peer}"))?;
+    let str_field = |k: &str| {
+        n.get(k)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("bgp neighbor: no {k}"))
+    };
+    let num = |k: &str| {
+        n.get(k)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("bgp neighbor: no {k}"))
+    };
+    let state = str_field("bgpState")?;
+    let established = state == "Established";
+    let port = |k: &str| -> Result<u16, String> {
+        if !established {
+            return Ok(0);
+        }
+        u16::try_from(num(k)?).map_err(|_| format!("bgp neighbor: {k} out of range"))
+    };
+    Ok(SessionIdentity {
+        established_count: num("connectionsEstablished")?,
+        local_port: port("portLocal")?,
+        remote_port: port("portForeign")?,
+        uptime_secs: if established {
+            num("bgpTimerUpMsec")? / 1000
+        } else {
+            0
+        },
+        state,
+    })
 }
 
 /// `show bgp <afi> unicast <prefix> json`: the best path, or `None` when the
@@ -282,6 +333,30 @@ mod tests {
         .unwrap();
         assert!(other.is_empty());
         assert!(parse_summary("% Unknown command", "198.51.100.2".parse().unwrap()).is_err());
+    }
+
+    #[test]
+    fn neighbor_identity_tells_one_session_from_the_next() {
+        let peer = "198.51.100.2".parse().unwrap();
+        let before = parse_neighbor(&fixture("neighbor-before.json"), peer).unwrap();
+        let after = parse_neighbor(&fixture("neighbor-after-reset.json"), peer).unwrap();
+        assert_eq!(before.state, "Established");
+        assert_eq!(before.established_count, 1);
+        assert_eq!((before.local_port, before.remote_port), (34678, 179));
+        assert_eq!(after.established_count, 2);
+        let same = crate::router::check_continuity(&before, &before, Frr::is_established);
+        assert!(same.is_ok());
+        let reset =
+            crate::router::check_continuity(&before, &after, Frr::is_established).unwrap_err();
+        assert!(reset.contains("re-established"), "{reset}");
+        assert!(reset.contains("another TCP connection"), "{reset}");
+        assert!(
+            parse_neighbor(
+                &fixture("neighbor-before.json"),
+                "198.51.100.9".parse().unwrap()
+            )
+            .is_err()
+        );
     }
 
     #[test]
