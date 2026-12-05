@@ -2664,6 +2664,18 @@ resolved 2026-06-19 — see CHANGELOG.md.
 
 ## Cross-cutting
 
+- **Enforce the testing lessons mechanically (2026-12-05).** Each of these
+  would turn an entry in [TESTING_LESSONS.md](TESTING_LESSONS.md) from a rule to
+  remember into a check that fails:
+  - entry 2: a test metrics recorder that panics when a histogram is read
+    after it has been drained;
+  - entry 4: a shared test peer that sends KEEPALIVEs and drains its socket by
+    default, with an explicit opt-out for slow-peer tests;
+  - entry 6: deprecate or remove `free_port()` for any use other than handing
+    a port to code that binds it immediately;
+  - entry 7: a lint or review script that lists new `sleep` and `yield_now`
+    calls in test code, so a reviewer must justify each one.
+
 ### Design patterns / dependency-inversion improvements
 
 Two remaining changes that improve testability or robustness without over-engineering.
