@@ -129,9 +129,15 @@ looks like anything but a collision. In order of preference:
    `start_free_with` do the same from the health report.
 
 Tests that need a port to be taken (`taken_port()`) hold the listener for the
-length of the test. A port that is only to refuse connections is a free one:
-macOS drops, rather than refuses, a connection to a port that is bound and not
-listening (seen 2026-12-02), so holding the socket does not make it refuse.
+length of the test. A port that is only to refuse connections is a
+`ClosedPort`. A released free port can be bound by another socket that then
+answers (#253), so on Linux `ClosedPort` holds the port bound without
+listening: Linux refuses a connection to it, and no other socket can bind it.
+Elsewhere it is a free port and is not reserved. macOS drops, rather than
+refuses, a connection to a port that is bound and not listening (seen
+2026-12-02), so holding the socket there would not make it refuse.
+`harness.rs::a_closed_port_stays_closed` checks what each platform
+guarantees.
 `pathvectord/tests/port_retry.rs` and
 `a_port_taken_before_the_daemon_binds_it_is_replaced` prove the retries by
 offering ports that are held.
