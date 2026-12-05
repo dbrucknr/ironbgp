@@ -122,7 +122,7 @@ impl Sessions for DaemonSessions {
         let mut sending: FuturesUnordered<_> = senders
             .into_iter()
             .map(|(peer, sender)| {
-                let reason = reason_for(reasons.get(&peer).map(String::as_str), message);
+                let reason = reason_for(reasons.get(&peer), message);
                 let commands = closing_commands(mode, reason);
                 async move {
                     for command in commands {

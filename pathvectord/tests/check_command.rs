@@ -243,6 +243,69 @@ fn a_saved_peer_that_breaks_a_rule_is_refused_by_both() {
     assert_eq!(started.status.code(), Some(1));
 }
 
+/// Issue #341: a peer's `shutdown_message` longer than RFC 9003 §3's 128
+/// octets, or with a control character (§6), is refused by `check` and by a
+/// start, as `[daemon] shutdown_message` is, rather than cut or sent as given.
+/// The same peer with a message RFC 9003 allows is accepted.
+#[test]
+fn a_peers_shutdown_message_that_rfc_9003_rules_out_is_refused_by_both() {
+    for (message, expected) in [
+        (
+            "x".repeat(129),
+            "shutdown_message is 129 bytes; RFC 9003 §3 says to send no more than 128",
+        ),
+        (
+            "a\\nb".to_owned(),
+            "shutdown_message must not contain control characters (RFC 9003 §6)",
+        ),
+    ] {
+        let site = Site::new(&format!(
+            "{BASE}{}{}",
+            ports(),
+            peer(
+                "192.0.2.1",
+                65002,
+                &format!("shutdown_message = \"{message}\"\n")
+            )
+        ));
+        let checked = site.check();
+        assert_eq!(checked.status.code(), Some(1), "{message}");
+        assert!(stderr(&checked).contains(expected), "{}", stderr(&checked));
+        let started = site
+            .start(Duration::from_secs(30))
+            .expect("a refused start must exit, not run");
+        assert_eq!(started.status.code(), Some(1), "{message}");
+        let said = format!("{}{}", stdout(&started), stderr(&started));
+        assert!(said.contains(expected), "{said}");
+    }
+
+    let at_limit = Site::new(&format!(
+        "{BASE}{}{}",
+        ports(),
+        peer(
+            "192.0.2.1",
+            65002,
+            &format!("shutdown_message = \"{}\"\n", "é".repeat(64))
+        )
+    ));
+    let output = at_limit.check();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+
+    // A saved peer is held to the same rule: one edited by hand is refused.
+    let saved = Site::new(&format!("{BASE}{}", ports())).with_sidecar(&format!(
+        "version = 1\n[[peers]]\naddress = \"192.0.2.9\"\nremote_as = 65009\n\
+         shutdown_message = \"{}\"\n",
+        "x".repeat(129)
+    ));
+    let output = saved.check();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("shutdown_message is 129 bytes"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 /// PERSISTENCE.md: where the file and the sidecar both name a peer, the file
 /// wins. It is not an error, and `check` says so.
 #[test]
