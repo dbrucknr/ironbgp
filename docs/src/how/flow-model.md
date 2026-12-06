@@ -186,7 +186,10 @@ growing; the stage below that one is the narrow one.
   while the client was behind, often during its initial snapshot
   ([#462](https://github.com/dbrucknr/pathvector/issues/462)).
 
-The lab observability stack, in progress in
-[#458](https://github.com/dbrucknr/pathvector/pull/458), puts these metrics on
-one timeline with the socket queues and the router's own state. Rendering this
-diagram live from them is planned.
+The lab observability stack (`lab/observe`) puts these metrics on one timeline
+with the socket queues and the router's own state. It also draws this page's
+chain live, as
+[the flow diagram](https://github.com/dbrucknr/pathvector/blob/main/lab/observe/FLOW-DIAGRAM.md).
+Each stage is coloured by how much of the last 5 s it spent at its bound,
+and each arrow shows its rate. That page maps every box and arrow to its
+metric and query, and lists the stages that have no metric yet.
