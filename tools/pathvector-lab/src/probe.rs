@@ -9,13 +9,14 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize)]
-struct Line {
-    event: String,
-    dst: Option<String>,
-    seq: Option<u64>,
-    t: f64,
-    t_sent: Option<f64>,
+/// One line of the sender's or the sink's log.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Line {
+    pub event: String,
+    pub dst: Option<String>,
+    pub seq: Option<u64>,
+    pub t: f64,
+    pub t_sent: Option<f64>,
 }
 
 /// One probe sent to one destination.
@@ -46,70 +47,135 @@ pub struct Streams {
 /// # Errors
 ///
 /// On the first line of either log that is not a probe record.
-///
-/// # Panics
-///
-/// Never: a received probe is looked up only under a key it was indexed by.
 pub fn parse(sent_log: &str, recv_log: &str) -> Result<Streams, String> {
-    let mut s = Streams::default();
-    let mut index: HashMap<(String, u64), usize> = HashMap::new();
+    let mut j = Join::default();
     for (n, raw) in sent_log.lines().enumerate() {
         if raw.trim().is_empty() {
             continue;
         }
-        let l: Line =
-            serde_json::from_str(raw).map_err(|e| format!("sender log line {}: {e}", n + 1))?;
+        let l = Join::line(raw).map_err(|e| format!("sender log line {}: {e}", n + 1))?;
+        j.sent(&l)
+            .map_err(|e| format!("sender log line {}: {e}", n + 1))?;
+    }
+    for (n, raw) in recv_log.lines().enumerate() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let l = Join::line(raw).map_err(|e| format!("sink log line {}: {e}", n + 1))?;
+        j.recv(&l)
+            .map_err(|e| format!("sink log line {}: {e}", n + 1))?;
+    }
+    Ok(j.streams)
+}
+
+/// The join of the two logs, built a line at a time: what [`parse`] does to
+/// whole logs, for a reader that gets them as they grow (the observe lab's
+/// live exporter). A receipt is joined to the probe sent with its (dst, seq),
+/// so the sender's line must be added first.
+#[derive(Debug, Default)]
+pub struct Join {
+    pub streams: Streams,
+    /// (dst, seq) -> position in `by_dst[dst]`, counting probes dropped from
+    /// its front.
+    index: HashMap<(String, u64), usize>,
+    dropped: HashMap<String, usize>,
+}
+
+impl Join {
+    /// Parses one line of either log.
+    ///
+    /// # Errors
+    ///
+    /// If it is not a probe record.
+    pub fn line(raw: &str) -> Result<Line, String> {
+        serde_json::from_str(raw).map_err(|e| e.to_string())
+    }
+
+    /// Adds a line of the sender's log.
+    ///
+    /// # Errors
+    ///
+    /// On an incomplete or unknown record.
+    pub fn sent(&mut self, l: &Line) -> Result<(), String> {
+        let s = &mut self.streams;
         match l.event.as_str() {
             "start" => s.sender_started = true,
             "stop" => s.sender_stopped = true,
             "send_error" => s.send_errors += 1,
             "sent" => {
-                let dst = l
-                    .dst
-                    .ok_or_else(|| format!("sender log line {}: no dst", n + 1))?;
-                let seq = l
-                    .seq
-                    .ok_or_else(|| format!("sender log line {}: no seq", n + 1))?;
+                let dst = l.dst.clone().ok_or("no dst")?;
+                let seq = l.seq.ok_or("no seq")?;
                 let v = s.by_dst.entry(dst.clone()).or_default();
-                index.insert((dst, seq), v.len());
+                let at = v.len() + self.dropped.get(&dst).copied().unwrap_or(0);
+                self.index.insert((dst, seq), at);
                 v.push(Probe {
                     seq,
                     sent: l.t,
                     received: None,
                 });
             }
-            other => return Err(format!("sender log line {}: event {other:?}", n + 1)),
+            other => return Err(format!("event {other:?}")),
         }
+        Ok(())
     }
-    for (n, raw) in recv_log.lines().enumerate() {
-        if raw.trim().is_empty() {
-            continue;
-        }
-        let l: Line =
-            serde_json::from_str(raw).map_err(|e| format!("sink log line {}: {e}", n + 1))?;
+
+    /// Adds a line of the sink's log. A second receipt of a probe keeps the
+    /// first one's time.
+    ///
+    /// # Errors
+    ///
+    /// On an incomplete or unknown record.
+    pub fn recv(&mut self, l: &Line) -> Result<(), String> {
+        let s = &mut self.streams;
         match l.event.as_str() {
             "start" => s.sink_started = true,
             "stop" => s.sink_stopped = true,
             "tcp_accept" => {}
             "recv_garbage" => s.unexpected += 1,
             "recv" => {
-                let (Some(dst), Some(seq), Some(_)) = (l.dst, l.seq, l.t_sent) else {
-                    return Err(format!("sink log line {}: incomplete recv", n + 1));
+                let (Some(dst), Some(seq), Some(_)) = (&l.dst, l.seq, l.t_sent) else {
+                    return Err("incomplete recv".into());
                 };
-                match index.get(&(dst.clone(), seq)) {
-                    Some(&i) => {
-                        let p = &mut s.by_dst.get_mut(&dst).expect("indexed")[i];
+                match self.probe_mut(dst, seq) {
+                    Some(p) => {
                         if p.received.is_none() {
                             p.received = Some(l.t);
                         }
                     }
-                    None => s.unexpected += 1,
+                    None => self.streams.unexpected += 1,
                 }
             }
-            other => return Err(format!("sink log line {}: event {other:?}", n + 1)),
+            other => return Err(format!("event {other:?}")),
         }
+        Ok(())
     }
-    Ok(s)
+
+    /// The probe sent to `dst` with `seq`, if it was sent and not dropped.
+    #[must_use]
+    pub fn probe(&self, dst: &str, seq: u64) -> Option<&Probe> {
+        let at = *self.index.get(&(dst.to_string(), seq))?;
+        let first = self.dropped.get(dst).copied().unwrap_or(0);
+        self.streams.by_dst.get(dst)?.get(at - first)
+    }
+
+    fn probe_mut(&mut self, dst: &str, seq: u64) -> Option<&mut Probe> {
+        let at = *self.index.get(&(dst.to_string(), seq))?;
+        let first = self.dropped.get(dst).copied().unwrap_or(0);
+        self.streams.by_dst.get_mut(dst)?.get_mut(at - first)
+    }
+
+    /// Forgets the probes to `dst` sent before `t` (a long-running reader's
+    /// memory bound). A receipt of one of them later is unexpected.
+    pub fn drop_before(&mut self, dst: &str, t: f64) {
+        let Some(v) = self.streams.by_dst.get_mut(dst) else {
+            return;
+        };
+        let n = v.iter().take_while(|p| p.sent < t).count();
+        for p in v.drain(..n) {
+            self.index.remove(&(dst.to_string(), p.seq));
+        }
+        *self.dropped.entry(dst.to_string()).or_default() += n;
+    }
 }
 
 /// How a block window looked from the probes to the target.
@@ -269,16 +335,5 @@ mod tests {
         assert!(s.sender_started && s.sender_stopped && s.sink_started && s.sink_stopped);
         assert!(parse("not json\n", "").is_err());
         assert!(parse("", r#"{"event":"mystery","t":1}"#).is_err());
-    }
-
-    #[test]
-    fn a_receipt_with_a_send_history_parses_as_one_without() {
-        // `probe.py send --history` adds "tt" to each datagram and the sink
-        // copies it into its record; this parser does not use it.
-        let sent = r#"{"event":"sent","dst":"203.0.113.10","seq":1,"t":1.02}"#;
-        let recv = r#"{"event":"recv","dst":"203.0.113.10","seq":1,"t_sent":1.02,"t":1.021,"tt":{"203.0.113.10":[[0,1.0],[1,1.02]]}}"#;
-        let s = parse(sent, recv).unwrap();
-        assert_eq!(s.by_dst["203.0.113.10"][0].received, Some(1.021));
-        assert_eq!(s.unexpected, 0);
     }
 }

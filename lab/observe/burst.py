@@ -7,11 +7,13 @@
 
 `cycles` blocks and unblocks one target with the `pathvector` client: before
 each RPC it takes the host time, and after the RPC returns it marks that time
-on the probe exporter (POST /mark on the sink, :9102), which turns the probe
-stream into block and unblock latencies (see hosts/probe_exporter.py). At the
-end it prints the cycles' own p50/p99/max from GET /cycles, and the time the
-client itself took per RPC: the measured latency includes the client's start
-(a process per RPC), which `rpc` shows.
+on the probe exporter (POST /mark, `pathvector-lab probe-exporter` on the
+host), which judges the probe logs into block and unblock latencies. At the
+end it waits until every mark it made is judged (each window is final
+--settle seconds after it closes; README.md), then prints the cycles' own
+p50/p99/max from GET /cycles, and the time the client itself took per RPC:
+the measured latency includes the client's start (a process per RPC), which
+`rpc` shows.
 
 `load` and `unload` send one OriginateRoutes / WithdrawOriginatedRoutes RPC
 with grpcurl (pinned image, gRPC reflection on the speaker). The routes carry
@@ -21,7 +23,7 @@ range (RFC 2544), so nothing here names a real network.
 
 Environment: PATHVECTOR_ADDRESS (default http://clab-pv-observe-speaker:51200),
 PV_OBS_CLI (default `pathvector`), PV_OBS_PROBE_URL (default
-http://clab-pv-observe-sink:9102). Lab only.
+http://127.0.0.1:9102). Lab only.
 """
 
 import argparse
@@ -42,7 +44,7 @@ NEXT_HOP = {4: "198.51.100.2", 6: "::"}
 
 ADDRESS = os.environ.get("PATHVECTOR_ADDRESS", "http://clab-pv-observe-speaker:51200")
 CLI = os.environ.get("PV_OBS_CLI", "pathvector")
-PROBE = os.environ.get("PV_OBS_PROBE_URL", "http://clab-pv-observe-sink:9102")
+PROBE = os.environ.get("PV_OBS_PROBE_URL", "http://127.0.0.1:9102")
 
 
 def grpcurl(method, request):
@@ -118,12 +120,19 @@ def cycles(args):
         time.sleep(args.gap)
         if args.verbose:
             print(f"cycle {i + 1}/{args.n}", file=sys.stderr)
-    time.sleep(max(1.0, args.gap))
-    with urllib.request.urlopen(f"{PROBE}/cycles?since={start}", timeout=5) as resp:
-        rows = [r for r in json.load(resp) if r["dst"] == args.dst]
-    out = {"dst": args.dst, "cycles": args.n, "start": start, "end": time.time()}
+    # Every mark is judged once its window is final; the last unblock's once
+    # its first delivered probe is.
+    deadline = time.monotonic() + args.wait
+    while True:
+        with urllib.request.urlopen(f"{PROBE}/cycles?since={start}", timeout=5) as resp:
+            rows = [r for r in json.load(resp) if r["dst"] == args.dst]
+        if len(rows) >= 2 * args.n or time.monotonic() > deadline:
+            break
+        time.sleep(0.5)
+    out = {"dst": args.dst, "cycles": args.n, "start": start, "end": time.time(),
+           "judged": len(rows)}
     for op in ("block", "unblock"):
-        xs = [r["latency"] for r in rows if r["op"] == op]
+        xs = [r["latency"] for r in rows if r["op"] == op and r["latency"] is not None]
         out[op] = {"resolved": len(xs), "p50": pct(xs, 0.5), "p99": pct(xs, 0.99),
                    "max": max(xs, default=float("nan")),
                    "mean": statistics.fmean(xs) if xs else float("nan"),
@@ -142,6 +151,8 @@ def main():
     c.add_argument("--hold", type=float, default=0.5)
     c.add_argument("--gap", type=float, default=0.5)
     c.add_argument("--dst", default="203.0.113.10")
+    c.add_argument("--wait", type=float, default=30.0,
+                   help="seconds to wait for every mark to be judged")
     c.add_argument("--pretty", action="store_true")
     c.add_argument("--verbose", action="store_true")
     args = ap.parse_args()

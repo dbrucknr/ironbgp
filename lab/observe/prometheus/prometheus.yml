@@ -29,10 +29,12 @@ scrape_configs:
       - targets: ["clab-pv-observe-router:50001"]
         labels: {node: router}
 
+  # pathvector-lab probe-exporter, on the host: the management network's
+  # gateway (containerlab's default 172.20.20.0/24).
   - job_name: probe
     static_configs:
-      - targets: ["clab-pv-observe-sink:9102"]
-        labels: {node: sink}
+      - targets: ["172.20.20.1:9102"]
+        labels: {node: host}
 
   - job_name: prometheus
     static_configs:

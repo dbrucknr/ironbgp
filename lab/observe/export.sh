@@ -1,7 +1,9 @@
 #!/bin/sh
 # Keeps a run's data after the lab is destroyed: a Prometheus TSDB snapshot
-# (every series, as Prometheus stores it), the gnmic event log, and the
-# speaker's log, copied into DIR. Run it before `containerlab destroy`.
+# (every series, as Prometheus stores it), the gnmic event log, the speaker's
+# log, and the probe logs (run/: sent.log, recv.log, marks.log, which
+# `pathvector-lab probe-judge --dir DIR/probe` judges offline), copied into
+# DIR. Run it before `containerlab destroy`.
 #
 #     lab/observe/export.sh DIR
 #
@@ -23,4 +25,6 @@ docker cp "clab-pv-observe-prometheus:/prometheus/snapshots/$name" "$dir/prometh
 mkdir -p "$dir/prometheus/wal"
 docker logs clab-pv-observe-gnmic > "$dir/gnmic-events.json" 2>&1
 docker logs clab-pv-observe-speaker > "$dir/speaker.log" 2>&1
+mkdir -p "$dir/probe"
+cp "$(dirname "$0")"/run/*.log "$dir/probe/"
 echo "snapshot $name -> $dir/prometheus"

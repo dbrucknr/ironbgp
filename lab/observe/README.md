@@ -12,9 +12,9 @@ probe stream and the router's gNMI telemetry.
  speaker  pathvectord /metrics :9179  ────┐       ┌──── gnmic ◄──── router (cEOS) gNMI :6030
           procmon   (speaker netns) :9101 ┤       │ remote write       ON_CHANGE: BGP state, prefix counts
  router   routermon (router netns) :50001 ┼──► prometheus ◄─┘        SAMPLE 1 s: EOS agents' CPU, memory
- sink     probe_exporter.py :9102  ───────┘   127.0.0.1:9090
-                                                   │
-                                                grafana  127.0.0.1:3000 (anonymous, read-only)
+ host     probe-exporter :9102  ──────────┘   127.0.0.1:9090
+            ▲ tails run/sent.log, run/recv.log  │
+            │ (bind mount of source and sink)  grafana  127.0.0.1:3000 (anonymous, read-only)
 
  burst.py (on the host) ── pathvector client ──► speaker gRPC :51200   (block / unblock)
                         └─ POST /mark ─────────► probe exporter        (when each RPC was asked for)
@@ -32,7 +32,7 @@ community, discard next hop) plus a gNMI server.
 | pathvectord's own metrics (`pathvectord_*`) | Prometheus scrape | 1 s | aggregates (gauges, counters, histograms) need no timestamps of their own; no daemon change |
 | pathvectord process, threads, BGP socket; host CPU/load/memory | `hosts/procmon.py` sidecar in the speaker's netns, scraped | 1 s | see [Why a sidecar](#why-a-sidecar-and-not-node-exporter) |
 | EOS agents (Bgp-main, IpRib, FibServices, KernelFib, Sysdb) at 1 s; router's BGP socket | the same script in the router's netns (`routermon`), scraped | 1 s | EOS refreshes its own process telemetry only every 30 s |
-| block and unblock latency | `hosts/probe_exporter.py` wraps `probe.py sink`, scraped | 1 s | the probe stream, on the same clock and timeline |
+| block and unblock latency | `pathvector-lab probe-exporter` on the host, from the sender's and sink's logs, scraped | 1 s | judged as a run's report judges them, on the same clock and timeline |
 | router BGP state and prefix counts | gNMI ON_CHANGE, gnmic → Prometheus remote write | as it changes | push, with the router's own timestamp |
 | router agents' CPU and memory | gNMI SAMPLE 1 s, gnmic → remote write | 1 s (values refresh every 30 s) | these leaves do not support on-change usefully |
 
@@ -98,93 +98,77 @@ everything at scrape time and keeps nothing.
 
 ### The probe latencies
 
-`probe_exporter.py` runs `probe.py sink` (unchanged, from `../common/hosts`)
-as a child and reads its records. The source sends a target and a control
-probe each tick with the same sequence number, so a control that arrived
-without its target means the target was lost. `burst.py` marks the time of
-each block and unblock RPC (`POST /mark`), and the exporter measures as
-`tools/pathvector-lab` does:
+The source sends a target and a control probe to each family every tick
+(`probe.py send`, unchanged, from `../common/hosts`). Both the sender and the
+sink log every datagram: the sender each one it sent (dst, seq, send time),
+the sink each one it received. Both logs go to `run/` (a bind mount into the
+source and the sink), and `pathvector-lab probe-exporter` reads them there on
+the host. So the sender's timeline reaches the exporter out of band, never
+through the path being blocked, and nothing about it is inferred from the
+probes that arrive. `burst.py` marks the time of each block and unblock RPC
+(`POST /mark`).
 
-- **block**: send time of the first lost target probe at or after the block
-  RPC, minus the RPC time (an upper bound on when the block took effect);
-- **unblock**: receive time of the first target probe sent at or after the
-  withdraw RPC, minus the RPC time.
+The exporter is `tools/pathvector-lab`'s own judgement, made live
+(`src/live.rs`). It joins the logs with `probe::Join`, the code `probe::parse`
+uses for a run's report, and reports exactly what `block_window` and
+`unblock_window` return for each window:
+
+- **block**: send time of the first target probe of `[block, unblock)`, in
+  send order, never received, minus the block RPC time (`effective_within`,
+  an upper bound on when the block took effect). Every probe of the window
+  delivered after it counts in `pv_lab_probe_delivered_after_block`.
+- **unblock**: receive time of the first target probe of `[unblock, next
+  block)`, in send order, that was received, minus the RPC time
+  (`restored_within`).
 
 Resolution is one probe tick: 2 ms at the default 500 probes/s
-(`PV_OBS_PROBE_RATE`). Both include the `pathvector` client's own start
-(a process per RPC; `burst.py` prints it as `rpc_p50`). It also counts control
-probes lost (must stay 0). A control counts as lost once it has been missing for
-`--timeout` (10 s), so one that arrives out of order is not counted. It judges each block window as `block_window` in
-`tools/pathvector-lab/src/probe.rs` does: the window is the target probes sent
-between the block and the unblock RPC, by send sequence, and every one of them
-delivered after the first lost one counts, *however late it arrives*. A closed
-window therefore takes late receipts for 30 s (`--settle`; at most 1000
-windows are kept) before its count is fixed. `pv_lab_probe_delivered_after_block`
-is that count over every window (a gauge: a late arrival of the first lost
-probe moves the first loss, and the count can drop, as it would in
-`probe.rs`); `pv_lab_probe_block_revised_total` counts windows whose final
-first loss is not the one the live latency was taken from; and
-`pv_lab_probe_late_unclassified_total` counts late receipts for windows no
-longer kept, so nothing is dropped silently. The Rust probe itself is not
-used here; it judges a whole run afterwards, not live.
+(`PV_OBS_PROBE_RATE`). Both include the `pathvector` client's own start (a
+process per RPC; `burst.py` prints it as `rpc_p50`). Control probes lost are
+counted once the control's path has delivered one (must stay 0).
 
-The exporter's window judgement has replay tests, with no network or lab:
+When a result is final is a property of the logs, not a tuned value
+(`--settle`, default 5 s):
+
+- A probe's fate is final once the sink's log has reached its send time plus
+  `--settle`. A receipt later than that is not applied, and is counted in
+  `pv_lab_probe_late_receipts_total`. Whenever that counter is 0, the live
+  results equal what `pathvector-lab probe-judge` (the report's code, on the
+  whole logs) says for the same run.
+- A block's result is final once its unblock is marked and every probe of its
+  window is final. An unblock's is final once its first delivered probe and
+  every probe before it are final. If the next block is not marked yet, that
+  probe must also be `--settle` behind the sink's log.
+- A mark must be posted within `--settle` of its `t`. A later one is refused
+  (HTTP 409) and counted in `pv_lab_probe_late_marks_total`.
+- Nothing is guessed. If a log stops growing, results wait:
+  `pv_lab_probe_pending` counts the marks not judged yet, and
+  `pv_lab_probe_log_lag_seconds` shows how far behind each log is. A sink
+  receipt waits until the sender's log reaches its time
+  (`pv_lab_probe_held_receipts`).
+
+Restarting the exporter re-reads both logs and the marks it kept
+(`run/marks.log`), and judges the run again from the start.
+
+Replay tests in `tools/pathvector-lab/tests/live_replay.rs` feed probe logs
+through the live judgement. Each requires the result to equal the report's for
+the same logs. The streams include the shapes that broke the earlier,
+inferring exporter:
+
+- a late receipt inside a window;
+- a late receipt from before a window;
+- a tick straddling the block RPC;
+- a tick lost whole at a window's leading edge;
+- a lost control's block latency;
+- reordered controls;
+- a 40-tick streak with every probe lost.
+
+They also cover a lagging sender log, a late mark, a receipt later than
+`--settle`, an unblock whose window a late block mark ends, and 300 seeded
+random streams. They run in `cargo test` (CI's Test job):
 
 ```sh
-python3 -m unittest discover -s lab/observe/hosts -p 'test_*.py'
+cargo test -p pathvector-lab --test live_replay
 ```
-
-CI runs them, with that command, in the Book job of `.github/workflows/ci.yml`.
-
-It also has a differential test against `block_window` itself:
-`hosts/differential.py` feeds 3000 seeded random probe streams (ticks
-straddling an RPC, receipts long after the unblock, reordering, losses of
-targets and controls, leaks through a block, late marks) to the exporter, and
-`tools/pathvector-lab/tests/exporter_differential.rs` judges the same probes
-with `block_window` and fails on any difference in the probes sent,
-delivered, and delivered after the first loss, per window. It runs in
-`cargo test` (CI's Test job), and needs `python3`:
-
-```sh
-cargo test -p pathvector-lab --test exporter_differential -- --nocapture
-```
-
-The comparison is made at settle time, once every receipt is in and before
-any window is evicted; while a window is still open to late receipts, its
-count is provisional by design. Every replay must match.
-
-A target probe that never arrives has no send time at the sink, and
-`block_window` places probes by their send time. So the source runs
-`probe.py send --history 4`. Each datagram then carries the send times of
-every destination's datagrams for the last 4 ticks (about 540 bytes with four
-destinations), and the sink copies them into its record. That is an opt-in
-field: `probe.py` sends without it by default, and `probe.rs` ignores it. The
-exporter places a lost target by the send time a later datagram carried. Only
-if every datagram of the pair is lost for 4 ticks after the target does it
-fall back to the control's send time (microseconds later), or to the known
-probes on either side.
-
-Without the history, those fallbacks miscount some ticks. One case is an RPC
-that falls between a lost target and its control. The other is a tick with
-target and control both lost at a window's edge. Over the default 3000
-replays (`PV_LAB_DIFF_HISTORY=0`), 801 replays miscount:
-
-- 60 report a different number of deliveries after the block.
-- 51 of those report more than `block_window`: a false alarm.
-- 9 report fewer: a leak hidden.
-
-An example of hiding a leak: the first probe of the window is lost whole and
-the rest leak through. The sink then sees no loss at all
-(`test_a_tick_lost_whole_at_the_window_edge_is_placed_by_the_history`).
-
-Carrying only the paired target's send time in each control
-(`--history 1`) still leaves 245 replays miscounted, 9 of them low, because
-it does not cover a tick lost whole. `--history 2` leaves 7, none low.
-`--history 4` leaves 0, with 0 replays unplaceable, in 3000 replays of seed 1
-and 10000 each of seeds 2 to 5.
-
-The generator makes straddles and losses far more often than a live run
-would.
 
 ## Running it
 
@@ -197,10 +181,20 @@ grpcurl 1.9.3 for `burst.py load`.
 
 ```sh
 docker build --target pathvectord -f tools/pathvector-e2e/Dockerfile.pathvectord -t pathvector-lab:observe .
+cargo build --release -p pathvector-lab
 cd lab/observe
+mkdir -p run                          # the probe logs; create it as yourself
 export PV_LAB_SPEAKER_IMAGE=pathvector-lab:observe CLAB_LABDIR_BASE=/tmp
 containerlab deploy -t topology.clab.yml
+../../target/release/pathvector-lab probe-exporter --dir run \
+    --listen 127.0.0.1:9102 --listen 172.20.20.1:9102 \
+    --pair 203.0.113.10=203.0.113.11 --pair 2001:db8:200::10=2001:db8:200::11 &
 ```
+
+The exporter runs on the host. Prometheus scrapes it at the management
+network's gateway, `172.20.20.1` (containerlab's default network), and
+`burst.py` reaches it on loopback. Neither address is reachable from outside
+the host.
 
 Open <http://127.0.0.1:3000> (the dashboard is the home page; anonymous
 viewers are read-only, the admin login is the image's lab default). Prometheus
@@ -221,9 +215,13 @@ Drive it:
 Before destroying the lab:
 
 ```sh
-./export.sh /path/to/run-dir          # TSDB snapshot, gnmic event log, speaker log
+./export.sh /path/to/run-dir          # TSDB snapshot, gnmic and speaker logs, probe logs
 containerlab destroy -t topology.clab.yml --cleanup
+kill %1                               # the probe exporter
 ```
+
+`pathvector-lab probe-judge --dir /path/to/run-dir/probe` judges the exported
+probe logs and marks offline, as a run's report does.
 
 `export.sh` takes a Prometheus TSDB snapshot (admin API) and copies it out
 with `docker cp`; its header shows how to serve it again with any Prometheus,
@@ -239,7 +237,7 @@ description in Grafana; in short:
 | Panel | Shows | Source |
 |---|---|---|
 | Block and unblock latency, p50/p99 over 30 s | the latency histograms; dots are each cycle's latest value | probe exporter |
-| Cycles and failures in the time range | blocks marked, marks never resolved, control probes lost, target probes delivered after a block (probe.rs `block_window`, late receipts included), windows revised, late receipts unclassified (all but the first must be 0) | probe exporter |
+| Cycles and failures in the time range | blocks marked, marks judged unresolved, control probes lost, target probes delivered after a block (probe.rs `block_window`), late receipts, late marks, marks pending, the sink log's lag (all but the first must be 0, or near it) | probe exporter |
 | Outbound pending prefixes and oldest pending | `pathvectord_bgp_outbound_pending_prefixes`, `..._oldest_pending_seconds` | pathvectord |
 | UPDATEs per second | rate of `pathvectord_bgp_updates_{sent,received}_total` | pathvectord |
 | State lock wait / hold, p99 by call site | `pathvectord_state_lock_{wait,hold}_seconds` | pathvectord |
@@ -263,7 +261,10 @@ with other work (1-minute load given per run). Each run: `load --count 3000`,
 lab as it is; "none" is the same with the Prometheus container stopped, so
 nothing scrapes pathvectord or the sidecars. pathvectord's CPU is the change
 in utime + stime of its process over the run (10 ms ticks); latencies are
-from the probe exporter's per-cycle results. Runs alternated.
+from the probe exporter's per-cycle results (the Python exporter this lab
+had then, which inferred the timeline from the probes that arrived; these
+cycles had no loss at a window's edge, which is where it was wrong). Runs
+alternated.
 
 | Run | Mode | Load 1m | pathvectord CPU | CPU % of a core | block p50 | block p99 | unblock p99 |
 |---|---|---|---|---|---|---|---|

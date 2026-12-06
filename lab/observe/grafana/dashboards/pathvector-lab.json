@@ -48,7 +48,7 @@
     {
       "type": "timeseries",
       "title": "Block and unblock latency (probe), p50 and p99 over 30 s",
-      "description": "From the probe stream (hosts/probe_exporter.py). Block: send time of the first lost target probe minus the block RPC time (an upper bound on when the block took effect). Unblock: receive time of the first target probe after the withdraw RPC, minus its time. Both include the pathvector client's start-up (burst.py prints it as rpc_p50). Dots: each cycle's latest value.",
+      "description": "From the probe logs (pathvector-lab probe-exporter), judged as a run's report judges them (probe.rs block_window and unblock_window), once each window is final. Block: send time of the first lost target probe minus the block RPC time (an upper bound on when the block took effect). Unblock: receive time of the first target probe delivered after the withdraw RPC, in send order, minus its time. Both include the pathvector client's start-up (burst.py prints it as rpc_p50). Dots: each cycle's latest value.",
       "id": 2,
       "datasource": {
         "type": "prometheus",
@@ -162,7 +162,7 @@
     {
       "type": "stat",
       "title": "Cycles and failures in the time range",
-      "description": "Blocks marked by burst.py; marks the probes never showed (unresolved); control probes lost (must be 0: the control is never blocked). 'After block (since start)': target probes of a block window delivered after its first lost one, as probe.rs block_window counts them, late receipts included, over every window since the exporter started (must be 0). 'Revised': windows whose final first loss differs from the live latency's. 'Unclassified': late receipts for windows no longer kept (should be 0).",
+      "description": "Blocks marked by burst.py; marks judged with no latency (unresolved); control probes lost (must be 0: the control is never blocked). 'After block (since start)': target probes of a block window delivered after its first lost one, as probe.rs block_window counts them, over every window judged since the exporter started (must be 0). 'Late receipts' and 'late marks' (must be 0): inputs too late for a final result, so live results may differ from a report of the same logs. 'Pending': marks whose windows are not final yet. 'Log lag': how far behind the sink's log is; results wait while it grows.",
       "id": 3,
       "datasource": {
         "type": "prometheus",
@@ -224,8 +224,8 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "expr": "sum(increase(pv_lab_probe_block_revised_total[$__range]))",
-          "legendFormat": "revised",
+          "expr": "sum(increase(pv_lab_probe_late_receipts_total[$__range]))",
+          "legendFormat": "late receipts",
           "refId": "E",
           "range": false,
           "instant": true
@@ -235,9 +235,31 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "expr": "sum(increase(pv_lab_probe_late_unclassified_total[$__range]))",
-          "legendFormat": "unclassified",
+          "expr": "sum(increase(pv_lab_probe_late_marks_total[$__range]))",
+          "legendFormat": "late marks",
           "refId": "F",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(pv_lab_probe_pending)",
+          "legendFormat": "pending",
+          "refId": "G",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "max(pv_lab_probe_log_lag_seconds{log=\"recv\"})",
+          "legendFormat": "log lag (s)",
+          "refId": "H",
           "range": false,
           "instant": true
         }

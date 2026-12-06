@@ -688,7 +688,8 @@ Linux, Cisco XRd, BIRD) are not in the lab yet.
 
 `lab/observe` is this cEOS lab with Prometheus, Grafana and gnmic beside it:
 pathvectord's metrics scraped every second, its process and BGP socket from
-`/proc` and `ss`, block and unblock latency from the probes, and the router's
+`/proc` and `ss`, block and unblock latency judged live from the probe logs
+as the automated run judges them, and the router's
 BGP state and prefix counts pushed over gNMI as they change, all on one
 dashboard at `http://127.0.0.1:3000`. Its
 [README](https://github.com/dbrucknr/pathvector/blob/main/lab/observe/README.md)

@@ -12,15 +12,6 @@ printed as {"event": "send_error", ...} and the stream goes on.
 JSON line per datagram: {"event": "recv", "dst", "seq", "t_sent", "t"}. It
 also accepts and closes TCP connections on --tcp-port, for connect checks.
 
-`send --history K` (default 0: off, and the datagram is as before) adds to
-each datagram "tt": {dst: [[seq, t], ...]}, the send times of the datagrams
-sent to every destination in this tick so far and in the K - 1 ticks before
-it. A sink that misses a datagram can then still learn when it was sent,
-from any later datagram within K ticks (lab/observe's probe exporter uses
-it). `sink` copies a received "tt" into its record; a parser that does not
-know the field ignores it. Keep K small: each tick adds about 30 bytes per
-destination, and the sink reads datagrams of up to 2048 bytes.
-
 Times are seconds since the Unix epoch from the host clock, which every
 container of the lab shares, so they compare with the runner's own times.
 Both modes run until SIGTERM or SIGINT and then exit 0; any other exit is a
@@ -57,20 +48,12 @@ def send(args):
     interval = 1.0 / args.rate
     seq = 0
     start = time.monotonic()
-    history = {dst: [] for dst in args.dst}  # dst -> [[seq, t], ...], newest last
     emit({"event": "start", "rate": args.rate, "dsts": args.dst, "t": time.time()})
     while not stopping:
         for dst in args.dst:
             family = socket.AF_INET6 if ":" in dst else socket.AF_INET
             t = time.time()
-            datagram = {"dst": dst, "seq": seq, "t": t}
-            if args.history > 0:
-                h = history[dst]
-                h.append([seq, t])
-                while h and h[0][0] <= seq - args.history:
-                    del h[0]
-                datagram["tt"] = {d: v for d, v in history.items() if v}
-            payload = json.dumps(datagram).encode()
+            payload = json.dumps({"dst": dst, "seq": seq, "t": t}).encode()
             try:
                 socks[family].sendto(payload, (dst, args.port))
                 emit({"event": "sent", "dst": dst, "seq": seq, "t": t})
@@ -105,10 +88,7 @@ def sink(args):
                 t = time.time()
                 try:
                     p = json.loads(data)
-                    record = {"event": "recv", "dst": p["dst"], "seq": p["seq"], "t_sent": p["t"], "t": t}
-                    if "tt" in p:
-                        record["tt"] = p["tt"]
-                    emit(record)
+                    emit({"event": "recv", "dst": p["dst"], "seq": p["seq"], "t_sent": p["t"], "t": t})
                 except (ValueError, KeyError) as e:
                     emit({"event": "recv_garbage", "t": t, "error": str(e)})
             else:
@@ -123,8 +103,6 @@ def main():
     sub = parser.add_subparsers(dest="mode", required=True)
     s = sub.add_parser("send")
     s.add_argument("--rate", type=float, default=50.0)
-    s.add_argument("--history", type=int, default=0,
-                   help="ticks of send times to carry in each datagram (0: none)")
     s.add_argument("--port", type=int, default=9000)
     s.add_argument("dst", nargs="+")
     k = sub.add_parser("sink")

@@ -2,17 +2,23 @@
 
 A containerlab topology that runs the cEOS block lab with Prometheus,
 Grafana and gnmic beside it, so a scenario can be watched on one timeline and
-kept afterwards. pathvectord is scraped every second (no daemon change); a
-small sidecar reads its per-thread CPU, RSS and BGP socket queues from `/proc`
-and `ss`, and the same for the router's EOS agents; a wrapper around the
-probe sink turns the probe stream into block and unblock latency histograms;
-and the router pushes BGP session state and prefix counts over gNMI ON_CHANGE
-(agents' CPU and memory as 1 s SAMPLE) into Prometheus by remote write, with
-the router's timestamps. A provisioned dashboard, `burst.py` to load routes
-and run block/unblock bursts, and `export.sh` to snapshot a run. All images
-pinned by digest; UIs on 127.0.0.1 only; lab-only credentials.
+kept afterwards. The lab collects:
 
-`lab/common/hosts/probe.py send` takes `--history K`. With it, each datagram
-carries the send times of the last K ticks, so a sink learns when a lost
-probe was sent. The option is off by default, and existing log parsers ignore
-the extra field.
+- pathvectord's own metrics, scraped every second (no daemon change).
+- Its per-thread CPU, RSS and BGP socket queues, from a small sidecar that
+  reads `/proc` and `ss`, and the same for the router's EOS agents.
+- Block and unblock latency, from `pathvector-lab probe-exporter`.
+- The router's BGP session state and prefix counts, pushed over gNMI
+  ON_CHANGE (agents' CPU and memory as 1 s SAMPLE) into Prometheus by remote
+  write, with the router's timestamps.
+
+It also ships a provisioned dashboard, `burst.py` to load routes and run
+block/unblock bursts, and `export.sh` to snapshot a run. All images are
+pinned by digest, UIs listen on 127.0.0.1 only, and credentials are lab-only.
+
+`pathvector-lab probe-exporter` is new. It reads the probe sender's and
+sink's logs as they grow, from a bind mount, so the sender's timeline never
+travels the probed path. It reports `probe::block_window` and
+`unblock_window` live, once each window is final: results equal the run
+report's for the same logs. `pathvector-lab probe-judge` judges the exported
+logs offline. `probe::Join` is `probe::parse`'s join, a line at a time.

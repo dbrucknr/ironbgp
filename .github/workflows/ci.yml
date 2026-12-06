@@ -151,10 +151,6 @@ jobs:
       - run: ./scripts/gen-docs.py
       - run: mdbook build docs
       - run: ./scripts/check-docs.py
-      # The observe lab's probe exporter: replay tests of its block-window
-      # judgement (lab/observe/README.md). Plain Python, no network.
-      - name: Lab script tests (lab/observe)
-        run: python3 -m unittest discover -s lab/observe/hosts -p 'test_*.py'
 
   # ── End-to-end ──────────────────────────────────────────────────────────────
   #

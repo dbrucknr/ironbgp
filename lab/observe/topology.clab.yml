@@ -4,7 +4,12 @@
 #
 #   pathvectord /metrics     --pull 1 s-->  prometheus  <--remote write--  gnmic  <--gNMI push--  router
 #   procmon (speaker netns)  --pull 1 s-->      |
-#   probe exporter (sink)    --pull 1 s-->      +--> grafana (127.0.0.1:3000)
+#   probe exporter (host)    --pull 1 s-->      +--> grafana (127.0.0.1:3000)
+#
+# The probe exporter (pathvector-lab probe-exporter) runs on the host. It
+# reads the source's and the sink's logs from run/ (a bind mount of both),
+# so the sender's timeline reaches it out of band, not through the probed
+# path. Create run/ before deploying (README.md).
 #
 # The lab name is fixed: prometheus.yml and gnmic.yml address the other nodes
 # by their container names (clab-pv-observe-<node>).
@@ -63,20 +68,19 @@ topology:
       binds:
         - ../common/hosts/probe.py:/lab/probe.py:ro
         - hosts/source.sh:/lab/source.sh:ro
+        - run:/log
       env:
         PV_OBS_PROBE_RATE: ${PV_OBS_PROBE_RATE:=500}
 
-    # The probe sink, wrapped: probe.py sink runs as a child of
-    # probe_exporter.py, which turns its receipts and burst.py's marks into
-    # block and unblock latency histograms on :9102.
+    # The probe sink: its log goes to run/recv.log.
     sink:
       kind: linux
       image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
       entrypoint: sh /lab/sink.sh
       binds:
         - ../common/hosts/probe.py:/lab/probe.py:ro
-        - hosts/probe_exporter.py:/lab/probe_exporter.py:ro
         - hosts/sink.sh:/lab/sink.sh:ro
+        - run:/log
 
     gnmic:
       kind: linux

@@ -45,6 +45,49 @@ enum Command {
         #[command(flatten)]
         common: Common,
     },
+    /// The observe lab's live probe judgement: tails the sender's and the
+    /// sink's logs and serves block and unblock latency as Prometheus
+    /// metrics (`lab/observe/README.md`).
+    ProbeExporter {
+        /// Directory holding sent.log and recv.log (and marks.log, written).
+        #[arg(long)]
+        dir: PathBuf,
+        /// Address to serve /metrics, /cycles and /mark on; repeatable.
+        #[arg(long, required = true)]
+        listen: Vec<std::net::SocketAddr>,
+        /// TARGET=CONTROL destinations; repeatable.
+        #[arg(long, required = true)]
+        pair: Vec<String>,
+        /// Seconds after its send a probe's fate is final.
+        #[arg(long, default_value_t = 5.0)]
+        settle: f64,
+    },
+    /// Judges a directory written by the observe lab (sent.log, recv.log,
+    /// marks.log) offline, as a run's report does, and prints it as JSON.
+    ProbeJudge {
+        #[arg(long)]
+        dir: PathBuf,
+    },
+}
+
+fn pairs(specs: &[String]) -> Result<Vec<(String, String)>, String> {
+    specs
+        .iter()
+        .map(|s| {
+            s.split_once('=')
+                .map(|(t, c)| (t.to_string(), c.to_string()))
+                .ok_or_else(|| format!("--pair {s}: want TARGET=CONTROL"))
+        })
+        .collect()
+}
+
+fn probe_judge(dir: &Path) -> Result<String, String> {
+    let read = |f: &str| {
+        std::fs::read_to_string(dir.join(f)).map_err(|e| format!("{}: {e}", dir.join(f).display()))
+    };
+    let marks = pathvector_lab::exporter::read_marks(&read("marks.log")?)?;
+    let report = pathvector_lab::live::offline(&read("sent.log")?, &read("recv.log")?, &marks)?;
+    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -349,6 +392,35 @@ async fn main() -> ExitCode {
             }
         },
         Command::Controls { common } => controls(&common).await,
+        Command::ProbeExporter {
+            dir,
+            listen,
+            pair,
+            settle,
+        } => {
+            let r = pairs(&pair).and_then(|pairs| {
+                pathvector_lab::exporter::run(&pathvector_lab::exporter::Options {
+                    dir,
+                    listen,
+                    pairs,
+                    settle,
+                })
+            });
+            if let Err(e) = r {
+                eprintln!("pathvector-lab: {e}");
+            }
+            ExitCode::FAILURE
+        }
+        Command::ProbeJudge { dir } => match probe_judge(&dir) {
+            Ok(s) => {
+                println!("{s}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("pathvector-lab: {e}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 
