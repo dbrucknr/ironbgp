@@ -2,14 +2,16 @@
 //! its files and HTTP endpoints do across runs and on a failing disk.
 //!
 //! `PV_LAB_EXPORTER_BIN` runs another build instead of this one (to show a
-//! test fails on an earlier version).
+//! test fails on an earlier version). It must report the address it bound,
+//! which builds up to 12c123e do not: those need the test helper of their
+//! time.
 
 #![allow(clippy::format_push_string)]
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const TARGET: &str = "203.0.113.10";
@@ -17,7 +19,8 @@ const CONTROL: &str = "203.0.113.11";
 
 struct Exporter {
     child: Child,
-    port: u16,
+    /// The address the exporter reported it bound.
+    addr: SocketAddr,
 }
 
 impl Drop for Exporter {
@@ -39,40 +42,96 @@ fn start(dir: &Path) -> Exporter {
 }
 
 /// An exporter that reads the logs every `poll_ms`.
+///
+/// It binds port 0 itself, and the test waits for its own report of the
+/// address it bound (a line on stdout), then checks that address answers as
+/// that process (`/healthz` gives its PID). No port is chosen by the test,
+/// and nothing else that happens to accept a connection passes for it.
 fn start_polling(dir: &Path, poll_ms: u64) -> Exporter {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let bin = std::env::var("PV_LAB_EXPORTER_BIN")
         .unwrap_or_else(|_| env!("CARGO_BIN_EXE_pathvector-lab").into());
-    let child = Command::new(bin)
+    let mut child = Command::new(bin)
         .args(["probe-exporter", "--settle", "0.5", "--dir"])
         .arg(dir)
-        .args(["--listen", &format!("127.0.0.1:{port}")])
+        .args(["--listen", "127.0.0.1:0"])
         .args(["--pair", &format!("{TARGET}={CONTROL}")])
         .args(["--poll-ms", &poll_ms.to_string()])
-        .stderr(std::process::Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let e = Exporter { child, port };
-    let until = Instant::now() + Duration::from_secs(10);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < until, "exporter did not listen");
-        std::thread::sleep(Duration::from_millis(20));
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = tx.send(BufReader::new(stdout).read_line(&mut line).map(|_| line));
+    });
+    let line = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the exporter reported no address in 10 s")
+        .unwrap();
+    let ready: serde_json::Value =
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"));
+    assert_eq!(ready["pid"].as_u64(), Some(u64::from(child.id())), "{line}");
+    let addr: SocketAddr = ready["listening"][0].as_str().unwrap().parse().unwrap();
+    identify(addr, child.id()).unwrap();
+    Exporter { child, addr }
+}
+
+/// Whether `addr` answers as process `pid` does: its `/healthz`.
+fn identify(addr: SocketAddr, pid: u32) -> Result<(), String> {
+    let (code, body) = request(addr, "GET /healthz HTTP/1.1\r\n\r\n")?;
+    let v: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("{addr}: {e}: {body:?}"))?;
+    if code == 200 && v["pid"].as_u64() == Some(u64::from(pid)) {
+        Ok(())
+    } else {
+        Err(format!("{addr} is not process {pid}: {code} {body}"))
     }
-    e
+}
+
+fn request(addr: SocketAddr, req: &str) -> Result<(u16, String), String> {
+    let mut c = TcpStream::connect(addr).map_err(|e| format!("{addr}: {e}"))?;
+    c.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut out = String::new();
+    c.read_to_string(&mut out).map_err(|e| e.to_string())?;
+    let code = out
+        .get(9..12)
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| format!("{addr}: not HTTP: {out:?}"))?;
+    let body = out.split_once("\r\n\r\n").map_or("", |b| b.1).to_string();
+    Ok((code, body))
 }
 
 fn http(e: &Exporter, req: &str) -> (u16, String) {
-    let mut c = TcpStream::connect(("127.0.0.1", e.port)).unwrap();
-    c.write_all(req.as_bytes()).unwrap();
-    let mut out = String::new();
-    c.read_to_string(&mut out).unwrap();
-    let code = out[9..12].parse().unwrap();
-    let body = out.split_once("\r\n\r\n").map_or("", |b| b.1).to_string();
-    (code, body)
+    request(e.addr, req).unwrap()
+}
+
+#[test]
+fn readiness_identifies_the_exporter_not_whatever_holds_the_port() {
+    // Another process's listener on an address: it accepts, and even answers
+    // /healthz, but as another PID.
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = other.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut c in other.incoming().flatten() {
+            let mut buf = [0; 1024];
+            let _ = c.read(&mut buf);
+            let body = "{\"pid\":1}\n";
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    assert!(identify(addr, std::process::id()).is_err());
+    // And the exporter itself is identified (as `start` requires).
+    let dir = scratch("identify");
+    let e = start(&dir);
+    assert!(identify(e.addr, e.child.id()).is_ok());
+    assert!(identify(e.addr, e.child.id() + 1).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn mark(e: &Exporter, op: &str, t: f64) -> u16 {
@@ -96,30 +155,42 @@ fn metric(e: &Exporter, name: &str) -> f64 {
 /// control every 10 ms, all delivered) and one more sent, with the sink's log
 /// to match.
 fn write_run(dir: &Path, t0: f64, n: u64) {
+    write_logs(dir, t0, n, &|_, _| false, false);
+}
+
+/// As [`write_run`], but the probes `lost(dst, seq)` are not received, and a
+/// `stopped` sender has written its stop line (no tick after the last).
+#[allow(clippy::cast_precision_loss)]
+fn write_logs(dir: &Path, t0: f64, n: u64, lost: &dyn Fn(&str, u64) -> bool, stopped: bool) {
     let mut sent = format!(
         "{{\"event\":\"start\",\"rate\":100,\"dsts\":[\"{TARGET}\",\"{CONTROL}\"],\"t\":{t0}}}\n"
     );
     let mut recv = format!("{{\"event\":\"start\",\"port\":9000,\"tcp_port\":9001,\"t\":{t0}}}\n");
-    #[allow(clippy::cast_precision_loss)]
     for q in 0..n {
         let t = t0 + 0.001 + q as f64 * 0.01;
         for dst in [TARGET, CONTROL] {
             sent.push_str(&format!(
                 "{{\"event\":\"sent\",\"dst\":\"{dst}\",\"seq\":{q},\"t\":{t}}}\n"
             ));
-            recv.push_str(&format!(
-                "{{\"event\":\"recv\",\"dst\":\"{dst}\",\"seq\":{q},\"t_sent\":{t},\"t\":{}}}\n",
-                t + 0.0002
-            ));
+            if !lost(dst, q) {
+                recv.push_str(&format!(
+                    "{{\"event\":\"recv\",\"dst\":\"{dst}\",\"seq\":{q},\"t_sent\":{t},\"t\":{}}}\n",
+                    t + 0.0002
+                ));
+            }
         }
     }
-    // The sender is still running: its next tick is sent, not yet received.
-    #[allow(clippy::cast_precision_loss)]
     let t = t0 + 0.001 + n as f64 * 0.01;
-    for dst in [TARGET, CONTROL] {
-        sent.push_str(&format!(
-            "{{\"event\":\"sent\",\"dst\":\"{dst}\",\"seq\":{n},\"t\":{t}}}\n"
-        ));
+    if stopped {
+        sent.push_str(&format!("{{\"event\":\"stop\",\"t\":{t}}}\n"));
+    } else {
+        // The sender is still running: its next tick is sent, not yet
+        // received.
+        for dst in [TARGET, CONTROL] {
+            sent.push_str(&format!(
+                "{{\"event\":\"sent\",\"dst\":\"{dst}\",\"seq\":{n},\"t\":{t}}}\n"
+            ));
+        }
     }
     // Replaced whole (by rename), so the exporter never sees a log shrink: a
     // new run is told only by its first line.
@@ -406,5 +477,45 @@ fn malformed_requests_are_refused_not_defaulted() {
     );
     assert_eq!(http(&e, &req).0, 413);
     assert_eq!(metric(&e, "pv_lab_probe_marks_total"), 0.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_run_with_no_marks_is_judged_offline_as_live() {
+    let dir = scratch("no-marks");
+    // Ten control probes lost mid-run; no mark is ever made, so marks.log is
+    // never created (as in an export of such a run).
+    write_logs(
+        &dir,
+        1000.0,
+        300,
+        &|dst, q| dst == CONTROL && (100..110).contains(&q),
+        true,
+    );
+    let e = start(&dir);
+    wait_for(&e, "pv_lab_probe_ready", 1.0);
+    wait_for(&e, "pv_lab_probe_control_lost_total", 10.0);
+    let (code, cycles) = http(&e, "GET /cycles HTTP/1.1\r\n\r\n");
+    assert_eq!((code, cycles.trim()), (200, "[]"));
+    assert!(!dir.join("marks.log").exists());
+    let out = Command::new(env!("CARGO_BIN_EXE_pathvector-lab"))
+        .args(["probe-judge", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let offline: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(offline["rows"], serde_json::json!([]));
+    assert_eq!(offline["lost"][CONTROL], 10, "{offline}");
+    assert_eq!(offline["lost"][TARGET], 0, "{offline}");
+    // The same as live.
+    assert_eq!(
+        metric(&e, "pv_lab_probe_control_lost_total"),
+        offline["lost"][CONTROL].as_f64().unwrap()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -2,8 +2,11 @@
 //!
 //! It tails `sent.log` (the sender's log) and `recv.log` (the sink's) in a
 //! directory the lab's source and sink containers write through a bind mount,
-//! and serves:
+//! and serves, on every `--listen` address (port 0: any free port; once all
+//! are bound it writes one JSON line to stdout, `{"listening": [the
+//! addresses bound], "pid"}`):
 //!
+//! - `GET /healthz`: `{"pid"}`, so a client can tell it reached this process.
 //! - `GET /metrics`: the Prometheus exposition ([`Live::render`], and the
 //!   exporter's own health below).
 //! - `GET /cycles?since=<epoch s>`: the judged marks made since then, as JSON
@@ -228,12 +231,7 @@ struct State {
 
 /// Why `marks.log` could not be replayed into a run.
 fn replay(live: &mut Live, marks: &Path, run: &str) -> Result<usize, String> {
-    let text = match std::fs::read_to_string(marks) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("{}: {e}", marks.display())),
-    };
-    let marks = read_marks(&text, run)?;
+    let marks = load_marks(marks, run)?;
     for (dst, op, t) in &marks {
         live.mark(dst, *op, *t).map_err(|e| {
             format!("marks.log: the mark of {dst} at {t} cannot be replayed: {e:?}")
@@ -406,13 +404,24 @@ fn parse_op(s: &str) -> Option<Op> {
     }
 }
 
-/// Reads the marks of run `run` from `marks.log`: (dst, op, t) per line, in
-/// order. Lines of other runs (or with no run) are skipped.
+/// The marks of run `run` in the `marks.log` at `path`: (dst, op, t), in
+/// order. The one reader of `marks.log`, for the live replay and
+/// `probe-judge` alike. No file is no marks (none were made); lines of other
+/// runs (or with no run) are skipped.
 ///
 /// # Errors
 ///
-/// On a line that is not a mark.
-pub fn read_marks(text: &str, run: &str) -> Result<Vec<(String, Op, f64)>, String> {
+/// If the file exists but cannot be read, or on a line that is not a mark.
+pub fn load_marks(path: &Path, run: &str) -> Result<Vec<(String, Op, f64)>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    read_marks(&text, run)
+}
+
+fn read_marks(text: &str, run: &str) -> Result<Vec<(String, Op, f64)>, String> {
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -474,8 +483,26 @@ fn persist(path: &Path, line: &str) -> Result<(), PersistError> {
 /// If the state's lock is poisoned (a thread panicked holding it).
 pub fn run(o: &Options) -> Result<(), String> {
     let state = Arc::new(Mutex::new(State::new(o)));
+    let mut bound = Vec::new();
+    let mut listeners = Vec::new();
     for addr in &o.listen {
         let l = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
+        bound.push(
+            l.local_addr()
+                .map_err(|e| format!("bind {addr}: {e}"))?
+                .to_string(),
+        );
+        listeners.push(l);
+    }
+    // Every listener is bound (and accepting into its backlog): say where,
+    // once, on stdout, as the addresses actually bound (port 0 is given one).
+    let ready = serde_json::json!({"listening": bound, "pid": std::process::id()});
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{ready}")
+        .and_then(|()| out.flush())
+        .map_err(|e| format!("stdout: {e}"))?;
+    drop(out);
+    for l in listeners {
         let st = Arc::clone(&state);
         std::thread::spawn(move || {
             for conn in l.incoming() {
@@ -600,6 +627,11 @@ fn serve(conn: &TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     match (method, path) {
+        ("GET", "/healthz") => {
+            // Who answers: a test checks it is the process it started.
+            let body = format!("{{\"pid\":{}}}\n", std::process::id());
+            reply(conn, 200, "application/json", &body)
+        }
         ("GET", "/metrics") => {
             let body = state.lock().expect("state lock").metrics();
             reply(conn, 200, "text/plain; version=0.0.4", &body)

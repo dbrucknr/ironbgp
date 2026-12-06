@@ -52,7 +52,10 @@ enum Command {
         /// Directory holding sent.log and recv.log (and marks.log, written).
         #[arg(long)]
         dir: PathBuf,
-        /// Address to serve /metrics, /cycles and /mark on; repeatable.
+        /// Address to serve /metrics, /cycles, /mark and /healthz on;
+        /// repeatable. Port 0 takes any free port: once all are bound, one
+        /// JSON line on stdout, `{"listening": [addresses bound], "pid"}`,
+        /// says which.
         #[arg(long, required = true)]
         listen: Vec<std::net::SocketAddr>,
         /// TARGET=CONTROL destinations; repeatable.
@@ -96,7 +99,7 @@ fn probe_judge(dir: &Path) -> Result<String, String> {
         .next()
         .ok_or_else(|| format!("{}: empty: no run", dir.join("sent.log").display()))?;
     let run = pathvector_lab::exporter::run_id(first);
-    let marks = pathvector_lab::exporter::read_marks(&read("marks.log")?, &run)?;
+    let marks = pathvector_lab::exporter::load_marks(&dir.join("marks.log"), &run)?;
     let report = pathvector_lab::live::offline(&sent, &read("recv.log")?, &marks)?;
     serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
 }

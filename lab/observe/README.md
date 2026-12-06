@@ -224,7 +224,9 @@ containerlab deploy -t topology.clab.yml
 The exporter runs on the host. Prometheus scrapes it at the management
 network's gateway, `172.20.20.1` (containerlab's default network), and
 `burst.py` reaches it on loopback. Neither address is reachable from outside
-the host.
+the host. Once both are bound it prints one line,
+`{"listening": [...], "pid": ...}`, and `GET /healthz` answers with its PID.
+Its tests use these with `--listen 127.0.0.1:0`, so no test picks a port.
 
 Open <http://127.0.0.1:3000> (the dashboard is the home page; anonymous
 viewers are read-only, the admin login is the image's lab default). Prometheus
