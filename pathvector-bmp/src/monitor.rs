@@ -795,21 +795,28 @@ impl RouterMonitor {
             .views
             .entry(rib)
             .or_insert_with(|| RibView::new(peer_id));
-        let result =
-            match BgpMessage::decode_with_limit_and_caps(update, MAX_LEN_EXTENDED, asn_width) {
-                Ok(msg) => apply_update(
-                    update,
-                    msg,
-                    header,
-                    bgp_peer_type,
-                    &mut view.v4,
-                    &mut view.v6,
-                ),
-                Err(e) => UpdateResult {
-                    error: Some(UpdateError::Undecodable(e.to_string())),
-                    ..UpdateResult::default()
-                },
-            };
+        // RFC 7606 §7.5, §7.9, §7.10: the monitored router judged a
+        // malformed LOCAL_PREF, ORIGINATOR_ID or CLUSTER_LIST by the kind of
+        // neighbor that sent it; so does this view of its Adj-RIB-In.
+        let result = match BgpMessage::decode_with_limit_and_caps(
+            update,
+            MAX_LEN_EXTENDED,
+            asn_width,
+            bgp_peer_type,
+        ) {
+            Ok(msg) => apply_update(
+                update,
+                msg,
+                header,
+                bgp_peer_type,
+                &mut view.v4,
+                &mut view.v6,
+            ),
+            Err(e) => UpdateResult {
+                error: Some(UpdateError::Undecodable(e.to_string())),
+                ..UpdateResult::default()
+            },
+        };
         if let Some(afi_safi) = result.end_of_rib {
             view.end_of_rib.insert(afi_safi);
             events.push(Event::EndOfRib {

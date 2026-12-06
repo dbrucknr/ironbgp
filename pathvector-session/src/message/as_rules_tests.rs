@@ -28,7 +28,7 @@
 
 use std::net::Ipv4Addr;
 
-use pathvector_types::{Aggregator, AsPath, AsPathSegment, Asn, Nlri};
+use pathvector_types::{Aggregator, AsPath, AsPathSegment, Asn, Nlri, PeerType};
 use proptest::prelude::*;
 
 use super::{
@@ -114,7 +114,13 @@ fn frame(attrs: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn decode(width: AsnWidth, attrs: &[Vec<u8>]) -> BgpMessage {
-    BgpMessage::decode_with_limit_and_caps(&frame(attrs), MAX_LEN_EXTENDED, width).unwrap()
+    BgpMessage::decode_with_limit_and_caps(
+        &frame(attrs),
+        MAX_LEN_EXTENDED,
+        width,
+        PeerType::Internal,
+    )
+    .unwrap()
 }
 
 // ── Assertions ───────────────────────────────────────────────────────────────

@@ -349,7 +349,9 @@ fn decode_as_parsed(
     width: AsnWidth,
     path: &AsPath,
 ) -> Result<UpdateMessage, TestCaseError> {
-    match BgpMessage::decode_with_limit_and_caps(wire, MAX_LEN_EXTENDED, width).unwrap() {
+    match BgpMessage::decode_with_limit_and_caps(wire, MAX_LEN_EXTENDED, width, PeerType::Internal)
+        .unwrap()
+    {
         BgpMessage::Update(u) => {
             prop_assert!(!path.contains_as_set());
             Ok(u)
@@ -426,7 +428,7 @@ proptest! {
         for width in [AsnWidth::Two, AsnWidth::Four] {
             let wire = msg.encode_with(width);
             let BgpMessage::Update(u) =
-                BgpMessage::decode_with_limit_and_caps(&wire, MAX_LEN_EXTENDED, width).unwrap()
+                BgpMessage::decode_with_limit_and_caps(&wire, MAX_LEN_EXTENDED, width, PeerType::Internal).unwrap()
             else { panic!("clean update expected") };
             let PathAttribute::AsPath(got) = &u.attributes[1] else { panic!("AS_PATH") };
             prop_assert_eq!(flat_asns(got), flat.iter().map(|a| a.as_u32()).collect::<Vec<_>>());
@@ -437,13 +439,21 @@ proptest! {
         }
     }
 
-    /// Decoding arbitrary bytes at either width never panics.
+    /// Decoding arbitrary bytes at either width, from any kind of
+    /// neighbor, never panics.
     #[test]
     fn prop_decode_never_panics_at_either_width(
         bytes in prop::collection::vec(any::<u8>(), 0..4096),
     ) {
         for width in [AsnWidth::Two, AsnWidth::Four] {
-            let _ = BgpMessage::decode_with_limit_and_caps(&bytes, MAX_LEN_EXTENDED, width);
+            for peer_type in [PeerType::Internal, PeerType::External, PeerType::ConfedMember] {
+                let _ = BgpMessage::decode_with_limit_and_caps(
+                    &bytes,
+                    MAX_LEN_EXTENDED,
+                    width,
+                    peer_type,
+                );
+            }
         }
     }
 }

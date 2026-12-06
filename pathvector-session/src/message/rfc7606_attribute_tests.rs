@@ -14,7 +14,8 @@
 //! > not a non-zero multiple of 12" — "treat-as-withdraw".
 //!
 //! LOCAL_PREF, ORIGINATOR_ID and CLUSTER_LIST (§7.5, §7.9, §7.10) are handled
-//! differently from internal and external neighbors; they remain in #406.
+//! differently from internal and external neighbors: see
+//! `rfc7606_neighbor_tests`.
 
 #![allow(clippy::doc_markdown)] // quoted RFC prose, not identifiers
 

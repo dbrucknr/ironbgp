@@ -23,6 +23,8 @@ mod rfc7606_attribute_tests;
 mod rfc7606_length_tests;
 #[cfg(test)]
 mod rfc7606_mp_tests;
+#[cfg(test)]
+mod rfc7606_neighbor_tests;
 mod route_refresh;
 mod shutdown;
 mod size;
@@ -47,6 +49,7 @@ pub use update::{
 };
 
 use header::{MessageType as MsgType, decode_header, encode_header};
+use pathvector_types::PeerType;
 use update::UpdateDecodeOutcome;
 
 // ── Shared codec primitives ───────────────────────────────────────────────────
@@ -256,7 +259,11 @@ impl BgpMessage {
         // fuzzing, `pathvector-mrt`). The framing layer's `BgpCodec`, which
         // decodes messages for a real, capability-negotiated session, calls
         // `decode_with_limit_and_caps` directly instead.
-        Self::decode_with_limit_and_caps(buf, max_len, AsnWidth::Four)
+        //
+        // With no session, the sender's neighbor type is unknown too. It is
+        // taken as `Internal`, the one under which RFC 7606 §7.5, §7.9 and
+        // §7.10 judge every attribute rather than discard some unread.
+        Self::decode_with_limit_and_caps(buf, max_len, AsnWidth::Four, PeerType::Internal)
     }
 
     /// Like [`Self::decode_with_limit`], but `asn_width` explicitly states
@@ -266,6 +273,13 @@ impl BgpMessage {
     /// handled — merged into `AS_PATH` / `AGGREGATOR` for a two-octet peer
     /// (§4.2.3), discarded for a four-octet peer (§4.1).
     ///
+    /// `peer_type` states what kind of neighbor sent the message. RFC 7606
+    /// handles a malformed `LOCAL_PREF` (§7.5), `ORIGINATOR_ID` (§7.9) or
+    /// `CLUSTER_LIST` (§7.10) by treat-as-withdraw from an internal neighbor
+    /// and by attribute discard from an external one. A confederation member
+    /// is internal for `LOCAL_PREF` and external for the other two
+    /// (ADR-059).
+    ///
     /// # Errors
     ///
     /// Same as [`Self::decode_with_limit`].
@@ -273,6 +287,7 @@ impl BgpMessage {
         buf: &[u8],
         max_len: usize,
         asn_width: AsnWidth,
+        peer_type: PeerType,
     ) -> Result<Self, CodecError> {
         let mut cur = Cursor::new(buf);
         let (msg_type, total_len) = decode_header(&mut cur, max_len)?;
@@ -301,7 +316,7 @@ impl BgpMessage {
                 }
                 Ok(Self::Open(open))
             }
-            MsgType::Update => match UpdateMessage::decode(&mut cur, asn_width)? {
+            MsgType::Update => match UpdateMessage::decode(&mut cur, asn_width, peer_type)? {
                 UpdateDecodeOutcome::Clean(u) => Ok(Self::Update(u)),
                 UpdateDecodeOutcome::Partial {
                     update,

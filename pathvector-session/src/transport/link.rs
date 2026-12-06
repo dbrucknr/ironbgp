@@ -17,6 +17,7 @@ use tokio_util::codec::FramedRead;
 use super::sink::MessageSink;
 use crate::framing::{BgpCodec, FramingError};
 use crate::message::{AsnWidth, BgpMessage, MessageSizeLimit, RouteRefreshMessage};
+use pathvector_types::PeerType;
 
 // ── Port traits ──────────────────────────────────────────────────────────────
 
@@ -50,6 +51,11 @@ pub trait BgpReader: Send + 'static {
     /// Set the width of AS numbers on this session (RFC 6793 §4) for decoding
     /// received UPDATEs. Default implementation is a no-op.
     fn set_asn_width(&mut self, _width: AsnWidth) {}
+
+    /// Set what kind of neighbor the peer is, for the RFC 7606 §7.5, §7.9
+    /// and §7.10 handling of received UPDATEs. Default implementation is a
+    /// no-op.
+    fn set_peer_type(&mut self, _peer_type: PeerType) {}
 
     /// Read and discard whatever the peer still sends, until it ends the
     /// connection or it fails.
@@ -221,6 +227,10 @@ impl BgpReader for SocketReader {
 
     fn set_asn_width(&mut self, width: AsnWidth) {
         self.0.decoder_mut().set_asn_width(width);
+    }
+
+    fn set_peer_type(&mut self, peer_type: PeerType) {
+        self.0.decoder_mut().set_peer_type(peer_type);
     }
 
     async fn discard_until_closed(&mut self) {
