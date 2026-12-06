@@ -812,10 +812,16 @@ async fn zero_retry_time_does_not_spin_on_notifications() {
     .await;
 }
 
-/// A connection from the peer that arrived while the failed one was still
-/// handshaking (RFC 4271 §6.8) must not keep the session from dialling again.
+/// Issue #165: a connection from the peer that arrived while the failed one
+/// was still handshaking (RFC 4271 §6.8) has a state machine of its own
+/// (§8.2.1: "Each FSM corresponds to exactly one TCP connection"), and the
+/// session recovers over it rather than leaving it unanswered. It got our OPEN
+/// when it arrived; its OPEN is answered with a KEEPALIVE (§8.2.2 `OpenSent`,
+/// Event 19) and its KEEPALIVE establishes the session (`OpenConfirm`, Event
+/// 26). That holds whichever the session reads first, the OPEN or the failure,
+/// so nothing here orders them.
 #[tokio::test]
-async fn a_staged_incoming_connection_does_not_block_recovery() {
+async fn a_staged_incoming_connection_recovers_the_session() {
     let mut session = Session::start().await;
     let mut primary = session.accept().await;
 
@@ -827,25 +833,33 @@ async fn a_staged_incoming_connection_does_not_block_recovery() {
     session
         .send_command(SessionCommand::IncomingConnection(accepted.unwrap().0))
         .await;
-    let mut from_peer = from_peer.unwrap();
-    from_peer
-        .write_all(&BgpMessage::Open(good_open()).encode())
-        .await
-        .unwrap();
-    // Let the session read that OPEN before the primary fails.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (r, writer) = from_peer.unwrap().into_split();
+    let mut from_peer = Peer {
+        reader: FramedRead::new(r, BgpCodec::new()),
+        writer,
+    };
+    assert!(matches!(from_peer.recv().await, Some(BgpMessage::Open(_))));
+    from_peer.send(BgpMessage::Open(good_open())).await;
 
     primary.send(BgpMessage::Keepalive).await;
     primary
         .rejected_with(NotificationError::FsmErrorOpenSent, &[4])
         .await;
 
-    let _peer = session.established().await;
+    assert_eq!(from_peer.recv().await, Some(BgpMessage::Keepalive));
+    from_peer.send(BgpMessage::Keepalive).await;
+    let event = session.next_event().await;
+    assert!(
+        matches!(event, SessionEvent::Established(_)),
+        "expected Established over the staged connection, got {event:?}"
+    );
 
-    // Nor is it left open.
-    let mut seen = Vec::new();
-    tokio::time::timeout(TIMEOUT, from_peer.read_to_end(&mut seen))
-        .await
-        .expect("the staged connection was never closed")
-        .unwrap();
+    // The session is the staged connection's: the stop's Cease goes there.
+    session.send_command(SessionCommand::Stop).await;
+    from_peer
+        .rejected_with(
+            NotificationError::Cease(CeaseError::AdministrativeShutdown),
+            &[],
+        )
+        .await;
 }
