@@ -920,7 +920,9 @@ service OriginationService {
   ///
   /// The response carries the count only, not what each peer has for each
   /// route: read that with ListOriginatedRoutes. Any batch up to the request
-  /// limit is answered in a few bytes.
+  /// limit is answered in a few bytes. A refusal's message is at most 1 KiB:
+  /// the number of problems, the first ones that fit, and how many are not
+  /// shown.
   ///
   /// Status codes:
   ///   OUT_OF_RANGE — the request is over 4 MiB encoded; nothing was

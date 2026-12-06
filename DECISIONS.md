@@ -2904,6 +2904,21 @@ of 100 ms.
    `grpc_originate_batch_check`), so the histogram's count is the number of holds and
    each sample its duration. `pathvectord_state_lock_wait_seconds{kind="grpc_originate"}`
    is what a single change waited. No new metric.
+8. **A refusal fits in its trailer.** A refused request is answered with a status
+   whose message is at most 1 KiB (`grpc_batch::MESSAGE_BYTES`): for a refusal over
+   many entries (conflicting duplicates, unmet `EXACT` entries), the number of
+   problems, as many of the first as fit, and how many are not shown; any other
+   message (one that echoes a field) is cut at that length. The bound comes from the
+   receiver's limit, not from a test: the message is the `grpc-message` trailer, in the
+   response's last HTTP/2 header block, which a client refuses above its
+   `SETTINGS_MAX_HEADER_LIST_SIZE` (hyper, under tonic: 16 KiB; gRPC's C core: 8 KiB).
+   Percent-encoding at most triples it, to 3 KiB. Before this, a 4 MiB batch of
+   conflicting pairs was refused with a message of megabytes, and a tonic client got
+   `RESOURCE_EXHAUSTED` ("h2 protocol error", GOAWAY `too_many_continuations`) in
+   place of `INVALID_ARGUMENT`: it could not tell that nothing had been applied. The
+   count plus the first problems is the contract; a caller that needs every problem
+   fixes the first and sends the request again, or validates with smaller requests.
+   Every refusal still comes before anything is applied.
 
 ### Why origination can do without atomicity
 

@@ -36,6 +36,8 @@
 //!   a controller resolves the way it resolves any other: by reading
 //!   `ListOriginatedRoutes` or sending its desired state again.
 
+use std::fmt::Write as _;
+
 use tokio::sync::RwLock;
 
 use crate::DaemonState;
@@ -152,7 +154,7 @@ pub(crate) fn bounded_list(problems: &[String], what: &str) -> String {
         }
         let rest = problems.len() - shown - partly;
         if rest > 0 {
-            message.push_str(&format!("; and {rest} more not shown"));
+            let _ = write!(message, "; and {rest} more not shown");
         }
         break;
     }

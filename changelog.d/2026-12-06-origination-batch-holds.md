@@ -22,6 +22,11 @@ during a batch of the largest size in a release build, 28 ms during one of
   no others. A batch under way when the daemon begins to shut down stops and
   fails with `UNAVAILABLE`, naming how many of its first entries were
   applied.
+- **A refusal reaches the client.** A refused origination request is answered
+  with a message of at most 1 KiB: the number of problems, the first that
+  fit, and how many are not shown. Before, a 4 MiB batch of conflicting
+  entries was refused with a message of megabytes, and a tonic client got
+  `RESOURCE_EXHAUSTED` ("h2 protocol error") instead of `INVALID_ARGUMENT`.
 - Each hold is one sample of `pathvectord_state_lock_hold_seconds{kind}`
   (`grpc_originate_batch`, `grpc_withdraw_batch`, `grpc_originate_batch_check`).
 - Tests: the largest batch and one a quarter of its size, with every hold
