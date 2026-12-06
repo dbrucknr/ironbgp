@@ -204,9 +204,7 @@ async fn writes_during_a_watch_snapshot_do_not_copy_the_rib() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn writes_during_a_full_originated_listing_do_not_copy_the_rib() {
     let state = state();
-    let svc = OriginationServiceImpl {
-        state: Arc::clone(&state),
-    };
+    let svc = OriginationServiceImpl::new(Arc::clone(&state));
     let listing = svc.list_originated_routes(Request::new(ListOriginatedRoutesRequest {
         page_size: 0,
         page_token: String::new(),
@@ -282,7 +280,7 @@ fn huge_route_page() -> (usize, usize) {
 /// as its byte budget allows.
 fn huge_originated_page() -> (usize, usize) {
     let state = state();
-    let svc = OriginationServiceImpl { state };
+    let svc = OriginationServiceImpl::new(state);
     let (resp, holds) = with_read_holds(svc.list_originated_routes(Request::new(
         ListOriginatedRoutesRequest {
             page_size: u32::MAX,
@@ -430,9 +428,7 @@ async fn route_pages_skip_and_repeat_nothing_while_the_table_changes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn originated_pages_skip_and_repeat_nothing_while_the_table_changes() {
     let state = state();
-    let svc = OriginationServiceImpl {
-        state: Arc::clone(&state),
-    };
+    let svc = OriginationServiceImpl::new(Arc::clone(&state));
     let pages = async {
         let (mut listed, mut token, mut pages) = (Vec::new(), String::new(), 0);
         loop {

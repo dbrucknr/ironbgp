@@ -149,7 +149,7 @@ async fn policy_changes_are_saved_listed_and_cleared() {
 async fn originations_are_ephemeral_and_the_listing_identifies_the_process() {
     let state = state();
     let expected = state.read().await.instance_id.to_string();
-    let service = OriginationServiceImpl { state };
+    let service = OriginationServiceImpl::new(state);
     let route = || OriginateRouteRequest {
         prefix: "198.51.100.0/24".into(),
         next_hop: "192.0.2.1".into(),
@@ -200,7 +200,7 @@ async fn originations_are_ephemeral_and_the_listing_identifies_the_process() {
 /// show what is advertised.
 #[tokio::test]
 async fn originating_a_duplicate_large_community_keeps_one() {
-    let service = OriginationServiceImpl { state: state() };
+    let service = OriginationServiceImpl::new(state());
     let large = |local_data2| proto::LargeCommunity {
         global_admin: 1,
         local_data1: 2,
@@ -243,9 +243,7 @@ async fn originating_a_duplicate_large_community_keeps_one() {
 #[tokio::test]
 async fn the_inventory_returns_originated_routes_faithfully_in_pages() {
     let state = state();
-    let service = OriginationServiceImpl {
-        state: Arc::clone(&state),
-    };
+    let service = OriginationServiceImpl::new(Arc::clone(&state));
     // An IPv6 route is listed with the next hop it was given, or with none when
     // it asked for this speaker.
     let next_hops = |prefix: &str| match prefix {
@@ -475,7 +473,7 @@ async fn originations_over_tcp() -> pathvector_client::PathvectorClient {
         tonic::transport::Server::builder()
             .add_service(
                 proto::origination_service_server::OriginationServiceServer::new(
-                    OriginationServiceImpl { state: state() },
+                    OriginationServiceImpl::new(state()),
                 ),
             )
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
@@ -535,7 +533,7 @@ async fn an_inventory_with_large_attribute_sets_can_be_read() {
 async fn pages_end_at_the_byte_budget_and_still_make_progress() {
     use prost::Message as _;
 
-    let service = OriginationServiceImpl { state: state() };
+    let service = OriginationServiceImpl::new(state());
     // (prefix, communities): about 1 MB, small, over the budget, small, in
     // each family.
     let routes: [(&str, u32); 9] = [
