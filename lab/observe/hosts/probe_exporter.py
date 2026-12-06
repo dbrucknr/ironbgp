@@ -28,6 +28,25 @@ shares. The latencies are those of pathvector-lab's probe judgement
 
 The resolution is one tick of the sender (2 ms at its default 500/s).
 
+Each block is also judged as block_window in probe.rs judges it, once its
+unblock is marked: the window is the target probes sent in [block t, unblock t)
+(by send sequence, as the sender numbered them); the first lost is the first
+of them in send order that was never received; every probe of the window
+received after it is a delivery after the block, *whenever* it is received.
+So a closed window keeps taking late receipts for --settle seconds after its
+unblock (and at most MAX_WINDOWS windows are kept), and only then is its
+count fixed:
+
+  pv_lab_probe_delivered_after_block    gauge: the sum over every judged
+           window, as probe.rs would report it now. It can go down: a late
+           receipt of the first lost probe moves the first loss later.
+  pv_lab_probe_block_revised_total      windows whose final first loss is not
+           the one the live block latency was measured from.
+  pv_lab_probe_late_unclassified_total  target receipts that belong to a window
+           no longer kept, so could not be judged (counted, not dropped).
+
+Tests: python3 -m unittest discover -s lab/observe/hosts -p 'test_*.py'
+
 GET /metrics serves the histograms and counters; GET /cycles?since=<epoch s>
 returns the resolved cycles as JSON, for burst.py's own summary. Lab only:
 no authentication.
@@ -57,6 +76,47 @@ class Server(ThreadingHTTPServer):
 BUCKETS = (0.001, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05,
            0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1.0, 2.0, 5.0, 10.0)
 KEEP = 120.0  # seconds of probe receipts kept for retroactive judgement
+SETTLE = 30.0  # seconds a closed window still takes late receipts
+MAX_WINDOWS = 1000  # closed windows kept at most; the oldest is fixed first
+EVICTED_KEEP = 10000  # boundaries of fixed windows kept, to classify late receipts
+
+
+class Window:
+    """One block's probes, judged as probe.rs::block_window judges them."""
+
+    def __init__(self, rpc):
+        self.rpc = rpc
+        self.until = None   # the unblock's t, once marked
+        self.sent = {}      # seq -> send time, for every probe of the window seen
+        self.recv = set()   # target seqs received, whenever
+        self.live_first = None  # the seq the live block latency came from
+
+    def holds(self, t_sent):
+        return t_sent >= self.rpc and (self.until is None or t_sent < self.until)
+
+    def note(self, seq, t_sent, target):
+        if not self.holds(t_sent):
+            return False
+        # A target's own send time wins over its control's (microseconds
+        # later), as probe.rs uses the target's.
+        if target or seq not in self.sent:
+            self.sent[seq] = t_sent
+        if target:
+            self.recv.add(seq)
+        return True
+
+    def close(self, until):
+        self.until = until
+        for seq in [q for q, ts in self.sent.items() if ts >= until]:
+            del self.sent[seq]
+            self.recv.discard(seq)
+
+    def first_lost(self):
+        return next((q for q in sorted(self.sent) if q not in self.recv), None)
+
+    def delivered_after(self):
+        f = self.first_lost()
+        return 0 if f is None else sum(1 for q in self.recv if q > f)
 
 
 class Histogram:
@@ -81,22 +141,27 @@ class Histogram:
 
 
 class Pair:
-    def __init__(self, target, control, grace, timeout):
+    def __init__(self, target, control, grace, timeout, settle=SETTLE):
         self.target, self.control = target, control
-        self.grace, self.timeout = grace, timeout
+        self.grace, self.timeout, self.settle = grace, timeout, settle
         self.ctrl = {}  # seq -> (t_sent, t_recv)
         self.tgt = {}   # seq -> (t_sent, t_recv)
         self.max_ctrl = -1
         self.block = None    # pending: {"t", "next", "until"}
         self.unblock = None  # pending: {"t"}
-        self.first_lost = None  # seq that showed the current block, until its unblock
+        self.open = None      # the Window of the block in progress
+        self.windows = []     # closed Windows still taking late receipts
+        self.fixed_after = 0  # deliveries after a block in windows no longer kept
+        self.evicted = []     # (rpc, until) of windows no longer kept, oldest first
+        self.evicted_dropped = False
+        self.revised = 0
+        self.late_unclassified = 0
         self.hist = {"block": Histogram(), "unblock": Histogram()}
         self.last = {"block": float("nan"), "unblock": float("nan")}
         self.marks = {"block": 0, "unblock": 0}
         self.unresolved = {"block": 0, "unblock": 0}
         self.received = {"target": 0, "control": 0}
         self.control_gaps = 0
-        self.after_block = 0
         self.results = []
 
     def resolve(self, op, t, latency):
@@ -105,12 +170,33 @@ class Pair:
         self.results.append({"dst": self.target, "op": op, "t": t, "latency": latency})
         del self.results[:-10000]
 
-    def count_after_block(self, first_lost, until):
-        """Target probes delivered after the block showed and sent before the
-        unblock was requested. Counted once both ends are known, so that a
-        probe sent after the unblock but received before its mark is not."""
-        self.after_block += sum(1 for s, (ts, _) in self.tgt.items()
-                                if s > first_lost and ts < until)
+    def delivered_after_block(self):
+        return self.fixed_after + sum(w.delivered_after() for w in self.windows)
+
+    def classify(self, seq, t_sent, target):
+        """Files a receipt in the window it was sent in, if any."""
+        if self.open is not None and self.open.note(seq, t_sent, target):
+            return
+        if self.windows and t_sent >= self.windows[-1].until:
+            return  # sent after every closed window: the usual case
+        for w in self.windows:
+            if w.note(seq, t_sent, target):
+                return
+        if target and self.evicted and t_sent < self.evicted[-1][1]:
+            oldest = self.evicted[0][0]
+            if (self.evicted_dropped and t_sent < oldest) or any(
+                    rpc <= t_sent < until for rpc, until in self.evicted):
+                self.late_unclassified += 1
+
+    def fix(self, w):
+        """Stops taking late receipts for `w`: its count is final."""
+        self.fixed_after += w.delivered_after()
+        if w.live_first is not None and w.first_lost() != w.live_first:
+            self.revised += 1
+        self.evicted.append((w.rpc, w.until))
+        if len(self.evicted) > EVICTED_KEEP:
+            del self.evicted[0]
+            self.evicted_dropped = True
 
     def on_recv(self, dst, seq, t_sent, t):
         if dst == self.control:
@@ -119,9 +205,12 @@ class Pair:
                 self.control_gaps += seq - self.max_ctrl - 1
             self.max_ctrl = max(self.max_ctrl, seq)
             self.ctrl[seq] = (t_sent, t)
+            self.classify(seq, t_sent, target=False)
         else:
             self.received["target"] += 1
-            self.tgt.setdefault(seq, (t_sent, t))
+            if seq not in self.tgt:
+                self.tgt[seq] = (t_sent, t)
+                self.classify(seq, t_sent, target=True)
             u = self.unblock
             if u is not None and t_sent >= u["t"]:
                 self.resolve("unblock", u["t"], t - u["t"])
@@ -136,14 +225,23 @@ class Pair:
                 self.unresolved["unblock"] += 1
                 self.unblock = None
             later = [s for s, (ts, _) in self.ctrl.items() if ts >= t]
-            self.block = {"t": t, "next": min(later) if later else self.max_ctrl + 1}
-            self.first_lost = None
+            # A block with no unblock is not judged (probe.rs has no window
+            # for it either): its window is replaced by this one.
+            w = self.open = Window(t)
+            self.block = {"t": t, "next": min(later) if later else self.max_ctrl + 1, "w": w}
+            for q, (ts, _) in self.ctrl.items():
+                w.note(q, ts, target=False)
+            for q, (ts, _) in self.tgt.items():
+                w.note(q, ts, target=True)
         else:
             if self.block is not None:
                 self.block["until"] = t
-            elif self.first_lost is not None:
-                self.count_after_block(self.first_lost, t)
-            self.first_lost = None
+            if self.open is not None:
+                self.open.close(t)
+                self.windows.append(self.open)
+                self.open = None
+                while len(self.windows) > MAX_WINDOWS:
+                    self.fix(self.windows.pop(0))
             if self.unblock is not None:
                 self.unresolved["unblock"] += 1
             self.unblock = None
@@ -169,10 +267,7 @@ class Pair:
                         break
                     if b["next"] not in self.tgt:
                         self.resolve("block", b["t"], c[0] - b["t"])
-                        if "until" in b:  # the unblock was marked already
-                            self.count_after_block(b["next"], b["until"])
-                        else:
-                            self.first_lost = b["next"]
+                        b["w"].live_first = b["next"]
                         self.block = b = None
                         break
                 b["next"] += 1
@@ -185,6 +280,8 @@ class Pair:
             self.unblock = None
 
     def prune(self, now):
+        while self.windows and now - self.windows[0].until > self.settle:
+            self.fix(self.windows.pop(0))
         for d in (self.ctrl, self.tgt):
             old = [s for s, (_, tr) in d.items() if now - tr > KEEP]
             for s in old:
@@ -237,10 +334,18 @@ class State:
         h("# TYPE pv_lab_probe_control_lost_total counter")
         for p in self.pairs:
             h(f'pv_lab_probe_control_lost_total{{dst="{p.control}"}} {p.control_gaps}')
-        h("# HELP pv_lab_probe_delivered_after_block_total Target probes delivered after a block had taken effect.")
-        h("# TYPE pv_lab_probe_delivered_after_block_total counter")
+        h("# HELP pv_lab_probe_delivered_after_block Target probes of a block window delivered after its first lost one (probe.rs block_window), over every judged window. Must stay 0.")
+        h("# TYPE pv_lab_probe_delivered_after_block gauge")
         for p in self.pairs:
-            h(f'pv_lab_probe_delivered_after_block_total{{dst="{p.target}"}} {p.after_block}')
+            h(f'pv_lab_probe_delivered_after_block{{dst="{p.target}"}} {p.delivered_after_block()}')
+        h("# HELP pv_lab_probe_block_revised_total Windows whose final first loss differs from the one the live block latency used.")
+        h("# TYPE pv_lab_probe_block_revised_total counter")
+        for p in self.pairs:
+            h(f'pv_lab_probe_block_revised_total{{dst="{p.target}"}} {p.revised}')
+        h("# HELP pv_lab_probe_late_unclassified_total Target receipts for a window no longer kept: not judged.")
+        h("# TYPE pv_lab_probe_late_unclassified_total counter")
+        for p in self.pairs:
+            h(f'pv_lab_probe_late_unclassified_total{{dst="{p.target}"}} {p.late_unclassified}')
         h("# TYPE pv_lab_probe_unexpected_total counter")
         h(f"pv_lab_probe_unexpected_total {self.unexpected}")
         h("# TYPE pv_lab_probe_sink_up gauge")
@@ -318,11 +423,13 @@ def main():
     ap.add_argument("--pair", action="append", required=True, help="TARGET=CONTROL")
     ap.add_argument("--grace", type=float, default=0.05)
     ap.add_argument("--timeout", type=float, default=10.0)
+    ap.add_argument("--settle", type=float, default=SETTLE,
+                    help="seconds a closed block window still takes late receipts")
     args = ap.parse_args()
     pairs = []
     for spec in args.pair:
         target, control = spec.split("=", 1)
-        pairs.append(Pair(target, control, args.grace, args.timeout))
+        pairs.append(Pair(target, control, args.grace, args.timeout, args.settle))
     state = State(pairs)
     serve(state, args.metrics_port)
     stop = threading.Event()

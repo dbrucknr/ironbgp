@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Replay tests for probe_exporter.py's judgement of a block window.
+
+    python3 -m unittest discover -s lab/observe/hosts -p 'test_*.py'
+
+No network and no lab: each test feeds a Pair the receipts and marks of a
+made-up probe stream (a tick every 2 ms, target sent just before its control)
+and reads the metric the dashboard reads. The expected values are those of
+tools/pathvector-lab/src/probe.rs::block_window, computed by hand for each
+stream: the window is the target probes sent in [block RPC, unblock RPC); the
+first lost one is the first in send order never received; every probe of the
+window delivered after it counts, whenever it was received.
+"""
+
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import probe_exporter as pe  # noqa: E402
+
+TARGET, CONTROL = "203.0.113.10", "203.0.113.11"
+TICK = 0.002
+
+
+def sent(seq):
+    return 1000.0 + seq * TICK
+
+
+def metric(pair, prefix):
+    """Sum of the rendered samples whose name starts with `prefix`."""
+    state = pe.State([pair])
+    total = 0.0
+    for line in state.render().splitlines():
+        if line.startswith(prefix) and not line.startswith("#"):
+            total += float(line.rsplit(" ", 1)[1])
+    return total
+
+
+def after_block(pair):
+    return metric(pair, "pv_lab_probe_delivered_after_block")
+
+
+class Stream:
+    """Delivers probes of a tick 0.1 ms after they were sent, unless told."""
+
+    def __init__(self):
+        self.p = pe.Pair(TARGET, CONTROL, grace=0.05, timeout=10.0)
+
+    def tick(self, seq, target=True, control=True):
+        if target:
+            self.p.on_recv(TARGET, seq, sent(seq), sent(seq) + 0.0001)
+        if control:
+            self.p.on_recv(CONTROL, seq, sent(seq) + 0.00001, sent(seq) + 0.0001)
+
+    def late_target(self, seq, recv):
+        self.p.on_recv(TARGET, seq, sent(seq), recv)
+
+    def evaluate(self, now):
+        self.p.evaluate(now)
+
+
+def blocked_window(s):
+    """Seqs 0-4 before the block; block RPC at seq 5's send time; 5 delivered,
+    6 lost, 7's target delayed (control arrives); unblock RPC at seq 8's send
+    time; 8-10 delivered. The window is seqs 5, 6, 7."""
+    for seq in range(5):
+        s.tick(seq)
+    s.p.mark("block", sent(5))
+    s.tick(5)
+    s.tick(6, target=False)
+    s.tick(7, target=False)
+    s.evaluate(sent(7) + 0.2)  # the block shows at seq 6
+    s.p.mark("unblock", sent(8))
+    for seq in range(8, 11):
+        s.tick(seq)
+    s.evaluate(sent(10) + 0.2)
+
+
+class AfterBlock(unittest.TestCase):
+    def test_late_delivery_inside_the_window_counts(self):
+        # probe.rs: window [5, 6, 7], received {5, 7}, first lost 6,
+        # delivered after it: 7. Seq 7 arrives after the unblock was marked.
+        s = Stream()
+        blocked_window(s)
+        self.assertEqual(after_block(s.p), 0)
+        s.late_target(7, sent(10) + 0.5)
+        s.evaluate(sent(10) + 0.6)
+        self.assertEqual(after_block(s.p), 1)
+
+    def test_late_delivery_from_before_the_window_does_not_count(self):
+        # Seq 3 was sent before the block RPC: not in the window, so not a
+        # delivery after the block, however late it arrives.
+        s = Stream()
+        for seq in range(5):
+            s.tick(seq, target=seq != 3)
+        s.p.mark("block", sent(5))
+        s.tick(5)
+        s.tick(6, target=False)
+        s.evaluate(sent(6) + 0.2)
+        s.p.mark("unblock", sent(7))
+        s.tick(7)
+        s.late_target(3, sent(7) + 0.5)
+        s.evaluate(sent(7) + 0.6)
+        self.assertEqual(after_block(s.p), 0)
+
+    def test_late_first_loss_moves_the_first_loss(self):
+        # probe.rs: if 6 and 7 both arrive, nothing in [5, 6, 7] was lost:
+        # no first loss, nothing after it.
+        s = Stream()
+        blocked_window(s)
+        s.late_target(7, sent(10) + 0.5)
+        s.late_target(6, sent(10) + 0.6)
+        s.evaluate(sent(10) + 0.7)
+        self.assertEqual(after_block(s.p), 0)
+        # The live block latency was taken from seq 6; once the window is
+        # fixed, that is counted as revised, and the count stays 0.
+        s.p.prune(sent(10) + pe.SETTLE + 1)
+        self.assertEqual(metric(s.p, "pv_lab_probe_block_revised_total"), 1)
+        self.assertEqual(after_block(s.p), 0)
+
+    def test_delivery_after_the_window_is_evicted_is_counted_unclassified(self):
+        s = Stream()
+        blocked_window(s)
+        s.evaluate(sent(10) + pe.SETTLE + 1)
+        s.p.prune(sent(10) + pe.SETTLE + 1)
+        s.late_target(7, sent(10) + pe.SETTLE + 2)
+        self.assertEqual(after_block(s.p), 0)
+        self.assertEqual(metric(s.p, "pv_lab_probe_late_unclassified_total"), 1)
+
+    def test_on_time_deliveries_after_the_first_loss_count(self):
+        # Window [5, 6, 7]: 6 lost, 7 delivered on time, before the unblock.
+        s = Stream()
+        for seq in range(5):
+            s.tick(seq)
+        s.p.mark("block", sent(5))
+        s.tick(5)
+        s.tick(6, target=False)
+        s.tick(7)
+        s.evaluate(sent(7) + 0.2)
+        s.p.mark("unblock", sent(8))
+        s.tick(8)
+        s.evaluate(sent(8) + 0.2)
+        self.assertEqual(after_block(s.p), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

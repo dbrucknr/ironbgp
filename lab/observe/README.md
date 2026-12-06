@@ -113,9 +113,28 @@ each block and unblock RPC (`POST /mark`), and the exporter measures as
 Resolution is one probe tick: 2 ms at the default 500 probes/s
 (`PV_OBS_PROBE_RATE`). Both include the `pathvector` client's own start
 (a process per RPC; `burst.py` prints it as `rpc_p50`). It also counts control
-probes lost (must stay 0) and target probes delivered after a block took
-effect (must stay 0). The Rust probe in `tools/pathvector-lab` is not used
-here; it judges a whole run afterwards, not live.
+probes lost (must stay 0), and judges each block window as `block_window` in
+`tools/pathvector-lab/src/probe.rs` does: the window is the target probes sent
+between the block and the unblock RPC, by send sequence, and every one of them
+delivered after the first lost one counts, *however late it arrives*. A closed
+window therefore takes late receipts for 30 s (`--settle`; at most 1000
+windows are kept) before its count is fixed. `pv_lab_probe_delivered_after_block`
+is that count over every window (a gauge: a late arrival of the first lost
+probe moves the first loss, and the count can drop, as it would in
+`probe.rs`); `pv_lab_probe_block_revised_total` counts windows whose final
+first loss is not the one the live latency was taken from; and
+`pv_lab_probe_late_unclassified_total` counts late receipts for windows no
+longer kept, so nothing is dropped silently. The Rust probe itself is not
+used here; it judges a whole run afterwards, not live.
+
+The exporter's window judgement has replay tests, with no network or lab:
+
+```sh
+python3 -m unittest discover -s lab/observe/hosts -p 'test_*.py'
+```
+
+CI does not run them: the repository has no CI step for the lab's Python
+scripts yet.
 
 ## Running it
 
@@ -170,7 +189,7 @@ description in Grafana; in short:
 | Panel | Shows | Source |
 |---|---|---|
 | Block and unblock latency, p50/p99 over 30 s | the latency histograms; dots are each cycle's latest value | probe exporter |
-| Cycles and failures in the time range | blocks marked, marks never resolved, control probes lost, target probes after a block (last three must be 0) | probe exporter |
+| Cycles and failures in the time range | blocks marked, marks never resolved, control probes lost, target probes delivered after a block (probe.rs `block_window`, late receipts included), windows revised, late receipts unclassified (all but the first must be 0) | probe exporter |
 | Outbound pending prefixes and oldest pending | `pathvectord_bgp_outbound_pending_prefixes`, `..._oldest_pending_seconds` | pathvectord |
 | UPDATEs per second | rate of `pathvectord_bgp_updates_{sent,received}_total` | pathvectord |
 | State lock wait / hold, p99 by call site | `pathvectord_state_lock_{wait,hold}_seconds` | pathvectord |

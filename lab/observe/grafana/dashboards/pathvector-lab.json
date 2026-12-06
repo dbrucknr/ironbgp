@@ -162,7 +162,7 @@
     {
       "type": "stat",
       "title": "Cycles and failures in the time range",
-      "description": "Blocks marked by burst.py; marks the probes never showed (unresolved); control probes lost (must be 0: the control is never blocked); target probes delivered after a block took effect (must be 0).",
+      "description": "Blocks marked by burst.py; marks the probes never showed (unresolved); control probes lost (must be 0: the control is never blocked). 'After block (since start)': target probes of a block window delivered after its first lost one, as probe.rs block_window counts them, late receipts included, over every window since the exporter started (must be 0). 'Revised': windows whose final first loss differs from the live latency's. 'Unclassified': late receipts for windows no longer kept (should be 0).",
       "id": 3,
       "datasource": {
         "type": "prometheus",
@@ -213,9 +213,31 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "expr": "sum(increase(pv_lab_probe_delivered_after_block_total[$__range]))",
-          "legendFormat": "after block",
+          "expr": "sum(pv_lab_probe_delivered_after_block)",
+          "legendFormat": "after block (since start)",
           "refId": "D",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_block_revised_total[$__range]))",
+          "legendFormat": "revised",
+          "refId": "E",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_late_unclassified_total[$__range]))",
+          "legendFormat": "unclassified",
+          "refId": "F",
           "range": false,
           "instant": true
         }
