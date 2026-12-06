@@ -3393,7 +3393,10 @@ received a route, let alone installed it.
   originations, withdrawals, policy changes, flaps and a peer that reads slowly, checked
   against a model and the wire) is what catches one that is missed; it found two while this
   was written (an MRAI hold of a route since suppressed, and a prefix both pending and ahead
-  of a follow-up walk).
+  of a follow-up walk). Review found a third (a walk under way that owes a prefix nothing
+  hid a ROUTE-REFRESH follow-up that does); the model now also asserts that, between
+  changes, a prefix reported with nothing owed neither comes to owe an UPDATE nor gets one,
+  and it fails at once with that bug put back.
 - Not covered: a learned route's per-peer status is answered the same way, but the
   acceptance criteria and tests are written for originated routes. Measured hold time is
   under 0.25 ms CPU for a full request against 100,000 routes in a release build; the

@@ -594,7 +594,7 @@ pub(crate) enum EndOfRibStatus {
 }
 
 /// A pass over the table that will visit a prefix
-/// ([`FamilyQueue::revisit`]).
+/// ([`FamilyQueue::revisits`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Revisit {
     /// The walk under way has yet to reach it.
@@ -711,7 +711,7 @@ pub(crate) struct ReplayBarrier {
     changes: u64,
 }
 
-/// Negative control: [`super::mutants::Mutant::EndOfRibIgnoresBarrier`].
+/// Negative control: `Mutant::EndOfRibIgnoresBarrier` (test builds only).
 fn barrier_ignored() -> bool {
     #[cfg(test)]
     return super::mutants::active(super::mutants::Mutant::EndOfRibIgnoresBarrier);
@@ -955,21 +955,22 @@ impl<A: IpAddress> FamilyQueue<A> {
             .or_else(|| self.changes.entry(&nlri).map(|e| (Work::Later, e)))
     }
 
-    /// The pass that will visit `nlri` next, if any: the walk under way, if
-    /// it has yet to reach it, else a queued follow-up. Whether the visit
-    /// owes the peer anything is the walk's rule
-    /// (`walk::visit_owes`), applied by the reader.
-    pub(crate) fn revisit(&self, nlri: &Nlri<A>) -> Option<Revisit> {
+    /// Every pass that will visit `nlri`, in the order they will: the walk
+    /// under way, if it has yet to reach it, then a queued follow-up over
+    /// the whole table. Whether a visit owes the peer anything is the walk's
+    /// rule (`walk::visit_owes`), applied by the reader to each: one that
+    /// owes nothing does not excuse the next.
+    pub(crate) fn revisits(&self, nlri: &Nlri<A>) -> impl Iterator<Item = Revisit> {
         let nlri = nlri.masked();
-        if let Some(walk) = self.walk
-            && walk.is_ahead(nlri)
-            // A change ahead of the initial walk has sent it, or is pending:
-            // the walk skips it (`reach_changed_ahead`).
-            && !(walk.mode == WalkMode::Initial && self.changed_ahead.contains(&nlri))
-        {
-            return Some(Revisit::Walk(walk.mode));
-        }
-        self.follow_up.map(Revisit::FollowUp)
+        let walk = self.walk.filter(|walk| {
+            walk.is_ahead(nlri)
+                // A change ahead of the initial walk has sent it, or is
+                // pending: the walk skips it (`reach_changed_ahead`).
+                && !(walk.mode == WalkMode::Initial && self.changed_ahead.contains(&nlri))
+        });
+        walk.map(|walk| Revisit::Walk(walk.mode))
+            .into_iter()
+            .chain(self.follow_up.map(Revisit::FollowUp))
     }
 
     /// `CompleteReplay`: End-of-RIB no longer awaits the replay, but goes only

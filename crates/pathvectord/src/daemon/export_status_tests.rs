@@ -822,6 +822,51 @@ fn many(n: usize) -> Vec<AnyPrefix> {
         .collect()
 }
 
+/// A re-evaluation walk under the same policy owes an unchanged prefix
+/// nothing; a ROUTE-REFRESH asked for while it runs is a follow-up pass that
+/// re-sends everything the peer holds (RFC 2918 §4: the speaker "re-advertise
+/// to the peer the Adj-RIB-Out"). A prefix the walk has yet to reach is
+/// therefore still owed: QUEUED behind the walk, as a refresh announcement,
+/// and the wire then re-announces it. Found by review: the readback looked
+/// only at the walk under way, and said SENT.
+#[test]
+fn a_refresh_behind_a_walk_that_owes_nothing_is_queued() {
+    let (mut state, _) = daemon(64);
+    let n = 40;
+    let mut rx = establish(&mut state, 64);
+    state.originate_routes((0..n).map(|i| route(i, 1)).collect());
+    let mut wire = Wire::default();
+    settle(&mut state, &mut rx, &mut wire);
+    assert_eq!(wire.held.len(), usize::from(n));
+
+    state.hold_limits = HoldLimits {
+        prefixes: 4,
+        time: Duration::from_secs(3600),
+    };
+    // The same policy: the walk finds nothing changed.
+    state.set_export_default(peer(), pathvector_policy::DefaultAction::Accept);
+    state.on_route_refresh(peer(), AfiSafi::IPV4_UNICAST);
+    let last = prefix(n - 1);
+    let status = one(&state, last);
+    assert_eq!(delivery(&status), ExportDelivery::Queued, "{status:?}");
+    assert_eq!(queue(&status), ExportQueue::FollowUp, "{status:?}");
+    assert_eq!(action(&status), ExportAction::Announce, "{status:?}");
+    assert_eq!(
+        proto::ExportWalk::try_from(status.walk).unwrap(),
+        proto::ExportWalk::Refresh,
+        "{status:?}"
+    );
+
+    wire.log.clear();
+    settle(&mut state, &mut rx, &mut wire);
+    assert!(
+        wire.log.contains(&format!("+{last}")),
+        "the refresh re-announced it: {:?}",
+        wire.log
+    );
+    assert_eq!(delivery(&one(&state, last)), ExportDelivery::Sent);
+}
+
 /// 300 prefixes are read in two chunks. A session that ends and comes back
 /// between them would make the response mix two sessions: refused.
 #[test]
@@ -1032,7 +1077,7 @@ fn the_readback_agrees_with_the_wire_in_a_random_run() {
 }
 
 #[test]
-#[should_panic(expected = "SENT but not handed")]
+#[should_panic(expected = "delivery: ")]
 fn control_random_run_queue_ignored() {
     let _mutant = activate(Mutant::ReadbackIgnoresQueue);
     random_run(1);
@@ -1043,6 +1088,12 @@ fn random_run(seed: u64) {
     const CAPACITY: usize = 3;
     let mut rng = Lcg(seed);
     let (mut state, _) = daemon(CAPACITY);
+    // Walks span several pump turns, so that changes, refreshes and
+    // re-evaluations meet a walk under way.
+    state.hold_limits = HoldLimits {
+        prefixes: 3,
+        time: Duration::from_secs(3600),
+    };
     let mut rx = establish(&mut state, CAPACITY);
     let mut model = Model {
         up: true,
@@ -1051,9 +1102,16 @@ fn random_run(seed: u64) {
     let mut wire = Wire::default();
     let mut version = 0_u16;
     let prefixes: Vec<_> = (0..N).map(prefix).collect();
+    // Prefixes the last read said were SENT or NOT_ADVERTISED: nothing owed.
+    let mut settled: Vec<Nlri<Ipv4Addr>> = Vec::new();
     for step in 0..400 {
-        match rng.next(10) {
+        // Whether this step only lets what is owed move (the pump, the peer
+        // reading, MRAI ending), changing nothing the readback derives from.
+        let mut passive = true;
+        let mark = wire.log.len();
+        match rng.next(11) {
             0..=2 => {
+                passive = false;
                 let i = u8::try_from(rng.next(u64::from(N))).unwrap();
                 version += 1;
                 let no_export = rng.next(5) == 0;
@@ -1068,6 +1126,7 @@ fn random_run(seed: u64) {
                 model.originated.insert(i, (version, no_export));
             }
             3 => {
+                passive = false;
                 let i = u8::try_from(rng.next(u64::from(N))).unwrap();
                 state.withdraw_originated_route(prefix(i));
                 model.originated.remove(&i);
@@ -1082,7 +1141,12 @@ fn random_run(seed: u64) {
                 expire_mrai(&mut state);
             }
             7 if rng.next(4) == 0 => {
-                model.reject = !model.reject;
+                passive = false;
+                // Half the time the same policy again: a re-evaluation walk
+                // that finds nothing changed.
+                if rng.next(2) == 0 {
+                    model.reject = !model.reject;
+                }
                 let action = if model.reject {
                     pathvector_policy::DefaultAction::Reject
                 } else {
@@ -1091,6 +1155,7 @@ fn random_run(seed: u64) {
                 state.set_export_default(peer(), action);
             }
             8 if rng.next(6) == 0 => {
+                passive = false;
                 if model.up {
                     terminate(&mut state);
                     // The session's queue goes with it (RFC 4271 §3.1: a
@@ -1103,9 +1168,34 @@ fn random_run(seed: u64) {
                     model.up = true;
                 }
             }
+            // RFC 2918 §4: the peer asks for the Adj-RIB-Out again.
+            9 if rng.next(4) == 0 => {
+                passive = false;
+                state.on_route_refresh(peer(), AfiSafi::IPV4_UNICAST);
+            }
             _ => state.pump_peer(peer()),
         }
-        check(&state, &mut rx, &mut wire, &model, &prefixes, seed, step);
+        let settled_now = check(&state, &mut rx, &mut wire, &model, &prefixes, seed, step);
+        // A prefix with nothing owed gets no UPDATE, and comes to owe none,
+        // until something changes.
+        if passive {
+            for nlri in &settled {
+                assert!(
+                    settled_now.contains(nlri),
+                    "seed {seed} step {step}: {nlri} was SENT or NOT_ADVERTISED, \
+                     with nothing owed, and now owes an UPDATE though nothing changed"
+                );
+                let sent = wire.log[mark..]
+                    .iter()
+                    .any(|e| e == &format!("+{nlri}") || e == &format!("-{nlri}"));
+                assert!(
+                    !sent,
+                    "seed {seed} step {step}: {nlri} was SENT or NOT_ADVERTISED, \
+                     with nothing owed, and then an UPDATE for it went out"
+                );
+            }
+        }
+        settled = settled_now;
     }
     // Converged: the peer reads everything, and the readback is the model.
     if !model.up {
@@ -1141,10 +1231,11 @@ fn check(
     prefixes: &[Nlri<Ipv4Addr>],
     seed: u64,
     step: usize,
-) {
+) -> Vec<Nlri<Ipv4Addr>> {
     // Everything handed so far, read without letting the pump run.
     wire.take(rx);
     let response = read(state, prefixes);
+    let mut settled = Vec::new();
     let scope = response.scope.unwrap();
     assert_eq!(scope.established, model.up, "seed {seed} step {step}");
     for (i, s) in (0_u8..).zip(&response.statuses) {
@@ -1161,14 +1252,27 @@ fn check(
             continue;
         }
         let held = wire.held.get(&prefix(i));
+        if matches!(
+            delivery(s),
+            ExportDelivery::Sent | ExportDelivery::NotAdvertised
+        ) {
+            settled.push(prefix(i));
+        }
         match delivery(s) {
             ExportDelivery::Sent => {
-                assert_eq!(held.map(|h| h.0), want, "SENT but not handed: {at}");
+                assert_eq!(
+                    held.map(|h| h.0),
+                    want,
+                    "delivery: SENT but not handed: {at}"
+                );
                 assert_eq!(held.map(|h| h.1), Some(LOCAL_ADDR), "{at}");
                 assert_eq!(s.outbound_next_hop, LOCAL_ADDR.to_string(), "{at}");
             }
             ExportDelivery::NotAdvertised => {
-                assert!(held.is_none() && want.is_none(), "NOT_ADVERTISED: {at}");
+                assert!(
+                    held.is_none() && want.is_none(),
+                    "delivery: NOT_ADVERTISED, yet held or wanted: {at}"
+                );
             }
             ExportDelivery::Queued => match action(s) {
                 ExportAction::Announce => assert!(want.is_some(), "{at}"),
@@ -1185,6 +1289,7 @@ fn check(
             );
         }
     }
+    settled
 }
 
 /// The readback's hold of the shared lock is bounded like a pump's: at most

@@ -11,10 +11,10 @@
 //!   (`outbound::export_verdict_v4`/`_v6`), the function `propagate_prefix`
 //!   applies, with the peer's settings read where the send path reads them.
 //! - **Delivery** is where the prefix is in the session's outbound queue
-//!   ([`FamilyQueue::pending_entry`], [`FamilyQueue::revisit`]), the MRAI hold ([`MraiTracker::is_pending`]),
+//!   ([`FamilyQueue::pending_entry`], [`FamilyQueue::revisits`]), the MRAI hold ([`MraiTracker::is_pending`]),
 //!   the coalescing buffer, and the Adj-RIB-Out. A prefix a walk will
 //!   visit is owed if the walk's own rule says so
-//!   ([`visit_owes`](super::walk::visit_owes)), judged on the same verdict.
+//!   ([`super::walk::visit_owes`]), judged on the same verdict.
 //! - **End-of-RIB** is [`FamilyQueue::end_of_rib_status`], the one decision
 //!   the pump sends End-of-RIB by.
 //!
@@ -492,10 +492,12 @@ fn status<A: IpAddress>(
         queued(&mut out, proto::ExportQueue::Coalescing, held.is_some());
         return out;
     }
-    // A pass that will visit the prefix, and what its visit would owe, by
-    // the walk's rule on the verdict it would apply.
+    // The first pass that will visit the prefix and owe the peer an UPDATE
+    // for it, by the walk's rule on the verdict it would apply. A walk under
+    // way that owes nothing does not excuse a follow-up behind it (a
+    // ROUTE-REFRESH re-sends what the peer holds).
     let send = matches!(verdict, Verdict::Send(_));
-    let revisit = queue.revisit(&nlri).filter(|&r| {
+    let revisit = queue.revisits(&nlri).find(|&r| {
         let (Revisit::Walk(mode) | Revisit::FollowUp(mode)) = r;
         let was_held = mode != WalkMode::Initial && held.is_some();
         visit_owes(mode, was_held, verdict_kind(&verdict, held), send)
