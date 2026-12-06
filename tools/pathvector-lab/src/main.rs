@@ -61,6 +61,10 @@ enum Command {
         /// Seconds after its send a probe's fate is final.
         #[arg(long, default_value_t = 5.0)]
         settle: f64,
+        /// Milliseconds between reads of the logs (tests lengthen it to act
+        /// between two reads).
+        #[arg(long, default_value_t = 20, hide = true)]
+        poll_ms: u64,
     },
     /// Judges a directory written by the observe lab (sent.log, recv.log,
     /// marks.log) offline, as a run's report does, and prints it as JSON.
@@ -400,6 +404,7 @@ async fn main() -> ExitCode {
             listen,
             pair,
             settle,
+            poll_ms,
         } => {
             let r = pairs(&pair).and_then(|pairs| {
                 pathvector_lab::exporter::run(&pathvector_lab::exporter::Options {
@@ -407,6 +412,7 @@ async fn main() -> ExitCode {
                     listen,
                     pairs,
                     settle,
+                    poll: std::time::Duration::from_millis(poll_ms),
                 })
             });
             if let Err(e) = r {

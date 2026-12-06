@@ -38,6 +38,8 @@ pub struct Options {
     pub listen: Vec<SocketAddr>,
     pub pairs: Vec<(String, String)>,
     pub settle: f64,
+    /// Time between reads of the logs.
+    pub poll: Duration,
 }
 
 fn now() -> f64 {
@@ -271,7 +273,7 @@ pub fn run(o: &Options) -> Result<(), String> {
         }
         st.live.advance();
         drop(st);
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(o.poll);
     }
 }
 
