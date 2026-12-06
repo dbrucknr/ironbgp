@@ -241,6 +241,53 @@ async fn an_accepted_connection_holds_the_session_ttl_before_its_open() {
     }
 }
 
+// ── failure: a connection whose TTL cannot be set is not used ───────────────
+
+/// The session's reaction when the kernel refuses the setting: the accepted
+/// connection is closed without a byte of BGP, and the session stays
+/// available for a connection that can be set. The kernel is made to refuse
+/// for real: a session for an IPv6 peer sets the IPv6 options, and an IPv4
+/// socket answers `IPV6_UNICAST_HOPS` with `ENOPROTOOPT`. (The listener never
+/// hands a session a connection of the other family; this only drives the
+/// error path.) The control hands the same session an IPv6 connection, which
+/// it adopts.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_connection_the_ttl_cannot_be_set_on_is_closed_unused() {
+    if !families().contains(&V6) {
+        return;
+    }
+    let (handle, _dial) = passive_session(V6, gtsm(1)).await;
+
+    let (wrong_family, client) = connection(V4, None).await;
+    handle
+        .incoming_sender()
+        .send(SessionCommand::IncomingConnection(wrong_family))
+        .await
+        .unwrap();
+    let mut client = FramedBgpTransport::from_stream(client);
+    assert_eq!(
+        recv(&mut client, STEP).await,
+        Some(None),
+        "closed without anything sent on it"
+    );
+
+    let (right_family, client) = connection(V6, Some(255)).await;
+    handle
+        .incoming_sender()
+        .send(SessionCommand::IncomingConnection(right_family))
+        .await
+        .unwrap();
+    let mut client = FramedBgpTransport::from_stream(client);
+    assert!(
+        matches!(
+            recv(&mut client, STEP).await,
+            Some(Some(BgpMessage::Open(_)))
+        ),
+        "control: the session still adopts a connection it can set"
+    );
+}
+
 // ── on the wire: GTSM is enforced ───────────────────────────────────────────
 
 /// Passive side, RFC 5082 §3. The session (GTSM, one hop) adopts a

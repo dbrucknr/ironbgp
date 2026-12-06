@@ -1,0 +1,47 @@
+# eBGP multihop and RFC 5082 GTSM against Arista cEOS (issue #338, ADR-065).
+#
+# The speaker and the router are two IP hops apart: `mid`, a Linux router,
+# forwards between them and decrements the TTL. The session runs between
+# 198.51.100.2 and 203.0.113.1 (IPv4) and 2001:db8:100::2 and
+# 2001:db8:400::1 (IPv6). Each case pairs a speaker configuration
+# (speaker/$PV_LAB_CASE.toml) with a router configuration
+# (router/$PV_LAB_ROUTER_CASE.cfg); see
+# README.md and run.sh, which deploys one case at a time.
+#
+# cEOS is not redistributable: import your own image and pass its tag in
+# PV_LAB_ROUTER_IMAGE, as for ../ceos-block.
+
+name: ${PV_LAB_NAME:=pv-ceos-multihop}
+
+topology:
+  nodes:
+    speaker:
+      kind: linux
+      image: ${PV_LAB_SPEAKER_IMAGE:=pathvector-e2e:latest}
+      entrypoint: sh /lab/entrypoint.sh
+      binds:
+        - speaker/entrypoint.sh:/lab/entrypoint.sh:ro
+        - speaker/${PV_LAB_CASE:=multihop}.toml:/lab/pathvectord.toml:ro
+      env:
+        RUST_LOG: ${PV_LAB_RUST_LOG:=pathvectord=info,pathvector_session=info}
+
+    mid:
+      kind: linux
+      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      cmd: sleep infinity
+      exec:
+        - sysctl -w net.ipv4.ip_forward=1
+        - sysctl -w net.ipv6.conf.all.forwarding=1
+        - ip addr add 198.51.100.1/24 dev eth1
+        - ip -6 addr add 2001:db8:100::1/64 dev eth1 nodad
+        - ip addr add 203.0.113.2/24 dev eth2
+        - ip -6 addr add 2001:db8:400::2/64 dev eth2 nodad
+
+    router:
+      kind: arista_ceos
+      image: ${PV_LAB_ROUTER_IMAGE:=ceos:4.32.0F}
+      startup-config: router/${PV_LAB_ROUTER_CASE:=multihop}.cfg
+
+  links:
+    - endpoints: ["speaker:eth1", "mid:eth1"]
+    - endpoints: ["mid:eth2", "router:eth1"]

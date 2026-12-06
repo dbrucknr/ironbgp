@@ -1,0 +1,26 @@
+# pathvectord in the ceos-multihop lab, case `multihop`: the router is two
+# hops away, so the session sends at TTL 2. Lab values only: RFC 5398 AS
+# numbers, RFC 5737 and RFC 3849 addresses.
+
+[daemon]
+local_as    = 64496
+bgp_id      = "198.51.100.2"
+local_ipv6  = "2001:db8:100::2"
+fib_install = false
+management  = { address = "127.0.0.1", allow_insecure = true }
+
+[[peers]]
+address            = "203.0.113.1"
+remote_as          = 64497
+import_default     = "reject"
+export_default     = "accept"
+connect_retry_time = 5
+ebgp_multihop      = 2
+
+[[peers]]
+address            = "2001:db8:400::1"
+remote_as          = 64497
+import_default     = "reject"
+export_default     = "accept"
+connect_retry_time = 5
+ebgp_multihop      = 2
