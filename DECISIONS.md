@@ -2399,3 +2399,71 @@ setting.
 - serde does not support `deny_unknown_fields` together with `#[serde(flatten)]`.
   A flattened or untagged configuration struct needs its own check of unknown keys;
   the per-table tests fail if one is added without it.
+
+---
+
+## ADR-059 — RFC 7606's internal and external neighbors, for a confederation member
+
+**Date:** 2026-12
+**Status:** Accepted
+
+### Context
+
+Issue #406: RFC 7606 §7.5, §7.9 and §7.10 handle LOCAL_PREF, ORIGINATOR_ID and
+CLUSTER_LIST by the kind of neighbor that sent them. "If received from an external
+neighbor, it SHALL be discarded using the approach of 'attribute discard'"; from an
+internal neighbor a malformed one (LOCAL_PREF and ORIGINATOR_ID: "length is not equal
+to 4"; CLUSTER_LIST: "not a non-zero multiple of 4") makes the UPDATE
+"treat-as-withdraw". The decoder was never told which kind of neighbor it was decoding
+for.
+
+RFC 7606 does not say which kind a confederation member is. RFC 4271 §1.1 calls a peer
+"in a different Autonomous System" external, and a member of another Member-AS is one.
+RFC 5065 lifts some restrictions for it, each by name: §5.2, "the restriction against
+sending the LOCAL_PREF attribute to peers in a neighboring autonomous system within
+the same confederation is removed", and §5.3 for path selection. RFC 4271 §5.1.5
+already carved out the same exception for receiving LOCAL_PREF ("MUST be ignored ...
+except in the case of BGP Confederations"). RFC 4456 says nothing about
+confederations, and RFC 5065 lifts nothing for ORIGINATOR_ID or CLUSTER_LIST.
+
+The daemon already decided the same question for well-formed attributes: it keeps
+LOCAL_PREF from `Internal` and `ConfedMember` peers (`route.rs`, RFC 4271 §5.1.5), and
+ORIGINATOR_ID and CLUSTER_LIST only from `Internal` peers (issue #69), and strips the
+two toward a confederation member on the way out.
+
+### Decision
+
+1. **The decoder takes the sender's `PeerType` explicitly.**
+   `BgpMessage::decode_with_limit_and_caps` and `UpdateMessage::decode` have a
+   `peer_type` parameter beside `asn_width`. The FSM decides the type at
+   `SessionEstablished` (`SessionInfo::peer_type`), and the transport hands it to the
+   codec there (`BgpReader::set_peer_type`), next to the ASN width. Applying the rule in
+   the FSM after decoding was rejected: the decoder records a policy for each error,
+   and the transport logs it and `pathvector-bmp` reports it, so it would have been
+   wrong wherever it was read before the FSM corrected it.
+2. **A confederation member is internal for LOCAL_PREF and external for ORIGINATOR_ID
+   and CLUSTER_LIST** (`is_external_neighbor_for` in `update.rs`). It matches what the
+   daemon does with a well-formed one: the attribute the daemon keeps is judged, and
+   one it drops anyway is discarded rather than withdrawing the route.
+3. **From an external neighbor, any error in one of the three is attribute discard,**
+   conflicting Attribute Flags included. §3(c) makes a flags conflict
+   treat-as-withdraw "unless the specification for the attribute mandates different
+   handling", and §7.5, §7.9 and §7.10 discard the attribute from an external neighbor
+   without condition.
+4. **A well-formed one from an external neighbor still reaches the daemon,** which
+   drops it as before. The decoder does not remove valid attributes, so a BMP view of
+   a peer's Adj-RIB-In still shows what was received.
+5. **With no session, decoding is as for an internal neighbor.** `BgpMessage::decode`
+   and `decode_with_limit` (tests, fuzzing, MRT) have no peer. Internal is the type
+   under which every one of the three is judged rather than discarded unread. So is
+   `PeerType::Local`, which never sends an UPDATE, and the codec before the session
+   is Established, when the FSM answers any UPDATE with an FSM Error.
+
+### Consequences
+
+- An eBGP peer's malformed LOCAL_PREF no longer withdraws its route; an iBGP peer's
+  malformed ORIGINATOR_ID or CLUSTER_LIST, or an empty CLUSTER_LIST, does.
+- Every caller of `decode_with_limit_and_caps` states a peer type. `pathvector-bmp`
+  passes the monitored peer's (internal when the two OPENs carry the same AS).
+- If RFC 5065 or a later RFC says a confederation member is internal for route
+  reflection, item 2 and the daemon's issue #69 rule change together.

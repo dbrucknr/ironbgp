@@ -2,6 +2,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use pathvector_session::message::{AsnWidth, BgpMessage, MAX_LEN};
+use pathvector_types::PeerType;
 
 // BGP header constants.
 const HEADER_LEN: usize = 19;
@@ -24,16 +25,20 @@ fuzz_target!(|data: &[u8]| {
     let _ = BgpMessage::decode(&buf);
 
     // RFC 6793: the same bytes parse differently at each negotiated ASN
-    // width (two-octet AS_PATH/AGGREGATOR, AS4_* merge vs. discard), so
-    // exercise both. Whatever decodes cleanly must re-encode for that width
-    // without panicking, and the re-encoded bytes must decode again.
+    // width (two-octet AS_PATH/AGGREGATOR, AS4_* merge vs. discard), and
+    // RFC 7606 §7.5, §7.9, §7.10 handle some attributes differently by the
+    // kind of neighbor, so exercise every combination. Whatever decodes
+    // cleanly must re-encode for that width without panicking, and the
+    // re-encoded bytes must decode again.
     for width in [AsnWidth::Two, AsnWidth::Four] {
-        if let Ok(BgpMessage::Update(u)) =
-            BgpMessage::decode_with_limit_and_caps(&buf, MAX_LEN, width)
-        {
-            let msg = BgpMessage::Update(u);
-            let again = msg.encode_with(width);
-            let _ = BgpMessage::decode_with_limit_and_caps(&again, MAX_LEN, width);
+        for peer in [PeerType::Internal, PeerType::External, PeerType::ConfedMember] {
+            if let Ok(BgpMessage::Update(u)) =
+                BgpMessage::decode_with_limit_and_caps(&buf, MAX_LEN, width, peer)
+            {
+                let msg = BgpMessage::Update(u);
+                let again = msg.encode_with(width);
+                let _ = BgpMessage::decode_with_limit_and_caps(&again, MAX_LEN, width, peer);
+            }
         }
     }
 });

@@ -80,7 +80,10 @@ fn session() -> Fsm {
 /// Puts `update` on the wire and takes it back up the whole receive path.
 fn receive(state: &mut DaemonState, width: AsnWidth, update: UpdateMessage) {
     let wire = BgpMessage::Update(update).encode_with(width);
-    let decoded = BgpMessage::decode_with_limit_and_caps(&wire, MAX_LEN_EXTENDED, width).unwrap();
+    // `session()` is an eBGP session (AS_A is not its local AS).
+    let decoded =
+        BgpMessage::decode_with_limit_and_caps(&wire, MAX_LEN_EXTENDED, width, PeerType::External)
+            .unwrap();
     let mut fsm = session();
     let outputs = fsm.process(FsmInput::MessageReceived(decoded));
     assert_eq!(fsm.state(), State::Established, "no session reset");

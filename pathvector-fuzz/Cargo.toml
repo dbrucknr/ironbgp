@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys      = "0.4"
 pathvector-session = { path = "../pathvector-session" }
+pathvector-types   = { path = "../pathvector-types" }
 pathvector-rpki    = { path = "../pathvector-rpki", features = ["test-util"] }
 pathvector-bmp     = { path = "../pathvector-bmp" }
 pathvector-client  = { path = "../pathvector-client" }
