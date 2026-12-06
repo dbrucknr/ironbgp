@@ -1451,7 +1451,7 @@ loopback TCP (`crates/pathvector-session/tests/error_recovery.rs`).
 | `connect_retry_time = 0` redialled thousands of times a second after a header error or a NOTIFICATION | Confirmed gap (reproduced) | Fixed: one-second floor |
 | Header errors and undecodable OPENs | Confirmed correct (retried, via `TcpFailed`) | Regression tests added |
 | A version-3 OPEN gets no NOTIFICATION (§6.2 MUST) | Confirmed gap (reproduced) | Open, see `TODO.md` |
-| A staged collision candidate is installed on a session that has gone to Idle | Confirmed gap (read from code) | Open, see `TODO.md`; it does not block the redial |
+| A staged collision candidate is installed on a session that has gone to Idle | Confirmed gap (read from code; failing-first tests) | **Fixed 2026-12-06 (#165, ADR-063).** The candidate has a state machine of its own (§8.2.1): with an automatic restart pending the session leaves Idle by Event 5 into Active, takes the candidate (Event 17), answers its OPEN with a KEEPALIVE and is Established only on its KEEPALIVE; a held-down session refuses it with Cease / Connection Rejected (RFC 4486 §4). `src/transport/candidate_idle_tests.rs` |
 
 ---
 

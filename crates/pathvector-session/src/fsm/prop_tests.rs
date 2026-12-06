@@ -71,6 +71,7 @@ fn arb_fsm_input() -> impl Strategy<Value = FsmInput> {
         Just(FsmInput::TcpFailed),
         Just(FsmInput::ConnectRetryTimerExpired),
         Just(FsmInput::IdleHoldTimerExpired),
+        Just(FsmInput::AutomaticStartPassive),
         Just(FsmInput::HoldTimerExpired),
         Just(FsmInput::KeepaliveTimerExpired),
         arb_bgp_message().prop_map(FsmInput::MessageReceived),
