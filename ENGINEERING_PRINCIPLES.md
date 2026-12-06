@@ -64,9 +64,9 @@ tuned values. The stages, their bounds and their metrics are described in
 - **Give different urgencies separate lanes.** Control events, an urgent single
   change and bulk work should not queue behind one another. This is a
   direction, not yet fully true. Session timers are serviced apart from input,
-  and later changes take turns with a table walk (ADR-022). But one channel
-  carries every session's events, and a large management batch holds the state
-  lock while a single change waits behind it (#281).
+  later changes take turns with a table walk (ADR-022), and a single change
+  takes turns with a large management batch (ADR-062). But one channel
+  carries every session's events.
 - **Design the overflow.** At a bound, a stage waits; or refuses, before
   applying anything, with a documented error; or drops and counts, with a
   recovery that restores convergence. It never loses state silently, grows

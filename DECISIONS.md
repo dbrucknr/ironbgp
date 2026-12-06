@@ -2832,3 +2832,144 @@ documented error, and shows when it is hit.
   peers: a request of exactly 4 MiB is applied and answered in the same 8 bytes with
   either; one of 4 MiB + 1 is refused, applies nothing (read back with
   `ListOriginatedRoutes`) and is counted.
+
+---
+
+## ADR-062 — A management batch is applied in bounded holds, in request order, and is not atomic
+
+**Date:** 2026-12-06
+**Status:** Accepted (issue #281, the batch-hold finding)
+
+### Context
+
+`OriginateRoutes` and `WithdrawOriginatedRoutes` took the state write lock once and
+applied the whole batch in that hold. The only limit on a batch is the request limit,
+4 MiB (`MAX_REQUEST_BYTES`, ADR-061): some 144,000 /32s. A single `OriginateRoute` (a
+block) made meanwhile waited for all of it, so its latency depended on the size of
+whatever batch was ahead of it. Measured on `main` at `b3b991a`, release build, one
+established peer (`tests/originate_response_bound.rs`,
+`a_single_change_does_not_wait_for_a_batch_of_the_largest_size`):
+
+| Batch | Holds | Longest batch hold | Longest single change, end to end |
+|---|---|---|---|
+| 144,277 routes (4,194,240 bytes) | 1 | ≤ 250 ms bucket | 147 ms |
+| 36,413 routes (1 MiB) | 1 | ≤ 50 ms bucket | 28 ms |
+
+In a debug build the same was 1.08 s and 262 ms. ENGINEERING_PRINCIPLES.md asks that an
+urgent change not queue behind bulk work, and that a size affect performance, never
+correctness; the deployment profile's provisional steady-state block target is a p99
+of 100 ms.
+
+### Decision
+
+1. **Bounded holds, like the outbound walk (ADR-022).** A batch is applied as
+   consecutive runs of its entries, in request order. Each hold of the write lock stops
+   after `HoldLimits::DAEMON` (4,096 entries or 2 ms, whichever comes first, the clock
+   read after every 64 entries), then releases the lock and yields. tokio's `RwLock` is
+   first in, first out, so a writer that queued during a hold gets the lock before the
+   batch's next one: a single change waits for at most one hold of a batch, whatever its
+   size. Each run is applied by the same `originate_routes` / `withdraw_originated_routes`
+   path as a single change, with its propagation to peers, its route events and its
+   kernel writes, all in that hold (`grpc_batch.rs`).
+2. **Refuse before apply stays true.** Parsing, the duplicate check and the `EXACT`
+   next-hop check (ADR-018) see the whole request before its first entry is applied. The
+   `EXACT` check reads the state, so it runs in holds of the read lock with the same
+   limits (`grpc_originate_batch_check`), not in one hold.
+3. **No atomicity for readers.** A listing, a `WatchRoutes` subscriber and every peer
+   can see the first runs of a batch before the rest; each entry is applied whole.
+4. **Per-prefix order is the lock's order.** A single change to a prefix the batch also
+   names lands before or after the batch's entry for it, and the later one stays. Two
+   calls in flight at once have no order the caller can rely on in any case; a change
+   made after the batch was answered is always later, because the batch is answered
+   only once its last run is applied.
+5. **Stopping part way is honest.**
+   - Shutdown: every hold first checks, under the lock, whether management changes are
+     refused (step 1 of the shutdown sequence). If so the batch stops and the call
+     fails with `UNAVAILABLE`, naming how many entries were applied: exactly the first
+     ones, in request order. A batch that has started is not finished during a shutdown.
+   - A caller that goes away (a cancelled call, a deadline, a lost connection) drops the
+     handler at its next `await`, which is between two holds. The entries applied so far
+     stay, nothing more is applied, and there is no answer. The batch is not finished in
+     the background: a controller that gave up and sent a corrected batch must not have
+     the old one overwrite it.
+   - Both are an unknown outcome, which the controller contract already covers: the
+     reconcile loop reads `ListOriginatedRoutes` or sends its desired state again. Only a
+     batch applied whole is answered with its count.
+6. **Persistence and replay.** Originated routes are ephemeral (`Persistence::Ephemeral`):
+   nothing is stored per batch, and after a restart the controller replays its desired
+   state before `CompleteReplay`. A replayed batch is applied in holds like any other;
+   the replay hold and End-of-RIB (ADR-019, #282) are unchanged.
+7. **Metrics.** Each hold is one sample of `pathvectord_state_lock_hold_seconds{kind}`
+   (`grpc_originate_batch`, `grpc_withdraw_batch`, and the read holds of the check,
+   `grpc_originate_batch_check`), so the histogram's count is the number of holds and
+   each sample its duration. `pathvectord_state_lock_wait_seconds{kind="grpc_originate"}`
+   is what a single change waited. No new metric.
+
+### Why origination can do without atomicity
+
+What a batch is for is a set of independent routes, one per prefix. Nothing reads two
+prefixes together: best-path selection, export and the kernel are per prefix, and peers
+already receive a batch as many UPDATEs that arrive over time, never as one unit.
+Applied in one hold, a batch was atomic only to readers inside the daemon, and the
+controller cannot observe that either: a listing of a large table is itself read in
+chunks (ADR-033). What the controller relies on is that an answered batch is fully
+applied, that a refused one changed nothing, and that anything else is an unknown
+outcome it reconciles. All three still hold.
+
+### What the `EXACT` check can and cannot promise now
+
+ADR-018 asks that validation run "under the same state and configuration generation that
+commits the route". In one hold that was literally true. Now a peer can come up, or an
+export policy change, between the check and the hold that applies an entry. That is the
+same as the change happening just after a batch applied in one hold: the send path
+(`outbound::finish_export`) never advertises a route that requires its next hop with
+another one; it suppresses it toward that peer, logs a warning, and the per-peer listing
+shows no entry for that peer. So the check is the caller's early refusal, and the send
+path is the guarantee, as it already was for any later configuration change.
+
+### Alternatives not taken
+
+- **A documented maximum number of routes per request.** It bounds the hold only by
+  making the maximum small, and every bound picked that way trades block latency
+  against batch throughput. It also changes the API contract for an internal reason.
+  Holds bound the latency at any request size.
+- **An urgent lane: a separate queue or priority for single changes.** The lock is
+  already a FIFO that a single change joins; with bounded holds it waits for one hold,
+  which is what a lane would buy. A real priority lane would let a single change
+  overtake a batch entry for the same prefix that was applied before it, so per-prefix
+  order would need sequence tracking (the same reason ADR-022's amendment did not add one
+  for outbound UPDATEs).
+- **Finishing the batch in a spawned task when the caller goes away.** It keeps "all or
+  nothing" for a cancelled call, but an orphaned batch can then overwrite a newer one
+  sent by a controller that timed out and retried, and it needs its own owner and
+  shutdown behaviour. Stopping at the caller's departure keeps the unknown outcome the
+  contract already has.
+- **Checking `EXACT` again in each apply hold.** A later hold could then refuse after
+  earlier holds applied, so refuse-before-apply would no longer hold; and the send path
+  enforces the requirement anyway.
+- **Building the batch's Loc-RIB changes off the lock and swapping them in.** The table
+  is copy-on-write (`Arc::make_mut`), so a swap copies it; and propagation to peers needs
+  the state anyway.
+
+### Consequences
+
+- Measured after, same test and build: the largest batch (144,277 routes) took 68–73
+  holds in four runs, the 1 MiB one 16–21. The longest single change during the largest
+  batch was 13.9–15.9 ms in three runs and 3.4–4.5 ms during the 1 MiB one, with its lock
+  wait in the ≤ 15–25 ms bucket and ≤ 4–5 ms. One run had a single change of 71 ms whose
+  lock wait was still ≤ 15 ms: the time was outside the lock (the gRPC server and the
+  test's client on a loaded host). The batch itself took 237–254 ms with 98–1,342 single
+  changes interleaved, against 218 ms in one hold.
+- The longest hold of the largest batch (≤ 15–25 ms) is not the 2 ms budget. A hold in
+  which one of the table's hash maps grows moves every entry, so its cost grows with the
+  table, not with the batch; a single change that triggers growth pays it too. That is
+  #107's (and ADR-022's) remaining whole-table cost, not a batch effect.
+- In-process, with every hold traced (`grpc_batch_tests.rs`): at either size a single
+  change's wait overlapped at most one batch hold, and no batch hold did more than
+  2 ms + 40 ms of CPU time in a debug build (the longest was 10.3 ms at the largest size,
+  2.5 ms at 1 MiB). The same check fails for a batch in one hold (312 ms of CPU).
+- The property test drives a batch past its hold limit (one to five entries a hold) with
+  random single changes between holds, and checks after every hold and at the end against
+  a model that applies the writes one at a time in lock order; with no single change it
+  also checks equality with the same batch applied in one hold.
+

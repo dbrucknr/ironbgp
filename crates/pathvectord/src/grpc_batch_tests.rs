@@ -24,8 +24,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use prost::Message as _;
 use proptest::prelude::*;
+use prost::Message as _;
 use tokio::sync::{RwLock, mpsc};
 use tonic::{Code, Request};
 
@@ -355,7 +355,10 @@ fn the_overlap_count_catches_a_wait_through_two_holds() {
 /// batch entries often name the same one.
 fn prefix(i: u8) -> String {
     if i % 4 == 3 {
-        format!("{}/64", Ipv6Addr::new(0x2001, 0xdb8, 0, u16::from(i), 0, 0, 0, 0))
+        format!(
+            "{}/64",
+            Ipv6Addr::new(0x2001, 0xdb8, 0, u16::from(i), 0, 0, 0, 0)
+        )
     } else {
         format!("{}/24", Ipv4Addr::new(10, 1, i, 0))
     }
@@ -418,7 +421,10 @@ async fn order_case(
     let plain = OriginationServiceImpl::new(Arc::clone(&state));
     let mut model = Model::new();
     for &(i, med) in &initial {
-        plain.originate_route(Request::new(route(i, med))).await.unwrap();
+        plain
+            .originate_route(Request::new(route(i, med)))
+            .await
+            .unwrap();
     }
     model_batch(&mut model, true, &initial);
     assert_eq!(as_model(&state).await, model, "initial");
@@ -468,7 +474,10 @@ async fn order_case(
             for single in singles.get(hold).into_iter().flatten() {
                 match *single {
                     Single::Originate(i, med) => {
-                        plain.originate_route(Request::new(route(i, med))).await.unwrap();
+                        plain
+                            .originate_route(Request::new(route(i, med)))
+                            .await
+                            .unwrap();
                         model.insert(prefix(i), med);
                     }
                     Single::Withdraw(i) => {
@@ -528,7 +537,10 @@ async fn state_with(initial: &[(u8, u32)]) -> Arc<RwLock<DaemonState>> {
     let state = state();
     let plain = OriginationServiceImpl::new(Arc::clone(&state));
     for &(i, med) in initial {
-        plain.originate_route(Request::new(route(i, med))).await.unwrap();
+        plain
+            .originate_route(Request::new(route(i, med)))
+            .await
+            .unwrap();
     }
     state
 }
@@ -608,10 +620,16 @@ async fn the_later_of_a_batch_entry_and_a_single_change_stays() {
             let pause: batch::Between = pause;
             match k {
                 0 => {
-                    plain.originate_route(Request::new(route(4, 99))).await.unwrap();
+                    plain
+                        .originate_route(Request::new(route(4, 99)))
+                        .await
+                        .unwrap();
                 }
                 1 => {
-                    plain.originate_route(Request::new(route(0, 77))).await.unwrap();
+                    plain
+                        .originate_route(Request::new(route(0, 77)))
+                        .await
+                        .unwrap();
                 }
                 _ => {}
             }
@@ -622,8 +640,16 @@ async fn the_later_of_a_batch_entry_and_a_single_change_stays() {
     let (response, ()) = tokio::join!(call, drive);
     response.unwrap();
     let end = as_model(&state).await;
-    assert_eq!(end.get(&prefix(4)), Some(&1), "the batch's entry came later");
-    assert_eq!(end.get(&prefix(0)), Some(&77), "the single change came later");
+    assert_eq!(
+        end.get(&prefix(4)),
+        Some(&1),
+        "the batch's entry came later"
+    );
+    assert_eq!(
+        end.get(&prefix(0)),
+        Some(&77),
+        "the single change came later"
+    );
 }
 
 // ── Stopping part way ───────────────────────────────────────────────────────
@@ -697,7 +723,11 @@ async fn a_shutdown_part_way_stops_the_batch_and_says_how_much_was_applied() {
                 .contains("the first 6 of the 20 entries, in request order, were applied"),
             "{status:?}"
         );
-        let listed: Vec<String> = listing(&state).await.into_iter().map(|r| r.prefix).collect();
+        let listed: Vec<String> = listing(&state)
+            .await
+            .into_iter()
+            .map(|r| r.prefix)
+            .collect();
         let expected: Vec<String> = if withdraw {
             routes[6..].iter().map(|r| r.prefix.clone()).collect()
         } else {
@@ -727,7 +757,10 @@ async fn a_shutdown_before_the_first_hold_applies_nothing() {
         .await
         .expect_err("refused");
     assert_eq!(status.code(), Code::Unavailable);
-    assert!(status.message().contains("none of the 5 entries"), "{status:?}");
+    assert!(
+        status.message().contains("none of the 5 entries"),
+        "{status:?}"
+    );
     assert!(listing(&state).await.is_empty());
 }
 
@@ -746,9 +779,11 @@ async fn a_cancelled_batch_leaves_exactly_its_first_entries() {
         },
     );
     let routes: Vec<_> = (0..20).map(entry).collect();
-    let mut call = Box::pin(batched.originate_routes(Request::new(OriginateRoutesRequest {
-        routes: routes.clone(),
-    })));
+    let mut call = Box::pin(
+        batched.originate_routes(Request::new(OriginateRoutesRequest {
+            routes: routes.clone(),
+        })),
+    );
     let mut pauses = 0;
     let applied = loop {
         tokio::select! {
@@ -769,7 +804,11 @@ async fn a_cancelled_batch_leaves_exactly_its_first_entries() {
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }
-    let listed: Vec<String> = listing(&state).await.into_iter().map(|r| r.prefix).collect();
+    let listed: Vec<String> = listing(&state)
+        .await
+        .into_iter()
+        .map(|r| r.prefix)
+        .collect();
     let expected: Vec<String> = routes[..applied].iter().map(|r| r.prefix.clone()).collect();
     assert_eq!(listed, expected);
 }

@@ -293,8 +293,9 @@ impl PathvectorClient {
 
     /// Batch-inject routes into the daemon's Loc-RIB.
     ///
-    /// All routes are inserted before any outbound advertisement is computed,
-    /// so a single propagation pass is performed regardless of batch size.
+    /// Every route is checked before any is applied; the daemon then applies
+    /// them in order, a few thousand at a time, so the batch is not atomic to
+    /// other readers, and a cancelled call may have applied its first routes.
     /// Returns the number of routes accepted. Success means what it means for
     /// [`originate_route`](Self::originate_route). The response does not say
     /// what each peer has for each route: read that with

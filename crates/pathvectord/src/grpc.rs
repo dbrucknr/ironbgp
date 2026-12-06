@@ -1652,7 +1652,7 @@ fn refuse_unmet(
     for route in v6 {
         unmet_v6(state, route, &mut problems);
     }
-    unmet_refusal(problems)
+    unmet_refusal(&problems)
 }
 
 /// [`refuse_unmet`] for a batch, judged in holds of the read lock
@@ -1693,12 +1693,16 @@ async fn refuse_unmet_in_holds(
         },
     )
     .await;
-    unmet_refusal(problems)
+    unmet_refusal(&problems)
 }
 
 /// Adds what is wrong with `route`, if it requires its next hop and some
 /// established peer would be sent another.
-fn unmet_v4(state: &DaemonState, route: &pathvector_rib::Route<Ipv4Addr>, problems: &mut Vec<String>) {
+fn unmet_v4(
+    state: &DaemonState,
+    route: &pathvector_rib::Route<Ipv4Addr>,
+    problems: &mut Vec<String>,
+) {
     if !route.next_hop_required() {
         return;
     }
@@ -1714,7 +1718,11 @@ fn unmet_v4(state: &DaemonState, route: &pathvector_rib::Route<Ipv4Addr>, proble
 }
 
 /// [`unmet_v4`] for an IPv6 route.
-fn unmet_v6(state: &DaemonState, route: &pathvector_rib::Route<Ipv6Addr>, problems: &mut Vec<String>) {
+fn unmet_v6(
+    state: &DaemonState,
+    route: &pathvector_rib::Route<Ipv6Addr>,
+    problems: &mut Vec<String>,
+) {
     if !route.next_hop_required() {
         return;
     }
@@ -1730,7 +1738,7 @@ fn unmet_v6(state: &DaemonState, route: &pathvector_rib::Route<Ipv6Addr>, proble
 }
 
 /// The refusal for `problems`, if there are any.
-fn unmet_refusal(problems: Vec<String>) -> Result<(), Status> {
+fn unmet_refusal(problems: &[String]) -> Result<(), Status> {
     if problems.is_empty() {
         Ok(())
     } else {

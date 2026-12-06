@@ -102,7 +102,10 @@ pvgrpc -d '{"prefix": "198.51.100.7/32"}' \
 Withdrawing a prefix that was not originated does nothing and is not an error.
 
 **At scale**, a controller uses the batch calls `OriginateRoutes` and
-`WithdrawOriginatedRoutes` (a batch is all or nothing) and reads back with the
+`WithdrawOriginatedRoutes` (a batch is refused all or nothing; once accepted it
+is applied a few thousand entries at a time, so a block sent meanwhile is not
+held up, and an answered batch is applied whole; a cancelled one may be
+partly applied) and reads back with the
 paged `ListOriginatedRoutes`. A request may be up to 4 MiB encoded; a larger
 one is refused with `OUT_OF_RANGE` and nothing is applied. `OriginateRoutes`
 answers with the count only, whatever the batch or the number of peers, so

@@ -38,7 +38,11 @@ and validated, then the handler takes the daemon state's write lock. If the
 caller asked for an exact next hop that some established peer would not be
 sent, the call fails with `FAILED_PRECONDITION` and nothing is originated
 ([ADR-018](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit)).
-A batch is all or nothing.
+A batch is refused all or nothing: every entry is checked before any is
+applied. It is then applied in request order, at most 4,096 entries or 2 ms
+per hold of the lock, so a single change made meanwhile waits for one hold,
+not the whole batch; other readers can see part of a batch until it is done
+([ADR-062](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-062--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic)).
 
 ### 2. Into the Loc-RIB
 
