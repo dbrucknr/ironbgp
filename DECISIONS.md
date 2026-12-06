@@ -182,7 +182,7 @@ objects in the BGP event loop.
 The implementation is dual-stack (IPv4 and IPv6). Generics were introduced when IPv6 support
 was added — `LocRib<A>`, `AdjRibIn<A>`, `AdjRibOut<A>` are all generic over `IpAddress`.
 The outbound pipeline has parallel `propagate_prefix` / `propagate_prefix_v6` functions in
-`pathvectord/src/outbound.rs` rather than a single generic function, because the wire format
+`crates/pathvectord/src/outbound.rs` rather than a single generic function, because the wire format
 differs substantially (MP_REACH_NLRI vs traditional NLRI fields) and the additional
 abstraction would obscure the protocol differences without simplifying the code.
 
@@ -225,7 +225,7 @@ advertised.
 ### Consequences
 
 - A configuration with its own `fib_table` needs one line added before an upgrade
-  (`pathvectord/README.md`, "Upgrading a configuration with its own `fib_table`").
+  (`crates/pathvectord/README.md`, "Upgrading a configuration with its own `fib_table`").
 - Reading RFC 4271's one Routing Table (§3.2) as one of several Linux tables is an
   interpretation.
 
@@ -379,7 +379,7 @@ open.
 - Each row awaits explicit acceptance, or a change of behaviour.
 - Resolution has other documented limits that neither this record nor ADR-007 decides:
   policy routing rules are not followed, only one table is looked at (issue #186), and a
-  default route resolves (`pathvectord/README.md`, "Kernel routing tables").
+  default route resolves (`crates/pathvectord/README.md`, "Kernel routing tables").
 
 
 ---
@@ -436,9 +436,9 @@ view had become unreliable.
 - A view is either known to match the router's reports, or says why it may
   not; consumers should check `out_of_sync` before presenting a view as
   current.
-- Verified by the `out_of_sync` tests in `pathvector-bmp/tests/monitor.rs`;
+- Verified by the `out_of_sync` tests in `crates/pathvector-bmp/tests/monitor.rs`;
   the rest of the station's RFC-required behaviour and local policies are in
-  `pathvector-bmp/RFC.md`, "Required by an RFC, and local policy".
+  `crates/pathvector-bmp/RFC.md`, "Required by an RFC, and local policy".
 
 ---
 
@@ -477,7 +477,7 @@ listens: this is operational policy.
 ### Consequences
 
 - Breaking for deployments scraped from another host or through a published container
-  port: they must set `metrics_address` (`pathvectord/README.md`, "Where `/metrics`
+  port: they must set `metrics_address` (`crates/pathvectord/README.md`, "Where `/metrics`
   listens"). The e2e harness sets `0.0.0.0` for its Docker bridge.
 - `0.0.0.0` covers IPv4 only; whether `::` also accepts IPv4 depends on the platform.
 
@@ -558,7 +558,7 @@ dynamic config" to be rejected.
 ### Decision
 
 1. **One validator.** `Config::validate()` (pure) and `check_paths` (behind the `Host`
-   port) in `pathvectord/src/validation/`, driven by `preflight::prepare`, which both
+   port) in `crates/pathvectord/src/validation/`, driven by `preflight::prepare`, which both
    `pathvectord <config>` and `pathvectord check <config>` call. `AddPeer` calls the
    per-peer part (`validate_peer`) with the daemon's AS, confederation and MD5 policy.
 2. **A peer in the file and the sidecar stays one peer and a warning.**
@@ -1030,7 +1030,7 @@ panicked without Docker's message, and nextest's e2e retries reported it as flak
 
 ### Decision
 
-One module, `pathvector-e2e/src/subnet.rs`, owns allocation. A subnet is reserved by
+One module, `tools/pathvector-e2e/src/subnet.rs`, owns allocation. A subnet is reserved by
 creating the network on it (`DockerNetwork::create_in`). Docker refuses a subnet that
 overlaps another network's, whichever process or run created that one, so its refusal is
 the cross-process lock and nothing is held in memory. Only that refusal ("Pool overlaps
@@ -1710,9 +1710,9 @@ Accepted by the owner. It is recorded here and as an operational boundary in
 - Open questions for the owner and the router's operators: should a crash also set the bit; does
   the router honour F (flushing at F = 0); its local restart-time cap and stale timer and when
   each starts; whether the advertised next hops forward without this host.
-- Evidence: `pathvectord/tests/forwarding_state_after_restart.rs` (the bit on the wire after a
+- Evidence: `crates/pathvectord/tests/forwarding_state_after_restart.rs` (the bit on the wire after a
   planned stop, a crash, a crash after a planned restart, and with the setting off; End-of-RIB
-  after exactly the replayed set); `pathvector-e2e/tests/forwarding_state_bird.rs` (BIRD
+  after exactly the replayed set); `tools/pathvector-e2e/tests/forwarding_state_bird.rs` (BIRD
   receives F set after a planned restart with the setting, keeps the blocks and ends the restart
   at End-of-RIB; it receives F clear without the setting or after a crash and ends the restart at
   establishment, before End-of-RIB; the withdrawn block goes by End-of-RIB); unit tests for the
@@ -2250,7 +2250,7 @@ Rejected:
 
 ### Consequences
 
-- At 20,000 prefixes (dhat, requested bytes, `pathvector-rib/tests/memory_per_prefix.rs`),
+- At 20,000 prefixes (dhat, requested bytes, `crates/pathvector-rib/tests/memory_per_prefix.rs`),
   Loc-RIB state is 113 bytes a prefix for IPv4 (230 before), 161 for the IPv6 mix
   (2,968) and 154 for random /128s (5,630). The test holds it to 200 / 250 and fails
   on the tree.
@@ -2670,3 +2670,61 @@ two toward a confederation member on the way out.
   passes the monitored peer's (internal when the two OPENs carry the same AS).
 - If RFC 5065 or a later RFC says a confederation member is internal for route
   reflection, item 2 and the daemon's issue #69 rule change together.
+
+---
+
+## ADR-060 — Shipped crates in `crates/`, test and development tooling in `tools/`
+
+**Date:** 2026-12
+**Status:** Accepted
+
+### Context
+
+Every workspace crate was a top-level directory: the eleven crates the released
+binaries are built from sat beside the six that only test or measure them (the
+end-to-end suite, fuzz targets, the containerlab runner, the load, soak and stress
+harnesses, and the MRT replayer), and beside `docs/`, `lab/`, `proto/` and the root
+documents. Nothing in the tree said which was which. `codecov.yml` kept the split as
+two hand-maintained lists of crate names, and `scripts/check-codecov-paths.py` failed
+CI when a new crate was in neither; a reader of the repository, or of a coverage
+report, had to know the lists.
+
+### Decision
+
+- `crates/` holds what ships: `pathvector` (CLI), `pathvectord`, `pathvector-bmp`,
+  `pathvector-client`, `pathvector-credentials`, `pathvector-policy`, `pathvector-rib`,
+  `pathvector-rpki`, `pathvector-session`, `pathvector-sys`, `pathvector-types`.
+- `tools/` holds test and development tooling: `pathvector-e2e`, `pathvector-fuzz`,
+  `pathvector-lab`, `pathvector-loadtest`, `pathvector-mrt`, `pathvector-stress`.
+- `proto/`, `lab/`, `docs/`, `scripts/` and the root documents stay where they were.
+- The root `Cargo.toml` lists the members as `crates/*` and `tools/*`, excluding
+  `tools/pathvector-fuzz`, which stays its own workspace with its own `Cargo.lock`.
+- `codecov.yml`'s product and tooling lists are `crates/**` and `tools/**`.
+  `scripts/check-codecov-paths.py` still fails CI for a crate covered by neither list
+  or both; with directory lists that means a crate outside `crates/` and `tools/`,
+  and the script says so. It also fails on a crate directory left at the top level.
+- No crate is renamed: package names, `-p` arguments and `use` paths are unchanged.
+
+### Rationale
+
+- The split coverage reports (product and tooling, ADR-031) and the one a reader of
+  the tree sees are now the same split, and it is visible without opening
+  `codecov.yml`.
+- A new crate must choose a side when it is created, by where it is put, instead of
+  by a later edit to a list that is easy to forget.
+- The coverage lists become two globs that never need editing.
+
+### Consequences
+
+- Links to the old paths on GitHub (`blob/main/pathvectord/...`) break; GitHub does
+  not redirect moved files. Accepted: the repository's own links were updated, and
+  history (`git log --follow`) follows the moves, which were committed as renames
+  with no content change.
+- Historical records keep the paths they were written with: `CHANGELOG.md`, the
+  `changelog.d/` fragments written before the move, and measurement notes that name
+  a git object at an older commit.
+- Open branches that touch moved files conflict once; git's rename detection
+  resolves most of it on merge.
+- A crate found from the repository root by its manifest directory
+  (`CARGO_MANIFEST_DIR`) is now two levels below it, not one; the build scripts and
+  tests that do this say so.

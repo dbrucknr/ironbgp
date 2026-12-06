@@ -4,15 +4,20 @@
 
 ## Which crate do I edit?
 
+Crates shipped in the released binaries live in `crates/`; test and development
+tooling (end-to-end, fuzz, lab, load, soak, stress, MRT replay) lives in `tools/`. A
+new crate goes in one of the two: `scripts/check-codecov-paths.py` fails CI for a
+crate anywhere else (DECISIONS.md ADR-060).
+
 | I want to add… | Edit these crates |
 |---|---|
 | A new path attribute (AS4_PATH, BGPsec, etc.) | `pathvector-types` → `pathvector-session` (codec) → `pathvector-rib` (RIB storage) → `pathvectord` (UPDATE handling) |
-| A new gRPC RPC | `proto/pathvector/v1/management.proto` → `pathvectord/src/grpc.rs` → classify it as read or write in `pathvectord/src/management/access.rs` → `pathvector-client/src/client_trait.rs` → `pathvector/src/` (CLI command) |
-| A new policy condition or action | `pathvector-policy/src/` → update `pathvectord` if the daemon needs to apply it |
-| A new BGP message type or capability | `pathvector-session/src/codec/` |
-| A new Linux kernel integration (FIB, syscall) | `pathvector-sys/src/` → `pathvectord/src/daemon.rs` |
-| A new CLI subcommand | `pathvector/src/` (uses `DaemonClient` trait; add mock test in same file) |
-| A new daemon config field | `pathvectord/src/config.rs` → `pathvectord/README.md` (document it) |
+| A new gRPC RPC | `proto/pathvector/v1/management.proto` → `crates/pathvectord/src/grpc.rs` → classify it as read or write in `crates/pathvectord/src/management/access.rs` → `crates/pathvector-client/src/client_trait.rs` → `crates/pathvector/src/` (CLI command) |
+| A new policy condition or action | `crates/pathvector-policy/src/` → update `pathvectord` if the daemon needs to apply it |
+| A new BGP message type or capability | `crates/pathvector-session/src/codec/` |
+| A new Linux kernel integration (FIB, syscall) | `crates/pathvector-sys/src/` → `crates/pathvectord/src/daemon.rs` |
+| A new CLI subcommand | `crates/pathvector/src/` (uses `DaemonClient` trait; add mock test in same file) |
+| A new daemon config field | `crates/pathvectord/src/config.rs` → `crates/pathvectord/README.md` (document it) |
 
 ---
 
@@ -118,7 +123,7 @@ option would be dropping them, and we're not doing that.
 
 **`just e2e` runs at `--test-threads 8` locally**, higher than CI's `4`,
 because each e2e test already allocates its own isolated Docker bridge
-network and host ports (see `pathvector-e2e/src/lib.rs`), so concurrent runs
+network and host ports (see `tools/pathvector-e2e/src/lib.rs`), so concurrent runs
 are safe by construction — the number is a hardware-appropriate guess, not a
 correctness requirement. Lower it if Docker Desktop's resource limits make
 local e2e runs flaky.
@@ -137,8 +142,8 @@ compiles and any lint violations become CI failures.
 ### When this bites you
 
 Any time you touch:
-- `pathvector-sys/src/tcp/linux.rs` and `pathvector-sys/tests/tcp_md5_loopback.rs` — the Linux `TCP_MD5SIG` adapter and its live tests
-- `pathvector-sys/src/fib/linux.rs` — the netlink FIB backend
+- `crates/pathvector-sys/src/tcp/linux.rs` and `crates/pathvector-sys/tests/tcp_md5_loopback.rs` — the Linux `TCP_MD5SIG` adapter and its live tests
+- `crates/pathvector-sys/src/fib/linux.rs` — the netlink FIB backend
 - Any new `#[cfg(target_os = "linux")]` code you add
 
 ### How to catch it before pushing
@@ -211,7 +216,7 @@ If the receiving peer happens to share that same AS, it silently discards the
 route as a routing loop. This looks exactly like an export-policy bug from
 pathvectord's side (the route is correctly queued and sent) and cost real
 debugging time in `GrIpv6ObserverHarness`
-(`pathvector-e2e/src/lib.rs`) before the cause was found — give every peer in
+(`tools/pathvector-e2e/src/lib.rs`) before the cause was found — give every peer in
 a multi-peer topology its own AS unless the test specifically needs to share
 one.
 
