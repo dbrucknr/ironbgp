@@ -456,6 +456,18 @@ where
                 peers.join(",")
             })
         });
+        // ADR-062: after the replay timeout, until `CompleteReplay`.
+        let replay_timed_out = guard.replay_timed_out.subscribe();
+        health.probe(Condition::ReplayIncomplete, Need::Optional, move || {
+            replay_timed_out.borrow().map(|at| {
+                format!(
+                    "the replay timeout started the BGP sessions {} s ago and CompleteReplay has \
+                     not come: End-of-RIB is withheld, so peers keep stale routes until it comes \
+                     or their own timers end them",
+                    at.elapsed().as_secs()
+                )
+            })
+        });
         guard.selection_deferral = if guard.startup_gate.is_holding() {
             SelectionDeferral::held(cfg.daemon.selection_deferral_time)
         } else {

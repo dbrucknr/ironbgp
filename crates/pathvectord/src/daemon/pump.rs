@@ -154,11 +154,38 @@ impl DaemonState {
     /// dropping any left from an earlier one.
     pub(super) fn start_peer_queue(&mut self, peer_ip: IpAddr) {
         self.outbound_generation += 1;
-        self.outbound.insert(
-            peer_ip,
-            PeerQueue::new(self.outbound_generation, Instant::now()),
-        );
+        let mut queue = PeerQueue::new(self.outbound_generation, Instant::now());
+        // ADR-062: End-of-RIB waits for `CompleteReplay` on every session
+        // that starts before it, the timeout's included.
+        let awaiting_replay = self.startup_gate.withholds_end_of_rib();
+        queue.v4.awaiting_replay = awaiting_replay;
+        queue.v6.awaiting_replay = awaiting_replay;
+        self.outbound.insert(peer_ip, queue);
         crate::metrics::clear_outbound(peer_ip);
+    }
+
+    /// The controller has declared its replay complete (ADR-062): every
+    /// End-of-RIB that was withheld goes once what its initial walk marked,
+    /// and every change accepted before this call, has been sent; sessions
+    /// established from now on are not held back.
+    ///
+    /// What the coalescing buffers hold is marked first, so the barrier
+    /// covers it. A route held back by MRAI (RFC 4271 §9.2.1.1) needs no
+    /// barrier: it is held only when the same destination was announced to
+    /// the session less than an interval ago, so the peer already holds it
+    /// from this session (not stale), or that announcement is itself pending
+    /// before the barrier.
+    pub(super) fn release_end_of_rib(&mut self) {
+        debug_assert!(!self.startup_gate.withholds_end_of_rib());
+        let peers: Vec<IpAddr> = self.outbound.keys().copied().collect();
+        for peer in peers {
+            self.mark_buffered(peer);
+            if let Some(queue) = self.outbound.get_mut(&peer) {
+                queue.v4.release_end_of_rib();
+                queue.v6.release_end_of_rib();
+            }
+        }
+        self.pump_all();
     }
 
     /// Drops the outbound state of `peer_ip`'s session, which has ended.
@@ -435,8 +462,12 @@ impl DaemonState {
         let Some(queue) = self.outbound.get_mut(&peer_ip) else {
             return Turn::Stop;
         };
-        let walk = queue.v4.has(Work::Walk) || queue.v6.has(Work::Walk);
-        let later = queue.v4.has(Work::Later) || queue.v6.has(Work::Later);
+        // What can be sent now, not what is pending: walked prefixes that
+        // must wait for End-of-RIB are not walk work yet. Choosing walk work
+        // for them would send nothing, and the turn would end with the later
+        // changes End-of-RIB waits for still unsent, every turn (ADR-062).
+        let walk = queue.v4.can_send(Work::Walk) || queue.v6.can_send(Work::Walk);
+        let later = queue.v4.can_send(Work::Later) || queue.v6.can_send(Work::Later);
         if !later {
             queue.walk_run = WALK_RUN;
         }

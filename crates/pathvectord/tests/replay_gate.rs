@@ -6,6 +6,18 @@
 //! its start event.
 //!
 //! What a Graceful Restart peer keeps meanwhile is in `gr_restart_gobgp.rs`.
+//!
+//! End-of-RIB and the replay timeout (ADR-062). RFC 4724 §4: "The End-of-RIB
+//! marker MUST be sent by a BGP speaker to its peer once it completes the
+//! initial routing update"; §4.2 has a Graceful Restart peer, "Once the
+//! End-of-RIB marker for an address family is received from the peer, ...
+//! immediately remove any routes from the peer that are still marked as
+//! stale". For a table the controller originates, only the controller knows
+//! when the initial update is complete, and says so with `CompleteReplay`. So
+//! the expectations here are: End-of-RIB never comes before `CompleteReplay`,
+//! however long the replay takes past `replay_timeout`; it comes once that
+//! call is made, after everything replayed; and nothing the controller
+//! replays is withdrawn on the way.
 
 mod common;
 
@@ -165,7 +177,10 @@ async fn completing_the_replay_sends_it_in_the_first_update() {
 }
 
 /// A controller that has sent part of its set and not completed leaves the
-/// sessions held; the timeout then sends exactly that part.
+/// sessions held; the timeout then starts them with exactly that part, and no
+/// End-of-RIB. The rest of the replay follows as it comes, and End-of-RIB
+/// only once `CompleteReplay` says the table is complete, even though the
+/// call comes after the timeout.
 #[tokio::test]
 async fn a_partial_replay_waits_for_the_timeout() {
     let peer = RoutePeer::bind().await;
@@ -190,7 +205,12 @@ async fn a_partial_replay_waits_for_the_timeout() {
     );
     let mut session = peer.take_over(dialled, &daemon).await;
     assert_eq!(session.forwarding_state_bits(), [false, false]);
-    assert_eq!(session.initial_update().await, set(&ROUTES[..1]));
+    let mut seen = Observed::default();
+    session
+        .observe_until_announced(&set(&ROUTES[..1]), &mut seen)
+        .await;
+    seen.extend(session.observe(QUIET).await);
+    assert_eq!(seen.end_of_rib, [], "End-of-RIB before CompleteReplay");
 
     let after = scrape(metrics_port).await;
     assert!(after.contains("pathvectord_sessions_held 0"), "{after}");
@@ -198,23 +218,310 @@ async fn a_partial_replay_waits_for_the_timeout() {
         after.contains("pathvectord_replay_timeouts_total 1"),
         "{after}"
     );
+    assert!(after.contains("pathvectord_replay_incomplete 1"), "{after}");
     assert!(
         daemon
             .log_text()
             .contains("replay timeout passed without CompleteReplay")
     );
+
+    // The rest of the replay, after the timeout.
+    originate(&mut daemon, &ROUTES[1..]).await;
+    session
+        .observe_until_announced(&set(&ROUTES), &mut seen)
+        .await;
+    seen.extend(session.observe(QUIET).await);
+    assert_eq!(seen.end_of_rib, [], "End-of-RIB before CompleteReplay");
+
+    assert_eq!(complete(&mut daemon).await, ReplayOutcome::TimedOut);
+    session.observe_until_end_of_rib(&mut seen).await;
+    assert_eq!(seen.announced, set(&ROUTES), "the whole table");
+    assert_eq!(seen.withdrawn, set(&[]), "nothing replayed was withdrawn");
+    let done = scrape(metrics_port).await;
+    assert!(done.contains("pathvectord_replay_incomplete 0"), "{done}");
+    assert_eq!(complete(&mut daemon).await, ReplayOutcome::TimedOut);
+    assert_eq!(
+        session.observe(QUIET).await.end_of_rib,
+        [],
+        "End-of-RIB once per session and family"
+    );
+}
+
+/// The bound driven past: a controller that replays a table in paced batches,
+/// so that the replay runs on for seconds after `replay_timeout` has started
+/// the session. The timeout is not shortened to fit the replay; the replay
+/// outlasts it. End-of-RIB still waits for `CompleteReplay`, and follows the
+/// whole table.
+#[tokio::test]
+async fn a_replay_slower_than_the_timeout_gets_its_end_of_rib_from_complete_replay() {
+    const TIMEOUT_SECS: u16 = 2;
+    const BATCHES: u32 = 10;
+    const PER_BATCH: u32 = 200;
+    let table: Vec<String> = (0..BATCHES * PER_BATCH)
+        .map(|i| {
+            let [_, _, a, b] = i.to_be_bytes();
+            format!("10.{a}.{b}.0/24")
+        })
+        .collect();
+    let batch = |k: u32| -> Vec<&str> {
+        let range = (k * PER_BATCH) as usize..((k + 1) * PER_BATCH) as usize;
+        table[range].iter().map(String::as_str).collect()
+    };
+    let peer = RoutePeer::bind().await;
+    let mut site = held_route_site(TIMEOUT_SECS, &peer);
+    site.choose_metrics_port = true;
+    let mut daemon = site.start().await;
+    let started = Instant::now();
+    originate(&mut daemon, &batch(0)).await;
+
+    // The timeout starts the session with the first batch only.
+    let dialled = peer.dialled().await;
+    let mut session = peer.take_over(dialled, &daemon).await;
+    let mut seen = Observed::default();
+    for k in 1..BATCHES {
+        originate(&mut daemon, &batch(k)).await;
+        seen.extend(session.observe(Duration::from_millis(300)).await);
+        assert_eq!(seen.end_of_rib, [], "End-of-RIB during the replay");
+    }
+    let replayed_for = started.elapsed();
+    assert!(
+        replayed_for > Duration::from_secs(u64::from(TIMEOUT_SECS) + 2),
+        "the replay must outlast the timeout: it took {replayed_for:?}"
+    );
+    let all: Announced = table.iter().cloned().collect();
+    session.observe_until_announced(&all, &mut seen).await;
+    seen.extend(session.observe(QUIET).await);
+    assert_eq!(seen.end_of_rib, [], "End-of-RIB before CompleteReplay");
+    assert_eq!(seen.withdrawn, Announced::new(), "nothing withdrawn");
+    let waiting = scrape(daemon.metrics_port).await;
+    assert!(
+        waiting.contains("pathvectord_replay_incomplete 1"),
+        "{waiting}"
+    );
+
+    assert_eq!(complete(&mut daemon).await, ReplayOutcome::TimedOut);
+    session.observe_until_end_of_rib(&mut seen).await;
+    assert_eq!(seen.announced, all);
+    assert_eq!(seen.withdrawn, Announced::new(), "nothing withdrawn");
+}
+
+/// A replay too large for a session to absorb while its peer does not read:
+/// 16,000 IPv4 and 4,000 IPv6 routes, each made large (300 communities and a
+/// MULTI_EXIT_DISC of its own, `med_base + i`, so one per UPDATE), some
+/// 25 MB in all, far more than the session's queue and a 16 KiB receive
+/// buffer hold. The prefixes are in canonical form, as the peer's table
+/// records them.
+struct BigReplay {
+    v4: Vec<String>,
+    v6: Vec<String>,
+}
+
+impl BigReplay {
+    fn new() -> Self {
+        const V4: u32 = 16_000;
+        const V6: u16 = 4_000;
+        let v4 = (0..V4)
+            .map(|i| {
+                let [_, _, a, b] = i.to_be_bytes();
+                format!("10.{a}.{b}.0/24")
+            })
+            .collect();
+        let v6 = (0..V6)
+            .map(|i| {
+                let address = std::net::Ipv6Addr::new(0x2001, 0xdb8, i, 0, 0, 0, 0, 0);
+                format!("{address}/48")
+            })
+            .collect();
+        Self { v4, v6 }
+    }
+
+    /// Originates every route, in batches of 1,000.
+    async fn originate(&self, daemon: &mut Daemon, med_base: u32) {
+        self.originate_first(daemon, usize::MAX, med_base).await;
+    }
+
+    /// Originates the first `n` routes of each family.
+    async fn originate_first(&self, daemon: &mut Daemon, n: usize, med_base: u32) {
+        let all: Vec<_> = self
+            .v4
+            .iter()
+            .take(n)
+            .chain(self.v6.iter().take(n))
+            .zip(0..)
+            .map(|(prefix, i)| {
+                let mut r = route(prefix);
+                r.med = Some(med_base + i);
+                r.communities = (0..300).map(|k| (65_001 << 16) | k).collect();
+                r
+            })
+            .collect();
+        for batch in all.chunks(1_000) {
+            daemon
+                .client
+                .originate_routes(batch.to_vec())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Reads the session until both End-of-RIBs, asserting that each comes
+    /// after every route of its family. RFC 4724 §4.2: with F set the peer
+    /// removes at End-of-RIB "any routes from the peer that are still marked
+    /// as stale", so each route accepted before `CompleteReplay` must be
+    /// there first, however far behind the peer was.
+    async fn assert_all_before_end_of_rib(self, session: &mut Session) {
+        let want_v4: Announced = self.v4.into_iter().collect();
+        let want_v6: Announced = self.v6.into_iter().collect();
+        let mut seen = Observed::default();
+        while seen.end_of_rib.len() < 2 {
+            let update = session.next_update().await;
+            match end_of_rib(&update) {
+                Some(family) => {
+                    let (want, name) = if family == pathvector_types::AfiSafi::IPV4_UNICAST {
+                        (&want_v4, "IPv4")
+                    } else {
+                        (&want_v6, "IPv6")
+                    };
+                    let missing = want.difference(&seen.announced).count();
+                    assert_eq!(
+                        missing, 0,
+                        "{name} End-of-RIB came before {missing} routes accepted before \
+                         CompleteReplay"
+                    );
+                    seen.end_of_rib.push(family);
+                }
+                None => seen.record(&update),
+            }
+        }
+        assert_eq!(seen.withdrawn, Announced::new(), "nothing withdrawn");
+    }
+}
+
+/// The ordering the controller can rely on: `CompleteReplay` called as soon
+/// as its last `OriginateRoutes` returns, while the peer is not reading and
+/// most of the replay is still queued for it as later changes. End-of-RIB
+/// must follow all of it, in both families.
+#[tokio::test]
+async fn end_of_rib_follows_every_route_accepted_before_complete_replay() {
+    let replay = BigReplay::new();
+    let peer = RoutePeer::bind().await;
+    let mut daemon = held_route_site(1, &peer).start().await;
+
+    // The timeout starts the session with nothing replayed; its initial
+    // walks are over at once.
+    let mut session = peer.accept_with_receive_buffer(&daemon, 16 * 1024).await;
+    let quiet = session.observe(QUIET).await;
+    assert_eq!(quiet.end_of_rib, [], "End-of-RIB before CompleteReplay");
+
+    // The peer stops reading. The controller replays and completes at once.
+    replay.originate(&mut daemon, 0).await;
     assert_eq!(complete(&mut daemon).await, ReplayOutcome::TimedOut);
 
-    originate(&mut daemon, &ROUTES[1..]).await;
-    session.expect_announced(&[ROUTES[1], ROUTES[2]]).await;
+    // The peer reads again.
+    replay.assert_all_before_end_of_rib(&mut session).await;
+}
+
+/// The same ordering when the replay is owed by an export policy
+/// re-evaluation asked for before `CompleteReplay`, not queued as later
+/// changes: with the peer's export default off, the replay goes nowhere;
+/// turned back on, a re-evaluation pass owes all of it to the peer, which is
+/// not reading, so the pass is still under way at the call. Meanwhile the
+/// controller updates the first routes of each family (a new
+/// MULTI_EXIT_DISC), most of which that pass has already queued: each
+/// update joins the queued entry.
+#[tokio::test]
+async fn end_of_rib_follows_a_replay_queued_by_a_policy_reevaluation() {
+    let replay = BigReplay::new();
+    let peer = RoutePeer::bind().await;
+    // Kept: the policy changes are saved in its directory.
+    let site = held_route_site(1, &peer);
+    let mut daemon = site.start().await;
+    let route_peer = ROUTE_PEER.to_string();
+
+    let mut session = peer.accept_with_receive_buffer(&daemon, 16 * 1024).await;
+    daemon
+        .client
+        .set_export_default(&route_peer, false)
+        .await
+        .unwrap();
+    replay.originate(&mut daemon, 0).await;
+    let quiet = session.observe(QUIET).await;
+    assert_eq!(quiet.announced, Announced::new(), "export default off");
+    assert_eq!(quiet.end_of_rib, [], "End-of-RIB before CompleteReplay");
+
+    // The peer stops reading.
+    daemon
+        .client
+        .set_export_default(&route_peer, true)
+        .await
+        .unwrap();
+    replay.originate_first(&mut daemon, 50, 100_000).await;
+    assert_eq!(complete(&mut daemon).await, ReplayOutcome::TimedOut);
+
+    replay.assert_all_before_end_of_rib(&mut session).await;
+}
+
+/// A controller that never calls `CompleteReplay` (a legacy or broken one):
+/// the documented behaviour (ADR-062) is that this process never sends
+/// End-of-RIB, what the controller does send is advertised, and the wait is
+/// visible as `replay_incomplete` on `/readyz` (ready, degraded) and in the
+/// metrics, with its age.
+#[tokio::test]
+async fn without_complete_replay_end_of_rib_is_never_sent() {
+    let peer = RoutePeer::bind().await;
+    let mut site = held_route_site(1, &peer);
+    site.choose_metrics_port = true;
+    site.choose_health_port = true;
+    let mut daemon = site.start().await;
+
+    let mut session = peer.accept(&daemon).await;
+    originate(&mut daemon, &ROUTES).await;
+    let mut seen = Observed::default();
+    session
+        .observe_until_announced(&set(&ROUTES), &mut seen)
+        .await;
+    // Several heartbeats: nothing is owed but End-of-RIB, and it does not
+    // come.
+    for _ in 0..3 {
+        seen.extend(session.observe(QUIET).await);
+    }
+    assert_eq!(seen.end_of_rib, [], "End-of-RIB without CompleteReplay");
+    assert_eq!(seen.withdrawn, Announced::new());
+
+    let metrics = scrape(daemon.metrics_port).await;
+    assert!(
+        metrics.contains("pathvectord_replay_incomplete 1"),
+        "{metrics}"
+    );
+    let waited: f64 = metrics
+        .lines()
+        .find_map(|l| l.strip_prefix("pathvectord_replay_incomplete_seconds "))
+        .expect("the age of the wait is published")
+        .parse()
+        .unwrap();
+    assert!(waited >= 3.0, "waited {waited} s");
+    assert!(
+        metrics.contains("pathvectord_health_degraded{reason=\"replay_incomplete\"} 1"),
+        "{metrics}"
+    );
+    let readyz = get(daemon.health_port, "/readyz").await;
+    assert!(readyz.starts_with("HTTP/1.1 200 "), "ready: {readyz}");
+    assert!(readyz.contains("replay_incomplete"), "degraded: {readyz}");
 }
 
 async fn scrape(port: u16) -> String {
+    get(port, "/metrics").await
+}
+
+async fn get(port: u16, path: &str) -> String {
     use tokio::io::AsyncWriteExt as _;
 
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     stream
-        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .await
         .unwrap();
     let mut text = String::new();

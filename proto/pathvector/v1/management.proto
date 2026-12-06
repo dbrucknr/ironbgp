@@ -248,7 +248,9 @@ service PeerService {
   /// Starts the BGP sessions that a daemon configured with `replay_timeout`
   /// holds back at startup. A controller calls it once its whole set of
   /// originated routes is in. Peer changes made before the call are applied
-  /// first.
+  /// first. End-of-RIB is sent to no peer until this call, also after the
+  /// replay timeout has started the sessions: the call is the controller
+  /// saying that the originated table is complete.
   ///
   /// Safe to repeat, and safe to call on a daemon that holds nothing: the
   /// outcome says which it was.
@@ -432,8 +434,9 @@ enum ReplayOutcome {
   REPLAY_OUTCOME_RELEASED = 1;
   /// An earlier call had started them.
   REPLAY_OUTCOME_ALREADY_RELEASED = 2;
-  /// The replay timeout had started them: a peer may have been sent its first
-  /// update before the replay was complete.
+  /// The replay timeout had started them: peers have been sent the routes
+  /// originated so far, without End-of-RIB. End-of-RIB waits for this call;
+  /// the first one after the timeout sends it.
   REPLAY_OUTCOME_TIMED_OUT = 3;
   /// The daemon does not hold sessions (`replay_timeout = 0`).
   REPLAY_OUTCOME_NOT_ENABLED = 4;

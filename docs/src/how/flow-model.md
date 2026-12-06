@@ -146,13 +146,32 @@ reached 1.3 cores with the default load and
 about 1 core with few changes. How much of that is the CLI polling, and how
 much the changes and the extra UPDATEs that carry them, was not separated.
 
-One bound sits outside this chain but breaks the same rule, and is open:
+Two bounds outside this chain used to break the same rule. Neither is open now:
 
-- At startup, if the controller's replay takes longer than `replay_timeout`,
-  sessions start with the routes replayed so far and End-of-RIB follows a
-  partial table
-  ([#282](https://github.com/dbrucknr/pathvector/issues/282)).
-  `pathvectord_replay_timeouts_total` counts it.
+- `OriginateRoutes`: a single block waited behind the whole of a large batch
+  ([#281](https://github.com/dbrucknr/pathvector/issues/281)). A batch is now
+  applied in holds of at most 4,096 entries or 2 ms, so a single change waits
+  for one hold, not for the batch
+  ([ADR-064](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-064--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic)).
+- `replay_timeout`: a replay slower than it got End-of-RIB after a partial
+  table, and a Graceful Restart peer then removed every block not yet replayed
+  ([#282](https://github.com/dbrucknr/pathvector/issues/282)). Now the timeout
+  only starts the sessions; End-of-RIB waits for `CompleteReplay` however long
+  the replay takes
+  ([ADR-062](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md)),
+  and the wait shows in `pathvectord_replay_incomplete` and
+  `pathvectord_replay_incomplete_seconds`. `pathvectord_replay_timeouts_total`
+  counts the timeouts.
+
+What still lets one piece of work wait behind another is in the table's last
+column: tonic decodes a management request on an async worker before the
+daemon sees it, so a 4 MiB request can hold up a single change on the same
+worker (318 ms once, in a debug build on a loaded host); a batch hold in which
+a table-sized hash map grows takes longer, and grows with the table
+([#107](https://github.com/dbrucknr/pathvector/issues/107)); an event batch's
+first event and its flush run to completion; and `ListRoutes` with page size 0
+returns the whole table
+([#115](https://github.com/dbrucknr/pathvector/issues/115)).
 
 ## Backpressure that keeps the session alive
 

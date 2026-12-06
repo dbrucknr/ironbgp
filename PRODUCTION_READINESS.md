@@ -485,8 +485,10 @@ atomically and flushed, and that stops the start when it is corrupt or newer tha
 the daemon. A policy change is saved before the call succeeds. Originated routes
 are not saved; `ListOriginatedRoutes` returns them for both families so that a
 controller can reconcile them. Optionally (`replay_timeout`, off by default),
-BGP sessions are held at startup until the controller calls `CompleteReplay`;
-this
+BGP sessions are held at startup until the controller calls `CompleteReplay`,
+or the timeout starts them; End-of-RIB waits for `CompleteReplay` either way
+(ADR-062), so a slow replay is not swept at a Graceful Restart peer that kept
+our routes. This
 [preserves no forwarding state](crates/pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed).
 Removing a peer the config file names stays ephemeral, by decision.
 
@@ -502,7 +504,10 @@ named and reported as such.
   the gap to the first update; it does not remove it, and the daemon's downtime
   plus the hold must stay within the peer's Restart Time. The opt-in
   `forwarding_state_after_restart` (ADR-027) claims preserved forwarding after a
-  planned restart only; it is not verified against the target router.
+  planned restart only; it is not verified against the target router. That a
+  replay slower than `replay_timeout` keeps every block at such a router until
+  `CompleteReplay` (ADR-062) is shown against a test peer only, not at a real
+  receiving router (#283).
 - Operational boundary for `forwarding_state_after_restart` (ADR-027,
   "Accepted limitation"):
   - **Condition.** A start cannot remove or taint the planned-restart record (a
