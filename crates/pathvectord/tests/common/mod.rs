@@ -524,6 +524,15 @@ impl RecordBeforeStart {
 /// Whether the HTTP listener at `address:port` answers a scrape. A wildcard
 /// address is asked over loopback.
 pub async fn serves_metrics(address: IpAddr, port: u16) -> bool {
+    scrape(address, port)
+        .await
+        .is_some_and(|text| text.starts_with("HTTP/1.1 200 "))
+}
+
+/// The whole HTTP response to a scrape of `address:port`, or `None` if the
+/// listener could not be reached or did not answer in time. A wildcard
+/// address is asked over loopback.
+pub async fn scrape(address: IpAddr, port: u16) -> Option<String> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let address = if address.is_unspecified() {
@@ -540,13 +549,24 @@ pub async fn serves_metrics(address: IpAddr, port: u16) -> bool {
             .ok()?;
         let mut text = String::new();
         stream.read_to_string(&mut text).await.ok()?;
-        Some(text.starts_with("HTTP/1.1 200 "))
+        Some(text)
     };
-    tokio::time::timeout(TIMEOUT, scrape)
+    tokio::time::timeout(TIMEOUT, scrape).await.ok().flatten()
+}
+
+/// The value of the sample `series` (its name and labels exactly as the
+/// exposition writes them, e.g. `name{label="value"}`) in the scrape of the
+/// metrics endpoint at `address:port`, or `None` if the scrape has no such
+/// sample.
+pub async fn metric_value(address: IpAddr, port: u16, series: &str) -> Option<f64> {
+    let text = scrape(address, port)
         .await
-        .ok()
-        .flatten()
-        .unwrap_or(false)
+        .expect("the metrics endpoint answers");
+    assert!(text.starts_with("HTTP/1.1 200 "), "scrape failed: {text}");
+    text.lines().find_map(|line| {
+        let value = line.strip_prefix(series)?.strip_prefix(' ')?;
+        Some(value.trim().parse().expect("a sample's value is a number"))
+    })
 }
 
 pub struct Daemon {
