@@ -4,11 +4,16 @@
 #
 #   lab/ceos-multihop/run.sh <speaker image> <cEOS image> [<out dir>]
 #
-# A case passes when the router's IPv4 and IPv6 sessions are both Established
-# (`expect = up`) or, for a negative control, when the router's BGP is running
-# and neither session reaches Established within the wait (`expect = down`).
-# A control whose deploy or router never came up is a failure, not a pass: a
-# missing observation is not a caught control.
+# Each family is judged on its own. The verdict is `up` when the router
+# reports its IPv4 and IPv6 sessions Established at the same time; otherwise
+# it names the families that reached Established at any observation within
+# the wait: `v4`, `v6`, `both-apart` (each did, never together) or `down`
+# (neither did, though the router's BGP answered). A case passes only when the
+# verdict is its `expect`, so a negative control (`down`) fails if either
+# family comes up even once. `half` is the control for that judgment: it
+# enables multihop for IPv4 alone and must come out `v4`, not `down`. A case
+# whose deploy or router never answered is a failure, not a pass: a missing
+# observation is not a caught control.
 #
 # Evidence for each case goes to <out dir>/<case>/: the router's neighbor
 # detail, the speaker's log, its TCPMinTTLDrop counter and `mid`'s count of
@@ -28,6 +33,7 @@ cases=(
     "default       default       multihop down"
     "gtsm          gtsm          gtsm     up"
     "gtsm-one-hop  gtsm-one-hop  gtsm     down"
+    "half          half          multihop v4"
 )
 
 mkdir -p "$out"
@@ -63,17 +69,32 @@ for line in "${cases[@]}"; do
     start=$(date +%s)
     seen=""
     verdict=""
+    ever_v4=""
+    ever_v6=""
     while [ $(( $(date +%s) - start )) -lt "$wait_up" ]; do
         state=$(router_state "$r" || true)
-        [ -n "$state" ] && seen=$state
-        if [ "$state" = "Established Established" ]; then
-            verdict=up
-            break
+        if [ -n "$state" ]; then
+            seen=$state
+            read -r s4 s6 <<<"$state"
+            [ "$s4" = Established ] && ever_v4=yes
+            [ "$s6" = Established ] && ever_v6=yes
+            if [ "$s4" = Established ] && [ "$s6" = Established ]; then
+                verdict=up
+                break
+            fi
         fi
         sleep 5
     done
-    [ -z "$verdict" ] && [ -n "$seen" ] && verdict=down
-    echo "   router: ${seen:-no answer} after $(( $(date +%s) - start )) s"
+    if [ -z "$verdict" ] && [ -n "$seen" ]; then
+        case "$ever_v4/$ever_v6" in
+            yes/yes) verdict=both-apart ;;
+            yes/) verdict=v4 ;;
+            /yes) verdict=v6 ;;
+            *) verdict=down ;;
+        esac
+    fi
+    echo "   router: last ${seen:-no answer} after $(( $(date +%s) - start )) s;" \
+        "Established at some point: v4 ${ever_v4:-no}, v6 ${ever_v6:-no}"
 
     docker exec "$r" Cli -p 15 -c "show ip bgp neighbors 198.51.100.2" >"$dir/router-v4.txt" 2>&1 || true
     docker exec "$r" Cli -p 15 -c "show ipv6 bgp peers 2001:db8:100::2" >"$dir/router-v6.txt" 2>&1 || true

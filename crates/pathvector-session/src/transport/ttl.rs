@@ -120,8 +120,11 @@ impl fmt::Display for SessionTtl {
 /// Puts `ttl` on `socket`, a TCP socket of address family `family`.
 ///
 /// The outbound TTL is set with `IP_TTL` or `IPV6_UNICAST_HOPS`; the
-/// minimum with [`pathvector_sys::min_ttl::set_min_ttl`]. Nothing is done for
-/// [`SessionTtl::OsDefault`].
+/// minimum with [`pathvector_sys::min_ttl::set_min_ttl`]. For
+/// [`SessionTtl::OsDefault`] the outbound TTL is put back to the system
+/// default rather than left alone: an accepted socket inherits the
+/// listener's TTL 255 (ADR-065), and an iBGP session must not send at 255
+/// only because its peer dialled first.
 ///
 /// # Errors
 ///
@@ -130,16 +133,34 @@ impl fmt::Display for SessionTtl {
 /// socket: a GTSM session that does not check what it receives is not one.
 pub fn apply<S: AsFd>(socket: &S, family: IpFamily, ttl: SessionTtl) -> io::Result<()> {
     let sock = socket2::SockRef::from(socket);
-    if let Some(out) = ttl.outbound() {
-        match family {
-            IpFamily::V4 => sock.set_ttl_v4(u32::from(out))?,
-            IpFamily::V6 => sock.set_unicast_hops_v6(u32::from(out))?,
-        }
+    match (ttl.outbound(), family) {
+        (Some(out), IpFamily::V4) => sock.set_ttl_v4(u32::from(out))?,
+        (Some(out), IpFamily::V6) => sock.set_unicast_hops_v6(u32::from(out))?,
+        (None, _) => restore_default(socket, family)?,
     }
     if let Some(min) = ttl.min_inbound() {
         pathvector_sys::min_ttl::set_min_ttl(socket.as_fd(), family, min)?;
     }
     Ok(())
+}
+
+/// Linux has an explicit "default" value (-1) that keeps the socket
+/// following the sysctl.
+#[cfg(target_os = "linux")]
+fn restore_default<S: AsFd>(socket: &S, family: IpFamily) -> io::Result<()> {
+    pathvector_sys::min_ttl::restore_default_ttl(socket.as_fd(), family)
+}
+
+/// Elsewhere: copy what a fresh socket of the same family sends with.
+#[cfg(not(target_os = "linux"))]
+fn restore_default<S: AsFd>(socket: &S, family: IpFamily) -> io::Result<()> {
+    use socket2::{Domain, Socket, Type};
+    let sock = socket2::SockRef::from(socket);
+    match family {
+        IpFamily::V4 => sock.set_ttl_v4(Socket::new(Domain::IPV4, Type::STREAM, None)?.ttl_v4()?),
+        IpFamily::V6 => sock
+            .set_unicast_hops_v6(Socket::new(Domain::IPV6, Type::STREAM, None)?.unicast_hops_v6()?),
+    }
 }
 
 /// The outbound TTL and minimum TTL `socket` holds, as the kernel reports
@@ -212,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn default_leaves_the_os_alone() {
+    fn the_default_setting_is_the_os_default() {
         assert_eq!(SessionTtl::default(), SessionTtl::OsDefault);
     }
 

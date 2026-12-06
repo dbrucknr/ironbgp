@@ -1524,8 +1524,9 @@ impl<T: BgpTransport> Session<T> {
 
         // Before anything is read from or written to the connection. The
         // listening socket sent the SYN-ACK with TTL 255 (`listener`'s
-        // `bind_socket`); from here on the session's own TTL applies, and with
-        // GTSM the kernel drops low-TTL segments from now on. Segments that
+        // `bind_socket`), and the accepted socket inherits that 255; from here
+        // on the session's own TTL replaces it (the OS default for iBGP), and
+        // with GTSM the kernel drops low-TTL segments from now on. Segments that
         // arrived before this call are not checked (ADR-065). A connection
         // whose TTL cannot be set is not used.
         if let Err(e) = ttl::apply(

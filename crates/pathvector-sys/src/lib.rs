@@ -23,7 +23,8 @@ pub use fib::{
     RT_TABLE_MAIN, RouteLedger, SnapshotHealth,
 };
 pub use min_ttl::{
-    IpFamily, MIN_TTL_SUPPORTED, MinTtlError, MinTtlUnsupported, min_ttl, set_min_ttl,
+    IpFamily, MIN_TTL_SUPPORTED, MinTtlError, MinTtlUnsupported, min_ttl, restore_default_ttl,
+    set_min_ttl,
 };
 pub use tcp::{
     KernelTcpMd5, TCP_MD5SIG_MAXKEYLEN, TcpMd5Error, TcpMd5Key, TcpMd5KeyError, TcpMd5Port,

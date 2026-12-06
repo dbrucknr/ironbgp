@@ -3364,6 +3364,10 @@ What the RFCs say, read from the text (rfc-editor.org, 2026-12-06):
    the SYN came from; a GTSM peer drops a SYN-ACK below 255, so a lower listener TTL
    would make every passive open from a GTSM peer fail. A higher TTL on a SYN-ACK
    costs nothing for other peers: it only lets the reply travel as far as the SYN came.
+   An accepted socket inherits the listener's 255, so the session replaces it with its
+   own setting; for an iBGP session that means putting the OS default back (`-1` for
+   `IP_TTL` and `IPV6_UNICAST_HOPS` on Linux), so a passive iBGP session sends exactly
+   what an active one does.
 6. **Fail closed where GTSM cannot be enforced.** `ttl_security_hops` on a build other
    than Linux is refused by `check` and at start, and a kernel that answers
    `ENOPROTOOPT` makes the connection unusable. Unlike TCP MD5 there is no best-effort
@@ -3418,13 +3422,17 @@ the changelog and the README. A `traceroute` counts the hops.
 ### Evidence
 
 - `pathvector-sys` `min_ttl`: the minimum set is the minimum the kernel reports, both
-  families, ends of the range.
+  families, ends of the range; a TTL set to 255 and restored reads back as a fresh
+  socket's.
 - `pathvector-session` `transport::ttl_tests`, on loopback where a packet arrives with
   the TTL it was sent with, so a client's own `IP_TTL` stands in for distance and no
   privilege is needed:
   - read back with `getsockopt`: the dialled socket, and the accepted socket (through a
     duplicate descriptor taken before it was handed over, read after the session sent
     its OPEN on it), hold the configured TTL and minimum, IPv4 and IPv6;
+  - through the daemon's own listener, an iBGP (OS default) session puts the inherited
+    255 back to what a fresh socket sends with before its OPEN; the precondition reads
+    the inherited 255 first, and with the restore removed the test fails;
   - passive GTSM on the wire: a client at TTL 254 gets the session's OPEN, its own OPEN
     is dropped (no KEEPALIVE, `TCPMinTTLDrop` rises), and the kernel's retransmission of
     the same OPEN at 255 is answered; a client at 255 is answered at once;
@@ -3450,4 +3458,10 @@ the changelog and the README. A `traceroute` counts the hops.
     opened. Its OPEN and KEEPALIVE, arriving at 254, were dropped by the speaker's
     kernel (`TCPMinTTLDrop` 131). The router's handshake itself was not checked,
     as stated above.
+  - Each family is judged on its own, and a control fails if either family is
+    Established at any observation. Control for that judgment, `half` (multihop on
+    the IPv4 peer only): the router ended at "Established OpenSent", IPv4 up and IPv6
+    never, and the verdict was `v4`. Judged only on "both Established", as the
+    runner first was, it would have been `down`: a pass for a control that had
+    regressed in one family. A second run of all five cases passed.
 

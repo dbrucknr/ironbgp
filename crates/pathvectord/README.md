@@ -1829,7 +1829,8 @@ Where it applies:
 - **Inbound:** the BGP listening socket sends at TTL 255 for every peer, because the
   SYN-ACK leaves from it before it is known which peer connected, and a GTSM peer drops
   a SYN-ACK below 255. The session sets its own TTL and minimum on the accepted
-  connection before reading or writing anything on it.
+  connection before reading or writing anything on it, replacing the 255 it inherited
+  from the listener (an iBGP session goes back to the OS default).
 - **Not checked:** on an inbound connection, the handshake and any segment that
   arrives before the session takes the connection. Linux has one minimum per listening
   socket, shared by every peer, so a per-peer check can start only after `accept()`. A

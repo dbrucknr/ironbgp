@@ -166,6 +166,40 @@ pub fn min_ttl(socket: BorrowedFd<'_>, family: IpFamily) -> io::Result<u8> {
     }
 }
 
+/// Puts the TTL (IPv4) or hop limit (IPv6) `socket` sends with back to the
+/// system default, whatever it holds now, for example a value an accepted
+/// socket inherited from its listener.
+///
+/// Linux takes `-1` for both options to mean "the default"
+/// (`do_ip_setsockopt`: `if (val != -1 && (val < 1 || val > 255)) goto
+/// e_inval;`; `IPV6_UNICAST_HOPS`: `if (val > 255 || val < -1) goto
+/// e_inval;`). The socket then follows `net.ipv4.ip_default_ttl` or
+/// `net.ipv6.conf.*.hop_limit`, exactly as a socket that was never set does.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::Unsupported`] on a non-Linux build, which has no such
+/// value; otherwise any `setsockopt` error.
+pub fn restore_default_ttl(socket: BorrowedFd<'_>, family: IpFamily) -> io::Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, family);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            MinTtlError::Unsupported(MinTtlUnsupported::Platform),
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let (level, name) = match family {
+            IpFamily::V4 => (libc::IPPROTO_IP, libc::IP_TTL),
+            IpFamily::V6 => (libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS),
+        };
+        linux_setsockopt_int(socket, level, name, -1)
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn linux_option(family: IpFamily) -> (libc::c_int, libc::c_int) {
     match family {
@@ -274,6 +308,32 @@ mod tests {
     fn unsupported_becomes_an_unsupported_io_error() {
         let e: io::Error = MinTtlError::Unsupported(MinTtlUnsupported::Platform).into();
         assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+    }
+
+    /// A socket set to 255 and then restored sends with what a fresh socket
+    /// of its family sends with. The expected value is read from a second,
+    /// untouched socket, not assumed to be 64.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restored_ttl_is_the_fresh_socket_default() {
+        for (family, socket, fresh) in [(IpFamily::V4, v4(), v4()), (IpFamily::V6, v6(), v6())] {
+            let default = match family {
+                IpFamily::V4 => fresh.ttl_v4().unwrap(),
+                IpFamily::V6 => fresh.unicast_hops_v6().unwrap(),
+            };
+            let read = |s: &socket2::Socket| match family {
+                IpFamily::V4 => s.ttl_v4().unwrap(),
+                IpFamily::V6 => s.unicast_hops_v6().unwrap(),
+            };
+            match family {
+                IpFamily::V4 => socket.set_ttl_v4(255).unwrap(),
+                IpFamily::V6 => socket.set_unicast_hops_v6(255).unwrap(),
+            }
+            assert_eq!(read(&socket), 255, "{family:?} set");
+            assert_ne!(default, 255, "the control needs a default other than 255");
+            restore_default_ttl(socket.as_fd(), family).unwrap();
+            assert_eq!(read(&socket), default, "{family:?} restored");
+        }
     }
 
     /// What is set is what the kernel reports back, for both families and

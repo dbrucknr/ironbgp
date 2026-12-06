@@ -241,6 +241,69 @@ async fn an_accepted_connection_holds_the_session_ttl_before_its_open() {
     }
 }
 
+/// Through the daemon's own listener, which sends at TTL 255 and whose
+/// accepted sockets inherit 255: a session with the OS default (the daemon's
+/// iBGP setting) puts the inherited 255 back to the system default before
+/// its OPEN, so a passive iBGP session sends exactly what an active one
+/// does. The expected value is read from a fresh, untouched socket, not
+/// assumed. The precondition, read on a duplicate of the accepted socket
+/// before the session has it, shows the listener's 255 really was inherited;
+/// without it the check below would pass on its own.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_accepted_connection_with_the_os_default_drops_the_listeners_ttl() {
+    use std::sync::Arc;
+
+    use super::listener::{BgpListener, ListenerKeys};
+
+    for ip in families() {
+        let family = ttl::family_of(ip);
+        let fresh = match ip {
+            IpAddr::V4(_) => TcpSocket::new_v4(),
+            IpAddr::V6(_) => TcpSocket::new_v6(),
+        }
+        .unwrap();
+        let os_default = ttl::read_back(&fresh, family).unwrap().0;
+        assert_ne!(os_default, 255, "the check needs a default other than 255");
+
+        let mut listener = BgpListener::bind(
+            SocketAddr::new(ip, 0),
+            Arc::new(ListenerKeys::new(KernelTcpMd5)),
+        )
+        .unwrap();
+        let (handle, _dial) = passive_session(ip, SessionTtl::OsDefault).await;
+        let (client, inbound) = tokio::join!(
+            TcpStream::connect(listener.local_addr()),
+            tokio::time::timeout(STEP, listener.accept())
+        );
+        let accepted = inbound.unwrap().unwrap().into_stream();
+        let session_socket = socket2::SockRef::from(&accepted).try_clone().unwrap();
+        assert_eq!(
+            ttl::read_back(&session_socket, family).unwrap(),
+            (255, 0),
+            "{ip}: precondition, the accepted socket inherits the listener's TTL"
+        );
+        handle
+            .incoming_sender()
+            .send(SessionCommand::IncomingConnection(accepted))
+            .await
+            .unwrap();
+        let mut client = FramedBgpTransport::from_stream(client.unwrap());
+        assert!(
+            matches!(
+                recv(&mut client, STEP).await,
+                Some(Some(BgpMessage::Open(_)))
+            ),
+            "{ip}: the session adopts the connection and sends its OPEN"
+        );
+        assert_eq!(
+            ttl::read_back(&session_socket, family).unwrap(),
+            (os_default, 0),
+            "{ip}: the session sends with the OS default, not the listener's 255"
+        );
+    }
+}
+
 // ── failure: a connection whose TTL cannot be set is not used ───────────────
 
 /// The session's reaction when the kernel refuses the setting: the accepted
