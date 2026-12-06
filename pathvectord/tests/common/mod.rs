@@ -916,7 +916,10 @@ impl Session {
                 .await
                 .expect("the daemon did not close the connection")
             {
-                None => return messages,
+                None => {
+                    self.end_our_side().await;
+                    return messages;
+                }
                 Some(Ok(BgpMessage::Keepalive)) => {}
                 Some(Ok(message)) => messages.push(message),
                 Some(Err(e)) => panic!("decode error: {e}"),
@@ -925,15 +928,26 @@ impl Session {
     }
 
     /// Whether the daemon has closed the connection, after anything it had
-    /// left to send.
+    /// left to send. Once it has, the peer ends its own side, as a speaker
+    /// does on reading the end of the stream: the daemon reads a closing
+    /// connection until then (ADR-058), and a peer that stays open makes a
+    /// stop wait out the sessions' deadline.
     pub async fn closed_by_daemon(&mut self) -> bool {
         loop {
             match tokio::time::timeout(TIMEOUT, self.reader.next()).await {
                 Err(_) => return false,
-                Ok(None | Some(Err(_))) => return true,
+                Ok(None | Some(Err(_))) => {
+                    self.end_our_side().await;
+                    return true;
+                }
                 Ok(Some(Ok(_))) => {}
             }
         }
+    }
+
+    /// Ends the peer's sending direction (a FIN).
+    async fn end_our_side(&mut self) {
+        let _ = self.writer.close().await;
     }
 
     pub async fn next_update(&mut self) -> UpdateMessage {

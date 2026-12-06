@@ -289,6 +289,7 @@ async fn run_commands(state: &Arc<RwLock<DaemonState>>, commands: Vec<DaemonComm
         event_tx,
         no_session,
         SpawnConfig {
+            close_drains: pathvector_session::transport::CloseDrains::default(),
             local_as: 65001,
             local_bgp_id: "10.0.0.1".parse().unwrap(),
             hold_time: 90,

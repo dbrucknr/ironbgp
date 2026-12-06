@@ -63,6 +63,9 @@ one may survive; the one started by the speaker with the higher BGP Identifier
   *both* sides listed it. The ones pathvector relies on most:
   - *Multiprotocol* (one entry per address family, e.g. IPv4 unicast, IPv6
     unicast): without it for a family, routes of that family are not exchanged.
+    pathvector discards, and counts, any route, withdrawal or End-of-RIB a peer
+    sends for a family the session did not negotiate, and applies the rest of
+    the UPDATE ([ADR-057](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md)).
   - *Four-octet AS numbers*: AS numbers above 65535.
   - *Extended Messages*: messages up to 65,535 octets instead of 4,096.
   - *Graceful Restart*: see [Graceful Restart](graceful-restart.md).

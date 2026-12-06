@@ -19,7 +19,7 @@ pathvector-sys   = { workspace = true }
 pathvector-types = { workspace = true }
 socket2          = { workspace = true }
 tokio            = { workspace = true, features = ["io-util"] }
-tokio-util       = { workspace = true }
+tokio-util       = { workspace = true, features = ["rt"] }
 tracing          = "0.1"
 
 [dev-dependencies]

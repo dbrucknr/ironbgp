@@ -45,8 +45,8 @@ use pathvector_session::{
         UpdateMessage, UpdateMsgError,
     },
     transport::{
-        DEFAULT_CONNECT_RETRY_TIME, SendHoldTime, SessionCommand, SessionConfig, SessionEvent,
-        SessionHandle, TerminationReason,
+        CloseDrains, DEFAULT_CONNECT_RETRY_TIME, SendHoldTime, SessionCommand, SessionConfig,
+        SessionEvent, SessionHandle, TerminationReason,
         listener::{BgpListener, Inbound, ListenerKeys, ListenerProtection},
         tcp_md5::{KernelTcpMd5, Md5Enforcement, TcpMd5Auth, TcpMd5Port},
     },
@@ -70,6 +70,7 @@ mod command;
 mod connection_routes;
 mod deferral;
 pub(in crate::daemon) mod event_loop;
+mod family_gate;
 mod fib;
 mod gr;
 mod gr_local;
@@ -126,6 +127,7 @@ mod fib_change_tests;
 mod ingress_drop_tests;
 #[cfg(test)]
 mod ipv4_afi_gate_tests;
+// ADR-057: routes of a family the session did not negotiate are discarded.
 #[cfg(test)]
 mod last_feasible_tests;
 #[cfg(test)]
@@ -138,6 +140,8 @@ mod originate_next_hop_v6_tests;
 mod originated_next_hop_setting_tests;
 #[cfg(test)]
 mod originated_peer_next_hop_tests;
+#[cfg(test)]
+mod unnegotiated_family_tests;
 // ADR-025: originated routes share equal attribute sets; the wire is unchanged.
 #[cfg(test)]
 mod origination_interning_tests;
@@ -225,6 +229,9 @@ mod session_restart_tests;
 // RemovePeer must end the peer's session and forwarding tasks.
 #[cfg(test)]
 mod session_retire_tests;
+// Shutdown waits for retired sessions' connections to close (ADR-058, #344).
+#[cfg(test)]
+mod shutdown_drain_tests;
 // A new session is sent nothing built for the one it replaced (#281).
 #[cfg(test)]
 mod session_isolation_tests;

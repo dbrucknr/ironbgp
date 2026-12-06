@@ -46,7 +46,7 @@ exchange:
 # CI also runs e2e (`just e2e`, Docker), the fuzz smoke run and coverage;
 # those are not here.
 # Run the checks CI's Test, Lint, Docs and MSRV jobs run
-ci: check-test-bins test lint lint-e2e lint-linux fmt-check fuzz-lockfile doc msrv
+ci: check-test-bins check-codecov-paths test lint lint-e2e lint-linux fmt-check fuzz-lockfile doc msrv
 
 # `pathvector-fuzz` has its own Cargo.lock; a dependency change elsewhere in
 # the workspace can leave it stale, which only this check notices.
@@ -106,6 +106,10 @@ stress-tests filter count='50' load='':
 # installed cargo-fuzz/nightly.
 check-test-bins:
     ./scripts/check-test-bins.sh
+
+# Every workspace crate is in exactly one codecov.yml path list
+check-codecov-paths:
+    ./scripts/check-codecov-paths.py
 
 # nextest runs each test in its own process for much better parallelism than
 # the built-in harness, but it does not support doctests, so those still run

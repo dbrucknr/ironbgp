@@ -197,8 +197,12 @@ impl EventBacklogLimit {
     }
 }
 
-/// How long a closing connection may take to accept its last bytes (the
-/// NOTIFICATION) before it is reset.
+/// How long a closing connection may take, from the close, to accept its last
+/// bytes (the NOTIFICATION) and then for the peer to end its side. A
+/// connection that has not taken them by then is reset; one whose peer has
+/// not ended its side is dropped with its data unread, which may reset it
+/// too. A retired session's connection gets the same bound, in a
+/// [`CloseDrains`](super::CloseDrains) (ADR-058).
 pub(super) const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]

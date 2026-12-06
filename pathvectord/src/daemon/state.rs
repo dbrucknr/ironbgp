@@ -19,6 +19,7 @@ use pathvector_rib::{
     oracle::{AlwaysReachable, NextHopOracle},
 };
 use pathvector_session::message::{Capability, UpdateMessage};
+use pathvector_session::transport::CloseDrains;
 use pathvector_types::{Asn, PeerType, Role};
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -92,6 +93,10 @@ pub(crate) struct DaemonState {
     ///
     /// Only these peers receive IPv6 MP_REACH_NLRI / MP_UNREACH_NLRI.
     pub(crate) ipv6_capable_peers: HashSet<IpAddr>,
+    /// The log rate limit for routes discarded because their family was not
+    /// negotiated (ADR-057). Forgotten per peer at each `on_established`, so
+    /// each session logs its first discard of a family.
+    pub(crate) unnegotiated_log: super::family_gate::DiscardLog,
     /// Peers that negotiated RFC 6793 `FourByteAsn` capability.
     ///
     /// AS_PATH is sent unchanged to these peers. For absent peers, AS_PATH is
@@ -177,6 +182,11 @@ pub(crate) struct DaemonState {
     /// Whether BGP sessions are held until the controller has replayed.
     /// `NotEnabled` until `build_daemon` reads `replay_timeout`.
     pub(crate) startup_gate: StartupGate,
+    /// The connections retired sessions are still closing, shared by every
+    /// session the daemon spawns (`SpawnConfig::close_drains`): a removed
+    /// peer's drain outlives its entry here. Shutdown waits on it within the
+    /// sessions' budget (ADR-058).
+    pub(crate) close_drains: CloseDrains,
     /// RFC 9003 shutdown reason strings, keyed by peer address.
     ///
     /// Populated when a peer is added (static or dynamic) and has a
@@ -480,6 +490,7 @@ impl DaemonState {
             negotiated_max_len: HashMap::new(),
             ipv4_capable_peers: HashSet::new(),
             ipv6_capable_peers: HashSet::new(),
+            unnegotiated_log: super::family_gate::DiscardLog::default(),
             four_byte_peers: HashSet::new(),
             route_refresh_peers: HashSet::new(),
             mrai: MraiTracker::new(),
@@ -502,6 +513,7 @@ impl DaemonState {
             established_peers: EstablishedPeers::default(),
             selection_deferral: SelectionDeferral::disabled(),
             startup_gate: StartupGate::NotEnabled,
+            close_drains: CloseDrains::new(),
             shutdown_messages,
             peer_max_prefixes_v4,
             peer_max_prefixes_v6,

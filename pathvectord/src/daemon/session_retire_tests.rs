@@ -130,6 +130,7 @@ async fn wait_until(state: &RwLock<DaemonState>, done: impl Fn(&DaemonState) -> 
 
 fn spawn_config() -> SpawnConfig {
     SpawnConfig {
+        close_drains: pathvector_session::transport::CloseDrains::default(),
         local_as: 65001,
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
         hold_time: 90,

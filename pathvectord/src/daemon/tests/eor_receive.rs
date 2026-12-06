@@ -20,7 +20,12 @@ fn establish_peer(state: &mut super::DaemonState) {
         PeerType::External,
         PEER_AS,
         90,
-        &[],
+        // Both families negotiated: an End-of-RIB of a family that was not
+        // is discarded (ADR-057).
+        &[
+            pathvector_session::message::Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+            pathvector_session::message::Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+        ],
         None,
     );
 }

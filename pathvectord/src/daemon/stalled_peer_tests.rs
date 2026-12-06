@@ -384,6 +384,7 @@ impl Harness {
             event_tx,
             spawn,
             SpawnConfig {
+                close_drains: pathvector_session::transport::CloseDrains::default(),
                 local_as,
                 local_bgp_id: LOCAL_ID,
                 hold_time: 90,

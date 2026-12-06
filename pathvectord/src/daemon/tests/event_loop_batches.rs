@@ -1545,6 +1545,7 @@ async fn remove_peer_synthesizes_retired_when_no_stop_sender() {
         event_tx_clone,
         |_cfg| unreachable!("spawn_fn must not be called by RemovePeer"),
         SpawnConfig {
+            close_drains: pathvector_session::transport::CloseDrains::default(),
             local_as: 65001,
             local_bgp_id: "1.2.3.4".parse().unwrap(),
             hold_time: 180,
@@ -1684,6 +1685,7 @@ async fn add_peer_while_pending_removal_is_dropped() {
         // If spawn_fn is called the test panics — AddPeer must be dropped.
         |_cfg| panic!("spawn_fn must not be called while peer is in pending_removal"),
         SpawnConfig {
+            close_drains: pathvector_session::transport::CloseDrains::default(),
             local_as: 65001,
             local_bgp_id: "1.2.3.4".parse().unwrap(),
             hold_time: 180,
@@ -1770,6 +1772,7 @@ async fn remove_peer_without_shutdown_message_sends_a_bare_cease() {
         event_tx,
         |_cfg| unreachable!(),
         SpawnConfig {
+            close_drains: pathvector_session::transport::CloseDrains::default(),
             local_as: 65001,
             local_bgp_id: "1.2.3.4".parse().unwrap(),
             hold_time: 180,
@@ -1892,6 +1895,7 @@ async fn remove_peer_with_shutdown_message_sends_peer_deconfigured_without_it() 
         event_tx,
         |_cfg| unreachable!(),
         SpawnConfig {
+            close_drains: pathvector_session::transport::CloseDrains::default(),
             local_as: 65001,
             local_bgp_id: "1.2.3.4".parse().unwrap(),
             hold_time: 180,
@@ -2167,6 +2171,7 @@ async fn add_peer_wires_per_peer_hold_time_into_session_config() {
             CaptureHandle
         },
         SpawnConfig {
+            close_drains: pathvector_session::transport::CloseDrains::default(),
             local_as: 65001,
             local_bgp_id: "1.2.3.4".parse().unwrap(),
             hold_time: global_hold_time,
@@ -2676,6 +2681,7 @@ async fn remove_peer_clears_incoming_senders_body() {
         event_tx,
         |_cfg| unreachable!("RemovePeer must not call spawn_fn"),
         SpawnConfig {
+            close_drains: pathvector_session::transport::CloseDrains::default(),
             local_as: 65001,
             local_bgp_id: "1.2.3.4".parse().unwrap(),
             hold_time: 180,
