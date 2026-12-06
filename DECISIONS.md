@@ -2466,7 +2466,9 @@ Other implementations disagree:
      incorrect attribute's effect to its own family);
    - an End-of-RIB of a family not negotiated (either form) is discarded before any EOR
      state, stale prune or selection-deferral recompute. An UPDATE emptied by the discard
-     is not taken for an End-of-RIB.
+     is not taken for an End-of-RIB, nor is one holding only an empty `MP_UNREACH_NLRI`
+     for `<1, 1>`: RFC 4724 §2 defines that form for "any other address family", the
+     IPv4 unicast marker being the minimum-length UPDATE only.
 2. **What "negotiated" means** is ADR-055's: `ipv4_capable_peers` (the peer listed
    `<1, 1>`, or no Multiprotocol capability at all — the base BGP-4 exception) and
    `ipv6_capable_peers`. Our OPEN lists only `<1, 1>` and `<2, 1>`, so every other family

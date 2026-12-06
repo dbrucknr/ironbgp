@@ -70,6 +70,10 @@ pub(crate) enum Mutant {
     MixedUpdateDropped,
     /// A discarded part is not counted in the metric.
     DiscardUncounted,
+    /// An UPDATE holding only an empty `MP_UNREACH_NLRI` for <1, 1> is taken
+    /// for the IPv4 End-of-RIB, which RFC 4724 §2 defines as the
+    /// minimum-length UPDATE only.
+    MpIpv4EndOfRib,
 }
 
 thread_local! {

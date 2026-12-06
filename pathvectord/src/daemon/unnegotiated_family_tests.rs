@@ -578,6 +578,77 @@ fn an_update_emptied_by_the_discard_is_not_an_end_of_rib() {
     assert!(!fx.state.rib.eor_received_v6.contains(&A));
 }
 
+/// RFC 4724 §2: "For the IPv4 unicast address family, the End-of-RIB marker
+/// is an UPDATE message with the minimum length [BGP-4]. For any other
+/// address family, it is an UPDATE message that contains only the
+/// MP_UNREACH_NLRI attribute [BGP-MP] with no withdrawn routes for that
+/// <AFI, SAFI>." An empty `MP_UNREACH_NLRI` for <1, 1> is therefore not the
+/// IPv4 End-of-RIB (it withdraws nothing).
+///
+/// A session that negotiated IPv4 unicast and Graceful Restart for it, under
+/// selection deferral (RFC 4724 §4.1), with A's IPv4 route held stale
+/// (§4.2). Returns, after the empty `MP_UNREACH_NLRI` <1, 1> and then after
+/// the minimum-length UPDATE: (`eor_received` holds A, the stale route is
+/// still selected, IPv4 still deferred).
+fn mp_unreach_ipv4_then_minimum_length_update() -> [(bool, bool, bool); 2] {
+    let (mut state, _rx) = make_state(LOCAL_AS, &[(A, AS_A), (IpAddr::V4(PEER_B), AS_B)]);
+    state.set_oracles(FixedOracle, FixedOracle);
+    state.selection_deferral =
+        super::deferral::SelectionDeferral::new(std::time::Instant::now(), 120);
+    establish(&mut state, PEER_B, AS_B, &both());
+    establish(
+        &mut state,
+        PEER_A,
+        AS_A,
+        &[
+            mp(AfiSafi::IPV4_UNICAST),
+            Capability::GracefulRestart {
+                restart_flags: 0,
+                restart_time: 120,
+                families: vec![pathvector_session::message::GracefulRestartFamily {
+                    afi_safi: AfiSafi::IPV4_UNICAST,
+                    forwarding_preserved: true,
+                }],
+            },
+        ],
+    );
+    assert!(
+        state
+            .on_route_update(A, classic_announce(V4_PREFIX))
+            .is_none()
+    );
+    state.gr.stale_nlri.insert(A, HashSet::from([v4_nlri()]));
+    assert!(state.selection_deferral.v4_deferred(), "precondition");
+
+    let observe = |state: &DaemonState| {
+        (
+            state.rib.eor_received.contains(&A),
+            state.rib.loc_rib.best(&v4_nlri()).is_some(),
+            state.selection_deferral.v4_deferred(),
+        )
+    };
+    let mp_form = update(&[], &[mp_unreach(1, 1, &[])], &[]);
+    assert!(state.on_route_update(A, mp_form).is_none());
+    let after_mp = observe(&state);
+    assert!(state.on_route_update(A, update(&[], &[], &[])).is_none());
+    [after_mp, observe(&state)]
+}
+
+#[test]
+fn empty_mp_unreach_for_ipv4_unicast_is_not_the_ipv4_end_of_rib() {
+    let [after_mp, after_eor] = mp_unreach_ipv4_then_minimum_length_update();
+    assert_eq!(
+        after_mp,
+        (false, true, true),
+        "empty MP_UNREACH_NLRI <1, 1>: no EOR recorded, stale route kept, still deferred"
+    );
+    assert_eq!(
+        after_eor,
+        (true, false, false),
+        "minimum-length UPDATE: EOR recorded, stale route pruned, deferral released"
+    );
+}
+
 // ── Mixed UPDATE ─────────────────────────────────────────────────────────
 
 /// The negotiated IPv4 part is applied and propagated; the IPv6 part is
@@ -853,6 +924,15 @@ fn negative_controls_fail_their_checks() {
         let _m = activate(Mutant::MixedUpdateDropped);
         let seen = mixed_on_ipv4_only_session();
         assert!(!seen.v4_in_loc_rib, "whole mixed UPDATE dropped: {seen:?}");
+    }
+    {
+        let _m = activate(Mutant::MpIpv4EndOfRib);
+        let [after_mp, _] = mp_unreach_ipv4_then_minimum_length_update();
+        assert_eq!(
+            after_mp,
+            (true, false, false),
+            "MP form taken for the IPv4 End-of-RIB: recorded, pruned, released"
+        );
     }
     {
         let _m = activate(Mutant::DiscardUncounted);

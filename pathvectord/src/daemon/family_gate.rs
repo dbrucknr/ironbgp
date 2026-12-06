@@ -126,6 +126,11 @@ pub(crate) struct Discard {
 /// UPDATE message that contains only the `MP_UNREACH_NLRI` attribute [BGP-MP]
 /// with no withdrawn routes for that <AFI, SAFI>."
 ///
+/// The `MP_UNREACH_NLRI` form is for "any other address family": an UPDATE
+/// holding only an empty `MP_UNREACH_NLRI` for <1, 1> is not the IPv4
+/// End-of-RIB. It withdraws nothing, and is processed (or, without IPv4
+/// unicast, discarded) as the empty withdrawal it is.
+///
 /// An `MP_UNREACH_NLRI` of a family whose NLRI `pathvector-session` does not
 /// decode reports no prefixes whatever it held; it is taken for that family's
 /// End-of-RIB, which is never negotiated, so it is discarded either way.
@@ -135,7 +140,12 @@ pub(crate) fn end_of_rib_family(msg: &UpdateMessage) -> Option<AfiSafi> {
     }
     match msg.attributes.as_slice() {
         [] => Some(AfiSafi::IPV4_UNICAST),
-        [PathAttribute::MpUnreachNlri(m)] if m.prefixes.is_empty() => Some(m.afi_safi),
+        [PathAttribute::MpUnreachNlri(m)]
+            if m.prefixes.is_empty()
+                && (m.afi_safi != AfiSafi::IPV4_UNICAST || mutant(Mutant::MpIpv4EndOfRib)) =>
+        {
+            Some(m.afi_safi)
+        }
         _ => None,
     }
 }
@@ -371,6 +381,7 @@ enum Mutant {
     EndOfRibGateOff,
     MixedUpdateDropped,
     DiscardUncounted,
+    MpIpv4EndOfRib,
 }
 
 #[cfg(not(test))]
@@ -519,6 +530,16 @@ mod tests {
             ..empty.clone()
         };
         assert_eq!(end_of_rib_family(&v6), Some(AfiSafi::IPV6_UNICAST));
+        // RFC 4724 §2: the MP_UNREACH_NLRI form is for "any other address
+        // family" than IPv4 unicast.
+        let mp_v4 = UpdateMessage {
+            attributes: vec![PathAttribute::MpUnreachNlri(MpUnreachNlri {
+                afi_safi: AfiSafi::IPV4_UNICAST,
+                prefixes: vec![],
+            })],
+            ..empty.clone()
+        };
+        assert_eq!(end_of_rib_family(&mp_v4), None);
         let not = UpdateMessage {
             attributes: vec![v6_reach()],
             ..empty
