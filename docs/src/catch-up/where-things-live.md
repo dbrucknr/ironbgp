@@ -10,7 +10,7 @@ does not copy them, so they stay the single source of truth.
 | How do the crates fit together? Inbound and outbound route paths, session events, management plane, supervision, shutdown, key invariants | [ARCHITECTURE.md](https://github.com/dbrucknr/pathvector/blob/main/ARCHITECTURE.md) |
 | Why was it built this way? | [DECISIONS.md](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md): numbered ADRs. Newer ones are at the end; numbers are not strictly in order |
 | What must every change respect? | [ENGINEERING_PRINCIPLES.md](https://github.com/dbrucknr/pathvector/blob/main/ENGINEERING_PRINCIPLES.md) and [AGENTS.md](https://github.com/dbrucknr/pathvector/blob/main/AGENTS.md) |
-| What survives a restart? | [pathvectord/PERSISTENCE.md](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/PERSISTENCE.md) |
+| What survives a restart? | [crates/pathvectord/PERSISTENCE.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md) |
 
 ## Status
 

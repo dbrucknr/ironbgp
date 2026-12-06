@@ -58,8 +58,8 @@ Every other image is pinned by digest, and the digests are multi-platform
 indexes: FRR (`linux/amd64`, `arm64`, `ppc64le`, `s390x`) and
 `nicolaka/netshoot` (`linux/amd64`, `arm64`). containerlab pulls them on
 the first deploy.
-`pathvector-lab/tests/portable.rs` (part of `cargo test`) fails if a file
-under `lab/` or `pathvector-lab/` names a host path, or if a topology
+`tools/pathvector-lab/tests/portable.rs` (part of `cargo test`) fails if a file
+under `lab/` or `tools/pathvector-lab/` names a host path, or if a topology
 deploys an image that is neither pinned by digest nor supplied by the user.
 
 ### How the router turns a route into a block
@@ -109,7 +109,7 @@ just lab --router ceos --router-image ceos:4.32.0F --cycles 10
 Or by hand, after building an image:
 
 ```sh
-docker build --target pathvectord -f pathvector-e2e/Dockerfile.pathvectord \
+docker build --target pathvectord -f tools/pathvector-e2e/Dockerfile.pathvectord \
     -t pathvector-lab:$(git rev-parse --short HEAD)-$(date +%s) .
 cargo run -p pathvector-lab -- run --speaker-image <that tag> [--cycles 10]
 cargo run -p pathvector-lab -- run --speaker-image <that tag> --control no-discard
@@ -146,7 +146,7 @@ stays open for that; the record format is to be agreed with [#291].
 
 The scenario declares every assertion before it starts. A run passes only if
 each declared assertion produced at least one result and every result passed
-(`pathvector-lab/src/verdict.rs`). A missing observation, a timeout, output
+(`tools/pathvector-lab/src/verdict.rs`). A missing observation, a timeout, output
 that does not parse, a helper that dies, an empty capture, or a failed
 collection or teardown is a failure with a reason, never a pass.
 
@@ -191,7 +191,7 @@ show that the oracle for that defect works. The named assertion must have run
 and failed; a result that is missing (because the deploy or an earlier step
 broke) does not count, and fails the sweep with the reason. The one exception
 is `skip-assertion`, whose run must show its target missing and nothing else
-(`judge_case` in `pathvector-lab/src/scenario.rs`).
+(`judge_case` in `tools/pathvector-lab/src/scenario.rs`).
 
 | Control | Defect | Must fail on |
 |---|---|---|
@@ -235,7 +235,7 @@ its prefix, `AS_PATH` or community handling cannot sit on both sides of a
 comparison, and the daemon is reached only through `pathvector-client`, as a
 controller reaches it.
 
-The scenario only sees the `Receiver` trait (`pathvector-lab/src/router.rs`):
+The scenario only sees the `Receiver` trait (`tools/pathvector-lab/src/router.rs`):
 session state per family, the BGP route for a prefix, kernel routes for a
 prefix, version and diagnostics. `frr.rs` and `ceos.rs` are the two adapters.
 A new router is a topology directory with the same node names and addresses,

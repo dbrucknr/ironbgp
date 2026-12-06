@@ -9,7 +9,7 @@ router connects to it and streams what its BGP sessions carry, and the station
 rebuilds per-peer views of the router's tables. It never sends anything to a
 router, and pathvectord itself does not send BMP.
 
-The crate's [README](https://github.com/dbrucknr/pathvector/blob/main/pathvector-bmp/README.md)
+The crate's [README](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-bmp/README.md)
 is the authoritative description; its clause-by-clause compliance table is
 rendered at [RFC compliance: pathvector-bmp](../gen/rfc/pathvector-bmp.md).
 
@@ -28,7 +28,7 @@ rendered at [RFC compliance: pathvector-bmp](../gen/rfc/pathvector-bmp.md).
   when an UPDATE could not be read in full.
 
 Tested by unit and message tests, a replay of a GoBGP 4.12.0 capture
-(`pathvector-bmp/tests/interop_gobgp.rs`) and the `bmp_stream` fuzz target
+(`crates/pathvector-bmp/tests/interop_gobgp.rs`) and the `bmp_stream` fuzz target
 ([Fuzzing and coverage](../commands/fuzz-coverage.md)).
 
 ## What it does not do (yet)

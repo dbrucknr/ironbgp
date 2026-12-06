@@ -342,7 +342,7 @@ downgrade property mixes segment types), and `Nlri` is a masked IPv4 prefix.
 `ExtendedCommunity`, `Afi`/`Safi`, `NextHop`, `Aggregator`, `SpeakerAsn`,
 `Role`, `PeerType`, IPv6 NLRI and 255-plus-ASN or confederation-heavy paths
 have unit tests and doctests only. See
-[TESTING.md](../TESTING.md#pathvector-types) for the invariant list.
+[TESTING.md](../../TESTING.md#pathvector-types) for the invariant list.
 
 ```bash
 cargo test -p pathvector-types prop_

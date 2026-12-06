@@ -23,7 +23,7 @@ failures. `just e2e` rebuilds for you; a bare `cargo nextest run` does not.
 
 | Command | What it does |
 |---|---|
-| `cargo nextest list -p pathvector-e2e --test origination` | Test names in `pathvector-e2e/tests/origination.rs` |
+| `cargo nextest list -p pathvector-e2e --test origination` | Test names in `tools/pathvector-e2e/tests/origination.rs` |
 | `cargo nextest run -p pathvector-e2e --test origination` | One test file |
 | `cargo nextest run -p pathvector-e2e --test origination originated_route_appears_in_rib` | One test |
 | `NEXTEST_RETRIES=0 cargo nextest run -p pathvector-e2e --test <file> --no-fail-fast` | No retries, so a flaky pass cannot hide a failure. `pathvector-e2e` otherwise gets 2 retries for a known host-port race (`.config/nextest.toml`) |
@@ -37,7 +37,7 @@ and point the harness at it with `PATHVECTOR_E2E_DAEMON_IMAGE` (`name:tag`):
 
 ```sh
 tag="pathvector-e2e-$(git rev-parse --short HEAD):latest"
-docker build --target pathvectord -f pathvector-e2e/Dockerfile.pathvectord -t "$tag" .
+docker build --target pathvectord -f tools/pathvector-e2e/Dockerfile.pathvectord -t "$tag" .
 docker image inspect --format '{{.Id}}' "$tag"      # record the image digest with the result
 PATHVECTOR_E2E_DAEMON_IMAGE="$tag" NEXTEST_RETRIES=0 \
   cargo nextest run -p pathvector-e2e --test originated_next_hop_receivers --no-fail-fast
@@ -56,7 +56,7 @@ own tag and check that the test fails there.
 
 | Command | What it does |
 |---|---|
-| `just e2e-up` | Starts the `pathvector-e2e/docker-compose.yml` environment (GoBGP and pathvectord) in the background |
+| `just e2e-up` | Starts the `tools/pathvector-e2e/docker-compose.yml` environment (GoBGP and pathvectord) in the background |
 | `just e2e-logs` | Follows its logs |
 | `just e2e-down` | Stops and removes it |
 

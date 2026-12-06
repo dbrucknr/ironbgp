@@ -14,7 +14,7 @@ Four harnesses against a real `pathvectord`:
 ## Full-table load harness (`loadtest`)
 
 Multi-peer full-table load harness for `pathvectord`. It exists to produce the
-evidence [`PRODUCTION_READINESS.md`](../PRODUCTION_READINESS.md) **PR-1** asks
+evidence [`PRODUCTION_READINESS.md`](../../PRODUCTION_READINESS.md) **PR-1** asks
 for: when the daemon is busy with heavy work for one peer, do *other* peers
 keep their KEEPALIVEs, and does the management plane keep answering?
 
@@ -179,7 +179,7 @@ A deliberately broken build (ORIGIN preference reversed) is reported as
 ## Churn and soak harness (`soak`)
 
 The first stage of [issue #236](https://github.com/dbrucknr/pathvector/issues/236),
-for gate **PR-6** in [`PRODUCTION_READINESS.md`](../PRODUCTION_READINESS.md).
+for gate **PR-6** in [`PRODUCTION_READINESS.md`](../../PRODUCTION_READINESS.md).
 
 **A passing smoke or bounded run is not readiness evidence.** The states are
 separate, and the issue and the gate stay open until the last two are done:
@@ -347,7 +347,7 @@ just soak                                   # smoke: about 12 minutes
 just soak --mode long --duration-secs 3600  # bounded long run
 ./target/release/soak --list-hooks          # what is not yet required
 ./target/release/soak --require 164         # require the hooks waiting on an issue
-./target/release/soak --reproduce pathvector-loadtest/fixtures/batch-larger-than-update-channel.toml
+./target/release/soak --reproduce tools/pathvector-loadtest/fixtures/batch-larger-than-update-channel.toml
 ./target/release/soak --fail-fast --daemon-bin <broken daemon>  # a negative control: stop at the first failure
 ./target/release/soak --help                # every option
 ```

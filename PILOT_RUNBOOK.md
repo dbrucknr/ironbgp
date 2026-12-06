@@ -58,7 +58,7 @@ current state in the linked gate or issue, not here.
 | Item | Why the pilot depends on it | Where its status lives |
 |---|---|---|
 | Profile values ([#278], [PR #337]) | Every pass/fail limit below (abort thresholds, the allowed gap) is a profile value. [#288] consumes `speakers`, `failure_policy`, `block_latency`, `management_exposure`, `router_software`. All are `unknown` until the operator fills in a private copy | [`ROUTE_ORIGINATION_PROFILE.md`](ROUTE_ORIGINATION_PROFILE.md) |
-| Full-table outbound, PR-1 ([#281]) | Before [PR #379] (merged 2026-12-03), a dump larger than the per-peer outbound queue reset the session; builds that contain it pace the dump and wait for room instead (*source*, [README](pathvectord/README.md#outbound-queue-overflow-and-recovery)). The profile records the thresholds observed before it (`attribute_sets_per_batch`). PR #379 is part 2 of the fix; part 3 (a paced table walk with bounded lock holds) follows. Neither clears the gate | [PR-1](PRODUCTION_READINESS.md#pr-1-bound-control-plane-stalls-under-production-load), [#281], [PR #379] |
+| Full-table outbound, PR-1 ([#281]) | Before [PR #379] (merged 2026-12-03), a dump larger than the per-peer outbound queue reset the session; builds that contain it pace the dump and wait for room instead (*source*, [README](crates/pathvectord/README.md#outbound-queue-overflow-and-recovery)). The profile records the thresholds observed before it (`attribute_sets_per_batch`). PR #379 is part 2 of the fix; part 3 (a paced table walk with bounded lock holds) follows. Neither clears the gate | [PR-1](PRODUCTION_READINESS.md#pr-1-bound-control-plane-stalls-under-production-load), [#281], [PR #379] |
 | Next hop toward eBGP ([#280], ADR-018) | Decides whether the router sees the next hop the controller chose or this speaker's address. The per-peer `originated_next_hop_v4/_v6` setting exists, and runs against receiving FRR and BIRD routers are recorded in `PRODUCTION_READINESS.md`; per-peer readback ([#359]) does not exist, and the pilot's own router is not covered by those runs | [#280], [#359] |
 | Target-router qualification ([#287]) | Nothing in this repository has been run against the vendor router (profile, `router_software`) | [#287] |
 | Block and unblock through a router ([#277]) | The first end-to-end proof that a block is enforced | [#277] |
@@ -85,7 +85,7 @@ current state in the linked gate or issue, not here.
 - [ ] The rollback in section 4 has been rehearsed in a lab, under load, with the results kept
       (see [Rehearsal record](#rehearsal-record)). **Not done.**
 - [ ] `pathvectord check <config>` exits `0` on the pilot host with the pilot configuration
-      (*test* `pathvectord/tests/check_command.rs`).
+      (*test* `crates/pathvectord/tests/check_command.rs`).
 - [ ] The section 6 questions are answered.
 
 ---
@@ -101,7 +101,7 @@ daemon's; it is a starting point, not a recommendation for this site.
 |---|---|
 | Meaning | Whether routes are written into the host's kernel (Linux). `fib_required = true` makes kernel integration a readiness requirement; it cannot be combined with `fib_install = false` (*source*, `config.rs`) |
 | Default | `fib_install = true`, `fib_required = false` |
-| What matters here | Originated IPv4 routes are passed to the kernel like any selected route (*source*, `program_fib_v4` in [`daemon/fib.rs`](pathvectord/src/daemon/fib.rs)); originated IPv6 routes are not. With `true`, each IPv4 block is also a route **on the speaker host** toward the block's next hop, the route journal must be writable, `/readyz` fails while it cannot be written, startup removes journaled routes, and `shutdown_mode` applies to them ([README](pathvectord/README.md#health-and-supervision)). With `false`, nothing is written and no journal is needed. In both cases an originated route's next hop must **resolve** in `next_hop_table`, or it is held but not advertised ([README](pathvectord/README.md#kernel-routing-tables); *test* `pathvector-e2e/tests/next_hop_eligibility.rs`) |
+| What matters here | Originated IPv4 routes are passed to the kernel like any selected route (*source*, `program_fib_v4` in [`daemon/fib.rs`](crates/pathvectord/src/daemon/fib.rs)); originated IPv6 routes are not. With `true`, each IPv4 block is also a route **on the speaker host** toward the block's next hop, the route journal must be writable, `/readyz` fails while it cannot be written, startup removes journaled routes, and `shutdown_mode` applies to them ([README](crates/pathvectord/README.md#health-and-supervision)). With `false`, nothing is written and no journal is needed. In both cases an originated route's next hop must **resolve** in `next_hop_table`, or it is held but not advertised ([README](crates/pathvectord/README.md#kernel-routing-tables); *test* `tools/pathvector-e2e/tests/next_hop_eligibility.rs`) |
 | Question for the site | Does the speaker host forward any traffic? If not, is `fib_install = false` wanted? Either way, what resolves the next hop blocks are originated with (a connected route to the discard address, a static route, a default route)? A `blackhole` route on the host makes it unresolvable |
 
 ### Export and next-hop policy
@@ -122,11 +122,11 @@ and community. Their exact form and behaviour on the target router is **unverifi
 
 | Setting | Meaning | Default | Question for the site |
 |---|---|---|---|
-| `graceful_restart_time` (`[daemon]`) | The Restart Time this speaker advertises. At the router it is a **reconnection deadline**, not a cap on retention: "If the session does not get re-established within the "Restart Time" that the peer advertised previously, the Receiving Speaker MUST delete all the stale routes" ([RFC 4724] §4.2). Above 0, `pathvectord` also sets the [RFC 8538] "N" bit (*source*, [`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#what-it-costs)) | `0`: no family listed, so peers withdraw our routes at once on session loss. The README suggests 120–300 for blackhole use | How long may blocks be held stale at the router while this speaker is away? Does the router accept the value? |
+| `graceful_restart_time` (`[daemon]`) | The Restart Time this speaker advertises. At the router it is a **reconnection deadline**, not a cap on retention: "If the session does not get re-established within the "Restart Time" that the peer advertised previously, the Receiving Speaker MUST delete all the stale routes" ([RFC 4724] §4.2). Above 0, `pathvectord` also sets the [RFC 8538] "N" bit (*source*, [`PERSISTENCE.md`](crates/pathvectord/PERSISTENCE.md#what-it-costs)) | `0`: no family listed, so peers withdraw our routes at once on session loss. The README suggests 120–300 for blackhole use | How long may blocks be held stale at the router while this speaker is away? Does the router accept the value? |
 | The router's own stale timer | What bounds the router's retention of **our** routes overall, before and after reconnection: [RFC 8538] §4.1 makes it mandatory, "A suggested default value for the stale timer is 180 seconds". It is configured on the router, not here | the router's | Its value for this session (section 6) |
-| `stale_route_time` (`[[peers]]`) | `pathvectord`'s own RFC 8538 §4.1 stale timer, for routes **it learned from that peer**. It does not affect how long the router keeps our routes ([README](pathvectord/README.md#the-stale-timer-rfc-8538-41)) | `180`; `AddPeer` peers always get the default | Does the null-routing peer send routes to this speaker at all? If not, it has no effect |
+| `stale_route_time` (`[[peers]]`) | `pathvectord`'s own RFC 8538 §4.1 stale timer, for routes **it learned from that peer**. It does not affect how long the router keeps our routes ([README](crates/pathvectord/README.md#the-stale-timer-rfc-8538-41)) | `180`; `AddPeer` peers always get the default | Does the null-routing peer send routes to this speaker at all? If not, it has no effect |
 | `restarting` | Sets the Restart State bit after a restart; does not affect the Forwarding State bit | `false` | Leave `false` unless the router needs it |
-| `forwarding_state_after_restart` | Sets the Forwarding State bit in the first OPEN after a **planned** restart (SIGTERM with `shutdown_mode = "retain"`), so a router that follows [RFC 4724] §4.2 keeps the retained blocks until End-of-RIB instead of flushing them as the session returns. Refused unless `graceful_restart_time > 0`, `replay_timeout` is above 0 and below the advertised Restart Time, `fib_install = false` and `shutdown_mode = "retain"`. A crash still clears the bit. The record's directory must be writable by the daemon's user: see `planned_restart_record` and "Where the record goes" in section 5 (ADR-027; *test* `pathvectord/tests/forwarding_state_after_restart.rs`; BIRD e2e `forwarding_state_bird`) | `false` | Is the router a Graceful Restart helper that reads the bit and flushes when it is clear? Do the advertised next hops forward without the speaker host? See the restart budget in section 5 and the questions in section 6 |
+| `forwarding_state_after_restart` | Sets the Forwarding State bit in the first OPEN after a **planned** restart (SIGTERM with `shutdown_mode = "retain"`), so a router that follows [RFC 4724] §4.2 keeps the retained blocks until End-of-RIB instead of flushing them as the session returns. Refused unless `graceful_restart_time > 0`, `replay_timeout` is above 0 and below the advertised Restart Time, `fib_install = false` and `shutdown_mode = "retain"`. A crash still clears the bit. The record's directory must be writable by the daemon's user: see `planned_restart_record` and "Where the record goes" in section 5 (ADR-027; *test* `crates/pathvectord/tests/forwarding_state_after_restart.rs`; BIRD e2e `forwarding_state_bird`) | `false` | Is the router a Graceful Restart helper that reads the bit and flushes when it is clear? Do the advertised next hops forward without the speaker host? See the restart budget in section 5 and the questions in section 6 |
 
 Two consequences for this pilot, both from ADR-019 and the profile's
 [restart evidence](ROUTE_ORIGINATION_PROFILE.md#restart-evidence):
@@ -134,7 +134,7 @@ Two consequences for this pilot, both from ADR-019 and the profile's
 - After a **process restart**, the first OPEN has the Forwarding State bit clear, so a router
   following RFC 4724 §4.2 "MUST immediately remove all the stale routes" when the session
   returns (*test* `forwarding_state_clear_removes_stale_routes_at_reestablishment`,
-  `pathvector-e2e/tests/graceful_restart_reconnect.rs`). Graceful Restart bridges the downtime,
+  `tools/pathvector-e2e/tests/graceful_restart_reconnect.rs`). Graceful Restart bridges the downtime,
   not the replay. The exception is opt-in: `forwarding_state_after_restart`, after a planned
   restart only (ADR-027). Plan as if the router flushes whenever the bit is clear: that is what
   §4.2 requires, and a router seen keeping routes anyway (GoBGP) is not something to rely on.
@@ -151,7 +151,7 @@ Two consequences for this pilot, both from ADR-019 and the profile's
 
 | Setting | Meaning | Default | Question for the site |
 |---|---|---|---|
-| `replay_timeout` | Hold every BGP session at startup until the controller calls `CompleteReplay`, or this many seconds pass (*test* `pathvectord/tests/replay_gate.rs`). ADR-019 enables it for controller-managed deployments. Blocks survive at the router only if *time down + time held + time to establish* < the `graceful_restart_time` the stopped process advertised, and the router's stale timer ([`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)). A timeout releases with whatever was replayed | `0` (off) | How long does a full replay take at peak `routes`? Can the controller call `CompleteReplay`? |
+| `replay_timeout` | Hold every BGP session at startup until the controller calls `CompleteReplay`, or this many seconds pass (*test* `crates/pathvectord/tests/replay_gate.rs`). ADR-019 enables it for controller-managed deployments. Blocks survive at the router only if *time down + time held + time to establish* < the `graceful_restart_time` the stopped process advertised, and the router's stale timer ([`PERSISTENCE.md`](crates/pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)). A timeout releases with whatever was replayed | `0` (off) | How long does a full replay take at peak `routes`? Can the controller call `CompleteReplay`? |
 | `selection_deferral_time` | Defers outbound advertisement after start until GR peers send End-of-RIB or the timer expires. It starts when held sessions start, so it lengthens the post-restart gap | `0` (off) | Is there a reason to defer on an origination-only speaker? |
 
 `/readyz` answers 200 while sessions are held; do not make readiness wait for the replay, or a
@@ -163,7 +163,7 @@ controller that waits for a ready daemon never replays (*source*, `PERSISTENCE.m
 |---|---|
 | Meaning | `[daemon.management] address` (gRPC, port `grpc_port`); a non-loopback address needs `[daemon.management.tls]` (mutual TLS, `write_clients` and `read_clients` by certificate name) or `allow_insecure = true`. `metrics_address` and `health_address` bind the unauthenticated `/metrics`, `/livez`, `/readyz` |
 | Default | All three on `127.0.0.1`; plaintext, no authentication, reflection off. `/metrics` and the health endpoints are off unless `metrics_port` / `health_port` are set |
-| What matters here | Loopback plaintext trusts every local process. Certificates and client lists are read only at startup, so rotating or revoking one is a **restart**, which loses originated routes (PR-2 accepted limits; section 5). *Test* `pathvector-e2e/tests/management_security.rs`, `pathvectord/tests/certificate_rotation.rs`, `pathvectord/tests/metrics_bind.rs` |
+| What matters here | Loopback plaintext trusts every local process. Certificates and client lists are read only at startup, so rotating or revoking one is a **restart**, which loses originated routes (PR-2 accepted limits; section 5). *Test* `tools/pathvector-e2e/tests/management_security.rs`, `crates/pathvectord/tests/certificate_rotation.rs`, `crates/pathvectord/tests/metrics_bind.rs` |
 | Question for the site | Does the controller run on the speaker host (loopback) or elsewhere (mutual TLS plus a firewall)? Which identities may write, and which only read? Who scrapes `/metrics` and probes `/readyz`, from where? |
 
 ### Hold, keepalive, ConnectRetry and SendHoldTimer
@@ -178,13 +178,13 @@ controller that waits for a ready daemon never replays (*source*, `PERSISTENCE.m
 | SendHoldTimer ([RFC 9687]) | Closes a session to a peer that has not taken any message for that long | Not configurable ([#205]): "the greater of: 8 minutes or 2 times the negotiated HoldTime" (§6; *source*, `SendHoldTime::RECOMMENDED` in `daemon/peer.rs`, `daemon/bootstrap.rs`) | Is up to 8 minutes acceptable before a stuck router session is closed? |
 
 In a build before [PR #379] (merged 2026-12-03), a full outbound queue also resets a session, and
-recovery then waits for `idle_hold_time` ([README](pathvectord/README.md#how-long-recovery-takes)).
+recovery then waits for `idle_hold_time` ([README](crates/pathvectord/README.md#how-long-recovery-takes)).
 PR #379 removed that reset, leaving the SendHoldTimer as the only close for a peer that stops
 reading; check that the piloted build contains it.
 
 **Timing after a loss.** A lost session dials again after `idle_hold_time` (1 s by default),
 whatever `connect_retry_time` is (*test* `lost_session_redials_after_the_idle_hold_with_default_timers`,
-`pathvector-session/tests/reconnect_timing.rs`, run with the 120 s default). A peer that keeps
+`crates/pathvector-session/tests/reconnect_timing.rs`, run with the 120 s default). A peer that keeps
 failing has the wait doubled up to `max_idle_hold_time` (*test* `a_peer_that_keeps_failing_is_damped`,
 `repeated_failures_double_the_hold_up_to_the_maximum`). A redial from the router during the wait
 is refused at once (*test* `a_redial_during_the_idle_hold_is_refused_promptly`). Design: *ADR*
@@ -196,7 +196,7 @@ router answering every OPEN with Cease / Administrative Shutdown during maintena
 stays down until `StartPeer` (*test* `rfc4486_4_refused_sessions_stop_at_the_retry_bound_until_started`),
 and blocks stop reaching the router. With `0` the session keeps retrying (*test* `no_limit_never_stops`;
 `zero_restarts_without_bound` for `max_prefixes_restart`; the mapping of `0` to no bound is
-*source*, `PeerConfig::automatic_retry_limit` in `pathvectord/src/config.rs`). Damping still holds
+*source*, `PeerConfig::automatic_retry_limit` in `crates/pathvectord/src/config.rs`). Damping still holds
 retries to at most one per `max_idle_hold_time` (60 s) while the router keeps refusing, which
 costs the router one TCP connection and one OPEN a minute.
 
@@ -211,7 +211,7 @@ costs the router one TCP connection and one OPEN a minute.
 - **Alternative:** keep the default `10` and alert on
   `increase(pathvector_session_automatic_restarts_stopped_total[10m]) > 0`, then call `StartPeer`
   once the router accepts sessions again. The metric is emitted when the bound is reached
-  (*source*, `start_idle_hold_timer` in `pathvector-session/src/transport/mod.rs`); a stopped
+  (*source*, `start_idle_hold_timer` in `crates/pathvector-session/src/transport/mod.rs`); a stopped
   peer is **not** shown as such in `ListPeers` or `WatchPeers` (`TODO.md`), so the alert is the
   only signal besides the error log.
 
@@ -238,11 +238,11 @@ first.
 
 | Setting | Meaning | Default |
 |---|---|---|
-| `shutdown_mode` | `"withdraw"`: kernel routes removed, and every peer flushes our routes at once (Hard Reset where "N" was exchanged, Cease otherwise). `"retain"`: kernel routes kept; a Graceful Restart peer keeps our routes as stale: with "N" it is sent the plain Cease ([RFC 8538] §4), without "N" the connection is closed with **no NOTIFICATION**, since any NOTIFICATION would make it flush ([RFC 4724] §4: "the normal BGP procedures MUST be followed when the TCP session terminates due to the sending or receiving of a BGP NOTIFICATION message"; §4.2 retains on a TCP termination; [#340]). A peer without Graceful Restart is sent the Cease and flushes. Full matrix in the [README](pathvectord/README.md#stopping-pathvectord) | `"withdraw"` |
+| `shutdown_mode` | `"withdraw"`: kernel routes removed, and every peer flushes our routes at once (Hard Reset where "N" was exchanged, Cease otherwise). `"retain"`: kernel routes kept; a Graceful Restart peer keeps our routes as stale: with "N" it is sent the plain Cease ([RFC 8538] §4), without "N" the connection is closed with **no NOTIFICATION**, since any NOTIFICATION would make it flush ([RFC 4724] §4: "the normal BGP procedures MUST be followed when the TCP session terminates due to the sending or receiving of a BGP NOTIFICATION message"; §4.2 retains on a TCP termination; [#340]). A peer without Graceful Restart is sent the Cease and flushes. Full matrix in the [README](crates/pathvectord/README.md#stopping-pathvectord) | `"withdraw"` |
 | `shutdown_deadline` | Seconds, 1–300, for the whole stop | `5` |
 | `shutdown_message` | [RFC 9003] reason sent to peers when the daemon stops; `RemovePeer` sends Cease / Peer De-configured with no reason (ADR-024) | none |
 
-*Test* `pathvectord/tests/shutdown.rs`
+*Test* `crates/pathvectord/tests/shutdown.rs`
 (`withdraw_mode_sends_a_hard_reset_to_a_peer_that_exchanged_the_n_bit`,
 `retain_mode_sends_no_hard_reset_to_a_peer_that_exchanged_the_n_bit`).
 
@@ -320,13 +320,13 @@ The owner of each phase is the operator. This repository has no owner to name.
 **Sessions.** `pathvectord_bgp_session_up{peer}` is `1`; `GetPeer`/`ListPeers` show
 `Established` with a rising `uptime_seconds`. Compare uptime or
 `pathvectord_bgp_sessions_established_total`, not state alone: a poll can miss a short outage
-([README](pathvectord/README.md#what-to-watch)).
+([README](crates/pathvectord/README.md#what-to-watch)).
 
 **Inventory, three ways.** Compare prefix, next hop and every community:
 
 1. The controller's desired set against `ListOriginatedRoutes` (both families), by the
-   [reconcile loop](pathvectord/PERSISTENCE.md#reconciling-originated-routes) (*test*
-   `pathvectord/tests/reconcile.rs`).
+   [reconcile loop](crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes) (*test*
+   `crates/pathvectord/tests/reconcile.rs`).
 2. The same desired set against the incumbent's RIB.
 3. What the router holds from each neighbour. This is the only one that shows delivery: a
    successful call and the inventory are "not evidence that a peer has the routes" (*source*,
@@ -334,7 +334,7 @@ The owner of each phase is the operator. This repository has no owner to name.
    Adj-RIB-Out, not what was sent.
 
 `pathvectord_bgp_originated_routes{afi}` should equal the desired count per family. `/readyz`
-does **not** wait for sessions or the replay ([README](pathvectord/README.md#health-and-supervision)),
+does **not** wait for sessions or the replay ([README](crates/pathvectord/README.md#health-and-supervision)),
 so it is not a delivery check.
 
 **Readiness and health.** `/readyz` 200; `pathvectord_health_ready == 1`;
@@ -354,15 +354,15 @@ The categories are [#288]'s. Thresholds are operator values.
 
 | Category | Signal | Source |
 |---|---|---|
-| Session state | `pathvectord_bgp_session_up == 0`; `increase(pathvectord_bgp_sessions_terminated_total[10m]) > 0` by `reason`; the same on the router for both neighbours | [Metrics reference](pathvectord/README.md#metrics-reference) |
+| Session state | `pathvectord_bgp_session_up == 0`; `increase(pathvectord_bgp_sessions_terminated_total[10m]) > 0` by `reason`; the same on the router for both neighbours | [Metrics reference](crates/pathvectord/README.md#metrics-reference) |
 | Inventory difference | The controller's reconcile pass finds work to do on more than one pass in a row, or the three-way comparison above differs; `pathvectord_bgp_originated_routes` differs from the desired count | the controller; not a `pathvectord` metric |
-| Replay | `pathvectord_sessions_held == 1` longer than expected; `increase(pathvectord_replay_timeouts_total[1h]) > 0` | [`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed) |
+| Replay | `pathvectord_sessions_held == 1` longer than expected; `increase(pathvectord_replay_timeouts_total[1h]) > 0` | [`PERSISTENCE.md`](crates/pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed) |
 | Enforcement latency | Probe-measured time from RPC to traffic dropped (and restored) against `block_latency` / `unblock_latency`. `pathvectord` has no metric for it. With #379 (merged): `outbound_oldest_pending_seconds` as a leading indicator | profile; [#277] |
-| Memory | Host or cgroup RSS of the process. `pathvectord` exports no process-memory metric (*source*, metric names in `pathvectord/src/metrics.rs`) | the host |
-| Task health | `increase(pathvectord_task_failures_total[10m]) > 0`; `pathvectord_health_ready == 0`; the process exit status (a lost required task ends the process) | [Health and supervision](pathvectord/README.md#health-and-supervision) |
+| Memory | Host or cgroup RSS of the process. `pathvectord` exports no process-memory metric (*source*, metric names in `crates/pathvectord/src/metrics.rs`) | the host |
+| Task health | `increase(pathvectord_task_failures_total[10m]) > 0`; `pathvectord_health_ready == 0`; the process exit status (a lost required task ends the process) | [Health and supervision](crates/pathvectord/README.md#health-and-supervision) |
 | Event loop | `pathvectord_state_lock_hold_seconds`, `pathvectord_event_loop_batch_events`, `pathvector_session_keepalive_lateness_seconds` | PR-1 |
 | Kernel (with `fib_install = true`) | `pathvectord_bgp_fib_journal_failing == 1`; `pathvectord_bgp_fib_routes_uninstalled > 0`; `increase(pathvectord_bgp_fib_write_failures_total[10m]) > 0` | PR-12 |
-| Persistence | `increase(pathvectord_sidecar_write_failures_total[1h]) > 0` (dynamic peers) | [`PERSISTENCE.md`](pathvectord/PERSISTENCE.md) |
+| Persistence | `increase(pathvectord_sidecar_write_failures_total[1h]) > 0` (dynamic peers) | [`PERSISTENCE.md`](crates/pathvectord/PERSISTENCE.md) |
 
 ---
 
@@ -382,7 +382,7 @@ complete **first**, then remove `pathvectord`.
 | 2 | Replay the full desired set to the incumbent and read its RIB back; it must equal the desired set | NOT yet rehearsed |
 | 3 | At the router, confirm the incumbent's neighbour holds every block (prefix, next hop, communities), and that those routes are the ones enforced, or would be if `pathvectord`'s were gone | NOT yet rehearsed; router side **unverified** ([#287]) |
 | 4 | Stop the controller writing to `pathvectord` | NOT yet rehearsed |
-| 5 | `systemctl stop` (SIGTERM) with `shutdown_mode = "withdraw"`: sessions closed with Cease / Administrative Shutdown, inside a Hard Reset where "N" was exchanged, so a router following [RFC 8538] §3.1 flushes `pathvectord`'s routes at once (a router without "N" flushes on the Cease, [RFC 4724] §4); kernel routes removed; exit `0` if clean | verified by *test* `pathvectord/tests/shutdown.rs` (against a test peer, not the router) |
+| 5 | `systemctl stop` (SIGTERM) with `shutdown_mode = "withdraw"`: sessions closed with Cease / Administrative Shutdown, inside a Hard Reset where "N" was exchanged, so a router following [RFC 8538] §3.1 flushes `pathvectord`'s routes at once (a router without "N" flushes on the Cease, [RFC 4724] §4); kernel routes removed; exit `0` if clean | verified by *test* `crates/pathvectord/tests/shutdown.rs` (against a test peer, not the router) |
 | 6 | At the router, `pathvectord`'s neighbour is down and holds nothing; every block is still enforced through the incumbent | NOT yet rehearsed |
 | 7 | Remove `pathvectord`'s neighbour from the router, or leave it down. Disable the unit so it does not start again | NOT yet rehearsed |
 
@@ -408,7 +408,7 @@ There is a gap. Its length depends on what the router keeps while the speaker ch
 | # | Step | Status |
 |---|---|---|
 | 1 | Have the incumbent's configuration and the controller's replay ready | NOT yet rehearsed |
-| 2 | Stop `pathvectord` (SIGTERM). Choose the mode: `withdraw` flushes at once at every router (Hard Reset with "N"; Cease without); `retain` keeps the blocks stale at a router that negotiated Graceful Restart, with "N" (plain Cease) or without it (no NOTIFICATION) | verified by *test* `pathvectord/tests/shutdown.rs` (test peer); retention at a Graceful Restart peer by e2e `retain_shutdown_*` (GoBGP, not the router) |
+| 2 | Stop `pathvectord` (SIGTERM). Choose the mode: `withdraw` flushes at once at every router (Hard Reset with "N"; Cease without); `retain` keeps the blocks stale at a router that negotiated Graceful Restart, with "N" (plain Cease) or without it (no NOTIFICATION) | verified by *test* `crates/pathvectord/tests/shutdown.rs` (test peer); retention at a Graceful Restart peer by e2e `retain_shutdown_*` (GoBGP, not the router) |
 | 3 | Start the incumbent on the same address | NOT yet rehearsed |
 | 4 | Replay the desired set to the incumbent | NOT yet rehearsed |
 | 5 | Verify as in 4A | NOT yet rehearsed |
@@ -445,22 +445,22 @@ within `recovery_window`.
 ### Restarting `pathvectord`
 
 Originated routes are not saved: after a restart they are absent until the controller replays
-(*test* `originated_routes_are_lost_and_the_instance_id_changes`, `pathvectord/tests/restart.rs`;
+(*test* `originated_routes_are_lost_and_the_instance_id_changes`, `crates/pathvectord/tests/restart.rs`;
 [#282]; ADR-019, "No uninterrupted blocking across a restart is claimed").
 
 | # | Step | Status |
 |---|---|---|
 | 1 | Confirm the controller can replay and call `CompleteReplay`; confirm `replay_timeout` fits the budget in section 2 | NOT yet rehearsed |
-| 2 | `pathvectord check` the new config (with the new binary, for an upgrade) | verified by *test* `pathvectord/tests/check_command.rs` |
-| 3 | SIGTERM. `/readyz` turns 503, writes are refused with `UNAVAILABLE`, sessions are closed as the [matrix](pathvectord/README.md#stopping-pathvectord) says (with `retain`: a Cease to a router with "N", no NOTIFICATION to a Graceful Restart router without "N"), unsent UPDATEs are **discarded, not drained** (ADR-017) | the NOTIFICATIONs, and their absence, verified by *test* `pathvectord/tests/shutdown.rs`; retention by e2e `retain_shutdown_*` (GoBGP); readiness and the refusal in-process, `daemon/supervision_tests.rs` |
+| 2 | `pathvectord check` the new config (with the new binary, for an upgrade) | verified by *test* `crates/pathvectord/tests/check_command.rs` |
+| 3 | SIGTERM. `/readyz` turns 503, writes are refused with `UNAVAILABLE`, sessions are closed as the [matrix](crates/pathvectord/README.md#stopping-pathvectord) says (with `retain`: a Cease to a router with "N", no NOTIFICATION to a Graceful Restart router without "N"), unsent UPDATEs are **discarded, not drained** (ADR-017) | the NOTIFICATIONs, and their absence, verified by *test* `crates/pathvectord/tests/shutdown.rs`; retention by e2e `retain_shutdown_*` (GoBGP); readiness and the refusal in-process, `daemon/supervision_tests.rs` |
 | 4 | Start. With `replay_timeout`, no session is dialled or accepted until `CompleteReplay` or the timeout | verified by *test* `while_the_controller_is_absent_the_peer_is_not_dialled`, `a_held_peer_that_dials_in_is_refused` |
-| 5 | The controller reconciles against the new `daemon_instance_id`, then calls `CompleteReplay`; the first UPDATE carries the replayed set | verified by *test* `completing_the_replay_sends_it_in_the_first_update`; `pathvectord/tests/reconcile.rs` |
+| 5 | The controller reconciles against the new `daemon_instance_id`, then calls `CompleteReplay`; the first UPDATE carries the replayed set | verified by *test* `completing_the_replay_sends_it_in_the_first_update`; `crates/pathvectord/tests/reconcile.rs` |
 | 6 | At the router: the session returns; check the enforced set against the desired set | NOT yet rehearsed |
 
 **What the router does.** With `retain` and Graceful Restart negotiated (with or without "N"), the
 router keeps the blocks while the process is down and held; as the session returns, the Forwarding State bit is clear, so a router following
 [RFC 4724] §4.2 removes them and the first UPDATE brings back what was replayed: a gap "as short as
-the first update takes, not as long as the replay" ([`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#what-it-does-for-a-graceful-restart-peer); BIRD observed by hand, GoBGP kept them until End-of-RIB, FRR and hardware not observed).
+the first update takes, not as long as the replay" ([`PERSISTENCE.md`](crates/pathvectord/PERSISTENCE.md#what-it-does-for-a-graceful-restart-peer); BIRD observed by hand, GoBGP kept them until End-of-RIB, FRR and hardware not observed).
 Without "N" the router keeps them only because `retain` sends it no NOTIFICATION at step 3
 ([#340]); a router that did not negotiate Graceful Restart flushes at step 3 in either mode. With
 `withdraw`, the Hard Reset (or Cease) flushes them at step 3. **The gap at the target router
@@ -471,7 +471,7 @@ Forwarding State bit, so a router following RFC 4724 §4.2 keeps the stale block
 session's return, replaces each as the replayed UPDATEs arrive, and removes at End-of-RIB those
 not replayed. The gap the router sees is then 0, **within the budget below**; a block withdrawn
 while the daemon was down stays until End-of-RIB. A crash still clears the bit and flushes at
-reconnection. At 3M routes and one BIRD receiver: see `pathvectord/PERSISTENCE.md`
+reconnection. At 3M routes and one BIRD receiver: see `crates/pathvectord/PERSISTENCE.md`
 ("Setting the F bit after a planned restart").
 
 **The restart budget.** The router deletes the retained blocks if the session is not back within
@@ -537,7 +537,7 @@ blocks (the incumbent during the pilot, or a second `pathvectord`; [#285]), as i
   using another client must not assume an older daemon honours them (changelog,
   `2026-12-02-originate-next-hop-280`).
 - An upgrade is a restart: everything above applies. Back up the sidecar first
-  ([`PERSISTENCE.md`](pathvectord/PERSISTENCE.md#back-up-and-restore)).
+  ([`PERSISTENCE.md`](crates/pathvectord/PERSISTENCE.md#back-up-and-restore)).
 - A certificate rotation or client revocation is also a restart (PR-2).
 
 ### Known gaps
@@ -585,7 +585,7 @@ not here.
 - [ ] Static `[[peers]]` in the TOML file, or `AddPeer` at run time? `AddPeer` carries only
       address, AS, port, import and export defaults, the originated-next-hop modes and an MD5
       password: no hold time, ConnectRetry, prefix limits or stale timer
-      ([README](pathvectord/README.md#dynamic-peer-management)), and its response comes before
+      ([README](crates/pathvectord/README.md#dynamic-peer-management)), and its response comes before
       the sidecar is written ([#182]).
 - [ ] Can the controller write two speakers at once, and does a withdrawal reach both?
 - [ ] The `failure_policy` windows, `block_latency`, `unblock_latency`, `routes` and

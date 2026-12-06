@@ -57,7 +57,7 @@ a Linux kernel.
 The FIB and TCP MD5 paths are gated with `#[cfg(target_os = "linux")]`. What a peer
 with `md5_password` does on a host that cannot enforce it is decided by the caller, not
 this crate: pathvectord refuses to connect unless `[daemon] tcp_md5_enforcement =
-"best-effort"` is set (see `pathvectord/README.md`).
+"best-effort"` is set (see `crates/pathvectord/README.md`).
 
 ---
 
@@ -422,7 +422,7 @@ Known limits:
 
 ## Unsafe code audit
 
-All `unsafe` for TCP MD5 lives in `pathvector-sys/src/tcp/linux.rs`, in
+All `unsafe` for TCP MD5 lives in `crates/pathvector-sys/src/tcp/linux.rs`, in
 `set_md5sig_v4` (approximately 60 lines). The socket is passed as a `BorrowedFd`, so it
 is guaranteed open for the duration of the call. The unsafe surface is:
 
@@ -454,7 +454,7 @@ kernel without `CONFIG_TCP_MD5SIG` (Docker Desktop) these tests check that `Unsu
 was reported and skip the rest; with `CI` set (GitHub Actions) an unsupported kernel fails
 them instead.
 
-See [TESTING.md](../TESTING.md#tcp-md5-authentication-safety-pathvector-sys) for the
+See [TESTING.md](../../TESTING.md#tcp-md5-authentication-safety-pathvector-sys) for the
 full validation layer description.
 
 ---

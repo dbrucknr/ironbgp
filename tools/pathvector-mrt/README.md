@@ -62,7 +62,7 @@ Or manually:
 
 ```bash
 # 1. Start pathvectord with the MRT config
-pathvectord pathvector-e2e/fixtures/mrt-pathvectord.toml &
+pathvectord tools/pathvector-e2e/fixtures/mrt-pathvectord.toml &
 
 # 2. Run the replayer
 cargo run -p pathvector-mrt --release -- --mrt ./latest-bview.gz

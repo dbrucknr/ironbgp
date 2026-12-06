@@ -142,7 +142,7 @@ from the receivers' own tables (`birdc show protocols all`), never from the
 daemon under test.
 
 Linux and Docker only. It needs the `h2h-bird:3.4.1` and `h2h-gobgp:4.12.0`
-images built for `headtohead` (see `pathvector-loadtest/HEADTOHEAD.md`).
+images built for `headtohead` (see `tools/pathvector-loadtest/HEADTOHEAD.md`).
 
 | Phase | Measures |
 |---|---|

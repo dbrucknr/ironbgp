@@ -8,7 +8,7 @@ scales are synthetic.
 
 ```bash
 cargo build --release -p pathvectord -p pathvector-loadtest
-./target/release/soak --reproduce pathvector-loadtest/fixtures/batch-larger-than-update-channel.toml
+./target/release/soak --reproduce tools/pathvector-loadtest/fixtures/batch-larger-than-update-channel.toml
 ```
 
 | Exit | Verdict | Meaning |

@@ -142,7 +142,7 @@ route.
 **BLACKHOLE (RFC 7999).** There is no dedicated condition.
 `CommunityCondition::new(Community::BLACKHOLE)` matches a route carrying
 `0xFFFF029A`. The daemon handles authorized BLACKHOLE announcements itself
-(`pathvectord/src/blackhole.rs`), not through this crate.
+(`crates/pathvectord/src/blackhole.rs`), not through this crate.
 
 ### Address coverage or prefix matching?
 

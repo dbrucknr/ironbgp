@@ -196,7 +196,7 @@ to inspect it (`pathvector rpki status`/`validate`), deliberately without touchi
 acceptance. **Phase 2** added the policy integration: `pathvectord`'s
 `[daemon.rpki].reject_invalid` (default `true`) controls whether `Invalid` routes are
 actually rejected, or whether RPKI runs in monitoring-only mode. See
-`pathvectord/README.md`'s "Local RPKI interop with Routinator" section for a full
+`crates/pathvectord/README.md`'s "Local RPKI interop with Routinator" section for a full
 walkthrough, including how to verify a hijacked/misoriginated route actually gets
 rejected.
 

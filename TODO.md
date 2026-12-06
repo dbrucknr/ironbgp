@@ -39,7 +39,7 @@ correctness at OPEN (NOTIFICATION on mismatch), and the `ONLY_TO_CUSTOMER`
 attribute's full ingress/egress leak-detection and attach/block semantics are
 implemented across `pathvector-session`, `pathvector-rib`, `pathvector-policy`,
 and `pathvectord`, with a real e2e proof over an actual BGP session (see
-`pathvector-e2e/tests/role.rs` and the per-crate `RFC.md` files). OTC egress
+`tools/pathvector-e2e/tests/role.rs` and the per-crate `RFC.md` files). OTC egress
 enforcement now applies to both IPv4 and IPv6 routes (the IPv6 export-policy
 gap this depended on was closed — see the General section below). One
 non-blocking follow-up remains, tracked in the General section below: strict
@@ -53,7 +53,7 @@ mode (reject when only one side advertises Role).
 
 A Prometheus `/metrics` endpoint shipped 2026-07-01 (see CHANGELOG.md), covering
 session state, uptime timestamps, per-peer prefix counts, and session termination
-reasons. See `pathvectord/README.md` Observability section for the full metric
+reasons. See `crates/pathvectord/README.md` Observability section for the full metric
 reference. Three real-world usage gaps closed 2026-07-05 (found via
 BlockingArbiter-RS's Grafana dashboard, see CHANGELOG.md): a configured-but-never-
 established peer now gets zeroed gauges at startup/`AddPeer` instead of no series at
@@ -90,7 +90,7 @@ follow-ups from that work:
   zeroed but never removed when a peer is deconfigured. Fine for static peer sets;
   becomes unbounded growth for deployments that churn peers frequently via the
   dynamic-peer gRPC API. Fix: call a `remove_peer_series(peer_ip)` helper in
-  `pathvectord/src/metrics.rs` from the `RemovePeer` handling arm in
+  `crates/pathvectord/src/metrics.rs` from the `RemovePeer` handling arm in
   `daemon/mod.rs`, using the Prometheus recorder handle's descriptor-clear API
   (`metrics_exporter_prometheus::PrometheusHandle` does not currently expose a
   direct per-series clear — may require tracking the recorder handle in
@@ -112,7 +112,7 @@ older vendor gear — do this during capability negotiation. A session that cann
 recover requires manual `remove_peer` / `add_peer` intervention. The FSM already
 has the `UnsupportedCapability` NOTIFICATION subcode parsed; the fix is a retry
 loop in the connect/open path that drops the flagged capability and redials.
-See `pathvector-session/RFC.md` RFC 5492 deferred section.
+See `crates/pathvector-session/RFC.md` RFC 5492 deferred section.
 
 **Route flap dampening (RFC 2439)**
 A peer whose route oscillates rapidly (flap) causes repeated best-path
@@ -125,7 +125,7 @@ already in the event loop. `pathvector-rib` would own the penalty model;
 `pathvectord` wires the timer branch.
 
 **Lock contention risk in full-daemon policy re-evaluation (2026-07-02)**
-`DaemonState::reevaluate_all_import_policies` (`pathvectord/src/daemon/policy.rs`)
+`DaemonState::reevaluate_all_import_policies` (`crates/pathvectord/src/daemon/policy.rs`)
 holds `DaemonState`'s single write lock for the entire duration of a sweep over
 *every* configured peer's Adj-RIB-In, re-running import policy on each stored
 route. It's called automatically by the background task `install_rpki` spawns
@@ -186,8 +186,8 @@ found and fixed two real bugs, not just added tests around existing behavior:
 
 - **RFC 4271 §6.1 non-compliance**: a corrupted header (bad marker/length/type)
   was silently dropping the connection instead of sending the RFC-mandated
-  NOTIFICATION first. Fixed in `pathvector-session/src/transport/mod.rs` — see
-  `pathvector-session/RFC.md`'s new §6.1 section.
+  NOTIFICATION first. Fixed in `crates/pathvector-session/src/transport/mod.rs` — see
+  `crates/pathvector-session/RFC.md`'s new §6.1 section.
 - **FSM bug: `HoldTimerExpired` never scheduled a reconnect.** In all three
   states that handle it (OpenSent, OpenConfirm, Established), the
   `HoldTimerExpired` output list omitted `StartConnectRetryTimer` — present in
@@ -196,7 +196,7 @@ found and fixed two real bugs, not just added tests around existing behavior:
   disconnect`) is detected via hold-timer expiry rather than a socket error,
   this left the session stuck in `Idle` forever with no further reconnect
   attempt — requiring a full daemon restart or peer removal/re-add to recover.
-  Fixed in `pathvector-session/src/fsm/mod.rs`; existing
+  Fixed in `crates/pathvector-session/src/fsm/mod.rs`; existing
   `test_hold_timer_expired_in_*` tests never asserted on the retry timer,
   which is why this had gone unnoticed — all three now do.
 
@@ -213,7 +213,7 @@ decision to keep fixes in their own scoped PRs):
 - **No "Attribute Flags Error" detection on decode.** §4.3/§6.3 requires
   that well-known attributes have Transitive=1, and well-known/optional-
   non-transitive attributes have Partial=0; violations are UPDATE Message
-  Error subcode 4. `decode_attr_value` (`pathvector-session/src/message/update.rs`)
+  Error subcode 4. `decode_attr_value` (`crates/pathvector-session/src/message/update.rs`)
   reads the flags byte but never validates it against the expected flags for
   known attribute types (only stores it for the `Unknown`/unrecognized-type
   fallback). `UpdateMsgError::AttributeFlagsError` exists in the enum but is
@@ -268,7 +268,7 @@ decision to keep fixes in their own scoped PRs):
   consume the rest of the message by the RFC itself (their trailing
   fields are `read_remaining()`-style "rest of message" reads), so full
   consumption there is correct, not incidental; this was already noted in
-  `pathvector-session/RFC.md`'s §4 section and reconfirmed rather than
+  `crates/pathvector-session/RFC.md`'s §4 section and reconfirmed rather than
   re-derived. 3 new tests: a minimal (no-capabilities) OPEN with one
   trailing byte, an OPEN with a real capability plus one trailing byte
   (to rule out the check being accidentally tied to the opt_len=0 case),
@@ -289,19 +289,19 @@ not fixed here):
   finding of the audit so far).** §5.1.5 requires that LOCAL_PREF from an
   external peer MUST be ignored by the receiving speaker — this exists
   specifically so an eBGP peer can't manipulate our best-path selection.
-  `handle_update`'s attribute loop (`pathvectord/src/daemon/route.rs:944-964`)
+  `handle_update`'s attribute loop (`crates/pathvectord/src/daemon/route.rs:944-964`)
   captures `PathAttribute::LocalPref` with no `peer_type` check, and it flows
   unfiltered into `best_path.rs`'s comparator (the *first* tie-break step in
   the decision process). A malicious or misconfigured eBGP peer can send an
   arbitrary LOCAL_PREF (e.g. `u32::MAX`) and force its route to win
   best-path selection against routes we'd otherwise prefer. See
-  `RFC_AUDIT.md` §5 and the new ❌ row in `pathvectord/RFC.md`'s §9.2 table.
+  `RFC_AUDIT.md` §5 and the new ❌ row in `crates/pathvectord/RFC.md`'s §9.2 table.
   Fix: gate the `PathAttribute::LocalPref` capture (or its application to
   the route builder) on `peer_type == PeerType::Internal`, plus a test
   proving an eBGP-attached LOCAL_PREF is dropped, not honored.
   **Fixed 2026-07-18** (`fix/rfc4271-local-pref-ebgp-ignore`):
   `handle_update`'s `PathAttribute::LocalPref` match arm in
-  `pathvectord/src/daemon/route.rs` now only captures the value when
+  `crates/pathvectord/src/daemon/route.rs` now only captures the value when
   `peer_type == PeerType::Internal`; from any other peer type the
   attribute is silently ignored (route falls back to `LocalPref::DEFAULT`
   in `best_path.rs`), matching RFC 4271 §5.1.5's "MUST be ignored"
@@ -315,7 +315,7 @@ not fixed here):
   **Confederation exception closed 2026-08-04** (`feature/rfc5065-
   confederation-member-support`, item #128): the LOCAL_PREF accept guard
   now widens to `PeerType::Internal | PeerType::ConfedMember`. See
-  `pathvectord/RFC.md`'s RFC 5065 section for the full writeup.
+  `crates/pathvectord/RFC.md`'s RFC 5065 section for the full writeup.
   Two pre-existing tests asserted the old (vulnerable) behavior as
   correct — `test_handle_update_inserts_route_with_all_attributes` and
   `test_handle_update_mp_reach_announces_ipv4_route` both asserted an
@@ -361,7 +361,7 @@ not fixed here):
   4724 Graceful Restart's stale-route retention could reintroduce a
   peer-supplied LOCAL_PREF through a path other than `handle_update`.
   Codex review (and independent verification of the same code) closed
-  this out — `AdjRibIn<A>` (`pathvector-rib/src/adj_rib_in.rs`) stores
+  this out — `AdjRibIn<A>` (`crates/pathvector-rib/src/adj_rib_in.rs`) stores
   already-built `Route<A>` objects, not raw `PathAttribute`s to re-parse,
   and nothing in its stale-marking/GR-flush logic touches `local_pref` at
   all (stale marking is a boolean flag mutation, not attribute
@@ -372,7 +372,7 @@ not fixed here):
 - **Unrecognized transitive optional attributes cannot survive a relay
   through this router.** §5 requires unrecognized *transitive* optional
   attributes to be passed along to other peers (with Partial bit set to 1);
-  `Route`/`RareAttrs` (`pathvector-rib/src/route.rs`) have no field for an
+  `Route`/`RareAttrs` (`crates/pathvector-rib/src/route.rs`) have no field for an
   opaque/unknown attribute at all, so any such attribute is unconditionally
   dropped on RIB ingest, transitive or not. This is a design gap (needs a
   new field threaded through the whole route pipeline), not a one-line fix
@@ -406,13 +406,13 @@ not fixed here):
   exact lazy-allocate-on-first-write pattern already used for
   communities/cluster_list/etc.; `RouteBuilder` gained
   `.unknown_attribute(attr)` mirroring `.community(c)`. On ingest,
-  `handle_update`'s attribute-processing loop (`pathvectord/src/daemon/route.rs`)
+  `handle_update`'s attribute-processing loop (`crates/pathvectord/src/daemon/route.rs`)
   gained a new match arm for `PathAttribute::Unknown` guarded on both flag
   bits — matching RFC 4271 §5's precise text ("Unrecognized non-transitive
   optional attributes MUST be quietly ignored and not passed along") —
   wired into both the IPv4 and IPv6 `RouteBuilder` construction sites. On
   egress, both `route_to_attributes` and `route_v6_to_attributes`
-  (`pathvectord/src/outbound.rs`) gained a call to a new shared
+  (`crates/pathvectord/src/outbound.rs`) gained a call to a new shared
   `unknown_attrs_to_path_attributes` helper, forwarding unconditionally
   regardless of peer type — matching how OTC (RFC 9234 §3, also
   optional+transitive) is already handled, since RFC 4271 §5 doesn't gate
@@ -420,9 +420,9 @@ not fixed here):
 
   4 new tests: `test_handle_update_stores_unrecognized_transitive_attribute`
   and `test_handle_update_quietly_ignores_unrecognized_non_transitive_attribute`
-  (ingest, `pathvectord/src/daemon/mod.rs`),
+  (ingest, `crates/pathvectord/src/daemon/mod.rs`),
   `unrecognized_transitive_attribute_is_forwarded_with_optional_transitive_flags`
-  (egress, `pathvectord/src/outbound.rs`), plus `UnknownAttribute`'s own
+  (egress, `crates/pathvectord/src/outbound.rs`), plus `UnknownAttribute`'s own
   unit tests in `pathvector-types`. Real-teeth verified: removed the new
   `handle_update` match arm and confirmed the storage test failed with
   the exact expected diagnostic (0 stored instead of 1); separately
@@ -435,13 +435,13 @@ not fixed here):
   complete decode → storage → RIB → outbound-reconstruction → encode
   pipeline through a real relay, and a GoBGP CLI's rendered RIB text can't
   assert an exact re-encoded flags octet anyway. Added
-  `pathvector-e2e/src/bin/mock_bgp_attr_peer.rs` (a `source` role that
+  `tools/pathvector-e2e/src/bin/mock_bgp_attr_peer.rs` (a `source` role that
   injects an unrecognized Optional+Transitive attribute with Partial
   clear, plus an unrecognized Optional-only non-transitive negative
   control; an `observer` role that decodes pathvectord's re-advertised
   UPDATE with the real wire codec and logs a `SCENARIO_OUTCOME:` line) and
   `UnknownTransitiveAttrHarness`/`unknown_transitive_attribute_relayed_with_partial_bit_set`
-  (`pathvector-e2e/tests/unknown_transitive_attribute.rs`). Real-teeth
+  (`tools/pathvector-e2e/tests/unknown_transitive_attribute.rs`). Real-teeth
   verified in two independent places: disabling `pathvector-session`'s
   Partial-bit-setting logic failed the test with `partial_bit_set=false`;
   separately widening `pathvectord`'s attribute-storage guard to also
@@ -466,7 +466,7 @@ audit** — found 2026-07-16, same `RFC_AUDIT.md` pass as #12/#13 above
 - **Unrecognized OPEN optional parameter types are silently skipped, not
   rejected.** §6.2 requires NOTIFICATION(OPEN Error, Unsupported Optional
   Parameters) for a parameter type the implementation doesn't recognize.
-  `decode_capabilities` (`pathvector-session/src/message/open.rs:91-108`)
+  `decode_capabilities` (`crates/pathvector-session/src/message/open.rs:91-108`)
   has a comment saying as much: "Unknown parameter types are silently
   skipped." See `RFC_AUDIT.md` §6.2.
   **Fixed 2026-07-31** (`fix/rfc4271-unrecognized-optional-parameter-and-attribute`).
@@ -479,7 +479,7 @@ audit** — found 2026-07-16, same `RFC_AUDIT.md` pass as #12/#13 above
   parameter, and doesn't touch this clause at all. `decode_capabilities`
   now returns a new `CodecError::UnsupportedOptionalParameter { param_type }`
   instead of skipping; `header_error_notification`
-  (`pathvector-session/src/transport/mod.rs`) maps it to
+  (`crates/pathvector-session/src/transport/mod.rs`) maps it to
   NOTIFICATION(OPEN Error, `OpenMsgError::UnsupportedOptionalParameter`)
   with no Data (§6.2 doesn't require one for this subcode, unlike
   Unsupported Version Number's fallback-version requirement). The
@@ -504,7 +504,7 @@ audit** — found 2026-07-16, same `RFC_AUDIT.md` pass as #12/#13 above
   NOTIFICATION(UPDATE Error, Unrecognized Well-known Attribute) for this
   case specifically — distinct from the legitimate "accept an unrecognized
   *optional* attribute" path. `decode_attr_value`'s fallback arm
-  (`pathvector-session/src/message/update.rs:534-541`) doesn't check the
+  (`crates/pathvector-session/src/message/update.rs:534-541`) doesn't check the
   Optional bit before treating any unrecognized type code as `Unknown`.
   See `RFC_AUDIT.md` §6.3.
   **Fixed 2026-07-31** (same branch as the §6.2 fix above). Fetched RFC
@@ -525,7 +525,7 @@ audit** — found 2026-07-16, same `RFC_AUDIT.md` pass as #12/#13 above
   pre-existing sole session-reset case (a duplicated MP_REACH_NLRI/
   MP_UNREACH_NLRI, RFC 7606 §3(g)) always used a hardcoded Malformed
   Attribute List NOTIFICATION with no data —
-  `pathvector-session/src/transport/mod.rs`'s `handle_malformed_update`
+  `crates/pathvector-session/src/transport/mod.rs`'s `handle_malformed_update`
   now reads the actual `NotificationError`/data off whichever error
   triggered the reset instead of hardcoding, so both cases share one code
   path instead of a special-cased duplicate. 3 new decode-level tests
@@ -579,7 +579,7 @@ audit** — found 2026-07-16, same `RFC_AUDIT.md` pass as #12/#13 above
   `MockTransport` with a pre-decoded `MalformedUpdate`, exercising neither
   the decoder nor the codec's wire encoding. Added
   `test_raw_unrecognized_well_known_attribute_sends_real_notification_bytes`
-  (`pathvector-session/tests/transport.rs`) which sends a hand-rolled raw
+  (`crates/pathvector-session/tests/transport.rs`) which sends a hand-rolled raw
   UPDATE frame over a real loopback TCP socket and decodes the resulting
   NOTIFICATION with the real `BgpCodec` on the peer's side — the full
   raw-bytes-in, raw-bytes-out round trip the PR description had claimed.
@@ -593,7 +593,7 @@ audit** — found 2026-07-16, same `RFC_AUDIT.md` pass as #12/#13 above
   lacked: a separate-container mock peer plus an unaffected control peer
   alongside it). Added an `unrecognized-well-known-attribute` scenario to
   `mock_bgp_fault_peer.rs` and `unrecognized_well_known_attribute_resets_session`
-  (`pathvector-e2e/tests/fault_injection.rs`), asserting the exact
+  (`tools/pathvector-e2e/tests/fault_injection.rs`), asserting the exact
   `NotificationError` variant and Data field bytes via the fault peer's
   `SCENARIO_OUTCOME:` log, plus that `FaultInjectionHarness`'s GoBGP control
   peer stays Established throughout. Real-teeth verified: temporarily
@@ -627,7 +627,7 @@ proof and deliberately deferred rather than fixed, documented below.
 Original finding (kept for history):
 
 - **`handle_incoming_connection`'s BGP-ID comparison
-  (`pathvector-session/src/transport/mod.rs:634-637`,
+  (`crates/pathvector-session/src/transport/mod.rs:634-637`,
   `should_close_outbound = local_bgp_id > peer_id`) is backwards relative
   to RFC 4271 §6.8.** The RFC says: retain the connection *initiated by*
   the higher-ID speaker. This codebase's existing connection is always the
@@ -654,7 +654,7 @@ Original finding (kept for history):
 - **Also found in the same section:** neither `on_open_sent`'s nor
   `on_open_confirm`'s `CollisionDetected` FSM arm sends the RFC-required
   NOTIFICATION(Cease, ConnectionCollisionResolution) before closing — see
-  `RFC_AUDIT.md` §6.8 for detail. The corresponding `pathvectord/RFC.md`
+  `RFC_AUDIT.md` §6.8 for detail. The corresponding `crates/pathvectord/RFC.md`
   rows (previously wrongly marked ✅, one with no test at all backing the
   claim) have been corrected to ❌, and `RFC_REQUIREMENTS.md`'s §8 row
   flipped from ✅ to ⚠️.
@@ -772,7 +772,7 @@ here):
   **Fixed 2026-07-18** (`fix/rfc4271-bestpath-tiebreak-f-g`). Added
   `Route::peer_bgp_id: Option<Ipv4Addr>` (set via
   `RouteBuilder::peer_bgp_id`), populated at ingest time in
-  `pathvectord/src/daemon/route.rs`'s `handle_update` from the daemon's
+  `crates/pathvectord/src/daemon/route.rs`'s `handle_update` from the daemon's
   existing `rib.peer_bgp_ids` map (already maintained per-peer at
   `on_established`/termination for ORIGINATOR_ID fallback — this fix reuses
   that data rather than introducing new state). `best_path.rs`'s comparator
@@ -781,7 +781,7 @@ here):
   unconditional final tie-breaker). When either side's `peer_bgp_id` is
   `None` (e.g. locally originated routes), step (f) is skipped and (g)
   decides, preserving the pre-fix behavior for that case. Along the way,
-  found and corrected a **mislabeled row** in `pathvector-rib/RFC.md`: its
+  found and corrected a **mislabeled row** in `crates/pathvector-rib/RFC.md`: its
   "Step 10" row claimed "Prefer route from peer with lowest router-id (BGP
   Identifier)" was ✅ implemented and tested, citing
   `test_select_best_tiebreak_lower_peer_ip` — but that test and the code it
@@ -815,7 +815,7 @@ here):
   risk e2e proofs exist to catch), leaving the comparator's own internal
   logic — already unit+proptest covered in isolation — as the only
   remaining surface. Revisit if a future confidence review disagrees.
-- **(Documentation correction, not necessarily a code bug)** `pathvectord/RFC.md`
+- **(Documentation correction, not necessarily a code bug)** `crates/pathvectord/RFC.md`
   claimed withdrawals bypass MRAI per an "RFC 4271 §9.2.1.1 explicit
   exemption" — there is no such exemption in the actual RFC text, which
   says MRAI applies to "advertisement **and/or withdrawal**." The
@@ -841,7 +841,7 @@ areas the existing test suite never covered:
   routes per §4.2, drop our *old* connection, and move to `Connect` to
   accept the new one — not reject the new connection as an ordinary
   collision. `handle_incoming_connection`'s `State::Established` arm
-  (`pathvector-session/src/transport/mod.rs:666-673`) doesn't check GR
+  (`crates/pathvector-session/src/transport/mod.rs:666-673`) doesn't check GR
   status at all; it always rejects. Practical effect: a legitimately-
   restarting GR-capable peer's reconnection attempt gets silently
   rejected, likely forcing it to wait out our Hold Timer before we
@@ -910,9 +910,9 @@ areas the existing test suite never covered:
   wire-encoded EOR, the `tokio::select!` timer branch, and catch-up-dump
   delivery over an actual session — the Docker e2e job passed but no e2e
   config exercised `selection_deferral_time` at all. Added a new mock peer
-  binary (`pathvector-e2e/src/bin/mock_bgp_gr_peer.rs`) with two scenarios
-  and a `SelectionDeferralHarness` (`pathvector-e2e/src/lib.rs`), exercised
-  by two new tests in `pathvector-e2e/tests/selection_deferral.rs`:
+  binary (`tools/pathvector-e2e/src/bin/mock_bgp_gr_peer.rs`) with two scenarios
+  and a `SelectionDeferralHarness` (`tools/pathvector-e2e/src/lib.rs`), exercised
+  by two new tests in `tools/pathvector-e2e/tests/selection_deferral.rs`:
   `route_withheld_from_observer_until_deferral_timer_expires` (a GR peer
   that announces a route and never sends EOR — proves the route reaches
   pathvectord's own Loc-RIB but is withheld from an observer peer until the
@@ -937,9 +937,9 @@ areas the existing test suite never covered:
   incorrectly releases on any one peer's EOR" — both look identical with
   only one GR peer configured. Added `eor-immediately` scenario to
   `mock_bgp_gr_peer.rs` and `TwoSourceSelectionDeferralHarness`
-  (`pathvector-e2e/src/lib.rs`); new test
+  (`tools/pathvector-e2e/src/lib.rs`); new test
   `fast_eor_from_one_source_does_not_release_wait_set_for_the_other`
-  (`pathvector-e2e/tests/selection_deferral.rs`) runs two independent GR
+  (`tools/pathvector-e2e/tests/selection_deferral.rs`) runs two independent GR
   peers — one sends EOR immediately, the other withholds it forever —
   and asserts the fast peer's EOR isn't mistaken for satisfying the slow
   peer's; only the Selection_Deferral_Timer itself eventually releases the
@@ -1011,7 +1011,7 @@ areas the existing test suite never covered:
   value, then the authoritative-per-RFC last instance saying EOR-only)
   would incorrectly keep using the earlier 120, never even reaching the
   true last instance. Extracted a new `extract_gr_capability()` function
-  (`pathvectord/src/daemon/peer.rs`) that finds the actual **last**
+  (`crates/pathvectord/src/daemon/peer.rs`) that finds the actual **last**
   `GracefulRestart` instance in the list first, then interprets *that*
   instance's `restart_time`/flags — matching the RFC exactly regardless
   of which position(s) happen to carry a non-zero value. The existing
@@ -1038,7 +1038,7 @@ narrower:
 
 - **Security-relevant — malformed-length OTC uses the wrong RFC 7606
   policy.** §5 explicitly requires "treat-as-withdraw" for an OTC attribute
-  with length ≠ 4. `rfc7606_policy()` (`pathvector-session/src/message/update.rs:60-71`)
+  with length ≠ 4. `rfc7606_policy()` (`crates/pathvector-session/src/message/update.rs:60-71`)
   doesn't special-case `ATTR_ONLY_TO_CUSTOMER`, so it falls into the
   generic `AttributeDiscard` arm — the malformed attribute is silently
   dropped and the route is otherwise accepted normally, as if OTC had
@@ -1070,7 +1070,7 @@ narrower:
 - **Peer-side duplicate/conflicting Role Capabilities aren't detected.**
   §4.2 requires rejecting the connection (Role Mismatch) if a peer sends
   2+ Role Capabilities with *differing* values (identical duplicates are
-  fine). `validate_open`'s peer-role extraction (`pathvector-session/src/fsm/mod.rs:712-715`)
+  fine). `validate_open`'s peer-role extraction (`crates/pathvector-session/src/fsm/mod.rs:712-715`)
   takes only the first `Capability::Role` instance via `find_map` and
   never inspects subsequent ones — the exact same code shape as the RFC
   4724 GR "first instance wins" bug (TODO #17) found in the prior audit
@@ -1109,7 +1109,7 @@ below, which deserved prompt attention):
   withdrawn.** RFC 7606 §3(d) explicitly revises RFC 4271 §6.3: "If any
   of the well-known mandatory attributes are not present in an UPDATE
   message, then 'treat-as-withdraw' MUST be used" — not session reset.
-  `pathvectord/src/daemon/route.rs:1011-1049` sends a NOTIFICATION
+  `crates/pathvectord/src/daemon/route.rs:1011-1049` sends a NOTIFICATION
   (`MissingWellKnownAttribute`) and tears down the session instead. The
   existing test asserting this behavior, `test_rfc7606_missing_mandatory_resets_session`,
   is itself misnamed — it invokes RFC 7606 while asserting exactly the
@@ -1121,7 +1121,7 @@ below, which deserved prompt attention):
   omit ORIGIN or AS_PATH once tears down the whole session, rather than
   just dropping the one bad route. This is precisely the failure mode
   RFC 7606 exists to eliminate. See `RFC_AUDIT.md`'s RFC 7606 §3 section
-  for full detail. Corrected the misleading `pathvector-session/RFC.md`
+  for full detail. Corrected the misleading `crates/pathvector-session/RFC.md`
   row and the earlier RFC 4271 §5 verdict (left visible with a
   correction note rather than silently edited). **Fixed 2026-07-16**
   (`fix/rfc7606-missing-mandatory-attribute`): the mandatory-attribute
@@ -1139,7 +1139,7 @@ below, which deserved prompt attention):
   fix (`treat_as_withdraw_v6` in `route.rs`) initially shipped with *zero*
   test coverage — every test above used traditional IPv4 NLRI only; added
   `missing_origin_withdraws_preexisting_v6_route_for_same_prefix`
-  (`pathvectord/src/daemon/mod.rs`) to close that gap, real-teeth verified
+  (`crates/pathvectord/src/daemon/mod.rs`) to close that gap, real-teeth verified
   by reverting just the v6 drain block (not the already-covered v4 logic)
   and confirming this specific test — and only this one — fails.
 
@@ -1150,7 +1150,7 @@ below, which deserved prompt attention):
   implemented, and it took four rounds across two crates to close properly:**
 
   1. **Daemon-layer gap.** `handle_update`'s mandatory-attribute check
-     (`pathvectord/src/daemon/route.rs`) only ran when the message had at
+     (`crates/pathvectord/src/daemon/route.rs`) only ran when the message had at
      least one recognized announced NLRI (`has_any_announces`). An UPDATE
      carrying path attributes (e.g. AS_PATH but no ORIGIN) with no
      traditional NLRI, no MP_REACH_NLRI, and no MP_UNREACH_NLRI bypassed the
@@ -1166,7 +1166,7 @@ below, which deserved prompt attention):
      New tests: `missing_nlri_update_with_attributes_resets_session`,
      `legacy_empty_update_no_notification`, `mp_unreach_only_eor_no_notification`.
   2. **Transport-layer gap.** The same §5.2 escalation was missing in
-     `pathvector-session/src/transport/mod.rs`'s `handle_malformed_update`
+     `crates/pathvector-session/src/transport/mod.rs`'s `handle_malformed_update`
      — a *decode-time* attribute error (e.g. a malformed NEXT_HOP, caught by
      the codec and classified `TreatAsWithdraw`) on an NLRI-less message was
      forwarded as an ordinary treat-as-withdraw before the daemon ever saw
@@ -1418,7 +1418,7 @@ below, which deserved prompt attention):
   actual *production wiring* — that `SessionEstablished`'s bilateral
   negotiation check really does reach `BgpCodec` through
   `BgpTransport::set_four_byte_asn` and changes real decode behavior.
-  Added two real-TCP integration tests to `pathvector-session/tests/transport.rs`:
+  Added two real-TCP integration tests to `crates/pathvector-session/tests/transport.rs`:
   `test_aggregator_decoding_when_four_byte_asn_negotiated_bilaterally`
   (both sides advertise `FourByteAsn`; an 8-byte AGGREGATOR is accepted, a
   6-byte one discarded) and `test_aggregator_decoding_when_four_byte_asn_not_negotiated`
@@ -1447,7 +1447,7 @@ diagnostic-quality only:
   capability value.** RFC 5492 §5 requires each rejected capability be
   "encoded in the same way as it would be encoded in the OPEN message"
   (full Code/Length/Value). `encode_unsupported_capabilities`
-  (`pathvector-session/src/fsm/mod.rs:759-766`) deliberately encodes
+  (`crates/pathvector-session/src/fsm/mod.rs:759-766`) deliberately encodes
   `[code, 0x00]` only, omitting the value. This means a peer receiving
   this NOTIFICATION can see *that* a capability was rejected and its
   code, but not *which variant* (e.g. which specific AFI/SAFI) caused
@@ -1458,7 +1458,7 @@ diagnostic-quality only:
   only RFC 8810 updates RFC 5492, and it only revises Capability Code IANA
   registration ranges (splitting "Private Use" into First-Come-First-Served/
   Experimental/Reserved), unrelated to error handling or the Data field.
-  Made `encode_capability_value` (`pathvector-session/src/message/open.rs`)
+  Made `encode_capability_value` (`crates/pathvector-session/src/message/open.rs`)
   `pub(crate)` and re-exported it via `message/mod.rs`, then rewrote
   `encode_unsupported_capabilities` (`fsm/mod.rs`) to build the real
   `code(1) + length(1) + value` TLV per capability using that same
@@ -1501,7 +1501,7 @@ audit:
   the *one* non-fatal error, meaning the session shouldn't necessarily be
   torn down for it — it signals a transient "cache still rebuilding"
   condition, and the router should keep retrying with Reset Queries. The
-  `Pdu::ErrorReport` handling in `pathvector-rpki/src/client.rs` (lines
+  `Pdu::ErrorReport` handling in `crates/pathvector-rpki/src/client.rs` (lines
   443-460) only special-cases `ERROR_CODE_UNSUPPORTED_PROTOCOL_VERSION`;
   every other code, including 2, falls through to a uniform
   `return Err(RtrError::ErrorReported {...})`. Likely still eventually
@@ -1656,13 +1656,13 @@ audit:
   rightmost ASN; AS_CONFED_SEQUENCE/AS_CONFED_SET-final (or empty path)
   substitutes *the local speaker's own AS number*; any other final
   segment type yields a "never matches" sentinel. `AsPath::origin_as()`
-  (`pathvector-types/src/aspath.rs:307-312`) instead searches backward
+  (`crates/pathvector-types/src/aspath.rs:307-312`) instead searches backward
   past confederation/Set segments for the nearest earlier plain
   `Sequence` segment — a materially different AS number can end up
   being checked against the VRP database in a confederation deployment
   (this project supports RFC 5065 confederations), which could flip a
   Valid/Invalid/NotFound verdict incorrectly. This function is shared
-  beyond ROV (`pathvector-rib/adj_rib_in.rs`, `pathvector-policy/action.rs`),
+  beyond ROV (`crates/pathvector-rib/adj_rib_in.rs`, `crates/pathvector-policy/action.rs`),
   so a fix needs to thread the local ASN into its signature — a real API
   change, not a one-line patch. See `RFC_AUDIT.md`'s RFC 6811 section.
 
@@ -1673,11 +1673,11 @@ audit:
   `None` (RFC 6811's "NONE" sentinel) — instead of searching backward
   past confederation/Set segments for an earlier plain `Sequence`.
   `RoaValidityCondition` (the one production caller, in
-  `pathvector-policy/src/rpki.rs`) gained a `local_as: Asn` field;
+  `crates/pathvector-policy/src/rpki.rs`) gained a `local_as: Asn` field;
   `pathvectord`'s `install_rpki_import_terms` threads
   `Asn::new(self.rib.local_as)` through at construction.
 
-  Two tests in `pathvector-types/src/aspath.rs` had actively codified
+  Two tests in `crates/pathvector-types/src/aspath.rs` had actively codified
   the bug as if it were correct behavior —
   `test_aspath_origin_as_skips_non_sequence_segments` and
   `test_aspath_origin_as_none_without_sequence` — both rewritten with
@@ -1700,7 +1700,7 @@ audit:
   empty AS_PATH (a locally originated route) now validates against
   `local_as` instead of being silently exempted from ROV. The old
   `empty_as_path_never_matches_and_never_panics` test in
-  `pathvector-policy/src/rpki.rs` had encoded "never matches" as
+  `crates/pathvector-policy/src/rpki.rs` had encoded "never matches" as
   correct — per RFC 6811 §2 that's simply wrong (empty AS_PATH
   substitutes the local speaker's own AS number, the same as a
   confederation-final path), so it was rewritten as
@@ -1713,13 +1713,13 @@ audit:
   Also corrected two stale caveats in `RFC_REQUIREMENTS.md` discovered
   while updating this row: the RFC 6810 and RFC 8210 rows still cited
   the Error Code 2 gap that PR 8 (`fix/rfc8210-error-code-2-no-data-available`)
-  had already fixed at the crate-level `pathvector-rpki/RFC.md`, but
+  had already fixed at the crate-level `crates/pathvector-rpki/RFC.md`, but
   the top-level summary table was never updated to match — both
   flipped from ⚠️ to ✅.
 
   **Second gap found by Codex's PR review, same PR** — the initial fix
   above got the "NONE" origin (terminal `AS_SET`) sentinel wrong.
-  `RoaValidityCondition::matches` (`pathvector-policy/src/rpki.rs`) used
+  `RoaValidityCondition::matches` (`crates/pathvector-policy/src/rpki.rs`) used
   to short-circuit to `false` whenever `origin_as()` returned `None`,
   treating "NONE" as "exempt from ROV" — but RFC 6811 §2 is explicit
   that "NONE" only means "cannot be Matched by any VRP", not "skip
@@ -1737,12 +1737,12 @@ audit:
   instead of short-circuiting, so the existing `RoaTable::validate`
   covering-walk naturally produces `Invalid` (covered) or `NotFound`
   (uncovered) instead of a silent non-match. `RoaTable::validate`
-  (`pathvector-rpki/src/table.rs`) gained an explicit `e.asn != 0` guard
+  (`crates/pathvector-rpki/src/table.rs`) gained an explicit `e.asn != 0` guard
   on the match condition — defense-in-depth mirroring the RFC
   pseudo-code's own `entry->origin_as != 0` check, so this isn't just
   relying on "no real VRP has ASN 0" as an unstated assumption.
 
-  Two new tests in `pathvector-policy/src/rpki.rs`:
+  Two new tests in `crates/pathvector-policy/src/rpki.rs`:
   `terminal_as_set_origin_none_is_invalid_when_covered_by_a_roa` and
   `terminal_as_set_origin_none_is_not_found_when_uncovered`. Real-teeth
   verified: both failed against the pre-fix short-circuit-to-`false`
@@ -1753,7 +1753,7 @@ audit:
   result").
 
   Separately, CI caught a real gap in the first fix's own "full
-  workspace call-site sweep" claim: `pathvector-types/README.md` embeds
+  workspace call-site sweep" claim: `crates/pathvector-types/README.md` embeds
   a doctest (`assert_eq!(path.origin_as(), Some(...))`) that Cargo's
   doctest runner compiles and runs alongside `.rs`-file doctests, but an
   earlier `grep --include="*.rs"` sweep for call sites structurally
@@ -1776,7 +1776,7 @@ were applied to the live table while the serial and notification waited for End 
 Data, and several invalidation paths cleared the table silently (#88); and the
 Expire Interval was never enforced (#86). All four are fixed in one series (state
 machine in `protocol.rs`, publication boundary in `cache.rs`, timers in `timers.rs`);
-see CHANGELOG 2026-11-24 and `pathvector-rpki/RFC.md`. (#92 was fixed
+see CHANGELOG 2026-11-24 and `crates/pathvector-rpki/RFC.md`. (#92 was fixed
 2026-12-04, see `DECISIONS.md` ADR-028; #93 the same day, see ADR-029.) Follow-ups
 tracked as their own issues: #89, #91, #94. Also: `pathvectord` should call
 `RtrConfig::validate()` when loading `[daemon.rpki]` timers (not done here — outside
@@ -1813,7 +1813,7 @@ list. Found 2026-07-16, diagnostic only, not fixed here:
 
 - **RFC 7607 (AS 0 processing) was completely untracked despite being
   correctly implemented and tested.** Pure documentation gap — added to
-  `RFC_REQUIREMENTS.md` and a new section in `pathvectord/RFC.md`; no code
+  `RFC_REQUIREMENTS.md` and a new section in `crates/pathvectord/RFC.md`; no code
   change needed.
 - **RFC 1997's well-known communities (NO_EXPORT/NO_ADVERTISE/NO_EXPORT_SUBCONFED)
   are defined and decodable, but their RFC-mandated propagation restriction
@@ -1829,8 +1829,8 @@ list. Found 2026-07-16, diagnostic only, not fixed here:
   Fetched RFC 1997 directly rather than relying on trained-in memory of
   "how BGP communities generally work," per this project's standing
   discipline. New `pathvector_rib::outbound::is_export_suppressed()`
-  (`pathvector-rib/src/outbound.rs`) gates `propagate_prefix`/
-  `propagate_prefix_v6` in `pathvectord/src/outbound.rs`, called right
+  (`crates/pathvector-rib/src/outbound.rs`) gates `propagate_prefix`/
+  `propagate_prefix_v6` in `crates/pathvectord/src/outbound.rs`, called right
   after the export policy evaluates a route as `Accept` — a suppressed
   route is treated exactly like a rejecting export policy (withdraw if
   previously advertised, no-op otherwise), reusing the existing `Decision::Reject`
@@ -1843,10 +1843,10 @@ list. Found 2026-07-16, diagnostic only, not fixed here:
   confederation itself"), `NO_EXPORT`'s confederation boundary collapses to
   the plain AS boundary for today's deployment shape, identical to
   `NO_EXPORT_SUBCONFED`. Documented this collapse explicitly in
-  `is_export_suppressed()`'s doc comment and in `pathvectord/RFC.md`'s new
+  `is_export_suppressed()`'s doc comment and in `crates/pathvectord/RFC.md`'s new
   RFC 1997 section, rather than silently treating the two constants the
   same without explanation. Added 7 new regression tests in
-  `pathvectord/src/outbound.rs`'s `propagate_tests` module (v4 + v6):
+  `crates/pathvectord/src/outbound.rs`'s `propagate_tests` module (v4 + v6):
   `test_propagate_prefix_no_advertise_suppresses_ebgp_announcement`,
   `test_propagate_prefix_no_advertise_suppresses_ibgp_announcement`,
   `test_propagate_prefix_no_export_suppresses_ebgp_but_allows_ibgp`,
@@ -1877,17 +1877,17 @@ list. Found 2026-07-16, diagnostic only, not fixed here:
   normative content is that a vendor's "set" directive's treatment of
   well-known communities (strip vs. preserve — implementations diverge)
   MUST be documented and MUST NOT change once a community becomes
-  newly-well-known. `SetCommunities::apply()` (`pathvector-policy/src/action.rs`)
+  newly-well-known. `SetCommunities::apply()` (`crates/pathvector-policy/src/action.rs`)
   replaces the entire community list unconditionally, matching the
   Junos/Huawei/Brocade model — documented this explicitly in
-  `pathvector-policy/RFC.md`'s RFC 1997 section, which previously said
+  `crates/pathvector-policy/RFC.md`'s RFC 1997 section, which previously said
   nothing about how `SetCommunities` treats well-known values. Confirmed
   the suppression check's ordering (post-policy) was already correct —
   it's the only sensible interpretation, since an operator using policy to
   strip `NO_EXPORT` before re-advertising to a specific customer is a real
   and common technique — but it was previously implicit, not
   regression-guarded. Added two new tests to
-  `pathvectord/src/outbound.rs`'s `propagate_tests`:
+  `crates/pathvectord/src/outbound.rs`'s `propagate_tests`:
   `test_propagate_prefix_export_policy_added_no_advertise_suppresses_announcement`
   (a `NO_ADVERTISE` added by an `AddCommunity` policy action must suppress,
   even though the Loc-RIB route never carried it) and
@@ -1910,14 +1910,14 @@ list. Found 2026-07-16, diagnostic only, not fixed here:
   **Second Codex round on the same PR**: the ordering fix's own regression
   coverage exercised `AddCommunity`/`RemoveCommunity` but not
   `SetCommunities` — the pre-existing `test_set_communities`
-  (`pathvector-policy/src/action.rs`) only ever used ordinary `65000:*`
+  (`crates/pathvector-policy/src/action.rs`) only ever used ordinary `65000:*`
   values, so a future change special-casing well-known communities inside
   `SetCommunities::apply()` (e.g. preserving them the way Cisco IOS XR
   does) could pass every cited test while silently violating RFC 8642's
   documented, stability-required behavior. Added
   `test_set_communities_replaces_well_known_communities`, starting the
   route with `NO_EXPORT`/`NO_ADVERTISE` present and asserting `set`
-  replaces them too, and cited it in `pathvector-policy/RFC.md`.
+  replaces them too, and cited it in `crates/pathvector-policy/RFC.md`.
   **Real-teeth verified**: temporarily patched `SetCommunities::apply()`
   to preserve `is_well_known()` communities across `set` (the exact
   regression shape Codex described), confirmed the new test failed while
@@ -1972,7 +1972,7 @@ list. Found 2026-07-16, diagnostic only, not fixed here:
   outbound LOCAL_PREF/NEXT_HOP/MED rules, AS_CONFED-segment stripping (plus
   a latent strip-then-prepend ordering bug found and fixed along the way),
   and the two new RFC 5065 §5 malformed-AS_PATH session-reset checks. See
-  `pathvectord/RFC.md`'s RFC 5065 section for the full requirement-by-
+  `crates/pathvectord/RFC.md`'s RFC 5065 section for the full requirement-by-
   requirement writeup.
   **2026-08-05 correction (external review of PR #51):** four blocking
   issues found and fixed — external OPENs/`FourByteAsn` weren't using the
@@ -2028,14 +2028,14 @@ list. Found 2026-07-16, diagnostic only, not fixed here:
   produces the expected split: a confed segment surviving the downgraded
   wire AS_PATH toward a fellow `ConfedMember` peer (RFC 5065 §5.3) while
   AS4_PATH excludes it entirely. Added
-  `pathvector-e2e/src/bin/mock_bgp_as4path_peer.rs` (a `confed-source`
+  `tools/pathvector-e2e/src/bin/mock_bgp_as4path_peer.rs` (a `confed-source`
   role advertising `FourByteAsn` that sends AS_PATH =
   `[AS_CONFED_SEQUENCE, 4-byte ASN]`; a `two-byte-observer` role that
   omits `FourByteAsn` so pathvectord downgrades that session, then
   decodes the real wire bytes) and `As4PathConfedHarness` — both mock
   peers configured as fellow confederation Member-AS peers. New test
   `as4_path_excludes_confed_segment_while_wire_as_path_keeps_it`
-  (`pathvector-e2e/tests/as4path_confed.rs`). Real-teeth verified:
+  (`tools/pathvector-e2e/tests/as4path_confed.rs`). Real-teeth verified:
   temporarily removed the `strip_confed_segments()` call, confirmed the
   test failed with `as4_path_excludes_confed_segments=false`, reverted
   (clean no-op diff) and reconfirmed passing. Also caught and fixed an
@@ -2076,7 +2076,7 @@ list. Found 2026-07-16, diagnostic only, not fixed here:
   `local_pref_survives_relay_from_confed_member`,
   `med_is_preserved_when_relayed_to_confed_member`, and
   `no_export_subconfed_suppresses_advertisement_to_confed_member`
-  (`pathvector-e2e/tests/confederation.rs`), backed by two new
+  (`tools/pathvector-e2e/tests/confederation.rs`), backed by two new
   `ConfederationHarness` methods and two new well-known-prefix constants.
   Real-teeth verified all four independently (LOCAL_PREF guard narrowed to
   `Internal`-only, NEXT_HOP `next_hop_self` gate removed, `strip_med`
@@ -2098,7 +2098,7 @@ regression-file replay during PR 4 work (unrelated to that PR's own
 changes; confirmed by reproducing on a clean `main` checkout). Not a
 production bug: `notification.rs`'s `OpenMsgError::from_u8`/`as_u8` mapping
 for subcode 11 (RoleMismatch, RFC 9234 §5.1) is correct and symmetric.
-The bug was in `pathvector-session/src/framing/prop_tests.rs`'s
+The bug was in `crates/pathvector-session/src/framing/prop_tests.rs`'s
 `Arbitrary`-style generator: it was never updated when `RoleMismatch` was
 added to the enum, so it could still construct `OpenMsgError::Unknown(11)`
 — a value that can never actually arise from decoding real wire bytes,
@@ -2145,7 +2145,7 @@ integration rather than direct unit tests.
 - `pathvector-rib`: `select_best` steps, `LocRib`/`AdjRibIn`/`AdjRibOut` mutation and consistency.
 - `pathvectord::propagate_prefix`, `flush_updates`, `prepare_outbound`: all pure functions;
   testable with `StubRibView` (no `DaemonState` construction needed).
-- `pathvector/src/dashboard`: `apply_peer_event` / `apply_route_event` — pure state-mutation;
+- `crates/pathvector/src/dashboard`: `apply_peer_event` / `apply_route_event` — pure state-mutation;
   15 tests cover all event variants, error paths, and upsert semantics.
 
 **Layer 2 — Property tests (proptests)**
@@ -2189,18 +2189,18 @@ integration rather than direct unit tests.
 - `pathvectord` clock/timer behaviour (hold timer, connect-retry timer) — no `Clock` trait
   injection yet. Deferred until MRAI or dampening requires it.
 - `pathvector-client` conversion layer fuzz target — deferred until proto types stabilise.
-- `pathvectord/src/daemon.rs` (96.5%, ~194 missed lines) — async event-loop branches
+- `crates/pathvectord/src/daemon.rs` (96.5%, ~194 missed lines) — async event-loop branches
   (session events, peer state transitions, route update handlers) require a mock session
   harness or lightweight integration scaffolding to drive the event loop without real TCP.
-- `pathvector-sys/src/tcp.rs` (94.9%) — missed lines likely require real socket setup or
+- `crates/pathvector-sys/src/tcp.rs` (94.9%) — missed lines likely require real socket setup or
   Linux-only TCP MD5 paths; investigate whether mock sockets or platform-gated tests can close the gap.
 - No e2e test for AS_TRANS wire encoding against a real 2-byte-only peer (GoBGP `--as2` mode) — unit, property and loopback-TCP tests with hand-derived RFC 6793 bytes exist (issue #95 closed the codec gap: two-octet `AS_PATH`/`AGGREGATOR`, AS4_PATH merge) but no interop verification.
 - No IPv6 route receive/withdraw tests for BIRD and FRR peers — requires IPv6 variants of `write_bird_config` / `write_frr_config`, new `BirdHarness::new_v6()` / `FrrHarness::new_v6()` constructors, and `address-family ipv6` blocks in each speaker's config.
-- `pathvector-session/src/transport/mod.rs` (96.0%) — `SessionCommand::Notification` branch
+- `crates/pathvector-session/src/transport/mod.rs` (96.0%) — `SessionCommand::Notification` branch
   (~line 411) and TCP send failure path (~line 479) require a real or mock transport pair
   to drive the async session loop.
 
-**`routemap::covering_matches()`** (non-blocking optimization). `pathvector-rpki/src/table.rs`'s
+**`routemap::covering_matches()`** (non-blocking optimization). `crates/pathvector-rpki/src/table.rs`'s
 `validate()` composes a `longest_match` short-circuit with a manual ancestor-prefix walk to
 get RFC 6811's "all covering ROAs" semantics out of `routemap`'s single-winner LPM API. Since
 `routemap` is our own crate, a native `covering_matches(prefix) -> impl Iterator<Item =
@@ -2498,7 +2498,7 @@ Open question: is strict CIDR the right contract for an API (explicit is less su
 for programmatic callers) or should we match CLI convention for operator ergonomics?
 
 If we do coerce: the fix is a small fallback in `parse_nlri` / `parse_nlri_v6` in
-`pathvectord/src/grpc.rs` — try CIDR parse first, fall back to bare `IpAddr` + `/32` or
+`crates/pathvectord/src/grpc.rs` — try CIDR parse first, fall back to bare `IpAddr` + `/32` or
 `/128`. The proto field comment and client docs would need to reflect the relaxed rule.
 
 ### Graceful Restart — session loss and re-establishment (2026-11-27, issues #203/#181)
@@ -2611,7 +2611,7 @@ export-policy-aware, gated on `ipv6_capable_peers`.
   `sockaddr_in6`-based ABI path. Split out from the now-shipped IPv6 BGP
   transport work (2026-07-05): the listener binds and dials both families,
   `PeerConfig`/`DaemonState`/gRPC/CLI are all dual-stack, and
-  `pathvector-e2e/tests/ipv6_transport.rs` proves a session reaches
+  `tools/pathvector-e2e/tests/ipv6_transport.rs` proves a session reaches
   Established over a real IPv6 TCP connection — but an IPv6 peer configured
   with `md5_password` will currently fail to apply the signature.
 
@@ -2650,7 +2650,7 @@ RFC 4724 R-bit and RFC 9234 Role surviving reconnect via
 `reapply_import_policy` IPv6 counterpart and `cluster_id` configuration guidance
 resolved 2026-06-19 — see CHANGELOG.md.
 
-**Remaining:** Add a callout to `pathvectord/README.md` alongside the `is_route_reflector` config example: "if you run multiple RR clusters, set distinct `cluster_id` values per cluster — sharing a `cluster_id` across clusters causes CLUSTER_LIST loop detection to fire incorrectly."
+**Remaining:** Add a callout to `crates/pathvectord/README.md` alongside the `is_route_reflector` config example: "if you run multiple RR clusters, set distinct `cluster_id` values per cluster — sharing a `cluster_id` across clusters causes CLUSTER_LIST loop detection to fire incorrectly."
 
 ---
 
@@ -2703,12 +2703,12 @@ The implementation has good API-level doc comments but the non-obvious logic
 lacks prose explanation. A new contributor should not need to reconstruct the
 RFC in their head to understand the code. Priority targets:
 
-- **Best-path selection** (`pathvector-rib/src/best_path.rs`) — annotate each
+- **Best-path selection** (`crates/pathvector-rib/src/best_path.rs`) — annotate each
   step with the RFC 4271 §9.1 section it implements and why the tie-breaking
   order is what it is
-- **RIB eviction on `Terminated`** (`pathvectord/src/daemon.rs`, `on_terminated`)
+- **RIB eviction on `Terminated`** (`crates/pathvectord/src/daemon.rs`, `on_terminated`)
   — explain the snapshot-before-withdraw pattern and why order matters
-- **FSM state transitions** (`pathvector-session/src/fsm/`) — a table or
+- **FSM state transitions** (`crates/pathvector-session/src/fsm/`) — a table or
   diagram mapping each `(State, Input) → (State, Vec<Output>)` transition,
   with the RFC §8 reference for each arc
 
@@ -2986,7 +2986,7 @@ applies here. A `bench/` crate (or a standalone binary) could:
 #### e2e / fault injection / chaos and backpressure tests
 
 - **Fault injection / chaos tests** — shipped 2026-07-16 (see Tier 3 item 11
-  above): `pathvector-e2e/tests/fault_injection.rs` covers corrupted headers,
+  above): `tools/pathvector-e2e/tests/fault_injection.rs` covers corrupted headers,
   OPEN-exchange truncation, malformed UPDATE, and mid-session TCP reset, plus
   two real bugs found and fixed along the way (RFC 4271 §6.1 NOTIFICATION,
   hold-timer-expiry reconnect). Follow-ups deferred from that work:
@@ -3006,7 +3006,7 @@ applies here. A `bench/` crate (or a standalone binary) could:
   true for unrelated reasons too — so a broken production fix and a broken
   mock could both produce the same "passing" result. Fixed there via a new
   `wait_for_docker_log()` harness helper plus explicit greppable stdout
-  markers the test polls for directly (see `pathvector-e2e/src/lib.rs` and
+  markers the test polls for directly (see `tools/pathvector-e2e/src/lib.rs` and
   `mock_bgp_fault_peer.rs`'s `role_differing_duplicates_open`). That one
   instance is fixed and real-teeth verified, but the rest of the suite
   hasn't been systematically checked for the same pattern — `mock_bgp_peer.rs`,

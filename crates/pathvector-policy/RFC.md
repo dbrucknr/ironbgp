@@ -71,7 +71,7 @@ green even if a future change special-cased well-known communities.
 **Boundary:** The `BLACKHOLE` constant and `is_blackhole()` predicate live in
 `pathvector-types`. The daemon detects BLACKHOLE, checks the per-session
 authorization of RFC 7999 §3.3 and installs the discard route itself
-(`pathvectord/src/blackhole.rs`, `[[peers]] blackhole_authorized_prefixes`);
+(`crates/pathvectord/src/blackhole.rs`, `[[peers]] blackhole_authorized_prefixes`);
 it does not use a policy term for this.  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc7999
 
@@ -88,7 +88,7 @@ it does not use a policy term for this.
 validation state equals a target.  
 **Boundary:** The VRP table and the RTR protocol are in `pathvector-rpki`. The
 daemon installs a reject-`Invalid` import term when `[daemon.rpki]
-reject_invalid` is set (`pathvectord/src/daemon/peering.rs`,
+reject_invalid` is set (`crates/pathvectord/src/daemon/peering.rs`,
 `install_rov_import_term`) and chooses the `local_as` it passes.  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc6811
 

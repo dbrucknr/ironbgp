@@ -17,9 +17,9 @@ says what has and has not been shown.
 |---|---|---|
 | **Route origination**: a controller adds and removes routes, pathvectord announces them | `pathvectord` and its gRPC API | [Start here](../start/index.md), [Management API](../dev/api.md), [ROUTE_ORIGINATION_PROFILE.md](https://github.com/dbrucknr/pathvector/blob/main/ROUTE_ORIGINATION_PROFILE.md) |
 | **BGP daemon** on a Linux server: peer with routers, choose best paths, install them in the kernel | `pathvectord` | [Deploying pathvector](../deploy/index.md) |
-| **Embedded BGP speaker**, for example a load balancer announcing service addresses | `pathvector-session` and `pathvector-types` as libraries | [pathvector-session](https://github.com/dbrucknr/pathvector/blob/main/pathvector-session/README.md) |
+| **Embedded BGP speaker**, for example a load balancer announcing service addresses | `pathvector-session` and `pathvector-types` as libraries | [pathvector-session](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/README.md) |
 | **BGP monitoring**: receive a router's BMP stream without taking part in routing | `pathvector-bmp` as a library | [BMP](../dev/bmp.md) |
-| **Policy testing**: unit-test route policies before deploying them | `pathvector-policy` as a library | [pathvector-policy](https://github.com/dbrucknr/pathvector/blob/main/pathvector-policy/README.md) |
+| **Policy testing**: unit-test route policies before deploying them | `pathvector-policy` as a library | [pathvector-policy](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-policy/README.md) |
 
 ## Status
 
@@ -31,7 +31,7 @@ labels for each crate's maturity; the protocol coverage of each is its
 |---|---|---|
 | `pathvector-types` | Stable | AS numbers, AS paths, communities, NLRI and every path attribute |
 | `pathvector-policy` | Stable | Conditions on prefix, communities, large communities, AS path, LOCAL_PREF, MED, ORIGIN, RPKI validity and OTC; actions that set or change them, and accept, reject or next |
-| `pathvector-rib` | Stable | The three RIBs, best-path selection ([its steps](https://github.com/dbrucknr/pathvector/blob/main/pathvector-rib/README.md)), longest-prefix-match queries |
+| `pathvector-rib` | Stable | The three RIBs, best-path selection ([its steps](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-rib/README.md)), longest-prefix-match queries |
 | `pathvector-session` | Stable | The BGP FSM, all five message types, 4-octet AS numbers, capabilities |
 | `pathvector-client` | Stable | Typed async Rust client for every gRPC service |
 | `pathvectord` | Active | The daemon: sessions, RIB, policy, kernel routes, management API, dynamic peers, health and metrics |

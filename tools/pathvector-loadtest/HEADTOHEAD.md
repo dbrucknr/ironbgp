@@ -35,7 +35,7 @@ The comparison covers taking routes in. It does not measure advertising them.
 When these runs were made pathvectord could not send a full table to a peer
 (issue #281); it can since #379, #386 and #411, but this harness has not been
 re-run to compare outbound. The `capacity` harness measures sending originated
-routes ([`pathvector-stress/results/`](../pathvector-stress/results/README.md)).
+routes ([`tools/pathvector-stress/results/`](../pathvector-stress/results/README.md)).
 
 ## Results
 
@@ -157,7 +157,7 @@ same-named process elsewhere on the host. pathvectord is this repository at
 **Versions.** The current releases on 2026-12-01: BIRD 3.4.1 built from the
 release tarball (`headtohead/Dockerfile.bird`, default options), FRR 10.7.1
 from FRR's own image `quay.io/frrouting/frr:10.7.1`, GoBGP 4.12.0 release
-binary (`pathvector-e2e/Dockerfile` with `GOBGP_VERSION=4.12.0`). The e2e
+binary (`tools/pathvector-e2e/Dockerfile` with `GOBGP_VERSION=4.12.0`). The e2e
 suite's images are older Debian packages and were not used.
 
 ## Caveats

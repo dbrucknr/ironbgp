@@ -309,7 +309,7 @@ partial set.
   has, or has none. `selection_deferral_time` adds nothing to this, as it delays only what is
   advertised. The removal and the gap are read from the code; no test restarts a daemon that has
   installed routes. What the hold does with kernel installs from a first start is covered by
-  [`replay_fib.rs`](../pathvector-e2e/tests/replay_fib.rs).
+  [`replay_fib.rs`](../../tools/pathvector-e2e/tests/replay_fib.rs).
 - If a peer did **not** see the old session close (power loss, a partition), RFC 4724 §4.2 has it
   learn of the restart from the new connection, which holding delays. Its Hold Timer may expire
   first. It then keeps the routes only if both sides set the RFC 8538 "N" bit, which pathvectord
@@ -320,7 +320,7 @@ partial set.
   applicable receiver-side retention limit removes them earlier. `RemovePeer` does not confirm
   that the receiving router flushed them; where earlier revocation is required, remove or
   disable the neighbour at that router and check its RIB and FIB there. See ADR-019 in
-  [`DECISIONS.md`](../DECISIONS.md).
+  [`DECISIONS.md`](../../DECISIONS.md).
 
 ### What was observed
 
@@ -337,7 +337,7 @@ FRR and hardware routers were not observed.
 
 ### Setting the F bit after a planned restart (opt-in)
 
-Off by default. ADR-027 in [`DECISIONS.md`](../DECISIONS.md) has the RFC reasoning, its
+Off by default. ADR-027 in [`DECISIONS.md`](../../DECISIONS.md) has the RFC reasoning, its
 weaknesses, and the open questions.
 
 ```toml

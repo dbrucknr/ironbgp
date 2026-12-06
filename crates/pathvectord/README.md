@@ -122,7 +122,7 @@ remote_as = 65001
 | `health_address` | IP address | `127.0.0.1` | Address the health endpoints bind. They are unauthenticated |
 | `graceful_restart_time` | `u16` | `0` | Seconds peers should hold our routes after an unclean session loss (RFC 4724 §3). `0` lists no address family, so peers withdraw our routes immediately. See [Graceful Restart](#graceful-restart-rfc-4724) |
 | `replay_timeout` | `u16` | `0` | Hold every BGP session at startup until a controller calls `CompleteReplay`, or this many seconds pass. `0` starts sessions at once. See [Holding sessions until a replay](PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed) |
-| `forwarding_state_after_restart` | `bool` | `false` | Set the Forwarding State bit for IPv4 and IPv6 unicast in the first OPEN after a **planned** restart (a SIGTERM/SIGINT stop with `shutdown_mode = "retain"`), so a Graceful Restart peer keeps our routes until End-of-RIB instead of removing them at reconnection. Refused unless `graceful_restart_time > 0`, `replay_timeout` is above 0 and below the advertised Restart Time, `fib_install = false` and `shutdown_mode = "retain"`. Writes `planned_restart_record` at such a stop. See [ADR-027](../DECISIONS.md) and [PERSISTENCE.md](PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in) |
+| `forwarding_state_after_restart` | `bool` | `false` | Set the Forwarding State bit for IPv4 and IPv6 unicast in the first OPEN after a **planned** restart (a SIGTERM/SIGINT stop with `shutdown_mode = "retain"`), so a Graceful Restart peer keeps our routes until End-of-RIB instead of removing them at reconnection. Refused unless `graceful_restart_time > 0`, `replay_timeout` is above 0 and below the advertised Restart Time, `fib_install = false` and `shutdown_mode = "retain"`. Writes `planned_restart_record` at such a stop. See [ADR-027](../../DECISIONS.md) and [PERSISTENCE.md](PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in) |
 | `planned_restart_record` | path | `<config>.planned-restart` | Where `forwarding_state_after_restart` records a planned restart. Its directory must be writable by the daemon's user; with the config in a root-owned directory, point this at a state directory. Unwritable while the setting is on: a startup warning and `planned_restart_record_unwritable` (degraded) on `/readyz`, and every restart clears the F bit. A record that exists and cannot be removed does not stop the daemon: that start clears the F bit and reports `planned_restart_record_stuck` (degraded), and taints the record so that a later start does not reuse it ("NOT tainted" in the reason if that fails: delete the record, see ADR-027). A symlink or other non-file at the path is never followed or changed: each start reports `planned_restart_record_not_a_file`, clears F, and `check` warns. Neither the path nor its temporary file may be the config file, sidecar or FIB journal, whatever the setting. |
 | `fib_table` | `u32` | `254` | Linux routing table BGP routes are installed into. See [Kernel routing tables](#kernel-routing-tables) |
 | `next_hop_table` | `u32` | `254` or `0`, as `fib_table` | Routing table `NEXT_HOP` is resolved against. **Required** when `fib_table` is neither `254` nor `0` |
@@ -490,7 +490,7 @@ What the configuration requires:
 | `[daemon.rpki] reject_invalid = false` | RPKI failures are reported as degraded |
 
 The failure policy and every reason code are in
-[`ARCHITECTURE.md`](../ARCHITECTURE.md#supervision-and-health). The daemon restarts
+[`ARCHITECTURE.md`](../../ARCHITECTURE.md#supervision-and-health). The daemon restarts
 nothing: run it under systemd (`Restart=on-failure`), a container restart policy or the
 like.
 
@@ -1065,7 +1065,7 @@ The management API used to listen on `0.0.0.0` with reflection on. Now:
 | `pathvector.v1.DaemonService` | `GetFeatures` (read-only: which request behaviours this daemon implements, so a client need not send a field an older daemon would silently ignore) |
 
 There is no separate watch service: the two streams belong to `PeerService` and
-`RibService` (see [`proto/pathvector/v1/management.proto`](../proto/pathvector/v1/management.proto)).
+`RibService` (see [`proto/pathvector/v1/management.proto`](../../proto/pathvector/v1/management.proto)).
 
 Address bits beyond the prefix length are ignored in every request (RFC 4271
 §4.3): originating `10.1.2.3/8` originates `10.0.0.0/8`, any spelling withdraws
@@ -1078,7 +1078,7 @@ is originated.
 given to `OriginateRoute` is what this speaker holds the route with. What a peer
 receives depends on the peer and on one per-peer, per-family setting, so **a
 successful call does not by itself mean a peer was sent `next_hop`**
-(ADR-018 in [DECISIONS.md](../DECISIONS.md);
+(ADR-018 in [DECISIONS.md](../../DECISIONS.md);
 [#280](https://github.com/dbrucknr/pathvector/issues/280)). ADR-018 is partially
 implemented: its item 6, per-peer readback, is not, and is tracked in
 [#359](https://github.com/dbrucknr/pathvector/issues/359).
@@ -1171,7 +1171,7 @@ unaffected. Only the address the session is with is recognised, so a peer's addr
 family or on another interface is sent as given. Routes learned from peers are
 not covered by this rule.
 
-Full schema: [`proto/pathvector/v1/management.proto`](../proto/pathvector/v1/management.proto)
+Full schema: [`proto/pathvector/v1/management.proto`](../../proto/pathvector/v1/management.proto)
 
 **Restarts:** dynamic peers and policy changes are saved; originated routes are not. Every
 mutating response says which in its `persistence` field. A policy change is saved before the call
@@ -1286,7 +1286,7 @@ routes replaced or deleted immediately — live traffic is affected), and sends 
 WITHDRAW or best-path-change UPDATEs to every other established peer. This all happens
 synchronously in the event loop before `RemovePeer` returns, so removing a peer with
 a large route table (e.g. a full-table eBGP session) will cause a brief stall in BGP
-event processing. See [`pathvector-client/README.md`](../pathvector-client/README.md)
+event processing. See [`crates/pathvector-client/README.md`](../pathvector-client/README.md)
 for the full breakdown.
 
 ### PeerState fields
@@ -1769,7 +1769,7 @@ warning on each.
 
 | Feature | Status |
 |---|---|
-| RFC 7606 revised error handling | Implemented: a malformed path attribute is handled by "treat-as-withdraw" or "attribute discard", and an incorrect `MP_REACH_NLRI` / `MP_UNREACH_NLRI` by a session reset. Open gap: a malformed LOCAL_PREF, ORIGINATOR_ID or CLUSTER_LIST is not yet handled according to whether the peer is internal or external (§7.5, §7.9, §7.10). See [`pathvector-session/RFC.md`](../pathvector-session/RFC.md#rfc-7606--revised-error-handling-for-bgp-update-messages) |
+| RFC 7606 revised error handling | Implemented: a malformed path attribute is handled by "treat-as-withdraw" or "attribute discard", and an incorrect `MP_REACH_NLRI` / `MP_UNREACH_NLRI` by a session reset. Open gap: a malformed LOCAL_PREF, ORIGINATOR_ID or CLUSTER_LIST is not yet handled according to whether the peer is internal or external (§7.5, §7.9, §7.10). See [`crates/pathvector-session/RFC.md`](../pathvector-session/RFC.md#rfc-7606--revised-error-handling-for-bgp-update-messages) |
 | BGP port binding | Binding port 179 requires root or `CAP_NET_BIND_SERVICE`; use port 1179 in development |
 
 ---
@@ -1969,7 +1969,7 @@ A whole-table send (the initial update, an export-policy change, a ROUTE-REFRESH
 walks the table in prefix order, a few UPDATEs ahead of what the peer has taken.
 Each hold of the daemon's state lock is bounded to 4,096 prefixes or 2 ms
 ([#281](https://github.com/dbrucknr/pathvector/issues/281), ADR-022 in
-[`DECISIONS.md`](../DECISIONS.md)). A change made during a dump is sent within a few
+[`DECISIONS.md`](../../DECISIONS.md)). A change made during a dump is sent within a few
 UPDATEs, without waiting for the dump: walked prefixes and changes take turns, three
 UPDATEs to one. End-of-RIB follows the last prefix of the initial update.
 

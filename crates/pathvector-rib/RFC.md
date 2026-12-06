@@ -58,7 +58,7 @@ see "Caller contract" in `README.md`; `pathvectord` does them.
 
 **Platform note:** This crate supplies only `NextHopOracle` and the no-op
 `AlwaysReachable`. In `pathvectord`, steps 1 and 8 are active on Linux, where
-`daemon/bootstrap.rs` replaces the default with `DaemonOracle` (`pathvectord/src/fib.rs`,
+`daemon/bootstrap.rs` replaces the default with `DaemonOracle` (`crates/pathvectord/src/fib.rs`,
 wrapping the `pathvector-sys` kernel oracle over the `KernelFib` snapshot). Elsewhere
 (macOS development builds) `AlwaysReachable` stays — step 1 never filters, step 8 is
 skipped. This is intentional: an empty snapshot there would mark every next-hop
@@ -105,7 +105,7 @@ and `strip_confed_segments()` helper live in `pathvector-types`.
 | Split-horizon and confed-strip gates correctly exclude ConfedMember (neither Internal-only-suppress nor External-only-strip apply) | `src/adj_rib_out.rs` | ✅ | `test_confed_member_to_confed_member_not_split_horizoned`, `test_confed_segments_preserved_for_confed_member_peer` |
 | RFC 1997 `NO_EXPORT` blocks External only; `NO_EXPORT_SUBCONFED` blocks External and ConfedMember | `src/outbound.rs` | ✅ | `test_propagate_prefix_no_export_subconfed_suppresses_ebgp_but_allows_ibgp` (pathvectord), `is_export_suppressed` doc comment |
 
-Shipped 2026-08-04 (`feature/rfc5065-confederation-member-support`), closing the gap `RFC_AUDIT.md`'s 2026-07-16 "audit-the-audit" finding flagged. See `pathvectord/RFC.md` and `pathvector-session/RFC.md` for the config schema, session-classification, and import-side (§5/§6) halves of this work.
+Shipped 2026-08-04 (`feature/rfc5065-confederation-member-support`), closing the gap `RFC_AUDIT.md`'s 2026-07-16 "audit-the-audit" finding flagged. See `crates/pathvectord/RFC.md` and `crates/pathvector-session/RFC.md` for the config schema, session-classification, and import-side (§5/§6) halves of this work.
 
 ---
 

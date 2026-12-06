@@ -89,7 +89,7 @@ libprotoc 3.21.12
 Build the pathvectord image and the client, from the repository root:
 
 ```sh
-docker build --target pathvectord -f pathvector-e2e/Dockerfile.pathvectord -t pathvector-lab:tutorial .
+docker build --target pathvectord -f tools/pathvector-e2e/Dockerfile.pathvectord -t pathvector-lab:tutorial .
 cargo build -p pathvector
 export PATH="$PWD/target/debug:$PATH"
 ```

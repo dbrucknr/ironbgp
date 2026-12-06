@@ -20,7 +20,7 @@ capabilities) are checked by the consumers named in each boundary below; the REA
 "Representations, not validators" section lists them.  
 **Boundary:** Wire encoding/decoding and attribute length/flag checks live in
 `pathvector-session` — tests cited below as *session* are in
-`pathvector-session/src/message/update.rs`. Best-path comparison logic that uses these
+`crates/pathvector-session/src/message/update.rs`. Best-path comparison logic that uses these
 types lives in `pathvector-rib`.  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc4271#section-5
 
@@ -142,7 +142,7 @@ error handling are in `pathvector-session`/`pathvectord`.
 | `PeerType::ConfedMember` — a fellow confederation Member-AS, distinct from `Internal`/`External`/`Local` | `src/peer_type.rs` | ✅ | `test_peer_type_display`, `test_peer_type_equality` |
 
 Shipped 2026-08-04 (`feature/rfc5065-confederation-member-support`). See
-`pathvector-rib/RFC.md`, `pathvector-session/RFC.md`, and `pathvectord/RFC.md`
+`crates/pathvector-rib/RFC.md`, `crates/pathvector-session/RFC.md`, and `crates/pathvectord/RFC.md`
 for the RIB-layer, session-classification, and daemon-config/import-side
 halves of this work.
 
@@ -162,7 +162,7 @@ halves of this work.
 | Well-known community NO_EXPORT_SUBCONFED (0xFFFFFF03) — value + predicate | `src/community.rs` | ✅ | `test_community_well_known_no_export_subconfed` |
 | Operator-assigned values do not collide with well-known range | `src/community.rs` | ✅ | `test_community_operator_not_well_known` |
 | `is_well_known()` = membership of the reserved `0xFFFF0000`–`0xFFFFFFFF` range only. It is `true` for values the IANA registry lists as unassigned and for assigned values pathvector does not act on (e.g. `GRACEFUL_SHUTDOWN`, `NOPEER`); the other reserved range, `0x00000000`–`0x0000FFFF`, is not covered | `src/community.rs` | ⚠️ | `prop_community_is_well_known_iff_high_is_ffff` (proves the range test, nothing more) |
-| **RFC 1997's mandated behavior** for these three values — "MUST NOT be advertised outside a BGP confederation boundary" (NO_EXPORT), "MUST NOT be advertised to other BGP peers" (NO_ADVERTISE), "MUST NOT be advertised to external BGP peers" (NO_EXPORT_SUBCONFED) | `pathvectord/src/outbound.rs`, `pathvector-rib/src/outbound.rs` | ✅ | Fixed 2026-07-30 (`fix/rfc1997-well-known-community-enforcement`). `pathvector_rib::outbound::is_export_suppressed()` gates `propagate_prefix`/`propagate_prefix_v6` in `pathvectord`; see that crate's `RFC.md` for the full writeup. |
+| **RFC 1997's mandated behavior** for these three values — "MUST NOT be advertised outside a BGP confederation boundary" (NO_EXPORT), "MUST NOT be advertised to other BGP peers" (NO_ADVERTISE), "MUST NOT be advertised to external BGP peers" (NO_EXPORT_SUBCONFED) | `crates/pathvectord/src/outbound.rs`, `crates/pathvector-rib/src/outbound.rs` | ✅ | Fixed 2026-07-30 (`fix/rfc1997-well-known-community-enforcement`). `pathvector_rib::outbound::is_export_suppressed()` gates `propagate_prefix`/`propagate_prefix_v6` in `pathvectord`; see that crate's `RFC.md` for the full writeup. |
 
 **Resolved gap (found 2026-07-16 by `RFC_AUDIT.md`, fixed 2026-07-30):** this
 crate correctly defines and can detect the three well-known community

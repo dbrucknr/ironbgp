@@ -49,7 +49,7 @@ The `--tls-ca`, `--tls-cert` and `--tls-key` flags go together and need an `http
 address. The daemon's gRPC port is configured via `grpc_port` in `pathvectord.toml`
 (default `50051`), and by default it listens on `127.0.0.1` only — see
 [Securing the management API](../pathvectord/README.md#securing-the-management-api).
-See [pathvectord/README.md](../pathvectord/README.md) for the full daemon configuration reference.
+See [crates/pathvectord/README.md](../pathvectord/README.md) for the full daemon configuration reference.
 
 ---
 
@@ -168,7 +168,7 @@ Returns an error if the address is not a configured peer.
 > affected prefix, kernel FIB routes are updated synchronously, and every other
 > established peer receives the resulting BGP UPDATEs. For a peer with a large route
 > table this causes a brief stall in BGP event processing. See
-> [pathvector-client/README.md](../pathvector-client/README.md) for the full
+> [crates/pathvector-client/README.md](../pathvector-client/README.md) for the full
 > side-effect breakdown.
 
 ---

@@ -30,14 +30,14 @@ against. `next_hop_table = 254` advertises the routes (scenario `split`);
 ## Running it
 
 ```bash
-pathvectord/tests/fib_table_next_hop/run.sh
+crates/pathvectord/tests/fib_table_next_hop/run.sh
 ```
 
 `run.sh` needs Docker. It builds the working tree in a container and runs `lab.sh`
 there. On a Linux host with BIRD 2 and iproute2, `lab.sh` also runs directly:
 
 ```bash
-sudo PATHVECTORD=target/debug/pathvectord PATHVECTOR=target/debug/pathvector pathvectord/tests/fib_table_next_hop/lab.sh
+sudo PATHVECTORD=target/debug/pathvectord PATHVECTOR=target/debug/pathvector crates/pathvectord/tests/fib_table_next_hop/lab.sh
 ```
 
 It creates its own network namespaces, so no route is added to the host's tables.
