@@ -148,8 +148,11 @@ When a result is final is a property of the logs, not a tuned value
 
 - A mark is accepted only once it is written and synced to `run/marks.log`.
   If the write fails, the mark is refused (HTTP 500), not applied, and
-  counted in `pv_lab_probe_mark_persist_failures_total`. Before the sender's
-  log has its first line there is no run to mark (HTTP 503).
+  counted in `pv_lab_probe_mark_persist_failures_total`.
+- A mark is accepted only for the run `sent.log` holds at that moment,
+  checked against the file before and after the write. Before the sender's
+  first line, or after a redeploy the exporter has not read yet, the answer is
+  HTTP 503, and the mark should be posted again.
 - A run is identified by its content: its id is a hash of the first line of
   `sent.log`, the sender's start line, which carries its start time. Each line
   of `marks.log` carries the run id, and only the current run's marks count.

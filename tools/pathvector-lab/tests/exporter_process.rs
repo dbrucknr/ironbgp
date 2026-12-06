@@ -35,6 +35,11 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn start(dir: &Path) -> Exporter {
+    start_polling(dir, 20)
+}
+
+/// An exporter that reads the logs every `poll_ms`.
+fn start_polling(dir: &Path, poll_ms: u64) -> Exporter {
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -47,6 +52,7 @@ fn start(dir: &Path) -> Exporter {
         .arg(dir)
         .args(["--listen", &format!("127.0.0.1:{port}")])
         .args(["--pair", &format!("{TARGET}={CONTROL}")])
+        .args(["--poll-ms", &poll_ms.to_string()])
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
@@ -165,15 +171,22 @@ fn marks_of_an_earlier_run_are_not_judged_against_a_new_one() {
     assert_eq!(mark(&e, "block", 5002.6), 200);
     assert_eq!(mark(&e, "unblock", 5002.8), 200);
     wait_for(&e, "pv_lab_probe_marks_total", 2.0);
-    // Run 2 goes on (the same first line, longer), so its windows are final.
-    write_run(&dir, 5000.0, 600);
-    wait_for(&e, "pv_lab_probe_received_total", 1200.0);
-    wait_for(&e, "pv_lab_probe_pending", 0.0);
-    let (_, cycles) = http(&e, "GET /cycles HTTP/1.1\r\n\r\n");
+    assert_judged(&e, &dir, &[5002.6, 5002.8]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Lets run 2 go on (the same first line, longer) so its windows are final,
+/// then requires the marks judged live (`/cycles`) and offline
+/// (`probe-judge`) to be `want`'s.
+fn assert_judged(e: &Exporter, dir: &Path, want: &[f64]) {
+    write_run(dir, 5000.0, 600);
+    wait_for(e, "pv_lab_probe_received_total", 1200.0);
+    wait_for(e, "pv_lab_probe_pending", 0.0);
+    let (_, cycles) = http(e, "GET /cycles HTTP/1.1\r\n\r\n");
     let live: serde_json::Value = serde_json::from_str(&cycles).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_pathvector-lab"))
         .args(["probe-judge", "--dir"])
-        .arg(&dir)
+        .arg(dir)
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -185,8 +198,34 @@ fn marks_of_an_earlier_run_are_not_judged_against_a_new_one() {
             .map(|r| r["t"].as_f64().unwrap())
             .collect()
     };
-    assert_eq!(ts(&live), vec![5002.6, 5002.8]);
-    assert_eq!(ts(&offline["rows"]), vec![5002.6, 5002.8]);
+    assert_eq!(ts(&live), want, "live");
+    assert_eq!(ts(&offline["rows"]), want, "offline");
+}
+
+#[test]
+fn a_mark_racing_a_new_run_waits_for_the_new_run() {
+    let dir = scratch("race");
+    write_run(&dir, 1000.0, 100);
+    // Reads every 3 s: what follows happens between two reads.
+    let e = start_polling(&dir, 3000);
+    wait_for(&e, "pv_lab_probe_received_total", 200.0);
+    // A redeploy replaces the logs, and a mark for the new run is posted
+    // before the exporter has read them: it is not accepted yet (retryable).
+    write_run(&dir, 5000.0, 300);
+    assert_eq!(mark(&e, "block", 5002.6), 503);
+    // Once the new run is read, the same mark is accepted.
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        match mark(&e, "block", 5002.6) {
+            200 => break,
+            503 => {}
+            c => panic!("status {c}"),
+        }
+        assert!(Instant::now() < until, "never accepted");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(mark(&e, "unblock", 5002.8), 200);
+    assert_judged(&e, &dir, &[5002.6, 5002.8]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

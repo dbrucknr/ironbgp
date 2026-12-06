@@ -34,6 +34,7 @@ import statistics
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 GRPCURL = ("fullstorydev/grpcurl@sha256:"
@@ -91,11 +92,21 @@ def rpc(argv):
 
 
 def mark(dst, op, t):
+    """Posts a mark. 503 (the exporter has not read the current run yet) is
+    retried; it is late (409) once --settle has passed. Any other refusal
+    raises."""
     body = json.dumps({"dst": dst, "op": op, "t": t}).encode()
-    req = urllib.request.Request(f"{PROBE}/mark", data=body, method="POST",
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=5) as resp:
-        resp.read()
+    while True:
+        req = urllib.request.Request(f"{PROBE}/mark", data=body, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                resp.read()
+                return
+        except urllib.error.HTTPError as e:
+            if e.code != 503:
+                raise
+        time.sleep(0.05)
 
 
 def pct(xs, q):

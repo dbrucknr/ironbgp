@@ -8,8 +8,10 @@
 //! - `GET /cycles?since=<epoch s>`: the judged marks made since then, as JSON
 //!   (`latency` null: unresolved).
 //! - `POST /mark` `{"dst", "op": "block"|"unblock", "t"}`: a mark. 409 if it
-//!   is late, 400 if malformed or not a target, 503 before `sent.log` has a
-//!   first line. A mark is accepted only once it is written and synced to
+//!   is late, 400 if malformed or not a target, 503 (retry) unless the run
+//!   `sent.log` holds, checked at acceptance, is the run read: before the
+//!   sender's first line, or after a redeploy the exporter has not read yet.
+//!   A mark is accepted only once it is written and synced to
 //!   `marks.log`; if that fails it is answered 500, counted
 //!   (`pv_lab_probe_mark_persist_failures_total`) and not applied. So
 //!   `probe-judge` judges the same marks offline, and a restarted exporter
@@ -21,7 +23,8 @@
 //! carries the id of the run it was made in, and only marks of the run
 //! `sent.log` holds are replayed or judged; `marks.log` keeps the others. A
 //! log whose first line changes, or that shrinks, is a new run: the judgement
-//! starts over from both logs. Lab only: no authentication.
+//! starts over from both logs. [`generation`] is the one test of this, for the
+//! log reader and for `/mark` alike. Lab only: no authentication.
 
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
@@ -63,20 +66,48 @@ pub fn run_id(first_line: &str) -> String {
 /// Bytes read from a log per step.
 const CHUNK: u64 = 4 << 20;
 
+/// What a log file is now, against what has been read of it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Generation {
+    /// Not the file that was read: shorter than what was read of it, or gone.
+    Replaced,
+    /// No complete first line yet.
+    Unknown,
+    /// The id ([`run_id`]) of its first line.
+    Run(String),
+}
+
+/// The generation of the file at `path`, of which `consumed` bytes were
+/// read. The one test of which run a log holds: the log reader and `/mark`
+/// both use it.
+#[must_use]
+pub fn generation(path: &Path, consumed: u64) -> Generation {
+    let Ok(f) = File::open(path) else {
+        return if consumed > 0 {
+            Generation::Replaced
+        } else {
+            Generation::Unknown
+        };
+    };
+    if f.metadata().map_or(0, |m| m.len()) < consumed {
+        return Generation::Replaced;
+    }
+    let mut first = Vec::new();
+    match BufReader::new(f.take(CHUNK)).read_until(b'\n', &mut first) {
+        Ok(_) if first.ends_with(b"\n") => {
+            Generation::Run(run_id(&String::from_utf8_lossy(&first)))
+        }
+        _ => Generation::Unknown,
+    }
+}
+
 /// New complete lines of a growing file.
 struct Tail {
     path: PathBuf,
     pos: u64,
     partial: Vec<u8>,
-    /// The file's first line (with its newline), once read.
-    head: Option<Vec<u8>>,
-}
-
-enum Tailed {
-    Lines(Vec<String>),
-    /// Not the file that was being read: it shrank, or its first line is not
-    /// the one read.
-    NewRun,
+    /// The id of the first line read, once read.
+    run: Option<String>,
 }
 
 impl Tail {
@@ -85,67 +116,80 @@ impl Tail {
             path,
             pos: 0,
             partial: Vec::new(),
-            head: None,
+            run: None,
         }
     }
 
-    fn read(&mut self) -> Tailed {
+    /// Whether the file is no longer the one read (see [`generation`]).
+    fn replaced(&self) -> bool {
+        match (generation(&self.path, self.pos), &self.run) {
+            (Generation::Run(now), Some(read)) => now != *read,
+            // Gone or shorter; or a first line read that is no longer there.
+            (Generation::Replaced, _) | (Generation::Unknown, Some(_)) => true,
+            (_, None) => false,
+        }
+    }
+
+    /// The next complete lines. They may be of a file that replaced the one
+    /// read: [`Tail::replaced`] after the read says so.
+    fn read(&mut self) -> Vec<String> {
         let Ok(mut f) = File::open(&self.path) else {
-            return Tailed::Lines(Vec::new());
+            return Vec::new();
         };
-        let len = f.metadata().map_or(0, |m| m.len());
-        if len < self.pos {
-            return Tailed::NewRun;
-        }
-        if let Some(head) = &self.head {
-            let mut b = vec![0; head.len()];
-            if f.read_exact(&mut b).is_err() || &b != head {
-                return Tailed::NewRun;
-            }
-        }
         // At most CHUNK per read, so a long backlog (a restart) is taken in
         // steps and the lock is never held for long.
         let mut buf = Vec::new();
         if f.seek(SeekFrom::Start(self.pos)).is_err()
             || f.take(CHUNK).read_to_end(&mut buf).is_err()
         {
-            return Tailed::Lines(Vec::new());
+            return Vec::new();
         }
         self.pos += buf.len() as u64;
         self.partial.extend_from_slice(&buf);
         let Some(end) = self.partial.iter().rposition(|&b| b == b'\n') else {
-            return Tailed::Lines(Vec::new());
+            return Vec::new();
         };
         let rest = self.partial.split_off(end + 1);
         let whole = std::mem::replace(&mut self.partial, rest);
-        if self.head.is_none() {
+        let text = String::from_utf8_lossy(&whole);
+        if self.run.is_none() {
             // Nothing was taken before: `whole` starts the file.
-            let n = whole.iter().position(|&b| b == b'\n').map_or(0, |n| n + 1);
-            self.head = Some(whole[..n].to_vec());
+            self.run = text.lines().next().map(run_id);
         }
-        let lines = String::from_utf8_lossy(&whole)
-            .lines()
+        text.lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
             .map(String::from)
-            .collect();
-        Tailed::Lines(lines)
-    }
-
-    fn run(&self) -> Option<String> {
-        self.head
-            .as_ref()
-            .map(|h| run_id(&String::from_utf8_lossy(h)))
+            .collect()
     }
 }
 
+/// Everything the log reader and the HTTP handlers share, under one lock.
 struct State {
     live: Live,
     marks: PathBuf,
-    /// The current run's id, once `sent.log` has a first line.
+    sent: Tail,
+    recv: Tail,
+    /// The current run's id, once its marks are replayed: `sent`'s run.
     run: Option<String>,
     errors: u64,
     persist_failures: u64,
+}
+
+impl State {
+    /// The run marks are accepted for now: the run read, if `sent.log` is
+    /// still that run (checked against the file, not the last read).
+    fn current_run(&self) -> Option<String> {
+        self.run.clone().filter(|_| !self.sent.replaced())
+    }
+
+    /// Starts the judgement over: nothing read, no run.
+    fn reset(&mut self, o: &Options) {
+        self.live = Live::new(&o.pairs, o.settle);
+        self.sent = Tail::new(o.dir.join("sent.log"));
+        self.recv = Tail::new(o.dir.join("recv.log"));
+        self.run = None;
+    }
 }
 
 fn parse_op(s: &str) -> Option<Op> {
@@ -210,6 +254,8 @@ pub fn run(o: &Options) -> Result<(), String> {
     let state = Arc::new(Mutex::new(State {
         live: Live::new(&o.pairs, o.settle),
         marks: o.dir.join("marks.log"),
+        sent: Tail::new(o.dir.join("sent.log")),
+        recv: Tail::new(o.dir.join("recv.log")),
         run: None,
         errors: 0,
         persist_failures: 0,
@@ -231,21 +277,26 @@ pub fn run(o: &Options) -> Result<(), String> {
         o.dir.display(),
         o.listen
     );
-    let mut sent = Tail::new(o.dir.join("sent.log"));
-    let mut recv = Tail::new(o.dir.join("recv.log"));
     loop {
-        let a = sent.read();
+        // All under the lock, so `/mark` sees either the old run or the new
+        // one read, never a read in between.
         let mut st = state.lock().expect("state lock");
+        let a = st.sent.read();
         // Nothing of recv.log is judged before the run (and its marks) is
         // known, so a replayed mark meets the state it was accepted against.
-        let b = if st.run.is_some() || sent.head.is_some() {
-            recv.read()
+        let b = if st.sent.run.is_some() {
+            st.recv.read()
         } else {
-            Tailed::Lines(Vec::new())
+            Vec::new()
         };
-        if let (Tailed::Lines(a), Tailed::Lines(b)) = (a, b) {
+        // Checked after the read: lines read from a file that replaced the
+        // one read are dropped with the rest.
+        if st.sent.replaced() || st.recv.replaced() {
+            eprintln!("probe-exporter: a log was replaced: a new run, starting over");
+            st.reset(o);
+        } else {
             if st.run.is_none()
-                && let Some(run) = sent.run()
+                && let Some(run) = st.sent.run.clone()
             {
                 let text = std::fs::read_to_string(&st.marks).unwrap_or_default();
                 for (dst, op, t) in read_marks(&text, &run)? {
@@ -264,12 +315,6 @@ pub fn run(o: &Options) -> Result<(), String> {
                     st.errors += 1;
                 }
             }
-        } else {
-            eprintln!("probe-exporter: a log was replaced: a new run, starting over");
-            st.live = Live::new(&o.pairs, o.settle);
-            st.run = None;
-            sent = Tail::new(o.dir.join("sent.log"));
-            recv = Tail::new(o.dir.join("recv.log"));
         }
         st.live.advance();
         drop(st);
@@ -295,10 +340,14 @@ fn reply(mut c: &TcpStream, code: u16, ctype: &str, body: &str) -> std::io::Resu
 }
 
 /// Accepts a mark: admitted, then persisted, then applied; a mark that is
-/// not persisted is not applied. Returns the HTTP status and body.
+/// not persisted is not applied. It is accepted only for the run `sent.log`
+/// holds when it is checked, before the write and again after it: if the
+/// file is not (or no longer) the run read, the answer is 503 and the poster
+/// retries once the new run is read. Returns the HTTP status and body.
 fn accept_mark(st: &mut State, dst: &str, op: Op, op_name: &str, t: f64) -> (u16, String) {
-    let Some(run) = st.run.clone() else {
-        return (503, "no run yet: sent.log has no first line\n".into());
+    const NOT_READ: &str = "the run sent.log holds is not read yet; retry\n";
+    let Some(run) = st.current_run() else {
+        return (503, NOT_READ.into());
     };
     match st.live.admit_mark(dst, t) {
         Err(MarkError::NotATarget) => (400, format!("{dst} is not a target\n")),
@@ -311,6 +360,11 @@ fn accept_mark(st: &mut State, dst: &str, op: Op, op_name: &str, t: f64) -> (u16
             if let Err(e) = persist(&st.marks, &line.to_string()) {
                 st.persist_failures += 1;
                 return (500, format!("mark not kept ({e}); not applied\n"));
+            }
+            // Replaced while written: kept under a run that is gone, so
+            // never judged; the poster retries for the new one.
+            if st.current_run().as_deref() != Some(run.as_str()) {
+                return (503, NOT_READ.into());
             }
             // Admitted under the same lock: accepted.
             let applied = st.live.mark(dst, op, t);
