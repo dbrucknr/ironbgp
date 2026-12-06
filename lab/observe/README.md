@@ -146,8 +146,22 @@ When a result is final is a property of the logs, not a tuned value
   receipt waits until the sender's log reaches its time
   (`pv_lab_probe_held_receipts`).
 
-Restarting the exporter re-reads both logs and the marks it kept
-(`run/marks.log`), and judges the run again from the start.
+- A mark is accepted only once it is written and synced to `run/marks.log`.
+  If the write fails, the mark is refused (HTTP 500), not applied, and
+  counted in `pv_lab_probe_mark_persist_failures_total`. Before the sender's
+  log has its first line there is no run to mark (HTTP 503).
+- A run is identified by its content: its id is a hash of the first line of
+  `sent.log`, the sender's start line, which carries its start time. Each line
+  of `marks.log` carries the run id, and only the current run's marks count.
+  When a log's first line changes or the log shrinks, the run is new and is
+  judged from the start. Neither depends on when the exporter looked, or on
+  whether it was running at redeploy.
+
+Restarting the exporter re-reads both logs and the current run's marks, and
+judges the run again from the start. `marks.log` keeps earlier runs' marks,
+and they are never judged against a later run. Tests in
+`tools/pathvector-lab/tests/exporter_process.rs` run the exporter as a
+process across a redeploy and on a `marks.log` it cannot write.
 
 Replay tests in `tools/pathvector-lab/tests/live_replay.rs` feed probe logs
 through the live judgement. Each requires the result to equal the report's for

@@ -64,6 +64,7 @@ enum Command {
     },
     /// Judges a directory written by the observe lab (sent.log, recv.log,
     /// marks.log) offline, as a run's report does, and prints it as JSON.
+    /// Only marks of the run sent.log holds are judged.
     ProbeJudge {
         #[arg(long)]
         dir: PathBuf,
@@ -85,8 +86,10 @@ fn probe_judge(dir: &Path) -> Result<String, String> {
     let read = |f: &str| {
         std::fs::read_to_string(dir.join(f)).map_err(|e| format!("{}: {e}", dir.join(f).display()))
     };
-    let marks = pathvector_lab::exporter::read_marks(&read("marks.log")?)?;
-    let report = pathvector_lab::live::offline(&read("sent.log")?, &read("recv.log")?, &marks)?;
+    let sent = read("sent.log")?;
+    let run = pathvector_lab::exporter::run_id(sent.lines().next().unwrap_or(""));
+    let marks = pathvector_lab::exporter::read_marks(&read("marks.log")?, &run)?;
+    let report = pathvector_lab::live::offline(&sent, &read("recv.log")?, &marks)?;
     serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
 }
 

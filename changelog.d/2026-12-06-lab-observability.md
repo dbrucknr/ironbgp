@@ -22,3 +22,6 @@ travels the probed path. It reports `probe::block_window` and
 `unblock_window` live, once each window is final: results equal the run
 report's for the same logs. `pathvector-lab probe-judge` judges the exported
 logs offline. `probe::Join` is `probe::parse`'s join, a line at a time.
+A mark is accepted only once `marks.log` holds it, and it belongs to the run
+whose sender start line it was made under. A redeploy into the same
+directory therefore never judges an earlier run's marks.

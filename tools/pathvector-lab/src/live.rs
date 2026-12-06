@@ -256,23 +256,39 @@ impl Live {
         self.join.recv(l)
     }
 
-    /// Marks a block or unblock of `dst` requested at `t`.
+    /// Whether a mark of `dst` at `t` would be accepted now, without applying
+    /// it ([`Live::mark`] with nothing in between accepts it). A late mark of a
+    /// target is counted.
     ///
     /// # Errors
     ///
     /// If `dst` is not a target, or the mark is late (see the module doc).
-    ///
-    /// # Panics
-    ///
-    /// Never: `dst` was looked up first.
-    pub fn mark(&mut self, dst: &str, op: Op, t: f64) -> Result<(), MarkError> {
+    pub fn admit_mark(&mut self, dst: &str, t: f64) -> Result<(), MarkError> {
         if t + self.settle <= self.recv_clock {
             if self.targets.contains_key(dst) {
                 self.late_marks += 1;
             }
             return Err(MarkError::Late);
         }
-        let tg = self.targets.get_mut(dst).ok_or(MarkError::NotATarget)?;
+        if self.targets.contains_key(dst) {
+            Ok(())
+        } else {
+            Err(MarkError::NotATarget)
+        }
+    }
+
+    /// Marks a block or unblock of `dst` requested at `t`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Live::admit_mark`].
+    ///
+    /// # Panics
+    ///
+    /// Never: `dst` was looked up first.
+    pub fn mark(&mut self, dst: &str, op: Op, t: f64) -> Result<(), MarkError> {
+        self.admit_mark(dst, t)?;
+        let tg = self.targets.get_mut(dst).expect("a target");
         *tg.marks.entry(op).or_default() += 1;
         match op {
             Op::Block => {
