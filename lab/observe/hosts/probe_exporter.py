@@ -45,7 +45,15 @@ count fixed:
   pv_lab_probe_late_unclassified_total  target receipts that belong to a window
            no longer kept, so could not be judged (counted, not dropped).
 
-Tests: python3 -m unittest discover -s lab/observe/hosts -p 'test_*.py'
+A probe is placed by its target's send time when the target arrived (as
+probe.rs places it), else by its control's; a tick the sink never heard of is
+in a window when known members of the window lie on both sides. The one
+difference from a sender's log: a lost target whose RPC fell between it and
+its control, or a tick with both lost at a window's edge (README.md).
+
+Tests: python3 -m unittest discover -s lab/observe/hosts -p 'test_*.py', and
+the differential test against probe.rs in
+tools/pathvector-lab/tests/exporter_differential.rs (cargo test).
 
 GET /metrics serves the histograms and counters; GET /cycles?since=<epoch s>
 returns the resolved cycles as JSON, for burst.py's own summary. Lab only:
@@ -84,39 +92,72 @@ EVICTED_KEEP = 10000  # boundaries of fixed windows kept, to classify late recei
 class Window:
     """One block's probes, judged as probe.rs::block_window judges them."""
 
+    # A target received with a send time this long before the block RPC is
+    # remembered as outside the window, in case its control (sent microseconds
+    # later) falls inside. Older ones cannot straddle the RPC.
+    STRADDLE = 1.0
+
     def __init__(self, rpc):
         self.rpc = rpc
         self.until = None   # the unblock's t, once marked
-        self.sent = {}      # seq -> send time, for every probe of the window seen
-        self.recv = set()   # target seqs received, whenever
+        # seq -> send time of every probe known to be in the window: the
+        # target's own send time when it was received (probe.rs places a
+        # probe by it), else its control's, microseconds later.
+        self.sent = {}
+        self.target_known = set()  # seqs whose target send time is known
+        self.recv = set()   # target seqs of the window received, whenever
+        self.before = set()  # seqs whose target was sent before the RPC
         self.live_first = None  # the seq the live block latency came from
 
     def holds(self, t_sent):
         return t_sent >= self.rpc and (self.until is None or t_sent < self.until)
 
     def note(self, seq, t_sent, target):
+        """Files one receipt; True if it belongs to this window."""
+        if target:
+            if not self.holds(t_sent):
+                # The target's send time decides: a control in the window
+                # does not bring its tick in (the RPC fell between them).
+                self.sent.pop(seq, None)
+                if self.rpc - self.STRADDLE <= t_sent < self.rpc:
+                    self.before.add(seq)
+                return False
+            self.sent[seq] = t_sent
+            self.target_known.add(seq)
+            self.recv.add(seq)
+            return True
+        if seq in self.before:
+            return True  # its target, sent before the RPC, decided already
         if not self.holds(t_sent):
             return False
-        # A target's own send time wins over its control's (microseconds
-        # later), as probe.rs uses the target's.
-        if target or seq not in self.sent:
+        if seq not in self.target_known:
             self.sent[seq] = t_sent
-        if target:
-            self.recv.add(seq)
         return True
 
     def close(self, until):
         self.until = until
         for seq in [q for q, ts in self.sent.items() if ts >= until]:
             del self.sent[seq]
+            self.target_known.discard(seq)
             self.recv.discard(seq)
 
+    def members(self):
+        """The window's seqs in send order. A seq between two known members
+        that the sink never heard of (target and control both lost) was sent
+        between them, so it is in the window too, and lost."""
+        return range(min(self.sent), max(self.sent) + 1) if self.sent else range(0)
+
     def first_lost(self):
-        return next((q for q in sorted(self.sent) if q not in self.recv), None)
+        return next((q for q in self.members() if q not in self.recv), None)
 
     def delivered_after(self):
         f = self.first_lost()
         return 0 if f is None else sum(1 for q in self.recv if q > f)
+
+    def judgement(self):
+        """(sent, delivered, delivered after the first loss), as block_window."""
+        m = self.members()
+        return len(m), len(self.recv), self.delivered_after()
 
 
 class Histogram:

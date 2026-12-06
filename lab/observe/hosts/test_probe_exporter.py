@@ -129,6 +129,34 @@ class AfterBlock(unittest.TestCase):
         self.assertEqual(after_block(s.p), 0)
         self.assertEqual(metric(s.p, "pv_lab_probe_late_unclassified_total"), 1)
 
+    def test_a_tick_straddling_the_block_rpc_is_not_in_the_window(self):
+        # The block RPC falls between seq 5's target send and its control's
+        # send: probe.rs places the probe by the target's send time, so seq 5
+        # is outside [rpc, until). The window is [6, 7, 8]: 6 delivered, 7 and
+        # 8 lost; nothing delivered after the first loss.
+        for seeded in (False, True):
+            with self.subTest(receipts_before_the_mark=seeded):
+                s = Stream()
+                for seq in range(5):
+                    s.tick(seq)
+                rpc = sent(5) + 0.000005  # after the target, before the control
+                if seeded:
+                    # The receipts are in before the mark: mark() seeds them.
+                    s.tick(5)
+                    s.tick(6)
+                    s.p.mark("block", rpc)
+                else:
+                    s.p.mark("block", rpc)
+                    s.tick(5)
+                    s.tick(6)
+                s.tick(7, target=False)
+                s.tick(8, target=False)
+                s.evaluate(sent(8) + 0.2)
+                s.p.mark("unblock", sent(9))
+                s.tick(9)
+                s.evaluate(sent(9) + 0.2)
+                self.assertEqual(after_block(s.p), 0)
+
     def test_on_time_deliveries_after_the_first_loss_count(self):
         # Window [5, 6, 7]: 6 lost, 7 delivered on time, before the unblock.
         s = Stream()

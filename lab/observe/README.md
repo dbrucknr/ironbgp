@@ -135,6 +135,32 @@ python3 -m unittest discover -s lab/observe/hosts -p 'test_*.py'
 
 CI runs them, with that command, in the Book job of `.github/workflows/ci.yml`.
 
+It also has a differential test against `block_window` itself:
+`hosts/differential.py` feeds 3000 seeded random probe streams (ticks
+straddling an RPC, receipts long after the unblock, reordering, losses of
+targets and controls, leaks through a block, late marks) to the exporter, and
+`tools/pathvector-lab/tests/exporter_differential.rs` judges the same probes
+with `block_window` and fails on any difference in the probes sent,
+delivered, and delivered after the first loss, per window. It runs in
+`cargo test` (CI's Test job), and needs `python3`:
+
+```sh
+cargo test -p pathvector-lab --test exporter_differential -- --nocapture
+```
+
+The comparison is made at settle time, once every receipt is in and before
+any window is evicted; while a window is still open to late receipts, its
+count is provisional by design. One difference remains, because the sink
+cannot see it: a target probe that never arrives has no send time there. The
+exporter places it by its control's send time (microseconds later) or, with
+the control lost too, between the known probes on either side. When an RPC
+falls between a lost target and its control, or a tick with both lost sits at
+a window's edge, the exporter can count that tick differently from a
+sender's log. The differential test marks such replays and reports them
+apart (in the default run: 801 of 3000, 60 of which differ in deliveries
+after the block; the generator makes straddles far more often than a 10 µs
+gap in a 2 ms tick would).
+
 ## Running it
 
 Requirements: those of the [containerlab tutorial](../../docs/src/tutorials/containerlab/index.md),
