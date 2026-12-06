@@ -30,7 +30,7 @@ commands, which the pages in this chapter quote exactly.
 |---|---|
 | `just e2e` | `e2e-images`, the `pathvector-e2e` clippy, then the suite with 8 threads |
 | `just e2e-images` | Builds the GoBGP, pathvectord, BIRD, FRR and every mock-peer image |
-| `just e2e-up` / `just e2e-logs` / `just e2e-down` | The `pathvector-e2e/docker-compose.yml` environment |
+| `just e2e-up` / `just e2e-logs` / `just e2e-down` | The `tools/pathvector-e2e/docker-compose.yml` environment |
 
 ## Local interop
 

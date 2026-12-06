@@ -1,0 +1,10 @@
+---
+source: crates/pathvector/src/dashboard.rs
+expression: output
+---
+"┌ Peers ───────────────────────────────────────────────────────────────────────┐"
+"│ADDRESS          REMOTE-AS  TYPE  STATE        UPTIME    RCV   ACC   ADV      │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"└──────────────────────────────────────────────────────────────────────────────┘"

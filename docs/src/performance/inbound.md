@@ -64,7 +64,7 @@ behind the figures above, so you can check them or rerun them:
 - **A run that loses routes fails.** `pathvector-mrt` predicts which prefixes an RFC-conforming
   receiver must keep out of its Loc-RIB: AS_SET (RFC 9774), BLACKHOLE without
   an agreement (RFC 7999), RFC 7606 treat-as-withdraw, and others; see
-  [`expect.rs`](https://github.com/dbrucknr/pathvector/blob/main/pathvector-mrt/src/expect.rs). It then compares the daemon's
+  [`expect.rs`](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-mrt/src/expect.rs). It then compares the daemon's
   Loc-RIB against that prediction prefix by prefix and exits non-zero on any
   difference. A faster run that dropped or wrongly kept routes is not
   recorded.

@@ -23,7 +23,7 @@ taken from the `Justfile`, `.github/workflows/ci.yml` or a binary's own
 | You changed | Also run |
 |---|---|
 | `#[cfg(target_os = "linux")]` code, on macOS | `just lint-linux` |
-| `pathvector-fuzz/Cargo.toml` or a dependency it uses | `cargo metadata --locked --format-version 1 --manifest-path pathvector-fuzz/Cargo.toml > /dev/null` |
+| `tools/pathvector-fuzz/Cargo.toml` or a dependency it uses | `cargo metadata --locked --format-version 1 --manifest-path tools/pathvector-fuzz/Cargo.toml > /dev/null` |
 | A decode path | `just fuzz-smoke` (nightly) |
 | Daemon behaviour seen by peers | `just e2e`, or one e2e test against an image of your own ([e2e](e2e.md)) |
 | Performance-sensitive code | `just equivalence <mrt> main`, then the relevant [harness](benchmarks.md) |

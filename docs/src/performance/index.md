@@ -88,7 +88,7 @@ How to reproduce each kind of figure:
 | Origination, memory, send times, block latency | `just headtohead-images`, then `just capacity …` with the command in the report's Method section | [2026-12-04 report, Method](../gen/results/2026-12-04-capacity-ipv4-ipv6.md#method); wire latencies also need a packet capture, described there |
 | Inbound head-to-head | `just headtohead ./latest-bview.gz --peers 1,4,8 --runs 3` | [HEADTOHEAD.md, Method](../gen/results/headtohead.md#method) |
 | Inbound, one peer and several | `just mrt <dump> 5`, `just loadtest <dump> --loaders 8 --scenarios converge --probe-interval-ms 0` | [Full-table inbound processing](inbound.md#how-we-measure) |
-| Behaviour unchanged by a performance change | `just equivalence <dump> main` | [pathvector-loadtest/README.md](https://github.com/dbrucknr/pathvector/blob/main/pathvector-loadtest/README.md#equivalence-does-a-change-alter-behaviour) |
+| Behaviour unchanged by a performance change | `just equivalence <dump> main` | [tools/pathvector-loadtest/README.md](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/README.md#equivalence-does-a-change-alter-behaviour) |
 
 To add a result: follow [Adding a run](../gen/results/index.md#adding-a-run).
 The dated report and the new `capacity.csv` rows appear in this book on the next
@@ -99,5 +99,5 @@ build.
 - [Results index](../gen/results/index.md) and every dated report under it
 - [Capacity data](../gen/capacity.md)
 - [Head-to-head (inbound)](../gen/results/headtohead.md)
-- Historical: [pathvector-stress baseline](https://github.com/dbrucknr/pathvector/blob/main/pathvector-stress/README.md#baseline-results-2026-06-17-apple-m2-max-release-binary),
+- Historical: [pathvector-stress baseline](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-stress/README.md#baseline-results-2026-06-17-apple-m2-max-release-binary),
   [plans/performance-history.md](https://github.com/dbrucknr/pathvector/blob/main/plans/performance-history.md)

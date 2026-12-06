@@ -1,0 +1,1007 @@
+syntax = "proto3";
+
+package pathvector.v1;
+
+// ── Common types ──────────────────────────────────────────────────────────────
+
+/// BGP session state for a configured peer.
+enum SessionState {
+  SESSION_STATE_UNSPECIFIED = 0;
+  SESSION_STATE_IDLE        = 1;
+  SESSION_STATE_ESTABLISHED = 2;
+}
+
+/// Whether a peer is iBGP (same AS), eBGP (different AS), or a fellow BGP
+/// confederation Member-AS (RFC 5065).
+enum PeerType {
+  PEER_TYPE_UNSPECIFIED     = 0;
+  PEER_TYPE_EXTERNAL        = 1;
+  PEER_TYPE_INTERNAL        = 2;
+  PEER_TYPE_CONFED_MEMBER   = 3;
+}
+
+/// BGP ORIGIN path attribute (RFC 4271 §4.3).
+enum Origin {
+  ORIGIN_IGP        = 0;
+  ORIGIN_EGP        = 1;
+  ORIGIN_INCOMPLETE = 2;
+}
+
+/// One segment of a BGP AS_PATH attribute (RFC 4271 §4.3).
+///
+/// A path is composed of one or more segments, each of which is either an
+/// ordered sequence (the common case) or an unordered set (produced by
+/// aggregation).  Confederation segments (RFC 5065) are preserved for
+/// operators running confederation topologies.
+message AsSegment {
+  enum Type {
+    TYPE_UNSPECIFIED     = 0;
+    TYPE_SEQUENCE        = 1;  // AS_SEQUENCE — ordered list
+    TYPE_SET             = 2;  // AS_SET — unordered, from aggregation
+    TYPE_CONFED_SEQUENCE = 3;  // AS_CONFED_SEQUENCE — ordered, intra-confed
+    TYPE_CONFED_SET      = 4;  // AS_CONFED_SET — unordered, intra-confed
+  }
+  Type            type = 1;
+  repeated uint32 asns = 2;
+}
+
+/// RFC 8092 LARGE_COMMUNITY — three 4-byte unsigned integers.
+message LargeCommunity {
+  uint32 global_admin = 1;
+  uint32 local_data1  = 2;
+  uint32 local_data2  = 3;
+}
+
+/// BGP AGGREGATOR attribute — identifies the router that created an aggregate.
+message Aggregator {
+  /// AS number of the aggregating router.
+  uint32 asn     = 1;
+  /// BGP ID (router-id) of the aggregating router in dotted-decimal notation.
+  string address = 2;
+}
+
+/// A BGP route as the management API reports it: the attributes below and no
+/// others (ORIGINATOR_ID, CLUSTER_LIST, OTC and unrecognized attributes are not
+/// included).
+///
+/// Peer address is included so callers can correlate routes to sessions without
+/// a separate lookup.
+message Route {
+  /// Advertised prefix in CIDR notation, e.g. "10.0.0.0/8".
+  string prefix = 1;
+  /// Address (IPv4 or IPv6) of the peer that sent this route.
+  /// "local" for routes injected via OriginationService.
+  string peer_address = 2;
+  /// Whether the peer is iBGP or eBGP. UNSPECIFIED exactly when peer_address
+  /// is "local": an originated route has no peer.
+  PeerType peer_type = 3;
+  /// Forwarding next-hop address (IPv4 or IPv6); empty string if absent. For
+  /// an IPv6 next hop that also carries a link-local address, the global address.
+  string next_hop = 4;
+  /// AS_PATH segments in order; empty for locally originated routes.
+  repeated AsSegment as_path = 5;
+  /// ORIGIN attribute.
+  Origin origin = 6;
+  /// LOCAL_PREF (RFC 4271 §5.1.5); present for iBGP routes, absent otherwise.
+  optional uint32 local_pref = 7;
+  /// MULTI_EXIT_DISC (RFC 4271 §5.1.4); absent if the peer did not advertise it.
+  optional uint32 med = 8;
+  /// Standard BGP communities (RFC 1997), encoded as raw uint32 values.
+  /// Decode as high 16 bits = AS, low 16 bits = value.
+  repeated uint32 communities = 9;
+  /// Large communities (RFC 8092).
+  repeated LargeCommunity large_communities = 10;
+  /// Extended communities (RFC 4360), each serialised as exactly 8 bytes.
+  repeated bytes extended_communities = 11;
+  /// True if the ATOMIC_AGGREGATE attribute is present (RFC 4271 §5.1.6).
+  bool atomic_aggregate = 12;
+  /// AGGREGATOR attribute (RFC 4271 §5.1.7); absent if not set.
+  optional Aggregator aggregator = 13;
+  /// Locally originated routes only (ListOriginatedRoutes); empty for every
+  /// other route. A per-prefix observation of the daemon's Adj-RIB-Out at the
+  /// moment of the read: for each peer that has an entry for this prefix, the
+  /// NEXT_HOP of that entry. Diagnostic state, not a delivery receipt:
+  ///   - The entry is for whichever path is selected for the prefix toward
+  ///     that peer. That can be a better learned route rather than this
+  ///     originated one, and then the next hop is that route's.
+  ///   - It can be the previous advertisement while a newer one is held back
+  ///     by MRAI (RFC 4271 section 9.2.1.1), or a decision that is queued and
+  ///     not yet written to the session.
+  ///   - Neither its presence nor its value says the peer received, accepted
+  ///     or installed the route. Check that at the receiving router.
+  /// A peer that is not listed has no entry: its session is not established,
+  /// export policy rejects the route, the next hop does not resolve, an EXACT
+  /// route is withheld from it, or nothing has been advertised to it yet. The
+  /// list does not tell these apart, nor queued from sent. ADR-018 item 6
+  /// (DECISIONS.md) asks for that per-peer readback; it is not implemented, and is
+  /// tracked in issue #359. Compare it with `next_hop` to find a
+  /// peer that has something else, which is the case under the default
+  /// `rewrite` of an eBGP peer (see OriginateRouteRequest.next_hop).
+  repeated AdvertisedNextHop advertised_next_hops = 14;
+  /// Locally originated routes only: true if the route was originated with
+  /// NEXT_HOP_REQUIREMENT_EXACT.
+  bool next_hop_required = 15;
+}
+
+/// The NEXT_HOP of one peer's Adj-RIB-Out entry for a prefix. See
+/// Route.advertised_next_hops for what it does and does not mean.
+message AdvertisedNextHop {
+  /// IPv4 or IPv6 address of the peer.
+  string peer_address = 1;
+  /// The NEXT_HOP, in the notation of the prefix's family. For an IPv6 next hop
+  /// that also carries a link-local address (RFC 2545 section 3), the global
+  /// address.
+  string next_hop = 2;
+}
+
+/// What a pathvectord restart does to the change a mutating RPC makes.
+///
+/// This is the class of the change, not a confirmation that anything has been
+/// written. See crates/pathvectord/PERSISTENCE.md.
+enum Persistence {
+  PERSISTENCE_UNSPECIFIED = 0;
+  /// Lost when pathvectord restarts. The caller must make the change again.
+  PERSISTENCE_EPHEMERAL = 1;
+  /// Saved in the sidecar and applied again at startup.
+  ///
+  /// For a policy change the response is sent after the sidecar is written, so
+  /// this confirms it. For AddPeer and RemovePeer it is not a confirmation:
+  /// the response is sent before the sidecar is written, and a write that fails
+  /// is only logged and counted (pathvectord_sidecar_write_failures_total).
+  PERSISTENCE_DURABLE = 2;
+  /// The RPC changes no state, so there is nothing to keep.
+  PERSISTENCE_NONE = 3;
+}
+
+// ── Peer service ──────────────────────────────────────────────────────────────
+
+service PeerService {
+  /// Returns the state of every configured peer.
+  rpc ListPeers(ListPeersRequest) returns (ListPeersResponse);
+  /// Returns the state of a single peer identified by its IP address.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — address is not a valid IP address
+  ///   NOT_FOUND        — address is not a configured peer
+  rpc GetPeer(GetPeerRequest) returns (PeerState);
+  /// Streams peer state changes. Sends the current state of all peers first
+  /// (PEER_EVENT_CURRENT per peer, then PEER_EVENT_END_INITIAL), then streams
+  /// live PEER_EVENT_CHANGED events as sessions transition.
+  rpc WatchPeers(WatchPeersRequest) returns (stream PeerEvent);
+
+  /// Adds a new BGP peer at runtime without restarting the daemon.
+  ///
+  /// The peer is immediately added to the routing state and a BGP session is
+  /// dialled.  Idempotent: calling AddPeer for an already-configured address
+  /// returns OK without modifying the existing session.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — address is not a valid IP address, remote_as is 0,
+  ///                      or remote_as is 23456 (AS_TRANS, RFC 6793)
+  rpc AddPeer(AddPeerRequest) returns (AddPeerResponse);
+
+  /// Removes a BGP peer at runtime.
+  ///
+  /// The session is torn down with a NOTIFICATION (Cease/Peer De-configured,
+  /// RFC 4486 §4, without the peer's shutdown_message; inside a
+  /// Cease/Hard Reset if both speakers set the RFC 8538 "N" bit), all routes
+  /// received from the peer are withdrawn, and best-path
+  /// is recomputed for every affected prefix.  Remaining peers receive the
+  /// resulting UPDATE messages before the peer entry is removed.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — address is not a valid IP address
+  ///   NOT_FOUND        — address is not a configured peer
+  rpc RemovePeer(RemovePeerRequest) returns (RemovePeerResponse);
+
+  /// Sends a ROUTE-REFRESH request to the peer for the given address family
+  /// (RFC 2918), asking it to re-advertise all routes without resetting the
+  /// session.  This is the BGP inbound soft-reset operation.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — address is not a valid IP address, or afi_safi
+  ///                      is not a recognised address family
+  ///   NOT_FOUND        — address is not a configured peer
+  ///   FAILED_PRECONDITION — session is not currently established
+  rpc SoftReset(SoftResetRequest) returns (SoftResetResponse);
+
+  /// Starts a peer's BGP session that the daemon is holding down, keeping
+  /// the peer's settings: RFC 4271 §8.1.2 ManualStart.
+  ///
+  /// A session is held down after a maximum-prefix limit (timed with
+  /// max_prefixes_restart, or for good without it), and after
+  /// automatic_retry_limit consecutive automatic restarts: of a peer that
+  /// keeps refusing the session with a Cease (Administrative Shutdown, Peer
+  /// De-configured, Connection Rejected or Out of Resources), or of one that
+  /// keeps exceeding its prefix limit. RFC 4486 §4 stops retries there "until
+  /// some administrative intervention"; this is it. The counts of restarts
+  /// start again from zero.
+  ///
+  /// A session that is not held down is unaffected: one that is up stays up,
+  /// and one waiting to restart by itself starts now. A daemon restart starts
+  /// every session too, so the effect needs no repeating after one.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT    — address is not a valid IP address
+  ///   NOT_FOUND           — address is not a configured peer
+  ///   FAILED_PRECONDITION — the peer is being removed, the daemon is holding
+  ///                         every session until CompleteReplay, or the peer
+  ///                         has no session task (it needs RemovePeer)
+  ///   UNAVAILABLE         — the session is busy, or a stop the daemon decided
+  ///                         for it is not yet queued; nothing changed, retry
+  rpc StartPeer(StartPeerRequest) returns (StartPeerResponse);
+
+  /// Starts the BGP sessions that a daemon configured with `replay_timeout`
+  /// holds back at startup. A controller calls it once its whole set of
+  /// originated routes is in. Peer changes made before the call are applied
+  /// first.
+  ///
+  /// Safe to repeat, and safe to call on a daemon that holds nothing: the
+  /// outcome says which it was.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT    — daemon_instance_id is empty
+  ///   FAILED_PRECONDITION — daemon_instance_id is not this process's: the
+  ///                         daemon restarted since it was read
+  rpc CompleteReplay(CompleteReplayRequest) returns (CompleteReplayResponse);
+}
+
+message ListPeersRequest {}
+
+message ListPeersResponse {
+  repeated PeerState peers = 1;
+}
+
+message GetPeerRequest {
+  /// IPv4 or IPv6 address of the peer to look up.
+  string address = 1;
+}
+
+/// Operational state of a single BGP peer.
+message PeerState {
+  /// Configured peer IP address in dotted-decimal notation.
+  string address = 1;
+  /// Remote AS number from configuration.
+  uint32 remote_as = 2;
+  /// Local AS number.
+  uint32 local_as = 3;
+  /// Current BGP FSM state. UNSPECIFIED in a PeerEvent of type REMOVED, where
+  /// there is no session to describe.
+  SessionState session_state = 4;
+  /// Peer relationship type; UNSPECIFIED when the session is not established.
+  PeerType peer_type = 5;
+  /// Negotiated hold-timer value in seconds; 0 if not established.
+  uint32 hold_time = 6;
+  /// Seconds since the session reached Established; 0 if not established.
+  uint64 uptime_seconds = 7;
+  /// Routes stored in Adj-RIB-In (pre-policy, all prefixes received from peer).
+  uint32 prefixes_received = 8;
+  /// Routes from this peer that are currently the best path in the Loc-RIB.
+  uint32 prefixes_accepted = 9;
+  /// Routes currently being advertised to this peer (Adj-RIB-Out size).
+  uint32 prefixes_advertised = 10;
+  /// True once we have received the peer's End-of-RIB marker for IPv4 unicast
+  /// (RFC 4724 §2). False before the initial table sync is complete or if the
+  /// session is not Established.
+  bool eor_ipv4_received = 11;
+  /// True once we have received the peer's End-of-RIB marker for IPv6 unicast
+  /// (RFC 4724 §2).
+  bool eor_ipv6_received = 12;
+  /// The peer's advertised RFC 4724 GracefulRestart `restart_time` in seconds.
+  ///
+  /// This is the peer's estimate of how long it takes to re-establish the
+  /// session after it restarts (RFC 4724 §3). When it is non-zero and the
+  /// session ends in a way that allows graceful restart, pathvectord keeps the
+  /// peer's routes, marked stale, and deletes them if the session is not
+  /// re-established within this time (RFC 4724 §4.2). It is a reconnection
+  /// deadline, not the most a route can stay stale: once the session is back,
+  /// this deadline no longer applies. Stale routes are then replaced by the
+  /// peer's updates and removed at its End-of-RIB, bounded only by the
+  /// separate per-peer `stale_route_time` (RFC 8538 §4.1), which can be longer
+  /// or disabled. Do not use this field as a route-cleanup deadline. It says
+  /// nothing about how long the peer keeps our routes. Zero means the peer
+  /// either did not advertise GracefulRestart or advertised
+  /// `restart_time = 0` (EOR-only mode, no stale-route window).
+  uint32 peer_gr_restart_time = 13;
+  /// This peer's configured RFC 9234 BGP Role (`"provider"`, `"rs"`,
+  /// `"rs_client"`, `"customer"`, or `"peer"`). Empty string when no role is
+  /// configured for this peer — matches the RFC's own non-strict default of
+  /// not requiring Role negotiation at all.
+  string configured_role = 14;
+  /// The peer's negotiated RFC 9234 BGP Role, from their advertised Role
+  /// capability in OPEN. Empty string if the session is not established or
+  /// the peer did not advertise a Role capability.
+  string negotiated_role = 15;
+  /// The configured treatment of an originated IPv4 route's next hop: REWRITE
+  /// or PRESERVE, never UNSPECIFIED.
+  OriginatedNextHopMode originated_next_hop_v4 = 16;
+  /// The same for an originated IPv6 route.
+  OriginatedNextHopMode originated_next_hop_v6 = 17;
+}
+
+/// Event type for WatchPeers stream.
+enum PeerEventType {
+  PEER_EVENT_TYPE_UNSPECIFIED = 0;
+  /// Snapshot phase: current state of one peer.
+  PEER_EVENT_TYPE_CURRENT     = 1;
+  /// Snapshot complete; live deltas follow.
+  PEER_EVENT_TYPE_END_INITIAL = 2;
+  /// A peer's session state changed.
+  PEER_EVENT_TYPE_CHANGED     = 3;
+  /// A peer was removed from the daemon (via RemovePeer or config reload).
+  /// The `peer` field is always present and carries `address`, `remote_as`,
+  /// and `local_as` captured immediately before the peer was torn down.
+  /// Session-level fields (session_state, hold_time, uptime_seconds, prefix
+  /// counters) are zero — the session was already closed before removal fires.
+  PEER_EVENT_TYPE_REMOVED     = 4;
+}
+
+/// A peer state event emitted on the WatchPeers stream.
+message PeerEvent {
+  PeerEventType type = 1;
+  /// Present for CURRENT, CHANGED and REMOVED; absent for END_INITIAL.
+  optional PeerState peer = 2;
+}
+
+message WatchPeersRequest {}
+
+/// What a session does with the NEXT_HOP of a route this speaker originated
+/// (OriginationService), for one address family.
+///
+/// REWRITE is the conventional behaviour of RFC 4271 section 5.1.3: toward an
+/// eBGP peer the route carries the daemon's own address on the session,
+/// whatever next hop it was originated with. PRESERVE sends the next hop it
+/// was originated with, to this peer, whatever the peer's type and
+/// `next_hop_self`.
+///
+/// PRESERVE is a configured deviation from the section 5.1.3 default toward an
+/// external peer, not something the RFC authorises: a "third party" next hop
+/// is allowed there only "provided that peer X shares a common subnet with
+/// this address", which the daemon does not check. The SHALL NOT of the same
+/// section still holds: a peer is never sent its own address as the next hop of
+/// a route this speaker originated. Learned routes are never affected.
+enum OriginatedNextHopMode {
+  /// On AddPeer, the default: REWRITE.
+  ORIGINATED_NEXT_HOP_MODE_UNSPECIFIED = 0;
+  ORIGINATED_NEXT_HOP_MODE_REWRITE     = 1;
+  ORIGINATED_NEXT_HOP_MODE_PRESERVE    = 2;
+}
+
+message AddPeerRequest {
+  /// IPv4 or IPv6 address of the new peer.
+  string address = 1;
+  /// Remote AS number.  Must not be 0 or 23456 (AS_TRANS).
+  uint32 remote_as = 2;
+  /// TCP port to dial.  0 means the BGP default (179).
+  uint32 port = 3;
+  /// Import-policy default action.  UNSPECIFIED means the RFC 8212 default
+  /// (REJECT for eBGP, ACCEPT for iBGP).
+  PolicyAction import_default = 4;
+  /// Export-policy default action.  UNSPECIFIED means the RFC 8212 default
+  /// (REJECT for eBGP, ACCEPT for iBGP).
+  PolicyAction export_default = 5;
+  /// RFC 2385 TCP MD5 authentication key.  Empty string means no MD5.
+  string md5_password = 6;
+  /// What this session does with the next hop of an originated IPv4 route.
+  /// UNSPECIFIED means REWRITE. See OriginatedNextHopMode.
+  OriginatedNextHopMode originated_next_hop_v4 = 7;
+  /// The same for an originated IPv6 route. The two families are independent.
+  OriginatedNextHopMode originated_next_hop_v6 = 8;
+}
+
+message AddPeerResponse {
+  /// DURABLE, or EPHEMERAL for an address the config file names: at the next
+  /// start the config file's entry is used.
+  Persistence persistence = 1;
+}
+
+message RemovePeerRequest {
+  /// IPv4 or IPv6 address of the peer to remove.
+  string address = 1;
+}
+
+message RemovePeerResponse {
+  /// DURABLE, or EPHEMERAL for a peer the config file names: it returns at the
+  /// next start.
+  Persistence persistence = 1;
+}
+
+message CompleteReplayRequest {
+  /// The daemon_instance_id of the process that was replayed to, as
+  /// ListOriginatedRoutes returned it.
+  string daemon_instance_id = 1;
+}
+
+enum ReplayOutcome {
+  REPLAY_OUTCOME_UNSPECIFIED = 0;
+  /// This call started the held sessions.
+  REPLAY_OUTCOME_RELEASED = 1;
+  /// An earlier call had started them.
+  REPLAY_OUTCOME_ALREADY_RELEASED = 2;
+  /// The replay timeout had started them: a peer may have been sent its first
+  /// update before the replay was complete.
+  REPLAY_OUTCOME_TIMED_OUT = 3;
+  /// The daemon does not hold sessions (`replay_timeout = 0`).
+  REPLAY_OUTCOME_NOT_ENABLED = 4;
+}
+
+message CompleteReplayResponse {
+  ReplayOutcome outcome = 1;
+  /// Ephemeral: the next process holds its sessions again.
+  Persistence persistence = 2;
+}
+
+message SoftResetRequest {
+  /// IPv4 or IPv6 address of the peer to soft-reset.
+  string address = 1;
+  /// Address family to refresh.  "ipv4" (default) or "ipv6".
+  string afi_safi = 2;
+}
+
+message SoftResetResponse {
+  /// Always NONE.
+  Persistence persistence = 1;
+}
+
+message StartPeerRequest {
+  /// IPv4 or IPv6 address of the peer to start.
+  string address = 1;
+}
+
+message StartPeerResponse {
+  /// Always EPHEMERAL: what was released is not saved, and a restarted
+  /// daemon starts every session anyway.
+  Persistence persistence = 1;
+}
+
+// ── RIB service ───────────────────────────────────────────────────────────────
+
+service RibService {
+  /// Returns the best route for a single prefix.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — prefix is not valid CIDR notation
+  rpc GetBestRoute(GetBestRouteRequest) returns (RouteResponse);
+
+  /// Returns every best route in the Loc-RIB, optionally filtered by peer.
+  ///
+  /// If peer_address is non-empty, only routes whose best-path winner is that
+  /// peer are returned.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — peer_address is non-empty and not a valid IP address
+  rpc ListRoutes(ListRoutesRequest) returns (ListRoutesResponse);
+
+  /// Returns all candidate routes (from all peers) for a single prefix.
+  ///
+  /// Candidates are routes that passed import policy and are tracked in the
+  /// Loc-RIB candidate map.  The best route among them is indicated by the
+  /// RouteResponse returned from GetBestRoute.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — prefix is not valid CIDR notation
+  rpc ListCandidates(ListCandidatesRequest) returns (ListRoutesResponse);
+
+  /// Streams Loc-RIB changes. Sends all current best routes first
+  /// (ROUTE_EVENT_CURRENT per prefix, then ROUTE_EVENT_END_INITIAL), then
+  /// streams live ROUTE_EVENT_ANNOUNCED / ROUTE_EVENT_WITHDRAWN deltas.
+  /// If peer_address is set, only routes from that peer are included in the
+  /// snapshot; all deltas are delivered regardless (client-side filtering).
+  rpc WatchRoutes(WatchRoutesRequest) returns (stream RouteEvent);
+}
+
+message GetBestRouteRequest {
+  /// Prefix in CIDR notation, e.g. "10.0.0.0/8".
+  string prefix = 1;
+}
+
+message RouteResponse {
+  /// True if a best route exists for the requested prefix.
+  bool found = 1;
+  /// The best route; present only when found is true.
+  optional Route route = 2;
+}
+
+message ListRoutesRequest {
+  /// If non-empty, return only routes whose best-path winner is this peer.
+  /// IPv4 or IPv6 address.
+  string peer_address = 1;
+
+  /// Maximum number of routes to return in this response.
+  /// 0 (default) means no limit — the server returns all matching routes in
+  /// one response, which may fail with RESOURCE_EXHAUSTED for large tables.
+  /// Use a non-zero value (e.g. 5000) to enable pagination.
+  uint32 page_size = 2;
+
+  /// Cursor returned by a previous ListRoutes call.
+  /// Empty string (default) requests the first page.
+  string page_token = 3;
+}
+
+message ListRoutesResponse {
+  repeated Route routes = 1;
+
+  /// Cursor for the next page.  Empty when this is the last page.
+  /// Pass this value as page_token in the next ListRoutes request.
+  string next_page_token = 2;
+}
+
+message ListCandidatesRequest {
+  /// Prefix in CIDR notation for which to list all candidate routes.
+  string prefix = 1;
+}
+
+/// Event type for WatchRoutes stream.
+enum RouteEventType {
+  ROUTE_EVENT_TYPE_UNSPECIFIED = 0;
+  /// Snapshot phase: a current best route.
+  ROUTE_EVENT_TYPE_CURRENT     = 1;
+  /// Snapshot complete; live deltas follow.
+  ROUTE_EVENT_TYPE_END_INITIAL = 2;
+  /// A prefix was announced or its best-path changed.
+  ROUTE_EVENT_TYPE_ANNOUNCED   = 3;
+  /// A prefix was withdrawn from the Loc-RIB.
+  ROUTE_EVENT_TYPE_WITHDRAWN   = 4;
+}
+
+/// A route event emitted on the WatchRoutes stream.
+message RouteEvent {
+  RouteEventType type = 1;
+  /// Present for CURRENT and ANNOUNCED; absent for WITHDRAWN and END_INITIAL.
+  optional Route route            = 2;
+  /// Present for WITHDRAWN; absent otherwise.
+  optional string withdrawn_prefix = 3;
+}
+
+message WatchRoutesRequest {
+  /// If non-empty, the snapshot phase filters to routes won by this peer.
+  /// IPv4 or IPv6 address; use "local" for originated routes.
+  string peer_address = 1;
+}
+
+// ── Policy service ────────────────────────────────────────────────────────────
+
+/// Default policy action: whether routes are accepted or rejected when no
+/// explicit policy term matches.
+enum PolicyAction {
+  POLICY_ACTION_UNSPECIFIED = 0;
+  POLICY_ACTION_ACCEPT      = 1;
+  POLICY_ACTION_REJECT      = 2;
+}
+
+service PolicyService {
+  /// Replaces the import-policy default action for a single eBGP peer and
+  /// immediately re-evaluates the peer's Adj-RIB-In against the new policy.
+  /// Any routes that change accepted/rejected status are reflected in Loc-RIB,
+  /// and the resulting best-path changes are propagated to all established peers.
+  ///
+  /// The change is saved before the call succeeds and survives restarts. If it
+  /// cannot be saved the call fails and the policy is unchanged.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — address is not a valid IP address
+  ///   NOT_FOUND        — address is not a configured peer
+  ///   INTERNAL         — the change could not be saved, and was not applied
+  rpc SetImportDefault(SetImportDefaultRequest) returns (SetImportDefaultResponse);
+
+  /// Replaces the export-policy default action for a single eBGP peer and
+  /// immediately re-evaluates the entire Loc-RIB against the new policy for
+  /// that peer.  The peer receives UPDATEs for newly-accepted prefixes and
+  /// WITHDRAWs for newly-rejected ones.  Has no effect if the peer is not
+  /// currently established (changes apply on the next session).
+  ///
+  /// Saved like SetImportDefault.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — address is not a valid IP address
+  ///   NOT_FOUND        — address is not a configured peer
+  ///   INTERNAL         — the change could not be saved, and was not applied
+  rpc SetExportDefault(SetExportDefaultRequest) returns (SetExportDefaultResponse);
+
+  /// Returns every stored policy change, each as the sidecar holds it and the
+  /// daemon uses it: the call waits for a write in progress rather than answer
+  /// from the middle of one.
+  ///
+  /// RemovePeer answers before it is applied, so a removed peer's entries stay
+  /// listed until the removal has been saved. Poll this listing for them to go:
+  /// ListPeers no longer showing the peer does not mean that they have.
+  rpc ListStoredPolicies(ListStoredPoliciesRequest) returns (ListStoredPoliciesResponse);
+
+  /// Deletes a stored policy change and returns the peer to its definition.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — bad address or direction
+  ///   NOT_FOUND        — nothing is stored for that peer and direction
+  ///   INTERNAL         — the deletion could not be saved, and was not applied
+  rpc ClearStoredPolicy(ClearStoredPolicyRequest) returns (ClearStoredPolicyResponse);
+}
+
+message SetImportDefaultRequest {
+  /// IPv4 or IPv6 address of the peer whose import policy to update.
+  string peer_address = 1;
+  /// New default action.
+  PolicyAction action = 2;
+}
+
+message SetImportDefaultResponse {
+  /// DURABLE: the change is saved and in force.
+  Persistence persistence = 1;
+}
+
+message SetExportDefaultRequest {
+  /// IPv4 or IPv6 address of the peer whose export policy to update.
+  string peer_address = 1;
+  /// New default action.
+  PolicyAction action = 2;
+}
+
+message SetExportDefaultResponse {
+  /// DURABLE: the change is saved and in force.
+  Persistence persistence = 1;
+}
+
+enum PolicyDirection {
+  POLICY_DIRECTION_UNSPECIFIED = 0;
+  POLICY_DIRECTION_IMPORT      = 1;
+  POLICY_DIRECTION_EXPORT      = 2;
+}
+
+/// A policy change that is saved and overrides the peer's definition: the
+/// config file's entry, or what AddPeer gave a peer the file does not name.
+message StoredPolicy {
+  string peer_address = 1;
+  PolicyDirection direction = 2;
+  /// The action that was set, for both address families.
+  PolicyAction action = 3;
+  /// What is in force per family. It differs from `action` only when the
+  /// definition has changed since the change was stored and one of the two
+  /// says reject. UNSPECIFIED when nothing defines the peer.
+  PolicyAction effective_ipv4 = 4;
+  PolicyAction effective_ipv6 = 5;
+  /// The definition says something else than when the change was stored.
+  bool definition_changed = 6;
+}
+
+message ListStoredPoliciesRequest {}
+
+message ListStoredPoliciesResponse {
+  repeated StoredPolicy policies = 1;
+}
+
+message ClearStoredPolicyRequest {
+  string peer_address = 1;
+  PolicyDirection direction = 2;
+}
+
+message ClearStoredPolicyResponse {
+  /// DURABLE: the stored change is deleted and the definition is in force.
+  Persistence persistence = 1;
+}
+
+// ── Origination service ───────────────────────────────────────────────────────
+
+/// Whether a caller depends on the next hop it gave. See
+/// OriginateRouteRequest.next_hop_requirement.
+enum NextHopRequirement {
+  /// The same as NEXT_HOP_REQUIREMENT_EXPORT_POLICY.
+  NEXT_HOP_REQUIREMENT_UNSPECIFIED   = 0;
+  /// The next hop is a starting point: each peer is sent what its session
+  /// settings and the export policy produce, which may be another address. The
+  /// response says which.
+  NEXT_HOP_REQUIREMENT_EXPORT_POLICY = 1;
+  /// Every peer that is sent the route must be sent exactly this next hop.
+  /// A request for which that cannot be done is rejected, not weakened.
+  NEXT_HOP_REQUIREMENT_EXACT         = 2;
+}
+
+/// Parameters for a single locally originated route.
+message OriginateRouteRequest {
+  /// Prefix in CIDR notation, e.g. "1.2.3.4/32".
+  string prefix   = 1;
+  /// Forwarding next-hop, an address of the prefix's family.
+  ///
+  /// What a peer is sent depends on the peer, unless `next_hop_requirement` is
+  /// EXACT (then it is this address, or the RPC fails):
+  ///
+  ///   eBGP peer         the daemon's own address on the session (RFC 4271
+  ///                     section 5.1.3), whatever this field says, unless the
+  ///                     peer's originated_next_hop mode for the family is
+  ///                     PRESERVE: then this address.
+  ///   iBGP/confederation  this address; the daemon's own address where the
+  ///                     peer has next_hop_self, unless PRESERVE.
+  ///
+  /// A peer is never sent its own address as next hop (RFC 4271 section
+  /// 5.1.3: "SHALL NOT be advertised to a peer using an address of that
+  /// peer as NEXT_HOP"). If this is the session address of a peer, that peer
+  /// is sent the daemon's own address instead, or no route if the daemon has
+  /// none for the family, and an EXACT request is rejected.
+  ///
+  /// The response and ListOriginatedRoutes report the next hop in each peer's
+  /// Adj-RIB-Out entry for the prefix (see Route.advertised_next_hops); the
+  /// success of this call does not by itself say any peer has this address.
+  ///
+  /// IPv4 prefix: required, in dotted-decimal notation, not "0.0.0.0".
+  ///
+  /// IPv6 prefix: "" or "::" means this speaker. Every peer is then sent the
+  /// daemon's `local_ipv6`, and no peer is sent the route while that is unset;
+  /// an EXACT request must name an address. Any other value must be an IPv6
+  /// address that is not link-local, loopback, multicast or IPv4-mapped
+  /// (RFC 2545 section 3: the global address). It must resolve for the route to
+  /// be advertised. An originated IPv6 route is not installed in the kernel.
+  string next_hop = 2;
+  /// ORIGIN attribute.
+  Origin origin   = 3;
+  /// Standard BGP communities (RFC 1997), encoded as raw uint32 values.
+  repeated uint32         communities            = 4;
+  /// Large communities (RFC 8092). A set: a value given more than once is kept
+  /// once, in its first position, because RFC 8092 §3 forbids sending
+  /// duplicates. Route listings return the set, so a client that compares what
+  /// it asked for with what the daemon holds must drop repeats first.
+  repeated LargeCommunity large_communities      = 5;
+  /// Extended communities (RFC 4360), each exactly 8 bytes.
+  repeated bytes          extended_communities   = 6;
+  /// LOCAL_PREF; absent means unset (not advertised to eBGP peers).
+  optional uint32 local_pref = 7;
+  /// MULTI_EXIT_DISC; absent means unset.
+  optional uint32 med        = 8;
+  /// Whether `next_hop` must be what peers are sent. UNSPECIFIED is the
+  /// normal export policy.
+  ///
+  /// EXACT constrains exports of this locally originated route only. It does
+  /// not constrain a competing learned route for the same prefix, and it does
+  /// not require this route to win best-path selection: where a learned route
+  /// is selected instead, that route is exported as usual, with its own next
+  /// hop.
+  ///
+  /// EXACT is checked before anything is committed, against every established
+  /// peer this route would be advertised to (after export policy): if one would
+  /// be sent this route with another address, or could not be sent it because
+  /// the address is its own, the call fails with FAILED_PRECONDITION naming the
+  /// peers, and no route is originated or changed. A successful EXACT call
+  /// therefore never means "this route was advertised with a different next
+  /// hop".
+  ///
+  /// After success this route is still never sent with a different next hop:
+  /// a peer whose session comes up later, or whose export policy or settings
+  /// change, and that would be sent this route with another address, is not
+  /// sent it at all (a warning is logged). Use the response and
+  /// ListOriginatedRoutes to see the next hop in each peer's Adj-RIB-Out for
+  /// the prefix, which may be a learned route's.
+  NextHopRequirement next_hop_requirement = 9;
+}
+
+message OriginateRouteResponse {
+  /// Always EPHEMERAL.
+  Persistence persistence = 1;
+  /// The next hop in each peer's Adj-RIB-Out entry for the prefix as this
+  /// call returns: an observation, not a delivery receipt, and possibly a
+  /// better learned path's or an earlier advertisement's (see
+  /// Route.advertised_next_hops). Sorted by peer address.
+  repeated AdvertisedNextHop advertised_next_hops = 2;
+}
+
+/// Parameters for a batch origination call.
+message OriginateRoutesRequest {
+  repeated OriginateRouteRequest routes = 1;
+}
+
+message OriginateRoutesResponse {
+  /// Number of routes accepted and inserted.
+  uint32 count = 1;
+  /// Always EPHEMERAL.
+  Persistence persistence = 2;
+  /// One entry per request entry, in order: the Adj-RIB-Out observation for
+  /// its prefix (see Route.advertised_next_hops).
+  repeated OriginatedRouteResult results = 3;
+}
+
+/// The Adj-RIB-Out observation for one originated prefix.
+message OriginatedRouteResult {
+  /// The prefix in canonical form (host bits cleared).
+  string prefix = 1;
+  /// See OriginateRouteResponse.advertised_next_hops.
+  repeated AdvertisedNextHop advertised_next_hops = 2;
+}
+
+message WithdrawOriginatedRouteRequest {
+  /// Prefix in CIDR notation to withdraw.
+  string prefix = 1;
+}
+
+message WithdrawOriginatedRouteResponse {
+  /// Always EPHEMERAL.
+  Persistence persistence = 1;
+}
+
+message WithdrawOriginatedRoutesRequest {
+  repeated string prefixes = 1;
+}
+
+message WithdrawOriginatedRoutesResponse {
+  /// Number of prefixes withdrawn.
+  uint32 count = 1;
+  /// Always EPHEMERAL.
+  Persistence persistence = 2;
+}
+
+message ListOriginatedRoutesRequest {
+  /// Maximum number of routes in this response. 0 (default) returns all of
+  /// them, which fails for tables larger than the client's message limit
+  /// (4 MiB by default in gRPC); use a page size for those.
+  ///
+  /// With a page size, the daemon also ends a page before its routes pass
+  /// 3 MiB encoded, so a page can hold fewer: follow `next_page_token` until it
+  /// is empty. A route larger than that is returned alone. One accepted close
+  /// to the daemon's 4 MiB request limit lists as slightly more than 4 MiB, so
+  /// a client must accept larger messages to read it.
+  uint32 page_size = 1;
+
+  /// `next_page_token` from the previous response; empty for the first page.
+  string page_token = 2;
+}
+
+message ListOriginatedRoutesResponse {
+  /// Originated routes of both address families, IPv4 first. Each is the route
+  /// as originated, with peer_address = "local", whether or not it is the best
+  /// path. An IPv6 route requested with next_hop "" or "::" (this speaker) has
+  /// no next_hop here. `advertised_next_hops` is the Adj-RIB-Out observation
+  /// for each (see Route.advertised_next_hops).
+  repeated Route routes = 1;
+  /// Identifies the daemon process that answered: a new value after every
+  /// restart, the same for the life of the process. Compare it only for
+  /// equality. Originated routes do not survive a restart, so a controller
+  /// that reads a different value must send its whole desired set again.
+  string daemon_instance_id = 2;
+  /// Pass as `page_token` to get the next page; empty on the last one. Pages
+  /// are read one at a time: changes made between them may or may not be seen.
+  string next_page_token = 3;
+}
+
+service OriginationService {
+  /// Injects a single route into the Loc-RIB and advertises it to all
+  /// established peers via export policy.  Idempotent: re-originating the same
+  /// prefix replaces the previous route.
+  ///
+  /// Success acknowledges local acceptance only: the route is held by this
+  /// daemon and is subject to best-path selection and export policy. It does
+  /// not mean any peer has received or installed it. A session that is down,
+  /// export policy, an unresolved next hop, a better competing path or MRAI
+  /// can each keep a peer from having it now. For EXACT, success also means
+  /// that no established peer export policy admits would be sent this
+  /// originated route with another next hop as the call is made, and that none
+  /// ever will be: such a peer is not sent this route at all. EXACT does not
+  /// constrain a competing learned route for the same prefix, nor require this
+  /// route to win best-path selection. Whether a receiving router accepts the
+  /// route, or discards traffic for it, has to be checked at that router.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — prefix or next_hop is malformed, next_hop cannot be a
+  ///                      next hop (see OriginateRouteRequest), an EXACT
+  ///                      request names no address, or an extended_community
+  ///                      entry is not exactly 8 bytes
+  ///   FAILED_PRECONDITION — next_hop_requirement is EXACT and an established
+  ///                      peer would be sent this route with a different next
+  ///                      hop; nothing was originated
+  rpc OriginateRoute(OriginateRouteRequest) returns (OriginateRouteResponse);
+
+  /// Batch variant of OriginateRoute.  All routes are inserted before any
+  /// outbound advertisement is computed, so a single propagation pass is
+  /// performed regardless of batch size. Success means local acceptance of
+  /// every entry, as for OriginateRoute.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — any entry has a malformed prefix, next_hop, or
+  ///                      extended_community, or two entries name the same
+  ///                      prefix (host bits ignored) with different routes;
+  ///                      identical repeats are accepted as one route. No
+  ///                      entry of the batch was originated
+  ///   FAILED_PRECONDITION — any EXACT entry cannot be honoured (see
+  ///                      OriginateRoute); no entry of the batch was originated
+  rpc OriginateRoutes(OriginateRoutesRequest) returns (OriginateRoutesResponse);
+
+  /// Withdraws a single locally originated route.  No-op if the prefix was
+  /// not previously originated.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — prefix is not valid CIDR notation
+  rpc WithdrawOriginatedRoute(WithdrawOriginatedRouteRequest)
+      returns (WithdrawOriginatedRouteResponse);
+
+  /// Batch variant of WithdrawOriginatedRoute.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — any prefix is not valid CIDR notation
+  rpc WithdrawOriginatedRoutes(WithdrawOriginatedRoutesRequest)
+      returns (WithdrawOriginatedRoutesResponse);
+
+  /// Returns the originated routes, optionally a page at a time.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — page_token is not one this RPC returned
+  rpc ListOriginatedRoutes(ListOriginatedRoutesRequest)
+      returns (ListOriginatedRoutesResponse);
+}
+
+// ── RPKI (RTR) ───────────────────────────────────────────────────────────────
+
+/// RFC 6811 §2 Route Origin Validation state for a (prefix, origin AS) pair.
+/// UNSPECIFIED is none of the three states and is never sent as a result.
+enum RoaValidityState {
+  ROA_VALIDITY_STATE_UNSPECIFIED = 0;
+  ROA_VALIDITY_STATE_VALID       = 1;
+  ROA_VALIDITY_STATE_INVALID     = 2;
+  ROA_VALIDITY_STATE_NOT_FOUND   = 3;
+}
+
+message GetRpkiStatusRequest {}
+
+message GetRpkiStatusResponse {
+  /// False when RPKI is not configured ([daemon.rpki] absent).
+  bool enabled = 1;
+  /// True when the RTR session is currently established and synced.
+  bool connected = 2;
+  /// Negotiated RTR protocol version: "1" (RFC 8210) or "0" (RFC 6810).
+  /// Empty if never connected.
+  string rtr_version = 3;
+  /// Cache serial number from the last successful sync. Absent if never synced.
+  optional uint32 serial = 4;
+  /// Total ROA entry count across both address families.
+  uint64 roa_count = 5;
+  /// Unix timestamp (seconds) of the last successful sync. Absent if never synced.
+  optional int64 last_update_unix = 6;
+  /// Human-readable description of the most recent connection error, if any.
+  string last_error = 7;
+}
+
+message ValidateRoaRequest {
+  /// Prefix in CIDR notation, e.g. "192.0.2.0/24".
+  string prefix = 1;
+  uint32 origin_as = 2;
+}
+
+message ValidateRoaResponse {
+  RoaValidityState state = 1;
+}
+
+service RpkiService {
+  /// Returns RTR session state and ROA cache statistics.
+  rpc GetRpkiStatus(GetRpkiStatusRequest) returns (GetRpkiStatusResponse);
+
+  /// Validates a single (prefix, origin AS) pair against the current ROA
+  /// cache per RFC 6811 §2. Read-only — does not affect route processing.
+  ///
+  /// Status codes:
+  ///   FAILED_PRECONDITION — RPKI is not configured on this daemon
+  ///   INVALID_ARGUMENT    — prefix is not valid CIDR notation
+  rpc ValidateRoa(ValidateRoaRequest) returns (ValidateRoaResponse);
+}
+
+// ── Daemon ───────────────────────────────────────────────────────────────────
+
+/// A request behaviour a daemon may or may not implement.
+///
+/// proto3 lets a server ignore a field it does not know, so a daemon that
+/// predates a field would ignore a request's demand and report success. A
+/// client asks GetFeatures first and refuses to send such a demand to a daemon
+/// that does not list the feature. A daemon too old to have GetFeatures returns
+/// UNIMPLEMENTED for it, which means it has none of these.
+enum Feature {
+  FEATURE_UNSPECIFIED = 0;
+  /// OriginateRoute(s) honours next_hop_requirement = EXACT.
+  FEATURE_ORIGINATE_EXACT_NEXT_HOP = 1;
+  /// AddPeer honours originated_next_hop_v4/_v6 = PRESERVE.
+  FEATURE_PEER_ORIGINATED_NEXT_HOP = 2;
+}
+
+message GetFeaturesRequest {}
+
+message GetFeaturesResponse {
+  /// Every feature this daemon implements. A client reads values it does not
+  /// know as "not needed".
+  repeated Feature features = 1;
+}
+
+service DaemonService {
+  /// Lists the request behaviours this daemon implements. Read-only.
+  rpc GetFeatures(GetFeaturesRequest) returns (GetFeaturesResponse);
+}

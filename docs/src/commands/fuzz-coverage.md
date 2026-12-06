@@ -3,7 +3,7 @@
 ## Fuzzing
 
 `cargo fuzz` needs a nightly toolchain (`rustup toolchain install nightly`) and
-`cargo install cargo-fuzz --locked`. The fuzz crate is `pathvector-fuzz/`, a
+`cargo install cargo-fuzz --locked`. The fuzz crate is `tools/pathvector-fuzz/`, a
 separate workspace; its targets are `session_framing`, `session_message`,
 `rtr_pdu`, `bmp_stream` and `client_convert`. The `Justfile` puts the nightly
 `cargo` first on `PATH`, which is the only way to make `cargo-fuzz` use it on a
@@ -13,23 +13,23 @@ Homebrew install ([TESTING.md, Fuzz testing](https://github.com/dbrucknr/pathvec
 |---|---|
 | `just fuzz-build` | Compile every target, no fuzzing. A quick check after changing a decode path |
 | `just fuzz-smoke` | Every target for 60 s each. What CI's Fuzz job runs (on `main` and manual runs, not on pull requests) |
-| `just fuzz-framing` | `session_framing` until Ctrl-C, growing `pathvector-fuzz/corpus/session_framing` |
+| `just fuzz-framing` | `session_framing` until Ctrl-C, growing `tools/pathvector-fuzz/corpus/session_framing` |
 | `just fuzz-message` | `session_message` until Ctrl-C |
 | `just fuzz-rtr-pdu` | `rtr_pdu` until Ctrl-C |
-| `cargo fuzz list --fuzz-dir pathvector-fuzz` | List the targets |
-| `cargo metadata --locked --format-version 1 --manifest-path pathvector-fuzz/Cargo.toml > /dev/null` | The Lint job's check that the fuzz lockfile is current |
+| `cargo fuzz list --fuzz-dir tools/pathvector-fuzz` | List the targets |
+| `cargo metadata --locked --format-version 1 --manifest-path tools/pathvector-fuzz/Cargo.toml > /dev/null` | The Lint job's check that the fuzz lockfile is current |
 
 `bmp_stream` and `client_convert` have no long-running recipe; run them the way
 `fuzz-smoke` does, without `-max_total_time`. A crash input lands under
-`pathvector-fuzz/artifacts/<target>/`; CI uploads that directory as the
+`tools/pathvector-fuzz/artifacts/<target>/`; CI uploads that directory as the
 `fuzz-crashes` artifact when the job fails. To reproduce one, give the file to
 `cargo fuzz run` with the nightly `cargo` first on `PATH` (the `fuzz-*`
 recipes cannot take a file: they `mkdir -p` their argument):
 
 ```sh
 PATH="$(rustup which --toolchain nightly cargo | xargs dirname):$PATH" \
-  cargo fuzz run --fuzz-dir pathvector-fuzz session_framing \
-  pathvector-fuzz/artifacts/session_framing/crash-<hash>
+  cargo fuzz run --fuzz-dir tools/pathvector-fuzz session_framing \
+  tools/pathvector-fuzz/artifacts/session_framing/crash-<hash>
 ```
 
 ## Coverage

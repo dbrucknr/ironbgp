@@ -2,7 +2,7 @@
 # Simulated BGP exchange for local interop testing.
 #
 # Requires gobgpd and pathvectord already running (macOS: first
-# `sudo ifconfig lo0 alias 127.0.0.2 up`, see pathvectord/README.md):
+# `sudo ifconfig lo0 alias 127.0.0.2 up`, see crates/pathvectord/README.md):
 #   just gobgp-up   (terminal 1)
 #   just dev        (terminal 2)
 #

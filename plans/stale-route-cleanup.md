@@ -23,7 +23,7 @@ Linux-only; the macOS stub returns empty lists and the cleanup loop is a no-op.
 
 ## Files to modify
 
-### 1. `pathvector-sys/src/fib/linux.rs`
+### 1. `crates/pathvector-sys/src/fib/linux.rs`
 
 Add two `pub(super)` async functions that walk the kernel route table and
 return NLRI lists for all routes with `RTPROT_BGP`, reusing the existing
@@ -43,7 +43,7 @@ pub(super) async fn dump_stale_bgp_v6(
 ) -> Vec<Nlri<Ipv6Addr>>
 ```
 
-### 2. `pathvector-sys/src/fib/mod.rs`
+### 2. `crates/pathvector-sys/src/fib/mod.rs`
 
 Add a public async method on `KernelFib` that opens a fresh rtnetlink
 connection and returns the stale NLRI lists. The non-Linux stub returns
@@ -56,7 +56,7 @@ pub async fn stale_bgp_nlris(&self) -> (Vec<Nlri<Ipv4Addr>>, Vec<Nlri<Ipv6Addr>>
 `pathvector-sys` remains read-only (reports what's stale; does not delete).
 The daemon layer owns deletions via the existing `FibWriter`.
 
-### 3. `pathvectord/src/daemon.rs` — `run_with()`
+### 3. `crates/pathvectord/src/daemon.rs` — `run_with()`
 
 After `KernelFib::new()`, before `run_event_loop()`:
 
@@ -75,11 +75,11 @@ if !stale_v4.is_empty() || !stale_v6.is_empty() {
 ```
 
 `FibWriter::new`, `withdraw_v4`, and `withdraw_v6` all already exist in
-`pathvectord/src/fib.rs` — no new write-path code needed.
+`crates/pathvectord/src/fib.rs` — no new write-path code needed.
 
 ## Tests
 
-Unit tests in `pathvector-sys/src/fib/linux.rs` using the existing
+Unit tests in `crates/pathvector-sys/src/fib/linux.rs` using the existing
 mock-netlink-message style (see `bgp_route_identified_correctly` etc.):
 
 - `dump_stale_bgp_v4_returns_bgp_route_nlri` — RTM_NEWROUTE with RTPROT_BGP → NLRI returned

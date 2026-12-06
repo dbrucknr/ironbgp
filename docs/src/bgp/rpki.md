@@ -23,7 +23,7 @@ NotFound.
   (default `true`: Invalid routes are rejected on import; `false` monitors
   only), fail-open before the first sync, `pathvector rpki status` and
   `pathvector rpki validate`. Source:
-  [pathvectord/README.md, RPKI Route Origin Validation](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/README.md#rpki-route-origin-validation)
+  [crates/pathvectord/README.md, RPKI Route Origin Validation](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#rpki-route-origin-validation)
   and the [pathvector-rpki compliance table](../gen/rfc/pathvector-rpki.md).
 
 ## The precise rules

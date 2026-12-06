@@ -83,7 +83,7 @@ flags. Decide which fields the property you are checking depends on:
   `Route::advertises_same`).
 - **Internal RIB or best-path behaviour.** Keep whole-struct equality: those
   fields matter there. `received_at` and the peer identifier break ties in
-  `pathvector-rib/src/best_path.rs`, so wire equality could hide a wrong
+  `crates/pathvector-rib/src/best_path.rs`, so wire equality could hide a wrong
   winner. Instead, make fields that vary between runs deterministic (for
   example, pin `received_at`).
 

@@ -13,14 +13,14 @@ contributors.
 New pure function with a correctness invariant that should hold
 for all inputs?                                 → proptest (pathvector-types, pathvector-policy, pathvector-rib)
 
-New codec encode/decode path (BGP messages)?    → fuzz target in pathvector-fuzz/
+New codec encode/decode path (BGP messages)?    → fuzz target in tools/pathvector-fuzz/
                                                   + unit test in pathvector-session
 
 New CLI command output format?                  → snapshot test (ratatui TestBackend + insta)
 
 New gRPC handler or end-to-end behaviour?       → pathvector-e2e test (Docker + GoBGP)
 
-New DaemonClient method or CLI command?         → unit test via MockDaemonClient in pathvector/src/client_trait.rs
+New DaemonClient method or CLI command?         → unit test via MockDaemonClient in crates/pathvector/src/client_trait.rs
                                                   (no network, no daemon — just inject mock)
 
 New Linux kernel integration?                   → unit test the validation layer cross-platform,
@@ -119,7 +119,7 @@ looks like anything but a collision. In order of preference:
 1. Hand over a socket that is already bound, or have the code under test bind
    port 0 itself and ask it where it listens (`bind_bgp_listener(.., 0)`, then
    `local_addr()`).
-2. For the real binary, `Site::start` in `pathvectord/tests/common/mod.rs`
+2. For the real binary, `Site::start` in `crates/pathvectord/tests/common/mod.rs`
    chooses the management port itself, and with `choose_bgp_port`,
    `choose_metrics_port` or `choose_health_port` those too (`start_unattended`
    for a daemon the test does not call). When the daemon's log says it could not
@@ -138,7 +138,7 @@ refuses, a connection to a port that is bound and not listening (seen
 2026-12-02), so holding the socket there would not make it refuse.
 `harness.rs::a_closed_port_stays_closed` checks what each platform
 guarantees.
-`pathvectord/tests/port_retry.rs` and
+`crates/pathvectord/tests/port_retry.rs` and
 `a_port_taken_before_the_daemon_binds_it_is_replaced` prove the retries by
 offering ports that are held.
 
@@ -255,7 +255,7 @@ cross-platform (they pass on macOS and Linux alike).
 
 The FIB snapshot mirrors kernel routes under their full Linux identity, not just
 their prefix, and uses negative routes (blackhole, unreachable, prohibit, throw) for
-reachability. The domain tests in `pathvector-sys/src/fib/route/tests.rs` run on every
+reachability. The domain tests in `crates/pathvector-sys/src/fib/route/tests.rs` run on every
 platform and compare the mirror against a model of the kernel's slot lists written
 directly from `fib_table_insert` / `fib_table_delete` and `fib6_add_rt2node` / `fib6_del`,
 and against a reference lookup written from the kernel's lookup rule:
@@ -271,7 +271,7 @@ and against a reference lookup written from the kernel's lookup rule:
 The netlink adapter's tests (`linux.rs`, Linux only) cover decoding (route type and
 `RTA_PREF` included), the tracking rule (negative routes tracked; BGP and `local`-type
 routes not), `NLM_F_REPLACE` / `NLM_F_APPEND` handling and IPv6 ECMP sibling messages. Live-kernel tests in
-`pathvector-sys/tests/kernel_fib_netns.rs` add and delete real routes with metrics 10
+`crates/pathvector-sys/tests/kernel_fib_netns.rs` add and delete real routes with metrics 10
 and 100 in both orders, for both families, incrementally and through the initial dump.
 They also cover a static and a BGP route in one IPv6 ECMP set, an all-static ECMP set
 learned from the initial dump (which reports a set only once), an all-BGP ECMP set
@@ -305,7 +305,7 @@ parallel in one namespace, so each uses its own prefixes and interfaces (prefixe
 
 The supervisor that keeps the snapshot in step with the kernel is platform-independent
 and talks to the kernel through a port (`RouteSource` / `RouteFeed`), so
-`pathvector-sys/src/fib/supervisor/tests.rs` drives it on every platform with a scripted
+`crates/pathvector-sys/src/fib/supervisor/tests.rs` drives it on every platform with a scripted
 fake kernel under paused tokio time (every backoff is exact). The fake reproduces how
 each fault surfaces according to netlink(7), `net/netlink/af_netlink.c` and
 `netlink-proto` 0.12: a full buffer starts a congestion episode with one `Overrun` and
@@ -354,7 +354,7 @@ or damaged file; `tests/startup_failure.rs` (Linux) that the daemon does not sta
 without a usable journal. For #300 the kernel tests check that the BGP routes listed at
 startup are those of the table installed into.
 
-`pathvectord/src/fib/kernel_tests.rs` runs the asynchronous writer itself (`FibManager` over
+`crates/pathvectord/src/fib/kernel_tests.rs` runs the asynchronous writer itself (`FibManager` over
 `FibWriter`) and reads the table with `ip route`: every pair of operations from every starting
 state, written one at a time and coalesced, for both families; and that a route is installed
 behind a gateway and follows it when it moves, goes and returns (#299). **CI does not run these**; they
@@ -386,7 +386,7 @@ docker run --rm --network none --cap-add NET_ADMIN \
 
 ### Next-hop resolution: `fib_table` and `next_hop_table`
 
-[`pathvectord/tests/fib_table_next_hop/`](pathvectord/tests/fib_table_next_hop/README.md)
+[`crates/pathvectord/tests/fib_table_next_hop/`](crates/pathvectord/tests/fib_table_next_hop/README.md)
 runs the real daemon between BIRD peers in separate network namespaces and records what
 is selected, advertised and installed for each setting of the two tables (issues #186
 and #300), and checks the installed gateway (#299) and that a kill and restart touches only
@@ -395,7 +395,7 @@ the daemon's own routes, that a journal made unwritable freezes the kernel table
 not part of CI:
 
 ```bash
-pathvectord/tests/fib_table_next_hop/run.sh
+crates/pathvectord/tests/fib_table_next_hop/run.sh
 ```
 
 Its baseline records expected behaviour, including open gaps; read its README before
@@ -406,7 +406,7 @@ are run by hand.
 
 ### Tests with the real daemon: a second loopback address
 
-The tests in `pathvectord/tests/` that exchange originated routes put the peer at
+The tests in `crates/pathvectord/tests/` that exchange originated routes put the peer at
 `127.0.0.2`, because a peer is never sent its own address as next hop (RFC 4271
 §5.1.3) and a peer at `127.0.0.1` would share the daemon's. Linux has the
 address already. On macOS add it first, and again after each restart of the
@@ -452,8 +452,8 @@ so that is what the fuzz targets exercise.
 framed and applied as the station does, `pathvector-bmp`) cover the other two
 decoders that read bytes from another system.
 
-Targets live in `pathvector-fuzz/fuzz_targets/`. The seed corpus committed in
-`pathvector-fuzz/corpus/session_framing/` and `pathvector-fuzz/corpus/session_message/`
+Targets live in `tools/pathvector-fuzz/fuzz_targets/`. The seed corpus committed in
+`tools/pathvector-fuzz/corpus/session_framing/` and `tools/pathvector-fuzz/corpus/session_message/`
 pre-populates one valid example of each message type so the fuzzer starts from
 real message boundaries rather than discovering the `0xFF × 16` marker pattern
 from scratch.
@@ -485,33 +485,33 @@ Install `just` once: `cargo install just`. Then from the workspace root:
 | `just fuzz-message` | Extended run of `session_message` — runs until Ctrl-C |
 | `just fuzz-rtr-pdu` | Extended run of `rtr_pdu` — runs until Ctrl-C |
 
-The fuzzer saves new interesting inputs to `pathvector-fuzz/corpus/<target>/`.
+The fuzzer saves new interesting inputs to `tools/pathvector-fuzz/corpus/<target>/`.
 Apart from the seed files, the corpus is not committed (see `.gitignore`); CI
 caches it between runs of the fuzz job instead.
 
 **Reproducing a crash:** inputs are saved to
-`pathvector-fuzz/artifacts/<target>/crash-<hash>`, and CI uploads that directory
+`tools/pathvector-fuzz/artifacts/<target>/crash-<hash>`, and CI uploads that directory
 as the `fuzz-crashes` artifact. The `fuzz-*` recipes cannot take the file (they
 `mkdir -p` their argument), so run `cargo fuzz` with nightly first on `PATH`:
 
 ```sh
 PATH="$(rustup which --toolchain nightly cargo | xargs dirname):$PATH" \
-  cargo fuzz run --fuzz-dir pathvector-fuzz session_framing \
-  pathvector-fuzz/artifacts/session_framing/crash-<hash>
+  cargo fuzz run --fuzz-dir tools/pathvector-fuzz session_framing \
+  tools/pathvector-fuzz/artifacts/session_framing/crash-<hash>
 ```
 
 ### Editor support (Zed)
 
 The fuzz crate declares its own `[workspace]` (required by `cargo fuzz`) so rust-analyzer
 does not index it by default. To have rust-analyzer index it, add
-`"rust-analyzer.linkedProjects": ["pathvector-fuzz/Cargo.toml"]` (with the workspace's
+`"rust-analyzer.linkedProjects": ["tools/pathvector-fuzz/Cargo.toml"]` (with the workspace's
 own `Cargo.toml`) to your editor's settings.
 
 ---
 
 ## Snapshot tests
 
-The TUI dashboard (`pathvector/src/dashboard.rs`) renders peers and routes into a
+The TUI dashboard (`crates/pathvector/src/dashboard.rs`) renders peers and routes into a
 ratatui widget tree. Snapshot testing locks the exact text output of each render
 function to a golden file. If a commit accidentally changes column widths, truncates
 values, or drops a row, the test fails immediately — before the change ships.
@@ -519,7 +519,7 @@ values, or drops a row, the test fails immediately — before the change ships.
 ### How it works
 
 [`insta`](https://crates.io/crates/insta) stores golden files in
-`pathvector/src/snapshots/`. Each test renders a private widget function into a
+`crates/pathvector/src/snapshots/`. Each test renders a private widget function into a
 `ratatui::backend::TestBackend` (an in-memory, headless terminal buffer), converts
 the buffer to a string via `TestBackend`'s `Display` impl, and asserts it matches
 the stored snapshot:
@@ -566,7 +566,7 @@ covered by targeted `assert!` tests on the span content and style, not snapshots
 When you intentionally change the dashboard layout:
 
 1. Run `cargo test -p pathvector` — failing tests produce `.snap.new` files alongside
-   the existing `.snap` files in `pathvector/src/snapshots/`.
+   the existing `.snap` files in `crates/pathvector/src/snapshots/`.
 2. Inspect the diff to confirm the change is intentional.
 3. Accept: `cargo insta review` (interactive) or rename `.snap.new` → `.snap` manually.
 4. Commit both the code change and the updated `.snap` files together.
@@ -616,7 +616,7 @@ async fn run_cmd(args: &[&str], mock: MockDaemonClient) -> Result<(), CliError> 
 
 ### MockDaemonClient
 
-`MockDaemonClient` lives in `pathvector/src/client_trait.rs` under `#[cfg(test)]`.
+`MockDaemonClient` lives in `crates/pathvector/src/client_trait.rs` under `#[cfg(test)]`.
 It stores canned responses for every `DaemonClient` method and records calls for
 later inspection:
 
@@ -703,10 +703,10 @@ the `pathvectord` container. Routes are injected via `docker exec <id> gobgp glo
 
 | Image | Built from | Purpose |
 |---|---|---|
-| `pathvector-gobgpd-test:latest` | `pathvector-e2e/Dockerfile` | GoBGP 4.12.0 on Alpine; includes `gobgp` CLI |
-| `pathvector-bird-test:latest` | `pathvector-e2e/Dockerfile.bird` | BIRD 3.4.1, built from the release tarball; includes `birdc` |
-| `pathvector-frr-test:latest` | `pathvector-e2e/Dockerfile.frr` | FRR 10.7.1, FRR's official image with `bgpd` enabled; includes `vtysh` |
-| `pathvector-e2e:latest` | `pathvector-e2e/Dockerfile.pathvectord` | Multi-stage Rust build; debian:bookworm-slim runtime |
+| `pathvector-gobgpd-test:latest` | `tools/pathvector-e2e/Dockerfile` | GoBGP 4.12.0 on Alpine; includes `gobgp` CLI |
+| `pathvector-bird-test:latest` | `tools/pathvector-e2e/Dockerfile.bird` | BIRD 3.4.1, built from the release tarball; includes `birdc` |
+| `pathvector-frr-test:latest` | `tools/pathvector-e2e/Dockerfile.frr` | FRR 10.7.1, FRR's official image with `bgpd` enabled; includes `vtysh` |
+| `pathvector-e2e:latest` | `tools/pathvector-e2e/Dockerfile.pathvectord` | Multi-stage Rust build; debian:bookworm-slim runtime |
 
 All are Linux/arm64 on Apple Silicon and Linux/amd64 on x86 CI runners. The GoBGP
 version is pinned in the `Justfile` (`gobgp-version := "4.12.0"`) and in
@@ -799,7 +799,7 @@ just e2e-down  # stop and clean up
 > negative one would pass for the wrong reason. Both are gated on the `CI` environment
 > variable, which GitHub Actions sets on native Linux runners where TCP MD5 is compiled in.
 > Kernel-level enforcement itself is also proven without Docker by
-> `pathvector-sys/tests/tcp_md5_loopback.rs` (below).
+> `crates/pathvector-sys/tests/tcp_md5_loopback.rs` (below).
 
 #### Outbound propagation (`outbound.rs`)
 
@@ -853,7 +853,7 @@ Both run the daemon with `CAP_NET_ADMIN` and add routes inside its container.
 | `an_originated_route_that_would_resolve_itself_is_not_advertised` | RFC 4271 §9.1.2, §9.1.2.1 | Originating it succeeds and it stays listed, but it is not selected and the peer is not sent it, while routes with the same next hop are. IPv4 only: an IPv6 request's next hop is not used |
 | `an_originated_route_installed_beside_the_resolving_table_is_advertised` | RFC 4271 §3.2, §9.1.2 (applying them to two Linux tables is an interpretation) | With `fib_table` apart from `next_hop_table`, the same origination is selected, advertised and listed |
 | `kernel_route_changes_withdraw_and_resend_the_routes_whose_next_hop_they_touch` | RFC 4271 §9.1.2, §9.1.2.1; ADR-034 | A route added and removed elsewhere leaves the originated route at the peer; a more specific blackhole over its next hop, and the removal of the route resolving it, withdraw it; undoing either sends it again. Run against an image whose next-hop token never changes, it fails (negative control, #421) |
-| `a_blocked_route_fails_readyz_until_the_other_route_is_gone` | `pathvectord/README.md`, "Routes the daemon did not add"; RFC 4271 §3.2 | A learned route held off by another source's route makes `/readyz` 503 (`kernel_fib_routes_not_applied`) and leaves that route alone; once it is removed the BGP route installs and `/readyz` recovers in the same process |
+| `a_blocked_route_fails_readyz_until_the_other_route_is_gone` | `crates/pathvectord/README.md`, "Routes the daemon did not add"; RFC 4271 §3.2 | A learned route held off by another source's route makes `/readyz` 503 (`kernel_fib_routes_not_applied`) and leaves that route alone; once it is removed the BGP route installs and `/readyz` recovers in the same process |
 
 #### Replay hold with kernel installs (`replay_fib.rs`)
 
@@ -862,7 +862,7 @@ GoBGP peers: one the daemon has to dial and one that dials it.
 
 | Test | Rule | What it proves |
 |---|---|---|
-| `held_replay_follows_the_kernel_and_a_learned_route_uses_the_current_next_hop` | RFC 4271 §8.2.2, §9.1.2, §9.1.2.1; `pathvectord/README.md`, "Kernel routing tables" | While held, neither peer receives a BGP message. Next-hop changes made during the hold decide what is sent: at End-of-RIB each peer holds exactly the replayed routes that resolve then. A route learned afterwards is installed into table 100 alone, by the gateway and interface that resolve its next hop then, not those at startup. Asserts nothing about originated routes in the kernel (#280) |
+| `held_replay_follows_the_kernel_and_a_learned_route_uses_the_current_next_hop` | RFC 4271 §8.2.2, §9.1.2, §9.1.2.1; `crates/pathvectord/README.md`, "Kernel routing tables" | While held, neither peer receives a BGP message. Next-hop changes made during the hold decide what is sent: at End-of-RIB each peer holds exactly the replayed routes that resolve then. A route learned afterwards is installed into table 100 alone, by the gateway and interface that resolve its next hop then, not those at startup. Asserts nothing about originated routes in the kernel (#280) |
 
 ### Protocol validation notes
 
@@ -890,7 +890,7 @@ session's enforcement policy.
 All `unsafe` code in the workspace lives in `pathvector-sys` and nowhere else. Every
 other crate, including `pathvectord`, inherits `unsafe_code = "forbid"` from the
 workspace `Cargo.toml`. For TCP MD5 the unsafe surface is one ~60-line function,
-`set_md5sig_v4` in `pathvector-sys/src/tcp/linux.rs`. It takes the socket as a
+`set_md5sig_v4` in `crates/pathvector-sys/src/tcp/linux.rs`. It takes the socket as a
 `BorrowedFd`, so an invalid descriptor cannot be passed in.
 
 The kernel struct (`tcp_md5sig`) is defined locally as `#[repr(C)] struct TcpMd5Sig`
@@ -925,10 +925,10 @@ UAPI exactly.
 | Config / sidecar | Writes flush the file, rename, then flush the directory; a failed or interrupted write leaves what was saved; one writer at a time | `replace_flushes_the_contents_then_renames_then_flushes_the_directory`, `a_failure_before_the_rename_leaves_the_old_file_and_no_tmp`, `an_interrupted_write_keeps_the_previous_peers`, `a_failed_write_leaves_what_was_saved`, `there_is_one_writer_at_a_time` |
 | Config / sidecar | `pathvectord sidecar check` / `export` / `restore` | `persistence::cli::tests`, `an_exported_backup_restores_the_dynamic_peers` |
 | Stored policy | Saved before acknowledged; reject wins when the definition changed, per family; failed writes change nothing; cleared and removed with a dynamic peer; kept for a config-file peer | `persistence::policy::tests`, `daemon::policy_store::tests`, `an_acknowledged_restriction_survives_a_restart`, `a_restriction_that_cannot_be_saved_fails_the_call`, `a_config_file_restriction_added_later_wins_over_a_stored_permission` |
-| Restart (real binary) | Each row of the matrix in `pathvectord/PERSISTENCE.md`: peers, policy, originated routes and instance ID, max-prefix latch | `pathvectord/tests/restart.rs` |
-| Reconcile (real binary) | The level-triggered loop, judged by what a peer receives: replacement, withdrawal, missed changes, a lost response, a restart mid-pass, an inventory over 4 MiB | `pathvectord/tests/reconcile.rs` |
-| Inventory | Both families, as originated, paged; a restart between pages restarts the listing | `the_inventory_returns_originated_routes_faithfully_in_pages`, `pathvector-client/tests/originated_pages.rs` |
-| Restart at a GR peer (needs `gobgpd`; ignored by default, not run in CI) | Retention while down, removal on return, partial and full replay, Restart Time expiry | `pathvectord/tests/gr_restart_gobgp.rs` |
+| Restart (real binary) | Each row of the matrix in `crates/pathvectord/PERSISTENCE.md`: peers, policy, originated routes and instance ID, max-prefix latch | `crates/pathvectord/tests/restart.rs` |
+| Reconcile (real binary) | The level-triggered loop, judged by what a peer receives: replacement, withdrawal, missed changes, a lost response, a restart mid-pass, an inventory over 4 MiB | `crates/pathvectord/tests/reconcile.rs` |
+| Inventory | Both families, as originated, paged; a restart between pages restarts the listing | `the_inventory_returns_originated_routes_faithfully_in_pages`, `crates/pathvector-client/tests/originated_pages.rs` |
+| Restart at a GR peer (needs `gobgpd`; ignored by default, not run in CI) | Retention while down, removal on return, partial and full replay, Restart Time expiry | `crates/pathvectord/tests/gr_restart_gobgp.rs` |
 | Daemon wiring | Key and policy reach static and dynamic sessions | `build_daemon_md5_password_reaches_session_config`, `build_daemon_best_effort_md5_reaches_session_config`, `add_peer_wires_md5_key_and_enforcement_into_session_config` |
 | Listener (fake port) | Keys installed before `listen()`; per address family; add / rotate / remove on the live socket; same key again is a no-op | `key_configured_before_bind_is_installed_before_listen`, `listener_installs_only_its_own_family`, `rotation_installs_the_new_key_and_replaces_the_socket`, `removing_an_installed_key_takes_it_off_the_socket`, `setting_the_same_key_again_is_a_no_op` |
 | Listener (fake port) | Connection queued before a key change is closed, not handed over; a key installed while listening makes the listener replace its socket, with every key installed before the new `listen()`; the per-family unsettled counter matches a scan through every transition | `connection_queued_before_a_new_key_is_rejected`, `key_change_replaces_the_socket_with_keys_installed_before_listen`, `unsettled_count_follows_every_transition` |
@@ -940,8 +940,8 @@ UAPI exactly.
 | E2E interop (CI) | Matching keys → Established against GoBGP; mismatch never establishes | `md5_matching_key_session_establishes`, `md5_key_mismatch_session_never_establishes` |
 | E2E interop, inbound only (CI) | GoBGP dialing pathvectord's listener: matching key establishes; unsigned or wrong key never does | `md5_inbound_matching_key_session_establishes`, `md5_inbound_unsigned_peer_never_establishes`, `md5_inbound_wrong_key_never_establishes` |
 
-The live-kernel tests are in `pathvector-sys/tests/tcp_md5_loopback.rs`,
-`pathvector-session/tests/listener_md5_loopback.rs` and pathvectord's
+The live-kernel tests are in `crates/pathvector-sys/tests/tcp_md5_loopback.rs`,
+`crates/pathvector-session/tests/listener_md5_loopback.rs` and pathvectord's
 `daemon::listener_md5_tests`, and run over loopback with no privileges. On a kernel without `CONFIG_TCP_MD5SIG` they check the
 `Unsupported` report and skip; when `CI` is set they fail instead, so CI cannot pass
 without proving enforcement.
@@ -985,8 +985,8 @@ cargo llvm-cov -p pathvector-policy --show-missing-lines
 | `pathvector` (CLI) | ≈ 80% |
 
 **Deliberately uncovered:**
-- `pathvectord/src/main.rs` — binary entry point; cannot call `main` in unit tests.
-- `pathvector/src/main.rs::main` — same reason; the `run_with` core is covered.
+- `crates/pathvectord/src/main.rs` — binary entry point; cannot call `main` in unit tests.
+- `crates/pathvector/src/main.rs::main` — same reason; the `run_with` core is covered.
 - `dashboard::run_dashboard` — requires a real crossterm terminal; covered indirectly
   by `DashboardState::refresh` and snapshot tests of the render functions.
 - Doc examples marked `ignore` — require a concrete route type not available in doc-test scope.

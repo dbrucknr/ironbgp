@@ -48,6 +48,6 @@ requires of the code. Where an RFC later changed an earlier one, the page says s
 | BGP Monitoring Protocol | `pathvector-bmp` | — | [pathvector-bmp](../gen/rfc/pathvector-bmp.md) |
 
 The configuration fields are described in
-[pathvectord/README.md, Configuration](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/README.md#configuration).
+[crates/pathvectord/README.md, Configuration](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#configuration).
 The status of every RFC the project implements is in the
 [RFC requirements index](../gen/rfc/index.md).

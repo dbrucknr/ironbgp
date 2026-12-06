@@ -49,12 +49,12 @@ its lockfile. The Lint job fails when it no longer matches the manifests
 (dependency resolution only, no compilation):
 
 ```sh
-cargo metadata --locked --format-version 1 --manifest-path pathvector-fuzz/Cargo.toml > /dev/null
+cargo metadata --locked --format-version 1 --manifest-path tools/pathvector-fuzz/Cargo.toml > /dev/null
 ```
 
 If it fails, run the same command without `--locked`, or `cargo update
---manifest-path pathvector-fuzz/Cargo.toml -p <crate>` for a targeted change,
-and commit `pathvector-fuzz/Cargo.lock`.
+--manifest-path tools/pathvector-fuzz/Cargo.toml -p <crate>` for a targeted change,
+and commit `tools/pathvector-fuzz/Cargo.lock`.
 
 ## This book
 

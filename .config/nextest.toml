@@ -8,7 +8,7 @@ retries = 0
 # pathvector-e2e's harnesses pre-allocate a host port by binding to port 0,
 # reading it back, then releasing it before Docker binds the *same* port
 # number for real (see `alloc_free_port`'s doc comment in
-# pathvector-e2e/src/lib.rs). That TOCTOU window can span an entire peer
+# tools/pathvector-e2e/src/lib.rs). That TOCTOU window can span an entire peer
 # container's startup + healthcheck wait, so under CI's multi-threaded e2e
 # run (many containers starting concurrently) two tests occasionally get
 # handed the same just-freed port, and Docker's `start container` call fails

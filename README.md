@@ -55,11 +55,11 @@ cargo run -p pathvector -- dashboard        # live ratatui TUI
 > authentication: any local process that can connect can add/remove peers and
 > originate/withdraw routes. To reach it from another host, configure mutual TLS
 > as described in
-> [Securing the management API](pathvectord/README.md#securing-the-management-api).
+> [Securing the management API](crates/pathvectord/README.md#securing-the-management-api).
 > See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) before any real deployment.
 
 More: [Starting the daemon](https://dbrucknr.github.io/pathvector/dev/daemon.html),
-[the configuration reference](pathvectord/README.md#configuration), and
+[the configuration reference](crates/pathvectord/README.md#configuration), and
 [pathvectord with other routers](https://dbrucknr.github.io/pathvector/topologies/index.html), including a Docker
 Compose example with GoBGP.
 

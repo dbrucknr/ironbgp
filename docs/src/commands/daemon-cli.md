@@ -2,11 +2,11 @@
 
 The configuration reference (every `[daemon]` and `[[peers]]` field), health,
 shutdown, metrics, management-API security and gRPC examples are in
-[pathvectord/README.md](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/README.md).
+[crates/pathvectord/README.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md).
 What survives a restart, the sidecar, and how a controller replays its routes
-are in [pathvectord/PERSISTENCE.md](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/PERSISTENCE.md).
+are in [crates/pathvectord/PERSISTENCE.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md).
 Every CLI command, with sample output, is in
-[pathvector/README.md](https://github.com/dbrucknr/pathvector/blob/main/pathvector/README.md).
+[crates/pathvector/README.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector/README.md).
 This page only lists the invocations.
 
 ## pathvectord
@@ -35,7 +35,7 @@ Both are off unless configured, and bind loopback by default.
 |---|---|
 | `curl -s http://127.0.0.1:9180/readyz` | 200 once startup is complete and the daemon is serving; 503 with the reasons otherwise (`health_port = 9180`) |
 | `curl -s http://127.0.0.1:9180/livez` | 200 until the daemon loses something it cannot run without |
-| `curl -s http://127.0.0.1:9179/metrics \| grep pathvectord` | Prometheus metrics (`metrics_port = 9179`). The metrics reference and useful PromQL are in pathvectord/README.md, Observability |
+| `curl -s http://127.0.0.1:9179/metrics \| grep pathvectord` | Prometheus metrics (`metrics_port = 9179`). The metrics reference and useful PromQL are in crates/pathvectord/README.md, Observability |
 
 ## pathvector (CLI)
 
@@ -81,7 +81,7 @@ pvgrpc -d '{"prefix": "198.51.100.0/24"}' 127.0.0.1:50051 pathvector.v1.RibServi
 ```
 
 More examples, and the mutual-TLS flags, are under "gRPC management API" in
-pathvectord/README.md. The schema is `proto/pathvector/v1/management.proto`.
+crates/pathvectord/README.md. The schema is `proto/pathvector/v1/management.proto`.
 
 ## Container image
 

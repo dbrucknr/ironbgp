@@ -46,31 +46,31 @@ How a BGP UPDATE from a remote peer reaches the Loc-RIB:
 Peer TCP socket (port 179)
   │
   ▼
-FramedBgpTransport                     pathvector-session/src/transport/link.rs
+FramedBgpTransport                     crates/pathvector-session/src/transport/link.rs
   │  FramedRead<OwnedReadHalf, BgpCodec>
-  │  → BgpCodec::decode()              pathvector-session/src/framing/
+  │  → BgpCodec::decode()              crates/pathvector-session/src/framing/
   │    strips 16-byte marker, validates length and type field
-  │  → BgpMessage::decode()            pathvector-session/src/message/
+  │  → BgpMessage::decode()            crates/pathvector-session/src/message/
   │    parses OPEN / UPDATE / KEEPALIVE / NOTIFICATION / ROUTE-REFRESH
   │
   ▼
-Session<FramedBgpTransport>::run()     pathvector-session/src/transport/mod.rs
+Session<FramedBgpTransport>::run()     crates/pathvector-session/src/transport/mod.rs
   │  Converts BgpMessage to FsmInput
   │
   ▼
-Fsm::process(FsmInput)                pathvector-session/src/fsm/mod.rs
+Fsm::process(FsmInput)                crates/pathvector-session/src/fsm/mod.rs
   │  Pure state machine — no I/O.
   │  Returns Vec<FsmOutput>; callers execute each output (send a message,
   │  start/stop a timer, emit a SessionEvent).
   │  On UPDATE in Established: FsmOutput::RouteUpdate(UpdateMessage)
   │
   ▼
-SessionEvent::RouteUpdate(msg)         pathvector-session/src/transport/mod.rs
+SessionEvent::RouteUpdate(msg)         crates/pathvector-session/src/transport/mod.rs
   │  Emitted by the per-peer session task
   │  via SessionHandle::next_event()
   │
   ▼
-per-peer forwarding task (pathvectord) pathvectord/src/daemon/bootstrap.rs  build_daemon()
+per-peer forwarding task (pathvectord) crates/pathvectord/src/daemon/bootstrap.rs  build_daemon()
   │  tokio::spawn per configured peer
   │  event_tx.send((peer_addr, event))
   │
@@ -78,20 +78,20 @@ per-peer forwarding task (pathvectord) pathvectord/src/daemon/bootstrap.rs  buil
 event_rx.recv()  ←──────────────────── single mpsc channel; all peers multiplex in
   │
   ▼
-DaemonState::on_route_update()         pathvectord/src/daemon/route.rs
+DaemonState::on_route_update()         crates/pathvectord/src/daemon/route.rs
   │
   ▼
 handle_update(peer_id, msg, ...)
   ├─ for each withdrawn NLRI:
-  │    AdjRibIn::withdraw(nlri)         pathvector-rib/src/adj_rib_in.rs
-  │    LocRib::withdraw(peer, nlri)     pathvector-rib/src/loc_rib.rs
+  │    AdjRibIn::withdraw(nlri)         crates/pathvector-rib/src/adj_rib_in.rs
+  │    LocRib::withdraw(peer, nlri)     crates/pathvector-rib/src/loc_rib.rs
   │
   └─ for each announced NLRI:
        AdjRibIn::insert(raw_route)      pre-policy store for soft reconfig
-       import_policy.evaluate(&mut r)  pathvector-policy/src/lib.rs
+       import_policy.evaluate(&mut r)  crates/pathvector-policy/src/lib.rs
        if Accept:
-         LocRib::insert(peer, route)   pathvector-rib/src/loc_rib.rs
-           → best_path::select_best()  pathvector-rib/src/best_path.rs
+         LocRib::insert(peer, route)   crates/pathvector-rib/src/loc_rib.rs
+           → best_path::select_best()  crates/pathvector-rib/src/best_path.rs
              RFC 4271 §9.1 decision steps 2,4,5,6,7,10
 ```
 
@@ -120,7 +120,7 @@ propagate_prefix(nlri, loc_rib, adj_rib_out, export_policy, ...)
   ├─ export_policy.evaluate(&mut outbound_route) → Decision
   │
   ├─ if Accept:
-  │    AdjRibOut::insert(route) → InsertOutcome  pathvector-rib/src/adj_rib_out.rs
+  │    AdjRibOut::insert(route) → InsertOutcome  crates/pathvector-rib/src/adj_rib_out.rs
   │      iBGP split-horizon enforced here:
   │        routes learned from iBGP not re-advertised to iBGP peers
   │      confederation segment stripping for eBGP peers applied here
@@ -136,12 +136,12 @@ update_tx: mpsc::Sender<UpdateMessage>  ─────────────�
                                                                                │
   ┌────────────────────────────────────────────────────────────────────────────┘
   ▼
-Session::wait_for_input()              pathvector-session/src/transport/mod.rs
+Session::wait_for_input()              crates/pathvector-session/src/transport/mod.rs
   │  the one place the session task waits; overdue timers alternate with input
   │  takes UPDATEs only while the writer is idle, one bounded batch at a time
   │
   ▼
-Outbound::queue() / flush_some()       pathvector-session/src/transport/link.rs
+Outbound::queue() / flush_some()       crates/pathvector-session/src/transport/link.rs
   │  BgpCodec::encode() into a buffer (transport/sink.rs); written to the
   │  socket concurrently with everything else the loop waits for, which hears
   │  of each message as its last byte goes out
@@ -176,9 +176,9 @@ The gRPC server and the BGP event loop share state via `Arc<RwLock<DaemonState>>
 gRPC request (HTTP/2 + protobuf)
   │
   ▼
-tonic server                           pathvectord/src/grpc.rs
+tonic server                           crates/pathvectord/src/grpc.rs
   │  TLS handshake (mutual TLS when configured), then the access gate:
-  │  read or write by client certificate  pathvectord/src/management/
+  │  read or write by client certificate  crates/pathvectord/src/management/
   │
   │  PeerService  — list_peers(), get_peer()
   │  RibService   — get_best_route(), list_routes(), list_candidates()
@@ -196,7 +196,7 @@ Query DaemonState fields directly:
   loc_rib.candidates(prefix)                 → ListCandidates proto
   │
   ▼
-Type conversion (domain → proto)       pathvectord/src/grpc.rs
+Type conversion (domain → proto)       crates/pathvectord/src/grpc.rs
   │
   ▼
 gRPC response
@@ -227,20 +227,20 @@ histograms measure both sides per lock kind.
 
 ## Configuration validation
 
-`pathvectord/src/validation/` holds every rule about what an operator may configure:
+`crates/pathvectord/src/validation/` holds every rule about what an operator may configure:
 `Config::validate()` and `validate_peer()` are pure functions of the configuration, and
 the filesystem checks run against a `Host` port (`OsHost` only inspects metadata).
-`pathvectord/src/preflight.rs` is the one place that reads the config file and the
+`crates/pathvectord/src/preflight.rs` is the one place that reads the config file and the
 sidecar, merges them, runs the rules and decides. `pathvectord <config>` calls it before
 binding, spawning or writing anything, `pathvectord check <config>` calls it and stops,
 and `AddPeer` calls `validate_peer` with the daemon's context, so the three cannot drift.
-See `pathvectord/README.md`, "Checking a configuration", and ADR-015.
+See `crates/pathvectord/README.md`, "Checking a configuration", and ADR-015.
 
 ---
 
 ## Supervision and health
 
-`pathvectord/src/supervision/` classifies failures and watches every long-lived task.
+`crates/pathvectord/src/supervision/` classifies failures and watches every long-lived task.
 
 ### Failure classes
 
@@ -300,7 +300,7 @@ Startup failures are coded `management_server_bind_failed`,
 | A planned-restart record was removed, but its directory could not be flushed, so it could reappear after a power loss: this start cleared the F bit (ADR-027) | `planned_restart_record_not_durable` | never |
 
 The route journal is recovered by the FIB writer itself: it rewrites it on a backoff and
-then applies what waited (`pathvectord/README.md`, "The route journal").
+then applies what waited (`crates/pathvectord/README.md`, "The route journal").
 
 A refused kernel write is retried only when the resolving table changes (a blocked one also
 on a timer), so `kernel_fib_routes_not_applied` clears only when
@@ -346,7 +346,7 @@ restarts it on failure.
 
 ## Shutdown
 
-`pathvectord/src/shutdown/` is the coordinator and `daemon/shutdown.rs` its adapters.
+`crates/pathvectord/src/shutdown/` is the coordinator and `daemon/shutdown.rs` its adapters.
 SIGINT and SIGTERM (`signals`) reach `daemon::bootstrap::run_until`, which stops
 supervising (every task from here ends on purpose) and runs `coordinator::shut_down`
 over three ports, each with its own part of the deadline (`policy::ShutdownDeadline`):
@@ -364,7 +364,7 @@ and a recording kernel, in `daemon/supervision_tests.rs`. A second request while
 abandons it (exit 1). Startup uses the same signals: `boot` checks for a pending request
 after the listeners are bound and before `replay::start_initial` starts the first session.
 
-The policy, exit codes and what is not covered are in `pathvectord/README.md`,
+The policy, exit codes and what is not covered are in `crates/pathvectord/README.md`,
 "Stopping pathvectord".
 
 ---

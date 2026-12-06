@@ -47,9 +47,9 @@ and a simulated controller on loopback, applies a seeded synthetic workload
 (the seed fixes the sequence of operations, not their timing), and checks each
 observer peer's table, built from the UPDATEs it read off the wire, against
 the workload's own model. Each known failing workload is kept as a fixture in
-`pathvector-loadtest/fixtures/` that `--reproduce` re-runs alone. What it does
+`tools/pathvector-loadtest/fixtures/` that `--reproduce` re-runs alone. What it does
 not yet cover (IPv6, Graceful Restart, route reflection and more) is listed in
-its [README](https://github.com/dbrucknr/pathvector/blob/main/pathvector-loadtest/README.md#not-covered). Presets and flags:
+its [README](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/README.md#not-covered). Presets and flags:
 [Churn and soak](../commands/benchmarks.md#churn-and-soak-soak). No
 deployment-scale soak has been run yet
 ([#236](https://github.com/dbrucknr/pathvector/issues/236),

@@ -23,7 +23,7 @@ peer.
 > Prometheus `/metrics` endpoint, when enabled, listens on loopback by default
 > (`metrics_address`); it has no authentication, so restrict any wider address
 > with a firewall. See
-> [Securing the management API](pathvectord/README.md#securing-the-management-api)
+> [Securing the management API](crates/pathvectord/README.md#securing-the-management-api)
 > and [PR-2](#pr-2-secure-the-management-plane) below.
 
 ---
@@ -137,7 +137,7 @@ What is shown, with peer-observed checks:
   Each check has a negative control (a stale snapshot, a one-pass mark, a
   change left to the walk);
 - by the capacity harness, A/B against #379 on the same host
-  ([results](pathvector-stress/results/2026-12-03-outbound-walk.md)): 3
+  ([results](tools/pathvector-stress/results/2026-12-03-outbound-walk.md)): 3
   interleaved runs per build at 220k, 1M and 3M, with 4,096-octet messages
   and one BIRD receiver. At 3M:
   - the longest state-lock hold during a dump fell from ≤ 5 s to ≤ 4 ms;
@@ -149,7 +149,7 @@ What is shown, with peer-observed checks:
 - by the capacity harness on `main` at `3197a95`, after #411 (session queue
   16, `TCP_NOTSENT_LOWAT` 64 KiB, `TCP_NODELAY`) and #429 (Loc-RIB and
   Adj-RIB-Out memory)
-  ([results](pathvector-stress/results/2026-12-04-capacity-ipv4-ipv6.md)):
+  ([results](tools/pathvector-stress/results/2026-12-04-capacity-ipv4-ipv6.md)):
   IPv4 and IPv6 at 1M and 3M, one BIRD receiver, 3 interleaved runs,
   block latency read from a packet capture. At 3M:
   - steady RSS 1,102 MiB (IPv4) and 1,285 MiB (IPv6), against 1,462 and
@@ -241,12 +241,12 @@ shorten any lock hold.
 - mutual TLS with read and write access granted separately by client
   certificate name, anything unlisted denied;
 - reflection off unless `reflection = true`;
-- negative tests over real sockets (`pathvectord/src/management/tests.rs`) and
-  against a container (`pathvector-e2e/tests/management_security.rs`);
+- negative tests over real sockets (`crates/pathvectord/src/management/tests.rs`) and
+  against a container (`tools/pathvector-e2e/tests/management_security.rs`);
 - the certificate-rotation procedures followed against the daemon binary
-  (`pathvectord/tests/certificate_rotation.rs`);
+  (`crates/pathvectord/tests/certificate_rotation.rs`);
 - firewall, certificate-rotation and upgrade procedures in
-  [pathvectord/README.md](pathvectord/README.md#securing-the-management-api).
+  [crates/pathvectord/README.md](crates/pathvectord/README.md#securing-the-management-api).
 
 **Accepted limits**, which a deployment must plan around:
 
@@ -279,7 +279,7 @@ shorten any lock hold.
 **Status:** Implemented in issue #233 (PR pending review); see the exit criteria below
 for what is covered and what is not.
 
-SIGINT and SIGTERM stop the daemon in an orderly sequence (`pathvectord/README.md`,
+SIGINT and SIGTERM stop the daemon in an orderly sequence (`crates/pathvectord/README.md`,
 "Stopping pathvectord"): management changes are refused, every session gets
 Cease / Administrative Shutdown (RFC 4486 §4, with the RFC 9003 reason), outbound and
 inbound work not yet done is discarded, kernel routes are withdrawn or retained by
@@ -299,7 +299,7 @@ it could not. No session is started until every required listener is bound.
   started, so nobody is dialled, until the management server, health listener and a
   BGP listener are bound.)
 - [x] Add real-process tests for SIGTERM during idle operation, convergence, and an
-  active GR window (`pathvectord/tests/shutdown.rs`). They run on macOS and Linux
+  active GR window (`crates/pathvectord/tests/shutdown.rs`). They run on macOS and Linux
   without `CAP_NET_ADMIN`, so that **kernel routes being removed is proved only
   in-process**, against a recording kernel (`daemon/supervision_tests.rs`,
   `fib.rs`'s `finishing` tests).
@@ -320,7 +320,7 @@ evidence to collect (#283). SIGHUP is not handled.
 
 **Status:** Implemented (issue #234): `pathvectord check <config>` and every start run
 one validator, `Config::validate()` plus the filesystem checks in
-`pathvectord/src/validation/`, before anything is bound, spawned or written; `AddPeer`
+`crates/pathvectord/src/validation/`, before anything is bound, spawned or written; `AddPeer`
 runs the same peer rules. One criterion is met differently: a peer named in both the
 file and the sidecar stays a warning (the file wins, as documented), not an error;
 DECISIONS.md, ADR-015. Not currently tracked as a production gate.
@@ -397,7 +397,7 @@ IOS-XR: there is no production hook to inject the failure.
 ### PR-6: Produce sustained-churn and soak evidence
 
 **Status:** Open. A first-stage harness exists
-([`pathvector-loadtest`, `soak`](pathvector-loadtest/README.md#churn-and-soak-harness-soak),
+([`pathvector-loadtest`, `soak`](tools/pathvector-loadtest/README.md#churn-and-soak-harness-soak),
 issue #236): a seeded multi-peer workload judged by what the peers receive.
 Its passing runs are not readiness evidence.
 
@@ -409,7 +409,7 @@ Its passing runs are not readiness evidence.
 | **Release gate:** uninterrupted soak of at least 24 hours, and a longer one, run by hand on a dedicated machine, results retained | **outstanding** |
 
 No CI workflow runs the harness yet (one with a pull-request smoke run and
-manual runs, no schedule, is proposed in `pathvector-loadtest/ci/`).
+manual runs, no schedule, is proposed in `tools/pathvector-loadtest/ci/`).
 RIB/FIB divergence (#240) and task and readiness assertions (#235) are not yet
 covered.
 
@@ -476,7 +476,7 @@ advertising the daemon as a general replacement for mature routing suites.
 
 **Status:** open. The persistence contract is implemented; restart preservation of
 originated routes is not, and is not claimed.
-[`pathvectord/PERSISTENCE.md`](pathvectord/PERSISTENCE.md) holds the matrix for
+[`crates/pathvectord/PERSISTENCE.md`](crates/pathvectord/PERSISTENCE.md) holds the matrix for
 every mutating RPC, the stored-policy rules, the controller reconcile loop and the
 backup and restore commands.
 
@@ -487,7 +487,7 @@ are not saved; `ListOriginatedRoutes` returns them for both families so that a
 controller can reconcile them. Optionally (`replay_timeout`, off by default),
 BGP sessions are held at startup until the controller calls `CompleteReplay`;
 this
-[preserves no forwarding state](pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed).
+[preserves no forwarding state](crates/pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed).
 Removing a peer the config file names stays ephemeral, by decision.
 
 **Exit criteria:** document a persistence matrix for every mutating RPC; make
@@ -639,7 +639,7 @@ implemented the behaviour; this records what two receiving implementations store
 | Receivers | FRR: `pathvector-frr-test` (`sha256:76f66e79a156…`) from `quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2`; runtime `FRRouting 10.7.1_git`. BIRD: `pathvector-bird-test` (`sha256:612e7a2d5888…`), built from the `bird-3.4.1` release tarball; runtime `BIRD version 3.4.1` |
 | Host | Linux 7.2.15 x86_64, Docker 29.10.1 |
 | Topology | Per test, one Docker bridge with pathvectord (AS 64512) at host `0x20` and three routers of one implementation: *preserving* (AS 64601, `0x10`), *rewriting* (AS 64602, `0x11`), *late* (AS 64603, `0x12`, peered only by `AddPeer` during the test). `0x30` is assigned to nothing and is the requested third-party next hop. IPv4: a `172.31.X.0/24` subnet (`.16`, `.17`, `.18`, `.32`, `.48`) and IPv4 sessions. IPv6: an `fd00:X::/48` subnet (`::10` … `::30`) and IPv6 sessions; `local_ipv6` is pathvectord's own address there. All sessions single-hop eBGP, receivers passive; each session carries only its own family. The next hops are the shared subnet's addresses, as RFC 4271 §5.1.3's third-party form needs; the prefixes are RFC 5737 / RFC 3849 documentation prefixes |
-| Configuration | pathvectord: preserving peer `originated_next_hop_v4` (or `_v6`) `= "preserve"`, `export_default = "accept"`; rewriting peer default rewrite, `export_default` `"accept"` or, for the EXACT-success cases, `"reject"` until `SetExportDefault` admits it; late peer `AddPeer` with rewrite and export accepted. FRR: `no bgp ebgp-requires-policy`, `no bgp default ipv4-unicast`, one address family activated, `debug bgp updates in`. BIRD: `import all; export none;`, `debug { routes }`. Code: `pathvector-e2e/src/receiving_next_hop.rs` |
+| Configuration | pathvectord: preserving peer `originated_next_hop_v4` (or `_v6`) `= "preserve"`, `export_default = "accept"`; rewriting peer default rewrite, `export_default` `"accept"` or, for the EXACT-success cases, `"reject"` until `SetExportDefault` admits it; late peer `AddPeer` with rewrite and export accepted. FRR: `no bgp ebgp-requires-policy`, `no bgp default ipv4-unicast`, one address family activated, `debug bgp updates in`. BIRD: `import all; export none;`, `debug { routes }`. Code: `tools/pathvector-e2e/src/receiving_next_hop.rs` |
 | How observed | `NEXT_HOP` from the receiver's own BGP table: `vtysh -c "show bgp ipv4\|ipv6 unicast <prefix> json"` (`paths[].nexthops[]`) and `birdc show route <prefix> protocol pathvectord all` (`bgp_next_hop`). "Never received" from the receiver's debug log of every received prefix, checked to contain the routes that did arrive |
 | Command | `PATHVECTOR_E2E_DAEMON_IMAGE=pathvector-e2e-nh280:latest NEXTEST_RETRIES=0 cargo nextest run -p pathvector-e2e --test originated_next_hop_receivers --no-fail-fast`: 12/12 passed in each of 3 runs, no retries; the 6 IPv6 tests also 5 more times, 6/6 each |
 
@@ -695,10 +695,10 @@ Qualifications:
 | Qualification: subnet clash | In both runs of the final code, one test failed its first attempt at `docker network create --subnet` and passed on retry: `bird_peer_state_fields_correct` (`172.31.211.0/24`) in CI, and an FRR GR reconnect test (`172.31.191.0/24`) locally. Per-test subnets can collide across concurrent test processes, and retries hide it. Treat a pass that needed a retry as qualified until [#361](https://github.com/dbrucknr/pathvector/issues/361) is fixed |
 
 Earlier by-hand observations keep their original peer versions until repeated:
-the Forwarding State bit table in [`pathvectord/RFC.md`](pathvectord/RFC.md)
+the Forwarding State bit table in [`crates/pathvectord/RFC.md`](crates/pathvectord/RFC.md)
 (GoBGP 4.6.0, FRR 8.4.4, BIRD 2.0.12, observed 2026-11-28),
-[`pathvectord/PERSISTENCE.md`](pathvectord/PERSISTENCE.md), and
-[`pathvectord/tests/fib_table_next_hop/`](pathvectord/tests/fib_table_next_hop/README.md).
+[`crates/pathvectord/PERSISTENCE.md`](crates/pathvectord/PERSISTENCE.md), and
+[`crates/pathvectord/tests/fib_table_next_hop/`](crates/pathvectord/tests/fib_table_next_hop/README.md).
 
 No single percentage or test count makes the daemon production ready. Readiness
 is the combination of protocol evidence, a bounded supported envelope, secure

@@ -33,7 +33,7 @@ The steps below follow one IPv4 route; IPv6 takes the same path through the
 ### 1. The API call
 
 `OriginationService/OriginateRoute` (or the batch `OriginateRoutes`) arrives
-over gRPC (`pathvectord/src/grpc.rs`, `originate_route`). The request is parsed
+over gRPC (`crates/pathvectord/src/grpc.rs`, `originate_route`). The request is parsed
 and validated, then the handler takes the daemon state's write lock. If the
 caller asked for an exact next hop that some established peer would not be
 sent, the call fails with `FAILED_PRECONDITION` and nothing is originated
@@ -42,7 +42,7 @@ A batch is all or nothing.
 
 ### 2. Into the Loc-RIB
 
-`DaemonState::originate_routes` (`pathvectord/src/daemon/origination.rs`)
+`DaemonState::originate_routes` (`crates/pathvectord/src/daemon/origination.rs`)
 inserts the route into the Loc-RIB under a reserved peer identity for local
 routes ([ADR-003](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-003--local_origin_peer-sentinel-for-originated-routes)),
 so it competes in the same [best-path](../glossary.md#best-path) selection as
@@ -58,7 +58,7 @@ For every established peer, the daemon prepares the outbound form of the best
 route (towards an [eBGP](../glossary.md#ebgp-and-ibgp) peer, for example, it
 prepends the local AS and by default sets the [next hop](../glossary.md#next-hop)
 to its own session address), applies that peer's export policy, and compares
-the result with what the peer was last sent (`pathvector-rib/src/adj_rib_out.rs`).
+the result with what the peer was last sent (`crates/pathvector-rib/src/adj_rib_out.rs`).
 Only a change produces a message: an announcement if the route is accepted and
 new or different, a withdrawal if it was sent before and is now rejected or
 gone. Export policy for eBGP peers rejects by default (RFC 8212) unless the
@@ -97,7 +97,7 @@ the same prefix remains, peers are sent that one instead.
 Originated routes are held in memory only: the API answers
 `persistence: EPHEMERAL`, and a daemon restart loses them. A controller replays
 them after a restart, and `replay_timeout` can hold sessions until it has
-([pathvectord/PERSISTENCE.md](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/PERSISTENCE.md#reconciling-originated-routes)).
+([crates/pathvectord/PERSISTENCE.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes)).
 
 ## The precise rules
 

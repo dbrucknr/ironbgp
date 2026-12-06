@@ -21,10 +21,12 @@ on:
       # Rendered pages: RFC tables, results, the API schema; and the files the
       # book's checks read (repository links, recipes, CI commands).
       - "*.md"
-      - "*/RFC.md"
+      - "crates/*/RFC.md"
       - "*/README.md"
-      - "pathvector-stress/results/**"
-      - "pathvector-loadtest/HEADTOHEAD.md"
+      - "crates/*/README.md"
+      - "tools/*/README.md"
+      - "tools/pathvector-stress/results/**"
+      - "tools/pathvector-loadtest/HEADTOHEAD.md"
       - "proto/**"
       - "Justfile"
       - ".github/workflows/ci.yml"

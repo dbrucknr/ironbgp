@@ -1,0 +1,99 @@
+# Churn and soak runs of pathvectord (pathvector-loadtest). A pull request gets
+# a bounded smoke run; a longer run is started by hand. There is no schedule.
+#
+# This is not the 24-hour release soak, which is run by hand on a dedicated
+# machine, and a pass here is not readiness evidence.
+
+name: Soak
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/soak.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "proto/**"
+      - "crates/**"
+      - "tools/**"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: smoke (minutes) or long (bounded)
+        type: choice
+        options: [smoke, long]
+        default: smoke
+      duration_secs:
+        description: Workload seconds of a long run, 1 to 18000
+        default: "3600"
+      seed:
+        description: Workload seed (default is the run ID)
+        default: ""
+      require:
+        description: Hooks that must work, as names or issues separated by spaces
+        default: ""
+      strict_xfail:
+        description: Also fail when a hook not yet required starts working
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels that PR's in-flight run.
+concurrency:
+  group: soak-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  soak:
+    name: Soak (${{ inputs.mode || 'smoke' }})
+    runs-on: ubuntu-latest
+    # A hosted job may run 6 hours. run-bounded.sh stops the harness before the
+    # job limit (30 minutes for smoke), so that it still writes its evidence.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 55 || 355 }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: soak
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Build
+        run: cargo build --release --locked -p pathvectord -p pathvector-loadtest
+      # A failed assertion makes the harness exit non-zero, which fails this
+      # step and the job. Runs unprivileged: the daemon must not be able to
+      # install the synthetic routes in the runner's kernel table, and the
+      # harness refuses if it can. Inputs reach the script as environment
+      # variables, never as shell text. A pull request has no inputs, and keeps
+      # one seed so that a failure can be run again.
+      - name: Run
+        env:
+          MODE: ${{ inputs.mode || 'smoke' }}
+          DURATION_SECS: ${{ inputs.duration_secs || '3600' }}
+          SEED: ${{ inputs.seed || (github.event_name == 'pull_request' && '236') || github.run_id }}
+          SOAK_REQUIRE: ${{ inputs.require }}
+          SOAK_STRICT_XFAIL: ${{ inputs.strict_xfail }}
+          SOAK_NOTE: GitHub-hosted runner, workflow run ${{ github.run_id }}
+        run: tools/pathvector-loadtest/ci/run-bounded.sh "$MODE" "$DURATION_SECS" "$SEED"
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f target/soak/evidence/summary.md ]; then
+            cat target/soak/evidence/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      # Uploaded whether the run passed or failed. Artifacts expire: copy
+      # evidence that matters somewhere durable.
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-${{ inputs.mode || 'smoke' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/soak/evidence/
+          retention-days: 90
+          if-no-files-found: warn

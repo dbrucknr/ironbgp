@@ -52,10 +52,10 @@ message RemovePeerResponse {
 | File | Change |
 |---|---|
 | `proto/pathvector.proto` | Add `AddPeer`, `RemovePeer`, `UpdatePeer` RPCs + messages |
-| `pathvectord/src/grpc.rs` | Implement the three handlers |
-| `pathvectord/src/daemon.rs` | `DaemonState::add_peer()`, `remove_peer()`, `update_peer()` — spawn/stop sessions at runtime |
-| `pathvector-client/src/lib.rs` | Expose typed wrappers for the new RPCs |
-| `pathvector/src/main.rs` | Add `peer add`, `peer remove` CLI subcommands |
+| `crates/pathvectord/src/grpc.rs` | Implement the three handlers |
+| `crates/pathvectord/src/daemon.rs` | `DaemonState::add_peer()`, `remove_peer()`, `update_peer()` — spawn/stop sessions at runtime |
+| `crates/pathvector-client/src/lib.rs` | Expose typed wrappers for the new RPCs |
+| `crates/pathvector/src/main.rs` | Add `peer add`, `peer remove` CLI subcommands |
 
 ## `DaemonState` changes
 

@@ -39,7 +39,7 @@ export_default = "accept"   # opt in: advertise our routes to this peer
 
 `pathvectord check config.toml` reports `ok (1 peer, 0 warnings)` for this
 file. Every field is described in the
-[configuration reference](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/README.md#configuration);
+[configuration reference](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#configuration);
 [Deploying: configuration](../deploy/configuration.md) says which ones to decide
 before a real deployment.
 
@@ -63,7 +63,7 @@ cargo run -q -p pathvector -- dashboard        # live TUI; q quits
 > authentication: any local process that can connect can add and remove peers
 > and originate and withdraw routes. To reach it from another host, configure
 > mutual TLS as described in
-> [Securing the management API](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/README.md#securing-the-management-api).
+> [Securing the management API](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#securing-the-management-api).
 
 Without a router to peer with, `just dev` runs the repository's own
 `config.toml` against a local GoBGP (see
@@ -74,4 +74,4 @@ e2e suite starts real peers in containers.
 
 - Every command for the daemon and CLI: [Running the daemon and CLI](../commands/daemon-cli.md).
 - Driving it programmatically: [Management API](api.md).
-- What survives a restart: [pathvectord/PERSISTENCE.md](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/PERSISTENCE.md).
+- What survives a restart: [crates/pathvectord/PERSISTENCE.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md).

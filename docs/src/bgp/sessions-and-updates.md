@@ -130,7 +130,7 @@ passed on; "optional non-transitive" ones are dropped.
 - Peers are configured under `[[peers]]` (`address`, `remote_as`, `port`); the
   daemon's own AS, identifier and proposed hold time are `local_as`, `bgp_id`
   and `hold_time` (default 90) under `[daemon]`. See
-  [pathvectord/README.md, Configuration](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/README.md#configuration).
+  [crates/pathvectord/README.md, Configuration](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#configuration).
 - `pathvector peer list` shows each peer's FSM state; `pathvector watch peers`
   streams changes. `pathvectord check` refuses a `hold_time` of 1 or 2.
 - After a session ends or fails, pathvectord waits `idle_hold_time` (default

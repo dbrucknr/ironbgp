@@ -26,7 +26,7 @@ is built, so it always matches.
 By default the API listens on `127.0.0.1:50051` without authentication: any
 local process can change routing. For anything else use mutual TLS, which also
 gives read-only and read-write client roles:
-[Securing the management API](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/README.md#securing-the-management-api).
+[Securing the management API](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#securing-the-management-api).
 
 ## Worked example: block one address and undo it
 
@@ -104,11 +104,11 @@ Withdrawing a prefix that was not originated does nothing and is not an error.
 **At scale**, a controller uses the batch calls `OriginateRoutes` and
 `WithdrawOriginatedRoutes` (a batch is all or nothing) and reads back with the
 paged `ListOriginatedRoutes`. After a daemon restart it replays its routes;
-see [Reconciling originated routes](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/PERSISTENCE.md#reconciling-originated-routes).
+see [Reconciling originated routes](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes).
 
 ## More
 
 - Every CLI command: [Running the daemon and CLI](../commands/daemon-cli.md#pathvector-cli).
 - More `grpcurl` examples and per-field notes:
-  [gRPC management API](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/README.md#grpc-management-api).
-- From Rust: [pathvector-client](https://github.com/dbrucknr/pathvector/blob/main/pathvector-client/README.md).
+  [gRPC management API](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#grpc-management-api).
+- From Rust: [pathvector-client](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-client/README.md).

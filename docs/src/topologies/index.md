@@ -40,7 +40,7 @@ just exchange            # scripted announce/withdraw exchange
 ```
 
 The longer walkthrough is
-[Local interop with GoBGP](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/README.md#local-interop-with-gobgp).
+[Local interop with GoBGP](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#local-interop-with-gobgp).
 
 ## The e2e compose lab
 
@@ -51,8 +51,8 @@ The longer walkthrough is
  └──────────────────────┘          └───────────────────────────┘
 ```
 
-`pathvector-e2e/docker-compose.yml`, with configurations in
-`pathvector-e2e/fixtures/`. For poking at a session by hand; the automated
+`tools/pathvector-e2e/docker-compose.yml`, with configurations in
+`tools/pathvector-e2e/fixtures/`. For poking at a session by hand; the automated
 suite does not use it.
 
 ```bash
@@ -145,7 +145,7 @@ bgp_id    = "10.0.0.2"
 grpc_port = 51200
 # Needed for the published port: the default is loopback inside the container.
 # Unauthenticated, so for a throwaway lab only; otherwise use mutual TLS
-# (pathvectord/README.md, "Securing the management API").
+# (crates/pathvectord/README.md, "Securing the management API").
 management = { address = "0.0.0.0", allow_insecure = true }
 
 [[peers]]
@@ -166,7 +166,7 @@ containers it needs, and removes them, so tests run concurrently. Peers
 include GoBGP 4.12.0, BIRD, FRR, a mock RTR cache, and mock BGP peers built
 for one behaviour each (a dialer, a fault injector, a collision peer, a
 Graceful Restart peer, attribute and AS4_PATH senders). The test files in
-`pathvector-e2e/tests/` are named for what they cover (`bird_session.rs`,
+`tools/pathvector-e2e/tests/` are named for what they cover (`bird_session.rs`,
 `frr_routes.rs`, `route_reflector.rs`, `graceful_restart_reconnect.rs`, …).
 Commands: [End-to-end tests](../commands/e2e.md); what each file proves:
 [TESTING.md](https://github.com/dbrucknr/pathvector/blob/main/TESTING.md#end-to-end-tests).
@@ -178,7 +178,7 @@ their own addresses on loopback (`127.0.0.2` upwards; on Linux all of
 `127.0.0.0/8` is loopback, macOS needs aliases). `soak`, for example, runs
 two eBGP sources, eBGP and iBGP observers, a slow reader, a faulty source and
 one-shot error peers against one pathvectord, plus a simulated controller.
-See [pathvector-loadtest/README.md](https://github.com/dbrucknr/pathvector/blob/main/pathvector-loadtest/README.md)
+See [tools/pathvector-loadtest/README.md](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/README.md)
 and [Benchmarks and harnesses](../commands/benchmarks.md).
 
 ## Comparison harnesses: host network
@@ -186,7 +186,7 @@ and [Benchmarks and harnesses](../commands/benchmarks.md).
 `headtohead` and `capacity` run BIRD 3.4.1, FRR 10.7.1 and GoBGP 4.12.0 in
 containers with host networking, and pathvectord natively, so all sessions run
 over loopback on one machine. Linux only.
-[HEADTOHEAD.md](https://github.com/dbrucknr/pathvector/blob/main/pathvector-loadtest/HEADTOHEAD.md#method)
+[HEADTOHEAD.md](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/HEADTOHEAD.md#method)
 and the [capacity reports](../gen/results/index.md) describe the set-up.
 
 ## containerlab

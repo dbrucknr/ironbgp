@@ -21,7 +21,7 @@ network to throw away traffic to that prefix, usually to absorb an attack.
 - Outline: BLACKHOLE needs an agreement per session and an authorised prefix;
   pathvectord's `blackhole_authorized_prefixes` is that agreement, and an honoured
   request becomes a kernel null route and is never exported. Source:
-  [pathvectord/README.md, BLACKHOLE routes (RFC 7999)](https://github.com/dbrucknr/pathvector/blob/main/pathvectord/README.md#blackhole-routes-rfc-7999)
+  [crates/pathvectord/README.md, BLACKHOLE routes (RFC 7999)](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#blackhole-routes-rfc-7999)
   and the [pathvectord compliance table](../gen/rfc/pathvectord.md).
 
 ## The precise rules

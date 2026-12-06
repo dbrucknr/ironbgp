@@ -12,9 +12,11 @@
 # the headline `codecov/project` status, which tracks product crates only.
 # Codecov posts the project statuses only on a plan that includes project
 # coverage (DECISIONS.md ADR-031); components and patch status work without.
-# A new workspace crate must be added to one of the two path lists below
-# (anchored at the project statuses, reused by the components);
-# scripts/check-codecov-paths.py fails CI otherwise.
+# The split follows the repository layout (DECISIONS.md ADR-060): product
+# crates live in crates/, tooling in tools/, and the two path lists below
+# (anchored at the project statuses, reused by the components) are those
+# directories. A new crate goes in one of them;
+# scripts/check-codecov-paths.py fails CI for a crate outside both.
 
 codecov:
   require_ci_to_pass: true
@@ -31,27 +33,12 @@ coverage:
         target: auto
         threshold: 1%
         paths: &product_paths
-          - "pathvector/**"
-          - "pathvectord/**"
-          - "pathvector-bmp/**"
-          - "pathvector-client/**"
-          - "pathvector-credentials/**"
-          - "pathvector-policy/**"
-          - "pathvector-rib/**"
-          - "pathvector-rpki/**"
-          - "pathvector-session/**"
-          - "pathvector-sys/**"
-          - "pathvector-types/**"
+          - "crates/**"
       # Tooling coverage is reported but never fails.
       tooling:
         target: auto
         paths: &tooling_paths
-          - "pathvector-e2e/**"
-          - "pathvector-fuzz/**"
-          - "pathvector-lab/**"
-          - "pathvector-loadtest/**"
-          - "pathvector-mrt/**"
-          - "pathvector-stress/**"
+          - "tools/**"
         informational: true
     patch:
       # Coverage of the lines a PR changes, against the base's project

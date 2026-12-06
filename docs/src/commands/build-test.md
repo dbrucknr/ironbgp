@@ -30,7 +30,7 @@ full run is two commands. Why nextest, and why doctests are kept, is in
 | `cargo nextest run -p pathvector-rib` | One crate |
 | `cargo nextest run -p pathvector-policy prefix` | Tests in one crate whose name contains `prefix` |
 | `cargo nextest run -p pathvector-types -E 'test(prop_)'` | A nextest filterset; `cargo nextest help filterset` has the syntax |
-| `cargo nextest run -p pathvectord --test restart` | One integration-test file (`pathvectord/tests/restart.rs`) |
+| `cargo nextest run -p pathvectord --test restart` | One integration-test file (`crates/pathvectord/tests/restart.rs`) |
 | `cargo nextest list -p <crate>` | List test names without running them |
 | `NEXTEST_RETRIES=0 cargo nextest run ... --no-fail-fast` | No retries, and run everything even after a failure. Retries are already 0 except for `pathvector-e2e` (`.config/nextest.toml`) |
 | `cargo test -p pathvector-policy --doc` | One crate's doctests |
