@@ -131,9 +131,12 @@ When a result is final is a property of the logs, not a tuned value
 
 - A probe's fate is final once the sink's log has reached its send time plus
   `--settle`. A receipt later than that is not applied, and is counted in
-  `pv_lab_probe_late_receipts_total`. Whenever that counter is 0, the live
-  results equal what `pathvector-lab probe-judge` (the report's code, on the
-  whole logs) says for the same run.
+  `pv_lab_probe_late_receipts_total`.
+- Live results equal what `pathvector-lab probe-judge` says for the same
+  logs, at any point. Each rule above is one function that both call. The
+  windows are judged by the report's code (`probe::block_window` and
+  `unblock_window`). On a copy of logs still being written, probe-judge
+  counts what is not final yet (`not_final`, `pending`), never as lost.
 - A block's result is final once its unblock is marked and every probe of its
   window is final. An unblock's is final once its first delivered probe and
   every probe before it are final. If the next block is not marked yet, that
@@ -253,7 +256,8 @@ kill %1                               # the probe exporter
 ```
 
 `pathvector-lab probe-judge --dir /path/to/run-dir/probe` judges the exported
-probe logs and marks offline, as a run's report does.
+probe logs and marks offline, by the exporter's rules. Give it the exporter's
+`--settle` if that was not the default (5 s).
 
 `export.sh` takes a Prometheus TSDB snapshot (admin API) and copies it out
 with `docker cp`; its header shows how to serve it again with any Prometheus,

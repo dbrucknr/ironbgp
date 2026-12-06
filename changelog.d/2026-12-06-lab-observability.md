@@ -19,9 +19,11 @@ pinned by digest, UIs listen on 127.0.0.1 only, and credentials are lab-only.
 `pathvector-lab probe-exporter` is new. It reads the probe sender's and
 sink's logs as they grow, from a bind mount, so the sender's timeline never
 travels the probed path. It reports `probe::block_window` and
-`unblock_window` live, once each window is final: results equal the run
-report's for the same logs. `pathvector-lab probe-judge` judges the exported
-logs offline. `probe::Join` is `probe::parse`'s join, a line at a time.
+`unblock_window` live, once each window is final. `pathvector-lab
+probe-judge` judges the exported logs offline, by the same rule functions, so
+the two agree on any logs. That includes a copy taken while the logs grow:
+probes not final yet are counted as such, never as lost. `probe::Join` is
+`probe::parse`'s join, a line at a time.
 A mark is accepted only once `marks.log` holds it, and it belongs to the run
 whose sender start line it was made under. A redeploy into the same
 directory therefore never judges an earlier run's marks. An I/O error, an

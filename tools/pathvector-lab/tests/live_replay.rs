@@ -10,7 +10,7 @@
 //! probe lost. Then what the live judgement does when its inputs misbehave:
 //! a lagging sender's log, a late mark, a receipt later than `settle`.
 
-use pathvector_lab::live::{Live, MarkError, Op, Row, offline};
+use pathvector_lab::live::{Live, MarkError, Offline, Op, Row, offline};
 
 const TARGET: &str = "203.0.113.10";
 const CONTROL: &str = "203.0.113.11";
@@ -112,6 +112,37 @@ impl Run {
         self.events = events;
         (live, self)
     }
+
+    /// The run as it stood at `cut`: the live judgement fed everything that
+    /// had reached the exporter by then, and the logs and `marks.log` a
+    /// snapshot taken then holds (the marks live accepted).
+    fn at(&self, cut: f64) -> (Live, String, String, Vec<(String, Op, f64)>) {
+        let mut live = Live::new(&[(TARGET.into(), CONTROL.into())], SETTLE);
+        let mut events: Vec<&(f64, Ev)> = self.events.iter().collect();
+        events.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut sent_log, mut recv_log, mut marks) = (String::new(), String::new(), Vec::new());
+        for ev in events.into_iter().take_while(|e| e.0 <= cut) {
+            match &ev.1 {
+                Ev::Sent(l) => {
+                    live.sent_line(l).expect("a sender line");
+                    sent_log.push_str(l);
+                    sent_log.push('\n');
+                }
+                Ev::Recv(l) => {
+                    live.recv_line(l).expect("a sink line");
+                    recv_log.push_str(l);
+                    recv_log.push('\n');
+                }
+                &Ev::Mark(op, t) => {
+                    if live.mark(TARGET, op, t).is_ok() {
+                        marks.push((TARGET.to_string(), op, t));
+                    }
+                }
+            }
+            live.advance();
+        }
+        (live, sent_log, recv_log, marks)
+    }
 }
 
 fn sorted(mut rows: Vec<Row>) -> Vec<Row> {
@@ -124,12 +155,20 @@ fn sorted(mut rows: Vec<Row>) -> Vec<Row> {
 fn assert_same(run: Run) -> Vec<Row> {
     let (live, run) = run.live();
     let (sent_log, recv_log) = run.logs();
-    let want = offline(&sent_log, &recv_log, &run.marks).expect("logs parse");
+    let want = offline(&sent_log, &recv_log, &run.marks, SETTLE);
     assert!(
         live.pending().values().all(|&n| n == 0),
         "pending: {:?}",
         live.pending()
     );
+    assert_eq!(want.pending, 0);
+    assert_agree(&live, &want);
+    want.rows
+}
+
+/// Live and offline say the same of the same logs: judged rows, deliveries
+/// after a block, control losses, pending marks, late receipts.
+fn assert_agree(live: &Live, want: &Offline) {
     assert_eq!(sorted(live.rows()), sorted(want.rows.clone()));
     assert_eq!(
         live.delivered_after_block(TARGET),
@@ -139,8 +178,16 @@ fn assert_same(run: Run) -> Vec<Row> {
         live.control_lost(TARGET),
         want.lost.get(CONTROL).copied().unwrap_or(0) as u64
     );
-    assert_eq!(live.late_receipts(), 0);
-    want.rows
+    assert_eq!(
+        live.pending().values().sum::<usize>(),
+        want.pending,
+        "pending"
+    );
+    assert_eq!(
+        live.late_receipts(),
+        u64::try_from(want.late_receipts).unwrap(),
+        "late"
+    );
 }
 
 /// Block at seq 5's send, unblock at seq 8's; enough clean ticks after for
@@ -343,12 +390,83 @@ fn a_receipt_later_than_settle_is_counted_not_applied() {
     });
     let (live, run) = run.live();
     let (s, r) = run.logs();
-    let want = offline(&s, &r, &run.marks).unwrap();
-    // The report counts seq 7, received 0.6 s late, after the block; live
-    // could not wait for it, and says so.
-    assert_eq!(want.after[TARGET], 1);
+    let want = offline(&s, &r, &run.marks, SETTLE);
+    // Seq 7, received 0.6 s after its send, arrived after its fate was final
+    // (`settle` 0.5 s): neither judgement applies it, and both count it.
     assert_eq!(live.delivered_after_block(TARGET), 0);
     assert_eq!(live.late_receipts(), 1);
+    assert_eq!(want.late_receipts, 1);
+    assert_agree(&live, &want);
+}
+
+/// A line that is not a record is skipped and counted by both judgements;
+/// it does not stop either (offline used to refuse the whole run).
+#[test]
+fn a_bad_line_is_skipped_and_counted_alike() {
+    let mut run = Run::default();
+    cycle(&mut run, |r| r.ticks(5..8, Lost, In(DELAY)));
+    let (s, r) = run.logs();
+    let want = offline(&s, &r, &run.marks, SETTLE);
+    let (bad_s, bad_r) = (
+        format!("not json\n{s}"),
+        format!("{{\"event\":\"mystery\",\"t\":1}}\n{r}"),
+    );
+    let got = offline(&bad_s, &bad_r, &run.marks, SETTLE);
+    assert_eq!(got.bad_lines, 2);
+    assert_eq!(got.rows, want.rows);
+    assert_eq!(got.lost, want.lost);
+    let mut live = Live::new(&[(TARGET.into(), CONTROL.into())], SETTLE);
+    for (dst, op, t) in &run.marks {
+        live.mark(dst, *op, *t).unwrap();
+    }
+    let bad = bad_s.lines().filter(|l| live.sent_line(l).is_err()).count()
+        + bad_r.lines().filter(|l| live.recv_line(l).is_err()).count();
+    live.advance();
+    assert_eq!(bad, 2);
+    assert_agree(&live, &got);
+}
+
+/// Logs as copied while they are written: the sink's log cut part-way, the
+/// sender's running on. Every probe sent in the last `settle` before the cut
+/// is not final yet: it is counted so, never as lost, by both judgements
+/// alike, at every cut.
+#[test]
+fn a_snapshot_mid_run_is_judged_as_live_judges_it_then() {
+    let mut run = Run::default();
+    cycle(&mut run, |r| {
+        r.tick(5, In(DELAY), In(DELAY));
+        r.tick(6, Lost, In(DELAY));
+        r.tick(7, Lost, In(DELAY));
+    });
+    let (s, r) = run.logs();
+    let recv: Vec<&str> = r.lines().collect();
+    for cut in (1..recv.len()).step_by(7) {
+        let r_cut = recv[..cut].join("\n") + "\n";
+        let mut live = Live::new(&[(TARGET.into(), CONTROL.into())], SETTLE);
+        // Marks first, as a restarted exporter replays them.
+        for (dst, op, t) in &run.marks {
+            live.mark(dst, *op, *t).unwrap();
+        }
+        for l in s.lines() {
+            live.sent_line(l).unwrap();
+        }
+        for l in r_cut.lines() {
+            live.recv_line(l).unwrap();
+        }
+        live.advance();
+        let want = offline(&s, &r_cut, &run.marks, SETTLE);
+        assert_eq!(want.lost[CONTROL], 0, "cut {cut}: {want:?}");
+        assert_agree(&live, &want);
+    }
+    // At the cut where most is unseen, much is not final, and none is lost.
+    let want = offline(
+        &s,
+        &(recv[..recv.len() / 2].join("\n") + "\n"),
+        &run.marks,
+        SETTLE,
+    );
+    assert!(want.not_final[CONTROL] > 0, "{want:?}");
+    assert_eq!(want.lost[CONTROL], 0);
 }
 
 /// A deterministic generator (no dependency): xorshift64*.
@@ -441,6 +559,10 @@ fn random_streams_judge_as_the_report_does() {
         for q in n..n + 100 {
             run.tick(q, In(DELAY), In(DELAY));
         }
+        // Mid-run, as a snapshot of the logs then: the same judgement.
+        let cut = sent(g.below(n)) + g.next() * TICK;
+        let (at_live, at_sent, at_recv, at_marks) = run.at(cut);
+        assert_agree(&at_live, &offline(&at_sent, &at_recv, &at_marks, SETTLE));
         assert_same(run);
     }
 }

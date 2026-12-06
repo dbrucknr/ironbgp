@@ -70,11 +70,16 @@ enum Command {
         poll_ms: u64,
     },
     /// Judges a directory written by the observe lab (sent.log, recv.log,
-    /// marks.log) offline, as a run's report does, and prints it as JSON.
-    /// Only marks of the run sent.log holds are judged.
+    /// marks.log) offline, by the exporter's rules, and prints it as JSON.
+    /// Only marks of the run sent.log holds are judged; a snapshot of logs
+    /// still being written is judged as far as it is final.
     ProbeJudge {
         #[arg(long)]
         dir: PathBuf,
+        /// Seconds after its send a probe's fate is final: the exporter's
+        /// --settle.
+        #[arg(long, default_value_t = 5.0)]
+        settle: f64,
     },
 }
 
@@ -89,7 +94,7 @@ fn pairs(specs: &[String]) -> Result<Vec<(String, String)>, String> {
         .collect()
 }
 
-fn probe_judge(dir: &Path) -> Result<String, String> {
+fn probe_judge(dir: &Path, settle: f64) -> Result<String, String> {
     let read = |f: &str| {
         std::fs::read_to_string(dir.join(f)).map_err(|e| format!("{}: {e}", dir.join(f).display()))
     };
@@ -100,7 +105,7 @@ fn probe_judge(dir: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("{}: empty: no run", dir.join("sent.log").display()))?;
     let run = pathvector_lab::exporter::run_id(first);
     let marks = pathvector_lab::exporter::load_marks(&dir.join("marks.log"), &run)?;
-    let report = pathvector_lab::live::offline(&sent, &read("recv.log")?, &marks)?;
+    let report = pathvector_lab::live::offline(&sent, &read("recv.log")?, &marks, settle);
     serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
 }
 
@@ -428,7 +433,7 @@ async fn main() -> ExitCode {
             }
             ExitCode::FAILURE
         }
-        Command::ProbeJudge { dir } => match probe_judge(&dir) {
+        Command::ProbeJudge { dir, settle } => match probe_judge(&dir, settle) {
             Ok(s) => {
                 println!("{s}");
                 ExitCode::SUCCESS

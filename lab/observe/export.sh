@@ -26,5 +26,11 @@ mkdir -p "$dir/prometheus/wal"
 docker logs clab-pv-observe-gnmic > "$dir/gnmic-events.json" 2>&1
 docker logs clab-pv-observe-speaker > "$dir/speaker.log" 2>&1
 mkdir -p "$dir/probe"
-cp "$(dirname "$0")"/run/*.log "$dir/probe/"
+# The logs may still grow: a copy is a snapshot, which probe-judge judges as
+# far as it is final (as the exporter would then). The sink's log is copied
+# first, so the sender's copy covers every receipt copied.
+run="$(dirname "$0")/run"
+for f in recv.log sent.log marks.log; do
+    [ -e "$run/$f" ] && cp "$run/$f" "$dir/probe/"
+done
 echo "snapshot $name -> $dir/prometheus"

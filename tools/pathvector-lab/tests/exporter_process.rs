@@ -256,7 +256,7 @@ fn assert_judged(e: &Exporter, dir: &Path, t0: f64, want: &[f64]) {
     let (_, cycles) = http(e, "GET /cycles HTTP/1.1\r\n\r\n");
     let live: serde_json::Value = serde_json::from_str(&cycles).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_pathvector-lab"))
-        .args(["probe-judge", "--dir"])
+        .args(["probe-judge", "--settle", "0.5", "--dir"])
         .arg(dir)
         .output()
         .unwrap();
@@ -499,7 +499,7 @@ fn a_run_with_no_marks_is_judged_offline_as_live() {
     assert_eq!((code, cycles.trim()), (200, "[]"));
     assert!(!dir.join("marks.log").exists());
     let out = Command::new(env!("CARGO_BIN_EXE_pathvector-lab"))
-        .args(["probe-judge", "--dir"])
+        .args(["probe-judge", "--settle", "0.5", "--dir"])
         .arg(&dir)
         .output()
         .unwrap();
@@ -517,5 +517,41 @@ fn a_run_with_no_marks_is_judged_offline_as_live() {
         metric(&e, "pv_lab_probe_control_lost_total"),
         offline["lost"][CONTROL].as_f64().unwrap()
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_export_taken_while_the_logs_grow_reports_no_false_losses() {
+    // A lossless run, copied while the sender and sink still write: the
+    // copy of the sink's log ends 40 receipts before the sender's log does.
+    let dir = scratch("snapshot");
+    write_logs(&dir, 1000.0, 300, &|_, _| false, false);
+    let recv = std::fs::read_to_string(dir.join("recv.log")).unwrap();
+    let lines: Vec<&str> = recv.lines().collect();
+    let cut = lines[..lines.len() - 40].join("\n") + "\n";
+    std::fs::write(dir.join("recv.log"), cut).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pathvector-lab"))
+        .args(["probe-judge", "--settle", "0.5", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let offline: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    // Nothing lost; the probes the copy cannot yet judge are said so.
+    assert_eq!(offline["lost"][CONTROL], 0, "{offline}");
+    assert_eq!(offline["lost"][TARGET], 0, "{offline}");
+    assert!(
+        offline["not_final"][CONTROL].as_u64().unwrap() > 20,
+        "{offline}"
+    );
+    // Live, on the same logs, says the same.
+    let e = start(&dir);
+    wait_for(&e, "pv_lab_probe_ready", 1.0);
+    wait_for(&e, "pv_lab_probe_received_total", f64::from(600 - 40));
+    assert_eq!(metric(&e, "pv_lab_probe_control_lost_total"), 0.0);
     let _ = std::fs::remove_dir_all(&dir);
 }

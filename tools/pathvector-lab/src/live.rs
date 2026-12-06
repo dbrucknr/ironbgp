@@ -19,8 +19,7 @@
 //!   already in the join; one that is not was never sent (unexpected).
 //! - A probe's fate is final once the sink's log has reached its send time
 //!   plus `settle`. A receipt later than that is not applied: it is counted
-//!   (`pv_lab_probe_late_receipts_total`). Live results equal the report's
-//!   for the same logs whenever that counter is 0.
+//!   (`pv_lab_probe_late_receipts_total`), by [`offline`] too.
 //! - A block window `[block t, unblock t)` is final once its unblock is
 //!   marked, the sender's log has reached the unblock's t, and every probe of
 //!   the window is final. Its block latency is `effective_within`, and its
@@ -36,6 +35,12 @@
 //! - Nothing is guessed: if either log stops growing, results wait
 //!   (`pv_lab_probe_pending`), and `pv_lab_probe_log_lag_seconds` shows how
 //!   far behind each log is.
+//!
+//! Each rule is one function ([`applies`], [`late`], [`final_at`],
+//! [`block_final`], [`unblock_final`]) that the live judgement and
+//! [`offline`] both call, so the two cannot judge a log differently: a
+//! snapshot of logs still being written is judged offline exactly as live
+//! judges them at that point.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
@@ -43,6 +48,115 @@ use std::fmt::Write as _;
 use serde::Serialize;
 
 use crate::probe::{Join, Line, Probe, block_window, unblock_window};
+
+/// Whether a sink line received at `recv_t` is applied: the sender's log has
+/// reached `recv_t` (`send_clock`), or the sender has stopped. Until then it
+/// is held.
+#[must_use]
+pub fn applies(recv_t: f64, send_clock: f64, sender_stopped: bool) -> bool {
+    sender_stopped || recv_t <= send_clock
+}
+
+/// Whether a receipt at `recv_t` of a probe sent at `sent` is late: after
+/// the probe's fate was final. A late receipt is counted, not applied.
+#[must_use]
+pub fn late(recv_t: f64, sent: f64, settle: f64) -> bool {
+    recv_t - sent > settle
+}
+
+/// Whether the fate of a probe sent at `sent` is final: the sink's log has
+/// reached (`recv_clock`: the latest receive time applied) `sent + settle`.
+#[must_use]
+pub fn final_at(sent: f64, settle: f64, recv_clock: f64) -> bool {
+    sent + settle <= recv_clock
+}
+
+/// Whether a block window ending at the unblock mark `until` is final: the
+/// sender's log has reached `until`, and every probe sent before it is final.
+#[must_use]
+pub fn block_final(until: f64, send_clock: f64, fin: impl Fn(f64) -> bool) -> bool {
+    send_clock >= until && fin(until)
+}
+
+/// What applying a sink line did ([`apply_recv_line`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    /// The first receipt of a probe the sender sent: joined.
+    First,
+    /// A receipt after its probe's fate was final ([`late`]): counted, not
+    /// applied.
+    Late,
+    /// A second receipt: the first one's time stands.
+    Duplicate,
+    /// Any other sink line (start, stop, an unexpected datagram): joined.
+    Other,
+}
+
+/// Applies a sink line to `join`, as both judgements do. `forgotten` says
+/// whether a probe the join no longer holds was sent (its receipt is then
+/// late, not unexpected).
+///
+/// # Errors
+///
+/// If it is not a sink record ([`Join::recv`]).
+pub fn apply_recv_line(
+    join: &mut Join,
+    l: &Line,
+    settle: f64,
+    forgotten: impl Fn(&str, u64) -> bool,
+) -> Result<Applied, String> {
+    if l.event == "recv"
+        && let (Some(dst), Some(seq)) = (&l.dst, l.seq)
+    {
+        match join.probe(dst, seq) {
+            Some(p) if late(l.t, p.sent, settle) => return Ok(Applied::Late),
+            Some(p) if p.received.is_some() => return Ok(Applied::Duplicate),
+            Some(_) => {
+                join.recv(l)?;
+                return Ok(Applied::First);
+            }
+            None if forgotten(dst, seq) => return Ok(Applied::Late),
+            None => {}
+        }
+    }
+    join.recv(l)?;
+    Ok(Applied::Other)
+}
+
+/// The latency of the unblock at `t` whose window ends at the next block
+/// mark `next` (None: not marked yet), once final: `Some(None)` is final and
+/// unresolved; None, not final yet. `fin` is [`final_at`] at the current
+/// state of the logs.
+#[must_use]
+pub fn unblock_final(
+    probes: &[Probe],
+    t: f64,
+    next: Option<f64>,
+    send_clock: f64,
+    fin: impl Fn(f64) -> bool,
+) -> Option<Option<f64>> {
+    let end = next.unwrap_or(f64::INFINITY);
+    for p in probes.iter().filter(|p| p.sent >= t && p.sent < end) {
+        if p.received.is_some() {
+            // Final once nothing before it can still arrive (checked below,
+            // in order) and no block mark can still end the window before
+            // it.
+            if next.is_some() || fin(p.sent) {
+                return Some(unblock_window(probes, t, end).restored_within);
+            }
+            return None;
+        }
+        if !fin(p.sent) {
+            return None;
+        }
+    }
+    // Nothing delivered: unresolved once the window is closed and every
+    // probe of it is in the sender's log and final.
+    match next {
+        Some(n) if block_final(n, send_clock, fin) => Some(None),
+        _ => None,
+    }
+}
 
 /// Upper bounds of the latency histograms' buckets, in seconds.
 pub const BUCKETS: [f64; 21] = [
@@ -218,7 +332,7 @@ impl Live {
         while self
             .held
             .front()
-            .is_some_and(|l| all || l.t <= self.send_clock)
+            .is_some_and(|l| applies(l.t, self.send_clock, all))
         {
             let l = self.held.pop_front().expect("front");
             self.apply_recv(&l)?;
@@ -228,32 +342,22 @@ impl Live {
 
     fn apply_recv(&mut self, l: &Line) -> Result<(), String> {
         self.recv_clock = self.recv_clock.max(l.t);
-        if l.event != "recv" {
-            return self.join.recv(l);
-        }
-        let (Some(dst), Some(seq)) = (&l.dst, l.seq) else {
-            return self.join.recv(l); // an incomplete one: Join says so
-        };
-        match self.join.probe(dst, seq) {
-            Some(p) if l.t - p.sent > self.settle => {
-                self.late_receipts += 1;
-                return Ok(());
-            }
-            Some(p) if p.received.is_some() => return Ok(()), // a duplicate
-            Some(_) => {
+        let forgotten = &self.forgotten;
+        let applied = apply_recv_line(&mut self.join, l, self.settle, |dst, seq| {
+            forgotten.get(dst).is_some_and(|&f| seq <= f)
+        })?;
+        match (applied, &l.dst) {
+            (Applied::Late, _) => self.late_receipts += 1,
+            (Applied::First, Some(dst)) => {
                 if let Some(t) = self.targets.get_mut(dst) {
                     t.received += 1;
                 } else if let Some(t) = self.targets.values_mut().find(|t| t.control == *dst) {
                     t.received_control += 1;
                 }
             }
-            None if self.forgotten.get(dst).is_some_and(|&f| seq <= f) => {
-                self.late_receipts += 1;
-                return Ok(());
-            }
-            None => {}
+            _ => {}
         }
-        self.join.recv(l)
+        Ok(())
     }
 
     /// Whether a mark of `dst` at `t` would be accepted now, without applying
@@ -321,7 +425,7 @@ impl Live {
     }
 
     fn final_at(&self, sent: f64) -> bool {
-        sent + self.settle <= self.recv_clock
+        final_at(sent, self.settle, self.recv_clock)
     }
 
     /// Judges every window whose result is final, and forgets probes no
@@ -360,13 +464,15 @@ impl Live {
         let mut done = Vec::new();
         for &(t, until) in &self.targets[dst].blocks {
             let Some(until) = until else { continue };
-            if self.send_clock >= until && self.final_at(until) {
+            if block_final(until, self.send_clock, |s| self.final_at(s)) {
                 done.push((t, block_window(probes, t, until)));
             }
         }
         let mut unblocks = Vec::new();
         for &(t, next) in &self.targets[dst].unblocks {
-            if let Some(latency) = self.unblock_final(probes, t, next) {
+            if let Some(latency) =
+                unblock_final(probes, t, next, self.send_clock, |s| self.final_at(s))
+            {
                 unblocks.push((t, latency));
             }
         }
@@ -404,33 +510,6 @@ impl Live {
         tg.control_lost += lost;
         tg.control_judged = judged;
         tg.control_up = up;
-    }
-
-    /// The unblock latency of `[t, next)` once final (None inside: final
-    /// and unresolved); None if not final yet.
-    #[allow(clippy::option_option)]
-    fn unblock_final(&self, probes: &[Probe], t: f64, next: Option<f64>) -> Option<Option<f64>> {
-        let end = next.unwrap_or(f64::INFINITY);
-        for p in probes.iter().filter(|p| p.sent >= t && p.sent < end) {
-            if p.received.is_some() {
-                // Final once nothing before it can still arrive (checked
-                // below, in order) and no block mark can still end the
-                // window before it.
-                if next.is_some() || self.final_at(p.sent) {
-                    return Some(unblock_window(probes, t, end).restored_within);
-                }
-                return None;
-            }
-            if !self.final_at(p.sent) {
-                return None;
-            }
-        }
-        // Nothing delivered: unresolved once the window is closed and every
-        // probe of it is in the sender's log and final.
-        match next {
-            Some(n) if self.send_clock >= n && self.final_at(n) => Some(None),
-            _ => None,
-        }
     }
 
     fn forget(&mut self) {
@@ -684,26 +763,59 @@ impl Live {
     }
 }
 
-/// What a run's report says for the same logs and marks, from
-/// [`crate::probe::parse`], [`block_window`] and [`unblock_window`] alone:
-/// the reference the live judgement is tested against, and the
-/// `probe-judge` subcommand's output. Marks are `(dst, op, t)` in the order
-/// they were made. A block's window is up to the next unblock (a block
-/// followed by another block has none); an unblock's, up to the next block
-/// or the end of the logs.
+/// A run's judgement from its logs as they are now (whole, or a snapshot
+/// taken while they were written), by the same rules as the live judgement
+/// ([`applies`], [`late`], [`final_at`], [`block_final`], [`unblock_final`],
+/// [`apply_recv_line`]) and with windows judged by [`block_window`] and
+/// [`unblock_window`] directly: the reference the live judgement is tested
+/// against, and the `probe-judge` subcommand's output.
 ///
-/// # Errors
-///
-/// If a log does not parse.
+/// It does not share the live judgement's incremental state (when each
+/// window is looked at, what is forgotten): it applies the rules once, to the
+/// logs as they stand. Marks are `(dst, op, t)` in the order they were made.
+/// A block's window is up to the next unblock (a block followed by another
+/// block is unresolved; one with no mark after it is pending); an unblock's,
+/// up to the next block. A probe whose fate is not final yet is counted in
+/// `not_final`, never as lost; a mark whose result is not, in `pending`.
+#[must_use]
 pub fn offline(
     sent_log: &str,
     recv_log: &str,
     marks: &[(String, Op, f64)],
-) -> Result<Offline, String> {
-    let streams = crate::probe::parse(sent_log, recv_log)?;
+    settle: f64,
+) -> Offline {
+    let mut join = Join::default();
+    let mut bad_lines = 0;
+    let mut send_clock = f64::NEG_INFINITY;
+    for raw in sent_log.lines().filter(|l| !l.trim().is_empty()) {
+        match Join::line(raw).and_then(|l| join.sent(&l).map(|()| l.t)) {
+            Ok(t) => send_clock = send_clock.max(t),
+            Err(_) => bad_lines += 1,
+        }
+    }
+    // Sink lines in order, as the live judgement holds and applies them.
+    let stopped = join.streams.sender_stopped;
+    let (mut recv_clock, mut late_receipts, mut held) = (f64::NEG_INFINITY, 0, 0);
+    for raw in recv_log.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(l) = Join::line(raw) else {
+            bad_lines += 1;
+            continue;
+        };
+        if held > 0 || !applies(l.t, send_clock, stopped) {
+            held += 1;
+            continue;
+        }
+        recv_clock = recv_clock.max(l.t);
+        match apply_recv_line(&mut join, &l, settle, |_, _| false) {
+            Ok(Applied::Late) => late_receipts += 1,
+            Ok(_) => {}
+            Err(_) => bad_lines += 1,
+        }
+    }
+    let streams = join.streams;
+    let fin = |sent: f64| final_at(sent, settle, recv_clock);
     let empty = Vec::new();
-    let mut rows = Vec::new();
-    let mut after = BTreeMap::new();
+    let (mut rows, mut after, mut pending) = (Vec::new(), BTreeMap::new(), 0);
     let mut dsts: Vec<&String> = marks.iter().map(|m| &m.0).collect();
     dsts.sort();
     dsts.dedup();
@@ -715,50 +827,76 @@ pub fn offline(
             .map(|m| (m.1, m.2))
             .collect();
         for (i, &(op, t)) in mine.iter().enumerate() {
-            let latency = match op {
-                Op::Block => match mine.get(i + 1) {
-                    Some(&(Op::Unblock, until)) => {
+            let judged = match (op, mine.get(i + 1)) {
+                (Op::Block, Some(&(Op::Unblock, until))) => block_final(until, send_clock, fin)
+                    .then(|| {
                         let w = block_window(probes, t, until);
                         *after.entry(dst.clone()).or_default() += w.delivered_after_block;
                         w.effective_within
-                    }
-                    _ => None,
-                },
-                Op::Unblock => {
-                    let next = mine[i + 1..]
-                        .iter()
-                        .find(|m| m.0 == Op::Block)
-                        .map_or(f64::INFINITY, |m| m.1);
-                    unblock_window(probes, t, next).restored_within
+                    }),
+                (Op::Block, Some(&(Op::Block, _))) => Some(None),
+                (Op::Block, None) => None,
+                (Op::Unblock, _) => {
+                    let next = mine[i + 1..].iter().find(|m| m.0 == Op::Block).map(|m| m.1);
+                    unblock_final(probes, t, next, send_clock, fin)
                 }
             };
-            rows.push(Row {
-                dst: dst.clone(),
-                op: op.name(),
-                t,
-                latency,
-            });
+            match judged {
+                Some(latency) => rows.push(Row {
+                    dst: dst.clone(),
+                    op: op.name(),
+                    t,
+                    latency,
+                }),
+                None => pending += 1,
+            }
         }
     }
-    let lost = streams
-        .by_dst
-        .iter()
-        .map(|(d, v)| {
-            let up = v.iter().skip_while(|p| p.received.is_none());
-            (d.clone(), up.filter(|p| p.received.is_none()).count())
-        })
-        .collect();
-    Ok(Offline { rows, after, lost })
+    let (mut lost, mut not_final) = (BTreeMap::new(), BTreeMap::new());
+    for (d, v) in &streams.by_dst {
+        // In send order, the probes whose fate is final; lost once the path
+        // was up (a probe sent before it had been received).
+        let done: Vec<&Probe> = v.iter().take_while(|p| fin(p.sent)).collect();
+        let up = done.iter().skip_while(|p| p.received.is_none());
+        lost.insert(d.clone(), up.filter(|p| p.received.is_none()).count());
+        not_final.insert(d.clone(), v.len() - done.len());
+    }
+    Offline {
+        rows,
+        after,
+        lost,
+        not_final,
+        pending,
+        late_receipts,
+        held,
+        unexpected: streams.unexpected,
+        bad_lines,
+    }
 }
 
-/// A run's judgement from whole logs: see [`offline`].
+/// A run's judgement from its logs: see [`offline`].
 #[derive(Debug, Serialize)]
 pub struct Offline {
-    /// Every mark, in mark order per target; `latency` None: unresolved.
+    /// Every judged mark, in mark order per target; `latency` None:
+    /// unresolved.
     pub rows: Vec<Row>,
-    /// Deliveries after the block over each target's block windows.
+    /// Deliveries after the block over each target's judged block windows.
     pub after: BTreeMap<String, usize>,
-    /// Probes never received, per destination, after the first one that was
-    /// (before it, the path was not up yet).
+    /// Probes whose fate is final and that were not received, per
+    /// destination, after the first one that was (before it, the path was
+    /// not up yet).
     pub lost: BTreeMap<String, usize>,
+    /// Probes whose fate is not final yet, per destination: sent less than
+    /// `settle` before the sink's log ends.
+    pub not_final: BTreeMap<String, usize>,
+    /// Marks whose result is not final yet.
+    pub pending: usize,
+    /// Receipts later than `settle` after their send: counted, not applied.
+    pub late_receipts: usize,
+    /// Sink lines past the end of the sender's log: not applied.
+    pub held: usize,
+    /// Datagrams the sink received that no sender line accounts for.
+    pub unexpected: usize,
+    /// Lines of either log that are not records: skipped.
+    pub bad_lines: usize,
 }
