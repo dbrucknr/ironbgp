@@ -188,11 +188,31 @@ description in Grafana; in short:
 
 ## Does observing distort the measurement?
 
-See the observer-cost numbers in [the PR that added this lab](#observer-cost):
+First evidence, 2026-12-06, cEOS 4.32.0F, x86-64 host with 32 CPUs shared
+with other work (1-minute load given per run). Each run: `load --count 3000`,
+`cycles --n 40 --hold 0.3 --gap 0.3`, `unload`, about 27.5 s. "scrape" is the
+lab as it is; "none" is the same with the Prometheus container stopped, so
+nothing scrapes pathvectord or the sidecars. pathvectord's CPU is the change
+in utime + stime of its process over the run (10 ms ticks); latencies are
+from the probe exporter's per-cycle results. Runs alternated.
 
-### Observer cost
+| Run | Mode | Load 1m | pathvectord CPU | CPU % of a core | block p50 | block p99 | unblock p99 |
+|---|---|---|---|---|---|---|---|
+| 0 | scrape | 1.09 | 0.30 s | 1.09 | 8.70 ms | 10.04 ms | 11.02 ms |
+| 1 | none | 6.50 | 0.29 s | 1.03 | 9.18 ms | 21.51 ms | 19.51 ms |
+| 2 | scrape | 7.04 | 0.31 s | 1.12 | 8.66 ms | 10.49 ms | 10.06 ms |
+| 3 | none | 4.13 | 0.27 s | 0.98 | 8.79 ms | 10.93 ms | 10.43 ms |
+| 4 | scrape | 2.60 | 0.32 s | 1.16 | 8.99 ms | 10.13 ms | 10.53 ms |
+| 5 | none | 1.42 | 0.26 s | 0.95 | 8.58 ms | 10.79 ms | 10.46 ms |
 
-OBSERVER_COST_PLACEHOLDER
+Scraping at 1 s costs pathvectord about 0.04 s of CPU per 27.5 s run (1.12 %
+against 0.99 % of a core on average): about 1.5 ms of CPU per scrape, near the
+10 ms tick resolution of three runs, so a bound rather than a precise figure.
+Block latency shows no effect: p50 8.7-9.0 ms either way, p99 10.0-10.5 ms
+scraped against 10.8-10.9 ms unscraped, apart from run 1 (21.5 ms), which ran
+while the host's load was 6.5. Host load moves p99 more than scraping does;
+the host panel is there to show it. 40 cycles a run is a small sample for a
+p99: it is the largest of the 40.
 
 ## Known gaps
 
@@ -204,5 +224,9 @@ OBSERVER_COST_PLACEHOLDER
   router-side signals.
 - Only cEOS: there is no FRR variant (FRR has no gNMI server; its telemetry
   would be a different collector).
+- `pathvectord_bgp_adj_rib_out_prefixes` stayed 0 while 3000 originated
+  routes were advertised to the router (the router counted 3000 received):
+  the gauge appears to be refreshed only on paths that originating over gRPC
+  does not take. Recorded here; the daemon is unchanged by this lab.
 - The lab name is fixed (`pv-observe`), because the Prometheus and gnmic
   configurations address the nodes by container name.
