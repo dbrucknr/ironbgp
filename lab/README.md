@@ -12,6 +12,9 @@ shows that the harness can fail.
 To watch a run live (daemon, host and router on one Grafana timeline, with
 the router's telemetry pushed over gNMI), use [`observe/`](observe/README.md).
 
+For a session two router hops away, eBGP multihop and RFC 5082 GTSM against
+cEOS (#338), use [`ceos-multihop/`](ceos-multihop/README.md).
+
 ## Topologies: `frr-block` and `ceos-block`
 
 The two are the same lab with a different receiving router: FRR 10.7.1
