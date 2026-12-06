@@ -165,6 +165,58 @@ async fn a_crash_after_a_planned_restart_claims_nothing() {
     assert_eq!(session.forwarding_state_bits(), [false, false]);
 }
 
+/// The first start after a planned stop, made to find its management port
+/// taken: the port is held on loopback and offered to the harness first.
+/// The daemon removes the record before it binds that port (ADR-027), so
+/// the attempt uses it up, and the harness starts the daemon again on other
+/// ports. Returns the session of the start that came up.
+async fn planned_restart_after_a_port_retry(site: &Site, peer: &RoutePeer) -> Session {
+    let (daemon, _session) = first_run(site, peer).await;
+    stop(daemon).await;
+    assert!(record(site).exists(), "a retain stop records the restart");
+
+    let held = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let taken = held.local_addr().unwrap().port();
+    site.offer_first([taken]);
+    let mut daemon = site.start().await;
+    assert_ne!(
+        daemon.grpc_port, taken,
+        "the first attempt found its management port taken, and was retried"
+    );
+    assert!(!record(site).exists(), "the start removes the record");
+    replay_and_accept(&mut daemon, peer, &KEPT).await
+}
+
+/// Issue #455: a harness retry on other ports, after a start that could not
+/// bind its management port, is still the first start after the planned
+/// stop, and claims preserved forwarding (RFC 4724 §4.1). The harness puts
+/// back the record the failed attempt used up (`RecordBeforeStart`).
+#[tokio::test]
+async fn a_planned_restart_survives_a_harness_port_retry() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, true);
+    let session = planned_restart_after_a_port_retry(&site, &peer).await;
+    assert_eq!(
+        session.forwarding_state_bits(),
+        [true, true],
+        "RFC 4724 §4.1: F after a planned restart, a harness port retry notwithstanding"
+    );
+}
+
+/// The control for the test above: without the record put back, the forced
+/// conflict leaves the retry unplanned, so that test's F = 1 is the
+/// harness's doing, and its conflict reaches the record. This is also
+/// ADR-027's rule seen from outside: a start that removed the record and
+/// then failed leaves none for the next.
+#[tokio::test]
+async fn a_port_retry_without_the_record_put_back_claims_nothing() {
+    let peer = RoutePeer::bind().await;
+    let mut site = site(&peer, true);
+    site.record_on_retry = RecordOnRetry::LeaveUsedUp;
+    let session = planned_restart_after_a_port_retry(&site, &peer).await;
+    assert_eq!(session.forwarding_state_bits(), [false, false]);
+}
+
 /// A planned stop that cannot write its record (here the temporary file it
 /// writes first is in the way as a directory) is logged, the stop still
 /// succeeds, and the next start counts as unplanned: the failure falls back
