@@ -184,3 +184,78 @@ the author and the coordinator had missed them.
 
 **Check.** Does the PR's justification depend on a claim nobody has checked
 against the code?
+
+## 9. Don't measure through the channel you are perturbing
+
+**The rule.** If a test's ground truth (what was sent, and when) has to cross
+the path the test is breaking, the fault corrupts the ground truth along with
+the result. Take ground truth from the sender's own record, over a path the
+test does not touch.
+
+**What happened.** The lab's probe exporter (#458) judges whether a block took
+effect from probe datagrams that the block is meant to drop. It inferred when
+a lost probe had been sent from the neighbouring probes that did arrive. Each
+inference failed at an edge. A block RPC that fell between a probe and its
+paired control left a loss that never happened. A tick lost whole at the start
+of a window hid a leak after it: the exporter saw no loss, so it reported none.
+The first fix carried the last few send times inside each datagram, which is
+still the path the block drops: a long enough run of whole losses erases that
+history too. The redesign (#458) follows the rule above. The sender logs every
+datagram it sends, and the sink every one it receives. Both logs reach the
+exporter through a bind-mounted directory, not over the probed path. On a run
+that dropped 57–62 consecutive ticks whole in every block cycle, the live
+results equalled the offline report on the same logs exactly. The old
+inferring exporter, replayed on the same sink log, reported a block latency of
+114–126 ms in 10 of 10 cycles. That was the end of the drop, not the block.
+
+**Check.** Does any input to the verdict travel through the thing the test is
+breaking? When that input goes missing, does the verdict notice, or does it
+quietly infer a value?
+
+## 10. Keep one implementation of an oracle
+
+**The rule.** An oracle's judgement (what counts as lost, which observations
+fall inside a window) lives in one place. Reuse it, or feed it, rather than
+writing it again. If a second implementation must exist, a differential test
+has to keep the two equal for as long as both exist, and it must compare every
+output the second one reports.
+
+**What happened.** `tools/pathvector-lab`'s `probe::block_window` already
+defined the block verdict. The live exporter in #458 reimplemented it in
+Python. Review found five inference bugs, and every one was in the
+reimplementation: late receipts after the unblock were never counted; a probe
+straddling the block RPC counted as a loss; a tick lost whole at a window's
+edge hid a leak; a reordered control counted as lost; and a block latency went
+unresolved although the window had found its first loss. A differential test
+that judges thousands of seeded random streams with both implementations
+found hundreds of mismatches in earlier versions. It compared window counts,
+not latencies, so it passed the fifth bug. The redesign removed the second
+implementation. The live exporter is now Rust in `tools/pathvector-lab`, built
+on `probe.rs`'s own join and window logic. The Python exporter and its
+differential test were deleted, and replay tests check the live results
+against the offline report.
+
+**Check.** Is this verdict already computed somewhere else? Can this code call
+that, or feed it, instead? If not, what keeps the two equal, and does it check
+every output?
+
+## 11. A value chosen because the tests pass is a smell
+
+**The rule.** When a size is picked because the tests pass at it, the design
+depends on that size. State the property the size is meant to give, then
+design so the property holds at any value, or derive the bound that makes it
+hold. See "A size may affect performance, never correctness" in
+[ENGINEERING_PRINCIPLES.md](ENGINEERING_PRINCIPLES.md#let-work-flow-through-bounded-stages).
+
+**What happened.** The in-band send history of entry 9 needed a depth K. With
+K = 1, the differential test (entry 10) still miscounted 245 replays, 9 of
+them hiding a leak. With K = 4 it found no mismatch, and 4 was used. Nothing
+said why 4 was enough. A window that loses more than four ticks in a row
+before a leak could still hide it; the seeded streams just did not generate
+one. The property was "every probe sent inside a block window is judged". That
+needs the sender's complete record of what it sent, not the last K entries.
+The redesign reads that record (entry 9), and K is gone.
+
+**Check.** For each constant a change introduces or alters: what invariant does
+it protect, and does the invariant hold at any value? Is there a test that
+drives past it? Do the correctness tests still pass with the value set to 1?
