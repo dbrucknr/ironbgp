@@ -159,12 +159,25 @@ When a result is final is a property of the logs, not a tuned value
   When a log's first line changes or the log shrinks, the run is new and is
   judged from the start. Neither depends on when the exporter looked, or on
   whether it was running at redeploy.
+- Errors are not defaulted away. A run is judged only once its marks are
+  replayed. If `marks.log` exists but cannot be read, holds a line that is not
+  a mark, or holds a mark that cannot be replayed (a destination no longer a
+  target), the run is not judged. `pv_lab_probe_ready` is 0, and
+  `pv_lab_probe_marks_read_failures_total` counts the failures. `/cycles` and
+  `/mark` answer HTTP 503 with the reason, which is also written to stderr.
+  The read is retried every poll, so fixing the file recovers without a
+  restart. A log that cannot be read is retried every poll with nothing of it
+  consumed (`pv_lab_probe_log_read_failures_total{log}`); results wait.
+  Malformed log lines (`pv_lab_probe_log_errors_total`) and failed HTTP
+  connections (`pv_lab_probe_http_errors_total`) are counted. All of these
+  are on the dashboard and must stay 0.
 
 Restarting the exporter re-reads both logs and the current run's marks, and
 judges the run again from the start. `marks.log` keeps earlier runs' marks,
 and they are never judged against a later run. Tests in
 `tools/pathvector-lab/tests/exporter_process.rs` run the exporter as a
-process across a redeploy and on a `marks.log` it cannot write.
+process across a redeploy, on a `marks.log` it cannot read, replay or write,
+on a `sent.log` it cannot read, and on malformed requests.
 
 Replay tests in `tools/pathvector-lab/tests/live_replay.rs` feed probe logs
 through the live judgement. Each requires the result to equal the report's for
@@ -254,7 +267,7 @@ description in Grafana; in short:
 | Panel | Shows | Source |
 |---|---|---|
 | Block and unblock latency, p50/p99 over 30 s | the latency histograms; dots are each cycle's latest value | probe exporter |
-| Cycles and failures in the time range | blocks marked, marks judged unresolved, control probes lost, target probes delivered after a block (probe.rs `block_window`), late receipts, late marks, marks pending, the sink log's lag (all but the first must be 0, or near it) | probe exporter |
+| Cycles and failures in the time range | blocks marked, marks judged unresolved, control probes lost, target probes delivered after a block (probe.rs `block_window`), late receipts, late marks, marks pending, the sink log's lag, exporter not ready, marks.log read failures, log read failures, marks not kept, bad log lines, HTTP errors (all but the first must be 0, or near it) | probe exporter |
 | Outbound pending prefixes and oldest pending | `pathvectord_bgp_outbound_pending_prefixes`, `..._oldest_pending_seconds` | pathvectord |
 | UPDATEs per second | rate of `pathvectord_bgp_updates_{sent,received}_total` | pathvectord |
 | State lock wait / hold, p99 by call site | `pathvectord_state_lock_{wait,hold}_seconds` | pathvectord |

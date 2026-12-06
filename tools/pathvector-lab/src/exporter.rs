@@ -4,16 +4,18 @@
 //! directory the lab's source and sink containers write through a bind mount,
 //! and serves:
 //!
-//! - `GET /metrics`: the Prometheus exposition ([`Live::render`]).
+//! - `GET /metrics`: the Prometheus exposition ([`Live::render`], and the
+//!   exporter's own health below).
 //! - `GET /cycles?since=<epoch s>`: the judged marks made since then, as JSON
-//!   (`latency` null: unresolved).
+//!   (`latency` null: unresolved). 503, with the reason, while the run cannot
+//!   be judged (below).
 //! - `POST /mark` `{"dst", "op": "block"|"unblock", "t"}`: a mark. 409 if it
 //!   is late, 400 if malformed or not a target, 503 (retry) unless the run
 //!   `sent.log` holds, checked at acceptance, is the run read: before the
-//!   sender's first line, or after a redeploy the exporter has not read yet.
-//!   A mark is accepted only once it is written and synced to
-//!   `marks.log`; if that fails it is answered 500, counted
-//!   (`pv_lab_probe_mark_persist_failures_total`) and not applied. So
+//!   sender's first line, after a redeploy the exporter has not read yet, or
+//!   while the run cannot be judged. A mark is accepted only once it is
+//!   written and synced to `marks.log`; if that fails it is answered 500,
+//!   counted (`pv_lab_probe_mark_persist_failures_total`) and not applied. So
 //!   `probe-judge` judges the same marks offline, and a restarted exporter
 //!   replays them.
 //!
@@ -24,11 +26,21 @@
 //! `sent.log` holds are replayed or judged; `marks.log` keeps the others. A
 //! log whose first line changes, or that shrinks, is a new run: the judgement
 //! starts over from both logs. [`generation`] is the one test of this, for the
-//! log reader and for `/mark` alike. Lab only: no authentication.
+//! log reader and for `/mark` alike.
+//!
+//! Errors are not defaulted away. A run is judged only once its marks are
+//! replayed: if `marks.log` exists but cannot be read, or holds a line that is
+//! not a mark, or a mark that cannot be replayed, the run is not judged
+//! (`pv_lab_probe_ready` 0, `pv_lab_probe_marks_read_failures_total`, the
+//! reason on stderr and in the 503s), and the read is retried every poll, so
+//! restoring the file recovers without a restart. A log that cannot be read
+//! is retried every poll with nothing of it consumed
+//! (`pv_lab_probe_log_read_failures_total`); results wait meanwhile. Lab
+//! only: no authentication.
 
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -36,6 +48,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::live::{Live, MarkError, Op};
 
+#[derive(Clone)]
 pub struct Options {
     pub dir: PathBuf,
     pub listen: Vec<SocketAddr>,
@@ -45,10 +58,12 @@ pub struct Options {
     pub poll: Duration,
 }
 
+/// Now, in epoch seconds; NaN if the clock is before the epoch (it is used
+/// only for the log lag gauges, which then show NaN).
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
+        .map_or(f64::NAN, |d| d.as_secs_f64())
 }
 
 /// The id of the run whose sender log starts with `first_line`: its 64-bit
@@ -71,10 +86,12 @@ const CHUNK: u64 = 4 << 20;
 pub enum Generation {
     /// Not the file that was read: shorter than what was read of it, or gone.
     Replaced,
-    /// No complete first line yet.
+    /// No complete first line yet (or no file, and nothing read).
     Unknown,
     /// The id ([`run_id`]) of its first line.
     Run(String),
+    /// It cannot be told: the file could not be read.
+    Unreadable(String),
 }
 
 /// The generation of the file at `path`, of which `consumed` bytes were
@@ -82,22 +99,30 @@ pub enum Generation {
 /// both use it.
 #[must_use]
 pub fn generation(path: &Path, consumed: u64) -> Generation {
-    let Ok(f) = File::open(path) else {
-        return if consumed > 0 {
-            Generation::Replaced
-        } else {
-            Generation::Unknown
-        };
+    let unreadable = |e: std::io::Error| Generation::Unreadable(format!("{}: {e}", path.display()));
+    let f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return if consumed > 0 {
+                Generation::Replaced
+            } else {
+                Generation::Unknown
+            };
+        }
+        Err(e) => return unreadable(e),
     };
-    if f.metadata().map_or(0, |m| m.len()) < consumed {
-        return Generation::Replaced;
+    match f.metadata() {
+        Ok(m) if m.len() < consumed => return Generation::Replaced,
+        Ok(_) => {}
+        Err(e) => return unreadable(e),
     }
     let mut first = Vec::new();
     match BufReader::new(f.take(CHUNK)).read_until(b'\n', &mut first) {
         Ok(_) if first.ends_with(b"\n") => {
             Generation::Run(run_id(&String::from_utf8_lossy(&first)))
         }
-        _ => Generation::Unknown,
+        Ok(_) => Generation::Unknown,
+        Err(e) => unreadable(e),
     }
 }
 
@@ -121,74 +146,255 @@ impl Tail {
     }
 
     /// Whether the file is no longer the one read (see [`generation`]).
-    fn replaced(&self) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// If that cannot be told.
+    fn replaced(&self) -> Result<bool, String> {
         match (generation(&self.path, self.pos), &self.run) {
-            (Generation::Run(now), Some(read)) => now != *read,
+            (Generation::Unreadable(e), _) => Err(e),
+            (Generation::Run(now), Some(read)) => Ok(now != *read),
             // Gone or shorter; or a first line read that is no longer there.
-            (Generation::Replaced, _) | (Generation::Unknown, Some(_)) => true,
-            (_, None) => false,
+            (Generation::Replaced, _) | (Generation::Unknown, Some(_)) => Ok(true),
+            (_, None) => Ok(false),
         }
     }
 
-    /// The next complete lines. They may be of a file that replaced the one
-    /// read: [`Tail::replaced`] after the read says so.
-    fn read(&mut self) -> Vec<String> {
-        let Ok(mut f) = File::open(&self.path) else {
-            return Vec::new();
+    /// The next complete lines (a line that is not UTF-8 is an `Err`). They
+    /// may be of a file that replaced the one read: [`Tail::replaced`] after
+    /// the read says so. No file yet is no lines.
+    ///
+    /// # Errors
+    ///
+    /// If the file cannot be read; nothing of it is consumed.
+    fn read(&mut self) -> Result<Vec<Result<String, String>>, String> {
+        let err = |e: std::io::Error| format!("{}: {e}", self.path.display());
+        let mut f = match File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(err(e)),
         };
         // At most CHUNK per read, so a long backlog (a restart) is taken in
         // steps and the lock is never held for long.
         let mut buf = Vec::new();
-        if f.seek(SeekFrom::Start(self.pos)).is_err()
-            || f.take(CHUNK).read_to_end(&mut buf).is_err()
-        {
-            return Vec::new();
-        }
+        f.seek(SeekFrom::Start(self.pos)).map_err(err)?;
+        f.take(CHUNK).read_to_end(&mut buf).map_err(err)?;
         self.pos += buf.len() as u64;
         self.partial.extend_from_slice(&buf);
         let Some(end) = self.partial.iter().rposition(|&b| b == b'\n') else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let rest = self.partial.split_off(end + 1);
         let whole = std::mem::replace(&mut self.partial, rest);
-        let text = String::from_utf8_lossy(&whole);
         if self.run.is_none() {
             // Nothing was taken before: `whole` starts the file.
-            self.run = text.lines().next().map(run_id);
+            self.run = whole
+                .split(|&b| b == b'\n')
+                .next()
+                .map(|l| run_id(&String::from_utf8_lossy(l)));
         }
-        text.lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect()
+        Ok(whole
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.trim_ascii().is_empty())
+            .map(|l| {
+                std::str::from_utf8(l)
+                    .map(|s| s.trim().to_string())
+                    .map_err(|e| format!("{}: line not UTF-8: {e}", self.path.display()))
+            })
+            .collect())
     }
 }
 
 /// Everything the log reader and the HTTP handlers share, under one lock.
 struct State {
+    o: Options,
     live: Live,
     marks: PathBuf,
     sent: Tail,
     recv: Tail,
     /// The current run's id, once its marks are replayed: `sent`'s run.
     run: Option<String>,
+    /// Why the run `sent.log` holds cannot be judged, while it cannot.
+    blocked: Option<String>,
+    /// The last problem written to stderr (each is written once).
+    noted: Option<String>,
     errors: u64,
     persist_failures: u64,
+    marks_read_failures: u64,
+    /// sent.log, recv.log.
+    log_read_failures: [u64; 2],
+    http_errors: u64,
+}
+
+/// Why `marks.log` could not be replayed into a run.
+fn replay(live: &mut Live, marks: &Path, run: &str) -> Result<usize, String> {
+    let text = match std::fs::read_to_string(marks) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", marks.display())),
+    };
+    let marks = read_marks(&text, run)?;
+    for (dst, op, t) in &marks {
+        live.mark(dst, *op, *t).map_err(|e| {
+            format!("marks.log: the mark of {dst} at {t} cannot be replayed: {e:?}")
+        })?;
+    }
+    Ok(marks.len())
 }
 
 impl State {
+    fn new(o: &Options) -> Self {
+        State {
+            o: o.clone(),
+            live: Live::new(&o.pairs, o.settle),
+            marks: o.dir.join("marks.log"),
+            sent: Tail::new(o.dir.join("sent.log")),
+            recv: Tail::new(o.dir.join("recv.log")),
+            run: None,
+            blocked: None,
+            noted: None,
+            errors: 0,
+            persist_failures: 0,
+            marks_read_failures: 0,
+            log_read_failures: [0; 2],
+            http_errors: 0,
+        }
+    }
+
+    /// Writes a problem to stderr, once until another is noted.
+    fn note(&mut self, msg: String) {
+        if self.noted.as_ref() != Some(&msg) {
+            eprintln!("probe-exporter: {msg}");
+            self.noted = Some(msg);
+        }
+    }
+
     /// The run marks are accepted for now: the run read, if `sent.log` is
     /// still that run (checked against the file, not the last read).
-    fn current_run(&self) -> Option<String> {
-        self.run.clone().filter(|_| !self.sent.replaced())
+    ///
+    /// # Errors
+    ///
+    /// Why there is none: the reason the run cannot be judged, or that
+    /// `sent.log` is not (or no longer) the run read.
+    fn current_run(&self) -> Result<String, String> {
+        if let Some(why) = &self.blocked {
+            return Err(format!("the run cannot be judged: {why}\n"));
+        }
+        let not_read = || "the run sent.log holds is not read yet; retry\n".to_string();
+        let run = self.run.clone().ok_or_else(not_read)?;
+        match self.sent.replaced() {
+            Ok(false) => Ok(run),
+            Ok(true) => Err(not_read()),
+            Err(e) => Err(format!("sent.log cannot be checked: {e}\n")),
+        }
     }
 
     /// Starts the judgement over: nothing read, no run.
-    fn reset(&mut self, o: &Options) {
-        self.live = Live::new(&o.pairs, o.settle);
-        self.sent = Tail::new(o.dir.join("sent.log"));
-        self.recv = Tail::new(o.dir.join("recv.log"));
+    fn reset(&mut self) {
+        self.live = Live::new(&self.o.pairs, self.o.settle);
+        self.sent = Tail::new(self.o.dir.join("sent.log"));
+        self.recv = Tail::new(self.o.dir.join("recv.log"));
         self.run = None;
+        self.blocked = None;
+    }
+
+    /// One step of the log reader.
+    fn poll(&mut self) {
+        if self.run.is_none() {
+            // A run is judged only once its marks are replayed, before any of
+            // its logs is read (a replayed mark meets the state it was
+            // accepted against).
+            match generation(&self.sent.path, 0) {
+                Generation::Run(run) => {
+                    if let Err(e) = replay(&mut self.live, &self.marks, &run) {
+                        self.marks_read_failures += 1;
+                        self.live = Live::new(&self.o.pairs, self.o.settle);
+                        self.note(format!("run {run} not judged: {e}"));
+                        self.blocked = Some(e);
+                        return;
+                    }
+                    self.note(format!("run {run}"));
+                    self.blocked = None;
+                    self.run = Some(run);
+                }
+                Generation::Unreadable(e) => {
+                    self.log_read_failures[0] += 1;
+                    self.note(e);
+                    return;
+                }
+                Generation::Unknown | Generation::Replaced => return,
+            }
+        }
+        let a = self.sent.read().unwrap_or_else(|e| {
+            self.log_read_failures[0] += 1;
+            self.note(e);
+            Vec::new()
+        });
+        let b = self.recv.read().unwrap_or_else(|e| {
+            self.log_read_failures[1] += 1;
+            self.note(e);
+            Vec::new()
+        });
+        // Checked after the read: lines read from a file that replaced the
+        // one read are dropped with the rest. If it cannot be told, start
+        // over too: judging again from the start is always correct.
+        let replaced = match (self.sent.replaced(), self.recv.replaced()) {
+            (Ok(s), Ok(r)) => s || r || (self.sent.run.is_some() && self.sent.run != self.run),
+            (Err(e), _) | (_, Err(e)) => {
+                self.note(e);
+                true
+            }
+        };
+        if replaced {
+            self.note("a log was replaced: a new run, starting over".into());
+            self.reset();
+            return;
+        }
+        for l in a {
+            if l.and_then(|l| self.live.sent_line(&l)).is_err() {
+                self.errors += 1;
+            }
+        }
+        for l in b {
+            if l.and_then(|l| self.live.recv_line(&l)).is_err() {
+                self.errors += 1;
+            }
+        }
+        self.live.advance();
+    }
+
+    fn metrics(&self) -> String {
+        let mut body = self.live.render(now());
+        let [sent, recv] = self.log_read_failures;
+        // Writing to a String cannot fail.
+        let _ = write!(
+            body,
+            "# HELP pv_lab_probe_ready 1 while a run is judged: its marks replayed, its logs read.\n\
+             # TYPE pv_lab_probe_ready gauge\n\
+             pv_lab_probe_ready {}\n\
+             # HELP pv_lab_probe_log_errors_total Log lines that did not parse (or were not UTF-8); skipped.\n\
+             # TYPE pv_lab_probe_log_errors_total counter\n\
+             pv_lab_probe_log_errors_total {}\n\
+             # HELP pv_lab_probe_mark_persist_failures_total Marks refused because marks.log could not be written.\n\
+             # TYPE pv_lab_probe_mark_persist_failures_total counter\n\
+             pv_lab_probe_mark_persist_failures_total {}\n\
+             # HELP pv_lab_probe_marks_read_failures_total Attempts to replay marks.log into a run that failed (the run is not judged; retried every poll).\n\
+             # TYPE pv_lab_probe_marks_read_failures_total counter\n\
+             pv_lab_probe_marks_read_failures_total {}\n\
+             # HELP pv_lab_probe_log_read_failures_total Reads of a log that failed (nothing consumed; retried every poll).\n\
+             # TYPE pv_lab_probe_log_read_failures_total counter\n\
+             pv_lab_probe_log_read_failures_total{{log=\"sent\"}} {sent}\n\
+             pv_lab_probe_log_read_failures_total{{log=\"recv\"}} {recv}\n\
+             # HELP pv_lab_probe_http_errors_total Connections that failed to be accepted, read or answered.\n\
+             # TYPE pv_lab_probe_http_errors_total counter\n\
+             pv_lab_probe_http_errors_total {}\n",
+            u8::from(self.run.is_some()),
+            self.errors,
+            self.persist_failures,
+            self.marks_read_failures,
+            self.http_errors,
+        );
+        body
     }
 }
 
@@ -228,47 +434,63 @@ pub fn read_marks(text: &str, run: &str) -> Result<Vec<(String, Op, f64)>, Strin
     Ok(out)
 }
 
+/// A mark that `marks.log` does not hold.
+enum PersistError {
+    /// Not written; the file is as it was.
+    Clean(std::io::Error),
+    /// Not written, and the file could not be cut back: it may end in a torn
+    /// line.
+    Torn(String),
+}
+
 /// Appends `line` to `path` and syncs it; on failure, cuts the file back to
 /// its length before.
-fn persist(path: &Path, line: &str) -> std::io::Result<()> {
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    let before = f.metadata()?.len();
-    let r = writeln!(f, "{line}").and_then(|()| f.sync_data());
-    if r.is_err() {
-        let _ = f.set_len(before);
+fn persist(path: &Path, line: &str) -> Result<(), PersistError> {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(PersistError::Clean)?;
+    let before = f.metadata().map_err(PersistError::Clean)?.len();
+    match writeln!(f, "{line}").and_then(|()| f.sync_data()) {
+        Ok(()) => Ok(()),
+        Err(e) => match f.set_len(before) {
+            Ok(()) => Err(PersistError::Clean(e)),
+            Err(cut) => Err(PersistError::Torn(format!(
+                "{e}; cutting it back failed too ({cut})"
+            ))),
+        },
     }
-    r
 }
 
 /// Runs the exporter until the process is killed.
 ///
 /// # Errors
 ///
-/// If a listener cannot be bound, or `marks.log` holds a line that is not a
-/// mark.
+/// If a listener cannot be bound.
 ///
 /// # Panics
 ///
 /// If the state's lock is poisoned (a thread panicked holding it).
 pub fn run(o: &Options) -> Result<(), String> {
-    let state = Arc::new(Mutex::new(State {
-        live: Live::new(&o.pairs, o.settle),
-        marks: o.dir.join("marks.log"),
-        sent: Tail::new(o.dir.join("sent.log")),
-        recv: Tail::new(o.dir.join("recv.log")),
-        run: None,
-        errors: 0,
-        persist_failures: 0,
-    }));
+    let state = Arc::new(Mutex::new(State::new(o)));
     for addr in &o.listen {
         let l = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
         let st = Arc::clone(&state);
         std::thread::spawn(move || {
-            for conn in l.incoming().flatten() {
+            for conn in l.incoming() {
                 let st = Arc::clone(&st);
-                std::thread::spawn(move || {
-                    let _ = serve(&conn, &st);
-                });
+                // A failed connection fails only its own request: counted.
+                match conn {
+                    Ok(conn) => {
+                        std::thread::spawn(move || {
+                            if serve(&conn, &st).is_err() {
+                                st.lock().expect("state lock").http_errors += 1;
+                            }
+                        });
+                    }
+                    Err(_) => st.lock().expect("state lock").http_errors += 1,
+                }
             }
         });
     }
@@ -280,44 +502,7 @@ pub fn run(o: &Options) -> Result<(), String> {
     loop {
         // All under the lock, so `/mark` sees either the old run or the new
         // one read, never a read in between.
-        let mut st = state.lock().expect("state lock");
-        let a = st.sent.read();
-        // Nothing of recv.log is judged before the run (and its marks) is
-        // known, so a replayed mark meets the state it was accepted against.
-        let b = if st.sent.run.is_some() {
-            st.recv.read()
-        } else {
-            Vec::new()
-        };
-        // Checked after the read: lines read from a file that replaced the
-        // one read are dropped with the rest.
-        if st.sent.replaced() || st.recv.replaced() {
-            eprintln!("probe-exporter: a log was replaced: a new run, starting over");
-            st.reset(o);
-        } else {
-            if st.run.is_none()
-                && let Some(run) = st.sent.run.clone()
-            {
-                let text = std::fs::read_to_string(&st.marks).unwrap_or_default();
-                for (dst, op, t) in read_marks(&text, &run)? {
-                    let _ = st.live.mark(&dst, op, t);
-                }
-                eprintln!("probe-exporter: run {run}");
-                st.run = Some(run);
-            }
-            for l in a {
-                if st.live.sent_line(&l).is_err() {
-                    st.errors += 1;
-                }
-            }
-            for l in b {
-                if st.live.recv_line(&l).is_err() {
-                    st.errors += 1;
-                }
-            }
-        }
-        st.live.advance();
-        drop(st);
+        state.lock().expect("state lock").poll();
         std::thread::sleep(o.poll);
     }
 }
@@ -328,6 +513,7 @@ fn reply(mut c: &TcpStream, code: u16, ctype: &str, body: &str) -> std::io::Resu
         400 => "Bad Request",
         404 => "Not Found",
         409 => "Conflict",
+        413 => "Content Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Error",
@@ -342,12 +528,12 @@ fn reply(mut c: &TcpStream, code: u16, ctype: &str, body: &str) -> std::io::Resu
 /// Accepts a mark: admitted, then persisted, then applied; a mark that is
 /// not persisted is not applied. It is accepted only for the run `sent.log`
 /// holds when it is checked, before the write and again after it: if the
-/// file is not (or no longer) the run read, the answer is 503 and the poster
-/// retries once the new run is read. Returns the HTTP status and body.
+/// file is not (or no longer) the run read, or the run cannot be judged, the
+/// answer is 503 and the poster retries. Returns the HTTP status and body.
 fn accept_mark(st: &mut State, dst: &str, op: Op, op_name: &str, t: f64) -> (u16, String) {
-    const NOT_READ: &str = "the run sent.log holds is not read yet; retry\n";
-    let Some(run) = st.current_run() else {
-        return (503, NOT_READ.into());
+    let run = match st.current_run() {
+        Ok(run) => run,
+        Err(why) => return (503, why),
     };
     match st.live.admit_mark(dst, t) {
         Err(MarkError::NotATarget) => (400, format!("{dst} is not a target\n")),
@@ -357,14 +543,27 @@ fn accept_mark(st: &mut State, dst: &str, op: Op, op_name: &str, t: f64) -> (u16
         ),
         Ok(()) => {
             let line = serde_json::json!({"run": run, "dst": dst, "op": op_name, "t": t});
-            if let Err(e) = persist(&st.marks, &line.to_string()) {
-                st.persist_failures += 1;
-                return (500, format!("mark not kept ({e}); not applied\n"));
+            match persist(&st.marks, &line.to_string()) {
+                Ok(()) => {}
+                Err(PersistError::Clean(e)) => {
+                    st.persist_failures += 1;
+                    return (500, format!("mark not kept ({e}); not applied\n"));
+                }
+                Err(PersistError::Torn(e)) => {
+                    // marks.log may now end in a torn line: the run is judged
+                    // again only once marks.log reads clean.
+                    st.persist_failures += 1;
+                    st.reset();
+                    st.note(format!("marks.log may be torn: {e}"));
+                    return (500, format!("mark not kept ({e}); not applied\n"));
+                }
             }
             // Replaced while written: kept under a run that is gone, so
             // never judged; the poster retries for the new one.
-            if st.current_run().as_deref() != Some(run.as_str()) {
-                return (503, NOT_READ.into());
+            match st.current_run() {
+                Ok(now) if now == run => {}
+                Ok(_) => return (503, "sent.log was replaced; retry\n".into()),
+                Err(why) => return (503, why),
             }
             // Admitted under the same lock: accepted.
             let applied = st.live.mark(dst, op, t);
@@ -374,12 +573,15 @@ fn accept_mark(st: &mut State, dst: &str, op: Op, op_name: &str, t: f64) -> (u16
     }
 }
 
+/// Largest `/mark` body read.
+const MAX_BODY: usize = 4096;
+
 fn serve(conn: &TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     conn.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut r = BufReader::new(conn);
     let mut first = String::new();
     r.read_line(&mut first)?;
-    let mut len = 0_usize;
+    let mut len: Result<usize, String> = Ok(0);
     loop {
         let mut h = String::new();
         if r.read_line(&mut h)? == 0 || h.trim().is_empty() {
@@ -388,7 +590,10 @@ fn serve(conn: &TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
         if let Some((k, v)) = h.split_once(':')
             && k.eq_ignore_ascii_case("content-length")
         {
-            len = v.trim().parse().unwrap_or(0);
+            len = v
+                .trim()
+                .parse()
+                .map_err(|e| format!("bad Content-Length: {e}\n"));
         }
     }
     let mut parts = first.split_whitespace();
@@ -396,38 +601,54 @@ fn serve(conn: &TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     match (method, path) {
         ("GET", "/metrics") => {
-            let st = state.lock().expect("state lock");
-            let mut body = st.live.render(now());
-            let _ = write!(
-                body,
-                "# HELP pv_lab_probe_log_errors_total Log lines that did not parse.\n# TYPE pv_lab_probe_log_errors_total counter\npv_lab_probe_log_errors_total {}\n# HELP pv_lab_probe_mark_persist_failures_total Marks refused because marks.log could not be written.\n# TYPE pv_lab_probe_mark_persist_failures_total counter\npv_lab_probe_mark_persist_failures_total {}\n",
-                st.errors, st.persist_failures
-            );
-            drop(st);
+            let body = state.lock().expect("state lock").metrics();
             reply(conn, 200, "text/plain; version=0.0.4", &body)
         }
         ("GET", "/cycles") => {
-            let since = query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("since="))
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0.0);
+            let since = match query.split('&').find_map(|kv| kv.strip_prefix("since=")) {
+                None => 0.0,
+                Some(v) => match v.parse::<f64>() {
+                    Ok(s) => s,
+                    Err(e) => return reply(conn, 400, "text/plain", &format!("bad since: {e}\n")),
+                },
+            };
             let st = state.lock().expect("state lock");
-            let body = serde_json::to_string(&st.live.cycles(since)).unwrap_or_default();
+            if let Some(why) = &st.blocked {
+                let msg = format!("the run cannot be judged: {why}\n");
+                drop(st);
+                return reply(conn, 503, "text/plain", &msg);
+            }
+            let body = serde_json::to_string(&st.live.cycles(since));
             drop(st);
-            reply(conn, 200, "application/json", &body)
+            match body {
+                Ok(b) => reply(conn, 200, "application/json", &b),
+                Err(e) => reply(conn, 500, "text/plain", &format!("{e}\n")),
+            }
         }
         ("POST", "/mark") => {
-            let mut body = vec![0; len.min(4096)];
+            let len = match len {
+                Ok(n) if n <= MAX_BODY => n,
+                Ok(_) => return reply(conn, 413, "text/plain", "mark too large\n"),
+                Err(e) => return reply(conn, 400, "text/plain", &e),
+            };
+            let mut body = vec![0; len];
             r.read_exact(&mut body)?;
-            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let v: serde_json::Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return reply(conn, 400, "text/plain", &format!("bad mark: {e}\n")),
+            };
             let (Some(dst), Some(op_name), Some(t)) =
                 (v["dst"].as_str(), v["op"].as_str(), v["t"].as_f64())
             else {
-                return reply(conn, 400, "text/plain", "bad mark\n");
+                return reply(conn, 400, "text/plain", "bad mark: want dst, op, t\n");
             };
             let Some(op) = parse_op(op_name) else {
-                return reply(conn, 400, "text/plain", "bad mark\n");
+                return reply(
+                    conn,
+                    400,
+                    "text/plain",
+                    "bad mark: op is block or unblock\n",
+                );
             };
             let mut st = state.lock().expect("state lock");
             let (code, msg) = accept_mark(&mut st, dst, op, op_name, t);

@@ -361,7 +361,7 @@ impl Live {
         for &(t, until) in &self.targets[dst].blocks {
             let Some(until) = until else { continue };
             if self.send_clock >= until && self.final_at(until) {
-                done.push((Op::Block, t, until, block_window(probes, t, until)));
+                done.push((t, block_window(probes, t, until)));
             }
         }
         let mut unblocks = Vec::new();
@@ -370,11 +370,10 @@ impl Live {
                 unblocks.push((t, latency));
             }
         }
-        for (_, t, until, w) in done {
+        for (t, w) in done {
             let tg = self.targets.get_mut(dst).expect("a target");
             tg.blocks.retain(|b| b.0.to_bits() != t.to_bits());
             tg.delivered_after_block += w.delivered_after_block;
-            let _ = until;
             self.record(dst, Op::Block, t, w.effective_within);
         }
         for (t, latency) in unblocks {

@@ -262,6 +262,72 @@
           "refId": "H",
           "range": false,
           "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "1 - min(pv_lab_probe_ready)",
+          "legendFormat": "exporter not ready",
+          "refId": "I",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_marks_read_failures_total[$__range]))",
+          "legendFormat": "marks.log read failures",
+          "refId": "J",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_log_read_failures_total[$__range]))",
+          "legendFormat": "log read failures",
+          "refId": "K",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_mark_persist_failures_total[$__range]))",
+          "legendFormat": "marks not kept",
+          "refId": "L",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_log_errors_total[$__range]))",
+          "legendFormat": "bad log lines",
+          "refId": "M",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_http_errors_total[$__range]))",
+          "legendFormat": "HTTP errors",
+          "refId": "N",
+          "range": false,
+          "instant": true
         }
       ],
       "fieldConfig": {

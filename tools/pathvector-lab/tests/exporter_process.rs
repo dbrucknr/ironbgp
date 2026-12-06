@@ -171,15 +171,15 @@ fn marks_of_an_earlier_run_are_not_judged_against_a_new_one() {
     assert_eq!(mark(&e, "block", 5002.6), 200);
     assert_eq!(mark(&e, "unblock", 5002.8), 200);
     wait_for(&e, "pv_lab_probe_marks_total", 2.0);
-    assert_judged(&e, &dir, &[5002.6, 5002.8]);
+    assert_judged(&e, &dir, 5000.0, &[5002.6, 5002.8]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Lets run 2 go on (the same first line, longer) so its windows are final,
+/// Lets the run at `t0` go on (the same first line, longer) so its windows are final,
 /// then requires the marks judged live (`/cycles`) and offline
 /// (`probe-judge`) to be `want`'s.
-fn assert_judged(e: &Exporter, dir: &Path, want: &[f64]) {
-    write_run(dir, 5000.0, 600);
+fn assert_judged(e: &Exporter, dir: &Path, t0: f64, want: &[f64]) {
+    write_run(dir, t0, 600);
     wait_for(e, "pv_lab_probe_received_total", 1200.0);
     wait_for(e, "pv_lab_probe_pending", 0.0);
     let (_, cycles) = http(e, "GET /cycles HTTP/1.1\r\n\r\n");
@@ -225,7 +225,7 @@ fn a_mark_racing_a_new_run_waits_for_the_new_run() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(mark(&e, "unblock", 5002.8), 200);
-    assert_judged(&e, &dir, &[5002.6, 5002.8]);
+    assert_judged(&e, &dir, 5000.0, &[5002.6, 5002.8]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -259,13 +259,152 @@ fn a_new_run_under_a_running_exporter_starts_the_judgement_over() {
 fn a_mark_that_cannot_be_kept_is_refused_and_not_applied() {
     let dir = scratch("persist");
     write_run(&dir, 1000.0, 100);
-    // marks.log cannot be written: a directory stands in its place.
-    std::fs::create_dir(dir.join("marks.log")).unwrap();
     let e = start(&dir);
     wait_for(&e, "pv_lab_probe_received_total", 200.0);
+    // Then marks.log cannot be written: a directory stands in its place.
+    std::fs::create_dir(dir.join("marks.log")).unwrap();
     let code = mark(&e, "block", 1000.6);
     assert!((500..600).contains(&code), "status {code}");
     assert_eq!(metric(&e, "pv_lab_probe_marks_total"), 0.0);
     assert_eq!(metric(&e, "pv_lab_probe_mark_persist_failures_total"), 1.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Waits until `name` satisfies `ok`.
+fn wait_until(e: &Exporter, name: &str, ok: impl Fn(f64) -> bool) {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let v = metric(e, name);
+        if ok(v) {
+            return;
+        }
+        assert!(Instant::now() < until, "{name} = {v}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// marks.log holding a block and an unblock of the run in `dir`.
+fn marks_of_run(dir: &Path) -> String {
+    let sent = std::fs::read_to_string(dir.join("sent.log")).unwrap();
+    let run = pathvector_lab::exporter::run_id(sent.lines().next().unwrap());
+    format!(
+        "{{\"run\":\"{run}\",\"dst\":\"{TARGET}\",\"op\":\"block\",\"t\":1000.6}}\n\
+         {{\"run\":\"{run}\",\"dst\":\"{TARGET}\",\"op\":\"unblock\",\"t\":1000.8}}\n"
+    )
+}
+
+/// `/cycles` until its body contains `what`.
+fn cycles_until(e: &Exporter, what: &str) -> (u16, String) {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (code, body) = http(e, "GET /cycles HTTP/1.1\r\n\r\n");
+        if body.contains(what) {
+            return (code, body);
+        }
+        assert!(Instant::now() < until, "{code} {body}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A run that is not judged: nothing read, `/cycles` and `/mark` 503 with
+/// `reason`, and the failure counted.
+fn assert_not_judged(e: &Exporter, reason: &str) {
+    wait_until(e, "pv_lab_probe_marks_read_failures_total", |v| v >= 1.0);
+    let (code, body) = cycles_until(e, reason);
+    assert_eq!(code, 503, "{body}");
+    assert_eq!(metric(e, "pv_lab_probe_ready"), 0.0);
+    assert_eq!(metric(e, "pv_lab_probe_received_total"), 0.0);
+    assert_eq!(mark(e, "block", 1000.95), 503);
+}
+
+#[test]
+fn an_unreadable_marks_log_stops_the_run_until_it_reads() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("marks-unreadable");
+    write_run(&dir, 1000.0, 100);
+    let marks = dir.join("marks.log");
+    std::fs::write(&marks, marks_of_run(&dir)).unwrap();
+    std::fs::set_permissions(&marks, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // As root, mode 000 does not stop a read: a directory in its place does.
+    let as_root = std::fs::read(&marks).is_ok();
+    if as_root {
+        eprintln!("running as root: chmod 000 cannot make marks.log unreadable; using a directory");
+        std::fs::set_permissions(&marks, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::rename(&marks, dir.join("marks.keep")).unwrap();
+        std::fs::create_dir(&marks).unwrap();
+    }
+    let e = start(&dir);
+    assert_not_judged(&e, "marks.log");
+    // Access restored: the marks are replayed and judged, with no restart.
+    if as_root {
+        std::fs::remove_dir(&marks).unwrap();
+        std::fs::rename(dir.join("marks.keep"), &marks).unwrap();
+    } else {
+        std::fs::set_permissions(&marks, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    wait_for(&e, "pv_lab_probe_ready", 1.0);
+    wait_for(&e, "pv_lab_probe_marks_total", 2.0);
+    assert_judged(&e, &dir, 1000.0, &[1000.6, 1000.8]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_marks_log_that_cannot_be_replayed_stops_the_run_until_it_can() {
+    let dir = scratch("marks-bad");
+    write_run(&dir, 1000.0, 100);
+    let marks = dir.join("marks.log");
+    std::fs::write(&marks, "not a mark\n").unwrap();
+    let e = start(&dir);
+    assert_not_judged(&e, "marks line 1");
+    // A mark of this run for a destination that is not a target (the pairs
+    // changed): replaying it would judge other marks than were accepted.
+    let good = marks_of_run(&dir);
+    std::fs::write(&marks, good.replace(TARGET, "198.51.100.1")).unwrap();
+    assert_eq!(cycles_until(&e, "cannot be replayed").0, 503);
+    std::fs::write(&marks, good).unwrap();
+    wait_for(&e, "pv_lab_probe_ready", 1.0);
+    assert_judged(&e, &dir, 1000.0, &[1000.6, 1000.8]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unreadable_sender_log_is_counted_and_read_once_it_can_be() {
+    let dir = scratch("sent-unreadable");
+    // A directory where sent.log should be: it opens, but cannot be read.
+    std::fs::create_dir(dir.join("sent.log")).unwrap();
+    let e = start(&dir);
+    wait_until(&e, "pv_lab_probe_log_read_failures_total", |v| v >= 1.0);
+    assert_eq!(metric(&e, "pv_lab_probe_ready"), 0.0);
+    std::fs::remove_dir(dir.join("sent.log")).unwrap();
+    write_run(&dir, 1000.0, 100);
+    wait_for(&e, "pv_lab_probe_ready", 1.0);
+    wait_for(&e, "pv_lab_probe_received_total", 200.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn malformed_requests_are_refused_not_defaulted() {
+    let dir = scratch("http");
+    write_run(&dir, 1000.0, 100);
+    let e = start(&dir);
+    wait_for(&e, "pv_lab_probe_received_total", 200.0);
+    // A `since` that is not a number is not "since 0".
+    assert_eq!(
+        http(&e, "GET /cycles?since=yesterday HTTP/1.1\r\n\r\n").0,
+        400
+    );
+    // A Content-Length that is not a number is not 0.
+    assert_eq!(
+        http(&e, "POST /mark HTTP/1.1\r\nContent-Length: ten\r\n\r\n").0,
+        400
+    );
+    // A body over the limit is refused, not cut.
+    let big = "x".repeat(5000);
+    let req = format!(
+        "POST /mark HTTP/1.1\r\nContent-Length: {}\r\n\r\n{big}",
+        big.len()
+    );
+    assert_eq!(http(&e, &req).0, 413);
+    assert_eq!(metric(&e, "pv_lab_probe_marks_total"), 0.0);
     let _ = std::fs::remove_dir_all(&dir);
 }

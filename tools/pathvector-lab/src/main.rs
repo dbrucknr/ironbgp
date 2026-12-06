@@ -91,7 +91,11 @@ fn probe_judge(dir: &Path) -> Result<String, String> {
         std::fs::read_to_string(dir.join(f)).map_err(|e| format!("{}: {e}", dir.join(f).display()))
     };
     let sent = read("sent.log")?;
-    let run = pathvector_lab::exporter::run_id(sent.lines().next().unwrap_or(""));
+    let first = sent
+        .lines()
+        .next()
+        .ok_or_else(|| format!("{}: empty: no run", dir.join("sent.log").display()))?;
+    let run = pathvector_lab::exporter::run_id(first);
     let marks = pathvector_lab::exporter::read_marks(&read("marks.log")?, &run)?;
     let report = pathvector_lab::live::offline(&sent, &read("recv.log")?, &marks)?;
     serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
@@ -263,7 +267,8 @@ async fn one_run(
     }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+        .map_err(|e| format!("clock before the epoch: {e}"))?
+        .as_secs();
     let name = format!("pvl-{stamp}-{}{tag}", std::process::id());
     let out = common
         .out
@@ -363,7 +368,7 @@ async fn one_run(
         if report.passed { "PASS" } else { "FAIL" }
     );
     for f in &report.failures {
-        println!("  {}", serde_json::to_string(f).unwrap_or_default());
+        println!("  {}", serde_json::to_string(f).map_err(|e| e.to_string())?);
     }
     Ok((report.passed, report.failures.clone(), run.dir.root.clone()))
 }
