@@ -58,6 +58,7 @@ const READ_PACE: Duration = Duration::from_millis(20);
 
 fn local_config(peer_addr: std::net::SocketAddr, close_drains: CloseDrains) -> SessionConfig {
     SessionConfig {
+        ttl: pathvector_session::transport::ttl::SessionTtl::OsDefault,
         close_drains,
         local_as: 65001,
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),

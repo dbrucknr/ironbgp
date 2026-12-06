@@ -134,6 +134,8 @@ fn test_resolve_export_explicit_reject_overrides_ibgp_default() {
 
 fn peer_with_role(remote_as: u32, role: Option<config::PeerRole>) -> config::PeerConfig {
     config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: "10.0.0.2".parse().unwrap(),
         port: 179,
         remote_as,

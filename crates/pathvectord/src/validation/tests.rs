@@ -286,6 +286,111 @@ fn md5_toward_an_ipv6_peer_cannot_be_enforced() {
     );
 }
 
+// ── TTL: eBGP multihop and GTSM (ADR-065) ───────────────────────────────────
+
+/// The valid range of each key is accepted, alone, on eBGP; GTSM also on
+/// iBGP (RFC 5082 §2: "configured on a per-peer (group) basis").
+#[test]
+fn ttl_settings_in_range_are_accepted() {
+    for body in [
+        "ebgp_multihop = 1",
+        "ebgp_multihop = 2",
+        "ebgp_multihop = 255",
+        "ttl_security_hops = 1",
+        "ttl_security_hops = 254",
+        "ttl_security_hops = 1\nremote_as = 65001",
+    ] {
+        let found = errors("", &[body]);
+        if pathvector_session::transport::ttl::MIN_TTL_SUPPORTED || !body.contains("ttl_security") {
+            assert!(found.is_empty(), "{body}: {found:?}");
+        }
+    }
+}
+
+/// RFC 5082 §3: GTSM packets "MUST be set to 255", so a multihop TTL beside
+/// it could never be used. Refused, not resolved by precedence.
+#[test]
+fn multihop_and_gtsm_together_are_refused() {
+    let found = errors("", &["ebgp_multihop = 2\nttl_security_hops = 1"]);
+    assert!(
+        mentions(
+            &found,
+            "192.0.2.1 ttl_security_hops: cannot be combined with ebgp_multihop"
+        ),
+        "{found:?}"
+    );
+}
+
+/// A TTL of 0 never leaves the host; GTSM needs TTL ≥ 256 − hops, which 0
+/// hops cannot meet and 255 hops does not check.
+#[test]
+fn ttl_values_out_of_range_are_refused() {
+    assert_one_error(
+        "",
+        &["ebgp_multihop = 0"],
+        "ebgp_multihop: 0 is out of range",
+    );
+    for hops in [0, 255] {
+        let found = errors("", &[&format!("ttl_security_hops = {hops}")]);
+        assert!(
+            mentions(
+                &found,
+                &format!("ttl_security_hops: {hops} is out of range")
+            ),
+            "{hops}: {found:?}"
+        );
+    }
+}
+
+/// `ebgp_multihop` on an iBGP session is a contradiction, most likely a typo
+/// in `remote_as`.
+#[test]
+fn multihop_on_ibgp_is_refused() {
+    assert_one_error(
+        "",
+        &["ebgp_multihop = 2\nremote_as = 65001"],
+        "ebgp_multihop: is for eBGP sessions",
+    );
+}
+
+/// An IP TTL is one octet (RFC 791 §3.1), so 256 cannot be sent. The error
+/// names the key and the range, with the other problems.
+#[test]
+fn a_ttl_above_255_is_refused_by_name() {
+    let found = errors(
+        "",
+        &[
+            "ebgp_multihop = 256\nport = 0",
+            "address = \"192.0.2.2\"\nttl_security_hops = 300",
+        ],
+    );
+    assert!(
+        mentions(
+            &found,
+            "192.0.2.1 ebgp_multihop: 256 is out of range: use 1 to 255"
+        ),
+        "{found:?}"
+    );
+    assert!(mentions(&found, "192.0.2.1 port"), "{found:?}");
+    assert!(
+        mentions(&found, "192.0.2.2 ttl_security_hops: 300 is out of range"),
+        "{found:?}"
+    );
+}
+
+/// GTSM on a build that cannot set a minimum TTL is refused: the session
+/// would not drop what RFC 5082 §3 classes as Dangerous. Only reachable off
+/// Linux; on Linux the same input is accepted.
+#[test]
+fn gtsm_is_refused_where_it_cannot_be_enforced() {
+    let found = errors("", &["ttl_security_hops = 1"]);
+    if pathvector_session::transport::ttl::MIN_TTL_SUPPORTED {
+        assert!(found.is_empty(), "{found:?}");
+    } else {
+        assert!(mentions(&found, "only supports on Linux"), "{found:?}");
+    }
+}
+
 // ── role and peer type ──────────────────────────────────────────────────────
 
 /// RFC 9234 §4: Roles are for eBGP sessions.

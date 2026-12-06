@@ -90,6 +90,7 @@ async fn reconnect_set_is_what_the_new_connection_negotiates() {
     let first = vec![Capability::FourByteAsn(65001)];
     let reconnect = vec![Capability::FourByteAsn(65001), Capability::ExtendedMessage];
     let mut handle = spawn(SessionConfig {
+        ttl: pathvector_session::transport::ttl::SessionTtl::OsDefault,
         close_drains: pathvector_session::transport::CloseDrains::default(),
         local_as: 65001,
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),

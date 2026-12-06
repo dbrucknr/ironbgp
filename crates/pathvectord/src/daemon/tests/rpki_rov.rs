@@ -335,6 +335,8 @@ enum Arrival {
 
 fn peer_config(address: IpAddr, remote_as: u32) -> config::PeerConfig {
     config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address,
         port: 179,
         remote_as,

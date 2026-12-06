@@ -47,6 +47,7 @@ const PEER_RECEIVE_BUFFER: u32 = 4 * 1024;
 
 fn local_config(peer_addr: std::net::SocketAddr) -> SessionConfig {
     SessionConfig {
+        ttl: pathvector_session::transport::ttl::SessionTtl::OsDefault,
         close_drains: pathvector_session::transport::CloseDrains::default(),
         local_as: 65001,
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),

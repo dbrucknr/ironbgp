@@ -929,6 +929,22 @@ fn bind_socket<P: TcpMd5Port>(
     }
     socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
+    // The SYN-ACK of a passive open is sent from the listening socket, with
+    // its TTL, before any session can set its own on the connection. A peer
+    // with RFC 5082 GTSM drops it unless it arrives with TTL 255 (§3: "The
+    // TTL field in all IP packets used for transmission of messages
+    // associated with GTSM-enabled protocol sessions MUST be set to 255"),
+    // and which peer a SYN is from is only known once it is accepted. So the
+    // listener sends at 255; each session sets its own TTL on the connection
+    // before using it (ADR-065).
+    super::ttl::apply(
+        &socket,
+        match family {
+            AddressFamily::V4 => super::ttl::IpFamily::V4,
+            AddressFamily::V6 => super::ttl::IpFamily::V6,
+        },
+        super::ttl::SessionTtl::Hops(std::num::NonZeroU8::MAX),
+    )?;
     socket.bind(&addr.into())?;
 
     let failures = keys.attach(family, socket.try_clone()?.into(), Arc::clone(notify))?;

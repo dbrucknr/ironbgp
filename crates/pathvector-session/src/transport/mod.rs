@@ -31,6 +31,9 @@ mod schedule;
 mod shutdown_log;
 mod sink;
 pub mod tcp_md5;
+pub mod ttl;
+#[cfg(test)]
+mod ttl_tests;
 
 use std::future::Future;
 use std::io;
@@ -335,6 +338,12 @@ pub struct SessionConfig {
     /// [`Md5Enforcement::BestEffort`](tcp_md5::Md5Enforcement::BestEffort).
     /// `None` disables TCP MD5.
     pub tcp_md5: Option<tcp_md5::TcpMd5Auth>,
+    /// The IP TTL (hop limit) the connection is sent with and the lowest it
+    /// accepts: eBGP multihop or RFC 5082 GTSM. Applied to the outbound
+    /// socket before `connect()` and to an accepted connection before any of
+    /// it is read or written; a connection it cannot be applied to is not
+    /// used. [`ttl::SessionTtl::OsDefault`] (the `Default`) changes nothing.
+    pub ttl: ttl::SessionTtl,
     /// Owns the connection this session is still closing once it has retired
     /// ([`SessionCommand::Retire`]), until the peer ends its side or the close
     /// deadline passes. A caller that must not end the process before then,
@@ -1513,6 +1522,28 @@ impl<T: BgpTransport> Session<T> {
     fn handle_incoming_connection(&mut self, stream: TcpStream) -> Option<FsmInput> {
         use crate::fsm::State;
 
+        // Before anything is read from or written to the connection. The
+        // listening socket sent the SYN-ACK with TTL 255 (`listener`'s
+        // `bind_socket`), and the accepted socket inherits that 255; from here
+        // on the session's own TTL replaces it (the OS default for iBGP), and
+        // with GTSM the kernel drops low-TTL segments from now on. Segments that
+        // arrived before this call are not checked (ADR-065). A connection
+        // whose TTL cannot be set is not used.
+        if let Err(e) = ttl::apply(
+            &stream,
+            ttl::family_of(self.config.peer_addr.ip()),
+            self.config.ttl,
+        ) {
+            tracing::error!(
+                peer = %self.config.peer_addr,
+                ttl = %self.config.ttl,
+                error = %e,
+                "rejecting incoming connection: the session's TTL could not be set on it"
+            );
+            drop(stream);
+            return None;
+        }
+
         // Only one staged candidate at a time. A further incoming connection
         // arriving while one is already being validated is rejected outright
         // rather than juggling multiple unconfirmed candidates.
@@ -1716,9 +1747,10 @@ impl<T: BgpTransport> Session<T> {
         }
         let addr = self.config.peer_addr;
         let md5_auth = self.config.tcp_md5.clone();
-        tokio::spawn(
-            async move { tcp_connect(&tcp_md5::KernelTcpMd5, addr, md5_auth.as_ref()).await },
-        )
+        let ttl = self.config.ttl;
+        tokio::spawn(async move {
+            tcp_connect(&tcp_md5::KernelTcpMd5, addr, md5_auth.as_ref(), ttl).await
+        })
     }
 
     /// Wraps `stream` via `connect_factory` and stores it as
@@ -2669,31 +2701,40 @@ fn local_reason(outputs: &[FsmOutput]) -> TerminationReason {
 
 // ── TCP connect helper ────────────────────────────────────────────────────────
 
-/// Connect to `addr`, installing the TCP MD5 key first when `tcp_md5` is set.
+/// Connect to `addr`, with `session_ttl` and, when `tcp_md5` is set, the TCP
+/// MD5 key on the socket first.
 ///
-/// With `tcp_md5 = None` this is `TcpStream::connect(addr)`. Otherwise the key
-/// goes on the socket through `port` before the SYN is sent, and
-/// [`tcp_md5::protect_socket`] applies the enforcement policy: under
+/// Both go on the socket before the SYN is sent, so the SYN carries the TTL
+/// and the SYN-ACK is already subject to the minimum. A TTL that cannot be
+/// applied fails the connect before any packet leaves ([`ttl::apply`]). The
+/// key goes on through `port`, and [`tcp_md5::protect_socket`] applies the
+/// enforcement policy: under
 /// [`Md5Enforcement::Required`](tcp_md5::Md5Enforcement::Required) a key the
 /// host cannot enforce fails the connect before any packet leaves.
 async fn tcp_connect<P: tcp_md5::TcpMd5Port + ?Sized>(
     port: &P,
     addr: SocketAddr,
     tcp_md5: Option<&tcp_md5::TcpMd5Auth>,
+    session_ttl: ttl::SessionTtl,
 ) -> io::Result<TcpStream> {
     use std::os::fd::AsFd;
     use tokio::net::TcpSocket;
-
-    let Some(auth) = tcp_md5 else {
-        return TcpStream::connect(addr).await;
-    };
 
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
         TcpSocket::new_v6()?
     };
-    let _protection = tcp_md5::protect_socket(port, socket.as_fd(), addr.ip(), auth)?;
+    if let Err(e) = ttl::apply(&socket, ttl::family_of(addr.ip()), session_ttl) {
+        // Logged here because the session loop folds every connect error into
+        // `TcpFailed`.
+        tracing::error!(peer = %addr, ttl = %session_ttl, error = %e,
+            "not connecting: the session's TTL could not be set");
+        return Err(e);
+    }
+    if let Some(auth) = tcp_md5 {
+        let _protection = tcp_md5::protect_socket(port, socket.as_fd(), addr.ip(), auth)?;
+    }
     socket.connect(addr).await
 }
 
@@ -2974,6 +3015,7 @@ mod tests {
 
     fn test_config() -> SessionConfig {
         SessionConfig {
+            ttl: crate::transport::ttl::SessionTtl::OsDefault,
             close_drains: crate::transport::CloseDrains::default(),
             local_as: 65001,
             local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
@@ -5770,6 +5812,7 @@ mod tests {
         use super::super::tcp_connect;
         use super::super::tcp_md5::tests::{FakePort, enforced, kernel_unsupported};
         use super::super::tcp_md5::{Md5Enforcement, TcpMd5Auth};
+        use super::super::ttl::SessionTtl;
 
         fn auth(enforcement: Md5Enforcement) -> TcpMd5Auth {
             TcpMd5Auth::new("k".parse().unwrap(), enforcement)
@@ -5790,9 +5833,14 @@ mod tests {
             let addr = l.local_addr().unwrap();
             let port = FakePort::new(kernel_unsupported);
 
-            let err = tcp_connect(&port, addr, Some(&auth(Md5Enforcement::Required)))
-                .await
-                .unwrap_err();
+            let err = tcp_connect(
+                &port,
+                addr,
+                Some(&auth(Md5Enforcement::Required)),
+                SessionTtl::OsDefault,
+            )
+            .await
+            .unwrap_err();
 
             assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
             assert_eq!(*port.installs.lock().unwrap(), vec![addr.ip()]);
@@ -5806,9 +5854,14 @@ mod tests {
             let addr = l.local_addr().unwrap();
             let port = FakePort::new(kernel_unsupported);
 
-            tcp_connect(&port, addr, Some(&auth(Md5Enforcement::BestEffort)))
-                .await
-                .expect("best-effort connects");
+            tcp_connect(
+                &port,
+                addr,
+                Some(&auth(Md5Enforcement::BestEffort)),
+                SessionTtl::OsDefault,
+            )
+            .await
+            .expect("best-effort connects");
             assert!(accepted(&l).await);
         }
 
@@ -5819,9 +5872,14 @@ mod tests {
             let addr = l.local_addr().unwrap();
             let port = FakePort::new(enforced);
 
-            tcp_connect(&port, addr, Some(&auth(Md5Enforcement::Required)))
-                .await
-                .expect("connects");
+            tcp_connect(
+                &port,
+                addr,
+                Some(&auth(Md5Enforcement::Required)),
+                SessionTtl::OsDefault,
+            )
+            .await
+            .expect("connects");
             assert_eq!(*port.installs.lock().unwrap(), vec![addr.ip()]);
             assert!(accepted(&l).await);
         }
@@ -5833,7 +5891,9 @@ mod tests {
             let addr = l.local_addr().unwrap();
             let port = FakePort::new(kernel_unsupported);
 
-            tcp_connect(&port, addr, None).await.expect("connects");
+            tcp_connect(&port, addr, None, SessionTtl::OsDefault)
+                .await
+                .expect("connects");
             assert!(port.installs.lock().unwrap().is_empty());
         }
     }
@@ -5910,6 +5970,7 @@ mod command_flood_tests {
     #[tokio::test(start_paused = true)]
     async fn overdue_connect_retry_is_serviced_while_commands_stay_ready() {
         let config = SessionConfig {
+            ttl: crate::transport::ttl::SessionTtl::OsDefault,
             close_drains: crate::transport::CloseDrains::default(),
             local_as: 65001,
             local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),

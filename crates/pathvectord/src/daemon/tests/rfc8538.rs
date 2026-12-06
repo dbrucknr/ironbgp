@@ -48,6 +48,8 @@ fn gr_cap_without_n_bit(restart_time: u16) -> Capability {
 fn make_state() -> DaemonState {
     let (tx, _rx) = mpsc::channel::<UpdateMessage>(256);
     let peer = config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: IpAddr::V4(PEER_IP),
         port: 179,
         remote_as: PEER_AS,
@@ -430,6 +432,8 @@ fn n_bit_cleared_when_peer_re_establishes_without_it() {
 fn notification_flushes_when_local_daemon_has_no_gr() {
     let (tx, _rx) = mpsc::channel::<UpdateMessage>(256);
     let peer = config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: IpAddr::V4(PEER_IP),
         port: 179,
         remote_as: PEER_AS,

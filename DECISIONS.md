@@ -3303,3 +3303,165 @@ path is the guarantee, as it already was for any later configuration change.
   a model that applies the writes one at a time in lock order; with no single change it
   also checks equality with the same batch applied in one hold.
 
+---
+
+## ADR-065 — A session's TTL is per peer; eBGP defaults to one hop; GTSM is opt-in
+
+**Date:** 2026-12-06
+**Status:** Accepted (issue #338)
+
+### Context
+
+No socket option set the IP TTL (IPv6 hop limit) of a BGP session, so every session sent
+with the operating system's default (Linux `net.ipv4.ip_default_ttl`, 64 unless changed)
+and accepted any. The daemon behaved as "eBGP multihop 64" toward every peer, without
+saying so, and had no RFC 5082 GTSM. The pilot deployment peers over eBGP multihop
+with TTL 2, and a router that requires GTSM could not be given a matching session.
+
+What the RFCs say, read from the text (rfc-editor.org, 2026-12-06):
+
+- **RFC 4271** sets no TTL. §5.1.3 distinguishes an external peer "one IP hop away from
+  the speaker" from one "multiple IP hops away from the speaker (aka "multihop EBGP")",
+  for the choice of NEXT_HOP only. §8 and the Security Considerations say nothing about
+  TTL. Nothing in RFC 4271 is amended on this point.
+- **RFC 5082** (GTSM; obsoletes RFC 3682; not updated since) §3: GTSM "SHOULD NOT be
+  enabled by default in order to remain backward-compatible"; when enabled, "The TTL
+  field in all IP packets used for transmission of messages associated with
+  GTSM-enabled protocol sessions MUST be set to 255"; received packets of the session
+  whose "TTL values are NOT within the expected range" are *Dangerous*, and an
+  implementation "MAY drop packets classified as Dangerous" and "MUST NOT drop (as part
+  of GTSM processing) packets classified as Trusted or Unknown". §2 item 3: GTSM "can be
+  configured on a per-peer (group) basis". §2.1: it is configured manually on both
+  ends; there is no negotiation. §5.5 and Appendix A (non-normative): a multi-hop form
+  would check "that the TTL is within a configured number of hops from 255".
+- **RFC 7454** §5.2 (BCP): "Instead of sending TCP packets with TTL value of 1, the BGP
+  speakers send the TCP packets with TTL value of 255"; operators "SHOULD implement TTL
+  security on directly connected BGP peerings"; multi-hop GTSM "is not as effective
+  because anyone inside the TTL diameter could spoof the TTL".
+
+### Decision
+
+1. **Two per-peer settings.** `ebgp_multihop = n` (1 to 255) sends with TTL `n` and
+   checks nothing. `ttl_security_hops = h` (1 to 254) is GTSM: send with TTL 255 and
+   have the kernel drop every segment from the peer below `256 − h` (`IP_MINTTL`,
+   `IPV6_MINHOPCOUNT`). `h = 1` accepts only 255, RFC 5082 §3's directly connected
+   case; larger values are Appendix A's multi-hop form. 0 hops could never be met and
+   255 checks nothing, so both are refused.
+2. **They are alternatives.** RFC 5082 §3 sends every GTSM packet at 255, so a multihop
+   TTL beside it would never be used. Setting both is a configuration error, not a
+   precedence rule.
+3. **Defaults.** An eBGP session, confederation members included, sends at **TTL 1**
+   unless `ebgp_multihop` says otherwise. An iBGP session keeps the OS default, and
+   `ebgp_multihop` on one is refused (it is most likely a mistyped `remote_as`). GTSM
+   is off unless configured, as RFC 5082 §3 requires.
+4. **Both directions, before any byte.** The session applies its TTL and minimum to the
+   outbound socket before `connect()`, so the SYN carries the TTL and the SYN-ACK is
+   checked, and to an accepted connection before it reads or writes anything on it. A
+   socket the setting cannot be applied to is not used: the dial fails, or the accepted
+   connection is closed, and the reason is logged at error level.
+5. **The listening socket sends at TTL 255,** both families. The SYN-ACK of a passive
+   open leaves from the listening socket, with its TTL, before anyone knows which peer
+   the SYN came from; a GTSM peer drops a SYN-ACK below 255, so a lower listener TTL
+   would make every passive open from a GTSM peer fail. A higher TTL on a SYN-ACK
+   costs nothing for other peers: it only lets the reply travel as far as the SYN came.
+   An accepted socket inherits the listener's 255, so the session replaces it with its
+   own setting; for an iBGP session that means putting the OS default back (`-1` for
+   `IP_TTL` and `IPV6_UNICAST_HOPS` on Linux), so a passive iBGP session sends exactly
+   what an active one does.
+6. **Fail closed where GTSM cannot be enforced.** `ttl_security_hops` on a build other
+   than Linux is refused by `check` and at start, and a kernel that answers
+   `ENOPROTOOPT` makes the connection unusable. Unlike TCP MD5 there is no best-effort
+   mode: a GTSM session that does not drop anything is not one.
+7. **`AddPeer` is unchanged.** Peers added over gRPC get the defaults (TTL 1 for eBGP,
+   no GTSM). Carrying the two settings in `AddPeerRequest` and the sidecar is left for
+   when a dynamic multihop peer is needed (`TODO.md`).
+
+### Why TTL 1 for eBGP, a changed default
+
+The old behaviour was never chosen: it was whatever the kernel did. Three options:
+
+- **Keep the OS default.** No configuration breaks, but an eBGP session reaches any
+  peer within 64 hops, `ebgp_multihop` would mean nothing unless it were below 64, and
+  the daemon's behaviour would differ from a router's on the same link, the opposite of
+  what an operator configuring both ends expects.
+- **TTL 1 (chosen).** Routers conventionally send eBGP at TTL 1 unless multihop is
+  configured, and RFC 7454 §5.2 describes TTL 1 as the baseline GTSM improves on. With
+  it, an eBGP peer farther than the operator said fails to connect instead of
+  connecting silently, so the configuration states the topology, and the same
+  `ebgp_multihop` value means the same on both ends.
+- **TTL 255.** Reaches as far as 64 and offers nothing without a receive check.
+
+The cost is compatibility: an existing eBGP peer more than one router hop away, set up
+before this change, stops connecting until `ebgp_multihop` is set. Directly connected
+peers, including those across a bridge or container network (the e2e suites, the lab),
+and loopback are one hop and are unaffected. The project has no released version and
+its first deployment is being configured now, so the change is made now and stated in
+the changelog and the README. A `traceroute` counts the hops.
+
+### What is not enforced, and why
+
+- **The passive handshake, and segments before the session takes the connection.**
+  Linux keeps one `min_ttl` per socket. The listening socket is shared by every peer of
+  its family, so it cannot carry a per-peer minimum; the check can start only on the
+  accepted socket. The SYN, the final ACK, and any data that arrives between the
+  handshake and the session's `setsockopt` are not checked. An off-path spoofer cannot
+  complete the handshake without the SYN-ACK's sequence number, so this exposes the
+  session only to an attacker who sees the path; RFC 5082 §3 makes the drop a MAY in any
+  case. Ways to close it, not taken here: `TCP_SAVE_SYN` to read the SYN's TTL after
+  `accept()`, or a minimum on the listening socket when every peer of the family uses
+  GTSM with the same hops.
+- **A connected check.** Routers conventionally also refuse an eBGP peer that is not on
+  a connected subnet unless multihop is configured. The daemon does not; TTL 1 alone
+  makes such a session fail to establish.
+- **Fragments.** RFC 5082 §5.4: non-initial fragments carry no TCP header and cannot be
+  classified. The kernel checks the reassembled datagram's TTL; nothing more is done.
+- **Other platforms.** Only Linux has an adapter for the minimum (`pathvector-sys`,
+  `min_ttl`). The outbound TTL uses portable `IP_TTL` / `IPV6_UNICAST_HOPS` and works
+  everywhere.
+
+### Evidence
+
+- `pathvector-sys` `min_ttl`: the minimum set is the minimum the kernel reports, both
+  families, ends of the range; a TTL set to 255 and restored reads back as a fresh
+  socket's.
+- `pathvector-session` `transport::ttl_tests`, on loopback where a packet arrives with
+  the TTL it was sent with, so a client's own `IP_TTL` stands in for distance and no
+  privilege is needed:
+  - read back with `getsockopt`: the dialled socket, and the accepted socket (through a
+    duplicate descriptor taken before it was handed over, read after the session sent
+    its OPEN on it), hold the configured TTL and minimum, IPv4 and IPv6;
+  - through the daemon's own listener, an iBGP (OS default) session puts the inherited
+    255 back to what a fresh socket sends with before its OPEN; the precondition reads
+    the inherited 255 first, and with the restore removed the test fails;
+  - passive GTSM on the wire: a client at TTL 254 gets the session's OPEN, its own OPEN
+    is dropped (no KEEPALIVE, `TCPMinTTLDrop` rises), and the kernel's retransmission of
+    the same OPEN at 255 is answered; a client at 255 is answered at once;
+  - active GTSM on the wire: a listener requiring 255 never sees a SYN at TTL 1 and
+    accepts the GTSM dial.
+- `transport::listener` tests: the listening socket, and its replacement after a key
+  change, send at 255; a client requiring 255 completes its handshake with it.
+- `pathvectord`: `peer_session` gives each peer type its TTL; validation and
+  `pathvectord check` refuse each invalid combination with a message naming the key
+  (`validation/tests.rs`, `tests/check_command.rs`).
+- Against a router, `lab/ceos-multihop` (Arista cEOS 4.32.0F two IP hops away
+  through a Linux router, IPv4 and IPv6, image built from this change), judged by
+  the router's own neighbor state, 2026-12-06:
+  - `ebgp_multihop = 2` with the router's `ebgp-multihop 2`: both sessions Established.
+  - Control, the default (TTL 1): neither came up in 180 s. The router stayed in
+    OpenSent, and `mid` sent 42 ICMPv4 and 55 ICMPv6 Time Exceeded: our packets
+    died at the first hop.
+  - `ttl_security_hops = 2` with the router's `ttl maximum-hops 2` (EOS also needs
+    `ebgp-multihop` for a peer off its connected subnets, and still reports "TTL is
+    255"): both sessions Established.
+  - Control, `ttl_security_hops = 1`: neither came up. The router reached
+    OpenConfirm, so our OPEN, sent at 255, reached it over a connection the router
+    opened. Its OPEN and KEEPALIVE, arriving at 254, were dropped by the speaker's
+    kernel (`TCPMinTTLDrop` 131). The router's handshake itself was not checked,
+    as stated above.
+  - Each family is judged on its own, and a control fails if either family is
+    Established at any observation. Control for that judgment, `half` (multihop on
+    the IPv4 peer only): the router ended at "Established OpenSent", IPv4 up and IPv6
+    never, and the verdict was `v4`. Judged only on "both Established", as the
+    runner first was, it would have been `down`: a pass for a control that had
+    regressed in one family. A second run of all five cases passed.
+

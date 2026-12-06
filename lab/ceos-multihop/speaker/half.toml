@@ -1,0 +1,28 @@
+# pathvectord in the ceos-multihop lab, case `half`: the control for the
+# runner's per-family judgment. Multihop for the IPv4 peer only; the IPv6 peer
+# keeps the eBGP default (TTL 1), which dies at `mid`. The router must report
+# IPv4 Established and IPv6 never: a runner that only checked "both
+# Established" would call this `down`, and so would pass a negative control
+# that regressed in one family.
+
+[daemon]
+local_as    = 64496
+bgp_id      = "198.51.100.2"
+local_ipv6  = "2001:db8:100::2"
+fib_install = false
+management  = { address = "127.0.0.1", allow_insecure = true }
+
+[[peers]]
+address            = "203.0.113.1"
+remote_as          = 64497
+import_default     = "reject"
+export_default     = "accept"
+connect_retry_time = 5
+ebgp_multihop      = 2
+
+[[peers]]
+address            = "2001:db8:400::1"
+remote_as          = 64497
+import_default     = "reject"
+export_default     = "accept"
+connect_retry_time = 5

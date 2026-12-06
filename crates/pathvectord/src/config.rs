@@ -968,6 +968,47 @@ pub struct PeerConfig {
     /// ```
     #[serde(default)]
     pub md5_password: Option<Md5Password>,
+    /// eBGP multihop: the IP TTL (IPv6 hop limit) this eBGP session sends
+    /// with, for a peer up to that many router hops away. 1 to 255.
+    ///
+    /// **Omitted: 1 for an eBGP peer** (`remote_as` differs from `local_as`,
+    /// confederation members included), so the session reaches only a
+    /// directly connected peer. iBGP sessions keep the operating system's
+    /// default TTL, and this key is refused on them. Nothing is checked on
+    /// receipt; for that, use `ttl_security_hops` instead (the two cannot be
+    /// combined). Applied to outbound and accepted connections alike
+    /// (ADR-065). Peers added with `AddPeer` get the default.
+    ///
+    /// ```toml
+    /// [[peers]]
+    /// address       = "198.51.100.1"
+    /// remote_as     = 64496
+    /// ebgp_multihop = 2
+    /// ```
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ebgp_multihop: Option<u16>,
+    /// RFC 5082 GTSM ("TTL security"): send with TTL 255 and drop, in the
+    /// kernel, every segment from this peer that arrives with a TTL below
+    /// `256 − ttl_security_hops`. 1 to 254; `1` is a directly connected peer
+    /// (only TTL 255 accepted, RFC 5082 §3). Larger values are the
+    /// non-normative multi-hop form of RFC 5082 Appendix A.
+    ///
+    /// **Omitted: off** (RFC 5082 §3: GTSM "SHOULD NOT be enabled by
+    /// default"). The peer must be configured for GTSM too. Cannot be combined
+    /// with `ebgp_multihop`. Needs Linux (`IP_MINTTL`, `IPV6_MINHOPCOUNT`):
+    /// elsewhere the configuration is refused. On a connection the peer opens,
+    /// the check starts when its session takes the connection, so the
+    /// handshake itself is not checked (ADR-065). Peers added with `AddPeer`
+    /// get no GTSM.
+    ///
+    /// ```toml
+    /// [[peers]]
+    /// address           = "198.51.100.1"
+    /// remote_as         = 64496
+    /// ttl_security_hops = 1
+    /// ```
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_security_hops: Option<u16>,
     /// Whether this peer is a Route Reflector client (RFC 4456).
     ///
     /// When `true`, the daemon acts as a Route Reflector for this peer:

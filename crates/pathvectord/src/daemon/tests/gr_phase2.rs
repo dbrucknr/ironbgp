@@ -35,6 +35,8 @@ fn make_state_gr(
             senders.insert(IpAddr::V4(addr), tx);
             receivers.insert(IpAddr::V4(addr), rx);
             config::PeerConfig {
+                ebgp_multihop: None,
+                ttl_security_hops: None,
                 address: IpAddr::V4(addr),
                 port: 179,
                 remote_as,

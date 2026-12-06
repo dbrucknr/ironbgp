@@ -243,6 +243,53 @@ fn a_saved_peer_that_breaks_a_rule_is_refused_by_both() {
     assert_eq!(started.status.code(), Some(1));
 }
 
+/// Issue #338: TTL settings that cannot be applied stop `check` and a start
+/// with a message naming the key; the same peer with a valid setting starts.
+/// RFC 5082 §3 has GTSM send at 255, so `ebgp_multihop` beside it is refused,
+/// and 0 hops of GTSM can never be met.
+#[test]
+fn ttl_settings_that_cannot_apply_are_refused_by_both() {
+    for (extra, expected) in [
+        (
+            "ebgp_multihop = 2\nttl_security_hops = 1\n",
+            "192.0.2.1 ttl_security_hops: cannot be combined with ebgp_multihop",
+        ),
+        (
+            "ttl_security_hops = 0\n",
+            "192.0.2.1 ttl_security_hops: 0 is out of range",
+        ),
+        (
+            "ebgp_multihop = 256\n",
+            "192.0.2.1 ebgp_multihop: 256 is out of range",
+        ),
+    ] {
+        let site = Site::new(&format!(
+            "{BASE}{}{}",
+            ports(),
+            peer("192.0.2.1", 64496, extra)
+        ));
+        let checked = site.check();
+        assert_eq!(checked.status.code(), Some(1), "{extra}");
+        assert!(
+            stderr(&checked).contains(expected),
+            "{extra}: {}",
+            stderr(&checked)
+        );
+        let started = site.start(Duration::from_secs(30)).expect("exits");
+        assert_eq!(started.status.code(), Some(1), "{extra}");
+        assert_eq!(stderr(&started), stderr(&checked), "{extra}");
+    }
+
+    // Control: a valid multihop peer passes `check`.
+    let site = Site::new(&format!(
+        "{BASE}{}{}",
+        ports(),
+        peer("192.0.2.1", 64496, "ebgp_multihop = 2\n")
+    ));
+    let checked = site.check();
+    assert_eq!(checked.status.code(), Some(0), "{}", stderr(&checked));
+}
+
 /// Issue #341: a peer's `shutdown_message` longer than RFC 9003 §3's 128
 /// octets, or with a control character (§6), is refused by `check` and by a
 /// start, as `[daemon] shutdown_message` is, rather than cut or sent as given.

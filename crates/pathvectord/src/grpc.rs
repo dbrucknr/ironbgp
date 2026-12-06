@@ -683,6 +683,8 @@ impl PeerService for PeerServiceImpl {
             originated_next_hop_from_proto(req.originated_next_hop_v6, "originated_next_hop_v6")?;
 
         let peer = crate::config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: addr,
             port,
             remote_as: req.remote_as,
@@ -2508,6 +2510,8 @@ mod tests {
         let peer_configs: Vec<config::PeerConfig> = peers
             .iter()
             .map(|&(address, remote_as)| config::PeerConfig {
+                ebgp_multihop: None,
+                ttl_security_hops: None,
                 address: IpAddr::V4(address),
                 port: 179,
                 remote_as,

@@ -25,6 +25,8 @@ fn stored(direction: Direction) -> StoredPolicy {
 /// a new field requires.
 fn full_peer() -> PeerConfig {
     PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: "192.0.2.1".parse().unwrap(),
         port: 1179,
         remote_as: 65099,

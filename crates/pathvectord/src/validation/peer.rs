@@ -65,6 +65,7 @@ pub(super) fn check(peer: &PeerConfig, context: &PeerContext, report: &mut Repor
     check_timers(peer, report);
     check_idle_hold(peer, context, report);
     check_md5(peer, context, report);
+    check_ttl(peer, context, report);
     check_peer_type(peer, context, report);
     check_limits(peer, report);
     // `shutdown_message` needs no rule here: it is a `ShutdownMessage`, so a
@@ -173,6 +174,69 @@ fn check_md5(peer: &PeerConfig, context: &PeerContext, report: &mut Report) {
             "TCP MD5 cannot be enforced toward an IPv6 peer, and [daemon] tcp_md5_enforcement \
              is \"best-effort\": this session connects WITHOUT authentication",
         ),
+    }
+}
+
+/// `ebgp_multihop` and `ttl_security_hops` (ADR-065).
+///
+/// - RFC 5082 §3: a GTSM session's packets "MUST be set to 255", so a
+///   configured multihop TTL would be overridden: the two are alternatives,
+///   and setting both is refused rather than one silently winning.
+/// - GTSM's receive check is TTL ≥ 256 − hops. 0 hops cannot be met and 255
+///   hops checks nothing, so only 1 to 254 are accepted.
+/// - A TTL of 0 would never leave the host.
+/// - `ebgp_multihop` is for eBGP: iBGP keeps the OS default TTL.
+/// - GTSM that the host cannot enforce is refused: RFC 5082 §3 lets a
+///   receiver drop Dangerous packets, and a session configured to do so that
+///   silently does not would give protection that does not exist.
+fn check_ttl(peer: &PeerConfig, context: &PeerContext, report: &mut Report) {
+    if peer.ebgp_multihop.is_some() && peer.ttl_security_hops.is_some() {
+        report.error(
+            field(peer, "ttl_security_hops"),
+            "cannot be combined with ebgp_multihop: GTSM sends every packet at TTL 255 \
+             (RFC 5082 §3), so the multihop TTL would never be used; for a GTSM peer more \
+             than one hop away, set ttl_security_hops to the number of hops",
+        );
+    }
+    if let Some(ttl) = peer.ebgp_multihop
+        && !(1..=255).contains(&ttl)
+    {
+        report.error(
+            field(peer, "ebgp_multihop"),
+            format!(
+                "{ttl} is out of range: use 1 to 255, the number of router hops to the peer \
+                 (an IP TTL is one octet, and a packet with TTL 0 never leaves the host)"
+            ),
+        );
+    }
+    if peer.ebgp_multihop.is_some() && peer.remote_as == context.local_as {
+        report.error(
+            field(peer, "ebgp_multihop"),
+            "is for eBGP sessions, but remote_as equals this speaker's local_as, so this is \
+             an iBGP session, which keeps the operating system's default TTL",
+        );
+    }
+    if let Some(hops) = peer.ttl_security_hops {
+        if u8::try_from(hops)
+            .ok()
+            .and_then(pathvector_session::transport::ttl::GtsmHops::new)
+            .is_none()
+        {
+            report.error(
+                field(peer, "ttl_security_hops"),
+                format!(
+                    "{hops} is out of range: use 1 to 254 (1 for a directly connected peer, \
+                     RFC 5082 §3); the session accepts only TTL 256 − hops and above"
+                ),
+            );
+        }
+        if !pathvector_session::transport::ttl::MIN_TTL_SUPPORTED {
+            report.error(
+                field(peer, "ttl_security_hops"),
+                "GTSM needs a minimum received TTL (IP_MINTTL / IPV6_MINHOPCOUNT), which this \
+                 build only supports on Linux; the session could not check what it receives",
+            );
+        }
     }
 }
 

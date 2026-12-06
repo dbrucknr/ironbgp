@@ -1,0 +1,26 @@
+# pathvectord in the ceos-multihop lab, case `gtsm`: RFC 5082 GTSM for a
+# peer two hops away. The session sends at TTL 255 and accepts 254 and above
+# (RFC 5082 Appendix A's multi-hop form).
+
+[daemon]
+local_as    = 64496
+bgp_id      = "198.51.100.2"
+local_ipv6  = "2001:db8:100::2"
+fib_install = false
+management  = { address = "127.0.0.1", allow_insecure = true }
+
+[[peers]]
+address            = "203.0.113.1"
+remote_as          = 64497
+import_default     = "reject"
+export_default     = "accept"
+connect_retry_time = 5
+ttl_security_hops  = 2
+
+[[peers]]
+address            = "2001:db8:400::1"
+remote_as          = 64497
+import_default     = "reject"
+export_default     = "accept"
+connect_retry_time = 5
+ttl_security_hops  = 2

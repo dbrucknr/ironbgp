@@ -153,6 +153,8 @@ remote_as = 65001
 | `originated_next_hop_v4` | `"rewrite"` \| `"preserve"` | `"rewrite"` | The NEXT_HOP of an IPv4 route this daemon originates (`OriginateRoute`) toward this peer. `rewrite`: an eBGP peer is sent the session's local address (RFC 4271 §5.1.3), an iBGP peer the next hop given. `preserve`: the next hop given, to this peer whatever its type. See [What a peer is sent](#services) |
 | `originated_next_hop_v6` | `"rewrite"` \| `"preserve"` | `"rewrite"` | The same for an IPv6 route; `rewrite` toward an eBGP peer sends `[daemon] local_ipv6` |
 | `md5_password` | `string` | — | TCP MD5SIG authentication password (RFC 2385), 1–80 bytes; an empty or longer value is a config error. Both sides must use the same password. Linux only; see note below |
+| `ebgp_multihop` | `1`–`255` | eBGP: `1`; iBGP: the OS default | eBGP multihop: the IP TTL (IPv6 hop limit) the session sends with, for a peer that many router hops away. **An eBGP peer more than one hop away needs it.** Refused on an iBGP peer and together with `ttl_security_hops`. Nothing is checked on receipt. See [Session TTL](#session-ttl-ebgp-multihop-and-gtsm) |
+| `ttl_security_hops` | `1`–`254` | off | RFC 5082 GTSM: send at TTL 255 and drop, in the kernel, what arrives from the peer below `256 − ttl_security_hops` (`1`: only 255, a directly connected peer). The peer must be configured for it too. Linux only; elsewhere the configuration is refused. See [Session TTL](#session-ttl-ebgp-multihop-and-gtsm) |
 | `blackhole_authorized_prefixes` | list of IPv4/IPv6 prefixes | — (**denied**) | RFC 7999 BLACKHOLE: setting this **is** the agreement to honor the BLACKHOLE community (65535:666) on this session, and the list is the scope the peer may blackhole (a `/32` or `/128` inside an authorized `/24` or `/48` is covered). Omitted: BLACKHOLE-tagged announcements are ignored — no null route, no Loc-RIB entry, nothing exported. See [BLACKHOLE](#blackhole-routes-rfc-7999) |
 
 ### Checking a configuration
@@ -211,6 +213,7 @@ file seems to say.
 | Timers | `hold_time` of `1` or `2`, daemon or peer (RFC 4271 §4.2); `connect_retry_time`, `idle_hold_time` or `max_idle_hold_time` of `0`, which the session would raise to 1 s; `max_idle_hold_time` below `idle_hold_time`; `idle_hold_time` not under `graceful_restart_time` (RFC 4724 §4.2) | `graceful_restart_time` over `4095`, which is clamped (RFC 4724 §3); `restarting = true` without a restart time; `replay_timeout` not shorter than the advertised (clamped) Restart Time |
 | Peers | the same `address` twice; an address no peer can have (`0.0.0.0`, `::`, multicast, broadcast); `port = 0` | `max_prefixes_*` of `0`; `max_prefixes_restart` without a limit |
 | TCP MD5 | `md5_password` toward an IPv6 peer with `tcp_md5_enforcement = "required"` (RFC 5925 §8: the session could never connect) | the same under `"best-effort"`: it connects unauthenticated |
+| Session TTL | `ebgp_multihop` outside 1–255, or on an iBGP peer; `ttl_security_hops` outside 1–254, or on a build other than Linux; the two together (RFC 5082 §3: GTSM sends at 255) | |
 | Role and peer type | `role` on an iBGP peer (RFC 9234 §4); `is_rr_client` on an eBGP peer (RFC 4456 §4); `confederation_member` without a `confederation_id`, or toward the same AS (RFC 5065 §4); a peer that is not a member whose `remote_as` is the `confederation_id` | |
 | Ports | two listeners on one port where their addresses overlap (`bgp_port` takes every address; `metrics_port` is on `0.0.0.0`); a `[daemon.rpki]` port of `0` | a listener port of `0`, which the OS picks and no peer or probe can know |
 | Graceful Restart | `forwarding_state_after_restart = true` without `graceful_restart_time > 0`, without `replay_timeout > 0`, with `replay_timeout` not below the advertised Restart Time, with `fib_install = true`, or without `shutdown_mode = "retain"`: one error each (RFC 4724 §§3, 4.1, 4.2; ADR-027) | |
@@ -1776,6 +1779,69 @@ as `ENOMEM` when `net.core.optmem_max` is exhausted by many keys), pathvectord l
 connection from that peer without reading it. With `tcp_md5_enforcement = "best-effort"`
 an unenforceable key admits the peer's inbound connections unauthenticated, with a
 warning on each.
+
+---
+
+## Session TTL: eBGP multihop and GTSM
+
+Each session sends with an IP TTL (IPv6 hop limit) chosen per peer
+([ADR-065](../../DECISIONS.md#adr-065--a-sessions-ttl-is-per-peer-ebgp-defaults-to-one-hop-gtsm-is-opt-in)):
+
+| Peer | Configured | Sends with | Accepts |
+|---|---|---|---|
+| eBGP or confederation member | nothing | TTL 1 | any |
+| eBGP or confederation member | `ebgp_multihop = n` | TTL `n` | any |
+| any | `ttl_security_hops = h` | TTL 255 | TTL `256 − h` and above; the kernel drops the rest |
+| iBGP | nothing | the OS default (Linux `net.ipv4.ip_default_ttl`, usually 64) | any |
+
+**The eBGP default changed** (#338). Before, every session used the OS default, so an
+eBGP peer several hops away connected without any setting. Now it needs
+`ebgp_multihop` set to at least its distance in router hops; without it the TTL runs
+out on the way and the session never connects (the dial times out, and the peer's
+connection never gets our OPEN). A directly connected peer, including one across a
+bridge or a container network, is one hop and needs nothing. RFC 4271 itself sets no
+TTL; §5.1.3 only distinguishes a peer "one IP hop away" from "multihop EBGP".
+
+```toml
+[[peers]]
+address       = "198.51.100.1"
+remote_as     = 64496
+ebgp_multihop = 2        # the router is two hops away
+
+[[peers]]
+address           = "203.0.113.1"
+remote_as         = 64497
+ttl_security_hops = 1    # RFC 5082 GTSM, directly connected
+```
+
+`ttl_security_hops` is RFC 5082's Generalized TTL Security Mechanism: a packet sent at
+TTL 255 arrives with 255 only from a directly connected host, so the kernel can drop
+spoofed segments from farther away before BGP sees them (RFC 5082 §5.1). It must be
+configured on both ends, and RFC 5082 §3 has it off by default. Values above 1 are the
+non-normative multi-hop form of RFC 5082 Appendix A, which RFC 7454 §5.2 calls "not as
+effective because anyone inside the TTL diameter could spoof the TTL". GTSM and
+`ebgp_multihop` are alternatives: GTSM always sends at 255.
+
+Where it applies:
+
+- **Outbound:** the TTL and minimum go on the socket before `connect()`, so the SYN
+  carries the TTL and the SYN-ACK is already checked.
+- **Inbound:** the BGP listening socket sends at TTL 255 for every peer, because the
+  SYN-ACK leaves from it before it is known which peer connected, and a GTSM peer drops
+  a SYN-ACK below 255. The session sets its own TTL and minimum on the accepted
+  connection before reading or writing anything on it, replacing the 255 it inherited
+  from the listener (an iBGP session goes back to the OS default).
+- **Not checked:** on an inbound connection, the handshake and any segment that
+  arrives before the session takes the connection. Linux has one minimum per listening
+  socket, shared by every peer, so a per-peer check can start only after `accept()`. A
+  spoofer would need the SYN-ACK's sequence number, so this matters only to an attacker
+  who can see the path. RFC 5082 §3 makes dropping such packets a MAY.
+- **Platforms:** the minimum needs Linux (`IP_MINTTL`, `IPV6_MINHOPCOUNT`). On other
+  builds a configuration with `ttl_security_hops` is refused. A connection whose TTL or
+  minimum cannot be set is not used: the dial fails, or the accepted connection is
+  closed, with an error in the log.
+- **`AddPeer`** peers get the defaults: TTL 1 for eBGP, no GTSM. A multihop or GTSM
+  peer must be in the config file.
 
 ---
 

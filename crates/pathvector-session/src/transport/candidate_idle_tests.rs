@@ -77,6 +77,7 @@ const RESTART: Duration = Duration::from_secs(10);
 
 fn config() -> SessionConfig {
     SessionConfig {
+        ttl: crate::transport::ttl::SessionTtl::OsDefault,
         close_drains: crate::transport::CloseDrains::default(),
         local_as: 65001,
         local_bgp_id: LOCAL_ID,

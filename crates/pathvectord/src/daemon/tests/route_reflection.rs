@@ -848,6 +848,8 @@ fn invariant_reflects_parity_after_add_peer() {
     let (mut state, _) = make_rr_state(65001, cluster_id, &[client], &[]);
     // Dynamically add a new iBGP peer (same AS = iBGP)
     let new_peer = config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: "10.0.0.99".parse().unwrap(),
         port: 179,
         remote_as: 65001,
