@@ -309,8 +309,12 @@ and a crash still end abruptly (the journal cleans up at the next start); a Grac
 peer without the "N" bit flushed on any NOTIFICATION, so `retain` did not keep its routes: since
 #340 `retain` closes that peer's connection with no NOTIFICATION, and GoBGP is shown to keep the
 routes stale (e2e `retain_shutdown_*`; the target router is not); removal of kernel routes
-is not yet proved on a real kernel (#342); and unread data at close could turn the NOTIFICATION
-into a RST (#344). SIGHUP is not handled.
+is not yet proved on a real kernel (#342). Unread data at close no longer turns the
+NOTIFICATION into a RST (#344, ADR-058): a retired session's connection is drained until the
+peer ends it, all at once and within the sessions' budget, and a drain that runs out of time
+is reported (`unconfirmed`, `pathvector_session_close_drain_expired_total`); that a real
+Graceful Restart helper then removes or keeps our routes as each mode intends is the lab's
+evidence to collect (#283). SIGHUP is not handled.
 
 ### PR-4: Add one authoritative startup configuration validation boundary
 

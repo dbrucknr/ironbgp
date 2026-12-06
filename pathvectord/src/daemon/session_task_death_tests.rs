@@ -379,6 +379,7 @@ impl Daemon {
             event_tx,
             spawn_fn,
             SpawnConfig {
+                close_drains: pathvector_session::transport::CloseDrains::default(),
                 local_as: LOCAL_AS,
                 local_bgp_id: LOCAL_ID,
                 hold_time: 90,
@@ -790,6 +791,7 @@ async fn held_dead_peer(
 
 fn replacement_spawn_config() -> SpawnConfig {
     SpawnConfig {
+        close_drains: pathvector_session::transport::CloseDrains::default(),
         local_as: LOCAL_AS,
         local_bgp_id: LOCAL_ID,
         hold_time: 90,

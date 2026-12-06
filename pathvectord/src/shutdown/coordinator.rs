@@ -42,6 +42,14 @@ pub struct Closed {
     /// Sessions still going when the time was up, or whose end could not be
     /// seen.
     pub outstanding: usize,
+    /// Connections that wrote their NOTIFICATION and ended their sending
+    /// direction, but whose peer had not ended its own when the time was up
+    /// (ADR-058): what the peer still sends may have the connection reset,
+    /// and whether the NOTIFICATION reached it is not confirmed. Counts
+    /// retirements before the shutdown too, such as a removed peer's. Reported,
+    /// and does not make the shutdown incomplete: the NOTIFICATION was written
+    /// (`clean`), and waiting longer is what the deadline rules out.
+    pub unconfirmed: usize,
 }
 
 /// The daemon's sessions.
@@ -177,6 +185,7 @@ mod tests {
                     clean: 2,
                     undelivered: 0,
                     outstanding: 0,
+                    unconfirmed: 0,
                 },
                 kernel: KernelOutcome::Withdrawn {
                     removed: 7,
@@ -310,6 +319,7 @@ mod tests {
             clean: 1,
             undelivered: 0,
             outstanding: 1,
+            unconfirmed: 0,
         };
         assert!(!run(&fake, ShutdownMode::Withdraw, 10).await.complete());
     }
@@ -323,8 +333,27 @@ mod tests {
             clean: 1,
             undelivered: 1,
             outstanding: 0,
+            unconfirmed: 0,
         };
         assert!(!run(&fake, ShutdownMode::Withdraw, 10).await.complete());
+    }
+
+    /// ADR-058: a close drain that expired is reported (`unconfirmed`) but
+    /// does not fail the shutdown: the NOTIFICATION was written, and waiting
+    /// past the deadline is what the deadline rules out. Control: the same
+    /// report with the session outstanding instead is incomplete (above).
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_close_drain_is_reported_and_does_not_make_it_incomplete() {
+        let mut fake = Fake::new();
+        fake.closed = Closed {
+            clean: 2,
+            undelivered: 0,
+            outstanding: 0,
+            unconfirmed: 2,
+        };
+        let report = run(&fake, ShutdownMode::Withdraw, 10).await;
+        assert_eq!(report.sessions.map(|s| s.unconfirmed), Some(2));
+        assert!(report.complete(), "{report:?}");
     }
 
     /// Kernel changes that could not be applied leave forwarding that is not

@@ -16,7 +16,9 @@
 //! - prefixes still owed to a session (`daemon::pump`) stay owed: the waits
 //!   for room in its queue belong to the event loop and stop with it, so a
 //!   dump in progress is abandoned, not finished;
-//! - what peers send meanwhile is read and discarded;
+//! - what peers send meanwhile is read and discarded, also after a session
+//!   has retired: its connection is drained until the peer ends it, for
+//!   every session at once and within the sessions' budget (ADR-058).
 //! - changes waiting for the kernel are discarded when withdrawing and applied
 //!   when retaining (`fib::FibManager::finish`).
 
@@ -28,7 +30,9 @@ use std::{
 };
 
 use futures::{StreamExt as _, stream::FuturesUnordered};
-use pathvector_session::transport::{NotificationDelivery, SessionCommand, SessionEvent};
+use pathvector_session::transport::{
+    CloseDrains, NotificationDelivery, SessionCommand, SessionEvent,
+};
 use tokio::{
     sync::{RwLock, mpsc, oneshot},
     time::{Instant, timeout_at},
@@ -63,6 +67,9 @@ pub(super) struct DaemonSessions {
     pub(super) event_loop: Mutex<Option<oneshot::Sender<oneshot::Sender<Events>>>>,
     /// The events, once the loop has handed them over.
     pub(super) events: tokio::sync::Mutex<Option<Events>>,
+    /// The connections retired sessions are still closing
+    /// ([`DaemonState::close_drains`]).
+    pub(super) close_drains: CloseDrains,
 }
 
 impl Sessions for DaemonSessions {
@@ -201,10 +208,29 @@ impl Sessions for DaemonSessions {
                  connection closing"
             );
         }
+
+        // The retired sessions' connections, those of peers removed earlier
+        // among them, close once their peers have ended them: all at once,
+        // within what is left of the same budget (ADR-058). A session that
+        // reported `Retired` handed its connection over first, so none is
+        // missed.
+        let unconfirmed = match timeout_at(until, self.close_drains.wait()).await {
+            Ok(()) => 0,
+            Err(_) => self.close_drains.in_progress(),
+        };
+        if unconfirmed > 0 {
+            tracing::warn!(
+                unconfirmed,
+                "close drain expired, NOTIFICATION delivery not confirmed: peers had not ended \
+                 their connections when the shutdown deadline came; what they send next may \
+                 have the connections reset"
+            );
+        }
         Closed {
             clean: closed,
             undelivered,
             outstanding,
+            unconfirmed,
         }
     }
 }
@@ -266,6 +292,7 @@ mod tests {
             commands,
             event_loop: Mutex::new(None),
             events: tokio::sync::Mutex::new(Some(events)),
+            close_drains: CloseDrains::new(),
         }
     }
 
@@ -322,7 +349,8 @@ mod tests {
                 Closed {
                     clean: 0,
                     undelivered: 1,
-                    outstanding: 0
+                    outstanding: 0,
+                    unconfirmed: 0,
                 },
                 "{mode}"
             );
@@ -338,7 +366,8 @@ mod tests {
                 Closed {
                     clean: 0,
                     undelivered: 1,
-                    outstanding: 0
+                    outstanding: 0,
+                    unconfirmed: 0,
                 },
                 "{mode}"
             );
@@ -370,7 +399,8 @@ mod tests {
             Closed {
                 clean: 1,
                 undelivered: 1,
-                outstanding: 0
+                outstanding: 0,
+                unconfirmed: 0,
             }
         );
     }
@@ -390,7 +420,8 @@ mod tests {
             Closed {
                 clean: 0,
                 undelivered: 1,
-                outstanding: 0
+                outstanding: 0,
+                unconfirmed: 0,
             }
         );
     }

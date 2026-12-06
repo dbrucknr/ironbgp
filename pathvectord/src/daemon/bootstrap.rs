@@ -11,8 +11,8 @@ use std::{
 use pathvector_session::{
     message::UpdateMessage,
     transport::{
-        self, SessionCommand, SessionConfig, SessionEvent, SessionHandle, listener::ListenerKeys,
-        tcp_md5::Md5Enforcement,
+        self, CloseDrains, SessionCommand, SessionConfig, SessionEvent, SessionHandle,
+        listener::ListenerKeys, tcp_md5::Md5Enforcement,
     },
 };
 use pathvector_sys::{FibWrite, SnapshotHealth};
@@ -514,6 +514,7 @@ where
         let keys_cmd = Arc::clone(&md5_passwords);
         // The same store as the policy RPCs use: one write lock.
         let peer_store = state.read().await.sidecar.clone().map(Arc::new);
+        let close_drains = state.read().await.close_drains.clone();
         let processor = tokio::spawn(run_command_processor(
             cmd_rx,
             state_cmd,
@@ -532,6 +533,7 @@ where
                 startup_instant: daemon_start, // R-bit expires after graceful_restart_time secs
                 first_open_forwarding: SpawnConfig::first_open_forwarding(&cfg),
                 md5_enforcement: cfg.daemon.tcp_md5_enforcement.into(),
+                close_drains,
             },
             peer_store,
         ));
@@ -545,6 +547,7 @@ where
         commands: cmd_tx_for_shutdown,
         event_loop: Mutex::new(Some(quiesce_loop)),
         events: tokio::sync::Mutex::new(None),
+        close_drains: state.read().await.close_drains.clone(),
     };
     let state_for_start = Arc::clone(&state);
     let stop_for_start = Arc::clone(&stop_senders);
@@ -1070,7 +1073,9 @@ where
     let md5_enforcement = Md5Enforcement::from(cfg.daemon.tcp_md5_enforcement);
     warn_if_md5_best_effort(md5_enforcement, &cfg.peers);
 
+    let close_drains = CloseDrains::new();
     let spawn_config = SpawnConfig {
+        close_drains: close_drains.clone(),
         local_as,
         local_bgp_id,
         hold_time: cfg.daemon.hold_time,
@@ -1139,6 +1144,7 @@ where
         config_capabilities,
     );
     state.startup_gate = startup_gate;
+    state.close_drains = close_drains;
     state.peer_context = crate::validation::PeerContext::of(&cfg.daemon);
     if let Some(path) = &cfg.sidecar_path {
         state.sidecar = Some(DynamicPeerStore::new(path.clone()));

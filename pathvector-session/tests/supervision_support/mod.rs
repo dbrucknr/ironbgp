@@ -39,6 +39,9 @@ pub struct MockTransport {
 pub struct MockReader {
     inbound: mpsc::UnboundedReceiver<Result<BgpMessage, FramingError>>,
     consumed: Arc<AtomicUsize>,
+    // Whether `discard_until_closed` reads until the peer closes, as a socket
+    // does, rather than return at once (the trait's default).
+    drains: bool,
     _alive: Arc<()>,
 }
 
@@ -51,6 +54,7 @@ pub struct MockWriter {
     credits: Arc<AtomicUsize>,
     broken: Arc<AtomicBool>,
     aborted: Arc<AtomicBool>,
+    shut: Arc<AtomicBool>,
     _alive: Arc<()>,
 }
 
@@ -63,11 +67,22 @@ pub struct MockPeer {
     credits: Arc<AtomicUsize>,
     broken: Arc<AtomicBool>,
     aborted: Arc<AtomicBool>,
+    shut: Arc<AtomicBool>,
     alive: std::sync::Weak<()>,
     log: Mutex<Vec<Sent>>,
 }
 
 pub fn mock() -> (MockTransport, MockPeer) {
+    mock_with(false)
+}
+
+/// A [`mock`] whose closing connection is read until the peer closes it
+/// ([`MockPeer::close`]), as a socket's is.
+pub fn mock_draining() -> (MockTransport, MockPeer) {
+    mock_with(true)
+}
+
+fn mock_with(drains: bool) -> (MockTransport, MockPeer) {
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     let (sent_tx, sent_rx) = mpsc::unbounded_channel();
     let (writable_tx, writable_rx) = watch::channel(true);
@@ -76,12 +91,14 @@ pub fn mock() -> (MockTransport, MockPeer) {
     let alive = Arc::new(());
     let broken = Arc::new(AtomicBool::new(false));
     let aborted = Arc::new(AtomicBool::new(false));
+    let shut = Arc::new(AtomicBool::new(false));
     let weak = Arc::downgrade(&alive);
     (
         MockTransport {
             reader: MockReader {
                 inbound: in_rx,
                 consumed: Arc::clone(&consumed),
+                drains,
                 _alive: Arc::clone(&alive),
             },
             writer: MockWriter {
@@ -92,6 +109,7 @@ pub fn mock() -> (MockTransport, MockPeer) {
                 credits: Arc::clone(&credits),
                 broken: Arc::clone(&broken),
                 aborted: Arc::clone(&aborted),
+                shut: Arc::clone(&shut),
                 _alive: alive,
             },
         },
@@ -103,6 +121,7 @@ pub fn mock() -> (MockTransport, MockPeer) {
             credits,
             broken,
             aborted,
+            shut,
             alive: weak,
             log: Mutex::new(Vec::new()),
         },
@@ -125,6 +144,12 @@ impl BgpReader for MockReader {
             self.consumed.fetch_add(1, Ordering::SeqCst);
         }
         msg
+    }
+
+    async fn discard_until_closed(&mut self) {
+        if self.drains {
+            while self.inbound.recv().await.is_some() {}
+        }
     }
 }
 
@@ -161,6 +186,10 @@ impl BgpWriter for MockWriter {
 
     fn abort(&mut self) {
         self.aborted.store(true, Ordering::SeqCst);
+    }
+
+    fn shut_down(&mut self) {
+        self.shut.store(true, Ordering::SeqCst);
     }
 }
 
@@ -231,6 +260,11 @@ impl MockPeer {
         self.aborted.load(Ordering::SeqCst)
     }
 
+    /// Whether the session ended its sending direction (a FIN).
+    pub fn shut_down(&self) -> bool {
+        self.shut.load(Ordering::SeqCst)
+    }
+
     /// Whether the session still holds this connection.
     pub fn connection_open(&self) -> bool {
         self.alive.upgrade().is_some()
@@ -271,6 +305,7 @@ impl MockPeer {
 
 pub fn config(hold_time: u16) -> SessionConfig {
     SessionConfig {
+        close_drains: pathvector_session::transport::CloseDrains::default(),
         local_as: 65001,
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
         hold_time,
@@ -320,8 +355,15 @@ pub async fn established(config: SessionConfig) -> (SpawnedSessionHandle, MockPe
 pub async fn established_with_updates(
     config: SessionConfig,
 ) -> (SpawnedSessionHandle, MockPeer, mpsc::Sender<UpdateMessage>) {
+    established_on(config, mock()).await
+}
+
+/// [`established_with_updates`] on the given mock connection.
+pub async fn established_on(
+    config: SessionConfig,
+    (transport, mut peer): (MockTransport, MockPeer),
+) -> (SpawnedSessionHandle, MockPeer, mpsc::Sender<UpdateMessage>) {
     let hold = config.hold_time;
-    let (transport, mut peer) = mock();
     let mut handle = spawn_with(config, transport);
     handle.start().await;
     assert!(matches!(peer.next_sent().await.msg, BgpMessage::Open(_)));

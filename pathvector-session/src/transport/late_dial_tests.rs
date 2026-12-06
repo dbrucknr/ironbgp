@@ -68,6 +68,7 @@ const STEP: Duration = Duration::from_secs(2);
 
 fn config() -> SessionConfig {
     SessionConfig {
+        close_drains: crate::transport::CloseDrains::default(),
         local_as: 65001,
         local_bgp_id: LOCAL_ID,
         hold_time: 90,
@@ -546,6 +547,7 @@ const PROMPTLY: Duration = Duration::from_secs(5);
 
 fn speaker_b_config() -> SessionConfig {
     SessionConfig {
+        close_drains: crate::transport::CloseDrains::default(),
         local_as: 65002,
         local_bgp_id: B_ID,
         capabilities: vec![Capability::FourByteAsn(65002)],
@@ -739,6 +741,7 @@ async fn two_sessions_whose_dials_complete_first_both_establish() {
 /// A speaker with identifier [`LOCAL_ID`] in `asn`, peering with `peer_asn`.
 fn equal_id_config(asn: u32, peer_asn: u32) -> SessionConfig {
     SessionConfig {
+        close_drains: crate::transport::CloseDrains::default(),
         local_as: asn,
         local_bgp_id: LOCAL_ID,
         capabilities: vec![Capability::FourByteAsn(asn)],

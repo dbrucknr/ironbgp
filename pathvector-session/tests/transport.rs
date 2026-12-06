@@ -35,6 +35,7 @@ fn peer_open(peer_as: u32, hold_time: u16) -> BgpMessage {
 
 fn local_config(peer_addr: std::net::SocketAddr) -> SessionConfig {
     SessionConfig {
+        close_drains: pathvector_session::transport::CloseDrains::default(),
         local_as: 65001,
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
         hold_time: 90,
@@ -233,6 +234,7 @@ async fn test_connect_retry_on_refused_connection() {
 
 fn short_timer_config(peer_addr: std::net::SocketAddr) -> SessionConfig {
     SessionConfig {
+        close_drains: pathvector_session::transport::CloseDrains::default(),
         local_as: 65001,
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
         hold_time: 3,
@@ -687,6 +689,7 @@ async fn test_collision_local_id_lower_closes_outbound_adopts_incoming() {
     // Session config: local BGP ID 10.0.0.1 (lower than peer 10.0.0.2).
     let (outbound_listener, outbound_addr) = loopback_listener().await;
     let config = SessionConfig {
+        close_drains: pathvector_session::transport::CloseDrains::default(),
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
         peer_as: Some(65002),
         ..local_config(outbound_addr)
@@ -778,6 +781,7 @@ async fn test_collision_local_id_higher_keeps_outbound_rejects_incoming() {
     // Session config: local BGP ID 10.0.0.3 (higher than peer 10.0.0.2).
     let (outbound_listener, outbound_addr) = loopback_listener().await;
     let config = SessionConfig {
+        close_drains: pathvector_session::transport::CloseDrains::default(),
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 3),
         peer_as: Some(65002),
         ..local_config(outbound_addr)
@@ -868,6 +872,7 @@ async fn test_incoming_connection_in_active_accepted() {
     drop(nowhere_listener); // nothing listens; connect is refused → Active
 
     let config = SessionConfig {
+        close_drains: pathvector_session::transport::CloseDrains::default(),
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
         peer_as: Some(65002),
         ..local_config(nowhere_addr)
@@ -975,6 +980,7 @@ async fn test_incoming_connection_unknown_peer_id_defers_then_resolves_on_match(
     let (outbound_listener, outbound_addr) = loopback_listener().await;
 
     let config = SessionConfig {
+        close_drains: pathvector_session::transport::CloseDrains::default(),
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
         peer_as: Some(65002),
         ..local_config(outbound_addr)
