@@ -214,7 +214,7 @@ of it release. What keeps both waits short is that every hold is bounded:
 - an `OriginateRoutes` or `WithdrawOriginatedRoutes` batch is checked whole,
   then applied in request order with the same limits per hold, so a single
   change waits for one hold of it, not the batch; a batch is not atomic to
-  readers (ADR-062);
+  readers (ADR-064);
 - whole-table listings (`ListRoutes`, `WatchRoutes`'s initial snapshot,
   `ListOriginatedRoutes`) read 2,048 entries per read hold, release the lock
   between chunks and build their response outside it, so a listing is not an

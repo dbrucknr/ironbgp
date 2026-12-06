@@ -2835,7 +2835,7 @@ documented error, and shows when it is hit.
 
 ---
 
-## ADR-062 — A management batch is applied in bounded holds, in request order, and is not atomic
+## ADR-064 — A management batch is applied in bounded holds, in request order, and is not atomic
 
 **Date:** 2026-12-06
 **Status:** Accepted (issue #281, the batch-hold finding)

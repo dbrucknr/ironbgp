@@ -1,4 +1,4 @@
-//! #281, ADR-062: an `OriginateRoutes` or `WithdrawOriginatedRoutes` batch is
+//! #281, ADR-064: an `OriginateRoutes` or `WithdrawOriginatedRoutes` batch is
 //! applied in bounded holds of the state lock, and what that may and may not
 //! change for a caller.
 //!
@@ -811,4 +811,46 @@ async fn a_cancelled_batch_leaves_exactly_its_first_entries() {
         .collect();
     let expected: Vec<String> = routes[..applied].iter().map(|r| r.prefix.clone()).collect();
     assert_eq!(listed, expected);
+}
+
+// ── A refusal's message fits in its trailer ─────────────────────────────────
+
+/// A list of problems is described by its count, then as many of the first as
+/// fit, then how many are not shown, in at most `MESSAGE_BYTES`; a few short
+/// problems are all shown; a first problem too long to fit is shown in part;
+/// multi-byte characters are never split.
+#[test]
+fn a_refusal_lists_the_count_and_the_first_problems_within_the_budget() {
+    let few: Vec<String> = (0..3).map(|i| format!("problem {i}")).collect();
+    assert_eq!(
+        batch::bounded_list(&few, "nothing was originated"),
+        "3 problem(s), nothing was originated: problem 0; problem 1; problem 2"
+    );
+
+    let many: Vec<String> = (0..100_000)
+        .map(|i| format!("routes[{i}] is wrong"))
+        .collect();
+    let message = batch::bounded_list(&many, "nothing was originated");
+    assert!(message.len() <= batch::MESSAGE_BYTES, "{}", message.len());
+    assert!(message.starts_with("100000 problem(s), nothing was originated: routes[0] is wrong;"));
+    let shown = message.matches(" is wrong").count();
+    assert!(shown > 10, "{message}");
+    assert!(
+        message.ends_with(&format!("; and {} more not shown", 100_000 - shown)),
+        "{message}"
+    );
+
+    let huge = vec!["é".repeat(10_000), "next".to_owned()];
+    let message = batch::bounded_list(&huge, "nothing was originated");
+    assert!(message.len() <= batch::MESSAGE_BYTES, "{}", message.len());
+    assert!(message.ends_with("…; and 1 more not shown"), "{message}");
+
+    let echoed = batch::bounded(tonic::Status::invalid_argument("x".repeat(4 << 20)));
+    assert_eq!(echoed.code(), Code::InvalidArgument);
+    assert!(echoed.message().len() <= batch::MESSAGE_BYTES);
+    assert!(
+        echoed
+            .message()
+            .ends_with(&format!("({} bytes, cut)", 4 << 20))
+    );
 }

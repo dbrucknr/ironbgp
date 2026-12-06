@@ -429,7 +429,7 @@ async fn the_request_limit_holds_with_four_peers() {
 const ORIGINATE_ROUTE: &str = "/pathvector.v1.OriginationService/OriginateRoute";
 
 /// The most entries of a batch one hold of the state lock applies
-/// (`outbound_queue::HOLD_PREFIXES`, ADR-062). A hold also ends after 2 ms,
+/// (`outbound_queue::HOLD_PREFIXES`, ADR-064). A hold also ends after 2 ms,
 /// so a batch takes at least one hold per this many entries, and usually more.
 const HOLD_ENTRIES: usize = 4_096;
 
@@ -441,7 +441,7 @@ const HOLD_ENTRIES: usize = 4_096;
 /// build on a loaded machine is several times slower, so the bound is the
 /// steady-state block target (p99 100 ms) times 2.5. It is still well below
 /// what one hold of a whole batch of the largest size takes in this build
-/// (measured in ADR-062).
+/// (measured in ADR-064).
 const SINGLE_CHANGE_BOUND: Duration = Duration::from_millis(250);
 
 /// The `i`th single change: a /32 outside the batches' range (10.0.0.0/8),
@@ -619,6 +619,82 @@ async fn a_single_change_does_not_wait_for_a_batch_of_the_largest_size() {
             longest <= SINGLE_CHANGE_BOUND,
             "a single change made during a batch of {} routes took {longest:?}",
             run.routes
+        );
+    }
+}
+
+// ── A refusal fits in its trailer ───────────────────────────────────────────
+
+/// The longest status message the daemon sends (`grpc_batch::MESSAGE_BYTES`).
+const MESSAGE_BYTES: usize = 1024;
+
+/// A request of just under 4 MiB in which every entry is refused, as conflicts
+/// (two entries for each prefix, with different MEDs) or as one prefix that
+/// echoes back 4 MiB of text, is refused with its own status code and a
+/// message of at most [`MESSAGE_BYTES`] that says how many problems there
+/// were; nothing is applied. A message listing every problem would be far
+/// larger than a client's header limit (hyper's 16 KiB), and the client would
+/// get a transport error instead.
+#[tokio::test]
+async fn a_refusal_of_every_entry_of_the_largest_batch_reaches_the_client() {
+    let peers = bind_peers(1).await;
+    let (_site, mut daemon) = daemon_with(&peers).await;
+
+    // Pairs for one prefix, differing in their MED.
+    let field = |e: &Entry| prost::encoding::message::encoded_len(1, e);
+    let mut routes = Vec::new();
+    let mut size = 0;
+    for i in 0_u32.. {
+        let next = Entry {
+            med: Some(i % 2),
+            ..entry(i / 2)
+        };
+        if size + field(&next) > DEFAULT_LIMIT - 64 {
+            break;
+        }
+        size += field(&next);
+        routes.push(next);
+    }
+    // An even number, so that every entry has its pair.
+    routes.truncate(routes.len() / 2 * 2);
+    let pairs = routes.len() / 2;
+    let conflicts = Batch { routes };
+
+    // One entry whose prefix is not a prefix, and is about 4 MiB long.
+    let echoed = Batch {
+        routes: vec![Entry {
+            prefix: "x".repeat(DEFAULT_LIMIT - 64),
+            ..entry(0)
+        }],
+    };
+
+    for (name, batch, count) in [
+        ("conflicts", conflicts, Some(pairs)),
+        ("echo", echoed, None),
+    ] {
+        let status = call(&daemon, ORIGINATE_ROUTES, batch.encode_to_vec())
+            .await
+            .expect_err("every entry is refused");
+        assert_eq!(
+            status.code(),
+            tonic::Code::InvalidArgument,
+            "{name}: {status:?}"
+        );
+        assert!(
+            status.message().len() <= MESSAGE_BYTES,
+            "{name}: a message of {} bytes",
+            status.message().len()
+        );
+        if let Some(count) = count {
+            assert!(
+                status.message().starts_with(&format!("{count} problem(s)")),
+                "{name}: {}",
+                status.message()
+            );
+        }
+        assert!(
+            originated(&mut daemon).await.is_empty(),
+            "{name}: nothing applied"
         );
     }
 }

@@ -1,4 +1,4 @@
-## 2026-12-06 (pathvectord: an origination batch is applied in bounded holds, so a single change is not held up by it — ADR-062, part of #281)
+## 2026-12-06 (pathvectord: an origination batch is applied in bounded holds, so a single change is not held up by it — ADR-064, part of #281)
 
 `OriginateRoutes` and `WithdrawOriginatedRoutes` applied a whole batch, up to
 4 MiB of entries (about 144,000 routes), in one hold of the state lock. A

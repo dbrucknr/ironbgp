@@ -579,7 +579,7 @@ async fn a_batch_with_an_unmet_exact_entry_originates_nothing() {
     assert!(state.rib.originated_routes.is_empty(), "all or nothing");
 }
 
-/// #281 (ADR-062): a batch whose `EXACT` entries are judged over several holds
+/// #281 (ADR-064): a batch whose `EXACT` entries are judged over several holds
 /// of the read lock is still refused whole when only its last entry cannot be
 /// honoured: every entry is judged before any is applied. 5,000 entries is
 /// more than one hold judges (4,096), so the unmet one is judged in a later

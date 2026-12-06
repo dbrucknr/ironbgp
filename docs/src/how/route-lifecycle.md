@@ -42,7 +42,7 @@ A batch is refused all or nothing: every entry is checked before any is
 applied. It is then applied in request order, at most 4,096 entries or 2 ms
 per hold of the lock, so a single change made meanwhile waits for one hold,
 not the whole batch; other readers can see part of a batch until it is done
-([ADR-062](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-062--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic)).
+([ADR-064](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-064--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic)).
 
 ### 2. Into the Loc-RIB
 

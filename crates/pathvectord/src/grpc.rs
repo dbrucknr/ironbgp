@@ -1347,7 +1347,7 @@ impl PolicyService for PolicyServiceImpl {
 
 struct OriginationServiceImpl {
     state: Arc<tokio::sync::RwLock<DaemonState>>,
-    /// How a batch is applied (`grpc_batch.rs`, ADR-062).
+    /// How a batch is applied (`grpc_batch.rs`, ADR-064).
     holds: batch::Holds,
 }
 
@@ -1625,9 +1625,11 @@ fn refuse_conflicting_duplicates<A: pathvector_types::IpAddress>(
     if problems.is_empty() {
         Ok(())
     } else {
-        Err(Status::invalid_argument(format!(
-            "{} (one route per prefix; host bits are ignored); nothing was originated",
-            problems.join("; ")
+        // Bounded: a batch of conflicts would otherwise be refused with a
+        // message too large for the trailer that carries it (ADR-064).
+        Err(Status::invalid_argument(batch::bounded_list(
+            &problems,
+            "one route per prefix, host bits ignored; nothing was originated",
         )))
     }
 }
@@ -1665,7 +1667,7 @@ fn refuse_unmet(
 /// applied in one hold: the send path (`outbound::finish_export`) never
 /// advertises a route with a required next hop with another one, it
 /// suppresses it toward that peer, and the per-peer listing shows it
-/// (ADR-018, ADR-062). The check is the caller's early answer, not the
+/// (ADR-018, ADR-064). The check is the caller's early answer, not the
 /// guarantee.
 async fn refuse_unmet_in_holds(
     state: &tokio::sync::RwLock<DaemonState>,
@@ -1742,9 +1744,9 @@ fn unmet_refusal(problems: &[String]) -> Result<(), Status> {
     if problems.is_empty() {
         Ok(())
     } else {
-        Err(Status::failed_precondition(format!(
-            "{}; nothing was originated",
-            problems.join("; ")
+        Err(Status::failed_precondition(batch::bounded_list(
+            problems,
+            "nothing was originated",
         )))
     }
 }
@@ -1796,9 +1798,8 @@ fn is_ipv6_prefix(prefix: &str) -> bool {
     prefix.contains(':')
 }
 
-#[tonic::async_trait]
-impl OriginationService for OriginationServiceImpl {
-    async fn originate_route(
+impl OriginationServiceImpl {
+    async fn originate_route_unbounded(
         &self,
         request: Request<OriginateRouteRequest>,
     ) -> Result<Response<OriginateRouteResponse>, Status> {
@@ -1826,7 +1827,7 @@ impl OriginationService for OriginationServiceImpl {
         }))
     }
 
-    async fn originate_routes(
+    async fn originate_routes_unbounded(
         &self,
         request: Request<OriginateRoutesRequest>,
     ) -> Result<Response<OriginateRoutesResponse>, Status> {
@@ -1854,7 +1855,7 @@ impl OriginationService for OriginationServiceImpl {
         // All or nothing: one entry that cannot be honoured originates none,
         // and every entry is judged before any is applied.
         refuse_unmet_in_holds(&self.state, self.holds.limits, &v4, &v6).await?;
-        // In request order, in bounded holds (ADR-062): a single change waits
+        // In request order, in bounded holds (ADR-064): a single change waits
         // for one hold of the batch, not for the batch.
         let total = order.len();
         let (mut v4, mut v6) = (v4.into_iter(), v6.into_iter());
@@ -1893,7 +1894,7 @@ impl OriginationService for OriginationServiceImpl {
         }))
     }
 
-    async fn withdraw_originated_route(
+    async fn withdraw_originated_route_unbounded(
         &self,
         request: Request<WithdrawOriginatedRouteRequest>,
     ) -> Result<Response<WithdrawOriginatedRouteResponse>, Status> {
@@ -1912,7 +1913,7 @@ impl OriginationService for OriginationServiceImpl {
         }))
     }
 
-    async fn withdraw_originated_routes(
+    async fn withdraw_originated_routes_unbounded(
         &self,
         request: Request<WithdrawOriginatedRoutesRequest>,
     ) -> Result<Response<WithdrawOriginatedRoutesResponse>, Status> {
@@ -1962,6 +1963,50 @@ impl OriginationService for OriginationServiceImpl {
             count,
             persistence: proto_persistence(Persistence::Ephemeral),
         }))
+    }
+}
+
+/// Every refusal of a change is answered with a message of at most
+/// `batch::MESSAGE_BYTES`, whatever the request: an error that echoes a
+/// field, or lists every bad entry of a batch, could otherwise outgrow the
+/// trailer that carries it, and the caller would see a transport error
+/// instead of why nothing was applied (ADR-064).
+#[tonic::async_trait]
+impl OriginationService for OriginationServiceImpl {
+    async fn originate_route(
+        &self,
+        request: Request<OriginateRouteRequest>,
+    ) -> Result<Response<OriginateRouteResponse>, Status> {
+        self.originate_route_unbounded(request)
+            .await
+            .map_err(batch::bounded)
+    }
+
+    async fn originate_routes(
+        &self,
+        request: Request<OriginateRoutesRequest>,
+    ) -> Result<Response<OriginateRoutesResponse>, Status> {
+        self.originate_routes_unbounded(request)
+            .await
+            .map_err(batch::bounded)
+    }
+
+    async fn withdraw_originated_route(
+        &self,
+        request: Request<WithdrawOriginatedRouteRequest>,
+    ) -> Result<Response<WithdrawOriginatedRouteResponse>, Status> {
+        self.withdraw_originated_route_unbounded(request)
+            .await
+            .map_err(batch::bounded)
+    }
+
+    async fn withdraw_originated_routes(
+        &self,
+        request: Request<WithdrawOriginatedRoutesRequest>,
+    ) -> Result<Response<WithdrawOriginatedRoutesResponse>, Status> {
+        self.withdraw_originated_routes_unbounded(request)
+            .await
+            .map_err(batch::bounded)
     }
 
     async fn list_originated_routes(

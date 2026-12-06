@@ -1,5 +1,5 @@
 //! A management batch applied in bounded holds of the state lock (#281,
-//! ADR-062).
+//! ADR-064).
 //!
 //! `OriginateRoutes` and `WithdrawOriginatedRoutes` take up to 4 MiB of
 //! entries (`MAX_REQUEST_BYTES`), some 144,000 routes. Applied in one hold of
@@ -110,6 +110,77 @@ impl Stopped {
             )
         })
     }
+}
+
+/// The most bytes of a status message an origination RPC answers with.
+///
+/// A status message travels in the `grpc-message` trailer, which is one
+/// header of the response's last HTTP/2 header block. A receiver refuses a
+/// header block over its `SETTINGS_MAX_HEADER_LIST_SIZE`, and then the caller
+/// sees a transport error in place of the status: the reason a request was
+/// refused is lost, and so is the fact that nothing was applied. hyper's
+/// default, which tonic clients use, is 16 KiB; gRPC's C core (Python, C++,
+/// Ruby clients) takes 8 KiB by default. The message is percent-encoded on the
+/// wire, at most three bytes for each byte of it, so 1 KiB of message is at
+/// most 3 KiB of trailer, which leaves room for the other trailers under the
+/// smaller of the two. A request that is refused for many entries is
+/// described by a count and the first few ([`bounded_list`]); any other
+/// message is cut at this length ([`bounded`]).
+pub(crate) const MESSAGE_BYTES: usize = 1024;
+
+/// A message for a request refused because of `problems` (one line each, in
+/// request order), at most [`MESSAGE_BYTES`] long: how many problems there
+/// are, then as many of the first as fit, then how many are not shown. `what`
+/// says what follows from them ("nothing was originated").
+pub(crate) fn bounded_list(problems: &[String], what: &str) -> String {
+    const MORE: usize = 48; // "; and 4294967295 more not shown", with room.
+    let mut message = format!("{} problem(s), {what}: ", problems.len());
+    for (shown, problem) in problems.iter().enumerate() {
+        let separator = if shown == 0 { "" } else { "; " };
+        let room = MESSAGE_BYTES.saturating_sub(message.len() + separator.len() + MORE);
+        if problem.len() <= room {
+            message.push_str(separator);
+            message.push_str(problem);
+            continue;
+        }
+        // Even the first does not fit whole: show its start, and count it as
+        // shown.
+        let partly = usize::from(shown == 0);
+        if partly == 1 {
+            message.push_str(truncated(problem, room));
+            message.push('…');
+        }
+        let rest = problems.len() - shown - partly;
+        if rest > 0 {
+            message.push_str(&format!("; and {rest} more not shown"));
+        }
+        break;
+    }
+    truncated(&message, MESSAGE_BYTES).to_owned()
+}
+
+/// `status` with its message cut to [`MESSAGE_BYTES`] (a message that echoes a
+/// request's field can be as long as the request).
+pub(crate) fn bounded(status: tonic::Status) -> tonic::Status {
+    if status.message().len() <= MESSAGE_BYTES {
+        return status;
+    }
+    let cut = format!(
+        "{}… ({} bytes, cut)",
+        truncated(status.message(), MESSAGE_BYTES - 32),
+        status.message().len()
+    );
+    tonic::Status::new(status.code(), cut)
+}
+
+/// The longest prefix of `s` of at most `bytes` bytes that ends on a character
+/// boundary.
+fn truncated(s: &str, bytes: usize) -> &str {
+    let mut end = bytes.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Entries put through `apply` at a time within a hold, between readings of
