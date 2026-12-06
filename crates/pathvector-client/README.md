@@ -235,8 +235,11 @@ daemon's own `local_ipv6`; a batch may mix the families. An originated route of 
 reported with `peer_address: None` and `PeerType::Local` by `get_best_route`, `watch_routes` and
 `originated_routes()`.
 
-`originate_routes` returns an `OriginateRoutesOutcome` (the count and, per prefix, the same
-list). With `NextHopRequirement::Exact` a refusal is an `FAILED_PRECONDITION` status naming the
+`originate_routes` returns an `OriginateRoutesOutcome` with the count only: read what each
+peer has for each route with `originated_routes()` (`Route::advertised_next_hops`). Its response
+is a few bytes whatever the batch or the number of peers, so a batch the daemon accepts is always
+answered; one over the daemon's 4 MiB request limit is refused with `OUT_OF_RANGE` and nothing is
+originated (split it). With `NextHopRequirement::Exact` a refusal is an `FAILED_PRECONDITION` status naming the
 peers. Before sending an exact request, or an `AddPeer` with a `Preserve` setting, the client asks
 the daemon (`DaemonService.GetFeatures`) whether it implements it: an older daemon would ignore the
 field and report success, so the client returns `ClientError::Unsupported` and sends nothing. `AddPeerParams::originated_next_hop_v4` / `_v6` (`OriginatedNextHop`) set what a peer is
@@ -440,10 +443,16 @@ connection failure (the gRPC channel is lazy).
 - **Construct the client inside a Tokio runtime.** `connect` and `connect_tls` do not
   open a connection (the channel is lazy), but they start a background task, and they
   panic if no Tokio runtime is running. `#[tokio::main]` or `Runtime::enter` is enough.
-- **Response size.** The client accepts responses up to gRPC's default 4 MiB, and 8 MiB
-  from the Origination service. `list_routes(peer)` asks for the whole table in one
-  response, which fails with `RESOURCE_EXHAUSTED` for a large table; `list_all_routes`
-  asks for 5000 routes at a time. Each stream event is a separate message.
+- **Message size.** The daemon takes requests up to 4 MiB encoded; a larger one fails
+  with `OUT_OF_RANGE` before the method runs, so nothing is applied. The client accepts
+  responses up to gRPC's default 4 MiB, and 8 MiB from the Origination service (one
+  originated route can list as slightly more than the 4 MiB request that made it). A
+  response over the client's limit also fails with `OUT_OF_RANGE`, not
+  `RESOURCE_EXHAUSTED`: only read-only listings can be that large, so it changes
+  nothing. `list_routes(peer)` asks for the whole table in one response, which fails
+  that way for a large table ([#115](https://github.com/dbrucknr/pathvector/issues/115));
+  `list_all_routes` asks for 5000 routes at a time. Each stream event is a separate
+  message.
 - **Pages are not a snapshot.** `list_all_routes` reads each page from the table as it is
   then, ordered by prefix: a route that changes during the listing may be missed or
   shown in its later state, and a daemon restart between pages is not detected.

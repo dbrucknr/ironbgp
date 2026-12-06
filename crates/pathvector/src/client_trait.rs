@@ -212,7 +212,6 @@ pub(crate) mod tests {
             }
             Ok(pathvector_client::types::OriginateRoutesOutcome {
                 count: u32::try_from(routes.len()).unwrap_or(u32::MAX),
-                results: Vec::new(),
             })
         }
 

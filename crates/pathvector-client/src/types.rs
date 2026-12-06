@@ -345,24 +345,17 @@ pub struct AdvertisedNextHop {
     pub next_hop: IpAddr,
 }
 
-/// The Adj-RIB-Out observation for one originated prefix.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub struct OriginatedPrefix {
-    /// The prefix in canonical form (host bits cleared).
-    pub prefix: Prefix,
-    /// See [`Route::advertised_next_hops`].
-    pub advertised_next_hops: Vec<AdvertisedNextHop>,
-}
-
 /// The result of `originate_routes`.
+///
+/// The count only: what each peer has for each route is read with
+/// `originated_routes` ([`Route::advertised_next_hops`]). A response that
+/// listed it grew with routes times peers, and could pass the client's message
+/// limit after the batch had been applied (ADR-061).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct OriginateRoutesOutcome {
     /// Number of routes accepted and inserted.
     pub count: u32,
-    /// One entry per route of the request, in order.
-    pub results: Vec<OriginatedPrefix>,
 }
 
 // ── Origination ───────────────────────────────────────────────────────────────

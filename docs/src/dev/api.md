@@ -103,7 +103,10 @@ Withdrawing a prefix that was not originated does nothing and is not an error.
 
 **At scale**, a controller uses the batch calls `OriginateRoutes` and
 `WithdrawOriginatedRoutes` (a batch is all or nothing) and reads back with the
-paged `ListOriginatedRoutes`. After a daemon restart it replays its routes;
+paged `ListOriginatedRoutes`. A request may be up to 4 MiB encoded; a larger
+one is refused with `OUT_OF_RANGE` and nothing is applied. `OriginateRoutes`
+answers with the count only, whatever the batch or the number of peers, so
+what each peer has for each route is read from `ListOriginatedRoutes`. After a daemon restart it replays its routes;
 see [Reconciling originated routes](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes).
 
 ## More

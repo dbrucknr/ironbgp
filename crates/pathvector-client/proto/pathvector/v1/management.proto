@@ -2,6 +2,20 @@ syntax = "proto3";
 
 package pathvector.v1;
 
+// Message sizes, for every RPC of every service below:
+//
+//   - The daemon takes a request of at most 4 MiB encoded (4,194,304 bytes,
+//     gRPC's usual default). A larger one is refused with OUT_OF_RANGE before
+//     the method runs, so nothing is applied, and is counted in
+//     pathvectord_grpc_requests_too_large_total{method}. Split the batch.
+//     The daemon returns OUT_OF_RANGE for nothing else.
+//   - A response the client finds larger than its own receive limit also
+//     fails with OUT_OF_RANGE, at the client. No RPC that changes state has a
+//     response that grows with the number of peers or routes: theirs are a few
+//     bytes, except OriginateRoute's, which lists one next hop per peer (about
+//     90 bytes each). Listings are read-only, so an oversized one changes
+//     nothing; use a page size (ListRoutes, ListOriginatedRoutes).
+
 // ── Common types ──────────────────────────────────────────────────────────────
 
 /// BGP session state for a configured peer.
@@ -509,7 +523,8 @@ message ListRoutesRequest {
 
   /// Maximum number of routes to return in this response.
   /// 0 (default) means no limit — the server returns all matching routes in
-  /// one response, which may fail with RESOURCE_EXHAUSTED for large tables.
+  /// one response, which fails with OUT_OF_RANGE at the client once it is
+  /// larger than the client's receive limit (4 MiB by default).
   /// Use a non-zero value (e.g. 5000) to enable pagination.
   uint32 page_size = 2;
 
@@ -785,17 +800,24 @@ message OriginateRoutesRequest {
   repeated OriginateRouteRequest routes = 1;
 }
 
+/// A few bytes whatever the batch or the number of peers (ADR-061), so a
+/// batch the daemon accepts is always answered within a client's default
+/// limit.
 message OriginateRoutesResponse {
-  /// Number of routes accepted and inserted.
+  /// Number of routes accepted and inserted: the number of request entries.
   uint32 count = 1;
   /// Always EPHEMERAL.
   Persistence persistence = 2;
-  /// One entry per request entry, in order: the Adj-RIB-Out observation for
-  /// its prefix (see Route.advertised_next_hops).
-  repeated OriginatedRouteResult results = 3;
+  /// Always empty. Daemons before ADR-061 listed each entry's Adj-RIB-Out
+  /// observation here, which made the response grow with routes times peers
+  /// and pass client limits after the batch was applied (issue #461). Read
+  /// the observation with ListOriginatedRoutes (Route.advertised_next_hops),
+  /// a page at a time.
+  repeated OriginatedRouteResult results = 3 [deprecated = true];
 }
 
-/// The Adj-RIB-Out observation for one originated prefix.
+/// The Adj-RIB-Out observation for one originated prefix. No longer sent: see
+/// OriginateRoutesResponse.results.
 message OriginatedRouteResult {
   /// The prefix in canonical form (host bits cleared).
   string prefix = 1;
@@ -889,7 +911,13 @@ service OriginationService {
   /// performed regardless of batch size. Success means local acceptance of
   /// every entry, as for OriginateRoute.
   ///
+  /// The response carries the count only, not what each peer has for each
+  /// route: read that with ListOriginatedRoutes. Any batch up to the request
+  /// limit is answered in a few bytes.
+  ///
   /// Status codes:
+  ///   OUT_OF_RANGE — the request is over 4 MiB encoded; nothing was
+  ///                      originated. Split the batch
   ///   INVALID_ARGUMENT — any entry has a malformed prefix, next_hop, or
   ///                      extended_community, or two entries name the same
   ///                      prefix (host bits ignored) with different routes;
@@ -910,6 +938,8 @@ service OriginationService {
   /// Batch variant of WithdrawOriginatedRoute.
   ///
   /// Status codes:
+  ///   OUT_OF_RANGE — the request is over 4 MiB encoded; nothing was
+  ///                      withdrawn. Split the batch
   ///   INVALID_ARGUMENT — any prefix is not valid CIDR notation
   rpc WithdrawOriginatedRoutes(WithdrawOriginatedRoutesRequest)
       returns (WithdrawOriginatedRoutesResponse);

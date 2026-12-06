@@ -8,11 +8,13 @@
 //! |---|---|
 //! | Rules (no I/O): RPC classification, identities, authorization | `access` |
 //! | Server adapter: certificate names and the request gate | `gate` |
+//! | Server adapter: counting requests refused for their size | `too_large` |
 //! | Startup adapter: configuration and PEM files | here |
 
 pub(crate) mod access;
 mod gate;
 pub(crate) mod lifecycle;
+mod too_large;
 
 #[cfg(test)]
 mod tests;
@@ -35,6 +37,7 @@ use crate::config::{ManagementConfig, ManagementTlsConfig};
 use access::{AccessPolicy, PolicyError};
 pub(crate) use gate::AccessGate;
 pub(crate) use lifecycle::Lifecycle;
+pub(crate) use too_large::CountTooLarge;
 
 /// A client that connects and then says nothing must not hold a handshake open.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);

@@ -35,7 +35,7 @@ use crate::{
         DaemonCommand, PolicyChange, PolicyChangeError, ReplayOutcome, change_policy,
         list_stored_policies,
     },
-    management::{AccessGate, ManagementListener},
+    management::{AccessGate, CountTooLarge, ManagementListener},
     persistence::{Action, Direction, Persistence},
 };
 
@@ -1557,10 +1557,12 @@ fn parse_originate_request_v6(
     Ok(builder.build())
 }
 
-/// One prefix of an origination batch, in request order.
-enum OriginatedPrefix {
-    V4(pathvector_types::Nlri<Ipv4Addr>),
-    V6(pathvector_types::Nlri<Ipv6Addr>),
+/// The family of one entry of an origination batch, in request order, so that
+/// a conflict can be reported by its position in the request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    V4,
+    V6,
 }
 
 /// Refuses a batch in which two entries name the same prefix — host bits
@@ -1568,15 +1570,15 @@ enum OriginatedPrefix {
 ///
 /// There is one local-origin slot per prefix, so a later entry would silently
 /// replace an earlier one after that one was validated (an EXACT entry
-/// replaced by another next hop, say), and the per-entry results would report
-/// the survivor for both. Identical entries describe one route and are
-/// accepted. `routes` are one family's entries in request order; `order` is the
-/// whole batch, and `in_family` picks this family's entries out of it so the
-/// error can name request positions.
+/// replaced by another next hop, say), and the caller would be told both were
+/// originated. Identical entries describe one route and are
+/// accepted. `routes` are `family`'s entries in request order; `order` is the
+/// whole batch, from which this family's entries are picked so the error can
+/// name request positions.
 fn refuse_conflicting_duplicates<A: pathvector_types::IpAddress>(
     routes: &[pathvector_rib::Route<A>],
-    order: &[OriginatedPrefix],
-    in_family: impl Fn(&OriginatedPrefix) -> bool,
+    order: &[Family],
+    family: Family,
 ) -> Result<(), Status> {
     // The route as stored: masked prefix; `received_at` is a build timestamp,
     // not part of the request.
@@ -1589,7 +1591,7 @@ fn refuse_conflicting_duplicates<A: pathvector_types::IpAddress>(
     let positions = order
         .iter()
         .enumerate()
-        .filter(|(_, p)| in_family(p))
+        .filter(|&(_, &f)| f == family)
         .map(|(i, _)| i);
     let mut seen: HashMap<pathvector_types::Nlri<A>, (usize, pathvector_rib::Route<A>)> =
         HashMap::with_capacity(routes.len());
@@ -1747,29 +1749,23 @@ impl OriginationService for OriginationServiceImpl {
         let routes_req = request.into_inner().routes;
         let count = u32::try_from(routes_req.len()).unwrap_or(u32::MAX);
         // Split into v4 and v6 batches; process each with its own originate call.
-        // `order` keeps the request order for the per-entry results.
+        // `order` keeps the request order, to name an entry by its position.
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
         let mut order = Vec::with_capacity(routes_req.len());
         for req in routes_req {
             if is_ipv6_prefix(&req.prefix) {
                 let route = parse_originate_request_v6(req)?;
-                order.push(OriginatedPrefix::V6(route.nlri.masked()));
+                order.push(Family::V6);
                 v6.push(route);
             } else {
                 let route = parse_originate_request(req)?;
-                order.push(OriginatedPrefix::V4(route.nlri.masked()));
+                order.push(Family::V4);
                 v4.push(route);
             }
         }
-        refuse_conflicting_duplicates(&v4, &order, |p| match p {
-            OriginatedPrefix::V4(_) => true,
-            OriginatedPrefix::V6(_) => false,
-        })?;
-        refuse_conflicting_duplicates(&v6, &order, |p| match p {
-            OriginatedPrefix::V4(_) => false,
-            OriginatedPrefix::V6(_) => true,
-        })?;
+        refuse_conflicting_duplicates(&v4, &order, Family::V4)?;
+        refuse_conflicting_duplicates(&v6, &order, Family::V6)?;
         tracing::info!(count, "OriginateRoutes (batch)");
         let mut state = crate::lock_timing::write_timed(&self.state, "grpc_originate_batch").await;
         // All or nothing: one entry that cannot be honoured originates none.
@@ -1780,23 +1776,14 @@ impl OriginationService for OriginationServiceImpl {
         if !v6.is_empty() {
             state.originate_routes_v6(v6);
         }
-        let results = order
-            .into_iter()
-            .map(|prefix| match prefix {
-                OriginatedPrefix::V4(nlri) => proto::OriginatedRouteResult {
-                    prefix: nlri.to_string(),
-                    advertised_next_hops: state.advertised_next_hops_v4(&nlri),
-                },
-                OriginatedPrefix::V6(nlri) => proto::OriginatedRouteResult {
-                    prefix: nlri.to_string(),
-                    advertised_next_hops: state.advertised_next_hops_v6(&nlri),
-                },
-            })
-            .collect();
+        // The count and nothing per route or per peer (ADR-061): a response
+        // that grew with the batch could pass the client's limit after the
+        // batch was applied (#461). What each peer has is read with
+        // ListOriginatedRoutes, a page at a time.
         Ok(Response::new(OriginateRoutesResponse {
             count,
             persistence: proto_persistence(Persistence::Ephemeral),
-            results,
+            ..OriginateRoutesResponse::default()
         }))
     }
 
@@ -2156,6 +2143,18 @@ pub(crate) async fn serve(
     serve_on(incoming, state, listener, cmd_tx, stop_senders).await;
 }
 
+/// The largest request, encoded, that any RPC takes: gRPC's usual default,
+/// stated rather than inherited so that the bound is visible and documented
+/// (management.proto, ADR-061).
+///
+/// A larger request is refused with `OUT_OF_RANGE` while tonic decodes it,
+/// before the method runs, so nothing is applied; [`CountTooLarge`] counts it.
+/// No response of an RPC that changes state grows with its request or with
+/// the number of peers, except `OriginateRoute`'s one entry per peer, so every
+/// request this lets through gets a response a client with default limits
+/// reads.
+pub(crate) const MAX_REQUEST_BYTES: usize = 4 << 20;
+
 /// [`serve`] on a socket that is already bound, so that tests can use an
 /// ephemeral port. `listener.address` is not used.
 pub(crate) async fn serve_on(
@@ -2169,20 +2168,26 @@ pub(crate) async fn serve_on(
         state: Arc::clone(&state),
         cmd_tx,
         stop_senders,
-    });
+    })
+    .max_decoding_message_size(MAX_REQUEST_BYTES);
     let rib_svc = RibServiceServer::new(RibServiceImpl {
         state: Arc::clone(&state),
-    });
+    })
+    .max_decoding_message_size(MAX_REQUEST_BYTES);
     let policy_svc = PolicyServiceServer::new(PolicyServiceImpl {
         state: Arc::clone(&state),
-    });
+    })
+    .max_decoding_message_size(MAX_REQUEST_BYTES);
     let origination_svc = OriginationServiceServer::new(OriginationServiceImpl {
         state: Arc::clone(&state),
-    });
+    })
+    .max_decoding_message_size(MAX_REQUEST_BYTES);
     let rpki_svc = RpkiServiceServer::new(RpkiServiceImpl {
         state: Arc::clone(&state),
-    });
-    let daemon_svc = DaemonServiceServer::new(DaemonServiceImpl);
+    })
+    .max_decoding_message_size(MAX_REQUEST_BYTES);
+    let daemon_svc =
+        DaemonServiceServer::new(DaemonServiceImpl).max_decoding_message_size(MAX_REQUEST_BYTES);
     let reflection_svc = match listener
         .reflection
         .then(|| {
@@ -2216,6 +2221,7 @@ pub(crate) async fn serve_on(
     };
 
     if let Err(e) = server
+        .layer(CountTooLarge)
         .layer(AccessGate::new(policy, listener.lifecycle.clone()))
         .add_service(peer_svc)
         .add_service(rib_svc)
