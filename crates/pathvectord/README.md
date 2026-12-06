@@ -1067,6 +1067,15 @@ The management API used to listen on `0.0.0.0` with reflection on. Now:
 There is no separate watch service: the two streams belong to `PeerService` and
 `RibService` (see [`proto/pathvector/v1/management.proto`](../../proto/pathvector/v1/management.proto)).
 
+**Message size.** Every RPC takes a request of at most 4 MiB encoded. A larger
+one is refused with `OUT_OF_RANGE` before the method runs, so nothing is
+applied, and is counted in `pathvectord_grpc_requests_too_large_total{method}`:
+split the batch. The daemon returns `OUT_OF_RANGE` for nothing else. An RPC
+that changes state answers in a few bytes whatever the size of the request
+(`OriginateRoute` lists one next hop per peer), so an accepted request is
+always answered within a client's default 4 MiB limit (ADR-061). Listings can
+be larger: use a page size.
+
 Address bits beyond the prefix length are ignored in every request (RFC 4271
 §4.3): originating `10.1.2.3/8` originates `10.0.0.0/8`, any spelling withdraws
 or looks it up, and responses always name the canonical prefix. Two
@@ -1130,7 +1139,10 @@ implemented: its item 6, per-peer readback, is not, and is tracked in
   accepts the route (or discards traffic for it) has to be checked there.
 - **What was advertised.** `OriginateRoute` returns `advertised_next_hops`: a
   per-prefix observation of the Adj-RIB-Out as the call returns, the next hop of
-  each peer's entry for the prefix. `OriginateRoutes` returns it per prefix;
+  each peer's entry for the prefix. `OriginateRoutes` returns the count only
+  (ADR-061: a per-prefix, per-peer list grew with the batch and could pass the
+  client's message limit after the batch was applied,
+  [#461](https://github.com/dbrucknr/pathvector/issues/461));
   `ListOriginatedRoutes` and `pathvector route list-originated` show it as it is
   now, and whether the route is exact. It is diagnostic state, not a delivery
   receipt: the entry is for whichever path is selected toward that peer, which

@@ -67,6 +67,11 @@
 //                                                                      ipv6_unicast|ipv4_multicast|ipv6_multicast|other;
 //                                                                      kind: announcement|withdrawal|end_of_rib
 //     pathvectord_sidecar_write_failures_total                      — AddPeer/RemovePeer changes that were not saved
+//     pathvectord_grpc_requests_too_large_total{method}             — management requests refused, before the method ran,
+//                                                                      for being over the 4 MiB request limit
+//                                                                      (`grpc::MAX_REQUEST_BYTES`, ADR-061); method is the
+//                                                                      RPC's path, e.g. /pathvector.v1.OriginationService/
+//                                                                      OriginateRoutes. No series until one is refused
 //     pathvectord_replay_timeouts_total                             — replay holds ended by `replay_timeout` rather than
 //                                                                      `CompleteReplay`
 //     pathvector_session_event_backlog_resets_total{peer}           — sessions reset (Cease / Out of Resources) because their
@@ -245,6 +250,13 @@ pub fn register_replay_timeouts() {
 /// Held sessions were started because no `CompleteReplay` came in time.
 pub fn on_replay_timeout() {
     metrics::counter!("pathvectord_replay_timeouts_total").increment(1);
+}
+
+/// A management request was refused before its method ran, for being larger
+/// than the daemon takes. `method` is the RPC's path.
+pub fn on_grpc_request_too_large(method: &str) {
+    metrics::counter!("pathvectord_grpc_requests_too_large_total", "method" => method.to_owned())
+        .increment(1);
 }
 
 /// A dynamic-peer change is in effect but could not be saved.

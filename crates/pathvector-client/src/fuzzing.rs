@@ -42,8 +42,8 @@ use crate::{
     proto,
     types::{
         AdvertisedNextHop, Aggregator, AsSegment, AsSegmentType, LargeCommunity, Origin,
-        OriginatedNextHop, OriginatedPrefix, PeerEvent, PeerState, PeerType, PolicyDirection,
-        ReplayOutcome, RoaValidity, Route, RouteEvent, RpkiStatus, SessionState, StoredPolicy,
+        OriginatedNextHop, PeerEvent, PeerState, PeerType, PolicyDirection, ReplayOutcome,
+        RoaValidity, Route, RouteEvent, RpkiStatus, SessionState, StoredPolicy,
     },
 };
 
@@ -75,9 +75,6 @@ pub fn convert_responses(data: &[u8]) {
     }
     if let Ok(m) = proto::OriginateRouteResponse::decode(data) {
         m.advertised_next_hops.iter().for_each(advertised_next_hop);
-    }
-    if let Ok(m) = proto::OriginateRoutesResponse::decode(data) {
-        m.results.iter().for_each(originated_prefix);
     }
     if let Ok(m) = proto::ListStoredPoliciesResponse::decode(data) {
         m.policies.iter().for_each(stored_policy);
@@ -338,26 +335,6 @@ fn check_advertised_next_hop(wire: &proto::AdvertisedNextHop, a: &AdvertisedNext
     } = a;
     assert_eq!(*peer_address, address(&wire.peer_address));
     assert_eq!(*next_hop, address(&wire.next_hop));
-}
-
-fn originated_prefix(wire: &proto::OriginatedRouteResult) {
-    if let Some(o) = rejected(OriginatedPrefix::try_from(wire.clone())) {
-        check_originated_prefix(wire, &o);
-    }
-}
-
-fn check_originated_prefix(wire: &proto::OriginatedRouteResult, o: &OriginatedPrefix) {
-    let OriginatedPrefix {
-        prefix,
-        advertised_next_hops,
-    } = o;
-    assert!(is_cidr(&wire.prefix), "accepted prefix {:?}", wire.prefix);
-    assert_eq!(prefix, &wire.prefix);
-    check_each(
-        &wire.advertised_next_hops,
-        advertised_next_hops,
-        check_advertised_next_hop,
-    );
 }
 
 fn peer_state(wire: &proto::PeerState) {
@@ -712,19 +689,6 @@ mod tests {
         }
         let renamed = PeerEvent::Removed(peer.clone());
         assert!(detects(|| check_peer_event(&peer_wire, &renamed)));
-
-        let result_wire = proto::OriginatedRouteResult {
-            prefix: "192.0.2.0/24".into(),
-            advertised_next_hops: route_with(vec![], "local").advertised_next_hops,
-        };
-        let good = OriginatedPrefix::try_from(result_wire.clone()).unwrap();
-        check_originated_prefix(&result_wire, &good);
-        let mut bad = good.clone();
-        bad.advertised_next_hops[0].peer_address = "198.51.100.8".parse().unwrap();
-        assert!(detects(|| check_originated_prefix(&result_wire, &bad)));
-        let mut bad = good;
-        bad.advertised_next_hops.clear();
-        assert!(detects(|| check_originated_prefix(&result_wire, &bad)));
     }
 
     /// A wrapper may not accept a nested value its own conversion rejects,
@@ -803,15 +767,11 @@ mod tests {
             }],
         };
         convert_responses(&policies.encode_to_vec());
-        let results = proto::OriginateRoutesResponse {
-            count: 1,
+        let originated = proto::OriginateRouteResponse {
             persistence: 0,
-            results: vec![proto::OriginatedRouteResult {
-                prefix: "192.0.2.0/24".into(),
-                advertised_next_hops: route_with(vec![], "local").advertised_next_hops,
-            }],
+            advertised_next_hops: route_with(vec![], "local").advertised_next_hops,
         };
-        convert_responses(&results.encode_to_vec());
+        convert_responses(&originated.encode_to_vec());
     }
 
     /// Conversions reject what the schema and RFC 4360 rule out, so the
@@ -913,19 +873,15 @@ mod tests {
             peers in proptest::collection::vec(prop::sample::select(vec!["192.0.2.1", "2001:db8::1", "", "x"]), 0..3),
             next_hop in prop::sample::select(vec!["192.0.2.254", "fe80::1", "", "1.2.3"]),
         ) {
-            let response = proto::OriginateRoutesResponse {
-                count: 1,
+            let response = proto::OriginateRouteResponse {
                 persistence: 0,
-                results: vec![proto::OriginatedRouteResult {
-                    prefix: "192.0.2.0/24".into(),
-                    advertised_next_hops: peers
-                        .iter()
-                        .map(|p| proto::AdvertisedNextHop {
-                            peer_address: (*p).into(),
-                            next_hop: next_hop.into(),
-                        })
-                        .collect(),
-                }],
+                advertised_next_hops: peers
+                    .iter()
+                    .map(|p| proto::AdvertisedNextHop {
+                        peer_address: (*p).into(),
+                        next_hop: next_hop.into(),
+                    })
+                    .collect(),
             };
             convert_responses(&response.encode_to_vec());
         }

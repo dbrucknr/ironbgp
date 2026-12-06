@@ -295,11 +295,17 @@ impl PathvectorClient {
     ///
     /// All routes are inserted before any outbound advertisement is computed,
     /// so a single propagation pass is performed regardless of batch size.
-    /// Returns the number of routes accepted and, for each, the Adj-RIB-Out
-    /// observation (see [`originate_route`](Self::originate_route), including
-    /// what success does and does not mean).
+    /// Returns the number of routes accepted. Success means what it means for
+    /// [`originate_route`](Self::originate_route). The response does not say
+    /// what each peer has for each route: read that with
+    /// [`originated_routes`](Self::originated_routes)
+    /// ([`Route::advertised_next_hops`](types::Route::advertised_next_hops)).
     ///
     /// # Errors
+    ///
+    /// Returns [`ClientError::Rpc`] with `OUT_OF_RANGE` if the encoded request
+    /// is over the daemon's 4 MiB limit: nothing is originated then, and the
+    /// batch can be split and sent again.
     ///
     /// Returns [`ClientError::Rpc`] with `INVALID_ARGUMENT` if any entry has
     /// a malformed prefix or next_hop, and with `FAILED_PRECONDITION` if any
@@ -323,14 +329,7 @@ impl PathvectorClient {
             })
             .await?
             .into_inner();
-        Ok(types::OriginateRoutesOutcome {
-            count: resp.count,
-            results: resp
-                .results
-                .into_iter()
-                .map(types::OriginatedPrefix::try_from)
-                .collect::<Result<_, _>>()?,
-        })
+        Ok(types::OriginateRoutesOutcome { count: resp.count })
     }
 
     /// Withdraw a single locally originated route.

@@ -663,8 +663,41 @@ async fn a_batch_with_conflicting_entries_for_one_prefix_originates_nothing() {
     }
 }
 
+/// What `OriginateRoutes` answers with: the count and the persistence class,
+/// and nothing per route or per peer, so its size does not grow with the batch
+/// or the peers (ADR-061, #461).
+fn count_only(count: u32) -> proto::OriginateRoutesResponse {
+    proto::OriginateRoutesResponse {
+        count,
+        persistence: proto::Persistence::Ephemeral as i32,
+        ..proto::OriginateRoutesResponse::default()
+    }
+}
+
+/// Each originated prefix with what each peer has for it, as
+/// `ListOriginatedRoutes` reports it (IPv4 first, then IPv6).
+async fn listed(state: &Arc<RwLock<DaemonState>>) -> Vec<(String, Vec<(String, String)>)> {
+    origination_service(Arc::clone(state))
+        .list_originated_routes(Request::new(proto::ListOriginatedRoutesRequest::default()))
+        .await
+        .unwrap()
+        .into_inner()
+        .routes
+        .into_iter()
+        .map(|r| {
+            (
+                r.prefix,
+                r.advertised_next_hops
+                    .into_iter()
+                    .map(|a| (a.peer_address, a.next_hop))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
 /// The same route given twice, literally or with host bits set, is one route:
-/// accepted, one result per entry, both reporting the one next hop.
+/// accepted, counted per entry, and listed once with the one next hop.
 #[tokio::test]
 async fn a_batch_repeating_one_route_is_accepted() {
     let (state, mut receivers) = daemon(Some(LOCAL_V6), &[EBGP_PRESERVE]);
@@ -682,31 +715,30 @@ async fn a_batch_repeating_one_route_is_accepted() {
     .await
     .unwrap();
 
-    assert_eq!(response.count, 5);
-    let got: Vec<(&str, Vec<&str>)> = response
-        .results
-        .iter()
-        .map(|r| {
+    assert_eq!(response, count_only(5));
+    let peer = EBGP_PRESERVE.to_string();
+    assert_eq!(
+        listed(&state).await,
+        vec![
             (
-                r.prefix.as_str(),
-                r.advertised_next_hops
-                    .iter()
-                    .map(|a| a.next_hop.as_str())
-                    .collect(),
-            )
-        })
-        .collect();
-    let v4 = (PREFIX_V4, vec![THIRD_PARTY_V4]);
-    let v6 = (PREFIX_V6, vec![THIRD_PARTY_V6]);
-    assert_eq!(got, vec![v4.clone(), v4.clone(), v4, v6.clone(), v6]);
+                PREFIX_V4.to_owned(),
+                vec![(peer.clone(), THIRD_PARTY_V4.to_owned())]
+            ),
+            (
+                PREFIX_V6.to_owned(),
+                vec![(peer, THIRD_PARTY_V6.to_owned())]
+            ),
+        ]
+    );
     let messages = sent(&state, &mut receivers, EBGP_PRESERVE).await;
     assert_eq!(announced(&messages, PREFIX_V4), vec![ip(THIRD_PARTY_V4)]);
     assert_eq!(announced(&messages, PREFIX_V6), vec![ip(THIRD_PARTY_V6)]);
 }
 
-/// A batch reports, in request order, what each peer has for each prefix.
+/// A batch is answered with its count alone, however many peers have its
+/// routes; what each peer has for each prefix is read from the listing.
 #[tokio::test]
-async fn a_batch_reports_per_entry_in_request_order() {
+async fn a_batch_is_answered_with_its_count_and_listed_per_peer() {
     let (state, _receivers) = daemon(Some(LOCAL_V6), &[EBGP_PRESERVE, EBGP_REWRITE]);
 
     let response = origination_service(Arc::clone(&state))
@@ -720,29 +752,24 @@ async fn a_batch_reports_per_entry_in_request_order() {
         .unwrap()
         .into_inner();
 
-    let got: Vec<(&str, Vec<(&str, &str)>)> = response
-        .results
-        .iter()
-        .map(|r| {
-            (
-                r.prefix.as_str(),
-                r.advertised_next_hops
-                    .iter()
-                    .map(|a| (a.peer_address.as_str(), a.next_hop.as_str()))
-                    .collect(),
-            )
-        })
-        .collect();
+    assert_eq!(response, count_only(2));
+    let pair = |peer: &str, next_hop: &str| (peer.to_owned(), next_hop.to_owned());
     assert_eq!(
-        got,
+        listed(&state).await,
         vec![
             (
-                PREFIX_V6,
-                vec![("10.0.0.2", "2001:db8::ff"), ("10.0.0.5", THIRD_PARTY_V6)]
+                PREFIX_V4.to_owned(),
+                vec![
+                    pair("10.0.0.2", "10.0.0.9"),
+                    pair("10.0.0.5", THIRD_PARTY_V4)
+                ]
             ),
             (
-                PREFIX_V4,
-                vec![("10.0.0.2", "10.0.0.9"), ("10.0.0.5", THIRD_PARTY_V4)]
+                PREFIX_V6.to_owned(),
+                vec![
+                    pair("10.0.0.2", "2001:db8::ff"),
+                    pair("10.0.0.5", THIRD_PARTY_V6)
+                ]
             ),
         ]
     );

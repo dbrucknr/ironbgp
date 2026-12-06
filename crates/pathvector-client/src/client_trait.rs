@@ -46,7 +46,7 @@
 //!         async { Ok(vec![]) }
 //!     }
 //!     fn originate_routes(&mut self, _: Vec<OriginateRouteParams>) -> impl Future<Output = Result<pathvector_client::types::OriginateRoutesOutcome, ClientError>> + Send {
-//!         async { Ok(pathvector_client::types::OriginateRoutesOutcome { count: 0, results: vec![] }) }
+//!         async { Ok(pathvector_client::types::OriginateRoutesOutcome { count: 0 }) }
 //!     }
 //!     fn withdraw_originated_route(&mut self, _: &str) -> impl Future<Output = Result<(), ClientError>> + Send {
 //!         async { Ok(()) }
@@ -137,8 +137,9 @@ pub trait DaemonClient {
 
     /// Return all best routes, optionally filtered to routes won by `peer`.
     ///
-    /// May fail with [`ClientError::Rpc`] / `RESOURCE_EXHAUSTED` when the
-    /// table exceeds ~26k routes (gRPC 4 MB limit).  Use [`list_all_routes`]
+    /// Fails with [`ClientError::Rpc`] / `OUT_OF_RANGE` when the response is
+    /// over the client's 4 MiB message limit, which a table of a few tens of
+    /// thousands of routes can reach.  Use [`list_all_routes`]
     /// for large tables.
     ///
     /// [`list_all_routes`]: DaemonClient::list_all_routes
@@ -220,7 +221,7 @@ pub trait DaemonClient {
     ) -> impl Future<Output = Result<Vec<AdvertisedNextHop>, ClientError>> + Send;
 
     /// Batch-inject routes into the daemon's Loc-RIB.  Returns the number of
-    /// routes accepted and what the peers have for each.
+    /// routes accepted; see [`PathvectorClient::originate_routes`].
     fn originate_routes(
         &mut self,
         routes: Vec<OriginateRouteParams>,
@@ -868,7 +869,6 @@ mod tests {
         ) -> Result<OriginateRoutesOutcome, ClientError> {
             Ok(OriginateRoutesOutcome {
                 count: u32::try_from(routes.len()).unwrap_or(u32::MAX),
-                results: Vec::new(),
             })
         }
 
@@ -1219,7 +1219,6 @@ mod tests {
             ) -> Result<OriginateRoutesOutcome, ClientError> {
                 Ok(OriginateRoutesOutcome {
                     count: u32::try_from(r.len()).unwrap_or(u32::MAX),
-                    results: Vec::new(),
                 })
             }
             async fn withdraw_originated_route(&mut self, _: &str) -> Result<(), ClientError> {

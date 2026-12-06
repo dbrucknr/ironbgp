@@ -270,13 +270,18 @@ def parse_proto(text):
         elif stack and stack[-1][0] == "enum" and (m := re.match(r"^(\w+)\s*=\s*(-?\d+)\s*;$", stmt)):
             stack[-1][1]["values"].append({"name": m.group(1), "number": m.group(2), "doc": doc})
         elif stack and stack[-1][0] in ("message", "oneof") and (
-            m := re.match(r"^(repeated\s+|optional\s+)?(map<[^>]+>|[\w.]+)\s+(\w+)\s*=\s*(\d+)\s*;$", stmt)
+            m := re.match(
+                r"^(repeated\s+|optional\s+)?(map<[^>]+>|[\w.]+)\s+(\w+)\s*=\s*(\d+)"
+                r"\s*(\[\s*deprecated\s*=\s*true\s*\])?\s*;$",
+                stmt,
+            )
         ):
             owner = next(r for k, r in reversed(stack) if k == "message")
             oneof = stack[-1][1]["name"] if stack[-1][0] == "oneof" else None
             owner["fields"].append({
                 "label": (m.group(1) or "").strip(), "type": m.group(2), "name": m.group(3),
                 "number": m.group(4), "doc": doc, "oneof": oneof,
+                "deprecated": bool(m.group(5)),
             })
         elif re.match(r"^(syntax|package|option|import|reserved)\b", stmt):
             pass
@@ -364,7 +369,11 @@ def render_api():
             out.append("| Field | Type | Number | Description |\n|---|---|---|---|")
             for f in m["fields"]:
                 t = (f["label"] + " " if f["label"] else "") + type_link(f["type"], known)
-                doc = (f"One of `{f['oneof']}`. " if f["oneof"] else "") + f["doc"]
+                doc = (
+                    ("**Deprecated.** " if f["deprecated"] else "")
+                    + (f"One of `{f['oneof']}`. " if f["oneof"] else "")
+                    + f["doc"]
+                )
                 out.append(f"| `{f['name']}` | {t} | {f['number']} | {cell(doc)} |")
             out.append("")
         out.append("## Enums\n")

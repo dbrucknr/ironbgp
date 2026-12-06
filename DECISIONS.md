@@ -2728,3 +2728,107 @@ report, had to know the lists.
 - A crate found from the repository root by its manifest directory
   (`CARGO_MANIFEST_DIR`) is now two levels below it, not one; the build scripts and
   tests that do this say so.
+
+---
+
+## ADR-061 — A request that changes state is answered within the limit it was sent under
+
+**Date:** 2026-12
+**Status:** Accepted
+
+### Context
+
+`OriginateRoutes` took the state lock, committed the batch, and then answered each
+route with what every peer had for it in its Adj-RIB-Out (`OriginatedRouteResult`:
+the prefix and one `AdvertisedNextHop` per peer). The response grew with routes times
+peers and was built after the commit; the request was taken up to tonic's default
+4 MiB. A client then saw an error for a batch that had been applied
+([#461](https://github.com/dbrucknr/pathvector/issues/461)): a controller that retries
+loops on a batch that keeps succeeding, and one that gives up believes routes are
+missing that are advertised.
+
+Measured on `main` before this change, with tonic's generic client at its default
+4 MiB receive limit (`crates/pathvectord/tests/originate_response_bound.rs`): 50,000
+/32s (a 1.3 MB request) to four established peers drew a 5,900,306-byte response, the
+client got `OUT_OF_RANGE`, and `ListOriginatedRoutes` held all 50,000 routes. A
+request of exactly 4 MiB drew 6,214,155 bytes with one peer and 17,035,080 with four.
+
+ENGINEERING_PRINCIPLES.md: "A response must fit within the limits of the requests it
+answers", and a bound that is reached refuses before applying anything, with a
+documented error, and shows when it is hit.
+
+### Decision
+
+1. **`OriginateRoutesResponse` carries the count and the persistence class only.**
+   `results` stays in the schema, marked `deprecated`, and is always empty. What each
+   peer has for each route is read with `ListOriginatedRoutes`
+   (`Route.advertised_next_hops`), which pages by encoded size (3 MiB). The response is
+   at most 8 bytes: field 1 (`count`, a `uint32`: a tag byte and at most 5 varint
+   bytes) and field 2 (`persistence`: 2 bytes). That does not depend on the request,
+   the routes or the number of peers, so every batch the daemon accepts is answered
+   within any client's limit.
+2. **The request limit is stated, not inherited.** `grpc::MAX_REQUEST_BYTES` (4 MiB,
+   gRPC's usual default) is set on every service. tonic refuses a larger request with
+   `OUT_OF_RANGE` while decoding it, before the method runs, so nothing is applied.
+   The proto documents the status for every RPC, and the daemon returns `OUT_OF_RANGE`
+   for nothing else.
+3. **The refusal is counted.** A server layer (`management::CountTooLarge`) counts
+   `OUT_OF_RANGE` answers in `pathvectord_grpc_requests_too_large_total{method}` and
+   logs a warning.
+4. **`pathvector-client`'s `OriginateRoutesOutcome` loses `results`** (and
+   `OriginatedPrefix` goes): a field that is always empty would read as "no peer has
+   this route". The client docs say `OUT_OF_RANGE`, which is what tonic returns for a
+   size refusal at either end, where they said `RESOURCE_EXHAUSTED`.
+
+### Rationale
+
+- A size may affect performance, never correctness. With a constant response, a batch
+  of any size up to the request limit is either applied and answered, or refused whole
+  before the lock is taken. Nothing depends on choosing a batch small enough.
+- **Rejected: refuse before committing a batch whose per-peer response would not fit.**
+  The response would depend on how many sessions are established at that moment, so the
+  same batch could be accepted now and refused a minute later, and the largest
+  acceptable batch would shrink with every peer. The bound would have to be a
+  worst case (next hops of up to 39 characters), so it would refuse batches that fit.
+  The per-peer list would still be built under the write lock, routes times peers, which
+  is the hold #281 is about.
+- **Rejected: an opt-in flag for the per-peer list.** Whoever sets it is back at the
+  first problem and needs the check above anyway.
+- **Rejected: a result per route with its canonical prefix but no peers.** The
+  response is then about the size of the request, plus its own fields: a 4 MiB request
+  of entries that are only a prefix gets back slightly more than 4 MiB, so a size check
+  is still needed. The canonical prefix is something a client can compute (clear the
+  host bits) or read from `ListOriginatedRoutes`.
+- **Rejected: raising the client's receive limit.** It moves the failure to a larger
+  batch or more peers; it does not remove it.
+- The per-peer observation was never a delivery receipt (ADR-018); reading it from the
+  listing loses nothing it promised, and the listing already bounds each page.
+
+### Other RPCs checked for the same shape
+
+- **`OriginateRoute`** lists one `AdvertisedNextHop` per peer with an entry for the
+  prefix: at most about 84 bytes each (two 39-character addresses and their tags), so
+  4 MiB needs about 50,000 peers with an entry. It grows with peers, not with the
+  request, and stays as it is: it is the per-call next-hop feedback ADR-018 asks for.
+- **`WithdrawOriginatedRoute(s)`, `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`,
+  `CompleteReplay`, `SetImportDefault`, `SetExportDefault`, `ClearStoredPolicy`**
+  answer with fixed-size messages (a count, a persistence class, an outcome).
+- **Listings** (`ListPeers`, `ListRoutes`, `ListCandidates`, `ListOriginatedRoutes`,
+  `ListStoredPolicies`) and the RPKI reads change nothing, so a response over a
+  client's limit fails a read, not a write. `ListOriginatedRoutes` pages by bytes;
+  `ListRoutes` pages by count, and a page size of 0 is the whole table
+  ([#115](https://github.com/dbrucknr/pathvector/issues/115)).
+- **Watch streams** send one event per message.
+
+### Consequences
+
+- A client that read `results` from `OriginateRoutes` gets an empty list. One that
+  compared each peer's next hop with the one it asked for must read
+  `ListOriginatedRoutes` instead, or ask for `NEXT_HOP_REQUIREMENT_EXACT`. Nothing in
+  this repository read it but `pathvector-client`, which no longer exposes it.
+- A request over 4 MiB is refused for every RPC, as before, but now with a documented
+  status and a metric.
+- `tests/originate_response_bound.rs` drives the bound from both sides with 1 and 4
+  peers: a request of exactly 4 MiB is applied and answered in the same 8 bytes with
+  either; one of 4 MiB + 1 is refused, applies nothing (read back with
+  `ListOriginatedRoutes`) and is counted.
