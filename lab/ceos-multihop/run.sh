@@ -46,6 +46,10 @@ router_state() {
 
 for line in "${cases[@]}"; do
     read -r case speaker router expect <<<"$line"
+    # PV_LAB_CASES="gtsm gtsm-one-hop" runs only those.
+    if [ -n "${PV_LAB_CASES:-}" ] && ! [[ " $PV_LAB_CASES " == *" $case "* ]]; then
+        continue
+    fi
     name="pvmh-$case-$$"
     dir="$out/$case"
     mkdir -p "$dir"

@@ -14,7 +14,7 @@ speaker 198.51.100.2/24  --eth1--  mid  --eth2--  router (cEOS) 203.0.113.1/24
 |---|---|---|---|---|
 | `multihop` | `ebgp_multihop = 2` | `ebgp-multihop 2` | both sessions Established | the setting reaches a peer two hops away |
 | `default` | nothing | `ebgp-multihop 2` | neither Established | control: the eBGP default is TTL 1, which dies at `mid` |
-| `gtsm` | `ttl_security_hops = 2` | `ttl maximum-hops 2` | both Established | GTSM: the speaker sends at 255 and accepts 254 |
+| `gtsm` | `ttl_security_hops = 2` | `ttl maximum-hops 2` (plus `ebgp-multihop 2`, which EOS needs for a peer off its connected subnets) | both Established | GTSM: the speaker sends at 255 and accepts 254 |
 | `gtsm-one-hop` | `ttl_security_hops = 1` | `ttl maximum-hops 2` | neither Established | control: the speaker's kernel drops the router's packets, which arrive at 254 |
 
 ```sh

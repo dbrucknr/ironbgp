@@ -3435,5 +3435,19 @@ the changelog and the README. A `traceroute` counts the hops.
 - `pathvectord`: `peer_session` gives each peer type its TTL; validation and
   `pathvectord check` refuse each invalid combination with a message naming the key
   (`validation/tests.rs`, `tests/check_command.rs`).
-- Against a router: see the containerlab run recorded in the pull request for #338.
+- Against a router, `lab/ceos-multihop` (Arista cEOS 4.32.0F two IP hops away
+  through a Linux router, IPv4 and IPv6, image built from this change), judged by
+  the router's own neighbor state, 2026-12-06:
+  - `ebgp_multihop = 2` with the router's `ebgp-multihop 2`: both sessions Established.
+  - Control, the default (TTL 1): neither came up in 180 s. The router stayed in
+    OpenSent, and `mid` sent 42 ICMPv4 and 55 ICMPv6 Time Exceeded: our packets
+    died at the first hop.
+  - `ttl_security_hops = 2` with the router's `ttl maximum-hops 2` (EOS also needs
+    `ebgp-multihop` for a peer off its connected subnets, and still reports "TTL is
+    255"): both sessions Established.
+  - Control, `ttl_security_hops = 1`: neither came up. The router reached
+    OpenConfirm, so our OPEN, sent at 255, reached it over a connection the router
+    opened. Its OPEN and KEEPALIVE, arriving at 254, were dropped by the speaker's
+    kernel (`TCPMinTTLDrop` 131). The router's handshake itself was not checked,
+    as stated above.
 
