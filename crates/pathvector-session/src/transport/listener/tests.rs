@@ -764,3 +764,63 @@ fn refusals_say_which_peer_and_why() {
         assert!(text.contains(needle), "{rejection:?}: {text}");
     }
 }
+
+// ── TTL of the listening socket (issue #338, ADR-065) ────────────────────────
+
+/// The listening socket, and its replacement after a key change, sends at
+/// TTL 255, the value RFC 5082 §3 requires of every packet of a GTSM session:
+/// the SYN-ACK of a passive open leaves from it before any session can set
+/// its own TTL. Read back from the kernel, both families.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_listening_socket_sends_at_ttl_255() {
+    use crate::transport::ttl::{self, IpFamily};
+
+    let read = |l: &BgpListener<FakePort>, family| {
+        ttl::read_back(l.listener.as_ref().expect("bound"), family).unwrap()
+    };
+    let keys = keys(Outcome::Ok);
+    let mut l = bind(&keys);
+    assert_eq!(read(&l, IpFamily::V4), (255, 0));
+
+    // A key installed while listening makes the listener replace its socket.
+    let _ = keys.set_peer(LOOPBACK, required("k")).unwrap();
+    l.replace_socket().unwrap();
+    assert_eq!(read(&l, IpFamily::V4), (255, 0), "the replacement socket");
+
+    let v6_keys = self::keys(Outcome::Ok);
+    if let Ok(l6) = BgpListener::bind("[::1]:0".parse().unwrap(), v6_keys) {
+        assert_eq!(read(&l6, IpFamily::V6), (255, 0));
+    } else {
+        eprintln!("no IPv6 loopback: IPv6 case skipped");
+    }
+}
+
+/// On the wire: a GTSM peer (a client that drops anything below TTL 255)
+/// completes its handshake with the listener, so the SYN-ACK arrived at 255.
+/// Without the listener's TTL the SYN-ACK leaves at the OS default and the
+/// client's connect times out.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_gtsm_peer_completes_its_handshake_with_the_listener() {
+    use crate::transport::ttl::{self, IpFamily, SessionTtl};
+
+    let keys = keys(Outcome::Ok);
+    let mut l = bind(&keys);
+    let client = tokio::net::TcpSocket::new_v4().unwrap();
+    ttl::apply(
+        &client,
+        IpFamily::V4,
+        SessionTtl::Gtsm(ttl::GtsmHops::new(1).unwrap()),
+    )
+    .unwrap();
+    let connected = tokio::time::timeout(Duration::from_secs(5), client.connect(l.local_addr()))
+        .await
+        .expect("the SYN-ACK must reach a client requiring TTL 255")
+        .unwrap();
+    let inbound = tokio::time::timeout(Duration::from_secs(5), l.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inbound.peer(), connected.local_addr().unwrap());
+}

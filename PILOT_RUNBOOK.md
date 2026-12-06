@@ -277,6 +277,7 @@ read_clients  = ["dns:monitor.example"]
 address                = "198.51.100.1"     # null-routing peer
 remote_as              = 64513
 export_default         = "accept"           # RFC 8212: eBGP exports nothing otherwise
+ebgp_multihop          = 2                  # router hops to the peer; eBGP sends at TTL 1 without it (ADR-065)
 originated_next_hop_v4 = "rewrite"          # or "preserve" for next-hop signalling
 idle_hold_time         = 1                  # under graceful_restart_time (RFC 4724 §4.2)
 connect_retry_time     = 5                  # pilot: 5-10 s, see "Timing after a loss"

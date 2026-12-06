@@ -122,6 +122,8 @@ mod tests {
 
     fn peer_cfg(idx: u8) -> config::PeerConfig {
         config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: IpAddr::V4(peer_ip(idx)),
             port: 179,
             remote_as: peer_as(idx),

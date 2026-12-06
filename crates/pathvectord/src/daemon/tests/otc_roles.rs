@@ -16,6 +16,8 @@ fn make_state_with_roles(
     let peer_configs: Vec<config::PeerConfig> = peers
         .iter()
         .map(|&(address, remote_as, role)| config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address,
             port: 179,
             remote_as,
@@ -616,6 +618,8 @@ fn test_peer_role_egress_blocks_leaked_route_and_attaches_clean_one() {
     let peer_plain: Ipv4Addr = "10.0.0.4".parse().unwrap();
     state.add_peer(
         &config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: IpAddr::V4(peer_plain),
             port: 179,
             remote_as: 65004,
@@ -835,6 +839,8 @@ fn test_ipv6_egress_otc_block_and_attach() {
     let peer_plain: Ipv4Addr = "10.0.0.4".parse().unwrap();
     state.add_peer(
         &config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: IpAddr::V4(peer_plain),
             port: 179,
             remote_as: 65004,

@@ -2657,6 +2657,7 @@ dependencies = [
  "proptest",
  "rtnetlink",
  "smallvec",
+ "socket2",
  "tokio",
 ]
 

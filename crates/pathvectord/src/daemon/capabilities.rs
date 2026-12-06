@@ -268,6 +268,43 @@ pub(super) fn negotiates_ipv4_unicast(peer_capabilities: &[Capability]) -> bool 
     families.peek().is_none() || families.any(|f| f == AfiSafi::IPV4_UNICAST)
 }
 
+/// The TTL of `peer`'s session (ADR-065): `ttl_security_hops` (RFC 5082
+/// GTSM), else `ebgp_multihop`, else 1 for an eBGP or confederation-member
+/// session and the operating system's default for iBGP.
+///
+/// Validation refuses a value outside its range and the two keys together,
+/// so neither reaches here; if one did, the session would get the default
+/// for its type and the error is logged.
+pub(super) fn session_ttl(peer: &config::PeerConfig, peer_type: PeerType) -> SessionTtl {
+    let default = match peer_type {
+        // `Local` (locally originated routes) is never a session's type.
+        PeerType::Internal | PeerType::Local => SessionTtl::OsDefault,
+        PeerType::External | PeerType::ConfedMember => SessionTtl::SINGLE_HOP,
+    };
+    let chosen = match (peer.ttl_security_hops, peer.ebgp_multihop) {
+        (Some(hops), None) => u8::try_from(hops)
+            .ok()
+            .and_then(GtsmHops::new)
+            .map(SessionTtl::Gtsm),
+        (None, Some(ttl)) => u8::try_from(ttl)
+            .ok()
+            .and_then(std::num::NonZeroU8::new)
+            .map(SessionTtl::Hops),
+        (None, None) => Some(default),
+        (Some(_), Some(_)) => None,
+    };
+    chosen.unwrap_or_else(|| {
+        tracing::error!(
+            peer = %peer.address,
+            ebgp_multihop = ?peer.ebgp_multihop,
+            ttl_security_hops = ?peer.ttl_security_hops,
+            "invalid TTL settings reached the session (validation should have refused them); \
+             using {default}"
+        );
+        default
+    })
+}
+
 /// The session `peer` is spawned with, and the capabilities it reconnects
 /// with once it has been Established: for the static peers, `AddPeer`, and the replacement of a dead
 /// session task (ADR-032), which must not differ.
@@ -282,6 +319,7 @@ pub(super) fn peer_session(
     let SessionCapabilities { open, reconnect } =
         cfg.capabilities(effective_role(peer, cfg.local_as), public_as, history);
     let session_cfg = SessionConfig {
+        ttl: session_ttl(peer, peer_type),
         close_drains: cfg.close_drains.clone(),
         local_as: cfg.local_as,
         public_as,
@@ -303,6 +341,109 @@ pub(super) fn peer_session(
         send_hold_time: SendHoldTime::RECOMMENDED,
     };
     (session_cfg, reconnect)
+}
+
+#[cfg(test)]
+mod session_ttl_tests {
+    use std::num::NonZeroU8;
+
+    use pathvector_session::transport::ttl::{GtsmHops, SessionTtl};
+    use pathvector_types::PeerType;
+
+    use super::session_ttl;
+    use crate::config::Config;
+
+    fn peer(extra: &str) -> crate::config::PeerConfig {
+        let text = format!(
+            "[daemon]\nlocal_as = 65001\nbgp_id = \"192.0.2.1\"\n\
+             [[peers]]\naddress = \"198.51.100.1\"\nremote_as = 64496\n{extra}\n"
+        );
+        toml::from_str::<Config>(&text).unwrap().peers.remove(0)
+    }
+
+    /// ADR-065: eBGP and confederation members default to a single hop, iBGP
+    /// to the OS default; each key overrides that whatever the type.
+    #[test]
+    fn defaults_and_overrides() {
+        let plain = peer("");
+        assert_eq!(
+            session_ttl(&plain, PeerType::External),
+            SessionTtl::SINGLE_HOP
+        );
+        assert_eq!(
+            session_ttl(&plain, PeerType::ConfedMember),
+            SessionTtl::SINGLE_HOP
+        );
+        assert_eq!(
+            session_ttl(&plain, PeerType::Internal),
+            SessionTtl::OsDefault
+        );
+        assert_eq!(
+            session_ttl(&peer("ebgp_multihop = 2"), PeerType::External),
+            SessionTtl::Hops(NonZeroU8::new(2).unwrap())
+        );
+        assert_eq!(
+            session_ttl(&peer("ttl_security_hops = 1"), PeerType::External),
+            SessionTtl::Gtsm(GtsmHops::new(1).unwrap())
+        );
+        assert_eq!(
+            session_ttl(&peer("ttl_security_hops = 2"), PeerType::Internal),
+            SessionTtl::Gtsm(GtsmHops::new(2).unwrap())
+        );
+    }
+
+    /// `peer_session`, which static peers, `AddPeer` and a replaced session
+    /// task all use, gives the session this TTL.
+    #[test]
+    fn the_spawned_session_gets_it() {
+        let spawn = super::SpawnConfig {
+            close_drains: pathvector_session::transport::CloseDrains::default(),
+            local_as: 65001,
+            local_bgp_id: std::net::Ipv4Addr::new(192, 0, 2, 1),
+            hold_time: 90,
+            graceful_restart_time: 0,
+            configured_restarting: false,
+            first_open_forwarding: super::ForwardingState::NotPreserved,
+            confederation_id: None,
+            startup_instant: std::time::Instant::now(),
+            md5_enforcement: pathvector_session::transport::tcp_md5::Md5Enforcement::Required,
+        };
+        let session = |extra: &str, remote_as: u32| {
+            let mut p = peer(extra);
+            p.remote_as = remote_as;
+            super::peer_session(&p, &spawn, super::SessionHistory::NeverEstablished)
+                .0
+                .ttl
+        };
+        assert_eq!(session("", 64496), SessionTtl::SINGLE_HOP);
+        assert_eq!(session("", 65001), SessionTtl::OsDefault, "iBGP");
+        assert_eq!(
+            session("ebgp_multihop = 2", 64496),
+            SessionTtl::Hops(NonZeroU8::new(2).unwrap())
+        );
+        assert_eq!(
+            session("ttl_security_hops = 1", 64496),
+            SessionTtl::Gtsm(GtsmHops::new(1).unwrap())
+        );
+    }
+
+    /// Values validation refuses fall back to the type's default rather than
+    /// to something weaker or stronger than configured.
+    #[test]
+    fn invalid_values_fall_back_to_the_default() {
+        for extra in [
+            "ebgp_multihop = 0",
+            "ttl_security_hops = 0",
+            "ttl_security_hops = 255",
+            "ebgp_multihop = 2\nttl_security_hops = 1",
+        ] {
+            assert_eq!(
+                session_ttl(&peer(extra), PeerType::External),
+                SessionTtl::SINGLE_HOP,
+                "{extra}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

@@ -24,6 +24,8 @@ fn test_daemon_state_new_ebgp_gets_reject_default_when_omitted() {
     let peer_ip: IpAddr = "10.0.0.2".parse().unwrap();
     let (tx, _rx) = mpsc::channel(1);
     let peers = vec![config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: peer_ip,
         port: 179,
         remote_as: 65002,
@@ -373,6 +375,8 @@ fn test_propagate_to_all_peers_next_hop_self_rewrites_ibgp_next_hop() {
 
     let (tx, mut rx) = mpsc::channel(64);
     let peer_configs = vec![config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: peer_ip,
         port: 179,
         remote_as: 65001, // iBGP — same AS
@@ -463,6 +467,8 @@ fn test_on_established_export_reject_sends_nothing() {
     let peer_ip: IpAddr = "10.0.0.2".parse().unwrap();
     let (tx, _rx) = mpsc::channel(64);
     let peers = vec![config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: peer_ip,
         port: 179,
         remote_as: 65002,

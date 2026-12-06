@@ -27,6 +27,8 @@ fn make_state_with_limit(
     let mut receivers = HashMap::new();
     receivers.insert(IpAddr::V4(PEER_IP), rx);
     let peer_configs = vec![config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: IpAddr::V4(PEER_IP),
         port: 179,
         remote_as: PEER_AS,
@@ -187,6 +189,8 @@ fn no_idle_hold_without_restart() {
 fn no_limit_when_unconfigured() {
     let (tx, _rx) = mpsc::channel::<UpdateMessage>(256);
     let peer_configs = vec![config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: IpAddr::V4(PEER_IP),
         port: 179,
         remote_as: PEER_AS,
@@ -240,6 +244,8 @@ fn no_limit_when_unconfigured() {
 fn add_peer_populates_max_prefix_maps() {
     let (tx, _rx) = mpsc::channel::<UpdateMessage>(256);
     let peer_cfg = config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: IpAddr::V4(PEER_IP),
         port: 179,
         remote_as: PEER_AS,
@@ -388,6 +394,8 @@ fn make_state_for_loop(
     tokio::spawn(async move { while update_rx.recv().await.is_some() {} });
     let (stop_tx, stop_rx) = mpsc::channel::<SessionCommand>(8);
     let peer_cfg = config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: peer_ip,
         port: 179,
         remote_as: peer_as,
@@ -818,6 +826,8 @@ fn announce_from(peer_ip: IpAddr, peer_as: u32, prefixes: &[&str]) -> UpdateMess
 
 fn peer_cfg(address: IpAddr, remote_as: u32, v4_limit: Option<u32>) -> config::PeerConfig {
     config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address,
         port: 179,
         remote_as,
@@ -963,6 +973,8 @@ fn cease_when_v6_limit_exceeded() {
     senders.insert(IpAddr::V4(peer_ip), tx);
 
     let cfg = config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: IpAddr::V4(peer_ip),
         port: 179,
         remote_as: 65099,

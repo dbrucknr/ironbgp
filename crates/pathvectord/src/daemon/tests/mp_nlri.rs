@@ -425,6 +425,8 @@ fn test_import_default_v6_falls_back_to_import_default() {
     let peer_ip: IpAddr = "10.0.0.2".parse().unwrap();
     let (tx, _rx) = mpsc::channel(1);
     let peers = vec![config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: peer_ip,
         port: 179,
         remote_as: 65002, // eBGP
@@ -483,6 +485,8 @@ fn test_import_default_v6_overrides_import_default() {
     let peer_ip: IpAddr = "10.0.0.2".parse().unwrap();
     let (tx, _rx) = mpsc::channel(1);
     let peers = vec![config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: peer_ip,
         port: 179,
         remote_as: 65002, // eBGP

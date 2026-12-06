@@ -1,0 +1,27 @@
+# pathvectord in the ceos-multihop lab, case `gtsm-one-hop` (a negative
+# control): `gtsm.toml` with `ttl_security_hops = 1`. The speaker now accepts
+# only TTL 255, but the router's packets arrive at 254 after `mid`, so the
+# speaker's kernel drops them and the session must not come up.
+
+[daemon]
+local_as    = 64496
+bgp_id      = "198.51.100.2"
+local_ipv6  = "2001:db8:100::2"
+fib_install = false
+management  = { address = "127.0.0.1", allow_insecure = true }
+
+[[peers]]
+address            = "203.0.113.1"
+remote_as          = 64497
+import_default     = "reject"
+export_default     = "accept"
+connect_retry_time = 5
+ttl_security_hops  = 1
+
+[[peers]]
+address            = "2001:db8:400::1"
+remote_as          = 64497
+import_default     = "reject"
+export_default     = "accept"
+connect_retry_time = 5
+ttl_security_hops  = 1

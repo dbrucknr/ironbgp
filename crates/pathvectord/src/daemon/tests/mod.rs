@@ -165,6 +165,8 @@ pub(super) fn make_state_configured(
         .iter()
         .map(|&(address, remote_as)| {
             let mut peer = config::PeerConfig {
+                ebgp_multihop: None,
+                ttl_security_hops: None,
                 address,
                 port: 179,
                 remote_as,
@@ -364,6 +366,8 @@ pub(super) fn make_rr_state(
     let peer_configs: Vec<config::PeerConfig> = clients
         .iter()
         .map(|&address| config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: IpAddr::V4(address),
             port: 179,
             remote_as: local_as,
@@ -390,6 +394,8 @@ pub(super) fn make_rr_state(
             blackhole_authorized_prefixes: None,
         })
         .chain(non_clients.iter().map(|&address| config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: IpAddr::V4(address),
             port: 179,
             remote_as: local_as,

@@ -32,6 +32,7 @@ const KEEPALIVE: u8 = 4;
 async fn start_requiring_ipv6() -> (SpawnedSessionHandle, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let handle = spawn(SessionConfig {
+        ttl: pathvector_session::transport::ttl::SessionTtl::OsDefault,
         close_drains: pathvector_session::transport::CloseDrains::default(),
         local_as: 65001,
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),

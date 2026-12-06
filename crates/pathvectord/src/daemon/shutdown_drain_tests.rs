@@ -99,6 +99,7 @@ fn daemon_sessions(
 
 fn session_config(peer_addr: std::net::SocketAddr, close_drains: CloseDrains) -> SessionConfig {
     SessionConfig {
+        ttl: pathvector_session::transport::ttl::SessionTtl::OsDefault,
         close_drains,
         local_as: LOCAL_AS,
         local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
@@ -603,6 +604,8 @@ async fn the_daemon_hands_its_drains_to_every_session_it_spawns() {
         md5_enforcement: Default::default(),
     };
     let peer = crate::config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
         port: 179,
         remote_as: PEER_AS,

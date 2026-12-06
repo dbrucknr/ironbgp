@@ -733,6 +733,8 @@ fn peer_config(
     scope: Option<BlackholeScope>,
 ) -> crate::config::PeerConfig {
     crate::config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address,
         port: 179,
         remote_as: AS_A,
