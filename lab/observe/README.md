@@ -258,6 +258,14 @@ Drive it:
 ./burst.py unload --count 3000
 ```
 
+`cycles` never waits without bound. A mark the exporter keeps answering 503
+(e.g. `marks.log` cannot be replayed) stops the run after `--mark-deadline`
+(default 3 × `--settle`, which should match the exporter's). Any failure
+(an RPC, a refused mark, the exporter unreachable, Ctrl-C) prints the reason,
+withdraws the target's route so the lab is not left blocked (or says that
+it could not), and exits 1. `tools/pathvector-lab/tests/burst_script.rs`
+runs it against an exporter that refuses every mark.
+
 ### Keeping the data
 
 Before destroying the lab:

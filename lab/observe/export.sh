@@ -17,7 +17,8 @@ set -eu
 dir=${1:?usage: export.sh DIR}
 prom=${PV_OBS_PROMETHEUS_URL:-http://127.0.0.1:9090}
 mkdir -p "$dir"
-name=$(curl -fsS -X POST "$prom/api/v1/admin/tsdb/snapshot" |
+# Bounded: curl has no timeout of its own.
+name=$(curl -fsS --connect-timeout 5 --max-time 120 -X POST "$prom/api/v1/admin/tsdb/snapshot" |
     sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
 [ -n "$name" ] || { echo "export.sh: no snapshot name from $prom" >&2; exit 1; }
 docker cp "clab-pv-observe-prometheus:/prometheus/snapshots/$name" "$dir/prometheus"

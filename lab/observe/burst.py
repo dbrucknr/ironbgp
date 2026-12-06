@@ -13,7 +13,10 @@ end it waits until every mark it made is judged (each window is final
 --settle seconds after it closes; README.md), then prints the cycles' own
 p50/p99/max from GET /cycles, and the time the client itself took per RPC:
 the measured latency includes the client's start (a process per RPC), which
-`rpc` shows.
+`rpc` shows. Every wait is bounded: a mark the exporter keeps answering 503
+(e.g. marks.log unreadable) stops the run after --mark-deadline (default
+3 x --settle). Any failure stops it with the reason, withdraws the target's
+route so the lab is not left blocked, and exits 1.
 
 `load` and `unload` send one OriginateRoutes / WithdrawOriginatedRoutes RPC
 with grpcurl (pinned image, gRPC reflection on the speaker). The routes carry
@@ -81,21 +84,39 @@ def unload(args):
     print(f"withdrew {r.get('count', 0)} routes in {time.time() - t0:.2f}s (wall, docker run included)")
 
 
+class Stop(Exception):
+    """The experiment cannot go on; the message says why."""
+
+
 def rpc(argv):
     env = dict(os.environ, PATHVECTOR_ADDRESS=ADDRESS)
     t0 = time.time()
-    r = subprocess.run([CLI, *argv], capture_output=True, text=True, env=env, timeout=30)
+    try:
+        r = subprocess.run([CLI, *argv], capture_output=True, text=True, env=env, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Stop(f"{CLI} {' '.join(argv)}: {e}") from e
     t1 = time.time()
     if r.returncode != 0:
-        sys.exit(f"{CLI} {' '.join(argv)}: {r.stderr.strip()}")
+        raise Stop(f"{CLI} {' '.join(argv)}: {r.stderr.strip()}")
     return t0, t1 - t0
 
 
-def mark(dst, op, t):
-    """Posts a mark. 503 (the exporter has not read the current run yet) is
-    retried; it is late (409) once --settle has passed. Any other refusal
-    raises."""
+def refusal(e):
+    """The exporter's reason for an HTTP error: its body, or the status."""
+    try:
+        body = e.read().decode(errors="replace").strip()
+    except OSError:
+        body = ""
+    return f"HTTP {e.code}: {body or e.reason}"
+
+
+def mark(dst, op, t, deadline):
+    """Posts a mark. 503 (the exporter has not read the current run, or
+    cannot: marks.log unreadable) is retried until `deadline` seconds have
+    passed, then stops the experiment with the exporter's reason. Any other
+    refusal (409: late) or a connection failure stops it at once."""
     body = json.dumps({"dst": dst, "op": op, "t": t}).encode()
+    end = time.monotonic() + deadline
     while True:
         req = urllib.request.Request(f"{PROBE}/mark", data=body, method="POST",
                                      headers={"Content-Type": "application/json"})
@@ -104,8 +125,14 @@ def mark(dst, op, t):
                 resp.read()
                 return
         except urllib.error.HTTPError as e:
+            why = refusal(e)
             if e.code != 503:
-                raise
+                raise Stop(f"mark {op} at {t}: refused, {why}") from e
+        except OSError as e:
+            raise Stop(f"mark {op} at {t}: {PROBE} unreachable: {e}") from e
+        if time.monotonic() >= end:
+            raise Stop(f"mark {op} at {t}: still refused after {deadline:g}s "
+                       f"(--mark-deadline), {why}")
         time.sleep(0.05)
 
 
@@ -115,28 +142,56 @@ def pct(xs, q):
 
 
 def cycles(args):
+    """Runs the cycles. If any step fails (an RPC, a mark refused or not
+    accepted within --mark-deadline, the exporter unreachable, an interrupt),
+    it stops loudly with the reason, withdraws the target's route (the block)
+    so the lab is never left blocked, and exits 1."""
+    prefix = f"{args.dst}/{128 if ':' in args.dst else 32}"
+    try:
+        run_cycles(args, prefix)
+    except (Stop, KeyboardInterrupt) as e:
+        print(f"burst.py: stopped: {e or 'interrupted'}", file=sys.stderr)
+        print(f"burst.py: withdrawing {prefix} (the block)", file=sys.stderr)
+        try:
+            rpc(["route", "withdraw", prefix])
+            print(f"burst.py: withdrew {prefix}", file=sys.stderr)
+        except Stop as w:
+            print(f"burst.py: could not withdraw {prefix}: {w}; "
+                  "the target may still be blocked", file=sys.stderr)
+        sys.exit(1)
+
+
+def judged(args, start):
+    try:
+        with urllib.request.urlopen(f"{PROBE}/cycles?since={start}", timeout=5) as resp:
+            return [r for r in json.load(resp) if r["dst"] == args.dst]
+    except urllib.error.HTTPError as e:
+        raise Stop(f"GET /cycles: {refusal(e)}") from e
+    except OSError as e:
+        raise Stop(f"GET /cycles: {PROBE} unreachable: {e}") from e
+
+
+def run_cycles(args, prefix):
     family = 6 if ":" in args.dst else 4
-    prefix = f"{args.dst}/{128 if family == 6 else 32}"
     start = time.time()
     rpcs = {"block": [], "unblock": []}
     for i in range(args.n):
         t, d = rpc(["route", "originate", prefix, "--next-hop", NEXT_HOP[family],
                     "--community", BLOCK_COMMUNITY])
-        mark(args.dst, "block", t)
+        mark(args.dst, "block", t, args.mark_deadline)
         rpcs["block"].append(d)
         time.sleep(args.hold)
         t, d = rpc(["route", "withdraw", prefix])
-        mark(args.dst, "unblock", t)
+        mark(args.dst, "unblock", t, args.mark_deadline)
         rpcs["unblock"].append(d)
         time.sleep(args.gap)
         if args.verbose:
             print(f"cycle {i + 1}/{args.n}", file=sys.stderr)
     # Every mark is judged once its window is final; the last unblock's once
-    # its first delivered probe is.
+    # its first delivered probe is. Bounded by --wait.
     deadline = time.monotonic() + args.wait
     while True:
-        with urllib.request.urlopen(f"{PROBE}/cycles?since={start}", timeout=5) as resp:
-            rows = [r for r in json.load(resp) if r["dst"] == args.dst]
+        rows = judged(args, start)
         if len(rows) >= 2 * args.n or time.monotonic() > deadline:
             break
         time.sleep(0.5)
@@ -164,9 +219,16 @@ def main():
     c.add_argument("--dst", default="203.0.113.10")
     c.add_argument("--wait", type=float, default=30.0,
                    help="seconds to wait for every mark to be judged")
+    c.add_argument("--settle", type=float, default=5.0,
+                   help="the exporter's --settle (default 5)")
+    c.add_argument("--mark-deadline", type=float, default=None,
+                   help="seconds to keep posting a mark the exporter answers 503 "
+                        "(default 3 x --settle); then stop, withdraw the block, exit 1")
     c.add_argument("--pretty", action="store_true")
     c.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
+    if args.cmd == "cycles" and args.mark_deadline is None:
+        args.mark_deadline = 3 * args.settle
     {"load": load, "unload": unload, "cycles": cycles}[args.cmd](args)
 
 
