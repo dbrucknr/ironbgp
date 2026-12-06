@@ -252,11 +252,21 @@ containerlab management network is reachable from the host only.
 Drive it:
 
 ```sh
-./burst.py load --count 3000          # 3000 /32s from 198.18.0.0/15, one RPC
+./burst.py load --count 3000          # 3000 /32s from 198.18.0.0/15
+./burst.py load --count 1000000 --range 100.64.0.0/10   # a full table, 10,000 per request
 ./burst.py cycles --n 50 --pretty     # 50 block/unblock cycles of 203.0.113.10
 ./burst.py cycles --n 20 --dst 2001:db8:200::10
 ./burst.py unload --count 3000
 ```
+
+`load` and `unload` send `--batch` routes per request (default 10,000).
+pathvectord refuses a request over its 4 MiB decode limit before applying any
+of it (one request of 131,070 routes is about 5.4 MB), so `burst.py` splits a
+refused request in two and sends both halves: every route is sent once, in
+order, whatever the batch size. The router accepts any number of routes from
+the speaker (`maximum-routes 0`); with EOS's default of 12,000 it would end the
+session. `tools/pathvector-lab/tests/burst_script.rs` checks the batching
+against a fake `docker` that refuses large requests.
 
 `cycles` never waits without bound. A mark the exporter keeps answering 503
 (e.g. `marks.log` cannot be replayed) stops the run after `--mark-deadline`
@@ -285,9 +295,19 @@ with `docker cp`; its header shows how to serve it again with any Prometheus,
 or dump every sample as OpenMetrics text with `promtool tsdb dump-openmetrics`.
 The snapshot keeps the gNMI samples with the router's timestamps.
 
-## The dashboard
+## The dashboards
 
-`grafana/dashboards/pathvector-lab.json`, provisioned read-only with the
+**The flow diagram**, `grafana/dashboards/pathvector-flow.json`
+(<http://127.0.0.1:3000/d/pv-observe-flow>), draws the chain of stages of
+[the flow model](../../docs/src/how/flow-model.md) live, each stage coloured by
+how long it was at its bound and each arrow labelled with its rate.
+[FLOW-DIAGRAM.md](FLOW-DIAGRAM.md) explains the colours and maps every box
+and arrow to its metric and query. `tools/pathvector-lab/tests/observe_dashboards.rs`
+(CI's Test job) checks that every dashboard parses and uses the provisioned
+datasource, that the canvas reads only fields its own queries produce, and
+that FLOW-DIAGRAM.md lists each of those queries verbatim.
+
+**Daemon, host and router**, `grafana/dashboards/pathvector-lab.json`, provisioned read-only with the
 Prometheus datasource (`grafana/provisioning/`). Every panel has a
 description in Grafana; in short:
 

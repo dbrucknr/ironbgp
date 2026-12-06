@@ -2,6 +2,7 @@
 """Drives the observe lab from the host: bulk routes, and block/unblock bursts.
 
     burst.py load --count 3000          originate 3000 /32s from 198.18.0.0/15
+    burst.py load --count 1000000 --range 100.64.0.0/10
     burst.py unload --count 3000        withdraw them again
     burst.py cycles --n 50 --hold 0.5 --gap 0.5 [--dst 203.0.113.10]
 
@@ -18,11 +19,16 @@ the measured latency includes the client's start (a process per RPC), which
 3 x --settle). Any failure stops it with the reason, withdraws the target's
 route so the lab is not left blocked, and exits 1.
 
-`load` and `unload` send one OriginateRoutes / WithdrawOriginatedRoutes RPC
-with grpcurl (pinned image, gRPC reflection on the speaker). The routes carry
-the lab block community 64496:666, so the router accepts and installs them:
-its received/installed prefix counts move. 198.18.0.0/15 is the benchmarking
-range (RFC 2544), so nothing here names a real network.
+`load` and `unload` send OriginateRoutes / WithdrawOriginatedRoutes RPCs of
+--batch routes each (default 10,000) with grpcurl (pinned image, gRPC
+reflection on the speaker). pathvectord refuses a request over its 4 MiB
+decode limit before applying any of it; a refused batch is split in two and
+each half sent, so any --batch is correct and only the number of RPCs
+changes. The routes carry the lab block community 64496:666, so the router
+accepts and installs them: its received/installed prefix counts move. They
+are /32s from --range: by default 198.18.0.0/15 (RFC 2544, benchmarking;
+131,070 routes), or for more a larger range such as 100.64.0.0/10 (RFC 6598,
+shared address space), so nothing here names a real network.
 
 Environment: PATHVECTOR_ADDRESS (default http://clab-pv-observe-speaker:51200),
 PV_OBS_CLI (default `pathvector`), PV_OBS_PROBE_URL (default
@@ -51,37 +57,69 @@ CLI = os.environ.get("PV_OBS_CLI", "pathvector")
 PROBE = os.environ.get("PV_OBS_PROBE_URL", "http://127.0.0.1:9102")
 
 
+# What pathvectord answers a request over its decode limit (tonic's default,
+# 4 MiB). Such a request is refused before anything in it is applied.
+TOO_LARGE = "decoded message length too large"
+
+
 def grpcurl(method, request):
+    """Sends one request. Returns (response, None) or (None, the error)."""
     host = ADDRESS.split("://", 1)[-1]
     cmd = ["docker", "run", "--rm", "-i", "--network", os.environ.get("PV_OBS_MGMT_NET", "clab"),
            GRPCURL, "-plaintext", "-max-msg-sz", str(64 << 20), "-d", "@", host, method]
     r = subprocess.run(cmd, input=json.dumps(request), capture_output=True, text=True, timeout=300)
     if r.returncode != 0:
-        sys.exit(f"grpcurl {method}: {r.stderr.strip()}")
-    return json.loads(r.stdout or "{}")
+        return None, r.stderr.strip()
+    return json.loads(r.stdout or "{}"), None
 
 
-def prefixes(count):
-    base = ipaddress.ip_network("198.18.0.0/15")
+def batched(method, key, items, batch):
+    """Sends `items` in order, as `{key: [...]}` requests of at most `batch`
+    items. A request refused as too large was not applied: it is split in two
+    and each half sent in its place. Returns the sum of the responses' counts
+    and the number of requests applied."""
+    total, rpcs = 0, 0
+    todo = [items[i:i + batch] for i in range(0, len(items), batch)]
+    while todo:
+        part = todo.pop(0)
+        r, err = grpcurl(method, {key: part})
+        if err is not None:
+            if TOO_LARGE in err and len(part) > 1:
+                half = len(part) // 2
+                todo[:0] = [part[:half], part[half:]]
+                continue
+            sys.exit(f"grpcurl {method}: {err} ({total} applied in {rpcs} requests before it)")
+        total += int(r.get("count", 0))
+        rpcs += 1
+    return total, rpcs
+
+
+def prefixes(count, within):
+    base = ipaddress.ip_network(within)
+    if base.version != 4:
+        sys.exit("--range must be an IPv4 network")
     if count > base.num_addresses - 2:
-        sys.exit(f"--count at most {base.num_addresses - 2}")
+        sys.exit(f"--count at most {base.num_addresses - 2} in {base}")
     first = int(base.network_address) + 1
     return [f"{ipaddress.ip_address(first + i)}/32" for i in range(count)]
 
 
 def load(args):
     routes = [{"prefix": p, "next_hop": NEXT_HOP[4], "communities": [BLOCK_COMMUNITY_U32]}
-              for p in prefixes(args.count)]
+              for p in prefixes(args.count, args.range)]
     t0 = time.time()
-    r = grpcurl("pathvector.v1.OriginationService/OriginateRoutes", {"routes": routes})
-    print(f"originated {r.get('count', 0)} routes in {time.time() - t0:.2f}s (wall, docker run included)")
+    n, rpcs = batched("pathvector.v1.OriginationService/OriginateRoutes", "routes", routes,
+                      args.batch)
+    print(f"originated {n} routes in {rpcs} requests in {time.time() - t0:.2f}s "
+          "(wall, docker run included)")
 
 
 def unload(args):
     t0 = time.time()
-    r = grpcurl("pathvector.v1.OriginationService/WithdrawOriginatedRoutes",
-                {"prefixes": prefixes(args.count)})
-    print(f"withdrew {r.get('count', 0)} routes in {time.time() - t0:.2f}s (wall, docker run included)")
+    n, rpcs = batched("pathvector.v1.OriginationService/WithdrawOriginatedRoutes", "prefixes",
+                      prefixes(args.count, args.range), args.batch)
+    print(f"withdrew {n} routes in {rpcs} requests in {time.time() - t0:.2f}s "
+          "(wall, docker run included)")
 
 
 class Stop(Exception):
@@ -212,6 +250,12 @@ def main():
     for name in ("load", "unload"):
         s = sub.add_parser(name)
         s.add_argument("--count", type=int, default=3000)
+        s.add_argument("--range", default="198.18.0.0/15",
+                       help="IPv4 network the /32s are taken from, in order "
+                            "(default 198.18.0.0/15)")
+        s.add_argument("--batch", type=int, default=10000,
+                       help="routes per request (default 10000); a request refused as "
+                            "too large is split in two")
     c = sub.add_parser("cycles")
     c.add_argument("--n", type=int, default=50)
     c.add_argument("--hold", type=float, default=0.5)
@@ -227,6 +271,8 @@ def main():
     c.add_argument("--pretty", action="store_true")
     c.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
+    if args.cmd in ("load", "unload") and args.batch < 1:
+        ap.error("--batch must be at least 1")
     if args.cmd == "cycles" and args.mark_deadline is None:
         args.mark_deadline = 3 * args.settle
     {"load": load, "unload": unload, "cycles": cycles}[args.cmd](args)
