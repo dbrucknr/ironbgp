@@ -462,8 +462,12 @@ impl DaemonState {
         let Some(queue) = self.outbound.get_mut(&peer_ip) else {
             return Turn::Stop;
         };
-        let walk = queue.v4.has(Work::Walk) || queue.v6.has(Work::Walk);
-        let later = queue.v4.has(Work::Later) || queue.v6.has(Work::Later);
+        // What can be sent now, not what is pending: walked prefixes that
+        // must wait for End-of-RIB are not walk work yet. Choosing walk work
+        // for them would send nothing, and the turn would end with the later
+        // changes End-of-RIB waits for still unsent, every turn (ADR-062).
+        let walk = queue.v4.can_send(Work::Walk) || queue.v6.can_send(Work::Walk);
+        let later = queue.v4.can_send(Work::Later) || queue.v6.can_send(Work::Later);
         if !later {
             queue.walk_run = WALK_RUN;
         }

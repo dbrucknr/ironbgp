@@ -155,3 +155,55 @@ fn without_the_hold_end_of_rib_follows_the_initial_walk() {
     let sent = sent_to(&mut state, &mut rx, PEER_B);
     assert_eq!(end_of_ribs(&sent), 2, "{sent:?}");
 }
+
+/// ADR-062, decision 3: End-of-RIB after `CompleteReplay` follows the replay
+/// still queued for a peer that is behind, and a pass asked for after the
+/// call (here a ROUTE-REFRESH, RFC 2918 §4) does not stall it. That pass
+/// queues the blocks already sent again, to go after End-of-RIB; the pump
+/// must go on sending the replay, not keep choosing walk work it cannot send
+/// yet (it once did, sending nothing, ever).
+///
+/// The session's queue holds 64 UPDATEs; 200 blocks, each with a
+/// MULTI_EXIT_DISC of its own, need 200.
+#[test]
+fn a_pass_asked_for_after_complete_replay_does_not_stall_end_of_rib() {
+    const BLOCKS: u8 = 200;
+    let (mut state, mut rx) = timed_out_daemon();
+    establish(&mut state);
+    assert_eq!(end_of_ribs(&sent_to(&mut state, &mut rx, PEER_B)), 0);
+    for i in 0..BLOCKS {
+        state.originate_route(
+            RouteBuilder::new(block(i), Origin::Igp, AsPath::new())
+                .next_hop(NextHop::V4(RESOLVABLE_V4))
+                .med(u32::from(i).into())
+                .peer_type(PeerType::Local)
+                .build(),
+        );
+    }
+    state.flush_pending();
+
+    // The peer has read nothing: its queue is full, the rest of the replay
+    // is owed. The controller completes, then the peer asks for a refresh.
+    assert_eq!(state.startup_gate.complete(), ReplayOutcome::TimedOut);
+    state.release_end_of_rib();
+    state.on_route_refresh(IpAddr::V4(PEER_B), AfiSafi::IPV4_UNICAST);
+
+    // The peer reads; each time it has, the pump has room (as the event
+    // loop's wait for room does).
+    let mut seen: Vec<UpdateMessage> = Vec::new();
+    for _ in 0..100 {
+        let read = sent_to(&mut state, &mut rx, PEER_B);
+        seen.extend(read);
+        if seen.iter().any(is_ipv4_eor) {
+            break;
+        }
+        state.pump_peer(IpAddr::V4(PEER_B));
+    }
+    let eor = seen
+        .iter()
+        .position(is_ipv4_eor)
+        .expect("no IPv4 End-of-RIB: the pump stalled");
+    let before: std::collections::HashSet<_> = announced(&seen[..eor]).into_iter().collect();
+    let missing = (0..BLOCKS).filter(|&i| !before.contains(&block(i))).count();
+    assert_eq!(missing, 0, "End-of-RIB came before {missing} blocks");
+}

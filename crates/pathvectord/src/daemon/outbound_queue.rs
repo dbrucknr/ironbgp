@@ -122,9 +122,10 @@
 //! meanwhile goes out as later changes, and so does a follow-up pass.
 //!
 //! The replay so sent is part of the initial update, so `CompleteReplay` sets
-//! a barrier on each session's later changes ([`FamilyQueue::release_end_of_rib`]):
-//! End-of-RIB goes once every change marked before the call has been sent,
-//! however far behind the peer is, and not before. A change marked after the
+//! a barrier on each session's queue ([`ReplayBarrier`]): End-of-RIB goes once
+//! every prefix whose latest change was accepted before the call has been
+//! sent, whichever part of the queue holds it, however far behind the peer
+//! is, and not before. A change marked after the
 //! call does not hold it back: it is not part of the table the controller
 //! declared complete, and is an ordinary later update (RFC 4724 §4: the marker
 //! follows "the initial routing update"); a steady stream of changes would
@@ -448,6 +449,11 @@ impl<A: IpAddress> DirtySet<A> {
         self.entries.contains_key(nlri)
     }
 
+    /// The `seq` `nlri` was marked with, if it is pending.
+    pub(crate) fn seq_of(&self, nlri: &Nlri<A>) -> Option<u64> {
+        self.entries.get(nlri).map(|e| e.seq)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -619,6 +625,43 @@ impl<A: IpAddress> TableWalk<A> {
     }
 }
 
+/// What a [`FamilyQueue`] owed when `CompleteReplay` released its
+/// End-of-RIB (ADR-062). The invariant: End-of-RIB is never sent while a
+/// prefix whose latest change was accepted before the call is unsent,
+/// through any path. [`FamilyQueue::owes_before_replay_barrier`] is its one
+/// check.
+///
+/// These are every place in a session's queue where an unsent prefix can
+/// wait, and how the barrier covers each. A new one must be added here, or
+/// End-of-RIB can overtake what it holds.
+/// - `changes`, changes from outside a walk: those marked before the call
+///   (`seq` below `changes`).
+/// - A walk under way or queued (`walk`, `follow_up`), the initial walk or a
+///   follow-up (export policy re-evaluation, ROUTE-REFRESH): a pass asked for
+///   before the call owes every prefix of its range it has yet to visit, so
+///   End-of-RIB waits until those passes (`walks`) have ended. A prefix such
+///   a pass reaches while it is pending as a later change is moved into
+///   `walked` ([`FamilyQueue::mark_walked`]), so it is covered too.
+/// - `walked`, what those walks found owed: those marked before the last of
+///   them ended (`seq` below `walked`, taken then). A change to a prefix
+///   already here is absorbed into its entry (`mark_change`), which keeps
+///   its `seq`, so it is covered.
+///
+/// `changed_ahead` holds no unsent prefix of its own: it indexes `changes`.
+/// Outside the queue, the coalescing buffers are marked into `changes` before
+/// the barrier is taken (`DaemonState::release_end_of_rib`), and a route held
+/// back by MRAI is one the peer already has from this session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReplayBarrier {
+    /// Passes asked for before the call that have yet to end.
+    walks: u8,
+    /// `walked.next_seq()` when the last of them ended (or at the call, if
+    /// none was under way). Meaningless while `walks > 0`.
+    walked: u64,
+    /// `changes.next_seq()` at the call.
+    changes: u64,
+}
+
 /// One family's share of a [`PeerQueue`].
 #[derive(Debug)]
 pub(crate) struct FamilyQueue<A: IpAddress> {
@@ -643,10 +686,9 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// for this session, written only by `DaemonState::start_peer_queue` and
     /// `DaemonState::release_end_of_rib`.
     pub(crate) awaiting_replay: bool,
-    /// Set when `CompleteReplay` releases End-of-RIB on this session: the
-    /// `seq` of the first later change marked after the call. End-of-RIB
-    /// waits until no change before it is pending (ADR-062).
-    pub(crate) changes_barrier: Option<u64>,
+    /// Set when `CompleteReplay` releases End-of-RIB on this session; see
+    /// [`ReplayBarrier`].
+    pub(crate) replay_barrier: Option<ReplayBarrier>,
     /// Prefixes per UPDATE in the last pump, to size the next one's window.
     pub(crate) prefixes_per_update: usize,
     /// An UPDATE other than End-of-RIB went while End-of-RIB was ready
@@ -665,7 +707,7 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             changed_ahead: HashSet::new(),
             end_of_rib: EndOfRib::NotDue,
             awaiting_replay: false,
-            changes_barrier: None,
+            replay_barrier: None,
             prefixes_per_update: 1,
             #[cfg(test)]
             end_of_rib_overtaken: false,
@@ -768,9 +810,23 @@ impl<A: IpAddress> FamilyQueue<A> {
 
     /// Marks `nlri`, visited by the walk, as owed; `held` says whether the
     /// peer held it before the visit. A prefix already pending as a change
-    /// stays there: one UPDATE, built when it goes, serves both.
+    /// stays there: one UPDATE, built when it goes, serves both. Except one
+    /// changed after `CompleteReplay` that a pass asked for before it reaches:
+    /// the pass owes it before End-of-RIB, so it moves to `walked`
+    /// ([`ReplayBarrier`]).
     pub(crate) fn mark_walked(&mut self, nlri: Nlri<A>, held: bool) {
         let nlri = nlri.masked();
+        if let Some(barrier) = self.replay_barrier
+            && barrier.walks > 0
+            && self
+                .changes
+                .seq_of(&nlri)
+                .is_some_and(|seq| seq >= barrier.changes)
+            && let Some(entry) = self.changes.remove(&nlri)
+        {
+            self.walked.mark(nlri, entry.was_advertised);
+            return;
+        }
         if !self.changes.contains(&nlri) {
             self.walked.mark(nlri, held);
         }
@@ -780,7 +836,8 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// after what it marked if it was the initial walk, and the follow-up, if
     /// any, starts, over a table whose last prefix is now `end`.
     pub(crate) fn finish_walk(&mut self, end: Option<Nlri<A>>) {
-        if let Some(walk) = self.walk.take()
+        let ended = self.walk.take();
+        if let Some(walk) = ended
             && walk.mode == WalkMode::Initial
             && self.end_of_rib == EndOfRib::NotDue
         {
@@ -789,6 +846,13 @@ impl<A: IpAddress> FamilyQueue<A> {
             self.end_of_rib = EndOfRib::Due {
                 after: self.walked.next_seq(),
             };
+        }
+        if ended.is_some()
+            && let Some(barrier) = self.replay_barrier.as_mut()
+            && barrier.walks > 0
+        {
+            barrier.walks -= 1;
+            barrier.walked = self.walked.next_seq();
         }
         self.walk = self.follow_up.take().map(|mode| TableWalk::new(mode, end));
     }
@@ -799,9 +863,7 @@ impl<A: IpAddress> FamilyQueue<A> {
         if self.awaiting_replay {
             return false;
         }
-        if let Some(barrier) = self.changes_barrier
-            && self.changes.oldest_seq().is_some_and(|seq| seq < barrier)
-        {
+        if self.owes_before_replay_barrier() {
             return false;
         }
         match self.end_of_rib {
@@ -814,25 +876,76 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// after every change marked until now (see the module documentation).
     pub(crate) fn release_end_of_rib(&mut self) {
         if self.awaiting_replay {
-            self.changes_barrier = Some(self.changes.next_seq());
+            self.replay_barrier = Some(ReplayBarrier {
+                walks: u8::from(self.walk.is_some()) + u8::from(self.follow_up.is_some()),
+                walked: self.walked.next_seq(),
+                changes: self.changes.next_seq(),
+            });
         }
         self.awaiting_replay = false;
     }
 
+    /// Whether anything [`ReplayBarrier`] covers is still owed: a pass asked
+    /// for before `CompleteReplay`, or a prefix marked before the barrier in
+    /// `walked` or `changes`. The one check of the barrier: End-of-RIB waits
+    /// while this is `true`.
+    fn owes_before_replay_barrier(&mut self) -> bool {
+        let Some(barrier) = self.replay_barrier else {
+            return false;
+        };
+        let ReplayBarrier {
+            walks,
+            walked,
+            changes,
+        } = barrier;
+        walks > 0
+            || self.walked.oldest_seq().is_some_and(|seq| seq < walked)
+            || self.changes.oldest_seq().is_some_and(|seq| seq < changes)
+    }
+
+    /// While End-of-RIB is owed, the `seq` before which walked prefixes go
+    /// ahead of it: what the initial walk marked, and what the passes asked
+    /// for before `CompleteReplay` mark (all of `walked`, while they run).
+    fn end_of_rib_horizon(&self, after: u64) -> Option<u64> {
+        match self.replay_barrier {
+            Some(barrier) if barrier.walks > 0 => None,
+            Some(barrier) => Some(after.max(barrier.walked)),
+            None => Some(after),
+        }
+    }
+
     /// Up to `n` pending prefixes of `work`, oldest first. They stay pending.
     ///
-    /// While End-of-RIB is owed, only what the initial walk marked: a
-    /// follow-up pass's prefixes wait for it, so none can share an UPDATE
-    /// with the last of the initial update and go out ahead of End-of-RIB.
+    /// While End-of-RIB is owed, only what the initial walk marked, and what
+    /// any walk marked before `CompleteReplay` ([`ReplayBarrier`]): a later
+    /// pass's prefixes wait for it, so none can share an UPDATE with the
+    /// last of the initial update and go out ahead of End-of-RIB.
     /// Not while End-of-RIB awaits the replay, which may be for good: then
     /// the initial update is not over, and they go as they come.
     pub(crate) fn window(&mut self, work: Work, n: usize) -> Vec<(Nlri<A>, Entry)> {
         match (work, self.end_of_rib) {
             (Work::Walk, EndOfRib::Due { after }) if !self.awaiting_replay => {
-                self.walked.window_before(n, Some(after))
+                let horizon = self.end_of_rib_horizon(after);
+                self.walked.window_before(n, horizon)
             }
             (Work::Walk, _) => self.walked.window(n),
             (Work::Later, _) => self.changes.window(n),
+        }
+    }
+
+    /// Whether [`window`](Self::window) would offer anything of `work` now:
+    /// [`has`](Self::has), less walked prefixes that must wait for
+    /// End-of-RIB. What the pump chooses to send by, so that it never
+    /// chooses work it cannot send.
+    pub(crate) fn can_send(&mut self, work: Work) -> bool {
+        match (work, self.end_of_rib) {
+            (Work::Walk, EndOfRib::Due { after }) if !self.awaiting_replay => {
+                match self.end_of_rib_horizon(after) {
+                    Some(horizon) => self.walked.oldest_seq().is_some_and(|seq| seq < horizon),
+                    None => !self.walked.is_empty(),
+                }
+            }
+            _ => self.has(work),
         }
     }
 
@@ -1028,6 +1141,67 @@ mod tests {
         assert!(!family.end_of_rib_ready());
     }
 
+    /// A queue whose initial walk is over and whose End-of-RIB awaits the
+    /// replay.
+    fn awaiting_replay() -> FamilyQueue<Ipv4Addr> {
+        let mut family = FamilyQueue::<Ipv4Addr> {
+            awaiting_replay: true,
+            ..FamilyQueue::default()
+        };
+        family.start_initial_walk(None);
+        family.finish_walk(None);
+        family
+    }
+
+    /// ADR-062, the Codex finding on PR #467: a controller update to a prefix
+    /// an export policy re-evaluation has queued joins that entry; End-of-RIB
+    /// after `CompleteReplay` must still wait for it.
+    #[test]
+    fn a_change_absorbed_by_a_walked_entry_holds_end_of_rib() {
+        let mut family = awaiting_replay();
+        family.request_walk(WalkMode::Reevaluate, Some(p(9)));
+        family.mark_walked(p(1), false);
+        family.finish_walk(Some(p(9)));
+        family.mark_change(p(1));
+        assert!(!family.changes.contains(&p(1)), "absorbed");
+        family.release_end_of_rib();
+        assert!(!family.end_of_rib_ready(), "p(1) is unsent");
+        assert_eq!(family.window(Work::Walk, 8).len(), 1, "and may go first");
+        family.remove(&p(1));
+        assert!(family.end_of_rib_ready());
+    }
+
+    /// ADR-062: a pass asked for before `CompleteReplay` owes what it has yet
+    /// to visit, so End-of-RIB waits for it to end and for what it marks,
+    /// even after the call, including a prefix it reaches while that is
+    /// pending as a change made after the call. A pass asked for after the
+    /// call does not hold End-of-RIB back.
+    #[test]
+    fn a_pass_asked_for_before_complete_replay_holds_end_of_rib() {
+        let mut family = awaiting_replay();
+        family.request_walk(WalkMode::Reevaluate, Some(p(9)));
+        family.release_end_of_rib();
+        assert!(!family.end_of_rib_ready(), "the pass has yet to visit");
+        family.mark_change(p(2)); // after the call
+        family.mark_walked(p(1), false);
+        family.mark_walked(p(2), false);
+        assert!(family.walked.contains(&p(2)), "the pass owes it");
+        family.finish_walk(Some(p(9)));
+        // A pass after the call, which marks p(3).
+        family.request_walk(WalkMode::Reevaluate, Some(p(9)));
+        family.mark_walked(p(3), false);
+        assert!(!family.end_of_rib_ready(), "p(1) and p(2) are unsent");
+        let window: Vec<_> = family
+            .window(Work::Walk, 8)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(window, [p(1), p(2)], "not the later pass's p(3)");
+        family.remove(&p(1));
+        family.remove(&p(2));
+        assert!(family.end_of_rib_ready(), "p(3) does not hold it back");
+    }
+
     /// ADR-062: while the controller has not declared the replay complete,
     /// End-of-RIB is owed but neither sent nor counted as work (a session
     /// with nothing else to send must not be pumped for it forever), and a
@@ -1064,12 +1238,28 @@ mod tests {
         assert!(family.end_of_rib_ready(), "then End-of-RIB goes at once");
     }
 
-    /// ADR-062's ordering: End-of-RIB is never ready while a change marked
-    /// before `CompleteReplay` is unsent, in whatever order the changes are
-    /// sent, and changes marked after it do not hold it back. The oracle is
-    /// the test's own record of which prefixes it marked before the call.
+    /// ADR-062's ordering invariant: End-of-RIB is never ready while a prefix
+    /// whose latest change was accepted before `CompleteReplay` is unsent, or
+    /// a pass asked for before the call (an export policy re-evaluation) has
+    /// yet to visit its range, whichever path holds the prefix: a later
+    /// change, a walk, or a change absorbed into a walk's entry. And
+    /// End-of-RIB is held back by nothing else: once nothing owed since
+    /// before the call is unsent it is ready, and while it waits on walked
+    /// prefixes the walk's window offers them (no stall).
+    ///
+    /// The oracle is the test's own model: per pending prefix, whether it
+    /// must go before End-of-RIB (its latest change was before the call, or a
+    /// pass asked for before the call found it owed) and whether it has been
+    /// owed since before the call (or by such a pass); and the phase each
+    /// pass was asked for in. Rounds mix changes, passes over several steps,
+    /// sends in random order and the call at a random point.
     #[test]
-    fn end_of_rib_follows_every_change_marked_before_complete_replay() {
+    fn end_of_rib_follows_every_change_accepted_before_complete_replay() {
+        #[derive(Default)]
+        struct Pending {
+            required: bool,
+            covered: bool,
+        }
         // A small linear congruential generator: deterministic, no crate.
         let mut state = 0x2545_f491_u64;
         let mut next = |bound: usize| {
@@ -1078,48 +1268,111 @@ mod tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             usize::try_from(state >> 33).unwrap() % bound
         };
-        for round in 0..200 {
+        let end = Some(p(31));
+        for round in 0..3_000 {
             let mut family = FamilyQueue::<Ipv4Addr> {
                 awaiting_replay: true,
                 ..FamilyQueue::default()
             };
             family.start_initial_walk(None);
             family.finish_walk(None);
-            let before = 1 + next(40);
-            let after = next(40);
-            let mut pending_before: Vec<Nlri<Ipv4Addr>> = Vec::new();
-            for i in 0..before {
-                let nlri = p(u8::try_from(i).unwrap());
-                family.mark_change(nlri);
-                pending_before.push(nlri);
-            }
-            assert!(!family.end_of_rib_ready(), "round {round}: awaiting");
-            family.release_end_of_rib();
-            let mut pending_after: Vec<Nlri<Ipv4Addr>> = Vec::new();
-            for i in 0..after {
-                let nlri = p(u8::try_from(100 + i).unwrap());
-                family.mark_change(nlri);
-                pending_after.push(nlri);
-            }
-            // Send in a random order, as UPDATEs of mixed changes may.
-            while !pending_before.is_empty() || !pending_after.is_empty() {
-                assert_eq!(
-                    family.end_of_rib_ready(),
-                    pending_before.is_empty(),
-                    "round {round}: {} changes from before the call unsent",
-                    pending_before.len()
+            let mut model: HashMap<Nlri<Ipv4Addr>, Pending> = HashMap::new();
+            // Per pass under way and queued: asked for before the call?
+            let (mut running, mut queued): (Option<bool>, Option<bool>) = (None, None);
+            let mut before = true;
+            let call_at = next(60);
+            for step in 0..80 {
+                if step == call_at {
+                    family.release_end_of_rib();
+                    before = false;
+                }
+                match next(7) {
+                    // A change from the controller.
+                    0 | 1 => {
+                        let nlri = p(u8::try_from(next(32)).unwrap());
+                        family.mark_change(nlri);
+                        let e = model.entry(nlri).or_default();
+                        e.required = before;
+                        e.covered |= before;
+                    }
+                    // A pass (export policy re-evaluation) is asked for.
+                    2 => {
+                        family.request_walk(WalkMode::Reevaluate, end);
+                        if running.is_none() {
+                            running = Some(before);
+                        } else {
+                            queued = Some(queued.unwrap_or(false) || before);
+                        }
+                    }
+                    // The pass under way finds prefixes owed, and may end.
+                    3 => {
+                        if let Some(covered) = running {
+                            for _ in 0..next(4) {
+                                let nlri = p(u8::try_from(next(32)).unwrap());
+                                family.mark_walked(nlri, true);
+                                let e = model.entry(nlri).or_default();
+                                e.required |= covered;
+                                e.covered |= covered;
+                            }
+                            if next(2) == 0 {
+                                family.finish_walk(end);
+                                running = queued.take();
+                            }
+                        }
+                    }
+                    // The pump sends a pending prefix.
+                    _ => {
+                        let mut keys: Vec<_> = model.keys().copied().collect();
+                        keys.sort_unstable();
+                        if !keys.is_empty() {
+                            let nlri = keys[next(keys.len())];
+                            family.remove(&nlri);
+                            model.remove(&nlri);
+                        }
+                    }
+                }
+                if before {
+                    assert!(!family.end_of_rib_ready(), "round {round}: awaiting");
+                    continue;
+                }
+                let ready = family.end_of_rib_ready();
+                let required = model.values().filter(|e| e.required).count();
+                let passes = [running, queued]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&c| c)
+                    .count();
+                assert!(
+                    !ready || (required == 0 && passes == 0),
+                    "round {round} step {step}: End-of-RIB ready with {required} prefixes \
+                     owed from before the call unsent and {passes} passes asked for \
+                     before it open"
                 );
-                let from_before =
-                    pending_after.is_empty() || (!pending_before.is_empty() && next(2) == 0);
-                let set = if from_before {
-                    &mut pending_before
-                } else {
-                    &mut pending_after
-                };
-                let nlri = set.swap_remove(next(set.len()));
-                family.remove(&nlri);
+                let covered = model.values().filter(|e| e.covered).count();
+                assert!(
+                    ready || covered > 0 || passes > 0,
+                    "round {round} step {step}: End-of-RIB held back by nothing"
+                );
+                // The pump chooses by `can_send`, and sends from `window`:
+                // they must agree, or it chooses work it cannot send.
+                for work in [Work::Walk, Work::Later] {
+                    assert_eq!(
+                        family.can_send(work),
+                        !family.window(work, 64).is_empty(),
+                        "round {round} step {step}: {work:?}"
+                    );
+                }
+                // While End-of-RIB waits, the pump can always go on: send
+                // something, or step a pass that is under way.
+                assert!(
+                    ready
+                        || family.can_send(Work::Walk)
+                        || family.can_send(Work::Later)
+                        || family.walk.is_some(),
+                    "round {round} step {step}: End-of-RIB waits on prefixes \
+                     the pump cannot send"
+                );
             }
-            assert!(family.end_of_rib_ready(), "round {round}");
         }
     }
 

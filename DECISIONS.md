@@ -2880,12 +2880,35 @@ performance, never correctness").
    it (with F = 1). After the timeout the sessions carry what has been replayed, the rest of
    the replay as it comes, and no End-of-RIB.
 3. **A late `CompleteReplay` sends End-of-RIB, after everything accepted before it.** It
-   returns `TIMED_OUT`, as before. The call sets a barrier on each session and family: the
-   sequence number of the next later change. End-of-RIB goes only once what the initial walk
-   marked, and every change marked before the barrier, has been handed to the session,
-   however far behind a slow peer is; the coalescing buffers are marked first so the barrier
-   covers them. So the router's End-of-RIB sweep (RFC 4724 §4.2) removes exactly the routes
-   the controller did not replay. This is an ordering, not a timing: a controller may call
+   returns `TIMED_OUT`, as before. The invariant: End-of-RIB is never sent while any prefix
+   whose latest change was accepted before `CompleteReplay` is unsent, through any path. It
+   is enforced in one place (`ReplayBarrier`, checked only by
+   `FamilyQueue::owes_before_replay_barrier`), which the call sets per session and family
+   over every structure that can hold an unsent prefix, however far behind a slow peer is:
+   - `changes` (changes from outside a walk): End-of-RIB waits for those marked before the
+     call.
+   - A walk under way or queued (`walk`, `follow_up`: the initial walk, or a follow-up for an
+     export policy re-evaluation or ROUTE-REFRESH): a pass asked for before the call owes
+     every prefix of its range it has yet to visit, so End-of-RIB waits until those passes
+     have ended. A prefix such a pass reaches while it is pending as a change made after the
+     call moves into `walked`, so it is covered too.
+   - `walked` (what those walks found owed): End-of-RIB waits for what was marked before the
+     last of them ended, and the walk's window offers exactly that ahead of End-of-RIB. A
+     change to a prefix already there joins its entry, which keeps its sequence number, so
+     it is covered.
+
+   `changed_ahead` holds no prefix of its own (it indexes `changes`). Outside the queue, the
+   coalescing buffers are marked into `changes` before the barrier is taken. A structure
+   added later must be added to `ReplayBarrier`, whose documentation lists these.
+
+   The barrier must not stall the pump either. While End-of-RIB is owed, walked prefixes
+   queued after it (by a pass asked for after the call) wait for it, so they are not work
+   the pump can send yet: the pump chooses its work by `FamilyQueue::can_send`, which agrees
+   with what `window` offers, not by whether anything is pending. Choosing by "pending" let
+   such prefixes win the turn, send nothing, and end it, every turn, with the later changes
+   End-of-RIB waited for never sent. So the router's
+   End-of-RIB sweep (RFC 4724 §4.2) removes exactly the routes the controller did not
+   replay. This is an ordering, not a timing: a controller may call
    `CompleteReplay` as soon as its last `OriginateRoutes` returns. A change accepted after
    the call does not hold End-of-RIB back: it is not part of the table the controller
    declared complete, so it is a later update, not "the initial routing update" End-of-RIB
@@ -3003,7 +3026,17 @@ Clauses re-read from rfc-editor.org on 2026-12-06. RFC 4724 is updated only by R
   `replay_gate.rs` `end_of_rib_follows_every_route_accepted_before_complete_replay` (20,000
   large routes in both families, `CompleteReplay` right after the last `OriginateRoutes`,
   the peer not reading with a 16 KiB receive buffer; on the first version of this change the
-  IPv6 End-of-RIB came 2,192 routes early, a Codex review finding on PR #467) and the
-  randomized queue test `end_of_rib_follows_every_change_marked_before_complete_replay`. Each of the four
+  IPv6 End-of-RIB came 2,192 routes early, a Codex review finding on PR #467);
+  `end_of_rib_follows_a_replay_queued_by_a_policy_reevaluation` (the replay owed by an export
+  policy re-evaluation still under way at the call, with controller updates absorbed into its
+  queued entries; from a second Codex finding); the queue tests
+  `a_change_absorbed_by_a_walked_entry_holds_end_of_rib` and
+  `a_pass_asked_for_before_complete_replay_holds_end_of_rib`;
+  `replay_end_of_rib_tests::a_pass_asked_for_after_complete_replay_does_not_stall_end_of_rib`
+  (the pump, with a ROUTE-REFRESH after the call); and the randomized
+  `end_of_rib_follows_every_change_accepted_before_complete_replay` (changes, passes over
+  several steps, absorbed changes, sends in random order and the call at a random point,
+  against the test's own model of what is owed from before the call; it also checks that
+  `can_send` agrees with `window` and that the pump can always go on). Each of the four
   integration tests fails on `main` at `b3b991a` at its End-of-RIB assertion. Not yet shown
   at a real receiving router with F = 1 and a slow replay (#283).

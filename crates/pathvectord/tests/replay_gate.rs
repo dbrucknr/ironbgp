@@ -305,42 +305,105 @@ async fn a_replay_slower_than_the_timeout_gets_its_end_of_rib_from_complete_repl
     assert_eq!(seen.withdrawn, Announced::new(), "nothing withdrawn");
 }
 
+/// A replay too large for a session to absorb while its peer does not read:
+/// 16,000 IPv4 and 4,000 IPv6 routes, each made large (300 communities and a
+/// MULTI_EXIT_DISC of its own, `med_base + i`, so one per UPDATE), some
+/// 25 MB in all, far more than the session's queue and a 16 KiB receive
+/// buffer hold. The prefixes are in canonical form, as the peer's table
+/// records them.
+struct BigReplay {
+    v4: Vec<String>,
+    v6: Vec<String>,
+}
+
+impl BigReplay {
+    fn new() -> Self {
+        const V4: u32 = 16_000;
+        const V6: u16 = 4_000;
+        let v4 = (0..V4)
+            .map(|i| {
+                let [_, _, a, b] = i.to_be_bytes();
+                format!("10.{a}.{b}.0/24")
+            })
+            .collect();
+        let v6 = (0..V6)
+            .map(|i| {
+                let address = std::net::Ipv6Addr::new(0x2001, 0xdb8, i, 0, 0, 0, 0, 0);
+                format!("{address}/48")
+            })
+            .collect();
+        Self { v4, v6 }
+    }
+
+    /// Originates every route, in batches of 1,000.
+    async fn originate(&self, daemon: &mut Daemon, med_base: u32) {
+        self.originate_first(daemon, usize::MAX, med_base).await;
+    }
+
+    /// Originates the first `n` routes of each family.
+    async fn originate_first(&self, daemon: &mut Daemon, n: usize, med_base: u32) {
+        let all: Vec<_> = self
+            .v4
+            .iter()
+            .take(n)
+            .chain(self.v6.iter().take(n))
+            .zip(0..)
+            .map(|(prefix, i)| {
+                let mut r = route(prefix);
+                r.med = Some(med_base + i);
+                r.communities = (0..300).map(|k| (65_001 << 16) | k).collect();
+                r
+            })
+            .collect();
+        for batch in all.chunks(1_000) {
+            daemon
+                .client
+                .originate_routes(batch.to_vec())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Reads the session until both End-of-RIBs, asserting that each comes
+    /// after every route of its family. RFC 4724 §4.2: with F set the peer
+    /// removes at End-of-RIB "any routes from the peer that are still marked
+    /// as stale", so each route accepted before `CompleteReplay` must be
+    /// there first, however far behind the peer was.
+    async fn assert_all_before_end_of_rib(self, session: &mut Session) {
+        let want_v4: Announced = self.v4.into_iter().collect();
+        let want_v6: Announced = self.v6.into_iter().collect();
+        let mut seen = Observed::default();
+        while seen.end_of_rib.len() < 2 {
+            let update = session.next_update().await;
+            match end_of_rib(&update) {
+                Some(family) => {
+                    let (want, name) = if family == pathvector_types::AfiSafi::IPV4_UNICAST {
+                        (&want_v4, "IPv4")
+                    } else {
+                        (&want_v6, "IPv6")
+                    };
+                    let missing = want.difference(&seen.announced).count();
+                    assert_eq!(
+                        missing, 0,
+                        "{name} End-of-RIB came before {missing} routes accepted before \
+                         CompleteReplay"
+                    );
+                    seen.end_of_rib.push(family);
+                }
+                None => seen.record(&update),
+            }
+        }
+        assert_eq!(seen.withdrawn, Announced::new(), "nothing withdrawn");
+    }
+}
+
 /// The ordering the controller can rely on: `CompleteReplay` called as soon
-/// as its last `OriginateRoutes` returns, while the peer is reading slowly
-/// and most of the replay is still queued for it. RFC 4724 §4.2: with F set
-/// the peer removes at End-of-RIB "any routes from the peer that are still
-/// marked as stale", so End-of-RIB must follow every route accepted before
-/// the call, in both families, however far behind the peer is. The routes
-/// are made large (300 communities and a MULTI_EXIT_DISC of their own, so
-/// one per UPDATE): some 25 MB, far more than the session's queue and the
-/// socket buffers hold while the peer does not read; the peer's receive
-/// buffer is fixed small, so the kernel cannot absorb it.
+/// as its last `OriginateRoutes` returns, while the peer is not reading and
+/// most of the replay is still queued for it as later changes. End-of-RIB
+/// must follow all of it, in both families.
 #[tokio::test]
 async fn end_of_rib_follows_every_route_accepted_before_complete_replay() {
-    const V4: u32 = 16_000;
-    const V6: u32 = 4_000;
-    const PER_BATCH: usize = 1_000;
-    let big = |prefix: String, i: u32| {
-        let mut r = route(&prefix);
-        r.med = Some(i);
-        r.communities = (0..300).map(|k| (65_001 << 16) | k).collect();
-        r
-    };
-    let v4: Vec<String> = (0..V4)
-        .map(|i| {
-            let [_, _, a, b] = i.to_be_bytes();
-            format!("10.{a}.{b}.0/24")
-        })
-        .collect();
-    let v6: Vec<String> = (0..V6)
-        // In canonical form (`2001:db8::/48`, not `2001:db8:0::/48`), as the
-        // peer's table records it.
-        .map(|i| {
-            let i = u16::try_from(i).unwrap();
-            let address = std::net::Ipv6Addr::new(0x2001, 0xdb8, i, 0, 0, 0, 0, 0);
-            format!("{address}/48")
-        })
-        .collect();
+    let replay = BigReplay::new();
     let peer = RoutePeer::bind().await;
     let mut daemon = held_route_site(1, &peer).start().await;
 
@@ -351,47 +414,51 @@ async fn end_of_rib_follows_every_route_accepted_before_complete_replay() {
     assert_eq!(quiet.end_of_rib, [], "End-of-RIB before CompleteReplay");
 
     // The peer stops reading. The controller replays and completes at once.
-    let all: Vec<_> = v4
-        .iter()
-        .zip(0..)
-        .chain(v6.iter().zip(V4..))
-        .map(|(p, i)| big(p.clone(), i))
-        .collect();
-    for batch in all.chunks(PER_BATCH) {
-        daemon
-            .client
-            .originate_routes(batch.to_vec())
-            .await
-            .unwrap();
-    }
+    replay.originate(&mut daemon, 0).await;
     assert_eq!(complete(&mut daemon).await, ReplayOutcome::TimedOut);
 
-    // The peer reads again. Each family's End-of-RIB must come after every
-    // route of that family.
-    let want_v4: Announced = v4.into_iter().collect();
-    let want_v6: Announced = v6.into_iter().collect();
-    let mut seen = Observed::default();
-    while seen.end_of_rib.len() < 2 {
-        let update = session.next_update().await;
-        match end_of_rib(&update) {
-            Some(family) => {
-                let (want, name) = if family == pathvector_types::AfiSafi::IPV4_UNICAST {
-                    (&want_v4, "IPv4")
-                } else {
-                    (&want_v6, "IPv6")
-                };
-                let missing = want.difference(&seen.announced).count();
-                assert_eq!(
-                    missing, 0,
-                    "{name} End-of-RIB came before {missing} routes accepted before \
-                     CompleteReplay"
-                );
-                seen.end_of_rib.push(family);
-            }
-            None => seen.record(&update),
-        }
-    }
-    assert_eq!(seen.withdrawn, Announced::new(), "nothing withdrawn");
+    // The peer reads again.
+    replay.assert_all_before_end_of_rib(&mut session).await;
+}
+
+/// The same ordering when the replay is owed by an export policy
+/// re-evaluation asked for before `CompleteReplay`, not queued as later
+/// changes: with the peer's export default off, the replay goes nowhere;
+/// turned back on, a re-evaluation pass owes all of it to the peer, which is
+/// not reading, so the pass is still under way at the call. Meanwhile the
+/// controller updates the first routes of each family (a new
+/// MULTI_EXIT_DISC), most of which that pass has already queued: each
+/// update joins the queued entry.
+#[tokio::test]
+async fn end_of_rib_follows_a_replay_queued_by_a_policy_reevaluation() {
+    let replay = BigReplay::new();
+    let peer = RoutePeer::bind().await;
+    // Kept: the policy changes are saved in its directory.
+    let site = held_route_site(1, &peer);
+    let mut daemon = site.start().await;
+    let route_peer = ROUTE_PEER.to_string();
+
+    let mut session = peer.accept_with_receive_buffer(&daemon, 16 * 1024).await;
+    daemon
+        .client
+        .set_export_default(&route_peer, false)
+        .await
+        .unwrap();
+    replay.originate(&mut daemon, 0).await;
+    let quiet = session.observe(QUIET).await;
+    assert_eq!(quiet.announced, Announced::new(), "export default off");
+    assert_eq!(quiet.end_of_rib, [], "End-of-RIB before CompleteReplay");
+
+    // The peer stops reading.
+    daemon
+        .client
+        .set_export_default(&route_peer, true)
+        .await
+        .unwrap();
+    replay.originate_first(&mut daemon, 50, 100_000).await;
+    assert_eq!(complete(&mut daemon).await, ReplayOutcome::TimedOut);
+
+    replay.assert_all_before_end_of_rib(&mut session).await;
 }
 
 /// A controller that never calls `CompleteReplay` (a legacy or broken one):
