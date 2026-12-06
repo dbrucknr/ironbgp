@@ -17,6 +17,8 @@
 //! * events that do not fit the channel are held in order, and the peer is not
 //!   read while any are held (`outbox`).
 
+#[cfg(test)]
+mod candidate_idle_tests;
 mod drains;
 #[cfg(test)]
 mod late_dial_tests;
@@ -1918,17 +1920,18 @@ impl<T: BgpTransport> Session<T> {
         // candidate. See `CollisionPurpose`.
         //
         // The one exception: the connection it was staged against has
-        // already failed, and the FSM is in Connect or Active with no
+        // already failed, and the FSM is in Idle, Connect or Active with no
         // connection at all. §6.8: "a connection collision cannot be detected
         // with connections that are in Idle, Connect, or Active states".
         // There is nothing left to collide with, and the candidate (which
-        // already has our OPEN) is the connection §8.2.2 Active accepts on
-        // Event 17; `try_resolve_pending_candidate` adopts it. Comparing it
-        // with the identity of a connection that is gone would reject it.
+        // already has our OPEN) is a connection with a state machine of its
+        // own (§8.2.1); `try_resolve_pending_candidate` decides whether the
+        // session carries on over it. Comparing it with the identity of a
+        // connection that is gone would reject it whatever that decision.
         let primary_gone =
             matches!(
                 self.fsm.state(),
-                crate::fsm::State::Connect | crate::fsm::State::Active
+                crate::fsm::State::Idle | crate::fsm::State::Connect | crate::fsm::State::Active
             ) && !crate::mutants::active(crate::mutants::Mutant::CandidatePairedWithFailedPrimary);
         let needs_reversed_pair = candidate.purpose == CollisionPurpose::Collision && !primary_gone;
         if needs_reversed_pair
@@ -2014,6 +2017,11 @@ impl<T: BgpTransport> Session<T> {
     /// reach `Established` while the candidate was still pending — that
     /// would displace a healthy, just-established primary based on stale
     /// context from before it ever finished its own handshake.
+    ///
+    /// A candidate adopted after the primary failed goes through the FSM's
+    /// own transitions: from Idle by Event 5 into Active (issue #165), then
+    /// Event 17 into `OpenSent` and its OPEN into `OpenConfirm`. It is
+    /// Established only when its KEEPALIVE arrives, like any connection.
     fn try_resolve_pending_candidate(&mut self) {
         use crate::fsm::State;
 
@@ -2083,6 +2091,36 @@ impl<T: BgpTransport> Session<T> {
                 self.termination_reason = TerminationReason::Unclean;
                 let outputs = self.fsm.process(FsmInput::CollisionDetected);
                 let _ = self.execute(outputs);
+            }
+            // The session's connection failed and took it to Idle (issue
+            // #165). RFC 4271 §8.2.2 Idle ignores Events 17 and 19 ("Any
+            // other event (Events 9-12, 15-28) received in the Idle state does
+            // not cause change in the state of the local system"), so the
+            // TcpConnected and OPEN fed below would be dropped, leaving the
+            // candidate installed but unanswered. The candidate is a
+            // connection with its own state machine (§8.2.1), which the
+            // failure of the other connection did not touch; the session
+            // carries on over it by the only way out of Idle that does not
+            // dial: Event 5, `AutomaticStart_with_PassiveTcpEstablishment`,
+            // into Active. `candidate_decision` only lets this happen while an
+            // automatic restart is pending.
+            State::Idle
+                if !crate::mutants::active(crate::mutants::Mutant::HalfOpenAdoptionInIdle) =>
+            {
+                tracing::info!(
+                    peer = %self.config.peer_addr,
+                    candidate_bgp_id = %open.bgp_id,
+                    "the session's connection failed; carrying on over the validated \
+                     collision candidate"
+                );
+                let outputs = self.fsm.process(FsmInput::AutomaticStartPassive);
+                let _ = self.execute(outputs);
+                if self.fsm.state() == State::Idle {
+                    // The FSM would not start (RFC 7607 §2, a local AS of 0):
+                    // Idle still refuses the connection.
+                    self.close_candidate(candidate, cease(CeaseError::ConnectionRejected));
+                    return;
+                }
             }
             State::Idle | State::Connect | State::Active => {
                 // Nothing to tear down.
@@ -2212,6 +2250,22 @@ impl<T: BgpTransport> Session<T> {
             // earlier, in `run()`, by evicting the candidate outright
             // before this function ever sees it — so reaching this arm
             // always means a genuine primary failure.)
+            //
+            // In Idle (issue #165) only while the session is to start again
+            // by itself (`IdleHoldTimer` armed): the candidate then completes
+            // its own handshake (see `try_resolve_pending_candidate`). With no
+            // automatic restart pending — RFC 4486 §4's bound on retries after
+            // a refusing Cease is reached, or an OPEN rejection the FSM does
+            // not retry — the session stays down, and Idle "refuses all
+            // incoming BGP connections for this peer" (RFC 4271 §8.2.2). A
+            // candidate disallowed after its transport connection was accepted
+            // gets Cease / Connection Rejected (RFC 4486 §4).
+            State::Idle
+                if self.deadlines.get(Timer::IdleHold).is_none()
+                    && !crate::mutants::active(crate::mutants::Mutant::HeldDownSessionRevived) =>
+            {
+                Err(rejected())
+            }
             State::Idle | State::Connect | State::Active
                 if crate::mutants::active(
                     crate::mutants::Mutant::CandidateNotAdoptedAfterPrimaryFails,

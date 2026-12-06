@@ -95,10 +95,10 @@ its own yet.
 | Event loop and state lock (`daemon/event_loop/mod.rs`, `batch.rs`) | A batch stops taking more events after 10 ms under the lock (`MAX_BATCH_HOLD`); the lock is fair (first come, first served) | Wait: events stay queued in order for the next batch | `pathvectord_event_loop_batch_events` | `pathvectord_state_lock_wait_seconds{kind}`, `pathvectord_state_lock_hold_seconds{kind}` (`kind="event_batch"`) | One peer's full table, 1,097,777 prefixes, in 1.15 s median, from the first UPDATE written until the daemon's table holds the last one ([head-to-head](../gen/results/headtohead.md)) | A batch's first event and its flush run to completion, so one large event can hold the lock longer |
 | Management API (`crates/pathvectord/src/grpc.rs`) | Requests of at most 4 MiB encoded (`MAX_REQUEST_BYTES`, every RPC); `ListOriginatedRoutes` pages of 3 MiB; whole-table listings read 2,048 entries per read-lock hold | Refuse an oversized request with `OUT_OF_RANGE` before the method runs, so nothing is applied; other RPCs wait for the lock. An RPC that changes state answers in a few bytes whatever its request or the number of peers (`OriginateRoute`: one next hop per peer), so an accepted request is always answered within a client's default 4 MiB ([ADR-061](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-061--a-request-that-changes-state-is-answered-within-the-limit-it-was-sent-under)) | None per RPC | `pathvectord_grpc_requests_too_large_total{method}`; `pathvectord_state_lock_wait_seconds{kind="grpc_*"}` | 3M IPv4 routes originated in 4.68 s median, 10,000 per call ([2026-12-04](../gen/results/2026-12-04-capacity-ipv4-ipv6.md)) | `OriginateRoutes` holds the lock for the whole batch ([#281](https://github.com/dbrucknr/pathvector/issues/281)); `ListRoutes` pages by count, and page size 0 returns the whole table ([#115](https://github.com/dbrucknr/pathvector/issues/115)) |
 | Outbound queue (`daemon/outbound_queue.rs`) | One entry per prefix, so never more than the table plus what the peer holds; a walk holds a cursor, not a copy | Nothing to overflow: a prefix changed again before it is sent is still one entry, sent as it then is | `pathvectord_bgp_updates_sent_total{peer}` | `pathvectord_bgp_outbound_pending_prefixes{peer,afi}`, `pathvectord_bgp_outbound_oldest_pending_seconds{peer,afi}`, `..._walk_prefixes_remaining{peer,afi}` | See the writer row | |
-| Pump (`daemon/pump.rs`) | At most 2 ms or 4,096 prefixes per lock hold; later changes get one UPDATE in every four while a walk runs | Wait: when the UPDATE channel is full, the prefix stays owed, and the pump resumes once 64 slots, or half the channel if that is fewer, are free | `pathvectord_bgp_updates_sent_total{peer}` | `pathvectord_bgp_outbound_queue_full_total{peer}`; `pathvectord_state_lock_hold_seconds{kind="outbound_pump"}` | Longest lock hold of any kind while sending 1M routes: the 4 ms histogram bucket | |
+| Pump (`daemon/pump.rs`) | At most 2 ms or 4,096 prefixes per lock hold; later changes get one UPDATE in every four while a walk runs | Wait: when the UPDATE channel is full, the prefix stays owed, and the pump resumes once 64 slots, or half the channel if that is fewer, are free | `pathvectord_bgp_updates_sent_total{peer}` | `pathvectord_bgp_outbound_queue_full_total{peer}`; `pathvectord_state_lock_hold_seconds{kind="outbound_pump"}` | A first send of 3M IPv4 routes to one BIRD receiver: the pump held the lock 2.68–3.58 s of the 2.81–3.82 s from Established until the receiver held them all, 94–96 % of the time, so the pump was the narrow stage. Its holds: p99 in the ≤ 3 ms bucket, longest in the ≤ 3 ms bucket in 2 runs and ≤ 7.5 ms in 1 ([measured](#measured-2026-12-06)) | Each hold ends with a part-filled UPDATE: about 640–670 prefixes per UPDATE where about 810 fit in 4,096 octets |
 | Per-peer UPDATE channel (`UPDATE_CHANNEL`, `transport/mod.rs`) | 16 UPDATEs | Wait (the pump row) | None | None | Unmeasured | One FIFO: a change waits behind the UPDATEs already in it ([ADR-022](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#amendment-2026-12-04-what-may-wait-ahead-of-a-change-outside-the-daemon)) |
 | Session task, writing, and kernel send buffer (`transport/schedule.rs`, `transport/link.rs`) | 8 KiB encoded per write batch; at most 64 KiB unsent in the kernel (`TCP_NOTSENT_LOWAT`, Linux) | Wait for the peer to read. A peer that reads nothing for the SendHoldTime (at least 8 minutes, RFC 9687) is disconnected | `pathvectord_bgp_updates_sent_total{peer}` | None in the daemon (the socket's `Send-Q` and unsent bytes, from `ss`); `pathvector_session_send_hold_expired_total{peer}` | 3M IPv4 routes, Established to End-of-RIB on the wire: 2.86 s median. A block reached the wire in 286 ms p99 during a full 3M send, and in 0.53 ms p99 in steady state at 1M | |
-| Peer router | Its own receive buffer and processing | Its TCP window closes, and the wait comes back up this chain | Outside the daemon | Outside the daemon | Re-sending 3M routes to a receiver that already held them and reads slower than the daemon writes: 11.3–11.8 s median, against about 3 s for a first send to an empty receiver ([ADR-022's amendment](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#amendment-2026-12-04-what-may-wait-ahead-of-a-change-outside-the-daemon)) | |
+| Peer router | Its own receive buffer and processing | Its TCP window closes, and the wait comes back up this chain | Outside the daemon | Outside the daemon | Re-sending 3M routes to one BIRD receiver that has cleared its table takes 3.06–3.37 s with about 8 changes made during each re-send, about as long as a first send. With the capacity harness's default change load (about 60 block and unblock calls a second, 16 in flight, each polled on BIRD's CLI every millisecond until seen) it takes 11.6–12.5 s, and the pump holds the lock only 28–29 % of that time: the receiver is the narrow stage, busy with the harness's extra work. The 11.3–11.8 s in [ADR-022's amendment](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#amendment-2026-12-04-what-may-wait-ahead-of-a-change-outside-the-daemon) were measured that way ([measured](#measured-2026-12-06)) | |
 | Watch streams (`daemon/state.rs`, `grpc.rs`) | Broadcast of 1,024 events per stream type | Drop and end: a subscriber that falls behind gets `DATA_LOSS` and must reconnect for a fresh snapshot. It never slows the daemon | None | None | Unmeasured | Under sustained churn a watcher may never converge, and the only test stays under the bound ([#462](https://github.com/dbrucknr/pathvector/issues/462)) |
 
 The 2026-12-04 figures are from one host, on loopback, with one receiver;
@@ -106,6 +106,45 @@ their run context is on the [results page](../gen/results/2026-12-04-capacity-ip
 The UPDATE channel and the kernel's unsent limit were sized by measurement:
 [ADR-022's amendment](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#amendment-2026-12-04-what-may-wait-ahead-of-a-change-outside-the-daemon)
 records how a block's delay to the wire changed with them.
+
+### Measured 2026-12-06
+
+The pump and peer router figures above. One x86-64 host with 32 threads,
+loopback, one BIRD 3.4.1 receiver, 3 runs of each command, each under the
+shared benchmark lock. The daemon was a release build of `main` at `b3b991a`
+with temporary timing of each lock hold added, written to a file off the lock;
+its send rate matched the unmodified build's within 1 %:
+
+```bash
+# Default change load during each re-send.
+capacity --daemons pathvectord --scales 3000000 --receivers 1 --runs 1 \
+  --phases advertise,change-during-dump,reset --change-dumps 2 --timeout-secs 900
+# The same re-sends with few changes: one a second, one in flight, at most 5.
+capacity --daemons pathvectord --scales 3000000 --receivers 1 --runs 1 \
+  --phases advertise,change-during-dump --change-dumps 2 --change-interval-ms 1000 \
+  --change-concurrency 1 --change-max 5 --change-after 2 --teardown-changes 0 \
+  --timeout-secs 300
+```
+
+| | Default change load | Few changes |
+|---|---|---|
+| First send, Established until the receiver holds 3M | 2.81, 2.82, 3.82 s | 3.02, 3.02, 2.82 s |
+| Its `outbound_pump` lock hold, summed | 2.70, 2.68, 3.58 s | 2.74, 2.69, 2.68 s |
+| Re-sends (`change.dumpN.r0.daemon_dump_secs`) | 11.82, 11.98; 12.27, 11.56; 12.45, 12.03 s | 3.21, 3.37; 3.06, 3.15; 3.26, 3.12 s |
+| Changes made during the re-sends | 757, 725, 739 | 16, 15, 16 |
+| `outbound_pump` hold over the `change-during-dump` window | 6.66, 6.82, 7.11 s | 6.07, 5.74, 5.79 s |
+| Reset (`reset` phase) | 2.81, 3.02, 3.02 s | not run |
+
+The `change-during-dump` window also covers each teardown, so the pump's
+share of the re-sends is a little below hold ÷ re-send time: about 28–29 %
+with the default load and 91–92 % with few changes. Each re-send goes to a
+receiver that has cleared its table (the phase waits for it to be empty). The
+daemon's own cost of the changes is small: the extra UPDATEs and lock holds
+they cause are already counted in the pump's hold, which barely grows. What
+grows is the receiver's work: BIRD's CPU, read from `/proc` beside the runs,
+reached 1.3 cores with the default load and
+about 1 core with few changes. How much of that is the CLI polling, and how
+much the changes and the extra UPDATEs that carry them, was not separated.
 
 One bound sits outside this chain but breaks the same rule, and is open:
 `OriginateRoutes`, above: a single block waits behind the whole of a large

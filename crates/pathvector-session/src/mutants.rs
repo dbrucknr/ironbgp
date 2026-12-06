@@ -14,6 +14,14 @@ pub(crate) enum Mutant {
     /// A validated candidate whose primary has failed is closed instead of
     /// adopted.
     CandidateNotAdoptedAfterPrimaryFails,
+    /// A validated candidate whose primary failed to Idle is installed as the
+    /// session's connection with the FSM left in Idle, as before #165: Idle
+    /// ignores the `TcpConnected` and OPEN that follow, so the candidate is
+    /// never answered.
+    HalfOpenAdoptionInIdle,
+    /// A validated candidate is adopted in Idle even when no automatic
+    /// restart is pending, starting a session that was to stay down.
+    HeldDownSessionRevived,
 }
 
 #[cfg(test)]

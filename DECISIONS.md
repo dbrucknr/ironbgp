@@ -3040,3 +3040,85 @@ Clauses re-read from rfc-editor.org on 2026-12-06. RFC 4724 is updated only by R
   `can_send` agrees with `window` and that the pump can always go on). Each of the four
   integration tests fails on `main` at `b3b991a` at its End-of-RIB assertion. Not yet shown
   at a real receiving router with F = 1 and a slow replay (#283).
+
+---
+
+## ADR-063 — A collision candidate outlives the failure of the session's connection
+
+**Date:** 2026-12
+**Status:** Accepted
+
+### Context
+
+The session runs one RFC 4271 state machine and tracks a second connection to the same
+peer (an inbound connection, or its own late dial) as a staged §6.8 collision candidate.
+The candidate is sent our OPEN when it is staged, and once its OPEN is validated it may
+wait for the session's own connection to reach `OpenConfirm` before §6.8 can decide.
+
+If the session's connection failed to Idle in that time (a decode error, #397; a
+NOTIFICATION; an OPEN rejected; a hold timer), the candidate was installed as the
+session's connection and the FSM was fed `TcpConnected` and the candidate's OPEN. §8.2.2
+Idle ignores both: "Any other event (Events 9-12, 15-28) received in the Idle state does
+not cause change in the state of the local system." The candidate was left open and
+unanswered until a later restart or timer disposed of it (#165). It is reachable on a
+reconnect after a restart or failover where both speakers dial at once and the peer
+resolves the collision early: §6.8 lets a speaker that "knows the BGP Identifier of the
+peer by means outside of the protocol" examine `OpenSent` connections, and §8.2.2
+`OpenSent`'s `OpenCollisionDump` (Event 23) closes the loser with a Cease, which takes
+our connection to Idle while the connection §6.8 keeps is our candidate.
+
+### Decision
+
+The candidate is a connection with a state machine of its own. RFC 4271 §8.2.1: "For each
+incoming connection, a state machine MUST be instantiated" and "Each FSM corresponds to
+exactly one TCP connection"; §8.2.1.2: "There is one FSM per BGP connection." The other
+connection's failure is not an event of the candidate's machine, and §6.8 notes that "a
+connection collision cannot be detected with connections that are in Idle, Connect, or
+Active states". So:
+
+1. **An automatic restart is pending** (the `IdleHoldTimer` is armed): the session leaves
+   Idle by RFC 4271 Event 5, `AutomaticStart_with_PassiveTcpEstablishment` ("listens for
+   a connection that may be initiated by the remote peer, and changes its state to
+   Active"; new `FsmInput::AutomaticStartPassive`), takes the candidate as the accepted
+   connection (Event 17, `OpenSent`; the OPEN already sent on it is not repeated), and
+   answers its OPEN with a KEEPALIVE (Event 19, `OpenConfirm`). It is Established only on
+   the candidate's KEEPALIVE (Event 26). A candidate that cannot complete fails like any
+   connection in `OpenConfirm` (for example Finite State Machine Error, RFC 6608 subcode
+   2, for an unexpected message, or Hold Timer Expired), and the session restarts on its
+   `IdleHoldTimer` as usual.
+2. **No automatic restart is pending** (RFC 4486 §4's bound on retries after a refusing
+   Cease is reached, or an OPEN refused for a missing required capability, which RFC 5492
+   §3 says "SHOULD NOT be re-established automatically"): the session stays down. Idle
+   "refuses all incoming BGP connections for this peer" (§8.2.2), and the candidate gets
+   Cease / Connection Rejected (RFC 4486 §4: a connection disallowed "after the speaker
+   accepts a transport protocol connection").
+3. Deliberate stops (`ManualStop`, `NotificationToSend`, an Established `AutomaticStop`,
+   `CloseWithoutNotification`) still evict the candidate before the FSM processes the stop.
+
+Both orders give the same result: a candidate whose OPEN is read after the failure is no
+longer refused for not pairing with the connection that is gone.
+
+### Alternatives considered
+
+- **Rejected: close the candidate whenever the session is Idle.** It reads §8.2.2 Idle
+  for the whole peer, but it closes the connection §6.8 keeps in the early-resolution
+  case above, so both connections are gone and the session waits out an `IdleHoldTime`
+  (and the peer, seeing Connection Rejected, may damp too, RFC 4486 §4). A per-connection
+  implementation would keep it.
+- **Rejected: restart through `IdleHoldTimer_Expires`/`AutomaticStart` (Event 3) and drop
+  its dial.** Event 3 "initiates a TCP connection"; withholding that output would make the
+  FSM's record of what it did wrong. Event 5 is the transition that does not dial.
+- **Kept as is: the candidate does not wait out the `IdleHoldTime`.** The hold delays this
+  side's next attempt; the candidate is not one, it is a connection the peer already made
+  while the session was alive.
+
+### Consequences
+
+- `crates/pathvector-session/src/transport/candidate_idle_tests.rs` covers the decode-error
+  path in both orders, a candidate that cannot complete, a held-down session, and a
+  simultaneous dial on reconnect with each identifier ordering. Negative controls switch on
+  the old half-open adoption (`Mutant::HalfOpenAdoptionInIdle`) and the missing
+  restart-pending check (`Mutant::HeldDownSessionRevived`).
+- `tests/error_recovery.rs`'s staged-connection test expected the session to dial again
+  and the staged connection to be closed; it now expects recovery over the staged
+  connection.

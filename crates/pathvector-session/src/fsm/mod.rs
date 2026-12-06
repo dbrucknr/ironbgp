@@ -201,6 +201,16 @@ pub enum FsmInput {
     /// `IdleHoldTimer_Expires`): the session has waited out its back-off in
     /// Idle and starts again, as on `AutomaticStart` (Event 3).
     IdleHoldTimerExpired,
+    /// RFC 4271 §8.1.2 Event 5, `AutomaticStart_with_PassiveTcpEstablishment`:
+    /// start from Idle without dialling, into Active, where the next
+    /// [`FsmInput::TcpConnected`] is the connection accepted (Event 17).
+    ///
+    /// The transport sends it for one case only: a collision candidate it
+    /// tracks as a connection of its own (§8.2.1, "Each FSM corresponds to
+    /// exactly one TCP connection") outlives the connection the session had,
+    /// whose failure took the session to Idle with an automatic restart
+    /// pending (issue #165). Ignored outside Idle.
+    AutomaticStartPassive,
     /// The hold timer fired.
     HoldTimerExpired,
     /// The keepalive timer fired.
@@ -703,6 +713,25 @@ impl Fsm {
                     FsmOutput::StopIdleHoldTimer,
                     FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
                     FsmOutput::InitiateTcpConnect,
+                ]
+            }
+            // RFC 4271 §8.2.2 Idle: "In response to a
+            // ManualStart_with_PassiveTcpEstablishment event (Event 4) or
+            // AutomaticStart_with_PassiveTcpEstablishment event (Event 5), the
+            // local system: initializes all BGP resources, sets the
+            // ConnectRetryCounter to zero, starts the ConnectRetryTimer with
+            // the initial value, listens for a connection that may be
+            // initiated by the remote peer, and changes its state to Active."
+            // It replaces any restart the IdleHoldTimer was holding back.
+            FsmInput::AutomaticStartPassive => {
+                if let Err(e) = local_speaker_as(&self.config) {
+                    tracing::error!("not starting the BGP session: {e}");
+                    return vec![];
+                }
+                self.state = State::Active;
+                vec![
+                    FsmOutput::StopIdleHoldTimer,
+                    FsmOutput::StartConnectRetryTimer(CONNECT_RETRY_INTERVAL),
                 ]
             }
             // An automatic restart may be pending here (the IdleHoldTimer
@@ -3846,6 +3875,52 @@ mod tests {
             out.contains(&FsmOutput::InitiateTcpConnect),
             "must re-initiate TCP connect on timer expiry"
         );
+    }
+
+    /// RFC 4271 §8.2.2 Idle, Event 5
+    /// (`AutomaticStart_with_PassiveTcpEstablishment`): "starts the
+    /// `ConnectRetryTimer` with the initial value, listens for a connection
+    /// that may be initiated by the remote peer, and changes its state to
+    /// Active" — no TCP connection is initiated (that is Event 3's). Active
+    /// then takes Event 17: "sends the OPEN message to its peer ... changes its
+    /// state to `OpenSent`".
+    #[test]
+    fn passive_automatic_start_moves_idle_to_active_without_dialling() {
+        let mut fsm = Fsm::new(default_config());
+        reach_established(&mut fsm);
+        fsm.process(FsmInput::TcpFailed); // → Idle with IdleHoldTimer
+
+        let out = fsm.process(FsmInput::AutomaticStartPassive);
+        assert_eq!(fsm.state(), State::Active);
+        assert!(
+            !out.contains(&FsmOutput::InitiateTcpConnect),
+            "Event 5 listens, it does not dial: {out:?}"
+        );
+        assert!(out.contains(&FsmOutput::StopIdleHoldTimer), "{out:?}");
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, FsmOutput::StartConnectRetryTimer(_))),
+            "{out:?}"
+        );
+
+        let out = fsm.process(FsmInput::TcpConnected);
+        assert_eq!(fsm.state(), State::OpenSent);
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, FsmOutput::SendMessage(BgpMessage::Open(_)))),
+            "{out:?}"
+        );
+    }
+
+    /// Event 5 is an Idle event; §8.2.2 lists no transition for it elsewhere.
+    #[test]
+    fn passive_automatic_start_is_ignored_outside_idle() {
+        let mut fsm = Fsm::new(default_config());
+        fsm.process(FsmInput::ManualStart);
+        fsm.process(FsmInput::TcpConnected);
+        assert_eq!(fsm.state(), State::OpenSent);
+        assert!(fsm.process(FsmInput::AutomaticStartPassive).is_empty());
+        assert_eq!(fsm.state(), State::OpenSent);
     }
 
     #[test]
