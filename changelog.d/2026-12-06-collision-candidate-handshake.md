@@ -15,7 +15,7 @@ Event 5 (`AutomaticStart_with_PassiveTcpEstablishment`, new
 answers its OPEN with a KEEPALIVE (Event 19) and is Established only on the
 candidate's KEEPALIVE (Event 26). If the session is held down, the candidate gets
 Cease / Connection Rejected (RFC 4486 §4). A candidate whose OPEN is read after
-the failure gets the same treatment instead of being refused. ADR-062.
+the failure gets the same treatment instead of being refused. ADR-063.
 
 Tests: `transport/candidate_idle_tests.rs` (decode error in both orders, a candidate
 that cannot complete then a normal restart, a held-down session, simultaneous dial

@@ -2835,7 +2835,7 @@ documented error, and shows when it is hit.
 
 ---
 
-## ADR-062 — A collision candidate outlives the failure of the session's connection
+## ADR-063 — A collision candidate outlives the failure of the session's connection
 
 **Date:** 2026-12
 **Status:** Accepted
