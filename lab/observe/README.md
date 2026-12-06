@@ -226,7 +226,8 @@ first deploy: Prometheus 3.8.0, Grafana 12.3.0, gnmic 0.42.1, netshoot, and
 grpcurl 1.9.3 for `burst.py load`.
 
 ```sh
-docker build --target pathvectord -f tools/pathvector-e2e/Dockerfile.pathvectord -t pathvector-lab:observe .
+docker build --target pathvectord -f tools/pathvector-e2e/Dockerfile.pathvectord \
+    --build-arg CARGO_PROFILE=release -t pathvector-lab:observe .
 cargo build --release -p pathvector-lab
 cd lab/observe
 mkdir -p run                          # the probe logs; create it as yourself
@@ -236,6 +237,11 @@ containerlab deploy -t topology.clab.yml
     --listen 127.0.0.1:9102 --listen 172.20.20.1:9102 \
     --pair 203.0.113.10=203.0.113.11 --pair 2001:db8:200::10=2001:db8:200::11 &
 ```
+
+Build the release profile. The Dockerfile's default is a debug build, for the
+end-to-end tests, and a debug daemon is many times slower: its pump and lock
+figures describe the build, not the daemon. `scripts/check-docs.py` fails if
+the build line above loses `CARGO_PROFILE=release`.
 
 The exporter runs on the host. Prometheus scrapes it at the management
 network's gateway, `172.20.20.1` (containerlab's default network), and
