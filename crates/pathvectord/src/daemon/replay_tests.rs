@@ -290,3 +290,44 @@ async fn the_selection_deferral_timer_starts_with_the_sessions() {
     let deadline = s.selection_deferral.pending_deadline().unwrap();
     assert!(deadline >= before + Duration::from_secs(10));
 }
+
+/// ADR-062: the timeout starts the sessions, but End-of-RIB waits for
+/// `CompleteReplay`, however long that takes: a day later it still waits,
+/// and the wait is visible to health reporting. The call then ends it.
+#[tokio::test(start_paused = true)]
+async fn end_of_rib_waits_for_complete_replay_past_the_timeout() {
+    let daemon = Daemon::start(30, &[A]).await;
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert_eq!(daemon.starts(A), 1, "the timeout started the session");
+    let timed_out = daemon.state.read().await.replay_timed_out.subscribe();
+    {
+        let s = daemon.state.read().await;
+        assert!(s.startup_gate.withholds_end_of_rib());
+        assert!(timed_out.borrow().is_some(), "reported to health");
+    }
+
+    tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+    let withheld = |s: &DaemonState| s.startup_gate.withholds_end_of_rib();
+    assert!(
+        withheld(&*daemon.state.read().await),
+        "no timer lets End-of-RIB go"
+    );
+
+    assert_eq!(daemon.complete_replay().await, ReplayOutcome::TimedOut);
+    assert!(!withheld(&*daemon.state.read().await));
+    assert!(timed_out.borrow().is_none(), "no longer reported");
+    assert_eq!(daemon.starts(A), 1, "nothing started again");
+}
+
+/// Until `CompleteReplay`, End-of-RIB waits whether the controller or the
+/// timeout starts the sessions; after it, it waits for nothing.
+#[tokio::test(start_paused = true)]
+async fn a_replay_completed_in_time_withholds_nothing_after() {
+    let daemon = Daemon::start(30, &[A]).await;
+    let withheld = |s: &DaemonState| s.startup_gate.withholds_end_of_rib();
+    assert!(withheld(&*daemon.state.read().await), "while holding");
+    assert_eq!(daemon.complete_replay().await, ReplayOutcome::Released);
+    let s = daemon.state.read().await;
+    assert!(!withheld(&s));
+    assert!(s.replay_timed_out.borrow().is_none());
+}

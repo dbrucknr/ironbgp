@@ -96,6 +96,7 @@ The ones to graph first:
 | `pathvectord_bgp_fib_journal_failing` | — | 1 while the journal cannot be written |
 | `pathvectord_bgp_fib_write_failures_total` | `afi`, `op` | kernel writes that failed |
 | `pathvectord_sessions_held`, `pathvectord_replay_timeouts_total` | — | the replay hold is on; the hold ended by timeout instead of `CompleteReplay` |
+| `pathvectord_replay_incomplete`, `pathvectord_replay_incomplete_seconds` | — | 1 until the controller calls `CompleteReplay`, and for how long: [End-of-RIB](../glossary.md#end-of-rib) is withheld meanwhile, also after the timeout has started the sessions |
 | `pathvectord_sidecar_write_failures_total` | — | API changes in effect but not saved |
 | `pathvectord_task_failures_total` | `task` | long-lived tasks lost |
 | `pathvectord_state_lock_hold_seconds`, `pathvectord_state_lock_wait_seconds` | `kind` | histograms of how long the routing state was held and waited for |
@@ -130,6 +131,10 @@ pathvectord_bgp_outbound_oldest_pending_seconds > 5
 
 # Sessions started without the controller's replay
 increase(pathvectord_replay_timeouts_total[1h]) > 0
+
+# End-of-RIB still withheld long after the sessions started: the controller
+# has not called CompleteReplay (peers keep stale routes until it does)
+pathvectord_replay_incomplete == 1 and pathvectord_sessions_held == 0
 
 # API changes not saved: a restart would undo them
 increase(pathvectord_sidecar_write_failures_total[1h]) > 0

@@ -1074,23 +1074,46 @@ impl Session {
         let (mut v4_done, mut v6_done) = (false, false);
         while !(v4_done && v6_done) {
             let update = self.next_update().await;
-            let v6_end = matches!(
-                &update.attributes[..],
-                [PathAttribute::MpUnreachNlri(u)]
-                    if u.afi_safi == AfiSafi::IPV6_UNICAST && u.prefixes.is_empty()
-            );
-            if update.withdrawn.is_empty()
-                && update.attributes.is_empty()
-                && update.announced.is_empty()
-            {
-                v4_done = true;
-            } else if v6_end {
-                v6_done = true;
-            } else {
-                collect(&update, &mut announced);
+            match end_of_rib(&update) {
+                Some(AfiSafi::IPV4_UNICAST) => v4_done = true,
+                Some(_) => v6_done = true,
+                None => collect(&update, &mut announced),
             }
         }
         announced
+    }
+
+    /// Reads for `wait`, recording what is announced, withdrawn, and any
+    /// End-of-RIB.
+    pub async fn observe(&mut self, wait: Duration) -> Observed {
+        let mut observed = Observed::default();
+        let deadline = tokio::time::Instant::now() + wait;
+        while let Ok(message) = tokio::time::timeout_at(deadline, self.reader.next()).await {
+            match message.expect("the daemon closed the connection").unwrap() {
+                BgpMessage::Update(update) => observed.record(&update),
+                BgpMessage::Keepalive | BgpMessage::RouteRefresh(_) => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        observed
+    }
+
+    /// Reads until `expected` has all been announced, adding what it reads to
+    /// `observed`, and returns as soon as it has. Panics after [`TIMEOUT`].
+    pub async fn observe_until_announced(&mut self, expected: &Announced, observed: &mut Observed) {
+        while !expected.is_subset(&observed.announced) {
+            let update = self.next_update().await;
+            observed.record(&update);
+        }
+    }
+
+    /// Reads until both families' End-of-RIB, adding what it reads to
+    /// `observed`. Panics after [`TIMEOUT`] without a message.
+    pub async fn observe_until_end_of_rib(&mut self, observed: &mut Observed) {
+        while observed.end_of_rib.len() < 2 {
+            let update = self.next_update().await;
+            observed.record(&update);
+        }
     }
 
     /// Reads until all of `expected` has been announced.
@@ -1157,6 +1180,60 @@ impl Session {
                 _ => None,
             })
             .expect("the daemon's OPEN has a Graceful Restart capability")
+    }
+}
+
+/// The family `update` is the End-of-RIB marker of (RFC 4724 §2): "For the
+/// IPv4 unicast address family, the End-of-RIB marker is an UPDATE message
+/// with the minimum length [BGP-4]. For any other address family, it is an
+/// UPDATE message that contains only the MP_UNREACH_NLRI attribute [BGP-MP]
+/// with no withdrawn routes for that <AFI, SAFI>."
+pub fn end_of_rib(update: &UpdateMessage) -> Option<AfiSafi> {
+    if !update.withdrawn.is_empty() || !update.announced.is_empty() {
+        return None;
+    }
+    match &update.attributes[..] {
+        [] => Some(AfiSafi::IPV4_UNICAST),
+        [PathAttribute::MpUnreachNlri(u)] if u.prefixes.is_empty() => Some(u.afi_safi),
+        _ => None,
+    }
+}
+
+/// What a peer saw over some stretch of a session, in order of arrival.
+#[derive(Debug, Default)]
+pub struct Observed {
+    pub announced: Announced,
+    /// Withdrawn prefixes, either family.
+    pub withdrawn: Announced,
+    /// Each End-of-RIB, by family.
+    pub end_of_rib: Vec<AfiSafi>,
+}
+
+impl Observed {
+    pub fn record(&mut self, update: &UpdateMessage) {
+        if let Some(family) = end_of_rib(update) {
+            self.end_of_rib.push(family);
+            return;
+        }
+        collect(update, &mut self.announced);
+        self.withdrawn
+            .extend(update.withdrawn.iter().map(ToString::to_string));
+        for attribute in &update.attributes {
+            if let PathAttribute::MpUnreachNlri(unreach) = attribute {
+                self.withdrawn
+                    .extend(unreach.prefixes.iter().map(|p| match p {
+                        Prefix::V4(n) => n.to_string(),
+                        Prefix::V6(n) => n.to_string(),
+                    }));
+            }
+        }
+    }
+
+    /// Adds what `later` saw.
+    pub fn extend(&mut self, later: Self) {
+        self.end_of_rib.extend(later.end_of_rib);
+        self.announced.extend(later.announced);
+        self.withdrawn.extend(later.withdrawn);
     }
 }
 

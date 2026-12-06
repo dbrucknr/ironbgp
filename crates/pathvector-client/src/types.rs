@@ -424,8 +424,9 @@ pub enum ReplayOutcome {
     Released,
     /// An earlier call had started them.
     AlreadyReleased,
-    /// The replay timeout had started them: a peer may have been sent its
-    /// first update before the replay was complete.
+    /// The replay timeout had started them: peers have been sent the routes
+    /// originated so far, without End-of-RIB. The first such call sends
+    /// End-of-RIB.
     TimedOut,
     /// The daemon holds no sessions.
     NotEnabled,

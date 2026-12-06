@@ -107,15 +107,19 @@ The UPDATE channel and the kernel's unsent limit were sized by measurement:
 [ADR-022's amendment](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#amendment-2026-12-04-what-may-wait-ahead-of-a-change-outside-the-daemon)
 records how a block's delay to the wire changed with them.
 
-Two bounds sit outside this chain but break the same rule, and are open:
+One bound sits outside this chain but breaks the same rule, and is open:
+`OriginateRoutes`, above: a single block waits behind the whole of a large
+batch ([#281](https://github.com/dbrucknr/pathvector/issues/281)).
 
-- At startup, if the controller's replay takes longer than `replay_timeout`,
-  sessions start with the routes replayed so far and End-of-RIB follows a
-  partial table
-  ([#282](https://github.com/dbrucknr/pathvector/issues/282)).
-  `pathvectord_replay_timeouts_total` counts it.
-- `OriginateRoutes`, above: a single block waits behind the whole of a large
-  batch ([#281](https://github.com/dbrucknr/pathvector/issues/281)).
+`replay_timeout` used to be another: a replay slower than it got End-of-RIB
+after a partial table, and a Graceful Restart peer then removed every block
+not yet replayed ([#282](https://github.com/dbrucknr/pathvector/issues/282)).
+Now the timeout only starts the sessions; End-of-RIB waits for `CompleteReplay`
+however long the replay takes
+([ADR-062](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md)), and
+the wait shows in `pathvectord_replay_incomplete` and
+`pathvectord_replay_incomplete_seconds`. `pathvectord_replay_timeouts_total`
+counts the timeouts.
 
 ## Backpressure that keeps the session alive
 

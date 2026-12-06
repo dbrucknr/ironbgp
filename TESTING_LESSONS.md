@@ -259,3 +259,22 @@ The redesign reads that record (entry 9), and K is gone.
 **Check.** For each constant a change introduces or alters: what invariant does
 it protect, and does the invariant hold at any value? Is there a test that
 drives past it? Do the correctness tests still pass with the value set to 1?
+
+## 12. A test that passes the bound must judge what happens past it
+
+**The rule.** A test that drives past a bound has to assert what the protocol
+requires there, not what the code happens to do. A test that reaches the bound
+and records the result locks the defect in.
+
+**What happened.** `replay_gate.rs` had a test for a replay slower than
+`replay_timeout`. It let the timeout pass, then asserted that the peer got
+exactly the partial table followed by End-of-RIB (`initial_update()`), the very
+sequence that makes a Graceful Restart peer sweep every block not yet replayed
+(RFC 4724 §4.2). The test passed for weeks and documented the defect as the
+contract, until a bounds audit read the RFC clause against it (issue #282,
+ADR-062).
+
+**Check.** For a test that crosses a timeout or a size: what does the peer do
+with what it receives there, by the RFC? Would that outcome be acceptable to
+the operator? If the expected value came from running the code, derive it
+again from the spec.

@@ -256,7 +256,9 @@ pub trait DaemonClient {
     /// Tell a daemon started with `replay_timeout` that every originated route
     /// is in, so that it starts the BGP sessions it is holding. `instance` is
     /// the process that was replayed to, from
-    /// [`originated_routes`](Self::originated_routes).
+    /// [`originated_routes`](Self::originated_routes). Until this call no peer
+    /// is sent End-of-RIB, even once the replay timeout has started the
+    /// sessions; after a timeout, the call sends it.
     ///
     /// Safe to repeat; the outcome says what the call did.
     ///

@@ -154,11 +154,26 @@ impl DaemonState {
     /// dropping any left from an earlier one.
     pub(super) fn start_peer_queue(&mut self, peer_ip: IpAddr) {
         self.outbound_generation += 1;
-        self.outbound.insert(
-            peer_ip,
-            PeerQueue::new(self.outbound_generation, Instant::now()),
-        );
+        let mut queue = PeerQueue::new(self.outbound_generation, Instant::now());
+        // ADR-062: End-of-RIB waits for `CompleteReplay` on every session
+        // that starts before it, the timeout's included.
+        let awaiting_replay = self.startup_gate.withholds_end_of_rib();
+        queue.v4.awaiting_replay = awaiting_replay;
+        queue.v6.awaiting_replay = awaiting_replay;
+        self.outbound.insert(peer_ip, queue);
         crate::metrics::clear_outbound(peer_ip);
+    }
+
+    /// The controller has declared its replay complete (ADR-062): every
+    /// End-of-RIB that was withheld goes now, after what its initial walk
+    /// marked, and sessions established from now on are not held back.
+    pub(super) fn release_end_of_rib(&mut self) {
+        debug_assert!(!self.startup_gate.withholds_end_of_rib());
+        for queue in self.outbound.values_mut() {
+            queue.v4.awaiting_replay = false;
+            queue.v6.awaiting_replay = false;
+        }
+        self.pump_all();
     }
 
     /// Drops the outbound state of `peer_ip`'s session, which has ended.

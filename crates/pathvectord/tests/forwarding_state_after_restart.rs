@@ -126,6 +126,74 @@ async fn after_a_planned_restart_the_first_open_claims_preserved_forwarding() {
     );
 }
 
+/// Issue #282, ADR-062: a planned restart whose replay takes longer than
+/// `replay_timeout`. The timeout starts the session, with F set, before the
+/// controller has replayed everything. RFC 4724 §4.2 has the peer keep the
+/// routes it retained, "replace the stale routes by the routing updates
+/// received from the peer", and "Once the End-of-RIB marker ... is received
+/// ... immediately remove any routes from the peer that are still marked as
+/// stale". So an End-of-RIB before the replay is complete would remove every
+/// block the controller has yet to send. The peer must see none until
+/// `CompleteReplay`, every replayed block before it, and no withdrawal of
+/// one; the block withdrawn while down is never re-announced, and goes at
+/// the End-of-RIB.
+#[tokio::test]
+async fn a_planned_restart_whose_replay_outlasts_the_timeout_withholds_end_of_rib() {
+    let peer = RoutePeer::bind().await;
+    let mut site = site(&peer, true);
+    let (daemon, _session) = first_run(&site, &peer).await;
+    stop(daemon).await;
+
+    // The next process times its hold out after 1 s; the controller is
+    // slower than that.
+    site.daemon_lines = site
+        .daemon_lines
+        .replace("replay_timeout = 60", "replay_timeout = 1");
+    let mut daemon = site.start().await;
+    daemon
+        .client
+        .originate_routes(vec![route(KEPT[0])])
+        .await
+        .unwrap();
+    let mut session = peer.accept(&daemon).await;
+    assert_eq!(session.forwarding_state_bits(), [true, true]);
+    let mut seen = Observed::default();
+    session
+        .observe_until_announced(&set(&KEPT[..1]), &mut seen)
+        .await;
+    seen.extend(session.observe(QUIET).await);
+    assert_eq!(
+        seen.end_of_rib,
+        [],
+        "an End-of-RIB now would sweep {}, retained and not yet replayed",
+        KEPT[1]
+    );
+
+    daemon
+        .client
+        .originate_routes(vec![route(KEPT[1])])
+        .await
+        .unwrap();
+    session
+        .observe_until_announced(&set(&KEPT), &mut seen)
+        .await;
+    seen.extend(session.observe(QUIET).await);
+    assert_eq!(seen.end_of_rib, [], "End-of-RIB before CompleteReplay");
+
+    let (instance, _) = daemon.originated().await;
+    assert_eq!(
+        daemon.client.complete_replay(&instance).await.unwrap(),
+        ReplayOutcome::TimedOut
+    );
+    session.observe_until_end_of_rib(&mut seen).await;
+    assert_eq!(
+        seen.announced,
+        set(&KEPT),
+        "every replayed block, then End-of-RIB"
+    );
+    assert_eq!(seen.withdrawn, set(&[]), "no replayed block withdrawn");
+}
+
 /// The unplanned case: a crash (SIGKILL) leaves no record, and F is 0.
 #[tokio::test]
 async fn after_a_crash_the_first_open_claims_nothing() {

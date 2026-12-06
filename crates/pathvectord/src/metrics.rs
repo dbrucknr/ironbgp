@@ -16,6 +16,13 @@
 //     pathvectord_bgp_fib_journal_failing                           — 1 while the route journal cannot be written
 //     pathvectord_sessions_held                                     — 1 while BGP sessions are held for the controller's replay
 //                                                                      (no series when `replay_timeout` is off)
+//     pathvectord_replay_incomplete                                 — 1 from the start of the hold until `CompleteReplay`: while
+//                                                                      it is 1, End-of-RIB is withheld (ADR-062). With
+//                                                                      sessions_held 0, the replay timeout started the sessions
+//                                                                      and the daemon is still waiting (no series when
+//                                                                      `replay_timeout` is off)
+//     pathvectord_replay_incomplete_seconds                         — how long it has waited for `CompleteReplay`, from the start
+//                                                                      of the hold; 0 once it came. Refreshed each heartbeat
 //     pathvectord_bgp_outbound_pending_prefixes{peer, afi}           — prefixes owed to the Established session, not yet
 //                                                                      handed to its UPDATE queue (#281)
 //     pathvectord_bgp_outbound_oldest_pending_seconds{peer, afi}     — how long the oldest of them has waited (0 if none);
@@ -73,7 +80,7 @@
 //                                                                      RPC's path, e.g. /pathvector.v1.OriginationService/
 //                                                                      OriginateRoutes. No series until one is refused
 //     pathvectord_replay_timeouts_total                             — replay holds ended by `replay_timeout` rather than
-//                                                                      `CompleteReplay`
+//                                                                      `CompleteReplay`: sessions started, End-of-RIB withheld
 //     pathvector_session_event_backlog_resets_total{peer}           — sessions reset (Cease / Out of Resources) because their
 //                                                                      events were not being consumed (64 held)
 //     pathvector_session_send_hold_expired_total{peer}              — sessions closed by the RFC 9687 SendHoldTimer
@@ -242,12 +249,25 @@ pub fn set_sessions_held(held: bool) {
     metrics::gauge!("pathvectord_sessions_held").set(if held { 1.0_f64 } else { 0.0 });
 }
 
+/// Whether the daemon is waiting for `CompleteReplay`, and for how long
+/// (`None` once it came). While it waits, End-of-RIB is withheld (ADR-062).
+pub fn set_replay_incomplete(waited: Option<std::time::Duration>) {
+    metrics::gauge!("pathvectord_replay_incomplete").set(if waited.is_some() {
+        1.0_f64
+    } else {
+        0.0
+    });
+    metrics::gauge!("pathvectord_replay_incomplete_seconds")
+        .set(waited.map_or(0.0, |d| d.as_secs_f64()));
+}
+
 /// Publishes the replay-timeout counter before it has anything to count.
 pub fn register_replay_timeouts() {
     metrics::counter!("pathvectord_replay_timeouts_total").increment(0);
 }
 
-/// Held sessions were started because no `CompleteReplay` came in time.
+/// Held sessions were started because no `CompleteReplay` came in time. Their
+/// End-of-RIB still waits for it.
 pub fn on_replay_timeout() {
     metrics::counter!("pathvectord_replay_timeouts_total").increment(1);
 }

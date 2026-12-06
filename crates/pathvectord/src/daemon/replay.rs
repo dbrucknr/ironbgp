@@ -1,7 +1,16 @@
-// daemon/replay.rs — Starting the sessions a `StartupGate` held back.
+// daemon/replay.rs — Starting the sessions a `StartupGate` held back, and
+// letting End-of-RIB go once the controller says its replay is complete.
 //
 // Only the command processor calls these. It also applies AddPeer and
 // RemovePeer, so the peer set cannot change while they run.
+//
+// ADR-062: End-of-RIB is never sent for an originated table the controller
+// has not declared complete. The replay timeout starts the sessions, so that
+// they are back within the Restart Time a Graceful Restart peer is counting
+// down (RFC 4724 §4.2), but it does not end the wait for `CompleteReplay`:
+// with the Forwarding State bit set, End-of-RIB is what makes such a peer
+// "immediately remove any routes from the peer that are still marked as
+// stale", which would lift every block the controller has yet to replay.
 
 use std::net::IpAddr;
 
@@ -75,11 +84,12 @@ pub(super) async fn begin_holding(state: &RwLock<DaemonState>) -> Option<tokio::
     let deadline = s.startup_gate.start_timer(now)?;
     crate::metrics::register_replay_timeouts();
     crate::metrics::set_sessions_held(true);
+    crate::metrics::set_replay_incomplete(Some(std::time::Duration::ZERO));
     tracing::info!(
         timeout_secs = (deadline - now).as_secs(),
         daemon_instance_id = %s.instance_id,
         "holding BGP sessions: none is dialled or accepted until CompleteReplay or the \
-         replay timeout"
+         replay timeout; End-of-RIB waits for CompleteReplay"
     );
     Some(deadline)
 }
@@ -91,11 +101,23 @@ pub(super) async fn complete_replay(
 ) -> ReplayOutcome {
     let (outcome, sessions) = {
         let mut s = crate::lock_timing::write_timed(state, "replay_complete").await;
+        let withheld = s.startup_gate.withholds_end_of_rib();
         let outcome = s.startup_gate.complete();
+        if withheld && !s.startup_gate.withholds_end_of_rib() {
+            crate::metrics::set_replay_incomplete(None);
+            s.replay_timed_out.send_replace(None);
+        }
         let sessions = if outcome == ReplayOutcome::Released {
             tracing::info!("replay complete: starting BGP sessions");
             s.on_startup_gate_opened(stop_senders)
         } else {
+            if withheld {
+                tracing::info!(
+                    "replay complete after the replay timeout: sending the End-of-RIB that \
+                     was withheld"
+                );
+                s.release_end_of_rib();
+            }
             Vec::new()
         };
         (outcome, sessions)
@@ -105,7 +127,8 @@ pub(super) async fn complete_replay(
 }
 
 /// The replay timeout passed: starts the sessions with whatever has been
-/// replayed.
+/// replayed. End-of-RIB still waits for `CompleteReplay` (ADR-062): the
+/// timeout is an alert, not the controller's word that the table is complete.
 pub(super) async fn expire_replay_timeout(state: &RwLock<DaemonState>, stop_senders: &StopSenders) {
     let sessions = {
         let mut s = crate::lock_timing::write_timed(state, "replay_timeout").await;
@@ -113,15 +136,25 @@ pub(super) async fn expire_replay_timeout(state: &RwLock<DaemonState>, stop_send
             return;
         }
         crate::metrics::on_replay_timeout();
+        s.replay_timed_out
+            .send_replace(Some(tokio::time::Instant::now()));
         let originated = s.rib.originated_routes.len() + s.rib.originated_routes_v6.len();
         tracing::warn!(
             originated,
             "replay timeout passed without CompleteReplay: starting BGP sessions with the \
-             routes originated so far"
+             routes originated so far; End-of-RIB is withheld until CompleteReplay"
         );
         s.on_startup_gate_opened(stop_senders)
     };
     start(sessions).await;
+}
+
+/// Publishes how long the daemon has waited for `CompleteReplay`, if it is
+/// waiting. The heartbeat's, so that the age moves while nothing else does.
+pub(super) fn publish_replay_wait(state: &DaemonState) {
+    if let Some(since) = state.startup_gate.waiting_since() {
+        crate::metrics::set_replay_incomplete(Some(since.elapsed()));
+    }
 }
 
 /// The replay timeout, or never.

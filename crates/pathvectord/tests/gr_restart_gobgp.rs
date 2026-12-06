@@ -357,20 +357,29 @@ async fn held_sessions_refuse_a_dialling_peer_which_keeps_its_routes() {
     );
 }
 
-/// No controller: the timeout opens the sessions, and with nothing replayed
-/// the peer ends up with nothing.
+/// No controller: the timeout opens the sessions, but End-of-RIB waits for
+/// `CompleteReplay` (ADR-062), however long that takes; the call then sends
+/// it. F is clear here (a crash), so RFC 4724 §4.2 has the peer remove what
+/// it retained at the OPEN; whether it does is the peer's (see the module
+/// documentation), and is not asserted.
 #[tokio::test]
 #[ignore = "needs gobgpd and gobgp"]
 async fn held_sessions_open_at_the_timeout_without_a_controller() {
     let gobgp = GoBgp::start();
     let mut site = gobgp.site();
     retained_after_a_crash(&gobgp, &site).await;
+    let seen = gobgp.end_of_ribs();
 
     let mut daemon = restarted_holding(&mut site, 5).await;
     assert_eq!(gobgp.rib(), set(&ROUTES));
     until("the timeout to open the session", || gobgp.established()).await;
-    until("the retained routes to go", || gobgp.rib().is_empty()).await;
+    tokio::time::sleep(HELD_FOR).await;
+    assert!(gobgp.established());
+    assert_eq!(gobgp.end_of_ribs(), seen, "no End-of-RIB without the call");
+
     assert_eq!(complete_replay(&mut daemon).await, ReplayOutcome::TimedOut);
+    until("End-of-RIB", || gobgp.end_of_ribs() > seen).await;
+    until("the retained routes to go", || gobgp.rib().is_empty()).await;
 }
 
 /// RFC 4724 §4.2: "If the session does not get re-established within the

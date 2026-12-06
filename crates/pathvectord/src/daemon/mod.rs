@@ -211,6 +211,9 @@ mod retire_on_establish_tests;
 // Issue #237: sessions held until the controller has replayed.
 #[cfg(test)]
 mod replay_tests;
+// Issue #282: End-of-RIB waits for CompleteReplay, not the replay timeout.
+#[cfg(test)]
+mod replay_end_of_rib_tests;
 // Issue #217: what a removed peer is told, by the RFC 8538 "N" bit.
 #[cfg(test)]
 mod remove_peer_hard_reset_tests;

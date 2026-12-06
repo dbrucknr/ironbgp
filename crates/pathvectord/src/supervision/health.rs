@@ -91,11 +91,14 @@ pub(crate) enum Condition {
     /// The record was removed but its directory could not be flushed: this
     /// start cleared the F bit (ADR-027).
     PlannedRestartRecordNotDurable,
+    /// The replay timeout started the BGP sessions and `CompleteReplay` has
+    /// not come since: End-of-RIB is withheld (ADR-062).
+    ReplayIncomplete,
 }
 
 impl Condition {
     /// Every condition, so that each has a metric series from the start.
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 17] = [
         Self::BgpListenerDown(ListenerFamily::Ipv4),
         Self::BgpListenerDown(ListenerFamily::Ipv6),
         Self::RpkiCacheDisconnected,
@@ -112,6 +115,7 @@ impl Condition {
         Self::PlannedRestartRecordStuck,
         Self::PlannedRestartRecordNotAFile,
         Self::PlannedRestartRecordNotDurable,
+        Self::ReplayIncomplete,
     ];
 
     /// The stable, machine-readable reason code.
@@ -133,6 +137,7 @@ impl Condition {
             Self::PlannedRestartRecordStuck => "planned_restart_record_stuck",
             Self::PlannedRestartRecordNotAFile => "planned_restart_record_not_a_file",
             Self::PlannedRestartRecordNotDurable => "planned_restart_record_not_durable",
+            Self::ReplayIncomplete => "replay_incomplete",
         }
     }
 }

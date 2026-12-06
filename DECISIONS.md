@@ -869,6 +869,9 @@ the controller signals that its replay is complete, or the timeout passes.
    with whatever the controller has sent. The hold bounds the **startup delay**, not the
    **missing-block interval**: if the controller never completes its replay, routes it has
    not sent stay missing after the timeout, and `replay_timeout` does not bound that.
+   *Amended by ADR-062:* the timeout starts the sessions but End-of-RIB waits for
+   `CompleteReplay`, so a router that retained the routes with F = 1 keeps them until the
+   controller declares the table complete, or its stale timer.
 8. **A peer removed during the replay hold** (resolved in the PR #329 review): During
    replay hold, removing a peer prevents its session from starting, including after
    release. No connection is created to notify a removed peer. The operation does not
@@ -1543,6 +1546,9 @@ implementation's behaviour, and nothing here or in the operator documentation re
    is the whole Adj-RIB-Out, and End-of-RIB is sent once every prefix of it has been sent
    (`outbound_queue.rs`, "End-of-RIB"). So at the router, End-of-RIB follows the replayed set,
    and its §4.2 sweep removes exactly the blocks the controller did not replay.
+   *Amended by ADR-062:* this held only for a replay completed before `replay_timeout`. A
+   timeout release sent End-of-RIB after a partial set, and the sweep removed the blocks not
+   yet replayed. End-of-RIB now waits for `CompleteReplay` whatever started the session.
 
 ### Rationale
 
@@ -2832,3 +2838,150 @@ documented error, and shows when it is hit.
   peers: a request of exactly 4 MiB is applied and answered in the same 8 bytes with
   either; one of 4 MiB + 1 is refused, applies nothing (read back with
   `ListOriginatedRoutes`) and is counted.
+
+---
+
+## ADR-062 — End-of-RIB waits for `CompleteReplay`; the replay timeout only starts the sessions
+
+**Date:** 2026-12-06  
+**Status:** Accepted (issue #282, in part). Amends ADR-019 decision 7 and ADR-027 decision 4.
+
+### Context
+
+With `replay_timeout` set, a starting daemon holds its BGP sessions until the controller
+calls `CompleteReplay` or the timeout passes (ADR-019). Until this decision the timeout did
+both things a `CompleteReplay` does: it started the sessions, and each session's initial walk
+then ended in End-of-RIB, over whatever had been replayed by then. A bounds audit at
+`23d760d` (comment on #282) found the consequence. After a planned restart with
+`forwarding_state_after_restart` (ADR-027) the first OPEN has F = 1, so a Graceful Restart
+router keeps our routes, stale, until End-of-RIB, and then removes every route still stale:
+every block the controller had not replayed yet. The same holds for a session that
+re-establishes within the process (F = 1 there, RFC 8538 §4) after the timeout and before
+the replay is complete, and for a router that, like GoBGP 4.5.0, retains until End-of-RIB
+whatever F says.
+
+So the timeout had to be long enough for the slowest replay of the largest table, yet short
+enough for the router's Restart Time: a correctness property that depended on a duration
+being tuned just right, which `ENGINEERING_PRINCIPLES.md` rules out ("A size may affect
+performance, never correctness").
+
+### Decision
+
+1. **Invariant: End-of-RIB is never sent for an originated table the controller has not
+   declared complete.** With `replay_timeout > 0`, End-of-RIB is withheld on every session,
+   for both families, from the start of the process until `CompleteReplay`, however long
+   that takes. The startup gate (`startup_gate.rs`) owns this: holding, then (at the
+   timeout) timed out, then (at `CompleteReplay`) released; or holding, then released. Each
+   session's outbound queue copies the gate when the session starts, and `CompleteReplay`
+   clears every copy and pumps; nothing else writes it.
+2. **The timeout starts the sessions and nothing else.** It still exists because the
+   router's Restart Time is counting from the stop (RFC 4724 §4.2): a session held past it
+   loses everything the router retained, while a session started without End-of-RIB keeps
+   it (with F = 1). After the timeout the sessions carry what has been replayed, the rest of
+   the replay as it comes, and no End-of-RIB.
+3. **A late `CompleteReplay` sends End-of-RIB.** It returns `TIMED_OUT`, as before, and each
+   session's End-of-RIB goes as soon as what its initial walk marked is out, so the router's
+   End-of-RIB sweep (RFC 4724 §4.2) removes exactly the routes the controller did not
+   replay. A second call changes nothing.
+4. **A controller that never calls `CompleteReplay`** (a legacy or broken one) gets this
+   defined behaviour: that process never sends End-of-RIB. A router that retained our routes
+   keeps them until its own stale timer (RFC 8538 §4.1) removes them, or the session ends;
+   what the controller does send is advertised as usual. Blocks are therefore not lifted by
+   this speaker; obsolete ones (withdrawn while the daemon was down, and not sent again)
+   linger up to the router's stale timer. The state is loud: a WARN at the timeout,
+   `pathvectord_replay_timeouts_total`, `pathvectord_replay_incomplete` = 1 with
+   `pathvectord_replay_incomplete_seconds` growing, and `replay_incomplete` as a degraded
+   reason on `/readyz`. It stays ready: readiness must not wait for the controller, or a
+   controller that waits for readiness never replays. The operator's ways out: have the
+   controller call `CompleteReplay` (any gRPC client can, with the instance id from
+   `ListOriginatedRoutes`), or run with `replay_timeout = 0`, which promises nothing about
+   the replay and sends End-of-RIB after the initial walk of whatever is there.
+5. **`replay_timeout = 0` is unchanged.** Nothing waits for a controller, End-of-RIB follows
+   the initial walk, and `forwarding_state_after_restart` stays refused (ADR-027 decision
+   3), so F is 0 and a router following §4.2 removes what it retained at the OPEN anyway.
+6. **While End-of-RIB is withheld it is not work.** A session with nothing else owed is not
+   pumped for it (no spin, no room requests), and a follow-up pass (a ROUTE-REFRESH or an
+   export policy change) is not held behind it: while the initial update is open-ended, the
+   pass's prefixes go as they come. Once End-of-RIB is released it goes before anything the
+   follow-up pass marked later, as before.
+
+### Rationale
+
+Clauses re-read from rfc-editor.org on 2026-12-06. RFC 4724 is updated only by RFC 8538
+(rfc-editor.org index), which changes the clauses below only where noted.
+
+- RFC 4724 §4: "The End-of-RIB marker MUST be sent by a BGP speaker to its peer once it
+  completes the initial routing update (including the case when there is no update to send)
+  for an address family after the BGP session is established." §2 calls it the marker of
+  "the completion of the initial routing update". For a table whose content is the
+  controller's, the initial routing update is complete when the controller says it is; until
+  then the speaker has not completed it, and the MUST does not yet apply. This is a reading,
+  stated as one: the RFC does not contemplate a speaker whose Loc-RIB is filled by an
+  external party after the session is up. The other reading (the update is complete when the
+  walk of the current Loc-RIB ends) is the one that produced the defect.
+- RFC 4724 §4.2, the receiver, once the session is back with F set: "The Receiving Speaker
+  MUST replace the stale routes by the routing updates received from the peer. Once the
+  End-of-RIB marker for an address family is received from the peer, it MUST immediately
+  remove any routes from the peer that are still marked as stale for that address family."
+  So an early End-of-RIB is a withdrawal of every route not yet replayed.
+- RFC 4724 §4.2: "To put an upper bound on the amount of time a router retains the stale
+  routes, an implementation MAY support a (configurable) timer". RFC 8538 §4.1 replaces it:
+  "an implementation MUST support a (configurable) timer, called the "stale timer", that
+  imposes this upper bound. A suggested default value for the stale timer is 180 seconds. An
+  implementation MAY provide the option to disable the timer (i.e., to provide an infinite
+  retention time) but MUST NOT do so by default." That bounds decision 4 at the router; this
+  speaker does not set it.
+- RFC 4724 §4.2: "If the session does not get re-established within the "Restart Time" that
+  the peer advertised previously, the Receiving Speaker MUST delete all the stale routes".
+  This is why the timeout still starts the sessions (decision 2): holding past that deadline
+  loses more than starting does. Restart Time no longer applies once the session is back
+  (ADR-019).
+- RFC 4724 §4.2: with F clear "the Receiving Speaker MUST immediately remove all the stale
+  routes from the peer that it is retaining for that address family", at the OPEN, before
+  any End-of-RIB. Withholding End-of-RIB changes nothing for such a router: after a crash,
+  or without `forwarding_state_after_restart`, a timeout release still exposes the routes not
+  yet replayed. That residual is the F = 0 part of #282, which this decision does not change.
+
+### Alternatives rejected
+
+- **Hold the sessions until `CompleteReplay`, with no timeout.** The router's Restart Time
+  runs from the stop; a session not back within it loses every retained route, so a slow
+  controller would lose all blocks instead of none. It would also delay everything else the
+  sessions carry (learned routes, kernel routes) without limit.
+- **Hold the sessions until a deadline derived from `graceful_restart_time`.** The daemon
+  cannot know how long it was down before it started, so it cannot compute the router's
+  remaining Restart Time; this is `replay_timeout` again under another name, with the same
+  tuning problem for End-of-RIB.
+- **Send End-of-RIB at a second, longer timeout.** Moves the defect to a larger table or a
+  slower controller: whatever the value, a replay longer than it lifts the blocks not yet
+  replayed.
+- **Send End-of-RIB at the timeout and have the controller re-originate on `TIMED_OUT`.**
+  The router has already swept; re-originating shortens a missing-block interval, it does
+  not prevent it.
+- **Make End-of-RIB at the timeout a configuration choice.** A switch whose one setting
+  lifts blocks after a slow replay is the correctness switch this decision removes; an
+  operator who wants End-of-RIB without a controller runs with `replay_timeout = 0`.
+- **Close the sessions at the timeout and retry.** A session lost before End-of-RIB makes a
+  Graceful Restart router delete the routes it had already marked stale (RFC 4724 §4.2, "a
+  route (from the peer) previously marked as stale MUST be deleted", unless "N" was
+  exchanged, RFC 8538 §4), so it loses blocks rather than keeping them.
+
+### Consequences
+
+- In ADR-027's bounds, for a timeout release with F = 1: a wanted block the controller
+  replays before the router's stale timer is never missing (it was "from `R + E` to its
+  UPDATE"); an obsolete block (withdrawn while down) lingers until `min(R + P' + E, ST)`,
+  where `P'` is the time from the start of the hold to the late `CompleteReplay`, instead of
+  `min(R + E, ST)`. Without any `CompleteReplay`, until `ST`.
+- `replay_timeout` is now an alert and a session-start deadline, never a correctness switch
+  for End-of-RIB. It still has to be shorter than the router's remaining Restart Time;
+  validation and the startup warning are unchanged.
+- Evidence: `crates/pathvectord/tests/forwarding_state_after_restart.rs`
+  (`a_planned_restart_whose_replay_outlasts_the_timeout_withholds_end_of_rib`, F = 1);
+  `crates/pathvectord/tests/replay_gate.rs` (`a_partial_replay_waits_for_the_timeout`;
+  `a_replay_slower_than_the_timeout_gets_its_end_of_rib_from_complete_replay`, 2,000 routes
+  replayed in batches paced to outlast the timeout; `without_complete_replay_end_of_rib_is_never_sent`);
+  `crates/pathvectord/src/daemon/replay_end_of_rib_tests.rs`; `replay_tests.rs` (a day past
+  the timeout on a paused clock); the gate and queue unit tests. Each of the four
+  integration tests fails on `main` at `b3b991a` at its End-of-RIB assertion. Not yet shown
+  at a real receiving router with F = 1 and a slow replay (#283).

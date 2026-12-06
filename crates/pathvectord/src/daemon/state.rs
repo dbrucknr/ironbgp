@@ -179,9 +179,14 @@ pub(crate) struct DaemonState {
     /// `install_rpki_import_terms`'s pattern to avoid touching this
     /// struct's ~30 existing `DaemonState::new()` test call sites.
     pub(crate) selection_deferral: SelectionDeferral,
-    /// Whether BGP sessions are held until the controller has replayed.
+    /// Whether BGP sessions are held until the controller has replayed, and
+    /// whether End-of-RIB waits for it (ADR-062).
     /// `NotEnabled` until `build_daemon` reads `replay_timeout`.
     pub(crate) startup_gate: StartupGate,
+    /// When the replay timeout started the sessions, while End-of-RIB still
+    /// waits for `CompleteReplay`: `None` otherwise. For health reporting, a
+    /// watch channel so that reading it needs no lock on this struct.
+    pub(crate) replay_timed_out: watch::Sender<Option<tokio::time::Instant>>,
     /// The connections retired sessions are still closing, shared by every
     /// session the daemon spawns (`SpawnConfig::close_drains`): a removed
     /// peer's drain outlives its entry here. Shutdown waits on it within the
@@ -515,6 +520,7 @@ impl DaemonState {
             established_peers: EstablishedPeers::default(),
             selection_deferral: SelectionDeferral::disabled(),
             startup_gate: StartupGate::NotEnabled,
+            replay_timed_out: watch::Sender::default(),
             close_drains: CloseDrains::new(),
             shutdown_messages,
             peer_max_prefixes_v4,

@@ -115,6 +115,13 @@
 //! family's next UPDATE, ahead of any later change still pending, or the
 //! session's next once there is room. A follow-up pass does not delay it.
 //!
+//! The originated part of the table is complete only when the controller says
+//! so (`CompleteReplay`, ADR-062). Until then a session's End-of-RIB is
+//! withheld ([`FamilyQueue::awaiting_replay`]): owed, but not sent, and not
+//! counted as work, so nothing spins on it. Whatever the controller sends
+//! meanwhile goes out as later changes, and so does a follow-up pass. When the
+//! replay is declared complete, every End-of-RIB that is owed goes at once.
+//!
 //! # Walks and later changes share the session
 //!
 //! A later change does not wait for a whole walk (some 11 s for 3M routes):
@@ -623,6 +630,11 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// entry per prefix of its range.
     pub(crate) changed_ahead: HashSet<Nlri<A>>,
     pub(crate) end_of_rib: EndOfRib,
+    /// End-of-RIB must wait for the controller's `CompleteReplay` (ADR-062).
+    /// A copy of the daemon's [`StartupGate`](super::startup_gate::StartupGate)
+    /// for this session, written only by `DaemonState::start_peer_queue` and
+    /// `DaemonState::release_end_of_rib`.
+    pub(crate) awaiting_replay: bool,
     /// Prefixes per UPDATE in the last pump, to size the next one's window.
     pub(crate) prefixes_per_update: usize,
     /// An UPDATE other than End-of-RIB went while End-of-RIB was ready
@@ -640,6 +652,7 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             follow_up: None,
             changed_ahead: HashSet::new(),
             end_of_rib: EndOfRib::NotDue,
+            awaiting_replay: false,
             prefixes_per_update: 1,
             #[cfg(test)]
             end_of_rib_overtaken: false,
@@ -767,9 +780,12 @@ impl<A: IpAddress> FamilyQueue<A> {
         self.walk = self.follow_up.take().map(|mode| TableWalk::new(mode, end));
     }
 
-    /// Whether End-of-RIB may go now: it is owed, and nothing the initial walk
-    /// marked is still pending.
+    /// Whether End-of-RIB may go now: it is owed, nothing the initial walk
+    /// marked is still pending, and the replay is not awaited.
     pub(crate) fn end_of_rib_ready(&mut self) -> bool {
+        if self.awaiting_replay {
+            return false;
+        }
         match self.end_of_rib {
             EndOfRib::Due { after } => self.walked.oldest_seq().is_none_or(|seq| seq >= after),
             EndOfRib::NotDue | EndOfRib::Sent => false,
@@ -781,9 +797,13 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// While End-of-RIB is owed, only what the initial walk marked: a
     /// follow-up pass's prefixes wait for it, so none can share an UPDATE
     /// with the last of the initial update and go out ahead of End-of-RIB.
+    /// Not while End-of-RIB awaits the replay, which may be for good: then
+    /// the initial update is not over, and they go as they come.
     pub(crate) fn window(&mut self, work: Work, n: usize) -> Vec<(Nlri<A>, Entry)> {
         match (work, self.end_of_rib) {
-            (Work::Walk, EndOfRib::Due { after }) => self.walked.window_before(n, Some(after)),
+            (Work::Walk, EndOfRib::Due { after }) if !self.awaiting_replay => {
+                self.walked.window_before(n, Some(after))
+            }
             (Work::Walk, _) => self.walked.window(n),
             (Work::Later, _) => self.changes.window(n),
         }
@@ -810,9 +830,12 @@ impl<A: IpAddress> FamilyQueue<A> {
         self.walked.len() + self.changes.len()
     }
 
-    /// Whether anything is owed: a prefix, a walk, or End-of-RIB.
+    /// Whether anything can be sent: a prefix, a walk, or an End-of-RIB that
+    /// does not await the replay.
     pub(crate) fn has_work(&self) -> bool {
-        self.pending() > 0 || self.walk.is_some() || matches!(self.end_of_rib, EndOfRib::Due { .. })
+        self.pending() > 0
+            || self.walk.is_some()
+            || (matches!(self.end_of_rib, EndOfRib::Due { .. }) && !self.awaiting_replay)
     }
 
     /// Whether `nlri` is pending, or ahead of the walk (owed if the walk finds
@@ -976,6 +999,42 @@ mod tests {
         assert_eq!(family.end_of_rib, EndOfRib::Sent, "only once per session");
         assert!(family.walk.is_none(), "one initial walk per session");
         assert!(!family.end_of_rib_ready());
+    }
+
+    /// ADR-062: while the controller has not declared the replay complete,
+    /// End-of-RIB is owed but neither sent nor counted as work (a session
+    /// with nothing else to send must not be pumped for it forever), and a
+    /// follow-up pass's prefixes are not held behind it.
+    #[test]
+    fn end_of_rib_awaiting_the_replay_is_not_ready_and_not_work() {
+        let mut family = FamilyQueue::<Ipv4Addr> {
+            awaiting_replay: true,
+            ..FamilyQueue::default()
+        };
+        family.start_initial_walk(Some(p(9)));
+        family.mark_walked(p(1), false);
+        family.walk.as_mut().unwrap().cursor = Some(p(9));
+        family.finish_walk(Some(p(9)));
+        family.request_walk(WalkMode::Refresh, Some(p(9)));
+        family.walk.as_mut().unwrap().cursor = Some(p(9));
+        family.mark_walked(p(2), false);
+        family.finish_walk(Some(p(9)));
+        assert!(matches!(family.end_of_rib, EndOfRib::Due { .. }));
+
+        let window: Vec<_> = family
+            .window(Work::Walk, 10)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(window, vec![p(1), p(2)], "the refresh is not held back");
+        family.remove(&p(1));
+        family.remove(&p(2));
+        assert!(!family.end_of_rib_ready(), "the replay is not complete");
+        assert!(!family.has_work(), "nothing to send until it is");
+
+        family.awaiting_replay = false;
+        assert!(family.has_work());
+        assert!(family.end_of_rib_ready(), "then End-of-RIB goes at once");
     }
 
     /// A change the initial walk has yet to reach is a change like any

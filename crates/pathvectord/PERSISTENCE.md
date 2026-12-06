@@ -243,17 +243,36 @@ metrics) but **dials no peer and accepts no BGP session** until a controller cal
 |---|---|
 | `RELEASED` | this call started the sessions |
 | `ALREADY_RELEASED` | an earlier call had |
-| `TIMED_OUT` | the timeout had: a first update may have gone out before the replay was complete, so check at the peers |
+| `TIMED_OUT` | the timeout had: the sessions carry what was replayed, without End-of-RIB; the first such call sends End-of-RIB |
 | `NOT_ENABLED` | `replay_timeout` is 0 |
 
 An ID from another process is refused with `FAILED_PRECONDITION`, and an empty one with
 `INVALID_ARGUMENT`; neither releases anything. It changes state: with mutual TLS it needs
 [write access](README.md#securing-the-management-api), like any other mutating call.
 
-**On timeout** the sessions start with whatever has been originated by then, possibly nothing. The
-daemon logs a warning and counts `pathvectord_replay_timeouts_total`. The gauge
-`pathvectord_sessions_held` is 1 while holding. The timeout does not depend on the management
+**On timeout** the sessions start with whatever has been originated by then, possibly nothing,
+**but without End-of-RIB**. The rest of the replay is advertised as it arrives. End-of-RIB is
+sent on every session only once the controller calls `CompleteReplay`, however late (ADR-062 in
+[`DECISIONS.md`](../../DECISIONS.md)): End-of-RIB tells a Graceful Restart peer the initial update
+is complete, and the peer then removes every route still stale (RFC 4724 §4.2), so sent early it
+would remove every block the controller had yet to replay. The timeout is an alert and a deadline
+for starting the sessions within the peers' Restart Time, not a signal that the table is complete.
+
+The daemon logs a warning and counts `pathvectord_replay_timeouts_total`. The gauge
+`pathvectord_sessions_held` is 1 while holding; `pathvectord_replay_incomplete` is 1 from the start
+until `CompleteReplay` (End-of-RIB is withheld while it is), and
+`pathvectord_replay_incomplete_seconds` says for how long. After the timeout `/readyz` reports
+`replay_incomplete` as degraded until the call. The timeout does not depend on the management
 server.
+
+**If no controller ever calls `CompleteReplay`** (a legacy or misconfigured one), the process never
+sends End-of-RIB. That is the defined, safe behaviour: a peer that retained our routes keeps them
+stale until its own stale timer (RFC 8538 §4.1: mandatory, suggested default 180 s, may be
+disabled) or the session ends, so this speaker lifts no block; a block withdrawn while the daemon
+was down can linger as long. It is visible in the metrics and on `/readyz` as above. To end it,
+call `CompleteReplay` (any gRPC client can, with the `daemon_instance_id` from
+`ListOriginatedRoutes`), or, for a deployment with no controller, run with `replay_timeout = 0`,
+which waits for no replay and sends End-of-RIB after the initial update of whatever is there.
 
 Details:
 
@@ -280,7 +299,11 @@ peer that retained the routes:
    retained.
 2. The session returns. A peer following RFC 4724 §4.2 removes the stale routes, and the first
    update, which follows at once, brings back what was replayed. **There is still a removal**; it
-   is as short as the first update takes, not as long as the replay.
+   is as short as the first update takes, not as long as the replay. If the timeout started the
+   session, what was not yet replayed stays missing until the controller sends it.
+3. With F set (a planned restart with the setting below), the peer instead keeps the stale routes
+   until our End-of-RIB, which waits for `CompleteReplay` even after a timeout, so a slow replay
+   lifts no block the controller then replays.
 
 **The Restart Time still runs while the daemon holds.** RFC 4724 §4.2: "If the session does not get
 re-established within the "Restart Time" that the peer advertised previously, the Receiving Speaker
@@ -331,9 +354,14 @@ partial set.
 | BIRD 2.0.12, both ways | routes retained, its graceful restart still active, while its own connections were refused | removed at once and the two replayed routes added 41 ms later; the third stayed gone | by hand on Linux, one run, three routes on loopback |
 
 At GoBGP, [`tests/gr_restart_gobgp.rs`](tests/gr_restart_gobgp.rs) also shows the timeout with no
-controller (routes gone once the session is back) and a hold outlasting the Restart Time (routes
-gone while still held). [`tests/replay_gate.rs`](tests/replay_gate.rs) checks what a peer is sent.
-FRR and hardware routers were not observed.
+controller (the session back, no End-of-RIB until `CompleteReplay`, then the retained routes
+gone) and a hold outlasting the Restart Time (routes gone while still held).
+[`tests/replay_gate.rs`](tests/replay_gate.rs) checks what a peer is sent, including a replay paced
+to outlast the timeout and no End-of-RIB without `CompleteReplay`;
+[`tests/forwarding_state_after_restart.rs`](tests/forwarding_state_after_restart.rs) checks it
+with F set after a planned restart. FRR and hardware routers were not observed. GoBGP 4.12.0
+(the version the e2e image pins) removes retained routes at the OPEN when F is clear, as RFC 4724
+§4.2 says, unlike the 4.5.0 recorded above.
 
 ### Setting the F bit after a planned restart (opt-in)
 
@@ -360,7 +388,10 @@ End-of-RIB follow the replayed set:
 2. The next start removes that file before any session exists, and holds the sessions.
 3. The controller replays and calls `CompleteReplay`. The session's first OPEN has F set; the
    router keeps the stale blocks, replaces each as its UPDATE arrives, and at End-of-RIB removes
-   those still stale: the blocks the controller did not replay.
+   those still stale: the blocks the controller did not replay. If the replay outlasts
+   `replay_timeout`, the session starts at the timeout with what was replayed, and End-of-RIB
+   still waits for `CompleteReplay` (ADR-062): the router keeps the rest stale meanwhile, up to
+   its stale timer.
 
 **What counts as planned.** Only a stop on SIGTERM or SIGINT that ran its shutdown with
 `retain` and the setting on. After a crash, a kill, a second signal, a `withdraw` stop or a stop

@@ -128,11 +128,16 @@ pub(super) async fn on_room(state: &Arc<RwLock<DaemonState>>, peer: IpAddr, gene
     s.on_room(peer, generation);
 }
 
-/// The heartbeat: shows that the state lock can still be had, and pumps any
-/// session with work owed, in case a wake-up was lost.
+/// The heartbeat: shows that the state lock can still be had, pumps any
+/// session with work owed, in case a wake-up was lost, and refreshes how long
+/// the daemon has waited for `CompleteReplay`.
 pub(super) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
-    if !state.read().await.has_outbound_work() {
-        return;
+    {
+        let s = state.read().await;
+        crate::daemon::replay::publish_replay_wait(&s);
+        if !s.has_outbound_work() {
+            return;
+        }
     }
     let mut s = crate::lock_timing::write_timed(state, "outbound_heartbeat").await;
     s.pump_all();
