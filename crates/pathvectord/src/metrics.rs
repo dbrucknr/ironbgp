@@ -31,7 +31,11 @@
 //                                                                      (event_batch|rpki_reeval|rpki_install|fib_change|fib_recompute|gr_deadline|
 //                                                                       selection_deferral|max_prefix_idle|mrai|outbound_pump|
 //                                                                       outbound_heartbeat|grpc_* writes|grpc_read_* reads);
-//                                                                      buckets from 50 µs to 30 s, finer around a few ms
+//                                                                      buckets from 50 µs to 30 s, finer around a few ms.
+//                                                                      A management batch is one sample per hold
+//                                                                      (grpc_originate_batch, grpc_withdraw_batch, and
+//                                                                      grpc_originate_batch_check reads; ADR-064), so the
+//                                                                      count is its holds and each sample one hold's time
 //     pathvectord_event_loop_batch_events                           — events coalesced under one `event_batch` lock hold
 //     pathvector_session_event_send_blocked_seconds{peer}           — how long a session's events waited for room in its full
 //                                                                      event channel. The task is not parked: it holds the events,

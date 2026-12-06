@@ -906,14 +906,23 @@ service OriginationService {
   ///                      hop; nothing was originated
   rpc OriginateRoute(OriginateRouteRequest) returns (OriginateRouteResponse);
 
-  /// Batch variant of OriginateRoute.  All routes are inserted before any
-  /// outbound advertisement is computed, so a single propagation pass is
-  /// performed regardless of batch size. Success means local acceptance of
-  /// every entry, as for OriginateRoute.
+  /// Batch variant of OriginateRoute. Every entry is checked before any is
+  /// applied; then the entries are applied in request order, a few thousand
+  /// at a time, with other changes (a single OriginateRoute, say) taking
+  /// turns in between. So the batch is not atomic: a listing, a WatchRoutes
+  /// stream or a peer can see its first entries before the rest, and a
+  /// concurrent change to a prefix the batch also names is replaced by the
+  /// batch's entry, or replaces it, depending on which was applied later.
+  /// Success means local acceptance of every entry, as for OriginateRoute.
+  /// A call that is cancelled, or whose deadline passes, may have applied
+  /// some of its first entries and no others: read ListOriginatedRoutes or
+  /// send the batch again.
   ///
   /// The response carries the count only, not what each peer has for each
   /// route: read that with ListOriginatedRoutes. Any batch up to the request
-  /// limit is answered in a few bytes.
+  /// limit is answered in a few bytes. A refusal's message is at most 1 KiB:
+  /// the number of problems, the first ones that fit, and how many are not
+  /// shown.
   ///
   /// Status codes:
   ///   OUT_OF_RANGE — the request is over 4 MiB encoded; nothing was
@@ -925,6 +934,9 @@ service OriginationService {
   ///                      entry of the batch was originated
   ///   FAILED_PRECONDITION — any EXACT entry cannot be honoured (see
   ///                      OriginateRoute); no entry of the batch was originated
+  ///   UNAVAILABLE — the daemon began to shut down while applying the batch:
+  ///                      the message says how many entries, from the first
+  ///                      in request order, were originated; the rest were not
   rpc OriginateRoutes(OriginateRoutesRequest) returns (OriginateRoutesResponse);
 
   /// Withdraws a single locally originated route.  No-op if the prefix was
@@ -935,12 +947,18 @@ service OriginationService {
   rpc WithdrawOriginatedRoute(WithdrawOriginatedRouteRequest)
       returns (WithdrawOriginatedRouteResponse);
 
-  /// Batch variant of WithdrawOriginatedRoute.
+  /// Batch variant of WithdrawOriginatedRoute. Every prefix is parsed before
+  /// any is withdrawn; then they are withdrawn in request order, a few
+  /// thousand at a time, and are not atomic, as for OriginateRoutes.
   ///
   /// Status codes:
   ///   OUT_OF_RANGE — the request is over 4 MiB encoded; nothing was
   ///                      withdrawn. Split the batch
-  ///   INVALID_ARGUMENT — any prefix is not valid CIDR notation
+  ///   INVALID_ARGUMENT — any prefix is not valid CIDR notation; nothing was
+  ///                      withdrawn
+  ///   UNAVAILABLE — the daemon began to shut down while withdrawing: the
+  ///                      message says how many prefixes, from the first in
+  ///                      request order, were withdrawn
   rpc WithdrawOriginatedRoutes(WithdrawOriginatedRoutesRequest)
       returns (WithdrawOriginatedRoutesResponse);
 

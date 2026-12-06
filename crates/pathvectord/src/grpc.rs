@@ -1347,6 +1347,19 @@ impl PolicyService for PolicyServiceImpl {
 
 struct OriginationServiceImpl {
     state: Arc<tokio::sync::RwLock<DaemonState>>,
+    /// How a batch is applied (`grpc_batch.rs`, ADR-064).
+    holds: batch::Holds,
+}
+
+impl OriginationServiceImpl {
+    /// Over `state`, with [`batch::Holds::default`].
+    #[cfg(test)]
+    fn new(state: Arc<tokio::sync::RwLock<DaemonState>>) -> Self {
+        Self {
+            state,
+            holds: batch::Holds::default(),
+        }
+    }
 }
 
 // ── DaemonService ─────────────────────────────────────────────────────────────
@@ -1382,7 +1395,7 @@ impl DaemonService for DaemonServiceImpl {
 pub(crate) fn origination_service(
     state: Arc<tokio::sync::RwLock<DaemonState>>,
 ) -> impl OriginationService {
-    OriginationServiceImpl { state }
+    OriginationServiceImpl::new(state)
 }
 
 /// Whether the request requires its next hop to be advertised exactly.
@@ -1612,9 +1625,11 @@ fn refuse_conflicting_duplicates<A: pathvector_types::IpAddress>(
     if problems.is_empty() {
         Ok(())
     } else {
-        Err(Status::invalid_argument(format!(
-            "{} (one route per prefix; host bits are ignored); nothing was originated",
-            problems.join("; ")
+        // Bounded: a batch of conflicts would otherwise be refused with a
+        // message too large for the trailer that carries it (ADR-064).
+        Err(Status::invalid_argument(batch::bounded_list(
+            &problems,
+            "one route per prefix, host bits ignored; nothing was originated",
         )))
     }
 }
@@ -1633,34 +1648,105 @@ fn refuse_unmet(
     v6: &[pathvector_rib::Route<Ipv6Addr>],
 ) -> Result<(), Status> {
     let mut problems = Vec::new();
-    for route in v4.iter().filter(|r| r.next_hop_required()) {
-        let unmet = state.unmet_required_next_hop_v4(route);
-        if !unmet.is_empty() {
-            problems.push(describe_unmet(
-                &route.nlri.to_string(),
-                route.next_hop,
-                "originated_next_hop_v4",
-                &unmet,
-            ));
-        }
+    for route in v4 {
+        unmet_v4(state, route, &mut problems);
     }
-    for route in v6.iter().filter(|r| r.next_hop_required()) {
-        let unmet = state.unmet_required_next_hop_v6(route);
-        if !unmet.is_empty() {
-            problems.push(describe_unmet(
-                &route.nlri.to_string(),
-                route.next_hop,
-                "originated_next_hop_v6",
-                &unmet,
-            ));
-        }
+    for route in v6 {
+        unmet_v6(state, route, &mut problems);
     }
+    unmet_refusal(&problems)
+}
+
+/// [`refuse_unmet`] for a batch, judged in holds of the read lock
+/// (`grpc_batch::read_in_holds`) so that a batch of `EXACT` routes does not
+/// hold off writers for all of it. Nothing of the batch is applied yet.
+///
+/// What a route is judged against can change between two holds, or between
+/// the last and the batch's first write: a peer can come up, or an export
+/// policy change. That is the same as a change made just after a batch
+/// applied in one hold: the send path (`outbound::finish_export`) never
+/// advertises a route with a required next hop with another one, it
+/// suppresses it toward that peer, and the per-peer listing shows it
+/// (ADR-018, ADR-064). The check is the caller's early answer, not the
+/// guarantee.
+async fn refuse_unmet_in_holds(
+    state: &tokio::sync::RwLock<DaemonState>,
+    limits: crate::daemon::HoldLimits,
+    v4: &[pathvector_rib::Route<Ipv4Addr>],
+    v6: &[pathvector_rib::Route<Ipv6Addr>],
+) -> Result<(), Status> {
+    let v4: Vec<_> = v4.iter().filter(|r| r.next_hop_required()).collect();
+    let v6: Vec<_> = v6.iter().filter(|r| r.next_hop_required()).collect();
+    let mut problems = Vec::new();
+    let mut next = 0;
+    batch::read_in_holds(
+        state,
+        "grpc_originate_batch_check",
+        limits,
+        v4.len() + v6.len(),
+        |state, n| {
+            for i in next..next + n {
+                match v4.get(i) {
+                    Some(route) => unmet_v4(state, route, &mut problems),
+                    None => unmet_v6(state, v6[i - v4.len()], &mut problems),
+                }
+            }
+            next += n;
+        },
+    )
+    .await;
+    unmet_refusal(&problems)
+}
+
+/// Adds what is wrong with `route`, if it requires its next hop and some
+/// established peer would be sent another.
+fn unmet_v4(
+    state: &DaemonState,
+    route: &pathvector_rib::Route<Ipv4Addr>,
+    problems: &mut Vec<String>,
+) {
+    if !route.next_hop_required() {
+        return;
+    }
+    let unmet = state.unmet_required_next_hop_v4(route);
+    if !unmet.is_empty() {
+        problems.push(describe_unmet(
+            &route.nlri.to_string(),
+            route.next_hop,
+            "originated_next_hop_v4",
+            &unmet,
+        ));
+    }
+}
+
+/// [`unmet_v4`] for an IPv6 route.
+fn unmet_v6(
+    state: &DaemonState,
+    route: &pathvector_rib::Route<Ipv6Addr>,
+    problems: &mut Vec<String>,
+) {
+    if !route.next_hop_required() {
+        return;
+    }
+    let unmet = state.unmet_required_next_hop_v6(route);
+    if !unmet.is_empty() {
+        problems.push(describe_unmet(
+            &route.nlri.to_string(),
+            route.next_hop,
+            "originated_next_hop_v6",
+            &unmet,
+        ));
+    }
+}
+
+/// The refusal for `problems`, if there are any.
+fn unmet_refusal(problems: &[String]) -> Result<(), Status> {
     if problems.is_empty() {
         Ok(())
     } else {
-        Err(Status::failed_precondition(format!(
-            "{}; nothing was originated",
-            problems.join("; ")
+        Err(Status::failed_precondition(batch::bounded_list(
+            problems,
+            "nothing was originated",
         )))
     }
 }
@@ -1712,9 +1798,8 @@ fn is_ipv6_prefix(prefix: &str) -> bool {
     prefix.contains(':')
 }
 
-#[tonic::async_trait]
-impl OriginationService for OriginationServiceImpl {
-    async fn originate_route(
+impl OriginationServiceImpl {
+    async fn originate_route_unbounded(
         &self,
         request: Request<OriginateRouteRequest>,
     ) -> Result<Response<OriginateRouteResponse>, Status> {
@@ -1742,7 +1827,7 @@ impl OriginationService for OriginationServiceImpl {
         }))
     }
 
-    async fn originate_routes(
+    async fn originate_routes_unbounded(
         &self,
         request: Request<OriginateRoutesRequest>,
     ) -> Result<Response<OriginateRoutesResponse>, Status> {
@@ -1750,32 +1835,61 @@ impl OriginationService for OriginationServiceImpl {
         let count = u32::try_from(routes_req.len()).unwrap_or(u32::MAX);
         // Split into v4 and v6 batches; process each with its own originate call.
         // `order` keeps the request order, to name an entry by its position.
-        let mut v4 = Vec::new();
-        let mut v6 = Vec::new();
-        let mut order = Vec::with_capacity(routes_req.len());
-        for req in routes_req {
-            if is_ipv6_prefix(&req.prefix) {
-                let route = parse_originate_request_v6(req)?;
-                order.push(Family::V6);
-                v6.push(route);
-            } else {
-                let route = parse_originate_request(req)?;
-                order.push(Family::V4);
-                v4.push(route);
+        // Off the async workers: judging a batch of the largest size is
+        // hundreds of milliseconds of CPU in a debug build, during which a
+        // worker would run nothing else (ADR-064).
+        let (v4, v6, order) = batch::off_the_runtime(move || {
+            let mut v4 = Vec::new();
+            let mut v6 = Vec::new();
+            let mut order = Vec::with_capacity(routes_req.len());
+            for req in routes_req {
+                if is_ipv6_prefix(&req.prefix) {
+                    let route = parse_originate_request_v6(req)?;
+                    order.push(Family::V6);
+                    v6.push(route);
+                } else {
+                    let route = parse_originate_request(req)?;
+                    order.push(Family::V4);
+                    v4.push(route);
+                }
             }
-        }
-        refuse_conflicting_duplicates(&v4, &order, Family::V4)?;
-        refuse_conflicting_duplicates(&v6, &order, Family::V6)?;
+            refuse_conflicting_duplicates(&v4, &order, Family::V4)?;
+            refuse_conflicting_duplicates(&v6, &order, Family::V6)?;
+            Ok((v4, v6, order))
+        })
+        .await?;
         tracing::info!(count, "OriginateRoutes (batch)");
-        let mut state = crate::lock_timing::write_timed(&self.state, "grpc_originate_batch").await;
-        // All or nothing: one entry that cannot be honoured originates none.
-        refuse_unmet(&state, &v4, &v6)?;
-        if !v4.is_empty() {
-            state.originate_routes(v4);
-        }
-        if !v6.is_empty() {
-            state.originate_routes_v6(v6);
-        }
+        // All or nothing: one entry that cannot be honoured originates none,
+        // and every entry is judged before any is applied.
+        refuse_unmet_in_holds(&self.state, self.holds.limits, &v4, &v6).await?;
+        // In request order, in bounded holds (ADR-064): a single change waits
+        // for one hold of the batch, not for the batch.
+        let total = order.len();
+        let (mut v4, mut v6) = (v4.into_iter(), v6.into_iter());
+        let mut next = 0;
+        batch::apply_in_holds(
+            &self.state,
+            "grpc_originate_batch",
+            &self.holds,
+            total,
+            |state, n| {
+                let run = &order[next..next + n];
+                next += n;
+                let in_v4 = run.iter().filter(|f| **f == Family::V4).count();
+                let run_v4: Vec<_> = v4.by_ref().take(in_v4).collect();
+                let run_v6: Vec<_> = v6.by_ref().take(n - in_v4).collect();
+                // The two families never name the same prefix, so their
+                // order within a run does not matter.
+                if !run_v4.is_empty() {
+                    state.originate_routes(run_v4);
+                }
+                if !run_v6.is_empty() {
+                    state.originate_routes_v6(run_v6);
+                }
+            },
+        )
+        .await
+        .map_err(|stopped| stopped.status(total))?;
         // The count and nothing per route or per peer (ADR-061): a response
         // that grew with the batch could pass the client's limit after the
         // batch was applied (#461). What each peer has is read with
@@ -1787,7 +1901,7 @@ impl OriginationService for OriginationServiceImpl {
         }))
     }
 
-    async fn withdraw_originated_route(
+    async fn withdraw_originated_route_unbounded(
         &self,
         request: Request<WithdrawOriginatedRouteRequest>,
     ) -> Result<Response<WithdrawOriginatedRouteResponse>, Status> {
@@ -1806,33 +1920,104 @@ impl OriginationService for OriginationServiceImpl {
         }))
     }
 
-    async fn withdraw_originated_routes(
+    async fn withdraw_originated_routes_unbounded(
         &self,
         request: Request<WithdrawOriginatedRoutesRequest>,
     ) -> Result<Response<WithdrawOriginatedRoutesResponse>, Status> {
         let prefixes = request.into_inner().prefixes;
         let count = u32::try_from(prefixes.len()).unwrap_or(u32::MAX);
         tracing::info!(count, "WithdrawOriginatedRoutes (batch)");
-        let mut v4: Vec<pathvector_types::Nlri<Ipv4Addr>> = Vec::new();
-        let mut v6: Vec<pathvector_types::Nlri<Ipv6Addr>> = Vec::new();
-        for p in &prefixes {
-            if is_ipv6_prefix(p) {
-                v6.push(parse_nlri_v6(p)?);
-            } else {
-                v4.push(parse_nlri(p)?);
+        // Every prefix is parsed before any is withdrawn, off the async
+        // workers as `originate_routes`.
+        let (v4, v6, order) = batch::off_the_runtime(move || {
+            let mut v4: Vec<pathvector_types::Nlri<Ipv4Addr>> = Vec::new();
+            let mut v6: Vec<pathvector_types::Nlri<Ipv6Addr>> = Vec::new();
+            let mut order = Vec::with_capacity(prefixes.len());
+            for p in &prefixes {
+                if is_ipv6_prefix(p) {
+                    v6.push(parse_nlri_v6(p)?);
+                    order.push(Family::V6);
+                } else {
+                    v4.push(parse_nlri(p)?);
+                    order.push(Family::V4);
+                }
             }
-        }
-        let mut state = crate::lock_timing::write_timed(&self.state, "grpc_withdraw_batch").await;
-        if !v4.is_empty() {
-            state.withdraw_originated_routes(&v4);
-        }
-        if !v6.is_empty() {
-            state.withdraw_originated_routes_v6(&v6);
-        }
+            Ok((v4, v6, order))
+        })
+        .await?;
+        // In request order, in bounded holds, as `originate_routes`.
+        let total = order.len();
+        let (mut at_v4, mut at_v6, mut next) = (0, 0, 0);
+        batch::apply_in_holds(
+            &self.state,
+            "grpc_withdraw_batch",
+            &self.holds,
+            total,
+            |state, n| {
+                let run = &order[next..next + n];
+                next += n;
+                let in_v4 = run.iter().filter(|f| **f == Family::V4).count();
+                let in_v6 = n - in_v4;
+                if in_v4 > 0 {
+                    state.withdraw_originated_routes(&v4[at_v4..at_v4 + in_v4]);
+                }
+                if in_v6 > 0 {
+                    state.withdraw_originated_routes_v6(&v6[at_v6..at_v6 + in_v6]);
+                }
+                at_v4 += in_v4;
+                at_v6 += in_v6;
+            },
+        )
+        .await
+        .map_err(|stopped| stopped.status(total))?;
         Ok(Response::new(WithdrawOriginatedRoutesResponse {
             count,
             persistence: proto_persistence(Persistence::Ephemeral),
         }))
+    }
+}
+
+/// Every refusal of a change is answered with a message of at most
+/// `batch::MESSAGE_BYTES`, whatever the request: an error that echoes a
+/// field, or lists every bad entry of a batch, could otherwise outgrow the
+/// trailer that carries it, and the caller would see a transport error
+/// instead of why nothing was applied (ADR-064).
+#[tonic::async_trait]
+impl OriginationService for OriginationServiceImpl {
+    async fn originate_route(
+        &self,
+        request: Request<OriginateRouteRequest>,
+    ) -> Result<Response<OriginateRouteResponse>, Status> {
+        self.originate_route_unbounded(request)
+            .await
+            .map_err(batch::bounded)
+    }
+
+    async fn originate_routes(
+        &self,
+        request: Request<OriginateRoutesRequest>,
+    ) -> Result<Response<OriginateRoutesResponse>, Status> {
+        self.originate_routes_unbounded(request)
+            .await
+            .map_err(batch::bounded)
+    }
+
+    async fn withdraw_originated_route(
+        &self,
+        request: Request<WithdrawOriginatedRouteRequest>,
+    ) -> Result<Response<WithdrawOriginatedRouteResponse>, Status> {
+        self.withdraw_originated_route_unbounded(request)
+            .await
+            .map_err(batch::bounded)
+    }
+
+    async fn withdraw_originated_routes(
+        &self,
+        request: Request<WithdrawOriginatedRoutesRequest>,
+    ) -> Result<Response<WithdrawOriginatedRoutesResponse>, Status> {
+        self.withdraw_originated_routes_unbounded(request)
+            .await
+            .map_err(batch::bounded)
     }
 
     async fn list_originated_routes(
@@ -2180,6 +2365,7 @@ pub(crate) async fn serve_on(
     .max_decoding_message_size(MAX_REQUEST_BYTES);
     let origination_svc = OriginationServiceServer::new(OriginationServiceImpl {
         state: Arc::clone(&state),
+        holds: batch::Holds::daemon(listener.lifecycle.clone()),
     })
     .max_decoding_message_size(MAX_REQUEST_BYTES);
     let rpki_svc = RpkiServiceServer::new(RpkiServiceImpl {
@@ -2237,7 +2423,14 @@ pub(crate) async fn serve_on(
     }
 }
 
+#[path = "grpc_batch.rs"]
+mod batch;
+
 // ── Unit tests ────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[path = "grpc_batch_tests.rs"]
+mod batch_tests;
 
 #[cfg(test)]
 #[path = "grpc_persistence_tests.rs"]
@@ -3934,9 +4127,7 @@ mod tests {
     #[tokio::test]
     async fn issue_71_originate_with_host_bits_is_one_canonical_destination() {
         let state = arc_state(65001, &[]);
-        let origination = OriginationServiceImpl {
-            state: Arc::clone(&state),
-        };
+        let origination = OriginationServiceImpl::new(Arc::clone(&state));
         let rib = RibServiceImpl {
             state: Arc::clone(&state),
         };
@@ -4903,9 +5094,7 @@ mod tests {
     #[tokio::test]
     async fn test_originate_route_v6_inserts_into_loc_rib_v6() {
         let state = arc_state(65001, &[]);
-        let svc = OriginationServiceImpl {
-            state: Arc::clone(&state),
-        };
+        let svc = OriginationServiceImpl::new(Arc::clone(&state));
 
         svc.originate_route(Request::new(minimal_originate_req_v6()))
             .await
@@ -4924,9 +5113,7 @@ mod tests {
     #[tokio::test]
     async fn test_originate_route_inserts_into_loc_rib() {
         let state = arc_state(65001, &[]);
-        let svc = OriginationServiceImpl {
-            state: Arc::clone(&state),
-        };
+        let svc = OriginationServiceImpl::new(Arc::clone(&state));
 
         svc.originate_route(Request::new(minimal_originate_req()))
             .await
@@ -4942,9 +5129,7 @@ mod tests {
         let state = arc_state(65001, &[]);
         // Subscribe before originating so we catch the event.
         let mut rx = state.read().await.route_tx.subscribe();
-        let svc = OriginationServiceImpl {
-            state: Arc::clone(&state),
-        };
+        let svc = OriginationServiceImpl::new(Arc::clone(&state));
 
         svc.originate_route(Request::new(minimal_originate_req()))
             .await
@@ -4969,7 +5154,7 @@ mod tests {
     #[tokio::test]
     async fn test_originate_route_invalid_prefix_returns_error() {
         let state = arc_state(65001, &[]);
-        let svc = OriginationServiceImpl { state };
+        let svc = OriginationServiceImpl::new(state);
         let mut req = minimal_originate_req();
         req.prefix = "bad".to_owned();
         let err = svc.originate_route(Request::new(req)).await.unwrap_err();
@@ -4979,9 +5164,7 @@ mod tests {
     #[tokio::test]
     async fn test_originate_routes_batch_inserts_all() {
         let state = arc_state(65001, &[]);
-        let svc = OriginationServiceImpl {
-            state: Arc::clone(&state),
-        };
+        let svc = OriginationServiceImpl::new(Arc::clone(&state));
 
         let resp = svc
             .originate_routes(Request::new(OriginateRoutesRequest {
@@ -5008,7 +5191,7 @@ mod tests {
     #[tokio::test]
     async fn test_originate_routes_batch_invalid_returns_error() {
         let state = arc_state(65001, &[]);
-        let svc = OriginationServiceImpl { state };
+        let svc = OriginationServiceImpl::new(state);
         let err = svc
             .originate_routes(Request::new(OriginateRoutesRequest {
                 routes: vec![OriginateRouteRequest {
@@ -5024,9 +5207,7 @@ mod tests {
     #[tokio::test]
     async fn test_withdraw_originated_route_removes_from_loc_rib() {
         let state = arc_state(65001, &[]);
-        let svc = OriginationServiceImpl {
-            state: Arc::clone(&state),
-        };
+        let svc = OriginationServiceImpl::new(Arc::clone(&state));
 
         svc.originate_route(Request::new(minimal_originate_req()))
             .await
@@ -5045,7 +5226,7 @@ mod tests {
     #[tokio::test]
     async fn test_withdraw_originated_route_invalid_prefix_returns_error() {
         let state = arc_state(65001, &[]);
-        let svc = OriginationServiceImpl { state };
+        let svc = OriginationServiceImpl::new(state);
         let err = svc
             .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
                 prefix: "bad".to_owned(),
@@ -5058,9 +5239,7 @@ mod tests {
     #[tokio::test]
     async fn test_withdraw_originated_routes_batch() {
         let state = arc_state(65001, &[]);
-        let svc = OriginationServiceImpl {
-            state: Arc::clone(&state),
-        };
+        let svc = OriginationServiceImpl::new(Arc::clone(&state));
 
         svc.originate_routes(Request::new(OriginateRoutesRequest {
             routes: vec![
@@ -5092,7 +5271,7 @@ mod tests {
     #[tokio::test]
     async fn test_withdraw_originated_routes_invalid_prefix_returns_error() {
         let state = arc_state(65001, &[]);
-        let svc = OriginationServiceImpl { state };
+        let svc = OriginationServiceImpl::new(state);
         let err = svc
             .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
                 prefixes: vec!["bad".to_owned()],
@@ -5105,7 +5284,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_originated_routes_empty() {
         let state = arc_state(65001, &[]);
-        let svc = OriginationServiceImpl { state };
+        let svc = OriginationServiceImpl::new(state);
         let resp = svc
             .list_originated_routes(Request::new(ListOriginatedRoutesRequest::default()))
             .await
@@ -5117,7 +5296,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_originated_routes_after_originate() {
         let state = arc_state(65001, &[]);
-        let svc = OriginationServiceImpl { state };
+        let svc = OriginationServiceImpl::new(state);
 
         svc.originate_route(Request::new(minimal_originate_req()))
             .await
@@ -5587,9 +5766,7 @@ mod tests {
             stop_senders: noop_stop_senders(),
         });
         let origination_svc = proto::origination_service_server::OriginationServiceServer::new(
-            OriginationServiceImpl {
-                state: Arc::clone(&state),
-            },
+            OriginationServiceImpl::new(Arc::clone(&state)),
         );
 
         tokio::spawn(async move {
@@ -5720,9 +5897,7 @@ mod tests {
         // RFC: "Idempotent: re-originating the same prefix replaces the previous route."
         // Verify that the second origination wins, including updated attributes.
         let state = arc_state(65001, &[]);
-        let svc = OriginationServiceImpl {
-            state: Arc::clone(&state),
-        };
+        let svc = OriginationServiceImpl::new(Arc::clone(&state));
 
         // First origination: no community.
         svc.originate_route(Request::new(OriginateRouteRequest {
