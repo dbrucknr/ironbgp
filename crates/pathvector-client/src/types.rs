@@ -630,3 +630,223 @@ pub struct RpkiStatus {
     /// Human-readable description of the most recent connection error, if any.
     pub last_error: Option<String>,
 }
+
+// ── Export readback (ADR-066) ─────────────────────────────────────────────────
+
+/// Where the route selected for a prefix came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum RouteSource {
+    /// Originated through the API.
+    Originated,
+    /// Learned from this peer.
+    Learned(IpAddr),
+}
+
+/// Why a peer is to hold no route for a prefix. See the proto's
+/// `ExportSuppression` for each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum ExportSuppression {
+    /// No route is selected (an originated route whose next hop does not
+    /// resolve is not, RFC 4271 §9.1.2).
+    NoSelectedRoute,
+    /// Export policy, a well-known community, or RFC 9234.
+    ExportPolicy,
+    /// `NextHopRequirement::Exact`, and the peer would be sent another next
+    /// hop ([`ExportStatus::export_next_hop`]).
+    NextHopRequired,
+    /// The next hop is the peer's own address (RFC 4271 §5.1.3).
+    PeersOwnAddress,
+    /// An IPv6 route with no next hop to send.
+    NoNextHop,
+    /// An IPv6 route toward an eBGP peer, with no `local_ipv6`.
+    NoLocalIpv6,
+    /// Learned from this peer.
+    SourcePeer,
+    /// Route reflection (RFC 4456 §6).
+    Reflection,
+    /// iBGP split horizon.
+    IbgpSplitHorizon,
+    /// To be reflected, and its originator is unknown.
+    OriginatorUnknown,
+    /// The session did not negotiate the family.
+    FamilyNotNegotiated,
+}
+
+/// Whether a peer is to hold the selected route, by the export rules as they
+/// are now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum ExportEligibility {
+    Eligible,
+    Suppressed(ExportSuppression),
+}
+
+/// Why nothing can be sent to a peer now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum ExportPending {
+    /// The peer has no Established session.
+    NoSession,
+    /// Selection deferral after the daemon's restart (RFC 4724 §4.1).
+    SelectionDeferred,
+}
+
+/// Where a queued prefix waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum ExportQueue {
+    /// Held by the Minimum Route Advertisement Interval (RFC 4271 §9.2.1.1).
+    Mrai,
+    /// In the coalescing buffer.
+    Coalescing,
+    /// A change, waiting for room in the session.
+    Changes,
+    /// Found owed by a table walk, waiting for room in the session.
+    Walked,
+    /// A table walk under way has yet to reach it.
+    Walk,
+    /// A follow-up table walk will visit it.
+    FollowUp,
+}
+
+/// A kind of table walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum ExportWalk {
+    /// The initial update of a session.
+    Initial,
+    /// An export policy change.
+    Reevaluate,
+    /// A ROUTE-REFRESH (RFC 2918 §4).
+    Refresh,
+}
+
+/// What a queued prefix will leave the peer with, as things are now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum ExportAction {
+    Announce,
+    Withdraw,
+}
+
+/// How far the daemon has got with what a peer is to hold for a prefix.
+/// Never more than a local handoff: BGP has no acknowledgement of an UPDATE
+/// (RFC 4271 §§3.2, 9.2.1.1). Whether the peer received or installed the
+/// route has to be checked at that router.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum ExportDelivery {
+    /// Nothing can be sent now.
+    Pending(ExportPending),
+    /// Owed to the session, not yet handed to it.
+    Queued {
+        queue: ExportQueue,
+        action: ExportAction,
+        /// The table walk that will visit the prefix and owes an UPDATE for
+        /// it, if one does.
+        walk: Option<ExportWalk>,
+    },
+    /// The route [`ExportStatus::outbound_next_hop`] describes was handed to
+    /// the session's outgoing queue. Not received, not installed.
+    Sent,
+    /// Nothing owed and nothing held.
+    NotAdvertised,
+}
+
+/// Where a session is with one family's End-of-RIB (RFC 4724 §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum EndOfRibStatus {
+    NotDue,
+    /// Waits for `CompleteReplay` (ADR-062).
+    AwaitingReplay,
+    /// Waits for what was owed before `CompleteReplay`.
+    ReplayBarrier,
+    /// What the initial walk found owed is not all handed over.
+    InitialUpdate,
+    Ready,
+    Sent,
+}
+
+/// One family of one session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct ExportFamilyScope {
+    pub negotiated: bool,
+    pub selection_deferred: bool,
+    pub end_of_rib: EndOfRibStatus,
+}
+
+/// What a readback was read under. Two readbacks are of the same state only
+/// if every identifier here is equal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct ExportScope {
+    pub peer: IpAddr,
+    pub daemon_instance_id: DaemonInstanceId,
+    pub config_generation: u64,
+    pub established: bool,
+    /// 0 with no session.
+    pub session_generation: u64,
+    pub ipv4: ExportFamilyScope,
+    pub ipv6: ExportFamilyScope,
+    /// UPDATEs handed to the session that it has not taken to write yet.
+    pub session_queue_depth: u32,
+}
+
+/// The originated route for a prefix, selected or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct OriginatedRequest {
+    /// `None`: this speaker (IPv6).
+    pub next_hop: Option<IpAddr>,
+    pub requirement: NextHopRequirement,
+    /// Whether the next hop resolves now (RFC 4271 §9.1.2); `true` while the
+    /// route is selected.
+    pub resolves: bool,
+}
+
+/// One prefix toward one peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct ExportStatus {
+    pub prefix: Prefix,
+    /// `None`: no route is selected.
+    pub selected: Option<RouteSource>,
+    pub selected_next_hop: Option<IpAddr>,
+    pub originated: Option<OriginatedRequest>,
+    pub eligibility: ExportEligibility,
+    /// Eligible: the next hop the peer is to be sent. `NextHopRequired`: the
+    /// one it would be sent instead.
+    pub export_next_hop: Option<IpAddr>,
+    pub delivery: ExportDelivery,
+    /// The next hop of what the peer's Adj-RIB-Out holds.
+    pub outbound_next_hop: Option<IpAddr>,
+}
+
+/// A `GetExportStatus` answer: the scope, and one status per prefix asked
+/// for, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct ExportReadback {
+    pub scope: ExportScope,
+    pub statuses: Vec<ExportStatus>,
+}
+
+/// The scope a caller pins a readback to (`expect_*_generation`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExpectedScope {
+    pub config_generation: Option<u64>,
+    pub session_generation: Option<u64>,
+}

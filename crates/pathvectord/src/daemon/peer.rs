@@ -53,6 +53,7 @@ impl DaemonState {
         self.export_policies.insert(peer.address, export_policy);
         self.export_policies_v6
             .insert(peer.address, export_policy_v6);
+        self.bump_export_config(peer.address);
         self.update_senders.insert(peer.address, update_sender);
         if let Some(msg) = peer.shutdown_message.clone() {
             self.shutdown_messages.insert(peer.address, msg);
@@ -125,6 +126,7 @@ impl DaemonState {
         self.blackhole_sessions.remove(&peer_ip);
         self.export_policies.remove(&peer_ip);
         self.export_policies_v6.remove(&peer_ip);
+        self.export_config_generations.remove(&peer_ip);
         self.update_senders.remove(&peer_ip);
         self.negotiated_max_len.remove(&peer_ip);
         self.ipv4_capable_peers.remove(&peer_ip);

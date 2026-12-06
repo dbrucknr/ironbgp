@@ -478,6 +478,12 @@ impl<A: IpAddress> LocRib<A> {
         })
     }
 
+    /// Returns `peer`'s candidate route for `nlri`, selected or not.
+    #[must_use]
+    pub fn candidate_of(&self, nlri: &Nlri<A>, peer: PeerId) -> Option<&Route<A>> {
+        self.candidate(CanonicalNlri::new(*nlri), peer)
+    }
+
     /// Returns all candidate routes for `nlri`, keyed by peer.
     ///
     /// Useful for diagnostics and "show bgp detail" output.

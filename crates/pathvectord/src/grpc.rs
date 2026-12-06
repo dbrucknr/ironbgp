@@ -250,6 +250,19 @@ fn page_chunk() -> usize {
     LIST_CHUNK
 }
 
+/// What a `GetExportStatus` request reads per hold of the read lock.
+fn export_status_chunk() -> crate::daemon::outbound_queue::HoldLimits {
+    // Negative control: the whole request in one hold.
+    #[cfg(test)]
+    if crate::daemon::mutants::active(crate::daemon::mutants::Mutant::PageInOneHold) {
+        return crate::daemon::outbound_queue::HoldLimits {
+            prefixes: usize::MAX,
+            time: std::time::Duration::from_secs(3600),
+        };
+    }
+    crate::daemon::export_status::HOLD
+}
+
 /// Maps every Loc-RIB best route, IPv4 then IPv6, each family in prefix
 /// order, through `v4` / `v6`, `chunk` prefixes per hold of the read lock
 /// (see [`read_in_chunks`]).
@@ -1374,6 +1387,7 @@ impl OriginationServiceImpl {
 pub(crate) const FEATURES: &[proto::Feature] = &[
     proto::Feature::OriginateExactNextHop,
     proto::Feature::PeerOriginatedNextHop,
+    proto::Feature::ExportStatus,
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -2022,6 +2036,69 @@ impl OriginationService for OriginationServiceImpl {
             .map_err(batch::bounded)
     }
 
+    async fn get_export_status(
+        &self,
+        request: Request<proto::GetExportStatusRequest>,
+    ) -> Result<Response<proto::GetExportStatusResponse>, Status> {
+        use crate::daemon::export_status::{AnyPrefix, ExportRead, MAX_PREFIXES, ReadRefused};
+
+        let req = request.into_inner();
+        let peer = parse_peer_address(&req.peer_address)?;
+        if req.prefixes.is_empty() || req.prefixes.len() > MAX_PREFIXES {
+            return Err(Status::invalid_argument(format!(
+                "name 1 to {MAX_PREFIXES} prefixes; {} were named",
+                req.prefixes.len()
+            )));
+        }
+        let prefixes = req
+            .prefixes
+            .iter()
+            .map(|p| {
+                Ok(if is_ipv6_prefix(p) {
+                    AnyPrefix::V6(parse_nlri_v6(p)?)
+                } else {
+                    AnyPrefix::V4(parse_nlri(p)?)
+                })
+            })
+            .collect::<Result<Vec<_>, Status>>()?;
+        let mut read = ExportRead::new(
+            peer,
+            prefixes,
+            req.expect_config_generation,
+            req.expect_session_generation,
+        );
+        loop {
+            let guard = crate::lock_timing::read_timed(&self.state, "export_status").await;
+            let more = read.step(&guard, export_status_chunk());
+            drop(guard);
+            match more {
+                Ok(true) => tokio::task::yield_now().await,
+                Ok(false) => break,
+                Err(ReadRefused::UnknownPeer) => {
+                    return Err(Status::not_found(format!("no peer {peer} is configured")));
+                }
+                Err(ReadRefused::NotExpected { now }) => {
+                    return Err(Status::failed_precondition(format!(
+                        "peer {peer} is now at config_generation {} and session_generation {}",
+                        now.config_generation, now.session_generation
+                    )));
+                }
+                Err(ReadRefused::Changed { first, now }) => {
+                    return Err(Status::aborted(format!(
+                        "peer {peer}'s session or export configuration changed while the \
+                         request was read (config_generation {} -> {}, session_generation \
+                         {} -> {}); read it again",
+                        first.config_generation,
+                        now.config_generation,
+                        first.session_generation,
+                        now.session_generation
+                    )));
+                }
+            }
+        }
+        Ok(Response::new(read.finish()))
+    }
+
     async fn list_originated_routes(
         &self,
         request: Request<ListOriginatedRoutesRequest>,
@@ -2449,6 +2526,10 @@ mod error_path_tests;
 #[cfg(test)]
 #[path = "grpc_listing_tests.rs"]
 mod listing_tests;
+
+#[cfg(test)]
+#[path = "grpc_export_status_tests.rs"]
+mod export_status_tests;
 
 #[cfg(test)]
 mod tests {

@@ -489,7 +489,25 @@ impl<A: IpAddress> DirtySet<A> {
     /// The lowest `seq` still pending.
     pub(crate) fn oldest_seq(&mut self) -> Option<u64> {
         self.trim_front();
-        self.order.front().map(|&(seq, _)| seq)
+        self.peek_oldest_seq()
+    }
+
+    /// [`oldest_seq`](Self::oldest_seq) without dropping stale items, for a
+    /// reader that holds the state lock shared. The stale items it passes are
+    /// those removed since the last trim: every pump trims (each window and
+    /// End-of-RIB check does), and a pump removes at most one hold's
+    /// prefixes ([`HoldLimits::prefixes`]), so it passes at most that many
+    /// once a pump has run.
+    pub(crate) fn peek_oldest_seq(&self) -> Option<u64> {
+        self.order
+            .iter()
+            .find(|&&(seq, nlri)| self.is_live(seq, &nlri))
+            .map(|&(seq, _)| seq)
+    }
+
+    /// `nlri`'s entry, if it is pending.
+    pub(crate) fn entry(&self, nlri: &Nlri<A>) -> Option<Entry> {
+        self.entries.get(nlri).copied()
     }
 
     /// When the oldest pending prefix was marked.
@@ -553,6 +571,37 @@ pub(crate) enum EndOfRib {
         after: u64,
     },
     Sent,
+}
+
+/// Where a session is with one family's End-of-RIB, as a reader sees it:
+/// [`EndOfRib`] and what holds it back ([`FamilyQueue::end_of_rib_status`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndOfRibStatus {
+    /// The initial walk has not finished, or not started (the family is
+    /// deferred, RFC 4724 §4.1).
+    NotDue,
+    /// The initial walk has finished; End-of-RIB waits for `CompleteReplay`
+    /// (ADR-062).
+    AwaitingReplay,
+    /// `CompleteReplay` was called; End-of-RIB waits for what was owed
+    /// before it ([`ReplayBarrier`]).
+    ReplayBarrier,
+    /// What the initial walk marked is not all sent yet.
+    InitialUpdate,
+    /// It goes with the next pump.
+    Ready,
+    Sent,
+}
+
+/// A pass over the table that will visit a prefix
+/// ([`FamilyQueue::revisits`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Revisit {
+    /// The walk under way has yet to reach it.
+    Walk(WalkMode),
+    /// The walk under way will not reach it, or has passed it, and a
+    /// follow-up pass over the whole table is queued behind it.
+    FollowUp(WalkMode),
 }
 
 /// Which of a family's pending prefixes: while both are pending, those a
@@ -660,6 +709,14 @@ pub(crate) struct ReplayBarrier {
     walked: u64,
     /// `changes.next_seq()` at the call.
     changes: u64,
+}
+
+/// Negative control: `Mutant::EndOfRibIgnoresBarrier` (test builds only).
+fn barrier_ignored() -> bool {
+    #[cfg(test)]
+    return super::mutants::active(super::mutants::Mutant::EndOfRibIgnoresBarrier);
+    #[cfg(not(test))]
+    false
 }
 
 /// One family's share of a [`PeerQueue`].
@@ -860,16 +917,60 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// Whether End-of-RIB may go now: it is owed, nothing the initial walk
     /// marked is still pending, and the replay is not awaited.
     pub(crate) fn end_of_rib_ready(&mut self) -> bool {
-        if self.awaiting_replay {
-            return false;
-        }
-        if self.owes_before_replay_barrier() {
-            return false;
-        }
+        // Drop stale items first, so that the check below finds the oldest
+        // pending prefix of each set at once.
+        self.walked.oldest_seq();
+        self.changes.oldest_seq();
+        self.end_of_rib_status() == EndOfRibStatus::Ready
+    }
+
+    /// Where End-of-RIB is, and what holds it back. The one decision of when
+    /// it may go: [`end_of_rib_ready`](Self::end_of_rib_ready) is this
+    /// being [`EndOfRibStatus::Ready`], and the export readback reports it.
+    pub(crate) fn end_of_rib_status(&self) -> EndOfRibStatus {
         match self.end_of_rib {
-            EndOfRib::Due { after } => self.walked.oldest_seq().is_none_or(|seq| seq >= after),
-            EndOfRib::NotDue | EndOfRib::Sent => false,
+            EndOfRib::Sent => EndOfRibStatus::Sent,
+            EndOfRib::NotDue => EndOfRibStatus::NotDue,
+            EndOfRib::Due { .. } if self.awaiting_replay => EndOfRibStatus::AwaitingReplay,
+            EndOfRib::Due { .. } if self.owes_before_replay_barrier() && !barrier_ignored() => {
+                EndOfRibStatus::ReplayBarrier
+            }
+            EndOfRib::Due { after } => {
+                if self.walked.peek_oldest_seq().is_none_or(|seq| seq >= after) {
+                    EndOfRibStatus::Ready
+                } else {
+                    EndOfRibStatus::InitialUpdate
+                }
+            }
         }
+    }
+
+    /// `nlri`'s entry in `walked` or `changes`, if it is pending in either:
+    /// the pump will build its UPDATE from the Adj-RIB-Out when it sends.
+    pub(crate) fn pending_entry(&self, nlri: &Nlri<A>) -> Option<(Work, Entry)> {
+        let nlri = nlri.masked();
+        self.walked
+            .entry(&nlri)
+            .map(|e| (Work::Walk, e))
+            .or_else(|| self.changes.entry(&nlri).map(|e| (Work::Later, e)))
+    }
+
+    /// Every pass that will visit `nlri`, in the order they will: the walk
+    /// under way, if it has yet to reach it, then a queued follow-up over
+    /// the whole table. Whether a visit owes the peer anything is the walk's
+    /// rule (`walk::visit_owes`), applied by the reader to each: one that
+    /// owes nothing does not excuse the next.
+    pub(crate) fn revisits(&self, nlri: &Nlri<A>) -> impl Iterator<Item = Revisit> {
+        let nlri = nlri.masked();
+        let walk = self.walk.filter(|walk| {
+            walk.is_ahead(nlri)
+                // A change ahead of the initial walk has sent it, or is
+                // pending: the walk skips it (`reach_changed_ahead`).
+                && !(walk.mode == WalkMode::Initial && self.changed_ahead.contains(&nlri))
+        });
+        walk.map(|walk| Revisit::Walk(walk.mode))
+            .into_iter()
+            .chain(self.follow_up.map(Revisit::FollowUp))
     }
 
     /// `CompleteReplay`: End-of-RIB no longer awaits the replay, but goes only
@@ -889,7 +990,7 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// for before `CompleteReplay`, or a prefix marked before the barrier in
     /// `walked` or `changes`. The one check of the barrier: End-of-RIB waits
     /// while this is `true`.
-    fn owes_before_replay_barrier(&mut self) -> bool {
+    fn owes_before_replay_barrier(&self) -> bool {
         let Some(barrier) = self.replay_barrier else {
             return false;
         };
@@ -899,8 +1000,14 @@ impl<A: IpAddress> FamilyQueue<A> {
             changes,
         } = barrier;
         walks > 0
-            || self.walked.oldest_seq().is_some_and(|seq| seq < walked)
-            || self.changes.oldest_seq().is_some_and(|seq| seq < changes)
+            || self
+                .walked
+                .peek_oldest_seq()
+                .is_some_and(|seq| seq < walked)
+            || self
+                .changes
+                .peek_oldest_seq()
+                .is_some_and(|seq| seq < changes)
     }
 
     /// While End-of-RIB is owed, the `seq` before which walked prefixes go

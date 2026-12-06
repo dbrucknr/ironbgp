@@ -92,6 +92,13 @@ impl OriginationService for Received {
     ) -> Result<Response<proto::ListOriginatedRoutesResponse>, Status> {
         Err(Status::unimplemented("not used"))
     }
+
+    async fn get_export_status(
+        &self,
+        _: Request<proto::GetExportStatusRequest>,
+    ) -> Result<Response<proto::GetExportStatusResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
 }
 
 #[tonic::async_trait]

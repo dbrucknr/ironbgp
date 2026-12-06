@@ -370,6 +370,44 @@ impl PathvectorClient {
         Ok(resp.count)
     }
 
+    /// Per-peer export readback (ADR-066): for each of `prefixes` (1 to
+    /// 1,024, either family), whether `peer` is to hold the selected route,
+    /// and how far the daemon has got with it. `expect` pins the answer to a
+    /// scope read before: the call fails with `FAILED_PRECONDITION` if the
+    /// peer's session or export configuration has changed since.
+    ///
+    /// `Sent` is a handoff to the local session, never remote installation:
+    /// check that at the receiving router.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Unsupported`] if the daemon does not serve it;
+    /// [`ClientError::Rpc`] with `INVALID_ARGUMENT` (a malformed address or
+    /// prefix, or no prefixes or more than 1,024), `NOT_FOUND` (no such
+    /// peer), `FAILED_PRECONDITION` (`expect` is not current) or `ABORTED`
+    /// (the scope changed while the request was read: ask again);
+    /// [`ClientError::Convert`] on a malformed answer.
+    pub async fn get_export_status(
+        &mut self,
+        peer: std::net::IpAddr,
+        prefixes: Vec<String>,
+        expect: types::ExpectedScope,
+    ) -> Result<types::ExportReadback, ClientError> {
+        self.require(proto::Feature::ExportStatus, "GetExportStatus")
+            .await?;
+        let response = self
+            .origination
+            .get_export_status(proto::GetExportStatusRequest {
+                peer_address: peer.to_string(),
+                prefixes,
+                expect_config_generation: expect.config_generation,
+                expect_session_generation: expect.session_generation,
+            })
+            .await?
+            .into_inner();
+        Ok(response.try_into()?)
+    }
+
     /// Return all currently originated routes.
     ///
     /// # Errors

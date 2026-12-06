@@ -297,15 +297,8 @@ fn finish_export<A: IpAddress>(
         return Export::NotSent(NotSent::PeersOwnAddress);
     }
     if best.next_hop_required() && route.next_hop != best.next_hop {
-        tracing::warn!(
-            peer = %peer,
-            prefix = %route.nlri,
-            required = ?best.next_hop,
-            instead = ?route.next_hop,
-            "not advertising route: it was originated with a required NEXT_HOP, and this \
-             peer would be sent another (set originated_next_hop = \"preserve\" for the \
-             peer's address family, or originate without NEXT_HOP_REQUIREMENT_EXACT)"
-        );
+        // Logged where the verdict is applied (`apply_verdict`), not here:
+        // reads (the EXACT check, export readback) ask this too.
         return Export::NotSent(NotSent::NextHopRequired {
             instead: route.next_hop,
         });
@@ -406,11 +399,7 @@ fn add_reflection_attributes<A: IpAddress>(
         return true;
     }
     let Some(originator_id) = route.originator_id().or(route.peer_bgp_id) else {
-        tracing::error!(
-            peer = %adj_rib_out.peer(),
-            prefix = %route.nlri,
-            "not reflecting route: the source peer's BGP Identifier is unknown"
-        );
+        // Logged where the verdict is applied (`apply_verdict`).
         return false;
     };
     let rare = route.rare_mut();
@@ -441,6 +430,246 @@ fn excluded_by_reflection<A: IpAddress>(
         && best.peer_type == PeerType::Internal
         && !rr_clients.contains(&adj_rib_out.peer().ip())
         && source.is_some_and(|source| !rr_clients.contains(&source.ip()))
+}
+
+/// Why a peer is not to hold a route for a prefix: every rule of the send
+/// path that keeps one out of its Adj-RIB-Out. See [`Verdict`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum WithheldBy {
+    /// RFC 4724 §4.1: the family's selection-deferral gate is closed, and
+    /// nothing is decided until it opens. Unlike the others, the Adj-RIB-Out
+    /// is left as it is.
+    Deferred,
+    /// The Loc-RIB has no selected route for the prefix.
+    NoRoute,
+    /// The selected route was learned from this peer.
+    SourcePeer,
+    /// RFC 4456 §6: a reflector does not pass a route between non-clients.
+    Reflection,
+    /// An IPv6 route toward an eBGP peer with no `local_ipv6` to put in
+    /// its next hop, and none it may keep.
+    NoLocalIpv6,
+    /// Export policy, a well-known community, or a next-hop rule
+    /// ([`NotSent`]).
+    Export(NotSent),
+    /// The route would be reflected, and the source's BGP Identifier, which
+    /// its `ORIGINATOR_ID` needs, is unknown.
+    OriginatorUnknown,
+    /// iBGP split horizon ([`AdjRibOut::filters`]).
+    IbgpSplitHorizon,
+}
+
+/// What a peer's Adj-RIB-Out is to hold for one prefix, from the Loc-RIB,
+/// the peer's settings and its export policy as they are now. Reading it
+/// changes nothing: [`propagate_prefix`] and [`propagate_prefix_v6`] apply
+/// it ([`apply_verdict`]), and the export readback reports it, so the two
+/// cannot disagree about whether a route is sent, or why not.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Verdict<A: IpAddress> {
+    /// The route the Adj-RIB-Out is to hold, before `AdjRibOut::insert`'s
+    /// own storage changes (a canonical prefix, confederation segments
+    /// stripped toward an eBGP peer).
+    Send(Route<A>),
+    Withheld(WithheldBy),
+}
+
+/// What [`apply_verdict`] changed in the Adj-RIB-Out.
+pub(crate) enum Applied<A: IpAddress> {
+    Announce(Route<A>),
+    Withdraw(Nlri<A>),
+    NoChange,
+}
+
+/// The change [`apply_verdict`] would make for `verdict` against what the
+/// Adj-RIB-Out holds now (`held`), without making it: what a read needs to
+/// know whether a walk's visit would owe the peer anything.
+pub(crate) fn verdict_kind<A: IpAddress>(
+    verdict: &Verdict<A>,
+    held: Option<&Route<A>>,
+) -> DecisionKind {
+    match verdict {
+        Verdict::Withheld(WithheldBy::Deferred) => DecisionKind::NoChange,
+        Verdict::Send(route) if held.is_some_and(|held| held.advertises_same(route)) => {
+            DecisionKind::NoChange
+        }
+        Verdict::Send(_) => DecisionKind::Announce,
+        Verdict::Withheld(_) if held.is_some() => DecisionKind::Withdraw,
+        Verdict::Withheld(_) => DecisionKind::NoChange,
+    }
+}
+
+/// Applies `verdict` for `nlri` to `adj_rib_out`, and says what changed.
+pub(crate) fn apply_verdict<A: IpAddress>(
+    nlri: Nlri<A>,
+    verdict: Verdict<A>,
+    adj_rib_out: &mut AdjRibOut<A>,
+) -> Applied<A> {
+    let withdraw = |adj_rib_out: &mut AdjRibOut<A>| {
+        if adj_rib_out.withdraw(&nlri).is_some() {
+            Applied::Withdraw(nlri)
+        } else {
+            Applied::NoChange
+        }
+    };
+    match verdict {
+        Verdict::Withheld(WithheldBy::Deferred) => Applied::NoChange,
+        Verdict::Withheld(why) => {
+            match why {
+                WithheldBy::Export(NotSent::NextHopRequired { instead }) => tracing::warn!(
+                    peer = %adj_rib_out.peer(),
+                    prefix = %nlri,
+                    instead = ?instead,
+                    "not advertising route: it was originated with a required NEXT_HOP, and \
+                     this peer would be sent another (set originated_next_hop = \"preserve\" \
+                     for the peer's address family, or originate without \
+                     NEXT_HOP_REQUIREMENT_EXACT)"
+                ),
+                WithheldBy::OriginatorUnknown => tracing::error!(
+                    peer = %adj_rib_out.peer(),
+                    prefix = %nlri,
+                    "not reflecting route: the source peer's BGP Identifier is unknown"
+                ),
+                _ => {}
+            }
+            withdraw(adj_rib_out)
+        }
+        Verdict::Send(route) => match adj_rib_out.insert(route.clone()) {
+            InsertOutcome::Accepted(prev) => {
+                if prev
+                    .as_ref()
+                    .is_some_and(|prev| prev.advertises_same(&route))
+                {
+                    Applied::NoChange
+                } else {
+                    Applied::Announce(route)
+                }
+            }
+            // The verdict asks `AdjRibOut::filters` first, so this is not
+            // reached; if it were, the peer must not keep the route.
+            InsertOutcome::Filtered(Some(_)) => Applied::Withdraw(nlri),
+            InsertOutcome::Filtered(None) => Applied::NoChange,
+        },
+    }
+}
+
+/// The rules every family shares once the selected route is known: source-
+/// peer split horizon, reflection, the family's export (`export`, its
+/// [`finish_export`]), reflection attributes and iBGP split horizon.
+fn verdict_for<A: IpAddress>(
+    best: Option<(&Route<A>, Option<PeerId>)>,
+    adj_rib_out: &AdjRibOut<A>,
+    rr_clients: &HashSet<IpAddr>,
+    export: impl FnOnce(&Route<A>) -> Export<A>,
+) -> Verdict<A> {
+    let Some((best, best_peer)) = best else {
+        return Verdict::Withheld(WithheldBy::NoRoute);
+    };
+    // Never re-advertise a route back to the peer it was learned from. This
+    // covers both eBGP and iBGP source-peer split horizon; the iBGP case is
+    // also enforced by AdjRibOut::insert.
+    if best_peer == Some(adj_rib_out.peer()) {
+        return Verdict::Withheld(WithheldBy::SourcePeer);
+    }
+    if excluded_by_reflection(best, best_peer, adj_rib_out, rr_clients) {
+        return Verdict::Withheld(WithheldBy::Reflection);
+    }
+    match export(best) {
+        Export::NotSent(why) => Verdict::Withheld(WithheldBy::Export(why)),
+        Export::Send(mut route) => {
+            if !add_reflection_attributes(&mut route, adj_rib_out) {
+                Verdict::Withheld(WithheldBy::OriginatorUnknown)
+            } else if adj_rib_out.filters(&route) {
+                Verdict::Withheld(WithheldBy::IbgpSplitHorizon)
+            } else {
+                Verdict::Send(route)
+            }
+        }
+    }
+}
+
+/// The [`Verdict`] for one IPv4 prefix toward the peer whose Adj-RIB-Out is
+/// `adj_rib_out`. Arguments as for [`propagate_prefix`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn export_verdict_v4(
+    nlri: Nlri<Ipv4Addr>,
+    loc_rib: &impl RibView<Ipv4Addr>,
+    adj_rib_out: &AdjRibOut<Ipv4Addr>,
+    rr_clients: &HashSet<IpAddr>,
+    export_policy: &Policy<Route<Ipv4Addr>>,
+    peer_type: PeerType,
+    local_as: u32,
+    public_as: u32,
+    local_next_hop: Ipv4Addr,
+    treatment: NextHopTreatment,
+    deferred: bool,
+) -> Verdict<Ipv4Addr> {
+    if deferred {
+        return Verdict::Withheld(WithheldBy::Deferred);
+    }
+    let best = loc_rib
+        .best(&nlri)
+        .map(|best| (best, loc_rib.best_peer(&nlri)));
+    verdict_for(best, adj_rib_out, rr_clients, |best| {
+        export_route_v4(
+            best,
+            export_policy,
+            adj_rib_out.peer(),
+            peer_type,
+            local_as,
+            public_as,
+            local_next_hop,
+            treatment,
+        )
+    })
+}
+
+/// [`export_verdict_v4`] for IPv6. Arguments as for [`propagate_prefix_v6`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn export_verdict_v6(
+    nlri: Nlri<Ipv6Addr>,
+    loc_rib: &LocRib<Ipv6Addr>,
+    adj_rib_out: &AdjRibOut<Ipv6Addr>,
+    rr_clients: &HashSet<IpAddr>,
+    export_policy: &Policy<Route<Ipv6Addr>>,
+    peer_type: PeerType,
+    local_as: u32,
+    public_as: u32,
+    local_ipv6: Option<Ipv6Addr>,
+    treatment: NextHopTreatment,
+    deferred: bool,
+) -> Verdict<Ipv6Addr> {
+    if deferred {
+        return Verdict::Withheld(WithheldBy::Deferred);
+    }
+    let Some(best) = loc_rib.best(&nlri) else {
+        return Verdict::Withheld(WithheldBy::NoRoute);
+    };
+    // For eBGP with no local IPv6 address configured, we can't rewrite the
+    // next-hop, so don't announce. A route originated here that keeps its
+    // next hop toward this peer is not rewritten, so needs no local address.
+    let can_announce = peer_type != PeerType::External
+        || local_ipv6.is_some()
+        || (treatment.keeps_next_hop(best.peer_type) && best.next_hop.is_some());
+    if !can_announce {
+        return Verdict::Withheld(WithheldBy::NoLocalIpv6);
+    }
+    verdict_for(
+        Some((best, loc_rib.best_peer(&nlri))),
+        adj_rib_out,
+        rr_clients,
+        |best| {
+            export_route_v6(
+                best,
+                export_policy,
+                adj_rib_out.peer(),
+                peer_type,
+                local_as,
+                public_as,
+                local_ipv6,
+                treatment,
+            )
+        },
+    )
 }
 
 /// The outbound decision for a single prefix after AdjRibOut processing.
@@ -485,73 +714,26 @@ pub(crate) fn propagate_prefix(
     treatment: NextHopTreatment,
     deferred: bool,
 ) -> PrefixDecision {
-    if deferred {
-        return PrefixDecision::NoChange;
-    }
-    let best_peer = loc_rib.best_peer(&nlri);
-    match loc_rib.best(&nlri) {
-        Some(best) => {
-            // Never re-advertise a route back to the peer it was learned from.
-            // This covers both eBGP and iBGP source-peer split horizon; the
-            // iBGP case is also enforced by AdjRibOut::insert, but catching it
-            // here avoids unnecessary prepare_outbound work and keeps eviction
-            // logic consistent.
-            if best_peer == Some(adj_rib_out.peer())
-                || excluded_by_reflection(best, best_peer, adj_rib_out, rr_clients)
-            {
-                return if adj_rib_out.withdraw(&nlri).is_some() {
-                    PrefixDecision::Withdraw(nlri)
-                } else {
-                    PrefixDecision::NoChange
-                };
-            }
-            let exported = export_route_v4(
-                best,
-                export_policy,
-                adj_rib_out.peer(),
-                peer_type,
-                local_as,
-                public_as,
-                local_next_hop,
-                treatment,
-            );
-            let sendable = match exported {
-                Export::Send(mut route) => {
-                    add_reflection_attributes(&mut route, adj_rib_out).then_some(route)
-                }
-                Export::NotSent(_) => None,
-            };
-            match sendable {
-                Some(route) => match adj_rib_out.insert(route.clone()) {
-                    InsertOutcome::Accepted(prev) => {
-                        if prev
-                            .as_ref()
-                            .is_some_and(|prev| prev.advertises_same(&route))
-                        {
-                            PrefixDecision::NoChange
-                        } else {
-                            PrefixDecision::Announce(route)
-                        }
-                    }
-                    InsertOutcome::Filtered(Some(_)) => PrefixDecision::Withdraw(nlri),
-                    InsertOutcome::Filtered(None) => PrefixDecision::NoChange,
-                },
-                None => {
-                    if adj_rib_out.withdraw(&nlri).is_some() {
-                        PrefixDecision::Withdraw(nlri)
-                    } else {
-                        PrefixDecision::NoChange
-                    }
-                }
-            }
-        }
-        None => {
-            if adj_rib_out.withdraw(&nlri).is_some() {
-                PrefixDecision::Withdraw(nlri)
-            } else {
-                PrefixDecision::NoChange
-            }
-        }
+    match apply_verdict(
+        nlri,
+        export_verdict_v4(
+            nlri,
+            loc_rib,
+            adj_rib_out,
+            rr_clients,
+            export_policy,
+            peer_type,
+            local_as,
+            public_as,
+            local_next_hop,
+            treatment,
+            deferred,
+        ),
+        adj_rib_out,
+    ) {
+        Applied::Announce(route) => PrefixDecision::Announce(route),
+        Applied::Withdraw(nlri) => PrefixDecision::Withdraw(nlri),
+        Applied::NoChange => PrefixDecision::NoChange,
     }
 }
 
@@ -1102,81 +1284,26 @@ pub(crate) fn propagate_prefix_v6(
     treatment: NextHopTreatment,
     deferred: bool,
 ) -> PrefixDecisionV6 {
-    if deferred {
-        return PrefixDecisionV6::NoChange;
-    }
-
-    // For eBGP with no local IPv6 address configured, we can't rewrite the
-    // next-hop, so don't announce — but do withdraw if we previously did. A
-    // route originated here that keeps its next hop toward this peer is not
-    // rewritten, so needs no local address.
-    let can_announce = peer_type != PeerType::External
-        || local_ipv6.is_some()
-        || loc_rib.best(&nlri).is_some_and(|best| {
-            treatment.keeps_next_hop(best.peer_type) && best.next_hop.is_some()
-        });
-
-    let best_peer = loc_rib.best_peer(&nlri);
-    match loc_rib.best(&nlri) {
-        Some(best) if can_announce => {
-            // Never re-advertise a route back to the peer it was learned from,
-            // nor reflect one between non-clients.
-            if best_peer == Some(adj_rib_out.peer())
-                || excluded_by_reflection(best, best_peer, adj_rib_out, rr_clients)
-            {
-                return if adj_rib_out.withdraw(&nlri).is_some() {
-                    PrefixDecisionV6::Withdraw(nlri)
-                } else {
-                    PrefixDecisionV6::NoChange
-                };
-            }
-            let exported = export_route_v6(
-                best,
-                export_policy,
-                adj_rib_out.peer(),
-                peer_type,
-                local_as,
-                public_as,
-                local_ipv6,
-                treatment,
-            );
-            let sendable = match exported {
-                Export::Send(mut route) => {
-                    add_reflection_attributes(&mut route, adj_rib_out).then_some(route)
-                }
-                Export::NotSent(_) => None,
-            };
-            match sendable {
-                Some(route) => match adj_rib_out.insert(route.clone()) {
-                    InsertOutcome::Accepted(prev) => {
-                        if prev
-                            .as_ref()
-                            .is_some_and(|prev| prev.advertises_same(&route))
-                        {
-                            PrefixDecisionV6::NoChange
-                        } else {
-                            PrefixDecisionV6::Announce(route)
-                        }
-                    }
-                    InsertOutcome::Filtered(Some(_)) => PrefixDecisionV6::Withdraw(nlri),
-                    InsertOutcome::Filtered(None) => PrefixDecisionV6::NoChange,
-                },
-                None => {
-                    if adj_rib_out.withdraw(&nlri).is_some() {
-                        PrefixDecisionV6::Withdraw(nlri)
-                    } else {
-                        PrefixDecisionV6::NoChange
-                    }
-                }
-            }
-        }
-        _ => {
-            if adj_rib_out.withdraw(&nlri).is_some() {
-                PrefixDecisionV6::Withdraw(nlri)
-            } else {
-                PrefixDecisionV6::NoChange
-            }
-        }
+    match apply_verdict(
+        nlri,
+        export_verdict_v6(
+            nlri,
+            loc_rib,
+            adj_rib_out,
+            rr_clients,
+            export_policy,
+            peer_type,
+            local_as,
+            public_as,
+            local_ipv6,
+            treatment,
+            deferred,
+        ),
+        adj_rib_out,
+    ) {
+        Applied::Announce(route) => PrefixDecisionV6::Announce(route),
+        Applied::Withdraw(nlri) => PrefixDecisionV6::Withdraw(nlri),
+        Applied::NoChange => PrefixDecisionV6::NoChange,
     }
 }
 

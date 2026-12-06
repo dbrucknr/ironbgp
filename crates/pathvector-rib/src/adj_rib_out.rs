@@ -172,6 +172,17 @@ impl<A: IpAddress> AdjRibOut<A> {
         self.peer_type
     }
 
+    /// Whether iBGP split horizon keeps `route` out of this table: this peer
+    /// and the route's source are both `Internal`, and this table does not
+    /// reflect. [`insert`](Self::insert) returns [`InsertOutcome::Filtered`]
+    /// for exactly these routes; a read that must predict it asks this.
+    #[must_use]
+    pub fn filters(&self, route: &Route<A>) -> bool {
+        !self.reflects()
+            && self.peer_type == PeerType::Internal
+            && route.peer_type == PeerType::Internal
+    }
+
     /// Inserts or replaces a route, enforcing iBGP split horizon and
     /// confederation segment stripping.
     ///
@@ -192,10 +203,7 @@ impl<A: IpAddress> AdjRibOut<A> {
     pub fn insert(&mut self, mut route: Route<A>) -> InsertOutcome<A> {
         let key = CanonicalNlri::new(route.nlri);
         route.nlri = key.nlri();
-        if !self.reflects()
-            && self.peer_type == PeerType::Internal
-            && route.peer_type == PeerType::Internal
-        {
+        if self.filters(&route) {
             return InsertOutcome::Filtered(self.routes.remove(key));
         }
 

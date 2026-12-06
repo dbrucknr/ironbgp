@@ -448,6 +448,13 @@ impl OriginationService for MockOrigination {
             next_page_token: String::new(),
         }))
     }
+
+    async fn get_export_status(
+        &self,
+        _: Request<proto::GetExportStatusRequest>,
+    ) -> Result<Response<proto::GetExportStatusResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
 }
 
 struct MockRpki;

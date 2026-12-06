@@ -1065,7 +1065,7 @@ The management API used to listen on `0.0.0.0` with reflection on. Now:
 | `pathvector.v1.PeerService` | `ListPeers`, `GetPeer`, `WatchPeers` (stream), `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`, `CompleteReplay` |
 | `pathvector.v1.RibService` | `GetBestRoute`, `ListRoutes`, `ListCandidates`, `WatchRoutes` (stream) |
 | `pathvector.v1.PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
-| `pathvector.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `ListOriginatedRoutes` |
+| `pathvector.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `ListOriginatedRoutes`, `GetExportStatus` |
 | `pathvector.v1.RpkiService` | `GetRpkiStatus`, `ValidateRoa` |
 | `pathvector.v1.DaemonService` | `GetFeatures` (read-only: which request behaviours this daemon implements, so a client need not send a field an older daemon would silently ignore) |
 
@@ -1093,9 +1093,10 @@ given to `OriginateRoute` is what this speaker holds the route with. What a peer
 receives depends on the peer and on one per-peer, per-family setting, so **a
 successful call does not by itself mean a peer was sent `next_hop`**
 (ADR-018 in [DECISIONS.md](../../DECISIONS.md);
-[#280](https://github.com/dbrucknr/pathvector/issues/280)). ADR-018 is partially
-implemented: its item 6, per-peer readback, is not, and is tracked in
-[#359](https://github.com/dbrucknr/pathvector/issues/359).
+[#280](https://github.com/dbrucknr/pathvector/issues/280)). What each peer is
+to hold, and how far the daemon has got with it, is read back per peer with
+`GetExportStatus` (ADR-066, [#359](https://github.com/dbrucknr/pathvector/issues/359);
+see [Per-peer export readback](#per-peer-export-readback)).
 
 | Peer | `originated_next_hop_v4/_v6 = "rewrite"` (default) | `"preserve"` |
 |---|---|---|
@@ -1156,9 +1157,26 @@ implemented: its item 6, per-peer readback, is not, and is tracked in
   still queued. A peer that is not listed has no entry: its session is not
   established, export policy rejects the route, the next hop does not resolve,
   an exact route is withheld from it, or nothing has been advertised to it yet.
-  These are not told apart, nor queued from sent: ADR-018 item 6 asks for that
-  per-peer status; it is not implemented, and is tracked in
-  [#359](https://github.com/dbrucknr/pathvector/issues/359).
+  These are told apart, and queued from sent, by `GetExportStatus`
+  ([below](#per-peer-export-readback)).
+- <a id="per-peer-export-readback"></a>**Per-peer export readback.**
+  `GetExportStatus(peer_address, prefixes)` answers, for 1 to 1,024 prefixes of
+  either family, two separate things per prefix: *eligibility*, whether the peer
+  is to hold the selected route now and, if not, why (export policy, an exact
+  next hop that cannot be met, no selected route, the peer's own address, the
+  family not negotiated, ...); and *delivery*: `PENDING` (no session, or
+  selection deferred), `QUEUED` (where it waits: MRAI, the coalescing buffer,
+  the outbound queue or a table walk, and whether it will be announced or
+  withdrawn), `SENT`, or `NOT_ADVERTISED`. `SENT` means handed to the session's
+  outgoing queue: BGP acknowledges no UPDATE (RFC 4271 §§2, 3.2, 9.2.1.1), so
+  receipt and installation are checked at the receiving router. Each answer
+  carries its scope (daemon instance, the peer's configuration and session
+  generations, each family's End-of-RIB status); pass the generations back as
+  `expect_config_generation` / `expect_session_generation` to get
+  `FAILED_PRECONDITION` instead of an answer about another session. Every status
+  is computed from the structures that decide what is sent (ADR-066), reading
+  at most 256 prefixes or 2 ms per hold of the state lock; `ABORTED` means the
+  session or configuration changed between holds.
 - **Black holes.** Prefer to signal them with the RFC 7999 BLACKHOLE community
   (`65535:666`; see [BLACKHOLE](#blackhole-routes-rfc-7999)) than with a next hop
   that is a discard route on the receiver. Signalling by next hop stays
