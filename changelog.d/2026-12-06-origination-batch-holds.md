@@ -27,11 +27,20 @@ during a batch of the largest size in a release build, 28 ms during one of
   fit, and how many are not shown. Before, a 4 MiB batch of conflicting
   entries was refused with a message of megabytes, and a tonic client got
   `RESOURCE_EXHAUSTED` ("h2 protocol error") instead of `INVALID_ARGUMENT`.
+- Parsing and checking a batch runs on the blocking pool, not on an async
+  worker. For a 4 MiB batch in a debug build that is some 600 ms of CPU. On a
+  worker, that time could hold up a single change on the same worker before
+  it ever asked for the lock.
 - Each hold is one sample of `pathvectord_state_lock_hold_seconds{kind}`
   (`grpc_originate_batch`, `grpc_withdraw_batch`, `grpc_originate_batch_check`).
-- Tests: the largest batch and one a quarter of its size, with every hold
-  traced and a single change waiting through at most one hold of bounded work
-  (with a negative control applying the batch in one hold); a property test
-  against a model of per-prefix last-writer-wins, down to one entry a hold;
-  shutdown and cancellation part way; and an end-to-end test against the
-  daemon binary that fails on the previous code.
+- Tests:
+  - The largest batch, and one a quarter of its size, with every hold traced.
+    The order of lock events (queued, granted, released) is recorded as
+    sequence numbers, and the test checks that no single change is granted
+    after more than one batch hold that was held once it had queued. No clock
+    decides this. A negative control applies the batch in one hold.
+  - A property test against a model of per-prefix last-writer-wins, down to
+    one entry a hold.
+  - Shutdown and cancellation part way.
+  - An end-to-end test against the daemon binary that counts the holds and
+    reports, without asserting, how long the single changes took.

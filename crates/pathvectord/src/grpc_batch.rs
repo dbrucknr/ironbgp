@@ -185,6 +185,23 @@ fn truncated(s: &str, bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Runs `judge`, the parsing and checking of a whole batch before any of it
+/// is applied, on the blocking pool rather than on an async worker.
+///
+/// It takes no lock, but it is CPU proportional to the batch: some 600 ms for
+/// a batch of the largest size in a debug build on a loaded 2-CPU host. On an
+/// async worker it would run nothing else for that long, so a single change
+/// whose connection was queued on that worker waited for it before it even
+/// asked for the lock (the 580 ms seen in CI; ADR-064). If the caller goes
+/// away meanwhile, `judge` still runs to the end; it changes nothing.
+pub(crate) async fn off_the_runtime<T: Send + 'static>(
+    judge: impl FnOnce() -> Result<T, tonic::Status> + Send + 'static,
+) -> Result<T, tonic::Status> {
+    tokio::task::spawn_blocking(judge)
+        .await
+        .map_err(|e| tonic::Status::internal(format!("judging the batch failed: {e}")))?
+}
+
 /// Entries put through `apply` at a time within a hold, between readings of
 /// the clock. A hold can run over its time by at most one such run.
 const STEP: usize = TIME_CHECK;

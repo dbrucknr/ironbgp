@@ -2919,6 +2919,14 @@ of 100 ms.
    count plus the first problems is the contract; a caller that needs every problem
    fixes the first and sends the request again, or validates with smaller requests.
    Every refusal still comes before anything is applied.
+9. **Judging a batch runs off the async workers.** Parsing and the duplicate check take
+   no lock but cost CPU in proportion to the batch: about 600 ms for the largest batch
+   in a debug build on a loaded 2-CPU host, 70–135 ms for a 1 MiB one. They run on
+   tokio's blocking pool (`grpc_batch::off_the_runtime`). On an async worker that worker
+   ran nothing else meanwhile, and a single change whose connection was queued on it
+   waited before it ever asked for the lock. That was the 580 ms single change in CI
+   on the first version of this change (see Consequences). Decoding the request
+   message is still done by tonic on a worker, before the handler runs.
 
 ### Why origination can do without atomicity
 
@@ -2979,10 +2987,29 @@ path is the guarantee, as it already was for any later configuration change.
   which one of the table's hash maps grows moves every entry, so its cost grows with the
   table, not with the batch; a single change that triggers growth pays it too. That is
   #107's (and ADR-022's) remaining whole-table cost, not a batch effect.
-- In-process, with every hold traced (`grpc_batch_tests.rs`): at either size a single
-  change's wait overlapped at most one batch hold, and no batch hold did more than
-  2 ms + 40 ms of CPU time in a debug build (the longest was 10.3 ms at the largest size,
-  2.5 ms at 1 MiB). The same check fails for a batch in one hold (312 ms of CPU).
+- CI, 2-CPU runner, debug build: on the first version of this change one single change
+  during the largest batch took 580 ms end to end, with every lock wait in the ≤ 100 ms
+  bucket. It was reproduced pinned to 2 CPUs with two busy loops: 663 ms, 377 ms, and
+  147–221 ms at 1 MiB. Each such change began within the first 25 ms of the batch call,
+  before the batch's handler had judged the request, and its own handler never took
+  more than 63 ms. The batch's parse and duplicate check took 580–630 ms (70–135 ms at
+  1 MiB) on an async worker, so the change was waiting for a CPU on that worker, not
+  for the lock. With judging moved to the blocking pool (decision 9), six runs under
+  the same load had no start-of-batch stall at 1 MiB (longest 51 ms). At the largest
+  size, five of six had none (longest 63 ms, a hold where a hash map grows). One run
+  still had a 318 ms stall at the start, which is tonic decoding the 4 MiB message on
+  a worker. The end-to-end latency in `originate_response_bound.rs` is therefore
+  printed, not asserted; the hold count is asserted there.
+- In-process, with every hold traced (`grpc_batch_tests.rs`), the order of lock events
+  is recorded as sequence numbers: a write's place once it is in the lock's queue
+  (taken after its first poll returned pending), its grant, and its release. At either
+  size no single change was granted after more than one batch hold that was still held
+  once it had queued, and no batch hold did more than 2 ms + 40 ms of CPU time in a
+  debug build (the longest was 10.3 ms at the largest size, 2.5 ms at 1 MiB). The
+  check fails for a batch in one hold, where single changes wait for a hold of 312 ms
+  of CPU. A clock-based version of the order check (overlap of the time the lock was
+  asked for) could report a false overtaking when a thread was descheduled between
+  taking the time and joining the queue; sequence numbers taken after queuing cannot.
 - The property test drives a batch past its hold limit (one to five entries a hold) with
   random single changes between holds, and checks after every hold and at the end against
   a model that applies the writes one at a time in lock order; with no single change it

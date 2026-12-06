@@ -205,33 +205,59 @@ async fn singles_during(routes: Vec<OriginateRouteRequest>, limits: HoldLimits) 
     }
 }
 
-/// What is wrong with `run`, against the bound: a batch hold that did more
-/// than `HOLD_TIME` + [`HOLD_TOLERANCE`] of work, or a single change that
-/// waited while more than one batch hold ran. Empty if nothing is.
-fn violations(run: &Run) -> Vec<String> {
-    let bound = crate::daemon::HoldLimits::DAEMON.time + HOLD_TOLERANCE;
-    let batch: Vec<&Hold> = run
-        .holds
+/// The batch holds a queued single change waited for: those that were still
+/// held once it was in the lock's queue, and were granted before it. Read
+/// from the trace's one order of lock events (`trace::sequence`), not from
+/// clocks: a thread descheduled at any point cannot reorder them.
+fn waited_for<'a>(single: &Hold, batch: &[&'a Hold]) -> Vec<&'a Hold> {
+    let Some(enqueued) = single.enqueued else {
+        return Vec::new();
+    };
+    batch
+        .iter()
+        .copied()
+        .filter(|h| h.released > enqueued && h.granted < single.granted)
+        .collect()
+}
+
+/// The traced batch holds of `run`.
+fn batch_holds(run: &Run) -> Vec<&Hold> {
+    run.holds
         .iter()
         .filter(|h| h.kind == "grpc_originate_batch")
-        .collect();
+        .collect()
+}
+
+/// What is wrong with `run`, against the bound. Empty if nothing is.
+///
+/// - **Order** (counted): tokio's `RwLock` is first in, first out, so a
+///   single change in the queue gets the lock before any batch hold asked for
+///   after it. The batch asks for its next hold only after it releases the
+///   last, so a single change waits for at most one batch hold: the one under
+///   way when it queued, or one already queued ahead of it.
+/// - **Work** (CPU time, which a loaded machine does not inflate): no batch
+///   hold, and so none a single change waits for, does more than `HOLD_TIME`
+///   + [`HOLD_TOLERANCE`].
+fn violations(run: &Run) -> Vec<String> {
+    let bound = crate::daemon::HoldLimits::DAEMON.time + HOLD_TOLERANCE;
+    let batch = batch_holds(run);
     let mut wrong: Vec<String> = batch
         .iter()
         .filter(|h| work(h) > bound)
         .map(|h| format!("a batch hold did {:?} of work, over {bound:?}", work(h)))
         .collect();
-    // tokio's RwLock is first in, first out: a single change that asked for
-    // the lock during a batch hold gets it before the batch's next one. So
-    // at most one batch hold overlaps its wait: the one under way when it
-    // asked. Counted, so a slow machine cannot fail it.
     for single in run.holds.iter().filter(|h| h.kind == "grpc_originate") {
-        let overlapping = batch
-            .iter()
-            .filter(|h| h.acquired < single.acquired && h.acquired + h.wall > single.asked)
-            .count();
-        if overlapping > 1 {
+        let waited = waited_for(single, &batch);
+        if waited.len() > 1 {
             wrong.push(format!(
-                "a single change waited while {overlapping} batch holds ran"
+                "a single change waited for {} batch holds after it queued",
+                waited.len()
+            ));
+        }
+        if let Some(h) = waited.iter().find(|h| work(h) > bound) {
+            wrong.push(format!(
+                "a single change waited for a batch hold that did {:?} of work",
+                work(h)
             ));
         }
     }
@@ -276,27 +302,18 @@ async fn a_single_change_waits_for_one_bounded_hold_of_a_batch_of_any_size() {
         let n = routes.len();
         let run = singles_during(routes, HoldLimits::DAEMON).await;
         report(&run);
-        let batch_holds = run
-            .holds
-            .iter()
-            .filter(|h| h.kind == "grpc_originate_batch")
-            .count();
+        let batch = batch_holds(&run);
         assert!(
-            batch_holds >= n.div_ceil(crate::daemon::HoldLimits::DAEMON.prefixes),
-            "precondition: {n} routes in {batch_holds} holds, at most 4,096 each"
+            batch.len() >= n.div_ceil(crate::daemon::HoldLimits::DAEMON.prefixes),
+            "precondition: {n} routes in {} holds, at most 4,096 each",
+            batch.len()
         );
-        let first = run
-            .holds
-            .iter()
-            .filter(|h| h.kind == "grpc_originate_batch")
-            .map(|h| h.acquired)
-            .min()
-            .unwrap();
         assert!(
             run.holds
                 .iter()
-                .any(|h| h.kind == "grpc_originate" && h.asked > first),
-            "precondition: a single change was made during the batch"
+                .filter(|h| h.kind == "grpc_originate")
+                .any(|h| !waited_for(h, &batch).is_empty()),
+            "precondition: a single change queued behind a batch hold"
         );
         let wrong = violations(&run);
         assert!(wrong.is_empty(), "{n} routes: {wrong:?}");
@@ -311,23 +328,27 @@ async fn the_check_fails_for_a_batch_in_one_hold() {
     report(&run);
     let wrong = violations(&run);
     assert!(
-        wrong.iter().any(|w| w.starts_with("a batch hold did")),
-        "the check missed a whole batch in one hold: {wrong:?}"
+        wrong
+            .iter()
+            .any(|w| w.starts_with("a single change waited for a batch hold that did")),
+        "the check missed a single change waiting for a whole batch: {wrong:?}"
     );
 }
 
-/// Negative control for the overlap count: a single change whose wait two
-/// batch holds overlapped is caught; one the hold under way overlapped is not.
+/// Negative control for the order count, from sequence numbers alone: a
+/// single change granted after two batch holds that were both held once it
+/// queued is caught; one that waited only for the hold under way is not; and
+/// the wall clock plays no part.
 #[test]
-fn the_overlap_count_catches_a_wait_through_two_holds() {
-    let t0 = Instant::now();
-    let ms = Duration::from_millis;
-    let hold = |kind, asked, at, wall| Hold {
+fn the_order_count_catches_a_wait_through_two_holds() {
+    let hold = |kind, enqueued, granted, released| Hold {
         kind,
-        asked: t0 + ms(asked),
-        acquired: t0 + ms(at),
-        wall: ms(wall),
-        cpu: Some(ms(1)),
+        enqueued,
+        granted,
+        released,
+        acquired: Instant::now(),
+        wall: Duration::ZERO,
+        cpu: Some(Duration::from_millis(1)),
         blocked: None,
     };
     let run = |holds| Run {
@@ -335,18 +356,25 @@ fn the_overlap_count_catches_a_wait_through_two_holds() {
         holds,
         singles: Vec::new(),
     };
+    // Batch hold granted 0, single queued 1, batch released 2, single
+    // granted 3: it waited for the hold under way only.
     let one = run(vec![
-        hold("grpc_originate_batch", 0, 0, 2),
-        hold("grpc_originate", 1, 2, 1),
-        hold("grpc_originate_batch", 2, 3, 2),
+        hold("grpc_originate_batch", None, 0, 2),
+        hold("grpc_originate", Some(1), 3, 4),
+        hold("grpc_originate_batch", Some(5), 6, 7),
     ]);
     assert!(violations(&one).is_empty());
+    // The batch took the lock again (granted 3) before the single change
+    // queued at 1 had it (granted 5): overtaken.
     let two = run(vec![
-        hold("grpc_originate_batch", 0, 0, 2),
-        hold("grpc_originate_batch", 2, 3, 2),
-        hold("grpc_originate", 1, 6, 1),
+        hold("grpc_originate_batch", None, 0, 2),
+        hold("grpc_originate_batch", None, 3, 4),
+        hold("grpc_originate", Some(1), 5, 6),
     ]);
-    assert_eq!(violations(&two).len(), 1);
+    assert_eq!(
+        violations(&two),
+        ["a single change waited for 2 batch holds after it queued"]
+    );
 }
 
 // ── Order: the state is that of the holds applied one at a time ─────────────

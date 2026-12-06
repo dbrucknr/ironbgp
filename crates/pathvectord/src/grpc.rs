@@ -1835,22 +1835,29 @@ impl OriginationServiceImpl {
         let count = u32::try_from(routes_req.len()).unwrap_or(u32::MAX);
         // Split into v4 and v6 batches; process each with its own originate call.
         // `order` keeps the request order, to name an entry by its position.
-        let mut v4 = Vec::new();
-        let mut v6 = Vec::new();
-        let mut order = Vec::with_capacity(routes_req.len());
-        for req in routes_req {
-            if is_ipv6_prefix(&req.prefix) {
-                let route = parse_originate_request_v6(req)?;
-                order.push(Family::V6);
-                v6.push(route);
-            } else {
-                let route = parse_originate_request(req)?;
-                order.push(Family::V4);
-                v4.push(route);
+        // Off the async workers: judging a batch of the largest size is
+        // hundreds of milliseconds of CPU in a debug build, during which a
+        // worker would run nothing else (ADR-064).
+        let (v4, v6, order) = batch::off_the_runtime(move || {
+            let mut v4 = Vec::new();
+            let mut v6 = Vec::new();
+            let mut order = Vec::with_capacity(routes_req.len());
+            for req in routes_req {
+                if is_ipv6_prefix(&req.prefix) {
+                    let route = parse_originate_request_v6(req)?;
+                    order.push(Family::V6);
+                    v6.push(route);
+                } else {
+                    let route = parse_originate_request(req)?;
+                    order.push(Family::V4);
+                    v4.push(route);
+                }
             }
-        }
-        refuse_conflicting_duplicates(&v4, &order, Family::V4)?;
-        refuse_conflicting_duplicates(&v6, &order, Family::V6)?;
+            refuse_conflicting_duplicates(&v4, &order, Family::V4)?;
+            refuse_conflicting_duplicates(&v6, &order, Family::V6)?;
+            Ok((v4, v6, order))
+        })
+        .await?;
         tracing::info!(count, "OriginateRoutes (batch)");
         // All or nothing: one entry that cannot be honoured originates none,
         // and every entry is judged before any is applied.
@@ -1920,20 +1927,24 @@ impl OriginationServiceImpl {
         let prefixes = request.into_inner().prefixes;
         let count = u32::try_from(prefixes.len()).unwrap_or(u32::MAX);
         tracing::info!(count, "WithdrawOriginatedRoutes (batch)");
-        // Every prefix is parsed before any is withdrawn.
-        let mut v4: Vec<pathvector_types::Nlri<Ipv4Addr>> = Vec::new();
-        let mut v6: Vec<pathvector_types::Nlri<Ipv6Addr>> = Vec::new();
-        let mut order = Vec::with_capacity(prefixes.len());
-        for p in &prefixes {
-            if is_ipv6_prefix(p) {
-                v6.push(parse_nlri_v6(p)?);
-                order.push(Family::V6);
-            } else {
-                v4.push(parse_nlri(p)?);
-                order.push(Family::V4);
+        // Every prefix is parsed before any is withdrawn, off the async
+        // workers as `originate_routes`.
+        let (v4, v6, order) = batch::off_the_runtime(move || {
+            let mut v4: Vec<pathvector_types::Nlri<Ipv4Addr>> = Vec::new();
+            let mut v6: Vec<pathvector_types::Nlri<Ipv6Addr>> = Vec::new();
+            let mut order = Vec::with_capacity(prefixes.len());
+            for p in &prefixes {
+                if is_ipv6_prefix(p) {
+                    v6.push(parse_nlri_v6(p)?);
+                    order.push(Family::V6);
+                } else {
+                    v4.push(parse_nlri(p)?);
+                    order.push(Family::V4);
+                }
             }
-        }
-        drop(prefixes);
+            Ok((v4, v6, order))
+        })
+        .await?;
         // In request order, in bounded holds, as `originate_routes`.
         let total = order.len();
         let (mut at_v4, mut at_v6, mut next) = (0, 0, 0);

@@ -1295,7 +1295,9 @@ fn the_trace_checks_catch_what_they_bound() {
     let ms = Duration::from_millis;
     let hold = |kind, at, wall, cpu, blocked| Hold {
         kind,
-        asked: t0 + ms(at),
+        enqueued: None,
+        granted: 0,
+        released: 0,
         acquired: t0 + ms(at),
         wall: ms(wall),
         cpu: Some(ms(cpu)),

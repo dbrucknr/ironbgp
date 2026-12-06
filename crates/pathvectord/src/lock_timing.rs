@@ -91,12 +91,15 @@ pub(crate) async fn write_timed<'a, T>(
     kind: &'static str,
 ) -> TimedWriteGuard<'a, T> {
     let start = Instant::now();
+    #[cfg(not(test))]
     let guard = lock.write().await;
+    #[cfg(test)]
+    let (guard, enqueued) = trace::write_observed(lock).await;
     #[allow(unused_mut, reason = "set only in test builds")]
     let mut timed = TimedWriteGuard::new(guard, kind, start.elapsed());
     #[cfg(test)]
     {
-        timed.traced = trace::begin(lock, start);
+        timed.traced = trace::begin(lock, enqueued);
     }
     timed
 }
@@ -146,7 +149,7 @@ pub(crate) async fn read_timed<'a, T>(
         kind,
         acquired: Instant::now(),
         #[cfg(test)]
-        traced: trace::begin(lock, start),
+        traced: trace::begin(lock, None),
     }
 }
 
@@ -175,9 +178,16 @@ pub(crate) mod trace {
     #[derive(Debug, Clone)]
     pub(crate) struct Hold {
         pub(crate) kind: &'static str,
-        /// When the lock was asked for: the hold waited from here to
-        /// `acquired`.
-        pub(crate) asked: Instant,
+        /// A write that had to wait: its place in [`sequence`] once it was in
+        /// the lock's queue (taken after its request was first polled and
+        /// found the lock taken, which queues it). `None` if it got the lock
+        /// at once, and for reads.
+        pub(crate) enqueued: Option<u64>,
+        /// Its place in [`sequence`] once it held the lock.
+        pub(crate) granted: u64,
+        /// Its place in [`sequence`] just before it let the lock go, still
+        /// holding it.
+        pub(crate) released: u64,
         pub(crate) acquired: Instant,
         /// Wall-clock time from acquisition to release.
         pub(crate) wall: Duration,
@@ -190,6 +200,39 @@ pub(crate) mod trace {
         /// (`/proc/thread-self/schedstat`). `None` elsewhere, or if released
         /// on another thread.
         pub(crate) blocked: Option<Duration>,
+    }
+
+    /// One order for the events of every traced lock: a write enqueued, a hold
+    /// granted, a hold about to be released. Grants and releases are taken
+    /// under the lock, so for writes they follow the lock's own order. An
+    /// enqueue is taken once the request is in the queue, so whatever is
+    /// granted after it was granted after the request queued: descheduling
+    /// the thread in between can only make it later, never invent an
+    /// overtaking.
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// The next number in the one order of traced lock events.
+    pub(crate) fn sequence() -> u64 {
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `lock.write()`, and, if the lock was taken when asked, the
+    /// [`sequence`] number once the request was in its queue: the request is
+    /// polled once (which queues it) and the number is taken only then.
+    pub(super) async fn write_observed<T>(
+        lock: &RwLock<T>,
+    ) -> (tokio::sync::RwLockWriteGuard<'_, T>, Option<u64>) {
+        use std::future::Future as _;
+        use std::task::Poll;
+        let mut write = std::pin::pin!(lock.write());
+        let first = std::future::poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx))).await;
+        match first {
+            Poll::Ready(guard) => (guard, None),
+            Poll::Pending => {
+                let enqueued = sequence();
+                (write.await, Some(enqueued))
+            }
+        }
     }
 
     /// The holds of each traced lock, by its address.
@@ -235,11 +278,12 @@ pub(crate) mod trace {
         thread: ThreadId,
         cpu: Duration,
         queued: Option<Duration>,
-        asked: Instant,
+        enqueued: Option<u64>,
+        granted: u64,
     }
 
     /// For a hold of `lock` just acquired: `Some` if it is traced.
-    pub(super) fn begin<T>(lock: &RwLock<T>, asked: Instant) -> Option<Start> {
+    pub(super) fn begin<T>(lock: &RwLock<T>, enqueued: Option<u64>) -> Option<Start> {
         let addr = address(lock);
         if !traced().contains_key(&addr) {
             return None;
@@ -247,7 +291,8 @@ pub(crate) mod trace {
         Some(Start {
             addr,
             thread: std::thread::current().id(),
-            asked,
+            enqueued,
+            granted: sequence(),
             queued: waiting_for_a_cpu(),
             cpu: thread_cpu(),
         })
@@ -255,6 +300,7 @@ pub(crate) mod trace {
 
     /// Records the hold that `start` began, of `kind`, acquired at `acquired`.
     pub(super) fn end(start: Start, kind: &'static str, acquired: Instant) {
+        let released_at = sequence();
         let (cpu, queued, released) = (thread_cpu(), waiting_for_a_cpu(), Instant::now());
         let wall = released - acquired;
         let same = std::thread::current().id() == start.thread;
@@ -268,7 +314,9 @@ pub(crate) mod trace {
         };
         let hold = Hold {
             kind,
-            asked: start.asked,
+            enqueued: start.enqueued,
+            granted: start.granted,
+            released: released_at,
             acquired,
             wall,
             cpu,
