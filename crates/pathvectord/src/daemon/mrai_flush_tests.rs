@@ -24,7 +24,7 @@
 // §9.2.3.1 had exempted them ("To avoid long-lived black holes, the procedure
 // does not apply to the explicit withdrawal of unfeasible routes"); RFC 4271
 // dropped that sentence. pathvectord keeps the RFC 1771 behaviour on purpose
-// (see `pathvectord/RFC.md` §9.2.1.1, ⚠️ row). The withdrawal tests below pin
+// (see `crates/pathvectord/RFC.md` §9.2.1.1, ⚠️ row). The withdrawal tests below pin
 // that documented deviation; they do not claim RFC 4271 requires it.
 //
 // The bug these tests pin: the replacement was committed to the peer's

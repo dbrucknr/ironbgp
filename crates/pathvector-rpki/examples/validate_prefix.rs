@@ -1,7 +1,7 @@
 //! Connects to a local RTR server and validates one prefix.
 //!
 //! This is the exact code shown in the crate README's "Quick start" section —
-//! see `pathvector-rpki/README.md` for the full walkthrough, including how to
+//! see `crates/pathvector-rpki/README.md` for the full walkthrough, including how to
 //! run a real RPKI validator (Routinator) locally in Docker so this example
 //! has real data to check against.
 //!
@@ -33,7 +33,7 @@ async fn main() {
     // Give the background task a moment to connect and complete its first
     // sync. Real code should poll `rpki.status().connected` instead of
     // sleeping a fixed amount — see pathvectord's daemon wiring
-    // (`pathvectord/src/daemon/mod.rs`) for that pattern.
+    // (`crates/pathvectord/src/daemon/mod.rs`) for that pattern.
     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 
     let status = rpki.status();

@@ -1,5 +1,5 @@
 //! `soak` — seeded multi-peer churn and soak run against a real `pathvectord`.
-//! See "Churn and soak harness" in `pathvector-loadtest/README.md`.
+//! See "Churn and soak harness" in `tools/pathvector-loadtest/README.md`.
 
 use std::{
     path::PathBuf,

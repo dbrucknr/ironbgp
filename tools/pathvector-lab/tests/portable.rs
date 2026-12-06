@@ -1,5 +1,5 @@
 //! The labs must run from a fresh clone on any machine: no file under `lab/`
-//! or `pathvector-lab/` may name a host path, and every image a topology
+//! or `tools/pathvector-lab/` may name a host path, and every image a topology
 //! deploys is either pinned by digest or supplied by the user (the runner
 //! checks those exist before deploying). Runs in `cargo test`, no Docker.
 
@@ -12,7 +12,8 @@ const USER_SUPPLIED: &[&str] = &["PV_LAB_SPEAKER_IMAGE", "PV_LAB_ROUTER_IMAGE"];
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
+        .ancestors()
+        .nth(2)
         .expect("workspace root")
         .to_path_buf()
 }
@@ -35,7 +36,7 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn sources() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for dir in ["lab", "pathvector-lab"] {
+    for dir in ["lab", "tools/pathvector-lab"] {
         files(&repo().join(dir), &mut out);
     }
     assert!(out.len() > 10, "found only {} files", out.len());

@@ -1,4 +1,4 @@
-// pathvectord/src/metrics.rs — Prometheus instrumentation.
+// crates/pathvectord/src/metrics.rs — Prometheus instrumentation.
 //
 // Metrics exposed at `GET /metrics` on `[daemon] metrics_address:metrics_port`
 // (loopback unless configured; see `metrics_endpoint`):

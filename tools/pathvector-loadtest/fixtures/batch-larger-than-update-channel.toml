@@ -1,4 +1,4 @@
-# Re-run: soak --reproduce pathvector-loadtest/fixtures/batch-larger-than-update-channel.toml
+# Re-run: soak --reproduce tools/pathvector-loadtest/fixtures/batch-larger-than-update-channel.toml
 hook = "batch-larger-than-update-channel"
 issue = "#281"
 summary = "One OriginateRoutes call with 1000 routes whose attributes all differ, so each needs its own UPDATE, to three observers that are reading."

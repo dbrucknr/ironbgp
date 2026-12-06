@@ -7,7 +7,7 @@
 //! | The sequence, over ports the daemon implements | [`coordinator`] |
 //!
 //! The daemon's side of the ports is `daemon/shutdown.rs`. The policy is
-//! documented for operators in `pathvectord/README.md`.
+//! documented for operators in `crates/pathvectord/README.md`.
 
 pub mod coordinator;
 pub mod policy;

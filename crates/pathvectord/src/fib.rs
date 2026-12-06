@@ -2199,7 +2199,7 @@ mod tests {
     //
     // `ModelKernel` keeps the `FibWrite` contract: each call sets a prefix's
     // state whatever it was. That the Linux adapter keeps it is checked against
-    // a real kernel in `pathvector-sys/tests/kernel_fib_netns.rs`, and the
+    // a real kernel in `crates/pathvector-sys/tests/kernel_fib_netns.rs`, and the
     // writer over that adapter in `fib::kernel_tests`.
 
     mod coalescing {

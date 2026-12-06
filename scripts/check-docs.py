@@ -57,7 +57,7 @@ PROTO_TYPE = re.compile(r"^\s*(?:message|enum)\s+(\w+)", re.M)
 DECIMAL = re.compile(r"(?<![\w.])\d+\.\d+(?![\w.])")
 # The page whose own figures must come from the result files, and those files.
 PERFORMANCE_PAGE = BOOK / "performance" / "index.md"
-RESULT_SOURCES = ["pathvector-stress/results", "pathvector-loadtest/HEADTOHEAD.md"]
+RESULT_SOURCES = ["tools/pathvector-stress/results", "tools/pathvector-loadtest/HEADTOHEAD.md"]
 
 
 def slugify(heading: str) -> str:
@@ -117,7 +117,7 @@ def generated_checks(pages, included_in) -> list:
         if page.resolve() not in listed:
             errors.append(f"{page.relative_to(ROOT)} is not in SUMMARY.md")
 
-    for rfc in sorted(ROOT.glob("*/RFC.md")):
+    for rfc in sorted(ROOT.glob("crates/*/RFC.md")):
         page = GEN / "rfc" / f"{rfc.parent.name}.md"
         if not page.exists():
             errors.append(f"{rfc.relative_to(ROOT)} has no rendered page {page.relative_to(ROOT)}")
@@ -141,7 +141,7 @@ def generated_checks(pages, included_in) -> list:
         if not any(h == name or h.endswith("." + name) for h in headings):
             errors.append(f"gen/api.md has no heading for {name}")
 
-    capacity_csv = ROOT / "pathvector-stress" / "results" / "capacity.csv"
+    capacity_csv = ROOT / "tools" / "pathvector-stress" / "results" / "capacity.csv"
     with capacity_csv.open(encoding="utf-8", newline="") as f:
         csv_rows = sum(1 for _ in csv.reader(f)) - 1
     capacity = GEN / "capacity.md"

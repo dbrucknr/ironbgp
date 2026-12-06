@@ -1,4 +1,4 @@
-//! Issue #232: the certificate procedures in `pathvectord/README.md`
+//! Issue #232: the certificate procedures in `crates/pathvectord/README.md`
 //! ("Rotating certificates"), followed against the real daemon binary.
 //!
 //! Each step does what the README says: change files, restart where it says

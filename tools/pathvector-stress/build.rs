@@ -20,8 +20,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `ListOriginatedRoutes` and `CompleteReplay` (pathvector-client keeps its
     // generated types private).
     let pv_proto = std::path::Path::new(&manifest)
-        .parent()
-        .expect("crate lives inside the workspace")
+        .ancestors()
+        .nth(2)
+        .expect("crate lives at tools/pathvector-stress in the workspace")
         .join("proto");
     tonic_prost_build::configure()
         .build_server(false)

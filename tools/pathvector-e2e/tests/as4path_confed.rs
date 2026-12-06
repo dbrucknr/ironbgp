@@ -2,7 +2,7 @@
 //! with RFC 5065 §5.3's confederation exception, over a complete, real
 //! two-hop BGP path.
 //!
-//! Closes the gap identified in review: `pathvectord/src/outbound.rs`'s
+//! Closes the gap identified in review: `crates/pathvectord/src/outbound.rs`'s
 //! `as4.strip_confed_segments()` call (RFC 6793 §§3, 4.2.2 — confed segments
 //! "are declared invalid for the AS4_PATH attribute and MUST NOT be
 //! included") had unit coverage only. Nothing previously proved the real

@@ -1,4 +1,4 @@
-# Re-run: soak --reproduce pathvector-loadtest/fixtures/overflow-from-management-changes-acted-on.toml
+# Re-run: soak --reproduce tools/pathvector-loadtest/fixtures/overflow-from-management-changes-acted-on.toml
 hook = "overflow-from-management-changes-acted-on"
 issue = "#281"
 summary = "A peer stops reading while only the management API changes originated routes: 40 rounds of 100 large routes, each round withdrawing the one before, and no BGP message from anyone. It reads again well inside its SendHoldTime (480 s). The last round stays, so the table it must end with is not the one it had when it stopped. The harness first waits 46 s so that the daemon holds nothing back under MRAI."

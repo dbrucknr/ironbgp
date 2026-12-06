@@ -21,7 +21,7 @@
 //!   peer's sweep at End-of-RIB is then what withdraws that block.
 //!
 //! What a real Graceful Restart peer does with the bit is in
-//! `pathvector-e2e/tests/forwarding_state_bird.rs`.
+//! `tools/pathvector-e2e/tests/forwarding_state_bird.rs`.
 
 mod common;
 

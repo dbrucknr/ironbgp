@@ -9,11 +9,11 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys      = "0.4"
-pathvector-session = { path = "../pathvector-session" }
-pathvector-types   = { path = "../pathvector-types" }
-pathvector-rpki    = { path = "../pathvector-rpki", features = ["test-util"] }
-pathvector-bmp     = { path = "../pathvector-bmp" }
-pathvector-client  = { path = "../pathvector-client" }
+pathvector-session = { path = "../../crates/pathvector-session" }
+pathvector-types   = { path = "../../crates/pathvector-types" }
+pathvector-rpki    = { path = "../../crates/pathvector-rpki", features = ["test-util"] }
+pathvector-bmp     = { path = "../../crates/pathvector-bmp" }
+pathvector-client  = { path = "../../crates/pathvector-client" }
 bytes              = "1"
 tokio-util         = { version = "0.7", features = ["codec"] }
 

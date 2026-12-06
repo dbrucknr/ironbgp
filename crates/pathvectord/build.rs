@@ -7,8 +7,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifest = std::env::var("CARGO_MANIFEST_DIR")?;
     let out_dir = std::env::var("OUT_DIR")?;
     let proto_root = std::path::Path::new(&manifest)
-        .parent()
-        .expect("pathvectord crate must live inside a workspace directory")
+        .ancestors()
+        .nth(2)
+        .expect("pathvectord crate must live at crates/pathvectord in the workspace")
         .join("proto");
 
     tonic_prost_build::configure()

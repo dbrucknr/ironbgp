@@ -530,7 +530,7 @@ mod tests {
 
     /// RFC 8642 requires a vendor's "set" directive treatment of well-known
     /// communities to be documented and stable. This project's documented
-    /// choice (see `pathvector-policy/RFC.md`'s RFC 1997 section) is that
+    /// choice (see `crates/pathvector-policy/RFC.md`'s RFC 1997 section) is that
     /// `SetCommunities` replaces the entire list unconditionally, matching
     /// the Junos/Huawei/Brocade model — well-known communities are not
     /// specially preserved the way Cisco IOS XR preserves some of them.

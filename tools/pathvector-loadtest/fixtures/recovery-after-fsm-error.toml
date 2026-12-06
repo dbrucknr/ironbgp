@@ -1,4 +1,4 @@
-# Re-run: soak --reproduce pathvector-loadtest/fixtures/recovery-after-fsm-error.toml
+# Re-run: soak --reproduce tools/pathvector-loadtest/fixtures/recovery-after-fsm-error.toml
 hook = "recovery-after-fsm-error"
 issue = "#164"
 summary = "A configured peer sends a second OPEN in Established, gets a Finite State Machine Error, then reconnects."

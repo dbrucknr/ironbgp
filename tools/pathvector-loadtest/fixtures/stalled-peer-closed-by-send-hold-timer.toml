@@ -1,4 +1,4 @@
-# Re-run: soak --reproduce pathvector-loadtest/fixtures/stalled-peer-closed-by-send-hold-timer.toml
+# Re-run: soak --reproduce tools/pathvector-loadtest/fixtures/stalled-peer-closed-by-send-hold-timer.toml
 hook = "stalled-peer-closed-by-send-hold-timer"
 issue = "#281"
 summary = "A peer stops reading for good while the management API keeps changing originated routes, a round of 100 large routes every 10 s for the other observers. The daemon's SendHoldTime is the RFC 9687 default, 480 s here, since every HoldTime is 9 s. Once its session has ended the peer reconnects."

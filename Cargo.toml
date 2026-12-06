@@ -1,22 +1,12 @@
 [workspace]
-members = [
-    "pathvector-credentials",
-    "pathvector-types",
-    "pathvector-policy",
-    "pathvector-rib",
-    "pathvector-session",
-    "pathvector-bmp",
-    "pathvector-rpki",
-    "pathvector-client",
-    "pathvectord",
-    "pathvector",
-    "pathvector-e2e",
-    "pathvector-sys",
-    "pathvector-stress",
-    "pathvector-mrt",
-    "pathvector-loadtest",
-    "pathvector-lab",
-]
+# Shipped crates (the daemon, the CLI and the libraries they are built from)
+# live in crates/; test and development tooling lives in tools/. A new crate
+# picks one side: scripts/check-codecov-paths.py fails CI for a crate outside
+# both (DECISIONS.md ADR-060).
+members = ["crates/*", "tools/*"]
+# cargo-fuzz crates must not be part of the workspace; it has its own
+# Cargo.lock (checked by CI's "Fuzz lockfile is current" step).
+exclude = ["tools/pathvector-fuzz"]
 resolver = "3"
 
 [workspace.package]
@@ -30,15 +20,15 @@ keywords = ["bgp", "routing", "networking"]
 
 [workspace.dependencies]
 # Internal crates
-pathvector-credentials = { path = "pathvector-credentials", version = "0.1.0" }
-pathvector-sys     = { path = "pathvector-sys",     version = "0.1.0" }
-pathvector-types   = { path = "pathvector-types",   version = "0.1.0" }
-pathvector-policy  = { path = "pathvector-policy",  version = "0.1.0" }
-pathvector-rib     = { path = "pathvector-rib",     version = "0.1.0" }
-pathvector-session = { path = "pathvector-session", version = "0.1.0" }
-pathvector-bmp     = { path = "pathvector-bmp",     version = "0.1.0" }
-pathvector-rpki    = { path = "pathvector-rpki",    version = "0.1.0" }
-pathvector-client  = { path = "pathvector-client",  version = "0.1.0" }
+pathvector-credentials = { path = "crates/pathvector-credentials", version = "0.1.0" }
+pathvector-sys     = { path = "crates/pathvector-sys",     version = "0.1.0" }
+pathvector-types   = { path = "crates/pathvector-types",   version = "0.1.0" }
+pathvector-policy  = { path = "crates/pathvector-policy",  version = "0.1.0" }
+pathvector-rib     = { path = "crates/pathvector-rib",     version = "0.1.0" }
+pathvector-session = { path = "crates/pathvector-session", version = "0.1.0" }
+pathvector-bmp     = { path = "crates/pathvector-bmp",     version = "0.1.0" }
+pathvector-rpki    = { path = "crates/pathvector-rpki",    version = "0.1.0" }
+pathvector-client  = { path = "crates/pathvector-client",  version = "0.1.0" }
 
 # External dependencies
 clap       = { version = "4", features = ["derive", "env"] }

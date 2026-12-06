@@ -212,7 +212,7 @@ fn test_set_import_and_export_default_preserve_otc_terms() {
 /// adds its reject term to `import_policies`/`import_policies_v6`, which
 /// `set_import_default` used to fully replace. This is a direct
 /// regression guard for that specific claim (made in `CHANGELOG.md` and
-/// `pathvector-rpki/RFC.md`), not just an OTC-flavored duplicate of the
+/// `crates/pathvector-rpki/RFC.md`), not just an OTC-flavored duplicate of the
 /// test above — a peer with no `role` configured at all (ROV is
 /// role-independent) must still have its ROV term survive.
 #[test]

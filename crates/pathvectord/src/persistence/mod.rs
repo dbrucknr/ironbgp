@@ -1,5 +1,5 @@
 //! What pathvectord keeps across a restart, and how. The operator's view is in
-//! `pathvectord/PERSISTENCE.md`.
+//! `crates/pathvectord/PERSISTENCE.md`.
 //!
 //! The static config file is the source of truth at startup, except for what a
 //! sidecar next to it records: dynamic peers (`AddPeer`, `RemovePeer`) and

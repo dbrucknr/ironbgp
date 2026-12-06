@@ -2036,7 +2036,7 @@ struct OriginatedRead {
 //
 // Read-only in this phase: exposes RTR session status and per-(prefix, AS)
 // ROA validity for operator inspection. Does not filter or otherwise affect
-// route processing — see pathvector-rpki/README.md for the phased rollout.
+// route processing — see crates/pathvector-rpki/README.md for the phased rollout.
 
 struct RpkiServiceImpl {
     state: Arc<tokio::sync::RwLock<DaemonState>>,

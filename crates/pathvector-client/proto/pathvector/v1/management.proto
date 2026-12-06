@@ -137,7 +137,7 @@ message AdvertisedNextHop {
 /// What a pathvectord restart does to the change a mutating RPC makes.
 ///
 /// This is the class of the change, not a confirmation that anything has been
-/// written. See pathvectord/PERSISTENCE.md.
+/// written. See crates/pathvectord/PERSISTENCE.md.
 enum Persistence {
   PERSISTENCE_UNSPECIFIED = 0;
   /// Lost when pathvectord restarts. The caller must make the change again.

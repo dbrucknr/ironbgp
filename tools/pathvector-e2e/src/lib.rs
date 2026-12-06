@@ -242,11 +242,12 @@ pub fn alloc_metrics_port() -> u16 {
 
 // ── Binary / workspace paths ──────────────────────────────────────────────────
 
-/// Returns the workspace root (parent of `e2e/`).
+/// Returns the workspace root (two levels above `tools/pathvector-e2e/`).
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("e2e/ must be inside a workspace")
+        .ancestors()
+        .nth(2)
+        .expect("tools/pathvector-e2e/ must be inside a workspace")
         .to_owned()
 }
 
@@ -799,7 +800,7 @@ export_default = "accept"
 /// Writes a pathvectord config with `hold_time = 0`, fully disabling
 /// pathvectord's own hold/keepalive timers (`negotiated_hold_time` is
 /// `min(local, peer)`, and 0 on either side disables it — see
-/// `pathvector-session/src/fsm/mod.rs`). Used by [`CollisionHarness`]'s
+/// `crates/pathvector-session/src/fsm/mod.rs`). Used by [`CollisionHarness`]'s
 /// `gr-established-override` scenario: the mock peer deliberately abandons a
 /// connection without ever closing it, so pathvectord's own hold timer is
 /// the *only* other way it could ever notice something's wrong — disabling
@@ -2486,13 +2487,13 @@ impl FibHarness {
 
 // ── MetricsHarness ───────────────────────────────────────────────────────────
 
-/// Test harness for the Prometheus `/metrics` endpoint (`pathvectord/src/metrics.rs`).
+/// Test harness for the Prometheus `/metrics` endpoint (`crates/pathvectord/src/metrics.rs`).
 ///
 /// Starts pathvectord with `metrics_port` configured and publishes both the
 /// gRPC and metrics ports to the host, so tests can assert on the *actual*
 /// rendered Prometheus output — not just on the internal `metrics` crate
 /// calls (which are covered separately by unit tests in
-/// `pathvectord/src/metrics.rs`). This is what proves the event-loop hooks in
+/// `crates/pathvectord/src/metrics.rs`). This is what proves the event-loop hooks in
 /// `daemon/mod.rs` (`on_session_established`, `on_route_update`, etc.) are
 /// correctly wired, not just correct in isolation.
 ///
@@ -7203,7 +7204,7 @@ export_default = "accept"
 /// yet).
 ///
 /// Closes the gap identified in review of PR #50: the existing unit-level
-/// coverage (`pathvectord/src/daemon/mod.rs`'s `selection_deferral_tests`)
+/// coverage (`crates/pathvectord/src/daemon/mod.rs`'s `selection_deferral_tests`)
 /// operates directly on `DaemonState`, bypassing TOML config parsing, real
 /// OPEN capability negotiation, real wire-encoded EOR receipt, the
 /// `tokio::select!` timer branch, and delivery of the catch-up dump over a
@@ -7803,7 +7804,7 @@ export_default       = "accept"
 /// two-byte-ASN-only `two-byte-observer` — both classified
 /// `PeerType::ConfedMember`.
 ///
-/// Closes the gap identified in review: `pathvectord/src/outbound.rs`'s
+/// Closes the gap identified in review: `crates/pathvectord/src/outbound.rs`'s
 /// `as4.strip_confed_segments()` call (RFC 6793 §§3, 4.2.2: confed segments
 /// "are declared invalid for the AS4_PATH attribute and MUST NOT be
 /// included") had unit coverage only — nothing proved the real wire codec
@@ -8828,7 +8829,7 @@ mod tests {
         }
     }
 
-    /// `workspace_root()` resolves `env!("CARGO_MANIFEST_DIR").parent()`, which
+    /// `workspace_root()` resolves two levels above `env!("CARGO_MANIFEST_DIR")`, which
     /// must be the directory that owns the workspace `Cargo.toml`.
     #[test]
     fn workspace_root_contains_cargo_toml() {

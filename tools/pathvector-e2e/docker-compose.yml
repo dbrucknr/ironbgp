@@ -20,8 +20,8 @@
 services:
   gobgpd:
     build:
-      context: ..
-      dockerfile: pathvector-e2e/Dockerfile
+      context: ../..
+      dockerfile: tools/pathvector-e2e/Dockerfile
       args:
         TARGETARCH: ${ARCH:-arm64}
     image: pathvector-gobgpd-test:latest
@@ -33,8 +33,8 @@ services:
 
   pathvectord:
     build:
-      context: ..
-      dockerfile: pathvector-e2e/Dockerfile.pathvectord
+      context: ../..
+      dockerfile: tools/pathvector-e2e/Dockerfile.pathvectord
     image: pathvector-e2e:latest
     volumes:
       - ./fixtures/pathvectord.toml:/etc/pathvectord.toml:ro

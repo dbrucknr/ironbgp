@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
+ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
 OUT=${1:-$(mktemp -d)}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -29,4 +29,4 @@ docker run --rm --privileged --name "pathvector-fib-table-lab-$$" \
         apt-get install -y -qq protobuf-compiler iproute2 bird2 procps bsdextrautils >/dev/null
         cargo build -q -p pathvectord -p pathvector
         OUT=/out PATHVECTORD=/target/debug/pathvectord PATHVECTOR=/target/debug/pathvector \
-            exec pathvectord/tests/fib_table_next_hop/lab.sh'
+            exec crates/pathvectord/tests/fib_table_next_hop/lab.sh'

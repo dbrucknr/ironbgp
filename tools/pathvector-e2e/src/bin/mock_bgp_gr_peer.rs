@@ -24,7 +24,7 @@
 //!   PR #52: a fixed-wall-clock delay races against harness-startup and
 //!   session-establishment overhead that isn't bounded by anything the mock
 //!   controls) — see `SelectionDeferralHarness::release_delayed_eor` in
-//!   `pathvector-e2e/src/lib.rs`.
+//!   `tools/pathvector-e2e/src/lib.rs`.
 //! - `eor-immediately` — advertises GracefulRestart with a nonzero
 //!   `restart_time`, sends its End-of-RIB marker as soon as the handshake
 //!   completes (no route announced first), then holds the connection open.
@@ -81,12 +81,12 @@ const TEST_PREFIX: &str = "10.150.0.0/24";
 /// Port the `restart-time-zero-delayed-eor` scenario listens on for an
 /// explicit "release the held-back EOR now" signal from the test — see
 /// `SelectionDeferralHarness::release_delayed_eor` in
-/// `pathvector-e2e/src/lib.rs`. Kept in sync manually with that constant;
+/// `tools/pathvector-e2e/src/lib.rs`. Kept in sync manually with that constant;
 /// no shared crate boundary between this binary and the harness.
 const EOR_RELEASE_CONTROL_PORT: u16 = 1790;
 /// Port the `reconnect-*` and `relay` scenarios read one-word commands from.
 /// Kept in sync manually with `GrReconnectHarness::control` in
-/// `pathvector-e2e/src/lib.rs`.
+/// `tools/pathvector-e2e/src/lib.rs`.
 const CONTROL_PORT: u16 = 1790;
 /// The route a `reconnect-*` scenario announces only before the session drops.
 /// [`TEST_PREFIX`] is announced again afterwards.

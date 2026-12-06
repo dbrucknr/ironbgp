@@ -8,7 +8,8 @@ use super::*;
 
 fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
+        .ancestors()
+        .nth(2)
         .unwrap()
         .to_owned()
 }
@@ -333,8 +334,8 @@ fn every_example_configuration_in_the_repository_loads() {
 
     for path in [
         "config.toml",
-        "pathvector-e2e/fixtures/pathvectord.toml",
-        "pathvector-e2e/fixtures/mrt-pathvectord.toml",
+        "tools/pathvector-e2e/fixtures/pathvectord.toml",
+        "tools/pathvector-e2e/fixtures/mrt-pathvectord.toml",
     ] {
         let text = read(path);
         // The whole file, with its line numbers on failure.
@@ -345,7 +346,7 @@ fn every_example_configuration_in_the_repository_loads() {
     }
 
     // Soak fixtures carry the daemon's configuration with its ports left out.
-    let soak = root.join("pathvector-loadtest/fixtures");
+    let soak = root.join("tools/pathvector-loadtest/fixtures");
     let mut fixtures: Vec<_> = std::fs::read_dir(&soak)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -388,9 +389,9 @@ fn every_example_configuration_in_the_repository_loads() {
         "PILOT_RUNBOOK.md",
         "ROUTE_ORIGINATION_PROFILE.md",
         "ARCHITECTURE.md",
-        "pathvectord/README.md",
-        "pathvectord/tests/fib_table_next_hop/README.md",
-        "pathvectord/src/config.rs",
+        "crates/pathvectord/README.md",
+        "crates/pathvectord/tests/fib_table_next_hop/README.md",
+        "crates/pathvectord/src/config.rs",
     ] {
         let blocks = toml_blocks(
             &read(path),

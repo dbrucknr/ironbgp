@@ -6,7 +6,7 @@
 //! (control-peer keepalive spacing, gRPC latency) and from inside (the
 //! daemon's own lock-hold / channel-blocked / keepalive-lateness histograms).
 //!
-//! See `pathvector-loadtest/README.md`.
+//! See `tools/pathvector-loadtest/README.md`.
 
 use std::{
     path::PathBuf,

@@ -1,5 +1,5 @@
 //! What survives a restart of the real `pathvectord` binary: one test per row,
-//! or group of rows, of the matrix in `pathvectord/PERSISTENCE.md`.
+//! or group of rows, of the matrix in `crates/pathvectord/PERSISTENCE.md`.
 //!
 //! Each test starts the daemon, changes it over the management API, kills it
 //! (SIGKILL, as in a crash), starts it again on the same files and looks at

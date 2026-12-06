@@ -1,6 +1,6 @@
 //! End-to-end tests for the Prometheus `/metrics` endpoint.
 //!
-//! Unit tests in `pathvectord/src/metrics.rs` prove that each instrumentation
+//! Unit tests in `crates/pathvectord/src/metrics.rs` prove that each instrumentation
 //! function (`on_session_established`, `on_route_update`, etc.) emits the
 //! correct metric values in isolation. They do **not** prove those functions
 //! are actually called from the right places in `daemon/mod.rs`'s event loop.

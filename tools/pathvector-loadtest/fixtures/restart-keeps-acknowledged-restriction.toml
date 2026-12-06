@@ -1,4 +1,4 @@
-# Re-run: soak --reproduce pathvector-loadtest/fixtures/restart-keeps-acknowledged-restriction.toml
+# Re-run: soak --reproduce tools/pathvector-loadtest/fixtures/restart-keeps-acknowledged-restriction.toml
 hook = "restart-keeps-acknowledged-restriction"
 issue = "#237"
 summary = "source-2's import default is set to reject over the management API and acknowledged; the daemon is killed and started again with the same configuration file."

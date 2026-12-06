@@ -4494,7 +4494,7 @@ mod tests {
     async fn test_collision_candidate_rejected_when_existing_connection_is_also_inbound() {
         // Point the session at a port nothing is listening on so the
         // outbound dial is refused and the FSM lands in Active (mirrors the
-        // technique `pathvector-session/tests/transport.rs`'s
+        // technique `crates/pathvector-session/tests/transport.rs`'s
         // `test_incoming_connection_in_active_accepted` uses).
         let refused_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let refused_addr = refused_listener.local_addr().unwrap();

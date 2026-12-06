@@ -16,7 +16,7 @@
 //!   advertised either (§9.1.3). §9.1.2.1: resolvable means the Routing Table
 //!   holds a route matching the `NEXT_HOP`; BGP routes resolve "through the
 //!   routes in the Routing Table", IGP, static and connected ones.
-//! - `pathvectord/README.md`, "Kernel routing tables": that table is
+//! - `crates/pathvectord/README.md`, "Kernel routing tables": that table is
 //!   `next_hop_table`; a `blackhole` route makes what it covers unresolvable,
 //!   even beneath a covering unicast route; and `next_hop_table` decides "the
 //!   gateway and interface the installed route gets", while `fib_table` is

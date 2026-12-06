@@ -5,7 +5,7 @@
 #
 # Usage:
 #   cargo build --release -p pathvectord
-#   ./target/release/pathvectord pathvector-e2e/fixtures/mrt-pathvectord.toml &
+#   ./target/release/pathvectord tools/pathvector-e2e/fixtures/mrt-pathvectord.toml &
 #   cargo run --release -p pathvector-mrt -- --mrt /path/to/dump.mrt
 
 [daemon]

@@ -14,8 +14,8 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "proto/**"
-      - "pathvectord/**"
-      - "pathvector-*/**"
+      - "crates/**"
+      - "tools/**"
   workflow_dispatch:
     inputs:
       mode:
@@ -80,7 +80,7 @@ jobs:
           SOAK_REQUIRE: ${{ inputs.require }}
           SOAK_STRICT_XFAIL: ${{ inputs.strict_xfail }}
           SOAK_NOTE: GitHub-hosted runner, workflow run ${{ github.run_id }}
-        run: pathvector-loadtest/ci/run-bounded.sh "$MODE" "$DURATION_SECS" "$SEED"
+        run: tools/pathvector-loadtest/ci/run-bounded.sh "$MODE" "$DURATION_SECS" "$SEED"
       - name: Summary
         if: always()
         run: |

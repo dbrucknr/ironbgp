@@ -20,7 +20,7 @@
 //!    can share one exact prefix — different max-lengths/ASNs); check each
 //!    for `(asn == origin_asn && prefix_len <= max_len)`.
 //!
-//! See `pathvector-rpki/README.md` for a note on a possible future
+//! See `crates/pathvector-rpki/README.md` for a note on a possible future
 //! `routemap` API (`covering_matches`) that would let step 2 collapse to a
 //! single trie walk instead of a sequence of `get()` calls — tracked as a
 //! follow-up, not required for this to be correct.

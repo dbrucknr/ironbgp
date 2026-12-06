@@ -2,7 +2,7 @@
 //! Selection_Deferral_Timer) over a complete, real BGP session path.
 //!
 //! Closes the gap identified in review of PR #50: the existing unit-level
-//! coverage (`pathvectord/src/daemon/mod.rs`'s `selection_deferral_tests`)
+//! coverage (`crates/pathvectord/src/daemon/mod.rs`'s `selection_deferral_tests`)
 //! operates directly on `DaemonState`, bypassing TOML config parsing, real
 //! OPEN capability negotiation, receiving an actual wire-encoded EOR, the
 //! `tokio::select!` timer branch in `daemon/mod.rs`, and delivery of the

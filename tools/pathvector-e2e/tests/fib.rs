@@ -490,7 +490,7 @@ async fn running_daemon(h: &mut FibHarness) -> (String, String) {
     )
 }
 
-/// The documented policy (pathvectord/README.md): another source's route at
+/// The documented policy (crates/pathvectord/README.md): another source's route at
 /// the same prefix, table and metric is never overridden, so the BGP route is
 /// not installed; with `fib_required = true` one such prefix makes `/readyz`
 /// fail until the route installs. RFC 4271 §3.2 leaves overriding another

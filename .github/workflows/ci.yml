@@ -45,7 +45,8 @@ jobs:
       # this job never installs cargo-fuzz/nightly.
       - run: ./scripts/check-test-bins.sh
       # Every workspace crate must be in exactly one codecov.yml path list
-      # (product or tooling), or the coverage badge silently counts it.
+      # (product or tooling), or the coverage badge silently counts it: every
+      # crate must live under crates/ (shipped) or tools/ (tooling).
       - run: ./scripts/check-codecov-paths.py
       # pathvector-e2e requires pre-built Docker images and runs in its own job.
       # nextest doesn't support doctests, so those run as a separate step.
@@ -89,7 +90,7 @@ jobs:
       # when it no longer matches the manifests (issue #193). Dependency
       # resolution only, no compilation.
       - name: Fuzz lockfile is current
-        run: cargo metadata --locked --format-version 1 --manifest-path pathvector-fuzz/Cargo.toml > /dev/null
+        run: cargo metadata --locked --format-version 1 --manifest-path tools/pathvector-fuzz/Cargo.toml > /dev/null
 
   # ── MSRV ────────────────────────────────────────────────────────────────────
   msrv:
@@ -198,7 +199,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: pathvector-e2e/Dockerfile
+          file: tools/pathvector-e2e/Dockerfile
           load: true
           tags: pathvector-gobgpd-test:latest
           build-args: |
@@ -216,7 +217,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: pathvector-e2e/Dockerfile.pathvectord
+          file: tools/pathvector-e2e/Dockerfile.pathvectord
           target: pathvectord
           load: true
           tags: pathvector-e2e:latest
@@ -227,7 +228,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: pathvector-e2e/Dockerfile.bird
+          file: tools/pathvector-e2e/Dockerfile.bird
           load: true
           tags: pathvector-bird-test:latest
           cache-from: type=gha,scope=bird
@@ -237,7 +238,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: pathvector-e2e/Dockerfile.frr
+          file: tools/pathvector-e2e/Dockerfile.frr
           load: true
           tags: pathvector-frr-test:latest
           cache-from: type=gha,scope=frr
@@ -247,7 +248,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: pathvector-e2e/Dockerfile.pathvectord
+          file: tools/pathvector-e2e/Dockerfile.pathvectord
           target: mock-rtr
           load: true
           tags: pathvector-mock-rtr-test:latest
@@ -258,7 +259,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: pathvector-e2e/Dockerfile.pathvectord
+          file: tools/pathvector-e2e/Dockerfile.pathvectord
           target: mock-bgp-peer
           load: true
           tags: pathvector-mock-bgp-peer-test:latest
@@ -269,7 +270,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: pathvector-e2e/Dockerfile.pathvectord
+          file: tools/pathvector-e2e/Dockerfile.pathvectord
           target: mock-bgp-dialer
           load: true
           tags: pathvector-mock-bgp-dialer-test:latest
@@ -280,7 +281,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: pathvector-e2e/Dockerfile.pathvectord
+          file: tools/pathvector-e2e/Dockerfile.pathvectord
           target: mock-bgp-fault-peer
           load: true
           tags: pathvector-mock-bgp-fault-peer-test:latest
@@ -291,7 +292,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: pathvector-e2e/Dockerfile.pathvectord
+          file: tools/pathvector-e2e/Dockerfile.pathvectord
           target: mock-bgp-collision-peer
           load: true
           tags: pathvector-mock-bgp-collision-peer-test:latest
@@ -302,7 +303,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: pathvector-e2e/Dockerfile.pathvectord
+          file: tools/pathvector-e2e/Dockerfile.pathvectord
           target: mock-bgp-gr-peer
           load: true
           tags: pathvector-mock-bgp-gr-peer-test:latest
@@ -313,7 +314,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: pathvector-e2e/Dockerfile.pathvectord
+          file: tools/pathvector-e2e/Dockerfile.pathvectord
           target: mock-bgp-attr-peer
           load: true
           tags: pathvector-mock-bgp-attr-peer-test:latest
@@ -324,7 +325,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: pathvector-e2e/Dockerfile.pathvectord
+          file: tools/pathvector-e2e/Dockerfile.pathvectord
           target: mock-bgp-as4path-peer
           load: true
           tags: pathvector-mock-bgp-as4path-peer-test:latest
@@ -374,7 +375,7 @@ jobs:
       - name: Cache fuzz corpus
         uses: actions/cache@v4
         with:
-          path: pathvector-fuzz/corpus
+          path: tools/pathvector-fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
           restore-keys: |
             fuzz-corpus-
@@ -388,7 +389,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-crashes
-          path: pathvector-fuzz/artifacts/
+          path: tools/pathvector-fuzz/artifacts/
           if-no-files-found: ignore
 
   coverage:

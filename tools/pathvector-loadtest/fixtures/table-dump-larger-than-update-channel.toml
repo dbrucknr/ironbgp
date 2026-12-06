@@ -1,4 +1,4 @@
-# Re-run: soak --reproduce pathvector-loadtest/fixtures/table-dump-larger-than-update-channel.toml
+# Re-run: soak --reproduce tools/pathvector-loadtest/fixtures/table-dump-larger-than-update-channel.toml
 hook = "table-dump-larger-than-update-channel"
 issue = "#281"
 summary = "1000 routes with distinct attributes are originated in batches of 100, then one external observer reconnects, three times."

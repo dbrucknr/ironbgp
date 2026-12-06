@@ -1,4 +1,4 @@
-# Re-run: soak --reproduce pathvector-loadtest/fixtures/local-pref-toward-internal-peers.toml
+# Re-run: soak --reproduce tools/pathvector-loadtest/fixtures/local-pref-toward-internal-peers.toml
 hook = "local-pref-toward-internal-peers"
 issue = "#231"
 summary = "An internal peer's table is checked after initial convergence for routes nothing assigned a LOCAL_PREF."

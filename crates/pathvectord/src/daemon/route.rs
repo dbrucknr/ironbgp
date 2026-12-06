@@ -808,7 +808,7 @@ fn buffer_decisions<D>(buffers: &mut HashMap<IpAddr, Vec<D>>, peer_ip: IpAddr, d
 ///
 /// Withdrawals are deliberately **not** held back (the RFC 1771 §9.2.3.1
 /// behaviour, which RFC 4271 dropped). Delaying a withdrawal keeps a
-/// blackholed path alive at the peer; see `pathvectord/RFC.md` §9.2.1.1.
+/// blackholed path alive at the peer; see `crates/pathvectord/RFC.md` §9.2.1.1.
 pub(crate) struct MraiTracker<A: IpAddress> {
     /// When each destination was last announced to each peer.
     last_sent: HashMap<IpAddr, HashMap<Nlri<A>, Instant>>,

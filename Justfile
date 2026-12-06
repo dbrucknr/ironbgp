@@ -52,7 +52,7 @@ ci: check-test-bins check-codecov-paths test lint lint-e2e lint-linux fmt-check 
 # the workspace can leave it stale, which only this check notices.
 # CI's "Fuzz lockfile is current" step
 fuzz-lockfile:
-    cargo metadata --locked --format-version 1 --manifest-path pathvector-fuzz/Cargo.toml > /dev/null
+    cargo metadata --locked --format-version 1 --manifest-path tools/pathvector-fuzz/Cargo.toml > /dev/null
 
 # Part of CI's End-to-end job. Compiles the e2e crate without running it, so
 # it needs no Docker.
@@ -107,7 +107,8 @@ stress-tests filter count='50' load='':
 check-test-bins:
     ./scripts/check-test-bins.sh
 
-# Every workspace crate is in exactly one codecov.yml path list
+# Every workspace crate is in exactly one codecov.yml path list: under
+# crates/ (shipped) or tools/ (tooling)
 check-codecov-paths:
     ./scripts/check-codecov-paths.py
 
@@ -217,7 +218,7 @@ _build-gobgpd-image:
     docker build \
         --build-arg TARGETARCH="${ARCH}" \
         --build-arg GOBGP_VERSION={{gobgp-version}} \
-        -f pathvector-e2e/Dockerfile \
+        -f tools/pathvector-e2e/Dockerfile \
         -t pathvector-gobgpd-test:latest \
         .
 
@@ -231,7 +232,7 @@ _build-pathvectord-image:
     echo "Building pathvector-e2e:latest..."
     docker build \
         --target pathvectord \
-        -f pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/pathvector-e2e/Dockerfile.pathvectord \
         -t pathvector-e2e:latest \
         .
 
@@ -241,18 +242,18 @@ _build-bird-image:
     set -euo pipefail
     echo "Building pathvector-bird-test:latest..."
     docker build \
-        -f pathvector-e2e/Dockerfile.bird \
+        -f tools/pathvector-e2e/Dockerfile.bird \
         -t pathvector-bird-test:latest \
-        pathvector-e2e/
+        tools/pathvector-e2e/
 
 _build-frr-image:
     #!/usr/bin/env bash
     set -euo pipefail
     echo "Building pathvector-frr-test:latest..."
     docker build \
-        -f pathvector-e2e/Dockerfile.frr \
+        -f tools/pathvector-e2e/Dockerfile.frr \
         -t pathvector-frr-test:latest \
-        pathvector-e2e/
+        tools/pathvector-e2e/
 
 # Build the mock RTR server test image — shares Dockerfile.pathvectord's
 # builder stage, so this reuses the compile from _build-pathvectord-image
@@ -263,7 +264,7 @@ _build-mock-rtr-image:
     echo "Building pathvector-mock-rtr-test:latest..."
     docker build \
         --target mock-rtr \
-        -f pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/pathvector-e2e/Dockerfile.pathvectord \
         -t pathvector-mock-rtr-test:latest \
         .
 
@@ -275,7 +276,7 @@ _build-mock-bgp-peer-image:
     echo "Building pathvector-mock-bgp-peer-test:latest..."
     docker build \
         --target mock-bgp-peer \
-        -f pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/pathvector-e2e/Dockerfile.pathvectord \
         -t pathvector-mock-bgp-peer-test:latest \
         .
 
@@ -287,7 +288,7 @@ _build-mock-bgp-dialer-image:
     echo "Building pathvector-mock-bgp-dialer-test:latest..."
     docker build \
         --target mock-bgp-dialer \
-        -f pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/pathvector-e2e/Dockerfile.pathvectord \
         -t pathvector-mock-bgp-dialer-test:latest \
         .
 
@@ -299,7 +300,7 @@ _build-mock-bgp-fault-peer-image:
     echo "Building pathvector-mock-bgp-fault-peer-test:latest..."
     docker build \
         --target mock-bgp-fault-peer \
-        -f pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/pathvector-e2e/Dockerfile.pathvectord \
         -t pathvector-mock-bgp-fault-peer-test:latest \
         .
 
@@ -311,7 +312,7 @@ _build-mock-bgp-collision-peer-image:
     echo "Building pathvector-mock-bgp-collision-peer-test:latest..."
     docker build \
         --target mock-bgp-collision-peer \
-        -f pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/pathvector-e2e/Dockerfile.pathvectord \
         -t pathvector-mock-bgp-collision-peer-test:latest \
         .
 
@@ -323,7 +324,7 @@ _build-mock-bgp-gr-peer-image:
     echo "Building pathvector-mock-bgp-gr-peer-test:latest..."
     docker build \
         --target mock-bgp-gr-peer \
-        -f pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/pathvector-e2e/Dockerfile.pathvectord \
         -t pathvector-mock-bgp-gr-peer-test:latest \
         .
 
@@ -335,7 +336,7 @@ _build-mock-bgp-attr-peer-image:
     echo "Building pathvector-mock-bgp-attr-peer-test:latest..."
     docker build \
         --target mock-bgp-attr-peer \
-        -f pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/pathvector-e2e/Dockerfile.pathvectord \
         -t pathvector-mock-bgp-attr-peer-test:latest \
         .
 
@@ -347,7 +348,7 @@ _build-mock-bgp-as4path-peer-image:
     echo "Building pathvector-mock-bgp-as4path-peer-test:latest..."
     docker build \
         --target mock-bgp-as4path-peer \
-        -f pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/pathvector-e2e/Dockerfile.pathvectord \
         -t pathvector-mock-bgp-as4path-peer-test:latest \
         .
 
@@ -375,15 +376,15 @@ e2e-up:
     #!/usr/bin/env bash
     set -euo pipefail
     ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') \
-        docker compose -f pathvector-e2e/docker-compose.yml up --build -d
+        docker compose -f tools/pathvector-e2e/docker-compose.yml up --build -d
 
 # Stop and remove the compose dev environment.
 e2e-down:
-    docker compose -f pathvector-e2e/docker-compose.yml down
+    docker compose -f tools/pathvector-e2e/docker-compose.yml down
 
 # Stream logs from the compose dev environment.
 e2e-logs:
-    docker compose -f pathvector-e2e/docker-compose.yml logs -f
+    docker compose -f tools/pathvector-e2e/docker-compose.yml logs -f
 
 # ── Lab (containerlab) ────────────────────────────────────────────────────────
 
@@ -397,7 +398,7 @@ lab *args:
     #!/usr/bin/env bash
     set -euo pipefail
     tag="pathvector-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
-    docker build --target pathvectord -f pathvector-e2e/Dockerfile.pathvectord -t "$tag" .
+    docker build --target pathvectord -f tools/pathvector-e2e/Dockerfile.pathvectord -t "$tag" .
     cargo run -q -p pathvector-lab -- run --speaker-image "$tag" {{args}}
 
 # A passing run, then every negative control and harness fault; each must fail
@@ -406,7 +407,7 @@ lab-controls *args:
     #!/usr/bin/env bash
     set -euo pipefail
     tag="pathvector-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
-    docker build --target pathvectord -f pathvector-e2e/Dockerfile.pathvectord -t "$tag" .
+    docker build --target pathvectord -f tools/pathvector-e2e/Dockerfile.pathvectord -t "$tag" .
     cargo run -q -p pathvector-lab -- controls --speaker-image "$tag" {{args}}
 
 # ── Stress ────────────────────────────────────────────────────────────────────
@@ -420,7 +421,7 @@ lab-controls *args:
 #
 # Prerequisites: protoc on PATH (brew install protobuf).
 # GoBGP comparison also requires: gobgpd 4.x on PATH or in $GOPATH/bin.
-# See pathvector-stress/README.md for full documentation.
+# See tools/pathvector-stress/README.md for full documentation.
 stress:
     cargo build -p pathvectord -p pathvector-stress
     cargo run -p pathvector-stress --bin stress
@@ -462,7 +463,7 @@ mrt mrt_file='' runs='1':
     for i in $(seq {{runs}}); do
         [ {{runs}} -gt 1 ] && echo "━━ run $i of {{runs}} ━━"
         echo "Starting pathvectord on port 1179..."
-        ./target/release/pathvectord pathvector-e2e/fixtures/mrt-pathvectord.toml &
+        ./target/release/pathvectord tools/pathvector-e2e/fixtures/mrt-pathvectord.toml &
         PVDPID=$!
         # The replayer waits for the daemon's gRPC and BGP listeners itself.
         out=$(./target/release/pathvector-mrt --mrt "{{mrt_file}}" --peer 127.0.0.1:1179 \
@@ -489,7 +490,7 @@ mrt mrt_file='' runs='1':
 # keepalive spacing and gRPC latency per scenario.
 #
 # Needs distinct loopback source addresses — on macOS add aliases first (see
-# pathvector-loadtest/README.md). Extra arguments pass through, e.g.:
+# tools/pathvector-loadtest/README.md). Extra arguments pass through, e.g.:
 #   just loadtest ./latest-bview.gz --limit 20000 --scenarios converge,teardown
 loadtest mrt_file='' *args:
     #!/usr/bin/env bash
@@ -506,7 +507,7 @@ loadtest mrt_file='' *args:
 # replays the same multi-peer workload from an MRT dump into each (every loader
 # replays a different collector peer's view, then a peer drops and returns,
 # withdraws, and replaces its routes), and requires identical Loc-RIB and peer
-# counters after every phase. See pathvector-loadtest/src/bin/equivalence.rs.
+# counters after every phase. See tools/pathvector-loadtest/src/bin/equivalence.rs.
 # Extra arguments pass through, e.g. to also compare what a peer is sent:
 #   just equivalence ./latest-bview.gz main --limit 300 --observer
 #
@@ -533,12 +534,12 @@ equivalence mrt_file='' ref='main' *args:
 # Build the BIRD, FRR and GoBGP images the head-to-head benchmark runs
 headtohead-images:
     docker build -t h2h-bird:3.4.1 --build-arg BIRD_VERSION=3.4.1 \
-        -f pathvector-loadtest/headtohead/Dockerfile.bird pathvector-loadtest/headtohead
+        -f tools/pathvector-loadtest/headtohead/Dockerfile.bird tools/pathvector-loadtest/headtohead
     docker pull quay.io/frrouting/frr:10.7.1
     docker build -t h2h-gobgp:4.12.0 --build-arg GOBGP_VERSION=4.12.0 \
-        -f pathvector-e2e/Dockerfile pathvector-e2e
+        -f tools/pathvector-e2e/Dockerfile tools/pathvector-e2e
 
-# Linux and Docker. Method and results: pathvector-loadtest/HEADTOHEAD.md.
+# Linux and Docker. Method and results: tools/pathvector-loadtest/HEADTOHEAD.md.
 # Extra arguments pass through, e.g. `--peers 1 --runs 1`.
 #
 # Same full-table workload against pathvectord, BIRD, FRR and GoBGP
@@ -554,7 +555,7 @@ headtohead mrt_file='' *args: headtohead-images
 
 # A seeded, synthetic multi-peer workload against a real pathvectord, judged by
 # what the peers receive. Needs 127.0.0.2-9 (Linux has them; on macOS see
-# pathvector-loadtest/README.md). Smoke by default; arguments pass through:
+# tools/pathvector-loadtest/README.md). Smoke by default; arguments pass through:
 #   just soak --mode long --duration-secs 86400 --strict-xfail
 # PR-6 churn and soak harness (smoke by default)
 soak *args:
@@ -565,37 +566,37 @@ soak *args:
 
 # Compile all fuzz targets (no fuzzing — fast compile check)
 fuzz-build:
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} build --fuzz-dir pathvector-fuzz
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} build --fuzz-dir tools/pathvector-fuzz
 
 # Smoke-run every target for 60 s each — used by CI.
 # Corpus dirs aren't committed (see .gitignore) — cargo-fuzz errors if the
 # target directory doesn't exist, so create it on a fresh clone / cache miss.
 fuzz-smoke: fuzz-build
-    mkdir -p pathvector-fuzz/corpus/session_framing pathvector-fuzz/corpus/session_message pathvector-fuzz/corpus/rtr_pdu pathvector-fuzz/corpus/bmp_stream pathvector-fuzz/corpus/client_convert
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz session_framing pathvector-fuzz/corpus/session_framing -- -max_total_time=60
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz session_message pathvector-fuzz/corpus/session_message -- -max_total_time=60
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz rtr_pdu pathvector-fuzz/corpus/rtr_pdu -- -max_total_time=60
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz bmp_stream pathvector-fuzz/corpus/bmp_stream -- -max_total_time=60
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz client_convert pathvector-fuzz/corpus/client_convert -- -max_total_time=60
+    mkdir -p tools/pathvector-fuzz/corpus/session_framing tools/pathvector-fuzz/corpus/session_message tools/pathvector-fuzz/corpus/rtr_pdu tools/pathvector-fuzz/corpus/bmp_stream tools/pathvector-fuzz/corpus/client_convert
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/pathvector-fuzz session_framing tools/pathvector-fuzz/corpus/session_framing -- -max_total_time=60
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/pathvector-fuzz session_message tools/pathvector-fuzz/corpus/session_message -- -max_total_time=60
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/pathvector-fuzz rtr_pdu tools/pathvector-fuzz/corpus/rtr_pdu -- -max_total_time=60
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/pathvector-fuzz bmp_stream tools/pathvector-fuzz/corpus/bmp_stream -- -max_total_time=60
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/pathvector-fuzz client_convert tools/pathvector-fuzz/corpus/client_convert -- -max_total_time=60
 
 # Extended fuzzing of the framing decode path — runs until Ctrl-C, grows corpus
-fuzz-framing corpus="pathvector-fuzz/corpus/session_framing":
+fuzz-framing corpus="tools/pathvector-fuzz/corpus/session_framing":
     mkdir -p {{corpus}}
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz session_framing {{corpus}}
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/pathvector-fuzz session_framing {{corpus}}
 
 # Extended fuzzing of the message decode path — runs until Ctrl-C, grows corpus
-fuzz-message corpus="pathvector-fuzz/corpus/session_message":
+fuzz-message corpus="tools/pathvector-fuzz/corpus/session_message":
     mkdir -p {{corpus}}
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz session_message {{corpus}}
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/pathvector-fuzz session_message {{corpus}}
 
 # Extended fuzzing of the RTR PDU decode path — runs until Ctrl-C, grows corpus
-fuzz-rtr-pdu corpus="pathvector-fuzz/corpus/rtr_pdu":
+fuzz-rtr-pdu corpus="tools/pathvector-fuzz/corpus/rtr_pdu":
     mkdir -p {{corpus}}
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir pathvector-fuzz rtr_pdu {{corpus}}
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/pathvector-fuzz rtr_pdu {{corpus}}
 
 # Origination capacity: pathvectord vs GoBGP originating up to millions of
 # prefixes through their APIs and advertising them to BIRD receivers (Docker).
-# See pathvector-stress/README.md. Extra arguments go to the harness, e.g.
+# See tools/pathvector-stress/README.md. Extra arguments go to the harness, e.g.
 #   just capacity --scales 3000000 --receivers 1 --extended-messages
 capacity *ARGS:
     cargo build --release -p pathvectord -p pathvector-stress

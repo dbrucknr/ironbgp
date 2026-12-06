@@ -1,4 +1,4 @@
-# Re-run: soak --reproduce pathvector-loadtest/fixtures/recovery-after-rejected-open.toml
+# Re-run: soak --reproduce tools/pathvector-loadtest/fixtures/recovery-after-rejected-open.toml
 hook = "recovery-after-rejected-open"
 issue = "#164"
 summary = "A configured peer sends an OPEN with the wrong AS, gets NOTIFICATION 2/2, then retries with the right one."

@@ -1,4 +1,4 @@
-# Re-run: soak --reproduce pathvector-loadtest/fixtures/empty-fib-table-advertises-nothing.toml
+# Re-run: soak --reproduce tools/pathvector-loadtest/fixtures/empty-fib-table-advertises-nothing.toml
 hook = "empty-fib-table-advertises-nothing"
 issue = "#300"
 summary = "The daemon runs with fib_table = 236, a table that holds no route to any next hop, and next_hop_table = 254, the main table, through which every next hop is reachable. Sources announce and 300 routes are originated. The name records the original failure."

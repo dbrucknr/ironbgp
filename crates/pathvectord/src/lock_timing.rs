@@ -1,4 +1,4 @@
-// pathvectord/src/lock_timing.rs — write-lock wait/hold instrumentation for
+// crates/pathvectord/src/lock_timing.rs — write-lock wait/hold instrumentation for
 // the shared `DaemonState` lock.
 //
 // PRODUCTION_READINESS.md PR-1 asks for a published capacity envelope and for

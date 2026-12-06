@@ -273,7 +273,7 @@ fn request_for_a_family_we_do_not_advertise_sends_nothing() {
 // ── Requests the daemon ignores by choice ─────────────────────────────────
 //
 // RFC 2918 does not cover these; ignoring them is a local decision, recorded
-// in `pathvector-session/RFC.md`.
+// in `crates/pathvector-session/RFC.md`.
 
 /// Unicast plus Graceful Restart for both families, so that each peer blocks
 /// RFC 4724 §4.1 selection deferral until its End-of-RIB.

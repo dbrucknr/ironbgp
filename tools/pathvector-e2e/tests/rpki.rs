@@ -10,7 +10,7 @@
 //! Routinator: this test needs to be hermetic and fast in CI, and doesn't
 //! need to re-prove Routinator's own crypto validation (out of scope for
 //! `pathvector-rpki`; already proven against real Routinator data in a
-//! separate manual smoke test documented in `pathvectord/README.md`).
+//! separate manual smoke test documented in `crates/pathvectord/README.md`).
 
 use std::time::Duration;
 
@@ -43,7 +43,7 @@ async fn invalid_roa_route_is_rejected_valid_is_accepted() {
 
     // Give the Invalid route the same generous window, then confirm it
     // never appeared — mirrors the existing RFC 8212 reject-path test's
-    // "assert absence after a wait" pattern in pathvector-e2e/tests/policy.rs.
+    // "assert absence after a wait" pattern in tools/pathvector-e2e/tests/policy.rs.
     tokio::time::sleep(Duration::from_secs(5)).await;
     let invalid = h
         .client

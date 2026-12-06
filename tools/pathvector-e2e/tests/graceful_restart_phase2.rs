@@ -401,7 +401,7 @@ fn stop_pathvectord(h: &Harness) {
 /// with a peer that has advertised the Graceful Restart Capability, it MUST
 /// retain the routes received from the peer ... and MUST mark them as stale
 /// routing information." So pathvectord closes the connection without a
-/// NOTIFICATION (shown on the wire by `pathvectord/tests/shutdown.rs`), and
+/// NOTIFICATION (shown on the wire by `crates/pathvectord/tests/shutdown.rs`), and
 /// GoBGP keeps the route, stale, while pathvectord is gone.
 /// The Restart Time (120 s) is far longer than the test watches.
 ///

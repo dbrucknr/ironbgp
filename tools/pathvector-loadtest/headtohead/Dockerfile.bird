@@ -1,5 +1,5 @@
 # BIRD built from the official release tarball, for the head-to-head benchmark
-# (pathvector-loadtest/HEADTOHEAD.md). Debian ships only BIRD 2.0.12; BIRD 3
+# (tools/pathvector-loadtest/HEADTOHEAD.md). Debian ships only BIRD 2.0.12; BIRD 3
 # is the current, multi-threaded series.
 FROM debian:bookworm-slim AS build
 ARG BIRD_VERSION=3.4.1

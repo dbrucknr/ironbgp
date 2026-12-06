@@ -150,7 +150,7 @@ use tokio_util::codec::Framed;
 const FAULT_PEER_AS: u16 = 65098;
 /// pathvectord's own AS in `FaultInjectionHarness`'s config. Kept in sync
 /// manually with `write_daemon_config_fault_injection` in
-/// `pathvector-e2e/src/lib.rs`.
+/// `tools/pathvector-e2e/src/lib.rs`.
 const PATHVECTORD_AS: u32 = 65_002;
 const FAULT_PEER_BGP_ID: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 98);
 const TEST_PREFIX: &str = "10.99.0.0/24";
@@ -772,7 +772,7 @@ async fn missing_origin_update(stream: TcpStream) {
 /// expects pathvectord to actually reset the session — no `into_inner`
 /// hand-rolling needed, since encoding two attributes of the same type is
 /// just normal `Vec` iteration in the encoder (see the equivalent unit-level
-/// trick in `pathvector-session/src/message/update.rs`'s
+/// trick in `crates/pathvector-session/src/message/update.rs`'s
 /// `test_duplicate_mp_reach_nlri_requires_session_reset`).
 async fn duplicate_mp_reach_update(stream: TcpStream) {
     let mut framed = Framed::new(stream, BgpCodec::new());
@@ -1553,7 +1553,7 @@ async fn rfc5065_confed_member_wrong_first_segment_no_nlri_update(stream: TcpStr
 /// session itself stays Established throughout.
 async fn confederation_id_loop_update(stream: TcpStream) {
     /// Kept in sync manually with `CONFEDERATION_ID` in
-    /// `pathvector-e2e/src/lib.rs` — there is no shared crate boundary
+    /// `tools/pathvector-e2e/src/lib.rs` — there is no shared crate boundary
     /// between the mock binary and the harness.
     const CONFEDERATION_ID: u32 = 64_512;
 

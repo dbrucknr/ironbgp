@@ -1,4 +1,4 @@
-//! The level-triggered reconcile workflow of `pathvectord/PERSISTENCE.md`,
+//! The level-triggered reconcile workflow of `crates/pathvectord/PERSISTENCE.md`,
 //! against the real binary.
 //!
 //! The controller here is generic: it holds a desired set of originated routes
