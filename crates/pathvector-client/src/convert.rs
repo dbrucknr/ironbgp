@@ -8,8 +8,8 @@ use crate::{
     types::{
         AddPeerParams, AdvertisedNextHop, Aggregator, AsSegment, AsSegmentType, LargeCommunity,
         Md5Password, NextHopRequirement, Origin, OriginateRouteParams, OriginatedNextHop,
-        OriginatedPrefix, PeerEvent, PeerState, PeerType, PolicyDirection, Prefix, ReplayOutcome,
-        RoaValidity, Route, RouteEvent, RpkiStatus, SessionState, StoredPolicy,
+        PeerEvent, PeerState, PeerType, PolicyDirection, Prefix, ReplayOutcome, RoaValidity, Route,
+        RouteEvent, RpkiStatus, SessionState, StoredPolicy,
     },
 };
 
@@ -305,21 +305,6 @@ impl TryFrom<proto::AdvertisedNextHop> for AdvertisedNextHop {
         Ok(Self {
             peer_address: parse_addr(&p.peer_address)?,
             next_hop: parse_addr(&p.next_hop)?,
-        })
-    }
-}
-
-impl TryFrom<proto::OriginatedRouteResult> for OriginatedPrefix {
-    type Error = ConvertError;
-
-    fn try_from(p: proto::OriginatedRouteResult) -> Result<Self, Self::Error> {
-        Ok(Self {
-            prefix: parse_prefix(p.prefix)?,
-            advertised_next_hops: p
-                .advertised_next_hops
-                .into_iter()
-                .map(AdvertisedNextHop::try_from)
-                .collect::<Result<_, _>>()?,
         })
     }
 }
@@ -660,15 +645,6 @@ mod tests {
             assert!(
                 RouteEvent::try_from(withdrawal).is_err(),
                 "withdrawn {bad:?}"
-            );
-
-            let originated = proto::OriginatedRouteResult {
-                prefix: bad.into(),
-                advertised_next_hops: vec![],
-            };
-            assert!(
-                OriginatedPrefix::try_from(originated).is_err(),
-                "originated {bad:?}"
             );
         }
     }
