@@ -81,6 +81,13 @@ impl OriginationService for Pages {
     ) -> Result<Response<proto::WithdrawOriginatedRoutesResponse>, Status> {
         Err(Status::unimplemented(""))
     }
+
+    async fn get_export_status(
+        &self,
+        _: Request<proto::GetExportStatusRequest>,
+    ) -> Result<Response<proto::GetExportStatusResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
 }
 
 async fn serve(script: &[Page]) -> (PathvectorClient, Pages) {

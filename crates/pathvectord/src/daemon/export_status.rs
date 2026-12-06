@@ -128,6 +128,9 @@ fn opt_next_hop_text(next_hop: Option<NextHop>) -> String {
     next_hop.map(next_hop_text).unwrap_or_default()
 }
 
+/// The send path's export verdict for one family (`outbound::export_verdict_v4`/`_v6`).
+type VerdictFn<'a, A> = dyn Fn(Nlri<A>, &AdjRibOut<A>, bool) -> Verdict<A> + 'a;
+
 /// One family's view of one peer's session, for [`status`].
 struct FamilyView<'a, A: IpAddress> {
     loc_rib: &'a LocRib<A>,
@@ -143,7 +146,7 @@ struct FamilyView<'a, A: IpAddress> {
     negotiated: bool,
     deferred: bool,
     /// The send path's verdict, with deferral as given.
-    verdict: &'a dyn Fn(Nlri<A>, &AdjRibOut<A>, bool) -> Verdict<A>,
+    verdict: &'a VerdictFn<'a, A>,
 }
 
 impl DaemonState {

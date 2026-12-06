@@ -716,7 +716,7 @@ fn the_initial_walk_is_reported_as_it_goes() {
                 other => panic!("{nlri}: {other:?}"),
             }
             // Not handed to the session (read, or in its queue): not SENT.
-            let in_queue = rx.len() > 0;
+            let in_queue = !rx.is_empty();
             if !wire.held.contains_key(nlri) && !in_queue {
                 assert_eq!(delivery(s), ExportDelivery::Queued, "{nlri}: {s:?}");
             }
