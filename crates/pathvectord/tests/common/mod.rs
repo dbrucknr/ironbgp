@@ -125,6 +125,9 @@ pub struct Site {
     /// The daemon's `RUST_LOG`. `start` reads the daemon's `info` lines about
     /// its listeners, so the filter has to let them through.
     pub log_filter: &'static str,
+    /// What becomes of the planned-restart record that a start given up on
+    /// because a port was taken used up (see [`RecordBeforeStart`]).
+    pub record_on_retry: RecordOnRetry,
     /// Ports to try before any free one, to test the retry.
     offers: std::sync::Mutex<VecDeque<u16>>,
 }
@@ -142,6 +145,7 @@ impl Site {
             metrics_address: None,
             choose_health_port: false,
             log_filter: "info",
+            record_on_retry: RecordOnRetry::PutBack,
             offers: std::sync::Mutex::default(),
         }
     }
@@ -168,6 +172,28 @@ impl Site {
 
     pub fn config(&self) -> PathBuf {
         self.dir.path().join("config.toml")
+    }
+
+    /// Where the daemon looks for the record of a planned restart:
+    /// `[daemon] planned_restart_record`, or the configuration file's path
+    /// with `.planned-restart` appended (`planned_restart::beside_config`).
+    /// A relative path is the daemon's working directory's, which is this
+    /// process's.
+    pub fn planned_restart_record(&self) -> PathBuf {
+        let set = toml::from_str::<toml::Table>(&format!("[daemon]\n{}", self.daemon_lines))
+            .ok()
+            .and_then(|table| {
+                table
+                    .get("daemon")?
+                    .get("planned_restart_record")?
+                    .as_str()
+                    .map(PathBuf::from)
+            });
+        set.unwrap_or_else(|| {
+            let mut path = self.config().into_os_string();
+            path.push(".planned-restart");
+            path.into()
+        })
     }
 
     pub fn sidecar(&self) -> PathBuf {
@@ -246,6 +272,7 @@ impl Site {
     async fn start_checking(&self, call_api: bool) -> Daemon {
         let mut conflicts = Vec::new();
         for attempt in 1..=START_ATTEMPTS {
+            let record = RecordBeforeStart::take(self.planned_restart_record());
             match self.try_start(call_api).await {
                 Ok(daemon) => return daemon,
                 Err(conflict) => {
@@ -254,6 +281,11 @@ impl Site {
                     // That daemon has been stopped; what it dialled is not
                     // this start's.
                     discard_connections_to(&self.peers);
+                    if self.record_on_retry == RecordOnRetry::PutBack
+                        && let Some(record) = record
+                    {
+                        record.put_back();
+                    }
                 }
             }
         }
@@ -411,6 +443,81 @@ impl Site {
             .args(backup)
             .output()
             .unwrap()
+    }
+}
+
+/// [`Site::record_on_retry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordOnRetry {
+    /// Put back, so the retry is the start the test asked for.
+    PutBack,
+    /// Left used up, as the daemon left it: only for the control that shows
+    /// a failed attempt does use it up.
+    LeaveUsedUp,
+}
+
+/// The planned-restart record as it was before one start, for the harness to
+/// put back if it gives up on that start because a port it chose was taken
+/// (#455).
+///
+/// The daemon removes the record before it binds any listener, so that a
+/// record serves this start or none (ADR-027). A start that then cannot bind
+/// its management, health, metrics or BGP port has used it up, and the next
+/// attempt, on other ports, would count as unplanned and clear the Forwarding
+/// State bit. But the failed attempt never opened a session: putting the
+/// record back is what an operator would do in re-running the planned
+/// restart, and makes the retry, a harness detail, invisible to the test.
+///
+/// Only a regular file is kept, never what a test put at the path to see how
+/// the daemon treats it (a symlink, a directory). It is put back only if the
+/// path is then empty, as the daemon's removal leaves it: a record the daemon
+/// could not remove, and so tainted, stays as the daemon left it. The copy
+/// keeps the contents, the modification time (the daemon believes a record
+/// only if it is no older than the Restart Time) and the permissions.
+pub struct RecordBeforeStart {
+    path: PathBuf,
+    contents: Vec<u8>,
+    modified: std::time::SystemTime,
+    permissions: std::fs::Permissions,
+}
+
+impl RecordBeforeStart {
+    /// The record at `path`, if a regular file is there.
+    pub fn take(path: PathBuf) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        Some(Self {
+            contents: std::fs::read(&path).ok()?,
+            modified: meta.modified().ok()?,
+            permissions: meta.permissions(),
+            path,
+        })
+    }
+
+    /// Writes the record again if nothing is at its path, as it was. Called
+    /// only once the daemon that removed it has exited.
+    pub fn put_back(self) {
+        use std::io::Write as _;
+        match std::fs::symlink_metadata(&self.path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return,
+        }
+        let mut file = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&self.path)
+            .unwrap();
+        file.write_all(&self.contents).unwrap();
+        file.set_modified(self.modified).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        std::fs::set_permissions(&self.path, self.permissions).unwrap();
+        eprintln!(
+            "put back the planned-restart record {} that start used up",
+            self.path.display()
+        );
     }
 }
 
