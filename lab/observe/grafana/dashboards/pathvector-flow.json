@@ -1,0 +1,5506 @@
+{
+  "uid": "pv-observe-flow",
+  "title": "pathvector lab: flow",
+  "description": "lab/observe: the flow model's stages, live (FLOW-DIAGRAM.md).",
+  "tags": [
+    "pathvector",
+    "lab"
+  ],
+  "timezone": "utc",
+  "editable": false,
+  "graphTooltip": 1,
+  "refresh": "1s",
+  "schemaVersion": 39,
+  "version": 1,
+  "time": {
+    "from": "now-5m",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "1s",
+      "5s",
+      "10s",
+      "30s"
+    ]
+  },
+  "templating": {
+    "list": []
+  },
+  "annotations": {
+    "list": []
+  },
+  "links": [
+    {
+      "title": "daemon, host and router",
+      "type": "link",
+      "url": "/d/pv-observe"
+    }
+  ],
+  "panels": [
+    {
+      "type": "canvas",
+      "title": "Flow: where the work is waiting (live)",
+      "description": "The flow model's chain (docs: How pathvector works > The flow model), drawn live. Each box is a stage, coloured by the fraction of the last 5 s it spent at its bound (saturation boxes) or by whether it holds work (backlog boxes); grey boxes and dashed arrows have no metric today. Each arrow is coloured blue when work moved through it in the last 5 s and labelled with its rate. The blockage is the last red box going downstream. lab/observe/FLOW-DIAGRAM.md gives each value's metric, query and threshold.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 24,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "pluginVersion": "12.3.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "in_wire",
+          "expr": "sum(rate(pv_lab_tcp_bytes_received_total{node=\"speaker\"}[5s]))",
+          "legendFormat": "in_wire",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "rcvbuf_bound",
+          "expr": "max(rate(pv_lab_tcp_limited_seconds_total{node=\"router\",by=\"rwnd_limited\"}[5s])) or max(0 * pv_lab_tcp_recv_queue_bytes{node=\"router\"})",
+          "legendFormat": "rcvbuf_bound",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "rcvbuf_recvq",
+          "expr": "sum(pv_lab_tcp_recv_queue_bytes{node=\"speaker\"})",
+          "legendFormat": "rcvbuf_recvq",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "session_bound",
+          "expr": "max(rate(pathvector_session_event_send_blocked_seconds_sum[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "legendFormat": "session_bound",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "session_resets",
+          "expr": "sum(pathvector_session_event_backlog_resets_total) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "legendFormat": "session_resets",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "loop_in",
+          "expr": "sum(rate(pathvectord_event_loop_batch_events_sum[5s]))",
+          "legendFormat": "loop_in",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "lock_waiting",
+          "expr": "(sum(rate(pathvectord_state_lock_wait_seconds_sum[5s])) * (sum(rate(pathvectord_state_lock_wait_seconds_count[5s])) - sum(rate(pathvectord_state_lock_wait_seconds_bucket{le=\"5e-05\"}[5s])) > bool 0)) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "legendFormat": "lock_waiting",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "lock_busy",
+          "expr": "sum(rate(pathvectord_state_lock_hold_seconds_sum{kind!~\"grpc_read.*\"}[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "legendFormat": "lock_busy",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "loop_hold_p99",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(pathvectord_state_lock_hold_seconds_bucket{kind=\"event_batch\"}[5s]))) or sum(0 * (up{job=\"pathvectord\"} == 1)) / 0",
+          "legendFormat": "loop_hold_p99",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "grpc_waiting",
+          "expr": "(sum(rate(pathvectord_state_lock_wait_seconds_sum{kind=~\"grpc_.*\"}[5s])) * (sum(rate(pathvectord_state_lock_wait_seconds_count{kind=~\"grpc_.*\"}[5s])) - sum(rate(pathvectord_state_lock_wait_seconds_bucket{kind=~\"grpc_.*\",le=\"5e-05\"}[5s])) > bool 0)) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "legendFormat": "grpc_waiting",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "grpc_holding",
+          "expr": "sum(rate(pathvectord_state_lock_hold_seconds_sum{kind=~\"grpc_.*\"}[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "legendFormat": "grpc_holding",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "grpc_in",
+          "expr": "sum(rate(pathvectord_state_lock_hold_seconds_count{kind=~\"grpc_.*\"}[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "legendFormat": "grpc_in",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "queue_owed",
+          "expr": "sum(pathvectord_bgp_outbound_pending_prefixes) + sum(pathvectord_bgp_outbound_walk_prefixes_remaining)",
+          "legendFormat": "queue_owed",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "queue_pending",
+          "expr": "sum(pathvectord_bgp_outbound_pending_prefixes)",
+          "legendFormat": "queue_pending",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "queue_walk_left",
+          "expr": "sum(pathvectord_bgp_outbound_walk_prefixes_remaining)",
+          "legendFormat": "queue_walk_left",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "queue_oldest",
+          "expr": "max(pathvectord_bgp_outbound_oldest_pending_seconds)",
+          "legendFormat": "queue_oldest",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "pump_bound",
+          "expr": "sum(rate(pathvectord_state_lock_hold_seconds_sum{kind=\"outbound_pump\"}[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "legendFormat": "pump_bound",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "pump_hold_p99",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(pathvectord_state_lock_hold_seconds_bucket{kind=\"outbound_pump\"}[5s]))) or sum(0 * (up{job=\"pathvectord\"} == 1)) / 0",
+          "legendFormat": "pump_hold_p99",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "pump_out",
+          "expr": "sum(rate(pathvectord_bgp_updates_sent_total[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "legendFormat": "pump_out",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "chan_full",
+          "expr": "sum(rate(pathvectord_bgp_outbound_queue_full_total[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "legendFormat": "chan_full",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "sndbuf_bound",
+          "expr": "max(avg_over_time((pv_lab_tcp_notsent_bytes{node=\"speaker\"} >= bool 65536)[5s:1s]))",
+          "legendFormat": "sndbuf_bound",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "sndbuf_notsent",
+          "expr": "sum(pv_lab_tcp_notsent_bytes{node=\"speaker\"})",
+          "legendFormat": "sndbuf_notsent",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "sndbuf_sendq",
+          "expr": "sum(pv_lab_tcp_send_queue_bytes{node=\"speaker\"})",
+          "legendFormat": "sndbuf_sendq",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "out_wire",
+          "expr": "sum(rate(pv_lab_tcp_bytes_acked_total{node=\"speaker\"}[5s]))",
+          "legendFormat": "out_wire",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "peer_bound",
+          "expr": "max(rate(pv_lab_tcp_limited_seconds_total{node=\"speaker\",by=\"rwnd_limited\"}[5s])) or max(0 * pv_lab_tcp_recv_queue_bytes{node=\"speaker\"})",
+          "legendFormat": "peer_bound",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "peer_recvq",
+          "expr": "sum(pv_lab_tcp_recv_queue_bytes{node=\"router\"})",
+          "legendFormat": "peer_recvq",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "peer_bgp_cpu",
+          "expr": "sum(rate(pv_lab_process_cpu_seconds_total{node=\"router\",comm=\"Bgp-main\"}[5s]))",
+          "legendFormat": "peer_bgp_cpu",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "rtr_received",
+          "expr": "sum(last_over_time(gnmic_bgp_prefixes_received[12h]))",
+          "legendFormat": "rtr_received",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "rtr_installed",
+          "expr": "sum(last_over_time(gnmic_bgp_prefixes_installed[12h]))",
+          "legendFormat": "rtr_installed",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "rtr_not_installed",
+          "expr": "sum(last_over_time(gnmic_bgp_prefixes_received[12h])) - sum(last_over_time(gnmic_bgp_prefixes_installed[12h]))",
+          "legendFormat": "rtr_not_installed",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "rtr_install_net",
+          "expr": "sum(deriv(last_over_time(gnmic_bgp_prefixes_installed[12h])[10s:1s]))",
+          "legendFormat": "rtr_install_net",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "rtr_install_activity",
+          "expr": "abs(sum(deriv(last_over_time(gnmic_bgp_prefixes_installed[12h])[10s:1s])))",
+          "legendFormat": "rtr_install_activity",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "probe_block",
+          "expr": "max(pv_lab_probe_last_seconds{op=\"block\"})",
+          "legendFormat": "probe_block",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "probe_unblock",
+          "expr": "max(pv_lab_probe_last_seconds{op=\"unblock\"})",
+          "legendFormat": "probe_unblock",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "probe_ready",
+          "expr": "min(pv_lab_probe_ready)",
+          "legendFormat": "probe_ready",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#4a4a4a"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "in_wire"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "Bps"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "#8e8e8e",
+                      "value": null
+                    },
+                    {
+                      "color": "#5794f2",
+                      "value": 1e-09
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "rcvbuf_bound"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "dark-green",
+                      "value": null
+                    },
+                    {
+                      "color": "dark-orange",
+                      "value": 1e-09
+                    },
+                    {
+                      "color": "dark-red",
+                      "value": 0.5
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "rcvbuf_recvq"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "decbytes"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "session_bound"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "dark-green",
+                      "value": null
+                    },
+                    {
+                      "color": "dark-orange",
+                      "value": 1e-09
+                    },
+                    {
+                      "color": "dark-red",
+                      "value": 0.5
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "session_resets"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "loop_in"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix: ev/s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "#8e8e8e",
+                      "value": null
+                    },
+                    {
+                      "color": "#5794f2",
+                      "value": 1e-09
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "lock_waiting"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "dark-green",
+                      "value": null
+                    },
+                    {
+                      "color": "dark-orange",
+                      "value": 1e-09
+                    },
+                    {
+                      "color": "dark-red",
+                      "value": 0.5
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "lock_busy"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "loop_hold_p99"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "nan",
+                      "result": {
+                        "text": "none"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "grpc_waiting"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "dark-green",
+                      "value": null
+                    },
+                    {
+                      "color": "dark-orange",
+                      "value": 1e-09
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "grpc_holding"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "grpc_in"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix: locks/s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "#8e8e8e",
+                      "value": null
+                    },
+                    {
+                      "color": "#5794f2",
+                      "value": 1e-09
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "queue_owed"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "dark-green",
+                      "value": null
+                    },
+                    {
+                      "color": "dark-orange",
+                      "value": 1e-09
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "queue_pending"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "queue_walk_left"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "queue_oldest"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "pump_bound"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "dark-green",
+                      "value": null
+                    },
+                    {
+                      "color": "dark-orange",
+                      "value": 1e-09
+                    },
+                    {
+                      "color": "dark-red",
+                      "value": 0.5
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "pump_hold_p99"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "nan",
+                      "result": {
+                        "text": "none"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "pump_out"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix: UPD/s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "#8e8e8e",
+                      "value": null
+                    },
+                    {
+                      "color": "#5794f2",
+                      "value": 1e-09
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "chan_full"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "si:/s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "#4a4a4a",
+                      "value": null
+                    },
+                    {
+                      "color": "dark-orange",
+                      "value": 1e-09
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "sndbuf_bound"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "dark-green",
+                      "value": null
+                    },
+                    {
+                      "color": "dark-orange",
+                      "value": 1e-09
+                    },
+                    {
+                      "color": "dark-red",
+                      "value": 0.5
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "sndbuf_notsent"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "decbytes"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "sndbuf_sendq"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "decbytes"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "out_wire"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "Bps"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "#8e8e8e",
+                      "value": null
+                    },
+                    {
+                      "color": "#5794f2",
+                      "value": 1e-09
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "peer_bound"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "dark-green",
+                      "value": null
+                    },
+                    {
+                      "color": "dark-orange",
+                      "value": 1e-09
+                    },
+                    {
+                      "color": "dark-red",
+                      "value": 0.5
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "peer_recvq"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "decbytes"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "peer_bgp_cpu"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "rtr_received"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "rtr_installed"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "rtr_not_installed"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "dark-green",
+                      "value": null
+                    },
+                    {
+                      "color": "dark-orange",
+                      "value": 1e-09
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "rtr_install_net"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix: /s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "rtr_install_activity"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix: /s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "#8e8e8e",
+                      "value": null
+                    },
+                    {
+                      "color": "#5794f2",
+                      "value": 1e-09
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "probe_block"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "nan",
+                      "result": {
+                        "text": "none"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "probe_unblock"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "nan",
+                      "result": {
+                        "text": "none"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "probe_ready"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "nan",
+                      "result": {
+                        "text": "none"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "inlineEditing": false,
+        "showAdvancedTypes": true,
+        "panZoom": false,
+        "infinitePan": false,
+        "root": {
+          "type": "frame",
+          "name": "root",
+          "background": {
+            "color": {
+              "fixed": "transparent"
+            }
+          },
+          "border": {
+            "color": {
+              "fixed": "dark-green"
+            }
+          },
+          "constraint": {
+            "horizontal": "left",
+            "vertical": "top"
+          },
+          "elements": [
+            {
+              "type": "text",
+              "name": "legend",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Box colour, over the last 5 s.  Saturation boxes: green = never at the stage's bound, amber = at it some of the time, red = at it at least half the time (the stage limited the flow more often than not).  Backlog boxes (no enforced bound): green = empty, amber = holding work; never red.  Grey = no metric for the box (or no data).  Arrows: blue = something flowed in the last 5 s, grey = nothing; dashed = no metric.  Read downstream: the blockage is the last red box; boxes upstream of it fill, boxes after it idle.  lab/observe/FLOW-DIAGRAM.md maps every value to its metric."
+                },
+                "align": "left",
+                "valign": "top",
+                "size": 11,
+                "color": {
+                  "fixed": "#d8d9da"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 10,
+                "top": 4,
+                "width": 1320,
+                "height": 40
+              }
+            },
+            {
+              "type": "text",
+              "name": "inbound title",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "INBOUND (peer to daemon)"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 12,
+                "color": {
+                  "fixed": "#9fa7b3"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 10,
+                "top": 151,
+                "width": 400,
+                "height": 20
+              }
+            },
+            {
+              "type": "text",
+              "name": "outbound title",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "OUTBOUND (daemon to peer), right to left"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 12,
+                "color": {
+                  "fixed": "#9fa7b3"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 10,
+                "top": 376,
+                "width": 500,
+                "height": 20
+              }
+            },
+            {
+              "type": "rectangle",
+              "name": "peer_tx",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Peer router (sends)"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 13,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {
+                "color": {
+                  "fixed": "#4a4a4a"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "#c7d0d9"
+                },
+                "width": 1,
+                "radius": 6
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 10,
+                "top": 175,
+                "width": 160,
+                "height": 140
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "targetName": "rcvbuf",
+                  "path": "straight",
+                  "size": {
+                    "fixed": 3,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": {
+                    "mode": "fixed",
+                    "fixed": "forward"
+                  },
+                  "color": {
+                    "fixed": "#8e8e8e",
+                    "field": "in_wire"
+                  },
+                  "lineStyle": {
+                    "style": "solid"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "name": "peer_tx / note",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Its TCP sender; the speaker's receive window paces it."
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 10,
+                "color": {
+                  "fixed": "#d8d9da"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 16,
+                "top": 221,
+                "width": 148,
+                "height": 90
+              }
+            },
+            {
+              "type": "rectangle",
+              "name": "rcvbuf",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "TCP receive buffer (speaker kernel)"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 13,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {
+                "color": {
+                  "fixed": "#4a4a4a",
+                  "field": "rcvbuf_bound"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "#c7d0d9"
+                },
+                "width": 1,
+                "radius": 6
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 240,
+                "top": 175,
+                "width": 160,
+                "height": 140
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "targetName": "session_rx",
+                  "path": "straight",
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": {
+                    "mode": "fixed",
+                    "fixed": "forward"
+                  },
+                  "color": {
+                    "fixed": "#6e6e6e"
+                  },
+                  "lineStyle": {
+                    "style": "dashed"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "name": "rcvbuf / window closed",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "window closed"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 246,
+                "top": 221,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "rcvbuf / window closed value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "rcvbuf_bound",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 328.0,
+                "top": 221,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "rcvbuf / Recv-Q",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Recv-Q"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 246,
+                "top": 240,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "rcvbuf / Recv-Q value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "rcvbuf_recvq",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 328.0,
+                "top": 240,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "rectangle",
+              "name": "session_rx",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Session task (read): events [64] + held [64]"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 13,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {
+                "color": {
+                  "fixed": "#4a4a4a",
+                  "field": "session_bound"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "#c7d0d9"
+                },
+                "width": 1,
+                "radius": 6
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 470,
+                "top": 175,
+                "width": 160,
+                "height": 140
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "targetName": "forwarder",
+                  "path": "straight",
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": {
+                    "mode": "fixed",
+                    "fixed": "forward"
+                  },
+                  "color": {
+                    "fixed": "#6e6e6e"
+                  },
+                  "lineStyle": {
+                    "style": "dashed"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "name": "session_rx / blocked",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "blocked"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 476,
+                "top": 221,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "session_rx / blocked value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "session_bound",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 558.0,
+                "top": 221,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "session_rx / resets",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "resets"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 476,
+                "top": 240,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "session_rx / resets value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "session_resets",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 558.0,
+                "top": 240,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "session_rx / note",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "blocked: sampled when a spell ends"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 10,
+                "color": {
+                  "fixed": "#d8d9da"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 476,
+                "top": 259,
+                "width": 148,
+                "height": 52
+              }
+            },
+            {
+              "type": "rectangle",
+              "name": "forwarder",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Forwarder (one per peer)"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 13,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {
+                "color": {
+                  "fixed": "#4a4a4a"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "#c7d0d9"
+                },
+                "width": 1,
+                "radius": 6
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 700,
+                "top": 175,
+                "width": 160,
+                "height": 140
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "targetName": "shared",
+                  "path": "straight",
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": {
+                    "mode": "fixed",
+                    "fixed": "forward"
+                  },
+                  "color": {
+                    "fixed": "#6e6e6e"
+                  },
+                  "lineStyle": {
+                    "style": "dashed"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "name": "forwarder / note",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "no metric"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 10,
+                "color": {
+                  "fixed": "#d8d9da"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 706,
+                "top": 221,
+                "width": 148,
+                "height": 90
+              }
+            },
+            {
+              "type": "rectangle",
+              "name": "shared",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Shared event channel [256]"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 13,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {
+                "color": {
+                  "fixed": "#4a4a4a"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "#c7d0d9"
+                },
+                "width": 1,
+                "radius": 6
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 930,
+                "top": 175,
+                "width": 160,
+                "height": 140
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "targetName": "loop",
+                  "path": "straight",
+                  "size": {
+                    "fixed": 3,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": {
+                    "mode": "fixed",
+                    "fixed": "forward"
+                  },
+                  "color": {
+                    "fixed": "#8e8e8e",
+                    "field": "loop_in"
+                  },
+                  "lineStyle": {
+                    "style": "solid"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "name": "shared / note",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "depth: no metric (not exported)"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 10,
+                "color": {
+                  "fixed": "#d8d9da"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 936,
+                "top": 221,
+                "width": 148,
+                "height": 90
+              }
+            },
+            {
+              "type": "rectangle",
+              "name": "loop",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Event loop + state lock (batch <= 10 ms)"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 13,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {
+                "color": {
+                  "fixed": "#4a4a4a",
+                  "field": "lock_waiting"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "#c7d0d9"
+                },
+                "width": 1,
+                "radius": 6
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1160,
+                "top": 175,
+                "width": 160,
+                "height": 140
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "targetName": "watch",
+                  "path": "straight",
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": {
+                    "mode": "fixed",
+                    "fixed": "forward"
+                  },
+                  "color": {
+                    "fixed": "#6e6e6e"
+                  },
+                  "lineStyle": {
+                    "style": "dashed"
+                  }
+                },
+                {
+                  "source": {
+                    "x": 0,
+                    "y": -1
+                  },
+                  "target": {
+                    "x": 0,
+                    "y": 1
+                  },
+                  "targetName": "queue",
+                  "path": "straight",
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": {
+                    "mode": "fixed",
+                    "fixed": "forward"
+                  },
+                  "color": {
+                    "fixed": "#6e6e6e"
+                  },
+                  "lineStyle": {
+                    "style": "dashed"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "name": "loop / waiting",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "waiting"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1166,
+                "top": 221,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "loop / waiting value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "lock_waiting",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1248.0,
+                "top": 221,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "loop / lock held",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "lock held"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1166,
+                "top": 240,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "loop / lock held value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "lock_busy",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1248.0,
+                "top": 240,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "loop /   by pump",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "  by pump"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1166,
+                "top": 259,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "loop /   by pump value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "pump_bound",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1248.0,
+                "top": 259,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "loop / batch p99",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "batch p99"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1166,
+                "top": 278,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "loop / batch p99 value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "loop_hold_p99",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1248.0,
+                "top": 278,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "loop / note",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "colour: waiting for the lock, not held"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 10,
+                "color": {
+                  "fixed": "#d8d9da"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1166,
+                "top": 297,
+                "width": 148,
+                "height": 14
+              }
+            },
+            {
+              "type": "rectangle",
+              "name": "grpc",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Management API (gRPC)"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 13,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {
+                "color": {
+                  "fixed": "#4a4a4a",
+                  "field": "grpc_waiting"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "#c7d0d9"
+                },
+                "width": 1,
+                "radius": 6
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1160,
+                "top": 50,
+                "width": 160,
+                "height": 92
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": 0,
+                    "y": -1
+                  },
+                  "target": {
+                    "x": 0,
+                    "y": 1
+                  },
+                  "targetName": "loop",
+                  "path": "straight",
+                  "size": {
+                    "fixed": 3,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": {
+                    "mode": "fixed",
+                    "fixed": "forward"
+                  },
+                  "color": {
+                    "fixed": "#8e8e8e",
+                    "field": "grpc_in"
+                  },
+                  "lineStyle": {
+                    "style": "solid"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "name": "grpc / waiting",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "waiting"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1166,
+                "top": 96,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "grpc / waiting value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "grpc_waiting",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1248.0,
+                "top": 96,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "grpc / holding",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "holding"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1166,
+                "top": 115,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "grpc / holding value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "grpc_holding",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1248.0,
+                "top": 115,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "rectangle",
+              "name": "commands",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Session commands [8]"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 13,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {
+                "color": {
+                  "fixed": "#4a4a4a"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "#c7d0d9"
+                },
+                "width": 1,
+                "radius": 6
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 470,
+                "top": 50,
+                "width": 160,
+                "height": 80
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": 0,
+                    "y": -1
+                  },
+                  "target": {
+                    "x": 0,
+                    "y": 1
+                  },
+                  "targetName": "session_rx",
+                  "path": "straight",
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": {
+                    "mode": "fixed",
+                    "fixed": "forward"
+                  },
+                  "color": {
+                    "fixed": "#6e6e6e"
+                  },
+                  "lineStyle": {
+                    "style": "dashed"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "name": "commands / note",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "no metric"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 10,
+                "color": {
+                  "fixed": "#d8d9da"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 476,
+                "top": 96,
+                "width": 148,
+                "height": 30
+              }
+            },
+            {
+              "type": "rectangle",
+              "name": "watch",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Watch streams [1024]"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 13,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {
+                "color": {
+                  "fixed": "#4a4a4a"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "#c7d0d9"
+                },
+                "width": 1,
+                "radius": 6
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1350,
+                "top": 175,
+                "width": 130,
+                "height": 140
+              },
+              "connections": []
+            },
+            {
+              "type": "text",
+              "name": "watch / note",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "no metric (DATA_LOSS not counted)"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 10,
+                "color": {
+                  "fixed": "#d8d9da"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1356,
+                "top": 221,
+                "width": 118,
+                "height": 90
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "peer_tx -> rcvbuf rate",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "in_wire",
+                  "fixed": ""
+                },
+                "align": "center",
+                "valign": "middle",
+                "size": 10,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 171,
+                "top": 223.0,
+                "width": 68,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "rcvbuf -> session_rx no metric",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "no metric"
+                },
+                "align": "center",
+                "valign": "middle",
+                "size": 10,
+                "color": {
+                  "fixed": "#9fa7b3"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 401,
+                "top": 223.0,
+                "width": 68,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "session_rx -> forwarder no metric",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "no metric"
+                },
+                "align": "center",
+                "valign": "middle",
+                "size": 10,
+                "color": {
+                  "fixed": "#9fa7b3"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 631,
+                "top": 223.0,
+                "width": 68,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "forwarder -> shared no metric",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "no metric"
+                },
+                "align": "center",
+                "valign": "middle",
+                "size": 10,
+                "color": {
+                  "fixed": "#9fa7b3"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 861,
+                "top": 223.0,
+                "width": 68,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "shared -> loop rate",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "loop_in",
+                  "fixed": ""
+                },
+                "align": "center",
+                "valign": "middle",
+                "size": 10,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1091,
+                "top": 223.0,
+                "width": 68,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "grpc -> loop rate",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "grpc_in",
+                  "fixed": ""
+                },
+                "align": "center",
+                "valign": "middle",
+                "size": 10,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1244.0,
+                "top": 144,
+                "width": 80,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "commands -> session_rx no metric",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "no metric"
+                },
+                "align": "center",
+                "valign": "middle",
+                "size": 10,
+                "color": {
+                  "fixed": "#9fa7b3"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 554.0,
+                "top": 132,
+                "width": 70,
+                "height": 18
+              }
+            },
+            {
+              "type": "rectangle",
+              "name": "queue",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Outbound queue (per peer, family)"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 13,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {
+                "color": {
+                  "fixed": "#4a4a4a",
+                  "field": "queue_owed"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "#c7d0d9"
+                },
+                "width": 1,
+                "radius": 6
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1160,
+                "top": 400,
+                "width": 160,
+                "height": 140
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "targetName": "pump",
+                  "path": "straight",
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": {
+                    "mode": "fixed",
+                    "fixed": "forward"
+                  },
+                  "color": {
+                    "fixed": "#6e6e6e"
+                  },
+                  "lineStyle": {
+                    "style": "dashed"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "name": "queue / pending",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "pending"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1166,
+                "top": 446,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "queue / pending value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "queue_pending",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1248.0,
+                "top": 446,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "queue / walk left",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "walk left"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1166,
+                "top": 465,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "queue / walk left value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "queue_walk_left",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1248.0,
+                "top": 465,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "queue / oldest",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "oldest"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1166,
+                "top": 484,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "queue / oldest value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "queue_oldest",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1248.0,
+                "top": 484,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "queue / note",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "one entry per prefix; cannot overflow"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 10,
+                "color": {
+                  "fixed": "#d8d9da"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1166,
+                "top": 503,
+                "width": 148,
+                "height": 33
+              }
+            },
+            {
+              "type": "rectangle",
+              "name": "pump",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Pump (<= 2 ms / 4,096 per hold)"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 13,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {
+                "color": {
+                  "fixed": "#4a4a4a",
+                  "field": "pump_bound"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "#c7d0d9"
+                },
+                "width": 1,
+                "radius": 6
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 930,
+                "top": 400,
+                "width": 160,
+                "height": 140
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "targetName": "chan",
+                  "path": "straight",
+                  "size": {
+                    "fixed": 3,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": {
+                    "mode": "fixed",
+                    "fixed": "forward"
+                  },
+                  "color": {
+                    "fixed": "#8e8e8e",
+                    "field": "pump_out"
+                  },
+                  "lineStyle": {
+                    "style": "solid"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "name": "pump / lock held",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "lock held"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 936,
+                "top": 446,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "pump / lock held value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "pump_bound",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1018.0,
+                "top": 446,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "pump / hold p99",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "hold p99"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 936,
+                "top": 465,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "pump / hold p99 value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "pump_hold_p99",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1018.0,
+                "top": 465,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "rectangle",
+              "name": "chan",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Per-peer UPDATE channel [16]"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 13,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {
+                "color": {
+                  "fixed": "#4a4a4a",
+                  "field": "chan_full"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "#c7d0d9"
+                },
+                "width": 1,
+                "radius": 6
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 700,
+                "top": 400,
+                "width": 160,
+                "height": 140
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "targetName": "sndbuf",
+                  "path": "straight",
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": {
+                    "mode": "fixed",
+                    "fixed": "forward"
+                  },
+                  "color": {
+                    "fixed": "#6e6e6e"
+                  },
+                  "lineStyle": {
+                    "style": "dashed"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "name": "chan / found full",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "found full"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 706,
+                "top": 446,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "chan / found full value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "chan_full",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 788.0,
+                "top": 446,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "chan / note",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "depth: no metric"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 10,
+                "color": {
+                  "fixed": "#d8d9da"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 706,
+                "top": 465,
+                "width": 148,
+                "height": 71
+              }
+            },
+            {
+              "type": "rectangle",
+              "name": "sndbuf",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Session writer + kernel send buffer"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 13,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {
+                "color": {
+                  "fixed": "#4a4a4a",
+                  "field": "sndbuf_bound"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "#c7d0d9"
+                },
+                "width": 1,
+                "radius": 6
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 470,
+                "top": 400,
+                "width": 160,
+                "height": 140
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "targetName": "peer_rx",
+                  "path": "straight",
+                  "size": {
+                    "fixed": 3,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": {
+                    "mode": "fixed",
+                    "fixed": "forward"
+                  },
+                  "color": {
+                    "fixed": "#8e8e8e",
+                    "field": "out_wire"
+                  },
+                  "lineStyle": {
+                    "style": "solid"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "name": "sndbuf / at 64 KiB",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "at 64 KiB"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 476,
+                "top": 446,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "sndbuf / at 64 KiB value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "sndbuf_bound",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 558.0,
+                "top": 446,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "sndbuf / unsent",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "unsent"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 476,
+                "top": 465,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "sndbuf / unsent value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "sndbuf_notsent",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 558.0,
+                "top": 465,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "sndbuf / Send-Q",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Send-Q"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 476,
+                "top": 484,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "sndbuf / Send-Q value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "sndbuf_sendq",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 558.0,
+                "top": 484,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "rectangle",
+              "name": "peer_rx",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Peer router (reads)"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 13,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {
+                "color": {
+                  "fixed": "#4a4a4a",
+                  "field": "peer_bound"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "#c7d0d9"
+                },
+                "width": 1,
+                "radius": 6
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 240,
+                "top": 400,
+                "width": 160,
+                "height": 140
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "targetName": "rtr_fib",
+                  "path": "straight",
+                  "size": {
+                    "fixed": 3,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": {
+                    "mode": "fixed",
+                    "fixed": "forward"
+                  },
+                  "color": {
+                    "fixed": "#8e8e8e",
+                    "field": "rtr_install_activity"
+                  },
+                  "lineStyle": {
+                    "style": "solid"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "name": "peer_rx / window closed",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "window closed"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 246,
+                "top": 446,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "peer_rx / window closed value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "peer_bound",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 328.0,
+                "top": 446,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "peer_rx / Recv-Q",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Recv-Q"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 246,
+                "top": 465,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "peer_rx / Recv-Q value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "peer_recvq",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 328.0,
+                "top": 465,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "peer_rx / Bgp-main CPU",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Bgp-main CPU"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 246,
+                "top": 484,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "peer_rx / Bgp-main CPU value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "peer_bgp_cpu",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 328.0,
+                "top": 484,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "rectangle",
+              "name": "rtr_fib",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Router RIB -> FIB (gNMI)"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 13,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {
+                "color": {
+                  "fixed": "#4a4a4a",
+                  "field": "rtr_not_installed"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "#c7d0d9"
+                },
+                "width": 1,
+                "radius": 6
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 10,
+                "top": 400,
+                "width": 160,
+                "height": 140
+              },
+              "connections": []
+            },
+            {
+              "type": "text",
+              "name": "rtr_fib / received",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "received"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 16,
+                "top": 446,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "rtr_fib / received value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "rtr_received",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 98.0,
+                "top": 446,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "rtr_fib / installed",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "installed"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 16,
+                "top": 465,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "rtr_fib / installed value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "rtr_installed",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 98.0,
+                "top": 465,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "rtr_fib / not installed",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "not installed"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 16,
+                "top": 484,
+                "width": 82.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "rtr_fib / not installed value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "rtr_not_installed",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 98.0,
+                "top": 484,
+                "width": 66.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "rtr_fib / note",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "counters refresh about every 2 s"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 10,
+                "color": {
+                  "fixed": "#d8d9da"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 16,
+                "top": 503,
+                "width": 148,
+                "height": 33
+              }
+            },
+            {
+              "type": "text",
+              "name": "loop -> queue no metric",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "no metric"
+                },
+                "align": "center",
+                "valign": "middle",
+                "size": 10,
+                "color": {
+                  "fixed": "#9fa7b3"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1244.0,
+                "top": 345,
+                "width": 70,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "queue -> pump no metric",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "no metric"
+                },
+                "align": "center",
+                "valign": "middle",
+                "size": 10,
+                "color": {
+                  "fixed": "#9fa7b3"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1091,
+                "top": 448.0,
+                "width": 68,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "pump -> chan rate",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "pump_out",
+                  "fixed": ""
+                },
+                "align": "center",
+                "valign": "middle",
+                "size": 10,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 861,
+                "top": 448.0,
+                "width": 68,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "chan -> sndbuf no metric",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "no metric"
+                },
+                "align": "center",
+                "valign": "middle",
+                "size": 10,
+                "color": {
+                  "fixed": "#9fa7b3"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 631,
+                "top": 448.0,
+                "width": 68,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "sndbuf -> peer_rx rate",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "out_wire",
+                  "fixed": ""
+                },
+                "align": "center",
+                "valign": "middle",
+                "size": 10,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 401,
+                "top": 448.0,
+                "width": 68,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "peer_rx -> rtr_fib rate",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "rtr_install_net",
+                  "fixed": ""
+                },
+                "align": "center",
+                "valign": "middle",
+                "size": 10,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 171,
+                "top": 448.0,
+                "width": 68,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "peer_rx -> rtr_fib caption",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "net \u0394 installed"
+                },
+                "align": "center",
+                "valign": "middle",
+                "size": 10,
+                "color": {
+                  "fixed": "#9fa7b3"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 171,
+                "top": 488.0,
+                "width": 68,
+                "height": 18
+              }
+            },
+            {
+              "type": "rectangle",
+              "name": "probe",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "Probe: a block reaching the wire (end to end)"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 13,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {
+                "color": {
+                  "fixed": "#1f60c4"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "#c7d0d9"
+                },
+                "width": 1,
+                "radius": 6
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 10,
+                "top": 600,
+                "width": 220,
+                "height": 144
+              },
+              "connections": []
+            },
+            {
+              "type": "text",
+              "name": "probe / last block",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "last block"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 16,
+                "top": 646,
+                "width": 115.00000000000001,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "probe / last block value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "probe_block",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 131.0,
+                "top": 646,
+                "width": 93.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "probe / last unblock",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "last unblock"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 16,
+                "top": 665,
+                "width": 115.00000000000001,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "probe / last unblock value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "probe_unblock",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 131.0,
+                "top": 665,
+                "width": 93.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "probe / exporter ready",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "exporter ready"
+                },
+                "align": "left",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 16,
+                "top": 684,
+                "width": 115.00000000000001,
+                "height": 18
+              }
+            },
+            {
+              "type": "metric-value",
+              "name": "probe / exporter ready value",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "probe_ready",
+                  "fixed": ""
+                },
+                "align": "right",
+                "valign": "middle",
+                "size": 11,
+                "color": {
+                  "fixed": "#ffffff"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 131.0,
+                "top": 684,
+                "width": 93.0,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "probe / note",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "measurement, not a stage: no bound, so no colour"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 10,
+                "color": {
+                  "fixed": "#d8d9da"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 16,
+                "top": 703,
+                "width": 208,
+                "height": 37
+              }
+            }
+          ]
+        }
+      },
+      "id": 1
+    },
+    {
+      "type": "timeseries",
+      "title": "Saturation by stage: fraction of each 5 s at its bound",
+      "description": "The saturation boxes' values over time (same queries). 0.5 is where a box turns red.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "rcvbuf_bound",
+          "expr": "max(rate(pv_lab_tcp_limited_seconds_total{node=\"router\",by=\"rwnd_limited\"}[5s])) or max(0 * pv_lab_tcp_recv_queue_bytes{node=\"router\"})",
+          "legendFormat": "rcvbuf_bound",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "session_bound",
+          "expr": "max(rate(pathvector_session_event_send_blocked_seconds_sum[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "legendFormat": "session_bound",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "lock_waiting",
+          "expr": "(sum(rate(pathvectord_state_lock_wait_seconds_sum[5s])) * (sum(rate(pathvectord_state_lock_wait_seconds_count[5s])) - sum(rate(pathvectord_state_lock_wait_seconds_bucket{le=\"5e-05\"}[5s])) > bool 0)) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "legendFormat": "lock_waiting",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "pump_bound",
+          "expr": "sum(rate(pathvectord_state_lock_hold_seconds_sum{kind=\"outbound_pump\"}[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "legendFormat": "pump_bound",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "sndbuf_bound",
+          "expr": "max(avg_over_time((pv_lab_tcp_notsent_bytes{node=\"speaker\"} >= bool 65536)[5s:1s]))",
+          "legendFormat": "sndbuf_bound",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "peer_bound",
+          "expr": "max(rate(pv_lab_tcp_limited_seconds_total{node=\"speaker\",by=\"rwnd_limited\"}[5s])) or max(0 * pv_lab_tcp_recv_queue_bytes{node=\"speaker\"})",
+          "legendFormat": "peer_bound",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "dark-green",
+                "value": null
+              },
+              {
+                "color": "dark-orange",
+                "value": 1e-09
+              },
+              {
+                "color": "dark-red",
+                "value": 0.5
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "max",
+            "mean"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 2
+    },
+    {
+      "type": "timeseries",
+      "title": "Arrow rates: events, lock acquisitions and UPDATEs per second",
+      "description": "The arrows' values over time (same queries).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "loop_in",
+          "expr": "sum(rate(pathvectord_event_loop_batch_events_sum[5s]))",
+          "legendFormat": "loop_in",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "grpc_in",
+          "expr": "sum(rate(pathvectord_state_lock_hold_seconds_count{kind=~\"grpc_.*\"}[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "legendFormat": "grpc_in",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "pump_out",
+          "expr": "sum(rate(pathvectord_bgp_updates_sent_total[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "legendFormat": "pump_out",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "queue_owed",
+          "expr": "sum(pathvectord_bgp_outbound_pending_prefixes) + sum(pathvectord_bgp_outbound_walk_prefixes_remaining)",
+          "legendFormat": "queue_owed",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "queue_owed"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "displayName",
+                "value": "queue_owed (prefixes)"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "max",
+            "mean"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 3
+    }
+  ]
+}

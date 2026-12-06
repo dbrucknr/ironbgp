@@ -2515,6 +2515,26 @@ issues: #461, #462, and comments on #281, #282 and #115.
   when sessions report `pathvector_session_event_send_blocked_seconds`, nothing
   shows how full the shared channel was. A gauge of the receiver's `len()`,
   sampled by the event loop, would do.
+- **Metrics the flow diagram draws grey.** `lab/observe/FLOW-DIAGRAM.md` draws
+  each stage of the flow model from existing metrics; these stages and arrows
+  have none, and each is a small daemon PR of its own:
+  - bytes or messages a session read from its socket (TCP receive buffer →
+    session task);
+  - the depth of a session's event channel and held events, and the time
+    blocked so far in a spell still in progress (only finished spells are
+    recorded);
+  - any rate or backlog for the forwarder, and the shared channel's depth
+    (above);
+  - the session command channel's depth, and `StartPeer` refused as busy;
+  - prefixes marked into the outbound queue per second, and prefixes the pump
+    takes from it per second;
+  - the per-peer UPDATE channel's depth and the time it spends full (only the
+    number of times the pump found it full is counted);
+  - UPDATEs or bytes the session writer wrote to the socket;
+  - management API requests per RPC, and requests refused at the 4 MiB
+    decode limit;
+  - watch streams: events published, a subscriber's lag, `DATA_LOSS` endings;
+  - state lock waits in progress (a wait is recorded only when it ends).
 - **Find out whether the rtnetlink notification channel can grow without
   bound.** `pathvector-sys` `fib/linux.rs` receives kernel route notifications
   through an `UnboundedReceiver` filled by the connection task. The kernel
