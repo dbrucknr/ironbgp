@@ -92,10 +92,7 @@
 // dashboard. `register_peer` (below) pre-creates the peer-state gauges at
 // zero so a configured-but-never-established peer is still visible.
 
-use std::{
-    collections::HashMap,
-    net::{IpAddr, SocketAddr},
-};
+use std::net::{IpAddr, SocketAddr};
 
 use metrics_exporter_prometheus::{
     BuildError, ExporterFuture, Matcher, PrometheusBuilder, PrometheusRecorder,
@@ -343,32 +340,43 @@ pub fn on_session_terminated(peer: IpAddr, reason: &TerminationReason) {
     metrics::gauge!("pathvectord_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
 }
 
-// Route/prefix counts are RIB sizes (well under 2^52), so the usize -> f64
-// casts below never lose precision; Prometheus gauges are f64 by wire format.
-#[allow(clippy::cast_precision_loss)]
-pub fn on_route_update(peer: IpAddr, adj_rib_in: usize) {
-    let p = peer.to_string();
-    metrics::counter!("pathvectord_bgp_updates_received_total", "peer" => p.clone()).increment(1);
-    metrics::gauge!("pathvectord_bgp_adj_rib_in_prefixes", "peer" => p).set(adj_rib_in as f64);
+pub fn on_route_update(peer: IpAddr) {
+    metrics::counter!("pathvectord_bgp_updates_received_total", "peer" => peer.to_string())
+        .increment(1);
 }
 
-/// Update RIB size gauges after a flush.  Call after `flush_pending()` so the
-/// values reflect the post-propagation state.
+// Route/prefix counts are RIB sizes (well under 2^52), so the usize -> f64
+// casts below never lose precision; Prometheus gauges are f64 by wire format.
+//
+// The RIB size gauges are set where the state they report changes, not by the
+// code paths that happen to change it: those include the event loop, its
+// timers, the outbound pump and every management call, and a path that forgot
+// to refresh a gauge left it stale (#459).
+
+/// Sets `peer`'s Adj-RIB-In gauge. Called only from
+/// `DaemonState::sync_received`, the one place the per-peer count the
+/// management API reports is derived, so the two cannot disagree.
 #[allow(clippy::cast_precision_loss)]
-pub fn update_rib_sizes(
-    loc_rib_v4: usize,
-    loc_rib_v6: usize,
-    prefixes_advertised: &HashMap<IpAddr, usize>,
-) {
+pub fn set_adj_rib_in(peer: IpAddr, prefixes: usize) {
+    metrics::gauge!("pathvectord_bgp_adj_rib_in_prefixes", "peer" => peer.to_string())
+        .set(prefixes as f64);
+}
+
+/// Sets `peer`'s Adj-RIB-Out gauge. Called only from
+/// `DaemonState::sync_advertised`, as [`set_adj_rib_in`].
+#[allow(clippy::cast_precision_loss)]
+pub fn set_adj_rib_out(peer: IpAddr, prefixes: usize) {
+    metrics::gauge!("pathvectord_bgp_adj_rib_out_prefixes", "peer" => peer.to_string())
+        .set(prefixes as f64);
+}
+
+/// Sets the Loc-RIB size gauges. Called from `DaemonState::flush_pending`,
+/// which every write that can change the Loc-RIB ends with, and once at
+/// startup.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_loc_rib_sizes(loc_rib_v4: usize, loc_rib_v6: usize) {
     metrics::gauge!("pathvectord_bgp_loc_rib_prefixes", "afi" => "ipv4").set(loc_rib_v4 as f64);
     metrics::gauge!("pathvectord_bgp_loc_rib_prefixes", "afi" => "ipv6").set(loc_rib_v6 as f64);
-    for (peer, &count) in prefixes_advertised {
-        metrics::gauge!(
-            "pathvectord_bgp_adj_rib_out_prefixes",
-            "peer" => peer.to_string()
-        )
-        .set(count as f64);
-    }
 }
 
 /// Update the self-originated route count after an origination or withdrawal
@@ -376,7 +384,7 @@ pub fn update_rib_sizes(
 /// `rib.originated_routes_v6` — always an absolute `set()`, not a delta, since
 /// the exact count is already known at every call site in
 /// `daemon/origination.rs`. Also pre-set to `(0, 0)` at daemon startup
-/// (alongside `update_rib_sizes(0, 0, &HashMap::new())`) so a daemon that has
+/// (alongside `set_loc_rib_sizes(0, 0)`) so a daemon that has
 /// originated nothing shows a real `0`, not a missing series.
 #[allow(clippy::cast_precision_loss)]
 pub fn update_originated_routes(originated_v4: usize, originated_v6: usize) {
@@ -421,7 +429,7 @@ impl FibOp {
 }
 
 /// Pre-set `pathvectord_bgp_fib_routes_installed{afi}` to `0` at daemon
-/// startup, matching `update_rib_sizes`/`update_originated_routes`'s "always a
+/// startup, matching `set_loc_rib_sizes`/`update_originated_routes`'s "always a
 /// real zero, never a missing series" convention — otherwise the gauge stays
 /// entirely absent until the first successful `on_fib_write` call, which is
 /// indistinguishable on a dashboard from "never checked."
@@ -526,6 +534,8 @@ pub fn on_unnegotiated_discard(peer: IpAddr, family: &'static str, kind: &'stati
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
     use super::*;
@@ -582,7 +592,8 @@ mod tests {
     fn terminated_clears_session_up_and_rib_gauges() {
         let snap = capture(|| {
             on_session_established(peer(1));
-            on_route_update(peer(1), 4);
+            set_adj_rib_in(peer(1), 4);
+            set_adj_rib_out(peer(1), 4);
             on_session_terminated(peer(1), &TerminationReason::Unclean);
         });
 
@@ -643,10 +654,12 @@ mod tests {
     }
 
     #[test]
-    fn route_update_increments_counter_and_sets_adj_rib_in() {
+    fn route_update_increments_counter_and_adj_rib_in_gauge_takes_latest() {
         let snap = capture(|| {
-            on_route_update(peer(2), 3);
-            on_route_update(peer(2), 5);
+            on_route_update(peer(2));
+            set_adj_rib_in(peer(2), 3);
+            on_route_update(peer(2));
+            set_adj_rib_in(peer(2), 5);
         });
 
         let labels = vec![("peer".to_string(), "10.0.0.2".to_string())];
@@ -666,12 +679,12 @@ mod tests {
     }
 
     #[test]
-    fn update_rib_sizes_sets_loc_rib_and_per_peer_adj_rib_out() {
-        let mut advertised = HashMap::new();
-        advertised.insert(peer(1), 7usize);
-        advertised.insert(peer(2), 0usize);
-
-        let snap = capture(|| update_rib_sizes(10, 2, &advertised));
+    fn rib_size_setters_set_loc_rib_and_per_peer_adj_rib_out() {
+        let snap = capture(|| {
+            set_loc_rib_sizes(10, 2);
+            set_adj_rib_out(peer(1), 7);
+            set_adj_rib_out(peer(2), 0);
+        });
 
         assert_eq!(
             snap.get(&(

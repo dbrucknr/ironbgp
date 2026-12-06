@@ -732,6 +732,11 @@ impl DaemonState {
     ///
     /// RFC 4271 §9.2: "the speaker SHOULD try to combine as many feasible
     /// routes as possible in the UPDATE messages."
+    ///
+    /// This is also where the Loc-RIB size gauges are published: every write
+    /// that can change the Loc-RIB ends with a `flush_pending`, whether it
+    /// came from the event loop, a timer or a management call (#459). Both
+    /// sizes are O(1) to read.
     pub(crate) fn flush_pending(&mut self) {
         let peers: Vec<IpAddr> = self
             .pending_decisions
@@ -745,6 +750,7 @@ impl DaemonState {
         for peer_ip in peers {
             self.flush_peer(peer_ip);
         }
+        crate::metrics::set_loc_rib_sizes(self.rib.loc_rib.len(), self.rib.loc_rib_v6.len());
     }
 
     /// Sends IPv4 `decisions` to `peer_ip` now, after (and together with)
