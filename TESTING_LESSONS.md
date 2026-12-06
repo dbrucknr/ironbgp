@@ -200,7 +200,13 @@ paired control left a loss that never happened. A tick lost whole at the start
 of a window hid a leak after it: the exporter saw no loss, so it reported none.
 The first fix carried the last few send times inside each datagram, which is
 still the path the block drops: a long enough run of whole losses erases that
-history too. The exporter was then redesigned around the rule above.
+history too. The redesign (#458) follows the rule above. The sender logs every
+datagram it sends, and the sink every one it receives. Both logs reach the
+exporter through a bind-mounted directory, not over the probed path. On a run
+that dropped 57–62 consecutive ticks whole in every block cycle, the live
+results equalled the offline report on the same logs exactly. The old
+inferring exporter, replayed on the same sink log, reported a block latency of
+114–126 ms in 10 of 10 cycles. That was the end of the drop, not the block.
 
 **Check.** Does any input to the verdict travel through the thing the test is
 breaking? When that input goes missing, does the verdict notice, or does it
@@ -223,7 +229,11 @@ edge hid a leak; a reordered control counted as lost; and a block latency went
 unresolved although the window had found its first loss. A differential test
 that judges thousands of seeded random streams with both implementations
 found hundreds of mismatches in earlier versions. It compared window counts,
-not latencies, so it passed the fifth bug.
+not latencies, so it passed the fifth bug. The redesign removed the second
+implementation. The live exporter is now Rust in `tools/pathvector-lab`, built
+on `probe.rs`'s own join and window logic. The Python exporter and its
+differential test were deleted, and replay tests check the live results
+against the offline report.
 
 **Check.** Is this verdict already computed somewhere else? Can this code call
 that, or feed it, instead? If not, what keeps the two equal, and does it check
@@ -244,6 +254,7 @@ said why 4 was enough. A window that loses more than four ticks in a row
 before a leak could still hide it; the seeded streams just did not generate
 one. The property was "every probe sent inside a block window is judged". That
 needs the sender's complete record of what it sent, not the last K entries.
+The redesign reads that record (entry 9), and K is gone.
 
 **Check.** For each constant a change introduces or alters: what invariant does
 it protect, and does the invariant hold at any value? Is there a test that
