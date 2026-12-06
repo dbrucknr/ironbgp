@@ -133,8 +133,7 @@ The exporter's window judgement has replay tests, with no network or lab:
 python3 -m unittest discover -s lab/observe/hosts -p 'test_*.py'
 ```
 
-CI does not run them: the repository has no CI step for the lab's Python
-scripts yet.
+CI runs them, with that command, in the Book job of `.github/workflows/ci.yml`.
 
 ## Running it
 
