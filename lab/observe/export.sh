@@ -1,0 +1,26 @@
+#!/bin/sh
+# Keeps a run's data after the lab is destroyed: a Prometheus TSDB snapshot
+# (every series, as Prometheus stores it), the gnmic event log, and the
+# speaker's log, copied into DIR. Run it before `containerlab destroy`.
+#
+#     lab/observe/export.sh DIR
+#
+# Read the snapshot back with any Prometheus:
+#     docker run --rm -p 127.0.0.1:9091:9090 -v "$DIR/prometheus:/prometheus" \
+#         prom/prometheus --storage.tsdb.path=/prometheus --config.file=/dev/null
+# or dump it as text (OpenMetrics, one sample per line) with promtool:
+#     docker run --rm -u "$(id -u)" -v "$DIR/prometheus:/p" --entrypoint promtool \
+#         prom/prometheus tsdb dump-openmetrics /p > "$DIR/series.om"
+set -eu
+dir=${1:?usage: export.sh DIR}
+prom=${PV_OBS_PROMETHEUS_URL:-http://127.0.0.1:9090}
+mkdir -p "$dir"
+name=$(curl -fsS -X POST "$prom/api/v1/admin/tsdb/snapshot" |
+    sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+[ -n "$name" ] || { echo "export.sh: no snapshot name from $prom" >&2; exit 1; }
+docker cp "clab-pv-observe-prometheus:/prometheus/snapshots/$name" "$dir/prometheus"
+# promtool's dump wants a WAL directory, which a snapshot does not have.
+mkdir -p "$dir/prometheus/wal"
+docker logs clab-pv-observe-gnmic > "$dir/gnmic-events.json" 2>&1
+docker logs clab-pv-observe-speaker > "$dir/speaker.log" 2>&1
+echo "snapshot $name -> $dir/prometheus"
