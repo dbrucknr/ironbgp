@@ -579,6 +579,43 @@ async fn a_batch_with_an_unmet_exact_entry_originates_nothing() {
     assert!(state.rib.originated_routes.is_empty(), "all or nothing");
 }
 
+/// #281 (ADR-062): a batch whose `EXACT` entries are judged over several holds
+/// of the read lock is still refused whole when only its last entry cannot be
+/// honoured: every entry is judged before any is applied. 5,000 entries is
+/// more than one hold judges (4,096), so the unmet one is judged in a later
+/// hold than the first.
+#[tokio::test]
+async fn a_batch_judged_over_several_holds_with_its_last_entry_unmet_originates_nothing() {
+    let (state, _receivers) = daemon(Some(LOCAL_V6), &[EBGP_PRESERVE]);
+    let tracing = crate::lock_timing::trace::start(&state);
+    let mut routes: Vec<_> = (0..5_000_u32)
+        .map(|i| {
+            let prefix = format!("{}/32", Ipv4Addr::from(0x6440_0000 + i));
+            request(&prefix, THIRD_PARTY_V4, EXACT)
+        })
+        .collect();
+    // RFC 4271 §5.1.3: an originated route "SHALL NOT be advertised to a peer
+    // using an address of that peer as NEXT_HOP", so this one cannot be
+    // honoured toward the preserving peer.
+    routes.push(request(PREFIX_V4, &EBGP_PRESERVE.to_string(), EXACT));
+
+    let status = batch(&state, routes)
+        .await
+        .expect_err("the last entry cannot be honoured");
+
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+    let checks = tracing
+        .holds()
+        .iter()
+        .filter(|h| h.kind == "grpc_originate_batch_check")
+        .count();
+    assert!(checks >= 2, "precondition: judged in {checks} holds");
+    assert!(
+        state.read().await.rib.originated_routes.is_empty(),
+        "all or nothing"
+    );
+}
+
 /// Runs a batch and returns the status.
 async fn batch(
     state: &Arc<RwLock<DaemonState>>,

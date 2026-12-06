@@ -96,7 +96,7 @@ pub(crate) async fn write_timed<'a, T>(
     let mut timed = TimedWriteGuard::new(guard, kind, start.elapsed());
     #[cfg(test)]
     {
-        timed.traced = trace::begin(lock);
+        timed.traced = trace::begin(lock, start);
     }
     timed
 }
@@ -146,7 +146,7 @@ pub(crate) async fn read_timed<'a, T>(
         kind,
         acquired: Instant::now(),
         #[cfg(test)]
-        traced: trace::begin(lock),
+        traced: trace::begin(lock, start),
     }
 }
 
@@ -175,6 +175,9 @@ pub(crate) mod trace {
     #[derive(Debug, Clone)]
     pub(crate) struct Hold {
         pub(crate) kind: &'static str,
+        /// When the lock was asked for: the hold waited from here to
+        /// `acquired`.
+        pub(crate) asked: Instant,
         pub(crate) acquired: Instant,
         /// Wall-clock time from acquisition to release.
         pub(crate) wall: Duration,
@@ -232,10 +235,11 @@ pub(crate) mod trace {
         thread: ThreadId,
         cpu: Duration,
         queued: Option<Duration>,
+        asked: Instant,
     }
 
     /// For a hold of `lock` just acquired: `Some` if it is traced.
-    pub(super) fn begin<T>(lock: &RwLock<T>) -> Option<Start> {
+    pub(super) fn begin<T>(lock: &RwLock<T>, asked: Instant) -> Option<Start> {
         let addr = address(lock);
         if !traced().contains_key(&addr) {
             return None;
@@ -243,6 +247,7 @@ pub(crate) mod trace {
         Some(Start {
             addr,
             thread: std::thread::current().id(),
+            asked,
             queued: waiting_for_a_cpu(),
             cpu: thread_cpu(),
         })
@@ -263,6 +268,7 @@ pub(crate) mod trace {
         };
         let hold = Hold {
             kind,
+            asked: start.asked,
             acquired,
             wall,
             cpu,

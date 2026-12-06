@@ -287,9 +287,8 @@ async fn originated(daemon: &mut Daemon) -> Vec<pathvector_client::types::Route>
     daemon.client.originated_routes().await.unwrap().routes
 }
 
-/// The value of `pathvectord_grpc_requests_too_large_total` for `method`, 0
-/// while it has no series.
-async fn too_large(daemon: &Daemon, method: &str) -> u64 {
+/// The daemon's `/metrics` page.
+async fn metrics_text(daemon: &Daemon) -> String {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", daemon.metrics_port))
@@ -304,6 +303,13 @@ async fn too_large(daemon: &Daemon, method: &str) -> u64 {
         .await
         .unwrap()
         .unwrap();
+    text
+}
+
+/// The value of `pathvectord_grpc_requests_too_large_total` for `method`, 0
+/// while it has no series.
+async fn too_large(daemon: &Daemon, method: &str) -> u64 {
+    let text = metrics_text(daemon).await;
     let series = format!("pathvectord_grpc_requests_too_large_total{{method=\"{method}\"}} ");
     text.lines()
         .find_map(|line| line.strip_prefix(&series))
@@ -416,4 +422,203 @@ async fn the_request_limit_holds_with_one_peer() {
 #[tokio::test]
 async fn the_request_limit_holds_with_four_peers() {
     the_request_limit_holds(4).await;
+}
+
+// ── A single change during a batch (#281) ───────────────────────────────────
+
+const ORIGINATE_ROUTE: &str = "/pathvector.v1.OriginationService/OriginateRoute";
+
+/// The most entries of a batch one hold of the state lock applies
+/// (`outbound_queue::HOLD_PREFIXES`, ADR-062). A hold also ends after 2 ms,
+/// so a batch takes at least one hold per this many entries, and usually more.
+const HOLD_ENTRIES: usize = 4_096;
+
+/// How long a single change made during a batch may take, end to end, in
+/// these tests. It waits for the lock through at most one hold of the batch
+/// (2 ms of work, plus one step of 64 entries) and one of the event loop's
+/// (10 ms at most, `MAX_BATCH_HOLD`), then does its own work and the gRPC
+/// round trip. That is under 20 ms in a release build; an unoptimised test
+/// build on a loaded machine is several times slower, so the bound is the
+/// steady-state block target (p99 100 ms) times 2.5. It is still well below
+/// what one hold of a whole batch of the largest size takes in this build
+/// (measured in ADR-062).
+const SINGLE_CHANGE_BOUND: Duration = Duration::from_millis(250);
+
+/// The `i`th single change: a /32 outside the batches' range (10.0.0.0/8),
+/// in 198.51.100.0/24 and up.
+fn single(i: u32) -> Entry {
+    Entry {
+        prefix: format!("{}/32", Ipv4Addr::from(0xc633_6400 + i)),
+        next_hop: "192.0.2.1".to_owned(),
+        ..Entry::default()
+    }
+}
+
+/// A count and the upper bound of the largest sample (the smallest bucket that
+/// holds every sample) of one `kind` of a lock histogram on a `/metrics` page.
+fn lock_histogram(text: &str, name: &str, kind: &str) -> (u64, f64) {
+    let count = text
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{name}_count{{kind=\"{kind}\"}} ")))
+        .map_or(0, |v| v.trim().parse().unwrap());
+    let bucket = format!("{name}_bucket{{kind=\"{kind}\",le=\"");
+    let largest = text
+        .lines()
+        .filter_map(|l| l.strip_prefix(&bucket))
+        .filter_map(|rest| {
+            let (le, n) = rest.split_once("\"} ")?;
+            let n: u64 = n.trim().parse().ok()?;
+            (n == count).then(|| le.parse::<f64>().unwrap_or(f64::INFINITY))
+        })
+        .fold(f64::INFINITY, f64::min);
+    (count, largest)
+}
+
+/// What a run of [`single_changes_during`] saw.
+#[derive(Debug)]
+struct DuringBatch {
+    routes: usize,
+    /// The batch call, end to end.
+    batch: Duration,
+    /// Each single change made while the batch call was outstanding, end to
+    /// end, in order.
+    singles: Vec<Duration>,
+    /// Holds of the state lock that applied the batch, and the bucket bound
+    /// of the longest (wall-clock).
+    batch_holds: (u64, f64),
+    /// The single changes' waits for the lock: count and longest bucket.
+    single_waits: (u64, f64),
+}
+
+/// A client on its own connection.
+async fn connect(port: u16) -> tonic::client::Grpc<tonic::transport::Channel> {
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    tonic::client::Grpc::new(channel)
+}
+
+/// Sends `batch` with one established peer, and, on another connection, one
+/// single change after another for as long as the batch call is outstanding.
+/// Checks that the batch and every single change were applied.
+async fn single_changes_during(batch: Batch) -> DuringBatch {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let peers = bind_peers(1).await;
+    let (_site, mut daemon) = daemon_with(&peers).await;
+    let routes = batch.routes.len();
+    let request = batch.encode_to_vec();
+    assert!(request.len() <= DEFAULT_LIMIT);
+
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let mut batch_client = connect(daemon.grpc_port).await;
+    let mut single_client = connect(daemon.grpc_port).await;
+    let batch_call = {
+        let done = std::sync::Arc::clone(&done);
+        tokio::spawn(async move {
+            let start = Instant::now();
+            batch_client.ready().await.unwrap();
+            let response = batch_client
+                .unary(
+                    tonic::Request::new(request),
+                    http::uri::PathAndQuery::from_static(ORIGINATE_ROUTES),
+                    Raw,
+                )
+                .await;
+            let took = start.elapsed();
+            done.store(true, Ordering::SeqCst);
+            (response, took)
+        })
+    };
+    let mut singles = Vec::new();
+    let mut i = 0;
+    while !done.load(Ordering::SeqCst) {
+        let start = Instant::now();
+        single_client.ready().await.unwrap();
+        single_client
+            .unary(
+                tonic::Request::new(single(i).encode_to_vec()),
+                http::uri::PathAndQuery::from_static(ORIGINATE_ROUTE),
+                Raw,
+            )
+            .await
+            .expect("a single change is applied");
+        singles.push(start.elapsed());
+        i += 1;
+    }
+    let (response, batch) = batch_call.await.unwrap();
+    let response = response.expect("the batch is applied");
+    assert_eq!(
+        Outcome::decode(&response.into_inner()[..]).unwrap().count,
+        u32::try_from(routes).unwrap()
+    );
+    let listed = originated(&mut daemon).await;
+    assert_eq!(
+        listed.len(),
+        routes + i as usize,
+        "the batch and every single change are applied"
+    );
+    let text = metrics_text(&daemon).await;
+    DuringBatch {
+        routes,
+        batch,
+        singles,
+        batch_holds: lock_histogram(
+            &text,
+            "pathvectord_state_lock_hold_seconds",
+            "grpc_originate_batch",
+        ),
+        single_waits: lock_histogram(
+            &text,
+            "pathvectord_state_lock_wait_seconds",
+            "grpc_originate",
+        ),
+    }
+}
+
+/// #281: a single change made while a batch of the largest size the daemon
+/// takes is being applied completes within [`SINGLE_CHANGE_BOUND`], and so
+/// does one made during a batch a quarter of that size: what it waits for is
+/// one bounded hold of the batch, not the batch. The batch is applied in at
+/// least one hold per [`HOLD_ENTRIES`] entries, which is what bounds the wait
+/// whatever the batch size (counted, so no clock decides it); the latency is
+/// the end-to-end consequence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_single_change_does_not_wait_for_a_batch_of_the_largest_size() {
+    let mut runs = Vec::new();
+    // Just under the limit (the largest batch the daemon applies), and a
+    // quarter of it.
+    for size in [DEFAULT_LIMIT - 64, DEFAULT_LIMIT / 4] {
+        let run = single_changes_during(batch_of_size(size)).await;
+        let longest = run.singles.iter().max().copied().unwrap_or_default();
+        eprintln!(
+            "{} routes ({size} bytes): batch {:?} in {} holds (longest <= {} s); {} single \
+             changes during it, longest {longest:?}; their lock waits <= {} s",
+            run.routes,
+            run.batch,
+            run.batch_holds.0,
+            run.batch_holds.1,
+            run.singles.len(),
+            run.single_waits.1,
+        );
+        runs.push(run);
+    }
+    for run in &runs {
+        let at_least = run.routes.div_ceil(HOLD_ENTRIES) as u64;
+        assert!(
+            run.batch_holds.0 >= at_least,
+            "{} routes were applied in {} holds of the state lock; a hold applies at most \
+             {HOLD_ENTRIES}, so at least {at_least}",
+            run.routes,
+            run.batch_holds.0
+        );
+        let longest = run.singles.iter().max().copied().unwrap_or_default();
+        assert!(
+            longest <= SINGLE_CHANGE_BOUND,
+            "a single change made during a batch of {} routes took {longest:?}",
+            run.routes
+        );
+    }
 }

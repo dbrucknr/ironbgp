@@ -178,9 +178,7 @@ fn assert_local(route: &proto::Route) {
 #[tokio::test]
 async fn watch_routes_reports_an_originated_ipv6_route_as_local() {
     let state = state();
-    let service = OriginationServiceImpl {
-        state: Arc::clone(&state),
-    };
+    let service = OriginationServiceImpl::new(Arc::clone(&state));
     originate_all(
         &service,
         vec![originate("2001:db8:1::/48", "2001:db8::9", 10)],
@@ -220,13 +218,9 @@ async fn watch_routes_reports_an_originated_ipv6_route_as_local() {
 #[tokio::test]
 async fn an_empty_originated_listing_has_no_routes_and_no_next_page() {
     let state = state();
-    let service = OriginationServiceImpl {
-        state: Arc::clone(&state),
-    };
+    let service = OriginationServiceImpl::new(Arc::clone(&state));
     let empty = |service: &OriginationServiceImpl| {
-        let service = OriginationServiceImpl {
-            state: Arc::clone(&service.state),
-        };
+        let service = OriginationServiceImpl::new(Arc::clone(&service.state));
         async move {
             for page_size in [0, 1, 100] {
                 let page = service
@@ -265,9 +259,7 @@ async fn an_empty_originated_listing_has_no_routes_and_no_next_page() {
 #[tokio::test]
 async fn ipv6_replacement_and_withdrawal_in_a_mixed_batch() {
     let state = state();
-    let service = OriginationServiceImpl {
-        state: Arc::clone(&state),
-    };
+    let service = OriginationServiceImpl::new(Arc::clone(&state));
     originate_all(
         &service,
         vec![
@@ -341,9 +333,7 @@ async fn ipv6_replacement_and_withdrawal_in_a_mixed_batch() {
 #[tokio::test]
 async fn an_originated_ipv6_route_that_loses_best_path_does_not_hide_the_winner() {
     let state = state();
-    let service = OriginationServiceImpl {
-        state: Arc::clone(&state),
-    };
+    let service = OriginationServiceImpl::new(Arc::clone(&state));
     let prefix = "2001:db8:1::/48";
     let peer = PeerId::from(PEER.parse::<IpAddr>().unwrap());
     {
@@ -411,9 +401,7 @@ async fn an_originated_ipv6_route_that_loses_best_path_does_not_hide_the_winner(
 #[tokio::test]
 async fn an_originated_ipv4_route_that_loses_best_path_does_not_hide_the_winner() {
     let state = state();
-    let service = OriginationServiceImpl {
-        state: Arc::clone(&state),
-    };
+    let service = OriginationServiceImpl::new(Arc::clone(&state));
     let prefix = "198.51.100.0/24";
     let peer = PeerId::from(PEER.parse::<IpAddr>().unwrap());
     {
@@ -459,9 +447,7 @@ async fn an_originated_ipv4_route_that_loses_best_path_does_not_hide_the_winner(
 #[tokio::test]
 async fn withdrawing_what_was_not_originated_tells_a_watch_nothing() {
     let state = state();
-    let service = OriginationServiceImpl {
-        state: Arc::clone(&state),
-    };
+    let service = OriginationServiceImpl::new(Arc::clone(&state));
     {
         let mut s = state.write().await;
         let learned = pathvector_rib::RouteBuilder::new(

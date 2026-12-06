@@ -105,6 +105,7 @@ mod state;
 mod unqueued_stops;
 mod walk;
 
+pub(crate) use outbound_queue::{HoldBudget, HoldLimits, TIME_CHECK};
 pub(crate) use start_peer::StartPeerError;
 pub(crate) use startup_gate::ReplayOutcome;
 
