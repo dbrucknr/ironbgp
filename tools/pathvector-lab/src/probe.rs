@@ -167,14 +167,39 @@ impl Join {
     /// Forgets the probes to `dst` sent before `t` (a long-running reader's
     /// memory bound). A receipt of one of them later is unexpected.
     pub fn drop_before(&mut self, dst: &str, t: f64) {
-        let Some(v) = self.streams.by_dst.get_mut(dst) else {
+        let Some(v) = self.streams.by_dst.get(dst) else {
             return;
         };
         let n = v.iter().take_while(|p| p.sent < t).count();
+        self.drop_front(dst, n);
+    }
+
+    /// Forgets the first `n` probes to `dst` held (in the sender's order).
+    pub fn drop_front(&mut self, dst: &str, n: usize) {
+        let Some(v) = self.streams.by_dst.get_mut(dst) else {
+            return;
+        };
+        let n = n.min(v.len());
         for p in v.drain(..n) {
             self.index.remove(&(dst.to_string(), p.seq));
         }
         *self.dropped.entry(dst.to_string()).or_default() += n;
+    }
+
+    /// The position, in all probes ever sent to `dst` (in the sender's
+    /// order), of the first one still held: how many were forgotten.
+    #[must_use]
+    pub fn first_index(&self, dst: &str) -> usize {
+        self.dropped.get(dst).copied().unwrap_or(0)
+    }
+
+    /// The probes to `dst` held, from position `from` (in all probes ever
+    /// sent to it) on.
+    #[must_use]
+    pub fn probes_from(&self, dst: &str, from: usize) -> &[Probe] {
+        let v = self.streams.by_dst.get(dst).map_or(&[][..], Vec::as_slice);
+        let at = from.saturating_sub(self.first_index(dst)).min(v.len());
+        &v[at..]
     }
 }
 

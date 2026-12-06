@@ -23,7 +23,11 @@ travels the probed path. It reports `probe::block_window` and
 probe-judge` judges the exported logs offline, by the same rule functions, so
 the two agree on any logs. That includes a copy taken while the logs grow:
 probes not final yet are counted as such, never as lost. `probe::Join` is
-`probe::parse`'s join, a line at a time.
+`probe::parse`'s join, a line at a time. What the exporter holds is bounded
+by its retention horizon and the probes not final yet, not by how long a
+window stays open: each window folds its final probes into a summary. A
+rejected sink record is skipped and counted, never left to hold the
+receipts behind it.
 A mark is accepted only once `marks.log` holds it, and it belongs to the run
 whose sender start line it was made under. A redeploy into the same
 directory therefore never judges an earlier run's marks. An I/O error, an

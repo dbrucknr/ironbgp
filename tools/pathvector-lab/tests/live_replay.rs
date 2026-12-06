@@ -188,6 +188,7 @@ fn assert_agree(live: &Live, want: &Offline) {
         u64::try_from(want.late_receipts).unwrap(),
         "late"
     );
+    assert_eq!(live.bad_lines(), want.bad_lines, "bad lines");
 }
 
 /// Block at seq 5's send, unblock at seq 8's; enough clean ticks after for
@@ -419,11 +420,54 @@ fn a_bad_line_is_skipped_and_counted_alike() {
     for (dst, op, t) in &run.marks {
         live.mark(dst, *op, *t).unwrap();
     }
-    let bad = bad_s.lines().filter(|l| live.sent_line(l).is_err()).count()
-        + bad_r.lines().filter(|l| live.recv_line(l).is_err()).count();
+    for l in bad_s.lines() {
+        let _ = live.sent_line(l);
+    }
+    for l in bad_r.lines() {
+        let _ = live.recv_line(l);
+    }
     live.advance();
-    assert_eq!(bad, 2);
+    assert_eq!(live.bad_lines(), 2);
     assert_agree(&live, &got);
+}
+
+/// A sink record rejected while it was held (the sender's log behind it)
+/// is skipped and counted when its turn comes; the receipts held behind it
+/// are applied, as offline applies them. The sender's stop releases the
+/// last receipts in one drain, a bad record among them, and nothing drains
+/// them again. (The drain used to stop at the bad record, and the receipts
+/// behind it stayed held for good: 2 held where offline held none.)
+#[test]
+fn a_rejected_record_among_held_receipts_does_not_hold_the_rest() {
+    let mut run = Run {
+        send_log_lag: 0.05, // the sender's log is 50 ms behind
+        ..Run::default()
+    };
+    // An incomplete receipt (no seq) ahead of tick `q`'s receipts.
+    let bad = |run: &mut Run, q: u64| {
+        let t = sent(q) + DELAY / 2.0;
+        let l = format!(r#"{{"event":"recv","dst":"{TARGET}","t":{t}}}"#);
+        run.recv.push((t, l.clone()));
+        run.events.push((t, Ev::Recv(l)));
+    };
+    run.ticks(0..5, In(DELAY), In(DELAY));
+    bad(&mut run, 5);
+    run.ticks(5..119, In(DELAY), In(DELAY));
+    bad(&mut run, 119);
+    run.tick(119, In(DELAY), In(DELAY));
+    let stop = format!(r#"{{"event":"stop","t":{}}}"#, sent(120));
+    run.sent.push(stop.clone());
+    run.events
+        .push((sent(120) + run.send_log_lag, Ev::Sent(stop)));
+    let (live, run) = run.live();
+    let (s, r) = run.logs();
+    let want = offline(&s, &r, &[], SETTLE);
+    assert_eq!(want.bad_lines, 2);
+    // Every good receipt applied, in both: the sender stopped, none held.
+    assert_eq!(want.held, 0);
+    assert_eq!(live.held_receipts(), 0);
+    assert_eq!(want.lost[CONTROL], 0);
+    assert_agree(&live, &want);
 }
 
 /// Logs as copied while they are written: the sink's log cut part-way, the
@@ -565,4 +609,142 @@ fn random_streams_judge_as_the_report_does() {
         assert_agree(&at_live, &offline(&at_sent, &at_recv, &at_marks, SETTLE));
         assert_same(run);
     }
+}
+
+/// A sender and sink fed straight into a `Live` (and kept as logs, for
+/// [`offline`]), one tick at a time, at `LONG_TICK`: an hour is 36 000
+/// ticks.
+struct Long {
+    live: Live,
+    sent: String,
+    recv: String,
+    marks: Vec<(String, Op, f64)>,
+    q: u64,
+    /// The most probes held, and the most probes looked at by one advance.
+    max_kept: usize,
+    max_scan: u64,
+    /// The most looked at by the advance after a mark: a new window catching
+    /// up with the probes held.
+    max_catch_up: u64,
+    marked: bool,
+}
+
+const LONG_TICK: f64 = 0.1;
+
+impl Long {
+    fn new() -> Self {
+        Long {
+            live: Live::new(&[(TARGET.into(), CONTROL.into())], SETTLE),
+            sent: String::new(),
+            recv: String::new(),
+            marks: Vec::new(),
+            q: 0,
+            max_kept: 0,
+            max_scan: 0,
+            max_catch_up: 0,
+            marked: false,
+        }
+    }
+
+    fn now(&self) -> f64 {
+        #[allow(clippy::cast_precision_loss)]
+        let k = self.q as f64;
+        T0 + k * LONG_TICK
+    }
+
+    /// `count` ticks; the target's probes delivered or not.
+    fn ticks(&mut self, count: u64, target_delivered: bool) {
+        for _ in 0..count {
+            let t = self.now();
+            for (dst, delivered) in [(TARGET, target_delivered), (CONTROL, true)] {
+                let q = self.q;
+                let line = format!(r#"{{"event":"sent","dst":"{dst}","seq":{q},"t":{t}}}"#);
+                self.live.sent_line(&line).unwrap();
+                self.sent += &line;
+                self.sent.push('\n');
+                if delivered {
+                    let r = format!(
+                        r#"{{"event":"recv","dst":"{dst}","seq":{q},"t_sent":{t},"t":{}}}"#,
+                        t + DELAY
+                    );
+                    self.live.recv_line(&r).unwrap();
+                    self.recv += &r;
+                    self.recv.push('\n');
+                }
+            }
+            let before = self.live.scanned();
+            self.live.advance();
+            let looked = self.live.scanned() - before;
+            if std::mem::take(&mut self.marked) {
+                self.max_catch_up = self.max_catch_up.max(looked);
+            } else {
+                self.max_scan = self.max_scan.max(looked);
+            }
+            self.max_kept = self.max_kept.max(self.live.kept());
+            self.q += 1;
+        }
+    }
+
+    /// A mark at the latest send, posted at once.
+    fn mark(&mut self, op: Op) {
+        let t = self.now() - LONG_TICK / 2.0;
+        self.live.mark(TARGET, op, t).unwrap();
+        self.marks.push((TARGET.into(), op, t));
+        self.marked = true;
+    }
+
+    fn assert_agree(&self) {
+        assert_agree(
+            &self.live,
+            &offline(&self.sent, &self.recv, &self.marks, SETTLE),
+        );
+    }
+}
+
+/// An hour-long block (every target probe lost) and a ten-minute unblock
+/// that never restores: what is held stays within `keep` (60 s) of probes
+/// plus those not final, and each advance looks at the probes newly final,
+/// not at the window, whatever its length. The windows, closed after most
+/// of their probes were forgotten, are judged as offline judges the whole
+/// logs. (With windows pinning every probe since their start, an hour held
+/// 36 000 target probes.)
+#[test]
+fn hour_long_windows_hold_bounded_state_and_judge_as_offline() {
+    let mut run = Long::new();
+    run.ticks(20, true);
+    run.mark(Op::Block);
+    run.ticks(36_000, false);
+    // 2 destinations × (keep 60 s + settle 0.5 s) / 0.1 s tick, and a tick's slack.
+    let bound = 2 * 605 + 4;
+    assert!(run.max_kept <= bound, "{} > {bound}", run.max_kept);
+    assert!(run.max_scan <= 16, "an advance looked at {}", run.max_scan);
+    // The block closes; the unblock never restores, then is closed by the
+    // next block, unresolved; the last unblock restores.
+    run.mark(Op::Unblock);
+    run.ticks(6_000, false);
+    run.mark(Op::Block);
+    run.ticks(20, false);
+    run.mark(Op::Unblock);
+    run.ticks(100, true);
+    assert!(run.max_kept <= bound, "{} > {bound}", run.max_kept);
+    assert!(run.max_scan <= 16, "an advance looked at {}", run.max_scan);
+    // A new window catches up with the probes held: bounded by them, not by
+    // how long anything has been open.
+    assert!(
+        run.max_catch_up <= bound as u64,
+        "a mark's advance looked at {}",
+        run.max_catch_up
+    );
+    assert!(run.live.pending().values().all(|&n| n == 0));
+    let rows = run.live.rows();
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert!(
+        rows.iter()
+            .any(|r| r.op == "unblock" && r.latency.is_none())
+    );
+    eprintln!(
+        "kept <= {}, scan <= {}, catch-up <= {}",
+        run.max_kept, run.max_scan, run.max_catch_up
+    );
+    run.assert_agree();
 }

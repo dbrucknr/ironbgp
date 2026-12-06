@@ -147,7 +147,18 @@ When a result is final is a property of the logs, not a tuned value
   `pv_lab_probe_pending` counts the marks not judged yet, and
   `pv_lab_probe_log_lag_seconds` shows how far behind each log is. A sink
   receipt waits until the sender's log reaches its time
-  (`pv_lab_probe_held_receipts`).
+  (`pv_lab_probe_held_receipts`). A held record that is rejected when its turn
+  comes is skipped and counted (`pv_lab_probe_log_errors_total`); the
+  receipts behind it are applied, as probe-judge applies them (one function,
+  `live::drain_held`, for both).
+- What the exporter holds does not grow with a window's length. Each open
+  window folds its probes once, in send order, as they become final, and
+  keeps only what `block_window` and `unblock_window` need of them: the first
+  loss, the deliveries after it, the first delivery. Probes every window has
+  folded are forgotten once `max(4 × --settle, 60 s)` behind the sink's log.
+  What stays is about that long of probes plus those not final yet, however
+  long a block stays open or an unblock goes without restoring. Each poll
+  looks only at the probes newly final.
 
 - A mark is accepted only once it is written and synced to `run/marks.log`.
   If the write fails, the mark is refused (HTTP 500), not applied, and
@@ -196,8 +207,10 @@ inferring exporter:
 - a 40-tick streak with every probe lost.
 
 They also cover a lagging sender log, a late mark, a receipt later than
-`--settle`, an unblock whose window a late block mark ends, and 300 seeded
-random streams. They run in `cargo test` (CI's Test job):
+`--settle`, an unblock whose window a late block mark ends, a rejected record
+among held receipts, an hour-long block and a ten-minute unblock that never
+restores (bounded state and per-poll work, judged as probe-judge judges them
+after most of their probes are forgotten), and 300 seeded random streams. They run in `cargo test` (CI's Test job):
 
 ```sh
 cargo test -p pathvector-lab --test live_replay

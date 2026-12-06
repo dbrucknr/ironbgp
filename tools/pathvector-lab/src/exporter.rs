@@ -348,14 +348,23 @@ impl State {
             self.reset();
             return;
         }
+        // A line Live rejects is counted by Live (`bad_lines`, including a
+        // sink record rejected when its turn comes); one that is not UTF-8
+        // never reaches it and is counted here.
         for l in a {
-            if l.and_then(|l| self.live.sent_line(&l)).is_err() {
-                self.errors += 1;
+            match l {
+                Ok(l) => {
+                    let _counted_by_live = self.live.sent_line(&l);
+                }
+                Err(_) => self.errors += 1,
             }
         }
         for l in b {
-            if l.and_then(|l| self.live.recv_line(&l)).is_err() {
-                self.errors += 1;
+            match l {
+                Ok(l) => {
+                    let _counted_by_live = self.live.recv_line(&l);
+                }
+                Err(_) => self.errors += 1,
             }
         }
         self.live.advance();
@@ -387,7 +396,7 @@ impl State {
              # TYPE pv_lab_probe_http_errors_total counter\n\
              pv_lab_probe_http_errors_total {}\n",
             u8::from(self.run.is_some()),
-            self.errors,
+            self.errors + self.live.bad_lines() as u64,
             self.persist_failures,
             self.marks_read_failures,
             self.http_errors,

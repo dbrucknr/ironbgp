@@ -36,11 +36,18 @@
 //!   (`pv_lab_probe_pending`), and `pv_lab_probe_log_lag_seconds` shows how
 //!   far behind each log is.
 //!
-//! Each rule is one function ([`applies`], [`late`], [`final_at`],
-//! [`block_final`], [`unblock_final`]) that the live judgement and
-//! [`offline`] both call, so the two cannot judge a log differently: a
+//! Each rule is one function ([`applies`], [`drain_held`], [`late`],
+//! [`final_at`], [`block_final`], [`unblock_step`]) that the live judgement
+//! and [`offline`] both call, so the two cannot judge a log differently: a
 //! snapshot of logs still being written is judged offline exactly as live
 //! judges them at that point.
+//!
+//! What it holds does not grow with a window's length: each open window
+//! folds its probes once, in send order, as they become final, keeping only
+//! what `block_window` / `unblock_window` need of them; probes every window
+//! has folded are forgotten once `keep` behind the sink's log. Offline judges
+//! the whole window with those functions, so the fold is checked against
+//! them.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
@@ -123,6 +130,109 @@ pub fn apply_recv_line(
     Ok(Applied::Other)
 }
 
+/// What one probe of an unblock's window, in send order, decides
+/// ([`unblock_step`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Lost, and final: look at the next probe.
+    Pass,
+    /// Not final yet: nothing after it can be judged.
+    Wait,
+    /// The first delivered probe, and final: the latency is its receipt.
+    Done,
+}
+
+/// The unblock rule for one probe of the window, the earlier ones having
+/// passed: a delivered probe is the result once no block mark can still end
+/// the window before it (`next_marked`, or it is final); a lost one passes
+/// once final.
+pub fn unblock_step(p: &Probe, next_marked: bool, fin: impl Fn(f64) -> bool) -> Step {
+    match p.received {
+        Some(_) if next_marked || fin(p.sent) => Step::Done,
+        None if fin(p.sent) => Step::Pass,
+        _ => Step::Wait,
+    }
+}
+
+/// Folds a block's window forward over `probes` (from its `next`): each
+/// final probe of it, in send order, once. What it keeps is what
+/// [`block_window`] reports for the live judgement: the first lost probe's
+/// send time (`effective_within`) and the deliveries after it
+/// (`delivered_after_block`). It stops at the first probe of the window not
+/// final yet. Returns the probes looked at.
+fn fold_block(w: &mut Window, probes: &[Probe], fin: impl Fn(f64) -> bool) -> u64 {
+    let mut n = 0;
+    for p in probes {
+        n += 1;
+        if w.holds(p) {
+            if !fin(p.sent) {
+                break;
+            }
+            match (p.received, w.first_lost) {
+                (None, None) => w.first_lost = Some(p.sent),
+                (Some(_), Some(_)) => w.after += 1,
+                _ => {}
+            }
+        }
+        w.next += 1;
+    }
+    n
+}
+
+/// Where an unblock's fold stopped ([`fold_unblock`]).
+enum Unblocked {
+    /// Its first delivered probe decided it ([`Step::Done`]): the latency.
+    Restored(f64),
+    /// A probe of it is not final yet ([`Step::Wait`]).
+    Waiting,
+    /// Every probe held passed: none delivered yet.
+    Exhausted,
+}
+
+/// Folds an unblock's window forward over `probes` (from its `next`) by
+/// [`unblock_step`], each probe once. Returns where it stopped and the
+/// probes looked at.
+fn fold_unblock(w: &mut Window, probes: &[Probe], fin: impl Fn(f64) -> bool) -> (Unblocked, u64) {
+    let mut n = 0;
+    for p in probes {
+        n += 1;
+        if w.holds(p) {
+            match unblock_step(p, w.end.is_some(), &fin) {
+                Step::Pass => {}
+                Step::Wait => return (Unblocked::Waiting, n),
+                Step::Done => {
+                    let r = p.received.expect("a delivered probe");
+                    return (Unblocked::Restored(r - w.t), n);
+                }
+            }
+        }
+        w.next += 1;
+    }
+    (Unblocked::Exhausted, n)
+}
+
+/// Applies the held sink lines the sender's log has reached ([`applies`]),
+/// in order, with `apply`; a line `apply` rejects is skipped and counted,
+/// never left to block the ones after it. Returns how many were rejected.
+pub fn drain_held(
+    held: &mut VecDeque<Line>,
+    send_clock: f64,
+    sender_stopped: bool,
+    mut apply: impl FnMut(&Line) -> Result<(), String>,
+) -> usize {
+    let mut rejected = 0;
+    while let Some(l) = held.pop_front() {
+        if !applies(l.t, send_clock, sender_stopped) {
+            held.push_front(l);
+            break;
+        }
+        if apply(&l).is_err() {
+            rejected += 1;
+        }
+    }
+    rejected
+}
+
 /// The latency of the unblock at `t` whose window ends at the next block
 /// mark `next` (None: not marked yet), once final: `Some(None)` is final and
 /// unresolved; None, not final yet. `fin` is [`final_at`] at the current
@@ -137,17 +247,10 @@ pub fn unblock_final(
 ) -> Option<Option<f64>> {
     let end = next.unwrap_or(f64::INFINITY);
     for p in probes.iter().filter(|p| p.sent >= t && p.sent < end) {
-        if p.received.is_some() {
-            // Final once nothing before it can still arrive (checked below,
-            // in order) and no block mark can still end the window before
-            // it.
-            if next.is_some() || fin(p.sent) {
-                return Some(unblock_window(probes, t, end).restored_within);
-            }
-            return None;
-        }
-        if !fin(p.sent) {
-            return None;
+        match unblock_step(p, next.is_some(), &fin) {
+            Step::Pass => {}
+            Step::Wait => return None,
+            Step::Done => return Some(unblock_window(probes, t, end).restored_within),
         }
     }
     // Nothing delivered: unresolved once the window is closed and every
@@ -226,13 +329,49 @@ pub enum MarkError {
     Late,
 }
 
+/// A window not judged yet, and how far its fold has got. Each final probe
+/// of it is folded once, in send order, and the fold keeps only what
+/// [`block_window`] and [`unblock_window`] need of the probes behind it, so
+/// what the window holds does not grow with its length.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    /// The mark's t.
+    t: f64,
+    /// The mark that ends it, once made: a block's unblock, an unblock's
+    /// next block.
+    end: Option<f64>,
+    /// The position (in all probes ever sent to the target) of the next probe
+    /// to fold; every probe before it is folded or outside the window.
+    next: usize,
+    /// A block's first lost probe's send time, once folded.
+    first_lost: Option<f64>,
+    /// A block's deliveries folded after its first loss.
+    after: usize,
+}
+
+impl Window {
+    fn new(t: f64, next: usize) -> Self {
+        Window {
+            t,
+            end: None,
+            next,
+            first_lost: None,
+            after: 0,
+        }
+    }
+
+    fn holds(&self, p: &Probe) -> bool {
+        p.sent >= self.t && self.end.is_none_or(|e| p.sent < e)
+    }
+}
+
 #[derive(Debug, Default)]
 struct Target {
     control: String,
-    /// Blocks not judged yet: (block t, unblock t once marked).
-    blocks: Vec<(f64, Option<f64>)>,
-    /// Unblocks not judged yet: (unblock t, next block t once marked).
-    unblocks: Vec<(f64, Option<f64>)>,
+    /// Blocks not judged yet.
+    blocks: Vec<Window>,
+    /// Unblocks not judged yet.
+    unblocks: Vec<Window>,
     hist: BTreeMap<Op, Histogram>,
     last: BTreeMap<Op, f64>,
     marks: BTreeMap<Op, u64>,
@@ -241,9 +380,10 @@ struct Target {
     received: u64,
     received_control: u64,
     control_lost: u64,
-    /// Control probes sent before this have had their fate counted.
-    control_judged: f64,
-    /// Whether a judged control probe was received.
+    /// The position (in all probes ever sent to the control) of the next
+    /// control probe whose fate to count; every one before it is counted.
+    control_next: usize,
+    /// Whether a counted control probe was received.
     control_up: bool,
 }
 
@@ -266,6 +406,10 @@ pub struct Live {
     forgotten: BTreeMap<String, u64>,
     late_receipts: u64,
     late_marks: u64,
+    /// Lines of either log that were not records, or were rejected: skipped.
+    bad_lines: usize,
+    /// Probes looked at by the folds: the work of judging.
+    scanned: u64,
     rows: VecDeque<Row>,
 }
 
@@ -283,7 +427,6 @@ impl Live {
                     t.clone(),
                     Target {
                         control: c.clone(),
-                        control_judged: f64::NEG_INFINITY,
                         ..Target::default()
                     },
                 )
@@ -300,6 +443,8 @@ impl Live {
             forgotten: BTreeMap::new(),
             late_receipts: 0,
             late_marks: 0,
+            bad_lines: 0,
+            scanned: 0,
             rows: VecDeque::new(),
         }
     }
@@ -310,34 +455,39 @@ impl Live {
     ///
     /// If it is not a sender record.
     pub fn sent_line(&mut self, raw: &str) -> Result<(), String> {
-        let l = Join::line(raw)?;
-        self.join.sent(&l)?;
-        self.send_clock = self.send_clock.max(l.t);
-        self.apply_held()
+        let r = Join::line(raw).and_then(|l| {
+            self.join.sent(&l)?;
+            self.send_clock = self.send_clock.max(l.t);
+            Ok(())
+        });
+        if r.is_err() {
+            self.bad_lines += 1;
+        }
+        self.apply_held();
+        r
     }
 
     /// Adds a line of the sink's log. It is applied once the sender's log
-    /// reaches it.
+    /// reaches it; a record then rejected is counted ([`Live::bad_lines`])
+    /// and skipped, as [`offline`] does.
     ///
     /// # Errors
     ///
-    /// If it is not a sink record.
+    /// If it is not a record at all (counted too).
     pub fn recv_line(&mut self, raw: &str) -> Result<(), String> {
-        self.held.push_back(Join::line(raw)?);
-        self.apply_held()
+        let l = Join::line(raw).inspect_err(|_| self.bad_lines += 1)?;
+        self.held.push_back(l);
+        self.apply_held();
+        Ok(())
     }
 
-    fn apply_held(&mut self) -> Result<(), String> {
-        let all = self.join.streams.sender_stopped;
-        while self
-            .held
-            .front()
-            .is_some_and(|l| applies(l.t, self.send_clock, all))
-        {
-            let l = self.held.pop_front().expect("front");
-            self.apply_recv(&l)?;
-        }
-        Ok(())
+    fn apply_held(&mut self) {
+        let mut held = std::mem::take(&mut self.held);
+        let stopped = self.join.streams.sender_stopped;
+        let send_clock = self.send_clock;
+        let rejected = drain_held(&mut held, send_clock, stopped, |l| self.apply_recv(l));
+        self.bad_lines += rejected;
+        self.held = held;
     }
 
     fn apply_recv(&mut self, l: &Line) -> Result<(), String> {
@@ -392,6 +542,10 @@ impl Live {
     /// Never: `dst` was looked up first.
     pub fn mark(&mut self, dst: &str, op: Op, t: f64) -> Result<(), MarkError> {
         self.admit_mark(dst, t)?;
+        // An admitted mark's t is after every final probe's send time
+        // (`t + settle > recv_clock >= sent + settle`), so no probe a window
+        // has folded can fall outside the window this mark ends.
+        let first = self.join.first_index(dst);
         let tg = self.targets.get_mut(dst).expect("a target");
         *tg.marks.entry(op).or_default() += 1;
         match op {
@@ -401,31 +555,27 @@ impl Live {
                 let open: Vec<f64> = tg
                     .blocks
                     .iter()
-                    .filter(|b| b.1.is_none())
-                    .map(|b| b.0)
+                    .filter(|b| b.end.is_none())
+                    .map(|b| b.t)
                     .collect();
-                tg.blocks.retain(|b| b.1.is_some());
+                tg.blocks.retain(|b| b.end.is_some());
                 for b in open {
                     self.record(dst, Op::Block, b, None);
                 }
                 let tg = self.targets.get_mut(dst).expect("a target");
                 for u in &mut tg.unblocks {
-                    u.1.get_or_insert(t);
+                    u.end.get_or_insert(t);
                 }
-                tg.blocks.push((t, None));
+                tg.blocks.push(Window::new(t, first));
             }
             Op::Unblock => {
                 for b in &mut tg.blocks {
-                    b.1.get_or_insert(t);
+                    b.end.get_or_insert(t);
                 }
-                tg.unblocks.push((t, None));
+                tg.unblocks.push(Window::new(t, first));
             }
         }
         Ok(())
-    }
-
-    fn final_at(&self, sent: f64) -> bool {
-        final_at(sent, self.settle, self.recv_clock)
     }
 
     /// Judges every window whose result is final, and forgets probes no
@@ -459,76 +609,98 @@ impl Live {
     }
 
     fn advance_target(&mut self, dst: &str) {
-        let empty = Vec::new();
-        let probes: &[Probe] = self.join.streams.by_dst.get(dst).unwrap_or(&empty);
-        let mut done = Vec::new();
-        for &(t, until) in &self.targets[dst].blocks {
-            let Some(until) = until else { continue };
-            if block_final(until, self.send_clock, |s| self.final_at(s)) {
-                done.push((t, block_window(probes, t, until)));
+        let (settle, recv_clock, send_clock) = (self.settle, self.recv_clock, self.send_clock);
+        let fin = |s: f64| final_at(s, settle, recv_clock);
+        let join = &self.join;
+        let tg = self.targets.get_mut(dst).expect("a target");
+        let mut scanned = 0;
+        // Each window folds the probes it has not folded yet, and is judged
+        // once final: the work is the probes newly final, not the window.
+        let mut blocks = Vec::new();
+        tg.blocks.retain_mut(|w| {
+            scanned += fold_block(w, join.probes_from(dst, w.next), fin);
+            let done = w.end.is_some_and(|u| block_final(u, send_clock, fin));
+            if done {
+                blocks.push(*w);
             }
-        }
+            !done
+        });
         let mut unblocks = Vec::new();
-        for &(t, next) in &self.targets[dst].unblocks {
-            if let Some(latency) =
-                unblock_final(probes, t, next, self.send_clock, |s| self.final_at(s))
-            {
-                unblocks.push((t, latency));
+        tg.unblocks.retain_mut(|w| {
+            let (fold, n) = fold_unblock(w, join.probes_from(dst, w.next), fin);
+            scanned += n;
+            let latency = match fold {
+                Unblocked::Restored(l) => Some(Some(l)),
+                Unblocked::Waiting => None,
+                // Nothing delivered: unresolved once the window is closed
+                // and every probe of it is in the sender's log and final.
+                Unblocked::Exhausted => w
+                    .end
+                    .is_some_and(|n| block_final(n, send_clock, fin))
+                    .then_some(None),
+            };
+            if let Some(l) = latency {
+                unblocks.push((w.t, l));
             }
-        }
-        for (t, w) in done {
-            let tg = self.targets.get_mut(dst).expect("a target");
-            tg.blocks.retain(|b| b.0.to_bits() != t.to_bits());
-            tg.delivered_after_block += w.delivered_after_block;
-            self.record(dst, Op::Block, t, w.effective_within);
-        }
-        for (t, latency) in unblocks {
-            self.targets
-                .get_mut(dst)
-                .expect("a target")
-                .unblocks
-                .retain(|u| u.0.to_bits() != t.to_bits());
-            self.record(dst, Op::Unblock, t, latency);
-        }
+            latency.is_none()
+        });
 
         // Control probes whose fate is final: lost unless received, once
         // one sent before has been (the path was up: the probes the sender
         // sent before the sink or the route was there are not losses).
-        let control = self.targets[dst].control.clone();
-        let cprobes: &[Probe] = self.join.streams.by_dst.get(&control).unwrap_or(&empty);
-        let from = self.targets[dst].control_judged;
-        let (mut lost, mut judged, mut up) = (0, from, self.targets[dst].control_up);
-        for p in cprobes.iter().filter(|p| p.sent > from) {
-            if !self.final_at(p.sent) {
+        let (mut lost, mut up) = (0, tg.control_up);
+        for p in join.probes_from(&tg.control, tg.control_next) {
+            scanned += 1;
+            if !fin(p.sent) {
                 break;
             }
             up |= p.received.is_some();
             lost += u64::from(up && p.received.is_none());
-            judged = p.sent;
+            tg.control_next += 1;
         }
-        let tg = self.targets.get_mut(dst).expect("a target");
         tg.control_lost += lost;
-        tg.control_judged = judged;
         tg.control_up = up;
+        self.scanned += scanned;
+
+        for w in blocks {
+            self.targets
+                .get_mut(dst)
+                .expect("a target")
+                .delivered_after_block += w.after;
+            self.record(dst, Op::Block, w.t, w.first_lost.map(|s| s - w.t));
+        }
+        for (t, latency) in unblocks {
+            self.record(dst, Op::Unblock, t, latency);
+        }
     }
 
+    /// Forgets the probes no window or count still needs: those every fold
+    /// has passed, once `keep` behind the sink's log (kept that long only so
+    /// that a very late receipt is told from an unexpected one). What stays
+    /// is bounded by `keep` and the probes not final yet, whatever the
+    /// windows' lengths.
     fn forget(&mut self) {
         let horizon = self.recv_clock - self.keep;
         let dsts: Vec<String> = self.join.streams.by_dst.keys().cloned().collect();
         for dst in dsts {
-            let mut before = horizon;
+            let mut pin = usize::MAX;
             if let Some(tg) = self.targets.get(&dst) {
-                for &(t, _) in tg.blocks.iter().chain(&tg.unblocks) {
-                    before = before.min(t);
+                for w in tg.blocks.iter().chain(&tg.unblocks) {
+                    pin = pin.min(w.next);
                 }
             }
             if let Some(tg) = self.targets.values().find(|t| t.control == dst) {
-                before = before.min(tg.control_judged);
+                pin = pin.min(tg.control_next);
             }
             let v = &self.join.streams.by_dst[&dst];
-            if let Some(last) = v.iter().take_while(|p| p.sent < before).last() {
-                self.forgotten.insert(dst.clone(), last.seq);
-                self.join.drop_before(&dst, before);
+            let n = v
+                .iter()
+                .take_while(|p| p.sent < horizon)
+                .count()
+                .min(pin.saturating_sub(self.join.first_index(&dst)));
+            if n > 0 {
+                self.forgotten.insert(dst.clone(), v[n - 1].seq);
+                self.join.drop_front(&dst, n);
             }
         }
     }
@@ -585,6 +757,24 @@ impl Live {
     #[must_use]
     pub fn kept(&self) -> usize {
         self.join.streams.by_dst.values().map(Vec::len).sum()
+    }
+
+    /// Sink lines held: the sender's log has not reached them yet.
+    #[must_use]
+    pub fn held_receipts(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Lines of either log skipped: not records, or rejected when applied.
+    #[must_use]
+    pub fn bad_lines(&self) -> usize {
+        self.bad_lines
+    }
+
+    /// Probes the folds have looked at, in all: the judging work done.
+    #[must_use]
+    pub fn scanned(&self) -> u64 {
+        self.scanned
     }
 
     /// The Prometheus text exposition, at wall-clock time `now`.
@@ -793,25 +983,25 @@ pub fn offline(
             Err(_) => bad_lines += 1,
         }
     }
-    // Sink lines in order, as the live judgement holds and applies them.
+    // Sink lines in order, held and applied as the live judgement does
+    // ([`drain_held`]): a record rejected is skipped and counted.
     let stopped = join.streams.sender_stopped;
-    let (mut recv_clock, mut late_receipts, mut held) = (f64::NEG_INFINITY, 0, 0);
+    let mut queue = VecDeque::new();
     for raw in recv_log.lines().filter(|l| !l.trim().is_empty()) {
-        let Ok(l) = Join::line(raw) else {
-            bad_lines += 1;
-            continue;
-        };
-        if held > 0 || !applies(l.t, send_clock, stopped) {
-            held += 1;
-            continue;
-        }
-        recv_clock = recv_clock.max(l.t);
-        match apply_recv_line(&mut join, &l, settle, |_, _| false) {
-            Ok(Applied::Late) => late_receipts += 1,
-            Ok(_) => {}
+        match Join::line(raw) {
+            Ok(l) => queue.push_back(l),
             Err(_) => bad_lines += 1,
         }
     }
+    let (mut recv_clock, mut late_receipts) = (f64::NEG_INFINITY, 0);
+    bad_lines += drain_held(&mut queue, send_clock, stopped, |l| {
+        recv_clock = recv_clock.max(l.t);
+        if apply_recv_line(&mut join, l, settle, |_, _| false)? == Applied::Late {
+            late_receipts += 1;
+        }
+        Ok(())
+    });
+    let held = queue.len();
     let streams = join.streams;
     let fin = |sent: f64| final_at(sent, settle, recv_clock);
     let empty = Vec::new();
