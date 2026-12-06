@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use pathvector_types::{
     AfiSafi, Aggregator, As4Path, AsPath, AsPathSegment, Asn, Community, ExtendedCommunity,
-    LargeCommunities, LargeCommunity, NextHop, Nlri, Origin,
+    LargeCommunities, LargeCommunity, NextHop, Nlri, Origin, PeerType,
 };
 
 use super::as_rules::apply_receive_rules;
@@ -79,8 +79,10 @@ pub(super) enum UpdateDecodeOutcome {
     },
 }
 
-/// The approach for an attribute whose value is malformed, by type (RFC 7606
-/// §7, and the attribute's own specification).
+/// The approach for an attribute whose value is malformed, by type, when it
+/// comes from an internal neighbor (RFC 7606 §7, and the attribute's own
+/// specification). [`attribute_policy`] applies the external-neighbor rules
+/// of §7.5, §7.9 and §7.10 on top.
 fn rfc7606_policy(type_code: u8) -> AttributeErrorPolicy {
     match type_code {
         // §7.1–§7.5 (ORIGIN, AS_PATH, NEXT_HOP, MULTI_EXIT_DISC,
@@ -94,6 +96,11 @@ fn rfc7606_policy(type_code: u8) -> AttributeErrorPolicy {
         | ATTR_COMMUNITY
         | ATTR_EXTENDED_COMMUNITIES
         | ATTR_LARGE_COMMUNITY
+        // §7.9 ORIGINATOR_ID and §7.10 CLUSTER_LIST, "if received from an
+        // internal neighbor ... If malformed, the UPDATE message SHALL be
+        // handled using the approach of 'treat-as-withdraw'".
+        | ATTR_ORIGINATOR_ID
+        | ATTR_CLUSTER_LIST
         // MP_REACH_NLRI: only reached for a family whose encoding is not
         // implemented (see `MpAttrError`); an incorrect attribute of any
         // other family resets the session.
@@ -110,6 +117,42 @@ fn rfc7606_policy(type_code: u8) -> AttributeErrorPolicy {
         | ATTR_ONLY_TO_CUSTOMER => AttributeErrorPolicy::TreatAsWithdraw,
         // Everything else (optional): attribute discard
         _ => AttributeErrorPolicy::AttributeDiscard,
+    }
+}
+
+/// Whether RFC 7606 counts `peer_type` as an *external* neighbor for this
+/// attribute, so that the attribute is discarded rather than judged:
+///
+/// * §7.5 `LOCAL_PREF`: "if the `LOCAL_PREF` attribute is received from an
+///   external neighbor, it SHALL be discarded using the approach of
+///   'attribute discard'".
+/// * §7.9 `ORIGINATOR_ID` and §7.10 `CLUSTER_LIST`: "if the `ORIGINATOR_ID`
+///   [`CLUSTER_LIST`] attribute is received from an external neighbor, it
+///   SHALL be discarded using the approach of 'attribute discard'".
+///
+/// A confederation member is internal for `LOCAL_PREF` (RFC 4271 §5.1.5 and
+/// RFC 5065 §5.2 lift the restriction for it) and external for
+/// `ORIGINATOR_ID` and `CLUSTER_LIST`, as the daemon already treats it
+/// (ADR-059). `Local` never sends an UPDATE; it gets the internal rules, the
+/// strictest.
+const fn is_external_neighbor_for(type_code: u8, peer_type: PeerType) -> bool {
+    match type_code {
+        ATTR_LOCAL_PREF => matches!(peer_type, PeerType::External),
+        ATTR_ORIGINATOR_ID | ATTR_CLUSTER_LIST => {
+            matches!(peer_type, PeerType::External | PeerType::ConfedMember)
+        }
+        _ => false,
+    }
+}
+
+/// The approach for a malformed attribute of `type_code` from a neighbor of
+/// `peer_type`: attribute discard from a neighbor that §7.5, §7.9 or §7.10
+/// call external, [`rfc7606_policy`] otherwise.
+fn attribute_policy(type_code: u8, peer_type: PeerType) -> AttributeErrorPolicy {
+    if is_external_neighbor_for(type_code, peer_type) {
+        AttributeErrorPolicy::AttributeDiscard
+    } else {
+        rfc7606_policy(type_code)
     }
 }
 
@@ -222,9 +265,15 @@ impl UpdateMessage {
     /// §4): it sets the width of every ASN in `AS_PATH` and `AGGREGATOR`
     /// (RFC 7606 §7.7 lengths included) and decides how `AS4_PATH` /
     /// `AS4_AGGREGATOR` are consumed (see [`reconcile_as4_attributes`]).
+    ///
+    /// `peer_type` is the kind of neighbor that sent the UPDATE: RFC 7606
+    /// §7.5, §7.9 and §7.10 handle a malformed `LOCAL_PREF`, `ORIGINATOR_ID`
+    /// or `CLUSTER_LIST` differently from internal and external neighbors
+    /// (see [`attribute_policy`]).
     pub(super) fn decode(
         cur: &mut Cursor<'_>,
         asn_width: AsnWidth,
+        peer_type: PeerType,
     ) -> Result<UpdateDecodeOutcome, CodecError> {
         // Withdrawn routes — structural error → session reset.
         let withdrawn_len = cur.read_u16()? as usize;
@@ -236,7 +285,7 @@ impl UpdateMessage {
         // collected for RFC 7606 handling.
         let attrs_len = cur.read_u16()? as usize;
         let (attributes, attr_errors) =
-            decode_path_attributes(cur.read_bytes(attrs_len)?, asn_width);
+            decode_path_attributes(cur.read_bytes(attrs_len)?, asn_width, peer_type);
 
         // Announced NLRIs — structural error → session reset.
         let announced = decode_nlri_list_v4(cur)?;
@@ -469,6 +518,7 @@ fn length_conflict(conflict: LengthConflict<'_>, seen: &[bool; 256]) -> Attribut
 fn decode_path_attributes(
     field: &[u8],
     asn_width: AsnWidth,
+    peer_type: PeerType,
 ) -> (Vec<PathAttribute>, Vec<AttributeDecodeError>) {
     let mut attrs = Vec::new();
     let mut errors: Vec<AttributeDecodeError> = Vec::new();
@@ -528,8 +578,12 @@ fn decode_path_attributes(
                 // §3(c) ends "unless the specification for the attribute
                 // mandates different handling": §5.3 makes a multiprotocol
                 // attribute with such flags incorrect.
+                // §7.5, §7.9 and §7.10 do too: from an external neighbor the
+                // attribute "SHALL be discarded", whatever it holds.
                 let policy = if is_multiprotocol(type_code) {
                     incorrect_multiprotocol(wire)
+                } else if is_external_neighbor_for(type_code, peer_type) {
+                    AttributeErrorPolicy::AttributeDiscard
                 } else {
                     AttributeErrorPolicy::TreatAsWithdraw
                 };
@@ -565,7 +619,7 @@ fn decode_path_attributes(
             _ => decode_attr_value(flags, type_code, &mut Cursor::new(value), asn_width).map_err(
                 |e| AttributeDecodeError {
                     type_code,
-                    policy: rfc7606_policy(type_code),
+                    policy: attribute_policy(type_code, peer_type),
                     detail: error_detail(&e),
                 },
             ),
@@ -628,6 +682,7 @@ fn decode_attr_value(
         }
 
         ATTR_LOCAL_PREF => {
+            // RFC 7606 §7.5: "malformed if its length is not equal to 4".
             if cur.remaining() != 4 {
                 return Err(CodecError::InvalidAttribute {
                     type_code,
@@ -705,6 +760,7 @@ fn decode_attr_value(
         }
 
         ATTR_ORIGINATOR_ID => {
+            // RFC 7606 §7.9: "malformed if its length is not equal to 4".
             if cur.remaining() != 4 {
                 return Err(CodecError::InvalidAttribute {
                     type_code,
@@ -715,10 +771,12 @@ fn decode_attr_value(
         }
 
         ATTR_CLUSTER_LIST => {
-            if !cur.remaining().is_multiple_of(4) {
+            // RFC 7606 §7.10: "malformed if its length is not a non-zero
+            // multiple of 4".
+            if cur.remaining() == 0 || !cur.remaining().is_multiple_of(4) {
                 return Err(CodecError::InvalidAttribute {
                     type_code,
-                    detail: "CLUSTER_LIST length must be a multiple of 4",
+                    detail: "CLUSTER_LIST length must be a non-zero multiple of 4",
                 });
             }
             let mut ids = Vec::with_capacity(cur.remaining() / 4);
@@ -1049,9 +1107,10 @@ fn encode_path_attributes(attrs: &[PathAttribute], asn_width: AsnWidth) -> Vec<u
     let rest = attrs.iter().filter(|a| !is_mp_nlri_attribute(a));
     for attr in mp.chain(rest) {
         let skip = match attr {
-            // RFC 7606 §7.8, §7.14, RFC 8092 §6: a community attribute with no
-            // entries is malformed to its receiver.
+            // RFC 7606 §7.8, §7.10, §7.14, RFC 8092 §6: a community attribute
+            // or a CLUSTER_LIST with no entries is malformed to its receiver.
             PathAttribute::Communities(c) => c.is_empty(),
+            PathAttribute::ClusterList(ids) => ids.is_empty(),
             PathAttribute::ExtendedCommunities(c) => c.is_empty(),
             PathAttribute::LargeCommunities(c) => c.is_empty(),
             PathAttribute::As4Path(p) => asn_width.is_four() || p.is_empty(),
@@ -1458,7 +1517,7 @@ mod tests {
         let encoded = msg.encode_with(AsnWidth::Four);
         let mut cur = Cursor::new(&encoded[19..]);
         assert_eq!(
-            UpdateMessage::decode(&mut cur, AsnWidth::Four).unwrap(),
+            UpdateMessage::decode(&mut cur, AsnWidth::Four, PeerType::Internal).unwrap(),
             UpdateDecodeOutcome::Clean(msg)
         );
     }
@@ -1472,7 +1531,7 @@ mod tests {
             update,
             treat_as_withdraw,
             ..
-        } = UpdateMessage::decode(&mut cur, AsnWidth::Four).unwrap()
+        } = UpdateMessage::decode(&mut cur, AsnWidth::Four, PeerType::Internal).unwrap()
         else {
             panic!("a set must be flagged");
         };
@@ -1661,7 +1720,7 @@ mod tests {
         let encoded = msg.encode_with(AsnWidth::Four);
         let mut cur = Cursor::new(&encoded[19..]);
         assert_eq!(
-            UpdateMessage::decode(&mut cur, AsnWidth::Four).unwrap(),
+            UpdateMessage::decode(&mut cur, AsnWidth::Four, PeerType::Internal).unwrap(),
             UpdateDecodeOutcome::Clean(UpdateMessage {
                 withdrawn: vec![],
                 attributes: vec![PathAttribute::Unknown {
@@ -1848,7 +1907,7 @@ mod tests {
         width: AsnWidth,
     ) -> Result<UpdateDecodeOutcome, CodecError> {
         let mut cur = Cursor::new(body);
-        UpdateMessage::decode(&mut cur, width)
+        UpdateMessage::decode(&mut cur, width, PeerType::Internal)
     }
 
     /// Build an UPDATE body: no withdrawn routes, one path attribute (short len).
@@ -1953,6 +2012,7 @@ mod tests {
         );
     }
 
+    /// RFC 7606 §7.5, from an internal neighbor (`decode_raw`'s).
     #[test]
     fn test_local_pref_too_short_is_treat_as_withdraw() {
         let body = update_with_attr(FLAGS_WKM, ATTR_LOCAL_PREF, &[0u8; 3]);
@@ -2491,20 +2551,36 @@ mod tests {
         roundtrip(msg);
     }
 
-    /// Empty `CLUSTER_LIST` round-trips without error.
+    /// RFC 7606 §7.10: a `CLUSTER_LIST` from an internal neighbor "SHALL be
+    /// considered malformed if its length is not a non-zero multiple of 4",
+    /// so an empty list is never put on the wire: the encoder leaves it out,
+    /// and the rest of the UPDATE is sent as it was.
     #[test]
-    fn test_empty_cluster_list_roundtrip() {
-        let msg = UpdateMessage {
+    fn test_empty_cluster_list_is_not_sent() {
+        let update = |attributes| UpdateMessage {
             withdrawn: vec![],
-            attributes: vec![
+            attributes,
+            announced: vec![nlri4("10.0.0.0/8")],
+        };
+        let mandatory = || {
+            vec![
                 PathAttribute::Origin(Origin::Igp),
                 PathAttribute::AsPath(AsPath::new()),
                 PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 1)),
-                PathAttribute::ClusterList(vec![]),
-            ],
-            announced: vec![nlri4("10.0.0.0/8")],
+            ]
         };
-        roundtrip(msg);
+        let sent = update([mandatory(), vec![PathAttribute::ClusterList(vec![])]].concat());
+        let wire = sent.encode_with(AsnWidth::Four);
+        assert_eq!(
+            wire,
+            update(mandatory()).encode_with(AsnWidth::Four),
+            "an empty CLUSTER_LIST must add nothing to the UPDATE"
+        );
+        let mut cur = Cursor::new(&wire[19..]);
+        assert_eq!(
+            UpdateMessage::decode(&mut cur, AsnWidth::Four, PeerType::Internal).unwrap(),
+            UpdateDecodeOutcome::Clean(update(mandatory()))
+        );
     }
 
     /// `ORIGINATOR_ID` with wrong length (3 bytes instead of 4) is rejected.
@@ -2528,7 +2604,7 @@ mod tests {
         msg.extend_from_slice(attr);
 
         let mut cur = Cursor::new(&msg[19..]);
-        let result = UpdateMessage::decode(&mut cur, AsnWidth::Four);
+        let result = UpdateMessage::decode(&mut cur, AsnWidth::Four, PeerType::Internal);
         assert!(
             result.is_err() || matches!(result, Ok(UpdateDecodeOutcome::Partial { .. })),
             "ORIGINATOR_ID with 3-byte value must be an error or partial decode"
@@ -2556,7 +2632,7 @@ mod tests {
         msg.extend_from_slice(attr);
 
         let mut cur = Cursor::new(&msg[19..]);
-        let result = UpdateMessage::decode(&mut cur, AsnWidth::Four);
+        let result = UpdateMessage::decode(&mut cur, AsnWidth::Four, PeerType::Internal);
         assert!(
             result.is_err() || matches!(result, Ok(UpdateDecodeOutcome::Partial { .. })),
             "CLUSTER_LIST with a length not a multiple of 4 must be an error or partial decode"
@@ -2940,7 +3016,7 @@ mod prop_tests {
         fn prop_withdraw_only_update_roundtrip(msg in arb_withdraw_only_update()) {
             let encoded = msg.encode_with(AsnWidth::Four);
             let mut cur = Cursor::new(&encoded[19..]);
-            let decoded = UpdateMessage::decode(&mut cur, AsnWidth::Four)
+            let decoded = UpdateMessage::decode(&mut cur, AsnWidth::Four, PeerType::Internal)
                 .expect("structural decode error on well-formed message");
             prop_assert_eq!(decoded, UpdateDecodeOutcome::Clean(msg));
         }
@@ -2950,7 +3026,7 @@ mod prop_tests {
         fn prop_announce_update_roundtrip(msg in arb_announce_update()) {
             let encoded = msg.encode_with(AsnWidth::Four);
             let mut cur = Cursor::new(&encoded[19..]);
-            let decoded = UpdateMessage::decode(&mut cur, AsnWidth::Four)
+            let decoded = UpdateMessage::decode(&mut cur, AsnWidth::Four, PeerType::Internal)
                 .expect("structural decode error on well-formed message");
             prop_assert_eq!(decoded, UpdateDecodeOutcome::Clean(msg));
         }
@@ -2960,7 +3036,7 @@ mod prop_tests {
         fn prop_encode_is_idempotent(msg in arb_announce_update()) {
             let first = msg.encode_with(AsnWidth::Four);
             let mut cur = Cursor::new(&first[19..]);
-            let roundtripped = match UpdateMessage::decode(&mut cur, AsnWidth::Four).unwrap() {
+            let roundtripped = match UpdateMessage::decode(&mut cur, AsnWidth::Four, PeerType::Internal).unwrap() {
                 UpdateDecodeOutcome::Clean(m) => m,
                 UpdateDecodeOutcome::Partial { .. } => panic!("expected Clean, got Partial"),
             };
@@ -2985,16 +3061,17 @@ mod prop_tests {
             };
             let encoded = msg.encode_with(AsnWidth::Four);
             let mut cur = Cursor::new(&encoded[19..]);
-            let decoded = UpdateMessage::decode(&mut cur, AsnWidth::Four)
+            let decoded = UpdateMessage::decode(&mut cur, AsnWidth::Four, PeerType::Internal)
                 .expect("structural decode error on well-formed message");
             prop_assert_eq!(decoded, UpdateDecodeOutcome::Clean(msg));
         }
 
-        /// `CLUSTER_LIST` round-trips for any list of `CLUSTER_ID`s, including
-        /// the empty list and lists long enough to span multiple 4-byte
-        /// alignment boundaries.
+        /// `CLUSTER_LIST` round-trips for any non-empty list of `CLUSTER_ID`s,
+        /// including lists long enough to span multiple 4-byte alignment
+        /// boundaries. (An empty list is malformed, RFC 7606 §7.10, and is
+        /// not sent: `test_empty_cluster_list_is_not_sent`.)
         #[test]
-        fn prop_cluster_list_roundtrip(ids in proptest::collection::vec(proptest::num::u32::ANY, 0..16)) {
+        fn prop_cluster_list_roundtrip(ids in proptest::collection::vec(proptest::num::u32::ANY, 1..16)) {
             let msg = UpdateMessage {
                 withdrawn: vec![],
                 attributes: vec![
@@ -3007,7 +3084,7 @@ mod prop_tests {
             };
             let encoded = msg.encode_with(AsnWidth::Four);
             let mut cur = Cursor::new(&encoded[19..]);
-            let decoded = UpdateMessage::decode(&mut cur, AsnWidth::Four)
+            let decoded = UpdateMessage::decode(&mut cur, AsnWidth::Four, PeerType::Internal)
                 .expect("structural decode error on well-formed message");
             prop_assert_eq!(decoded, UpdateDecodeOutcome::Clean(msg));
         }
@@ -3071,7 +3148,8 @@ mod prop_tests {
 
     fn decode_outcome(body: &[u8]) -> UpdateDecodeOutcome {
         let mut cur = Cursor::new(body);
-        UpdateMessage::decode(&mut cur, AsnWidth::Four).expect("structural decode error")
+        UpdateMessage::decode(&mut cur, AsnWidth::Four, PeerType::Internal)
+            .expect("structural decode error")
     }
 
     proptest! {

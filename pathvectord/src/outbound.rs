@@ -2861,7 +2861,12 @@ mod packer_tests {
         if wire.len() > max_len {
             return Err(format!("UPDATE of {} octets > {max_len}", wire.len()));
         }
-        match BgpMessage::decode_with_limit_and_caps(&wire, max_len, AsnWidth::Four) {
+        match BgpMessage::decode_with_limit_and_caps(
+            &wire,
+            max_len,
+            AsnWidth::Four,
+            PeerType::Internal,
+        ) {
             Ok(BgpMessage::Update(update)) => Ok(update),
             other => Err(format!("UPDATE does not decode cleanly: {other:?}")),
         }

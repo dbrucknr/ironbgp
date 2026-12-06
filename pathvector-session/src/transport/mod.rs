@@ -2344,6 +2344,8 @@ impl<T: BgpTransport> Session<T> {
                         link.out.set_send_limit(send_limit);
                         link.reader.set_asn_width(asn_width);
                         link.out.set_asn_width(asn_width);
+                        // RFC 7606 §7.5, §7.9, §7.10 depend on it.
+                        link.reader.set_peer_type(info.peer_type);
                     }
                     info.local_addr = self.local_addr;
                     // A queue of this session's own: nothing queued for an

@@ -7,6 +7,7 @@
 use std::io;
 
 use bytes::{BufMut, BytesMut};
+use pathvector_types::PeerType;
 use tokio_util::codec::{Decoder, Encoder};
 
 use crate::message::{AsnWidth, BgpMessage, CodecError, DecodeFailure, MessageSizeLimit};
@@ -91,6 +92,7 @@ pub struct BgpCodec {
     receive_limit: MessageSizeLimit,
     send_limit: MessageSizeLimit,
     asn_width: AsnWidth,
+    peer_type: PeerType,
 }
 
 impl BgpCodec {
@@ -106,6 +108,9 @@ impl BgpCodec {
             receive_limit: MessageSizeLimit::Standard,
             send_limit: MessageSizeLimit::Standard,
             asn_width: AsnWidth::Four,
+            // Replaced once Established, before any UPDATE is acted on: the
+            // FSM answers an UPDATE in any earlier state with an FSM Error.
+            peer_type: PeerType::Internal,
         }
     }
 
@@ -134,6 +139,15 @@ impl BgpCodec {
     #[must_use]
     pub fn asn_width(&self) -> AsnWidth {
         self.asn_width
+    }
+
+    /// Set what kind of neighbor the peer is, decided from the OPEN exchange
+    /// ([`SessionInfo::peer_type`](crate::fsm::SessionInfo::peer_type)).
+    /// It selects how a malformed `LOCAL_PREF`, `ORIGINATOR_ID` or
+    /// `CLUSTER_LIST` is handled (RFC 7606 §7.5, §7.9, §7.10). Call once
+    /// Established. Until then the codec assumes `Internal`.
+    pub fn set_peer_type(&mut self, peer_type: PeerType) {
+        self.peer_type = peer_type;
     }
 }
 
@@ -171,7 +185,7 @@ impl Decoder for BgpCodec {
         }
 
         let frame = src.split_to(msg_len);
-        BgpMessage::decode_with_limit_and_caps(&frame, max_msg_len, self.asn_width)
+        BgpMessage::decode_with_limit_and_caps(&frame, max_msg_len, self.asn_width, self.peer_type)
             .map(Some)
             .map_err(|error| DecodeFailure::classify(&frame, error).into())
     }

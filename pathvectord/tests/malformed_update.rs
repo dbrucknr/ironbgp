@@ -38,6 +38,15 @@ const COMMUNITY_OVERRUN: [u8; 7] = [0xC0, 0x08, 8, 0xFD, 0xE9, 0x00, 0x01];
 /// COMMUNITY of three octets, not a multiple of four (RFC 7606 §7.8).
 const COMMUNITY_SHORT: [u8; 6] = [0xC0, 0x08, 3, 0xFD, 0xE9, 0x00];
 
+/// LOCAL_PREF of three octets, not 4 (RFC 7606 §7.5).
+const LOCAL_PREF_SHORT: [u8; 6] = [0x40, 0x05, 3, 0x00, 0x01, 0x2C];
+
+/// MULTI_EXIT_DISC 7, to tell a replacement route from the one it replaces.
+const MED_7: [u8; 7] = [0x80, 0x04, 4, 0, 0, 0, 7];
+
+/// The daemon's own AS in these tests' config: a peer in it is internal.
+const LOCAL_AS: u16 = 65001;
+
 const KEPT: [u8; 4] = [24, 198, 51, 100];
 const REPLACED: [u8; 4] = [24, 203, 0, 113];
 const LATER: [u8; 4] = [24, 192, 0, 2];
@@ -206,6 +215,91 @@ async fn a_malformed_community_withdraws_the_route_it_was_replacing() {
     )
     .await;
     wait_for_routes(&mut daemon, &["2001:db8:1::/48"]).await;
+}
+
+/// RFC 7606 §7.5: "if the LOCAL_PREF attribute is received from an external
+/// neighbor, it SHALL be discarded using the approach of 'attribute
+/// discard'". The UPDATE is still processed: the route it carries replaces
+/// the one before it and stays installed, without a LOCAL_PREF from the peer.
+#[tokio::test]
+async fn an_external_peers_malformed_local_pref_is_discarded_and_the_route_stays() {
+    let peer = FakePeer::bind().await;
+    let (_site, mut daemon, mut session) = daemon_with_routes(&peer).await;
+
+    send(
+        &mut session,
+        &update_frame(
+            &[&ORIGIN_IGP, &AS_PATH, &NEXT_HOP, &MED_7, &LOCAL_PREF_SHORT],
+            &KEPT,
+        ),
+    )
+    .await;
+
+    // The replacement, told by its MED, is what the daemon now holds.
+    let route = wait_for_med(&mut daemon, "198.51.100.0/24", 7).await;
+    assert_eq!(route.local_pref, None, "{route:?}");
+    // The session stays up: a later UPDATE is processed too, and nothing
+    // else was removed.
+    send(
+        &mut session,
+        &update_frame(&[&ORIGIN_IGP, &AS_PATH, &NEXT_HOP], &LATER),
+    )
+    .await;
+    wait_for_routes(
+        &mut daemon,
+        &["192.0.2.0/24", "198.51.100.0/24", "2001:db8:1::/48"],
+    )
+    .await;
+}
+
+/// RFC 7606 §7.5: from an internal neighbor a LOCAL_PREF "SHALL be considered
+/// malformed if its length is not equal to 4. If malformed, the UPDATE
+/// message SHALL be handled using the approach of 'treat-as-withdraw'". The
+/// route the UPDATE was replacing is removed.
+#[tokio::test]
+async fn an_internal_peers_malformed_local_pref_withdraws_the_route() {
+    let peer = FakePeer::bind().await;
+    let site = Site::new(peer.table_as(u32::from(LOCAL_AS), "import_default = \"accept\""));
+    let mut daemon = site.start().await;
+    let mut session = peer.accept_as(LOCAL_AS).await;
+    let local_pref_100: [u8; 7] = [0x40, 0x05, 4, 0, 0, 0, 100];
+    send(
+        &mut session,
+        &update_frame(&[&ORIGIN_IGP, &AS_PATH, &NEXT_HOP, &local_pref_100], &KEPT),
+    )
+    .await;
+    wait_for_routes(&mut daemon, &["198.51.100.0/24"]).await;
+
+    send(
+        &mut session,
+        &update_frame(
+            &[&ORIGIN_IGP, &AS_PATH, &NEXT_HOP, &LOCAL_PREF_SHORT],
+            &KEPT,
+        ),
+    )
+    .await;
+    wait_for_routes(&mut daemon, &[]).await;
+}
+
+/// Waits until the daemon holds `prefix` with this MED, and returns it.
+async fn wait_for_med(
+    daemon: &mut Daemon,
+    prefix: &str,
+    med: u32,
+) -> pathvector_client::types::Route {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let candidates = daemon.client.list_candidates(prefix).await.unwrap();
+        if let Some(route) = candidates.iter().find(|r| r.med == Some(med)) {
+            return route.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{prefix} never held with MED {med}: {candidates:?}\n{}",
+            daemon.log_text()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// The Data field returns the attribute (RFC 4271 §6.3), which in an extended

@@ -33,7 +33,7 @@ types lives in `pathvector-rib`.
 | AS_PATH prepend creates new AS_SEQUENCE when first segment is AS_SET | `src/aspath.rs` | ✅ | `test_aspath_prepend_to_set_creates_new_segment` |
 | AS_PATH prepend creates new AS_SEQUENCE when existing sequence is full (255 entries) | `src/aspath.rs` | ✅ | `test_aspath_prepend_overflow_creates_new_segment` |
 | NEXT_HOP (type 3): IPv4 and IPv6 variants | `src/attr.rs` | ✅ | `test_next_hop_v4`, `test_next_hop_v6`; session `test_next_hop_too_short_is_treat_as_withdraw` |
-| MULTI_EXIT_DISC / MED (type 4): optional non-transitive u32 | `src/attr.rs` | ✅ | `test_med_ordering`; session `test_med_too_short_is_attribute_discard` |
+| MULTI_EXIT_DISC / MED (type 4): optional non-transitive u32 | `src/attr.rs` | ✅ | `test_med_ordering`; session `rfc7606_attribute_tests::rfc7606_7_a_malformed_length_is_treat_as_withdraw` (RFC 7606 §7.4) |
 | LOCAL_PREF (type 5): higher preferred (§5.1.5). `LocalPref::DEFAULT` = 100 is a convention, not an RFC 4271 value; `pathvector-rib` applies it to a route without the attribute | `src/attr.rs` | ✅ | `test_local_pref_ordering`, `test_local_pref_default`; session `test_local_pref_too_short_is_treat_as_withdraw`; `pathvector-rib` `test_select_best_missing_local_pref_treated_as_100` |
 | ATOMIC_AGGREGATE (type 6): flag-only attribute | `src/attr.rs` | ✅ | `test_atomic_aggregate_display`; session `test_atomic_aggregate_and_aggregator_roundtrip` |
 | AGGREGATOR (type 7): optional transitive ASN + IPv4 router-id | `src/attr.rs` | ✅ | `test_aggregator_new`, `test_aggregator_display`; session `test_aggregator_too_short_is_attribute_discard` |

@@ -13,7 +13,7 @@
 
 use std::net::Ipv4Addr;
 
-use pathvector_types::{Aggregator, AsPath, AsPathSegment, Asn, Nlri, Origin};
+use pathvector_types::{Aggregator, AsPath, AsPathSegment, Asn, Nlri, Origin, PeerType};
 
 use super::{
     AsnWidth, AttributeDecodeError, AttributeErrorPolicy, BgpMessage, MAX_LEN_EXTENDED,
@@ -67,7 +67,8 @@ fn attr(flags: u8, type_code: u8, value: &[u8]) -> Vec<u8> {
 }
 
 fn decode(frame: &[u8], width: AsnWidth) -> BgpMessage {
-    BgpMessage::decode_with_limit_and_caps(frame, MAX_LEN_EXTENDED, width).unwrap()
+    BgpMessage::decode_with_limit_and_caps(frame, MAX_LEN_EXTENDED, width, PeerType::Internal)
+        .unwrap()
 }
 
 fn asns(v: &[u32]) -> Vec<Asn> {
