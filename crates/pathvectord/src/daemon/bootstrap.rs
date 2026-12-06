@@ -860,11 +860,11 @@ fn start_metrics(
                 for peer in peers {
                     crate::metrics::register_peer(peer.address);
                 }
-                // Same reasoning for the global Loc-RIB gauges: update_rib_sizes
-                // is only called from event-driven sites (post-Established,
-                // post-flush), so a daemon with zero established peers would
-                // otherwise show no Loc-RIB size at all instead of a real 0.
-                crate::metrics::update_rib_sizes(0, 0, &HashMap::new());
+                // Same reasoning for the global Loc-RIB gauges: they are set
+                // by `flush_pending`, so a daemon that has changed nothing yet
+                // would otherwise show no Loc-RIB size at all instead of a
+                // real 0.
+                crate::metrics::set_loc_rib_sizes(0, 0);
                 // Same reasoning again for self-originated routes: only
                 // touched by origination.rs's event-driven functions, so a
                 // daemon that has not yet originated anything would

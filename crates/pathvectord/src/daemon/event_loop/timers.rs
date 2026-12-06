@@ -41,6 +41,10 @@ pub(super) async fn on_gr_deadline(state: &Arc<RwLock<DaemonState>>) {
     for peer_ip in expired {
         s.on_gr_deadline_expired(peer_ip);
     }
+    // The expired peers' routes have left the Loc-RIB; the other peers were
+    // sent their withdrawals directly, so this flushes nothing more, but it
+    // publishes the Loc-RIB size, as every write that changes it does (#459).
+    s.flush_pending();
 }
 
 /// RFC 8538 §4.1: some routes have been stale for their peer's stale time.
@@ -48,11 +52,6 @@ pub(super) async fn on_stale_timer(state: &Arc<RwLock<DaemonState>>) {
     let mut s = crate::lock_timing::write_timed(state, "stale_timer").await;
     s.on_stale_timer(tokio::time::Instant::now());
     s.flush_pending();
-    crate::metrics::update_rib_sizes(
-        s.rib.loc_rib.len(),
-        s.rib.loc_rib_v6.len(),
-        &s.rib.prefixes_advertised,
-    );
 }
 
 /// RFC 4724 §4.1: the Selection_Deferral_Timer expired.
@@ -113,11 +112,6 @@ pub(super) async fn on_mrai_tick(state: &Arc<RwLock<DaemonState>>) {
         // flush_mrai_pending calls propagate_to_all_peers which
         // buffers; drain those decisions now.
         s.flush_pending();
-        crate::metrics::update_rib_sizes(
-            s.rib.loc_rib.len(),
-            s.rib.loc_rib_v6.len(),
-            &s.rib.prefixes_advertised,
-        );
     }
 }
 
