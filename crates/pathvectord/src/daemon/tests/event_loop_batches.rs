@@ -345,7 +345,7 @@ async fn coalesced_established_sets_session_up_and_adj_rib_in_gauge() {
 }
 
 /// A Terminated that is the *first* event of its batch takes an early
-/// `continue`, which used to skip `update_rib_sizes`: after a peer's
+/// `continue`, which used to skip the RIB-size gauge refresh: after a peer's
 /// routes were flushed, `pathvectord_bgp_loc_rib_prefixes` kept
 /// reporting the pre-teardown size (GH #105).
 #[tokio::test]
@@ -398,7 +398,7 @@ async fn terminated_first_event_refreshes_loc_rib_gauge() {
 }
 
 /// An UPDATE that is the *first* event of its batch and needs a NOTIFICATION
-/// takes an early return, which used to skip `update_rib_sizes`, so
+/// takes an early return, which used to skip the RIB-size gauge refresh, so
 /// `pathvectord_bgp_loc_rib_prefixes` kept its old value until something else
 /// refreshed it (GH #172).
 ///
@@ -454,11 +454,7 @@ async fn notification_ending_first_update_refreshes_loc_rib_gauge() {
         // What an earlier batch left the gauges at: one IPv4 route.
         {
             let s = state.read().await;
-            crate::metrics::update_rib_sizes(
-                s.rib.loc_rib.len(),
-                s.rib.loc_rib_v6.len(),
-                &s.rib.prefixes_advertised,
-            );
+            crate::metrics::set_loc_rib_sizes(s.rib.loc_rib.len(), s.rib.loc_rib_v6.len());
         }
         run_event_loop(event_rx, Arc::clone(&state), stop_senders, None).await;
     })

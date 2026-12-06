@@ -188,18 +188,32 @@ impl DaemonState {
     // sees two independent borrows of `self` (oracle_v4 vs rib) rather than one
     // mutable borrow of the entire struct.
 
+    /// Syncs the derived `prefixes_received` count for `peer_ip` from the
+    /// current `adj_ribs_in` length, and the Adj-RIB-In gauge with it.
+    ///
+    /// The gauge is set here, with the count, so that every path that
+    /// changes the count (an UPDATE, a stale-route sweep, a management call)
+    /// also updates the gauge (#459). O(1): called per peer per change, never
+    /// per route.
     pub(crate) fn sync_received(&mut self, peer_ip: IpAddr) {
         let v4 = self.adj_ribs_in.get(&peer_ip).map_or(0, AdjRibIn::len);
         let v6 = self.adj_ribs_in_v6.get(&peer_ip).map_or(0, AdjRibIn::len);
         self.rib_mut().prefixes_received.insert(peer_ip, v4 + v6);
+        crate::metrics::set_adj_rib_in(peer_ip, v4 + v6);
     }
 
     /// Syncs the derived `prefixes_advertised` count for `peer_ip` from the
-    /// current `adj_ribs_out` length.
+    /// current `adj_ribs_out` length, and the Adj-RIB-Out gauge with it.
+    ///
+    /// As in [`sync_received`](Self::sync_received): the gauge and the count
+    /// the management API reports change together, whichever path changed
+    /// what the peer has been sent: the event loop, the outbound pump,
+    /// origination or a policy change (#459).
     pub(super) fn sync_advertised(&mut self, peer_ip: IpAddr) {
         let v4 = self.adj_ribs_out.get(&peer_ip).map_or(0, AdjRibOut::len);
         let v6 = self.adj_ribs_out_v6.get(&peer_ip).map_or(0, AdjRibOut::len);
         self.rib_mut().prefixes_advertised.insert(peer_ip, v4 + v6);
+        crate::metrics::set_adj_rib_out(peer_ip, v4 + v6);
     }
 
     /// Whether a max-prefix CEASE is keeping this peer's session down, either

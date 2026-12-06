@@ -88,43 +88,25 @@ pub(in crate::daemon) async fn on_session_events(
                 info.local_addr,
             );
             crate::metrics::on_session_established(peer_ip);
-            // Snapshot RIB sizes after the full-table dump so
-            // adj_rib_out reflects the session bring-up immediately.
-            crate::metrics::update_rib_sizes(
-                s.rib.loc_rib.len(),
-                s.rib.loc_rib_v6.len(),
-                &s.rib.prefixes_advertised,
-            );
         }
         SessionEvent::Terminated(termination_reason) => {
             handle_session_terminated(&mut s, peer_ip, termination_reason);
-            // This arm skips the end-of-batch gauge refresh below, so
-            // refresh the RIB-size gauges here: the peer's routes have
-            // just been flushed (GH #105).
-            crate::metrics::update_rib_sizes(
-                s.rib.loc_rib.len(),
-                s.rib.loc_rib_v6.len(),
-                &s.rib.prefixes_advertised,
-            );
-            // Skip the coalescing loop (no pending_decisions were touched
-            // in Terminated path).
+            // This arm skips the coalescing loop and its flush below. The
+            // peer's routes have just left the Loc-RIB, and the flush is what
+            // publishes its size (GH #105, #459).
+            s.flush_pending();
             return;
         }
         SessionEvent::Retired(_) => {
             handle_session_retired(&mut s, peer_ip, stop_senders);
-            crate::metrics::update_rib_sizes(
-                s.rib.loc_rib.len(),
-                s.rib.loc_rib_v6.len(),
-                &s.rib.prefixes_advertised,
-            );
+            s.flush_pending();
             return;
         }
         // RFC 2918 §4. Marked owed to the session and pumped now.
         SessionEvent::RouteRefresh(afi_safi) => s.on_route_refresh(peer_ip, afi_safi),
         SessionEvent::RouteUpdate(msg) => {
             let notify_err = s.on_route_update(peer_ip, msg);
-            let adj_in = s.rib.prefixes_received.get(&peer_ip).copied().unwrap_or(0);
-            crate::metrics::on_route_update(peer_ip, adj_in);
+            crate::metrics::on_route_update(peer_ip);
             // handle_update returns Some(NotificationMessage) only for
             // conditions RFC 7606 still classifies as session-reset-worthy
             // (e.g. duplicate MP_REACH/MP_UNREACH_NLRI — Malformed Attribute
@@ -138,17 +120,11 @@ pub(in crate::daemon) async fn on_session_events(
             // in that specific shape still resets the session here.
             if let Some(err) = notify_err {
                 // Flush pending decisions for other peers before
-                // tearing this one down so they don't starve.
+                // tearing this one down so they don't starve. This arm
+                // skips `drain_and_flush`, and the UPDATE may have changed
+                // the Loc-RIB (a max-prefix Cease deletes the connection's
+                // routes): the flush also publishes its size (GH #172).
                 s.flush_pending();
-                // This arm skips the end-of-batch gauge refresh in
-                // `drain_and_flush`, and the UPDATE may have changed the
-                // Loc-RIB (a max-prefix Cease deletes the connection's
-                // routes), so refresh the RIB-size gauges here (GH #172).
-                crate::metrics::update_rib_sizes(
-                    s.rib.loc_rib.len(),
-                    s.rib.loc_rib_v6.len(),
-                    &s.rib.prefixes_advertised,
-                );
                 // A maximum-prefix Cease keeps the session down: no `StartPeer`
                 // may queue its start ahead of it (`unqueued_stops.rs`).
                 let queued = s.unqueued_stops.begin(peer_ip);
@@ -241,11 +217,11 @@ async fn drain_and_flush(
                 // attribute, which is now treat-as-withdraw and
                 // returns None here).
                 let notify_err = s.on_route_update(extra_ip, msg);
-                // Counted per UPDATE and the Adj-RIB-In gauge set from
-                // live state, exactly as in the first-event arm; both
-                // used to be skipped for coalesced events (GH #105).
-                let adj_in = s.rib.prefixes_received.get(&extra_ip).copied().unwrap_or(0);
-                crate::metrics::on_route_update(extra_ip, adj_in);
+                // Counted per UPDATE, exactly as in the first-event arm;
+                // this used to be skipped for coalesced events (GH #105).
+                // The Adj-RIB-In gauge follows the count itself
+                // (`sync_received`, #459).
+                crate::metrics::on_route_update(extra_ip);
                 if let Some(err) = notify_err {
                     notification = Some((extra_ip, err));
                     break;
@@ -261,11 +237,6 @@ async fn drain_and_flush(
     // Flush all accumulated outbound decisions. On the early exit
     // this keeps other peers from starving behind the teardown.
     s.flush_pending();
-    crate::metrics::update_rib_sizes(
-        s.rib.loc_rib.len(),
-        s.rib.loc_rib_v6.len(),
-        &s.rib.prefixes_advertised,
-    );
     // The hold-down stops below must be queued before anything else may
     // command their sessions (`unqueued_stops.rs`).
     let _queued: Vec<_> = notification
