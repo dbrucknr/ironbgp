@@ -876,6 +876,27 @@ impl RoutePeer {
         daemon: &Daemon,
         meanwhile: impl FnOnce(),
     ) -> Session {
+        self.take_over_buffered(dialled, daemon, meanwhile, None)
+            .await
+    }
+
+    /// [`RoutePeer::accept`], with the peer's socket receive buffer fixed at
+    /// `bytes` (`SO_RCVBUF`, which also turns off the kernel's autotuning), so
+    /// that a peer that stops reading pushes back on the daemon at once rather
+    /// than after tens of megabytes.
+    pub async fn accept_with_receive_buffer(&self, daemon: &Daemon, bytes: u32) -> Session {
+        let dialled = self.dialled().await;
+        self.take_over_buffered(dialled, daemon, || {}, Some(bytes))
+            .await
+    }
+
+    async fn take_over_buffered(
+        &self,
+        dialled: TcpStream,
+        daemon: &Daemon,
+        meanwhile: impl FnOnce(),
+        receive_buffer: Option<u32>,
+    ) -> Session {
         let _accepting = self.accepting.lock().await;
         // The daemon's dials are closed as they arrive, so that it cannot keep
         // one open beside the peer's own connection. The listener itself stays
@@ -899,6 +920,9 @@ impl RoutePeer {
         let deadline = Instant::now() + TIMEOUT;
         let stream = loop {
             let socket = TcpSocket::new_v4().unwrap();
+            if let Some(bytes) = receive_buffer {
+                socket.set_recv_buffer_size(bytes).unwrap();
+            }
             socket.bind((ROUTE_PEER, 0).into()).unwrap();
             if let Ok(stream) = socket.connect(to).await {
                 // Take a connection only once the daemon sends its OPEN on it.

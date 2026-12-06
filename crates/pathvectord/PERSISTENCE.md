@@ -255,7 +255,9 @@ An ID from another process is refused with `FAILED_PRECONDITION`, and an empty o
 sent on every session only once the controller calls `CompleteReplay`, however late (ADR-062 in
 [`DECISIONS.md`](../../DECISIONS.md)): End-of-RIB tells a Graceful Restart peer the initial update
 is complete, and the peer then removes every route still stale (RFC 4724 §4.2), so sent early it
-would remove every block the controller had yet to replay. The timeout is an alert and a deadline
+would remove every block the controller had yet to replay. It follows every route accepted before
+the call, however far behind a slow peer is, so the controller may call `CompleteReplay` as soon as
+its last `OriginateRoutes` returns; changes made after the call may go after End-of-RIB. The timeout is an alert and a deadline
 for starting the sessions within the peers' Restart Time, not a signal that the table is complete.
 
 The daemon logs a warning and counts `pathvectord_replay_timeouts_total`. The gauge

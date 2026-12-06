@@ -305,6 +305,95 @@ async fn a_replay_slower_than_the_timeout_gets_its_end_of_rib_from_complete_repl
     assert_eq!(seen.withdrawn, Announced::new(), "nothing withdrawn");
 }
 
+/// The ordering the controller can rely on: `CompleteReplay` called as soon
+/// as its last `OriginateRoutes` returns, while the peer is reading slowly
+/// and most of the replay is still queued for it. RFC 4724 §4.2: with F set
+/// the peer removes at End-of-RIB "any routes from the peer that are still
+/// marked as stale", so End-of-RIB must follow every route accepted before
+/// the call, in both families, however far behind the peer is. The routes
+/// are made large (300 communities and a MULTI_EXIT_DISC of their own, so
+/// one per UPDATE): some 25 MB, far more than the session's queue and the
+/// socket buffers hold while the peer does not read; the peer's receive
+/// buffer is fixed small, so the kernel cannot absorb it.
+#[tokio::test]
+async fn end_of_rib_follows_every_route_accepted_before_complete_replay() {
+    const V4: u32 = 16_000;
+    const V6: u32 = 4_000;
+    const PER_BATCH: usize = 1_000;
+    let big = |prefix: String, i: u32| {
+        let mut r = route(&prefix);
+        r.med = Some(i);
+        r.communities = (0..300).map(|k| (65_001 << 16) | k).collect();
+        r
+    };
+    let v4: Vec<String> = (0..V4)
+        .map(|i| {
+            let [_, _, a, b] = i.to_be_bytes();
+            format!("10.{a}.{b}.0/24")
+        })
+        .collect();
+    let v6: Vec<String> = (0..V6)
+        // In canonical form (`2001:db8::/48`, not `2001:db8:0::/48`), as the
+        // peer's table records it.
+        .map(|i| {
+            let i = u16::try_from(i).unwrap();
+            let address = std::net::Ipv6Addr::new(0x2001, 0xdb8, i, 0, 0, 0, 0, 0);
+            format!("{address}/48")
+        })
+        .collect();
+    let peer = RoutePeer::bind().await;
+    let mut daemon = held_route_site(1, &peer).start().await;
+
+    // The timeout starts the session with nothing replayed; its initial
+    // walks are over at once.
+    let mut session = peer.accept_with_receive_buffer(&daemon, 16 * 1024).await;
+    let quiet = session.observe(QUIET).await;
+    assert_eq!(quiet.end_of_rib, [], "End-of-RIB before CompleteReplay");
+
+    // The peer stops reading. The controller replays and completes at once.
+    let all: Vec<_> = v4
+        .iter()
+        .zip(0..)
+        .chain(v6.iter().zip(V4..))
+        .map(|(p, i)| big(p.clone(), i))
+        .collect();
+    for batch in all.chunks(PER_BATCH) {
+        daemon
+            .client
+            .originate_routes(batch.to_vec())
+            .await
+            .unwrap();
+    }
+    assert_eq!(complete(&mut daemon).await, ReplayOutcome::TimedOut);
+
+    // The peer reads again. Each family's End-of-RIB must come after every
+    // route of that family.
+    let want_v4: Announced = v4.into_iter().collect();
+    let want_v6: Announced = v6.into_iter().collect();
+    let mut seen = Observed::default();
+    while seen.end_of_rib.len() < 2 {
+        let update = session.next_update().await;
+        match end_of_rib(&update) {
+            Some(family) => {
+                let (want, name) = if family == pathvector_types::AfiSafi::IPV4_UNICAST {
+                    (&want_v4, "IPv4")
+                } else {
+                    (&want_v6, "IPv6")
+                };
+                let missing = want.difference(&seen.announced).count();
+                assert_eq!(
+                    missing, 0,
+                    "{name} End-of-RIB came before {missing} routes accepted before \
+                     CompleteReplay"
+                );
+                seen.end_of_rib.push(family);
+            }
+            None => seen.record(&update),
+        }
+    }
+    assert_eq!(seen.withdrawn, Announced::new(), "nothing withdrawn");
+}
+
 /// A controller that never calls `CompleteReplay` (a legacy or broken one):
 /// the documented behaviour (ADR-062) is that this process never sends
 /// End-of-RIB, what the controller does send is advertised, and the wait is

@@ -119,8 +119,16 @@
 //! so (`CompleteReplay`, ADR-062). Until then a session's End-of-RIB is
 //! withheld ([`FamilyQueue::awaiting_replay`]): owed, but not sent, and not
 //! counted as work, so nothing spins on it. Whatever the controller sends
-//! meanwhile goes out as later changes, and so does a follow-up pass. When the
-//! replay is declared complete, every End-of-RIB that is owed goes at once.
+//! meanwhile goes out as later changes, and so does a follow-up pass.
+//!
+//! The replay so sent is part of the initial update, so `CompleteReplay` sets
+//! a barrier on each session's later changes ([`FamilyQueue::release_end_of_rib`]):
+//! End-of-RIB goes once every change marked before the call has been sent,
+//! however far behind the peer is, and not before. A change marked after the
+//! call does not hold it back: it is not part of the table the controller
+//! declared complete, and is an ordinary later update (RFC 4724 §4: the marker
+//! follows "the initial routing update"); a steady stream of changes would
+//! otherwise put End-of-RIB off for good.
 //!
 //! # Walks and later changes share the session
 //!
@@ -635,6 +643,10 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// for this session, written only by `DaemonState::start_peer_queue` and
     /// `DaemonState::release_end_of_rib`.
     pub(crate) awaiting_replay: bool,
+    /// Set when `CompleteReplay` releases End-of-RIB on this session: the
+    /// `seq` of the first later change marked after the call. End-of-RIB
+    /// waits until no change before it is pending (ADR-062).
+    pub(crate) changes_barrier: Option<u64>,
     /// Prefixes per UPDATE in the last pump, to size the next one's window.
     pub(crate) prefixes_per_update: usize,
     /// An UPDATE other than End-of-RIB went while End-of-RIB was ready
@@ -653,6 +665,7 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             changed_ahead: HashSet::new(),
             end_of_rib: EndOfRib::NotDue,
             awaiting_replay: false,
+            changes_barrier: None,
             prefixes_per_update: 1,
             #[cfg(test)]
             end_of_rib_overtaken: false,
@@ -786,10 +799,24 @@ impl<A: IpAddress> FamilyQueue<A> {
         if self.awaiting_replay {
             return false;
         }
+        if let Some(barrier) = self.changes_barrier
+            && self.changes.oldest_seq().is_some_and(|seq| seq < barrier)
+        {
+            return false;
+        }
         match self.end_of_rib {
             EndOfRib::Due { after } => self.walked.oldest_seq().is_none_or(|seq| seq >= after),
             EndOfRib::NotDue | EndOfRib::Sent => false,
         }
+    }
+
+    /// `CompleteReplay`: End-of-RIB no longer awaits the replay, but goes only
+    /// after every change marked until now (see the module documentation).
+    pub(crate) fn release_end_of_rib(&mut self) {
+        if self.awaiting_replay {
+            self.changes_barrier = Some(self.changes.next_seq());
+        }
+        self.awaiting_replay = false;
     }
 
     /// Up to `n` pending prefixes of `work`, oldest first. They stay pending.
@@ -1032,9 +1059,68 @@ mod tests {
         assert!(!family.end_of_rib_ready(), "the replay is not complete");
         assert!(!family.has_work(), "nothing to send until it is");
 
-        family.awaiting_replay = false;
+        family.release_end_of_rib();
         assert!(family.has_work());
         assert!(family.end_of_rib_ready(), "then End-of-RIB goes at once");
+    }
+
+    /// ADR-062's ordering: End-of-RIB is never ready while a change marked
+    /// before `CompleteReplay` is unsent, in whatever order the changes are
+    /// sent, and changes marked after it do not hold it back. The oracle is
+    /// the test's own record of which prefixes it marked before the call.
+    #[test]
+    fn end_of_rib_follows_every_change_marked_before_complete_replay() {
+        // A small linear congruential generator: deterministic, no crate.
+        let mut state = 0x2545_f491_u64;
+        let mut next = |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(state >> 33).unwrap() % bound
+        };
+        for round in 0..200 {
+            let mut family = FamilyQueue::<Ipv4Addr> {
+                awaiting_replay: true,
+                ..FamilyQueue::default()
+            };
+            family.start_initial_walk(None);
+            family.finish_walk(None);
+            let before = 1 + next(40);
+            let after = next(40);
+            let mut pending_before: Vec<Nlri<Ipv4Addr>> = Vec::new();
+            for i in 0..before {
+                let nlri = p(u8::try_from(i).unwrap());
+                family.mark_change(nlri);
+                pending_before.push(nlri);
+            }
+            assert!(!family.end_of_rib_ready(), "round {round}: awaiting");
+            family.release_end_of_rib();
+            let mut pending_after: Vec<Nlri<Ipv4Addr>> = Vec::new();
+            for i in 0..after {
+                let nlri = p(u8::try_from(100 + i).unwrap());
+                family.mark_change(nlri);
+                pending_after.push(nlri);
+            }
+            // Send in a random order, as UPDATEs of mixed changes may.
+            while !pending_before.is_empty() || !pending_after.is_empty() {
+                assert_eq!(
+                    family.end_of_rib_ready(),
+                    pending_before.is_empty(),
+                    "round {round}: {} changes from before the call unsent",
+                    pending_before.len()
+                );
+                let from_before =
+                    pending_after.is_empty() || (!pending_before.is_empty() && next(2) == 0);
+                let set = if from_before {
+                    &mut pending_before
+                } else {
+                    &mut pending_after
+                };
+                let nlri = set.swap_remove(next(set.len()));
+                family.remove(&nlri);
+            }
+            assert!(family.end_of_rib_ready(), "round {round}");
+        }
     }
 
     /// A change the initial walk has yet to reach is a change like any

@@ -165,13 +165,25 @@ impl DaemonState {
     }
 
     /// The controller has declared its replay complete (ADR-062): every
-    /// End-of-RIB that was withheld goes now, after what its initial walk
-    /// marked, and sessions established from now on are not held back.
+    /// End-of-RIB that was withheld goes once what its initial walk marked,
+    /// and every change accepted before this call, has been sent; sessions
+    /// established from now on are not held back.
+    ///
+    /// What the coalescing buffers hold is marked first, so the barrier
+    /// covers it. A route held back by MRAI (RFC 4271 §9.2.1.1) needs no
+    /// barrier: it is held only when the same destination was announced to
+    /// the session less than an interval ago, so the peer already holds it
+    /// from this session (not stale), or that announcement is itself pending
+    /// before the barrier.
     pub(super) fn release_end_of_rib(&mut self) {
         debug_assert!(!self.startup_gate.withholds_end_of_rib());
-        for queue in self.outbound.values_mut() {
-            queue.v4.awaiting_replay = false;
-            queue.v6.awaiting_replay = false;
+        let peers: Vec<IpAddr> = self.outbound.keys().copied().collect();
+        for peer in peers {
+            self.mark_buffered(peer);
+            if let Some(queue) = self.outbound.get_mut(&peer) {
+                queue.v4.release_end_of_rib();
+                queue.v6.release_end_of_rib();
+            }
         }
         self.pump_all();
     }

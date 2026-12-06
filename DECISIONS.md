@@ -2879,10 +2879,27 @@ performance, never correctness").
    loses everything the router retained, while a session started without End-of-RIB keeps
    it (with F = 1). After the timeout the sessions carry what has been replayed, the rest of
    the replay as it comes, and no End-of-RIB.
-3. **A late `CompleteReplay` sends End-of-RIB.** It returns `TIMED_OUT`, as before, and each
-   session's End-of-RIB goes as soon as what its initial walk marked is out, so the router's
-   End-of-RIB sweep (RFC 4724 §4.2) removes exactly the routes the controller did not
-   replay. A second call changes nothing.
+3. **A late `CompleteReplay` sends End-of-RIB, after everything accepted before it.** It
+   returns `TIMED_OUT`, as before. The call sets a barrier on each session and family: the
+   sequence number of the next later change. End-of-RIB goes only once what the initial walk
+   marked, and every change marked before the barrier, has been handed to the session,
+   however far behind a slow peer is; the coalescing buffers are marked first so the barrier
+   covers them. So the router's End-of-RIB sweep (RFC 4724 §4.2) removes exactly the routes
+   the controller did not replay. This is an ordering, not a timing: a controller may call
+   `CompleteReplay` as soon as its last `OriginateRoutes` returns. A change accepted after
+   the call does not hold End-of-RIB back: it is not part of the table the controller
+   declared complete, so it is a later update, not "the initial routing update" End-of-RIB
+   closes (§4), and a peer that receives it after End-of-RIB holds it as a fresh route; were
+   it counted, a steady stream of changes would put End-of-RIB off for good. A route held
+   back by MRAI (RFC 4271 §9.2.1.1) needs no barrier: it is held only when the same
+   destination was announced on the session less than an interval earlier, so the peer
+   holds it from this session, not stale, or that announcement is pending before the
+   barrier. A second call changes nothing.
+   *Without a timeout* (`CompleteReplay` while sessions are held) no session exists at the
+   call, so there is nothing to order: each session starts after it, and its initial walk
+   covers every route accepted before it; a change during the walk ahead of its cursor is
+   folded into the walk (`changed_ahead`), and one behind it was made after the call. The
+   same holds for any session established after the call.
 4. **A controller that never calls `CompleteReplay`** (a legacy or broken one) gets this
    defined behaviour: that process never sends End-of-RIB. A router that retained our routes
    keeps them until its own stale timer (RFC 8538 §4.1) removes them, or the session ends;
@@ -2982,6 +2999,11 @@ Clauses re-read from rfc-editor.org on 2026-12-06. RFC 4724 is updated only by R
   `a_replay_slower_than_the_timeout_gets_its_end_of_rib_from_complete_replay`, 2,000 routes
   replayed in batches paced to outlast the timeout; `without_complete_replay_end_of_rib_is_never_sent`);
   `crates/pathvectord/src/daemon/replay_end_of_rib_tests.rs`; `replay_tests.rs` (a day past
-  the timeout on a paused clock); the gate and queue unit tests. Each of the four
+  the timeout on a paused clock); the gate and queue unit tests. The ordering of decision 3:
+  `replay_gate.rs` `end_of_rib_follows_every_route_accepted_before_complete_replay` (20,000
+  large routes in both families, `CompleteReplay` right after the last `OriginateRoutes`,
+  the peer not reading with a 16 KiB receive buffer; on the first version of this change the
+  IPv6 End-of-RIB came 2,192 routes early, a Codex review finding on PR #467) and the
+  randomized queue test `end_of_rib_follows_every_change_marked_before_complete_replay`. Each of the four
   integration tests fails on `main` at `b3b991a` at its End-of-RIB assertion. Not yet shown
   at a real receiving router with F = 1 and a slow replay (#283).
