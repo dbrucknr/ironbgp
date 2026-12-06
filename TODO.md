@@ -2486,6 +2486,50 @@ If guaranteed delivery is needed: replace the broadcast channel with a persisten
 clients can resume from a known position. Alternatively, document the limitation clearly
 and recommend clients use the snapshot endpoint (`list_routes`) for durable reads.
 
+A watcher that falls behind during its initial snapshot may never converge under
+sustained churn; that defect is tracked in
+[#462](https://github.com/dbrucknr/pathvector/issues/462).
+
+### Bounds and flow — follow-ups from the 2026-12-06 bounds audit
+
+Smaller findings of the audit behind the flow principle in
+[`ENGINEERING_PRINCIPLES.md`](ENGINEERING_PRINCIPLES.md#let-work-flow-through-bounded-stages)
+and the book's flow-model page (`docs/src/how/flow-model.md`). The defects are
+issues: #461, #462, and comments on #281, #282 and #115.
+
+- **A replacement session's `Start` assumes the command channel's capacity.**
+  `crates/pathvectord/src/daemon/peer.rs` (the `session_replace` path) sends
+  `SessionCommand::Start` with `try_send`, on the comment "a new session's queue
+  holds at most the capabilities above". That needs the session's command
+  channel (8, `pathvector-session` `transport/mod.rs`) to hold at least two
+  commands, and nothing checks it. Tie the two together: a constant shared with
+  the session crate plus an assertion, or a test that fails if the capacity
+  drops below what this path queues.
+- **Count what the recursive next-hop log stops naming.**
+  `log_recursive_next_hop` in `crates/pathvectord/src/fib.rs` names each prefix
+  once, up to `MOST_NAMED` (1024) prefixes, and then logs nothing more. Add a
+  counter of the routes not selected for this reason, so the condition stays
+  visible once the log is full.
+- **Export the shared session-event channel's depth.** The channel of 256 that
+  every session's forwarder feeds (`daemon/bootstrap.rs`) has no metric, so
+  when sessions report `pathvector_session_event_send_blocked_seconds`, nothing
+  shows how full the shared channel was. A gauge of the receiver's `len()`,
+  sampled by the event loop, would do.
+- **Find out whether the rtnetlink notification channel can grow without
+  bound.** `pathvector-sys` `fib/linux.rs` receives kernel route notifications
+  through an `UnboundedReceiver` filled by the connection task. The kernel
+  socket's own overrun (`ENOBUFS`) is handled by a resynchronization, but
+  whether the unbounded channel in front of the supervisor can grow while the
+  supervisor is busy is unknown. Experiment: a burst of kernel route changes
+  while the supervisor is held, measuring the channel's length and the
+  process's memory.
+- **A deployment's configuration should choose its prefix and retry limits.**
+  `max_prefixes_v4` / `max_prefixes_v6` are unset by default (no limit), and
+  `automatic_retry_limit` defaults to 10 consecutive refused restarts, after
+  which a peer stays down until `StartPeer`. A deployment profile should set
+  the prefix limits and choose the retry limit deliberately, with the reason
+  recorded (see `PILOT_RUNBOOK.md`).
+
 ### API ergonomics
 
 **Bare IP address as host route in gRPC prefix fields** — the gRPC API currently

@@ -45,6 +45,51 @@ Distinguish process liveness, daemon readiness, and completion of a controller's
 desired-state replay. Operators need to know which condition a health signal
 actually establishes.
 
+## Let work flow through bounded stages
+
+The daemon is a chain of stages joined by bounded queues: a peer's socket, the
+session task, the event channels, the routing state, the per-peer outbound
+queues, the kernel. Throughput should follow from that structure, not from
+tuned values. The stages, their bounds and their metrics are described in
+[the flow model](docs/src/how/flow-model.md).
+
+- **Stream, don't materialise.** Act on each item as it passes. Never collect a
+  whole table, batch or snapshot in order to act on it. The outbound table walk
+  ([ADR-022](DECISIONS.md#adr-022--whole-table-outbound-work-is-a-paced-walk-in-prefix-order-with-bounded-lock-holds))
+  is the model: a cursor, not a copy.
+- **Push back end to end.** A slow consumer slows its producer, stage by stage,
+  back to the source. A full queue makes the stage behind it wait; a session
+  that cannot deliver stops reading its peer, so TCP carries the wait to the
+  sender. Nothing piles up without bound between stages.
+- **Give different urgencies separate lanes.** Control events, an urgent single
+  change and bulk work should not queue behind one another. This is a
+  direction, not yet fully true. Session timers are serviced apart from input,
+  and later changes take turns with a table walk (ADR-022). But one channel
+  carries every session's events, and a large management batch holds the state
+  lock while a single change waits behind it (#281).
+- **Design the overflow.** At a bound, a stage waits; or refuses, before
+  applying anything, with a documented error; or drops and counts, with a
+  recovery that restores convergence. It never loses state silently, grows
+  without limit, leaves a stuck state, or breaks a protocol timer.
+
+**A size may affect performance, never correctness.** Every bound (a channel or
+queue capacity, batch, page, buffer, cache, timeout, retry count or message
+size) states the invariant it protects and which of the overflow behaviours
+above applies when it is reached. A value chosen because it makes a test pass,
+or because current load stays under it, is not a justification: show that
+correctness holds at any value of at least one, and measure the value against
+the performance it is chosen for. Test each bound by driving past it, not by
+keeping the test under it, and expose a metric that shows when it is hit. A
+response must fit within the limits of the requests it answers.
+
+**Capacity should be explainable from the design.** A chain's throughput is
+that of its narrowest stage. Choose the narrowest stage deliberately, ideally
+the wire and the peer, which the daemon cannot speed up. Give every stage a
+rate and a backlog that can be observed, so a measurement says which stage
+limits. A change that raises a constant to make something pass must explain
+what invariant holds at any value of it; otherwise it has moved the failure,
+not removed it.
+
 ## Organize code around invariants
 
 Keep protocol logic separable from transport and daemon coordination. Group

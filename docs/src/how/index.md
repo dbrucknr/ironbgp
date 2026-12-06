@@ -67,5 +67,6 @@ BGP crate: it treats the daemon's answers as untrusted input.
 | [A route's lifecycle](route-lifecycle.md) | First version | An originated route from the API call to the router's FIB, and back out |
 | [Crate map](crates.md) | Complete | One line per crate, with READMEs and RFC tables |
 | [Receiving routes](inbound.md) | Stub | An UPDATE from a peer through decoding, the FSM, import policy and best path |
+| [The flow model](flow-model.md) | First version | Every queue between a peer, a controller and the routing state: its bound, what happens at the bound, and the metrics that show where work is backing up |
 | [Restart and persistence](restart.md) | Stub | What survives a restart, the replay hold, Graceful Restart from pathvector's side |
 | [Supervision, health and shutdown](supervision.md) | Stub | Task ownership, liveness and readiness, the coordinated shutdown |

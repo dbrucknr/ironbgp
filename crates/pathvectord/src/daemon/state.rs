@@ -431,10 +431,12 @@ impl DaemonState {
             })
             .collect();
 
-        // Capacity of 1024 events each.  A receiver that falls >1024 events
-        // behind sees `RecvError::Lagged`; the `watch_peers` gRPC stream handler
-        // defends against this by re-reading the full snapshot on any
-        // `Changed(peer: None)` signal, so no events are permanently lost.
+        // Capacity of 1024 events each. A subscriber that falls more than 1024
+        // events behind sees `RecvError::Lagged`, and its `WatchRoutes` or
+        // `WatchPeers` stream ends with DATA_LOSS ("watch stream fell behind");
+        // the client must reconnect for a fresh snapshot. The skipped events
+        // are lost to that stream, and under sustained churn a watcher may
+        // never catch up (#462).
         let (route_tx, _) = broadcast::channel(1024);
         let (peer_tx, _) = broadcast::channel(1024);
 
