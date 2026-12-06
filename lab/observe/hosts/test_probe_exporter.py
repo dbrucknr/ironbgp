@@ -45,14 +45,26 @@ def after_block(pair):
 class Stream:
     """Delivers probes of a tick 0.1 ms after they were sent, unless told."""
 
-    def __init__(self):
+    def __init__(self, history=0):
         self.p = pe.Pair(TARGET, CONTROL, grace=0.05, timeout=10.0)
+        self.history = history  # as probe.py send --history
+
+    def tt(self, seq, target):
+        """The send history a datagram of tick `seq` carries (None if off)."""
+        if not self.history:
+            return None
+        lo = max(0, seq - self.history + 1)
+        return {
+            TARGET: [[q, sent(q)] for q in range(lo, seq + 1)],
+            CONTROL: [[q, sent(q) + 0.00001] for q in range(lo, seq + (0 if target else 1))],
+        }
 
     def tick(self, seq, target=True, control=True):
         if target:
-            self.p.on_recv(TARGET, seq, sent(seq), sent(seq) + 0.0001)
+            self.p.on_recv(TARGET, seq, sent(seq), sent(seq) + 0.0001, self.tt(seq, True))
         if control:
-            self.p.on_recv(CONTROL, seq, sent(seq) + 0.00001, sent(seq) + 0.0001)
+            self.p.on_recv(CONTROL, seq, sent(seq) + 0.00001, sent(seq) + 0.0001,
+                           self.tt(seq, False))
 
     def late_target(self, seq, recv):
         self.p.on_recv(TARGET, seq, sent(seq), recv)
@@ -171,6 +183,28 @@ class AfterBlock(unittest.TestCase):
         s.tick(8)
         s.evaluate(sent(8) + 0.2)
         self.assertEqual(after_block(s.p), 1)
+
+    def test_a_tick_lost_whole_at_the_window_edge_is_placed_by_the_history(self):
+        # Block RPC at seq 5's send; seq 5's target and control both lost;
+        # 6 and 7 leak through; unblock at seq 8's send. probe.rs: window
+        # [5, 6, 7], first lost 5, delivered after it 6 and 7: 2. Without
+        # the send history the sink never learns that seq 5 was sent inside
+        # the window, sees [6, 7] with nothing lost, and reports 0: it hides
+        # the leak. With it, tick 6's datagrams carry seq 5's send time.
+        for history, expected in ((4, 2), (0, 0)):
+            with self.subTest(history=history):
+                s = Stream(history)
+                for seq in range(5):
+                    s.tick(seq)
+                s.p.mark("block", sent(5))
+                s.tick(5, target=False, control=False)
+                s.tick(6)
+                s.tick(7)
+                s.evaluate(sent(7) + 0.2)
+                s.p.mark("unblock", sent(8))
+                s.tick(8)
+                s.evaluate(sent(8) + 0.2)
+                self.assertEqual(after_block(s.p), expected)
 
 
 if __name__ == "__main__":

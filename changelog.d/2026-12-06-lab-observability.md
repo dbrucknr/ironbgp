@@ -11,3 +11,8 @@ and the router pushes BGP session state and prefix counts over gNMI ON_CHANGE
 the router's timestamps. A provisioned dashboard, `burst.py` to load routes
 and run block/unblock bursts, and `export.sh` to snapshot a run. All images
 pinned by digest; UIs on 127.0.0.1 only; lab-only credentials.
+
+`lab/common/hosts/probe.py send` takes `--history K`. With it, each datagram
+carries the send times of the last K ticks, so a sink learns when a lost
+probe was sent. The option is off by default, and existing log parsers ignore
+the extra field.

@@ -150,16 +150,40 @@ cargo test -p pathvector-lab --test exporter_differential -- --nocapture
 
 The comparison is made at settle time, once every receipt is in and before
 any window is evicted; while a window is still open to late receipts, its
-count is provisional by design. One difference remains, because the sink
-cannot see it: a target probe that never arrives has no send time there. The
-exporter places it by its control's send time (microseconds later) or, with
-the control lost too, between the known probes on either side. When an RPC
-falls between a lost target and its control, or a tick with both lost sits at
-a window's edge, the exporter can count that tick differently from a
-sender's log. The differential test marks such replays and reports them
-apart (in the default run: 801 of 3000, 60 of which differ in deliveries
-after the block; the generator makes straddles far more often than a 10 µs
-gap in a 2 ms tick would).
+count is provisional by design. Every replay must match.
+
+A target probe that never arrives has no send time at the sink, and
+`block_window` places probes by their send time. So the source runs
+`probe.py send --history 4`. Each datagram then carries the send times of
+every destination's datagrams for the last 4 ticks (about 540 bytes with four
+destinations), and the sink copies them into its record. That is an opt-in
+field: `probe.py` sends without it by default, and `probe.rs` ignores it. The
+exporter places a lost target by the send time a later datagram carried. Only
+if every datagram of the pair is lost for 4 ticks after the target does it
+fall back to the control's send time (microseconds later), or to the known
+probes on either side.
+
+Without the history, those fallbacks miscount some ticks. One case is an RPC
+that falls between a lost target and its control. The other is a tick with
+target and control both lost at a window's edge. Over the default 3000
+replays (`PV_LAB_DIFF_HISTORY=0`), 801 replays miscount:
+
+- 60 report a different number of deliveries after the block.
+- 51 of those report more than `block_window`: a false alarm.
+- 9 report fewer: a leak hidden.
+
+An example of hiding a leak: the first probe of the window is lost whole and
+the rest leak through. The sink then sees no loss at all
+(`test_a_tick_lost_whole_at_the_window_edge_is_placed_by_the_history`).
+
+Carrying only the paired target's send time in each control
+(`--history 1`) still leaves 245 replays miscounted, 9 of them low, because
+it does not cover a tick lost whole. `--history 2` leaves 7, none low.
+`--history 4` leaves 0, with 0 replays unplaceable, in 3000 replays of seed 1
+and 10000 each of seeds 2 to 5.
+
+The generator makes straddles and losses far more often than a live run
+would.
 
 ## Running it
 

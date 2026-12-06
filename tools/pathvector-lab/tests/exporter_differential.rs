@@ -10,15 +10,20 @@
 //! after the block over the replay's windows, and, per window, the probes
 //! sent, delivered and delivered after the first loss.
 //!
-//! A replay marked `invisible` has a tick whose place in a window the sink
-//! cannot know (a lost target whose RPC fell between it and its control, or a
-//! tick with target and control both lost at a window's edge); those are
-//! counted and reported, not required to match. See differential.py.
+//! Every replay must match. Each datagram carries the send times of the last
+//! few ticks (`probe.py send --history`, as the lab sends), so the sink knows
+//! where a lost target probe sat. A replay marked `invisible` lost every
+//! datagram that carried some lost target's send time; the tally reports those
+//! and how many replays under-report (fewer deliveries after the block than
+//! `block_window`: a hidden leak). See differential.py.
 //!
 //! Needs `python3` on PATH (the CI runners have it). Environment:
 //! `PV_LAB_EXPORTER` (another copy of the exporter, to check that this test
 //! catches an earlier version's bugs), `PV_LAB_DIFF_REPLAYS` (default 3000),
-//! `PV_LAB_DIFF_SEED` (default 1). Run with `--nocapture` to see the tally.
+//! `PV_LAB_DIFF_SEED` (default 1), `PV_LAB_DIFF_HISTORY` (ticks of history per
+//! datagram, default 4; 0 replays without it, as probe.py sends by default
+//! and as exporters before it took one). Run with `--nocapture` to see the
+//! tally.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -71,7 +76,9 @@ fn exporter_counts_match_block_window() {
         .arg("--replays")
         .arg(std::env::var("PV_LAB_DIFF_REPLAYS").unwrap_or_else(|_| "3000".into()))
         .arg("--seed")
-        .arg(std::env::var("PV_LAB_DIFF_SEED").unwrap_or_else(|_| "1".into()));
+        .arg(std::env::var("PV_LAB_DIFF_SEED").unwrap_or_else(|_| "1".into()))
+        .arg("--history")
+        .arg(std::env::var("PV_LAB_DIFF_HISTORY").unwrap_or_else(|_| "4".into()));
     if let Ok(exporter) = std::env::var("PV_LAB_EXPORTER") {
         cmd.arg("--exporter").arg(exporter);
     }
@@ -85,6 +92,9 @@ fn exporter_counts_match_block_window() {
     let (mut replays, mut invisible, mut invisible_differ, mut invisible_after) =
         (0_u64, 0_u64, 0_u64, 0_u64);
     let mut windows = 0_usize;
+    // Replays where the exporter reports fewer deliveries after the block
+    // than block_window: a leak it would hide.
+    let mut under = 0_u64;
     let mut stats: HashMap<String, u64> = HashMap::new();
     let mut mismatches = Vec::new();
     for line in String::from_utf8(out.stdout).expect("utf-8").lines() {
@@ -114,20 +124,22 @@ fn exporter_counts_match_block_window() {
                 detail = format!("{detail}; windows: exporter {ew:?} oracle {ow:?}");
             }
         }
+        under += u64::from(r.exporter_after < after);
         if r.invisible {
             invisible += 1;
             invisible_differ += u64::from(differ);
             invisible_after += u64::from(after_differs);
-        } else if differ {
+        }
+        if differ {
             mismatches.push(format!("replay {}: {detail}", r.replay));
         }
     }
 
     eprintln!(
-        "exporter differential: {replays} replays, {windows} windows; {} mismatches; \
-         {invisible} replays with a tick the sink cannot place ({invisible_differ} of them differ, \
-         {invisible_after} in deliveries after the block); \
-         generated: {stats:?}",
+        "exporter differential: {replays} replays, {windows} windows; {} mismatches \
+         ({under} under-report deliveries after the block); {invisible} replays with a tick \
+         the sink cannot place ({invisible_differ} of them differ, {invisible_after} in \
+         deliveries after the block); generated: {stats:?}",
         mismatches.len()
     );
     assert!(replays >= 100, "only {replays} replays");

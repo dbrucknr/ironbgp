@@ -16,13 +16,15 @@ target and control straddle an RPC, receipts long after the unblock mark,
 reordering, random loss of targets and controls, leaks through a block, and
 marks that arrive late.
 
-What the sink cannot know. A target probe that never arrives has no send time
-at the sink; the exporter places it by its control's (microseconds later), or,
-with the control lost too, by the known probes on either side. Where that is
-not enough (an RPC between a lost target and its control, or a tick with both
-lost at the edge of a window), the exporter can judge differently from a
-sender's log. A replay with such a tick is marked "invisible"; the test
-reports those apart. The comparison is made at settle time: after every
+What the sink cannot know. Each datagram carries the send times of the last
+--history ticks (default 4, as the lab's sender; probe.py send --history), so
+a target probe that never arrives still has a send time at the sink once a
+later datagram of the pair arrives. A replay where every datagram that carried
+a lost target's send time was lost too is marked "invisible": the exporter
+then places that tick by its control's send time (microseconds later) or by
+the known probes on either side, and can judge differently from a sender's
+log. The test reports those apart. --history 0 replays without the history,
+as probe.py sends by default (and as exporters before it took one). The comparison is made at settle time: after every
 receipt is in, before any window is evicted (eviction is covered by
 test_probe_exporter.py).
 
@@ -60,7 +62,20 @@ def rpc_near(rng, t_k, stats, straddle):
     return t_k + rng.uniform(0, TICK)
 
 
-def replay(rng, stats):
+def history(sent, q, k, target):
+    """The "tt" a datagram of tick q carries (probe.py send --history k): the
+    send times of the last k ticks, the control's up to the previous tick when
+    the datagram is the target (sent first in its tick)."""
+    if k <= 0:
+        return None
+    lo = max(0, q - k + 1)
+    return {
+        TARGET: [[s, sent[s]] for s in range(lo, q + 1)],
+        CONTROL: [[s, sent[s] + DELTA] for s in range(lo, q + (0 if target else 1))],
+    }
+
+
+def replay(rng, stats, hist):
     n = rng.randint(40, 200)
     sent = [T0 + k * TICK + rng.uniform(0, TICK / 4) for k in range(n)]
     windows = []
@@ -102,9 +117,9 @@ def replay(rng, stats):
 
     events = []  # (time, order, kind, payload)
     for q, tr in target_recv.items():
-        events.append((tr, 0, "recv", (TARGET, q, sent[q], tr)))
+        events.append((tr, 0, "recv", (TARGET, q, sent[q], tr, history(sent, q, hist, True))))
     for q, tr in control_recv.items():
-        events.append((tr, 0, "recv", (CONTROL, q, sent[q] + DELTA, tr)))
+        events.append((tr, 0, "recv", (CONTROL, q, sent[q] + DELTA, tr, history(sent, q, hist, False))))
     last_mark = 0.0
     for rpc, until in windows:
         for op, t in (("block", rpc), ("unblock", until)):
@@ -120,15 +135,21 @@ def replay(rng, stats):
     return sent, target_recv, control_recv, windows, events
 
 
-def invisible(sent, target_recv, control_recv, windows):
-    """Whether a tick's place in a window is beyond what the sink can know."""
-    known = sorted(set(target_recv) | set(control_recv))
-    seen_at = {q: sent[q] if q in target_recv else sent[q] + DELTA for q in known}
+def invisible(sent, target_recv, control_recv, windows, k):
+    """Whether a tick's place in a window is beyond what the sink can know.
+    A target's send time is known if it arrived or if any datagram that
+    carried it in its history (the next k - 1 ticks) arrived."""
+    exact = set(target_recv)
+    if k > 0:
+        exact |= {q for s in target_recv for q in range(max(0, s - k + 1), s + 1)}
+        exact |= {q for s in control_recv for q in range(max(0, s - k + 1), s + 1)}
+    known = sorted(exact | set(control_recv))
+    seen_at = {q: sent[q] if q in exact else sent[q] + DELTA for q in known}
     for rpc, until in windows:
         inside = [q for q in known if rpc <= seen_at[q] < until]
         lo, hi = (min(inside), max(inside)) if inside else (None, None)
         for q, t in enumerate(sent):
-            if q in target_recv:
+            if q in exact:
                 continue
             truth = rpc <= t < until
             if q in control_recv:
@@ -145,7 +166,10 @@ def judge(pe, events):
     for t, _, kind, payload in events:
         now = t
         if kind == "recv":
-            p.on_recv(*payload)
+            if payload[4] is None:
+                p.on_recv(*payload[:4])  # what an exporter without history takes
+            else:
+                p.on_recv(*payload)
         else:
             p.mark(*payload)
         p.evaluate(now)
@@ -166,13 +190,16 @@ def main():
     ap.add_argument("--exporter", default=os.path.join(here, "probe_exporter.py"))
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--replays", type=int, default=3000)
+    ap.add_argument("--history", type=int, default=4,
+                    help="ticks of send history per datagram, as probe.py send --history (0: none)")
     args = ap.parse_args()
     pe = load(args.exporter)
+    k = args.history
     for i in range(args.replays):
         stats = dict.fromkeys(
             ("straddle", "on_send", "late", "leak", "control_lost", "late_mark"), 0)
         rng = random.Random(args.seed * 1_000_003 + i)
-        sent, target_recv, control_recv, windows, events = replay(rng, stats)
+        sent, target_recv, control_recv, windows, events = replay(rng, stats, k)
         after, judged = judge(pe, events)
         print(json.dumps({
             "replay": i,
@@ -181,7 +208,7 @@ def main():
             "windows": windows,
             "exporter_after": after,
             "exporter_windows": judged,
-            "invisible": invisible(sent, target_recv, control_recv, windows),
+            "invisible": invisible(sent, target_recv, control_recv, windows, k),
             "stats": stats,
         }, separators=(",", ":")))
 

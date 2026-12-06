@@ -5,7 +5,7 @@
         --pair 203.0.113.10=203.0.113.11 [--pair TARGET=CONTROL ...]
 
 Runs `probe.py sink` as a child and reads its JSON lines (lab/common/hosts/
-probe.py, unchanged). The sender sends one datagram per destination per tick,
+probe.py). The sender sends one datagram per destination per tick,
 all with the tick's sequence number, so a control probe that arrived says
 that the target probe of the same tick was sent at about the same time
 (microseconds apart): a target sequence number missing while its control
@@ -45,11 +45,16 @@ count fixed:
   pv_lab_probe_late_unclassified_total  target receipts that belong to a window
            no longer kept, so could not be judged (counted, not dropped).
 
-A probe is placed by its target's send time when the target arrived (as
-probe.rs places it), else by its control's; a tick the sink never heard of is
-in a window when known members of the window lie on both sides. The one
-difference from a sender's log: a lost target whose RPC fell between it and
-its control, or a tick with both lost at a window's edge (README.md).
+A probe is placed by its target's send time (as probe.rs places it): its own
+when the target arrived, else the one a later datagram carried in its send
+history (`probe.py send --history K`: every datagram carries the send times of
+the last K ticks), else its control's; a tick the sink never heard of is in a
+window when known members of the window lie on both sides. With the history
+on, the exporter matches probe.rs unless every datagram of the pair for K
+ticks after a lost target is lost too. Without it (probe.py's default), a lost
+target whose RPC fell between it and its control, or a tick with both lost at
+a window's edge, can be placed wrongly, and the count can be lower than
+probe.rs's as well as higher (README.md).
 
 Tests: python3 -m unittest discover -s lab/observe/hosts -p 'test_*.py', and
 the differential test against probe.rs in
@@ -112,9 +117,11 @@ class Window:
     def holds(self, t_sent):
         return t_sent >= self.rpc and (self.until is None or t_sent < self.until)
 
-    def note(self, seq, t_sent, target):
-        """Files one receipt; True if it belongs to this window."""
-        if target:
+    def note(self, seq, t_sent, kind):
+        """Files what the sink learned of one tick; True if it belongs to this
+        window. kind: "target" (the target probe arrived), "sent" (a later
+        datagram's history gave the target's send time) or "control"."""
+        if kind != "control":
             if not self.holds(t_sent):
                 # The target's send time decides: a control in the window
                 # does not bring its tick in (the RPC fell between them).
@@ -124,7 +131,8 @@ class Window:
                 return False
             self.sent[seq] = t_sent
             self.target_known.add(seq)
-            self.recv.add(seq)
+            if kind == "target":
+                self.recv.add(seq)
             return True
         if seq in self.before:
             return True  # its target, sent before the RPC, decided already
@@ -187,6 +195,7 @@ class Pair:
         self.grace, self.timeout, self.settle = grace, timeout, settle
         self.ctrl = {}  # seq -> (t_sent, t_recv)
         self.tgt = {}   # seq -> (t_sent, t_recv)
+        self.tsent = {}  # seq -> target send time, from a datagram's history
         self.max_ctrl = -1
         self.block = None    # pending: {"t", "next", "until"}
         self.unblock = None  # pending: {"t"}
@@ -214,16 +223,17 @@ class Pair:
     def delivered_after_block(self):
         return self.fixed_after + sum(w.delivered_after() for w in self.windows)
 
-    def classify(self, seq, t_sent, target):
-        """Files a receipt in the window it was sent in, if any."""
-        if self.open is not None and self.open.note(seq, t_sent, target):
+    def classify(self, seq, t_sent, kind):
+        """Files a receipt (or a learned target send time) in the window it
+        was sent in, if any."""
+        if self.open is not None and self.open.note(seq, t_sent, kind):
             return
         if self.windows and t_sent >= self.windows[-1].until:
             return  # sent after every closed window: the usual case
         for w in self.windows:
-            if w.note(seq, t_sent, target):
+            if w.note(seq, t_sent, kind):
                 return
-        if target and self.evicted and t_sent < self.evicted[-1][1]:
+        if kind == "target" and self.evicted and t_sent < self.evicted[-1][1]:
             oldest = self.evicted[0][0]
             if (self.evicted_dropped and t_sent < oldest) or any(
                     rpc <= t_sent < until for rpc, until in self.evicted):
@@ -239,19 +249,25 @@ class Pair:
             del self.evicted[0]
             self.evicted_dropped = True
 
-    def on_recv(self, dst, seq, t_sent, t):
+    def on_recv(self, dst, seq, t_sent, t, tt=None):
+        """One receipt. `tt` is the datagram's send history (probe.py send
+        --history): target send times the sink may have no other way to know."""
+        for q, ts in (tt or {}).get(self.target, ()):
+            if q not in self.tgt and q not in self.tsent:
+                self.tsent[q] = ts
+                self.classify(q, ts, "sent")
         if dst == self.control:
             self.received["control"] += 1
             if self.max_ctrl >= 0 and seq > self.max_ctrl + 1:
                 self.control_gaps += seq - self.max_ctrl - 1
             self.max_ctrl = max(self.max_ctrl, seq)
             self.ctrl[seq] = (t_sent, t)
-            self.classify(seq, t_sent, target=False)
+            self.classify(seq, t_sent, "control")
         else:
             self.received["target"] += 1
             if seq not in self.tgt:
                 self.tgt[seq] = (t_sent, t)
-                self.classify(seq, t_sent, target=True)
+                self.classify(seq, t_sent, "target")
             u = self.unblock
             if u is not None and t_sent >= u["t"]:
                 self.resolve("unblock", u["t"], t - u["t"])
@@ -271,9 +287,12 @@ class Pair:
             w = self.open = Window(t)
             self.block = {"t": t, "next": min(later) if later else self.max_ctrl + 1, "w": w}
             for q, (ts, _) in self.ctrl.items():
-                w.note(q, ts, target=False)
+                w.note(q, ts, "control")
+            for q, ts in self.tsent.items():
+                if q not in self.tgt:
+                    w.note(q, ts, "sent")
             for q, (ts, _) in self.tgt.items():
-                w.note(q, ts, target=True)
+                w.note(q, ts, "target")
         else:
             if self.block is not None:
                 self.block["until"] = t
@@ -327,6 +346,8 @@ class Pair:
             old = [s for s, (_, tr) in d.items() if now - tr > KEEP]
             for s in old:
                 del d[s]
+        for s in [s for s, ts in self.tsent.items() if now - ts > KEEP]:
+            del self.tsent[s]
 
 
 class State:
@@ -504,7 +525,7 @@ def main():
                 if p is None:
                     state.unexpected += 1
                 else:
-                    p.on_recv(r["dst"], r["seq"], r["t_sent"], r["t"])
+                    p.on_recv(r["dst"], r["seq"], r["t_sent"], r["t"], r.get("tt"))
     stop.set()
     sys.exit(child.wait())
 

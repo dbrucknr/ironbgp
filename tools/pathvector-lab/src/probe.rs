@@ -270,4 +270,15 @@ mod tests {
         assert!(parse("not json\n", "").is_err());
         assert!(parse("", r#"{"event":"mystery","t":1}"#).is_err());
     }
+
+    #[test]
+    fn a_receipt_with_a_send_history_parses_as_one_without() {
+        // `probe.py send --history` adds "tt" to each datagram and the sink
+        // copies it into its record; this parser does not use it.
+        let sent = r#"{"event":"sent","dst":"203.0.113.10","seq":1,"t":1.02}"#;
+        let recv = r#"{"event":"recv","dst":"203.0.113.10","seq":1,"t_sent":1.02,"t":1.021,"tt":{"203.0.113.10":[[0,1.0],[1,1.02]]}}"#;
+        let s = parse(sent, recv).unwrap();
+        assert_eq!(s.by_dst["203.0.113.10"][0].received, Some(1.021));
+        assert_eq!(s.unexpected, 0);
+    }
 }
