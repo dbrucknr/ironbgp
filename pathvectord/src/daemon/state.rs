@@ -93,6 +93,10 @@ pub(crate) struct DaemonState {
     ///
     /// Only these peers receive IPv6 MP_REACH_NLRI / MP_UNREACH_NLRI.
     pub(crate) ipv6_capable_peers: HashSet<IpAddr>,
+    /// The log rate limit for routes discarded because their family was not
+    /// negotiated (ADR-057). Forgotten per peer at each `on_established`, so
+    /// each session logs its first discard of a family.
+    pub(crate) unnegotiated_log: super::family_gate::DiscardLog,
     /// Peers that negotiated RFC 6793 `FourByteAsn` capability.
     ///
     /// AS_PATH is sent unchanged to these peers. For absent peers, AS_PATH is
@@ -486,6 +490,7 @@ impl DaemonState {
             negotiated_max_len: HashMap::new(),
             ipv4_capable_peers: HashSet::new(),
             ipv6_capable_peers: HashSet::new(),
+            unnegotiated_log: super::family_gate::DiscardLog::default(),
             four_byte_peers: HashSet::new(),
             route_refresh_peers: HashSet::new(),
             mrai: MraiTracker::new(),

@@ -394,7 +394,18 @@ fn arrive(
 
 /// Establishes `ip` and announces 10.0.0.0/8 and 2001:db8::/32 from `asn`.
 fn establish_and_announce(state: &mut DaemonState, ip: IpAddr, asn: u32) {
-    state.on_established(ip, must_v4(ip), PeerType::External, asn, 90, &[], None);
+    state.on_established(
+        ip,
+        must_v4(ip),
+        PeerType::External,
+        asn,
+        90,
+        &[
+            Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+            Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+        ],
+        None,
+    );
     let path = AsPath::from_sequence(vec![Asn::new(asn)]);
     state.on_route_update(
         ip,

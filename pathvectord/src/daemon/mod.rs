@@ -70,6 +70,7 @@ mod command;
 mod connection_routes;
 mod deferral;
 pub(in crate::daemon) mod event_loop;
+mod family_gate;
 mod fib;
 mod gr;
 mod gr_local;
@@ -126,6 +127,7 @@ mod fib_change_tests;
 mod ingress_drop_tests;
 #[cfg(test)]
 mod ipv4_afi_gate_tests;
+// ADR-057: routes of a family the session did not negotiate are discarded.
 #[cfg(test)]
 mod last_feasible_tests;
 #[cfg(test)]
@@ -138,6 +140,8 @@ mod originate_next_hop_v6_tests;
 mod originated_next_hop_setting_tests;
 #[cfg(test)]
 mod originated_peer_next_hop_tests;
+#[cfg(test)]
+mod unnegotiated_family_tests;
 // ADR-025: originated routes share equal attribute sets; the wire is unchanged.
 #[cfg(test)]
 mod origination_interning_tests;

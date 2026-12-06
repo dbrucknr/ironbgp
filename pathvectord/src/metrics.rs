@@ -54,6 +54,13 @@
 //                                                                      UPDATE queue (back-pressure, not an error)
 //     pathvectord_bgp_fib_write_failures_total{afi, op}             — op: install|blackhole|withdraw|withdraw_blackhole
 //     pathvectord_bgp_import_policy_rejected_total{peer}            — routes rejected by import policy (excludes RFC 7999 BLACKHOLE)
+//     pathvectord_bgp_unnegotiated_family_discarded_total{peer, family, kind}
+//                                                                    — parts of received UPDATEs discarded because their
+//                                                                      address family was not negotiated (ADR-057): one per
+//                                                                      NLRI/Withdrawn Routes field, MP_REACH_NLRI,
+//                                                                      MP_UNREACH_NLRI or End-of-RIB. family: ipv4_unicast|
+//                                                                      ipv6_unicast|ipv4_multicast|ipv6_multicast|other;
+//                                                                      kind: announcement|withdrawal|end_of_rib
 //     pathvectord_sidecar_write_failures_total                      — AddPeer/RemovePeer changes that were not saved
 //
 // Cardinality note: series are keyed by peer IP and are never removed, only
@@ -487,6 +494,20 @@ pub fn on_import_reject(peer: IpAddr, count: usize) {
     }
     metrics::counter!("pathvectord_bgp_import_policy_rejected_total", "peer" => peer.to_string())
         .increment(count as u64);
+}
+
+/// Increment `pathvectord_bgp_unnegotiated_family_discarded_total` for one
+/// discarded part of an UPDATE (ADR-057). `family` and `kind` come from closed
+/// sets (`family_gate::FamilyLabel`, `family_gate::Kind`), so a peer cannot
+/// create a series per AFI/SAFI pair.
+pub fn on_unnegotiated_discard(peer: IpAddr, family: &'static str, kind: &'static str) {
+    metrics::counter!(
+        "pathvectord_bgp_unnegotiated_family_discarded_total",
+        "peer" => peer.to_string(),
+        "family" => family,
+        "kind" => kind
+    )
+    .increment(1);
 }
 
 #[cfg(test)]

@@ -2343,6 +2343,7 @@ Rejected:
   still accepted, as IPv6 NLRI from a peer that did not negotiate IPv6 unicast is.
   RFC 4760 §8 states what each side must advertise, not what a receiver does with a
   family it did not negotiate. See #426.
+  *Superseded for inbound by ADR-057:* such routes are now discarded and counted.
 
 ---
 
@@ -2400,6 +2401,116 @@ setting.
 - serde does not support `deny_unknown_fields` together with `#[serde(flatten)]`.
   A flattened or untagged configuration struct needs its own check of unknown keys;
   the per-table tests fail if one is added without it.
+
+---
+
+## ADR-057 — Routes of a family the session did not negotiate are discarded and counted
+
+**Date:** 2026-12-05  
+**Status:** Accepted (follows #426 / ADR-055)
+
+### Context
+
+ADR-055 gated what pathvectord *sends* on the families a session negotiated, and left
+inbound unchanged: IPv4 NLRI from a peer without IPv4 unicast, and IPv6 NLRI from a peer
+without IPv6 unicast, were applied like any other. Its End-of-RIB branches likewise
+recorded the marker, pruned that family's stale routes (RFC 4724 §4.2) and recomputed
+selection deferral without asking whether the family was negotiated. So a peer could
+change routing state in a family it had not negotiated.
+
+The clauses, read from rfc-editor.org:
+
+- RFC 4760 §8: "To have a bi-directional exchange of routing information for a particular
+  <AFI, SAFI> between a pair of BGP speakers, each such speaker MUST advertise to the
+  other (via the Capability Advertisement mechanism) the capability to support that
+  particular <AFI, SAFI> route."
+- RFC 5492 §3: "a given capability can be used on a peering if that capability has been
+  advertised by both peers. If either peer has not advertised it, the capability cannot
+  be used."
+- RFC 4724 §3: routes are "implicitly associated with <AFI=IPv4, SAFI=Unicast> if using
+  the encoding of [BGP-4]", so the base NLRI and Withdrawn Routes fields are `<1, 1>`.
+  RFC 4724 §2: "For the IPv4 unicast address family, the End-of-RIB marker is an UPDATE
+  message with the minimum length [BGP-4]. For any other address family, it is an UPDATE
+  message that contains only the MP_UNREACH_NLRI attribute [BGP-MP] with no withdrawn
+  routes for that <AFI, SAFI>."
+- RFC 4760 §6: "An implementation MAY support all, some, or none of the Subsequent
+  Address Family Identifier values defined in this document."
+- RFC 4760 §7, for an *incorrect* MP attribute: delete "all the BGP routes received from
+  that neighbor whose AFI/SAFI is the same" and "ignore all the subsequent routes with
+  that AFI/SAFI"; RFC 7606 calls this "AFI/SAFI disable". Its consequences are scoped to
+  the one family.
+
+None of these says what a receiver does with a *well-formed* route of a family that was
+not negotiated. RFC 7606 (which updates RFC 4271 and RFC 4760) governs malformed UPDATEs
+and does not cover this case: §3(j), §5.3, §7.11 and §7.12 concern MP attributes that
+cannot be parsed, and §5.4's discard is for "routes with unrecognized NLRI types within
+that address family" — a family the speaker advertised. RFC 8538 (updating RFC 4724) and
+RFC 8810 (updating RFC 5492) do not touch these clauses either.
+
+Other implementations disagree:
+
+- FRR 10.7.1 (`bgp_packet.c`) skips the family's NLRI and logs, but keys on whether the
+  family is enabled locally rather than negotiated.
+- BIRD 3.1.2 (`packets.c`, `bgp_decode_nlri` / `bgp_rx_end_mark`) discards with an
+  "unexpected family" diagnostic.
+- GoBGP 4.12.0 (`validate.go`) rejects the UPDATE with a session reset by default.
+
+### Decision
+
+1. **Discard and count, per family.** In `on_route_update`, ahead of End-of-RIB handling,
+   stale-route bookkeeping, RIB changes, propagation and route events
+   (`daemon/family_gate.rs`):
+   - the base Withdrawn Routes and NLRI fields are removed unless IPv4 unicast is
+     negotiated, and each `MP_REACH_NLRI` / `MP_UNREACH_NLRI` is removed unless its
+     family is. The rest of the UPDATE is applied: a mixed UPDATE keeps its negotiated
+     part (RFC 4271 §9 processes routes one by one, and RFC 4760 §7 scopes even an
+     incorrect attribute's effect to its own family);
+   - an End-of-RIB of a family not negotiated (either form) is discarded before any EOR
+     state, stale prune or selection-deferral recompute. An UPDATE emptied by the discard
+     is not taken for an End-of-RIB, nor is one holding only an empty `MP_UNREACH_NLRI`
+     for `<1, 1>`: RFC 4724 §2 defines that form for "any other address family", the
+     IPv4 unicast marker being the minimum-length UPDATE only.
+2. **What "negotiated" means** is ADR-055's: `ipv4_capable_peers` (the peer listed
+   `<1, 1>`, or no Multiprotocol capability at all — the base BGP-4 exception) and
+   `ipv6_capable_peers`. Our OPEN lists only `<1, 1>` and `<2, 1>`, so every other family
+   is never negotiated. Both sets are rebuilt at each `on_established` and cleared at
+   `on_terminated`, so no permission survives a reconnect.
+3. **Malformed input keeps its own handling.** `pathvector-session` decides RFC 7606 /
+   RFC 4760 errors (duplicate MP attribute §3(g), bad NLRI §5.3, next-hop length §7.11)
+   with no knowledge of negotiation, before the daemon sees the UPDATE. The daemon's own
+   RFC 7606 checks in `process_update` (§3(d) missing mandatory attributes, §5.2 missing
+   NLRI, RFC 5065 AS_PATH, NEXT_HOP syntax) judge the UPDATE *as received*
+   (`WireShape`), so discarding a family neither hides a required reset nor turns a
+   treat-as-withdraw into a reset. A family not being negotiated is never itself a reason
+   for treat-as-withdraw or a reset.
+4. **Observable.** `pathvectord_bgp_unnegotiated_family_discarded_total{peer, family,
+   kind}` counts one per discarded part (field, MP attribute or End-of-RIB). `family` is
+   one of `ipv4_unicast`, `ipv6_unicast`, `ipv4_multicast`, `ipv6_multicast`, `other`, and
+   `kind` one of `announcement`, `withdrawal`, `end_of_rib`, so a peer cannot create a
+   series per AFI/SAFI pair it makes up. A warning is logged at the session's first
+   discard of each family label, then at most one summary per 60 s with the parts and
+   prefixes since; the rate-limit state is keyed by the same bounded labels.
+
+Rejected:
+
+- **Session reset (GoBGP's default).** This deployment runs one eBGP peer per daemon
+  carrying the whole table; a reset for a well-formed message withdraws every route of
+  every family, which is disproportionate when the offending routes can simply be left
+  out, and no RFC requires it.
+- **Treat-as-withdraw of the UPDATE.** It is an RFC 7606 remedy for malformed attributes;
+  here nothing is malformed, and it would withdraw the negotiated part of a mixed UPDATE.
+- **Dropping the whole UPDATE.** Same objection: the negotiated part is valid.
+- **Counting prefixes.** A family whose NLRI encoding is not decoded reports none, so the
+  counter counts parts; the log carries prefix counts where they are known.
+
+### Consequences
+
+- ADR-055's "Inbound is unchanged" no longer holds: both directions now follow the
+  negotiated families.
+- Test fixtures that established a session without the family they then sent were
+  updated to negotiate it.
+- A peer sending only an un-negotiated family stays up, and its routes are visible only
+  in the counter and the log.
 
 ---
 

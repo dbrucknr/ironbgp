@@ -74,6 +74,7 @@ fn nlri(s: &str) -> Nlri<Ipv4Addr> {
 fn gr_caps(families: &[AfiSafi]) -> Vec<Capability> {
     vec![
         Capability::FourByteAsn(LOCAL_AS),
+        Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
         Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
         Capability::GracefulRestart {
             restart_flags: 0,
@@ -148,7 +149,11 @@ fn setup(prefixes: &[&str]) -> (DaemonState, HashMap<IpAddr, mpsc::Receiver<Upda
         PeerType::Internal,
         LOCAL_AS,
         90,
-        &[Capability::FourByteAsn(LOCAL_AS)],
+        &[
+            Capability::FourByteAsn(LOCAL_AS),
+            Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+            Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+        ],
         None,
     );
     state.on_established(
@@ -157,7 +162,11 @@ fn setup(prefixes: &[&str]) -> (DaemonState, HashMap<IpAddr, mpsc::Receiver<Upda
         PeerType::External,
         OBSERVER_AS,
         90,
-        &[Capability::FourByteAsn(OBSERVER_AS)],
+        &[
+            Capability::FourByteAsn(OBSERVER_AS),
+            Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+            Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+        ],
         None,
     );
     state.on_route_update(IpAddr::V4(PEER_A), announce_a(prefixes));
@@ -329,6 +338,7 @@ fn stale_marking_of_sole_v6_route_sends_no_duplicate_update() {
         90,
         &[
             Capability::FourByteAsn(OBSERVER_AS),
+            Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
             Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
         ],
         None,
