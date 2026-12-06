@@ -840,6 +840,7 @@ fn run_agreed(
     msg: UpdateMessage,
 ) -> super::route::UpdateResult {
     let scope = crate::blackhole::BlackholeScope::new(["10.0.0.0/8", "2001:db8::/32"]).unwrap();
+    let wire = super::family_gate::WireShape::of(&msg);
     super::route::process_update(
         pid(PEER_A),
         msg,
@@ -859,6 +860,7 @@ fn run_agreed(
         Some(OWN_V6),
         &super::PeerBlackhole::from_config(Some(&scope), None),
         books,
+        wire,
     )
 }
 

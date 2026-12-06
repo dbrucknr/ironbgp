@@ -1587,3 +1587,15 @@ rfc-editor.org.
 | A required Role would have been refused with Unsupported Capability, not RFC 9234's Role Mismatch | Found while reading | Fixed with it |
 | A required unassigned-value Role (`Capability::Unknown`, code 9) met a required Role by its code | Found while reading | Fixed: only an assigned Role meets it |
 
+---
+
+## RFC 4760 §8 — routes of a family not negotiated (2026-12-05, ADR-057)
+
+**Method:** fetched RFC 4760, RFC 5492, RFC 4724, RFC 4271 and RFC 7606 from
+rfc-editor.org; checked RFC 7606, RFC 8538 and RFC 8810 for amendments.
+
+| Finding | Confidence | Resolution |
+|---|---|---|
+| Inbound UPDATEs were applied whatever the session negotiated: classic IPv4 NLRI on an IPv6-only session, `MP_REACH_NLRI` for IPv6 on an IPv4-only one, and End-of-RIB markers of either family changed RIB, FIB, peers, EOR state and stale routes | Confirmed gap (12 tests in `daemon::unnegotiated_family_tests` fail with the gate removed) | Fixed: discarded per family and counted (ADR-057), mixed UPDATEs keep their negotiated part, no reset |
+| No RFC prescribes what a receiver does with a well-formed route of an un-negotiated family; RFC 7606 covers malformed UPDATEs only, and its §5.4 is about NLRI types within an advertised family | Interpretation | Discard, not reset or treat-as-withdraw; malformed handling judged on the UPDATE as received (`WireShape`). Three tests fail if it is judged after the discard |
+

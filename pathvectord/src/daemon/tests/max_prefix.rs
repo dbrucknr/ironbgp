@@ -1004,7 +1004,7 @@ fn cease_when_v6_limit_exceeded() {
         PeerType::External,
         65099,
         90,
-        &[],
+        &[Capability::MultiProtocol(AfiSafi::IPV6_UNICAST)],
         None,
     );
 
