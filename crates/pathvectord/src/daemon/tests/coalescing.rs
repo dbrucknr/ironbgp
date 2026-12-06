@@ -44,6 +44,8 @@ fn make_state(
             senders.insert(IpAddr::V4(addr), tx);
             receivers.insert(IpAddr::V4(addr), rx);
             config::PeerConfig {
+                ebgp_multihop: None,
+                ttl_security_hops: None,
                 address: IpAddr::V4(addr),
                 port: 179,
                 remote_as,
@@ -436,6 +438,8 @@ async fn regression_missing_mandatory_attr_in_drain_loop_treated_as_withdraw() {
     let (tx_b, _rx_b) = mpsc::channel::<UpdateMessage>(64);
     let peer_configs = vec![
         config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: IpAddr::V4(peer_a),
             port: 179,
             remote_as: 65002,
@@ -462,6 +466,8 @@ async fn regression_missing_mandatory_attr_in_drain_loop_treated_as_withdraw() {
             blackhole_authorized_prefixes: None,
         },
         config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: IpAddr::V4(peer_b),
             port: 179,
             remote_as: 65003,
@@ -643,6 +649,8 @@ async fn event_loop_drain_coalesces_rapid_burst() {
 
     let peer_configs = vec![
         config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: IpAddr::V4(peer_a),
             port: 179,
             remote_as: 65002,
@@ -669,6 +677,8 @@ async fn event_loop_drain_coalesces_rapid_burst() {
             blackhole_authorized_prefixes: None,
         },
         config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: IpAddr::V4(peer_b),
             port: 179,
             remote_as: 65003,

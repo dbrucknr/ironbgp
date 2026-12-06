@@ -48,6 +48,8 @@ fn make_state(
     let peer_configs: Vec<config::PeerConfig> = peers
         .iter()
         .map(|&(address, remote_as)| config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address,
             port: 179,
             remote_as,
@@ -159,6 +161,8 @@ fn export_reject_blocks_propagation_to_ipv6_identified_peer() {
 
     let peer_configs = vec![
         config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: peer_v4,
             port: 179,
             remote_as: 65002,
@@ -185,6 +189,8 @@ fn export_reject_blocks_propagation_to_ipv6_identified_peer() {
             blackhole_authorized_prefixes: None,
         },
         config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: peer_v6,
             port: 179,
             remote_as: 65003,

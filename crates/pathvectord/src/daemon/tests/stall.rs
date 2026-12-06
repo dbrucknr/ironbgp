@@ -40,6 +40,8 @@ fn make_capped(
     let peer_configs: Vec<config::PeerConfig> = peers
         .iter()
         .map(|&(address, remote_as)| config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address,
             port: 179,
             import_default_v6: None,

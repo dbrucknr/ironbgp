@@ -91,6 +91,8 @@ type Lives = Arc<Mutex<Vec<watch::Receiver<Lifetime>>>>;
 
 fn peer_config(port: u16) -> config::PeerConfig {
     config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: PEER_IP,
         port,
         remote_as: 65002,

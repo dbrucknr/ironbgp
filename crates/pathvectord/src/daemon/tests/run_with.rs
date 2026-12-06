@@ -131,6 +131,8 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
         peers: peer_ips
             .iter()
             .map(|&(address, remote_as)| config::PeerConfig {
+                ebgp_multihop: None,
+                ttl_security_hops: None,
                 address,
                 port: 179,
                 remote_as,
@@ -871,6 +873,8 @@ async fn dynamic_peer_from_sidecar_is_loaded_on_restart() {
         .writer()
         .await
         .upsert(config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: IpAddr::V4(peer_ip),
             port: 179,
             remote_as: 65099,
@@ -933,6 +937,8 @@ async fn sidecar_peer_already_in_static_config_not_duplicated() {
         .writer()
         .await
         .upsert(config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: IpAddr::V4(peer_ip),
             port: 179,
             remote_as: 65099,

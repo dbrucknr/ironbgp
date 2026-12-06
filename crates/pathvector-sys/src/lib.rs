@@ -9,14 +9,21 @@
 //! - [`tcp`] — install and remove TCP MD5 signature keys (RFC 2385) with
 //!   [`install_tcp_md5_key`] / [`remove_tcp_md5_key`]. A key that cannot be
 //!   enforced is reported as [`TcpMd5Error::Unsupported`], never as success.
+//! - [`min_ttl`] — the lowest TTL / hop limit a socket accepts
+//!   (`IP_MINTTL`, `IPV6_MINHOPCOUNT`), the receive check of RFC 5082 GTSM.
+//!   A minimum that cannot be enforced is [`MinTtlError::Unsupported`].
 //! - [`fib`] — kernel FIB integration via Linux netlink (`RTM_NEWROUTE` / `RTM_DELROUTE`)
 
 pub mod fib;
+pub mod min_ttl;
 pub mod tcp;
 
 pub use fib::{
     FibSnapshot, FibStatus, FibWrite, FibWriter, Forwarding, KernelFib, KernelOracle, OwnedRoute,
     RT_TABLE_MAIN, RouteLedger, SnapshotHealth,
+};
+pub use min_ttl::{
+    IpFamily, MIN_TTL_SUPPORTED, MinTtlError, MinTtlUnsupported, min_ttl, set_min_ttl,
 };
 pub use tcp::{
     KernelTcpMd5, TCP_MD5SIG_MAXKEYLEN, TcpMd5Error, TcpMd5Key, TcpMd5KeyError, TcpMd5Port,

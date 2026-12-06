@@ -9,6 +9,8 @@ use crate::{
 
 fn peer(octet: u8, remote_as: u32) -> PeerConfig {
     PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, octet)),
         port: 179,
         remote_as,
@@ -321,6 +323,8 @@ async fn sidecar_round_trips_all_fields() {
     let store = DynamicPeerStore::new(dir.path().join("dynamic_peers.toml"));
 
     let full_peer = PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: "10.0.0.1".parse().unwrap(),
         port: 1179,
         remote_as: 65001,

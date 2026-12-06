@@ -83,6 +83,8 @@ fn make_state(peers: &[(IpAddr, u32)], channel_cap: usize) -> StateBundle {
     let peer_configs: Vec<config::PeerConfig> = peers
         .iter()
         .map(|&(address, remote_as)| config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address,
             port: 179,
             remote_as,
@@ -1015,6 +1017,8 @@ async fn event_loop_does_not_stop_a_peer_whose_queue_is_full() {
 
     let peer_configs = vec![
         config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: IpAddr::V4(peer_a),
             port: 179,
             remote_as: 65002,
@@ -1041,6 +1045,8 @@ async fn event_loop_does_not_stop_a_peer_whose_queue_is_full() {
             blackhole_authorized_prefixes: None,
         },
         config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: IpAddr::V4(peer_b),
             port: 179,
             remote_as: 65003,
@@ -1281,6 +1287,8 @@ async fn event_loop_exits_when_channel_closes() {
 
 fn peer_cfg(address: IpAddr, remote_as: u32) -> config::PeerConfig {
     config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address,
         port: 179,
         remote_as,
@@ -1836,6 +1844,8 @@ async fn remove_peer_with_shutdown_message_sends_peer_deconfigured_without_it() 
     let (utx, _urx) = mpsc::channel(8);
     senders.insert(peer_ip, utx);
     let peer_cfg = config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: peer_ip,
         port: 179,
         remote_as: 65011,
@@ -2071,6 +2081,8 @@ fn build_daemon_uses_per_peer_hold_time_override() {
 
     // A PeerConfig with hold_time set must yield the per-peer value.
     let peer_cfg_with_override = config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: "10.0.3.1".parse().unwrap(),
         port: 179,
         remote_as: 65030,
@@ -2182,6 +2194,8 @@ async fn add_peer_wires_per_peer_hold_time_into_session_config() {
     ));
 
     let peer_cfg = config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: peer_ip,
         port: 179,
         remote_as: 65050,
@@ -2447,6 +2461,8 @@ async fn retired_withdraws_routes_retained_for_graceful_restart() {
     let (state, _rxs, stop_senders) = make_state(&[(REMOVED, 65099)], 8);
     let (update_tx, _update_rx) = mpsc::channel(8);
     let peer_config = config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: REMOVED,
         port: 179,
         remote_as: 65099,

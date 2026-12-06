@@ -132,6 +132,8 @@ fn gr_capability(restart_flags: u8) -> Capability {
 fn make_state() -> DaemonState {
     let (tx, _rx) = mpsc::channel::<UpdateMessage>(64);
     let peer = config::PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
         address: PEER_IP,
         port: 179,
         remote_as: PEER_AS,
@@ -250,6 +252,7 @@ fn routes(state: &DaemonState) -> Routes {
 async fn lose(loss: Loss, n_bit: bool) -> Routes {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut session = transport::spawn(SessionConfig {
+        ttl: pathvector_session::transport::ttl::SessionTtl::OsDefault,
         close_drains: pathvector_session::transport::CloseDrains::default(),
         local_as: LOCAL_AS,
         local_bgp_id: LOCAL_ID,

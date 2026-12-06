@@ -288,6 +288,8 @@ impl Daemon {
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer_cfg = config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
             address: PEER_IP,
             port: listener.local_addr().unwrap().port(),
             remote_as: PEER_AS,
