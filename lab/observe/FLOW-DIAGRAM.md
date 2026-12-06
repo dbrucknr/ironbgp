@@ -11,7 +11,7 @@ box borrows another stage's metric.
 ![The flow diagram during a full resend of 1,000,000 routes](flow-diagram.png)
 
 *During a full resend of 1,000,000 routes, after the router reset the
-session (see [How it was checked](#how-it-was-checked)). The image predates
+session, from a debug build (see [How it was checked](#how-it-was-checked)). The image predates
 two later changes: the router arrow's label now reads "net Δ installed" and
 its colour follows the size of the change, and the lock box lists the pump's
 share of the hold and says that its colour is waiting, not held.*
@@ -159,6 +159,19 @@ Drawn grey or dashed. Each would need a daemon metric (later, small PRs; see
   lock box shows a long wait only once it is over.
 
 ## How it was checked
+
+**These runs, and the image at the top, used a debug build of pathvectord.**
+The lab's build command then left out `--build-arg CARGO_PROFILE=release`, so
+the Dockerfile's debug default was used (a 240 MB binary; release is about
+20 MB). The table below shows that the diagram's queries and thresholds
+behave as described. Its pump and lock figures describe the debug build, not
+the daemon: the pump "busy up to 98.6 %" here, and the pump hold p99 of
+6.5 ms and 14.9 ms given with the pull request that added this diagram, are
+not the daemon's behaviour. A release build, same host, sending 3M routes to
+one fast reader, held the lock for p99 2.06–2.09 ms per pump pass, longest
+2.42 ms. A release build sending 3M routes to BIRD is in
+[the flow model's measured figures](../../docs/src/how/flow-model.md#measured-2026-12-06).
+The README's build command now builds release.
 
 2026-12-06, this lab on one x86-64 host with 32 CPUs, cEOS 4.32.0F. A
 script ran every canvas query through Grafana's `/api/ds/query` once a

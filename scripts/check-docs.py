@@ -227,6 +227,23 @@ def figure_checks() -> list:
     return errors
 
 
+def lab_build_checks() -> list:
+    """The observe lab measures the daemon, so its image must be a release
+    build: the Dockerfile defaults to debug, and a debug daemon's pump and lock
+    figures describe the build, not the daemon. Every documented build of the
+    pathvectord stage in its README must ask for the release profile."""
+    readme = ROOT / "lab/observe/README.md"
+    text = readme.read_text(encoding="utf-8").replace("\\\n", " ")
+    builds = [line for line in text.splitlines() if "docker build" in line and "pathvectord" in line]
+    if not builds:
+        return [f"{readme.relative_to(ROOT)}: no `docker build` of pathvectord found"]
+    return [
+        f"{readme.relative_to(ROOT)}: `{line.strip()}` lacks --build-arg CARGO_PROFILE=release"
+        for line in builds
+        if "CARGO_PROFILE=release" not in line
+    ]
+
+
 def include_errors(page: Path, target: str) -> list:
     """An `{{#include path[:anchor or lines]}}` whose file or anchor is missing.
 
@@ -313,6 +330,7 @@ def main() -> int:
     errors += generated_checks(pages, included_in)
     errors += figure_checks()
     errors += html_checks()
+    errors += lab_build_checks()
 
     for error in errors:
         print(error, file=sys.stderr)
