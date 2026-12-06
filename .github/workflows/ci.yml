@@ -44,6 +44,9 @@ jobs:
       # cargo-fuzz-bin (used only by the fuzz recipes), which fail here since
       # this job never installs cargo-fuzz/nightly.
       - run: ./scripts/check-test-bins.sh
+      # Every workspace crate must be in exactly one codecov.yml path list
+      # (product or tooling), or the coverage badge silently counts it.
+      - run: ./scripts/check-codecov-paths.py
       # pathvector-e2e requires pre-built Docker images and runs in its own job.
       # nextest doesn't support doctests, so those run as a separate step.
       - run: cargo nextest run --workspace --exclude pathvector-e2e

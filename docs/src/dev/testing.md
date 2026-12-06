@@ -68,8 +68,11 @@ The repository's `codecov.yml` splits the report into two components, the
 daemon and libraries (product) and the test tooling (harnesses, fuzz targets,
 the MRT replayer), so tooling coverage stays visible without moving the
 headline status. Patch coverage (the lines a pull request changes) is shown on
-every pull request and never fails it. A new crate must be added to one of the
-two path lists in `codecov.yml`. Why:
+every pull request and never fails it. The README badge shows the product
+component; the [components page](https://app.codecov.io/gh/dbrucknr/pathvector/components)
+shows both. A new crate must be added to exactly one of the two path lists in
+`codecov.yml`; `scripts/check-codecov-paths.py` (`just check-codecov-paths`,
+run in CI's test job) fails otherwise. Why:
 [ADR-031](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-031--coverage-reports-the-product-and-the-test-tooling-separately).
 
 Locally (`cargo install cargo-llvm-cov` once):
