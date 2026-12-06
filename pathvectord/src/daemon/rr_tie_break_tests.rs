@@ -58,6 +58,7 @@ fn nlri(s: &str) -> Nlri<Ipv4Addr> {
 fn caps() -> Vec<Capability> {
     vec![
         Capability::FourByteAsn(LOCAL_AS),
+        Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
         Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
     ]
 }
@@ -321,6 +322,7 @@ fn assert_rr_attributes_discarded_from(peer_type: PeerType) {
             90,
             &[
                 Capability::FourByteAsn(NEIGHBOR_AS),
+                Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
                 Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
             ],
             None,

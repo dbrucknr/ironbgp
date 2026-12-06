@@ -58,6 +58,22 @@ pub(crate) enum Mutant {
     /// An inbound connection whose TCP MD5 key changed while it was being
     /// accepted is routed to the session anyway (no `is_current` re-check).
     StaleInboundRouted,
+    /// Routes of IPv4 unicast are applied whether or not the session
+    /// negotiated it (ADR-057), as before.
+    Ipv4GateOff,
+    /// Likewise IPv6 unicast.
+    Ipv6GateOff,
+    /// An End-of-RIB is acted on whether or not its family was negotiated.
+    EndOfRibGateOff,
+    /// An UPDATE with any part of a family that was not negotiated is dropped
+    /// whole, its permitted parts included.
+    MixedUpdateDropped,
+    /// A discarded part is not counted in the metric.
+    DiscardUncounted,
+    /// An UPDATE holding only an empty `MP_UNREACH_NLRI` for <1, 1> is taken
+    /// for the IPv4 End-of-RIB, which RFC 4724 §2 defines as the
+    /// minimum-length UPDATE only.
+    MpIpv4EndOfRib,
 }
 
 thread_local! {

@@ -43,6 +43,17 @@ impl DaemonState {
         notification
     }
 
+    /// The families whose routes `peer_ip`'s current session may change
+    /// (ADR-057): the sets `on_established` fills from that session's OPEN
+    /// (ADR-055) and `on_terminated` empties, so nothing carries over from an
+    /// earlier session.
+    pub(super) fn negotiated_families(&self, peer_ip: IpAddr) -> family_gate::Negotiated {
+        family_gate::Negotiated {
+            ipv4_unicast: self.ipv4_capable_peers.contains(&peer_ip),
+            ipv6_unicast: self.ipv6_capable_peers.contains(&peer_ip),
+        }
+    }
+
     /// The type of the session whose UPDATEs are to be applied, or `None` if
     /// `peer_ip`'s must be ignored.
     ///
@@ -73,9 +84,35 @@ impl DaemonState {
         peer_type: PeerType,
         msg: UpdateMessage,
     ) -> Option<NotificationMessage> {
+        // ADR-057: routes, withdrawals and End-of-RIB markers of a family the
+        // session did not negotiate (RFC 4760 §8, RFC 5492 §3) are discarded
+        // and counted, ahead of End-of-RIB handling, stale-route bookkeeping,
+        // RIB changes and route events. Only that family's part goes: the
+        // rest of the UPDATE is applied. Malformation was judged by
+        // `pathvector-session` already, and `process_update` judges RFC 7606
+        // on `wire`, the UPDATE as received.
+        let negotiated = self.negotiated_families(peer_ip);
+        if let Some(eor) = family_gate::discarded_end_of_rib(&msg, negotiated) {
+            family_gate::report(&mut self.unnegotiated_log, peer_ip, &[eor], Instant::now());
+            return None;
+        }
+        let wire = family_gate::WireShape::of(&msg);
+        let (msg, discarded) = family_gate::split(msg, negotiated);
+        family_gate::report(
+            &mut self.unnegotiated_log,
+            peer_ip,
+            &discarded,
+            Instant::now(),
+        );
+
         // RFC 4724 §2 — detect End-of-RIB markers before any other processing.
-        // IPv4 EOR: minimum-length UPDATE (all fields empty).
-        if msg.withdrawn.is_empty() && msg.attributes.is_empty() && msg.announced.is_empty() {
+        // Only on the UPDATE as received: one emptied by the split above is
+        // not a marker. IPv4 EOR: minimum-length UPDATE (all fields empty).
+        let eor = discarded
+            .is_empty()
+            .then(|| family_gate::end_of_rib_family(&msg))
+            .flatten();
+        if eor == Some(AfiSafi::IPV4_UNICAST) {
             tracing::info!(peer = %peer_ip, "received IPv4 End-of-RIB marker (RFC 4724 §2)");
             Arc::make_mut(&mut self.rib).eor_received.insert(peer_ip);
             // RFC 4724 §4.2 — EOR ends the GR re-establishment window.  Any
@@ -99,13 +136,7 @@ impl DaemonState {
             return None;
         }
         // IPv6 EOR: UPDATE with only an empty MP_UNREACH_NLRI for IPv6 unicast.
-        if msg.withdrawn.is_empty()
-            && msg.announced.is_empty()
-            && matches!(
-                msg.attributes.as_slice(),
-                [PathAttribute::MpUnreachNlri(m)] if m.afi_safi == AfiSafi::IPV6_UNICAST && m.prefixes.is_empty()
-            )
-        {
+        if eor == Some(AfiSafi::IPV6_UNICAST) {
             tracing::info!(peer = %peer_ip, "received IPv6 unicast End-of-RIB marker (RFC 4724 §2)");
             Arc::make_mut(&mut self.rib).eor_received_v6.insert(peer_ip);
             if let Some(stale) = self.gr.stale_nlri_v6.remove(&peer_ip) {
@@ -297,6 +328,7 @@ impl DaemonState {
             local_v6_addr,
             blackhole,
             &mut self.blackholes,
+            wire,
         );
 
         // RFC 4486 §4 — Maximum Prefix limit.
@@ -1003,6 +1035,7 @@ pub(super) fn process_update(
     local_v6_addr: Option<Ipv6Addr>,
     blackhole: &PeerBlackhole,
     books: &mut BlackholeBooks,
+    wire: family_gate::WireShape,
 ) -> UpdateResult {
     let mut fx: RibEffects<Ipv4Addr> = RibEffects::default();
     let mut fx_v6: RibEffects<Ipv6Addr> = RibEffects::default();
@@ -1192,18 +1225,19 @@ pub(super) fn process_update(
     // wrongly `false` even though the message plainly does encode reachable
     // NLRI. This check is the RFC 7606 §5.2 gate below's condition — it
     // must not be conflated with "did this daemon install anything."
-    let has_reachable_nlri_on_wire = !msg.announced.is_empty()
-        || msg
-            .attributes
-            .iter()
-            .any(|a| matches!(a, PathAttribute::MpReachNlri(mp) if !mp.prefixes.is_empty()));
+    //
+    // Judged on `wire`, the UPDATE as received: a part discarded because its
+    // family was not negotiated (ADR-057) is still part of the message.
+    let has_reachable_nlri_on_wire = wire.reachable_nlri;
     if has_any_announces {
         let missing_attr = if !has_origin {
             Some(1u8) // ORIGIN type code
         } else if !has_as_path {
             Some(2u8) // AS_PATH type code
-        } else if has_v4_announces && !msg.announced.is_empty() && next_hop.is_none() {
-            // NEXT_HOP required for traditional (non-MP) IPv4 announcements.
+        } else if wire.classic_nlri && next_hop.is_none() {
+            // NEXT_HOP required for traditional (non-MP) IPv4 announcements,
+            // whether or not IPv4 unicast was negotiated (ADR-057): its
+            // absence makes the whole UPDATE treat-as-withdraw.
             Some(3u8) // NEXT_HOP type code
         } else {
             None
@@ -1278,10 +1312,7 @@ pub(super) fn process_update(
         // a missing-mandatory-attribute error here (which Section 3(d)
         // would otherwise resolve via treat-as-withdraw) MUST instead reset
         // the session.
-        let has_non_unreach_attr = msg
-            .attributes
-            .iter()
-            .any(|a| !matches!(a, PathAttribute::MpUnreachNlri(_)));
+        let has_non_unreach_attr = wire.non_unreach_attr;
         if has_non_unreach_attr {
             let missing_attr = if !has_origin {
                 Some(1u8) // ORIGIN type code
@@ -1455,7 +1486,7 @@ pub(super) fn process_update(
     // receives the message SHOULD ignore this attribute." So the attribute is
     // only checked when the classic NLRI field actually uses it.
     if let Some(nh) = next_hop
-        && !msg.announced.is_empty()
+        && wire.classic_nlri
         && gate.check_next_hop(&nh) == Some(IngressDrop::NextHopSyntax)
     {
         tracing::warn!(
@@ -1773,6 +1804,7 @@ pub(super) fn handle_update(
     local_v4_addr: Option<Ipv4Addr>,
     local_v6_addr: Option<Ipv6Addr>,
 ) -> UpdateResult {
+    let wire = family_gate::WireShape::of(&msg);
     process_update(
         peer,
         msg,
@@ -1792,5 +1824,6 @@ pub(super) fn handle_update(
         local_v6_addr,
         &PeerBlackhole::denied(),
         &mut BlackholeBooks::default(),
+        wire,
     )
 }
