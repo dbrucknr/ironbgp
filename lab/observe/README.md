@@ -113,7 +113,8 @@ each block and unblock RPC (`POST /mark`), and the exporter measures as
 Resolution is one probe tick: 2 ms at the default 500 probes/s
 (`PV_OBS_PROBE_RATE`). Both include the `pathvector` client's own start
 (a process per RPC; `burst.py` prints it as `rpc_p50`). It also counts control
-probes lost (must stay 0), and judges each block window as `block_window` in
+probes lost (must stay 0). A control counts as lost once it has been missing for
+`--timeout` (10 s), so one that arrives out of order is not counted. It judges each block window as `block_window` in
 `tools/pathvector-lab/src/probe.rs` does: the window is the target probes sent
 between the block and the unblock RPC, by send sequence, and every one of them
 delivered after the first lost one counts, *however late it arrives*. A closed

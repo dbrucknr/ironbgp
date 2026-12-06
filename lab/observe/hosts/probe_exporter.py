@@ -211,7 +211,8 @@ class Pair:
         self.marks = {"block": 0, "unblock": 0}
         self.unresolved = {"block": 0, "unblock": 0}
         self.received = {"target": 0, "control": 0}
-        self.control_gaps = 0
+        self.control_gaps = 0  # controls missing for --timeout: lost
+        self.ctrl_missing = {}  # seq -> when its gap was seen
         self.results = []
 
     def resolve(self, op, t, latency):
@@ -259,7 +260,11 @@ class Pair:
         if dst == self.control:
             self.received["control"] += 1
             if self.max_ctrl >= 0 and seq > self.max_ctrl + 1:
-                self.control_gaps += seq - self.max_ctrl - 1
+                # Missing for now: reordered, or lost if still missing after
+                # --timeout (evaluate).
+                for q in range(self.max_ctrl + 1, seq):
+                    self.ctrl_missing[q] = t
+            self.ctrl_missing.pop(seq, None)
             self.max_ctrl = max(self.max_ctrl, seq)
             self.ctrl[seq] = (t_sent, t)
             self.classify(seq, t_sent, "control")
@@ -312,6 +317,9 @@ class Pair:
                 self.unblock = {"t": t}
 
     def evaluate(self, now):
+        for q in [q for q, seen in self.ctrl_missing.items() if now - seen > self.timeout]:
+            del self.ctrl_missing[q]
+            self.control_gaps += 1
         b = self.block
         if b is not None:
             closed = False
@@ -392,7 +400,7 @@ class State:
         for p in self.pairs:
             h(f'pv_lab_probe_received_total{{dst="{p.target}",role="target"}} {p.received["target"]}')
             h(f'pv_lab_probe_received_total{{dst="{p.control}",role="control"}} {p.received["control"]}')
-        h("# HELP pv_lab_probe_control_lost_total Control probes missing from the sequence (must stay 0).")
+        h("# HELP pv_lab_probe_control_lost_total Control probes missing from the sequence for --timeout seconds (must stay 0).")
         h("# TYPE pv_lab_probe_control_lost_total counter")
         for p in self.pairs:
             h(f'pv_lab_probe_control_lost_total{{dst="{p.control}"}} {p.control_gaps}')

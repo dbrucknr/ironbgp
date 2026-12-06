@@ -207,5 +207,26 @@ class AfterBlock(unittest.TestCase):
                 self.assertEqual(after_block(s.p), expected)
 
 
+class ControlLoss(unittest.TestCase):
+    def test_a_reordered_control_is_not_lost(self):
+        # Controls 0, 2, 1, each delivered once: nothing was lost.
+        s = Stream()
+        for seq in (0, 2, 1):
+            s.tick(seq, target=False)
+        s.evaluate(sent(2) + 11.0)  # past --timeout
+        self.assertEqual(metric(s.p, "pv_lab_probe_control_lost_total"), 0)
+
+    def test_a_control_missing_past_the_timeout_is_lost(self):
+        s = Stream()
+        for seq in (0, 2):
+            s.tick(seq, target=False)
+        s.evaluate(sent(2) + 1.0)
+        self.assertEqual(metric(s.p, "pv_lab_probe_control_lost_total"), 0)
+        s.evaluate(sent(2) + 11.0)
+        self.assertEqual(metric(s.p, "pv_lab_probe_control_lost_total"), 1)
+        s.tick(1, target=False)  # too late: still counted
+        self.assertEqual(metric(s.p, "pv_lab_probe_control_lost_total"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
