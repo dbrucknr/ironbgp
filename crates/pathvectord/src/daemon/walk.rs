@@ -153,6 +153,22 @@ impl DaemonState {
     }
 }
 
+/// Whether a walk's visit to a prefix owes the peer an UPDATE: `held`, the
+/// peer held it before the visit (never, for the initial walk); `kind`, what
+/// the visit changed in the Adj-RIB-Out; `holds`, whether the Adj-RIB-Out
+/// holds it after. The walk's rule, and the export readback's, for a prefix
+/// a pass has yet to visit (`export_status.rs`).
+///
+/// Initial: the route, if there is one to hold. Refresh: what the
+/// Adj-RIB-Out holds, changed or not, or a withdrawal of what the peer
+/// held (RFC 2918 §4). Re-evaluate: what changed.
+pub(super) fn visit_owes(mode: WalkMode, held: bool, kind: DecisionKind, holds: bool) -> bool {
+    match mode {
+        WalkMode::Reevaluate => kind != DecisionKind::NoChange,
+        WalkMode::Initial | WalkMode::Refresh => held || holds,
+    }
+}
+
 /// Visits the prefixes after `queue`'s walk cursor, in the Loc-RIB's order,
 /// until `want` are pending in `queue.walked`, the table runs out, or
 /// `budget` is spent. `evaluate` applies export policy to one prefix,
@@ -196,11 +212,7 @@ fn step<A: IpAddress>(
         }
         let held = walk.mode != WalkMode::Initial && adj.get(&nlri).is_some();
         let kind = evaluate(nlri, adj);
-        let owed = match walk.mode {
-            WalkMode::Reevaluate => kind != DecisionKind::NoChange,
-            WalkMode::Initial | WalkMode::Refresh => held || adj.get(&nlri).is_some(),
-        };
-        if owed {
+        if visit_owes(walk.mode, held, kind, adj.get(&nlri).is_some()) {
             queue.mark_walked(nlri, held);
         }
         walk.cursor = Some(nlri);

@@ -882,6 +882,259 @@ message ListOriginatedRoutesResponse {
   string next_page_token = 3;
 }
 
+// ── Export readback (ADR-065) ────────────────────────────────────────────────
+
+/// Where the selected route for a prefix came from.
+enum RouteSource {
+  /// No route is selected for the prefix.
+  ROUTE_SOURCE_UNSPECIFIED = 0;
+  /// Originated through this API.
+  ROUTE_SOURCE_ORIGINATED  = 1;
+  /// Learned from a peer: see ExportStatus.selected_peer.
+  ROUTE_SOURCE_LEARNED     = 2;
+}
+
+/// Whether a peer is to hold the selected route for a prefix, by the export
+/// rules as they are now. Says nothing about whether it has been sent: see
+/// ExportDelivery.
+enum ExportEligibility {
+  EXPORT_ELIGIBILITY_UNSPECIFIED = 0;
+  /// The peer is to be sent the selected route, with export_next_hop.
+  EXPORT_ELIGIBILITY_ELIGIBLE    = 1;
+  /// The peer is to hold no route for the prefix: see ExportStatus.suppression.
+  EXPORT_ELIGIBILITY_SUPPRESSED  = 2;
+}
+
+/// Why a peer is to hold no route for a prefix.
+enum ExportSuppression {
+  EXPORT_SUPPRESSION_UNSPECIFIED       = 0;
+  /// No route is selected for the prefix. If one was originated, see
+  /// ExportStatus.requested_next_hop_resolves: a route whose next hop does
+  /// not resolve is not selected (RFC 4271 section 9.1.2).
+  EXPORT_SUPPRESSION_NO_SELECTED_ROUTE = 1;
+  /// The peer's export policy rejects it, a well-known community forbids it
+  /// (RFC 1997), or it may not be sent to this peer at all (RFC 9234 OTC).
+  EXPORT_SUPPRESSION_EXPORT_POLICY     = 2;
+  /// It was originated with NEXT_HOP_REQUIREMENT_EXACT and this peer would be
+  /// sent export_next_hop instead, so it is not sent at all (ADR-018).
+  EXPORT_SUPPRESSION_NEXT_HOP_REQUIRED = 3;
+  /// Its next hop is the peer's own address and there is no other address of
+  /// ours to send (RFC 4271 section 5.1.3, "SHALL NOT").
+  EXPORT_SUPPRESSION_PEERS_OWN_ADDRESS = 4;
+  /// An IPv6 route with no next hop to send.
+  EXPORT_SUPPRESSION_NO_NEXT_HOP       = 5;
+  /// An IPv6 route toward an eBGP peer, and the daemon has no local_ipv6 to
+  /// send as its next hop.
+  EXPORT_SUPPRESSION_NO_LOCAL_IPV6     = 6;
+  /// The selected route was learned from this peer.
+  EXPORT_SUPPRESSION_SOURCE_PEER       = 7;
+  /// Route reflection does not pass it to this peer (RFC 4456 section 6).
+  EXPORT_SUPPRESSION_REFLECTION        = 8;
+  /// iBGP split horizon: an iBGP-learned route to an iBGP peer.
+  EXPORT_SUPPRESSION_IBGP_SPLIT_HORIZON = 9;
+  /// It would be reflected, and its source's BGP Identifier is unknown.
+  EXPORT_SUPPRESSION_ORIGINATOR_UNKNOWN = 10;
+  /// The session did not negotiate the prefix's address family (RFC 4760
+  /// section 8).
+  EXPORT_SUPPRESSION_FAMILY_NOT_NEGOTIATED = 11;
+}
+
+/// How far this daemon has got with what a peer is to hold for a prefix.
+/// Never more than a local handoff: BGP has no acknowledgement of an UPDATE
+/// (RFC 4271 sections 2, 3.2 and 9.2.1.1), so whether the peer received or
+/// installed the route, or discards traffic for it, has to be checked at that
+/// router.
+enum ExportDelivery {
+  EXPORT_DELIVERY_UNSPECIFIED    = 0;
+  /// Nothing can be sent now: see ExportStatus.pending. When it can, the
+  /// eligibility then decides.
+  EXPORT_DELIVERY_PENDING        = 1;
+  /// Owed to this session and not yet handed to it: see ExportStatus.queue
+  /// and queued_action.
+  EXPORT_DELIVERY_QUEUED         = 2;
+  /// Nothing is owed, and the route outbound_next_hop describes was handed
+  /// to the session's outgoing queue in an UPDATE. "Sent" is a local
+  /// handoff: the session writes its queue to the TCP socket in order, and
+  /// the UPDATE may still be in that queue (ExportScope.session_queue_depth)
+  /// or in the kernel's send buffer, and may never arrive if the session
+  /// ends.
+  EXPORT_DELIVERY_SENT           = 3;
+  /// Nothing is owed, and the session holds no announcement of the prefix:
+  /// it was never sent one, or was handed a withdrawal of the last. An
+  /// ELIGIBLE route here was too large for one UPDATE (RFC 8654), and is not
+  /// advertised.
+  EXPORT_DELIVERY_NOT_ADVERTISED = 4;
+}
+
+/// Why nothing can be sent to a peer now.
+enum ExportPending {
+  EXPORT_PENDING_UNSPECIFIED        = 0;
+  /// The peer has no Established session. Its eligibility is judged from its
+  /// configuration, with the router ID standing in for the session's own
+  /// IPv4 address, as the send path does when none is known; the family is
+  /// not judged.
+  EXPORT_PENDING_NO_SESSION         = 1;
+  /// The daemon is deferring route selection after its own restart (RFC
+  /// 4724 section 4.1); nothing is sent for the family until that ends.
+  EXPORT_PENDING_SELECTION_DEFERRED = 2;
+}
+
+/// Where a QUEUED prefix waits. Each is a stage of the session's outbound
+/// queue; see the flow model in the book.
+enum ExportQueue {
+  EXPORT_QUEUE_UNSPECIFIED = 0;
+  /// An announcement held back by the Minimum Route Advertisement Interval
+  /// (RFC 4271 section 9.2.1.1).
+  EXPORT_QUEUE_MRAI        = 1;
+  /// In the coalescing buffer, about to be marked.
+  EXPORT_QUEUE_COALESCING  = 2;
+  /// Changed outside a table walk, waiting for room in the session.
+  EXPORT_QUEUE_CHANGES     = 3;
+  /// Found owed by a table walk, waiting for room in the session.
+  EXPORT_QUEUE_WALKED      = 4;
+  /// A table walk under way (ExportStatus.walk) has yet to reach it, and
+  /// owes it when it does.
+  EXPORT_QUEUE_WALK        = 5;
+  /// A follow-up pass (ExportStatus.walk), queued behind the walk under way,
+  /// owes it.
+  EXPORT_QUEUE_FOLLOW_UP   = 6;
+}
+
+/// What kind of table walk.
+enum ExportWalk {
+  EXPORT_WALK_UNSPECIFIED = 0;
+  /// The initial update after the session was Established.
+  EXPORT_WALK_INITIAL     = 1;
+  /// An export policy change.
+  EXPORT_WALK_REEVALUATE  = 2;
+  /// A ROUTE-REFRESH (RFC 2918 section 4).
+  EXPORT_WALK_REFRESH     = 3;
+}
+
+/// What a QUEUED prefix will leave the peer with, as things are now: the
+/// UPDATE the queue holds for it, or, if a table walk will visit it after
+/// that (ExportStatus.walk is set), what the walk's visit sends.
+enum ExportAction {
+  EXPORT_ACTION_UNSPECIFIED = 0;
+  EXPORT_ACTION_ANNOUNCE    = 1;
+  EXPORT_ACTION_WITHDRAW    = 2;
+}
+
+/// Where a session is with one family's End-of-RIB (RFC 4724 section 2).
+enum EndOfRibStatus {
+  END_OF_RIB_STATUS_UNSPECIFIED     = 0;
+  /// The initial update has not been walked to its end, or has not started
+  /// (the family is deferred or not negotiated).
+  END_OF_RIB_STATUS_NOT_DUE         = 1;
+  /// The initial walk is over; End-of-RIB waits for CompleteReplay (ADR-062).
+  END_OF_RIB_STATUS_AWAITING_REPLAY = 2;
+  /// CompleteReplay was called; End-of-RIB waits until what was owed before
+  /// it has been handed to the session (ADR-062).
+  END_OF_RIB_STATUS_REPLAY_BARRIER  = 3;
+  /// What the initial walk found owed is not all handed to the session yet.
+  END_OF_RIB_STATUS_INITIAL_UPDATE  = 4;
+  /// It goes as soon as the session has room.
+  END_OF_RIB_STATUS_READY           = 5;
+  /// Handed to the session.
+  END_OF_RIB_STATUS_SENT            = 6;
+}
+
+/// One family of one session.
+message ExportFamilyScope {
+  /// The session negotiated the family. False with no session.
+  bool negotiated = 1;
+  /// Selection deferral holds the family back (RFC 4724 section 4.1).
+  bool selection_deferred = 2;
+  EndOfRibStatus end_of_rib = 3;
+}
+
+/// What an export readback was read under. Two observations are of the same
+/// state only if peer_address, daemon_instance_id, config_generation and
+/// session_generation are all equal: a later one with another value says
+/// nothing about the earlier.
+message ExportScope {
+  string peer_address = 1;
+  /// See ListOriginatedRoutesResponse.daemon_instance_id.
+  string daemon_instance_id = 2;
+  /// The peer's export configuration: a new value whenever the peer is
+  /// defined again or its export policy changes. Compare for equality only.
+  uint64 config_generation = 3;
+  /// The peer has an Established session.
+  bool established = 4;
+  /// The session: a new value for every Established session of any peer, 0
+  /// with none. Compare for equality only.
+  uint64 session_generation = 5;
+  ExportFamilyScope ipv4 = 6;
+  ExportFamilyScope ipv6 = 7;
+  /// UPDATEs handed to the session that it has not yet taken to write: at
+  /// most a few dozen. 0 says every handed UPDATE has been taken; not that
+  /// it has left the host.
+  uint32 session_queue_depth = 8;
+}
+
+/// One prefix toward one peer.
+message ExportStatus {
+  /// The prefix in canonical form (host bits cleared).
+  string prefix = 1;
+
+  // ── Selection (the same for every peer) ──
+  RouteSource selected_source = 2;
+  /// The peer the selected route was learned from, if it was.
+  string selected_peer = 3;
+  /// The selected route's NEXT_HOP before export; "" if it has none.
+  string selected_next_hop = 4;
+  /// An originated route exists for the prefix, selected or not.
+  bool originated = 5;
+  /// The next hop it was originated with; "" for this speaker (IPv6).
+  string requested_next_hop = 6;
+  NextHopRequirement next_hop_requirement = 7;
+  /// Whether requested_next_hop resolves now (RFC 4271 section 9.1.2), by
+  /// the check selection uses. Set only for an originated route that is not
+  /// selected; true otherwise.
+  bool requested_next_hop_resolves = 8;
+
+  // ── Desired: what the export rules say now ──
+  ExportEligibility eligibility = 9;
+  ExportSuppression suppression = 10;
+  /// ELIGIBLE: the next hop the peer is to be sent. NEXT_HOP_REQUIRED: the
+  /// one it would be sent instead of requested_next_hop. Otherwise "".
+  string export_next_hop = 11;
+
+  // ── Delivery: how far this daemon has got ──
+  ExportDelivery delivery = 12;
+  ExportPending pending = 13;
+  ExportQueue queue = 14;
+  /// The table walk that will visit the prefix and owes the peer an UPDATE
+  /// for it: always for EXPORT_QUEUE_WALK and EXPORT_QUEUE_FOLLOW_UP, and
+  /// for WALKED or CHANGES when a walk will change what the queue holds.
+  ExportWalk walk = 15;
+  ExportAction queued_action = 16;
+  /// The next hop of the route the peer's Adj-RIB-Out holds for the
+  /// prefix: what SENT says was handed to the session, or what a QUEUED
+  /// announcement will carry unless a walk or MRAI changes it first. "" if
+  /// it holds none, or there is no session.
+  string outbound_next_hop = 17;
+}
+
+message GetExportStatusRequest {
+  /// The peer, as configured.
+  string peer_address = 1;
+  /// Prefixes in CIDR notation, either family, 1 to 1024 of them. Answered in
+  /// this order, one status each, repeats included.
+  repeated string prefixes = 2;
+  /// If set, answer only while the peer's config_generation is this.
+  optional uint64 expect_config_generation = 3;
+  /// If set, answer only while the peer's session_generation is this (0: no
+  /// session).
+  optional uint64 expect_session_generation = 4;
+}
+
+message GetExportStatusResponse {
+  ExportScope scope = 1;
+  /// One per requested prefix, in request order.
+  repeated ExportStatus statuses = 2;
+}
+
 service OriginationService {
   /// Injects a single route into the Loc-RIB and advertises it to all
   /// established peers via export policy.  Idempotent: re-originating the same
@@ -971,6 +1224,44 @@ service OriginationService {
   ///   INVALID_ARGUMENT — page_token is not one this RPC returned
   rpc ListOriginatedRoutes(ListOriginatedRoutesRequest)
       returns (ListOriginatedRoutesResponse);
+
+  /// Per-peer export readback (ADR-065): for each prefix asked for, whether
+  /// the peer is to hold the selected route (eligibility, with the reason if
+  /// not), and how far this daemon has got with it (delivery: pending,
+  /// queued, sent, or not advertised). Read-only.
+  ///
+  /// Eligibility and delivery are separate. A peer with no session is
+  /// PENDING whatever it is eligible for; a suppressed route the peer still
+  /// holds is QUEUED for withdrawal. SENT means handed to the session's
+  /// outgoing queue, never received or installed: BGP gives no remote
+  /// acknowledgement (RFC 4271 sections 2, 3.2 and 9.2.1.1), so whether the
+  /// receiving router installed the route, or discards traffic for it, has
+  /// to be checked at that router.
+  ///
+  /// Every status is computed from the structures that decide what is sent:
+  /// the Loc-RIB, the export rules the send path applies, the peer's
+  /// Adj-RIB-Out and its session's outbound queue. The whole response is of
+  /// one scope (see ExportScope); each prefix is read as it is when its
+  /// chunk of 256 is read, holding the state lock shared for one chunk at a
+  /// time.
+  ///
+  /// At most 1,024 prefixes per call, so the response is bounded (under
+  /// 512 KiB) whatever the table size or peer count. To read a large table,
+  /// read its prefixes (ListOriginatedRoutes) a page at a time and ask about
+  /// each page, passing expect_session_generation and
+  /// expect_config_generation from the first answer so that a later answer
+  /// is of the same session and configuration or fails.
+  ///
+  /// Status codes:
+  ///   INVALID_ARGUMENT — peer_address or a prefix is malformed, or there are
+  ///                      no prefixes or more than 1,024
+  ///   NOT_FOUND — no peer with that address is configured
+  ///   FAILED_PRECONDITION — expect_config_generation or
+  ///                      expect_session_generation is set and is not the
+  ///                      peer's now
+  ///   ABORTED — the peer's session or export configuration changed while
+  ///                      the request was read; read it again
+  rpc GetExportStatus(GetExportStatusRequest) returns (GetExportStatusResponse);
 }
 
 // ── RPKI (RTR) ───────────────────────────────────────────────────────────────
@@ -1042,6 +1333,8 @@ enum Feature {
   FEATURE_ORIGINATE_EXACT_NEXT_HOP = 1;
   /// AddPeer honours originated_next_hop_v4/_v6 = PRESERVE.
   FEATURE_PEER_ORIGINATED_NEXT_HOP = 2;
+  /// OriginationService.GetExportStatus is served (ADR-065).
+  FEATURE_EXPORT_STATUS = 3;
 }
 
 message GetFeaturesRequest {}

@@ -122,6 +122,16 @@ pub(crate) struct DaemonState {
     pub(crate) outbound: HashMap<IpAddr, PeerQueue>,
     /// The last [`PeerQueue::generation`] handed out.
     pub(super) outbound_generation: u64,
+    /// Each configured peer's export configuration generation: a number no
+    /// earlier export configuration of any peer had, given when the peer is
+    /// defined (`new`, `add_peer`) and again whenever its export policy
+    /// changes (`set_export_defaults`). Nothing else changes what a peer's
+    /// export depends on (its type, next-hop settings, reflection and
+    /// role are fixed from definition to removal). The export readback
+    /// scopes each observation by it (ADR-065).
+    pub(crate) export_config_generations: HashMap<IpAddr, u64>,
+    /// The last export configuration generation handed out.
+    pub(super) export_config_generation: u64,
     /// Sessions whose queue filled with work still owed, for the event loop to
     /// wait on (see `pump`).
     pub(crate) room: Arc<RoomRequests>,
@@ -505,6 +515,12 @@ impl DaemonState {
             closing: ClosingSessions::default(),
             outbound: HashMap::new(),
             outbound_generation: 0,
+            export_config_generations: peers
+                .iter()
+                .zip(1_u64..)
+                .map(|(p, generation)| (p.address, generation))
+                .collect(),
+            export_config_generation: peers.len() as u64,
             room: Arc::default(),
             hold_limits: HoldLimits::default(),
             unqueued_stops: Default::default(),

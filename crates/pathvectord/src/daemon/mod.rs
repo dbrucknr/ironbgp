@@ -5,7 +5,7 @@
 //! | Layer | Modules |
 //! |---|---|
 //! | Domain rules (no I/O) | `peering`, `ingress`, `blackhole`, `closing`, `gr_rules`, `stale_timer` |
-//! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `policy_store`, `origination`, `gr`, `deferral`, `startup_gate`, `replay`, `outbound_queue`, `pump` |
+//! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `policy_store`, `origination`, `gr`, `deferral`, `startup_gate`, `replay`, `outbound_queue`, `pump`, `export_status` |
 //! | Driving adapters | `event_loop` (sessions and timers), `command` (management port), `rpki_feed` |
 //! | Composition root | `bootstrap` |
 //!
@@ -70,6 +70,7 @@ mod command;
 mod connection_routes;
 mod deferral;
 pub(in crate::daemon) mod event_loop;
+pub(crate) mod export_status;
 mod family_gate;
 mod fib;
 mod gr;
@@ -81,7 +82,7 @@ mod max_prefix_cease;
 #[cfg(test)]
 pub(crate) mod mutants;
 mod origination;
-mod outbound_queue;
+pub(crate) mod outbound_queue;
 mod peer;
 mod peer_stats;
 mod peering;
@@ -213,6 +214,8 @@ mod retire_on_establish_tests;
 #[cfg(test)]
 mod replay_tests;
 // Issue #282: End-of-RIB waits for CompleteReplay, not the replay timeout.
+#[cfg(test)]
+mod export_status_tests;
 #[cfg(test)]
 mod replay_end_of_rib_tests;
 // Issue #217: what a removed peer is told, by the RFC 8538 "N" bit.

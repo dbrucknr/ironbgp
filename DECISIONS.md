@@ -733,10 +733,9 @@ of the deadline are operational choices, configurable, and not RFC requirements.
 ## ADR-018 — Originated routes: eBGP next-hop rewriting stays the default, preservation is explicit
 
 **Date:** 2026-12-02  
-**Status:** **Accepted; partially implemented.** PR #352 implements items 1-5 and item 6
-except its per-peer readback. The per-peer readback in item 6 (eligible, queued, sent,
-suppressed, with a disconnected peer shown as pending) is **not yet implemented**, tracked
-by #359. (Issue #280, also #323, #322.)
+**Status:** **Accepted; implemented.** PR #352 implements items 1-5 and item 6 except its
+per-peer readback, which ADR-065 (`GetExportStatus`, #359) implements. (Issue #280, also
+#323, #322.)
 
 ### Context
 
@@ -769,9 +768,9 @@ RPC and the router receives a different next hop.
      change or reconnect cannot silently rewrite it: an incompatible configuration is
      rejected, or the affected export is suppressed or withdrawn with an observable reason;
    - a disconnected peer is reported as pending, not treated as making an otherwise valid
-     request impossible (**not yet implemented**, #359);
+     request impossible (ADR-065, #359);
    - RPC success acknowledges local acceptance only; per-peer readback distinguishes
-     eligible, queued, sent and suppressed (**not yet implemented**, #359). Acceptance or
+     eligible, queued, sent and suppressed (ADR-065, #359). Acceptance or
      discard at the receiving router still needs an independent check there.
 
 ### Rationale
@@ -827,9 +826,8 @@ they are not evidence of identical semantics for originated routes.
 ### Consequences
 
 - The implementation of #280 follows this record; its acceptance criteria stand. PR #352
-  implements it except the per-peer readback of item 6, which stays open in #359. Until
-  #359 lands, readback remains a controller and deployment gate wherever automated
-  enforcement depends on it (#278).
+  implements it except the per-peer readback of item 6, which ADR-065 (#359) adds.
+  Acceptance at the receiving router stays a check made there (#278).
 - The preservation setting and the exact-next-hop request need their own RFC-derived tests
   for IPv4 and IPv6, including the `SHALL NOT` case, and an assertion at a receiving router.
 - #323 (an originated IPv4 route passed to the FIB) and #322 are decided separately.
@@ -3303,3 +3301,100 @@ path is the guarantee, as it already was for any later configuration change.
   a model that applies the writes one at a time in lock order; with no single change it
   also checks equality with the same batch applied in one hold.
 
+---
+
+## ADR-065 — Per-peer export readback is derived from the send path, and never claims more than a local handoff
+
+**Date:** 2026-12-06
+**Status:** Accepted (issue #359; completes item 6 of ADR-018)
+
+### Context
+
+`OriginateRoute` and its batch form answer when the daemon has accepted a route. They say
+nothing about any peer. ADR-018 item 6 asks for a per-peer readback that tells apart
+eligible, queued, sent and suppressed, and reports a peer with no session as pending. A
+controller needs it to tell "the daemon will never send this to that peer" (a policy, an
+exact next hop that cannot be met) from "it is on its way" and from "it was handed over".
+
+There are now several places a prefix can wait between the Loc-RIB and a peer: the MRAI
+hold, the coalescing buffer, the outbound queue's `changes` and `walked` sets, a table walk
+that has yet to reach it, a queued follow-up walk (ADR-062, #467), selection deferral
+(RFC 4724 §4.1), and the session's own UPDATE channel. A readback that kept its own record
+of these would drift from them as each changes; this project has had that bug class before.
+
+RFC 4271, re-read 2026-12-06:
+
+- §3.2: "The Adj-RIBs-Out stores information the local BGP speaker selected for
+  advertisement to its peers. The routing information stored in the Adj-RIBs-Out will be
+  carried in the local BGP speaker's UPDATE messages and advertised to its peers."
+- §9.2.1.1 governs only when: "the minimum amount of time that must elapse between an
+  advertisement and/or withdrawal of routes to a particular destination by a BGP speaker to
+  a peer".
+- §2: TCP "eliminates the need to implement explicit update fragmentation, retransmission,
+  acknowledgement, and sequencing".
+
+No later RFC adds an acknowledgement of an UPDATE. A speaker cannot know that a peer
+received a route, let alone installed it.
+
+### Decision
+
+1. **One read-only RPC**, `OriginationService.GetExportStatus(peer, prefixes)`, answering
+   per prefix with two separate axes:
+   - **eligibility**: whether the peer is to hold the selected route now, by the export
+     rules, and if not, why (`ExportSuppression`: no selected route, export policy, the
+     exact next hop cannot be met, the peer's own address, no IPv6 next hop or
+     `local_ipv6`, source peer, reflection, iBGP split horizon, unknown originator, family
+     not negotiated);
+   - **delivery**: `PENDING` (no session, or selection deferred), `QUEUED` (with the stage,
+     the action it will leave the peer with, and the walk that owes it, if any), `SENT`, or
+     `NOT_ADVERTISED`.
+
+   Each status also carries the selected route's source and next hop, the originated
+   request (next hop, `NextHopRequirement`, and whether its next hop resolves, RFC 4271
+   §9.1.2), the next hop the peer is to be sent, and the next hop of what its Adj-RIB-Out
+   holds.
+2. **`SENT` means handed to the session's outgoing queue**, the furthest this daemon can
+   see. It is documented as that everywhere, never as received or installed. Whether the
+   receiving router installed the route must be checked there.
+3. **Derived, not recorded.** Eligibility is the send path's own verdict:
+   `propagate_prefix` is now `apply_verdict(export_verdict(...))`, and the readback calls
+   the same `export_verdict`. Delivery is read from the outbound queue
+   (`pending_entry`, `revisit`), the MRAI tracker, the coalescing buffer and the Adj-RIB-Out.
+   Whether a walk owes a prefix is the walk's own rule (`walk::visit_owes`), applied to the
+   same verdict. End-of-RIB status is `FamilyQueue::end_of_rib_status`, the one decision the
+   pump sends End-of-RIB by (`end_of_rib_ready` now compares against it). There is no state
+   kept only for the readback except the configuration generation (item 4).
+4. **Scope.** Every response carries an `ExportScope`: the daemon instance id, the peer's
+   export configuration generation (new when the peer is defined or its export default
+   changes), its session generation (0 with no session), and each family's negotiation,
+   deferral and End-of-RIB status. A request may pin both generations
+   (`expect_*_generation`); one that no longer matches is refused with
+   `FAILED_PRECONDITION`.
+5. **Bounds.** At most 1,024 prefixes per request (`INVALID_ARGUMENT` otherwise, including
+   zero, so there is no "0 means everything", cf. #115). The largest status encodes in
+   under 400 bytes (a test encodes the worst case), so a response is under 512 KiB. The
+   request is read in holds of the shared lock of at most 256 prefixes or 2 ms
+   (`HoldBudget`, the pump's own `HOLD_TIME`), yielding between them, so a readback keeps a
+   writer waiting no longer than a pump turn does. If the scope changes between holds the
+   request fails with `ABORTED`, so one response is never of two sessions or two
+   configurations. Within one scope a prefix is read as it is when its hold reads it: the
+   response is not a snapshot of one instant, as with `ListOriginatedRoutes` (ADR-061).
+6. **Unknown inputs.** A peer that is not configured is `NOT_FOUND`. A prefix with no route
+   at all is answered (eligibility `SUPPRESSED`/`NO_SELECTED_ROUTE`), not refused: "not
+   originated" is an answer a controller needs.
+
+### Consequences
+
+- A blocking controller can read back, per peer, what it asked for, and tell a refusal that
+  will not resolve itself from one that waits for a session.
+- The readback is `Read` access, like the other listings.
+- Every place a prefix can wait must be visible to `status`: a new stage in the send path
+  needs a matching delivery stage. The model test (`export_status_tests`, random runs of
+  originations, withdrawals, policy changes, flaps and a peer that reads slowly, checked
+  against a model and the wire) is what catches one that is missed; it found two while this
+  was written (an MRAI hold of a route since suppressed, and a prefix both pending and ahead
+  of a follow-up walk).
+- Not covered: a learned route's per-peer status is answered the same way, but the
+  acceptance criteria and tests are written for originated routes. Measured hold time is
+  under 0.25 ms CPU for a full request against 100,000 routes in a release build; the
+  test bound is 2 ms plus a debug-build tolerance.

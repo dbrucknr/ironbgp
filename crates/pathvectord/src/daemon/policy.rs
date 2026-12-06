@@ -234,6 +234,7 @@ impl DaemonState {
             .get_mut(&peer_ip)
             .unwrap()
             .set_default(actions.ipv6.into());
+        self.bump_export_config(peer_ip);
 
         if !self.rib.peer_types.contains_key(&peer_ip) {
             tracing::debug!(

@@ -220,6 +220,12 @@ Work of different urgency should not wait in one queue. Today:
 Start from the symptom and walk up the pipes until a stage's backlog stops
 growing; the stage below that one is the narrow one.
 
+- **One route has not reached a peer.** Ask `GetExportStatus` for that peer
+  and prefix: it names the stage the prefix waits in (MRAI, the coalescing
+  buffer, the outbound queue, a table walk), or why it will not be sent at
+  all. It reads the same structures the pump sends from, so it cannot
+  disagree with them. `SENT` is the handoff to the session; past that, look
+  at the socket and the router.
 - **Routes reach a peer late.** Look at
   `pathvectord_bgp_outbound_oldest_pending_seconds{peer}`.
   - If it grows and `pathvectord_bgp_outbound_queue_full_total{peer}` grows

@@ -74,6 +74,24 @@ pub(crate) enum Mutant {
     /// for the IPv4 End-of-RIB, which RFC 4724 §2 defines as the
     /// minimum-length UPDATE only.
     MpIpv4EndOfRib,
+    /// The export readback reports a peer with no session from its
+    /// Adj-RIB-Out, as if it had one (ADR-065).
+    ReadbackIgnoresSession,
+    /// The export readback reports every route as eligible, whatever the
+    /// send path's verdict.
+    ReadbackIgnoresSuppression,
+    /// The export readback gives every suppression the reason "export
+    /// policy".
+    ReadbackReasonIsPolicy,
+    /// The export readback ignores the outbound queue: a prefix the
+    /// Adj-RIB-Out holds is "sent" as soon as it is decided.
+    ReadbackIgnoresQueue,
+    /// A readback read over several holds does not check that its scope
+    /// stayed the same.
+    ReadbackIgnoresScopeChange,
+    /// End-of-RIB ignores the replay barrier (ADR-062) once
+    /// `CompleteReplay` is called.
+    EndOfRibIgnoresBarrier,
 }
 
 thread_local! {

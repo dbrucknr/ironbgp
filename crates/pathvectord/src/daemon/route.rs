@@ -898,6 +898,12 @@ impl<A: IpAddress> MraiTracker<A> {
             .is_some_and(|t| now.saturating_duration_since(*t) < MRAI)
     }
 
+    /// Whether an announcement of `nlri` to `peer` is held back, waiting for
+    /// its interval to end.
+    pub(crate) fn is_pending(&self, peer: IpAddr, nlri: &Nlri<A>) -> bool {
+        self.pending.get(&peer).is_some_and(|p| p.contains(nlri))
+    }
+
     fn cancel_pending(&mut self, peer: IpAddr, nlri: &Nlri<A>) {
         if let Some(p) = self.pending.get_mut(&peer) {
             p.remove(nlri);

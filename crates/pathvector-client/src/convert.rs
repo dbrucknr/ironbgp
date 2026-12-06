@@ -2,6 +2,11 @@
 
 use std::net::IpAddr;
 
+use crate::types::{
+    DaemonInstanceId, EndOfRibStatus, ExportAction, ExportDelivery, ExportEligibility,
+    ExportFamilyScope, ExportPending, ExportQueue, ExportReadback, ExportScope, ExportStatus,
+    ExportSuppression, ExportWalk, OriginatedRequest, RouteSource,
+};
 use crate::{
     error::ConvertError,
     proto,
@@ -546,6 +551,189 @@ impl From<proto::GetRpkiStatusResponse> for RpkiStatus {
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
+
+// ── Export readback ───────────────────────────────────────────────────────────
+
+fn unknown(name: &'static str, value: i32) -> ConvertError {
+    ConvertError::UnknownEnumValue(name, value)
+}
+
+fn end_of_rib(value: i32) -> Result<EndOfRibStatus, ConvertError> {
+    use proto::EndOfRibStatus as P;
+    Ok(
+        match P::try_from(value).map_err(|_| unknown("EndOfRibStatus", value))? {
+            P::NotDue => EndOfRibStatus::NotDue,
+            P::AwaitingReplay => EndOfRibStatus::AwaitingReplay,
+            P::ReplayBarrier => EndOfRibStatus::ReplayBarrier,
+            P::InitialUpdate => EndOfRibStatus::InitialUpdate,
+            P::Ready => EndOfRibStatus::Ready,
+            P::Sent => EndOfRibStatus::Sent,
+            P::Unspecified => return Err(unknown("EndOfRibStatus", value)),
+        },
+    )
+}
+
+fn family_scope(f: Option<proto::ExportFamilyScope>) -> Result<ExportFamilyScope, ConvertError> {
+    let f = f.ok_or(ConvertError::MissingField {
+        message: "ExportScope",
+        field: "ipv4/ipv6",
+    })?;
+    Ok(ExportFamilyScope {
+        negotiated: f.negotiated,
+        selection_deferred: f.selection_deferred,
+        end_of_rib: end_of_rib(f.end_of_rib)?,
+    })
+}
+
+impl TryFrom<proto::ExportScope> for ExportScope {
+    type Error = ConvertError;
+
+    fn try_from(s: proto::ExportScope) -> Result<Self, ConvertError> {
+        Ok(Self {
+            peer: parse_addr(&s.peer_address)?,
+            daemon_instance_id: DaemonInstanceId(s.daemon_instance_id),
+            config_generation: s.config_generation,
+            established: s.established,
+            session_generation: s.session_generation,
+            ipv4: family_scope(s.ipv4)?,
+            ipv6: family_scope(s.ipv6)?,
+            session_queue_depth: s.session_queue_depth,
+        })
+    }
+}
+
+fn suppression(value: i32) -> Result<ExportSuppression, ConvertError> {
+    use proto::ExportSuppression as P;
+    Ok(
+        match P::try_from(value).map_err(|_| unknown("ExportSuppression", value))? {
+            P::NoSelectedRoute => ExportSuppression::NoSelectedRoute,
+            P::ExportPolicy => ExportSuppression::ExportPolicy,
+            P::NextHopRequired => ExportSuppression::NextHopRequired,
+            P::PeersOwnAddress => ExportSuppression::PeersOwnAddress,
+            P::NoNextHop => ExportSuppression::NoNextHop,
+            P::NoLocalIpv6 => ExportSuppression::NoLocalIpv6,
+            P::SourcePeer => ExportSuppression::SourcePeer,
+            P::Reflection => ExportSuppression::Reflection,
+            P::IbgpSplitHorizon => ExportSuppression::IbgpSplitHorizon,
+            P::OriginatorUnknown => ExportSuppression::OriginatorUnknown,
+            P::FamilyNotNegotiated => ExportSuppression::FamilyNotNegotiated,
+            P::Unspecified => return Err(unknown("ExportSuppression", value)),
+        },
+    )
+}
+
+fn walk(value: i32) -> Result<Option<ExportWalk>, ConvertError> {
+    use proto::ExportWalk as P;
+    Ok(
+        match P::try_from(value).map_err(|_| unknown("ExportWalk", value))? {
+            P::Unspecified => None,
+            P::Initial => Some(ExportWalk::Initial),
+            P::Reevaluate => Some(ExportWalk::Reevaluate),
+            P::Refresh => Some(ExportWalk::Refresh),
+        },
+    )
+}
+
+fn delivery(s: &proto::ExportStatus) -> Result<ExportDelivery, ConvertError> {
+    use proto::ExportDelivery as P;
+    Ok(
+        match P::try_from(s.delivery).map_err(|_| unknown("ExportDelivery", s.delivery))? {
+            P::Pending => {
+                ExportDelivery::Pending(match proto::ExportPending::try_from(s.pending) {
+                    Ok(proto::ExportPending::NoSession) => ExportPending::NoSession,
+                    Ok(proto::ExportPending::SelectionDeferred) => ExportPending::SelectionDeferred,
+                    _ => return Err(unknown("ExportPending", s.pending)),
+                })
+            }
+            P::Queued => ExportDelivery::Queued {
+                queue: match proto::ExportQueue::try_from(s.queue) {
+                    Ok(proto::ExportQueue::Mrai) => ExportQueue::Mrai,
+                    Ok(proto::ExportQueue::Coalescing) => ExportQueue::Coalescing,
+                    Ok(proto::ExportQueue::Changes) => ExportQueue::Changes,
+                    Ok(proto::ExportQueue::Walked) => ExportQueue::Walked,
+                    Ok(proto::ExportQueue::Walk) => ExportQueue::Walk,
+                    Ok(proto::ExportQueue::FollowUp) => ExportQueue::FollowUp,
+                    _ => return Err(unknown("ExportQueue", s.queue)),
+                },
+                action: match proto::ExportAction::try_from(s.queued_action) {
+                    Ok(proto::ExportAction::Announce) => ExportAction::Announce,
+                    Ok(proto::ExportAction::Withdraw) => ExportAction::Withdraw,
+                    _ => return Err(unknown("ExportAction", s.queued_action)),
+                },
+                walk: walk(s.walk)?,
+            },
+            P::Sent => ExportDelivery::Sent,
+            P::NotAdvertised => ExportDelivery::NotAdvertised,
+            P::Unspecified => return Err(unknown("ExportDelivery", s.delivery)),
+        },
+    )
+}
+
+impl TryFrom<proto::ExportStatus> for ExportStatus {
+    type Error = ConvertError;
+
+    fn try_from(s: proto::ExportStatus) -> Result<Self, ConvertError> {
+        let selected = match proto::RouteSource::try_from(s.selected_source) {
+            Ok(proto::RouteSource::Unspecified) => None,
+            Ok(proto::RouteSource::Originated) => Some(RouteSource::Originated),
+            Ok(proto::RouteSource::Learned) => {
+                Some(RouteSource::Learned(parse_addr(&s.selected_peer)?))
+            }
+            Err(_) => return Err(unknown("RouteSource", s.selected_source)),
+        };
+        let originated = if s.originated {
+            Some(OriginatedRequest {
+                next_hop: parse_addr_opt(&s.requested_next_hop)?,
+                requirement: match proto::NextHopRequirement::try_from(s.next_hop_requirement) {
+                    Ok(proto::NextHopRequirement::Exact) => NextHopRequirement::Exact,
+                    Ok(_) => NextHopRequirement::ExportPolicy,
+                    Err(_) => return Err(unknown("NextHopRequirement", s.next_hop_requirement)),
+                },
+                resolves: s.requested_next_hop_resolves,
+            })
+        } else {
+            None
+        };
+        let eligibility = match proto::ExportEligibility::try_from(s.eligibility) {
+            Ok(proto::ExportEligibility::Eligible) => ExportEligibility::Eligible,
+            Ok(proto::ExportEligibility::Suppressed) => {
+                ExportEligibility::Suppressed(suppression(s.suppression)?)
+            }
+            _ => return Err(unknown("ExportEligibility", s.eligibility)),
+        };
+        Ok(Self {
+            delivery: delivery(&s)?,
+            prefix: parse_prefix(s.prefix)?,
+            selected,
+            selected_next_hop: parse_addr_opt(&s.selected_next_hop)?,
+            originated,
+            eligibility,
+            export_next_hop: parse_addr_opt(&s.export_next_hop)?,
+            outbound_next_hop: parse_addr_opt(&s.outbound_next_hop)?,
+        })
+    }
+}
+
+impl TryFrom<proto::GetExportStatusResponse> for ExportReadback {
+    type Error = ConvertError;
+
+    fn try_from(r: proto::GetExportStatusResponse) -> Result<Self, ConvertError> {
+        Ok(Self {
+            scope: r
+                .scope
+                .ok_or(ConvertError::MissingField {
+                    message: "GetExportStatusResponse",
+                    field: "scope",
+                })?
+                .try_into()?,
+            statuses: r
+                .statuses
+                .into_iter()
+                .map(ExportStatus::try_from)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1902,5 +2090,73 @@ mod tests {
             request(NextHopRequirement::ExportPolicy),
             proto::NextHopRequirement::ExportPolicy as i32
         );
+    }
+
+    fn export_status() -> proto::ExportStatus {
+        proto::ExportStatus {
+            prefix: "203.0.113.7/32".into(),
+            selected_source: proto::RouteSource::Originated as i32,
+            selected_next_hop: "198.51.100.1".into(),
+            originated: true,
+            requested_next_hop: "198.51.100.1".into(),
+            next_hop_requirement: proto::NextHopRequirement::Exact as i32,
+            requested_next_hop_resolves: true,
+            eligibility: proto::ExportEligibility::Eligible as i32,
+            export_next_hop: "198.51.100.1".into(),
+            delivery: proto::ExportDelivery::Queued as i32,
+            queue: proto::ExportQueue::Walked as i32,
+            queued_action: proto::ExportAction::Withdraw as i32,
+            walk: proto::ExportWalk::Reevaluate as i32,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_export_status_keeps_its_two_axes_apart() {
+        let status = ExportStatus::try_from(export_status()).unwrap();
+        assert_eq!(status.selected, Some(RouteSource::Originated));
+        assert_eq!(status.eligibility, ExportEligibility::Eligible);
+        assert_eq!(
+            status.delivery,
+            ExportDelivery::Queued {
+                queue: ExportQueue::Walked,
+                action: ExportAction::Withdraw,
+                walk: Some(ExportWalk::Reevaluate),
+            }
+        );
+        assert_eq!(
+            status.originated.unwrap().requirement,
+            NextHopRequirement::Exact
+        );
+        assert_eq!(status.outbound_next_hop, None);
+    }
+
+    #[test]
+    fn an_export_status_without_its_detail_is_refused() {
+        // QUEUED needs a stage, SUPPRESSED a reason, and PENDING a cause: a
+        // value this client cannot name is an error, not a default.
+        let mut s = export_status();
+        s.queue = 0;
+        assert!(matches!(
+            ExportStatus::try_from(s),
+            Err(ConvertError::UnknownEnumValue("ExportQueue", 0))
+        ));
+        let mut s = export_status();
+        s.eligibility = proto::ExportEligibility::Suppressed as i32;
+        assert!(matches!(
+            ExportStatus::try_from(s),
+            Err(ConvertError::UnknownEnumValue("ExportSuppression", 0))
+        ));
+        let mut s = export_status();
+        s.delivery = 99;
+        assert!(matches!(
+            ExportStatus::try_from(s),
+            Err(ConvertError::UnknownEnumValue("ExportDelivery", 99))
+        ));
+        let response = proto::GetExportStatusResponse::default();
+        assert!(matches!(
+            ExportReadback::try_from(response),
+            Err(ConvertError::MissingField { field: "scope", .. })
+        ));
     }
 }

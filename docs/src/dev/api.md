@@ -108,8 +108,28 @@ held up, and an answered batch is applied whole; a cancelled one may be
 partly applied) and reads back with the
 paged `ListOriginatedRoutes`. A request may be up to 4 MiB encoded; a larger
 one is refused with `OUT_OF_RANGE` and nothing is applied. `OriginateRoutes`
-answers with the count only, whatever the batch or the number of peers, so
-what each peer has for each route is read from `ListOriginatedRoutes`. After a daemon restart it replays its routes;
+answers with the count only, whatever the batch or the number of peers.
+
+**Per peer**, `GetExportStatus` reads back what one peer is to hold for up to
+1,024 prefixes, and how far the daemon has got with each (ADR-065):
+
+```sh
+grpcurl -plaintext -d '{"peer_address":"192.0.2.10","prefixes":["203.0.113.7/32"]}' \
+  127.0.0.1:50051 pathvector.v1.OriginationService/GetExportStatus
+```
+
+Each status has two separate parts. *Eligibility* says whether the peer is to
+hold the route now, and if not, why: an export policy, an exact next hop the
+peer would not be sent, no selected route (an originated route whose next hop
+does not resolve is not selected), and so on. *Delivery* says where it is:
+`PENDING` (the peer has no session), `QUEUED` (held by MRAI, or waiting for
+room in the session, with whether it will be announced or withdrawn), `SENT`,
+or `NOT_ADVERTISED`. `SENT` means handed to the session's outgoing queue. BGP
+has no acknowledgement of an UPDATE, so whether the router received or
+installed the route is checked at the router. The answer's `scope` names the
+session and configuration it describes; pass its generations back as
+`expect_session_generation` and `expect_config_generation` to have a later
+call fail, rather than describe a session that has since reset. After a daemon restart it replays its routes;
 see [Reconciling originated routes](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes).
 
 ## More

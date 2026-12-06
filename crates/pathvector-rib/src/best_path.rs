@@ -106,6 +106,19 @@ fn ip_addr<A: IpAddress>(address: A) -> IpAddr {
     }
 }
 
+/// Whether `route` passes step 1 of selection: its `NEXT_HOP`, if it has
+/// one, resolves (RFC 4271 §9.1.2), by `oracle`'s
+/// [`is_resolvable_for`](NextHopOracle::is_resolvable_for) with the route's
+/// own prefix. The one check selection makes, for a reader that must say why
+/// a route is not selected.
+#[must_use]
+pub fn next_hop_resolves<A: IpAddress>(route: &Route<A>, oracle: &dyn NextHopOracle) -> bool {
+    route.next_hop.as_ref().is_none_or(|nh| {
+        let prefix = route.nlri.prefix();
+        oracle.is_resolvable_for(nh, ip_addr(prefix.ip()), route.nlri.prefix_len())
+    })
+}
+
 /// Like [`select_best`] but honours steps 1 and 8 via `oracle`: `NEXT_HOP`
 /// resolvability (RFC 4271 §9.1.2) and interior cost (§9.1.2.2 (e)).
 ///
@@ -164,12 +177,7 @@ pub fn select_best_among<'a, A: IpAddress>(
     // Step 1: exclude routes with unreachable next-hops.
     let reachable: Vec<_> = candidates
         .into_iter()
-        .filter(|(_, route)| {
-            route.next_hop.as_ref().is_none_or(|nh| {
-                let prefix = route.nlri.prefix();
-                oracle.is_resolvable_for(nh, ip_addr(prefix.ip()), route.nlri.prefix_len())
-            })
-        })
+        .filter(|(_, route)| next_hop_resolves(route, oracle))
         .collect();
 
     match reachable.as_slice() {
