@@ -207,6 +207,33 @@ fn the_flow_canvas_reads_only_its_own_queries() {
             "{f} colours an element but has no thresholds"
         );
     }
+
+    // A colour shows activity or saturation, never a signed change: the
+    // change of a gauge that can fall (deriv, delta, idelta) is negative
+    // while it falls, and would colour an active arrow as idle.
+    let exprs: BTreeMap<&str, &str> = canvas["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["legendFormat"].as_str().unwrap(),
+                t["expr"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    for f in &colouring {
+        let e = exprs[f.as_str()].replace(' ', "");
+        if ["deriv(", "delta(", "idelta("]
+            .iter()
+            .any(|s| e.contains(s))
+        {
+            assert!(
+                e.starts_with("abs("),
+                "{f} colours an element from a signed change; colour by abs(): {e}"
+            );
+        }
+    }
 }
 
 /// `FLOW-DIAGRAM.md`'s mapping table lists every query of the canvas, with

@@ -11,7 +11,10 @@ box borrows another stage's metric.
 ![The flow diagram during a full resend of 1,000,000 routes](flow-diagram.png)
 
 *During a full resend of 1,000,000 routes, after the router reset the
-session (see [How it was checked](#how-it-was-checked)).*
+session (see [How it was checked](#how-it-was-checked)). The image predates
+two later changes: the router arrow's label now reads "net Δ installed" and
+its colour follows the size of the change, and the lock box lists the pump's
+share of the hold and says that its colour is waiting, not held.*
 
 ```text
 INBOUND   peer router ─▶ TCP receive buffer ─▶ session task (read) ─▶ forwarder ─▶ shared channel ─▶ event loop + state lock ─▶ watch streams
@@ -62,6 +65,21 @@ lock.
 - **Arrows**: blue when something moved through them in the last 5 s, grey
   when nothing did; the label is the rate. **Dashed**: no metric. Arrows are
   not sized by rate: no stage has a bound in units of rate to scale against.
+  An arrow's colour shows activity, so it is never taken from a signed
+  change. Every arrow is a `rate()` of a counter except the one into the
+  router's RIB → FIB box: gNMI gives the router's installed count (a gauge)
+  and no add or remove counters, so that arrow is labelled "net Δ installed"
+  with its sign (negative while withdrawing) and coloured by its absolute
+  value. `observe_dashboards.rs` rejects a colour taken from `deriv()`,
+  `delta()` or `idelta()` without `abs()`.
+- **The event loop + state lock box** is coloured by **waiting for the lock,
+  not by how long it was held**, and says so. A lock held 98 % of the time
+  with nobody waiting is busy, not a blockage: the work that holds it is
+  doing its job, and the stage that holds it shows its own saturation (the
+  pump's box, during a full send). The box lists the hold, and the pump's
+  share of it (`pathvectord_state_lock_hold_seconds{kind="outbound_pump"}`,
+  the same value as the pump's box), so a high hold is not mistaken for a
+  contradiction; the management API box shows the RPCs' share.
 
 Grafana thresholds are "at least", so "more than zero" is written as a step at
 1e-9.
@@ -86,7 +104,6 @@ as "none") stands for a quantile of no samples.
 | `loop_in` | arrow shared event channel → event loop | `sum(rate(pathvectord_event_loop_batch_events_sum[5s]))` | events/s the event loop took from the shared channel (batches cut short by a NOTIFICATION are not recorded) |
 | `lock_waiting` | event loop + state lock | `(sum(rate(pathvectord_state_lock_wait_seconds_sum[5s])) * (sum(rate(pathvectord_state_lock_wait_seconds_count[5s])) - sum(rate(pathvectord_state_lock_wait_seconds_bucket{le="5e-05"}[5s])) > bool 0)) or sum(0 * (up{job="pathvectord"} == 1))` | saturation: seconds per second spent waiting for the state lock, by every call site. The lock admits one writer, so it is at its bound while it is held and someone waits; with one waiter at a time this is the fraction of time that was so, with more it is larger (an upper bound). Counted only when some wait in the window was longer than the lock histograms' first bucket, 50 µs: a shorter one cannot be told from taking a free lock (an idle daemon showed such waits). Recorded when the wait ends. Red: something waited for the lock half the time |
 | `lock_busy` | event loop + state lock | `sum(rate(pathvectord_state_lock_hold_seconds_sum{kind!~"grpc_read.*"}[5s])) or sum(0 * (up{job="pathvectord"} == 1))` | text: fraction of time the lock was held for writing, by any call site |
-| `loop_wait` | event loop + state lock | `sum(rate(pathvectord_state_lock_wait_seconds_sum{kind="event_batch"}[5s])) or sum(0 * (up{job="pathvectord"} == 1))` | text: fraction of time the event loop waited for the lock |
 | `loop_hold_p99` | event loop + state lock | `histogram_quantile(0.99, sum by (le) (rate(pathvectord_state_lock_hold_seconds_bucket{kind="event_batch"}[5s]))) or sum(0 * (up{job="pathvectord"} == 1)) / 0` | text: p99 of a batch's lock hold, against its 10 ms bound (`MAX_BATCH_HOLD`; the first event and the flush can exceed it) |
 | `grpc_waiting` | management API (gRPC) | `(sum(rate(pathvectord_state_lock_wait_seconds_sum{kind=~"grpc_.*"}[5s])) * (sum(rate(pathvectord_state_lock_wait_seconds_count{kind=~"grpc_.*"}[5s])) - sum(rate(pathvectord_state_lock_wait_seconds_bucket{kind=~"grpc_.*",le="5e-05"}[5s])) > bool 0)) or sum(0 * (up{job="pathvectord"} == 1))` | backlog: mean number of RPCs waiting for the state lock, counted as for `lock_waiting`. Never red: nothing bounds or measures how many may wait; the API's own bounds (4 MiB requests, pages) have no metric when reached |
 | `grpc_holding` | management API | `sum(rate(pathvectord_state_lock_hold_seconds_sum{kind=~"grpc_.*"}[5s])) or sum(0 * (up{job="pathvectord"} == 1))` | text: fraction of time RPCs held the lock (read holds can overlap) |
@@ -95,7 +112,7 @@ as "none") stands for a quantile of no samples.
 | `queue_pending` | outbound queue | `sum(pathvectord_bgp_outbound_pending_prefixes)` | text: prefixes marked and not yet handed to the UPDATE channel |
 | `queue_walk_left` | outbound queue | `sum(pathvectord_bgp_outbound_walk_prefixes_remaining)` | text: about how many prefixes the walk has left |
 | `queue_oldest` | outbound queue | `max(pathvectord_bgp_outbound_oldest_pending_seconds)` | text: age of the oldest pending prefix |
-| `pump_bound` | pump | `sum(rate(pathvectord_state_lock_hold_seconds_sum{kind="outbound_pump"}[5s])) or sum(0 * (up{job="pathvectord"} == 1))` | saturation: fraction of time the pump held the lock. The pump does one pass at a time, so while it works it is at its bound. Red: busy half the time |
+| `pump_bound` | pump; also "by pump" in the event loop + state lock box | `sum(rate(pathvectord_state_lock_hold_seconds_sum{kind="outbound_pump"}[5s])) or sum(0 * (up{job="pathvectord"} == 1))` | saturation: fraction of time the pump held the lock. The pump does one pass at a time, so while it works it is at its bound. Red: busy half the time |
 | `pump_hold_p99` | pump | `histogram_quantile(0.99, sum by (le) (rate(pathvectord_state_lock_hold_seconds_bucket{kind="outbound_pump"}[5s]))) or sum(0 * (up{job="pathvectord"} == 1)) / 0` | text: p99 of a pump pass's lock hold, against its 2 ms bound |
 | `pump_out` | arrow pump → UPDATE channel | `sum(rate(pathvectord_bgp_updates_sent_total[5s])) or sum(0 * (up{job="pathvectord"} == 1))` | UPDATEs/s handed to the session's UPDATE channel (End-of-RIB excluded) |
 | `chan_full` | per-peer UPDATE channel [16] | `sum(rate(pathvectord_bgp_outbound_queue_full_total[5s])) or sum(0 * (up{job="pathvectord"} == 1))` | times per second the pump found the channel full and left work owed. Grey at 0 (depth unknown), amber above; never red (see above) |
@@ -108,8 +125,9 @@ as "none") stands for a quantile of no samples.
 | `peer_bgp_cpu` | peer router | `sum(rate(pv_lab_process_cpu_seconds_total{node="router",comm="Bgp-main"}[5s]))` | text: the router's BGP agent's CPU, in cores (100 % = one core) |
 | `rtr_received` | router RIB → FIB (gNMI) | `sum(last_over_time(gnmic_bgp_prefixes_received[12h]))` | text: prefixes the router accepted from the speaker |
 | `rtr_installed` | router RIB → FIB | `sum(last_over_time(gnmic_bgp_prefixes_installed[12h]))` | text: of those, installed |
-| `rtr_not_installed` | router RIB → FIB | `sum(last_over_time(gnmic_bgp_prefixes_received[12h])) - sum(last_over_time(gnmic_bgp_prefixes_installed[12h]))` | backlog: accepted, not installed. Both counters refresh about every 2 s, separately, so it can read non-zero for a refresh. Never red: no bound |
-| `rtr_install_rate` | arrow peer router → router RIB → FIB | `sum(deriv(last_over_time(gnmic_bgp_prefixes_installed[12h])[10s:1s]))` | net change of installed prefixes per second over 10 s (negative while withdrawing) |
+| `rtr_not_installed` | router RIB → FIB | `sum(last_over_time(gnmic_bgp_prefixes_received[12h])) - sum(last_over_time(gnmic_bgp_prefixes_installed[12h]))` | backlog: accepted, not installed. Both counters refresh about every 2 s, separately, so it can read non-zero, either sign, for a refresh. A level, not a rate. Never red: no bound |
+| `rtr_install_net` | label of the arrow peer router → router RIB → FIB ("net Δ installed") | `sum(deriv(last_over_time(gnmic_bgp_prefixes_installed[12h])[10s:1s]))` | text: net change of installed prefixes per second over 10 s, signed (negative while withdrawing). Not a throughput: adds and removes in the same window cancel |
+| `rtr_install_activity` | colour of that arrow | `abs(sum(deriv(last_over_time(gnmic_bgp_prefixes_installed[12h])[10s:1s])))` | blue while the installed count is changing either way, grey while it is not |
 | `probe_block` | probe | `max(pv_lab_probe_last_seconds{op="block"})` | text: the latest cycle's block latency (README.md, "The probe latencies") |
 | `probe_unblock` | probe | `max(pv_lab_probe_last_seconds{op="unblock"})` | text: the latest unblock latency |
 | `probe_ready` | probe | `min(pv_lab_probe_ready)` | text: 1 while the exporter judges the run. The probe box is a measurement, not a stage: it has no bound, so no colour |

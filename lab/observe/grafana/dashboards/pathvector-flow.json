@@ -155,18 +155,6 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "refId": "loop_wait",
-          "expr": "sum(rate(pathvectord_state_lock_wait_seconds_sum{kind=\"event_batch\"}[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
-          "legendFormat": "loop_wait",
-          "instant": true,
-          "range": false,
-          "format": "time_series"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "pv-observe-prometheus"
-          },
           "refId": "loop_hold_p99",
           "expr": "histogram_quantile(0.99, sum by (le) (rate(pathvectord_state_lock_hold_seconds_bucket{kind=\"event_batch\"}[5s]))) or sum(0 * (up{job=\"pathvectord\"} == 1)) / 0",
           "legendFormat": "loop_hold_p99",
@@ -431,9 +419,21 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "refId": "rtr_install_rate",
+          "refId": "rtr_install_net",
           "expr": "sum(deriv(last_over_time(gnmic_bgp_prefixes_installed[12h])[10s:1s]))",
-          "legendFormat": "rtr_install_rate",
+          "legendFormat": "rtr_install_net",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "refId": "rtr_install_activity",
+          "expr": "abs(sum(deriv(last_over_time(gnmic_bgp_prefixes_installed[12h])[10s:1s])))",
+          "legendFormat": "rtr_install_activity",
           "instant": true,
           "range": false,
           "format": "time_series"
@@ -721,22 +721,6 @@
             "matcher": {
               "id": "byName",
               "options": "lock_busy"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "percentunit"
-              },
-              {
-                "id": "decimals",
-                "value": 2
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "loop_wait"
             },
             "properties": [
               {
@@ -1364,7 +1348,23 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "rtr_install_rate"
+              "options": "rtr_install_net"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix: /s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "rtr_install_activity"
             },
             "properties": [
               {
@@ -2564,11 +2564,11 @@
             },
             {
               "type": "text",
-              "name": "loop / loop waits",
+              "name": "loop /   by pump",
               "config": {
                 "text": {
                   "mode": "fixed",
-                  "fixed": "loop waits"
+                  "fixed": "  by pump"
                 },
                 "align": "left",
                 "valign": "middle",
@@ -2596,11 +2596,11 @@
             },
             {
               "type": "metric-value",
-              "name": "loop / loop waits value",
+              "name": "loop /   by pump value",
               "config": {
                 "text": {
                   "mode": "field",
-                  "field": "loop_wait",
+                  "field": "pump_bound",
                   "fixed": ""
                 },
                 "align": "right",
@@ -2690,6 +2690,38 @@
                 "top": 278,
                 "width": 66.0,
                 "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "loop / note",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "colour: waiting for the lock, not held"
+                },
+                "align": "center",
+                "valign": "top",
+                "size": 10,
+                "color": {
+                  "fixed": "#d8d9da"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 1166,
+                "top": 297,
+                "width": 148,
+                "height": 14
               }
             },
             {
@@ -4272,7 +4304,7 @@
                   },
                   "color": {
                     "fixed": "#8e8e8e",
-                    "field": "rtr_install_rate"
+                    "field": "rtr_install_activity"
                   },
                   "lineStyle": {
                     "style": "solid"
@@ -4910,7 +4942,7 @@
               "config": {
                 "text": {
                   "mode": "field",
-                  "field": "rtr_install_rate",
+                  "field": "rtr_install_net",
                   "fixed": ""
                 },
                 "align": "center",
@@ -4933,6 +4965,38 @@
               "placement": {
                 "left": 171,
                 "top": 448.0,
+                "width": 68,
+                "height": 18
+              }
+            },
+            {
+              "type": "text",
+              "name": "peer_rx -> rtr_fib caption",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "net \u0394 installed"
+                },
+                "align": "center",
+                "valign": "middle",
+                "size": 10,
+                "color": {
+                  "fixed": "#9fa7b3"
+                }
+              },
+              "background": {},
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                }
+              },
+              "constraint": {
+                "horizontal": "left",
+                "vertical": "top"
+              },
+              "placement": {
+                "left": 171,
+                "top": 488.0,
                 "width": 68,
                 "height": 18
               }
