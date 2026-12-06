@@ -512,11 +512,17 @@ const LONGEST_RESTART_TIME: u16 = 4095;
 struct Loop {
     state: Arc<RwLock<DaemonState>>,
     events: mpsc::Sender<(IpAddr, SessionEvent)>,
+    /// The Restart Time A advertises.
+    restart_time: u16,
     _receivers: Receivers,
 }
 
 impl Loop {
     async fn start() -> Self {
+        Self::start_with(LONGEST_RESTART_TIME).await
+    }
+
+    async fn start_with(restart_time: u16) -> Self {
         let (state, receivers, _fib) = established_gr();
         let state = Arc::new(RwLock::new(state));
         let (events, event_rx) = mpsc::channel(16);
@@ -529,6 +535,7 @@ impl Loop {
         let this = Self {
             state,
             events,
+            restart_time,
             _receivers: receivers,
         };
         this.establish().await;
@@ -546,7 +553,7 @@ impl Loop {
             peer_as: AS_A,
             peer_bgp_id: PEER_A,
             hold_time: 90,
-            peer_capabilities: a_capabilities(0, LONGEST_RESTART_TIME),
+            peer_capabilities: a_capabilities(0, self.restart_time),
             peer_type: PeerType::External,
             local_addr: None,
             updates: None,
@@ -599,6 +606,147 @@ async fn the_event_loop_does_not_wait_for_a_missing_end_of_rib() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!daemon.holds(ROUTE_V4).await, "181 s after the loss");
     assert!(daemon.holds(OTHER_V4).await, "re-announced");
+}
+
+// ── RIB size gauges on the timer paths (#459) ───────────────────────────────
+//
+// The stale timer and the Restart Time deadline change the tables from the
+// event loop's timers, not from a batch of session events. The gauges must
+// follow. Expected values are the tests' own counts of what A announced; each
+// gauge is first seen at a nonzero value, so a gauge left alone fails.
+
+/// A debugging recorder for the whole test, event loop included: the paused
+/// runtime is current-thread, so the spawned loop runs under the guard.
+struct Gauges {
+    snapshotter: metrics_util::debugging::Snapshotter,
+    _guard: metrics::LocalRecorderGuard<'static>,
+}
+
+impl Gauges {
+    fn install() -> Self {
+        let recorder = Box::leak(Box::new(metrics_util::debugging::DebuggingRecorder::new()));
+        Self {
+            snapshotter: recorder.snapshotter(),
+            _guard: metrics::set_default_local_recorder(recorder),
+        }
+    }
+
+    fn get(&self, name: &str, label: (&str, &str)) -> Option<f64> {
+        self.snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find_map(|(key, _, _, value)| {
+                let key = key.key();
+                let labelled = key
+                    .labels()
+                    .any(|l| l.key() == label.0 && l.value() == label.1);
+                match value {
+                    metrics_util::debugging::DebugValue::Gauge(v)
+                        if key.name() == name && labelled =>
+                    {
+                        Some(v.into_inner())
+                    }
+                    _ => None,
+                }
+            })
+    }
+
+    fn adj_rib_in_a(&self) -> Option<f64> {
+        self.get(
+            "pathvectord_bgp_adj_rib_in_prefixes",
+            ("peer", &a().to_string()),
+        )
+    }
+
+    fn loc_rib_v4(&self) -> Option<f64> {
+        self.get("pathvectord_bgp_loc_rib_prefixes", ("afi", "ipv4"))
+    }
+}
+
+/// `n` distinct IPv4 prefixes for A to announce.
+fn prefixes(n: u8) -> Vec<String> {
+    (0..n).map(|i| format!("198.18.{i}.0/24")).collect()
+}
+
+/// RFC 8538 §4.1 stale timer: A announces N routes, its session is lost and
+/// the routes kept stale, it returns and announces only M of them again, and
+/// sends no End-of-RIB. When the stale timer removes the other N − M, the
+/// Adj-RIB-In gauge for A reads M.
+#[tokio::test(start_paused = true)]
+async fn the_stale_timer_updates_the_adj_rib_in_gauge() {
+    const N: u8 = 6;
+    const M: u8 = 2;
+    let gauges = Gauges::install();
+    let daemon = Loop::start().await;
+    let all = prefixes(N);
+    for prefix in &all {
+        daemon.announce(prefix).await;
+    }
+    assert_eq!(
+        gauges.adj_rib_in_a(),
+        Some(f64::from(N)),
+        "after announcing"
+    );
+    daemon.lose().await;
+
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    daemon.establish().await;
+    for prefix in &all[..usize::from(M)] {
+        daemon.announce(prefix).await;
+    }
+    assert_eq!(
+        gauges.adj_rib_in_a(),
+        Some(f64::from(N)),
+        "precondition: the stale routes are still held"
+    );
+
+    tokio::time::sleep(Duration::from_secs(81)).await;
+    assert!(!daemon.holds(&all[usize::from(M)]).await, "swept");
+    assert_eq!(
+        gauges.adj_rib_in_a(),
+        Some(f64::from(M)),
+        "Adj-RIB-In gauge after the stale timer removed {} routes",
+        N - M
+    );
+}
+
+/// RFC 4724 §4.2: A announces N routes and its session is lost with its
+/// routes retained; it does not return within its Restart Time, so they are
+/// deleted. The Loc-RIB gauge reads 0 (A was the only source) and so does
+/// A's Adj-RIB-In gauge.
+#[tokio::test(start_paused = true)]
+async fn the_restart_time_deadline_updates_the_rib_gauges() {
+    const N: u8 = 5;
+    const RESTART_TIME: u16 = 5;
+    let gauges = Gauges::install();
+    let daemon = Loop::start_with(RESTART_TIME).await;
+    for prefix in &prefixes(N) {
+        daemon.announce(prefix).await;
+    }
+    assert_eq!(gauges.loc_rib_v4(), Some(f64::from(N)), "after announcing");
+    daemon.lose().await;
+    assert_eq!(
+        gauges.loc_rib_v4(),
+        Some(f64::from(N)),
+        "precondition: the routes are retained during the Restart Time"
+    );
+
+    tokio::time::sleep(Duration::from_secs(u64::from(RESTART_TIME) + 1)).await;
+    assert!(
+        daemon.state.read().await.rib.loc_rib.is_empty(),
+        "the deadline deleted the routes"
+    );
+    assert_eq!(
+        gauges.loc_rib_v4(),
+        Some(0.0),
+        "Loc-RIB gauge after the deadline"
+    );
+    assert_eq!(
+        gauges.adj_rib_in_a(),
+        Some(0.0),
+        "A's Adj-RIB-In gauge after the deadline"
+    );
 }
 
 // ── A real session ──────────────────────────────────────────────────────────

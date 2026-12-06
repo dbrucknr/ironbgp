@@ -7,8 +7,8 @@ API never refreshed them, so on an origination-only speaker, whose peer sends
 nothing, the Adj-RIB-Out gauge read 0 while the peer held every route. The
 outbound pump's paced table walk did not refresh it either: after a 20,000
 route initial walk the gauge read 1,092.
-By code reading, `pathvectord_bgp_adj_rib_in_prefixes` had the same shape on
-the RFC 8538 stale-route sweep, and the Loc-RIB gauge on a Graceful Restart
+`pathvectord_bgp_adj_rib_in_prefixes` had the same shape on the RFC 8538
+stale timer, and the Loc-RIB gauge on a Graceful Restart Restart Time
 deadline.
 
 The gauges are now set where the state they report changes, not by the
@@ -24,4 +24,7 @@ route: about 100 ns per gauge set, measured in a release build.
 `tests/rib_gauges.rs` starts the daemon, originates 40 routes to a peer that
 sends nothing, withdraws 15, and checks each gauge and the API against the
 test's own count; a second test checks the gauge after a 20,000 route
-initial walk. Both fail on the previous code.
+initial walk. Both fail on the previous code. In `gr_stale_timer_tests.rs`,
+two event-loop tests on a paused clock check the Adj-RIB-In gauge after the
+stale timer removes N − M of N routes, and the Loc-RIB and Adj-RIB-In gauges
+after a Restart Time deadline; each fails with its part of the fix reverted.
