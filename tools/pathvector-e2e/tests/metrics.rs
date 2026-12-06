@@ -102,8 +102,8 @@ async fn adj_rib_in_gauge_updates_after_route_announce() {
 }
 
 /// `loc_rib_prefixes{afi="ipv4"}` must reflect the Loc-RIB size after a route
-/// is accepted — proving `update_rib_sizes` fires from the real flush path
-/// (called after `flush_pending()` in the event loop), not just in unit tests.
+/// is accepted — proving the gauge is published from the real flush path
+/// (`flush_pending()` in the event loop), not just in unit tests.
 #[tokio::test]
 async fn loc_rib_gauge_reflects_accepted_route() {
     let h = MetricsHarness::new().await;
