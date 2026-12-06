@@ -631,7 +631,7 @@ pub struct RpkiStatus {
     pub last_error: Option<String>,
 }
 
-// ── Export readback (ADR-065) ─────────────────────────────────────────────────
+// ── Export readback (ADR-066) ─────────────────────────────────────────────────
 
 /// Where the route selected for a prefix came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -370,7 +370,7 @@ impl PathvectorClient {
         Ok(resp.count)
     }
 
-    /// Per-peer export readback (ADR-065): for each of `prefixes` (1 to
+    /// Per-peer export readback (ADR-066): for each of `prefixes` (1 to
     /// 1,024, either family), whether `peer` is to hold the selected route,
     /// and how far the daemon has got with it. `expect` pins the answer to a
     /// scope read before: the call fails with `FAILED_PRECONDITION` if the

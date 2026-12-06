@@ -1,4 +1,4 @@
-//! Per-peer export readback (#359, ADR-065): for one peer and a few prefixes,
+//! Per-peer export readback (#359, ADR-066): for one peer and a few prefixes,
 //! whether the peer is to hold each prefix's selected route, and how far the
 //! daemon has got with it.
 //!
@@ -79,7 +79,7 @@ pub(crate) const MAX_PREFIXES: usize = 1024;
 /// the pump's [`HOLD_TIME`] (2 ms), whichever comes first, so a reader keeps
 /// the lock from a writer no longer than one pump does. The time is read
 /// every [`TIME_CHECK`](super::outbound_queue::TIME_CHECK) prefixes.
-/// Measured in ADR-065: a chunk of 256 takes far less than 2 ms in a
+/// Measured in ADR-066: a chunk of 256 takes far less than 2 ms in a
 /// release build, so the count is the bound that applies there.
 pub(crate) const CHUNK: usize = 256;
 

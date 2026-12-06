@@ -1,4 +1,4 @@
-//! `GetExportStatus` through the gRPC handler (#359, ADR-065): its status
+//! `GetExportStatus` through the gRPC handler (#359, ADR-066): its status
 //! codes, its bounds, and its holds of the state lock.
 //!
 //! The expected codes are the proto's (`OriginationService.GetExportStatus`):

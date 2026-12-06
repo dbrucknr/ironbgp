@@ -734,7 +734,7 @@ of the deadline are operational choices, configurable, and not RFC requirements.
 
 **Date:** 2026-12-02  
 **Status:** **Accepted; implemented.** PR #352 implements items 1-5 and item 6 except its
-per-peer readback, which ADR-065 (`GetExportStatus`, #359) implements. (Issue #280, also
+per-peer readback, which ADR-066 (`GetExportStatus`, #359) implements. (Issue #280, also
 #323, #322.)
 
 ### Context
@@ -768,9 +768,9 @@ RPC and the router receives a different next hop.
      change or reconnect cannot silently rewrite it: an incompatible configuration is
      rejected, or the affected export is suppressed or withdrawn with an observable reason;
    - a disconnected peer is reported as pending, not treated as making an otherwise valid
-     request impossible (ADR-065, #359);
+     request impossible (ADR-066, #359);
    - RPC success acknowledges local acceptance only; per-peer readback distinguishes
-     eligible, queued, sent and suppressed (ADR-065, #359). Acceptance or
+     eligible, queued, sent and suppressed (ADR-066, #359). Acceptance or
      discard at the receiving router still needs an independent check there.
 
 ### Rationale
@@ -826,7 +826,7 @@ they are not evidence of identical semantics for originated routes.
 ### Consequences
 
 - The implementation of #280 follows this record; its acceptance criteria stand. PR #352
-  implements it except the per-peer readback of item 6, which ADR-065 (#359) adds.
+  implements it except the per-peer readback of item 6, which ADR-066 (#359) adds.
   Acceptance at the receiving router stays a check made there (#278).
 - The preservation setting and the exact-next-hop request need their own RFC-derived tests
   for IPv4 and IPv6, including the `SHALL NOT` case, and an assertion at a receiving router.
@@ -3303,7 +3303,7 @@ path is the guarantee, as it already was for any later configuration change.
 
 ---
 
-## ADR-065 — Per-peer export readback is derived from the send path, and never claims more than a local handoff
+## ADR-066 — Per-peer export readback is derived from the send path, and never claims more than a local handoff
 
 **Date:** 2026-12-06
 **Status:** Accepted (issue #359; completes item 6 of ADR-018)

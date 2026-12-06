@@ -111,7 +111,7 @@ one is refused with `OUT_OF_RANGE` and nothing is applied. `OriginateRoutes`
 answers with the count only, whatever the batch or the number of peers.
 
 **Per peer**, `GetExportStatus` reads back what one peer is to hold for up to
-1,024 prefixes, and how far the daemon has got with each (ADR-065):
+1,024 prefixes, and how far the daemon has got with each (ADR-066):
 
 ```sh
 grpcurl -plaintext -d '{"peer_address":"192.0.2.10","prefixes":["203.0.113.7/32"]}' \

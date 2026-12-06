@@ -1,5 +1,5 @@
 // daemon/export_status_tests.rs — the per-peer export readback (#359,
-// ADR-065), judged against what the peer is actually handed.
+// ADR-066), judged against what the peer is actually handed.
 //
 // The oracle is independent of the readback: the expected eligibility comes
 // from a model of what was originated and of the RFC rules that apply

@@ -1,5 +1,5 @@
 //! `GetExportStatus` against the daemon binary and a real TCP peer that stops
-//! reading (#359, ADR-065).
+//! reading (#359, ADR-066).
 //!
 //! What `SENT` can mean (RFC 4271 §3.2: "The routing information stored in
 //! the Adj-RIBs-Out will be carried in the local BGP speaker's UPDATE

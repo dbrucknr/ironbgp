@@ -882,7 +882,7 @@ message ListOriginatedRoutesResponse {
   string next_page_token = 3;
 }
 
-// ── Export readback (ADR-065) ────────────────────────────────────────────────
+// ── Export readback (ADR-066) ────────────────────────────────────────────────
 
 /// Where the selected route for a prefix came from.
 enum RouteSource {
@@ -1225,7 +1225,7 @@ service OriginationService {
   rpc ListOriginatedRoutes(ListOriginatedRoutesRequest)
       returns (ListOriginatedRoutesResponse);
 
-  /// Per-peer export readback (ADR-065): for each prefix asked for, whether
+  /// Per-peer export readback (ADR-066): for each prefix asked for, whether
   /// the peer is to hold the selected route (eligibility, with the reason if
   /// not), and how far this daemon has got with it (delivery: pending,
   /// queued, sent, or not advertised). Read-only.
@@ -1333,7 +1333,7 @@ enum Feature {
   FEATURE_ORIGINATE_EXACT_NEXT_HOP = 1;
   /// AddPeer honours originated_next_hop_v4/_v6 = PRESERVE.
   FEATURE_PEER_ORIGINATED_NEXT_HOP = 2;
-  /// OriginationService.GetExportStatus is served (ADR-065).
+  /// OriginationService.GetExportStatus is served (ADR-066).
   FEATURE_EXPORT_STATUS = 3;
 }
 

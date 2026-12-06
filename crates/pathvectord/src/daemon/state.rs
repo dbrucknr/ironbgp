@@ -128,7 +128,7 @@ pub(crate) struct DaemonState {
     /// changes (`set_export_defaults`). Nothing else changes what a peer's
     /// export depends on (its type, next-hop settings, reflection and
     /// role are fixed from definition to removal). The export readback
-    /// scopes each observation by it (ADR-065).
+    /// scopes each observation by it (ADR-066).
     pub(crate) export_config_generations: HashMap<IpAddr, u64>,
     /// The last export configuration generation handed out.
     pub(super) export_config_generation: u64,

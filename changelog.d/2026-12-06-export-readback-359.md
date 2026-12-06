@@ -1,6 +1,6 @@
 ## 2026-12-06 (pathvectord: per-peer export readback, #359)
 
-New read-only RPC `OriginationService.GetExportStatus` (ADR-065), feature
+New read-only RPC `OriginationService.GetExportStatus` (ADR-066), feature
 `FEATURE_EXPORT_STATUS`. For one peer and 1 to 1,024 prefixes of either family
 it answers, per prefix, two separate things. *Eligibility*: whether the peer is
 to hold the selected route now, and if not, why (export policy, an `EXACT` next

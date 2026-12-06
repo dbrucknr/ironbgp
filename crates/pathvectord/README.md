@@ -1092,7 +1092,7 @@ successful call does not by itself mean a peer was sent `next_hop`**
 (ADR-018 in [DECISIONS.md](../../DECISIONS.md);
 [#280](https://github.com/dbrucknr/pathvector/issues/280)). What each peer is
 to hold, and how far the daemon has got with it, is read back per peer with
-`GetExportStatus` (ADR-065, [#359](https://github.com/dbrucknr/pathvector/issues/359);
+`GetExportStatus` (ADR-066, [#359](https://github.com/dbrucknr/pathvector/issues/359);
 see [Per-peer export readback](#per-peer-export-readback)).
 
 | Peer | `originated_next_hop_v4/_v6 = "rewrite"` (default) | `"preserve"` |
@@ -1171,7 +1171,7 @@ see [Per-peer export readback](#per-peer-export-readback)).
   generations, each family's End-of-RIB status); pass the generations back as
   `expect_config_generation` / `expect_session_generation` to get
   `FAILED_PRECONDITION` instead of an answer about another session. Every status
-  is computed from the structures that decide what is sent (ADR-065), reading
+  is computed from the structures that decide what is sent (ADR-066), reading
   at most 256 prefixes or 2 ms per hold of the state lock; `ABORTED` means the
   session or configuration changed between holds.
 - **Black holes.** Prefer to signal them with the RFC 7999 BLACKHOLE community

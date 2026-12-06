@@ -75,7 +75,7 @@ pub(crate) enum Mutant {
     /// minimum-length UPDATE only.
     MpIpv4EndOfRib,
     /// The export readback reports a peer with no session from its
-    /// Adj-RIB-Out, as if it had one (ADR-065).
+    /// Adj-RIB-Out, as if it had one (ADR-066).
     ReadbackIgnoresSession,
     /// The export readback reports every route as eligible, whatever the
     /// send path's verdict.
