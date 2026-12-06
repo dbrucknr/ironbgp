@@ -24,6 +24,7 @@
   - [A route's lifecycle](how/route-lifecycle.md)
   - [Crate map](how/crates.md)
   - [Receiving routes](how/inbound.md)
+  - [The flow model: stages, bounds and backpressure](how/flow-model.md)
   - [Restart and persistence](how/restart.md)
   - [Supervision, health and shutdown](how/supervision.md)
 

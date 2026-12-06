@@ -1,0 +1,192 @@
+# The flow model: stages, bounds and backpressure
+
+> **You'll need to know:** [How pathvector works](index.md), and the terms
+> [session](../glossary.md#session), [UPDATE](../glossary.md#update),
+> [Adj-RIB-Out](../glossary.md#adj-rib-out), [KEEPALIVE](../glossary.md#keepalive)
+> and [controller](../glossary.md#controller).
+
+**In short.** Work moves through pathvectord like water through pipes. Each
+stage takes work from a bounded queue in front of it and hands it on to the next.
+When a stage downstream is slow, the stage in front of it waits, and the wait
+travels back towards the source. Nothing in between grows without bound. A
+pipeline's throughput is that of its narrowest stage, and the aim is for that
+stage to be the peer and the wire, not something inside the daemon. This page
+names every stage, its bound, what happens when the bound is reached, and the
+metrics that show its rate and its backlog. It describes the code as it is,
+gaps included. The rule behind it is the "Let work flow through bounded stages"
+principle in
+[ENGINEERING_PRINCIPLES.md](https://github.com/dbrucknr/pathvector/blob/main/ENGINEERING_PRINCIPLES.md#let-work-flow-through-bounded-stages).
+
+## The pipes
+
+Work flows down the arrows. Backpressure runs up them. Numbers in brackets are
+capacities.
+
+```text
+        INBOUND                                        MANAGEMENT
+  peer router                                     controller (gRPC client)
+      │ TCP: kernel receive buffer                     │ request
+      ▼                                                ▼
+  session task, one per peer ◀─ commands [8]      decode, at most 4 MiB
+      │ decoded messages become events                 │
+      ▼                                                │
+  per-session event channel [64]                       │
+    + events held while it is full [64]                │
+      │                                                │
+      ▼                                                │
+  forwarder, one per peer                              │
+      │                                                │
+      ▼                                                ▼
+  shared event channel [256] ─▶ event loop ─▶ ┌──────────────────────────┐
+                                (batches)     │ state lock: RIBs and the │
+                                              │ outbound queues          │
+                                              └─────┬──────────┬─────────┘
+                                                    │          │ WATCH
+                                         OUTBOUND   │          ▼
+                                                    │   broadcast [1024 events]
+                                                    │          │
+                                                    │          ▼
+                                                    │   WatchRoutes / WatchPeers
+                                                    │   stream ─▶ gRPC client
+                                                    ▼
+                         outbound queue, per peer and address family:
+                         later changes │ walked prefixes, one entry per prefix
+                                                    │
+                                                    │ pump: at most 2 ms or
+                                                    │ 4,096 prefixes per lock hold
+                                                    ▼
+                         per-peer UPDATE channel [16]
+                                                    │
+                                                    ▼
+                         session task writer (8 KiB batches)
+                                                    │
+                                                    ▼
+                         kernel send buffer (at most 64 KiB not yet sent)
+                                                    │ TCP
+                                                    ▼
+                         peer router: reads, selects, installs
+```
+
+The session task appears twice: the same task reads the peer (inbound) and
+writes to it (outbound). `AddPeer`, `RemovePeer` and `CompleteReplay` do not
+take the lock directly from gRPC; they go to the daemon's command processor
+through a channel of 32, and the RPC waits while it is full.
+
+This page does not yet cover the kernel FIB writer or its feed of kernel route
+notifications, which branch off the routing state.
+
+## Stage by stage
+
+"Rate" and "backlog" name the Prometheus metrics that show how fast a stage
+moves work and how much is waiting in front of it
+([metrics reference](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#metrics-reference),
+[session metrics](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/README.md#metrics)).
+"Measured" is a number from a recorded run, where one exists. Every such
+number is end to end, through several stages; no stage has been measured on
+its own yet.
+
+| Stage (code) | Bound | At the bound | Rate | Backlog | Measured | Known gaps |
+|---|---|---|---|---|---|---|
+| Peer's TCP connection, inbound (kernel) | The kernel's receive buffer | The session stops reading, so TCP flow control slows the peer | `pathvectord_bgp_updates_received_total{peer}` | None in the daemon (the socket's `Recv-Q`, from `ss`) | See the event loop row | |
+| Session task, reading (`crates/pathvector-session/src/transport/mod.rs`, `outbox.rs`) | Per-session event channel of 64; while it is full, further events are held, up to 64 (`EventBacklogLimit`) | Wait: holds events in order and stops reading the peer; timers keep running. If the consumer never resumes, the session is reset with Cease / Out of Resources | `pathvectord_bgp_updates_received_total{peer}` | `pathvector_session_event_send_blocked_seconds{peer}` (how long each blocked spell lasted); `pathvector_session_event_backlog_resets_total{peer}` | Unmeasured | |
+| Session commands (`transport/mod.rs`) | Channel of 8, polled first whenever the task waits | `StartPeer` is refused as busy | None | None | Unmeasured | A replacement session's `Start` relies on the channel holding at least two commands, with no assertion (TODO) |
+| Forwarder (`crates/pathvectord/src/daemon/event_loop/forward.rs`) | None of its own: one event in hand | Wait for room in the shared channel | None | None | Unmeasured | |
+| Shared event channel (`daemon/bootstrap.rs`) | 256 events from all sessions, of every kind, in one queue | Wait: the forwarders wait, then each session's own channel fills (row above) | None | None yet: its depth is not exported (TODO) | Unmeasured | One lane for control events and bulk UPDATEs |
+| Event loop and state lock (`daemon/event_loop/mod.rs`, `batch.rs`) | A batch stops taking more events after 10 ms under the lock (`MAX_BATCH_HOLD`); the lock is fair (first come, first served) | Wait: events stay queued in order for the next batch | `pathvectord_event_loop_batch_events` | `pathvectord_state_lock_wait_seconds{kind}`, `pathvectord_state_lock_hold_seconds{kind}` (`kind="event_batch"`) | One peer's full table, 1,097,777 prefixes, in 1.15 s median, from the first UPDATE written until the daemon's table holds the last one ([head-to-head](../gen/results/headtohead.md)) | A batch's first event and its flush run to completion, so one large event can hold the lock longer |
+| Management API (`crates/pathvectord/src/grpc.rs`) | Requests over tonic's default 4 MiB decode limit; `ListOriginatedRoutes` pages of 3 MiB; whole-table listings read 2,048 entries per read-lock hold | Refuse an oversized request before applying anything; other RPCs wait for the lock | None per RPC | `pathvectord_state_lock_wait_seconds{kind="grpc_*"}` | 3M IPv4 routes originated in 4.68 s median, 10,000 per call ([2026-12-04](../gen/results/2026-12-04-capacity-ipv4-ipv6.md)) | `OriginateRoutes` holds the lock for the whole batch ([#281](https://github.com/dbrucknr/pathvector/issues/281)), and its response can exceed client limits after it has committed ([#461](https://github.com/dbrucknr/pathvector/issues/461)); `ListRoutes` pages by count, and page size 0 returns the whole table ([#115](https://github.com/dbrucknr/pathvector/issues/115)) |
+| Outbound queue (`daemon/outbound_queue.rs`) | One entry per prefix, so never more than the table plus what the peer holds; a walk holds a cursor, not a copy | Nothing to overflow: a prefix changed again before it is sent is still one entry, sent as it then is | `pathvectord_bgp_updates_sent_total{peer}` | `pathvectord_bgp_outbound_pending_prefixes{peer,afi}`, `pathvectord_bgp_outbound_oldest_pending_seconds{peer,afi}`, `..._walk_prefixes_remaining{peer,afi}` | See the writer row | |
+| Pump (`daemon/pump.rs`) | At most 2 ms or 4,096 prefixes per lock hold; later changes get one UPDATE in every four while a walk runs | Wait: when the UPDATE channel is full, the prefix stays owed, and the pump resumes once 64 slots, or half the channel if that is fewer, are free | `pathvectord_bgp_updates_sent_total{peer}` | `pathvectord_bgp_outbound_queue_full_total{peer}`; `pathvectord_state_lock_hold_seconds{kind="outbound_pump"}` | Longest lock hold of any kind while sending 1M routes: the 4 ms histogram bucket | |
+| Per-peer UPDATE channel (`UPDATE_CHANNEL`, `transport/mod.rs`) | 16 UPDATEs | Wait (the pump row) | None | None | Unmeasured | One FIFO: a change waits behind the UPDATEs already in it ([ADR-022](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#amendment-2026-12-04-what-may-wait-ahead-of-a-change-outside-the-daemon)) |
+| Session task, writing, and kernel send buffer (`transport/schedule.rs`, `transport/link.rs`) | 8 KiB encoded per write batch; at most 64 KiB unsent in the kernel (`TCP_NOTSENT_LOWAT`, Linux) | Wait for the peer to read. A peer that reads nothing for the SendHoldTime (at least 8 minutes, RFC 9687) is disconnected | `pathvectord_bgp_updates_sent_total{peer}` | None in the daemon (the socket's `Send-Q` and unsent bytes, from `ss`); `pathvector_session_send_hold_expired_total{peer}` | 3M IPv4 routes, Established to End-of-RIB on the wire: 2.86 s median. A block reached the wire in 286 ms p99 during a full 3M send, and in 0.53 ms p99 in steady state at 1M | |
+| Peer router | Its own receive buffer and processing | Its TCP window closes, and the wait comes back up this chain | Outside the daemon | Outside the daemon | Re-sending 3M routes to a receiver that already held them and reads slower than the daemon writes: 11.3–11.8 s median, against about 3 s for a first send to an empty receiver ([ADR-022's amendment](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#amendment-2026-12-04-what-may-wait-ahead-of-a-change-outside-the-daemon)) | |
+| Watch streams (`daemon/state.rs`, `grpc.rs`) | Broadcast of 1,024 events per stream type | Drop and end: a subscriber that falls behind gets `DATA_LOSS` and must reconnect for a fresh snapshot. It never slows the daemon | None | None | Unmeasured | Under sustained churn a watcher may never converge, and the only test stays under the bound ([#462](https://github.com/dbrucknr/pathvector/issues/462)) |
+
+The 2026-12-04 figures are from one host, on loopback, with one receiver;
+their run context is on the [results page](../gen/results/2026-12-04-capacity-ipv4-ipv6.md).
+The UPDATE channel and the kernel's unsent limit were sized by measurement:
+[ADR-022's amendment](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#amendment-2026-12-04-what-may-wait-ahead-of-a-change-outside-the-daemon)
+records how a block's delay to the wire changed with them.
+
+Two bounds sit outside this chain but break the same rule, and are open:
+
+- At startup, if the controller's replay takes longer than `replay_timeout`,
+  sessions start with the routes replayed so far and End-of-RIB follows a
+  partial table
+  ([#282](https://github.com/dbrucknr/pathvector/issues/282)).
+  `pathvectord_replay_timeouts_total` counts it.
+- `OriginateRoutes`, above: a single block waits behind the whole of a large
+  batch ([#281](https://github.com/dbrucknr/pathvector/issues/281)).
+
+## Backpressure that keeps the session alive
+
+A full event channel does not stop KEEPALIVEs. The session task never waits to
+hand over an event: when the channel is full it holds the event and stops
+reading the peer, and it keeps servicing its timers. A KEEPALIVE it sends
+produces no event, so nothing stands in its way. A peer that falls silent is
+still timed out, because the HoldTimer keeps running. If the consumer never
+resumes, the session ends in a bounded reset rather than growing its backlog.
+The tests are in `crates/pathvector-session/tests/deadline_supervision.rs`:
+`keepalives_continue_while_the_event_channel_is_full`,
+`consumer_stall_longer_than_hold_time_keeps_a_talking_peer`,
+`silent_peer_is_timed_out_while_the_event_channel_is_full` and
+`permanent_consumer_stall_ends_in_a_bounded_overload_reset`. The session's
+README has the whole table of
+[timer supervision and backpressure](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/README.md#timer-supervision-and-backpressure).
+
+## Lanes: what is separated today, and what is not
+
+Work of different urgency should not wait in one queue. Today:
+
+- **Separated.** Inside a session task, commands are served first and timers
+  take turns with input, so a flood of UPDATEs cannot delay a KEEPALIVE or a
+  stop. In the outbound queue, later changes and a table walk are separate
+  sets: while both are pending, one UPDATE in four carries later changes, so a
+  block made during a full send does not wait for the whole send
+  ([ADR-022](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-022--whole-table-outbound-work-is-a-paced-walk-in-prefix-order-with-bounded-lock-holds)).
+- **Not separated.** The shared event channel carries every session's control
+  events and UPDATEs in one queue. A management write waits for the lock
+  behind whatever holds it, including a whole `OriginateRoutes` batch
+  ([#281](https://github.com/dbrucknr/pathvector/issues/281)). The per-peer
+  UPDATE channel and the kernel buffer are first in, first out. A priority lane
+  for live changes there was considered and not taken, because it would need
+  to track what is in flight to keep each prefix's changes in order (ADR-022's
+  amendment).
+
+## How to find a blockage
+
+Start from the symptom and walk up the pipes until a stage's backlog stops
+growing; the stage below that one is the narrow one.
+
+- **Routes reach a peer late.** Look at
+  `pathvectord_bgp_outbound_oldest_pending_seconds{peer}`.
+  - If it grows and `pathvectord_bgp_outbound_queue_full_total{peer}` grows
+    too, the pump is waiting for room: the session, the socket or the peer is
+    the narrow stage. Check the socket's unsent bytes with `ss -tmi`. Usually
+    the peer is reading slowly, which is the narrowest stage working as
+    designed. `pathvector_session_send_hold_expired_total` rising means a peer
+    stopped reading entirely.
+  - If it grows while `queue_full_total` does not, the pump is not getting
+    turns at the lock. Compare `pathvectord_state_lock_wait_seconds{kind="outbound_pump"}`
+    with `pathvectord_state_lock_hold_seconds` by `kind` to see what holds
+    the lock.
+- **Routes from a peer are taken in slowly.** Samples of
+  `pathvector_session_event_send_blocked_seconds{peer}` mean that the session
+  had to stop reading because the event loop was behind. Look at
+  `pathvectord_state_lock_hold_seconds{kind="event_batch"}` and
+  `pathvectord_event_loop_batch_events`. The shared channel's depth is not
+  exported yet. `pathvector_session_event_backlog_resets_total` rising means
+  the loop stopped taking events altogether.
+- **KEEPALIVEs are late.** `pathvector_session_keepalive_lateness_seconds{peer}`
+  measures the session task's own scheduling, not the channels: look for CPU
+  starvation.
+- **A management call is slow.** `pathvectord_state_lock_wait_seconds{kind="grpc_*"}`
+  shows the wait for the lock; the `kind` of the long holds shows what was
+  ahead of it.
+- **A watch stream ends with `DATA_LOSS`.** More than 1,024 events happened
+  while the client was behind, often during its initial snapshot
+  ([#462](https://github.com/dbrucknr/pathvector/issues/462)).
+
+The lab observability stack, in progress in
+[#458](https://github.com/dbrucknr/pathvector/pull/458), puts these metrics on
+one timeline with the socket queues and the router's own state. Rendering this
+diagram live from them is planned.

@@ -14,6 +14,8 @@
 //     pathvectord_bgp_fib_routes_uninstalled{afi}                   — selected routes the kernel does not hold
 //     pathvectord_bgp_fib_routes_blocked{afi}                       — of those, ones another source's route stands in the way of
 //     pathvectord_bgp_fib_journal_failing                           — 1 while the route journal cannot be written
+//     pathvectord_sessions_held                                     — 1 while BGP sessions are held for the controller's replay
+//                                                                      (no series when `replay_timeout` is off)
 //     pathvectord_bgp_outbound_pending_prefixes{peer, afi}           — prefixes owed to the Established session, not yet
 //                                                                      handed to its UPDATE queue (#281)
 //     pathvectord_bgp_outbound_oldest_pending_seconds{peer, afi}     — how long the oldest of them has waited (0 if none);
@@ -31,8 +33,11 @@
 //                                                                       outbound_heartbeat|grpc_* writes|grpc_read_* reads);
 //                                                                      buckets from 50 µs to 30 s, finer around a few ms
 //     pathvectord_event_loop_batch_events                           — events coalesced under one `event_batch` lock hold
-//     pathvector_session_event_send_blocked_seconds{peer}           — time a session task was parked on a full event channel
-//                                                                      (count = times blocked; absent while never blocked)
+//     pathvector_session_event_send_blocked_seconds{peer}           — how long a session's events waited for room in its full
+//                                                                      event channel. The task is not parked: it holds the events,
+//                                                                      stops reading the peer and keeps its timers (KEEPALIVEs
+//                                                                      continue). One sample per episode (count = times blocked;
+//                                                                      absent while never blocked)
 //     pathvector_session_keepalive_lateness_seconds{peer}           — how long past due the keepalive timer was serviced
 //     pathvectord_bgp_initial_export_seconds{peer, afi}              — Established to End-of-RIB sent: the initial dump
 //                                                                      (RFC 4724 §2), deferral included (§4.1)
@@ -62,6 +67,15 @@
 //                                                                      ipv6_unicast|ipv4_multicast|ipv6_multicast|other;
 //                                                                      kind: announcement|withdrawal|end_of_rib
 //     pathvectord_sidecar_write_failures_total                      — AddPeer/RemovePeer changes that were not saved
+//     pathvectord_replay_timeouts_total                             — replay holds ended by `replay_timeout` rather than
+//                                                                      `CompleteReplay`
+//     pathvector_session_event_backlog_resets_total{peer}           — sessions reset (Cease / Out of Resources) because their
+//                                                                      events were not being consumed (64 held)
+//     pathvector_session_send_hold_expired_total{peer}              — sessions closed by the RFC 9687 SendHoldTimer
+//     pathvector_session_close_drain_expired_total{peer}            — retired sessions whose peer had not ended the connection
+//                                                                      by the close deadline (ADR-058)
+//     pathvector_session_automatic_restarts_stopped_total{peer}     — sessions left down by the RFC 4486 §4 bound on automatic
+//                                                                      restarts (ADR-023)
 //
 // Cardinality note: series are keyed by peer IP and are never removed, only
 // zeroed, when a peer is deconfigured (RemovePeer). For a static peer set
