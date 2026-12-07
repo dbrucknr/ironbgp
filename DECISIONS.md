@@ -3660,7 +3660,7 @@ carries no new data, so its acknowledgement does not move `snd_una`.
   and 8,059. So a backlogged session completed a write once per 32 KiB the peer took, and
   a peer was closed if `32,768 / r > SendHoldTime`: 8,192 B/s at 4 s, **68 B/s at the
   default 480 s**. Measured on `main` (loopback reads come in plateaus): at 4 s, peers
-  reading 2.5, 5.8 and 5.9 KB/s were closed at 4.0 s and 11.5 KB/s stayed up; at 7 s
+  reading 2.5, 5.7 and 5.9 KB/s were closed at 4.0 s and 11.5 KB/s stayed up; at 7 s
   (boundary 4.7 KB/s), 5.8 KB/s stayed up for 70 s. Production was at risk only from a
   peer averaging under 68 B/s behind a backlog, far below a router taking a table. Since
   this change the wake-up granularity no longer affects the timer on Linux; it still does
