@@ -278,3 +278,68 @@ ADR-062).
 with what it receives there, by the RFC? Would that outcome be acceptable to
 the operator? If the expected value came from running the code, derive it
 again from the spec.
+
+## 13. A latency bound in a test measures the scheduler, not the design
+
+**The rule.** Don't let wall-clock latency decide whether an ordering or
+fairness test passes. Record the order of the events the property is about,
+and assert on that. When a wall-clock bound does fail, find out where the time
+went before changing the test: the delay may be real, but in a different stage
+from the one under test.
+
+**What happened.** PR #469 bounded how long a single origination waits behind
+a large batch. Its test asserted a wall-clock bound, passed locally at about
+40 ms, and failed in CI at 580 ms. The lock was fair. The change was waiting
+for a CPU, because the batch handler parsed and duplicate-checked 4 MiB on an
+async worker without yielding. The fix moved that work to the blocking pool
+(ADR-064). The test now records sequence numbers when a writer is queued,
+granted and released, and asserts how many batch holds a single change waits
+through. The original version also took its "queued" timestamp before the
+writer had joined the queue, a second timing assumption.
+
+**Check.**
+- Does the assertion depend on the speed of the machine? If so, what ordering
+  or count does it stand in for, and can the test record that instead?
+- Is the precondition, such as "the writer is queued", observed, or only
+  assumed from the order of two lines?
+- On a timing failure, rerun it under CPU contention (pinned CPUs and busy
+  loops) and account for where the time went.
+
+## 14. Performance evidence names its build
+
+**The rule.** Every performance figure states the build profile, the machine
+and the load it was measured under. Debug-build figures are not daemon
+behaviour.
+
+**What happened.** The observe lab's documented build used the Dockerfile's
+default debug profile. PR #465's flow diagram reported pump lock holds of
+p99 6.5 to 14.9 ms against a 2 ms budget. Release builds measured p99 2.06 to
+2.09 ms, longest 2.42 ms (PR #470). The lab now builds release, and
+`scripts/check-docs.py` fails if its documented build omits the profile.
+
+**Check.** Where did the binary come from? Is the profile written next to the
+number? Would the conclusion survive the release build?
+
+## 15. A fix to an ordering invariant needs a model of every path
+
+**The rule.** When a fix makes "X never happens before Y" hold, list every
+structure through which the work Y depends on can travel. Enforce the
+invariant in one place, and test it with a randomized model that is
+independent of the implementation. Run the model against the previous version
+of the fix, not only against the original bug.
+
+**What happened.** PR #467 made End-of-RIB wait for the controller's replay.
+The first barrier tracked queued changes only. Codex found that changes
+absorbed into a table walk bypassed it, and so did walks requested before the
+barrier. While fixing that, the model found that the first barrier had added a
+livelock: the pump chose walk work that the barrier would not let it send, and
+sent nothing (7 of 8 runs). Both are fixed in one function, the ADR lists the
+structures it covers, and the property test fails against both earlier
+versions.
+
+**Check.**
+- Can the work the invariant protects be queued, merged or deferred somewhere
+  the check doesn't look?
+- Does the scheduler's choice of what to do next agree with what the
+  invariant allows it to send?
+- Does the model fail against the previous attempt?
