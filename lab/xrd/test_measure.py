@@ -48,46 +48,66 @@ class Milestones(unittest.TestCase):
     def test_urgent_routes_do_not_complete_a_short_table(self):
         # Table of 100; the router holds 99 of its routes and 2 urgent routes
         # from each session. Counting all routes, every layer reaches 100.
-        first = fresh()
+        first, lower = fresh(), dict.fromkeys(fresh(), 9.0)
         c = poll(10.0, 10.5, bulk_rcvd=99 + 2, urgent_rcvd=2, rib=99 + 4, cef=99 + 4)
         self.assertEqual(measure.layers_at_size(first, c, 100), ["bgp", "rib", "cef"])
-        measure.advance(first, 9.0, c, 100, held(bgp=2, rib=4))
+        measure.advance(first, lower, c, 100, held(bgp=2, rib=4))
         self.assertEqual(first["established"], (9.0, 10.5))
         self.assertIsNone(first["bgp"])
         self.assertIsNone(first["rib"])
         self.assertIsNone(first["cef"])
 
     def test_a_layer_completes_with_the_whole_table(self):
-        first = fresh()
+        first, lower = fresh(), dict.fromkeys(fresh(), 9.0)
         # BGP has the table, the RIB and CEF do not yet.
-        measure.advance(first, 9.0, poll(10.0, 10.5, 102, 2, 99 + 4, 50 + 4), 100,
+        measure.advance(first, lower, poll(10.0, 10.5, 102, 2, 99 + 4, 50 + 4), 100,
                         held(bgp=2, rib=4))
         self.assertEqual(first["bgp"], (9.0, 10.5))
         self.assertIsNone(first["rib"])
         # The next poll sees the RIB complete: bounded from this poll's start.
-        measure.advance(first, 10.0, poll(11.0, 11.5, 102, 2, 104, 80 + 4), 100,
+        measure.advance(first, lower, poll(11.0, 11.5, 102, 2, 104, 80 + 4), 100,
                         held(bgp=2, rib=4))
         self.assertEqual(first["bgp"], (9.0, 10.5))
         self.assertEqual(first["rib"], (10.0, 11.5))
         self.assertIsNone(first["cef"])
         self.assertEqual(measure.layers_at_size(first, poll(12.0, 12.5, 102, 2, 104, 104), 100),
                          ["cef"])
-        measure.advance(first, 11.0, poll(12.0, 12.5, 102, 2, 104, 104), 100,
+        measure.advance(first, lower, poll(12.0, 12.5, 102, 2, 104, 104), 100,
                         held(bgp=2, rib=4))
         self.assertEqual(first["cef"], (11.0, 12.5))
 
+    def test_a_cef_poll_rejected_on_the_ribs_count_is_no_lower_bound(self):
+        # Table of 100 in CEF by 9.5. A poll from 10.0 sees CEF at 100 while
+        # the RIB holds 2 urgent routes CEF has not yet: CEF is complete, but
+        # with the RIB's urgent count standing in it is not judged so. It
+        # does not prove CEF incomplete, so the bound still starts before 9.5.
+        first, lower = fresh(), dict.fromkeys(fresh(), 9.0)
+        rib_done = poll(10.0, 10.5, 100 + 1, 1, 100 + 2, 100)
+        measure.advance(first, lower, rib_done, 100, held(bgp=1, rib=2))
+        self.assertEqual(first["rib"], (9.0, 10.5))
+        self.assertIsNone(first["cef"])
+        self.assertEqual(lower["cef"], 9.0)
+        measure.advance(first, lower, poll(11.0, 11.5, 101, 1, 102, 102), 100,
+                        held(bgp=1, rib=2))
+        self.assertEqual(first["cef"], (9.0, 11.5))
+
+    def test_a_poll_short_of_the_size_proves_every_layer_incomplete(self):
+        first, lower = fresh(), dict.fromkeys(fresh(), 9.0)
+        measure.advance(first, lower, poll(10.0, 10.5, 60, 2, 50, 30), 100, measure.NO_URGENT)
+        self.assertEqual(lower, {"established": 9.0, "bgp": 10.0, "rib": 10.0, "cef": 10.0})
+
     def test_a_poll_short_of_the_size_needs_no_urgent_count(self):
-        first = fresh()
+        first, lower = fresh(), dict.fromkeys(fresh(), 9.0)
         c = poll(10.0, 10.5, 60, 2, 50, 30)
         self.assertEqual(measure.layers_at_size(first, c, 100), [])
-        measure.advance(first, 9.0, c, 100, measure.NO_URGENT)
+        measure.advance(first, lower, c, 100, measure.NO_URGENT)
         self.assertEqual(first["established"], (9.0, 10.5))
         self.assertIsNone(first["bgp"])
 
     def test_a_session_not_up_completes_nothing(self):
-        first = fresh()
+        first, lower = fresh(), dict.fromkeys(fresh(), 9.0)
         c = poll(10.0, 10.5, None, 2, 2, 2, state="Active")
-        measure.advance(first, 9.0, c, 100, measure.NO_URGENT)
+        measure.advance(first, lower, c, 100, measure.NO_URGENT)
         self.assertEqual(first, fresh())
 
 
@@ -116,7 +136,7 @@ class Bracket(unittest.TestCase):
         # Table of 100, complete. During the first poll a third urgent route
         # from each session arrives: before 2/4, after 3/6. That poll is not
         # used; the next, with no arrival, is.
-        first = fresh()
+        first, lower = fresh(), dict.fromkeys(fresh(), 9.0)
         p1 = poll(10.0, 10.5, 100 + 3, 3, 100 + 5, 100 + 5)
         p2 = poll(11.0, 11.5, 100 + 3, 3, 100 + 6, 100 + 6)
         (c, urgent), calls = self.run_bracket(
@@ -124,7 +144,7 @@ class Bracket(unittest.TestCase):
         self.assertEqual(calls, ["urgent", "poll", "urgent"] * 2)
         self.assertIs(c, p2)
         self.assertEqual(urgent, held(3, 6))
-        measure.advance(first, 9.0, c, 100, urgent)
+        measure.advance(first, lower, c, 100, urgent)
         self.assertEqual(first["bgp"], (9.0, 11.5))
         self.assertEqual(first["rib"], (9.0, 11.5))
         self.assertEqual(first["cef"], (9.0, 11.5))
@@ -133,6 +153,33 @@ class Bracket(unittest.TestCase):
         p = poll(10.0, 10.5, 103, 3, 105, 105)
         with self.assertRaises(measure.Stop):
             self.run_bracket([held(i, 2 * i) for i in range(10)], [p] * 5, give_up_after=3)
+
+
+class IdleWait(unittest.TestCase):
+    """An idle run is judged once the router holds, on every layer, what it
+    held before the blocks plus every block sent: not once the layers merely
+    agree, which they do on the previous route set too, or when empty."""
+
+    SENT = [{"session": "bulk"}, {"session": "urgent"}, {"session": "bulk"}]
+
+    def test_layers_agreeing_on_the_previous_routes_is_not_caught_up(self):
+        base = poll(1.0, 1.5, 0, 0, 0, 0)
+        # The last bulk block's RPC has returned; its route has not arrived.
+        c = poll(5.0, 5.5, 1, 1, 2, 2)
+        self.assertTrue(measure.layers_agree(c))
+        self.assertFalse(measure.idle_caught_up(c, base, self.SENT))
+
+    def test_an_empty_router_is_not_caught_up(self):
+        base = poll(1.0, 1.5, 0, 0, 0, 0)
+        self.assertFalse(measure.idle_caught_up(poll(5.0, 5.5, 0, 0, 0, 0), base, self.SENT))
+
+    def test_every_block_on_every_layer_is_caught_up(self):
+        # A table of 1000 on bulk before the blocks.
+        base = poll(1.0, 1.5, 1000, 0, 1000, 1000)
+        self.assertFalse(measure.idle_caught_up(poll(5.0, 5.5, 1002, 1, 1003, 1002),
+                                                base, self.SENT))
+        self.assertTrue(measure.idle_caught_up(poll(6.0, 6.5, 1002, 1, 1003, 1003),
+                                               base, self.SENT))
 
 
 if __name__ == "__main__":

@@ -477,24 +477,58 @@ def layers_at_size(first, c, n):
             if first[key] is None and count >= n]
 
 
-def advance(first, prev_t0, c, n, urgent):
+# Layers whose urgent count `urgent_present` reads exactly; CEF's is the
+# RIB's, at least CEF's own.
+URGENT_EXACT = ("bgp", "rib")
+
+
+def advance(first, lower, c, n, urgent):
     """Records in `first` each milestone poll `c` shows reached for the first
-    time, as (lower, upper) bounds: after the previous poll began (`prev_t0`;
-    a poll reads its counts one after another, so a layer can complete while
-    a later one is read) and by the end of this poll.
+    time, as (lower, upper) bounds: `lower[key]`, the start of the latest
+    poll that proved the layer incomplete (a poll reads its counts one after
+    another, so a layer can complete while a later one is read), and the end
+    of this poll. A poll that does not show a layer complete moves its
+    `lower` only if it proves the layer incomplete.
 
     The router's counts include the urgent routes: `bulk`'s received count
     its own, the RIB's and CEF's both speakers'. A layer holds the table only
     when its count less the urgent routes it held (`urgent[layer]`) is at
-    least `n`. Pass `NO_URGENT` only for a poll in which no layer has
+    least `n`. For CEF that is an upper bound, the RIB's: a poll it rejects
+    proves CEF incomplete only if CEF's count is short of `n` even with no
+    urgent route. Pass `NO_URGENT` only for a poll in which no layer has
     reached `n` (`layers_at_size`)."""
     st, rcvd = c["sessions"].get(NEIGHBORS["bulk"], (None, None))
-    if first["established"] is None and st == "Established":
-        first["established"] = (prev_t0, c["t1"])
+    if first["established"] is None:
+        if st == "Established":
+            first["established"] = (lower["established"], c["t1"])
+        else:
+            lower["established"] = c["t0"]
     for key, count in (("bgp", rcvd or 0), ("rib", c["rib_bgp"]), ("cef", c["cef_bgp"])):
-        if first[key] is None and count - urgent[key] >= n:
-            first[key] = (prev_t0, c["t1"])
+        if first[key] is not None:
+            continue
+        if count - urgent[key] >= n:
+            first[key] = (lower[key], c["t1"])
+        elif count - (urgent[key] if key in URGENT_EXACT else 0) < n:
+            lower[key] = c["t0"]
     return first
+
+
+def idle_caught_up(c, base, sent):
+    """Whether the router holds, on every layer, what it held at `base` plus
+    every urgent route in `sent` (blocks whose origination succeeded)."""
+    nb = sum(1 for b in sent if b["session"] == "bulk")
+    nu = len(sent) - nb
+    return (c["sessions"].get(NEIGHBORS["bulk"], (None, None))[1]
+            == (base["sessions"][NEIGHBORS["bulk"]][1] or 0) + nb
+            and c["sessions"].get(NEIGHBORS["urgent"], (None, None))[1]
+            == (base["sessions"][NEIGHBORS["urgent"]][1] or 0) + nu
+            and c["rib_bgp"] == base["rib_bgp"] + nb + nu
+            and c["cef_bgp"] == base["cef_bgp"] + nb + nu)
+
+
+def layers_agree(c):
+    """Every route the router received is in its RIB and CEF."""
+    return sum(v[1] or 0 for v in c["sessions"].values()) == c["rib_bgp"] == c["cef_bgp"]
 
 
 def pct(xs, q):
@@ -589,7 +623,7 @@ def absorb(args):
     # absorbing the table are judged as such (judge_blocks).
     blocks.start()
     first = {"established": None, "bgp": None, "rib": None, "cef": None}
-    prev_t0 = t_start
+    lower = dict.fromkeys(first, t_start)
     deadline = time.monotonic() + args.timeout
     while True:
         c = counts()
@@ -603,7 +637,7 @@ def absorb(args):
             c, urgent = bracketed(counts, urgent_present,
                                   lambda: time.monotonic() > deadline)
             log(dict(c, urgent=urgent))
-        advance(first, prev_t0, c, n, urgent)
+        advance(first, lower, c, n, urgent)
         if all(first.values()):
             break
         if blocks.error:
@@ -612,7 +646,6 @@ def absorb(args):
             raise Stop(f"resource sampler failed: {sampler.error}")
         if time.monotonic() > deadline:
             raise Stop(f"table of {n} not absorbed within {args.timeout} s; last {c}")
-        prev_t0 = c["t0"]
         blocks.go.set()
         time.sleep(args.poll)
     # Only now, with the table complete on every layer, do urgent routes stop.
@@ -701,6 +734,8 @@ def idle_blocks(args):
     """Blocks with nothing else happening: the floor to compare with."""
     os.makedirs(args.out, exist_ok=True)
     year = datetime.now(timezone.utc).year
+    # What the router holds before any block: the target adds the blocks.
+    base = wait_for("router settled before the blocks", layers_agree, 300, 0.5)
     blocks = Blocks(args.interval, args.offset)
     blocks.start()
     while len(blocks.sent) < args.n and not blocks.error:
@@ -710,11 +745,9 @@ def idle_blocks(args):
     if blocks.error:
         raise Stop(f"block RPC failed: {blocks.error}")
     try:
-        # Judged once the router has caught up: every route it received is
-        # in its RIB and CEF.
-        wait_for("router caught up", lambda c: sum(
-            v[1] or 0 for v in c["sessions"].values()) == c["rib_bgp"] == c["cef_bgp"],
-            300, 0.5)
+        # Judged once the router holds every block sent, on every layer.
+        wait_for("router holds every block", lambda c: idle_caught_up(c, base, blocks.sent),
+                 300, 0.5)
         rows, summary = judge_blocks(blocks.sent, args.out, year)
     finally:
         withdraw_blocks(blocks.sent)

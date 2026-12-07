@@ -279,11 +279,16 @@ for the run.
    and after the poll, and judges the poll only when the two counts agree.
    CEF cannot be asked by prefix range; the RIB's count stands in, which is
    never fewer than CEF's, so a CEF milestone can be late, never early.
-   Urgent origination resumes until the table is complete on every layer,
-   then stops. `test_measure.py` checks this on synthetic polls (`cargo
+   A milestone's lower bound is the start of the last poll that proved the
+   layer incomplete; a CEF poll rejected only by the RIB's urgent count
+   proves nothing and leaves it where it was. Urgent origination resumes
+   until the table is complete on every layer, then stops. An idle run is
+   judged once every layer holds what it held before the blocks plus every
+   block sent. `test_measure.py` checks these on synthetic polls (`cargo
    test -p pathvector-lab --test xrd_measure`); it fails if every route is
-   counted as a table route, or if a poll is judged while urgent routes
-   arrive during it.
+   counted as a table route, if a poll is judged while urgent routes arrive
+   during it, if any rejected poll moves a lower bound, or if an idle run
+   is judged when its layers merely agree.
 5. Waits until the router holds exactly the table plus every urgent route on
    every layer, then reads, from the router:
    - the time it logged the session up (`%ROUTING-BGP-5-ADJCHANGE ... Up`);
