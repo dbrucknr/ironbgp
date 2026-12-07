@@ -329,6 +329,7 @@ pub(crate) mod hold_trace {
         static SINCE_READ: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
         static MOST: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
         static AHEAD: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        static FROZEN: Cell<Option<Instant>> = const { Cell::new(None) };
         static HELD_BACK: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -352,11 +353,29 @@ pub(crate) mod hold_trace {
         MOST.set(most);
     }
 
-    /// The clock, plus however far [`advance`] has moved it. Each reading
-    /// starts a new count of the work between readings.
+    /// The clock, plus however far [`advance`] has moved it; while
+    /// [`freeze`] holds, only that. Each reading starts a new count of the
+    /// work between readings.
     pub(super) fn now() -> Instant {
         SINCE_READ.set([0; 4]);
-        Instant::now() + AHEAD.get()
+        FROZEN.get().unwrap_or_else(Instant::now) + AHEAD.get()
+    }
+
+    /// Stops this thread's hold clock until the guard drops: it then moves
+    /// only by [`advance`], so a verdict on time sees the work a test
+    /// injects, never how long the test thread ran or waited for a CPU.
+    pub(crate) fn freeze() -> Frozen {
+        FROZEN.set(Some(Instant::now()));
+        Frozen
+    }
+
+    /// Restarts the clock [`freeze`] stopped.
+    pub(crate) struct Frozen;
+
+    impl Drop for Frozen {
+        fn drop(&mut self) {
+            FROZEN.set(None);
+        }
     }
 
     /// Moves this thread's hold clock forward by `by`.
@@ -1394,9 +1413,11 @@ mod tests {
     /// ADR-068: a reading of the clock ends the hold once the next stretch
     /// would pass its time, so with work of steady cost a hold ends within
     /// its time, not one stretch after it, and not more than two stretches
-    /// before. 10 µs a unit, so 160 µs a stretch, against 1 ms.
+    /// before. 10 µs a unit, so 160 µs a stretch, against 1 ms, on a frozen
+    /// clock: the time is only the work, so preemption cannot decide it.
     #[test]
     fn a_hold_of_steady_work_ends_within_its_time() {
+        let _frozen = hold_trace::freeze();
         let limits = HoldLimits {
             prefixes: usize::MAX,
             time: Duration::from_millis(1),
