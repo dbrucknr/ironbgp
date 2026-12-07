@@ -432,6 +432,56 @@ fn the_held_back_check_fails_when_full_updates_count_as_open() {
     );
 }
 
+/// What a pump left walked but unsent, at most, over a uniform dump, and the
+/// size of a full UPDATE of its /32s (the first UPDATE). A walked prefix left to a later hold has its Adj-RIB-Out
+/// entry out of the cache by then, so its decision costs more: at 3M routes
+/// to 8 peers, the time spent building decisions was 13 % higher with the
+/// walk marking past what its hold could send in whole UPDATEs (ADR-068). The
+/// walk marks no more than that, so a pump leaves at most the one open
+/// UPDATE the flush rule holds back.
+fn carried_over_in_a_dump() -> (usize, usize) {
+    let table = base_table(DUMP);
+    let limits = HoldLimits {
+        time: Duration::from_secs(3600),
+        ..HoldLimits::DAEMON
+    };
+    let (mut state, mut rx) = session(&table, limits, false);
+    let mut peer = Peer::new(MAX_LEN);
+    let mut most = 0;
+    run(&mut state, &mut rx, &mut peer, |state, _| {
+        if let Some(q) = state.outbound.get(&PEER)
+            && q.v4.walk.is_some()
+        {
+            most = most.max(q.v4.walked.len());
+        }
+    });
+    check_delivery(&peer, &table, DUMP);
+    let full = peer.walk_updates[0];
+    eprintln!("at most {most} walked prefixes left by a pump; a full UPDATE {full}");
+    (most, full)
+}
+
+#[test]
+fn a_pump_leaves_at_most_one_update_of_walked_prefixes() {
+    let (most, full) = carried_over_in_a_dump();
+    assert!(
+        most < full,
+        "a pump left {most} walked prefixes, an UPDATE of {full} or more"
+    );
+}
+
+/// Negative control: with the walk marking up to its usual share whatever
+/// the hold can send, pumps leave more and the check above fails.
+#[test]
+fn the_carry_over_check_fails_when_the_walk_marks_past_whole_updates() {
+    let _on = mutants::activate(Mutant::WalkPastWholeUpdates);
+    let (most, full) = carried_over_in_a_dump();
+    assert!(
+        most >= full,
+        "only {most} walked prefixes left with the walk marking past whole UPDATEs"
+    );
+}
+
 /// RFC 8654: with Extended Messages, UPDATEs may be up to 65,535 octets and
 /// still decode; the delivery checks hold. (A hold sends at most
 /// `HOLD_PREFIXES` prefixes, so the bound on a hold, not the message size,

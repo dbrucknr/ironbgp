@@ -111,6 +111,9 @@ pub(crate) enum Mutant {
     /// An UPDATE its group filled exactly counts as open, as if more of the
     /// group could have joined it: the flush rule holds back full UPDATEs.
     ExactlyFullIsOpen,
+    /// The walk marks up to its usual share of the room, past what the hold
+    /// can send in whole UPDATEs: the rest waits for a later hold.
+    WalkPastWholeUpdates,
 }
 
 thread_local! {

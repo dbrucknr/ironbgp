@@ -483,18 +483,52 @@ impl DaemonState {
             let Some(queue) = self.outbound.get(&peer_ip) else {
                 return Turn::Stop;
             };
-            let (walking, pending, per_update) = if v6 {
+            let (walking, pending, per_update, fills) = if v6 {
                 let f = &queue.v6;
-                (f.walk.is_some(), f.walked.len(), f.prefixes_per_update)
+                let fills = f.walk_feeds_window();
+                (
+                    f.walk.is_some(),
+                    f.walked.len(),
+                    f.prefixes_per_update,
+                    fills,
+                )
             } else {
                 let f = &queue.v4;
-                (f.walk.is_some(), f.walked.len(), f.prefixes_per_update)
+                let fills = f.walk_feeds_window();
+                (
+                    f.walk.is_some(),
+                    f.walked.len(),
+                    f.prefixes_per_update,
+                    fills,
+                )
             };
             // One share's worth: the walk's next turn, not the whole room,
             // so that a hold spends its budget sending as well as walking,
             // and later changes get their turn in it.
-            let want = (*room).min(WALK_RUN).saturating_mul(per_update).max(1);
-            if !walking || pending >= want {
+            let mut want = (*room).min(WALK_RUN).saturating_mul(per_update).max(1);
+            // Under the flush rule, no more than this hold can send in whole
+            // UPDATEs: `s` sent after `s - pending` visited fits the hold's
+            // `left` units when `s <= (left + pending) / 2`. What is marked
+            // past that waits for the next hold, its Adj-RIB-Out entries no
+            // longer in the cache, and every decision built from a cold entry
+            // costs more: measured at 3M routes to 8 peers, 13 % more time
+            // building decisions (ADR-068).
+            #[cfg(test)]
+            let fills =
+                fills && !super::mutants::active(super::mutants::Mutant::WalkPastWholeUpdates);
+            if fills && per_update > 0 && !flush_every_update() {
+                let whole = (budget.left().saturating_add(pending) / 2) / per_update * per_update;
+                if whole > pending {
+                    want = want.min(whole);
+                } else if packing[usize::from(v6)].sent {
+                    // This hold cannot send another whole UPDATE after
+                    // walking, and has sent one: the walk waits for the next.
+                    // (Before it has sent one the walk steps as usual, so a
+                    // hold always makes progress, whatever the UPDATE size.)
+                    want = 0;
+                }
+            }
+            if !walking || pending >= want || packing[usize::from(v6)].done {
                 continue;
             }
             // With anything pending to send, the step gets half of what is
@@ -773,14 +807,16 @@ where
         let mut n = window.min(budget.left()).max(1);
         if fill {
             // Whole UPDATEs' worth, at the last full UPDATE's size. Less
-            // than one is left to the next pump, once this one has sent an
-            // UPDATE of walked prefixes (so every pump sends one).
+            // than one, of what the hold can take or of what is pending, is
+            // left to the next pump, once this one has sent an UPDATE of
+            // walked prefixes (so every pump sends one).
             let unit = queue.prefixes_per_update;
-            if n >= unit {
-                n -= n % unit;
-            } else if packing.sent {
+            if packing.sent && n.min(queue.walked.len()) < unit {
                 packing.done = true;
                 break;
+            }
+            if n >= unit {
+                n -= n % unit;
             }
         }
         // Read one pending prefix at a time inside the paced loop below: each
