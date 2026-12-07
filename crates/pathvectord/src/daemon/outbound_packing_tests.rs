@@ -503,9 +503,13 @@ fn extended_messages_are_delivered_within_their_limit() {
 /// `HOLD_TIME`. Derived from that budget, not from `TIME_CHECK`.
 const MOST_BETWEEN_READS: usize = 16;
 
-/// A dump with the daemon's own hold limits, time included, and changes:
-/// what every hold did between two readings of the clock.
+/// A dump with the daemon's own hold limits and changes: what every hold did
+/// between two readings of the clock. The clock is frozen, so the holds end
+/// by their count and the run is the same however the test thread is
+/// scheduled; the verdict is a count of work between readings, which no
+/// reading's time enters.
 fn work_between_reads() -> [usize; 4] {
+    let _frozen = hold_trace::freeze();
     let table = base_table(DUMP);
     let (mut state, mut rx) = session(&table, HoldLimits::DAEMON, false);
     let mut peer = Peer::new(MAX_LEN);
