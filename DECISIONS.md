@@ -3635,8 +3635,10 @@ still follow every route of the initial update.
   End-of-RIB wait for it unchanged.
 - What is held back is built twice. With windows of whole UPDATEs that is little (1.6 % of
   prefixes in a 1M dump). Counting an UPDATE the group filled exactly as open had made it
-  41 % in this change's first measurement, and 20–25 % slower; a test now bounds it
-  (`a_dump_holds_back_at_most_two_updates_worth`).
+  41 % in this change's first measurement, and the send 20–25 % slower; a test now bounds
+  it (`a_dump_holds_back_at_most_two_updates_worth`).
+- The budget is now met at p99 but not by every hold, and with many receivers the send is
+  a little slower (Measured, below).
 - Tests (`outbound_packing_tests`) decode every UPDATE of a dump, with and without changes
   during it and with Extended Messages, check each against RFC 4271 §4.3's layout and the
   size limit, that no prefix repeats within an UPDATE, that the peer ends with exactly the
@@ -3648,3 +3650,48 @@ still follow every route of the initial update.
   and full UPDATEs counted as open.
 - `grpc_batch.rs` applies a management batch `TIME_CHECK` entries at a time, so it now
   reads the clock every 16 entries, with the same predictive check.
+
+### Measured 2026-12-07
+
+Release builds of `main` (07ebf87b) and of this change, each with temporary timing of
+every lock hold added (written off the lock), on one x86-64 host with 32 threads, loopback.
+The throughput-envelope harness originates the table, then sends it 3 times to each of 1
+or 8 receivers that read as fast as they can and check every prefix arrives exactly once;
+"with changes" adds one change every 20 ms, 16 in flight. Two repetitions, before and after
+interleaved, each run under the shared benchmark lock; the host's 1-minute load was
+1.3–4.9 (another job was running for the first few runs). Ranges are over the 6 sends.
+
+| | before | after |
+| --- | --- | --- |
+| 1M × 1: UPDATEs per send | 1,490–1,523 | 1,229 |
+| prefixes per UPDATE (mean) | 657–671 | 814 |
+| pump hold p50 / p99 | 1.39–1.52 / 2.06–2.12 ms | 1.35–1.62 / 2.00–2.01 ms |
+| longest hold | 2.08–2.36 ms | 2.00–2.27 ms |
+| holds over 2.05 ms | 2.2–3.7 % | 0.07–0.26 % |
+| send time | 0.77–0.82 s | 0.71–0.86 s |
+| 3M × 1: UPDATEs, prefixes per UPDATE | 4,458–4,599, 652–673 | 3,686, 814 |
+| hold p99, longest, over 2.05 ms | 2.06–2.08, 2.18–2.49 ms, 1.8–2.6 % | 2.00, 2.17–2.73 ms, 0.3 % |
+| send time | 2.29–2.59 s | 2.49–2.58 s |
+| 1M × 8: UPDATEs (all receivers), per UPDATE | 11,915–12,128, 660–671 | 9,833–9,836, 813–814 |
+| hold p99, longest, over 2.05 ms | 2.07–2.09, 2.29–2.38 ms, 3.0 % | 2.01, 2.26–2.28 ms, 0.6 % |
+| send time; pump lock time, 3 sends | 6.21–6.52 s; 18.9 s | 6.68–6.98 s; 20.1–20.7 s |
+| 3M × 8: UPDATEs, per UPDATE | 36,167–37,224, 645–664 | 29,488–29,493, 814 |
+| hold p99, longest, over 2.05 ms | 2.07–2.08, 2.31–2.39 ms, 2.8 % | 2.00–2.02, 2.26–2.28 ms, 0.2 % |
+| send time; pump lock time, 3 sends | 20.9–22.4 s; 63.0–65.3 s | 22.0–23.7 s; 68.0–68.3 s |
+| 3M × 1 with changes: UPDATEs, per UPDATE | 6,268–6,395, 478–488 | 3,929–3,957, 785–788 |
+| hold p99, longest, over 2.05 ms | 2.07–2.08, 2.16–2.66 ms, 2.6 % | 2.00–2.01, 2.05–2.27 ms, 0.1–0.3 % |
+| send time | 2.40–2.49 s | 2.43–2.70 s |
+
+What this shows, and what it does not:
+
+- UPDATEs fall 17–19 % for a dump and 38 % with changes during it; a dump's UPDATEs carry
+  the 814 prefixes per UPDATE a 4,096-octet message holds of this table's mix.
+- p99 is at the 2 ms budget, and holds past 2.05 ms fall from 2–3.7 % to 0.07–0.6 %. The
+  longest holds do not fall as much: 0.2–0.7 ms past the budget in a few holds per run,
+  more with 8 receivers. That is more than item 2's bound for paced work (some 30 µs), so
+  something in those holds is not paced work, or the thread was not running; which (the
+  Adj-RIB-Out sized for the table in one hold when a walk starts, a page fault, being
+  descheduled) is not yet established.
+- With 8 receivers the pump holds the lock 4–9 % longer in all, and the send takes 5–7 %
+  longer; with one receiver the difference is within the spread. The fewer UPDATEs do not
+  pay for the extra work of building some twice and of more holds. Not yet broken down.
