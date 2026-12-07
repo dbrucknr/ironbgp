@@ -400,21 +400,23 @@ def established(c, who):
 
 class Blocks(threading.Thread):
     """Originates one block every `interval` s, alternating sessions, until
-    stopped."""
+    stopped. Clearing `go` pauses it after the block in flight, if any."""
 
     def __init__(self, interval, offset):
         super().__init__(daemon=True)
         WORKERS.append(self)
         self.interval, self.done = interval, threading.Event()
         self.sent, self.error, self.next = [], None, {"bulk": offset, "urgent": offset}
-        # Originations begun, per session, counted before each RPC is sent.
-        self.started = {"bulk": 0, "urgent": 0}
+        self.go = threading.Event()
+        self.go.set()
 
     def run(self):
         order = ["bulk", "urgent"]
         try:
             i = 0
             while not self.done.is_set():
+                if not self.go.wait(0.05):
+                    continue
                 name = order[i % 2]
                 net = ipaddress.ip_network(BLOCK_RANGE[name])
                 self.next[name] += 1
@@ -422,7 +424,6 @@ class Blocks(threading.Thread):
                     # Past the range it would land in the other session's.
                     raise Stop(f"--offset leaves {name}'s block range {net}")
                 prefix = f"{net.network_address + self.next[name]}/32"
-                self.started[name] += 1
                 t, d = originate_block(name, prefix)
                 self.sent.append({"session": name, "prefix": prefix, "t_rpc": t, "rpc_s": d})
                 i += 1
@@ -431,7 +432,52 @@ class Blocks(threading.Thread):
             self.error = e
 
 
-def advance(first, prev_t0, c, n, started):
+def urgent_present():
+    """The urgent routes the router holds now, per layer: `bgp`, received
+    from `bulk` (its block range); `rib`, from either speaker. CEF cannot be
+    asked by prefix range, so `cef` is the RIB's count: CEF is filled from
+    the RIB, and urgent routes are only added while a table loads, so CEF
+    never holds more of them than the RIB."""
+    m = re.search(r"Processed (\d+) prefixes",
+                  xr(f"show bgp ipv4 unicast {BLOCK_RANGE['bulk']} longer-prefixes"))
+    both = ipaddress.ip_network(BLOCK_RANGE["bulk"]).supernet()
+    assert ipaddress.ip_network(BLOCK_RANGE["urgent"]).subnet_of(both)
+    text = xr(f"show route ipv4 longer-prefixes {both}")
+    rib = sum(1 for line in text.splitlines()
+              if re.match(r"B\S*\s+\S+/32\s", line)
+              and ipaddress.ip_network(line.split()[1]).subnet_of(both))
+    return {"bgp": int(m.group(1)) if m else 0, "rib": rib, "cef": rib}
+
+
+NO_URGENT = {"bgp": 0, "rib": 0, "cef": 0}
+
+
+def bracketed(poll, urgent, give_up):
+    """A poll and the urgent routes it counted: `urgent()` read before and
+    after `poll()`, retried until both reads agree. The router only adds
+    urgent routes while a table loads, so equal reads are what it held
+    throughout the poll. `give_up()` is true when it is time to stop trying.
+    Urgent origination should be paused, or the reads seldom agree."""
+    while True:
+        before = urgent()
+        c = poll()
+        after = urgent()
+        if before == after:
+            return c, before
+        if give_up():
+            raise Stop(f"urgent routes kept arriving during the poll ({before} then {after})")
+
+
+def layers_at_size(first, c, n):
+    """The layers not yet complete whose count, urgent routes included, has
+    reached `n`: those that may hold the table."""
+    rcvd = c["sessions"].get(NEIGHBORS["bulk"], (None, None))[1] or 0
+    return [key for key, count in (("bgp", rcvd), ("rib", c["rib_bgp"]),
+                                   ("cef", c["cef_bgp"]))
+            if first[key] is None and count >= n]
+
+
+def advance(first, prev_t0, c, n, urgent):
     """Records in `first` each milestone poll `c` shows reached for the first
     time, as (lower, upper) bounds: after the previous poll began (`prev_t0`;
     a poll reads its counts one after another, so a layer can complete while
@@ -439,18 +485,14 @@ def advance(first, prev_t0, c, n, started):
 
     The router's counts include the urgent routes: `bulk`'s received count
     its own, the RIB's and CEF's both speakers'. A layer holds the table only
-    when its count is at least `n` plus every urgent route that could be in
-    it: `started` counts those whose origination had begun by the end of the
-    poll, per session. That may count one not yet arrived, so a milestone can
-    only be late, never early."""
+    when its count less the urgent routes it held (`urgent[layer]`) is at
+    least `n`. Pass `NO_URGENT` only for a poll in which no layer has
+    reached `n` (`layers_at_size`)."""
     st, rcvd = c["sessions"].get(NEIGHBORS["bulk"], (None, None))
     if first["established"] is None and st == "Established":
         first["established"] = (prev_t0, c["t1"])
-    urgent_total = started["bulk"] + started["urgent"]
-    for key, table in (("bgp", (rcvd or 0) - started["bulk"]),
-                       ("rib", c["rib_bgp"] - urgent_total),
-                       ("cef", c["cef_bgp"] - urgent_total)):
-        if first[key] is None and table >= n:
+    for key, count in (("bgp", rcvd or 0), ("rib", c["rib_bgp"]), ("cef", c["cef_bgp"])):
+        if first[key] is None and count - urgent[key] >= n:
             first[key] = (prev_t0, c["t1"])
     return first
 
@@ -552,10 +594,16 @@ def absorb(args):
     while True:
         c = counts()
         log(c)
-        # Taken after the poll: every urgent route the poll could have
-        # counted had been started by then.
-        started = dict(blocks.started)
-        advance(first, prev_t0, c, n, started)
+        urgent = NO_URGENT
+        if layers_at_size(first, c, n):
+            # A layer may hold the table: its count includes urgent routes,
+            # so count those it held. Paused, so they stop arriving; resumed
+            # unless the table is complete on every layer.
+            blocks.go.clear()
+            c, urgent = bracketed(counts, urgent_present,
+                                  lambda: time.monotonic() > deadline)
+            log(dict(c, urgent=urgent))
+        advance(first, prev_t0, c, n, urgent)
         if all(first.values()):
             break
         if blocks.error:
@@ -565,6 +613,7 @@ def absorb(args):
         if time.monotonic() > deadline:
             raise Stop(f"table of {n} not absorbed within {args.timeout} s; last {c}")
         prev_t0 = c["t0"]
+        blocks.go.set()
         time.sleep(args.poll)
     # Only now, with the table complete on every layer, do urgent routes stop.
     blocks.done.set()
