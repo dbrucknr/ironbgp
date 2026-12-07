@@ -1,0 +1,24 @@
+# pathvectord `bulk` in the xrd lab: originates the full table, and urgent
+# blocks on the same session. Lab values only: RFC 5398 AS numbers, RFC 5737
+# addresses. The router is on the same network (XR's management interface),
+# so the session is single-hop.
+
+[daemon]
+local_as    = 64496
+bgp_id      = "198.51.100.2"
+grpc_port   = 51200
+fib_install = false
+# Prometheus scrapes this on the lab's management network, which only the
+# host and the lab's containers reach. No authentication or TLS: lab only.
+metrics_port    = 9179
+metrics_address = "0.0.0.0"
+# Plaintext and unauthenticated: lab only. Reflection lets grpcurl load routes
+# in bulk (measure.py) without a .proto file.
+management = { address = "0.0.0.0", allow_insecure = true, reflection = true }
+
+[[peers]]
+address            = "198.51.100.10"
+remote_as          = 64497
+import_default     = "reject"
+export_default     = "accept"
+connect_retry_time = 5

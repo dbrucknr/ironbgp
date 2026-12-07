@@ -1,0 +1,28 @@
+# Prometheus for the xrd lab: both pathvectord daemons and their procmon
+# sidecars, at 1 s. The router is measured by measure.py (CLI and cgroup),
+# not scraped.
+global:
+  scrape_interval: 1s
+  scrape_timeout: 900ms
+  evaluation_interval: 1s
+  external_labels:
+    lab: pv-xrd
+
+scrape_configs:
+  - job_name: pathvectord
+    static_configs:
+      - targets: ["clab-pv-xrd-bulk:9179"]
+        labels: {node: bulk}
+      - targets: ["clab-pv-xrd-urgent:9179"]
+        labels: {node: urgent}
+
+  - job_name: procmon
+    static_configs:
+      - targets: ["clab-pv-xrd-bulk:9101"]
+        labels: {node: bulk}
+      - targets: ["clab-pv-xrd-urgent:9101"]
+        labels: {node: urgent}
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

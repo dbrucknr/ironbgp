@@ -69,7 +69,7 @@ figures above.
 |---|---|---|
 | **Sustained change rate.** Millions of individual changes per second, or any sustained rate above the cadence above | A controller that changes many prefixes continuously needs a per-change rate, not a bulk load time | A planned limits sweep; see [PRODUCTION_READINESS.md](https://github.com/dbrucknr/pathvector/blob/main/PRODUCTION_READINESS.md) |
 | **More than one receiving peer at scale** | The 2026-12-04 runs used one receiver; the two-receiver rows in earlier runs predate the current outbound path | [capacity.csv](../gen/capacity.md) (`Receivers` column) |
-| **Real router hardware** | The receiver was BIRD on the same host; the target router software may accept routes at a different pace | [#287](https://github.com/dbrucknr/pathvector/issues/287) |
+| **Real router hardware** | The receiver was BIRD on the same host; the target router software may accept routes at a different pace. [`lab/xrd`](https://github.com/dbrucknr/pathvector/blob/main/lab/xrd/README.md#results) measures Cisco XRd vRouter's control plane for anyone with an XRd licence (figures not published); on the release tested, routes sent during a full-table load reached its FIB only after the whole table | [#287](https://github.com/dbrucknr/pathvector/issues/287) |
 | **Network delay and loss** | Loopback has none | The 2026-12-04 report's caveats |
 | **Soak** (hours to days) | The runs lasted about two minutes each | [#236](https://github.com/dbrucknr/pathvector/issues/236), [#286](https://github.com/dbrucknr/pathvector/issues/286); harness: `just soak` |
 | **Outbound head-to-head** against BIRD, FRR and GoBGP with the current code | HEADTOHEAD.md measures inbound only | [HEADTOHEAD.md](../gen/results/headtohead.md) |

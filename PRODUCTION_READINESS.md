@@ -163,6 +163,15 @@ What is shown, with peer-observed checks:
   Not covered: real network delay, the target router (#287), more than one
   receiver, and duration (#236, #286). A steady-state unblock can still take
   up to about 150 ms, cause not identified.
+- by [`lab/xrd`](lab/xrd/README.md#results) (#287), against Cisco XRd vRouter
+  in a container, control plane only (no data port), release build. The
+  figures are not published; the lab reproduces them for anyone with an XRd
+  licence. On the release tested, routes sent during a full-table load were
+  installed in the router's FIB only after the whole table, on the table's
+  session and on a second session alike: the router serialises its RIB and
+  FIB updates behind the table, so a block made during a full send to it
+  waits for the whole FIB load. Not covered: hardware FIB programming, other
+  releases, and Graceful Restart, which may avoid the resend.
 
 Re-evaluation after a kernel routing-table change (#421, ADR-034) re-runs
 selection only for the prefixes whose next hop resolves differently, 4,096

@@ -1,0 +1,108 @@
+# pathvectord against Cisco XRd vRouter (issue #287). See README.md.
+#
+# XRd vRouter takes its data-plane ports only as PCI devices bound to
+# vfio-pci or uio (it refuses `linux:` interfaces), so a veth link from
+# containerlab cannot be one of its data ports. The lab measures the router's
+# control plane (BGP, RIB, FIB programming), which needs no data port: the
+# BGP sessions run over XR's management interface, MgmtEth0/RP0/CPU0/0,
+# which XRd attaches to the container's eth0. So every node sits on one
+# management network, addressed from RFC 5737's 198.51.100.0/24, and the
+# speakers are directly connected to the router (no ebgp_multihop):
+#
+#   bulk   198.51.100.2  AS 64496  pathvectord: the full table, and urgent
+#                                  blocks on the same session
+#   urgent 198.51.100.3  AS 64496  pathvectord: urgent blocks only, on a
+#                                  second, separate session
+#   router 198.51.100.10 AS 64497  XRd vRouter
+#   bulkmon, urgentmon             procmon.py in each speaker's netns
+#   prometheus 198.51.100.20       scrapes both daemons and both procmons
+#
+# XRd is licensed by Cisco and is not redistributable. There is no default
+# image: set PV_LAB_ROUTER_IMAGE to the tag you loaded (README.md, "Getting
+# XRd"). containerlab's cisco_xrd kind generates the XR_INTERFACES variable
+# of XRd Control Plane (`linux:` entries); the router here has no links, and
+# XR_INTERFACES is set empty, so vRouter starts with no data ports.
+#
+# The lab name is fixed: prometheus.yml and measure.py address nodes by their
+# container names (clab-pv-xrd-<node>), and the management network by name.
+name: pv-xrd
+
+mgmt:
+  network: pv-xrd-mgmt
+  ipv4-subnet: 198.51.100.0/24
+
+topology:
+  nodes:
+    bulk:
+      kind: linux
+      image: ${PV_LAB_SPEAKER_IMAGE:=pathvector-e2e:latest}
+      mgmt-ipv4: 198.51.100.2
+      entrypoint: pathvectord /lab/pathvectord.toml
+      binds:
+        - speaker/bulk.toml:/lab/pathvectord.toml:ro
+      env:
+        RUST_LOG: ${PV_LAB_RUST_LOG:=pathvectord=info,pathvector_session=info}
+
+    urgent:
+      kind: linux
+      image: ${PV_LAB_SPEAKER_IMAGE:=pathvector-e2e:latest}
+      mgmt-ipv4: 198.51.100.3
+      entrypoint: pathvectord /lab/pathvectord.toml
+      binds:
+        - speaker/urgent.toml:/lab/pathvectord.toml:ro
+      env:
+        RUST_LOG: ${PV_LAB_RUST_LOG:=pathvectord=info,pathvector_session=info}
+
+    router:
+      kind: cisco_xrd
+      image: ${PV_LAB_ROUTER_IMAGE}
+      mgmt-ipv4: 198.51.100.10
+      startup-config: router/xrd.cfg
+      # The CPUs the container, and so XR, may use: control and data plane.
+      # vRouter reads each one's hyperthread siblings and refuses to start
+      # if any has fewer than two, so on a hybrid CPU (cores without
+      # hyperthreads) this must name hyperthreaded cores only, as sibling
+      # pairs. Its packet thread busy-polls one of them. README.md, "CPU".
+      cpu-set: ${PV_XRD_CPUSET:=0-7}
+      env:
+        # No data ports (see above). containerlab's kind would set `linux:`
+        # entries, which vRouter rejects.
+        XR_INTERFACES: ""
+        # containerlab's kind sets `xr_name=Mg0/RP0/CPU0/0` here, a Control
+        # Plane flag that vRouter refuses ("Invalid XR_MGMT_INTERFACES
+        # entry"). snoop_v4 copies eth0's address to MgmtEth0/RP0/CPU0/0.
+        XR_MGMT_INTERFACES: linux:eth0,chksum,snoop_v4
+        # Hugepages for the data plane, in MiB: at least 1024, XR's default 3072.
+        XR_VROUTER_DP_HUGEPAGE_MB: ${PV_XRD_HUGEPAGE_MB:=3072}
+
+    bulkmon:
+      kind: linux
+      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:bulk
+      cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm pathvectord
+      binds:
+        - ../observe/hosts/procmon.py:/lab/procmon.py:ro
+        - /proc:/host/proc:ro
+
+    urgentmon:
+      kind: linux
+      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:urgent
+      cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm pathvectord
+      binds:
+        - ../observe/hosts/procmon.py:/lab/procmon.py:ro
+        - /proc:/host/proc:ro
+
+    prometheus:
+      kind: linux
+      image: ${PV_OBS_PROMETHEUS_IMAGE:=prom/prometheus@sha256:d936808bdea528155c0154a922cd42fd75716b8bb7ba302641350f9f3eaeba09}
+      mgmt-ipv4: 198.51.100.20
+      cmd: >-
+        --config.file=/lab/prometheus.yml
+        --storage.tsdb.path=/prometheus
+        --storage.tsdb.retention.time=7d
+        --web.enable-admin-api
+      binds:
+        - prometheus/prometheus.yml:/lab/prometheus.yml:ro
+      ports:
+        - 127.0.0.1:${PV_OBS_PROMETHEUS_PORT:=9090}:9090
