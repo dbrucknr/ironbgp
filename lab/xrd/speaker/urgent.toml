@@ -1,0 +1,19 @@
+# pathvectord `urgent` in the xrd lab: urgent blocks only, on a second
+# session beside `bulk`'s, to see whether XR serves it while it absorbs
+# `bulk`'s table. Lab values only: RFC 5398 AS numbers, RFC 5737 addresses.
+
+[daemon]
+local_as    = 64496
+bgp_id      = "198.51.100.3"
+grpc_port   = 51200
+fib_install = false
+metrics_port    = 9179
+metrics_address = "0.0.0.0"
+management = { address = "0.0.0.0", allow_insecure = true, reflection = true }
+
+[[peers]]
+address            = "198.51.100.10"
+remote_as          = 64497
+import_default     = "reject"
+export_default     = "accept"
+connect_retry_time = 5

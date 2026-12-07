@@ -163,6 +163,17 @@ What is shown, with peer-observed checks:
   Not covered: real network delay, the target router (#287), more than one
   receiver, and duration (#236, #286). A steady-state unblock can still take
   up to about 150 ms, cause not identified.
+- by [`lab/xrd`](lab/xrd/README.md#results) (#287), against Cisco XRd vRouter
+  25.2.21 in a container, control plane only (no data port), release build,
+  3 runs per size, 2026-12-07. XR held a 2.9M-route table in BGP within
+  3–5 s of the session coming up, in its RIB within 12–14 s, and in CEF only
+  after 72–90 s. Every urgent route sent meanwhile reached CEF within 13 ms
+  of the table's last route, on the table's session and on a second session
+  alike: XR serialises its RIB and FIB updates behind the table, so a block
+  made during a full send to XR takes up to the whole CEF absorb (89 s max
+  at 2.9M, 22 s at 1M). Idle, a block was in XR's CEF 6 ms after the RPC
+  (p50). Not covered: hardware FIB programming, any other XR release, and
+  Graceful Restart, which may avoid the resend.
 
 Re-evaluation after a kernel routing-table change (#421, ADR-034) re-runs
 selection only for the prefixes whose next hop resolves differently, 4,096
