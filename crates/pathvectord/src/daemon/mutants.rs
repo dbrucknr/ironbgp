@@ -92,6 +92,25 @@ pub(crate) enum Mutant {
     /// End-of-RIB ignores the replay barrier (ADR-062) once
     /// `CompleteReplay` is called.
     EndOfRibIgnoresBarrier,
+    /// A hold reads the clock every 64 units of work, as before ADR-068.
+    HoldCheckEvery64,
+    /// A reading of the clock ends the hold only once its time is past, as
+    /// before ADR-068, not once the next stretch is expected to pass it.
+    HoldCheckUnpredicted,
+    /// A pump groups a window's decisions only after it has built them all,
+    /// past its last reading of the clock, as `UpdatePacker::new` did before
+    /// ADR-068.
+    GroupingUnpaced,
+    /// Every UPDATE goes as soon as it is built: no open UPDATE of walked
+    /// prefixes is held back for the prefixes the walk marks next, and a
+    /// window too small to fill one is started anyway, as before ADR-068.
+    OpenUpdatesFlushed,
+    /// The prefixes of an UPDATE the flush rule holds back are taken out of
+    /// the pending set as if sent: lost.
+    HeldBackLost,
+    /// An UPDATE its group filled exactly counts as open, as if more of the
+    /// group could have joined it: the flush rule holds back full UPDATEs.
+    ExactlyFullIsOpen,
 }
 
 thread_local! {

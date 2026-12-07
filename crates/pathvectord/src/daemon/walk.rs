@@ -207,6 +207,7 @@ fn step<A: IpAddress>(
             walk.cursor = Some(nlri);
             walk.walked += 1;
             stepped.visited += 1;
+            super::outbound_queue::hold_work(super::outbound_queue::HoldUnit::Visited, 1);
             budget.spend(1);
             continue;
         }
@@ -218,7 +219,15 @@ fn step<A: IpAddress>(
         walk.cursor = Some(nlri);
         walk.walked += 1;
         stepped.visited += 1;
+        super::outbound_queue::hold_work(super::outbound_queue::HoldUnit::Visited, 1);
         budget.spend(1);
+    }
+    // A step that stopped at the last prefix of the range has ended the walk:
+    // known now, not on the next step, so that what it marked is the end of
+    // the pass, and goes at once (the pump's flush rule holds back an open
+    // UPDATE only while the walk has more to mark).
+    if !stepped.finished && !one_pass {
+        stepped.finished = prefixes.next().is_none_or(|p| !walk.covers(p));
     }
     queue.walk = Some(walk);
     if stepped.finished {

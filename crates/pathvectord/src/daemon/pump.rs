@@ -31,6 +31,42 @@
 //! - the event loop's heartbeat pumps every session with work left, so a lost
 //!   wake-up delays sending by at most a heartbeat.
 //!
+//! # The flush rule (ADR-068)
+//!
+//! An UPDATE is *open* when its group (the withdrawals, or the announcements
+//! with one set of attributes) ran out of prefixes while a prefix of the
+//! family's longest length would still have fitted (one the group filled
+//! exactly is full, not open). Every UPDATE goes as soon as it is built,
+//! except one: an open UPDATE of walked prefixes is held back, its prefixes
+//! left pending at the front of `walked`, when all of these hold:
+//!
+//! 1. it is the last UPDATE of its window;
+//! 2. the family's walk is under way and what it marks next can join the
+//!    window (End-of-RIB holds none of `walked` back:
+//!    `FamilyQueue::walk_feeds_window`);
+//! 3. it does not carry the oldest pending prefix of the window.
+//!
+//! And a window of walked prefixes too small to fill one UPDATE, at the size
+//! of the last full one, is not started once the pump has sent an UPDATE of
+//! the family's walked prefixes: it is left to the next pump.
+//!
+//! So later changes are never held back: each goes in the next later-change
+//! turn, full or not. Nor is the last of an initial update before its
+//! End-of-RIB (2), nor anything once its walk has ended. (3) keeps every
+//! window that sends anything sending its oldest prefix, so a held-back
+//! prefix waits only until the prefixes ahead of it have gone, in practice
+//! the next pump's first UPDATE; and every pump of walked prefixes sends at
+//! least one UPDATE. A prefix held back is pending, unsent, as any other:
+//! the replay barrier (ADR-062) and End-of-RIB wait for it as they would.
+//!
+//! The windows of walked prefixes are rounded down to whole UPDATEs at the
+//! size of the last full one, so with one set of attributes they pack into
+//! full UPDATEs and little is built only to be held back: a window ends short
+//! where the guess is wrong (the first, or where prefix lengths or attributes
+//! change), or where the hold's time cuts it short. The size is a guess for
+//! performance only (`FamilyQueue::prefixes_per_update`). Held back is built
+//! twice, the rule's one cost: 1.6 % of prefixes in a 1M-route release dump.
+//!
 //! A full queue never ends a session. A peer that stops reading is closed by
 //! the RFC 9687 `SendHoldTimer`, in the session.
 //!
@@ -49,10 +85,12 @@ use pathvector_types::{Nlri, PeerType};
 use tokio::sync::{Notify, mpsc, mpsc::error::TrySendError};
 
 use super::DaemonState;
-use super::outbound_queue::{EndOfRib, FamilyQueue, HoldBudget, PeerQueue, WALK_RUN, Work};
+use super::outbound_queue::{
+    EndOfRib, FamilyQueue, HoldBudget, HoldUnit, PeerQueue, WALK_RUN, Work, hold_work,
+};
 use crate::outbound::{
-    OutboundDecision, PackedUpdate, PrefixDecision, PrefixDecisionV6, UpdatePacker, UpdatePackerV4,
-    UpdatePackerV6, eor_ipv4, eor_ipv6,
+    Grouping, GroupingV4, GroupingV6, OutboundDecision, PackedUpdate, PrefixDecision,
+    PrefixDecisionV6, UPDATE_FIXED_OVERHEAD, UpdatePacker, eor_ipv4, eor_ipv6,
 };
 
 /// How many free slots a wait for room asks for (or half the queue, if that
@@ -129,6 +167,17 @@ struct Pumped {
     withheld: bool,
     /// UPDATEs of prefixes sent (End-of-RIB not counted).
     sent: usize,
+}
+
+/// Where one pump (one hold, for one session) is with one family's walked
+/// prefixes, for the flush rule (see the module documentation).
+#[derive(Default, Clone, Copy)]
+struct WalkPacking {
+    /// An UPDATE of the family's walked prefixes has gone in this pump.
+    sent: bool,
+    /// The family's walked prefixes are done for this pump: what is left of
+    /// the hold cannot fill an UPDATE of them.
+    done: bool,
 }
 
 /// How a family's decisions are made and packed.
@@ -302,9 +351,30 @@ impl DaemonState {
         if !self.outbound.get(&peer_ip).is_some_and(PeerQueue::has_work) {
             return;
         }
+        // Until a full UPDATE has gone, the session's windows are sized for
+        // what fits in one at the longest NLRI: never more than the truth
+        // for the shortest attributes, so a window of that many is not cut
+        // into a full UPDATE and an almost full one that waits.
+        let max_len = self
+            .negotiated_max_len
+            .get(&peer_ip)
+            .copied()
+            .unwrap_or(MAX_LEN);
+        if let Some(queue) = self.outbound.get_mut(&peer_ip) {
+            let room_for_nlri = max_len.saturating_sub(UPDATE_FIXED_OVERHEAD);
+            for (per_update, longest_nlri) in [
+                (&mut queue.v4.prefixes_per_update, 5),
+                (&mut queue.v6.prefixes_per_update, 17),
+            ] {
+                if *per_update == 0 {
+                    *per_update = (room_for_nlri / longest_nlri).max(1);
+                }
+            }
+        }
         let mut room = sender.capacity();
         let mut withheld = false;
         let mut walked = false;
+        let mut packing = [WalkPacking::default(); 2];
         let gone = loop {
             match self.pump_turn(
                 peer_ip,
@@ -313,6 +383,7 @@ impl DaemonState {
                 budget,
                 &mut withheld,
                 &mut walked,
+                &mut packing,
             ) {
                 Turn::More => {}
                 Turn::Stop => break false,
@@ -374,11 +445,12 @@ impl DaemonState {
         budget: &mut HoldBudget,
         withheld: &mut bool,
         walked: &mut bool,
+        packing: &mut [WalkPacking; 2],
     ) -> Turn {
         // RFC 4724 §4: an End-of-RIB whose initial update is out goes before
         // anything else (a limit of 0 sends only that).
         for v6 in [false, true] {
-            match self.pump_family(peer_ip, v6, sender, room, budget, Work::Walk, 0) {
+            match self.pump_family(peer_ip, v6, sender, room, budget, Work::Walk, 0, packing) {
                 Ok(pumped) => *withheld |= pumped.withheld,
                 Err(SessionGone) => return Turn::Gone,
             }
@@ -403,6 +475,7 @@ impl DaemonState {
 
         // Keep each walk's pending prefixes up to what its next share of the
         // room can carry.
+        let mut stepped_any = false;
         for v6 in [false, true] {
             if later_owed {
                 break;
@@ -428,9 +501,11 @@ impl DaemonState {
             // left of the hold, so that this turn still sends: a step that
             // visits only prefixes it need not send would otherwise spend
             // every hold until the walk ends, and what is pending would wait.
+            // (Not walked prefixes the flush rule has done with for this
+            // pump: they wait for the next.)
             let sendable = self.outbound.get(&peer_ip).is_some_and(|q| {
-                q.v4.has(Work::Walk)
-                    || q.v6.has(Work::Walk)
+                (q.v4.has(Work::Walk) && !packing[0].done)
+                    || (q.v6.has(Work::Walk) && !packing[1].done)
                     || q.v4.has(Work::Later)
                     || q.v6.has(Work::Later)
             });
@@ -450,6 +525,7 @@ impl DaemonState {
                 budget.absorb(part, taken);
             }
             *walked |= stepped.visited > 0;
+            stepped_any |= stepped.visited > 0;
             if stepped.finished {
                 // Its End-of-RIB, if it was the initial walk, goes first.
                 return Turn::More;
@@ -466,17 +542,26 @@ impl DaemonState {
         // must wait for End-of-RIB are not walk work yet. Choosing walk work
         // for them would send nothing, and the turn would end with the later
         // changes End-of-RIB waits for still unsent, every turn (ADR-062).
-        let walk = queue.v4.can_send(Work::Walk) || queue.v6.can_send(Work::Walk);
+        // Walked prefixes the flush rule is done with for this pump are not
+        // walk work now, so later changes are not kept waiting behind them.
+        let walk = (queue.v4.can_send(Work::Walk) && !packing[0].done)
+            || (queue.v6.can_send(Work::Walk) && !packing[1].done);
         let later = queue.v4.can_send(Work::Later) || queue.v6.can_send(Work::Later);
         if !later {
             queue.walk_run = WALK_RUN;
         }
         let (work, limit) = match (walk, later) {
             (false, false) => {
-                // A walk with nothing pending yet goes round again; one
-                // that has visited the whole table has ended.
+                // A walk that has just marked nothing it can send yet goes
+                // round again; one that has visited the whole table has
+                // ended, and one not stepped this turn waits for the next
+                // pump.
                 let walking = queue.v4.walk.is_some() || queue.v6.walk.is_some();
-                return if walking { Turn::More } else { Turn::Stop };
+                return if walking && stepped_any {
+                    Turn::More
+                } else {
+                    Turn::Stop
+                };
             }
             (true, false) => (Work::Walk, usize::MAX),
             // An owed turn, taken before the walks were stepped: one
@@ -489,11 +574,21 @@ impl DaemonState {
         let first_v6 = queue.v6_first(work);
         let mut sent = 0;
         let mut last_v6 = None;
+        let done_before = packing.map(|p| p.done);
         for v6 in [first_v6, !first_v6] {
             if sent >= limit || *room == 0 || budget.spent() {
                 break;
             }
-            match self.pump_family(peer_ip, v6, sender, room, budget, work, limit - sent) {
+            match self.pump_family(
+                peer_ip,
+                v6,
+                sender,
+                room,
+                budget,
+                work,
+                limit - sent,
+                packing,
+            ) {
                 Ok(pumped) => {
                     *withheld |= pumped.withheld;
                     if pumped.sent > 0 {
@@ -511,7 +606,14 @@ impl DaemonState {
                 Work::Later => 0,
             };
         }
-        if sent == 0 { Turn::Stop } else { Turn::More }
+        // A family the flush rule has just done with goes round once more,
+        // so that later changes still get this pump.
+        let newly_done = packing.map(|p| p.done) != done_before;
+        if sent == 0 && !newly_done {
+            Turn::Stop
+        } else {
+            Turn::More
+        }
     }
 
     /// Sends up to `limit` UPDATEs of one family's `work` (see
@@ -526,6 +628,7 @@ impl DaemonState {
         budget: &mut HoldBudget,
         work: Work,
         limit: usize,
+        packing: &mut [WalkPacking; 2],
     ) -> Result<Pumped, SessionGone> {
         let peer_type = self
             .rib
@@ -543,6 +646,7 @@ impl DaemonState {
             return Ok(Pumped::default());
         };
         let established_at = queue.established_at;
+        let packing = &mut packing[usize::from(v6)];
         if v6 {
             let Some(adj) = self.adj_ribs_out_v6.get_mut(&peer_ip) else {
                 return Ok(Pumped::default());
@@ -551,7 +655,7 @@ impl DaemonState {
                 afi: "ipv6",
                 announce: PrefixDecisionV6::Announce,
                 withdraw: PrefixDecisionV6::Withdraw,
-                pack: |d| UpdatePackerV6::new(peer_ip, d, max_len, peer_type, four_byte),
+                pack: || GroupingV6::new(peer_ip, max_len, peer_type, four_byte),
                 end_of_rib: eor_ipv6,
             };
             pump_family(
@@ -565,6 +669,7 @@ impl DaemonState {
                 established_at,
                 work,
                 limit,
+                packing,
             )
         } else {
             let Some(adj) = self.adj_ribs_out.get_mut(&peer_ip) else {
@@ -574,7 +679,7 @@ impl DaemonState {
                 afi: "ipv4",
                 announce: PrefixDecision::Announce,
                 withdraw: PrefixDecision::Withdraw,
-                pack: |d| UpdatePackerV4::new(peer_ip, d, max_len, peer_type, four_byte),
+                pack: || GroupingV4::new(peer_ip, max_len, peer_type, four_byte),
                 end_of_rib: eor_ipv4,
             };
             pump_family(
@@ -588,6 +693,7 @@ impl DaemonState {
                 established_at,
                 work,
                 limit,
+                packing,
             )
         }
     }
@@ -600,8 +706,12 @@ impl DaemonState {
 /// sent ... once it completes the initial routing update". So it follows the
 /// last UPDATE of the initial walk at once, ahead of the family's later
 /// changes.
+///
+/// Each decision is built and grouped in one paced step, so a reading of the
+/// clock covers both (ADR-068); the UPDATEs are then taken one at a time.
+/// Walked prefixes follow the flush rule (module documentation).
 #[allow(clippy::too_many_arguments)]
-fn pump_family<D, G, P>(
+fn pump_family<D, G, Gr, P>(
     peer_ip: IpAddr,
     family: &Family<D, P>,
     queue: &mut FamilyQueue<D::Addr>,
@@ -612,13 +722,18 @@ fn pump_family<D, G, P>(
     established_at: Instant,
     work: Work,
     limit: usize,
+    packing: &mut WalkPacking,
 ) -> Result<Pumped, SessionGone>
 where
     D: OutboundDecision,
-    P: Fn(Vec<D>) -> UpdatePacker<D, G>,
+    Gr: Grouping<Decision = D, Group = G>,
+    P: Fn() -> Gr,
     UpdatePacker<D, G>: Iterator<Item = PackedUpdate<D::Addr>>,
 {
     let mut pumped = Pumped::default();
+    // The most prefixes a full UPDATE carried: the next windows' unit; and
+    // every prefix sent, for the density when none was full.
+    let mut most_full = 0_usize;
     let mut prefixes = 0_usize;
     // Enough prefixes to fill what may be sent at the last pump's packing
     // density, doubled each time a window leaves room: the prefixes left
@@ -649,50 +764,136 @@ where
         if pumped.sent >= limit || budget.spent() {
             break;
         }
-        let batch = queue.window(work, window.min(budget.left()).max(1));
-        if batch.is_empty() {
+        // The flush rule applies to walked prefixes while what the walk marks
+        // next can join them; never to later changes.
+        let fill = work == Work::Walk && queue.walk_feeds_window() && !flush_every_update();
+        if fill && packing.done {
+            break;
+        }
+        let mut n = window.min(budget.left()).max(1);
+        if fill {
+            // Whole UPDATEs' worth, at the last full UPDATE's size. Less
+            // than one is left to the next pump, once this one has sent an
+            // UPDATE of walked prefixes (so every pump sends one).
+            let unit = queue.prefixes_per_update;
+            if n >= unit {
+                n -= n % unit;
+            } else if packing.sent {
+                packing.done = true;
+                break;
+            }
+        }
+        // Read one pending prefix at a time inside the paced loop below: each
+        // is a lookup in a table-sized set, a cache miss at 1M prefixes, so a
+        // window read whole before the first clock reading ran unpaced
+        // (ADR-068).
+        let mut batch = queue.pending_of(work).take(n).peekable();
+        if batch.peek().is_none() {
             break;
         }
         #[cfg(test)]
         let timed = !super::mutants::active(super::mutants::Mutant::DecisionsUntimed);
         #[cfg(not(test))]
         let timed = true;
-        let mut decisions = Vec::with_capacity(batch.len());
+        #[cfg(test)]
+        let unpaced = super::mutants::active(super::mutants::Mutant::GroupingUnpaced);
+        #[cfg(not(test))]
+        let unpaced = false;
+        let mut grouping = (family.pack)();
+        let mut ungrouped = Vec::new();
+        // The oldest pending prefix of the window with something to send:
+        // the flush rule never holds it back.
+        let mut oldest = None;
+        let mut built = 0_usize;
+        let mut never_held = Vec::new();
         for (nlri, entry) in batch {
-            // Building the decisions is most of an UPDATE's cost (a lookup
-            // in a table-sized Adj-RIB-Out per prefix), so it is timed too:
-            // what is left of the window stays pending for the next hold.
-            if timed && !decisions.is_empty() && budget.pace(1) {
+            // Building a decision (a lookup in a table-sized Adj-RIB-Out and
+            // a route copy) and grouping it (encoding its attributes) is
+            // most of an UPDATE's cost, so each is one unit of the hold's
+            // work: what is left of the window stays pending for the next
+            // hold.
+            if timed && built > 0 && budget.pace(1) {
                 break;
             }
-            match adj.get(&nlri) {
-                Some(route) => decisions.push((family.announce)(route.clone())),
-                None if entry.was_advertised => decisions.push((family.withdraw)(nlri)),
+            let decision = match adj.get(&nlri) {
+                Some(route) => (family.announce)(route.clone()),
+                None if entry.was_advertised => (family.withdraw)(nlri),
                 // Never held, and not to be: nothing to say.
                 None => {
-                    queue.remove(&nlri);
+                    never_held.push(nlri);
                     budget.spend(1);
+                    continue;
                 }
+            };
+            hold_work(HoldUnit::Decided, 1);
+            oldest.get_or_insert(nlri);
+            built += 1;
+            if unpaced {
+                ungrouped.push(decision);
+            } else {
+                hold_work(HoldUnit::Grouped, 1);
+                grouping.push(decision);
             }
         }
-        if !decisions.is_empty() {
-            let mut packer = (family.pack)(decisions);
-            for update in packer.by_ref() {
+        for nlri in &never_held {
+            queue.remove(nlri);
+        }
+        for decision in ungrouped {
+            hold_work(HoldUnit::Grouped, 1);
+            grouping.push(decision);
+        }
+        let mut held_back = false;
+        if built > 0 {
+            let mut packer = grouping.finish();
+            while let Some(PackedUpdate {
+                message,
+                prefixes: carried,
+                open,
+            }) = packer.next()
+            {
+                // The flush rule: the window's last UPDATE, with room for
+                // more, waits at the front of `walked` for the prefixes the
+                // walk marks next, unless it carries the oldest. An earlier
+                // UPDATE carried that, so this window has sent one; the turn
+                // ends, and the next steps the walk before it packs again.
+                if fill
+                    && open
+                    && packer.is_done()
+                    && oldest.is_some_and(|oldest| !carried.contains(&oldest))
+                {
+                    #[cfg(test)]
+                    if super::mutants::active(super::mutants::Mutant::HeldBackLost) {
+                        for nlri in &carried {
+                            queue.remove(nlri);
+                        }
+                    }
+                    #[cfg(test)]
+                    super::outbound_queue::hold_trace::held_back(carried.len());
+                    held_back = true;
+                    break;
+                }
                 // RFC 4724 §4: End-of-RIB, once ready, is the next UPDATE
                 // (the loop above sends it before anything else).
                 #[cfg(test)]
                 if queue.end_of_rib_ready() {
                     queue.end_of_rib_overtaken = true;
                 }
-                match sender.try_send(update.message) {
+                hold_work(HoldUnit::Sent, 1);
+                match sender.try_send(message) {
                     Ok(()) => {
-                        for nlri in &update.prefixes {
+                        for nlri in &carried {
                             queue.remove(nlri);
                         }
                         *room -= 1;
                         pumped.sent += 1;
-                        prefixes += update.prefixes.len();
-                        budget.spend(update.prefixes.len());
+                        prefixes += carried.len();
+                        if !open {
+                            most_full = most_full.max(carried.len());
+                        }
+                        if work == Work::Walk {
+                            packing.sent = true;
+                        }
+                        budget.spend(carried.len());
                         crate::metrics::on_update_sent(peer_ip);
                     }
                     // Room was taken since it was counted (a wait for room
@@ -713,13 +914,32 @@ where
                 pumped.withheld = true;
             }
         }
+        if held_back {
+            break;
+        }
         window = window.saturating_mul(2);
     }
-    if let Some(density) = prefixes.checked_div(pumped.sent) {
+    // With no full UPDATE of walked prefixes (every route its own
+    // attributes), what was sent is the best guess there is. Not from later
+    // changes alone: each goes as it comes, in an UPDATE of its own, and says
+    // nothing of how many fit.
+    if most_full > 0 {
+        queue.prefixes_per_update = most_full;
+    } else if work == Work::Walk
+        && let Some(density) = prefixes.checked_div(pumped.sent)
+    {
         queue.prefixes_per_update = density.max(1);
     }
 
     Ok(pumped)
+}
+
+/// `Mutant::OpenUpdatesFlushed` (test builds only): no flush rule.
+fn flush_every_update() -> bool {
+    #[cfg(test)]
+    return super::mutants::active(super::mutants::Mutant::OpenUpdatesFlushed);
+    #[cfg(not(test))]
+    false
 }
 
 /// Publishes `queue`'s pending counts, oldest pending age and walk progress.

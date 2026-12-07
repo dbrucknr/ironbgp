@@ -3563,3 +3563,88 @@ received a route, let alone installed it.
   acceptance criteria and tests are written for originated routes. Measured hold time is
   under 0.25 ms CPU for a full request against 100,000 routes in a release build; the
   test bound is 2 ms plus a debug-build tolerance.
+
+---
+
+## ADR-068 — A pump hold ends within its time at every reading of the clock; a walk UPDATE goes out full unless that would delay it
+
+**Date:** 2026-12-07
+**Status:** Accepted (amends ADR-022's bounded holds and its packing of walked prefixes)
+
+### Context
+
+ADR-022 bounds each pump hold of the state lock to `HOLD_TIME` (2 ms) or `HOLD_PREFIXES`
+(4,096 prefixes). Measured in a release build sending 1M–3M IPv4 routes to loopback
+receivers, the bound did not hold: pump holds had p99 2.06–2.09 ms and a longest of
+2.42 ms. Three causes, found by timing each piece of a hold:
+
+- the clock was read every 64 units of work (`TIME_CHECK`), and a reading ended the hold
+  only once the time had passed, so every time-bound hold overran by up to one stretch of
+  64 units;
+- a window's decisions were grouped by attributes and encoded in one unpaced step after
+  the last reading (`UpdatePacker::new`, 0.15–0.42 ms for a window);
+- a walk step with nothing yet sendable got the whole budget, not half.
+
+The same runs found the UPDATEs of a dump short: 643–680 prefixes each on average, where
+810 /32s fit in 4,096 octets (RFC 4271 §4.3: 23 octets of header and lengths, the path
+attributes, then 5 octets per /32). A pump's window was capped by what was left of the
+hold (about 2,048 prefixes after the walk's half), so each hold sent two full UPDATEs and
+one of the remainder. Changes arriving during a dump made it worse, up to 42 % more
+UPDATEs, as later-change turns cut walk windows shorter still.
+
+RFC 4271 §4.3, re-read 2026-12-07: an UPDATE's length is at most 4,096 octets, raised to
+65,535 for all but OPEN and KEEPALIVE by RFC 8654 §6 once the receiver advertises the
+Extended Message capability; "An UPDATE message SHOULD NOT include the same address prefix
+in the WITHDRAWN ROUTES and Network Layer Reachability Information fields". Nothing
+requires a speaker to send a route at any particular moment beyond the MRAI (§9.2.1.1), so
+holding a walked route back for the next hold is allowed; End-of-RIB (RFC 4724 §2) must
+still follow every route of the initial update.
+
+### Decision
+
+1. **Every kind of work under the lock is paced, one unit each:** a walk visit; a decision
+   built from the Adj-RIB-Out (the lookup, read one pending prefix at a time) and grouped
+   with its UPDATE's attributes, which encodes them (`Grouping`, replacing the unpaced
+   `UpdatePacker::new`); and an UPDATE handed to the session.
+2. **The clock is read every 16 units (`TIME_CHECK`), and each reading predicts the
+   next:** the hold is over once the time left is less than the last stretch between
+   readings took (`HoldBudget::check`). So with work of steady cost a hold ends before its
+   time, and it runs past it only by as much as one stretch takes longer than the one
+   before: at most 16 units of the costliest work (a walk visit, up to 1.9 µs in the
+   slowest steps measured at 3M routes: some 30 µs) or one UPDATE handed over (some
+   20 µs). 16, not fewer: a reading costs about 20 ns, and units of 0.23–0.5 µs make 16
+   of them a reading every 4–8 µs, under 0.5 % of the work.
+3. **The flush rule.** An UPDATE is open when its group ran out of prefixes while one more
+   of the family's longest would still have fitted. Every UPDATE goes as soon as it is
+   built, except an open UPDATE of walked prefixes that is the last of its window, while
+   the family's walk is under way and End-of-RIB holds none of `walked` back, and that
+   does not carry the window's oldest prefix: it stays pending at the front of `walked`
+   for the next hold to fill. A window of walked prefixes smaller than one UPDATE is not
+   started once the pump has sent one of that family. Windows are rounded down to whole
+   UPDATEs at the size of the last full one (a guess for performance only, first made
+   from the message size).
+4. **Later changes are never held back:** each still goes in the next later-change turn,
+   full or not. The walk's own UPDATEs do not wait past the walk: once it ends, or while
+   End-of-RIB waits only for what is already in `walked`, they all go.
+
+### Consequences
+
+- The oldest pending prefix is never held back, so every pump of walked prefixes sends at
+  least one UPDATE and a held-back prefix waits only for those ahead of it, in practice
+  one hold. A held-back prefix is pending like any other: the replay barrier (ADR-062) and
+  End-of-RIB wait for it unchanged.
+- What is held back is built twice. With windows of whole UPDATEs that is little (1.6 % of
+  prefixes in a 1M dump). Counting an UPDATE the group filled exactly as open had made it
+  41 % in this change's first measurement, and 20–25 % slower; a test now bounds it
+  (`a_dump_holds_back_at_most_two_updates_worth`).
+- Tests (`outbound_packing_tests`) decode every UPDATE of a dump, with and without changes
+  during it and with Extended Messages, check each against RFC 4271 §4.3's layout and the
+  size limit, that no prefix repeats within an UPDATE, that the peer ends with exactly the
+  table, and that End-of-RIB follows the initial update; they count the walk's UPDATEs
+  against the fewest that layout allows, computed independently. Other tests count the
+  units of each kind done between two clock readings (at most 16) and check the
+  predictive reading on steady work. Each has a mutant that must fail it: the old stride
+  of 64, unpaced grouping, an unpredicted check, no flush rule, held-back prefixes lost,
+  and full UPDATEs counted as open.
+- `grpc_batch.rs` applies a management batch `TIME_CHECK` entries at a time, so it now
+  reads the clock every 16 entries, with the same predictive check.
