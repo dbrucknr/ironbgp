@@ -16,7 +16,8 @@ for, connection aborted. ADR-067.
 
 Measured over loopback with a 4 s `SendHoldTime`: an idle session behind a
 closed window, closed 4.0 s after the peer's last whole message (before: not in
-30 s, and about an hour by arithmetic at a 1 s `KeepaliveTime`). A slow peer
+30 s). With KEEPALIVEs alone at one a second it closed 58.2 s after going idle,
+against 3,516 s before. A slow peer
 that still reads is closed only if it completes no message for the
 `SendHoldTime`: the boundary is about one message per `SendHoldTime`, measured
 at 964–1,050 B/s for 4 KB UPDATEs against 1,007 predicted, 8.5 B/s at the

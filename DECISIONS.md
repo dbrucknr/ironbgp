@@ -3578,7 +3578,9 @@ socket accepted its last byte. On an idle session the only messages are KEEPALIV
 bytes each, one per `KeepaliveTime`. Behind a peer's zero receive window each one still
 goes into the local socket, and each one restarted the timer. `TCP_NOTSENT_LOWAT` (64 KiB,
 ADR-022 amendment) is the only thing that stops the socket taking them: 3,449 KEEPALIVEs,
-28.7 hours at a 90 s `HoldTime`. The timer starts to run only after that.
+28.7 hours at a 90 s `HoldTime`. The timer starts to run only after that. Measured
+with a 3 s `HoldTime` (a KEEPALIVE a second), a 4 s `SendHoldTime` and the smallest peer
+receive buffer: closed 3,516 s after the session went idle (debug build, loopback).
 
 RFC 9687, re-read 2026-12-07 (not updated by any later RFC):
 
