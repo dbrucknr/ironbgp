@@ -25,6 +25,10 @@ use tokio::time::Instant;
 pub(super) enum Timer {
     /// RFC 9687 §4.2 Event 29.
     SendHold,
+    /// Look at what the peer has acknowledged while a message is
+    /// outstanding, so that the `SendHoldTimer` restarts close to when it
+    /// was sent (ADR-067).
+    SendHoldCheck,
     /// RFC 4271 §8.1.3 Event 11.
     Keepalive,
     /// RFC 4271 §8.1.3 Event 10.
@@ -40,8 +44,9 @@ pub(super) enum Timer {
 }
 
 impl Timer {
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::SendHold,
+        Self::SendHoldCheck,
         Self::Keepalive,
         Self::Hold,
         Self::ConnectRetry,
@@ -345,7 +350,7 @@ mod tests {
     fn a_zero_interval_rearm_can_delay_an_overdue_timer_by_one_turn() {
         let base = Instant::now();
         let mut d = Deadlines::default();
-        for (t, off) in Timer::ALL.into_iter().zip([6, 6, 0, 0, 0, 0, 96]) {
+        for (t, off) in Timer::ALL.into_iter().zip([6, 6, 6, 0, 0, 0, 0, 96]) {
             d.arm(t, at(base, off));
         }
         assert_eq!(
