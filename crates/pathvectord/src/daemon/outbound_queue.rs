@@ -298,7 +298,7 @@ pub(crate) enum HoldUnit {
 }
 
 /// Notes `n` units of `unit` work done under the state lock. Nothing outside
-/// test builds, where [`hold_trace`] records the most of each kind done
+/// test builds, where `hold_trace` records the most of each kind done
 /// between two readings of the clock: the work a hold can do past its time.
 #[inline]
 pub(crate) fn hold_work(unit: HoldUnit, n: usize) {
@@ -1231,8 +1231,8 @@ impl<A: IpAddress> FamilyQueue<A> {
         self.pending_of(work).take(n).collect()
     }
 
-    /// [`window`](Self::window), as an iterator with no size: what the pump
-    /// reads, one paced step at a time.
+    /// The pending prefixes of `work` that can be sent now, oldest first, as an
+    /// iterator: what the pump reads, one paced step at a time.
     pub(crate) fn pending_of(&mut self, work: Work) -> impl Iterator<Item = (Nlri<A>, Entry)> + '_ {
         match (work, self.end_of_rib) {
             (Work::Walk, EndOfRib::Due { after }) if !self.awaiting_replay => {
@@ -1244,7 +1244,7 @@ impl<A: IpAddress> FamilyQueue<A> {
         }
     }
 
-    /// Whether [`window`](Self::window) would offer anything of `work` now:
+    /// Whether [`pending_of`](Self::pending_of) would offer anything of `work` now:
     /// [`has`](Self::has), less walked prefixes that must wait for
     /// End-of-RIB. What the pump chooses to send by, so that it never
     /// chooses work it cannot send.
@@ -1262,7 +1262,7 @@ impl<A: IpAddress> FamilyQueue<A> {
 
     /// Whether what the walk marks next can join a window of walked prefixes:
     /// a walk is under way, and End-of-RIB holds none of `walked` back
-    /// ([`window`](Self::window)'s horizon). The pump's flush rule holds an
+    /// ([`pending_of`](Self::pending_of)'s horizon). The pump's flush rule holds an
     /// open UPDATE of walked prefixes back only then: otherwise nothing more
     /// can join it, and it goes (`pump.rs`).
     pub(crate) fn walk_feeds_window(&self) -> bool {

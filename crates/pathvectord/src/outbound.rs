@@ -838,9 +838,10 @@ type Pending<A> = std::iter::Peekable<std::vec::IntoIter<Nlri<A>>>;
 /// building too: only the UPDATE being sent exists at any time, besides the
 /// grouped prefixes not yet packed.
 ///
-/// [`UpdatePackerV4::new`] and [`UpdatePackerV6::new`] group the decisions and
-/// set aside routes too large to send; iterating yields the withdrawals, then
-/// each attribute group's announcements.
+/// [`Grouping::finish`] (in tests, also `UpdatePackerV4::new` and
+/// `UpdatePackerV6::new`) makes one from grouped decisions, with routes too
+/// large to send set aside; iterating yields the withdrawals, then each
+/// attribute group's announcements.
 pub(crate) struct UpdatePacker<D: OutboundDecision, G> {
     max_len: usize,
     withdrawals: Pending<D::Addr>,
@@ -1101,7 +1102,7 @@ pub(crate) trait Grouping {
 
     /// Adds one decision. A caller gives at most one per prefix: the pump's
     /// batches come from its pending sets, which hold each prefix once; other
-    /// callers go through [`retain_last_per_nlri`] first. RFC 7606 §5.3: a
+    /// callers (tests) go through `retain_last_per_nlri` first. RFC 7606 §5.3: a
     /// prefix appears at most once per UPDATE.
     fn push(&mut self, decision: Self::Decision);
 
