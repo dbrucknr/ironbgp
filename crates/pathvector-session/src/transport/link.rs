@@ -78,6 +78,16 @@ pub trait BgpReader: Send + 'static {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessagesWritten(pub usize);
 
+/// What the peer has acknowledged of the messages written to it
+/// ([`BgpWriter::acknowledged`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Acknowledged {
+    /// Messages whose last byte the peer acknowledged since the last call.
+    pub newly: usize,
+    /// Whether any message is still unacknowledged or unwritten.
+    pub outstanding: bool,
+}
+
 /// The sending direction of a [`BgpTransport`].
 pub trait BgpWriter: Send + 'static {
     /// Encode and buffer one message without waiting, and return how many
@@ -102,6 +112,18 @@ pub trait BgpWriter: Send + 'static {
     /// queued and the next call carries on from them, and no finished message
     /// goes unreported.
     fn flush(&mut self) -> impl Future<Output = io::Result<MessagesWritten>> + Send + '_;
+
+    /// What the peer has acknowledged of the messages written so far, if
+    /// this transport can tell: on Linux TCP, from the kernel's count of
+    /// unacknowledged bytes (`SIOCOUTQ`). The session counts a message as
+    /// sent (RFC 9687 §4.3) when it is acknowledged, not when it is written
+    /// (ADR-067), and calls this after every write so that nothing piles up.
+    ///
+    /// `None` when the transport cannot tell: then a written message counts
+    /// as sent. Default implementation returns `None`.
+    fn acknowledged(&mut self) -> Option<Acknowledged> {
+        None
+    }
 
     /// Set the width of AS numbers for encoding queued UPDATEs (RFC 6793 §4).
     /// Default implementation is a no-op.
@@ -179,9 +201,13 @@ impl FramedBgpTransport {
         bound_unsent(&stream);
         send_without_delay(&stream);
         let (r, w) = stream.into_split();
+        let mut sink = MessageSink::new(w);
+        if pathvector_sys::UNACKNOWLEDGED_BYTES_SUPPORTED {
+            sink.track_acknowledgements();
+        }
         Self {
             reader: SocketReader(FramedRead::new(r, BgpCodec::new())),
-            writer: SocketWriter(MessageSink::new(w)),
+            writer: SocketWriter(sink),
         }
     }
 }
@@ -250,6 +276,28 @@ impl BgpWriter for SocketWriter {
 
     async fn flush(&mut self) -> io::Result<MessagesWritten> {
         self.0.flush().await
+    }
+
+    fn acknowledged(&mut self) -> Option<Acknowledged> {
+        if !self.0.is_tracking() {
+            return None;
+        }
+        let stream: &TcpStream = self.0.io().as_ref();
+        match pathvector_sys::unacknowledged_bytes(std::os::fd::AsFd::as_fd(stream)) {
+            Ok(bytes) => Some(self.0.acknowledge(bytes)),
+            Err(e) => {
+                // From here on a written message counts as sent: the timer
+                // can then be held off by a full local send buffer, as before
+                // ADR-067, but never fires early.
+                tracing::warn!(
+                    error = %e,
+                    "could not read the unacknowledged bytes of a BGP connection; \
+                     the SendHoldTimer counts written messages from now on"
+                );
+                self.0.stop_tracking();
+                None
+            }
+        }
     }
 
     fn set_asn_width(&mut self, width: AsnWidth) {
@@ -359,6 +407,11 @@ impl<W: BgpWriter> Outbound<W> {
     /// Whether a message was written since the last call.
     pub(super) fn take_sent(&mut self) -> bool {
         std::mem::take(&mut self.sent)
+    }
+
+    /// See [`BgpWriter::acknowledged`].
+    pub(super) fn acknowledged(&mut self) -> Option<Acknowledged> {
+        self.writer.acknowledged()
     }
 
     /// Write as much as can be written without waiting. `None` if some is left.

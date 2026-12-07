@@ -2437,7 +2437,8 @@ What remains as optional future work:
 - The maximum-prefix restart count (`automatic_retry_limit`) starts again only when a session ends for another reason or on `StartPeer`, not after a long stable session
 - `pathvectord` has no `send_hold_time` setting; sessions use the RFC 9687 default. RFC 9687 §6 allows a per-peer value, and `SendHoldTime::from_secs` already validates one
 - RFC 9687 has not been exercised against GoBGP, FRR or BIRD
-- The `SendHoldTimer` counts from the last message the socket accepted in full, so an idle session behind a closed window is only detected once the kernel send buffer fills. `TCP_NOTSENT_LOWAT` or `TCP_USER_TIMEOUT` would tighten this
+- ~~The `SendHoldTimer` counts from the last message the socket accepted in full, so an idle session behind a closed window is only detected once the kernel send buffer fills.~~ Fixed on Linux 2026-12-07 (#204, ADR-067): a message counts once the peer's TCP has acknowledged it (`SIOCOUTQ`)
+- macOS still counts a written message as sent for the `SendHoldTimer` (ADR-067), so an idle session behind a closed window there is detected only once the local send buffer fills, which without `TCP_NOTSENT_LOWAT` is larger than on Linux. `SO_NWRITE` reports the unacknowledged bytes; wire it up once it can be tested on a Mac
 - A session task that dies (a panic) while its peer is not being removed leaves the peer registered, with its routes, until `RemovePeer`. Nothing runs the termination handling or starts a new session
 - BGP-SEC (RFC 8205) — cryptographic path validation; further out, but worth noting alongside MD5 as the broader authentication story
 - RFC 9234 strict mode has no daemon setting. `pathvector-session` applies it for

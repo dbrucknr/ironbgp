@@ -215,7 +215,10 @@ therefore delay state transitions and management reads for every peer.
 The session side is fixed (issue #102, 2026-11-25): a busy or stalled daemon
 loop no longer delays a session's own timers, writes or commands, and a peer
 that stops reading is closed by the RFC 9687 `SendHoldTimer`. This does not
-shorten any lock hold.
+shorten any lock hold. On Linux that includes an idle session: a message counts
+as sent only once the peer's TCP has acknowledged it, so a peer whose window is
+closed is dropped within 9/8 of the `SendHoldTime` (540 s at the default),
+KEEPALIVEs or not (ADR-067, #204). On macOS a written message still counts.
 
 **Exit criteria:**
 

@@ -4,6 +4,13 @@
 //! sends a BGP message". A stream takes bytes, in pieces of any size, so the
 //! boundaries have to be kept here: a message is sent when its last byte has
 //! been written, and bytes of an unfinished one are not.
+//!
+//! Written is not yet sent, though. RFC 9687 §4.1 drops the connection when
+//! "no BGP messages can be transmitted to its peer", and §3's example is a
+//! zero receive window, behind which a local socket keeps accepting small
+//! writes for a long time. So the sink also remembers where each written
+//! message ends in the byte stream, and, told how many written bytes the
+//! peer's TCP has not acknowledged, reports the messages it has (ADR-067).
 
 use std::collections::VecDeque;
 use std::io;
@@ -12,7 +19,7 @@ use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_util::codec::Encoder;
 
-use super::link::MessagesWritten;
+use super::link::{Acknowledged, MessagesWritten};
 use crate::framing::BgpCodec;
 use crate::message::{AsnWidth, BgpMessage, MessageSizeLimit};
 
@@ -26,6 +33,14 @@ pub(super) struct MessageSink<W> {
     buf: BytesMut,
     // Bytes of each queued message still in `buf`, oldest first.
     unwritten: VecDeque<usize>,
+    // Bytes written to `io` so far.
+    written: u64,
+    // Where each written message not yet known to be acknowledged ends, as
+    // an offset in the stream, oldest first. Only kept while `tracking`, and
+    // pruned by every call to `acknowledge`: the session calls it after each
+    // write, so it holds at most the messages the kernel still holds.
+    unacknowledged: VecDeque<u64>,
+    tracking: bool,
 }
 
 impl<W: AsyncWrite + Unpin + Send> MessageSink<W> {
@@ -35,6 +50,47 @@ impl<W: AsyncWrite + Unpin + Send> MessageSink<W> {
             codec: BgpCodec::new(),
             buf: BytesMut::new(),
             unwritten: VecDeque::new(),
+            written: 0,
+            unacknowledged: VecDeque::new(),
+            tracking: false,
+        }
+    }
+
+    /// Remember where written messages end, for [`Self::acknowledge`]. Only
+    /// for a writer whose caller will call it after every write.
+    pub(super) fn track_acknowledgements(&mut self) {
+        self.tracking = true;
+    }
+
+    /// Stop remembering, and forget what was kept.
+    pub(super) fn stop_tracking(&mut self) {
+        self.tracking = false;
+        self.unacknowledged = VecDeque::new();
+    }
+
+    pub(super) fn is_tracking(&self) -> bool {
+        self.tracking
+    }
+
+    /// The peer has acknowledged all but the last `unacknowledged_bytes` of
+    /// what was written: count the messages that this finished since the
+    /// last call. A message counts once its last byte is acknowledged.
+    pub(super) fn acknowledge(&mut self, unacknowledged_bytes: usize) -> Acknowledged {
+        let acknowledged = self
+            .written
+            .saturating_sub(u64::try_from(unacknowledged_bytes).unwrap_or(u64::MAX));
+        let mut newly = 0;
+        while self
+            .unacknowledged
+            .front()
+            .is_some_and(|&end| end <= acknowledged)
+        {
+            self.unacknowledged.pop_front();
+            newly += 1;
+        }
+        Acknowledged {
+            newly,
+            outstanding: !self.unacknowledged.is_empty() || !self.unwritten.is_empty(),
         }
     }
 
@@ -88,10 +144,15 @@ impl<W: AsyncWrite + Unpin + Send> MessageSink<W> {
         while let Some(left) = self.unwritten.front_mut() {
             if written < *left {
                 *left -= written;
+                self.written += written as u64;
                 break;
             }
             written -= *left;
+            self.written += *left as u64;
             self.unwritten.pop_front();
+            if self.tracking {
+                self.unacknowledged.push_back(self.written);
+            }
             whole += 1;
         }
         whole
@@ -255,5 +316,72 @@ mod tests {
             }
             prop_assert_eq!(reported, ends.len());
         }
+
+        /// The same interleavings, with the peer acknowledging some of what
+        /// was written in between (ADR-067). The model is independent of the
+        /// sink: the stream's bytes, the message ends within it, and an
+        /// acknowledged prefix. Messages reported acknowledged so far are
+        /// exactly those whose last byte is in that prefix, and while any
+        /// message is unacknowledged or unwritten, something is outstanding.
+        #[test]
+        fn prop_acknowledged_messages_are_exactly_those_whose_last_byte_is(
+            steps in proptest::collection::vec(
+                prop_oneof![
+                    arbitrary_step().prop_map(Some),
+                    (0usize..400).prop_map(|_| None),
+                ],
+                1..80,
+            ),
+            ack_fractions in proptest::collection::vec(0.0f64..=1.0, 80),
+        ) {
+            let mut sink = MessageSink::new(Window::default());
+            sink.track_acknowledgements();
+            let mut ends = Vec::new();
+            let mut stream_len = 0;
+            let mut acked = 0usize;
+            let mut reported = 0;
+            for (step, fraction) in steps.into_iter().zip(ack_fractions) {
+                match step {
+                    Some(Step::Queue(msg)) => {
+                        stream_len += msg.encode().len();
+                        ends.push(stream_len);
+                        sink.queue(msg).unwrap();
+                    }
+                    Some(Step::Open(bytes)) => {
+                        sink.io_mut().room = 0;
+                        open(&mut sink, bytes);
+                    }
+                    None => {
+                        // The peer acknowledges part of what it has not yet.
+                        let taken = sink.io().taken.len();
+                        #[allow(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            clippy::cast_precision_loss
+                        )]
+                        let more = ((taken - acked) as f64 * fraction) as usize;
+                        acked += more;
+                        let ack = sink.acknowledge(taken - acked);
+                        reported += ack.newly;
+                        let whole = ends.iter().filter(|&&end| end <= acked).count();
+                        prop_assert_eq!(reported, whole);
+                        prop_assert_eq!(ack.outstanding, whole < ends.len());
+                    }
+                }
+            }
+        }
+    }
+
+    /// A sink that is not tracking keeps no message ends, however much it
+    /// writes, and reports nothing acknowledged.
+    #[test]
+    fn an_untracked_sink_keeps_no_message_ends() {
+        let mut sink = MessageSink::new(Window::default());
+        for _ in 0..100 {
+            sink.queue(BgpMessage::Keepalive).unwrap();
+        }
+        assert_eq!(open(&mut sink, 100 * 19), 100);
+        assert!(sink.unacknowledged.is_empty());
+        assert_eq!(sink.acknowledge(0).newly, 0);
     }
 }

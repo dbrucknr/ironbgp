@@ -12,10 +12,13 @@
 //! - [`min_ttl`](mod@min_ttl) — the lowest TTL / hop limit a socket accepts
 //!   (`IP_MINTTL`, `IPV6_MINHOPCOUNT`), the receive check of RFC 5082 GTSM.
 //!   A minimum that cannot be enforced is [`MinTtlError::Unsupported`].
+//! - [`send_queue`] — the bytes written to a TCP socket that the peer has not
+//!   acknowledged yet (`SIOCOUTQ`), on Linux.
 //! - [`fib`] — kernel FIB integration via Linux netlink (`RTM_NEWROUTE` / `RTM_DELROUTE`)
 
 pub mod fib;
 pub mod min_ttl;
+pub mod send_queue;
 pub mod tcp;
 
 pub use fib::{
@@ -26,6 +29,7 @@ pub use min_ttl::{
     IpFamily, MIN_TTL_SUPPORTED, MinTtlError, MinTtlUnsupported, min_ttl, restore_default_ttl,
     set_min_ttl,
 };
+pub use send_queue::{UNACKNOWLEDGED_BYTES_SUPPORTED, unacknowledged_bytes};
 pub use tcp::{
     KernelTcpMd5, TCP_MD5SIG_MAXKEYLEN, TcpMd5Error, TcpMd5Key, TcpMd5KeyError, TcpMd5Port,
     TcpMd5Unsupported, install_tcp_md5_key, remove_tcp_md5_key,
