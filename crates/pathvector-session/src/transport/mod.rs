@@ -60,7 +60,7 @@ use crate::fsm::{Damping, refuses_retry};
 pub use crate::fsm::{IdleHoldPolicy, MIN_IDLE_HOLD_TIME};
 
 pub use drains::CloseDrains;
-pub use link::{BgpReader, BgpTransport, BgpWriter, MessagesWritten};
+pub use link::{Acknowledged, BgpReader, BgpTransport, BgpWriter, MessagesWritten};
 use link::{CloseStep, FramedBgpTransport, Link, Outbound, ready_now};
 use outbox::Outbox;
 use schedule::{
@@ -96,6 +96,18 @@ pub const UPDATE_CHANNEL: usize = 16;
 /// we wait for a peer's OPEN" question, just applied to a second,
 /// unconfirmed connection instead of the primary one.
 const COLLISION_CANDIDATE_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
+
+/// While a message is unacknowledged, the session asks the transport what
+/// the peer has acknowledged at least this many times per `SendHoldTime`
+/// (ADR-067). A message's acknowledgement is then seen at most
+/// `SendHoldTime / SEND_HOLD_CHECKS` after it arrives, so a peer whose
+/// window closes is closed at most `SendHoldTime × (1 + 1 / SEND_HOLD_CHECKS)`
+/// after it took its last message: 540 s at the default 480 s.
+///
+/// Latency, not correctness: at any value the timer expires only when a
+/// fresh look finds no message acknowledged since the last restart, so a
+/// peer that takes a message within every `SendHoldTime` is never closed.
+const SEND_HOLD_CHECKS: u32 = 8;
 
 /// Which side initiated a TCP connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1101,7 +1113,7 @@ impl<T: BgpTransport> Session<T> {
             if let Some(input) = self.pump_updates(None) {
                 return input;
             }
-            self.restart_send_hold_timer();
+            self.restart_send_hold_timer(false);
             if let Some(timer) = self.turns.next(&self.deadlines, Instant::now()) {
                 // The peer's KEEPALIVE may be in the socket with the reactor
                 // yet to report it (see `HoldGrace`). `yield_now` resumes
@@ -1362,17 +1374,44 @@ impl<T: BgpTransport> Session<T> {
     }
 
     /// RFC 9687 §4.3: "Each time the local system sends a BGP message, it
-    /// restarts the `SendHoldTimer`". "Sent" means accepted by the transport:
-    /// for TCP, written to the socket.
+    /// restarts the `SendHoldTimer`". Sent means transmitted to the peer
+    /// (§4.1: the connection is dropped "because no BGP messages can be
+    /// transmitted to its peer"). Where the transport can tell, that is when
+    /// the peer's TCP has acknowledged the message's last byte; otherwise it
+    /// is when the message is written (ADR-067). A KEEPALIVE that the local
+    /// socket accepts behind a zero window has not been sent.
     ///
-    /// Returns whether a message was sent since the last call. A write resolves
-    /// as each message finishes (see [`BgpWriter::flush`]), and every path from
-    /// one to here is synchronous, so "now" is when it was sent.
-    fn restart_send_hold_timer(&mut self) -> bool {
-        let sent = self.link.as_mut().is_some_and(|l| l.out.take_sent());
-        if sent && let Some(interval) = self.send_hold_interval {
-            self.deadlines
-                .arm(Timer::SendHold, Instant::now() + interval);
+    /// The transport is asked after every write, and with `look` even if
+    /// nothing was written (the timer's own paths). While a message is
+    /// outstanding it is also asked every [`SEND_HOLD_CHECKS`]th of the
+    /// `SendHoldTime`, so that an acknowledgement is seen within that long.
+    ///
+    /// Returns whether a message was sent since the transport was last asked.
+    /// Every path from a write to here is synchronous, so "now" is at most
+    /// one check interval after it was acknowledged.
+    fn restart_send_hold_timer(&mut self, look: bool) -> bool {
+        let Some(link) = self.link.as_mut() else {
+            return false;
+        };
+        let written = link.out.take_sent();
+        if !written && !look {
+            return false;
+        }
+        let (sent, outstanding) = match link.out.acknowledged() {
+            Some(ack) => (ack.newly > 0, ack.outstanding),
+            None => (written, false),
+        };
+        if let Some(interval) = self.send_hold_interval {
+            let now = Instant::now();
+            if sent {
+                self.deadlines.arm(Timer::SendHold, now + interval);
+            }
+            if !outstanding {
+                self.deadlines.cancel(Timer::SendHoldCheck);
+            } else if self.deadlines.get(Timer::SendHoldCheck).is_none() {
+                self.deadlines
+                    .arm(Timer::SendHoldCheck, now + interval / SEND_HOLD_CHECKS);
+            }
         }
         sent
     }
@@ -1388,10 +1427,13 @@ impl<T: BgpTransport> Session<T> {
                 if let Some(link) = &mut self.link {
                     let _ = link.out.try_flush();
                 }
-                if self.restart_send_hold_timer() {
+                // And the peer may have acknowledged a message since the last
+                // look: that one was sent.
+                if self.restart_send_hold_timer(true) {
                     return None;
                 }
                 self.deadlines.cancel(Timer::SendHold);
+                self.deadlines.cancel(Timer::SendHoldCheck);
                 // RFC 9687 §5: "an error MUST be logged in the local system,
                 // indicating the \"Send Hold Timer Expired\" Error Code."
                 tracing::error!(
@@ -1407,6 +1449,11 @@ impl<T: BgpTransport> Session<T> {
                 )
                 .increment(1);
                 Some(FsmInput::SendHoldTimerExpired)
+            }
+            Timer::SendHoldCheck => {
+                self.deadlines.cancel(Timer::SendHoldCheck);
+                self.restart_send_hold_timer(true);
+                None
             }
             Timer::Keepalive => {
                 if let Some(deadline) = self.deadlines.get(Timer::Keepalive) {
@@ -2397,6 +2444,7 @@ impl<T: BgpTransport> Session<T> {
                 FsmOutput::StopSendHoldTimer => {
                     self.send_hold_interval = None;
                     self.deadlines.cancel(Timer::SendHold);
+                    self.deadlines.cancel(Timer::SendHoldCheck);
                 }
                 FsmOutput::StartConnectRetryTimer(_) => {
                     let delay = self.config.connect_retry_time.max(MIN_CONNECT_RETRY_TIME);
@@ -3001,6 +3049,158 @@ mod tests {
             session.on_timer(Timer::SendHold),
             Some(FsmInput::SendHoldTimerExpired)
         ));
+    }
+
+    // ── A peer whose acknowledgements the test controls ──────────────────────
+
+    /// Writes every message at once; the peer acknowledges them when the test
+    /// says so (ADR-067).
+    #[derive(Clone, Default)]
+    struct Acking(Arc<std::sync::Mutex<AckState>>);
+
+    #[derive(Default)]
+    struct AckState {
+        queued: usize,
+        written: usize,
+        acknowledged: usize,
+        reported: usize,
+    }
+
+    impl Acking {
+        fn acknowledge(&self, messages: usize) {
+            let mut s = self.0.lock().unwrap();
+            s.acknowledged = (s.acknowledged + messages).min(s.written);
+        }
+    }
+
+    impl BgpWriter for Acking {
+        fn queue(&mut self, _: BgpMessage) -> io::Result<usize> {
+            self.0.lock().unwrap().queued += 1;
+            Ok(1)
+        }
+
+        async fn flush(&mut self) -> io::Result<MessagesWritten> {
+            let mut s = self.0.lock().unwrap();
+            let n = std::mem::take(&mut s.queued);
+            s.written += n;
+            Ok(MessagesWritten(n))
+        }
+
+        fn acknowledged(&mut self) -> Option<super::Acknowledged> {
+            let mut s = self.0.lock().unwrap();
+            let newly = s.acknowledged - s.reported;
+            s.reported = s.acknowledged;
+            Some(super::Acknowledged {
+                newly,
+                outstanding: s.written > s.acknowledged || s.queued > 0,
+            })
+        }
+    }
+
+    struct AckingTransport(Acking);
+
+    impl BgpTransport for AckingTransport {
+        type Reader = MockReader;
+        type Writer = Acking;
+
+        fn into_split(self) -> (MockReader, Acking) {
+            (MockReader(mpsc::unbounded_channel().1), self.0)
+        }
+    }
+
+    /// A session whose `SendHoldTimer` runs with `period`, last restarted
+    /// now, with one KEEPALIVE written to the peer and not acknowledged.
+    fn acking_session(
+        period: Duration,
+    ) -> (Session<AckingTransport>, Acking, SpawnedSessionHandle) {
+        let (mut session, handle) = Session::<AckingTransport>::new(test_config());
+        let peer = Acking::default();
+        let mut link = Link::new(AckingTransport(peer.clone()));
+        link.out.queue(BgpMessage::Keepalive).unwrap();
+        session.link = Some(link);
+        session.send_hold_interval = Some(period);
+        session
+            .deadlines
+            .arm(Timer::SendHold, tokio::time::Instant::now() + period);
+        let flushed = session.link.as_mut().unwrap().out.try_flush();
+        assert!(matches!(flushed, Some(Ok(()))));
+        (session, peer, handle)
+    }
+
+    /// RFC 9687 §4.1, §4.3 and ADR-067: a message the local socket took is
+    /// not yet sent. Writing it neither restarts the timer nor stops it; the
+    /// peer's acknowledgement, seen at the next check, restarts it.
+    #[tokio::test(start_paused = true)]
+    async fn a_written_message_restarts_the_send_hold_timer_once_acknowledged() {
+        let period = Duration::from_secs(480);
+        let start = tokio::time::Instant::now();
+        let (mut session, peer, _handle) = acking_session(period);
+
+        assert!(
+            !session.restart_send_hold_timer(false),
+            "written is not sent"
+        );
+        assert_eq!(session.deadlines.get(Timer::SendHold), Some(start + period));
+        let check = start + period / super::SEND_HOLD_CHECKS;
+        assert_eq!(session.deadlines.get(Timer::SendHoldCheck), Some(check));
+
+        // Unacknowledged at the check: nothing changes, and it looks again.
+        tokio::time::advance(period / super::SEND_HOLD_CHECKS).await;
+        assert!(session.on_timer(Timer::SendHoldCheck).is_none());
+        assert_eq!(session.deadlines.get(Timer::SendHold), Some(start + period));
+        assert_eq!(
+            session.deadlines.get(Timer::SendHoldCheck),
+            Some(check + period / super::SEND_HOLD_CHECKS)
+        );
+
+        // Acknowledged: the next check restarts the timer, and stops looking.
+        peer.acknowledge(1);
+        tokio::time::advance(period / super::SEND_HOLD_CHECKS).await;
+        let seen = tokio::time::Instant::now();
+        assert!(session.on_timer(Timer::SendHoldCheck).is_none());
+        assert_eq!(session.deadlines.get(Timer::SendHold), Some(seen + period));
+        assert_eq!(session.deadlines.get(Timer::SendHoldCheck), None);
+    }
+
+    /// The deadline's own look: a message acknowledged since the last check
+    /// was sent within `SendHoldTime`, so the timer restarts instead of
+    /// expiring. This is what keeps a slow peer that still reads up.
+    #[tokio::test(start_paused = true)]
+    async fn an_acknowledgement_found_at_the_deadline_restarts_the_timer() {
+        let period = Duration::from_secs(480);
+        let (mut session, peer, _handle) = acking_session(period);
+        session.restart_send_hold_timer(false);
+        session.deadlines.cancel(Timer::SendHoldCheck);
+
+        tokio::time::advance(period).await;
+        peer.acknowledge(1);
+        assert!(session.on_timer(Timer::SendHold).is_none());
+        assert_eq!(
+            session.deadlines.get(Timer::SendHold),
+            Some(tokio::time::Instant::now() + period)
+        );
+    }
+
+    /// Written but never acknowledged: the timer expires at its deadline,
+    /// however many more messages the local socket takes meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn written_but_unacknowledged_messages_let_the_timer_expire() {
+        let period = Duration::from_secs(480);
+        let start = tokio::time::Instant::now();
+        let (mut session, _peer, _handle) = acking_session(period);
+        for _ in 0..16 {
+            tokio::time::advance(period / 16).await;
+            let link = session.link.as_mut().unwrap();
+            link.out.queue(BgpMessage::Keepalive).unwrap();
+            assert!(matches!(link.out.try_flush(), Some(Ok(()))));
+            assert!(!session.restart_send_hold_timer(false));
+        }
+        assert_eq!(session.deadlines.get(Timer::SendHold), Some(start + period));
+        assert!(matches!(
+            session.on_timer(Timer::SendHold),
+            Some(FsmInput::SendHoldTimerExpired)
+        ));
+        assert_eq!(session.deadlines.get(Timer::SendHoldCheck), None);
     }
 
     fn announcement() -> UpdateMessage {
