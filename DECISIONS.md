@@ -3651,9 +3651,20 @@ carries no new data, so its acknowledgement does not move `snd_una`.
   SendHoldTime`. Measured with 4,027-byte UPDATEs and a 4 s `SendHoldTime` (predicted
   1,007 B/s): a peer reading 1,050 B/s stayed up for 40 s, one reading 964 B/s was closed.
   At the default 480 s: 8.5 B/s for 4,096-byte messages, 137 B/s for 65,535 (RFC 8654).
-  Before this change the boundary was set by when the kernel woke the writer, a share of
-  the send buffer rather than one message: in the same setup a peer reading 5.7 KB/s was
-  closed at 4.0 s and one reading 11.5 KB/s stayed up.
+- **The boundary before this change.** A message counted when a write completed, and
+  behind a slow peer writes complete only when the kernel wakes the writer. With
+  `TCP_NOTSENT_LOWAT` set, Linux accepts writes while fewer than `lowat` bytes are unsent
+  but reports the socket writable only below `lowat / 2` (`tcp_stream_memory_free` with
+  `wake`). Observed with a probe (edge-triggered epoll, as tokio uses): the writer blocks
+  at 65,659 unsent bytes and is woken at 32,251, every time; with `lowat` 16 KiB, at 16,699
+  and 8,059. So a backlogged session completed a write once per 32 KiB the peer took, and
+  a peer was closed if `32,768 / r > SendHoldTime`: 8,192 B/s at 4 s, **68 B/s at the
+  default 480 s**. Measured on `main` (loopback reads come in plateaus): at 4 s, peers
+  reading 2.5, 5.8 and 5.9 KB/s were closed at 4.0 s and 11.5 KB/s stayed up; at 7 s
+  (boundary 4.7 KB/s), 5.8 KB/s stayed up for 70 s. Production was at risk only from a
+  peer averaging under 68 B/s behind a backlog, far below a router taking a table. Since
+  this change the wake-up granularity no longer affects the timer on Linux; it still does
+  wherever a written message counts as sent (macOS, other systems).
 - **Cost.** One `ioctl` per write and per check: 76 ns each (release build, this host).
   The message ends kept per session are those the kernel still holds unacknowledged, at
   most its send buffer over 19 bytes.
