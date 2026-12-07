@@ -260,6 +260,9 @@ def rpc(name, argv):
 #                 router's install time reads before the RPC: the time-order
 #                 check must catch it.
 CONTROL = None
+# The check each negative control must make the run stop on.
+CONTROL_REASON = {"no-community": f"not a best BGP route with {COMMUNITY}",
+                  "late-clock": "router times out of order"}
 # Blocks originated and not withdrawn yet, withdrawn if the run stops.
 LIVE = set()
 # Every origination worker, stopped before LIVE is withdrawn.
@@ -526,6 +529,23 @@ def idle_caught_up(c, base, sent):
             and c["cef_bgp"] == base["cef_bgp"] + nb + nu)
 
 
+def idle_accepted(sent, control):
+    """The blocks the router should accept. Under `no-community` none: its
+    policy drops a route without the block community."""
+    return [] if control == "no-community" else sent
+
+
+def control_verdict(control, stopped):
+    """A negative control's outcome: (exit status, message). It passes only
+    when the run stopped (`stopped`, the reason, or None) on the check the
+    control breaks, not on another, and not by completing."""
+    want = CONTROL_REASON[control]
+    if stopped is not None and want in stopped:
+        return 0, f"control {control} passed: stopped on {want!r}: {stopped}"
+    return 1, (f"control {control} FAILED: wanted a stop on {want!r}, got "
+               + (repr(stopped) if stopped is not None else "a completed run"))
+
+
 def layers_agree(c):
     """Every route the router received is in its RIB and CEF."""
     return sum(v[1] or 0 for v in c["sessions"].values()) == c["rib_bgp"] == c["cef_bgp"]
@@ -745,8 +765,10 @@ def idle_blocks(args):
     if blocks.error:
         raise Stop(f"block RPC failed: {blocks.error}")
     try:
-        # Judged once the router holds every block sent, on every layer.
-        wait_for("router holds every block", lambda c: idle_caught_up(c, base, blocks.sent),
+        # Judged once the router holds every block sent, on every layer;
+        # under `no-community`, none, so the run reaches the route oracle.
+        accepted = idle_accepted(blocks.sent, CONTROL)
+        wait_for("router holds every block", lambda c: idle_caught_up(c, base, accepted),
                  300, 0.5)
         rows, summary = judge_blocks(blocks.sent, args.out, year)
     finally:
@@ -844,14 +866,16 @@ def main():
     args = ap.parse_args()
     global CONTROL
     CONTROL = getattr(args, "control", None)
-    status = 0
+    status, stopped, cleanup_failed = 0, None, False
     try:
         args.fn(args)
     except (Stop, KeyboardInterrupt) as e:
-        print(f"measure.py: stopped: {e or 'interrupted'}", file=sys.stderr)
+        stopped = str(e) or "interrupted"
+        print(f"measure.py: stopped: {stopped}", file=sys.stderr)
         status = 1
     except Exception as e:  # an unexpected failure is still cleaned up
-        print(f"measure.py: failed: {e!r}", file=sys.stderr)
+        stopped = f"failed: {e!r}"
+        print(f"measure.py: {stopped}", file=sys.stderr)
         status = 1
     finally:
         # Leave no block behind: the next run requires none. Stop every
@@ -866,10 +890,15 @@ def main():
                 rpc(name, ["route", "withdraw", prefix])
                 LIVE.discard((name, prefix))
             except Exception as w:  # report, and go on with the rest
-                status = 1
+                cleanup_failed = True
                 print(f"measure.py: could not withdraw {prefix} from {name}: {w}",
                       file=sys.stderr)
-    sys.exit(status)
+    if CONTROL:
+        # A control's run is meant to stop; it passes if it stopped on the
+        # check the control breaks.
+        status, message = control_verdict(CONTROL, stopped)
+        print(f"measure.py: {message}", file=sys.stderr)
+    sys.exit(1 if cleanup_failed else status)
 
 
 if __name__ == "__main__":

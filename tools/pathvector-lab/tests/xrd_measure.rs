@@ -20,5 +20,5 @@ fn xrd_measure_milestones() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(out.status.success(), "test_measure.py failed:\n{text}");
-    assert!(text.contains("Ran 11 tests"), "unexpected output:\n{text}");
+    assert!(text.contains("Ran 14 tests"), "unexpected output:\n{text}");
 }

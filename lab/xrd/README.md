@@ -337,13 +337,22 @@ reason and exit status 1; any urgent routes still originated are withdrawn.
 
 ### Negative controls
 
-`measure.py idle --control <name>` breaks one thing; the run must stop with
-the reason.
+`measure.py idle --control <name>` breaks one thing. The run must stop on
+the check that thing breaks: `measure.py` then reports the control passed
+and exits 0. A stop on any other check, or a run that completes, fails the
+control (exit 1).
 
 | Control | Breaks | Must stop on |
 |---|---|---|
 | `no-community` | urgent routes sent without the block community, so the router's policy drops them | the route oracle: "not a best BGP route with 64496:666 on the router" |
 | `late-clock` | each RPC time recorded 1 s late, so the router's install time reads before it | the time-order check: "router times out of order" |
+
+Under `no-community` the router accepts no block, so the idle run's
+convergence wait expects none and the run reaches the route oracle. The
+policy drops each route outright, so the oracle fails on the route's
+absence; the community clause on its own cannot be isolated. With the
+oracle's BGP check removed, the control fails: the run stops on the RIB
+check instead.
 
 ## Results
 

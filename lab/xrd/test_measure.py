@@ -182,5 +182,36 @@ class IdleWait(unittest.TestCase):
                                                base, self.SENT))
 
 
+class Controls(unittest.TestCase):
+    """A negative control's run must reach the check it breaks and stop on
+    it; stopping elsewhere (a convergence wait timing out) proves nothing."""
+
+    SENT = IdleWait.SENT
+
+    def test_no_community_waits_for_no_block_so_it_reaches_the_route_oracle(self):
+        # The router's policy drops every block: it holds what it held.
+        base = poll(1.0, 1.5, 1000, 0, 1000, 1000)
+        accepted = measure.idle_accepted(self.SENT, "no-community")
+        self.assertTrue(measure.idle_caught_up(poll(5.0, 5.5, 1000, 0, 1000, 1000),
+                                               base, accepted))
+
+    def test_other_runs_wait_for_every_block(self):
+        for control in (None, "late-clock"):
+            self.assertEqual(measure.idle_accepted(self.SENT, control), self.SENT)
+
+    def test_a_control_passes_only_on_its_own_check(self):
+        for control, reason in measure.CONTROL_REASON.items():
+            ok, _ = measure.control_verdict(control, f"198.19.0.1/32: {reason} ...")
+            self.assertEqual(ok, 0, control)
+        wrong = [("no-community", "router holds every block: not within 300 s; last {}"),
+                 ("no-community", "198.19.0.1/32: not in the router's RIB via Null0"),
+                 ("late-clock", "198.19.0.1/32: not a best BGP route with 64496:666"),
+                 ("late-clock", None)]
+        for control, stopped in wrong:
+            status, message = measure.control_verdict(control, stopped)
+            self.assertEqual(status, 1, (control, stopped))
+            self.assertIn("FAILED", message)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
