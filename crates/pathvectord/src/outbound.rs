@@ -753,6 +753,19 @@ pub(crate) struct Withheld<A: IpAddress>(pub(crate) Vec<Nlri<A>>);
 /// The longest IPv4 NLRI on the wire: a length octet and four of prefix.
 const MAX_NLRI_V4_LEN: usize = 5;
 
+/// The longest IPv6 NLRI on the wire: a length octet and sixteen of prefix.
+const MAX_NLRI_V6_LEN: usize = 17;
+
+/// [`PackedUpdate::open`]: the group ran out (`last`) with `room` left for a
+/// prefix of the family's longest length.
+fn open_if(last: bool, room: bool) -> bool {
+    #[cfg(test)]
+    if crate::daemon::mutants::active(crate::daemon::mutants::Mutant::ExactlyFullIsOpen) {
+        return last;
+    }
+    last && room
+}
+
 /// Length of an UPDATE carrying `attributes` and no NLRI, as encoded for a
 /// session whose AS numbers are `asn_width` wide.
 fn update_len_with_attributes(attributes: &[PathAttribute], asn_width: AsnWidth) -> usize {
@@ -792,6 +805,12 @@ fn warn_withheld(peer: IpAddr, family: &str, prefixes: usize, max_len: usize) {
 pub(crate) struct PackedUpdate<A: IpAddress> {
     pub(crate) message: UpdateMessage,
     pub(crate) prefixes: Vec<Nlri<A>>,
+    /// The UPDATE ended because its group (its withdrawals, or the
+    /// announcements with its attributes) ran out of prefixes, and a prefix
+    /// of the family's longest length would still have fitted: more of the
+    /// group could have joined it. One the group filled exactly is not open.
+    /// The pump's flush rule may hold an open UPDATE back (`daemon::pump`).
+    pub(crate) open: bool,
 }
 
 /// What [`pack_updates`] or [`pack_updates_v6`] made of a batch of decisions.
@@ -819,9 +838,10 @@ type Pending<A> = std::iter::Peekable<std::vec::IntoIter<Nlri<A>>>;
 /// building too: only the UPDATE being sent exists at any time, besides the
 /// grouped prefixes not yet packed.
 ///
-/// [`UpdatePackerV4::new`] and [`UpdatePackerV6::new`] group the decisions and
-/// set aside routes too large to send; iterating yields the withdrawals, then
-/// each attribute group's announcements.
+/// [`Grouping::finish`] (in tests, also `UpdatePackerV4::new` and
+/// `UpdatePackerV6::new`) makes one from grouped decisions, with routes too
+/// large to send set aside; iterating yields the withdrawals, then each
+/// attribute group's announcements.
 pub(crate) struct UpdatePacker<D: OutboundDecision, G> {
     max_len: usize,
     withdrawals: Pending<D::Addr>,
@@ -862,6 +882,16 @@ impl<D: OutboundDecision, G> UpdatePacker<D, G> {
             let (group, nlris) = self.groups.next()?;
             self.current = Some((group, nlris.into_iter().peekable()));
         }
+    }
+
+    /// Whether every UPDATE has been built: the last one taken was the last.
+    pub(crate) fn is_done(&mut self) -> bool {
+        self.withdrawals.peek().is_none()
+            && self
+                .current
+                .as_mut()
+                .is_none_or(|(_, nlris)| nlris.peek().is_none())
+            && self.groups.len() == 0
     }
 
     /// The prefixes whose route does not fit one UPDATE. They are among the
@@ -953,6 +983,10 @@ impl Iterator for UpdatePackerV4 {
                     announced: vec![],
                 },
                 prefixes: batch,
+                open: open_if(
+                    self.withdrawals.peek().is_none(),
+                    batch_bytes + MAX_NLRI_V4_LEN <= max_len,
+                ),
             });
         }
 
@@ -967,7 +1001,9 @@ impl Iterator for UpdatePackerV4 {
             batch.push(nlri);
         }
         // The group's last UPDATE takes its attributes; the others copy them.
-        let attributes = if nlris.peek().is_none() {
+        let last = nlris.peek().is_none();
+        let open = open_if(last, batch_bytes + MAX_NLRI_V4_LEN <= max_len);
+        let attributes = if last {
             std::mem::take(&mut group.attrs)
         } else {
             group.attrs.clone()
@@ -980,6 +1016,7 @@ impl Iterator for UpdatePackerV4 {
                 announced: batch.clone(),
             },
             prefixes: batch,
+            open,
         })
     }
 }
@@ -1054,14 +1091,136 @@ pub(crate) fn pack_updates(
     })
 }
 
-// (encoded-attribute-bytes, attribute-list, a route of the group, nlris-to-announce)
-type AnnounceGroup = (
-    Vec<u8>,
-    Vec<PathAttribute>,
-    Route<Ipv4Addr>,
-    Vec<Nlri<Ipv4Addr>>,
-);
+/// Groups decisions for an [`UpdatePacker`] one at a time, so that a caller
+/// that builds its decisions in paced steps (the pump, `daemon::pump`) groups
+/// each as it builds it, in the same step, instead of all of them after its
+/// last reading of the clock. [`finish`](Self::finish) is linear in the number
+/// of groups and encodes nothing.
+pub(crate) trait Grouping {
+    type Decision: OutboundDecision;
+    type Group;
 
+    /// Adds one decision. A caller gives at most one per prefix: the pump's
+    /// batches come from its pending sets, which hold each prefix once; other
+    /// callers (tests) go through `retain_last_per_nlri` first. RFC 7606 §5.3: a
+    /// prefix appears at most once per UPDATE.
+    fn push(&mut self, decision: Self::Decision);
+
+    /// The packer for what was pushed.
+    fn finish(self) -> UpdatePacker<Self::Decision, Self::Group>;
+}
+
+/// The attribute groups of a batch of IPv4 decisions, made as each is pushed.
+pub(crate) struct GroupingV4 {
+    peer_ip: IpAddr,
+    max_len: usize,
+    peer_type: PeerType,
+    peer_four_byte: bool,
+    withdrawals: Vec<Nlri<Ipv4Addr>>,
+    groups: Vec<(V4Group, Vec<Nlri<Ipv4Addr>>)>,
+    /// Group lookup by encoded attributes. A batch is usually a few groups,
+    /// but a full-table dump is one per distinct attribute set (~170k for an
+    /// Internet table), where a linear search made the dump quadratic.
+    group_of: HashMap<Vec<u8>, usize>,
+    withheld: Vec<Nlri<Ipv4Addr>>,
+    /// Every prefix pushed, to check the one-per-prefix contract.
+    #[cfg(test)]
+    seen: HashSet<Nlri<Ipv4Addr>>,
+}
+
+impl GroupingV4 {
+    pub(crate) fn new(
+        peer_ip: IpAddr,
+        max_len: usize,
+        peer_type: PeerType,
+        peer_four_byte: bool,
+    ) -> Self {
+        Self {
+            peer_ip,
+            max_len,
+            peer_type,
+            peer_four_byte,
+            withdrawals: Vec::new(),
+            groups: Vec::new(),
+            group_of: HashMap::new(),
+            withheld: Vec::new(),
+            #[cfg(test)]
+            seen: HashSet::new(),
+        }
+    }
+}
+
+impl Grouping for GroupingV4 {
+    type Decision = PrefixDecision;
+    type Group = V4Group;
+
+    fn push(&mut self, decision: PrefixDecision) {
+        #[cfg(test)]
+        if let Some(nlri) = decision.nlri() {
+            assert!(self.seen.insert(nlri), "{nlri} pushed twice in one batch");
+        }
+        match decision {
+            PrefixDecision::Withdraw(nlri) => self.withdrawals.push(nlri),
+            PrefixDecision::Announce(route) => {
+                let attrs = route_to_attributes(&route, self.peer_type, self.peer_four_byte);
+                let attr_bytes = encode_attributes(&attrs);
+                let nlri = route.nlri;
+                let i = if let Some(&i) = self.group_of.get(&attr_bytes) {
+                    i
+                } else {
+                    // `attr_bytes` is the four-octet encoding, which is never
+                    // shorter than what goes on the wire. Only when it leaves
+                    // no room is the group worth encoding again to measure it
+                    // exactly.
+                    let mut base = UPDATE_FIXED_OVERHEAD + attr_bytes.len();
+                    if base + MAX_NLRI_V4_LEN > self.max_len {
+                        base = update_len_with_attributes(
+                            &attrs,
+                            session_asn_width(self.peer_four_byte),
+                        );
+                    }
+                    let i = self.groups.len();
+                    self.group_of.insert(attr_bytes, i);
+                    let group = V4Group {
+                        base,
+                        attrs,
+                        template: route,
+                    };
+                    self.groups.push((group, Vec::new()));
+                    i
+                };
+                let (group, nlris) = &mut self.groups[i];
+                // RFC 4271 §9.2: a route too large for one UPDATE even on its
+                // own is set aside, to become a withdrawal. (Never so while
+                // the estimate above leaves room for the longest NLRI.)
+                if group.base + nlri_encoded_len(&nlri) > self.max_len {
+                    self.withheld.push(nlri);
+                } else {
+                    nlris.push(nlri);
+                }
+            }
+            PrefixDecision::NoChange => {}
+        }
+    }
+
+    fn finish(mut self) -> UpdatePackerV4 {
+        if !self.withheld.is_empty() {
+            warn_withheld(self.peer_ip, "IPv4", self.withheld.len(), self.max_len);
+            self.withdrawals.extend_from_slice(&self.withheld);
+        }
+        // A group whose every route was withheld sends nothing.
+        self.groups.retain(|(_, nlris)| !nlris.is_empty());
+        UpdatePacker {
+            max_len: self.max_len,
+            withdrawals: self.withdrawals.into_iter().peekable(),
+            groups: self.groups.into_iter(),
+            current: None,
+            withheld: self.withheld,
+        }
+    }
+}
+
+#[cfg(test)]
 impl UpdatePackerV4 {
     /// Groups `decisions` for packing.
     ///
@@ -1085,74 +1244,12 @@ impl UpdatePackerV4 {
         peer_type: PeerType,
         peer_four_byte: bool,
     ) -> Self {
-        let mut withdrawals: Vec<Nlri<Ipv4Addr>> = Vec::new();
-        let mut announce_groups: Vec<AnnounceGroup> = Vec::new();
-        // Group lookup by encoded attributes. A batch is usually a few groups,
-        // but a full-table dump is one per distinct attribute set (~170k for an
-        // Internet table), where a linear search made the dump quadratic.
-        let mut group_of: HashMap<Vec<u8>, usize> = HashMap::new();
-
         retain_last_per_nlri(&mut decisions);
+        let mut grouping = GroupingV4::new(peer_ip, max_len, peer_type, peer_four_byte);
         for decision in decisions {
-            match decision {
-                PrefixDecision::Withdraw(nlri) => withdrawals.push(nlri),
-                PrefixDecision::Announce(route) => {
-                    let attrs = route_to_attributes(&route, peer_type, peer_four_byte);
-                    let attr_bytes = encode_attributes(&attrs);
-                    if let Some(&i) = group_of.get(&attr_bytes) {
-                        announce_groups[i].3.push(route.nlri);
-                    } else {
-                        group_of.insert(attr_bytes.clone(), announce_groups.len());
-                        let nlris = vec![route.nlri];
-                        announce_groups.push((attr_bytes, attrs, route, nlris));
-                    }
-                }
-                PrefixDecision::NoChange => {}
-            }
+            grouping.push(decision);
         }
-
-        // ── Set aside routes that cannot be sent at all ───────────────────────
-        // Done before the withdrawals are packed, because these become
-        // withdrawals.
-        let asn_width = session_asn_width(peer_four_byte);
-        let mut withheld = Vec::new();
-        let announce_groups: Vec<_> = announce_groups
-            .into_iter()
-            .map(|(attr_bytes, attrs, template, mut nlris)| {
-                // `attr_bytes` is the four-octet encoding, which is never
-                // shorter than what goes on the wire. Only when it leaves no
-                // room is the group worth encoding again to measure it exactly.
-                let mut base = UPDATE_FIXED_OVERHEAD + attr_bytes.len();
-                if base + MAX_NLRI_V4_LEN > max_len {
-                    base = update_len_with_attributes(&attrs, asn_width);
-                    nlris.retain(|nlri| {
-                        let fits = base + nlri_encoded_len(nlri) <= max_len;
-                        if !fits {
-                            withheld.push(*nlri);
-                        }
-                        fits
-                    });
-                }
-                let group = V4Group {
-                    base,
-                    attrs,
-                    template,
-                };
-                (group, nlris)
-            })
-            .collect();
-        if !withheld.is_empty() {
-            warn_withheld(peer_ip, "IPv4", withheld.len(), max_len);
-            withdrawals.extend_from_slice(&withheld);
-        }
-
-        Self {
-            max_len,
-            withdrawals: withdrawals.into_iter().peekable(),
-            groups: announce_groups.into_iter(),
-            current: None,
-            withheld,
-        }
+        grouping.finish()
     }
 }
 
@@ -1206,6 +1303,7 @@ pub(crate) trait OutboundDecision {
 ///
 /// `NoChange` supersedes nothing — the Adj-RIB-Out did not move, so an earlier
 /// buffered decision still has to reach the peer.
+#[cfg(test)]
 fn retain_last_per_nlri<D: OutboundDecision>(decisions: &mut Vec<D>) {
     let mut seen = HashSet::with_capacity(decisions.len());
     decisions.reverse();
@@ -1378,6 +1476,10 @@ impl Iterator for UpdatePackerV6 {
             return Some(PackedUpdate {
                 message: mp_unreach_v6(&batch),
                 prefixes: batch,
+                open: open_if(
+                    self.withdrawals.peek().is_none(),
+                    batch_bytes + MAX_NLRI_V6_LEN <= max_len,
+                ),
             });
         }
 
@@ -1398,7 +1500,12 @@ impl Iterator for UpdatePackerV6 {
             batch.push(nlri);
         }
         // The group's last UPDATE takes its attributes; the others copy them.
-        let attributes = if nlris.peek().is_none() {
+        let last = nlris.peek().is_none();
+        let open = open_if(
+            last,
+            group.framing.message_len(nlri_bytes + MAX_NLRI_V6_LEN) <= max_len,
+        );
+        let attributes = if last {
             std::mem::take(&mut group.attrs)
         } else {
             group.attrs.clone()
@@ -1407,6 +1514,7 @@ impl Iterator for UpdatePackerV6 {
         Some(PackedUpdate {
             message: mp_reach_v6(attributes, group.next_hop, &batch),
             prefixes: batch,
+            open,
         })
     }
 }
@@ -1429,6 +1537,112 @@ pub(crate) fn pack_updates_v6(
     })
 }
 
+/// The attribute groups of a batch of IPv6 decisions, made as each is
+/// pushed. See [`GroupingV4`].
+pub(crate) struct GroupingV6 {
+    peer_ip: IpAddr,
+    max_len: usize,
+    peer_type: PeerType,
+    peer_four_byte: bool,
+    withdrawals: Vec<Nlri<Ipv6Addr>>,
+    groups: Vec<(V6Group, Vec<Nlri<Ipv6Addr>>)>,
+    /// See `GroupingV4::group_of`. RFC 4760 §3: the next hop in
+    /// MP_REACH_NLRI applies to every prefix listed in it, so it is part of
+    /// what makes a group.
+    group_of: HashMap<(Vec<u8>, NextHop), usize>,
+    withheld: Vec<Nlri<Ipv6Addr>>,
+    #[cfg(test)]
+    seen: HashSet<Nlri<Ipv6Addr>>,
+}
+
+impl GroupingV6 {
+    pub(crate) fn new(
+        peer_ip: IpAddr,
+        max_len: usize,
+        peer_type: PeerType,
+        peer_four_byte: bool,
+    ) -> Self {
+        Self {
+            peer_ip,
+            max_len,
+            peer_type,
+            peer_four_byte,
+            withdrawals: Vec::new(),
+            groups: Vec::new(),
+            group_of: HashMap::new(),
+            withheld: Vec::new(),
+            #[cfg(test)]
+            seen: HashSet::new(),
+        }
+    }
+}
+
+impl Grouping for GroupingV6 {
+    type Decision = PrefixDecisionV6;
+    type Group = V6Group;
+
+    fn push(&mut self, decision: PrefixDecisionV6) {
+        #[cfg(test)]
+        if let Some(nlri) = decision.nlri() {
+            assert!(self.seen.insert(nlri), "{nlri} pushed twice in one batch");
+        }
+        match decision {
+            PrefixDecisionV6::Withdraw(nlri) => self.withdrawals.push(nlri),
+            PrefixDecisionV6::Announce(route) => {
+                let (attrs, mp_reach) =
+                    route_v6_to_attributes(&route, self.peer_type, self.peer_four_byte);
+                let next_hop = mp_reach.next_hop;
+                let key = (encode_attributes(&attrs), next_hop);
+                let nlri = route.nlri;
+                let i = if let Some(&i) = self.group_of.get(&key) {
+                    i
+                } else {
+                    // Measured with the session's AS width: AS_PATH is shorter
+                    // toward a two-octet peer.
+                    let framing = MpReachFraming::new(
+                        &attrs,
+                        next_hop,
+                        session_asn_width(self.peer_four_byte),
+                    );
+                    let i = self.groups.len();
+                    self.group_of.insert(key, i);
+                    let group = V6Group {
+                        framing,
+                        next_hop,
+                        attrs,
+                        template: route,
+                    };
+                    self.groups.push((group, Vec::new()));
+                    i
+                };
+                let (group, nlris) = &mut self.groups[i];
+                if group.framing.message_len(nlri_v6_encoded_len(&nlri)) > self.max_len {
+                    self.withheld.push(nlri);
+                } else {
+                    nlris.push(nlri);
+                }
+            }
+            PrefixDecisionV6::NoChange => {}
+        }
+    }
+
+    fn finish(mut self) -> UpdatePackerV6 {
+        if !self.withheld.is_empty() {
+            warn_withheld(self.peer_ip, "IPv6", self.withheld.len(), self.max_len);
+            self.withdrawals.extend_from_slice(&self.withheld);
+        }
+        self.groups.retain(|(_, nlris)| !nlris.is_empty());
+        UpdatePacker {
+            max_len: self.max_len,
+            withdrawals: self.withdrawals.into_iter().peekable(),
+            groups: self.groups.into_iter(),
+            current: None,
+            withheld: self.withheld,
+        }
+    }
+}
+
+#[cfg(test)]
 impl UpdatePackerV6 {
     /// IPv6 equivalent of [`UpdatePackerV4::new`], for UPDATEs using
     /// MP_REACH_NLRI / MP_UNREACH_NLRI attributes (RFC 4760).
@@ -1444,81 +1658,12 @@ impl UpdatePackerV6 {
         peer_type: PeerType,
         peer_four_byte: bool,
     ) -> Self {
-        // ((encoded-attr-bytes, next-hop), attributes without MP_REACH_NLRI,
-        //  a route of the group, nlris)
-        type AnnounceGroupV6 = (
-            (Vec<u8>, NextHop),
-            Vec<PathAttribute>,
-            Route<Ipv6Addr>,
-            Vec<Nlri<Ipv6Addr>>,
-        );
-
-        let mut withdrawals: Vec<Nlri<Ipv6Addr>> = Vec::new();
-        let mut announce_groups: Vec<AnnounceGroupV6> = Vec::new();
-        // See `UpdatePackerV4::new`: indexed, not searched, so a full dump is
-        // linear.
-        let mut group_of: HashMap<(Vec<u8>, NextHop), usize> = HashMap::new();
-
         retain_last_per_nlri(&mut decisions);
+        let mut grouping = GroupingV6::new(peer_ip, max_len, peer_type, peer_four_byte);
         for decision in decisions {
-            match decision {
-                PrefixDecisionV6::Withdraw(nlri) => withdrawals.push(nlri),
-                PrefixDecisionV6::Announce(route) => {
-                    let (attrs, mp_reach) =
-                        route_v6_to_attributes(&route, peer_type, peer_four_byte);
-                    // RFC 4760 §3: the next hop in MP_REACH_NLRI applies to
-                    // every prefix listed in it, so it is part of what makes a
-                    // group.
-                    let key = (encode_attributes(&attrs), mp_reach.next_hop);
-                    if let Some(&i) = group_of.get(&key) {
-                        announce_groups[i].3.push(route.nlri);
-                    } else {
-                        group_of.insert(key.clone(), announce_groups.len());
-                        let nlris = vec![route.nlri];
-                        announce_groups.push((key, attrs, route, nlris));
-                    }
-                }
-                PrefixDecisionV6::NoChange => {}
-            }
+            grouping.push(decision);
         }
-
-        // ── Set aside routes that cannot be sent at all ───────────────────────
-        // Done before the withdrawals are packed, because these become
-        // withdrawals.
-        let asn_width = session_asn_width(peer_four_byte);
-        let mut withheld = Vec::new();
-        let announce_groups: Vec<_> = announce_groups
-            .into_iter()
-            .map(|((_, next_hop), attrs, template, mut nlris)| {
-                let framing = MpReachFraming::new(&attrs, next_hop, asn_width);
-                nlris.retain(|nlri| {
-                    let fits = framing.message_len(nlri_v6_encoded_len(nlri)) <= max_len;
-                    if !fits {
-                        withheld.push(*nlri);
-                    }
-                    fits
-                });
-                let group = V6Group {
-                    framing,
-                    next_hop,
-                    attrs,
-                    template,
-                };
-                (group, nlris)
-            })
-            .collect();
-        if !withheld.is_empty() {
-            warn_withheld(peer_ip, "IPv6", withheld.len(), max_len);
-            withdrawals.extend_from_slice(&withheld);
-        }
-
-        Self {
-            max_len,
-            withdrawals: withdrawals.into_iter().peekable(),
-            groups: announce_groups.into_iter(),
-            current: None,
-            withheld,
-        }
+        grouping.finish()
     }
 }
 

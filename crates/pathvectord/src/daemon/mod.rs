@@ -251,6 +251,9 @@ mod session_task_death_tests;
 mod outbound_model_tests;
 #[cfg(test)]
 mod outbound_pacing_tests;
+// The pump's hold budget and UPDATE packing (ADR-068).
+#[cfg(test)]
+mod outbound_packing_tests;
 
 pub(crate) use advertised_next_hop::{Unmet, UnmetNextHop};
 pub(crate) use bootstrap::{Exit, run};

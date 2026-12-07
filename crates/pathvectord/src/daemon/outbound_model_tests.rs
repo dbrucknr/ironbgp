@@ -845,7 +845,10 @@ fn both_families_later_changes_are_served_during_a_walk() {
     use pathvector_session::message::{Capability, PathAttribute};
     use std::net::Ipv6Addr;
 
-    const DUMP: u16 = 100;
+    // Longer than a walk's first step, which visits three UPDATEs' worth at
+    // the size guess for an IPv4 UPDATE of 4,096 octets (814 prefixes, ADR-068):
+    // the walks must still be under way after the steps below.
+    const DUMP: u16 = 3_000;
     let v6_route = |i: u16, med: u32| {
         RouteBuilder::new(
             Nlri::new(Ipv6Addr::new(0x2001, 0xdb8, i, 0, 0, 0, 0, 0), 48).unwrap(),
@@ -886,7 +889,7 @@ fn both_families_later_changes_are_served_during_a_walk() {
             (0..DUMP)
                 .map(|i| {
                     route_for(
-                        Nlri::new(Ipv4Addr::new(10, 0, u8::try_from(i).unwrap(), 0), 24).unwrap(),
+                        Nlri::new(Ipv4Addr::from(0x0a00_0000 + (u32::from(i) << 8)), 24).unwrap(),
                         1000 + u32::from(i),
                     )
                 })

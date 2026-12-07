@@ -174,6 +174,24 @@
 //!
 //! Both are internal constants: nothing yet shows a deployment needs others.
 //!
+//! **How far past T a hold can run (ADR-068).** Every kind of work under the
+//! lock is paced by the clock: a walk visit, a decision built from the
+//! Adj-RIB-Out and grouped with its UPDATE's attributes (one unit, so the
+//! attribute encoding is paced too), and each UPDATE handed to the session.
+//! The clock is read at least every [`TIME_CHECK`] (16) units, and each
+//! reading predicts the next: the hold ends once the time left is less than
+//! the last stretch between readings took ([`HoldBudget::check`]). So a hold
+//! runs past T only by as much as one stretch takes longer than the one
+//! before it: at most the work between two readings, which is 16 units of
+//! the costliest kind (a walk visit, 0.5 µs on average and up to 1.9 µs in
+//! the slowest steps measured at 3M routes: some 30 µs), or one UPDATE handed
+//! over (removing its prefixes from the pending set, about 25 ns each: some
+//! 20 µs for 810 prefixes). The pump's own end (publishing metrics, the
+//! Adj-RIB-Out gauge) comes after the last reading and is a few lookups.
+//! Before ADR-068 the stride was 64 units, a reading ended the hold only
+//! once T had passed, and a window's attribute encoding ran unpaced after
+//! the last reading: 0.15–0.42 ms; release holds reached 2.42 ms.
+//!
 //! One cost is not per prefix: a hash table that grows moves every entry in
 //! one hold. The Adj-RIB-Out is therefore sized for the table when the
 //! initial walk starts, while it is still empty (`deferral.rs`); a
@@ -206,8 +224,30 @@ pub(crate) const HOLD_TIME: Duration = Duration::from_millis(2);
 /// all, in one hold. See the module documentation.
 pub(crate) const HOLD_PREFIXES: usize = 4_096;
 
-/// How many prefixes pass between readings of the clock.
-pub(crate) const TIME_CHECK: usize = 64;
+/// How many units of work (prefixes visited by a walk, decisions built and
+/// grouped, prefixes put in UPDATEs) pass between readings of the clock.
+///
+/// A hold can run past its time by at most the work between two readings
+/// (see [`HoldBudget::check`]), so this bounds that overrun: at most
+/// `TIME_CHECK` units of the costliest kind. Measured in a release build
+/// (ADR-068): a walk visit costs 0.5 µs on average and 1.3–1.9 µs in the
+/// slowest steps of a 3M-route table (cache misses), a decision with its
+/// grouping 0.23 µs, a reading of the clock about 20 ns. At 16 the work
+/// between readings is at most some 30 µs (1.5 % of [`HOLD_TIME`]) and the
+/// readings cost under 0.5 % of the cheapest unit's time. At 64, as before
+/// ADR-068, it was some 120 µs. A size, not a correctness bound: any value of
+/// at least 1 keeps every hold finite and every pump progressing.
+pub(crate) const TIME_CHECK: usize = 16;
+
+/// [`TIME_CHECK`]; or 64, the stride before ADR-068, under
+/// `Mutant::HoldCheckEvery64` (test builds only).
+fn stride() -> usize {
+    #[cfg(test)]
+    if super::mutants::active(super::mutants::Mutant::HoldCheckEvery64) {
+        return 64;
+    }
+    TIME_CHECK
+}
 
 /// What one hold of the state lock may do: [`HOLD_TIME`] and
 /// [`HOLD_PREFIXES`] in the daemon. Tests set others.
@@ -242,18 +282,139 @@ impl Default for HoldLimits {
     }
 }
 
+/// A kind of work a hold does between readings of the clock (see
+/// [`hold_work`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldUnit {
+    /// A prefix visited by a walk step.
+    Visited = 0,
+    /// A pending prefix whose decision was built from the Adj-RIB-Out.
+    Decided = 1,
+    /// A decision added to its UPDATE's attribute group (encoding its
+    /// attributes).
+    Grouped = 2,
+    /// An UPDATE handed to the session.
+    Sent = 3,
+}
+
+/// Notes `n` units of `unit` work done under the state lock. Nothing outside
+/// test builds, where `hold_trace` records the most of each kind done
+/// between two readings of the clock: the work a hold can do past its time.
+#[inline]
+pub(crate) fn hold_work(unit: HoldUnit, n: usize) {
+    #[cfg(test)]
+    hold_trace::work(unit, n);
+    #[cfg(not(test))]
+    let _ = (unit, n);
+}
+
+/// The clock a hold reads.
+fn hold_now() -> Instant {
+    #[cfg(test)]
+    return hold_trace::now();
+    #[cfg(not(test))]
+    Instant::now()
+}
+
+/// Test builds' record of the work between readings of the clock, on this
+/// thread, and a clock tests can move forward.
+#[cfg(test)]
+pub(crate) mod hold_trace {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    use super::HoldUnit;
+
+    thread_local! {
+        static SINCE_READ: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
+        static MOST: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
+        static AHEAD: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        static FROZEN: Cell<Option<Instant>> = const { Cell::new(None) };
+        static HELD_BACK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The pump's flush rule held back an UPDATE of `n` prefixes: built,
+    /// then left pending, so the work of building it is done again.
+    pub(crate) fn held_back(n: usize) {
+        HELD_BACK.set(HELD_BACK.get() + n);
+    }
+
+    /// The prefixes held back since the last call; starts counting again.
+    pub(crate) fn take_held_back() -> usize {
+        HELD_BACK.replace(0)
+    }
+
+    pub(super) fn work(unit: HoldUnit, n: usize) {
+        let mut since = SINCE_READ.get();
+        since[unit as usize] += n;
+        SINCE_READ.set(since);
+        let mut most = MOST.get();
+        most[unit as usize] = most[unit as usize].max(since[unit as usize]);
+        MOST.set(most);
+    }
+
+    /// The clock, plus however far [`advance`] has moved it; while
+    /// [`freeze`] holds, only that. Each reading starts a new count of the
+    /// work between readings.
+    pub(super) fn now() -> Instant {
+        SINCE_READ.set([0; 4]);
+        FROZEN.get().unwrap_or_else(Instant::now) + AHEAD.get()
+    }
+
+    /// Stops this thread's hold clock until the guard drops: it then moves
+    /// only by [`advance`], so a verdict on time sees the work a test
+    /// injects, never how long the test thread ran or waited for a CPU.
+    pub(crate) fn freeze() -> Frozen {
+        FROZEN.set(Some(Instant::now()));
+        Frozen
+    }
+
+    /// Restarts the clock [`freeze`] stopped.
+    pub(crate) struct Frozen;
+
+    impl Drop for Frozen {
+        fn drop(&mut self) {
+            FROZEN.set(None);
+        }
+    }
+
+    /// Moves this thread's hold clock forward by `by`.
+    pub(crate) fn advance(by: Duration) {
+        AHEAD.set(AHEAD.get() + by);
+    }
+
+    /// The most units of each kind ([`HoldUnit`] as index) done between two
+    /// readings of the clock since the last call; starts counting again.
+    pub(crate) fn take_most() -> [usize; 4] {
+        SINCE_READ.set([0; 4]);
+        MOST.replace([0; 4])
+    }
+}
+
 /// What is left of one hold's [`HoldLimits`].
+///
+/// The clock is read every [`TIME_CHECK`] units of work, and at a few fixed
+/// points. Each reading also predicts the next: the hold is over once the
+/// time left is less than the last stretch between readings took
+/// ([`check`](Self::check)). So with work of steady cost a hold ends before
+/// its time, not one stretch after it; it runs past its time only by as much
+/// as a stretch takes longer than the one before it, at most [`TIME_CHECK`]
+/// units of the costliest work or one UPDATE handed to the session.
 #[derive(Debug)]
 pub(crate) struct HoldBudget {
     deadline: Instant,
     left: usize,
     since_check: usize,
     spent: bool,
+    /// When the clock was last read.
+    read_at: Instant,
+    /// How long the last stretch between two readings took.
+    stretch: Duration,
 }
 
 impl HoldBudget {
     pub(crate) fn new(limits: HoldLimits) -> Self {
-        let now = Instant::now();
+        let now = hold_now();
         Self {
             deadline: now
                 .checked_add(limits.time)
@@ -261,6 +422,8 @@ impl HoldBudget {
             left: limits.prefixes,
             since_check: 0,
             spent: limits.prefixes == 0,
+            read_at: now,
+            stretch: Duration::ZERO,
         }
     }
 
@@ -281,7 +444,7 @@ impl HoldBudget {
         self.since_check += n;
         if self.left == 0 {
             self.spent = true;
-        } else if self.since_check >= TIME_CHECK {
+        } else if self.since_check >= stride() {
             self.check();
         }
     }
@@ -291,7 +454,7 @@ impl HoldBudget {
     /// [`TIME_CHECK`] of them. Returns whether the hold is over.
     pub(crate) fn pace(&mut self, n: usize) -> bool {
         self.since_check += n;
-        if self.since_check >= TIME_CHECK {
+        if self.since_check >= stride() {
             self.check();
         }
         self.spent
@@ -302,26 +465,42 @@ impl HoldBudget {
     /// send and would otherwise spend the whole hold. Hand it back with
     /// [`absorb`](Self::absorb).
     pub(crate) fn half(&self) -> Self {
-        let now = Instant::now();
+        let now = hold_now();
         let left = self.left();
+        let deadline = now + self.deadline.saturating_duration_since(now) / 2;
         Self {
-            deadline: now + self.deadline.saturating_duration_since(now) / 2,
+            deadline,
             left: left / 2,
             since_check: 0,
-            spent: left / 2 == 0 || now >= self.deadline,
+            spent: left / 2 == 0 || now + self.stretch >= deadline,
+            read_at: now,
+            stretch: self.stretch,
         }
     }
 
     /// Counts what `part`, taken by [`half`](Self::half), handled.
     pub(crate) fn absorb(&mut self, part: &Self, taken: usize) {
+        self.read_at = part.read_at;
+        self.stretch = part.stretch;
         self.spend(taken.saturating_sub(part.left()));
         self.check();
     }
 
-    /// Reads the clock now.
+    /// Reads the clock now: the hold is over if the time left is less than
+    /// the last stretch between readings took, so that the next stretch is
+    /// not expected to end past the deadline.
     pub(crate) fn check(&mut self) {
         self.since_check = 0;
-        if Instant::now() >= self.deadline {
+        let now = hold_now();
+        #[cfg(test)]
+        let predicted = !super::mutants::active(super::mutants::Mutant::HoldCheckUnpredicted);
+        #[cfg(not(test))]
+        let predicted = true;
+        if predicted {
+            self.stretch = now.saturating_duration_since(self.read_at);
+        }
+        self.read_at = now;
+        if now + self.stretch >= self.deadline {
             self.spent = true;
         }
     }
@@ -521,25 +700,37 @@ impl<A: IpAddress> DirtySet<A> {
 
     /// Up to `n` pending prefixes, oldest first, with their entries. They stay
     /// pending.
+    #[cfg(test)]
     pub(crate) fn window(&mut self, n: usize) -> Vec<(Nlri<A>, Entry)> {
         self.window_before(n, None)
     }
 
-    /// Up to `n` pending prefixes, oldest first, with their entries, of those
-    /// marked before `before` if it is given. They stay pending.
-    pub(crate) fn window_before(&mut self, n: usize, before: Option<u64>) -> Vec<(Nlri<A>, Entry)> {
+    /// The pending prefixes, oldest first, with their entries, of those
+    /// marked before `before` if it is given, as an iterator: a caller that
+    /// reads them in paced steps pays for each lookup in its step, not for a
+    /// whole window before its first (ADR-068).
+    pub(crate) fn pending_before(
+        &mut self,
+        before: Option<u64>,
+    ) -> impl Iterator<Item = (Nlri<A>, Entry)> + '_ {
         self.trim_front();
+        let entries = &self.entries;
         self.order
             .iter()
-            .take_while(|&&(seq, _)| before.is_none_or(|before| seq < before))
-            .filter_map(|&(seq, nlri)| {
-                self.entries
+            .take_while(move |&&(seq, _)| before.is_none_or(|before| seq < before))
+            .filter_map(move |&(seq, nlri)| {
+                entries
                     .get(&nlri)
                     .filter(|e| e.seq == seq)
                     .map(|&e| (nlri, e))
             })
-            .take(n)
-            .collect()
+    }
+
+    /// Up to `n` pending prefixes, oldest first, with their entries, of those
+    /// marked before `before` if it is given. They stay pending.
+    #[cfg(test)]
+    pub(crate) fn window_before(&mut self, n: usize, before: Option<u64>) -> Vec<(Nlri<A>, Entry)> {
+        self.pending_before(before).take(n).collect()
     }
 
     /// Rebuilds the order without stale items once they outnumber live ones, so
@@ -746,7 +937,13 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// Set when `CompleteReplay` releases End-of-RIB on this session; see
     /// [`ReplayBarrier`].
     pub(crate) replay_barrier: Option<ReplayBarrier>,
-    /// Prefixes per UPDATE in the last pump, to size the next one's window.
+    /// The most prefixes a full UPDATE (one the next prefix would not have
+    /// fitted) carried in the last pump that sent one, or, if a pump of
+    /// walked prefixes sent none full, the average it sent: what the next
+    /// window is sized and rounded by (the pump's flush rule). 0 until the
+    /// first pump guesses it from the message size. A guess, for performance
+    /// only: a window that is too large leaves an open UPDATE to hold back,
+    /// one too small sends fewer prefixes per hold.
     pub(crate) prefixes_per_update: usize,
     /// An UPDATE other than End-of-RIB went while End-of-RIB was ready
     /// (tests' oracle for RFC 4724 §4's "once it completes").
@@ -765,7 +962,7 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             end_of_rib: EndOfRib::NotDue,
             awaiting_replay: false,
             replay_barrier: None,
-            prefixes_per_update: 1,
+            prefixes_per_update: 0,
             #[cfg(test)]
             end_of_rib_overtaken: false,
         }
@@ -1029,18 +1226,25 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// last of the initial update and go out ahead of End-of-RIB.
     /// Not while End-of-RIB awaits the replay, which may be for good: then
     /// the initial update is not over, and they go as they come.
+    #[cfg(test)]
     pub(crate) fn window(&mut self, work: Work, n: usize) -> Vec<(Nlri<A>, Entry)> {
+        self.pending_of(work).take(n).collect()
+    }
+
+    /// The pending prefixes of `work` that can be sent now, oldest first, as an
+    /// iterator: what the pump reads, one paced step at a time.
+    pub(crate) fn pending_of(&mut self, work: Work) -> impl Iterator<Item = (Nlri<A>, Entry)> + '_ {
         match (work, self.end_of_rib) {
             (Work::Walk, EndOfRib::Due { after }) if !self.awaiting_replay => {
                 let horizon = self.end_of_rib_horizon(after);
-                self.walked.window_before(n, horizon)
+                self.walked.pending_before(horizon)
             }
-            (Work::Walk, _) => self.walked.window(n),
-            (Work::Later, _) => self.changes.window(n),
+            (Work::Walk, _) => self.walked.pending_before(None),
+            (Work::Later, _) => self.changes.pending_before(None),
         }
     }
 
-    /// Whether [`window`](Self::window) would offer anything of `work` now:
+    /// Whether [`pending_of`](Self::pending_of) would offer anything of `work` now:
     /// [`has`](Self::has), less walked prefixes that must wait for
     /// End-of-RIB. What the pump chooses to send by, so that it never
     /// chooses work it cannot send.
@@ -1054,6 +1258,21 @@ impl<A: IpAddress> FamilyQueue<A> {
             }
             _ => self.has(work),
         }
+    }
+
+    /// Whether what the walk marks next can join a window of walked prefixes:
+    /// a walk is under way, and End-of-RIB holds none of `walked` back
+    /// ([`pending_of`](Self::pending_of)'s horizon). The pump's flush rule holds an
+    /// open UPDATE of walked prefixes back only then: otherwise nothing more
+    /// can join it, and it goes (`pump.rs`).
+    pub(crate) fn walk_feeds_window(&self) -> bool {
+        self.walk.is_some()
+            && match self.end_of_rib {
+                EndOfRib::Due { after } if !self.awaiting_replay => {
+                    self.end_of_rib_horizon(after).is_none()
+                }
+                _ => true,
+            }
     }
 
     /// Takes `nlri` out of whichever set has it: its UPDATE was accepted, or
@@ -1174,6 +1393,56 @@ impl PeerQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How long, on the hold's clock, a hold of `limits` lasts when every
+    /// unit of work takes `unit`: the clock is moved forward by `unit` per
+    /// prefix spent until the budget says the hold is over.
+    fn hold_length(limits: HoldLimits, unit: Duration) -> Duration {
+        let start = hold_now();
+        let mut budget = HoldBudget::new(limits);
+        let mut units = 0;
+        while !budget.spent() {
+            assert!(units < 1_000_000, "the hold never ended");
+            hold_trace::advance(unit);
+            budget.spend(1);
+            units += 1;
+        }
+        hold_now() - start
+    }
+
+    /// ADR-068: a reading of the clock ends the hold once the next stretch
+    /// would pass its time, so with work of steady cost a hold ends within
+    /// its time, not one stretch after it, and not more than two stretches
+    /// before. 10 µs a unit, so 160 µs a stretch, against 1 ms, on a frozen
+    /// clock: the time is only the work, so preemption cannot decide it.
+    #[test]
+    fn a_hold_of_steady_work_ends_within_its_time() {
+        let _frozen = hold_trace::freeze();
+        let limits = HoldLimits {
+            prefixes: usize::MAX,
+            time: Duration::from_millis(1),
+        };
+        let stretch = Duration::from_micros(10) * u32::try_from(TIME_CHECK).unwrap();
+        let held = hold_length(limits, Duration::from_micros(10));
+        assert!(held <= limits.time, "held {held:?}, over {:?}", limits.time);
+        assert!(
+            held + 2 * stretch > limits.time,
+            "held {held:?}: ended early"
+        );
+    }
+
+    /// Negative control: when a reading ends the hold only once its time is
+    /// past, the hold ends a stretch after it, and the check fails.
+    #[test]
+    fn the_steady_work_check_fails_when_the_check_is_unpredicted() {
+        let _on =
+            super::super::mutants::activate(super::super::mutants::Mutant::HoldCheckUnpredicted);
+        let failed = std::panic::catch_unwind(a_hold_of_steady_work_ends_within_its_time).is_err();
+        assert!(
+            failed,
+            "the check passed with readings that predict nothing"
+        );
+    }
 
     fn p(i: u8) -> Nlri<Ipv4Addr> {
         Nlri::new(Ipv4Addr::new(10, i, 0, 0), 16).unwrap()
