@@ -271,7 +271,13 @@ for the run.
    summary`, `show cef ipv4 summary`) until BGP, the RIB
    and CEF each hold the table, and samples the router container's cgroup
    (CPU time, memory) and each of its processes' CPU time from `/proc`, every
-   0.25 s.
+   0.25 s. The router's counts include the urgent routes, so a layer holds
+   the table only when its count reaches the table plus every urgent route
+   whose origination had begun by the end of the poll; one not yet arrived
+   can make a milestone late, never early. Urgent routes stop only then.
+   `test_measure.py` checks this on synthetic polls (`cargo test -p
+   pathvector-lab --test xrd_measure`); it fails if every route is counted
+   as a table route.
 5. Waits until the router holds exactly the table plus every urgent route on
    every layer, then reads, from the router:
    - the time it logged the session up (`%ROUTING-BGP-5-ADJCHANGE ... Up`);

@@ -407,6 +407,8 @@ class Blocks(threading.Thread):
         WORKERS.append(self)
         self.interval, self.done = interval, threading.Event()
         self.sent, self.error, self.next = [], None, {"bulk": offset, "urgent": offset}
+        # Originations begun, per session, counted before each RPC is sent.
+        self.started = {"bulk": 0, "urgent": 0}
 
     def run(self):
         order = ["bulk", "urgent"]
@@ -420,12 +422,37 @@ class Blocks(threading.Thread):
                     # Past the range it would land in the other session's.
                     raise Stop(f"--offset leaves {name}'s block range {net}")
                 prefix = f"{net.network_address + self.next[name]}/32"
+                self.started[name] += 1
                 t, d = originate_block(name, prefix)
                 self.sent.append({"session": name, "prefix": prefix, "t_rpc": t, "rpc_s": d})
                 i += 1
                 self.done.wait(self.interval)
         except Exception as e:
             self.error = e
+
+
+def advance(first, prev_t0, c, n, started):
+    """Records in `first` each milestone poll `c` shows reached for the first
+    time, as (lower, upper) bounds: after the previous poll began (`prev_t0`;
+    a poll reads its counts one after another, so a layer can complete while
+    a later one is read) and by the end of this poll.
+
+    The router's counts include the urgent routes: `bulk`'s received count
+    its own, the RIB's and CEF's both speakers'. A layer holds the table only
+    when its count is at least `n` plus every urgent route that could be in
+    it: `started` counts those whose origination had begun by the end of the
+    poll, per session. That may count one not yet arrived, so a milestone can
+    only be late, never early."""
+    st, rcvd = c["sessions"].get(NEIGHBORS["bulk"], (None, None))
+    if first["established"] is None and st == "Established":
+        first["established"] = (prev_t0, c["t1"])
+    urgent_total = started["bulk"] + started["urgent"]
+    for key, table in (("bgp", (rcvd or 0) - started["bulk"]),
+                       ("rib", c["rib_bgp"] - urgent_total),
+                       ("cef", c["cef_bgp"] - urgent_total)):
+        if first[key] is None and table >= n:
+            first[key] = (prev_t0, c["t1"])
+    return first
 
 
 def pct(xs, q):
@@ -520,21 +547,15 @@ def absorb(args):
     # absorbing the table are judged as such (judge_blocks).
     blocks.start()
     first = {"established": None, "bgp": None, "rib": None, "cef": None}
-    # A milestone happened after the previous poll began (its counts are
-    # read one after another, so a layer can complete while a later one is
-    # read) and by the end of the poll that saw it.
     prev_t0 = t_start
     deadline = time.monotonic() + args.timeout
     while True:
         c = counts()
         log(c)
-        st, rcvd = c["sessions"].get(NEIGHBORS["bulk"], (None, None))
-        if first["established"] is None and st == "Established":
-            first["established"] = (prev_t0, c["t1"])
-        for key, value in (("bgp", rcvd or 0), ("rib", c["rib_bgp"]),
-                           ("cef", c["cef_bgp"])):
-            if first[key] is None and value >= n:
-                first[key] = (prev_t0, c["t1"])
+        # Taken after the poll: every urgent route the poll could have
+        # counted had been started by then.
+        started = dict(blocks.started)
+        advance(first, prev_t0, c, n, started)
         if all(first.values()):
             break
         if blocks.error:
@@ -545,6 +566,7 @@ def absorb(args):
             raise Stop(f"table of {n} not absorbed within {args.timeout} s; last {c}")
         prev_t0 = c["t0"]
         time.sleep(args.poll)
+    # Only now, with the table complete on every layer, do urgent routes stop.
     blocks.done.set()
     blocks.join()
     if blocks.error:
