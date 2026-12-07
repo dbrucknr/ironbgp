@@ -403,7 +403,10 @@ async fn slow_peer_that_keeps_reading_is_not_disconnected() {
     // really was the bottleneck: the session still had UPDATEs waiting.
     let read = read.load(Ordering::Relaxed);
     let floor = 2 * 1024 * usize::try_from(watched.as_secs()).unwrap();
-    assert!(read >= floor, "the peer read only {read} bytes, not {floor}");
+    assert!(
+        read >= floor,
+        "the peer read only {read} bytes, not {floor}"
+    );
     assert!(!feeder.is_finished(), "the session took every UPDATE");
     reading.abort();
     feeder.abort();
