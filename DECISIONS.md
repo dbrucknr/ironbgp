@@ -3563,3 +3563,132 @@ received a route, let alone installed it.
   acceptance criteria and tests are written for originated routes. Measured hold time is
   under 0.25 ms CPU for a full request against 100,000 routes in a release build; the
   test bound is 2 ms plus a debug-build tolerance.
+
+---
+
+## ADR-067 — A message is sent, for the `SendHoldTimer`, when the peer's TCP has acknowledged it
+
+**Date:** 2026-12-07
+**Status:** Accepted (issue #204; amends the "sent" of #102 / PR #161)
+
+### Context
+
+PR #161 counted a message as sent, for the RFC 9687 `SendHoldTimer`, when the local
+socket accepted its last byte. On an idle session the only messages are KEEPALIVEs, 19
+bytes each, one per `KeepaliveTime`. Behind a peer's zero receive window each one still
+goes into the local socket, and each one restarted the timer. `TCP_NOTSENT_LOWAT` (64 KiB,
+ADR-022 amendment) is the only thing that stops the socket taking them: 3,449 KEEPALIVEs,
+28.7 hours at a 90 s `HoldTime`. The timer starts to run only after that.
+
+RFC 9687, re-read 2026-12-07 (not updated by any later RFC):
+
+- §3: a peer "advertising a TCP Receive Window (RCV.WND) of size zero ... prevents the
+  local system from sending KEEPALIVE, UPDATE, or any other critical BGP messages across
+  the network socket to the remote speaker."
+- §4.1: "SendHoldTime determines how long a BGP speaker will stay in the Established
+  state before the TCP connection is dropped because no BGP messages can be transmitted
+  to its peer."
+- §4.3: "Each time the local system sends a BGP message, it restarts the SendHoldTimer".
+- §5: "If the local system does not send any BGP messages within the period specified in
+  SendHoldTime, then a NOTIFICATION message ... MAY be sent and the BGP connection MUST be
+  closed."
+- §7: "When the local system recognizes that a remote speaker has not processed any BGP
+  messages for the duration of the SendHoldTime".
+
+RFC 4271 does not define when a message is sent either. Its HoldTimer (§4.4, §6.5,
+§8.2.2 Event 10) is the receiving side and is unchanged. Its KeepaliveTimer is restarted
+"each time the local system sends a KEEPALIVE or UPDATE message" (§8.2.2); that is the
+local act of sending, and stays as it was.
+
+So "sends" in §4.3 means transmitted to the peer (§4.1), and §3 names a KEEPALIVE that
+cannot cross the network socket as not sent. A socket accepting it does not send it.
+Counting it was a misreading.
+
+Measured on Linux 7.2 over loopback, with a peer that stops reading and 19-byte writes
+(a probe script, in the evidence for issue #204's PR): with the smallest receive buffer Linux allows (2,304
+bytes) the peer's TCP takes 60 KEEPALIVEs before its window is zero; with 8 KiB, 287; with
+256 KiB, 11,329. Then the local socket takes 64 KiB more and refuses. A zero-window probe
+carries no new data, so its acknowledgement does not move `snd_una`.
+
+### Decision
+
+1. **A message is sent when the peer's TCP has acknowledged its last byte.** On Linux the
+   writer reads `SIOCOUTQ` (`write_seq − snd_una`: bytes written and not acknowledged).
+   The sink already keeps each message's boundaries; it now also keeps where each written
+   message ends in the stream, and a message counts once the acknowledged prefix covers
+   its end. Part of a message still does not count (PR #161).
+2. **The session asks after every write, at the deadline, and every `SendHoldTime / 8`
+   while a message is outstanding** (`Timer::SendHoldCheck`, `SEND_HOLD_CHECKS`). The
+   deadline's own look comes first: the timer expires only if a fresh look finds no
+   message acknowledged since it last restarted.
+3. **Expiry takes the existing path:** Event 29, the §5 error log, the
+   `send_hold_timer_expired` reason, the NOTIFICATION queued without waiting for it, and
+   an aborted connection.
+4. **Where the transport cannot tell** (a mock, any OS but Linux, or a failed `ioctl`,
+   which is logged once and stops the tracking for that connection), a written message
+   counts as sent, as before.
+
+### What this bounds, and what it cannot
+
+- **Closed window.** A peer whose TCP takes no whole message is closed between
+  `SendHoldTime` and `SendHoldTime × 9/8` after the last one it took: 480–540 s at the
+  default. Measured with `SendHoldTime` 4 s: 4.0 s after the peer's last whole message, in
+  the idle test and in the KEEPALIVE-only one. The idle test passed 20 of 20 runs pinned
+  to two CPUs shared with four busy loops.
+- **Before the window closes, nothing can tell.** Until the peer's receive buffer is full,
+  its TCP acknowledges what it is sent whether or not the BGP process reads it. That is
+  transmission to the peer, by §4.1, and no local mechanism can distinguish a stopped
+  reader from a slow one by then. An UPDATE closes the window at once. With KEEPALIVEs
+  alone the time is the peer's buffer divided by 19 bytes per `KeepaliveTime`: about 55
+  s with the smallest buffer and a 1 s `KeepaliveTime` (measured 58.2 s idle, then
+  `SendHoldTime`), and hours with a large buffer at 30 s. A peer in that state also sees
+  none of our KEEPALIVEs, so its own HoldTimer is the bound on its side.
+- **A slow peer that still reads.** It is closed only if it completes no message for
+  `SendHoldTime`. Reading steadily at `r` bytes a second behind a backlog, it completes a
+  message of `L` bytes about every `L / r` seconds, so the boundary is `r ≈ L /
+  SendHoldTime`. Measured with 4,027-byte UPDATEs and a 4 s `SendHoldTime` (predicted
+  1,007 B/s): a peer reading 1,050 B/s stayed up for 40 s, one reading 964 B/s was closed.
+  At the default 480 s: 8.5 B/s for 4,096-byte messages, 137 B/s for 65,535 (RFC 8654).
+  Before this change the boundary was set by when the kernel woke the writer, a share of
+  the send buffer rather than one message: in the same setup a peer reading 5.7 KB/s was
+  closed at 4.0 s and one reading 11.5 KB/s stayed up.
+- **Cost.** One `ioctl` per write and per check: 76 ns each (release build, this host).
+  The message ends kept per session are those the kernel still holds unacknowledged, at
+  most its send buffer over 19 bytes.
+
+### Considered and not chosen
+
+- **`TCP_USER_TIMEOUT`.** tcp(7) documents it for "buffered data [that] may remain
+  untransmitted (due to zero window size)", and on Linux 7.2 a 3 s value did close a
+  zero-window connection 3.3 s after the last acknowledgement. But the kernel closes the
+  socket with `ETIMEDOUT`: the session sees a TCP failure, not Event 29, so there is no §5
+  log or `send_hold_timer_expired` reason, and no NOTIFICATION attempt. It also changes
+  how long retransmitted data may go unacknowledged on a lossy path (RFC 793's user
+  timeout, which RFC 5482 lets a peer advertise), a second policy coupled to this one. It
+  counts bytes, not messages. Its zero-window behaviour is Linux-specific and was not
+  checked on older kernels. In the same probe it also closed a reader taking 100 B/s
+  through an 8 KiB buffer.
+- **A smaller `TCP_NOTSENT_LOWAT`.** At 1 byte the socket would refuse a KEEPALIVE while
+  one is unsent, and the timer would run. But it is a throughput setting (ADR-022
+  amendment), the first KEEPALIVE behind a newly closed window would still count, and it
+  ties a correctness timer to a tuning value.
+- **Counting transmission (`SIOCOUTQNSD`).** Behind a zero window it stops as acknowledgement
+  does, but it counts data that may still be lost; acknowledgement is the furthest this
+  side can see.
+- **Watching the peer's advertised window** for signs that its application reads. Linux
+  delays window updates until a read frees a useful amount, so a healthy idle peer reading
+  every KEEPALIVE can leave the window's right edge still for a long time; this would close
+  it.
+
+### Consequences
+
+- Linux only. macOS has `SO_NWRITE` (`so_snd.sb_cc`, which for TCP holds data until it is
+  acknowledged), but nothing has been run there, so a written message still counts as
+  sent on macOS and the issue stands there (`TODO.md`). macOS also sets no
+  `TCP_NOTSENT_LOWAT`, so its local buffer is larger.
+- The `SendHoldTimer` restarts up to `SendHoldTime / 8` after the acknowledgement that
+  earned it, never before it.
+- Tests: `tests/send_hold_zero_window.rs` (real TCP; the idle test fails without the fix,
+  never closing in 30 s), unit tests of the session's looks with a mock that acknowledges
+  on command, a property of the sink's accounting against a model, and
+  `pathvector-sys::send_queue`'s own tests on a real socket.
