@@ -3612,8 +3612,8 @@ still follow every route of the initial update.
    time, and it runs past it only by as much as one stretch takes longer than the one
    before: at most 16 units of the costliest work (a walk visit, up to 1.9 µs in the
    slowest steps measured at 3M routes: some 30 µs) or one UPDATE handed over (some
-   20 µs). 16, not fewer: a reading costs about 20 ns, and units of 0.23–0.5 µs make 16
-   of them a reading every 4–8 µs, under 0.5 % of the work.
+   20 µs). 16, not fewer: a reading costs about 10 ns, and units of 0.23–0.5 µs make 16
+   of them a reading every 4–8 µs, under 0.3 % of the work.
 3. **The flush rule.** An UPDATE is open when its group ran out of prefixes while one more
    of the family's longest would still have fitted. Every UPDATE goes as soon as it is
    built, except an open UPDATE of walked prefixes that is the last of its window, while
@@ -3622,7 +3622,11 @@ still follow every route of the initial update.
    for the next hold to fill. A window of walked prefixes smaller than one UPDATE is not
    started once the pump has sent one of that family. Windows are rounded down to whole
    UPDATEs at the size of the last full one (a guess for performance only, first made
-   from the message size).
+   from the message size). The walk marks no more than its hold can then send in whole
+   UPDATEs (`s` sent after `s - pending` visited, within the hold's `left` units, when
+   `s <= (left + pending) / 2`), and once that is not one UPDATE more and the hold has
+   sent one, it waits for the next hold: what a hold marks it sends while its entries are
+   still in the cache.
 4. **Later changes are never held back:** each still goes in the next later-change turn,
    full or not. The walk's own UPDATEs do not wait past the walk: once it ends, or while
    End-of-RIB waits only for what is already in `walked`, they all go.
@@ -3633,21 +3637,27 @@ still follow every route of the initial update.
   least one UPDATE and a held-back prefix waits only for those ahead of it, in practice
   one hold. A held-back prefix is pending like any other: the replay barrier (ADR-062) and
   End-of-RIB wait for it unchanged.
-- What is held back is built twice. With windows of whole UPDATEs that is little (1.6 % of
-  prefixes in a 1M dump). Counting an UPDATE the group filled exactly as open had made it
-  41 % in this change's first measurement, and the send 20–25 % slower; a test now bounds
-  it (`a_dump_holds_back_at_most_two_updates_worth`).
-- The budget is now met at p99 but not by every hold, and with many receivers the send is
-  a little slower (Measured, below).
+- What is held back is built twice. With windows of whole UPDATEs that is little (1.0 % of
+  prefixes at 3M routes to 8 peers). Counting an UPDATE the group filled exactly as open
+  had made it 41 % in this change's first measurement, and the send 20–25 % slower; a test
+  now bounds it (`a_dump_holds_back_at_most_two_updates_worth`).
+- A hold under the flush rule ends at the last whole UPDATE it can both mark and send: two
+  of 814 prefixes, 3,256 of its 4,096 units. So there are about a quarter more holds,
+  each shorter (p50 1.06–1.45 ms against 1.34–1.85 ms). Measured at 3M routes to 8 peers,
+  the pump holds the lock 1.6–6 % longer in all and the send takes 1.5–6 % longer; at 1M
+  routes, or to one peer, there is no difference beyond the spread (Measured, below).
+- Holds still run past 2 ms, but rarely (0.02–0.07 % past 2.05 ms), and those that were
+  examined were caused by the kernel, not by unpaced work (Measured, below).
 - Tests (`outbound_packing_tests`) decode every UPDATE of a dump, with and without changes
   during it and with Extended Messages, check each against RFC 4271 §4.3's layout and the
   size limit, that no prefix repeats within an UPDATE, that the peer ends with exactly the
   table, and that End-of-RIB follows the initial update; they count the walk's UPDATEs
   against the fewest that layout allows, computed independently. Other tests count the
-  units of each kind done between two clock readings (at most 16) and check the
-  predictive reading on steady work. Each has a mutant that must fail it: the old stride
-  of 64, unpaced grouping, an unpredicted check, no flush rule, held-back prefixes lost,
-  and full UPDATEs counted as open.
+  units of each kind done between two clock readings (at most 16), check the predictive
+  reading on steady work (on a frozen clock), bound what is built twice, and bound what a
+  pump leaves walked but unsent. Each has a mutant that must fail it: the old stride of 64,
+  unpaced grouping, an unpredicted check, no flush rule, held-back prefixes lost, full
+  UPDATEs counted as open, and the walk marking past whole UPDATEs.
 - `grpc_batch.rs` applies a management batch `TIME_CHECK` entries at a time, so it now
   reads the clock every 16 entries, with the same predictive check.
 
@@ -3658,40 +3668,86 @@ every lock hold added (written off the lock), on one x86-64 host with 32 threads
 The throughput-envelope harness originates the table, then sends it 3 times to each of 1
 or 8 receivers that read as fast as they can and check every prefix arrives exactly once;
 "with changes" adds one change every 20 ms, 16 in flight. Two repetitions, before and after
-interleaved, each run under the shared benchmark lock; the host's 1-minute load was
-1.3–4.9 (another job was running for the first few runs). Ranges are over the 6 sends.
+interleaved, each run under the shared benchmark lock, each started only once the host's
+1-minute load was under 2.5 (it was 0.8–1.8). Ranges are over the 6 sends, or the 2 runs
+for lock time (summed over a run's 3 sends).
 
 | | before | after |
 | --- | --- | --- |
-| 1M × 1: UPDATEs per send | 1,490–1,523 | 1,229 |
-| prefixes per UPDATE (mean) | 657–671 | 814 |
-| pump hold p50 / p99 | 1.39–1.52 / 2.06–2.12 ms | 1.35–1.62 / 2.00–2.01 ms |
-| longest hold | 2.08–2.36 ms | 2.00–2.27 ms |
-| holds over 2.05 ms | 2.2–3.7 % | 0.07–0.26 % |
-| send time | 0.77–0.82 s | 0.71–0.86 s |
-| 3M × 1: UPDATEs, prefixes per UPDATE | 4,458–4,599, 652–673 | 3,686, 814 |
-| hold p99, longest, over 2.05 ms | 2.06–2.08, 2.18–2.49 ms, 1.8–2.6 % | 2.00, 2.17–2.73 ms, 0.3 % |
-| send time | 2.29–2.59 s | 2.49–2.58 s |
-| 1M × 8: UPDATEs (all receivers), per UPDATE | 11,915–12,128, 660–671 | 9,833–9,836, 813–814 |
-| hold p99, longest, over 2.05 ms | 2.07–2.09, 2.29–2.38 ms, 3.0 % | 2.01, 2.26–2.28 ms, 0.6 % |
-| send time; pump lock time, 3 sends | 6.21–6.52 s; 18.9 s | 6.68–6.98 s; 20.1–20.7 s |
-| 3M × 8: UPDATEs, per UPDATE | 36,167–37,224, 645–664 | 29,488–29,493, 814 |
-| hold p99, longest, over 2.05 ms | 2.07–2.08, 2.31–2.39 ms, 2.8 % | 2.00–2.02, 2.26–2.28 ms, 0.2 % |
-| send time; pump lock time, 3 sends | 20.9–22.4 s; 63.0–65.3 s | 22.0–23.7 s; 68.0–68.3 s |
-| 3M × 1 with changes: UPDATEs, per UPDATE | 6,268–6,395, 478–488 | 3,929–3,957, 785–788 |
-| hold p99, longest, over 2.05 ms | 2.07–2.08, 2.16–2.66 ms, 2.6 % | 2.00–2.01, 2.05–2.27 ms, 0.1–0.3 % |
-| send time | 2.40–2.49 s | 2.43–2.70 s |
+| 1M × 1: UPDATEs per send, prefixes per UPDATE | 1,485–1,605, 623–673 | 1,230–1,232, 812–813 |
+| hold p50 / p99 / longest | 1.34–1.45 / 2.06–2.09 / 2.09–2.28 ms | 1.06–1.13 / 2.00–2.02 / 2.03–2.26 ms |
+| holds past 2.05 ms | 2.6 % | 0.05 % |
+| send time; pump lock time | 0.73–0.77 s; 2.22–2.24 s | 0.73–0.77 s; 2.20–2.23 s |
+| 3M × 1: UPDATEs, per UPDATE | 4,423–4,481, 670–678 | 3,689–3,690, 813 |
+| hold p50 / p99 / longest | 1.42–1.49 / 2.07–2.08 / 2.20–2.40 ms | 1.11–1.20 / 1.99–2.02 / 2.03–2.30 ms |
+| holds past 2.05 ms | 2.1–2.3 % | 0.02–0.05 % |
+| send time; pump lock time | 2.26–2.35 s; 6.73–6.89 s | 2.26–2.40 s; 6.76–7.03 s |
+| 1M × 8: UPDATEs (all receivers), per UPDATE | 11,918–11,957, 669–671 | 9,844–9,855, 812–813 |
+| hold p50 / p99 / longest | 1.40–1.49 / 2.08–2.09 / 2.33–2.59 ms | 1.09–1.15 / 2.01–2.02 / 2.03–2.26 ms |
+| holds past 2.05 ms | 2.9–3.2 % | 0.01–0.04 % |
+| send time; pump lock time | 6.02–6.21 s; 18.06–18.32 s | 6.01–6.23 s; 18.05–18.42 s |
+| 3M × 8: UPDATEs, per UPDATE | 35,740–37,077, 647–672 | 29,519–29,535, 813 |
+| hold p50 / p99 / longest | 1.64–1.85 / 2.07–2.15 / 2.36–2.83 ms | 1.37–1.45 / 2.02 / 2.10–2.22 ms |
+| holds past 2.05 ms | 2.4–5.1 % | 0.02–0.04 % |
+| send time; pump lock time | 20.3–23.6 s; 61.8–67.1 s | 21.3–22.3 s; 64.7–65.6 s |
+| 3M × 1 with changes: UPDATEs, per UPDATE | 6,196–6,353, 481–494 | 3,928–3,937, 786–788 |
+| hold p50 / p99 / longest | 1.49–1.55 / 2.06–2.08 / 2.12–2.36 ms | 1.18–1.22 / 1.99–2.02 / 2.03–2.34 ms |
+| holds past 2.05 ms | 1.8–2.2 % | 0.02 % |
+| send time; pump lock time | 2.33–2.44 s; 6.08–6.18 s | 2.38–2.44 s; 6.26–6.29 s |
 
-What this shows, and what it does not:
+The first 3M × 8 run before this change was disturbed (5.1 % of holds past 2.05 ms, 67.1 s
+of lock time, against 2.4 % and 61.8 s in the second); against the second, the change took
+4.7–6.1 % more lock time and its 3 sends 4.8–6.2 % longer (65.1–65.9 s against 62.1 s).
+Two more pairs at 3M × 8, run the same way, gave 62.4–62.5 s of lock time before and
+63.5–63.9 s after, and sends of 62.7–62.9 s and 63.8–64.3 s: 1.5–2.2 % more. So at 3M × 8
+the change costs 1.5–6 %, and runs after it vary more than runs before.
 
-- UPDATEs fall 17–19 % for a dump and 38 % with changes during it; a dump's UPDATEs carry
-  the 814 prefixes per UPDATE a 4,096-octet message holds of this table's mix.
-- p99 is at the 2 ms budget, and holds past 2.05 ms fall from 2–3.7 % to 0.07–0.6 %. The
-  longest holds do not fall as much: 0.2–0.7 ms past the budget in a few holds per run,
-  more with 8 receivers. That is more than item 2's bound for paced work (some 30 µs), so
-  something in those holds is not paced work, or the thread was not running; which (the
-  Adj-RIB-Out sized for the table in one hold when a walk starts, a page fault, being
-  descheduled) is not yet established.
-- With 8 receivers the pump holds the lock 4–9 % longer in all, and the send takes 5–7 %
-  longer; with one receiver the difference is within the spread. The fewer UPDATEs do not
-  pay for the extra work of building some twice and of more holds. Not yet broken down.
+**Where the 3M × 8 cost goes.** A diagnostic build with each part switchable at start-up,
+timing each hold's walk steps, decisions and sends, 3M × 8, two runs each:
+
+- The clock read every 64 units instead of 16: no difference beyond the spread. A reading
+  costs 10 ns (measured: 20M `Instant::now()` calls), and a 3M × 8 run makes 9.6M of them:
+  0.1 s of 63 s.
+- The reading not predicting the next: no difference beyond the spread.
+- The flush rule, before the walk change below: with it, the time building decisions was
+  13 % higher than with it off (26.9 s against 23.9 s): the walk marked half the hold's
+  budget (about 2,048), the hold sent whole UPDATEs of it (1,628), and the rest waited for
+  a later hold, by when its Adj-RIB-Out entries had left the cache. A CPU profile agreed:
+  28 % more samples in `AdjRibOut::get`, the decision's lookup. Pump lock time was 4–9 %
+  above `main`.
+- So the walk now marks only what its hold can then send in whole UPDATEs. Building
+  decisions now takes less time than with the flush rule off (22.5–23.0 s against
+  23.7–24.2 s: fewer UPDATEs), and walking takes 8 % more (39.0–39.7 s against
+  36.2–36.6 s), with a quarter more, shorter holds. A profile puts the extra walking in
+  `LocRib::best` (28 % more samples), the walk's lookup of each prefix's route, a cache miss
+  in a 3M-route table. At one peer the walk takes 3 % more and the total is the same (6.81
+  and 7.01 s against 6.79 and 7.09 s); at 1M routes to 8 peers there is no difference. Why
+  smaller walk steps make that lookup dearer only for a large table and many peers is not
+  established; that 8 walks of one table share cache lines in it, and share them less when
+  they move in smaller steps, fits but is not shown.
+
+The remaining 1.5–6 % at 3M × 8 is the price of whole UPDATEs: 17–20 % fewer UPDATEs for
+every receiver to parse, the narrow stage when it is a router (ADR-022), and 38 % fewer
+when changes come during the send.
+
+**The holds past 2 ms.** In the diagnostic build every pump hold over 2.05 ms recorded its
+thread's minor and major page faults, voluntary and involuntary context switches (from
+`/proc/thread-self`), its time on the CPU (`schedstat`), and its time per kind of work.
+All were on the thread that took the lock.
+
+- 3M × 8 on a quiet host: 10 of 45,352 holds, at most 2.24 ms. All 10 took 945–1,223
+  minor page faults, 97 % of their time in walk steps; no context switches. That is the
+  first write to memory the kernel then supplies a page at a time: the Adj-RIB-Out is
+  reserved for the whole table when the walk starts (ADR-022) but its pages are touched
+  only as the walk inserts into them. The reservation itself never fell in a pump hold.
+- 3M × 1: 3 of 5,650 holds. Two had about 945 page faults; one, of 2.28 ms, had no faults
+  and no context switch, but was 281 µs off the CPU (wall time less time on the CPU):
+  interrupts.
+- Before the walk change, on a busier host, 98 holds passed 2.25 ms (up to 34 ms) at
+  3M × 8; 92 of them had involuntary context switches: the thread was descheduled.
+
+So the holds that still pass the budget are the kernel's: page faults, interrupts and the
+scheduler, none of which item 2 bounds. Pre-faulting the Adj-RIB-Out when it is reserved
+would move the faults into the hold that reserves it; that hold is not paced, so this is
+left as it is, and a hold past 2 ms by up to 0.35 ms, at most about 1 in 2,000 on a quiet
+host, is the measured result.

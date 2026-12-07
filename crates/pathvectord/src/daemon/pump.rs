@@ -65,7 +65,13 @@
 //! where the guess is wrong (the first, or where prefix lengths or attributes
 //! change), or where the hold's time cuts it short. The size is a guess for
 //! performance only (`FamilyQueue::prefixes_per_update`). Held back is built
-//! twice, the rule's one cost: 1.6 % of prefixes in a 1M-route release dump.
+//! twice: 1.0–1.6 % of prefixes in release dumps of 1M–3M routes.
+//!
+//! The walk, likewise, marks no more than its hold can then send in whole
+//! UPDATEs, and waits for the next hold once that is not one more: a prefix
+//! marked in one hold and sent in a later one has its Adj-RIB-Out entry out of
+//! the cache by then (13 % more time building decisions at 3M routes to 8
+//! peers, ADR-068).
 //!
 //! A full queue never ends a session. A peer that stops reading is closed by
 //! the RFC 9687 `SendHoldTimer`, in the session.
