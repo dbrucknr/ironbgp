@@ -21,6 +21,11 @@ same session and on a second one, and what the router costs, use
 [`xrd/`](xrd/README.md). Its README covers getting XRd and setting up the host
 (hugepages, inotify, CPUs).
 
+For what XRd does with pathvectord's routes when pathvectord stops (SIGTERM,
+SIGKILL, a planned restart with the Forwarding State bit, a controller slower
+than the replay timeout) or the router resets the session (#283), use
+[`xrd-restart/`](xrd-restart/README.md).
+
 ## Topologies: `frr-block` and `ceos-block`
 
 The two are the same lab with a different receiving router: FRR 10.7.1
