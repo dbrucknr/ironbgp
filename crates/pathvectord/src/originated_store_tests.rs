@@ -474,7 +474,7 @@ async fn a_crash_during_compaction_leaves_the_old_store_whole() {
         .enumerate()
     {
         persist(&store, |c| {
-            c.originate(v4(prefix), &payload(prefix, u32::try_from(i).unwrap()))
+            c.originate(v4(prefix), &payload(prefix, u32::try_from(i).unwrap()));
         })
         .await;
     }
