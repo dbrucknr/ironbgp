@@ -61,6 +61,7 @@ fn service(state: &Arc<RwLock<DaemonState>>, holds: batch::Holds) -> Origination
     OriginationServiceImpl {
         state: Arc::clone(state),
         holds,
+        store: None,
     }
 }
 
@@ -884,4 +885,66 @@ fn a_refusal_lists_the_count_and_the_first_problems_within_the_budget() {
             .message()
             .ends_with(&format!("({} bytes, cut)", 4 << 20))
     );
+}
+
+/// ADR-073: the originated-route store must never lack a route the RIB still
+/// originates, or a later start claims preserved state that was not. A
+/// withdrawal cut off before it is applied (its caller went away while it
+/// waited for the state lock) must leave the route in the store, single and
+/// batch alike. Codex review of #481.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawal_cut_off_before_it_is_applied_leaves_the_route_in_the_store() {
+    use crate::originated_store::{Opened, OriginatedStore};
+    for batch in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let (store, _) = OriginatedStore::open(&path, Arc::new(|_| {}));
+        let state = state();
+        let svc = OriginationServiceImpl {
+            state: Arc::clone(&state),
+            holds: batch::Holds::default(),
+            store: store.clone(),
+        };
+        svc.originate_route(Request::new(entry(0))).await.unwrap();
+        let prefix = entry(0).prefix;
+        let held = state.write().await;
+        let withdrawal = async {
+            if batch {
+                svc.withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
+                    prefixes: vec![prefix.clone()],
+                }))
+                .await
+                .map(drop)
+            } else {
+                svc.withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
+                    prefix: prefix.clone(),
+                }))
+                .await
+                .map(drop)
+            }
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), withdrawal)
+                .await
+                .is_err(),
+            "the withdrawal should wait for the state lock"
+        );
+        drop(held);
+        assert_eq!(
+            state.read().await.rib.originated_routes.len(),
+            1,
+            "the route is still originated"
+        );
+        drop(svc);
+        drop(store);
+        let (_, opened) = OriginatedStore::open(&path, Arc::new(|_| {}));
+        let Opened::Intact(contents) = opened else {
+            panic!("batch {batch}: {opened:?}");
+        };
+        assert_eq!(
+            (contents.originations, contents.withdrawals),
+            (1, 0),
+            "batch {batch}: the store dropped a route the RIB still originates"
+        );
+    }
 }

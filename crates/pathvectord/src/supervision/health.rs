@@ -94,11 +94,21 @@ pub(crate) enum Condition {
     /// The replay timeout started the BGP sessions and `CompleteReplay` has
     /// not come since: End-of-RIB is withheld (ADR-062).
     ReplayIncomplete,
+    /// `forwarding_state_after_crash` is on and the originated-route store
+    /// was damaged: this start cleared the F bit (ADR-073).
+    OriginatedStoreCorrupt,
+    /// The originated-route store could not be read, was not a regular
+    /// file, could not be started, or (with the setting off) could not be
+    /// removed (ADR-073).
+    OriginatedStoreUnusable,
+    /// A write to the originated-route store failed: it was invalidated, and
+    /// the next start clears the F bit (ADR-073).
+    OriginatedStoreFailed,
 }
 
 impl Condition {
     /// Every condition, so that each has a metric series from the start.
-    pub(crate) const ALL: [Self; 17] = [
+    pub(crate) const ALL: [Self; 20] = [
         Self::BgpListenerDown(ListenerFamily::Ipv4),
         Self::BgpListenerDown(ListenerFamily::Ipv6),
         Self::RpkiCacheDisconnected,
@@ -116,6 +126,9 @@ impl Condition {
         Self::PlannedRestartRecordNotAFile,
         Self::PlannedRestartRecordNotDurable,
         Self::ReplayIncomplete,
+        Self::OriginatedStoreCorrupt,
+        Self::OriginatedStoreUnusable,
+        Self::OriginatedStoreFailed,
     ];
 
     /// The stable, machine-readable reason code.
@@ -138,6 +151,9 @@ impl Condition {
             Self::PlannedRestartRecordNotAFile => "planned_restart_record_not_a_file",
             Self::PlannedRestartRecordNotDurable => "planned_restart_record_not_durable",
             Self::ReplayIncomplete => "replay_incomplete",
+            Self::OriginatedStoreCorrupt => "originated_store_corrupt",
+            Self::OriginatedStoreUnusable => "originated_store_unusable",
+            Self::OriginatedStoreFailed => "originated_store_failed",
         }
     }
 }

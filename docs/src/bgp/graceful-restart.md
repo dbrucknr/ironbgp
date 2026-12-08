@@ -22,7 +22,8 @@ message that says "that was everything".
   and Hard Reset (RFC 8538); what the receiving peer does with stale routes.
 - Outline, pathvectord: `graceful_restart_time`, `restarting` (R bit),
   `shutdown_mode` (`withdraw` or `retain`), `replay_timeout` and
-  `CompleteReplay`, and the opt-in `forwarding_state_after_restart` (ADR-027).
+  `CompleteReplay`, the opt-in `forwarding_state_after_restart` (ADR-027), and the
+  opt-in `forwarding_state_after_crash` with its originated-route store (ADR-073).
   Link [crates/pathvectord/PERSISTENCE.md, Graceful Restart does not preserve originated routes](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md#graceful-restart-does-not-preserve-originated-routes),
   [Setting the F bit after a planned restart](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in)
   and [ADR-027](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-027--opt-in-forwarding-state-bit-after-a-planned-restart).

@@ -155,16 +155,24 @@ fn check_fib(config: &DaemonConfig, report: &mut Report) {
     }
 }
 
-/// ADR-027: `forwarding_state_after_restart` sets the Forwarding State bit,
-/// which says the forwarding of our routes "has indeed been preserved during
-/// the previous BGP restart" (RFC 4724 §3). RFC 4724 §4.1 lets configuration
-/// allow it ("Unless allowed via configuration"); this is what makes that
-/// configuration honest, and each missing condition is its own error.
+/// ADR-027 and ADR-073: `forwarding_state_after_restart` and
+/// `forwarding_state_after_crash` set the Forwarding State bit, which says the
+/// forwarding of our routes "has indeed been preserved during the previous
+/// BGP restart" (RFC 4724 §3). RFC 4724 §4.1 lets configuration allow it
+/// ("Unless allowed via configuration"); this is what makes that
+/// configuration honest, and each missing condition is its own error, for
+/// each setting that is on.
 fn check_forwarding_state(config: &DaemonConfig, report: &mut Report) {
-    if !config.forwarding_state_after_restart {
-        return;
+    if config.forwarding_state_after_restart {
+        check_forwarding_state_for("forwarding_state_after_restart", config, report);
     }
-    let field = daemon("forwarding_state_after_restart");
+    if config.forwarding_state_after_crash {
+        check_forwarding_state_for("forwarding_state_after_crash", config, report);
+    }
+}
+
+fn check_forwarding_state_for(setting: &'static str, config: &DaemonConfig, report: &mut Report) {
+    let field = daemon(setting);
     if config.graceful_restart_time == 0 {
         report.error(
             field.clone(),
@@ -207,9 +215,9 @@ fn check_forwarding_state(config: &DaemonConfig, report: &mut Report) {
         report.error(
             field,
             format!(
-                "needs shutdown_mode = \"retain\", not \"{}\": the bit is set only after a \
-                 planned restart (RFC 4724 §4.1), which is a `retain` stop, and `withdraw` has \
-                 peers drop our routes at the stop anyway",
+                "needs shutdown_mode = \"retain\", not \"{}\": `withdraw` has peers drop our \
+                 routes at every stop, so there is nothing for the bit to keep, and the routes \
+                 the bit would claim preserved are the ones the stop withdrew",
                 config.shutdown_mode
             ),
         );

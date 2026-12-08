@@ -33,6 +33,9 @@ http               = "1"
 tower-layer        = "0.3"
 tower-service      = "0.3"
 prost              = { workspace = true }
+# Checksums of the originated-route store's records (ADR-073); already in the
+# tree through other dependencies.
+crc32fast          = "1"
 prost-types        = { workspace = true }
 async-stream       = { workspace = true }
 futures            = { workspace = true }

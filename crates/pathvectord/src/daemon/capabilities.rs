@@ -1,6 +1,7 @@
 // daemon/capabilities.rs — SpawnConfig and BGP capability advertisement.
 use super::gr_local::{
-    ForwardingState, LocalRestartBits, RestartState, SessionHistory, first_open_forwarding,
+    ForwardingState, LocalRestartBits, RestartState, SessionHistory, StoreRead,
+    first_open_forwarding,
 };
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -105,9 +106,20 @@ pub(super) fn warn_if_md5_best_effort(enforcement: Md5Enforcement, peers: &[conf
 
 impl SpawnConfig {
     /// The first-open F bit `cfg` asks for: `forwarding_state_after_restart`
-    /// and a planned restart, both (ADR-027).
+    /// and a planned restart (ADR-027), or `forwarding_state_after_crash` and
+    /// the originated-route store read intact (ADR-073).
     pub(super) fn first_open_forwarding(cfg: &config::Config) -> ForwardingState {
-        first_open_forwarding(cfg.daemon.forwarding_state_after_restart, cfg.previous_stop)
+        let store = if cfg.originated_store.preserved {
+            StoreRead::Intact
+        } else {
+            StoreRead::NotIntact
+        };
+        first_open_forwarding(
+            cfg.daemon.forwarding_state_after_restart,
+            cfg.previous_stop,
+            cfg.daemon.forwarding_state_after_crash,
+            store,
+        )
     }
 
     /// Build the capabilities for a session being spawned right now with a

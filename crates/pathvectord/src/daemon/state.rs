@@ -258,6 +258,9 @@ pub(crate) struct DaemonState {
     pub(crate) peer_persistence: PeerPersistence,
     /// Where they are saved, with policy changes; `None` saves nothing.
     pub(crate) sidecar: Option<DynamicPeerStore>,
+    /// The originated-route store (ADR-073): every change to the originated
+    /// routes is written to it before it is applied. `None` keeps none.
+    pub(crate) originated_store: Option<crate::originated_store::OriginatedStore>,
     /// Peers' definitions and the stored policy changes.
     pub(crate) policy_ledger: PolicyLedger,
     /// This process, for clients that must notice a restart.
@@ -549,6 +552,7 @@ impl DaemonState {
             peer_tx,
             peer_persistence: PeerPersistence::default(),
             sidecar: None,
+            originated_store: None,
             policy_ledger,
             instance_id: DaemonInstanceId::generate(),
             fib_manager: None,

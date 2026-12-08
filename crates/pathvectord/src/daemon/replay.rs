@@ -103,6 +103,16 @@ pub(super) async fn complete_replay(
         let mut s = crate::lock_timing::write_timed(state, "replay_complete").await;
         let withheld = s.startup_gate.withholds_end_of_rib();
         let outcome = s.startup_gate.complete();
+        // The controller's table is complete: what the previous processes
+        // originated is no longer this speaker's state (RFC 4724 §4.1, "any
+        // previously marked stale information MUST be removed"; ADR-073).
+        // Here, not in the RPC, so that a caller that goes away does not
+        // leave it undone.
+        if outcome != ReplayOutcome::NotEnabled
+            && let Some(store) = &s.originated_store
+        {
+            store.replay_completed();
+        }
         if withheld && !s.startup_gate.withholds_end_of_rib() {
             crate::metrics::set_replay_incomplete(None);
             s.replay_timed_out.send_replace(None);

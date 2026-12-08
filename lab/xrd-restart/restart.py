@@ -27,7 +27,8 @@ The verdicts come from the router alone:
 - **End-of-RIB:** when XR received it, against when the controller called
   CompleteReplay.
 
-A planned restart (pathvectord's contract, ADR-027) fails the run if the
+A planned restart (pathvectord's contract, ADR-027), or a crash with
+forwarding_state_after_crash (ADR-073), fails the run if the
 table was short or any route of T was installed again. Otherwise retention
 is recorded against the RFC's prediction, not judged: the router's
 behaviour is the finding.
@@ -86,6 +87,9 @@ CONFIGS = {
     "withdraw": {"shutdown_mode": "withdraw", "fbit": False},
     "retain": {"shutdown_mode": "retain", "fbit": False},
     "retain-f": {"shutdown_mode": "retain", "fbit": True},
+    # forwarding_state_after_crash (ADR-073, #282): F = 1 after any restart
+    # whose start read the originated-route store intact.
+    "retain-crash": {"shutdown_mode": "retain", "fbit": False, "crash": True},
 }
 
 # predict: what RFC 4724 (as amended by RFC 8538) has the router do with T.
@@ -96,7 +100,7 @@ CONFIGS = {
 #                    exchanged, and XR does not send it)
 #   flushed-at-up    retained while down, removed when the session returns
 #                    with the Forwarding State bit clear (RFC 4724 section 4.2)
-# hard: the prediction is pathvectord's contract (ADR-027), so a run that
+# hard: the prediction is pathvectord's contract (ADR-027, ADR-073), so a run that
 # does not keep the table fails. Elsewhere the router's behaviour is recorded
 # against the prediction: it is the finding, not a pathvectord failure.
 SCENARIOS = {
@@ -108,6 +112,10 @@ SCENARIOS = {
                 "predict": "flushed-at-up"},
     "planned": {"config": "retain-f", "event": "TERM", "pace": "normal", "predict": "kept",
                 "hard": True},
+    # A crash with forwarding_state_after_crash: the store gives F = 1, so
+    # RFC 4724 section 4.2 has the router keep the table (ADR-073).
+    "sigkill-retain": {"config": "retain-crash", "event": "KILL", "pace": "normal",
+                       "predict": "kept", "hard": True},
     "sigkill-slow": {"config": "retain-f", "event": "KILL", "pace": "slow",
                      "predict": "flushed-at-up"},
     "planned-slow": {"config": "retain-f", "event": "TERM", "pace": "slow", "predict": "kept",
@@ -229,6 +237,7 @@ graceful_restart_time = {GR_TIME}
 replay_timeout        = {REPLAY_TIMEOUT}
 shutdown_mode         = "{c['shutdown_mode']}"
 forwarding_state_after_restart = {str(c['fbit']).lower()}
+forwarding_state_after_crash   = {str(c.get('crash', False)).lower()}
 
 [[peers]]
 address            = "198.51.100.10"

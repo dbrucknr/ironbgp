@@ -707,3 +707,62 @@ fn forwarding_state_after_restart_alone_is_refused_for_every_reason() {
         );
     }
 }
+
+/// ADR-073: `forwarding_state_after_crash` claims the same thing as
+/// `forwarding_state_after_restart` (RFC 4724 §3), after any restart, so it
+/// needs every condition that one does, each refused on its own.
+#[test]
+fn forwarding_state_after_crash_needs_every_condition_the_planned_setting_does() {
+    let honest = HONEST_F_BIT.replace(
+        "forwarding_state_after_restart = true",
+        "forwarding_state_after_crash = true",
+    );
+    assert!(errors(&honest, &[""]).is_empty());
+    assert!(errors("forwarding_state_after_crash = false", &[""]).is_empty());
+    for (from, to, needle) in [
+        (
+            "graceful_restart_time = 300",
+            "graceful_restart_time = 0",
+            "needs graceful_restart_time > 0",
+        ),
+        (
+            "replay_timeout = 60",
+            "replay_timeout = 0",
+            "needs replay_timeout > 0",
+        ),
+        (
+            "replay_timeout = 60",
+            "replay_timeout = 300",
+            "below the advertised Restart Time (300)",
+        ),
+        (
+            "fib_install = false",
+            "fib_install = true",
+            "needs fib_install = false",
+        ),
+        (
+            "shutdown_mode = \"retain\"",
+            "shutdown_mode = \"withdraw\"",
+            "needs shutdown_mode = \"retain\"",
+        ),
+    ] {
+        let cfg = honest.replace(from, to);
+        assert_one_error(&cfg, &[""], needle);
+        assert!(
+            errors(&cfg, &[""])[0].contains("forwarding_state_after_crash"),
+            "{to}: the error names the setting that needs it"
+        );
+    }
+    let found = errors("forwarding_state_after_crash = true", &[""]);
+    assert_eq!(found.len(), 4, "{found:?}");
+}
+
+/// Both settings on: each names its own missing conditions.
+#[test]
+fn both_forwarding_state_settings_are_checked_apart() {
+    let found = errors(
+        "forwarding_state_after_crash = true\nforwarding_state_after_restart = true",
+        &[""],
+    );
+    assert_eq!(found.len(), 8, "{found:?}");
+}
