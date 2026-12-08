@@ -235,11 +235,20 @@ installed again). All five negative controls stopped on their check.
 | `planned` (F = 1) | kept | kept | kept | kept |
 | `planned-slow` (F = 1) | kept | kept | kept | kept |
 | `clear-graceful` | kept | kept | kept | kept |
+| `sigkill-retain` (F = 1, ADR-073; see below) | kept | kept | kept | kept |
 
 In every scenario O was removed (at End-of-RIB where the table was kept)
 and W installed. Where the table was kept, no route of it was removed and
 installed again (the census), so nothing flapped; where it was flushed,
 the replay installed each removed route again.
+
+`sigkill-retain` was run later the same day, in one lab session, with the
+build that added `forwarding_state_after_crash` (#282). It passed its hard
+checks at each size (no shortfall, no route of the table installed
+again); XR reported "Neighbor preserved the forwarding state"; and O went
+at End-of-RIB, after `CompleteReplay`. In the same session `sigkill`
+(F = 0) at 2.9M again lost most of the table, so the verdict tells the two
+apart.
 
 **What XR's trace shows.** When the session drops without a NOTIFICATION,
 XR runs a tree walk shortly after that marks every one of the speaker's

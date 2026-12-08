@@ -4388,4 +4388,8 @@ it is not in the pump's holds (ADR-022/071). The target disk is not this one.
   `CompleteReplay` not dropping the stale part (fails); the checksum not checked
   (`every_kind_of_damage_is_refused` fails); a torn tail taken for damage (fails); a failed
   write not invalidating (2 fail).
-- At a real router: `lab/xrd-restart` scenario `sigkill-retain` (#283).
+- At XRd vRouter 25.2 (`lab/xrd-restart`, `sigkill-retain`, #283): SIGKILL at the lab's three
+  table sizes; XR reported the forwarding state preserved, kept the whole table (no
+  shortfall, nothing installed again) and removed the withdrawn block at End-of-RIB. The
+  same session's `sigkill` with F = 0 lost most of the largest table. One software release
+  of the target router's OS, not the target router.
