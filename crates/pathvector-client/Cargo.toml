@@ -1,6 +1,6 @@
 [package]
 name = "pathvector-client"
-version = "0.1.0"
+version = "0.2.0"
 description = "gRPC client library for the pathvector BGP daemon management API"
 readme = "README.md"
 edition = "2024"
@@ -8,6 +8,8 @@ rust-version = "1.88"
 license = "MIT"
 authors = ["Derek Bruckner <dbrucknr@umich.edu>"]
 repository = "https://github.com/dbrucknr/pathvector"
+documentation = "https://docs.rs/pathvector-client"
+homepage = "https://github.com/dbrucknr/pathvector/tree/main/crates/pathvector-client"
 categories = ["network-programming"]
 keywords = ["bgp", "routing", "networking", "grpc"]
 include = [
@@ -16,6 +18,7 @@ include = [
     "tests/**/*",
     "build.rs",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
 ]
 
@@ -50,6 +53,10 @@ serde = ["dep:serde", "pathvector-credentials/serde"]
 # Certificate generation for tests of the management API's mutual TLS. Not for
 # production use.
 test-util = ["dep:rcgen"]
+
+# docs.rs documents the optional serde support and the test utilities too.
+[package.metadata.docs.rs]
+all-features = true
 
 [lints.rust]
 unsafe_code = "forbid"

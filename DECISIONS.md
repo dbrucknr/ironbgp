@@ -3893,3 +3893,81 @@ scheduler, none of which item 2 bounds. Pre-faulting the Adj-RIB-Out when it is 
 would move the faults into the hold that reserves it; that hold is not paced, so this is
 left as it is, and a hold past 2 ms by up to 0.35 ms, at most about 1 in 2,000 on a quiet
 host, is the measured result.
+
+---
+
+## ADR-070 — A client `Prefix` is one value per destination
+
+**Date:** 2026-12
+**Status:** Accepted
+
+### Context
+
+`pathvector_client::types::Prefix` checked that its text was CIDR but kept the text as
+given, and its `Eq`, `Hash` and `Ord` compared that text. `10.0.0.1/8` and `10.0.0.0/8`
+were different prefixes, and so were `2001:DB8::/32` and `2001:db8::/32`. A controller
+that keeps its desired set as `Prefix` values and compares it with what the daemon
+lists (`originated_routes`, `get_export_status`) would see a difference where there is
+none, and withdraw or re-originate a route that is already right.
+
+RFC 4271 §4.3 (UPDATE, Network Layer Reachability Information), on the Prefix field:
+
+> The Prefix field contains an IP address prefix, followed by enough trailing bits to
+> make the end of the field fall on an octet boundary. Note that the value of the
+> trailing bits is irrelevant.
+
+RFC 4760 §5 says the same of `MP_REACH_NLRI` ("Note that the value of trailing bits is
+irrelevant"). None of the RFCs that update RFC 4271 (4724, 6286, 6608, 6793, 7606,
+7607, 7705, 8212, 8654, 9072, 9687, 9774) changes this clause; RFC 7606 §5.3 deals only
+with NLRI whose lengths overrun the field. A prefix is therefore a length and the bits
+it covers, and the daemon already treats it so: `OriginateRoute` with `10.1.2.3/8` and
+with `10.200.0.1/8` makes one route, listed as `10.0.0.0/8`
+(`issue_71_originate_with_host_bits_is_one_canonical_destination` in
+`crates/pathvectord/src/grpc.rs`). An IPv6 address has many spellings (RFC 4291 §2.2);
+RFC 5952 §4 gives the one systems "SHOULD" generate (lowercase, no leading zeros, the
+longest run of zero fields as `::`, never for a single field), and Rust's
+`Ipv6Addr` `Display` writes it.
+
+### Decision
+
+1. **Parsing canonicalises.** `Prefix::from_str`, `TryFrom<String>` and serde clear
+   the bits past the length and store `"{network}/{length}"`, with the address written
+   by `std`'s `Display` (RFC 5952 for IPv6, dotted-quad for IPv4 and for
+   IPv4-mapped IPv6).
+2. **`Eq`, `Hash` and `Ord` stay derived on the stored text**, which is now one
+   spelling per destination, so they compare by value. The address family is part of
+   the value: `::ffff:10.0.0.0/104` is not `10.0.0.0/8`. `Ord` is a total order
+   consistent with `Eq`, by text, not numeric.
+3. **Comparing with a string parses the string** (`PartialEq<str>`, `&str`,
+   `String`): another spelling of the same prefix is equal, and text that is not a
+   prefix is not.
+4. **`Prefix::network()`** returns the network address. `address()`, which returned
+   the address with its host bits as given, is deprecated and now returns the same.
+5. This ships in `pathvector-client` 0.2.0, a breaking release.
+
+### Rationale
+
+- One representation keeps everything consistent: two equal prefixes print, serialize
+  and `Deref` to the same text, and `Hash` agrees with `Eq` with no extra code.
+- It costs nothing per prefix. Keeping the given text and comparing parsed values
+  instead would either parse on every comparison (slow for a table of millions) or
+  store the parsed form next to the text (about 20 bytes more per prefix, some 60 MB
+  for the 2.9 million routes of the first deployment).
+- A separate canonical type next to a text-equal `Prefix` was rejected: a BGP
+  consumer never wants spelling equality, so the default type would be the wrong one,
+  and two prefix types invite mixing them.
+- Nothing is lost that the protocol keeps: the host bits never reach the wire as
+  meaning, and the daemon answers in the canonical spelling.
+
+### Consequences
+
+- A caller that wanted the text exactly as written must keep its own `String`.
+- Ordering is not numeric (`10.0.0.0/8` sorts before `9.0.0.0/8`); sort by
+  `(network(), length())` for that.
+- The CLI's dashboard keys its route table by `(network(), length())` alone, as the
+  text no longer distinguishes spellings.
+- Tests: `crates/pathvector-client/src/prefix.rs` (`ipv4_host_bits_are_cleared`,
+  `ipv6_spellings_are_one_prefix`, `equal_prefixes_hash_alike`,
+  `different_destinations_differ`), with expected values worked out from the RFCs, not
+  from the code. Removing the masking or the respelling, or comparing strings as text,
+  fails them.

@@ -6,6 +6,15 @@ Use this crate to embed BGP operational data into your own Rust application — 
 peers and routes, stream live changes, originate routes, or change policy at runtime,
 all without shelling out to the `pathvector` CLI.
 
+```toml
+[dependencies]
+pathvector-client = "0.2"
+```
+
+Building needs `protoc` (see [Limits and requirements](#limits-and-requirements)).
+Changes between versions, and how to upgrade from 0.1, are in
+[CHANGELOG.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-client/CHANGELOG.md).
+
 ---
 
 ## What does this crate do?
@@ -17,7 +26,7 @@ the Peer and RIB services. This crate wraps those services in a typed, async Rus
 or gRPC boilerplate. It also provides:
 
 - **`DaemonClient` trait** — the abstract interface. Write code against the trait; inject
-  a real client in production and a `MockDaemonClient` in tests.
+  a real client in production and your own fake in tests.
 - **`PathvectorClient`** — the concrete gRPC implementation.
 - **`types` module** — decoded response types (`PeerState`, `Route`, `RouteEvent`, etc.)
   that are plain Rust structs with no Protobuf imports.
@@ -51,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Mutual TLS
 
 A daemon listening beyond loopback normally requires a client certificate (see
-[Securing the management API](../pathvectord/README.md#securing-the-management-api)):
+[Securing the management API](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#securing-the-management-api)):
 
 ```rust,no_run
 use pathvector_client::{ClientTls, PathvectorClient};
@@ -109,7 +118,9 @@ async fn list_peers(client: &mut impl DaemonClient) -> Result<Vec<PeerState>, Cl
 | `withdraw_originated_route(prefix)` | Withdraw a previously originated route |
 | `withdraw_originated_routes(vec)` | Batch withdrawal |
 | `list_originated_routes()` | All currently originated routes |
-| `originated_routes()` | The same, plus `daemon_instance_id`; reads every page |
+| `originated_routes()` | The same, plus `daemon_instance_id`; reads every page into one `Vec` |
+| `originated_routes_page(size, token)` | One page of the originated routes; see [`OriginatedPages`](#reading-a-large-originated-table) |
+| `get_export_status(peer, prefixes, expect)` | Per-peer export readback (ADR-066) for up to 1,024 prefixes |
 | `list_stored_policies()` | Saved policy changes and what is in force |
 | `clear_stored_policy(peer, direction)` | Delete a saved change |
 | `watch_routes(peer)` | Stream live RIB changes (snapshot + deltas) |
@@ -131,6 +142,27 @@ extended communities, ATOMIC_AGGREGATE and AGGREGATOR. It does not carry
 ORIGINATOR_ID, CLUSTER_LIST, OTC or unrecognized attributes, which the daemon keeps.
 For an IPv6 next hop sent with a link-local address as well, `next_hop` is the global
 address only.
+
+### Prefixes compare by value
+
+`Route::prefix` is a `Prefix`. Parsing one clears the bits past the length (RFC 4271
+§4.3: "the value of the trailing bits is irrelevant") and writes an IPv6 address as
+RFC 5952 recommends, so each destination has one spelling. Equality, hashing and
+ordering use it, and comparing with a string parses the string:
+
+```rust
+use pathvector_client::types::Prefix;
+
+let prefix: Prefix = "10.0.0.1/8".parse()?;
+assert_eq!(prefix.as_str(), "10.0.0.0/8");
+assert_eq!(prefix, "10.0.0.0/8");
+assert_eq!(prefix.network().to_string(), "10.0.0.0");
+
+let v6: Prefix = "2001:0DB8:0:0::/32".parse()?;
+assert_eq!(v6, "2001:db8::/32".parse::<Prefix>()?);
+assert_eq!(v6.to_string(), "2001:db8::/32");
+# Ok::<(), pathvector_client::types::InvalidPrefix>(())
+```
 
 ---
 
@@ -245,13 +277,42 @@ the daemon (`DaemonService.GetFeatures`) whether it implements it: an older daem
 field and report success, so the client returns `ClientError::Unsupported` and sends nothing. `AddPeerParams::originated_next_hop_v4` / `_v6` (`OriginatedNextHop`) set what a peer is
 sent for an originated route; `PeerState` reports them, and `Route::advertised_next_hops` and
 `Route::next_hop_required` are filled by `originated_routes()`. See
-[the daemon README](../pathvectord/README.md#services).
+[the daemon README](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#services).
 
 **Originated routes do not survive a daemon restart**, and a call that times out may or may not
 have taken effect. Keep them right with a loop that compares `originated_routes()` with what you
 want, as in
-[reconciling originated routes](../pathvectord/PERSISTENCE.md#reconciling-originated-routes).
+[reconciling originated routes](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes).
 `daemon_instance_id` is different after every restart.
+
+### Reading a large originated table
+
+`originated_routes()` gathers every page into one `Vec`. To hold one page at a time
+instead, read through `OriginatedPages`. Each page has at most the size you ask for,
+and every page must come from the same daemon process: if the daemon restarts
+between pages, `next_page` fails with `ABORTED` and the reader ends.
+
+```rust,no_run
+use std::{collections::HashSet, num::NonZeroU32};
+use pathvector_client::{OriginatedPages, PathvectorClient, types::Prefix};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = PathvectorClient::connect("http://127.0.0.1:50051")?;
+    let desired: HashSet<Prefix> = ["203.0.113.0/24".parse()?].into();
+
+    let mut pages = OriginatedPages::new(&mut client, NonZeroU32::new(1000).unwrap());
+    let mut unwanted = Vec::new();
+    while let Some(routes) = pages.next_page().await? {
+        unwanted.extend(routes.into_iter().map(|r| r.prefix).filter(|p| !desired.contains(p)));
+    }
+    println!("{} unwanted, from {:?}", unwanted.len(), pages.daemon_instance_id());
+    Ok(())
+}
+```
+
+`OriginatedPages` works through any `DaemonClient`, so a fake that answers
+`originated_routes_page` drives it in tests.
 
 Policy changes (`set_import_default`, `set_export_default`) are saved by the daemon before they
 succeed.
@@ -388,7 +449,7 @@ documented in TODO.md.
 
 Write your application code against `impl DaemonClient`. In tests, pass your own
 implementation of the trait instead of connecting to a live daemon. The crate does not
-export a mock: the [`DaemonClient` rustdoc](src/client_trait.rs) has a complete stub
+export a mock: the [`DaemonClient` rustdoc](https://docs.rs/pathvector-client/latest/pathvector_client/trait.DaemonClient.html) has a complete stub
 that implements every method, which you can copy and change.
 
 The outline below is **pseudocode**: `FakeClient` stands for such a stub, and `..`
@@ -428,6 +489,7 @@ All methods return `Result<_, ClientError>`.
 |---|---|
 | `ClientError::Rpc(tonic::Status)` | The daemon returned a gRPC error (NOT_FOUND, INVALID_ARGUMENT, etc.) |
 | `ClientError::Convert(ConvertError)` | A proto response could not be decoded into the Rust type |
+| `ClientError::Unsupported(what)` | The daemon does not implement what was asked for, so nothing was sent |
 
 `ConnectError` is returned only by `PathvectorClient::connect` and `connect_tls`:
 an invalid endpoint URI, or certificates that cannot be read or used — not a
