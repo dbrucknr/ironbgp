@@ -5,8 +5,9 @@ Restart router removed every block it had kept for us as the session returned
 (RFC 4724 §4.2). The new opt-in `[daemon] forwarding_state_after_crash`
 (default off; same conditions as `forwarding_state_after_restart`) writes
 every accepted origination and withdrawal to an originated-route store
-(`originated_route_store`, default `<config>.originated`), flushed before it is
-applied. A start that reads the store back intact, before any session, sets F
+(`originated_route_store`, default `<config>.originated`), flushed: an
+origination before it is applied, a withdrawal after, so the store never lacks
+a route the daemon originates. A start that reads the store back intact, before any session, sets F
 for IPv4 and IPv6 unicast: the routes this speaker had originated were
 preserved (RFC 4724 §§3, 4.1). The stored routes are not advertised; the
 controller still replays, and End-of-RIB still waits for `CompleteReplay`

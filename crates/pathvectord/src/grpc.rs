@@ -932,17 +932,6 @@ impl PeerService for PeerServiceImpl {
             .await
             .map_err(|_| closed())?;
         let outcome = outcome.await.map_err(|_| closed())?;
-        // The controller's table is complete: what the previous processes
-        // originated is no longer this speaker's state (RFC 4724 §4.1, "any
-        // previously marked stale information MUST be removed"; ADR-073).
-        if outcome != ReplayOutcome::NotEnabled
-            && let Some(store) = crate::lock_timing::read_timed(&self.state, "grpc_read")
-                .await
-                .originated_store
-                .clone()
-        {
-            store.replay_completed();
-        }
         let outcome = match outcome {
             ReplayOutcome::Released => proto::ReplayOutcome::Released,
             ReplayOutcome::AlreadyReleased => proto::ReplayOutcome::AlreadyReleased,
@@ -2037,13 +2026,11 @@ impl OriginationServiceImpl {
         } else {
             (Some(parse_nlri(&prefix)?), None)
         };
-        // Written and flushed before it is applied (ADR-073).
+        // A withdrawal is written after it is applied, under the journal
+        // held throughout, so the store never lacks a route the RIB still
+        // originates: one cut off before it is written leaves the store
+        // holding the route, which is safe (ADR-073).
         let mut journal = self.journal().await;
-        if let Some(journal) = journal.as_mut() {
-            journal
-                .persist(withdrawals(v4.as_slice(), v6.as_slice()))
-                .await;
-        }
         let mut state = crate::lock_timing::write_timed(&self.state, "grpc_withdraw").await;
         if let Some(nlri) = v6 {
             state.withdraw_originated_route_v6(nlri);
@@ -2052,6 +2039,11 @@ impl OriginationServiceImpl {
             state.withdraw_originated_route(nlri);
         }
         drop(state);
+        if let Some(journal) = journal.as_mut() {
+            journal
+                .persist(withdrawals(v4.as_slice(), v6.as_slice()))
+                .await;
+        }
         drop(journal);
         Ok(Response::new(WithdrawOriginatedRouteResponse {
             persistence: proto_persistence(Persistence::Ephemeral),
@@ -2083,12 +2075,11 @@ impl OriginationServiceImpl {
             Ok((v4, v6, order))
         })
         .await?;
-        // Written and flushed before any of it is applied, and held until
-        // all of it is (ADR-073).
+        // Written after all of it is applied, under the journal held
+        // throughout: a batch stopped part way, or a request cut off, leaves
+        // the store holding routes the RIB no longer has, never the reverse
+        // (ADR-073).
         let mut journal = self.journal().await;
-        if let Some(journal) = journal.as_mut() {
-            journal.persist(withdrawals(&v4, &v6)).await;
-        }
         // In request order, in bounded holds, as `originate_routes`.
         let total = order.len();
         let (mut at_v4, mut at_v6, mut next) = (0, 0, 0);
@@ -2114,6 +2105,9 @@ impl OriginationServiceImpl {
         )
         .await
         .map_err(|stopped| stopped.status(total))?;
+        if let Some(journal) = journal.as_mut() {
+            journal.persist(withdrawals(&v4, &v6)).await;
+        }
         drop(journal);
         Ok(Response::new(WithdrawOriginatedRoutesResponse {
             count,

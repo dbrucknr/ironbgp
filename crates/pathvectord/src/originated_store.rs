@@ -579,7 +579,7 @@ impl std::fmt::Display for Failed {
     }
 }
 
-type OnFailure = Arc<dyn Fn(&Failed) + Send + Sync>;
+pub(crate) type OnFailure = Arc<dyn Fn(&Failed) + Send + Sync>;
 
 /// The store of a running daemon. Clones share one file and one lock.
 #[derive(Clone)]
@@ -806,6 +806,13 @@ impl OriginatedStore {
             Some(writer) => std::mem::take(&mut writer.drop_owed) && writer.stale,
             None => false,
         }
+    }
+
+    /// Whether the file still holds a previous process's records.
+    #[cfg(test)]
+    pub(crate) async fn holds_stale(&self) -> Option<bool> {
+        let mut slot = self.writer.lock().await;
+        self.settle(&mut slot).await.map(|w| w.stale)
     }
 
     #[cfg(test)]

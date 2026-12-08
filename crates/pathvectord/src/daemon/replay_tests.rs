@@ -332,3 +332,38 @@ async fn a_replay_completed_in_time_withholds_nothing_after() {
     assert!(!withheld(&s));
     assert!(s.replay_timed_out.borrow().is_none());
 }
+
+/// `CompleteReplay` drops the previous process's records from the
+/// originated-route store even when its caller has gone away before the
+/// answer: the daemon, not the request, owns that step (ADR-073; Codex
+/// review of #481).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_replay_drops_the_stale_store_records_with_the_caller_gone() {
+    use crate::originated_store::{Changes, Key, OriginatedStore};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let quiet = || -> crate::originated_store::OnFailure { Arc::new(|_| {}) };
+    // A previous process's store, read back by this one: stale.
+    let (previous, _) = OriginatedStore::open(&path, quiet());
+    let mut changes = Changes::default();
+    changes.originate(Key::v4("192.0.2.0/24".parse().unwrap()), b"");
+    previous.unwrap().journal().await.persist(changes).await;
+    let (store, _) = OriginatedStore::open(&path, quiet());
+    let store = store.unwrap();
+    assert_eq!(store.holds_stale().await, Some(true));
+
+    let daemon = Daemon::start(60, &[A]).await;
+    daemon.state.write().await.originated_store = Some(store.clone());
+    let (reply, answer) = oneshot::channel();
+    drop(answer);
+    daemon.send(DaemonCommand::CompleteReplay(reply)).await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store.holds_stale().await != Some(false) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stale records outlived a CompleteReplay whose caller went away"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

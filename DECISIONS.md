@@ -4252,13 +4252,18 @@ that a start that **cannot** show the state was preserved does not claim it.
    its evidence. R is unchanged. Re-established sessions are unchanged (F = 1, RFC 8538 §4).
 2. **The store** (`originated_store.rs`), at `[daemon] originated_route_store`, by default the
    configuration file's path with `.originated` appended:
-   - **Write-ahead.** Every accepted origination or withdrawal (`OriginateRoute(s)`,
-     `WithdrawOriginatedRoute(s)`, the only writers of originated routes) is appended and
-     flushed (`fdatasync`) **before** it is applied to the RIB, under a lock held until it
-     is applied, so the store's order is the RIB's. A refused request writes nothing. A
-     request cut off by a stop after its write is in the store and not in the RIB. So the
-     store holds a superset of what any peer could have been sent, which keeps the claim
-     true.
+   - **The store is never short of the RIB.** Every accepted origination or withdrawal
+     (`OriginateRoute(s)`, `WithdrawOriginatedRoute(s)`, the only writers of originated
+     routes) is appended and flushed (`fdatasync`) under a lock held from before it is
+     applied until after, so the store's order is the RIB's. An **origination is written
+     before** it is applied, a **withdrawal after**: whatever cuts a request off (a stop,
+     a caller that goes away, a batch stopped part way), the store holds every route the
+     RIB does, and perhaps more. A refused request writes nothing. So the store holds a
+     superset of what any peer could have been sent, which keeps the claim true. (Writing
+     a withdrawal first, as first written, let a withdrawal cut off before it was applied
+     retire a route the RIB still originated; Codex review of #481.) An origination that
+     replaces a route's attributes and is cut off leaves the store with the new
+     attributes and the RIB with the old: the prefix is held either way.
    - **A write belongs to the store, not to the request.** It runs on a blocking thread that
      owns the writer until it finishes. A request cancelled meanwhile (a client that gives
      up) leaves it running; whoever takes the lock next waits for it and takes the writer
@@ -4270,7 +4275,8 @@ that a start that **cannot** show the state was preserved does not claim it.
      interrupted before its flush, so before its change was applied: it is cut off and the
      rest believed. A whole record that is wrong anywhere is damage.
    - **A start that read it intact** appends a mark: what precedes it is stale.
-     `CompleteReplay` compacts the store without the stale part. Compaction otherwise runs
+     `CompleteReplay` compacts the store without the stale part; the daemon does this
+     when it processes the command, so a caller that goes away does not leave it undone. Compaction otherwise runs
      when what was appended since the last one exceeds both 64 MiB and what that one left;
      it writes a new file beside the old, flushes it, renames it over the old and flushes
      the directory, holding the lock only to copy what was appended meanwhile and rename.
@@ -4339,7 +4345,7 @@ true; it covers more than the router kept.
   good); and a sweep of "routes the controller did not touch" at `CompleteReplay` would
   withdraw every route a reconciling controller found already correct and left alone. §4.1
   also has the restarting speaker advertise nothing before selection.
-- **Write after applying, or flush periodically.** Then a crash can leave a route a peer was
+- **Write an origination after applying it, or flush periodically.** Then a crash can leave a route a peer was
   sent missing from the store, and the claim would cover less than was advertised.
 - **Refuse a change when the store cannot be written.** For a blocking service, refusing a
   block to keep a claim true inverts the priority the owner set.
@@ -4399,7 +4405,12 @@ it is not in the pump's holds (ADR-022/071). The target disk is not this one.
   fails); a failed start invalidating only a store it had read
   (`a_new_store_that_cannot_be_started_is_not_left_to_be_believed` fails); a compaction's
   new writer forgetting a `CompleteReplay` that came during it
-  (`complete_replay_during_a_compaction_still_drops_the_stale_part` fails).
+  (`complete_replay_during_a_compaction_still_drops_the_stale_part` fails); a withdrawal
+  written before it is applied, single or batch
+  (`grpc::batch_tests::a_withdrawal_cut_off_before_it_is_applied_leaves_the_route_in_the_store`
+  fails for each); the stale part dropped by the RPC instead of the daemon
+  (`replay_tests::complete_replay_drops_the_stale_store_records_with_the_caller_gone`
+  fails).
 - At XRd vRouter 25.2 (`lab/xrd-restart`, `sigkill-retain`, #283): SIGKILL at the lab's three
   table sizes; XR reported the forwarding state preserved, kept the whole table (no
   shortfall, nothing installed again) and removed the withdrawn block at End-of-RIB. The

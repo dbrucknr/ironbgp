@@ -504,7 +504,8 @@ forwarding_state_after_crash = true
 ```
 
 With it, every origination and withdrawal the API accepts is appended to the
-**originated-route store** and flushed to disk before it is applied. A start reads the store
+**originated-route store** and flushed to disk: an origination before it is applied, a
+withdrawal after, so the store never lacks a route the daemon originates. A start reads the store
 before any session; if every record is intact, the first OPEN to each peer sets F for IPv4 and
 IPv6 unicast, whether the previous process was stopped or killed. That is the evidence RFC 4724
 §4.1 asks for: the routes this speaker had originated, all of them, survived the restart.
