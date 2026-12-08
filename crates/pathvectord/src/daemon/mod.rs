@@ -166,6 +166,12 @@ mod issue_81_82_tests;
 // Hold times of whole-table operations at scale (#107); ignored by default.
 #[cfg(test)]
 mod lock_hold_survey_tests;
+// An event batch's flush pumps for one budget (#107, ADR-071).
+#[cfg(test)]
+mod flush_budget_tests;
+// Every hold of the state lock, by kind, at table scale (#107); ignored.
+#[cfg(test)]
+mod hold_envelope_tests;
 // Issue #68: conventional-GR stale routes keep their ordinary preference.
 #[cfg(test)]
 mod gr_preference_tests;

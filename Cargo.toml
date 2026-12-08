@@ -13,7 +13,7 @@ resolver = "3"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-authors = ["Derek Bruckner <dbrucknr@umich.edu>"]
+authors = ["Derek Bruckner"]
 repository = "https://github.com/dbrucknr/pathvector"
 categories = ["network-programming"]
 keywords = ["bgp", "routing", "networking"]
@@ -28,7 +28,7 @@ pathvector-rib     = { path = "crates/pathvector-rib",     version = "0.1.0" }
 pathvector-session = { path = "crates/pathvector-session", version = "0.1.0" }
 pathvector-bmp     = { path = "crates/pathvector-bmp",     version = "0.1.0" }
 pathvector-rpki    = { path = "crates/pathvector-rpki",    version = "0.1.0" }
-pathvector-client  = { path = "crates/pathvector-client",  version = "0.1.0" }
+pathvector-client  = { path = "crates/pathvector-client",  version = "0.2.0" }
 
 # External dependencies
 clap       = { version = "4", features = ["derive", "env"] }

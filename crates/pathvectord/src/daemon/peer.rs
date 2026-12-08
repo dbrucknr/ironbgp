@@ -139,8 +139,8 @@ impl DaemonState {
         self.rib_mut().gr_advertised_peers.remove(&peer_ip);
         self.rib_mut().gr_peer_restarting.remove(&peer_ip);
         self.gr.remove_peer(peer_ip);
-        self.mrai.remove_peer(peer_ip);
-        self.mrai_v6.remove_peer(peer_ip);
+        retire_off_lock(self.mrai.remove_peer(peer_ip));
+        retire_off_lock(self.mrai_v6.remove_peer(peer_ip));
         self.pending_decisions.remove(&peer_ip);
         self.pending_decisions_v6.remove(&peer_ip);
         self.end_peer_queue(peer_ip);
@@ -510,7 +510,7 @@ impl DaemonState {
             .get_mut(&peer_ip)
             .map(|ari| {
                 let held = ari.routes().map(|(n, _)| *n).collect();
-                ari.clear();
+                retire_off_lock(ari.clear());
                 held
             })
             .unwrap_or_default();
@@ -536,7 +536,7 @@ impl DaemonState {
             .get_mut(&peer_ip)
             .map(|ari| {
                 let held = ari.routes().map(|(n, _)| *n).collect();
-                ari.clear();
+                retire_off_lock(ari.clear());
                 held
             })
             .unwrap_or_default();
@@ -641,8 +641,8 @@ impl DaemonState {
         self.four_byte_peers.remove(&peer_ip);
         self.route_refresh_peers.remove(&peer_ip);
         self.rib_mut().gr_capable_peers.remove(&peer_ip);
-        self.mrai.remove_peer(peer_ip);
-        self.mrai_v6.remove_peer(peer_ip);
+        retire_off_lock(self.mrai.remove_peer(peer_ip));
+        retire_off_lock(self.mrai_v6.remove_peer(peer_ip));
         self.pending_decisions.remove(&peer_ip);
         self.pending_decisions_v6.remove(&peer_ip);
         // What the session was still owed is moot (RFC 4271 §3.1).

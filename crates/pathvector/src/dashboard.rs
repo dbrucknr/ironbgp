@@ -79,12 +79,12 @@ impl Drop for TerminalGuard {
 // ── Dashboard state ───────────────────────────────────────────────────────────
 
 /// Orders the routes pane: by address family and address, then by length.
-/// The prefix's text comes last so that two spellings of one IPv6 prefix stay
-/// two entries, as [`Prefix`] equality compares text.
-pub(crate) type RouteKey = (IpAddr, u8, Prefix);
+/// A [`Prefix`] is one value per destination, so its network and length
+/// identify it.
+pub(crate) type RouteKey = (IpAddr, u8);
 
-fn route_key(prefix: Prefix) -> RouteKey {
-    (prefix.address(), prefix.length(), prefix)
+fn route_key(prefix: &Prefix) -> RouteKey {
+    (prefix.network(), prefix.length())
 }
 
 pub(crate) struct DashboardState {
@@ -156,10 +156,10 @@ impl DashboardState {
         match event {
             Err(e) => self.last_error = Some(e.to_string()),
             Ok(RouteEvent::Current(r) | RouteEvent::Announced(r)) => {
-                self.routes.insert(route_key(r.prefix.clone()), r);
+                self.routes.insert(route_key(&r.prefix), r);
             }
             Ok(RouteEvent::Withdrawn(prefix)) => {
-                self.routes.remove(&route_key(prefix));
+                self.routes.remove(&route_key(&prefix));
             }
             Ok(_) => {}
         }

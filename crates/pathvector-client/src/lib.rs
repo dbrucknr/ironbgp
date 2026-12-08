@@ -36,6 +36,7 @@ mod convert;
 pub mod error;
 #[doc(hidden)]
 pub mod fuzzing;
+mod pages;
 mod prefix;
 mod proto;
 #[cfg(feature = "test-util")]
@@ -47,6 +48,7 @@ pub mod types;
 mod watch;
 
 pub use client_trait::DaemonClient;
+pub use pages::OriginatedPages;
 pub use tls::ClientTls;
 
 /// Compiles the README's Rust examples as doctests, so that they keep up with
@@ -55,7 +57,7 @@ pub use tls::ClientTls;
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;
 
-use std::pin::Pin;
+use std::{num::NonZeroU32, pin::Pin};
 
 use futures::Stream;
 use tonic::transport::{Channel, Endpoint};
@@ -432,9 +434,22 @@ impl PathvectorClient {
     /// every attempt.
     pub async fn originated_routes(&mut self) -> Result<types::OriginatedRoutes, ClientError> {
         const ATTEMPTS: u32 = 3;
-        for _ in 0..ATTEMPTS {
-            if let Some(all) = self.read_originated_pages().await? {
-                return Ok(all);
+        /// Routes per request at most; the daemon also ends a page by size.
+        const PAGE_SIZE: NonZeroU32 = NonZeroU32::new(2000).unwrap();
+        'attempt: for _ in 0..ATTEMPTS {
+            let mut pages = OriginatedPages::new(self, PAGE_SIZE);
+            let mut routes = Vec::new();
+            loop {
+                match pages.step().await? {
+                    pages::Step::Page(page) => routes.extend(page),
+                    pages::Step::Restarted => continue 'attempt,
+                    pages::Step::Done => {
+                        return Ok(types::OriginatedRoutes {
+                            daemon_instance_id: pages.daemon_instance_id().cloned(),
+                            routes,
+                        });
+                    }
+                }
             }
         }
         Err(ClientError::Rpc(tonic::Status::aborted(
@@ -442,43 +457,36 @@ impl PathvectorClient {
         )))
     }
 
-    /// Every page, or `None` if they did not all come from one process.
-    async fn read_originated_pages(
+    /// Read one page of the originated routes: at most `page_size` routes,
+    /// starting at `page_token` (`None` for the first page). To read them
+    /// all a page at a time, use [`OriginatedPages`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::originated_routes_page`].
+    pub async fn originated_routes_page(
         &mut self,
-    ) -> Result<Option<types::OriginatedRoutes>, ClientError> {
-        /// Routes per request at most; the daemon also ends a page by size.
-        const PAGE_SIZE: u32 = 2000;
-        let mut routes = Vec::new();
-        let mut page_token = String::new();
-        let mut instance: Option<String> = None;
-        loop {
-            let page = self
-                .origination
-                .list_originated_routes(proto::ListOriginatedRoutesRequest {
-                    page_size: PAGE_SIZE,
-                    page_token,
-                })
-                .await?
-                .into_inner();
-            if instance
-                .as_ref()
-                .is_some_and(|i| *i != page.daemon_instance_id)
-            {
-                return Ok(None);
-            }
-            instance = Some(page.daemon_instance_id);
-            for route in page.routes {
-                routes.push(types::Route::try_from(route)?);
-            }
-            if page.next_page_token.is_empty() {
-                return Ok(Some(types::OriginatedRoutes {
-                    daemon_instance_id: instance
-                        .filter(|i| !i.is_empty())
-                        .map(types::DaemonInstanceId),
-                    routes,
-                }));
-            }
-            page_token = page.next_page_token;
-        }
+        page_size: NonZeroU32,
+        page_token: Option<&str>,
+    ) -> Result<types::OriginatedRoutesPage, ClientError> {
+        let page = self
+            .origination
+            .list_originated_routes(proto::ListOriginatedRoutesRequest {
+                page_size: page_size.get(),
+                page_token: page_token.unwrap_or_default().to_owned(),
+            })
+            .await?
+            .into_inner();
+        Ok(types::OriginatedRoutesPage {
+            daemon_instance_id: Some(page.daemon_instance_id)
+                .filter(|i| !i.is_empty())
+                .map(types::DaemonInstanceId),
+            routes: page
+                .routes
+                .into_iter()
+                .map(types::Route::try_from)
+                .collect::<Result<_, _>>()?,
+            next_page_token: Some(page.next_page_token).filter(|t| !t.is_empty()),
+        })
     }
 }

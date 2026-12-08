@@ -447,6 +447,23 @@ pub struct OriginatedRoutes {
     pub routes: Vec<Route>,
 }
 
+/// One page of the locally originated routes: the answer to
+/// [`DaemonClient::originated_routes_page`](crate::DaemonClient::originated_routes_page).
+///
+/// To read every page from one daemon process with a bounded number of routes
+/// in memory, use [`OriginatedPages`](crate::OriginatedPages).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct OriginatedRoutesPage {
+    /// The process that answered. `None` from a daemon too old to say.
+    pub daemon_instance_id: Option<DaemonInstanceId>,
+    /// At most the page size asked for; the daemon also ends a page early by
+    /// encoded size, so a page may hold fewer.
+    pub routes: Vec<Route>,
+    /// Where the next page starts; `None` on the last page.
+    pub next_page_token: Option<String>,
+}
+
 // ── Stored policy changes ─────────────────────────────────────────────────────
 
 /// Which default policy a stored change is for.

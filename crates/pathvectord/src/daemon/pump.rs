@@ -243,9 +243,12 @@ impl DaemonState {
         self.pump_all();
     }
 
-    /// Drops the outbound state of `peer_ip`'s session, which has ended.
+    /// Drops the outbound state of `peer_ip`'s session, which has ended. It
+    /// can hold an entry for every prefix of the table, so it is freed off
+    /// the lock.
     pub(super) fn end_peer_queue(&mut self, peer_ip: IpAddr) {
-        if self.outbound.remove(&peer_ip).is_some() {
+        if let Some(queue) = self.outbound.remove(&peer_ip) {
+            super::peering::retire_off_lock(queue);
             crate::metrics::clear_outbound(peer_ip);
         }
     }
@@ -310,6 +313,30 @@ impl DaemonState {
             .collect();
         let mut budget = HoldBudget::new(self.hold_limits);
         for peer in peers {
+            if budget.spent() {
+                self.ask_for_turn(peer, false);
+            } else {
+                self.pump_peer_within(peer, &mut budget);
+            }
+        }
+    }
+
+    /// Marks the decisions buffered for each of `peers` and pumps them within
+    /// one hold's budget between them: an event batch's flush. A session the
+    /// budget does not reach is given a turn of its own; so a flush pumps for
+    /// one budget, not one per session (ADR-071). Marking is not paced: it is
+    /// one entry per decision the batch made, which its events bound.
+    pub(crate) fn pump_buffered(&mut self, peers: impl IntoIterator<Item = IpAddr>) {
+        let mut budget = HoldBudget::new(self.hold_limits);
+        for peer in peers {
+            self.mark_buffered(peer);
+            #[cfg(test)]
+            let shared = !super::mutants::active(super::mutants::Mutant::FlushBudgetPerPeer);
+            #[cfg(not(test))]
+            let shared = true;
+            if !shared {
+                budget = HoldBudget::new(self.hold_limits);
+            }
             if budget.spent() {
                 self.ask_for_turn(peer, false);
             } else {

@@ -737,8 +737,11 @@ impl DaemonState {
     /// that can change the Loc-RIB ends with a `flush_pending`, whether it
     /// came from the event loop, a timer or a management call (#459). Both
     /// sizes are O(1) to read.
+    ///
+    /// The sessions with decisions buffered are pumped within one hold's
+    /// budget between them, not one each (ADR-071).
     pub(crate) fn flush_pending(&mut self) {
-        let peers: Vec<IpAddr> = self
+        let mut peers: Vec<IpAddr> = self
             .pending_decisions
             .keys()
             .chain(self.pending_decisions_v6.keys())
@@ -746,10 +749,28 @@ impl DaemonState {
             .collect::<std::collections::HashSet<_>>()
             .into_iter()
             .collect();
-
-        for peer_ip in peers {
-            self.flush_peer(peer_ip);
-        }
+        // Only those with decisions buffered are pumped, as before; the
+        // others' empty buffers are dropped.
+        peers.retain(|peer_ip| {
+            let buffered = self
+                .pending_decisions
+                .get(peer_ip)
+                .is_some_and(|d| !d.is_empty())
+                || self
+                    .pending_decisions_v6
+                    .get(peer_ip)
+                    .is_some_and(|d| !d.is_empty());
+            if !buffered {
+                self.pending_decisions.remove(peer_ip);
+                self.pending_decisions_v6.remove(peer_ip);
+            }
+            buffered
+        });
+        // In a fixed order, so a run can be repeated. A session the budget
+        // does not reach is not left behind: it gets a turn of its own, as
+        // soon as its queue has room.
+        peers.sort_unstable();
+        self.pump_buffered(peers);
         crate::metrics::set_loc_rib_sizes(self.rib.loc_rib.len(), self.rib.loc_rib_v6.len());
     }
 
@@ -817,7 +838,7 @@ fn buffer_decisions<D>(buffers: &mut HashMap<IpAddr, Vec<D>>, peer_ip: IpAddr, d
 /// blackholed path alive at the peer; see `crates/pathvectord/RFC.md` §9.2.1.1.
 pub(crate) struct MraiTracker<A: IpAddress> {
     /// When each destination was last announced to each peer.
-    last_sent: HashMap<IpAddr, HashMap<Nlri<A>, Instant>>,
+    last_sent: HashMap<IpAddr, pathvector_rib::growing::GrowingMap<Nlri<A>, Instant>>,
     /// Destinations whose announcement is being held back. A set, so several
     /// selections inside one interval collapse to one release.
     pending: HashMap<IpAddr, HashSet<Nlri<A>>>,
@@ -939,10 +960,13 @@ impl<A: IpAddress> MraiTracker<A> {
         self.pending.values().any(|s| !s.is_empty())
     }
 
-    /// Drops all state for `peer` (session down / peer removed).
-    pub(crate) fn remove_peer(&mut self, peer: IpAddr) {
-        self.last_sent.remove(&peer);
-        self.pending.remove(&peer);
+    /// Takes all state for `peer` out (session down / peer removed), for the
+    /// caller to free: a stamp for every destination announced to the peer,
+    /// as many as the table, which is freed off the lock
+    /// ([`retire_off_lock`](super::peering::retire_off_lock)).
+    #[must_use = "the peer's stamps, to free off the lock"]
+    pub(crate) fn remove_peer(&mut self, peer: IpAddr) -> impl Sized + use<A> {
+        (self.last_sent.remove(&peer), self.pending.remove(&peer))
     }
 
     /// Marks `nlri` as held back for `peer` without going through
@@ -970,7 +994,7 @@ impl<A: IpAddress> MraiTracker<A> {
     #[cfg(test)]
     pub(crate) fn backdate_peer(&mut self, peer: IpAddr, at: Instant) {
         if let Some(m) = self.last_sent.get_mut(&peer) {
-            for t in m.values_mut() {
+            for (_, t) in m.iter_mut() {
                 *t = at;
             }
         }

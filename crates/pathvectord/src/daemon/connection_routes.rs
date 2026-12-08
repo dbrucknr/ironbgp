@@ -71,20 +71,27 @@ impl DaemonState {
         peer_ip: IpAddr,
     ) -> (RibEffects<Ipv4Addr>, RibEffects<Ipv6Addr>) {
         let peer_id = PeerId::from(peer_ip);
+        // The Loc-RIB is looked at only where the peer's routes are: its
+        // Adj-RIB-In names them, so a connection that sent nothing costs
+        // nothing, whatever the size of the table (#107, ADR-071).
+        let mut likely_v4 = Vec::new();
         if let Some(adj_rib_in) = self.adj_ribs_in.get_mut(&peer_ip) {
-            adj_rib_in.clear();
+            likely_v4.extend(adj_rib_in.routes().map(|(nlri, _)| *nlri));
+            super::peering::retire_off_lock(adj_rib_in.clear());
         }
+        let mut likely_v6 = Vec::new();
         if let Some(adj_rib_in) = self.adj_ribs_in_v6.get_mut(&peer_ip) {
-            adj_rib_in.clear();
+            likely_v6.extend(adj_rib_in.routes().map(|(nlri, _)| *nlri));
+            super::peering::retire_off_lock(adj_rib_in.clear());
         }
         // The blackhole claims too: RFC 7999 null routes bypass the Loc-RIB,
         // so `rib_withdraw_peer_*` never reports them.
         let v4 = RibEffects {
-            best: self.rib_withdraw_peer_v4(&peer_id),
+            best: self.rib_withdraw_peer_from_v4(&peer_id, likely_v4),
             blackhole: self.blackholes.v4.release_peer(peer_id),
         };
         let v6 = RibEffects {
-            best: self.rib_withdraw_peer_v6(&peer_id),
+            best: self.rib_withdraw_peer_from_v6(&peer_id, likely_v6),
             blackhole: self.blackholes.v6.release_peer(peer_id),
         };
         // Nothing is left to be stale.

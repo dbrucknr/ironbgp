@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use ahash::AHashMap;
 use ipnetx::interfaces::IpAddress;
 use pathvector_types::Nlri;
 
@@ -53,7 +52,7 @@ pub struct AdjRibIn<A: IpAddress> {
     peer: PeerId,
     /// Shared with the Loc-RIB when import policy leaves a route as it was
     /// (most routes), so one route is stored once; see [`insert`](Self::insert).
-    routes: AHashMap<CanonicalNlri<A>, Arc<Route<A>>>,
+    routes: crate::growing::GrowingMap<CanonicalNlri<A>, Arc<Route<A>>>,
 }
 
 impl<A: IpAddress> AdjRibIn<A> {
@@ -62,7 +61,7 @@ impl<A: IpAddress> AdjRibIn<A> {
     pub fn new(peer: PeerId) -> Self {
         Self {
             peer,
-            routes: AHashMap::new(),
+            routes: crate::growing::GrowingMap::new(),
         }
     }
 
@@ -178,7 +177,7 @@ impl<A: IpAddress> AdjRibIn<A> {
     /// route), by the End-of-RIB sweep, or by Restart Time expiry — all driven
     /// by the caller.
     pub fn mark_all_stale(&mut self) -> usize {
-        for r in self.routes.values_mut() {
+        for (_, r) in self.routes.iter_mut() {
             // Copy-on-write: the Loc-RIB may share this route, and its own
             // candidate is replaced by re-classification, not by this mark.
             Arc::make_mut(r).staleness = Staleness::GrStale;
@@ -186,13 +185,15 @@ impl<A: IpAddress> AdjRibIn<A> {
         self.routes.len()
     }
 
-    /// Removes all routes from this table.
+    /// Removes all routes from this table, and returns them for the caller to
+    /// free: a full table takes tens of milliseconds to free, which the
+    /// daemon does off its state lock (ADR-071).
     ///
     /// Called when the peer session terminates. The `AdjRibIn` is kept in
-    /// place so it can be repopulated when the session re-establishes, without
-    /// requiring a new allocation.
-    pub fn clear(&mut self) {
-        self.routes.clear();
+    /// place so it can be repopulated when the session re-establishes.
+    #[must_use = "the routes removed, to free where it costs nothing"]
+    pub fn clear(&mut self) -> impl Sized + use<A> {
+        std::mem::take(&mut self.routes)
     }
 }
 
@@ -290,7 +291,7 @@ mod tests {
         rib.insert(route("10.0.0.0/8"));
         rib.insert(route("192.168.0.0/16"));
         assert_eq!(rib.len(), 2);
-        rib.clear();
+        drop(rib.clear());
         assert!(rib.is_empty());
         assert_eq!(rib.peer(), peer()); // peer identity preserved
     }

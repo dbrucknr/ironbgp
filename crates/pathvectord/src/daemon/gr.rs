@@ -726,10 +726,10 @@ impl DaemonState {
         self.gr.stop_stale_timer_v6(peer_ip);
         // Clear AdjRibIn and flush LocRib exactly as on_terminated does.
         if let Some(ari) = self.adj_ribs_in.get_mut(&peer_ip) {
-            ari.clear();
+            super::peering::retire_off_lock(ari.clear());
         }
         if let Some(ari) = self.adj_ribs_in_v6.get_mut(&peer_ip) {
-            ari.clear();
+            super::peering::retire_off_lock(ari.clear());
         }
         // The Loc-RIB withdrawals and the peer's blackhole claims leave the
         // FIB together, so a prefix another peer still holds as a blackhole

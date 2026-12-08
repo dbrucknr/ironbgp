@@ -44,7 +44,9 @@ tracing            = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 metrics                     = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
-tikv-jemallocator  = { workspace = true }
+# Background threads purge freed pages, so no allocation under the state lock
+# pays for purging them (ADR-071: up to 28 ms of system time in one hold).
+tikv-jemallocator  = { workspace = true, features = ["background_threads"] }
 # Heap profiler, only with `--features dhat-heap` (see the feature below).
 dhat               = { version = "0.3", optional = true }
 
@@ -67,7 +69,7 @@ tokio-util        = { workspace = true }
 tokio             = { workspace = true, features = ["test-util"] }
 metrics-util      = "0.19"
 # Thread CPU time of a lock hold (`lock_timing::trace`).
-nix               = { version = "0.31", default-features = false, features = ["time"] }
+nix               = { version = "0.31", default-features = false, features = ["time", "resource"] }
 
 # pathvectord generates code via tonic_prost_build.  The generated file
 # triggers four pedantic lints (doc_markdown, trivially_copy_pass_by_ref,

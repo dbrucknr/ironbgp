@@ -210,7 +210,7 @@
 //!
 //! The pump that sends this work is in `pump.rs`; walk steps are in `walk.rs`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
@@ -530,7 +530,7 @@ pub(crate) struct DirtySet<A: IpAddress> {
     /// Prefixes in the order first marked. An item whose entry is gone, or has
     /// another `seq`, is stale and skipped.
     order: VecDeque<(u64, Nlri<A>)>,
-    entries: HashMap<Nlri<A>, Entry>,
+    entries: pathvector_rib::growing::GrowingMap<Nlri<A>, Entry>,
     next_seq: u64,
     /// When marks were made: the first `seq` of each batch, and its time. For
     /// the age of the oldest pending prefix without a time per prefix.
@@ -545,7 +545,7 @@ impl<A: IpAddress> Default for DirtySet<A> {
     fn default() -> Self {
         Self {
             order: VecDeque::new(),
-            entries: HashMap::new(),
+            entries: pathvector_rib::growing::GrowingMap::new(),
             next_seq: 0,
             marked_at: VecDeque::new(),
             #[cfg(test)]
@@ -613,7 +613,7 @@ impl<A: IpAddress> DirtySet<A> {
         self.order.clear();
         self.marked_at.clear();
         if self.entries.capacity() > KEEP {
-            self.entries = HashMap::new();
+            self.entries = pathvector_rib::growing::GrowingMap::new();
         }
         if self.order.capacity() > KEEP {
             self.order = VecDeque::new();
@@ -927,7 +927,7 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// still pending moves to `walked`, so it goes before End-of-RIB; one
     /// already sent is skipped. Only during the initial walk; at most one
     /// entry per prefix of its range.
-    pub(crate) changed_ahead: HashSet<Nlri<A>>,
+    pub(crate) changed_ahead: pathvector_rib::growing::GrowingMap<Nlri<A>, ()>,
     pub(crate) end_of_rib: EndOfRib,
     /// End-of-RIB must wait for the controller's `CompleteReplay` (ADR-062).
     /// A copy of the daemon's [`StartupGate`](super::startup_gate::StartupGate)
@@ -958,7 +958,7 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             changes: DirtySet::default(),
             walk: None,
             follow_up: None,
-            changed_ahead: HashSet::new(),
+            changed_ahead: pathvector_rib::growing::GrowingMap::new(),
             end_of_rib: EndOfRib::NotDue,
             awaiting_replay: false,
             replay_barrier: None,
@@ -1033,7 +1033,7 @@ impl<A: IpAddress> FamilyQueue<A> {
                 if super::mutants::active(super::mutants::Mutant::ChangesAheadWaitForTheWalk) {
                     return;
                 }
-                was_advertised = !self.changed_ahead.insert(nlri);
+                was_advertised = self.changed_ahead.insert(nlri, ()).is_some();
             } else {
                 #[cfg(test)]
                 // The defect: a change the walk has passed is left to it.
@@ -1053,7 +1053,7 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// End-of-RIB; if it has gone, there is nothing more to send.
     pub(crate) fn reach_changed_ahead(&mut self, nlri: Nlri<A>) -> bool {
         let nlri = nlri.masked();
-        if !self.changed_ahead.remove(&nlri) {
+        if self.changed_ahead.remove(&nlri).is_none() {
             return false;
         }
         if let Some(entry) = self.changes.remove(&nlri) {
@@ -1163,7 +1163,7 @@ impl<A: IpAddress> FamilyQueue<A> {
             walk.is_ahead(nlri)
                 // A change ahead of the initial walk has sent it, or is
                 // pending: the walk skips it (`reach_changed_ahead`).
-                && !(walk.mode == WalkMode::Initial && self.changed_ahead.contains(&nlri))
+                && !(walk.mode == WalkMode::Initial && self.changed_ahead.contains_key(&nlri))
         });
         walk.map(|walk| Revisit::Walk(walk.mode))
             .into_iter()
@@ -1652,7 +1652,8 @@ mod tests {
             };
             family.start_initial_walk(None);
             family.finish_walk(None);
-            let mut model: HashMap<Nlri<Ipv4Addr>, Pending> = HashMap::new();
+            let mut model: std::collections::HashMap<Nlri<Ipv4Addr>, Pending> =
+                std::collections::HashMap::new();
             // Per pass under way and queued: asked for before the call?
             let (mut running, mut queued): (Option<bool>, Option<bool>) = (None, None);
             let mut before = true;

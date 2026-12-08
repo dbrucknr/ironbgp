@@ -10,6 +10,7 @@ authors.workspace = true
 repository.workspace = true
 categories.workspace = true
 keywords.workspace = true
+documentation = "https://docs.rs/pathvector-credentials"
 
 # This crate is a leaf on purpose: `pathvector-client` depends on it, so it
 # must not pull in any BGP implementation crate, async runtime or OS binding.
