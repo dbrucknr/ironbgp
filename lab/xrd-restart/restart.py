@@ -418,7 +418,7 @@ def age_seconds(age):
     return total
 
 
-def census(text, q0, q1, settled, event):
+def census(text, q0, q1, settled, event, want):
     """Prefixes the RIB installed after `settled` (the time the router was
     seen to hold the pre-event set), from `show route ipv4 bgp` read between
     `q0` and `q1`. Nothing is installed between `settled` and `event`. An
@@ -430,18 +430,29 @@ def census(text, q0, q1, settled, event):
     which (q1 - q0) + 1 < event - settled ensures. A longer read leaves an
     entry installed just after the event able to show an old age: the
     census is then inconclusive, and the run stops rather than call such
-    routes kept."""
+    routes kept.
+
+    The RIB's BGP prefixes must also be exactly `want`, each listed once:
+    equal counts do not show that, since a prefix missing and another in
+    its place keep every count. The run takes its census only from here."""
     if (q1 - q0) + 1 >= event - settled:
         raise Stop(f"census inconclusive: the read took {q1 - q0:.1f} s, not less than "
                    f"{event - settled - 1:.1f} s (the event's distance from the settled "
                    "table, less 1 s), so an install after the event could show an old age")
     bound = int(q0 - settled)
-    young, total = [], 0
+    young, listed = [], []
     for m in AGE.finditer(text):
-        total += 1
+        listed.append(m.group(1))
         if age_seconds(m.group(2)) < bound:
             young.append(m.group(1))
-    return young, total
+    seen = set(listed)
+    missing, extra = want - seen, seen - want
+    if missing or extra or len(listed) != len(seen):
+        raise Stop(f"census: the RIB's BGP prefixes are not the desired set: "
+                   f"{len(missing)} missing (e.g. {sorted(missing)[:3]}), "
+                   f"{len(extra)} unexpected (e.g. {sorted(extra)[:3]}), "
+                   f"{len(listed) - len(seen)} listed twice")
+    return young, len(listed)
 
 
 def shortfalls(rows, key, n):
@@ -754,7 +765,7 @@ def run(args):
         text = xr("show route ipv4 bgp", timeout=1800)
         q1 = now()
         res["census_read_s"] = q1 - q0
-        young, total = census(text, q0, q1, settled, ev["signal"])
+        young, total = census(text, q0, q1, settled, ev["signal"], set(T) | set(NEW))
         logging = xr("show logging")
         trace = xr(TRACE_SELECTED, timeout=600)
         neighbor = xr(f"show bgp neighbor {NEIGHBOR}")

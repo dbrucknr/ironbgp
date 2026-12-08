@@ -91,7 +91,10 @@ End-of-RIB always waits for it (ADR-062). The speaker is down for 3 s
   settled table and the event, so a read with (q1 − q0) + 1 < event −
   settled separates the two exactly; a longer one makes the run stop as
   inconclusive rather than call routes kept. After the run, the census
-  must list exactly the routes of W, and, for a kept table, no route of T.
+  must list exactly the routes of W as young, and, for a kept table, no
+  route of T; and its prefixes must be exactly T + W, each once (equal
+  counts do not show that: a prefix missing and another in its place keep
+  every count).
   The 200 sampled `Installed` and `Updated` times say the same for those
   routes, and when: a time after the event is an install after it. (Not "a time that differs": CEF's `Updated`
   can read differently between two queries of an entry nothing changed.)

@@ -132,9 +132,32 @@ class Census(unittest.TestCase):
         # Read from q0 = 1060.5 with the router settled at 1000: an entry
         # installed by then shows at least floor(60.5) = 60 s.
         # The event at 1050, the read ending at 1062.
-        young, total = restart.census(text, 1060.5, 1062, 1000, 1050)
+        want = {"100.64.0.1/32", "100.64.0.2/32", "100.64.0.3/32", "100.120.1.1/32"}
+        young, total = restart.census(text, 1060.5, 1062, 1000, 1050, want)
         self.assertEqual(total, 4)
         self.assertEqual(young, ["100.64.0.2/32", "100.120.1.1/32"])
+
+    def test_same_count_substitution_is_caught(self):
+        # 100.64.0.2/32 missing and 100.121.0.1/32 in its place: every count
+        # still matches, the prefixes do not.
+        text = "\n".join([
+            "B    100.64.0.1/32 [20/0] via 0.0.0.0, 00:02:00, Null0",
+            "B    100.121.0.1/32 [20/0] via 0.0.0.0, 00:02:00, Null0",
+        ])
+        want = {"100.64.0.1/32", "100.64.0.2/32"}
+        with self.assertRaisesRegex(restart.Stop, "1 missing.*1 unexpected"):
+            restart.census(text, 1060.5, 1062, 1000, 1050, want)
+        # A prefix listed twice in place of another: the same.
+        twice = text.replace("100.121.0.1/32", "100.64.0.1/32")
+        with self.assertRaisesRegex(restart.Stop, "not the desired set"):
+            restart.census(twice, 1060.5, 1062, 1000, 1050, want)
+        # Each defect alone: one unexpected prefix, one listed twice.
+        both = text + "\nB    100.64.0.2/32 [20/0] via 0.0.0.0, 00:02:00, Null0"
+        with self.assertRaisesRegex(restart.Stop, "0 missing.*1 unexpected"):
+            restart.census(both, 1060.5, 1062, 1000, 1050, want)
+        dup = twice + "\nB    100.64.0.2/32 [20/0] via 0.0.0.0, 00:02:00, Null0"
+        with self.assertRaisesRegex(restart.Stop, "0 missing.*0 unexpected.*1 listed twice"):
+            restart.census(dup, 1060.5, 1062, 1000, 1050, want)
 
     def test_long_read_is_inconclusive(self):
         # Settled at 1000, read from 1100: a route reinstalled at 1005 and
@@ -143,11 +166,11 @@ class Census(unittest.TestCase):
         # distance from the settled table less 1 s (4 s): stop.
         text = "B    100.64.0.1/32 [20/0] via 0.0.0.0, 00:01:55, Null0"
         with self.assertRaisesRegex(restart.Stop, "inconclusive"):
-            restart.census(text, 1100, 1140, 1000, 1005)
+            restart.census(text, 1100, 1140, 1000, 1005, {"100.64.0.1/32"})
         # The boundary: a read of exactly event - settled - 1 is refused too.
         with self.assertRaisesRegex(restart.Stop, "inconclusive"):
-            restart.census(text, 1100, 1104, 1000, 1005)
-        restart.census(text, 1100, 1103.9, 1000, 1005)
+            restart.census(text, 1100, 1104, 1000, 1005, {"100.64.0.1/32"})
+        restart.census(text, 1100, 1103.9, 1000, 1005, {"100.64.0.1/32"})
 
 
 class Observers(unittest.TestCase):
