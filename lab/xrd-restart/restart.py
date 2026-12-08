@@ -329,6 +329,17 @@ class Poller(threading.Thread):
         if self.error:
             raise Stop(f"router poll failed: {self.error}")
 
+    def finish(self, until):
+        """Stop polling at `until` and return every row, or stop the run if
+        the poller failed or its rows do not reach `until` (less one period:
+        a row may end while the poller waits). run() takes its rows only from
+        here, so no caller can use them without these checks."""
+        self.done.set()
+        self.join()
+        self.check()
+        covered(self.rows, until - self.period)
+        return list(self.rows)
+
 
 def covered(rows, until):
     """The polls after convergence must reach the end of the settling
@@ -713,14 +724,11 @@ def run(args):
         res["converged"] = p["t0"]
         log("converged; settling")
         time.sleep(args.settle)
-        polls.done.set()
-        ranges.done.set()
-        polls.join()
-        ranges.join()
-        polls.check()
-        ranges.check()
-        tail = [r for r in polls.rows if r["t0"] >= res["converged"]]
-        covered(tail, res["converged"] + args.settle)
+        settled_until = res["converged"] + args.settle
+        poll_rows = polls.finish(settled_until)
+        range_rows = ranges.finish(settled_until)
+        tail = [r for r in poll_rows if r["t0"] >= res["converged"]]
+        covered(tail, settled_until)
         if any(r["bgp"] != target or r["rib"] != target or r["cef"] != target for r in tail):
             raise Stop("the router's counts moved after it had converged")
 
@@ -762,14 +770,14 @@ def run(args):
         # query to the next for an entry nothing changed (seen on XRd).
         changed = sorted(p for p in samples if max(post[p]["rib"], post[p]["cef"])
                          > ev["signal"])
-        rows = polls.rows
+        rows = poll_rows
         sp_rib = shortfalls(rows, "rib", n)
         sp_cef = shortfalls(rows, "cef", n)
         purged_t = purges(lines, ev["signal"])
         observed = classify(sp_rib, sp_cef, young_t or changed, downs[0] if downs else None,
                             t_up, purged_t)
-        o_gone = next((r for r in ranges.rows if r["o"] == 0), None)
-        o_last = max((r["t0"] for r in ranges.rows if r["o"] > 0), default=None)
+        o_gone = next((r for r in range_rows if r["o"] == 0), None)
+        o_last = max((r["t0"] for r in range_rows if r["o"] > 0), default=None)
 
         res.update({
             "router": {"down": downs, "up": ups, "eor_rx": eors,

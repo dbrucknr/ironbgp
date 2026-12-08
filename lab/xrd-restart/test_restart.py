@@ -153,14 +153,39 @@ class Census(unittest.TestCase):
 class Observers(unittest.TestCase):
     """A poller that fails, or stops early, must fail the run."""
 
-    def test_failed_poller_is_reported_after_join(self):
-        def boom():
-            raise RuntimeError("poll died")
-        p = restart.Poller(boom, os.devnull)
+    # run() takes the pollers' rows only from Poller.finish(), so these drive
+    # the path run() uses; a run cannot reach its verdicts around it.
+
+    def poller(self, fail_after=None):
+        calls = []
+
+        def fn():
+            calls.append(1)
+            if fail_after is not None and len(calls) > fail_after:
+                raise RuntimeError("poll died")
+            t = restart.now()
+            return {"t0": t, "t1": t}
+        p = restart.Poller(fn, os.devnull, 0.01)
         p.start()
-        p.join()
+        return p
+
+    def test_finish_returns_rows_that_reach_the_end(self):
+        p = self.poller()
+        until = restart.now()
+        while not p.rows or p.rows[-1]["t1"] < until:
+            p.done.wait(0.01)
+        self.assertTrue(p.finish(until))
+
+    def test_finish_reports_a_poller_that_failed_while_settling(self):
+        p = self.poller(fail_after=3)
+        p.join(5)     # it has failed and exited on its own
         with self.assertRaisesRegex(restart.Stop, "poll died"):
-            p.check()
+            p.finish(restart.now())
+
+    def test_finish_reports_polls_that_stopped_short(self):
+        p = self.poller()
+        with self.assertRaisesRegex(restart.Stop, "settling interval"):
+            p.finish(restart.now() + 0.5)
 
     def test_polls_must_cover_the_settling_interval(self):
         rows = [{"t0": 100, "t1": 101}, {"t0": 101, "t1": 105}]
