@@ -343,3 +343,27 @@ versions.
 - Does the scheduler's choice of what to do next agree with what the
   invariant allows it to send?
 - Does the model fail against the previous attempt?
+
+## 16. A negative control's margin must come from the defect, not from a cost beside it
+
+**The rule.** When a negative control fails a check by a margin of time or
+size, name what produces that margin. If it is something other than the
+defect the control injects, the control can stop failing when that other
+thing is fixed, and nothing will tell you the check has gone blind.
+
+**What happened.** `grpc_batch_tests` allowed a batch hold 40 ms past its
+budget, because a hold could grow a hash table of the table's size. Its
+negative control applied a quarter-size batch in one hold and relied on that
+hold passing 42 ms. ADR-071 made table growth a segment at a time; the
+one-hold batch fell to some 11 ms and the control passed the defect it was
+meant to catch. The tolerance was set by the cost that #107 removed, and the
+control's margin was mostly that same cost. The tolerance is now 10 ms and
+the control uses the largest batch, so the margin comes from applying the whole
+batch in one hold.
+
+**Check.**
+- What makes the control's measurement exceed the bound: the injected defect
+  alone, or a cost that would be there without it?
+- Would the control still fail if that other cost went to zero?
+- When a change removes a cost, search the tolerances that were set to allow
+  for it.

@@ -3971,3 +3971,201 @@ longest run of zero fields as `::`, never for a single field), and Rust's
   `different_destinations_differ`), with expected values worked out from the RFCs, not
   from the code. Removing the masking or the respelling, or comparing strings as text,
   fails them.
+
+---
+
+## ADR-071 — Tables of the table's size grow a segment at a time; a teardown looks only where the peer's routes are; a flush pumps for one budget
+
+**Date:** 2026-12-08
+**Status:** Accepted (amends ADR-022's reservation of the Adj-RIB-Out for a dump, and ADR-068's account of the page faults it moved)
+
+### Context
+
+ADR-022, ADR-064 and ADR-068 bound the pump's holds and a management batch's holds
+of the state lock to 2 ms or 4,096 entries. #107 lists the holds left unbounded. Each
+was measured first, in a release build, with an ignored harness
+(`daemon/hold_envelope_tests.rs`) that runs the real daemon (`build_daemon`, the event
+loop, session tasks over loopback TCP) with 1 or 8 eBGP receivers, originates 3M IPv4
+/32s through the same bounded-hold function the gRPC batch handlers use, and records
+every hold of the lock by kind (`lock_timing::trace`). Phases: `replay` (3M routes, no
+session up), `dump` (every receiver takes the table), `changes` (100 single originations
+and withdrawals, 5 ms apart), `flap` (each receiver drops its connection; teardown,
+reconnection, dump again), `grow` (1.5M more routes with every session up).
+
+Before this change (`main` at 947121ea, 3M routes, wall-clock longest hold per kind):
+
+| Phase, hold kind | 1 receiver | 8 receivers |
+| --- | --- | --- |
+| `replay`, `grpc_originate_batch` | p99 2.03, longest 64.6 ms | p99 2.23, longest 62.4 ms |
+| `dump`, `event_batch` | 3.3 ms | 13.2 ms |
+| `dump`, `outbound_pump` | p99 2.01, longest 2.07 ms | p99 2.03, longest 2.49 ms |
+| `changes`, `grpc_originate` / `grpc_withdraw` | longest 0.08 ms | longest 0.45 ms |
+| `flap`, `event_batch` (teardown) | 52.7 ms | p50 50.7, longest 55.2 ms |
+| `grow`, `grpc_originate_batch` | p99 2.02, longest 239 ms | p99 2.01, longest 1,711 ms |
+
+(Host load 7–9 on 32 hardware threads; a CPU-time longest within 1 % of each wall-clock
+longest, so the holds are work, not scheduling.)
+
+Three causes, each found by timing the piece:
+
+- **Growth.** A `hashbrown` table that runs out of room allocates one twice the size and
+  moves every entry into it, in the insert that found it full; one whose deleted slots
+  have used up its room is rebuilt in place the same way. At 3M routes that is 60 ms
+  for the Loc-RIB (the `replay` maximum). With eight sessions up, one management batch
+  hold grew the Loc-RIB, eight Adj-RIBs-Out' worth of queued changes (`DirtySet`) and
+  eight peers' MRAI stamp maps in the same hold: 1.7 s. A 3M-entry table of 96-byte
+  entries, filled one insert at a time, has a longest insert of 129–486 ms
+  (`growing_longest_insert`, depending on the host's load).
+- **Teardown.** `LocRib::withdraw_peer` looked at every prefix of the table for the
+  peer's candidates: 50–55 ms per session at 3M routes, even for a peer that had sent
+  nothing, as every receiver here and every peer of the first deployment.
+- **The flush.** An event batch ends with `flush_pending`, which pumped each session
+  with decisions buffered for a hold's budget of its own: eight sessions, eight budgets,
+  in one hold.
+
+### Decision
+
+1. **Tables that grow to the size of the table grow a segment at a time**
+   (`pathvector_rib::growing`). `GrowingTable` is an extendible hash table: a directory
+   of `2^depth` slots, each naming a segment, each segment a `hashbrown` table of at
+   most `SEGMENT_BUCKETS` (1,024) buckets. Hash bits 32 and up choose the
+   slot. A full segment at its largest is split in two on its next bit, into two new
+   tables (so neither keeps deleted slots), and only the slots that named it change; if
+   it was as deep as the directory, the directory doubles first (a copy of 4 bytes per
+   slot). Used for the Loc-RIB's candidates, each Adj-RIB-In and Adj-RIB-Out, each
+   session's queue of changes and its index of changes ahead of the walk, and each
+   peer's MRAI stamps.
+
+   *Worst case of one operation, from the design:* it touches one segment. The costliest
+   are a split (move at most `SEGMENT_ENTRIES` = 7/8 of a segment's buckets into two new
+   segments), `hashbrown` growing a segment not yet at its largest or rebuilding one
+   whose deleted slots used up its room (at most `SEGMENT_ENTRIES` moved), and the
+   directory doubling (4 bytes per slot: some 32 KB at 3M entries). None depends on the
+   size of the table except the directory copy, which is a memcpy of kilobytes. A segment
+   at `MAX_DEPTH` (2^24 slots, far beyond any table) grows as a `hashbrown` table does:
+   correct, but unbounded; it cannot be reached below billions of entries.
+
+   An insert may split a segment in each table it touches, and a hold touches several
+   (the Loc-RIB, each session's queue, each MRAI map): the pacing of ADR-022 and ADR-064
+   counts the insert as one unit of work, so the clock reading after it ends the hold.
+   What a split adds to a hold is its own cost, which is measured below.
+
+   Because growth is now a segment at a time, nothing reserves room for a dump: ADR-022's
+   reservation of the Adj-RIB-Out (`reserve_for_walk`) is gone, and the page faults that
+   ADR-068 traced to the first writes into the reserved table now fall at each split.
+
+2. **A teardown looks only where the peer's routes are.** The Loc-RIB counts each
+   peer's candidates. `withdraw_peer_from(peer, likely)` returns at once for a peer with
+   none; otherwise it withdraws the prefixes `likely` names (the peer's Adj-RIB-In,
+   collected before it is cleared), and only if candidates remain does it look at every
+   prefix. So the result is the same whatever `likely` holds, and the scan runs only if
+   the Adj-RIB-In and the Loc-RIB disagree. The peer's Adj-RIB-In, MRAI stamps and
+   outbound queue are freed on a blocking thread, as ADR-022 part 4 already did for the
+   Adj-RIB-Out (`retire_off_lock`).
+
+3. **A flush pumps for one budget.** `flush_pending` marks every session's buffered
+   decisions, then pumps them within one `HoldBudget` between them (`pump_buffered`);
+   a session the budget does not reach is given a turn of its own, as the heartbeat's
+   `pump_all` already did. Marking is not paced: it is one entry per decision the batch
+   made, which the batch's events bound.
+
+4. **The allocator purges on its own threads.** `pathvectord` builds `tikv-jemallocator`
+   with `background_threads`. Segments are allocated and freed as tables grow, and
+   without it jemalloc returned freed pages to the kernel inline, in whichever hold
+   allocated next: up to 28.5 ms of system time in one hold (Evidence).
+
+### What is still unbounded
+
+- **The teardown of a peer that sent N routes** withdraws them, and re-runs selection
+  for each, in one hold: O(N). Paging it would leave the peer's routes in the Loc-RIB
+  (and possibly selected) after the session is down, for as many holds as it takes;
+  RFC 4271 §9.1 (routes of a peer whose session closed are unfeasible) then needs every
+  reader to filter them, which is a larger change. Out of the first deployment's profile,
+  where peers send nothing; it stays open in #107.
+- **An event batch's first event** runs to completion. Its cost is bounded by the event:
+  an UPDATE (at most 4,096 octets, or 65,535 with RFC 8654), an Established (O(1) set-up
+  and one pump within budget), a ROUTE-REFRESH (marks a walk, one pump), or a Terminated
+  (the teardown above). `MAX_BATCH_HOLD` (10 ms) still bounds only how long a batch
+  takes more events.
+- **MRAI flush** (`take_ready`) scans every pending destination each time it runs.
+
+### Evidence
+
+**Model of the RIBs** (`pathvector-rib/src/size_model_tests.rs`): 3 seeds × 120,000
+steps of announcements, withdrawals and session ends (with the teardown's list of the
+peer's prefixes cut short at random) on a table that grows through eight segments' worth
+of prefixes, checked against RFC 4271 §9.1.2 computed from a model of each peer's
+Adj-RIB-In, and against the replayed change stream. Negative controls: a teardown that
+trusts its list (`WithdrawPeerTrustsLikely`) and a split that leaves the directory
+(`SplitLeavesDirectory`) both fail it.
+
+**Growth bound** (`growing::tests`): against `std`'s `HashMap` over 1.25M operations
+(inserts only, churn at a steady size, churn in one segment), no operation moves more
+than `SEGMENT_ENTRIES` entries; every key of the model is looked up every 4,096 steps.
+Controls: a table that never splits (`GrowAllAtOnce`) moves more than 10,000 in one
+insert; a split that leaves the directory loses entries.
+
+**Flush bound** (`daemon/flush_budget_tests.rs`, count side of the budget, no clock):
+one flush to 8 sessions sends at most one budget and one UPDATE; every session still
+ends up with every route. Control: a budget per session (`FlushBudgetPerPeer`) fails it.
+
+**ADR-062 and ADR-068** tests (`replay_tests`, `outbound_model_tests`,
+`outbound_packing_tests`) pass unchanged.
+
+**Measured after.** Interleaved runs of `main` (947121ea) and this change, two rounds
+at 1 and at 8 receivers, 3M routes, release builds, load 1.0–2.7 on 32 hardware threads.
+Ranges are over the two rounds; ms, wall clock; CPU time within 0.1 ms of each longest:
+
+| Phase, hold kind | 1 rx, before | 1 rx, after | 8 rx, before | 8 rx, after |
+| --- | --- | --- | --- | --- |
+| `replay`, `grpc_originate_batch` longest | 60.5–61.5 | 2.28–2.32 | 61.1–62.3 | 2.27–2.29 |
+| `dump`, `event_batch` longest | 3.39–3.41 | 1.34–1.40 | 12.5–13.1 | 6.67–6.94 |
+| `dump`, `outbound_pump` p99 / longest | 2.00–2.02 / 2.06 | 2.03 / 2.11–2.14 | 2.02–2.03 / 2.28 | 2.03 / 2.26–2.33 |
+| `flap`, `event_batch` (teardown) longest | 52.4–53.5 | 1.54–1.59 | 53.8–55.5 | 1.67–1.92 |
+| `flap`, `outbound_pump` p99 / longest | 2.00 / 2.04–2.22 | 2.02 / 2.06–2.08 | 2.00–2.02 / 2.19–2.26 | 2.03 / 2.19–2.29 |
+| `grow`, `grpc_originate_batch` p99 / longest | 2.01–2.03 / 246–379 | 2.10–2.13 / 2.28–2.35 | 2.01 / 1,817–1,825 | 2.14–2.16 / 2.43–2.46 |
+| phase times, s: dump / flap / grow | 2.35–2.48 / 3.36–3.39 / 2.43–2.47 | 2.59–2.60 / 3.49–3.53 / 2.61 | 20.8–23.2 / 26.6–28.2 / 14.4–15.0 | 21.3–21.6 / 28.1–28.2 / 16.4 |
+
+At 8 receivers the `dump` `event_batch` (6.7–6.9 ms) is one batch of several
+Established events, each starting a dump with a pump of its own budget; `MAX_BATCH_HOLD`
+(10 ms) bounds how long a batch takes more of them.
+
+**A regression found and fixed: allocator purging under the lock.** The first
+interleaved series of this change (jemalloc's defaults) had, at 8 receivers only, `flap`
+pump holds of up to 28.5 ms and `grow` batch holds of up to 49.6 ms (76.6 ms in an
+earlier run), against 2.4 ms on `main`. The hold trace now records the holding thread's
+`getrusage(RUSAGE_THREAD)` counters and the segments it grew or split
+(`pathvector_rib::growing::stats`). Every hold over 5 ms was kernel time without page
+faults: a 15.3 ms pump hold was 14.0 ms system and 1.3 ms user, 0 minor faults, 24
+splits taking 14.8 ms; a 14.1 ms batch hold 14.0 ms system, 6 splits taking 13.2 ms; and
+a 7.9 ms hold was all system time with one 5 µs split, so it is not the work of moving
+entries. A split frees a segment and allocates two (a jemalloc large size class), and
+without background threads jemalloc purges dirty pages (`madvise`) inline, on whichever
+thread allocates as a decay epoch passes. Alternating runs of the same build: with
+jemalloc's defaults `flap` pump longest 8.6 and 15.3 ms, `grow` 14.1 and 9.6 ms; with
+`background_thread:true`, 2.31 and 3.96 ms (CPU 2.27 and 2.39) and 2.91 and 3.01 ms
+(CPU 2.39 and 2.38). `perf` was not available on the measuring host. So the daemon now
+builds `tikv-jemallocator` with `background_threads`: purging runs on jemalloc's own
+threads. The table above is with it.
+
+**What it costs.** The phases take longer: at 1 receiver the dump 5–10 % (2.59–2.60 s
+against 2.35–2.48 s), `grow` 6–7 %; at 8 receivers `grow` 9–14 % (16.4 s against
+14.4–15.0 s), the dump no longer than the spread. Lookups go through the directory and
+segments are allocated as the table grows, where the old tables were reserved once.
+Holds past 2.05 ms in `grow` rose from 8–10 to 360–370 of 9,000–11,000 at 8 receivers
+(p99 2.14–2.16 ms): a split falls between clock readings, and a hold that inserts into
+seventeen tables can split several.
+
+### Consequences
+
+- Lookups go through the directory first: filling and looking up 3M entries
+  (`growing_longest_insert`, 4,096-bucket segments, a loaded host) took 1.67 s and
+  0.52 s, against 2.11 s and 0.43 s for `hashbrown`'s own: lookups some 20 % dearer.
+- The daemon's allocator runs background purging threads (jemalloc
+  `background_thread`), so freed memory is returned off the threads that hold the lock.
+- `grpc_batch_tests`' tolerance for a batch hold falls from 40 ms to 10 ms: it allowed
+  for the hold that grew a table of the table's size, and a whole batch of a quarter of
+  the largest size in one hold now takes some 11 ms, so its negative control now uses the
+  largest batch.
+- `AdjRibOut::reserve` is gone; `AdjRibIn::clear` returns what it removed, and
+  `MraiTracker::remove_peer` what it took, for the caller to free off the lock.

@@ -200,6 +200,67 @@ pub(crate) mod trace {
         /// (`/proc/thread-self/schedstat`). `None` elsewhere, or if released
         /// on another thread.
         pub(crate) blocked: Option<Duration>,
+        /// What the holding thread did in the hold, by its own counters; `None`
+        /// if released on another thread.
+        pub(crate) usage: Option<Usage>,
+    }
+
+    /// The holding thread's counters over a hold: user and system CPU time,
+    /// minor page faults, voluntary and involuntary context switches
+    /// (`getrusage(RUSAGE_THREAD)`), and the segments of growing tables it
+    /// grew or split and the time that took (`pathvector_rib::growing::stats`).
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(crate) struct Usage {
+        pub(crate) user: Duration,
+        pub(crate) system: Duration,
+        pub(crate) minor_faults: i64,
+        pub(crate) voluntary: i64,
+        pub(crate) involuntary: i64,
+        pub(crate) grows: u64,
+        pub(crate) grow_time: Duration,
+        pub(crate) splits: u64,
+        pub(crate) split_time: Duration,
+    }
+
+    fn timeval(t: nix::sys::time::TimeVal) -> Duration {
+        use nix::sys::time::TimeValLike;
+        Duration::from_micros(u64::try_from(t.num_microseconds()).unwrap_or(0))
+    }
+
+    impl Usage {
+        fn now() -> Self {
+            use nix::sys::resource::{UsageWho, getrusage};
+            let (grows, grow_time, splits, split_time) = pathvector_rib::growing::stats::totals();
+            let mut usage = Self {
+                grows,
+                grow_time,
+                splits,
+                split_time,
+                ..Self::default()
+            };
+            if let Ok(r) = getrusage(UsageWho::RUSAGE_THREAD) {
+                usage.user = timeval(r.user_time());
+                usage.system = timeval(r.system_time());
+                usage.minor_faults = r.minor_page_faults();
+                usage.voluntary = r.voluntary_context_switches();
+                usage.involuntary = r.involuntary_context_switches();
+            }
+            usage
+        }
+
+        fn since(self, before: Self) -> Self {
+            Self {
+                user: self.user.saturating_sub(before.user),
+                system: self.system.saturating_sub(before.system),
+                minor_faults: self.minor_faults - before.minor_faults,
+                voluntary: self.voluntary - before.voluntary,
+                involuntary: self.involuntary - before.involuntary,
+                grows: self.grows - before.grows,
+                grow_time: self.grow_time.saturating_sub(before.grow_time),
+                splits: self.splits - before.splits,
+                split_time: self.split_time.saturating_sub(before.split_time),
+            }
+        }
     }
 
     /// One order for the events of every traced lock: a write enqueued, a hold
@@ -280,6 +341,7 @@ pub(crate) mod trace {
         queued: Option<Duration>,
         enqueued: Option<u64>,
         granted: u64,
+        usage: Usage,
     }
 
     /// For a hold of `lock` just acquired: `Some` if it is traced.
@@ -295,6 +357,7 @@ pub(crate) mod trace {
             granted: sequence(),
             queued: waiting_for_a_cpu(),
             cpu: thread_cpu(),
+            usage: Usage::now(),
         })
     }
 
@@ -305,6 +368,7 @@ pub(crate) mod trace {
         let wall = released - acquired;
         let same = std::thread::current().id() == start.thread;
         let cpu = same.then(|| cpu.saturating_sub(start.cpu));
+        let usage = same.then(|| Usage::now().since(start.usage));
         let blocked = match (cpu, start.queued, queued) {
             (Some(cpu), Some(before), Some(after)) => Some(
                 wall.saturating_sub(cpu)
@@ -321,6 +385,7 @@ pub(crate) mod trace {
             wall,
             cpu,
             blocked,
+            usage,
         };
         if let Some(holds) = traced().get_mut(&start.addr) {
             holds.push(hold);

@@ -16,6 +16,15 @@ pub(crate) enum Mutant {
     /// A next hop's first token is read without the generation check, and
     /// cached as if read at the generation the cache describes.
     TokenReadOutsideGenerationCheck,
+    /// A growing table never splits a segment, so it grows as one `hashbrown`
+    /// table, moving every entry in the insert that finds it full (ADR-071).
+    GrowAllAtOnce,
+    /// A growing table's split leaves the directory naming the old segment
+    /// for the entries it moved to the new one (ADR-071).
+    SplitLeavesDirectory,
+    /// `LocRib::withdraw_peer_from` looks only at the prefixes it is told,
+    /// and never at every prefix (ADR-071).
+    WithdrawPeerTrustsLikely,
 }
 
 #[cfg(test)]
