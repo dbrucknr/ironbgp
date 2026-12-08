@@ -22,5 +22,5 @@ fn xrd_restart_verdicts() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(out.status.success(), "test_restart.py failed:\n{text}");
-    assert!(text.contains("Ran 20 tests"), "unexpected output:\n{text}");
+    assert!(text.contains("Ran 23 tests"), "unexpected output:\n{text}");
 }

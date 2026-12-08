@@ -330,6 +330,15 @@ class Poller(threading.Thread):
             raise Stop(f"router poll failed: {self.error}")
 
 
+def covered(rows, until):
+    """The polls after convergence must reach the end of the settling
+    interval: a poller that stopped early leaves part of it unobserved."""
+    if not rows or rows[-1]["t1"] < until:
+        last = rows[-1]["t1"] if rows else None
+        raise Stop(f"the polls did not cover the settling interval (last poll ended {last}, "
+                   f"needed {until})")
+
+
 ADJ = re.compile(r"CPU0:" + measure.XR_TIME.pattern +
                  r" UTC: bgp\[\d+\]: %ROUTING-BGP-5-ADJCHANGE(?:_DETAIL)? : neighbor "
                  + re.escape(NEIGHBOR) + r" (Up|Down)(.*)$", re.M)
@@ -385,12 +394,23 @@ def age_seconds(age):
     return total
 
 
-def census(text, q0, settled):
+def census(text, q0, q1, settled, event):
     """Prefixes the RIB installed after `settled` (the time the router was
-    seen to hold the pre-event set), from `show route ipv4 bgp` read from
-    `q0` on. An entry installed at I shows age floor(Q - I) for some read
-    time Q >= q0, so one installed at or before `settled` shows at least
-    floor(q0 - settled). A smaller age proves an install after `settled`."""
+    seen to hold the pre-event set), from `show route ipv4 bgp` read between
+    `q0` and `q1`. Nothing is installed between `settled` and `event`. An
+    entry is shown with age floor(Q - I), I its install time and Q the
+    moment XR listed it, q0 <= Q <= q1:
+    - installed at or before `settled`: age >= floor(q0 - settled), the bound;
+    - installed at or after `event`: age <= q1 - event.
+    So the age tells the two apart only if q1 - event < floor(q0 - settled),
+    which (q1 - q0) + 1 < event - settled ensures. A longer read leaves an
+    entry installed just after the event able to show an old age: the
+    census is then inconclusive, and the run stops rather than call such
+    routes kept."""
+    if (q1 - q0) + 1 >= event - settled:
+        raise Stop(f"census inconclusive: the read took {q1 - q0:.1f} s, not less than "
+                   f"{event - settled - 1:.1f} s (the event's distance from the settled "
+                   "table, less 1 s), so an install after the event could show an old age")
     bound = int(q0 - settled)
     young, total = [], 0
     for m in AGE.finditer(text):
@@ -697,7 +717,10 @@ def run(args):
         ranges.done.set()
         polls.join()
         ranges.join()
+        polls.check()
+        ranges.check()
         tail = [r for r in polls.rows if r["t0"] >= res["converged"]]
+        covered(tail, res["converged"] + args.settle)
         if any(r["bgp"] != target or r["rib"] != target or r["cef"] != target for r in tail):
             raise Stop("the router's counts moved after it had converged")
 
@@ -707,8 +730,9 @@ def run(args):
         newt = route_installs(new_samples, year)
         q0 = now()
         text = xr("show route ipv4 bgp", timeout=1800)
-        res["census_read_s"] = now() - q0
-        young, total = census(text, q0, settled)
+        q1 = now()
+        res["census_read_s"] = q1 - q0
+        young, total = census(text, q0, q1, settled, ev["signal"])
         logging = xr("show logging")
         trace = xr(TRACE_SELECTED, timeout=600)
         neighbor = xr(f"show bgp neighbor {NEIGHBOR}")
@@ -840,6 +864,9 @@ def report(args):
             observed = classify(r["shortfalls"]["rib"], r["shortfalls"]["cef"],
                                 r["census"]["young_table"] or r["sampled"]["reinstalled"],
                                 None, up, purges(walks, r["event"]["signal"]))
+            # The census guard, again from what the run kept (census()).
+            if r["census_read_s"] + 1 >= r["event"]["signal"] - r["settled"]:
+                r["stopped"] = "census inconclusive: the read was too long"
         line = (f"| {r['scenario']} | {r['count']} | {r['predict']} | {observed} | "
                 f"{observed == r['predict']} | "
                 f"{'FAIL: ' + r['stopped'] if r.get('stopped') else 'PASS'} | "

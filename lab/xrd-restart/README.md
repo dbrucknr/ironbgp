@@ -85,10 +85,15 @@ End-of-RIB always waits for it (ADR-062). The speaker is down for 3 s
   installed at time I shows age floor(Q − I) at a read time Q ≥ q0 (the
   start of the read), so one installed before the pre-event poll ended
   shows at least floor(q0 − that time); a smaller age proves a later
-  install. After the run, the census must list exactly the routes of W,
-  and, for a kept table, no route of T. The 200 sampled `Installed` and
-  `Updated` times say the same for those routes, and when: a time after the
-  event is an install after it. (Not "a time that differs": CEF's `Updated`
+  install. The converse needs a short read: XR lists an entry at some Q up
+  to q1 (the end of the read), so one installed just after the event can
+  show an old age if the read is long. Nothing is installed between the
+  settled table and the event, so a read with (q1 − q0) + 1 < event −
+  settled separates the two exactly; a longer one makes the run stop as
+  inconclusive rather than call routes kept. After the run, the census
+  must list exactly the routes of W, and, for a kept table, no route of T.
+  The 200 sampled `Installed` and `Updated` times say the same for those
+  routes, and when: a time after the event is an install after it. (Not "a time that differs": CEF's `Updated`
   can read differently between two queries of an entry nothing changed.)
 - **When.** XR's BGP trace logs each tree walk that purges the speaker's
   stale routes ("prefixes from nbr ..., purged N"). A walk after the event
@@ -114,7 +119,8 @@ A planned restart (`planned`, `planned-slow`) is pathvectord's contract
 of T was installed again. For the other scenarios, what XR did is recorded
 against what RFC 4724 predicts; it is the finding, not a pathvector failure.
 Every run fails if the router does not converge on exactly the desired set,
-or gets no End-of-RIB.
+or gets no End-of-RIB, or if a poller failed or stopped before the end of
+the settling interval.
 
 ### Negative controls
 

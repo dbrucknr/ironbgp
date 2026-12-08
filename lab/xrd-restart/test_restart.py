@@ -131,9 +131,44 @@ class Census(unittest.TestCase):
         ])
         # Read from q0 = 1060.5 with the router settled at 1000: an entry
         # installed by then shows at least floor(60.5) = 60 s.
-        young, total = restart.census(text, 1060.5, 1000)
+        # The event at 1050, the read ending at 1062.
+        young, total = restart.census(text, 1060.5, 1062, 1000, 1050)
         self.assertEqual(total, 4)
         self.assertEqual(young, ["100.64.0.2/32", "100.120.1.1/32"])
+
+    def test_long_read_is_inconclusive(self):
+        # Settled at 1000, read from 1100: a route reinstalled at 1005 and
+        # listed at 1120 shows age 115 >= floor(1100 - 1000), so it would
+        # pass for kept. The read (40 s) is not shorter than the event's
+        # distance from the settled table less 1 s (4 s): stop.
+        text = "B    100.64.0.1/32 [20/0] via 0.0.0.0, 00:01:55, Null0"
+        with self.assertRaisesRegex(restart.Stop, "inconclusive"):
+            restart.census(text, 1100, 1140, 1000, 1005)
+        # The boundary: a read of exactly event - settled - 1 is refused too.
+        with self.assertRaisesRegex(restart.Stop, "inconclusive"):
+            restart.census(text, 1100, 1104, 1000, 1005)
+        restart.census(text, 1100, 1103.9, 1000, 1005)
+
+
+class Observers(unittest.TestCase):
+    """A poller that fails, or stops early, must fail the run."""
+
+    def test_failed_poller_is_reported_after_join(self):
+        def boom():
+            raise RuntimeError("poll died")
+        p = restart.Poller(boom, os.devnull)
+        p.start()
+        p.join()
+        with self.assertRaisesRegex(restart.Stop, "poll died"):
+            p.check()
+
+    def test_polls_must_cover_the_settling_interval(self):
+        rows = [{"t0": 100, "t1": 101}, {"t0": 101, "t1": 105}]
+        restart.covered(rows, 105)
+        with self.assertRaisesRegex(restart.Stop, "settling interval"):
+            restart.covered(rows, 110)
+        with self.assertRaisesRegex(restart.Stop, "settling interval"):
+            restart.covered([], 110)
 
 
 class Exec(unittest.TestCase):
