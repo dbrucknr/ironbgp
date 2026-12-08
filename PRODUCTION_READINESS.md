@@ -335,9 +335,12 @@ routes stale (e2e `retain_shutdown_*`; the target router is not); removal of ker
 is not yet proved on a real kernel (#342). Unread data at close no longer turns the
 NOTIFICATION into a RST (#344, ADR-058): a retired session's connection is drained until the
 peer ends it, all at once and within the sessions' budget, and a drain that runs out of time
-is reported (`unconfirmed`, `pathvector_session_close_drain_expired_total`); that a real
-Graceful Restart helper then removes or keeps our routes as each mode intends is the lab's
-evidence to collect (#283). SIGHUP is not handled.
+is reported (`unconfirmed`, `pathvector_session_close_drain_expired_total`). Against XRd
+vRouter 25.2 as the Graceful Restart helper (`lab/xrd-restart`, #283), each mode did what it
+intends: `withdraw` had XR remove our routes at the stop, `retain` had it keep them while the
+daemon was down. What XR then did on the new session depended on the Forwarding State bit
+(PR-7 below). This is one software release of the target router's OS, not the target router.
+SIGHUP is not handled.
 
 ### PR-4: Add one authoritative startup configuration validation boundary
 
@@ -525,12 +528,18 @@ named and reported as such.
 - Graceful Restart: by default, after a restart a peer following RFC 4724 still
   removes originated routes as the session returns. Holding sessions shortens
   the gap to the first update; it does not remove it, and the daemon's downtime
-  plus the hold must stay within the peer's Restart Time. The opt-in
-  `forwarding_state_after_restart` (ADR-027) claims preserved forwarding after a
-  planned restart only; it is not verified against the target router. That a
-  replay slower than `replay_timeout` keeps every block at such a router until
-  `CompleteReplay` (ADR-062) is shown against a test peer only, not at a real
-  receiving router (#283).
+  plus the hold must stay within the peer's Restart Time. Against XRd vRouter
+  25.2 (`lab/xrd-restart`, #283), with the Forwarding State bit clear (a crash,
+  or `retain` without `forwarding_state_after_restart`) XR purged every stale
+  route it had not yet received again shortly after the session came back: at
+  the deployment's table size, most of the table, missing until the replay
+  reached it again. A small table can arrive whole before that purge and lose
+  nothing, so a small-table test does not show the large-table outage. With the
+  bit set after a planned restart (ADR-027), XR kept the whole table, removed
+  only what the replay no longer held at End-of-RIB, and a replay slower than
+  `replay_timeout` changed neither (ADR-062). This is one software release of
+  the target router's OS, not the target router. Whether a crash should keep
+  the routes was decided on 2026-12-08: opt-in, below.
 - **#282, after a crash (ADR-073).** The opt-in `forwarding_state_after_crash`
   claims preserved forwarding after any restart, on the evidence of a durable
   originated-route store read back intact before any session; default off.
