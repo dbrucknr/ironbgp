@@ -30,12 +30,12 @@
 //!   slots have used up its room being rebuilt in place, by `hashbrown`: at
 //!   most [`SEGMENT_ENTRIES`] entries moved;
 //! - the directory doubling: a copy of `2^depth` slot numbers of 4 bytes, one
-//!   for every 1,800–3,600 entries.
+//!   for every 450–900 entries.
 //!
-//! None of them allocates or frees more than one segment, and none moves more
-//! than [`SEGMENT_ENTRIES`] entries, whatever the size of the table. Only the
-//! directory copy grows with it, by 4 bytes per segment: about 7 KB at 3M
-//! entries.
+//! None of them allocates more than two segments or frees more than one, and
+//! none moves more than [`SEGMENT_ENTRIES`] entries, whatever the size of the
+//! table. Only the directory copy grows with it, by 4 bytes per slot: some
+//! 32 KB at 3M entries.
 //!
 //! The segment size trades the cost of the costliest operation (larger,
 //! dearer) against the size of the directory (smaller, larger). Correctness
@@ -47,8 +47,9 @@ use std::hash::Hash;
 use hashbrown::HashTable;
 
 /// The most buckets a segment has before it is split. A segment holds at most
-/// `7/8` of them ([`SEGMENT_ENTRIES`]). Measured in a release build at 3M
-/// routes (ADR-071): a split of a segment of routes takes about 0.1 ms.
+/// `7/8` of them ([`SEGMENT_ENTRIES`]). A split's cost is proportional: at
+/// 4,096 buckets, splits in a hold that inserted into many tables took it
+/// past its 2 ms budget at times (ADR-071), so they are a quarter of that.
 pub const SEGMENT_BUCKETS: usize = 1024;
 
 /// The most entries a segment of [`SEGMENT_BUCKETS`] holds: `hashbrown`'s
