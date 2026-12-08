@@ -184,8 +184,24 @@ class Observers(unittest.TestCase):
 
     def test_finish_reports_polls_that_stopped_short(self):
         p = self.poller()
+        while not p.rows:  # rows exist, but none reaches the end
+            p.done.wait(0.01)
         with self.assertRaisesRegex(restart.Stop, "settling interval"):
             p.finish(restart.now() + 0.5)
+
+    def test_wait_ends_at_the_deadline(self):
+        # The session never returns: the control's wait must end, not hang.
+        with self.assertRaisesRegex(restart.Stop, "timed out waiting for the session"):
+            restart.wait_for(lambda: False, restart.time.monotonic() + 0.05,
+                             "the session", step=0.01)
+        restart.wait_for(lambda: True, restart.time.monotonic() - 1, "x")
+
+    def test_wait_reports_a_failed_observer(self):
+        p = self.poller(fail_after=0)
+        p.join(5)
+        with self.assertRaisesRegex(restart.Stop, "poll died"):
+            restart.wait_for(lambda: False, restart.time.monotonic() + 5, "x", p, step=0.01)
+        p.done.set()
 
     def test_polls_must_cover_the_settling_interval(self):
         rows = [{"t0": 100, "t1": 101}, {"t0": 101, "t1": 105}]

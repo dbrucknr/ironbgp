@@ -341,6 +341,19 @@ class Poller(threading.Thread):
         return list(self.rows)
 
 
+def wait_for(cond, end, what, *observers, step=0.1):
+    """Waits until `cond()` holds, stopping the run if an observer fails or
+    the monotonic deadline `end` passes first."""
+    while True:
+        for o in observers:
+            o.check()
+        if cond():
+            return
+        if time.monotonic() > end:
+            raise Stop(f"timed out waiting for {what}")
+        time.sleep(step)
+
+
 def covered(rows, until):
     """The polls after convergence must reach the end of the settling
     interval: a poller that stopped early leaves part of it unobserved."""
@@ -664,12 +677,14 @@ def run(args):
             ev["changes"] = now()
         res["event"] = ev
 
+        # Every wait from here on ends by this deadline.
+        end = time.monotonic() + deadline
+
         # Controls that act once the session is back.
         if args.control in ("flap", "dip"):
-            while not (polls.rows and polls.rows[-1]["t0"] > ev["signal"] + args.down
-                       and polls.rows[-1]["state"] == "Established"):
-                polls.check()
-                time.sleep(0.1)
+            wait_for(lambda: polls.rows and polls.rows[-1]["t0"] > ev["signal"] + args.down
+                     and polls.rows[-1]["state"] == "Established",
+                     end, "the session to return before the control", polls, ranges)
             sset = set(samples)
             if args.control == "flap":
                 victims = [p for p in T[n // 2 - 3:n // 2 + 3] if p not in sset][:1]
@@ -684,7 +699,6 @@ def run(args):
 
         # Convergence: exactly T + W, no O, End-of-RIB received after Up.
         target = n + len(NEW)
-        end = time.monotonic() + deadline
         stable_since, last_counts, eor_after_up = None, None, None
         while True:
             polls.check()
@@ -902,7 +916,8 @@ def main():
     a.add_argument("--down", type=float, default=3.0, help="seconds the speaker stays down")
     a.add_argument("--settle", type=float, default=10.0,
                    help="seconds the router must hold the desired set after converging")
-    a.add_argument("--timeout", type=float, default=1200)
+    a.add_argument("--timeout", type=float, default=1200,
+                   help="seconds from the event to wait for the session and convergence")
     a.set_defaults(fn=run)
     r = sub.add_parser("report")
     r.add_argument("dirs", nargs="+")
