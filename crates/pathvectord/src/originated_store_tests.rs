@@ -365,10 +365,16 @@ async fn a_full_disk_while_persisting_invalidates_the_store() {
         c.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 1));
     })
     .await;
-    store.writer.lock().await.as_mut().unwrap().file = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/full")
-        .unwrap();
+    {
+        let mut slot = store.writer.lock().await;
+        let Slot::Ready(writer) = &mut *slot else {
+            panic!("the store is on");
+        };
+        writer.file = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+    }
 
     persist(&store, |c| {
         c.originate(v4("198.51.100.0/24"), &payload("198.51.100.0/24", 2));
@@ -707,6 +713,162 @@ async fn changes_during_a_compaction_are_kept() {
     let (stale, current) = fold(&path);
     assert!(stale.is_empty());
     assert_eq!(current, model);
+}
+
+/// A request cancelled while its change is being written (a client that
+/// gives up, a dropped connection) must not leave the store unable to record
+/// the next change. Its write finishes on its own; the next change waits for
+/// it and is recorded after it. Codex review of #481.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_write_finishes_and_the_next_change_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let (store, _) = open(&path);
+    let store = store.unwrap();
+    // Poll a write once and drop it while its blocking part runs. The first
+    // poll almost always finds that part still running; try until it does.
+    let mut cancelled = 0;
+    for i in 0..50u32 {
+        let prefix = format!("10.{i}.0.0/16");
+        let mut changes = Changes::default();
+        changes.originate(v4(&prefix), &payload(&prefix, i));
+        let mut journal = store.journal().await;
+        let write = journal.persist(changes);
+        tokio::pin!(write);
+        let finished = tokio::select! {
+            biased;
+            () = &mut write => true,
+            () = std::future::ready(()) => false,
+        };
+        if !finished {
+            cancelled += 1;
+        }
+    }
+    assert!(
+        cancelled > 0,
+        "no write was cancelled mid-way; the test proved nothing"
+    );
+    persist(&store, |c| {
+        c.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 7));
+    })
+    .await;
+    assert!(
+        store.is_on().await,
+        "a cancelled request turned the store off"
+    );
+    drop(store);
+    // A request cancelled before its write began (while waiting for the one
+    // before) wrote nothing and applied nothing; one cancelled after wrote
+    // its change and applied nothing, which the store may hold (a superset).
+    // The change made after them all must be there.
+    let (_, opened) = open(&path);
+    assert!(intact(&opened).originations >= 1, "{cancelled} cancelled");
+    // That start marked everything before it stale.
+    let (held, _) = fold(&path);
+    assert!(
+        held.contains_key(&key_name(v4("192.0.2.0/24"))),
+        "the change after the cancelled ones was not recorded: {:?}",
+        held.keys().collect::<Vec<_>>()
+    );
+}
+
+/// A new store whose header was written and flushed but whose directory
+/// could not be flushed is not kept up to date by this process (it runs
+/// without one), so the next start must not believe it. Codex review of #481.
+#[tokio::test]
+async fn a_new_store_that_cannot_be_started_is_not_left_to_be_believed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let (store, opened) = OriginatedStore::open_on(
+        &path,
+        Arc::new(Failing {
+            rename: false,
+            sync_dir: true,
+        }),
+        Reported::default().hook(),
+    );
+    assert!(matches!(opened, Opened::Missing), "{opened:?}");
+    assert!(store.is_none(), "the store could not be started");
+    let (_, opened) = open(&path);
+    assert!(
+        !opened.preserved(),
+        "the next start believed it: {opened:?}"
+    );
+}
+
+/// A disk whose file flush waits, once, until the test lets it go: holds a
+/// compaction at the end of writing its copy.
+struct Gate {
+    armed: std::sync::atomic::AtomicBool,
+    entered: std::sync::mpsc::SyncSender<()>,
+    release: StdMutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Disk for Gate {
+    fn sync_file(&self, file: &std::fs::File) -> io::Result<()> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+        }
+        file.sync_all()
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        OsDisk.sync_dir(dir)
+    }
+}
+
+/// `CompleteReplay` while a compaction that keeps the stale part is under
+/// way: that compaction must drop the stale part after it, not forget it.
+/// Codex review of #481.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_replay_during_a_compaction_still_drops_the_stale_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let (store, _) = open(&path);
+    persist(store.as_ref().unwrap(), |c| {
+        c.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 1));
+    })
+    .await;
+    drop(store);
+    let (entered_tx, entered) = std::sync::mpsc::sync_channel(1);
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let gate = Arc::new(Gate {
+        armed: std::sync::atomic::AtomicBool::new(true),
+        entered: entered_tx,
+        release: StdMutex::new(release_rx),
+    });
+    let (store, opened) = OriginatedStore::open_on(&path, gate, Reported::default().hook());
+    let store = store.unwrap();
+    intact(&opened);
+    persist(&store, |c| {
+        c.originate(v4("198.51.100.0/24"), &payload("198.51.100.0/24", 2));
+    })
+    .await;
+    let compaction = tokio::spawn({
+        let store = store.clone();
+        async move { store.compact(false).await }
+    });
+    tokio::task::spawn_blocking(move || entered.recv().unwrap())
+        .await
+        .unwrap();
+    // `CompleteReplay` now: the compaction under way keeps the stale part.
+    store.compact(true).await;
+    release.send(()).unwrap();
+    compaction.await.unwrap();
+    let (stale, current) = fold(&path);
+    assert!(
+        stale.is_empty(),
+        "the stale part survived CompleteReplay: {stale:?}"
+    );
+    assert_eq!(
+        current.keys().cloned().collect::<Vec<_>>(),
+        vec![key_name(v4("198.51.100.0/24"))]
+    );
 }
 
 /// What the store costs at the deployment's size: 2.9M IPv4 routes written in

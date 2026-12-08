@@ -388,13 +388,23 @@ async fn set_up_originated_store(cfg: &mut config::Config, health: &Health) {
     };
     let (store, opened) = match opened {
         Ok(opened) => opened,
-        Err(e) => (
-            None,
-            Opened::Unusable {
-                error: io_error(&e),
-                invalidated: Invalidation::Absent,
-            },
-        ),
+        // The open did not finish, so nothing keeps the file up to date:
+        // the next start must not believe it.
+        Err(e) => {
+            let invalidated = {
+                let path = path.clone();
+                tokio::task::spawn_blocking(move || crate::originated_store::invalidate(&path))
+                    .await
+                    .unwrap_or_else(|j| Invalidation::Failed(io_error(&j), io_error(&j)))
+            };
+            (
+                None,
+                Opened::Unusable {
+                    error: io_error(&e),
+                    invalidated,
+                },
+            )
+        }
     };
     match &opened {
         Opened::Intact(contents) => tracing::info!(

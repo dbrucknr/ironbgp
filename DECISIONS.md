@@ -4259,6 +4259,11 @@ that a start that **cannot** show the state was preserved does not claim it.
      request cut off by a stop after its write is in the store and not in the RIB. So the
      store holds a superset of what any peer could have been sent, which keeps the claim
      true.
+   - **A write belongs to the store, not to the request.** It runs on a blocking thread that
+     owns the writer until it finishes. A request cancelled meanwhile (a client that gives
+     up) leaves it running; whoever takes the lock next waits for it and takes the writer
+     back, or fails the store if it failed. So a cancelled request can neither turn the
+     store off unnoticed nor let a later change overtake its write.
    - **Records** are framed and checksummed (CRC-32); an origination carries the route as
      `ListOriginatedRoutes` returns it. A start reads every record, checks each, and believes
      the file only if all are good. A record cut short at the end is an append a crash
@@ -4272,7 +4277,9 @@ that a start that **cannot** show the state was preserved does not claim it.
      A crash during it leaves the old file, whole; the next start removes the leftover.
    - **Failures.** A damaged store is moved to `<path>.corrupt` and a new one started. One
      that cannot be read, or is not a regular file (a symlink is never followed), is
-     invalidated and a new one started. A write or compaction that fails (a full disk, a
+     invalidated and a new one started. **Whenever a start ends without a writer**, whatever
+     is at the path is invalidated, a store it had just begun included (a new file's header
+     can be on disk before a later step fails). A write or compaction that fails (a full disk, a
      directory flush that fails after the rename) does **not** stop the change: blocks
      matter more than the claim. The store is invalidated and off until the next start,
      which then has F = 0. **Invalidated** means truncated to nothing and flushed (no start
@@ -4387,7 +4394,12 @@ it is not in the pump's holds (ADR-022/071). The target disk is not this one.
   fail); the setting off without invalidation (fails); `persist` a no-op (5 fail);
   `CompleteReplay` not dropping the stale part (fails); the checksum not checked
   (`every_kind_of_damage_is_refused` fails); a torn tail taken for damage (fails); a failed
-  write not invalidating (2 fail).
+  write not invalidating (2 fail). After the Codex review of #481: the write awaited with the
+  slot empty, as first written (`a_cancelled_write_finishes_and_the_next_change_is_recorded`
+  fails); a failed start invalidating only a store it had read
+  (`a_new_store_that_cannot_be_started_is_not_left_to_be_believed` fails); a compaction's
+  new writer forgetting a `CompleteReplay` that came during it
+  (`complete_replay_during_a_compaction_still_drops_the_stale_part` fails).
 - At XRd vRouter 25.2 (`lab/xrd-restart`, `sigkill-retain`, #283): SIGKILL at the lab's three
   table sizes; XR reported the forwarding state preserved, kept the whole table (no
   shortfall, nothing installed again) and removed the withdrawn block at End-of-RIB. The

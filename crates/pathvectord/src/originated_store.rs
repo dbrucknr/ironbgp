@@ -552,6 +552,20 @@ struct Writer {
     drop_owed: bool,
 }
 
+/// Where the writer is. A write runs on a blocking thread that owns the
+/// writer until it finishes, whether or not the request that started it is
+/// still waiting: a cancelled request leaves [`Slot::Busy`], and whoever
+/// takes the lock next waits for that write and takes the writer back (or,
+/// if it failed, fails the store). So no change is skipped unrecorded, and
+/// the file's order stays the order the lock was taken in.
+enum Slot {
+    Ready(Writer),
+    Busy(tokio::task::JoinHandle<io::Result<Writer>>),
+    /// A write failed: the file was invalidated, and the store is off until
+    /// the next start.
+    Off,
+}
+
 /// What a failed write leaves.
 #[derive(Debug)]
 pub(crate) struct Failed {
@@ -571,8 +585,7 @@ type OnFailure = Arc<dyn Fn(&Failed) + Send + Sync>;
 #[derive(Clone)]
 pub(crate) struct OriginatedStore {
     path: Arc<PathBuf>,
-    /// `None` once a write failed: the store is off until the next start.
-    writer: Arc<Mutex<Option<Writer>>>,
+    writer: Arc<Mutex<Slot>>,
     disk: Arc<dyn Disk>,
     on_failure: OnFailure,
 }
@@ -581,7 +594,7 @@ pub(crate) struct OriginatedStore {
 /// until after they are applied, so that the file's order is the RIB's.
 pub(crate) struct Journal<'a> {
     store: &'a OriginatedStore,
-    writer: MutexGuard<'a, Option<Writer>>,
+    writer: MutexGuard<'a, Slot>,
 }
 
 impl OriginatedStore {
@@ -643,11 +656,10 @@ impl OriginatedStore {
             Ok(writer) => Some(writer),
             Err(e) => {
                 // A file this process will not keep up to date must not be
-                // believed by the next start.
-                let invalidated = match &opened {
-                    Opened::Intact(_) => invalidate_on(path, &*disk),
-                    _ => Invalidation::Absent,
-                };
+                // believed by the next start: the one it read, or one it
+                // began (a new file's header can be written and flushed
+                // before the step that failed).
+                let invalidated = invalidate_on(path, &*disk);
                 tracing::error!(
                     path = %path.display(),
                     error = %e,
@@ -661,7 +673,7 @@ impl OriginatedStore {
         };
         let store = writer.map(|writer| Self {
             path: Arc::new(path.to_owned()),
-            writer: Arc::new(Mutex::new(Some(writer))),
+            writer: Arc::new(Mutex::new(Slot::Ready(writer))),
             disk,
             on_failure,
         });
@@ -679,7 +691,46 @@ impl OriginatedStore {
     /// Whether the store is still being kept.
     #[cfg(test)]
     pub(crate) async fn is_on(&self) -> bool {
-        self.writer.lock().await.is_some()
+        let mut slot = self.writer.lock().await;
+        self.settle(&mut slot).await.is_some()
+    }
+
+    /// Takes the writer back from a write a cancelled request left running,
+    /// failing the store if that write failed. `None` if the store is off.
+    async fn settle<'g>(&self, slot: &'g mut Slot) -> Option<&'g mut Writer> {
+        if let Slot::Busy(handle) = slot {
+            let finished = handle.await.unwrap_or_else(|e| {
+                Err(io::Error::other(format!("the write did not finish: {e}")))
+            });
+            *slot = match finished {
+                Ok(writer) => Slot::Ready(writer),
+                Err(error) => {
+                    self.fail(error);
+                    Slot::Off
+                }
+            };
+        }
+        match slot {
+            Slot::Ready(writer) => Some(writer),
+            Slot::Busy(_) | Slot::Off => None,
+        }
+    }
+
+    /// Gives the writer to `work` on a blocking thread and waits for it to
+    /// give it back. If the caller is cancelled meanwhile, the work still
+    /// finishes and the next [`settle`](Self::settle) collects it.
+    async fn run_blocking<'g>(
+        &self,
+        slot: &'g mut Slot,
+        work: impl FnOnce(Writer) -> io::Result<Writer> + Send + 'static,
+    ) -> Option<&'g mut Writer> {
+        match std::mem::replace(slot, Slot::Off) {
+            Slot::Ready(writer) => {
+                *slot = Slot::Busy(tokio::task::spawn_blocking(move || work(writer)));
+            }
+            other => *slot = other,
+        }
+        self.settle(slot).await
     }
 
     /// `CompleteReplay`: the stale records are no longer this speaker's
@@ -704,8 +755,8 @@ impl OriginatedStore {
     /// the stale records, so another must drop them.
     async fn compact_once(&self, drop_stale: bool) -> bool {
         let len = {
-            let mut guard = self.writer.lock().await;
-            let Some(writer) = guard.as_mut() else {
+            let mut slot = self.writer.lock().await;
+            let Some(writer) = self.settle(&mut slot).await else {
                 return false;
             };
             if drop_stale && !writer.stale {
@@ -726,8 +777,8 @@ impl OriginatedStore {
             tokio::task::spawn_blocking(move || write_compacted(&path, len, drop_stale, &*disk))
                 .await
                 .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
-        let mut guard = self.writer.lock().await;
-        let Some(mut writer) = guard.take() else {
+        let mut slot = self.writer.lock().await;
+        let Some(writer) = self.settle(&mut slot).await else {
             // Turned off meanwhile; what was written is of no use.
             let _ = fs::remove_file(compacting_path(&self.path));
             return false;
@@ -743,33 +794,24 @@ impl OriginatedStore {
                     error = %e,
                     "compacting the originated-route store failed; it is kept as it is"
                 );
-                *guard = Some(writer);
                 return false;
             }
         };
         let path = Arc::clone(&self.path);
         let disk = Arc::clone(&self.disk);
-        let swapped = tokio::task::spawn_blocking(move || {
-            swap_in(&path, temp, len, writer, drop_stale, &*disk)
-        })
-        .await
-        .unwrap_or_else(|e| Swap::Failed(io::Error::other(e.to_string())));
-        match swapped {
-            Swap::Done(mut writer) | Swap::Kept(mut writer) => {
-                let again = std::mem::take(&mut writer.drop_owed) && writer.stale;
-                *guard = Some(writer);
-                again
-            }
-            Swap::Failed(error) => {
-                self.fail(error);
-                false
-            }
+        let swapped = self.run_blocking(&mut slot, move |old| {
+            swap_in(&path, temp, len, old, drop_stale, &*disk)
+        });
+        match swapped.await {
+            Some(writer) => std::mem::take(&mut writer.drop_owed) && writer.stale,
+            None => false,
         }
     }
 
     #[cfg(test)]
     pub(crate) async fn len(&self) -> Option<u64> {
-        self.writer.lock().await.as_ref().map(|w| w.len)
+        let mut slot = self.writer.lock().await;
+        self.settle(&mut slot).await.map(|w| w.len)
     }
 }
 
@@ -781,26 +823,21 @@ impl Journal<'_> {
         if changes.is_empty() {
             return;
         }
-        let Some(mut writer) = self.writer.take() else {
+        let store = self.store;
+        if store.settle(&mut self.writer).await.is_none() {
+            return;
+        }
+        let appended = store.run_blocking(&mut self.writer, move |mut writer| {
+            append(&mut writer, &changes.0)?;
+            Ok(writer)
+        });
+        let Some(writer) = appended.await else {
             return;
         };
-        let appended = tokio::task::spawn_blocking(move || {
-            let result = append(&mut writer, &changes.0);
-            result.map(|()| writer)
-        })
-        .await
-        .unwrap_or_else(|e| Err(io::Error::other(format!("the write did not finish: {e}"))));
-        match appended {
-            Ok(writer) => {
-                let due = !writer.compacting
-                    && writer.len - writer.compacted > COMPACT_FLOOR.max(writer.compacted);
-                *self.writer = Some(writer);
-                if due {
-                    let store = self.store.clone();
-                    tokio::spawn(async move { store.compact(false).await });
-                }
-            }
-            Err(error) => self.store.fail(error),
+        if !writer.compacting && writer.len - writer.compacted > COMPACT_FLOOR.max(writer.compacted)
+        {
+            let store = store.clone();
+            tokio::spawn(async move { store.compact(false).await });
         }
     }
 }
@@ -890,16 +927,6 @@ fn mark() -> Vec<u8> {
     mark
 }
 
-/// What swapping in a compacted file did.
-enum Swap {
-    Done(Writer),
-    /// Nothing changed; the old file is kept.
-    Kept(Writer),
-    /// The rename happened but could not be made durable, or the new file
-    /// could not be opened: the store can prove nothing.
-    Failed(io::Error),
-}
-
 /// Writes the compacted copy of the first `len` bytes of `path` to its
 /// compacting path, and flushes it. Two passes: the first finds each prefix's
 /// last record, the second copies the originations that are last, in file
@@ -976,7 +1003,10 @@ fn write_compacted(
 }
 
 /// Appends what was written after `len` to `temp`, renames it over `path`,
-/// and continues with it.
+/// and continues with it. If anything fails before the rename, nothing has
+/// changed and the old writer comes back. An error means the rename happened
+/// but could not be made durable, or the new file could not be opened: the
+/// store can prove nothing.
 fn swap_in(
     path: &Path,
     mut temp: fs::File,
@@ -984,7 +1014,7 @@ fn swap_in(
     old: Writer,
     drop_stale: bool,
     disk: &dyn Disk,
-) -> Swap {
+) -> io::Result<Writer> {
     let temp_path = compacting_path(path);
     let tail = (|| {
         let mut from = open_regular(path, false)?;
@@ -1006,25 +1036,21 @@ fn swap_in(
                 error = %e,
                 "compacting the originated-route store failed; it is kept as it is"
             );
-            return Swap::Kept(old);
+            return Ok(old);
         }
     };
     // From here the old file is gone: the new one must be durable and open.
     drop(temp);
-    match disk
-        .sync_dir(parent_dir(path))
-        .and_then(|()| open_regular(path, true))
-    {
-        Ok(file) => Swap::Done(Writer {
-            file,
-            len: new_len,
-            compacted: new_len,
-            stale: old.stale && !drop_stale,
-            compacting: false,
-            drop_owed: false,
-        }),
-        Err(e) => Swap::Failed(e),
-    }
+    disk.sync_dir(parent_dir(path))?;
+    Ok(Writer {
+        file: open_regular(path, true)?,
+        len: new_len,
+        compacted: new_len,
+        stale: old.stale && !drop_stale,
+        compacting: false,
+        // A `CompleteReplay` that came during this compaction is still owed.
+        drop_owed: old.drop_owed,
+    })
 }
 
 /// Creates `path`, which must not exist, owner-only, to write and read.
