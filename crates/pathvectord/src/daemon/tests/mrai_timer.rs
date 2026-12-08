@@ -68,7 +68,7 @@ fn take_ready_releases_only_elapsed_destinations() {
 fn remove_peer_drops_pending() {
     let mut t = MraiTracker::<Ipv4Addr>::new();
     t.defer(PEER, nlri("10.0.0.0/24"));
-    t.remove_peer(PEER);
+    drop(t.remove_peer(PEER));
     assert!(!t.has_pending());
 }
 

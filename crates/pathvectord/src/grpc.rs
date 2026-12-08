@@ -2503,7 +2503,7 @@ pub(crate) async fn serve_on(
 }
 
 #[path = "grpc_batch.rs"]
-mod batch;
+pub(crate) mod batch;
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
 

@@ -1,11 +1,9 @@
 use std::sync::Arc;
 
-use hashbrown::{HashTable, hash_table::Entry};
-
 use ipnetx::interfaces::IpAddress;
 use pathvector_types::{AsPath, AsPathSegment, Nlri, PeerType};
 
-use crate::{canonical::CanonicalNlri, peer::PeerId, route::Route};
+use crate::{canonical::CanonicalNlri, growing::GrowingTable, peer::PeerId, route::Route};
 
 /// Outcome of [`AdjRibOut::insert`].
 ///
@@ -133,15 +131,8 @@ impl<A: IpAddress> AdjRibOut<A> {
         }
     }
 
-    /// Reserves room for at least `additional` more prefixes, so that filling
-    /// the table, as the initial table dump of a session does, does not grow
-    /// it step by step. Each growth step would hold the old and the new hash
-    /// table at once.
-    pub fn reserve(&mut self, additional: usize) {
-        self.routes.reserve(additional);
-    }
-
-    /// Returns how many prefixes the table can hold without growing.
+    /// Returns how many prefixes the table can hold before one of its
+    /// segments grows or splits (see [`GrowingTable`]). O(segments).
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.routes.table.capacity()
@@ -273,9 +264,12 @@ impl<A: IpAddress> AdjRibOut<A> {
 /// A map from [`CanonicalNlri`] to [`Route`] held every prefix twice, once as
 /// the key and once in the route: 24 of the 120 bytes of an IPv6 bucket, 8
 /// of IPv4's 96. Here the route is the key.
+///
+/// A [`GrowingTable`], so that no insert moves the whole table when it grows
+/// (ADR-071).
 #[derive(Clone)]
 struct RouteTable<A: IpAddress> {
-    table: HashTable<Route<A>>,
+    table: GrowingTable<Route<A>>,
     /// Non-cryptographic, as the maps of the other RIBs: the keys are not
     /// chosen by an attacker who can see the seed.
     hasher: ahash::RandomState,
@@ -284,7 +278,7 @@ struct RouteTable<A: IpAddress> {
 impl<A: IpAddress> Default for RouteTable<A> {
     fn default() -> Self {
         Self {
-            table: HashTable::new(),
+            table: GrowingTable::new(),
             hasher: ahash::RandomState::new(),
         }
     }
@@ -301,32 +295,19 @@ impl<A: IpAddress> RouteTable<A> {
     fn insert(&mut self, route: Route<A>) -> Option<Route<A>> {
         debug_assert_eq!(route.nlri, CanonicalNlri::new(route.nlri).nlri());
         let Self { table, hasher } = self;
-        let hash = hasher.hash_one(route.nlri);
-        match table.entry(
+        let nlri = route.nlri;
+        let hash = hasher.hash_one(nlri);
+        table.insert(
             hash,
-            |stored| stored.nlri == route.nlri,
+            |stored| stored.nlri == nlri,
+            route,
             |stored| hasher.hash_one(stored.nlri),
-        ) {
-            Entry::Occupied(mut slot) => Some(std::mem::replace(slot.get_mut(), route)),
-            Entry::Vacant(slot) => {
-                slot.insert(route);
-                None
-            }
-        }
+        )
     }
 
     fn remove(&mut self, key: CanonicalNlri<A>) -> Option<Route<A>> {
         let hash = self.hasher.hash_one(key.as_nlri());
-        let slot = self
-            .table
-            .find_entry(hash, |route| route.nlri == key.nlri())
-            .ok()?;
-        Some(slot.remove().0)
-    }
-
-    fn reserve(&mut self, additional: usize) {
-        let Self { table, hasher } = self;
-        table.reserve(additional, |stored| hasher.hash_one(stored.nlri));
+        self.table.remove(hash, |route| route.nlri == key.nlri())
     }
 }
 
@@ -682,22 +663,6 @@ mod tests {
         rib.insert(copy);
         assert_eq!(path_of(&rib, "10.0.0.0/8").path_length(), 2);
         assert_eq!(*path_of(&rib, "10.1.0.0/16"), path);
-    }
-
-    /// `reserve` makes room up front: filling the table to it does not grow
-    /// it again.
-    #[test]
-    fn test_reserve_holds_the_table_without_growing() {
-        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
-        rib.reserve(1000);
-        let capacity = rib.capacity();
-        assert!(capacity >= 1000);
-        for i in 0..1000_u32 {
-            let n = Nlri::new(Ipv4Addr::from(0x0a00_0000 + (i << 8)), 24).unwrap();
-            rib.insert(RouteBuilder::new(n, Origin::Igp, AsPath::new()).build());
-        }
-        assert_eq!(rib.len(), 1000);
-        assert_eq!(rib.capacity(), capacity);
     }
 
     // ── RFC 5065: ConfedMember is neither Internal nor External ──────────────

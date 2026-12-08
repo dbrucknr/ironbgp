@@ -8,6 +8,7 @@ use crate::{
     best_path::select_best_among,
     best_table::{BestTable, Candidates},
     canonical::CanonicalNlri,
+    growing::GrowingMap,
     oracle::NextHopOracle,
     peer::PeerId,
     resolution_watch::ResolutionWatch,
@@ -152,12 +153,13 @@ impl<A: IpAddress> RibView<A> for LocRib<A> {
 /// entry also records which candidate won ([`Candidates`]), so the winner
 /// needs no table of its own.
 ///
-/// Uses `AHashMap` (non-cryptographic hasher) — ~15–20% faster than std's
-/// `SipHash` for internal keys that are not attacker-controlled.
+/// A [`GrowingMap`], hashed with `ahash` (non-cryptographic, ~15–20% faster
+/// than std's `SipHash` for internal keys that are not attacker-controlled),
+/// so that no insert moves the whole table when it grows (ADR-071).
 ///
 /// Each route is an `Arc`, shared with the peer's Adj-RIB-In when import
 /// policy left it unchanged (see [`LocRib::insert`]).
-type CandidateMap<A> = AHashMap<CanonicalNlri<A>, Candidates<A>>;
+type CandidateMap<A> = GrowingMap<CanonicalNlri<A>, Candidates<A>>;
 
 /// The local routing table — best-path selected, post-import-policy.
 ///
@@ -223,6 +225,12 @@ pub struct LocRib<A: IpAddress> {
     /// Which prefixes depend on which next hop, and the re-runs owed after a
     /// change in how next hops resolve ([`reresolve`](Self::reresolve)).
     watch: ResolutionWatch<A>,
+    /// How many candidates each peer has. A peer with none has no entry, so
+    /// the map is bounded by the number of peers. Lets
+    /// [`withdraw_peer`](Self::withdraw_peer) return at once for a peer that
+    /// contributed nothing, and stop once it has found all a peer did
+    /// (ADR-071).
+    held: AHashMap<PeerId, usize>,
 }
 
 impl<A: IpAddress> LocRib<A> {
@@ -230,9 +238,10 @@ impl<A: IpAddress> LocRib<A> {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            candidates: AHashMap::new(),
+            candidates: GrowingMap::new(),
             best: BestTable::new(),
             watch: ResolutionWatch::new(),
+            held: AHashMap::new(),
         }
     }
 
@@ -281,9 +290,12 @@ impl<A: IpAddress> LocRib<A> {
             Arc::make_mut(&mut route).nlri = key.nlri();
         }
         let next_hop = route.next_hop;
-        let entry = self.candidates.entry(key).or_default();
+        let entry = self.candidates.get_or_insert_with(key, Candidates::default);
         let previous = entry.winner();
         let replaced = entry.upsert(peer, route).map(|old| old.next_hop);
+        if replaced.is_none() {
+            *self.held.entry(peer).or_insert(0) += 1;
+        }
         if let Some(Some(old)) = replaced
             && Some(old) != next_hop
             && !entry.routes().iter().any(|(_, r)| r.next_hop == Some(old))
@@ -333,6 +345,12 @@ impl<A: IpAddress> LocRib<A> {
         let Some(removed) = entry.remove(peer) else {
             return BestPathChange::Unchanged;
         };
+        if let Some(count) = self.held.get_mut(&peer) {
+            *count -= 1;
+            if *count == 0 {
+                self.held.remove(&peer);
+            }
+        }
         if let Some(old) = removed.next_hop
             && !entry.routes().iter().any(|(_, r)| r.next_hop == Some(old))
         {
@@ -359,22 +377,67 @@ impl<A: IpAddress> LocRib<A> {
     ///
     /// Returns one [`BestPathChange`] per prefix that had a candidate from
     /// this peer. Prefixes unaffected by this peer are omitted.
+    ///
+    /// O(1) for a peer with no candidates; otherwise O(table), as it looks
+    /// at every prefix. [`withdraw_peer_from`](Self::withdraw_peer_from)
+    /// takes the prefixes to look at.
     pub fn withdraw_peer(
         &mut self,
         peer: &PeerId,
         oracle: &dyn NextHopOracle,
     ) -> Vec<BestPathChange<A>> {
+        self.withdraw_peer_from(peer, std::iter::empty(), oracle)
+    }
+
+    /// [`withdraw_peer`](Self::withdraw_peer), looking first at `likely`, the
+    /// prefixes the caller believes `peer` has candidates for (the peer's
+    /// Adj-RIB-In): O(1) for a peer with no candidates, and O(`likely`) when
+    /// they are all among them. Any candidate of `peer` not among `likely` is
+    /// still found and removed, by a look at every prefix, so the result is
+    /// the same whatever `likely` holds.
+    pub fn withdraw_peer_from(
+        &mut self,
+        peer: &PeerId,
+        likely: impl IntoIterator<Item = Nlri<A>>,
+        oracle: &dyn NextHopOracle,
+    ) -> Vec<BestPathChange<A>> {
+        let mut changes = Vec::new();
+        for nlri in likely {
+            if self.candidate_count(peer) == 0 {
+                return changes;
+            }
+            let key = CanonicalNlri::new(nlri);
+            let before = self.candidate_count(peer);
+            let change = self.withdraw_key(*peer, key, oracle);
+            if self.candidate_count(peer) < before {
+                changes.push(change);
+            }
+        }
+        if self.candidate_count(peer) == 0 {
+            return changes;
+        }
+        #[cfg(test)]
+        if crate::mutants::active(crate::mutants::Mutant::WithdrawPeerTrustsLikely) {
+            return changes;
+        }
         let affected: Vec<CanonicalNlri<A>> = self
             .candidates
             .iter()
             .filter(|(_, entry)| entry.routes().iter().any(|(p, _)| p == peer))
             .map(|(key, _)| *key)
             .collect();
+        changes.extend(
+            affected
+                .into_iter()
+                .map(|key| self.withdraw_key(*peer, key, oracle)),
+        );
+        changes
+    }
 
-        affected
-            .into_iter()
-            .map(|key| self.withdraw_key(*peer, key, oracle))
-            .collect()
+    /// How many prefixes `peer` has a candidate for. O(1).
+    #[must_use]
+    pub fn candidate_count(&self, peer: &PeerId) -> usize {
+        self.held.get(peer).copied().unwrap_or(0)
     }
 
     /// Returns the current best route for `nlri`, if any.
@@ -406,13 +469,20 @@ impl<A: IpAddress> LocRib<A> {
         self.best.win_count(*peer)
     }
 
-    /// Audits the incremental win counts against a full recount.
+    /// Audits the incremental win counts, and the per-peer candidate counts,
+    /// against a full recount.
     ///
     /// O(table). For tests and debug assertions only; the counts cannot
     /// drift through the public API, and this is how that is verified.
     #[must_use]
     pub fn best_win_counts_consistent(&self) -> bool {
-        self.best.consistent_with(&self.candidates)
+        let mut held: AHashMap<PeerId, usize> = AHashMap::new();
+        for (_, entry) in self.candidates.iter() {
+            for (peer, _) in entry.routes() {
+                *held.entry(*peer).or_insert(0) += 1;
+            }
+        }
+        held == self.held && self.best.consistent_with(&self.candidates)
     }
 
     /// Iterates over all `(prefix, best_route)` pairs, in the order of
@@ -868,6 +938,8 @@ mod tests {
         let key = CanonicalNlri::new(n);
         let previous = rib.best_peer(&n);
         rib.candidates.get_mut(&key).unwrap().remove(peer(1));
+        // As `withdraw_key` does with the candidate it removes.
+        rib.held.remove(&peer(1));
         rib.recompute_best(key, previous, &AlwaysReachable);
 
         assert!(rib.best(&n).is_none());
@@ -1669,5 +1741,91 @@ mod tests {
                 "between({previous:?}, {next:?}, {replaced:?})"
             );
         }
+    }
+    /// `withdraw_peer_from` gives the same changes and leaves the same table
+    /// as a look at every prefix, whatever it is told to look at first: the
+    /// peer's prefixes, some of them, others, or none.
+    #[test]
+    fn withdraw_peer_from_agrees_with_a_full_scan_whatever_it_is_told() {
+        fn key(change: &BestPathChange<Ipv4Addr>) -> String {
+            format!("{change:?}")
+        }
+        fn table(r: &LocRib<Ipv4Addr>) -> Vec<String> {
+            r.best_routes().map(|(p, b)| format!("{p} {b:?}")).collect()
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        for round in 0..200 {
+            let mut rib: LocRib<Ipv4Addr> = LocRib::new();
+            let prefixes: Vec<Nlri<Ipv4Addr>> = (0..64_u32)
+                .map(|i| Nlri::new(Ipv4Addr::from(0x0a00_0000 + (i << 8)), 24).unwrap())
+                .collect();
+            for p in &prefixes {
+                for n in 1..=4 {
+                    if next(3) == 0 {
+                        let lp = u32::try_from(next(300)).unwrap();
+                        let r = RouteBuilder::new(*p, Origin::Igp, AsPath::new())
+                            .local_pref(LocalPref::new(lp))
+                            .build();
+                        rib.insert(peer(n), r, &AlwaysReachable);
+                    }
+                }
+            }
+            let lost = peer(u8::try_from(1 + next(4)).unwrap());
+            let mut full = rib.clone();
+            let mut expected: Vec<String> = full
+                .withdraw_peer_from(&lost, std::iter::empty(), &AlwaysReachable)
+                .iter()
+                .map(key)
+                .collect();
+            expected.sort();
+            let likely: Vec<Nlri<Ipv4Addr>> = match round % 4 {
+                0 => prefixes.clone(),
+                1 => prefixes.iter().filter(|_| next(2) == 0).copied().collect(),
+                2 => (0..20_u32)
+                    .map(|i| Nlri::new(Ipv4Addr::from(0x0b00_0000 + (i << 8)), 24).unwrap())
+                    .collect(),
+                _ => prefixes
+                    .iter()
+                    .filter(|p| rib.candidates(p).is_some_and(|c| c.contains_key(&lost)))
+                    .copied()
+                    .collect(),
+            };
+            let mut told = rib.clone();
+            let mut got: Vec<String> = told
+                .withdraw_peer_from(&lost, likely, &AlwaysReachable)
+                .iter()
+                .map(key)
+                .collect();
+            got.sort();
+            assert_eq!(got, expected, "round {round}");
+            assert_eq!(told.candidate_count(&lost), 0, "round {round}");
+            assert_eq!(table(&told), table(&full), "round {round}");
+            assert!(told.best_win_counts_consistent(), "round {round}");
+            assert_eq!(told.withdraw_peer(&lost, &AlwaysReachable), vec![]);
+        }
+    }
+
+    /// Negative control: trusting what the caller names, and never looking
+    /// at every prefix, leaves candidates of the lost peer behind when it
+    /// names only some of them.
+    #[test]
+    fn trusting_the_named_prefixes_is_caught() {
+        let _m = crate::mutants::activate(crate::mutants::Mutant::WithdrawPeerTrustsLikely);
+        let mut rib: LocRib<Ipv4Addr> = LocRib::new();
+        rib.insert(peer(1), route("10.0.0.0/24"), &AlwaysReachable);
+        rib.insert(peer(1), route("10.0.1.0/24"), &AlwaysReachable);
+        let changes = rib.withdraw_peer_from(&peer(1), [nlri("10.0.0.0/24")], &AlwaysReachable);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            rib.candidate_count(&peer(1)),
+            1,
+            "the second is left behind"
+        );
     }
 }

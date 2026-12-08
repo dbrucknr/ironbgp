@@ -116,11 +116,12 @@ async fn listing(state: &Arc<RwLock<DaemonState>>) -> Vec<proto::Route> {
 /// How far past `HOLD_TIME` a batch hold's work (CPU time) may run here: a
 /// hold reads the clock after each step of 64 entries, and an unoptimised
 /// test build applies an entry in some 20–50 µs, so one step can take a few
-/// ms; and a hold that grows a hash table of the table's size moves every
-/// entry once. The outbound pacing tests use the same tolerance. It is still
-/// two orders of magnitude below one hold of a whole batch of the largest
-/// size (see the negative control).
-const HOLD_TOLERANCE: Duration = Duration::from_millis(40);
+/// ms. No hold grows a table of the table's size any more: the RIB tables
+/// grow a segment at a time (ADR-071). It was 40 ms while they did, which a
+/// whole batch of a quarter of the largest size, in one hold, no longer
+/// exceeds in a release build (some 11 ms): the negative control below
+/// would pass a batch applied in one hold.
+const HOLD_TOLERANCE: Duration = Duration::from_millis(10);
 
 /// What [`singles_during`] recorded.
 struct Run {
@@ -321,10 +322,11 @@ async fn a_single_change_waits_for_one_bounded_hold_of_a_batch_of_any_size() {
 }
 
 /// Negative control: a batch applied in one hold, as before #281, fails the
-/// same check, at a quarter of the largest size.
+/// same check, at the largest size (some 40 ms of work in a release build,
+/// four times the tolerance).
 #[tokio::test]
 async fn the_check_fails_for_a_batch_in_one_hold() {
-    let run = singles_during(batch_of(MAX_REQUEST_BYTES / 4), limits(usize::MAX)).await;
+    let run = singles_during(batch_of(MAX_REQUEST_BYTES), limits(usize::MAX)).await;
     report(&run);
     let wrong = violations(&run);
     assert!(

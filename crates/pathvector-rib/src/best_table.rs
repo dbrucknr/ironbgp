@@ -227,11 +227,11 @@ impl<A: IpAddress> BestTable<A> {
     /// [`win_count`](Self::win_count).
     pub(crate) fn consistent_with(
         &self,
-        candidates: &AHashMap<CanonicalNlri<A>, Candidates<A>>,
+        candidates: &crate::growing::GrowingMap<CanonicalNlri<A>, Candidates<A>>,
     ) -> bool {
         let mut counts = AHashMap::new();
         let mut with_winner = 0;
-        for (key, entry) in candidates {
+        for (key, entry) in candidates.iter() {
             if let Some(peer) = entry.winner() {
                 *counts.entry(peer).or_insert(0) += 1;
                 with_winner += 1;

@@ -18,6 +18,9 @@ pub(crate) enum Mutant {
     /// A change ahead of the initial walk's cursor is left to the walk, which
     /// sends it when it gets there: a block made during a dump waits for it.
     ChangesAheadWaitForTheWalk,
+    /// An event batch's flush gives each session it pumps a hold's budget of
+    /// its own, as before ADR-071: eight sessions, eight budgets.
+    FlushBudgetPerPeer,
     /// A walk step visits the whole table in one hold, as the one-pass mark
     /// before #281 part 3 did.
     WholeTableInOneStep,

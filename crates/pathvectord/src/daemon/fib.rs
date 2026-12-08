@@ -138,8 +138,24 @@ impl DaemonState {
     }
 
     pub(crate) fn rib_withdraw_peer_v4(&mut self, peer: &PeerId) -> Vec<BestPathChange<Ipv4Addr>> {
+        self.rib_withdraw_peer_from_v4(peer, Vec::new())
+    }
+
+    /// [`rib_withdraw_peer_v4`](Self::rib_withdraw_peer_v4), looking first at
+    /// `likely` (`LocRib::withdraw_peer_from`). Leaves the snapshot alone for
+    /// a peer with no candidates.
+    pub(crate) fn rib_withdraw_peer_from_v4(
+        &mut self,
+        peer: &PeerId,
+        likely: Vec<Nlri<Ipv4Addr>>,
+    ) -> Vec<BestPathChange<Ipv4Addr>> {
+        if self.rib.loc_rib.candidate_count(peer) == 0 {
+            return Vec::new();
+        }
         let oracle = Arc::clone(&self.oracle_v4);
-        self.rib_mut().loc_rib.withdraw_peer(peer, &*oracle)
+        self.rib_mut()
+            .loc_rib
+            .withdraw_peer_from(peer, likely, &*oracle)
     }
 
     pub(crate) fn rib_insert_v6(
@@ -161,8 +177,23 @@ impl DaemonState {
     }
 
     pub(crate) fn rib_withdraw_peer_v6(&mut self, peer: &PeerId) -> Vec<BestPathChange<Ipv6Addr>> {
+        self.rib_withdraw_peer_from_v6(peer, Vec::new())
+    }
+
+    /// [`rib_withdraw_peer_from_v4`](Self::rib_withdraw_peer_from_v4) for
+    /// IPv6.
+    pub(crate) fn rib_withdraw_peer_from_v6(
+        &mut self,
+        peer: &PeerId,
+        likely: Vec<Nlri<Ipv6Addr>>,
+    ) -> Vec<BestPathChange<Ipv6Addr>> {
+        if self.rib.loc_rib_v6.candidate_count(peer) == 0 {
+            return Vec::new();
+        }
         let oracle = Arc::clone(&self.oracle_v6);
-        self.rib_mut().loc_rib_v6.withdraw_peer(peer, &*oracle)
+        self.rib_mut()
+            .loc_rib_v6
+            .withdraw_peer_from(peer, likely, &*oracle)
     }
 
     /// Re-evaluates best-path for every IPv4 prefix in the Loc-RIB using the

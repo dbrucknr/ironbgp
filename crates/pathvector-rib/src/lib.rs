@@ -5,6 +5,7 @@ pub mod adj_rib_out;
 pub mod best_path;
 mod best_table;
 mod canonical;
+pub mod growing;
 mod intern;
 pub mod loc_rib;
 mod mutants;
@@ -20,6 +21,8 @@ mod route;
 mod prop_tests;
 #[cfg(test)]
 mod reresolve_tests;
+#[cfg(test)]
+mod size_model_tests;
 
 pub use adj_rib_in::AdjRibIn;
 pub use adj_rib_out::{AdjRibOut, InsertOutcome};
