@@ -64,6 +64,7 @@ it, the router must hold T and W, and no route of O.
 | `planned` | `retain`, `forwarding_state_after_restart = true` | SIGTERM (a planned restart, F = 1) | replays at once |
 | `sigkill-slow` | as `sigkill` | SIGKILL | replays at an even pace over 90 s, so `replay_timeout` (60 s) starts the session with about two thirds of the table and the rest follows over 30 s; then `CompleteReplay` |
 | `planned-slow` | as `planned` | SIGTERM | as `sigkill-slow` |
+| `sigkill-retain` | `retain`, `forwarding_state_after_crash = true` (ADR-073) | SIGKILL (the originated-route store is read back intact, so F = 1) | replays at once |
 | `clear` | as `planned` | XR `clear bgp 198.51.100.2` | withdraws O, originates W |
 | `clear-graceful` | as `planned` | XR `clear bgp 198.51.100.2 graceful` | withdraws O, originates W |
 
@@ -118,7 +119,8 @@ End-of-RIB always waits for it (ADR-062). The speaker is down for 3 s
   `CompleteReplay`.
 
 A planned restart (`planned`, `planned-slow`) is pathvectord's contract
-(ADR-027): the run **fails** if the table was short at any poll or any route
+(ADR-027), and so is a crash with `forwarding_state_after_crash`
+(`sigkill-retain`, ADR-073): the run **fails** if the table was short at any poll or any route
 of T was installed again. For the other scenarios, what XR did is recorded
 against what RFC 4724 predicts; it is the finding, not a pathvector failure.
 Every run fails if the router does not converge on exactly the desired set,

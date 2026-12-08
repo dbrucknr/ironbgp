@@ -859,6 +859,8 @@ the controller signals that its replay is complete, or the timeout passes.
 4. **No uninterrupted blocking across a restart is claimed.** The supported contract is a
    withdrawal and re-announcement gap that is measured at a receiving router (#283).
 5. Automatic persistence is not added to imply continuity.
+   *Amended by ADR-073:* `forwarding_state_after_crash`, opt-in, persists the originated set as
+   evidence for the F bit after a crash; the routes are still not restored or advertised from it.
 6. The Forwarding State bit is not set because the controller's replay completed. Replay
    completion is not preserved forwarding state (RFC 4724 §4.1, below).
    *Partially reversed by ADR-027:* `forwarding_state_after_restart`, opt-in, sets it after a
@@ -4169,3 +4171,221 @@ seventeen tables can split several.
   largest batch.
 - `AdjRibOut::reserve` is gone; `AdjRibIn::clear` returns what it removed, and
   `MraiTracker::remove_peer` what it took, for the caller to free off the lock.
+
+---
+
+## ADR-073 — Opt-in Forwarding State bit after a crash, on the evidence of a durable originated-route store
+
+**Date:** 2026-12-08
+**Status:** Accepted (issue #282, the owner's decision of 2026-12-08). Partially amends
+ADR-019 decisions 1, 5 and 6; ADR-027 and ADR-062 are unchanged.
+
+### Context
+
+After a crash the first OPEN has the Forwarding State (F) bit clear, and RFC 4724 §4.2 has a
+Graceful Restart router remove every route it retained from us when the session returns. For a
+blocking service that is close to lifting every block for the length of the replay
+(`lab/xrd-restart`, scenarios `sigkill` and `sigkill-slow`, #283). The owner chose an explicit
+opt-in that sets F after a crash too, off by default, with one constraint: **the bit must not
+be set without a basis in RFC 4724**, and the ADR has to say what "forwarding state preserved"
+means for a speaker that installs nothing in a FIB.
+
+### What "forwarding state preserved" means here
+
+Clauses re-read from <https://www.rfc-editor.org/rfc/rfc4724.txt> on 2026-12-08. RFC 4724 is
+updated only by RFC 8538 (rfc-editor.org metadata). RFC 8538 changes §4.2's "consecutive
+restarts" sentence (only without the "N" bit), makes the receiver's stale timer mandatory
+(§4.1 of RFC 8538), and says both speakers "SHOULD set their Forwarding State bit to 1" once a
+session is re-established after a Hard Reset (§4). It does not change the definition of the
+bit (§3) or the Restarting Speaker's procedures (§4.1), which are what this decision rests on.
+
+- §3: the F bit "can be used to indicate whether the forwarding state for routes that were
+  advertised with the given AFI and SAFI has indeed been preserved during the previous BGP
+  restart."
+- §4.1: "When the Restarting Speaker restarts, it MUST retain, if possible, the forwarding
+  state for the BGP routes in the Loc-RIB and MUST mark them as stale. It MUST NOT
+  differentiate between stale and other information during forwarding."
+- §4.1: "Unless allowed via configuration, the "Forwarding State" bit for an address family
+  in the capability can be set only if the forwarding state has indeed been preserved for
+  that address family during the restart."
+- §4.1: "prior to route selection, the speaker has no routes to advertise to its peers and no
+  routes to update the forwarding state", and "After the BGP speaker performs route
+  selection, the forwarding state of the speaker MUST be updated and any previously marked
+  stale information MUST be removed. The Adj-RIB-Out can then be advertised to its peers.
+  Once the initial update is complete for an address family ... the End-of-RIB marker MUST
+  be sent."
+
+For a router, the forwarding state of the routes it advertised is its FIB: packets keep
+flowing along it while BGP restarts. pathvectord with `fib_install = false` forwards nothing.
+The routes it advertises name a next hop elsewhere (the router's discard route, or the next
+hop the controller chose), and the forwarding they direct happens at the router; this
+process's restart does not touch it. What the process does hold is the **set of routes it
+originated**, the Loc-RIB routes those advertisements came from. That set, and only that set,
+is this speaker's forwarding state for the routes it advertised:
+
+> **Preserved** means: the routes this speaker had originated when it stopped, every one a peer
+> could have been sent, were on stable storage, and the new process read all of them back,
+> intact, before any session existed. It holds them as stale (§4.1, "MUST mark them as
+> stale") until its own route selection, which for originated routes is the controller's
+> replay, ends with `CompleteReplay`; then the stale ones are removed (§4.1, "any previously
+> marked stale information MUST be removed") and End-of-RIB is sent (ADR-062).
+
+Anything less is not preservation, and F stays 0: no store (a first start), a damaged one, one
+that cannot be read or is not a regular file, or one that a write failure in the previous
+process invalidated.
+
+The bit is also "allowed via configuration" (§4.1): the setting is that configuration, and
+the conditions on it (decision 4) are what keep it honest, as for ADR-027.
+
+**What the store does not change at the router.** The routes read back are not originated
+again and are sent to no peer: §4.1's speaker has "no routes to advertise" before selection,
+and the router already holds them. So with a good store a crash looks to the router exactly
+like ADR-027's planned restart. The store is the basis for the claim; its effect on routing is
+that a start that **cannot** show the state was preserved does not claim it.
+
+### Decision
+
+1. **`[daemon] forwarding_state_after_crash`** (bool, default `false`). When on, the first
+   OPEN to each peer sets F for IPv4 and IPv6 unicast if this start read the
+   originated-route store intact before any session; otherwise F is as without it. It is
+   independent of `forwarding_state_after_restart` (ADR-027): F is set if either setting has
+   its evidence. R is unchanged. Re-established sessions are unchanged (F = 1, RFC 8538 §4).
+2. **The store** (`originated_store.rs`), at `[daemon] originated_route_store`, by default the
+   configuration file's path with `.originated` appended:
+   - **Write-ahead.** Every accepted origination or withdrawal (`OriginateRoute(s)`,
+     `WithdrawOriginatedRoute(s)`, the only writers of originated routes) is appended and
+     flushed (`fdatasync`) **before** it is applied to the RIB, under a lock held until it
+     is applied, so the store's order is the RIB's. A refused request writes nothing. A
+     request cut off by a stop after its write is in the store and not in the RIB. So the
+     store holds a superset of what any peer could have been sent, which keeps the claim
+     true.
+   - **Records** are framed and checksummed (CRC-32); an origination carries the route as
+     `ListOriginatedRoutes` returns it. A start reads every record, checks each, and believes
+     the file only if all are good. A record cut short at the end is an append a crash
+     interrupted before its flush, so before its change was applied: it is cut off and the
+     rest believed. A whole record that is wrong anywhere is damage.
+   - **A start that read it intact** appends a mark: what precedes it is stale.
+     `CompleteReplay` compacts the store without the stale part. Compaction otherwise runs
+     when what was appended since the last one exceeds both 64 MiB and what that one left;
+     it writes a new file beside the old, flushes it, renames it over the old and flushes
+     the directory, holding the lock only to copy what was appended meanwhile and rename.
+     A crash during it leaves the old file, whole; the next start removes the leftover.
+   - **Failures.** A damaged store is moved to `<path>.corrupt` and a new one started. One
+     that cannot be read, or is not a regular file (a symlink is never followed), is
+     invalidated and a new one started. A write or compaction that fails (a full disk, a
+     directory flush that fails after the rename) does **not** stop the change: blocks
+     matter more than the claim. The store is invalidated and off until the next start,
+     which then has F = 0. **Invalidated** means truncated to nothing and flushed (no start
+     believes a file without its header), then removed and the directory flushed; either
+     step suffices, and when both fail the degraded reason says "NOT invalidated".
+   - **With the setting off**, every start invalidates a store at the path, so that a later
+     start with it on cannot believe routes this process changed without writing them.
+3. **Reporting.** Each outcome at start is logged (INFO intact, WARN missing, ERROR
+   otherwise) and the failures are degraded reasons on `/readyz` for the process's life:
+   `originated_store_corrupt`, `originated_store_unusable`, `originated_store_failed`.
+   Readiness does not wait for the store.
+4. **Validation** refuses the setting unless `graceful_restart_time > 0`,
+   `replay_timeout > 0` and below the advertised Restart Time, `fib_install = false` and
+   `shutdown_mode = "retain"`, each a separate error (ADR-027's conditions, for the same
+   reasons; `withdraw` has the router drop our routes at every stop).
+5. **The controller's replay is still required**, and End-of-RIB still waits for
+   `CompleteReplay` (ADR-062). Nothing in the store is advertised, so the routes a peer is
+   sent after a crash are exactly the replay; the controller contract is unchanged (a new
+   `daemon_instance_id` means an empty table to replay, `ListOriginatedRoutes` lists only
+   what this process originated, responses still say `EPHEMERAL`).
+
+### Stale blocks, and how long they can last
+
+A block the controller withdrew while the daemon was down is one the router retained and the
+replay does not send:
+
+- With `CompleteReplay`: the router keeps it until our End-of-RIB, then removes it (§4.2:
+  "Once the End-of-RIB marker for an address family is received from the peer, it MUST
+  immediately remove any routes from the peer that are still marked as stale"). End-of-RIB
+  follows every route accepted before `CompleteReplay` (ADR-062), so it lingers for the
+  downtime plus the replay.
+- Without `CompleteReplay`: this process never sends End-of-RIB (ADR-062 decision 4), and the
+  router's own timer bounds it. RFC 8538 §4.1: "an implementation MUST support a
+  (configurable) timer, called the "stale timer", that imposes this upper bound. A suggested
+  default value for the stale timer is 180 seconds. An implementation MAY provide the option
+  to disable the timer ... but MUST NOT do so by default." The bound is that timer as the
+  router is configured; this speaker cannot set or read it. While the session is down the
+  Restart Time bounds retention instead (§4.2, "If the session does not get re-established
+  within the "Restart Time" ... MUST delete all the stale routes").
+- Because the stored routes are never re-sent, nothing here refreshes a stale route at the
+  router: the router's own bounds are the only ones, as with ADR-027.
+
+A second crash before `CompleteReplay`: the router deletes the routes still stale from the
+first (§4.2, "a route (from the peer) previously marked as stale MUST be deleted", without
+"N"), and the next start reads the store, which still holds them, as stale. The claim stays
+true; it covers more than the router kept.
+
+### Alternatives rejected
+
+- **F = 1 after a crash on configuration alone** (`lab/xrd-restart` evidence; §4.1 "Unless
+  allowed via configuration"). Same router behaviour with a good store, but a claim about
+  state the process cannot show it has. The owner's constraint asks for the basis.
+- **Reload the stored routes into the RIB and advertise them.** That would make them fresh
+  at the router, so the router's stale timer would no longer bound a block withdrawn during
+  the outage; it changes the controller contract (the table is no longer empty after a
+  restart, so a controller that replays without reading back would leave such blocks for
+  good); and a sweep of "routes the controller did not touch" at `CompleteReplay` would
+  withdraw every route a reconciling controller found already correct and left alone. §4.1
+  also has the restarting speaker advertise nothing before selection.
+- **Write after applying, or flush periodically.** Then a crash can leave a route a peer was
+  sent missing from the store, and the claim would cover less than was advertised.
+- **Refuse a change when the store cannot be written.** For a blocking service, refusing a
+  block to keep a claim true inverts the priority the owner set.
+- **Snapshot the whole set on every change.** Rewrites a table-sized file per batch.
+
+### Consequences and costs
+
+- A write and a flush per change, under a lock that serializes originations with each other
+  (not with the rest of the daemon), before the change is applied. Measured below.
+- Disk: about one table's size, twice over at most between compactions; a crash loop without
+  `CompleteReplay` grows it by one replay per start until a `CompleteReplay` compacts it. A
+  full disk falls back to F = 0 at the next start (decision 2).
+- A start reads the whole store before any session, which delays the sessions by that read,
+  inside the router's Restart Time. Measured below.
+- Compaction holds, transiently, one map entry per prefix in the file.
+- Not done: the `.corrupt` copy is overwritten by the next damaged store; the store has no
+  `pathvectord check` path warning yet beyond what startup reports.
+
+**Measured** (`originated_store_tests::store_at_table_size`, release build, this
+workstation's NVMe disk; ignored test, run by hand):
+2.9M IPv4 /24s, each a 10,000-route batch persisted as `OriginateRoutes` would (load average
+about 6–9 from other work on the host):
+
+| Step | Result |
+|---|---|
+| Write the table, 290 batches | 2.55 s in all, about 9 ms a batch; slowest batch 57 ms (a compaction running alongside) |
+| Store size | 162 MB (about 56 bytes a route) |
+| Read back at start | 0.47 s |
+| After a full replay on top | 324 MB |
+| Compaction at `CompleteReplay`, dropping the stale part | 3.59 s, off the lock but for the tail copy and rename; back to 162 MB |
+
+The per-batch write is added to the batch's response time, before the routes are applied;
+it is not in the pump's holds (ADR-022/071). The target disk is not this one.
+
+### Evidence
+
+- `originated_store_tests.rs`: every start outcome (missing, intact, torn tail, each kind of
+  damage, unreadable, symlink), a full disk while persisting (`/dev/full`, ENOSPC) with its
+  control, a store that cannot be removed (emptied instead), a crash during compaction, a
+  rename that fails and one that is not durable, compaction against the test's own fold of
+  randomized operations over three restarts, and changes written during a compaction.
+- `gr_local.rs`: the F decision for every combination of both settings and their evidence.
+- `validation/tests.rs`: each refused condition, naming the setting.
+- `tests/forwarding_state_after_crash.rs` (the real binary, SIGKILL, a peer on loopback): F = 1
+  with an intact store and End-of-RIB after exactly the replay; the setting off (F = 0, the
+  store removed, and a later start with it on claims nothing); a damaged store (F = 0, kept
+  aside, `originated_store_corrupt`); an unreadable store; a planned restart covered by the
+  store; consecutive crashes, with the stale part dropped from the store after
+  `CompleteReplay`.
+- Negative controls, each run and each failing as expected: the store's evidence ignored in
+  the F decision (3 integration tests fail); every opened store counted as preserved (5
+  fail); the setting off without invalidation (fails); `persist` a no-op (5 fail);
+  `CompleteReplay` not dropping the stale part (fails); the checksum not checked
+  (`every_kind_of_damage_is_refused` fails); a torn tail taken for damage (fails); a failed
+  write not invalidating (2 fail).
+- At a real router: `lab/xrd-restart` scenario `sigkill-retain` (#283).
