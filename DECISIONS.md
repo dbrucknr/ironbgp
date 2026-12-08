@@ -3989,6 +3989,11 @@ Three causes, each found by timing the piece:
    `pump_all` already did. Marking is not paced: it is one entry per decision the batch
    made, which the batch's events bound.
 
+4. **The allocator purges on its own threads.** `pathvectord` builds `tikv-jemallocator`
+   with `background_threads`. Segments are allocated and freed as tables grow, and
+   without it jemalloc returned freed pages to the kernel inline, in whichever hold
+   allocated next: up to 28.5 ms of system time in one hold (Evidence).
+
 ### What is still unbounded
 
 - **The teardown of a peer that sent N routes** withdraws them, and re-runs selection
@@ -4027,33 +4032,57 @@ ends up with every route. Control: a budget per session (`FlushBudgetPerPeer`) f
 **ADR-062 and ADR-068** tests (`replay_tests`, `outbound_model_tests`,
 `outbound_packing_tests`) pass unchanged.
 
-**Measured after** (an interim build: segments of 4,096 buckets, before the flush change
-in 3 and the smaller segments of 1; 8 receivers, 3M routes, load 2.4–4.1, same harness):
+**Measured after.** Interleaved runs of `main` (947121ea) and this change, two rounds
+at 1 and at 8 receivers, 3M routes, release builds, load 1.0–2.7 on 32 hardware threads.
+Ranges are over the two rounds; ms, wall clock; CPU time within 0.1 ms of each longest:
 
-| Phase, hold kind | before | after |
-| --- | --- | --- |
-| `replay`, `grpc_originate_batch` | longest 62.4 ms | longest 2.31 ms |
-| `dump`, `event_batch` | 13.2 ms | 6.7 ms |
-| `dump`, `outbound_pump` | p99 2.03, longest 2.49 ms | p99 2.04, longest 4.08 ms; 0.9 % past 2.05 ms |
-| `flap`, `event_batch` (teardown) | p50 50.7, longest 55.2 ms | p50 1.39, longest 1.53 ms |
-| `flap`, `outbound_pump` | longest 2.75 ms | p99 2.02, longest 76.6 ms (one hold) |
-| `grow`, `grpc_originate_batch` | longest 1,711 ms | p99 2.32, longest 6.8 ms; 6 % past 2.05 ms |
+| Phase, hold kind | 1 rx, before | 1 rx, after | 8 rx, before | 8 rx, after |
+| --- | --- | --- | --- | --- |
+| `replay`, `grpc_originate_batch` longest | 60.5–61.5 | 2.28–2.32 | 61.1–62.3 | 2.27–2.29 |
+| `dump`, `event_batch` longest | 3.39–3.41 | 1.34–1.40 | 12.5–13.1 | 6.67–6.94 |
+| `dump`, `outbound_pump` p99 / longest | 2.00–2.02 / 2.06 | 2.03 / 2.11–2.14 | 2.02–2.03 / 2.28 | 2.03 / 2.26–2.33 |
+| `flap`, `event_batch` (teardown) longest | 52.4–53.5 | 1.54–1.59 | 53.8–55.5 | 1.67–1.92 |
+| `flap`, `outbound_pump` p99 / longest | 2.00 / 2.04–2.22 | 2.02 / 2.06–2.08 | 2.00–2.02 / 2.19–2.26 | 2.03 / 2.19–2.29 |
+| `grow`, `grpc_originate_batch` p99 / longest | 2.01–2.03 / 246–379 | 2.10–2.13 / 2.28–2.35 | 2.01 / 1,817–1,825 | 2.14–2.16 / 2.43–2.46 |
+| phase times, s: dump / flap / grow | 2.35–2.48 / 3.36–3.39 / 2.43–2.47 | 2.59–2.60 / 3.49–3.53 / 2.61 | 20.8–23.2 / 26.6–28.2 / 14.4–15.0 | 21.3–21.6 / 28.1–28.2 / 16.4 |
 
-What the interim run shows besides the bounds: a split is not free. Each allocates
-two segments and moves up to a segment's entries, and a hold that inserts into many
-tables (the Loc-RIB, eight sessions' queues, eight MRAI maps) can split several; the
-pacing reads the clock after the insert, so the hold overruns by what the splits cost
-(`grow` p99 2.32 ms). Segments are now a quarter of that size (1,024 buckets) to cut
-that cost. One `flap` pump hold took 76.6 ms of CPU; its cause is not established
-(candidates: jemalloc purging the pages that freed segments left dirty, inline on the
-thread that holds the lock). The interleaved before/after series of the final build at
-1 and 8 receivers, and a run with jemalloc's background purging threads, are still to be
-measured on a quiet host (#107).
+At 8 receivers the `dump` `event_batch` (6.7–6.9 ms) is one batch of several
+Established events, each starting a dump with a pump of its own budget; `MAX_BATCH_HOLD`
+(10 ms) bounds how long a batch takes more of them.
+
+**A regression found and fixed: allocator purging under the lock.** The first
+interleaved series of this change (jemalloc's defaults) had, at 8 receivers only, `flap`
+pump holds of up to 28.5 ms and `grow` batch holds of up to 49.6 ms (76.6 ms in an
+earlier run), against 2.4 ms on `main`. The hold trace now records the holding thread's
+`getrusage(RUSAGE_THREAD)` counters and the segments it grew or split
+(`pathvector_rib::growing::stats`). Every hold over 5 ms was kernel time without page
+faults: a 15.3 ms pump hold was 14.0 ms system and 1.3 ms user, 0 minor faults, 24
+splits taking 14.8 ms; a 14.1 ms batch hold 14.0 ms system, 6 splits taking 13.2 ms; and
+a 7.9 ms hold was all system time with one 5 µs split, so it is not the work of moving
+entries. A split frees a segment and allocates two (a jemalloc large size class), and
+without background threads jemalloc purges dirty pages (`madvise`) inline, on whichever
+thread allocates as a decay epoch passes. Alternating runs of the same build: with
+jemalloc's defaults `flap` pump longest 8.6 and 15.3 ms, `grow` 14.1 and 9.6 ms; with
+`background_thread:true`, 2.31 and 3.96 ms (CPU 2.27 and 2.39) and 2.91 and 3.01 ms
+(CPU 2.39 and 2.38). `perf` was not available on the measuring host. So the daemon now
+builds `tikv-jemallocator` with `background_threads`: purging runs on jemalloc's own
+threads. The table above is with it.
+
+**What it costs.** The phases take longer: at 1 receiver the dump 5–10 % (2.59–2.60 s
+against 2.35–2.48 s), `grow` 6–7 %; at 8 receivers `grow` 9–14 % (16.4 s against
+14.4–15.0 s), the dump no longer than the spread. Lookups go through the directory and
+segments are allocated as the table grows, where the old tables were reserved once.
+Holds past 2.05 ms in `grow` rose from 8–10 to 360–370 of 9,000–11,000 at 8 receivers
+(p99 2.14–2.16 ms): a split falls between clock readings, and a hold that inserts into
+seventeen tables can split several.
 
 ### Consequences
 
 - Lookups go through the directory first: filling and looking up 3M entries
-  (`growing_longest_insert`) took 1.67 s to fill and 0.52 s to look up, against 2.11 s and 0.43 s (4,096-bucket segments, a loaded host): lookups some 20 % dearer, filling cheaper against `hashbrown`'s own.
+  (`growing_longest_insert`, 4,096-bucket segments, a loaded host) took 1.67 s and
+  0.52 s, against 2.11 s and 0.43 s for `hashbrown`'s own: lookups some 20 % dearer.
+- The daemon's allocator runs background purging threads (jemalloc
+  `background_thread`), so freed memory is returned off the threads that hold the lock.
 - `grpc_batch_tests`' tolerance for a batch hold falls from 40 ms to 10 ms: it allowed
   for the hold that grew a table of the table's size, and a whole batch of a quarter of
   the largest size in one hold now takes some 11 ms, so its negative control now uses the

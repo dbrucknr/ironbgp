@@ -216,6 +216,35 @@ fn summary(phase: &str, holds: &[Hold]) -> String {
     out
 }
 
+/// `CLOCK_MONOTONIC` in nanoseconds, the clock `perf record -k
+/// CLOCK_MONOTONIC` stamps samples with.
+fn monotonic_ns() -> u128 {
+    let ts = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC).unwrap();
+    u128::try_from(ts.tv_sec()).unwrap() * 1_000_000_000 + u128::try_from(ts.tv_nsec()).unwrap()
+}
+
+/// One line per hold longer than `PV_ENVELOPE_LONG_MS` (default 10 ms), with
+/// its start and end on `CLOCK_MONOTONIC`, so a profile taken with `perf
+/// record -k CLOCK_MONOTONIC` can be cut to the hold.
+fn long_holds(phase: &str, holds: &[Hold], base: (Instant, u128)) -> String {
+    let limit = Duration::from_millis(env("PV_ENVELOPE_LONG_MS", 10).into());
+    let mut out = String::new();
+    for h in holds.iter().filter(|h| h.wall > limit) {
+        let start = base.1 + h.acquired.saturating_duration_since(base.0).as_nanos();
+        let _ = writeln!(
+            out,
+            "LONGHOLD {phase} {} wall={:.3}ms cpu={:?} blocked={:?} usage={:?} mono_start_ns={start} mono_end_ns={}",
+            h.kind,
+            h.wall.as_secs_f64() * 1e3,
+            h.cpu,
+            h.blocked,
+            h.usage,
+            start + h.wall.as_nanos(),
+        );
+    }
+    out
+}
+
 /// The holds released since `from` (an index into the trace).
 fn since(tracing: &trace::Tracing, from: &mut usize) -> Vec<Hold> {
     let all = tracing.holds();
@@ -279,6 +308,7 @@ async fn hold_envelope() {
         None,
     ));
     let tracing = trace::start(&state);
+    let base = (Instant::now(), monotonic_ns());
     let mut mark = 0;
     let mut report = String::new();
 
@@ -290,7 +320,9 @@ async fn hold_envelope() {
         "PHASE replay {:.2} s",
         started.elapsed().as_secs_f64()
     );
-    report.push_str(&summary("replay", &since(&tracing, &mut mark)));
+    let holds = since(&tracing, &mut mark);
+    report.push_str(&summary("replay", &holds));
+    report.push_str(&long_holds("replay", &holds, base));
 
     // 2. dump
     let started = Instant::now();
@@ -308,7 +340,9 @@ async fn hold_envelope() {
         "PHASE dump {:.2} s",
         started.elapsed().as_secs_f64()
     );
-    report.push_str(&summary("dump", &since(&tracing, &mut mark)));
+    let holds = since(&tracing, &mut mark);
+    report.push_str(&summary("dump", &holds));
+    report.push_str(&long_holds("dump", &holds, base));
 
     // 3. changes
     for k in 0..100 {
@@ -324,7 +358,9 @@ async fn hold_envelope() {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    report.push_str(&summary("changes", &since(&tracing, &mut mark)));
+    let holds = since(&tracing, &mut mark);
+    report.push_str(&summary("changes", &holds));
+    report.push_str(&long_holds("changes", &holds, base));
 
     // 4. flap
     let started = Instant::now();
@@ -340,7 +376,9 @@ async fn hold_envelope() {
         "PHASE flap {:.2} s",
         started.elapsed().as_secs_f64()
     );
-    report.push_str(&summary("flap", &since(&tracing, &mut mark)));
+    let holds = since(&tracing, &mut mark);
+    report.push_str(&summary("flap", &holds));
+    report.push_str(&long_holds("flap", &holds, base));
 
     // 5. grow
     let started = Instant::now();
@@ -354,7 +392,9 @@ async fn hold_envelope() {
         "PHASE grow {:.2} s",
         started.elapsed().as_secs_f64()
     );
-    report.push_str(&summary("grow", &since(&tracing, &mut mark)));
+    let holds = since(&tracing, &mut mark);
+    report.push_str(&summary("grow", &holds));
+    report.push_str(&long_holds("grow", &holds, base));
 
     println!("ENVELOPE n={n} peers={peers}\n{report}");
     for mut r in receivers {

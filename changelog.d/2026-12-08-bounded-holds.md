@@ -20,6 +20,14 @@ An event batch's flush pumped each session with buffered decisions for a
 hold's budget of its own, so eight sessions pumped for eight. They now share
 one, and a session the budget does not reach gets a turn of its own.
 
+Segments are allocated and freed as tables grow, and jemalloc returned freed
+pages to the kernel inline, in whichever lock hold allocated next (up to
+28.5 ms of system time in one hold at 8 receivers). The daemon's allocator now
+purges on background threads (`tikv-jemallocator` feature
+`background_threads`). At 3M routes, 1 and 8 receivers, every pump hold is
+now at most 2.33 ms, and every management batch hold 2.46 ms (1.8 s before).
+The phases take 5–14 % longer.
+
 Still unbounded: the teardown of a peer that sent N routes withdraws them in
 one hold, O(N) (out of the first deployment's profile, where peers send
 nothing).

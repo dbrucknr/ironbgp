@@ -1302,6 +1302,7 @@ fn the_trace_checks_catch_what_they_bound() {
         wall: ms(wall),
         cpu: Some(ms(cpu)),
         blocked: Some(ms(blocked)),
+        usage: None,
     };
     let holds = [
         hold("outbound_pump", 1, 2, 2, 0),

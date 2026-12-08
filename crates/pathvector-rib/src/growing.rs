@@ -191,13 +191,13 @@ impl<T> GrowingTable<T> {
     /// Stores `value`, whose key the table does not hold, and returns it in
     /// place.
     pub fn insert_new(&mut self, hash: u64, value: T, hasher: impl Fn(&T) -> u64) -> &mut T {
-        let s = loop {
+        let (s, grows) = loop {
             let s = self.segment_of(hash);
             let segment = &self.segments[s];
             let table = &segment.table;
             let full = table.len() == table.capacity();
             if !full {
-                break s;
+                break (s, false);
             }
             // Still small, rebuilt in place (its deleted slots used up its
             // room), or as deep as the directory goes: `hashbrown` grows or
@@ -207,15 +207,22 @@ impl<T> GrowingTable<T> {
             if small || mostly_deleted || segment.depth >= MAX_DEPTH {
                 #[cfg(test)]
                 moved::add(table.len());
-                break s;
+                break (s, true);
             }
+            let started = std::time::Instant::now();
             self.split(s, &hasher);
+            stats::record(stats::Kind::Split, started);
         };
         self.len += 1;
-        self.segments[s]
+        let started = grows.then(std::time::Instant::now);
+        let stored = self.segments[s]
             .table
             .insert_unique(hash, value, &hasher)
-            .into_mut()
+            .into_mut();
+        if let Some(started) = started {
+            stats::record(stats::Kind::Grow, started);
+        }
+        stored
     }
 
     /// Removes and returns the entry with `hash` for which `eq` holds.
@@ -279,6 +286,51 @@ impl<T> GrowingTable<T> {
             self.directory[slot] = new;
             slot += step;
         }
+    }
+}
+
+/// Per thread: how many segments grew or split, and how long that took, so
+/// a measurement can tell what part of a lock hold they were (ADR-071). One
+/// clock reading per growth or split, which move hundreds of entries.
+pub mod stats {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    /// What a segment did.
+    #[derive(Clone, Copy)]
+    pub(super) enum Kind {
+        /// Grew, or was rebuilt in place, as a `hashbrown` table.
+        Grow,
+        /// Split in two.
+        Split,
+    }
+
+    thread_local! {
+        static COUNTS: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
+        static NANOS: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
+    }
+
+    pub(super) fn record(kind: Kind, started: Instant) {
+        let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let i = kind as usize;
+        let mut counts = COUNTS.get();
+        counts[i] += 1;
+        COUNTS.set(counts);
+        let mut nanos = NANOS.get();
+        nanos[i] = nanos[i].saturating_add(took);
+        NANOS.set(nanos);
+    }
+
+    /// This thread's totals so far: (growths, their time, splits, their time).
+    #[must_use]
+    pub fn totals() -> (u64, Duration, u64, Duration) {
+        let (c, n) = (COUNTS.get(), NANOS.get());
+        (
+            c[0],
+            Duration::from_nanos(n[0]),
+            c[1],
+            Duration::from_nanos(n[1]),
+        )
     }
 }
 

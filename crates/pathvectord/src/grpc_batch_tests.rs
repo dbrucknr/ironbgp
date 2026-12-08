@@ -352,6 +352,7 @@ fn the_order_count_catches_a_wait_through_two_holds() {
         wall: Duration::ZERO,
         cpu: Some(Duration::from_millis(1)),
         blocked: None,
+        usage: None,
     };
     let run = |holds| Run {
         routes: 0,

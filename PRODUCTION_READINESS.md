@@ -110,14 +110,16 @@ duration. Two such events measured then have changed since:
   teardown` runs) still withdraws every prefix it won in one hold; it has not
   been re-measured (#107).
 
-ADR-071 (2026-12-08) removed three more: no hold grows a table of the table's
-size (a 3M-route management batch hold with eight sessions up took 1,711 ms
-while tables doubled, 6.8 ms after); a session that sent nothing is torn down
-without scanning the Loc-RIB (50–55 ms per session at 3M, 1.4–1.5 ms after);
-and an event batch's flush pumps all sessions for one hold's budget. Measured
-on an interim build with the loopback harness `daemon/hold_envelope_tests.rs`;
-the final interleaved series is still to be run on a quiet host, and the
-interim run had one 76.6 ms pump hold whose cause is not established (#107).
+ADR-071 (2026-12-08) removed three more. Measured with the loopback harness
+`daemon/hold_envelope_tests.rs` (3M routes, interleaved with `main`, two rounds):
+no hold grows a table of the table's size (a management batch hold with eight
+sessions up took 1.8 s while tables doubled, 2.46 ms after); a session that sent
+nothing is torn down without scanning the Loc-RIB (52–56 ms per session, 1.5–1.9
+ms after); and an event batch's flush pumps all sessions for one hold's budget.
+Every pump hold at 1 and 8 receivers was at most 2.33 ms. Costs: the phases take
+5–14 % longer, and the daemon's allocator now purges on background threads (it
+did so inline, under the lock, for up to 28.5 ms). Still open in #107: the
+teardown of a peer that *sent* N routes, O(N) in one hold.
 
 **Full-table outbound works but is not qualified (issue #281).** Until
 2026-12-03 a full-table dump to one peer overflowed the then 256-message
