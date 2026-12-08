@@ -111,6 +111,7 @@ fn daemon_config(replay_timeout: u16, peers: &[&str]) -> config::Config {
         restored: Default::default(),
         planned_restart_record: None,
         previous_stop: Default::default(),
+        originated_store: Default::default(),
     }
 }
 

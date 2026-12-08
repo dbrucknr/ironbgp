@@ -110,11 +110,35 @@ impl LocalRestartBits {
 /// both planned and unplanned restart), then one way to accomplish this would
 /// be to set the Forwarding State bit to 1 after a planned restart, and to 0
 /// in all other cases." ADR-027.
-pub(super) fn first_open_forwarding(allowed: bool, previous: PreviousStop) -> ForwardingState {
-    match (allowed, previous) {
-        (true, PreviousStop::Planned) => ForwardingState::Preserved,
-        _ => ForwardingState::NotPreserved,
+///
+/// Or, ADR-073: the operator allowed it after any restart
+/// (`forwarding_state_after_crash`, with the same conditions) **and** this
+/// start read the originated-route store intact before any session, so the
+/// forwarding state of the routes the previous process originated "has
+/// indeed been preserved" (§4.1): this process holds it, marked stale, until
+/// the controller's replay replaces it.
+pub(super) fn first_open_forwarding(
+    after_restart: bool,
+    previous: PreviousStop,
+    after_crash: bool,
+    store: StoreRead,
+) -> ForwardingState {
+    let planned = after_restart && previous == PreviousStop::Planned;
+    let preserved = after_crash && store == StoreRead::Intact;
+    if planned || preserved {
+        ForwardingState::Preserved
+    } else {
+        ForwardingState::NotPreserved
     }
+}
+
+/// What this start found in the originated-route store (ADR-073).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreRead {
+    /// Read whole and intact before any session.
+    Intact,
+    /// Missing, damaged, unreadable, or not looked at (the setting is off).
+    NotIntact,
 }
 
 /// The peers this process has had an Established session with.
@@ -197,10 +221,41 @@ mod tests {
             (false, Unknown, ForwardingState::NotPreserved),
         ] {
             assert_eq!(
-                first_open_forwarding(allowed, previous),
+                first_open_forwarding(allowed, previous, false, StoreRead::NotIntact),
                 expected,
                 "allowed = {allowed}, previous = {previous:?}"
             );
+        }
+    }
+
+    /// ADR-073, every combination: F needs a setting **and** its evidence,
+    /// the planned-restart record for one, the store read intact for the
+    /// other. A store read intact with the crash setting off is not
+    /// evidence the operator asked for, and the setting without the store
+    /// is a claim without a basis (RFC 4724 §4.1).
+    #[test]
+    fn first_open_forwarding_after_a_crash_needs_the_setting_and_an_intact_store() {
+        use PreviousStop::{Planned, Unknown};
+        for after_restart in [true, false] {
+            for previous in [Planned, Unknown] {
+                for after_crash in [true, false] {
+                    for store in [StoreRead::Intact, StoreRead::NotIntact] {
+                        // The rule, stated independently of the function.
+                        let by_record = after_restart && matches!(previous, Planned);
+                        let by_store = after_crash && matches!(store, StoreRead::Intact);
+                        let expected = if by_record || by_store {
+                            ForwardingState::Preserved
+                        } else {
+                            ForwardingState::NotPreserved
+                        };
+                        assert_eq!(
+                            first_open_forwarding(after_restart, previous, after_crash, store),
+                            expected,
+                            "{after_restart} {previous:?} {after_crash} {store:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 

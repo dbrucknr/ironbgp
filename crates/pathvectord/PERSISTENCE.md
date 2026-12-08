@@ -36,7 +36,7 @@ Every mutating RPC, what its response reports in `persistence`, and what the nex
 | `SoftReset` | `NONE` | nothing to keep | |
 | `StartPeer` | `EPHEMERAL` | the release of a held-down session | A restarted daemon starts every session anyway |
 | `CompleteReplay` | `EPHEMERAL` | sessions are held again (with `replay_timeout`) | `a_replay_completed_for_an_earlier_process_releases_nothing` ([`tests/replay_gate.rs`](tests/replay_gate.rs)) |
-| `OriginateRoute` | `EPHEMERAL` | **not originated** | `originated_routes_are_lost_and_the_instance_id_changes` |
+| `OriginateRoute` | `EPHEMERAL` | **not originated** (with `forwarding_state_after_crash`, written to the originated-route store first, as evidence for the F bit only: see below) | `originated_routes_are_lost_and_the_instance_id_changes` |
 | `OriginateRoutes` | `EPHEMERAL` | **not originated** | same |
 | `WithdrawOriginatedRoute` | `EPHEMERAL` | nothing is originated either way | same |
 | `WithdrawOriginatedRoutes` | `EPHEMERAL` | nothing is originated either way | same |
@@ -189,7 +189,8 @@ long, and what happens when the session returns depends on the peer:
    startup removes the kernel routes of the previous run, and a stop on SIGTERM removed them
    already unless `shutdown_mode = "retain"`. The exception is opt-in:
    [`forwarding_state_after_restart`](#setting-the-f-bit-after-a-planned-restart-opt-in), after a
-   planned restart.
+   planned restart, and [`forwarding_state_after_crash`](#setting-the-f-bit-after-a-crash-opt-in),
+   after any restart with an intact originated-route store.
 2. [RFC 4724 §4.2](https://www.rfc-editor.org/rfc/rfc4724#section-4.2) then has the peer
    "immediately remove all the stale routes" as soon as the session is re-established. RFC 8538 §4
    relies on the same rule: with the bit clear "the relevant routes will be flushed".
@@ -487,6 +488,47 @@ Measured on 2026-12-04, BIRD 3.4.1 as the router, under the shared bench lock (l
 
 At three blocks `E` is a few milliseconds, so the withdrawn block goes at End-of-RIB almost as soon
 as the flush would have removed it. At 3M the difference is the dump, about 5 s here.
+
+### Setting the F bit after a crash (opt-in)
+
+Off by default. ADR-073 in [`DECISIONS.md`](../../DECISIONS.md) has the RFC reasoning.
+
+```toml
+[daemon]
+fib_install                 = false
+graceful_restart_time       = 300
+replay_timeout              = 60
+shutdown_mode               = "retain"
+forwarding_state_after_crash = true
+# originated_route_store    = "/var/lib/pathvectord/originated"   # default: <config>.originated
+```
+
+With it, every origination and withdrawal the API accepts is appended to the
+**originated-route store** and flushed to disk before it is applied. A start reads the store
+before any session; if every record is intact, the first OPEN to each peer sets F for IPv4 and
+IPv6 unicast, whether the previous process was stopped or killed. That is the evidence RFC 4724
+§4.1 asks for: the routes this speaker had originated, all of them, survived the restart.
+
+What it does **not** do: the stored routes are not originated again and are not sent to any
+peer. The controller replays as always (the table is empty to it, `daemon_instance_id` changes,
+responses still say `EPHEMERAL`), and End-of-RIB waits for `CompleteReplay` (ADR-062). At a
+Graceful Restart router that kept our routes, the replay replaces them and End-of-RIB removes
+what the replay left out: a block withdrawn while the daemon was down lasts until then, or until
+the router's stale timer if `CompleteReplay` never comes.
+
+| At start | F | Log, `/readyz` |
+|---|---|---|
+| Store read intact (a torn last record, an append a crash cut short, is dropped) | 1 | INFO `read intact` |
+| No store (first start, or one removed) | 0 | WARN `there is no originated-route store` |
+| A record damaged | 0 | ERROR; `originated_store_corrupt`; the file is kept at `<path>.corrupt` |
+| Unreadable, or not a regular file (a symlink is not followed) | 0 | ERROR; `originated_store_unusable` |
+| A write failed in the previous process (it invalidated the store) | 0 | as no store, plus the previous process's `originated_store_failed` |
+
+A failed write (a full disk) does not refuse the change: the store is invalidated, so the next
+start claims nothing, and stays off for this process. With the setting off, each start removes a
+store at the path, so turning the setting on later cannot reuse a stale one. `CompleteReplay`
+compacts the store to the current routes; it is also compacted as it grows. Size its disk for
+about twice the originated table.
 
 ## The sidecar
 

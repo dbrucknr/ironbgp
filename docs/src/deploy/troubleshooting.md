@@ -88,6 +88,20 @@ still starts and is ready; `/readyz` reports `degraded`.
 | `planned_restart_record_not_a_file` | `the planned-restart record path is not a regular file, …` | Remove what is at that path, or point `planned_restart_record` at a plain path |
 | `planned_restart_record_not_durable` | `the planned-restart record was removed but its directory could not be flushed, …` | Check the filesystem holding the record |
 
+With `forwarding_state_after_crash = true`
+([ADR-073](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md)), the
+same holds for the originated-route store: each reason below means **the next
+start, or this one, clears the Forwarding State bit**.
+
+| `/readyz` reason | Log | Fix |
+|---|---|---|
+| `originated_store_corrupt` | `the originated-route store is damaged: this start clears the Forwarding State bit, …` | Nothing to repair: a new store was started, and the damaged file is at `<path>.corrupt` for inspection. Check the disk |
+| `originated_store_unusable` | `the originated-route store cannot be used: …` or `… cannot be written: …` | Make `originated_route_store`'s directory writable by the daemon's user. If the detail says "NOT invalidated", delete the file by hand |
+| `originated_store_failed` | `a write to the originated-route store failed: …` | Free space or repair the disk; the store comes back at the next start (which clears F once) |
+
+The first start with the setting has no store and logs `there is no
+originated-route store`, a warning, not a degraded reason.
+
 On the stop side, `cannot record the planned restart: the next start clears
 the Forwarding State bit, …` means the record was never written. The
 procedure and its limits:

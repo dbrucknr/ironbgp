@@ -61,6 +61,7 @@ fn service(state: &Arc<RwLock<DaemonState>>, holds: batch::Holds) -> Origination
     OriginationServiceImpl {
         state: Arc::clone(state),
         holds,
+        store: None,
     }
 }
 

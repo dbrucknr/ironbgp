@@ -55,6 +55,10 @@ pub struct Config {
     /// from `planned_restart_record`.
     #[serde(skip)]
     pub(crate) previous_stop: crate::planned_restart::PreviousStop,
+    /// The originated-route store (ADR-073): its path, set by `preflight`,
+    /// and what this start found there, set before any session.
+    #[serde(skip)]
+    pub(crate) originated_store: crate::originated_store::Setup,
 }
 
 /// The two routing tables of the kernel integration.
@@ -493,6 +497,62 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub planned_restart_record: Option<PathBuf>,
+    /// Set the Forwarding State (F) bit for IPv4 and IPv6 unicast in the
+    /// first OPEN to each peer after **any** restart, a crash included,
+    /// provided this start read the originated-route store intact. Off by
+    /// default. See ADR-073 and `PERSISTENCE.md`.
+    ///
+    /// A Graceful Restart peer then keeps the routes it retained from the
+    /// previous process until our End-of-RIB, which waits for the
+    /// controller's `CompleteReplay` (ADR-062), instead of removing them as
+    /// soon as the session returns (RFC 4724 §4.2). For a blocking service a
+    /// crash then lifts no block. The cost: a route the controller withdrew
+    /// while the daemon was down stays at the peer until that End-of-RIB, or
+    /// until the peer's stale timer (RFC 8538 §4.1) if `CompleteReplay` never
+    /// comes.
+    ///
+    /// What makes the claim true: every change to the originated routes is
+    /// written to the store, and flushed, before it is applied, and a start
+    /// reads the whole store back before any session exists. Without that
+    /// (no store, a damaged one, one that cannot be read, or a write that
+    /// failed in the previous process) F stays clear, `/readyz` says why,
+    /// and an error is logged. The routes in the store are not originated
+    /// again or sent to anyone: the controller must replay as after any
+    /// restart.
+    ///
+    /// Refused unless `graceful_restart_time > 0`, `replay_timeout > 0` and
+    /// below the advertised Restart Time, `fib_install = false` and
+    /// `shutdown_mode = "retain"`, as for `forwarding_state_after_restart`.
+    /// The operator must also check that the next hops of the advertised
+    /// routes forward without this host.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as                    = 65001
+    /// bgp_id                      = "10.0.0.1"
+    /// fib_install                 = false
+    /// graceful_restart_time       = 300
+    /// replay_timeout              = 60
+    /// shutdown_mode               = "retain"
+    /// forwarding_state_after_crash = true
+    /// ```
+    #[serde(default)]
+    pub forwarding_state_after_crash: bool,
+    /// Where the originated-route store for `forwarding_state_after_crash`
+    /// is kept (ADR-073). Unset, it is the configuration file's path with
+    /// `.originated` appended. Its directory must be writable by the
+    /// daemon's user, with room for about the size of the originated table
+    /// twice over. With the setting off, every start removes a store left at
+    /// this path, so that a later start with it on does not believe routes
+    /// that were changed without it.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// forwarding_state_after_crash = true
+    /// originated_route_store       = "/var/lib/pathvectord/originated"
+    /// ```
+    #[serde(default)]
+    pub originated_route_store: Option<PathBuf>,
     /// RPKI Route Origin Validation via the RTR protocol (RFC 8210 / RFC 6810).
     ///
     /// When present, pathvectord connects to an external RPKI validator

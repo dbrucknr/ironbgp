@@ -172,6 +172,8 @@ fn config_with(static_peers: Vec<config::PeerConfig>) -> config::Config {
             selection_deferral_time: 0,
             replay_timeout: 0,
             forwarding_state_after_restart: false,
+            forwarding_state_after_crash: false,
+            originated_route_store: None,
             planned_restart_record: None,
             rpki: None,
             tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
@@ -184,6 +186,7 @@ fn config_with(static_peers: Vec<config::PeerConfig>) -> config::Config {
         restored: Default::default(),
         planned_restart_record: None,
         previous_stop: Default::default(),
+        originated_store: Default::default(),
     }
 }
 

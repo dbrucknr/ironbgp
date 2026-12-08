@@ -531,6 +531,17 @@ named and reported as such.
   replay slower than `replay_timeout` keeps every block at such a router until
   `CompleteReplay` (ADR-062) is shown against a test peer only, not at a real
   receiving router (#283).
+- **#282, after a crash (ADR-073).** The opt-in `forwarding_state_after_crash`
+  claims preserved forwarding after any restart, on the evidence of a durable
+  originated-route store read back intact before any session; default off.
+  Shown at a loopback peer (`tests/forwarding_state_after_crash.rs`) and at
+  XRd (`lab/xrd-restart`, `sigkill-retain`). **Gate before the pilot relies
+  on it:** confirm the target router's stale timer (RFC 8538 §4.1), which is
+  the only bound on a block withdrawn during the outage when `CompleteReplay`
+  never comes; run `sigkill-retain` on the target hardware; size the store's
+  disk (about twice the originated table) and alert on `originated_store_*`.
+  Not shown: a power loss (only process crashes and simulated torn writes
+  were tested), and the write-and-flush cost per batch on the target disk.
 - Operational boundary for `forwarding_state_after_restart` (ADR-027,
   "Accepted limitation"):
   - **Condition.** A start cannot remove or taint the planned-restart record (a

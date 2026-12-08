@@ -133,6 +133,12 @@ pub(crate) fn prepare(path: &Path, host: &dyn Host) -> Result<Prepared, Refused>
             .clone()
             .unwrap_or_else(|| crate::planned_restart::beside_config(path)),
     );
+    cfg.originated_store.path = Some(
+        cfg.daemon
+            .originated_route_store
+            .clone()
+            .unwrap_or_else(|| crate::originated_store::beside_config(path)),
+    );
 
     // The file's peers and the sidecar's, together: the daemon will run the
     // union, so that is what must hold.

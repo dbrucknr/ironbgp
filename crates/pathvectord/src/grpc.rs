@@ -50,6 +50,7 @@ use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::originated_next_hop::RequestedNextHopV6;
+use crate::originated_store::{Changes, Journal, Key as StoreKey, OriginatedStore};
 use crate::proto;
 
 use proto::{
@@ -930,7 +931,19 @@ impl PeerService for PeerServiceImpl {
             .send(DaemonCommand::CompleteReplay(reply))
             .await
             .map_err(|_| closed())?;
-        let outcome = match outcome.await.map_err(|_| closed())? {
+        let outcome = outcome.await.map_err(|_| closed())?;
+        // The controller's table is complete: what the previous processes
+        // originated is no longer this speaker's state (RFC 4724 §4.1, "any
+        // previously marked stale information MUST be removed"; ADR-073).
+        if outcome != ReplayOutcome::NotEnabled
+            && let Some(store) = crate::lock_timing::read_timed(&self.state, "grpc_read")
+                .await
+                .originated_store
+                .clone()
+        {
+            store.replay_completed();
+        }
+        let outcome = match outcome {
             ReplayOutcome::Released => proto::ReplayOutcome::Released,
             ReplayOutcome::AlreadyReleased => proto::ReplayOutcome::AlreadyReleased,
             ReplayOutcome::TimedOut => proto::ReplayOutcome::TimedOut,
@@ -1364,17 +1377,73 @@ struct OriginationServiceImpl {
     state: Arc<tokio::sync::RwLock<DaemonState>>,
     /// How a batch is applied (`grpc_batch.rs`, ADR-064).
     holds: batch::Holds,
+    /// Where every change is written, and flushed, before it is applied
+    /// (ADR-073). `None` without `forwarding_state_after_crash`.
+    store: Option<OriginatedStore>,
 }
 
 impl OriginationServiceImpl {
-    /// Over `state`, with [`batch::Holds::default`].
+    /// Over `state`, with [`batch::Holds::default`] and no store.
     #[cfg(test)]
     fn new(state: Arc<tokio::sync::RwLock<DaemonState>>) -> Self {
         Self {
             state,
             holds: batch::Holds::default(),
+            store: None,
         }
     }
+
+    /// The right to write to the store, if there is one: held from before
+    /// the changes are written until after they are applied, so that the
+    /// store has them in the order the RIB does (ADR-073).
+    async fn journal(&self) -> Option<Journal<'_>> {
+        match &self.store {
+            Some(store) => Some(store.journal().await),
+            None => None,
+        }
+    }
+}
+
+/// The store's records for originating `v4` and `v6`, keyed by the prefix
+/// the RIB stores (host bits cleared), each with the route as
+/// `ListOriginatedRoutes` would return it.
+fn originations(
+    v4: &[pathvector_rib::Route<Ipv4Addr>],
+    v6: &[pathvector_rib::Route<Ipv6Addr>],
+) -> Changes {
+    use prost::Message as _;
+    let local = PeerId::from(crate::LOCAL_ORIGIN_PEER);
+    let mut changes = Changes::default();
+    for route in v4 {
+        let nlri = route.nlri.masked();
+        changes.originate(
+            StoreKey::v4(nlri),
+            &route_to_proto(local, nlri, route).encode_to_vec(),
+        );
+    }
+    for route in v6 {
+        let nlri = route.nlri.masked();
+        changes.originate(
+            StoreKey::v6(nlri),
+            &route_v6_to_proto(local, nlri, route).encode_to_vec(),
+        );
+    }
+    changes
+}
+
+/// The store's records for withdrawing `v4` and `v6`.
+fn withdrawals(
+    v4: &[pathvector_types::Nlri<Ipv4Addr>],
+    v6: &[pathvector_types::Nlri<Ipv6Addr>],
+) -> Changes {
+    let mut changes = Changes::default();
+    for nlri in v4 {
+        changes.withdraw(StoreKey::v4(*nlri));
+    }
+    for nlri in v6 {
+        changes.withdraw(StoreKey::v6(*nlri));
+    }
+    changes
 }
 
 // ── DaemonService ─────────────────────────────────────────────────────────────
@@ -1820,9 +1889,23 @@ impl OriginationServiceImpl {
         request: Request<OriginateRouteRequest>,
     ) -> Result<Response<OriginateRouteResponse>, Status> {
         let req = request.into_inner();
+        // With a store, the request is judged once before it is written, so
+        // that a refusal writes nothing, and again under the lock that
+        // applies it (ADR-073).
+        let mut journal = self.journal().await;
         let advertised_next_hops = if is_ipv6_prefix(&req.prefix) {
             let route = parse_originate_request_v6(req)?;
             tracing::info!(prefix = %route.nlri, "OriginateRoute (IPv6)");
+            if let Some(journal) = journal.as_mut() {
+                refuse_unmet(
+                    &*crate::lock_timing::read_timed(&self.state, "grpc_read").await,
+                    &[],
+                    std::slice::from_ref(&route),
+                )?;
+                journal
+                    .persist(originations(&[], std::slice::from_ref(&route)))
+                    .await;
+            }
             let mut state = crate::lock_timing::write_timed(&self.state, "grpc_originate").await;
             refuse_unmet(&state, &[], std::slice::from_ref(&route))?;
             let nlri = route.nlri.masked();
@@ -1831,12 +1914,23 @@ impl OriginationServiceImpl {
         } else {
             let route = parse_originate_request(req)?;
             tracing::info!(prefix = %route.nlri, "OriginateRoute");
+            if let Some(journal) = journal.as_mut() {
+                refuse_unmet(
+                    &*crate::lock_timing::read_timed(&self.state, "grpc_read").await,
+                    std::slice::from_ref(&route),
+                    &[],
+                )?;
+                journal
+                    .persist(originations(std::slice::from_ref(&route), &[]))
+                    .await;
+            }
             let mut state = crate::lock_timing::write_timed(&self.state, "grpc_originate").await;
             refuse_unmet(&state, std::slice::from_ref(&route), &[])?;
             let nlri = route.nlri.masked();
             state.originate_route(route);
             state.advertised_next_hops_v4(&nlri)
         };
+        drop(journal);
         Ok(Response::new(OriginateRouteResponse {
             persistence: proto_persistence(Persistence::Ephemeral),
             advertised_next_hops,
@@ -1854,7 +1948,8 @@ impl OriginationServiceImpl {
         // Off the async workers: judging a batch of the largest size is
         // hundreds of milliseconds of CPU in a debug build, during which a
         // worker would run nothing else (ADR-064).
-        let (v4, v6, order) = batch::off_the_runtime(move || {
+        let keep = self.store.is_some();
+        let (v4, v6, order, changes) = batch::off_the_runtime(move || {
             let mut v4 = Vec::new();
             let mut v6 = Vec::new();
             let mut order = Vec::with_capacity(routes_req.len());
@@ -1871,13 +1966,26 @@ impl OriginationServiceImpl {
             }
             refuse_conflicting_duplicates(&v4, &order, Family::V4)?;
             refuse_conflicting_duplicates(&v6, &order, Family::V6)?;
-            Ok((v4, v6, order))
+            // The families never share a prefix, so the store's order
+            // within each is the one that matters (ADR-073).
+            let changes = if keep {
+                originations(&v4, &v6)
+            } else {
+                Changes::default()
+            };
+            Ok((v4, v6, order, changes))
         })
         .await?;
         tracing::info!(count, "OriginateRoutes (batch)");
         // All or nothing: one entry that cannot be honoured originates none,
         // and every entry is judged before any is applied.
         refuse_unmet_in_holds(&self.state, self.holds.limits, &v4, &v6).await?;
+        // Written and flushed before any of it is applied, and held until
+        // all of it is (ADR-073).
+        let mut journal = self.journal().await;
+        if let Some(journal) = journal.as_mut() {
+            journal.persist(changes).await;
+        }
         // In request order, in bounded holds (ADR-064): a single change waits
         // for one hold of the batch, not for the batch.
         let total = order.len();
@@ -1906,6 +2014,7 @@ impl OriginationServiceImpl {
         )
         .await
         .map_err(|stopped| stopped.status(total))?;
+        drop(journal);
         // The count and nothing per route or per peer (ADR-061): a response
         // that grew with the batch could pass the client's limit after the
         // batch was applied (#461). What each peer has is read with
@@ -1923,14 +2032,27 @@ impl OriginationServiceImpl {
     ) -> Result<Response<WithdrawOriginatedRouteResponse>, Status> {
         let prefix = request.into_inner().prefix;
         tracing::info!(%prefix, "WithdrawOriginatedRoute");
-        let mut state = crate::lock_timing::write_timed(&self.state, "grpc_withdraw").await;
-        if is_ipv6_prefix(&prefix) {
-            let nlri = parse_nlri_v6(&prefix)?;
-            state.withdraw_originated_route_v6(nlri);
+        let (v4, v6) = if is_ipv6_prefix(&prefix) {
+            (None, Some(parse_nlri_v6(&prefix)?))
         } else {
-            let nlri: pathvector_types::Nlri<Ipv4Addr> = parse_nlri(&prefix)?;
+            (Some(parse_nlri(&prefix)?), None)
+        };
+        // Written and flushed before it is applied (ADR-073).
+        let mut journal = self.journal().await;
+        if let Some(journal) = journal.as_mut() {
+            journal
+                .persist(withdrawals(v4.as_slice(), v6.as_slice()))
+                .await;
+        }
+        let mut state = crate::lock_timing::write_timed(&self.state, "grpc_withdraw").await;
+        if let Some(nlri) = v6 {
+            state.withdraw_originated_route_v6(nlri);
+        }
+        if let Some(nlri) = v4 {
             state.withdraw_originated_route(nlri);
         }
+        drop(state);
+        drop(journal);
         Ok(Response::new(WithdrawOriginatedRouteResponse {
             persistence: proto_persistence(Persistence::Ephemeral),
         }))
@@ -1961,6 +2083,12 @@ impl OriginationServiceImpl {
             Ok((v4, v6, order))
         })
         .await?;
+        // Written and flushed before any of it is applied, and held until
+        // all of it is (ADR-073).
+        let mut journal = self.journal().await;
+        if let Some(journal) = journal.as_mut() {
+            journal.persist(withdrawals(&v4, &v6)).await;
+        }
         // In request order, in bounded holds, as `originate_routes`.
         let total = order.len();
         let (mut at_v4, mut at_v6, mut next) = (0, 0, 0);
@@ -1986,6 +2114,7 @@ impl OriginationServiceImpl {
         )
         .await
         .map_err(|stopped| stopped.status(total))?;
+        drop(journal);
         Ok(Response::new(WithdrawOriginatedRoutesResponse {
             count,
             persistence: proto_persistence(Persistence::Ephemeral),
@@ -2442,9 +2571,11 @@ pub(crate) async fn serve_on(
         state: Arc::clone(&state),
     })
     .max_decoding_message_size(MAX_REQUEST_BYTES);
+    let store = state.read().await.originated_store.clone();
     let origination_svc = OriginationServiceServer::new(OriginationServiceImpl {
         state: Arc::clone(&state),
         holds: batch::Holds::daemon(listener.lifecycle.clone()),
+        store,
     })
     .max_decoding_message_size(MAX_REQUEST_BYTES);
     let rpki_svc = RpkiServiceServer::new(RpkiServiceImpl {
