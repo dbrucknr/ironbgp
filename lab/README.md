@@ -15,6 +15,12 @@ the router's telemetry pushed over gNMI), use [`observe/`](observe/README.md).
 For a session two router hops away, eBGP multihop and RFC 5082 GTSM against
 cEOS (#338), use [`ceos-multihop/`](ceos-multihop/README.md).
 
+For Cisco XRd vRouter (#287): how long IOS XR takes to absorb a full table
+into BGP, RIB and CEF, how fast an urgent route is installed meanwhile, on the
+same session and on a second one, and what the router costs, use
+[`xrd/`](xrd/README.md). Its README covers getting XRd and setting up the host
+(hugepages, inotify, CPUs).
+
 ## Topologies: `frr-block` and `ceos-block`
 
 The two are the same lab with a different receiving router: FRR 10.7.1
@@ -247,7 +253,9 @@ prefix, version and diagnostics. `frr.rs` and `ceos.rs` are the two adapters.
 A new router is a topology directory with the same node names and addresses,
 its configuration and controls, plus an adapter implementing the trait; the
 scenario, probes, verdict and evidence do not change. BIRD and GoBGP (#290)
-and vendor images such as XRd (#287) fit the same way. A router whose
+fit the same way. XRd vRouter does not: it takes data ports only as PCI
+devices, not veth links, so there is no traffic to probe, and
+[`xrd/`](xrd/README.md) measures its control plane alone. A router whose
 forwarding is not the Linux kernel of its container (XRd's data plane may
 not be) needs its own `kernel_routes` and its own timestamped route log in
 place of the `fibmon` sidecar; the traffic oracle stays the same.
