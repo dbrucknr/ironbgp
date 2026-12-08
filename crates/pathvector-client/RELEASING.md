@@ -54,6 +54,18 @@ this is the case: `pathvector-credentials` 0.1.0 has never been published.
    `pathvector-credentials` from the workspace before it is on crates.io.
    The proto file in the crate is a copy of the root `proto/` one; they must
    be identical (`diff -r proto crates/pathvector-client/proto`).
+   - [ ] **Metadata contains no personal email.** `authors` is a name only,
+     and the packaged files hold no address:
+
+     ```bash
+     cargo publish --dry-run -p pathvector-credentials -p pathvector-client
+     grep -rnE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}' \
+         target/package/pathvector-client-*/ target/package/pathvector-credentials-*/ \
+         --exclude-dir=target --exclude=Cargo.lock --exclude=.cargo_vcs_info.json
+     ```
+
+     The `grep` must print only addresses that belong in the code: example
+     addresses and `noreply` ones.
 6. Merge the pull request with CI green.
 
 ## 2. Publish
