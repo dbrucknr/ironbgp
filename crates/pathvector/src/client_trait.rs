@@ -246,6 +246,30 @@ pub(crate) mod tests {
             Ok(pathvector_client::types::ReplayOutcome::NotEnabled)
         }
 
+        async fn originated_routes_page(
+            &mut self,
+            _page_size: std::num::NonZeroU32,
+            _page_token: Option<&str>,
+        ) -> Result<pathvector_client::types::OriginatedRoutesPage, ClientError> {
+            if let Some(e) = self.check_error() {
+                return Err(e);
+            }
+            Ok(pathvector_client::types::OriginatedRoutesPage {
+                daemon_instance_id: None,
+                routes: self.list_originated_routes().await?,
+                next_page_token: None,
+            })
+        }
+
+        async fn get_export_status(
+            &mut self,
+            _peer: std::net::IpAddr,
+            _prefixes: Vec<String>,
+            _expect: pathvector_client::types::ExpectedScope,
+        ) -> Result<pathvector_client::types::ExportReadback, ClientError> {
+            Err(ClientError::Unsupported("GetExportStatus"))
+        }
+
         async fn originated_routes(
             &mut self,
         ) -> Result<pathvector_client::types::OriginatedRoutes, pathvector_client::error::ClientError>

@@ -63,6 +63,12 @@
 //!     fn originated_routes(&mut self) -> impl Future<Output = Result<pathvector_client::types::OriginatedRoutes, ClientError>> + Send {
 //!         async { Ok(pathvector_client::types::OriginatedRoutes { daemon_instance_id: None, routes: vec![] }) }
 //!     }
+//!     fn originated_routes_page(&mut self, _: std::num::NonZeroU32, _: Option<&str>) -> impl Future<Output = Result<pathvector_client::types::OriginatedRoutesPage, ClientError>> + Send {
+//!         async { Ok(pathvector_client::types::OriginatedRoutesPage { daemon_instance_id: None, routes: vec![], next_page_token: None }) }
+//!     }
+//!     fn get_export_status(&mut self, _: IpAddr, _: Vec<String>, _: pathvector_client::types::ExpectedScope) -> impl Future<Output = Result<pathvector_client::types::ExportReadback, ClientError>> + Send {
+//!         async { Err(ClientError::Unsupported("GetExportStatus")) }
+//!     }
 //!     fn watch_routes(&mut self, _: Option<&str>) -> impl Future<Output = Result<pathvector_client::BoxStream<pathvector_client::types::RouteEvent>, ClientError>> + Send {
 //!         async { Ok(Box::pin(futures::stream::empty()) as pathvector_client::BoxStream<_>) }
 //!     }
@@ -93,7 +99,7 @@
 //! }
 //! ```
 
-use std::{future::Future, net::IpAddr};
+use std::{future::Future, net::IpAddr, num::NonZeroU32};
 
 use crate::{
     BoxStream, PathvectorClient,
@@ -107,9 +113,10 @@ use crate::{
         WithdrawOriginatedRouteRequest, WithdrawOriginatedRoutesRequest,
     },
     types::{
-        AddPeerParams, AdvertisedNextHop, DaemonInstanceId, OriginateRouteParams,
-        OriginateRoutesOutcome, OriginatedRoutes, PeerEvent, PeerState, PolicyDirection,
-        ReplayOutcome, RoaValidity, Route, RouteEvent, RpkiStatus, StoredPolicy,
+        AddPeerParams, AdvertisedNextHop, DaemonInstanceId, ExpectedScope, ExportReadback,
+        OriginateRouteParams, OriginateRoutesOutcome, OriginatedRoutes, OriginatedRoutesPage,
+        PeerEvent, PeerState, PolicyDirection, ReplayOutcome, RoaValidity, Route, RouteEvent,
+        RpkiStatus, StoredPolicy,
     },
 };
 
@@ -270,6 +277,43 @@ pub trait DaemonClient {
         &mut self,
         instance: &DaemonInstanceId,
     ) -> impl Future<Output = Result<ReplayOutcome, ClientError>> + Send;
+
+    /// Read one page of the originated routes: at most `page_size` routes,
+    /// starting at `page_token` (`None` for the first page).
+    ///
+    /// The pages of one read may come from different daemon processes if the
+    /// daemon restarts between them. [`OriginatedPages`](crate::OriginatedPages)
+    /// reads every page, a page at a time, and refuses a mix.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Rpc`] on gRPC failure (`INVALID_ARGUMENT` for a token
+    /// the daemon did not issue); [`ClientError::Convert`] on a malformed
+    /// answer.
+    fn originated_routes_page(
+        &mut self,
+        page_size: NonZeroU32,
+        page_token: Option<&str>,
+    ) -> impl Future<Output = Result<OriginatedRoutesPage, ClientError>> + Send;
+
+    /// Per-peer export readback (ADR-066): for each of `prefixes` (1 to
+    /// 1,024, either family), whether `peer` is to hold the selected route,
+    /// and how far the daemon has got with it. `expect` pins the answer to a
+    /// scope read before. See
+    /// [`PathvectorClient::get_export_status`](crate::PathvectorClient::get_export_status)
+    /// for what each status means and the errors.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Unsupported`] if the daemon does not serve it;
+    /// [`ClientError::Rpc`] on gRPC failure or a refused request;
+    /// [`ClientError::Convert`] on a malformed answer.
+    fn get_export_status(
+        &mut self,
+        peer: IpAddr,
+        prefixes: Vec<String>,
+        expect: ExpectedScope,
+    ) -> impl Future<Output = Result<ExportReadback, ClientError>> + Send;
 
     /// Subscribe to live Loc-RIB changes.
     ///
@@ -694,6 +738,23 @@ impl DaemonClient for PathvectorClient {
         Ok(ReplayOutcome::try_from(response.outcome)?)
     }
 
+    async fn originated_routes_page(
+        &mut self,
+        page_size: NonZeroU32,
+        page_token: Option<&str>,
+    ) -> Result<OriginatedRoutesPage, ClientError> {
+        PathvectorClient::originated_routes_page(self, page_size, page_token).await
+    }
+
+    async fn get_export_status(
+        &mut self,
+        peer: IpAddr,
+        prefixes: Vec<String>,
+        expect: ExpectedScope,
+    ) -> Result<ExportReadback, ClientError> {
+        PathvectorClient::get_export_status(self, peer, prefixes, expect).await
+    }
+
     async fn watch_routes(
         &mut self,
         peer: Option<&str>,
@@ -890,6 +951,27 @@ mod tests {
             _: &DaemonInstanceId,
         ) -> Result<ReplayOutcome, ClientError> {
             Ok(ReplayOutcome::NotEnabled)
+        }
+
+        async fn originated_routes_page(
+            &mut self,
+            _: NonZeroU32,
+            _: Option<&str>,
+        ) -> Result<OriginatedRoutesPage, ClientError> {
+            Ok(OriginatedRoutesPage {
+                daemon_instance_id: None,
+                routes: vec![],
+                next_page_token: None,
+            })
+        }
+
+        async fn get_export_status(
+            &mut self,
+            _: IpAddr,
+            _: Vec<String>,
+            _: ExpectedScope,
+        ) -> Result<ExportReadback, ClientError> {
+            Err(ClientError::Unsupported("GetExportStatus"))
         }
 
         async fn originated_routes(&mut self) -> Result<OriginatedRoutes, ClientError> {
@@ -1111,6 +1193,20 @@ mod tests {
             Err(ClientError::Rpc(_))
         ));
         assert!(matches!(
+            DaemonClient::originated_routes_page(&mut c, NonZeroU32::MIN, None).await,
+            Err(ClientError::Rpc(_))
+        ));
+        assert!(matches!(
+            DaemonClient::get_export_status(
+                &mut c,
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                vec!["10.0.0.0/8".into()],
+                ExpectedScope::default(),
+            )
+            .await,
+            Err(ClientError::Rpc(_))
+        ));
+        assert!(matches!(
             c.list_all_routes(None).await,
             Err(ClientError::Rpc(_))
         ));
@@ -1237,6 +1333,25 @@ mod tests {
                 _: &DaemonInstanceId,
             ) -> Result<ReplayOutcome, ClientError> {
                 Ok(ReplayOutcome::NotEnabled)
+            }
+            async fn originated_routes_page(
+                &mut self,
+                _: NonZeroU32,
+                _: Option<&str>,
+            ) -> Result<OriginatedRoutesPage, ClientError> {
+                Ok(OriginatedRoutesPage {
+                    daemon_instance_id: None,
+                    routes: vec![],
+                    next_page_token: None,
+                })
+            }
+            async fn get_export_status(
+                &mut self,
+                _: IpAddr,
+                _: Vec<String>,
+                _: ExpectedScope,
+            ) -> Result<ExportReadback, ClientError> {
+                Err(ClientError::Unsupported("GetExportStatus"))
             }
 
             async fn originated_routes(&mut self) -> Result<OriginatedRoutes, ClientError> {
