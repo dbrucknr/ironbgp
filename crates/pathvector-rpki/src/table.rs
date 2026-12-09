@@ -264,6 +264,11 @@ impl ChangeSet {
         }
     }
 
+    /// How many distinct records the update has mentioned.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
     /// The changes to apply to the installed set, in no particular order:
     /// there is at most one per record.
     pub(crate) fn into_ops(self) -> impl Iterator<Item = VrpOp> {
@@ -279,6 +284,8 @@ impl ChangeSet {
 pub(crate) struct Snapshot {
     v4: FamilyTable<Ipv4Addr>,
     v6: FamilyTable<Ipv6Addr>,
+    /// Records added: kept, because counting the tables walks them.
+    len: usize,
 }
 
 impl Snapshot {
@@ -286,7 +293,13 @@ impl Snapshot {
         Self {
             v4: FamilyTable::new(),
             v6: FamilyTable::new(),
+            len: 0,
         }
+    }
+
+    /// How many records it holds.
+    pub(crate) fn len(&self) -> usize {
+        self.len
     }
 
     /// Adds one record of a Reset Query response.
@@ -302,6 +315,7 @@ impl Snapshot {
                 FamilyVrp::V6(vrp) => self.v6.insert(vrp),
             };
             if added {
+                self.len += 1;
                 Ok(())
             } else {
                 Err(RecordConflict::DuplicateAnnouncement)
@@ -826,6 +840,57 @@ mod tests {
         ));
         table.clear();
         assert!(table.is_empty());
+    }
+
+    /// Memory one staged record costs, for sizing `max_answer_records`
+    /// (ADR-077). Linux only (reads `/proc/self/statm`). Not a pass/fail test —
+    /// run with
+    /// `cargo test --release -p pathvector-rpki -- --ignored --nocapture staged_memory`.
+    #[test]
+    #[ignore = "measurement, not an assertion"]
+    #[cfg(target_os = "linux")]
+    fn staged_memory_report() {
+        fn resident() -> usize {
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+            let pages: usize = statm.split_whitespace().nth(1).unwrap().parse().unwrap();
+            pages * 4096
+        }
+        const N: u32 = 1_000_000;
+        let ops = |base: u32| {
+            (0..N).map(move |i| {
+                VrpOp::from_pdu(&Pdu::announce_v4(
+                    Ipv4Addr::from((base + i) << 8),
+                    24,
+                    24,
+                    64_512 + (i % 1000),
+                ))
+                .unwrap()
+            })
+        };
+
+        let before = resident();
+        let mut snapshot = Snapshot::new();
+        for op in ops(0x0A_0000) {
+            snapshot.add(op).unwrap();
+        }
+        let full = resident() - before;
+        println!(
+            "full load: {N} records, {full} bytes resident, {} bytes per record",
+            full / N as usize
+        );
+
+        let installed = RoaTable::new();
+        let before = resident();
+        let mut changes = ChangeSet::default();
+        for op in ops(0x2A_0000) {
+            changes.record(op, |op| installed.contains(op)).unwrap();
+        }
+        let delta = resident() - before;
+        println!(
+            "update: {N} records, {delta} bytes resident, {} bytes per record",
+            delta / N as usize
+        );
+        drop((snapshot, changes));
     }
 
     /// Cost of staging vs applying records directly (issue #88's performance

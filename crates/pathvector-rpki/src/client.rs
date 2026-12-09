@@ -24,6 +24,7 @@
 
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
+    num::NonZeroUsize,
     sync::Arc,
     time::Duration,
 };
@@ -103,7 +104,20 @@ pub struct RtrConfig {
     /// Protocol version to attempt first. Falls back to `V0` automatically on
     /// an `ErrorReport` indicating unsupported version.
     pub initial_version: RtrVersion,
+    /// The most records one answer may stage before its End of Data: the
+    /// distinct records of a full (Reset Query) load, or the distinct records
+    /// an incremental (Serial Query) update mentions. The record past it
+    /// refuses the transfer: Error Report 1 ("Internal Error", RFC 8210 §12),
+    /// the session is dropped, nothing of that answer is published, and the
+    /// completed data stays until its own expiry. It bounds the memory a cache
+    /// can make the client spend on an answer that never ends (ADR-077).
+    /// Defaults to [`DEFAULT_MAX_ANSWER_RECORDS`].
+    pub max_answer_records: NonZeroUsize,
 }
+
+/// The default [`RtrConfig::max_answer_records`]: about 1.9 times the
+/// 1 045 005 unique VRPs the global RPKI held on 2026-12-09 (ADR-077).
+pub const DEFAULT_MAX_ANSWER_RECORDS: NonZeroUsize = NonZeroUsize::new(2_000_000).unwrap();
 
 impl RtrConfig {
     /// Checks the intervals against the ranges RFC 8210 §6 allows a cache to
@@ -151,13 +165,14 @@ impl RtrConfig {
         Ok(())
     }
 
-    /// The durations the client will actually use.
+    /// The durations and the answer bound the client will actually use.
     fn limits(&self) -> Limits {
         let (limits, held) = Limits::new(
             self.configured_timers(),
             self.connect_timeout,
             self.response_timeout,
         );
+        let limits = limits.with_max_answer_records(self.max_answer_records);
         for h in held {
             warn!(
                 field = h.name,
@@ -193,6 +208,7 @@ impl Default for RtrConfig {
             connect_timeout: Duration::from_secs(30),
             response_timeout: Duration::from_secs(60),
             initial_version: RtrVersion::V1,
+            max_answer_records: DEFAULT_MAX_ANSWER_RECORDS,
         }
     }
 }
@@ -270,7 +286,7 @@ impl RtrClient {
     }
 
     fn spawn_with(config: RtrConfig, limits: Limits) -> (RtrHandle, tokio::task::JoinHandle<()>) {
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new(limits.max_answer_records()));
         let handle = RtrHandle(Arc::clone(&shared));
         let (host, port) = (config.host.clone(), config.port);
         let connect = move || TcpStream::connect((host.clone(), port));
@@ -538,7 +554,7 @@ async fn sync<S: AsyncRead + AsyncWrite + Unpin>(
                 note_progress(&mut watchdog, &exchange, limits, false)?;
                 continue;
             };
-            let verdict = judge(&mut exchange, shared, &mut staged, &frame);
+            let verdict = judge(&mut exchange, shared, &mut staged, &frame, limits);
             // Remember what the cache actually speaks, even when the exchange
             // is being abandoned (a v0 answer to a v1 resume), so the
             // reconnect starts at the right version.
@@ -697,16 +713,46 @@ fn judge(
     shared: &Shared,
     staged: &mut Staged,
     frame: &Frame,
+    limits: Limits,
 ) -> Result<Step, Violation> {
     let step = exchange.on_pdu(frame.version, &frame.pdu)?;
     if step == Step::Prefix
         && let Some(op) = VrpOp::from_pdu(&frame.pdu)
     {
+        let before = staged.len();
         shared
             .stage(staged, op)
             .map_err(|conflict| Violation::record_conflict(conflict, op.record().to_string()))?;
+        let records = staged.len();
+        // ADR-077: the record past the bound refuses the transfer, which is
+        // dropped with everything it staged.
+        let max = limits.max_answer_records();
+        if records > max.get() {
+            shared.note_answer_records(records);
+            return Err(Violation::answer_too_large(max));
+        }
+        // The count of one answer never falls, so it reaches the warning
+        // once per answer.
+        let warn_at = answer_warning_at(max);
+        if before < warn_at && records >= warn_at {
+            shared.note_answer_records(records);
+            warn!(
+                records,
+                limit = max.get(),
+                room = max.get() - records,
+                "RTR answer has reached three quarters of max_answer_records; if the cache's \
+                 table keeps growing, raise max_answer_records ([daemon.rpki] in pathvectord) \
+                 before an answer exceeds it and is refused"
+            );
+        }
     }
     Ok(step)
+}
+
+/// The staged count at which an answer is warned about: three quarters of
+/// `max`, rounded up (ADR-077).
+pub(crate) fn answer_warning_at(max: NonZeroUsize) -> usize {
+    max.get() - max.get() / 4
 }
 
 /// Commits a completed transfer, applying the End of Data's timing
@@ -766,9 +812,15 @@ async fn reject<S: AsyncRead + AsyncWrite + Unpin>(
     offending_pdu: &[u8],
 ) -> RtrError {
     if let Some(spec) = violation.report {
+        // §5.11: a generic error ("Internal Error") carries no PDU.
+        let pdu_copy = if spec.generic {
+            Vec::new()
+        } else {
+            offending_pdu[..offending_pdu.len().min(MAX_ERROR_REPORT_PDU_COPY)].to_vec()
+        };
         let report = Pdu::ErrorReport {
             error_code: spec.code,
-            pdu_copy: offending_pdu[..offending_pdu.len().min(MAX_ERROR_REPORT_PDU_COPY)].to_vec(),
+            pdu_copy,
             text: spec.text.to_string(),
         };
         // The session is being dropped either way; a stuck or closed peer

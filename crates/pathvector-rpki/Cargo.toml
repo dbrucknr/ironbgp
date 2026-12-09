@@ -19,8 +19,9 @@ tokio             = { workspace = true, features = ["io-util"] }
 tracing           = "0.1"
 
 [dev-dependencies]
-proptest = { workspace = true }
-tokio    = { workspace = true, features = ["test-util"] }
+proptest           = { workspace = true }
+tokio              = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
 [features]
 # Exposes RtrHandle::for_testing() for downstream crates (pathvector-policy,

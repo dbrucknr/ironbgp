@@ -1083,6 +1083,7 @@ async fn start_rpki(
         let (handle, client) = pathvector_rpki::RtrClient::spawn(pathvector_rpki::RtrConfig {
             host: rpki_cfg.host.clone(),
             port: rpki_cfg.port,
+            max_answer_records: rpki_cfg.max_answer_records,
             ..Default::default()
         });
         supervisor.watch(Task::RpkiClient, client);

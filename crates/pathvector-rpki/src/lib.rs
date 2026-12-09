@@ -44,7 +44,7 @@ mod vrp;
 mod regression_tests;
 
 pub use cache::RtrStatus;
-pub use client::{RtrClient, RtrConfig, RtrHandle};
+pub use client::{DEFAULT_MAX_ANSWER_RECORDS, RtrClient, RtrConfig, RtrHandle};
 pub use error::{PduError, RecordConflict, RtrConfigError, RtrError, RtrWait, VrpError};
 pub use pdu::RtrVersion;
 pub use table::{RoaTable, RoaValidity};

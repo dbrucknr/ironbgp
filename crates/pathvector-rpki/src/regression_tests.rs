@@ -8,6 +8,7 @@
 //! Expected behaviour is derived from the RFC 8210 text quoted on each test,
 //! not from what the implementation does.
 
+mod answer_bound;
 mod deadlines;
 mod record_conflicts;
 

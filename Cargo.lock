@@ -2608,6 +2608,7 @@ dependencies = [
  "routemap",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

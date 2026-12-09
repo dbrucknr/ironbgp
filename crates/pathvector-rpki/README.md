@@ -245,6 +245,7 @@ locks for ≈ 1.9 ms. The price is memory — old and new tables coexist during 
 | Unrecognized protocol version after negotiation, or a malformed PDU of the other version (§7) | Error Report 8, drop the session; data and serial are left alone |
 | Serial Notify of an unrecognized version during negotiation (§7) | ignored, the session continues |
 | Any broken Error Report (bad lengths, bad UTF-8, unknown version) | **no** Error Report (§5.11), drop the session; data and serial are left alone |
+| An answer that would stage more than `max_answer_records` records (default 2 000 000) before its End of Data | Error Report 1 "Internal Error" with no PDU copied (§12, §5.11), drop the session; nothing of that answer is published, the completed data and serial are left alone and still expire when their own End of Data said, and the next query resumes from that serial |
 
 **Which records are accepted.** A Prefix PDU decodes straight into a `Vrp<A>`
 (`src/vrp.rs`), whose only constructor requires `prefix_len <= max_len <=` the family
@@ -313,10 +314,24 @@ session is idle between queries. On a timeout the client drops the connection wi
 Error Report, keeps its data and serial, retries after the Retry Interval, and
 `status().last_error` says what stalled. See `DECISIONS.md` ADR-029.
 
+**A cache that never finishes an answer.** The deadlines above bound silence, not size. The
+records one answer stages are bounded by `RtrConfig::max_answer_records`: the distinct
+records of a full load, or the distinct records an update mentions, so a record repeated in
+an update counts once. The default, 2 000 000, is about 1.9 times the 1 045 005 unique VRPs
+the global RPKI held on 2026-12-09 (console.rpki-client.org). A staged record costs about
+220 bytes in a full load and 70 in an update, so the default bounds an answer in flight at
+about 450 MB (resident-memory growth over 1 000 000 distinct /24 records, release build,
+x86_64 Linux, glibc; `staged_memory_report` in `src/table.rs`). A full load also keeps the
+previous table until it commits. The record past the bound refuses the answer, as
+in the table above, and `status().last_error` names the bound. A cache whose honest answer is
+larger cannot update this router until the bound is raised. Before that, an answer that
+reaches three quarters of the bound (1 500 000 at the default) logs one WARN giving the room
+left, and `status().largest_answer_records`, set against `status().max_answer_records`, says
+how close any answer has come. See `DECISIONS.md` ADR-077.
+
 **Not (yet) handled** — tracked separately: an Error Report for a well-formed PDU that
 arrives where it is not allowed and a few wrong Lengths the decoder still accepts (#229,
-`TODO.md` 21a), and TCP keep-alive (RFC 8210 §9 SHOULD). There is no limit on the total
-length of an answer.
+`TODO.md` 21a), and TCP keep-alive (RFC 8210 §9 SHOULD).
 
 **Scope.** Protocol versions 0 and 1 only (version 2 is an Internet-Draft), over plain
 TCP only, to a single cache: no TCP-AO, SSH or TLS transport and no failover between
