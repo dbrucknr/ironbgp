@@ -139,3 +139,83 @@ impl RibService for Quiet {
         unimplemented()
     }
 }
+
+/// Binds a loopback port and serves a route service that always has more to
+/// say: `ListRoutes` answers with `routes` copies of one originated route, and
+/// `WatchRoutes` with an endless stream of withdrawals. For testing a program
+/// whose reader stops reading. Every other call is answered `UNIMPLEMENTED`.
+///
+/// # Panics
+///
+/// Panics if no loopback port can be bound.
+pub async fn spawn_busy_route_server(routes: usize) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let addr = listener.local_addr().expect("the bound address");
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(RibServiceServer::new(Busy { routes }))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    addr
+}
+
+struct Busy {
+    routes: usize,
+}
+
+/// An originated route in a documentation prefix (RFC 5737).
+fn originated_route() -> proto::Route {
+    proto::Route {
+        prefix: "192.0.2.0/24".into(),
+        peer_address: "local".into(),
+        next_hop: "192.0.2.1".into(),
+        origin: proto::Origin::Igp.into(),
+        ..Default::default()
+    }
+}
+
+#[tonic::async_trait]
+impl RibService for Busy {
+    type WatchRoutesStream = Events<RouteEvent>;
+
+    async fn watch_routes(
+        &self,
+        _: Request<proto::WatchRoutesRequest>,
+    ) -> Result<Response<Self::WatchRoutesStream>, Status> {
+        Ok(Response::new(Box::pin(futures::stream::repeat_with(
+            || {
+                Ok(RouteEvent {
+                    r#type: proto::RouteEventType::Withdrawn.into(),
+                    route: None,
+                    withdrawn_prefix: Some("192.0.2.0/24".into()),
+                })
+            },
+        ))))
+    }
+
+    async fn get_best_route(
+        &self,
+        _: Request<proto::GetBestRouteRequest>,
+    ) -> Result<Response<proto::RouteResponse>, Status> {
+        unimplemented()
+    }
+
+    async fn list_routes(
+        &self,
+        _: Request<proto::ListRoutesRequest>,
+    ) -> Result<Response<proto::ListRoutesResponse>, Status> {
+        Ok(Response::new(proto::ListRoutesResponse {
+            routes: vec![originated_route(); self.routes],
+            next_page_token: String::new(),
+        }))
+    }
+
+    async fn list_candidates(
+        &self,
+        _: Request<proto::ListCandidatesRequest>,
+    ) -> Result<Response<proto::ListRoutesResponse>, Status> {
+        unimplemented()
+    }
+}
