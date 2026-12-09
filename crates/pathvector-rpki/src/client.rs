@@ -554,13 +554,7 @@ async fn sync<S: AsyncRead + AsyncWrite + Unpin>(
                 note_progress(&mut watchdog, &exchange, limits, false)?;
                 continue;
             };
-            let verdict = judge(
-                &mut exchange,
-                shared,
-                &mut staged,
-                &frame,
-                limits.max_answer_records(),
-            );
+            let verdict = judge(&mut exchange, shared, &mut staged, &frame, limits);
             // Remember what the cache actually speaks, even when the exchange
             // is being abandoned (a v0 answer to a v1 resume), so the
             // reconnect starts at the right version.
@@ -719,7 +713,7 @@ fn judge(
     shared: &Shared,
     staged: &mut Staged,
     frame: &Frame,
-    max_answer_records: NonZeroUsize,
+    limits: Limits,
 ) -> Result<Step, Violation> {
     let step = exchange.on_pdu(frame.version, &frame.pdu)?;
     if step == Step::Prefix
@@ -730,8 +724,9 @@ fn judge(
             .map_err(|conflict| Violation::record_conflict(conflict, op.record().to_string()))?;
         // ADR-077: the record past the bound refuses the transfer, which is
         // dropped with everything it staged.
-        if staged.len() > max_answer_records.get() {
-            return Err(Violation::answer_too_large(max_answer_records));
+        let max = limits.max_answer_records();
+        if staged.len() > max.get() {
+            return Err(Violation::answer_too_large(max));
         }
     }
     Ok(step)
