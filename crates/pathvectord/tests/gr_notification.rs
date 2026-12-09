@@ -196,26 +196,87 @@ struct Removal {
     first_absent: Instant,
 }
 
-/// Reads the Loc-RIB until [`PREFIX`] is gone, for at most until `until`.
+/// Whether recorded observations show a removal by a deadline. Judged from
+/// the bracket the reads recorded, never from when the judging runs: a read
+/// delayed past the deadline that finds the route gone does not show when it
+/// went.
+#[derive(Debug, PartialEq, Eq)]
+enum ByDeadline {
+    /// Gone before a read that ended by the deadline.
+    Shown,
+    /// Present in a read that started at or after the deadline.
+    Late,
+    /// The reads straddle the deadline: the last that found the route started
+    /// before it, the first that did not ended after it.
+    Unknown,
+}
+
+fn judge(
+    last_present: Option<Instant>,
+    first_absent: Option<Instant>,
+    until: Instant,
+) -> ByDeadline {
+    if last_present.is_some_and(|t| t >= until) {
+        ByDeadline::Late
+    } else if first_absent.is_some_and(|t| t <= until) {
+        ByDeadline::Shown
+    } else {
+        ByDeadline::Unknown
+    }
+}
+
+/// Reads the Loc-RIB until [`PREFIX`] is gone, and requires the reads to show
+/// that it went by `until` ([`judge`]). A late or unknown verdict fails.
 async fn removal(daemon: &mut Daemon, until: Instant) -> Removal {
     let mut last_present = None;
     loop {
         let start = Instant::now();
-        if !holds(daemon).await {
-            return Removal {
-                last_present,
-                first_absent: Instant::now(),
-            };
+        let present = holds(daemon).await;
+        let end = Instant::now();
+        let first_absent = (!present).then_some(end);
+        if present {
+            last_present = Some(start);
         }
-        last_present = Some(start);
-        assert!(
-            start < until,
-            "the route was still in the Loc-RIB {:?} after the deadline under test:\n{}",
-            start - until,
-            daemon.log_text()
-        );
+        match judge(last_present, first_absent, until) {
+            ByDeadline::Shown => {
+                return Removal {
+                    last_present,
+                    first_absent: end,
+                };
+            }
+            ByDeadline::Late => panic!(
+                "the route was still in the Loc-RIB {:?} after the deadline under test:\n{}",
+                start - until,
+                daemon.log_text()
+            ),
+            ByDeadline::Unknown if !present => panic!(
+                "inconclusive: the read that found the route gone ended {:?} after the deadline \
+                 under test and the one before started before it, so when it went is not shown",
+                end - until
+            ),
+            ByDeadline::Unknown => {}
+        }
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// The verdict on synthetic observations, including a reader delayed across
+/// the deadline (the case a check made only on the present branch passed).
+#[test]
+fn removal_is_judged_from_the_recorded_bracket() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let until = at(8);
+    // Seen at 7, the next read delayed until 11, after a removal at 10.
+    assert_eq!(judge(Some(at(7)), Some(at(11)), until), ByDeadline::Unknown);
+    // Seen present by a read that started at the deadline or later.
+    assert_eq!(judge(Some(at(8)), None, until), ByDeadline::Late);
+    assert_eq!(judge(Some(at(9)), Some(at(10)), until), ByDeadline::Late);
+    // Gone in a read that ended by the deadline.
+    assert_eq!(judge(Some(at(7)), Some(at(8)), until), ByDeadline::Shown);
+    assert_eq!(judge(None, Some(at(1)), until), ByDeadline::Shown);
+    // Still being read, before the deadline.
+    assert_eq!(judge(Some(at(7)), None, until), ByDeadline::Unknown);
 }
 
 /// RFC 8538 §4 with RFC 4724 §4.2: a Graceful Cease from a peer that
