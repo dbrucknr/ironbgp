@@ -97,6 +97,7 @@ for](../overview/features.md) lists the uses and their status.
 
 | If you want to… | Read |
 |---|---|
+| Learn pathvector step by step, with exercises | [Learn pathvector: a guided course](../learn/index.md) |
 | Understand BGP sessions and messages | [Sessions and UPDATEs](../bgp/sessions-and-updates.md) |
 | See how a route moves through pathvector | [A route's lifecycle](../how/route-lifecycle.md) |
 | Run it on your machine | [Starting the daemon](../dev/daemon.md) |

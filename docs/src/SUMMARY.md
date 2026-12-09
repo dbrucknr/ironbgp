@@ -8,6 +8,27 @@
 - [What pathvector is for](overview/features.md)
 - [Glossary](glossary.md)
 
+# Learn pathvector: a guided course
+
+- [Learn pathvector: a guided course](learn/index.md)
+  - [1. BGP in one sitting](learn/01-bgp.md)
+  - [2. The session](learn/02-session.md)
+  - [3. A route's journey in](learn/03-inbound.md)
+  - [4. Choosing the best path](learn/04-best-path.md)
+  - [5. A route's journey out](learn/05-outbound.md)
+  - [6. Originating routes through the API](learn/06-api-origination.md)
+  - [7. Restart and persistence](learn/07-restart.md)
+  - [8. Safety rails and limits](learn/08-limits.md)
+  - [9. Watching it run](learn/09-observe.md)
+  - [10. Capstone lab](learn/10-capstone.md)
+- [Labs: pathvector with a real router](learn/labs/index.md)
+  - [Lab 1: Hello BGP](learn/labs/01-hello-bgp.md)
+  - [Lab 2: Originate and withdraw](learn/labs/02-originate-withdraw.md)
+  - [Lab 3: Restarts](learn/labs/03-restarts.md)
+  - [Lab 4: Back-pressure](learn/labs/04-back-pressure.md)
+  - [Lab 5: Policy and communities](learn/labs/05-policy-communities.md)
+  - [Lab 6: Failure drills](learn/labs/06-failure-drills.md)
+
 # BGP for pathvector operators
 
 - [BGP for pathvector operators](bgp/index.md)
