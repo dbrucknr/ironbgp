@@ -10,6 +10,12 @@ built.
 
 ## Two ways in
 
+**New to pathvector?** Take [Learn pathvector: a guided
+course](learn/index.md). Eleven short chapters, each with exercises, lead from
+"what is BGP?" to running pathvector against a router. It has an operator
+route (to run pathvector) and a contributor route (to change it), and assumes
+no networking background.
+
 **New to routing?** Start with
 [What pathvector does, in plain language](start/index.md). It assumes no
 networking background. Then read the [BGP chapter](bgp/index.md) and

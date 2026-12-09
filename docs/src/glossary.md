@@ -7,6 +7,10 @@
 Terms are in alphabetical order. "RFC 4271 §1.1" means section 1.1 of
 [RFC 4271](https://www.rfc-editor.org/rfc/rfc4271), the BGP-4 specification.
 
+## Address family
+
+The kind of address a route is for, such as IPv4 unicast or IPv6 unicast, identified on the wire by a pair of numbers (AFI and SAFI). The two sides of a session agree in their [OPEN](#open) messages which families they will exchange (RFC 4760).
+
 ## Adj-RIB-In
 
 The routes a [peer](#peer) has sent, kept as received, before this router's
@@ -29,6 +33,10 @@ router that sees its own AS in it knows the route has looped. RFC 4271 §5.1.2:
 "This attribute identifies the autonomous systems through which routing
 information carried in this UPDATE message has passed."
 
+## Attribute discard
+
+The mildest of RFC 7606's reactions to a malformed [path attribute](#path-attribute): that attribute is dropped and the rest of the [UPDATE](#update) is processed normally (RFC 7606 §2). See also [treat-as-withdraw](#treat-as-withdraw).
+
 ## Autonomous System (AS)
 
 A network run by one organisation that presents one routing policy to the
@@ -36,6 +44,13 @@ rest of the internet, identified by an AS number. RFC 4271 §1.1 stresses that
 "the administration of an AS appears to other ASes to have a single coherent
 interior routing plan". Examples in this book use the documentation numbers
 64496–64511 (RFC 5398).
+
+## Back-pressure
+
+What happens when a stage of a pipeline is slower than the one feeding it: its
+bounded queue fills, and the stage in front waits instead of piling up work.
+The wait travels back towards the source, ultimately to the peer through TCP.
+See [the flow model](how/flow-model.md).
 
 ## Best path
 
@@ -49,6 +64,10 @@ Border Gateway Protocol, the protocol routers use to tell each other which
 addresses they can reach. Version 4 is defined by RFC 4271. A program that
 speaks it is a "BGP speaker" (RFC 4271 §1.1). pathvector is a BGP speaker;
 its daemon is `pathvectord`.
+
+## BGP Identifier
+
+A 32-bit, non-zero number that names a BGP speaker, usually written like an IPv4 address (`bgp_id` in pathvectord's configuration). It is carried in [OPEN](#open), decides which connection survives when two speakers connect to each other at once, and is a late tie-breaker in [best-path](#best-path) selection, lowest winning (RFC 6286; RFC 4271 §9.1.2.2 (f)).
 
 ## BLACKHOLE
 
@@ -64,12 +83,20 @@ BGP Monitoring Protocol (RFC 7854): a router sends a copy of what its BGP
 sessions carry to a monitoring station. "BMP is not suitable for use as a
 routing protocol." `pathvector-bmp` is a station; see [BMP](dev/bmp.md).
 
+## Bound
+
+A fixed limit in the code: a queue capacity, batch size, timeout, retry count or message size. In pathvector every bound states the invariant it protects and what happens when it is reached; a bound may affect performance, never correctness ([engineering principles](https://github.com/dbrucknr/pathvector/blob/main/ENGINEERING_PRINCIPLES.md#let-work-flow-through-bounded-stages)).
+
 ## Capability
 
 A feature a BGP speaker announces in its [OPEN](#open) message, such as
 4-octet AS numbers or [Graceful Restart](#graceful-restart). RFC 5492 defines
 the mechanism, so that new features can be advertised "without requiring that
 BGP peering be terminated".
+
+## Cease
+
+The [NOTIFICATION](#notification) error code (6) a speaker sends to end a session on purpose rather than because of an error. Its subcode says why, for example Administrative Shutdown or Maximum Number of Prefixes Reached (RFC 4486). See also [Hard Reset](#hard-reset).
 
 ## Community
 
@@ -115,6 +142,10 @@ it indicates "the completion of the initial routing update after the session
 is established". For IPv4 unicast it is an UPDATE of the minimum length; for
 other address families, an UPDATE containing only an empty MP_UNREACH_NLRI.
 
+## Export policy
+
+The rules that decide which routes a [peer](#peer) may be sent, and may change them on the way out. When no rule matches, pathvectord rejects for eBGP peers and accepts for iBGP peers, unless the peer's `export_default` says otherwise (RFC 8212).
+
 ## FIB
 
 Forwarding Information Base: the table a router actually uses to forward
@@ -127,12 +158,24 @@ The set of states a BGP [session](#session) moves through: Idle, Connect,
 Active, OpenSent, OpenConfirm and Established (RFC 4271 §8.2.2). Routes are only
 exchanged in Established.
 
+## Forwarding State bit (F bit)
+
+A per-[address-family](#address-family) flag in the [Graceful Restart](#graceful-restart) capability meaning "my forwarding state for these routes was preserved through the restart". When it is clear, the peer removes the [stale routes](#stale-route) it kept as soon as the session returns (RFC 4724 §4.2).
+
 ## Graceful Restart
 
 A [capability](#capability) that lets a peer keep forwarding with a
 restarting speaker's routes for a while instead of dropping them at once
 (RFC 4724). Its Restart State (R) and Forwarding State (F) bits are defined in
 RFC 4724 §3; RFC 8538 extends it. See the [BGP chapter](bgp/index.md).
+
+## gRPC
+
+The remote-procedure-call protocol pathvectord's management API uses. Its calls and messages are defined in [`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/pathvector/blob/main/proto/pathvector/v1/management.proto).
+
+## Hard Reset
+
+A [Cease](#cease) NOTIFICATION with subcode 9 that wraps another NOTIFICATION (RFC 8538 §3.1). When both sides set the "N" bit in their [Graceful Restart](#graceful-restart) capability, it is the NOTIFICATION that makes the peer drop the sender's routes; any other NOTIFICATION leaves them kept as [stale](#stale-route).
 
 ## Hold time
 
@@ -145,6 +188,14 @@ seconds." [KEEPALIVE](#keepalive) messages keep it from expiring.
 A small message a BGP speaker sends to show it is still there. RFC 4271 §4.4:
 "KEEPALIVE messages are exchanged between peers often enough not to cause the
 Hold Timer to expire."
+
+## Liveness and readiness
+
+Two separate health questions a supervisor asks a service. Liveness: is the process working at all, or should it be restarted? Readiness: should work be sent to it now? pathvectord answers them at `/livez` and `/readyz`; being ready says nothing about whether any BGP peer is up. See [Health and monitoring](deploy/health.md).
+
+## LOCAL_PREF
+
+A [path attribute](#path-attribute) (type 5) giving how strongly this [AS](#autonomous-system-as) prefers a route; higher wins. It is exchanged only between speakers inside one AS: it is not sent to eBGP peers, and one received from an eBGP peer is ignored (RFC 4271 §5.1.5). pathvector treats a missing value as 100 in best-path selection.
 
 ## Longest-prefix match
 
@@ -159,6 +210,14 @@ The routes this router has chosen as [best paths](#best-path). RFC 4271 §1.1:
 "The Loc-RIB contains the routes that have been selected by the local BGP
 speaker's Decision Process."
 
+## MED
+
+MULTI_EXIT_DISC, an optional [path attribute](#path-attribute) (type 4). A neighbouring AS uses it to hint which of several links into it to prefer; lower wins, and it is compared only between routes from the same neighbouring AS (RFC 4271 §5.1.4, §9.1.2.2 (c)).
+
+## MRAI
+
+Minimum Route Advertisement Interval: the shortest time between two announcements of the same prefix to the same peer (RFC 4271 §9.2.1.1). pathvectord applies 30 seconds to eBGP peers only, and never delays a [withdrawal](#withdrawal).
+
 ## Next hop
 
 The address a router should send packets to for a route's destinations. In
@@ -171,6 +230,10 @@ in the Network Layer Reachability Information field".
 Network Layer Reachability Information (RFC 4271 §1.1): the list of
 [prefixes](#prefix) an [UPDATE](#update) is about. IPv6 and other families
 carry theirs in the MP_REACH_NLRI attribute (RFC 4760).
+
+## NO_EXPORT and NO_ADVERTISE
+
+Well-known [communities](#community) from RFC 1997. NO_EXPORT means the route must not be sent outside the AS (or confederation); NO_ADVERTISE means it must not be sent to any peer. NO_EXPORT_SUBCONFED also keeps it from other members of a confederation.
 
 ## NOTIFICATION
 
@@ -185,6 +248,10 @@ The first message on a BGP connection, carrying the sender's AS, proposed
 [hold time](#hold-time), BGP Identifier and [capabilities](#capability).
 RFC 4271 §4.2: "After a TCP connection is established, the first message sent
 by each side is an OPEN message."
+
+## ORIGIN
+
+A mandatory [path attribute](#path-attribute) saying how the route first entered BGP: IGP (0), EGP (1) or INCOMPLETE (2) (RFC 4271 §5.1.1). Lower is preferred in [best-path](#best-path) selection.
 
 ## Origination
 
@@ -210,6 +277,18 @@ A block of IP addresses written as an address and a length, such as
 198.51.100.7/32 (one IPv4 address). IPv6 prefixes work the same way, such as
 2001:db8::/32.
 
+## Prometheus metrics
+
+Named numbers, optionally with labels (such as `peer="192.0.2.2"`), published as text over HTTP in the format of Prometheus, a widely used monitoring system that collects them by fetching ("scraping") the endpoint. pathvectord serves them at `/metrics` when `metrics_port` is set.
+
+## Replay
+
+After pathvectord restarts, a [controller](#controller) sends its whole set of originated routes again, because pathvectord does not restore them itself. The `CompleteReplay` call tells the daemon the replay is complete.
+
+## Restart Time
+
+The number of seconds, stated in a speaker's [Graceful Restart](#graceful-restart) capability, for which its peer may keep its routes after the session drops (RFC 4724 §3). In pathvectord it is `[daemon] graceful_restart_time`, capped at 4095, the largest value the field can hold.
+
 ## RIB
 
 Routing Information Base (RFC 4271 §1.1): a router's tables of routes. BGP
@@ -228,6 +307,15 @@ originate routes to one or more prefixes within the address block."
 A destination and how to get there. RFC 4271 §1.1: "A unit of information that
 pairs a set of destinations with the attributes of a path to those
 destinations." In BGP the destinations are one [prefix](#prefix).
+
+## Route refresh
+
+A message (ROUTE-REFRESH, RFC 2918) asking a peer to send its routes for one
+[address family](#address-family) again, without resetting the session. A
+router uses it to apply a changed import policy to routes it has already
+filtered. pathvectord answers one with a [table walk](#table-walk) for that
+peer (`fn on_route_refresh` in
+[`crates/pathvectord/src/daemon/route_refresh.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/route_refresh.rs)).
 
 ## Route reflector
 
@@ -259,6 +347,18 @@ A BGP connection between two speakers: a TCP connection (BGP listens on port
 179, RFC 4271 §3) on which they exchange [OPEN](#open), then
 [UPDATE](#update), [KEEPALIVE](#keepalive) and, at the end, possibly a
 [NOTIFICATION](#notification).
+
+## Stale route
+
+A route a router keeps from a peer whose session ended, under [Graceful Restart](#graceful-restart). It is still used for forwarding, but is removed if the peer does not send it again before its [End-of-RIB](#end-of-rib) or before a timer runs out (RFC 4724 §4.2).
+
+## Table walk
+
+How pathvectord sends a whole table to a peer: a cursor visits the [Loc-RIB](#loc-rib)'s prefixes in order, a few at a time, instead of copying the table ([ADR-022](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-022--whole-table-outbound-work-is-a-paced-walk-in-prefix-order-with-bounded-lock-holds)). It is used when a session comes up, when an export policy changes, and for ROUTE-REFRESH.
+
+## Treat-as-withdraw
+
+RFC 7606's reaction to most malformed [UPDATEs](#update): every route the UPDATE announces is handled as if it had been [withdrawn](#withdrawal), and the session stays up (RFC 7606 §2). It replaced RFC 4271's session reset for most attribute errors.
 
 ## UPDATE
 
