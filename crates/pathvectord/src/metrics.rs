@@ -354,16 +354,23 @@ pub fn on_session_established(peer: IpAddr) {
     .set(ts);
 }
 
-pub fn on_session_terminated(peer: IpAddr, reason: &TerminationReason) {
-    let p = peer.to_string();
-    let reason_label = match reason {
+/// The `reason` label of `pathvectord_bgp_sessions_terminated_total`, which
+/// logs that report a session's end also use.
+#[must_use]
+pub fn termination_reason_label(reason: &TerminationReason) -> &'static str {
+    match reason {
         TerminationReason::Unclean => "unclean",
         TerminationReason::Notification(_) => "notification",
         TerminationReason::NotificationSent(_) => "notification_sent",
         TerminationReason::OperatorStop => "operator_stop",
         // RFC 9687 §7: report the reason in operational state.
         TerminationReason::SendHoldTimerExpired => "send_hold_timer_expired",
-    };
+    }
+}
+
+pub fn on_session_terminated(peer: IpAddr, reason: &TerminationReason) {
+    let p = peer.to_string();
+    let reason_label = termination_reason_label(reason);
     metrics::counter!(
         "pathvectord_bgp_sessions_terminated_total",
         "peer" => p.clone(),

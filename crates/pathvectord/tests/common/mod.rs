@@ -726,6 +726,15 @@ impl FakePeer {
         Session::establish_as_with(stream, my_as, restart_flags).await
     }
 
+    /// [`FakePeer::accept`] for a peer whose Graceful Restart capability
+    /// carries these Restart Flags and this Restart Time, in seconds (RFC 4724
+    /// §3): how long the daemon, as Receiving Speaker, keeps the peer's routes
+    /// after a loss that opens a Graceful Restart window (§4.2).
+    pub async fn accept_graceful(&self, restart_flags: u8, restart_time: u16) -> Session {
+        let stream = self.accepted().await;
+        Session::establish_open(stream, PEER_AS, Some((restart_flags, restart_time))).await
+    }
+
     /// [`FakePeer::accept`] for a peer whose OPEN has no Graceful Restart
     /// capability.
     pub async fn accept_without_graceful_restart(&self) -> Session {
@@ -985,12 +994,16 @@ impl Session {
     /// [`Session::establish`] for a peer that opens with `my_as` and these
     /// Restart Flags in its Graceful Restart capability.
     pub async fn establish_as_with(stream: TcpStream, my_as: u16, restart_flags: u8) -> Self {
-        Self::establish_open(stream, my_as, Some(restart_flags)).await
+        Self::establish_open(stream, my_as, Some((restart_flags, 120))).await
     }
 
     /// The handshake, with a Graceful Restart capability carrying these
-    /// Restart Flags, or none.
-    async fn establish_open(stream: TcpStream, my_as: u16, restart_flags: Option<u8>) -> Self {
+    /// Restart Flags and Restart Time, or none.
+    async fn establish_open(
+        stream: TcpStream,
+        my_as: u16,
+        graceful_restart: Option<(u8, u16)>,
+    ) -> Self {
         let (r, w) = stream.into_split();
         let mut reader = FramedRead::new(r, BgpCodec::new());
         let mut writer = FramedWrite::new(w, BgpCodec::new());
@@ -1006,10 +1019,10 @@ impl Session {
             Capability::FourByteAsn(u32::from(my_as)),
             Capability::RouteRefresh,
         ];
-        if let Some(restart_flags) = restart_flags {
+        if let Some((restart_flags, restart_time)) = graceful_restart {
             capabilities.push(Capability::GracefulRestart {
                 restart_flags,
-                restart_time: 120,
+                restart_time,
                 families: families
                     .into_iter()
                     .map(|afi_safi| GracefulRestartFamily {
@@ -1092,6 +1105,52 @@ impl Session {
                     return true;
                 }
                 Ok(Some(Ok(_))) => {}
+            }
+        }
+    }
+
+    /// Sends `notification` and ends the peer's sending direction (a FIN), as
+    /// a speaker that ends a session does (RFC 4271 §6: "the BGP connection
+    /// is closed immediately after it is sent"). Then reads until the daemon
+    /// closes its side, so that nothing it sends meanwhile is left unread and
+    /// the connection is not reset. Returns when the NOTIFICATION was handed
+    /// to the kernel, and when the daemon's close was read.
+    pub async fn notify_and_close(
+        &mut self,
+        notification: NotificationMessage,
+    ) -> (Instant, Instant) {
+        self.writer
+            .send(BgpMessage::Notification(notification))
+            .await
+            .expect("the NOTIFICATION could not be written");
+        let sent = Instant::now();
+        self.end_our_side().await;
+        self.read_until_closed().await;
+        (sent, Instant::now())
+    }
+
+    /// Ends the peer's sending direction with **no** NOTIFICATION before it,
+    /// a TCP termination (RFC 4724 §4.2), then reads until the daemon closes
+    /// its side. Returns when the FIN was sent, and when the daemon's close
+    /// was read.
+    pub async fn close_without_notification(&mut self) -> (Instant, Instant) {
+        self.end_our_side().await;
+        let sent = Instant::now();
+        self.read_until_closed().await;
+        (sent, Instant::now())
+    }
+
+    /// Reads and discards until the daemon ends its side. Panics after
+    /// [`TIMEOUT`].
+    async fn read_until_closed(&mut self) {
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        loop {
+            match tokio::time::timeout_at(deadline, self.reader.next())
+                .await
+                .expect("the daemon did not close the connection")
+            {
+                None | Some(Err(_)) => return,
+                Some(Ok(_)) => {}
             }
         }
     }

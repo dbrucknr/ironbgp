@@ -694,12 +694,16 @@ impl DaemonState {
             let deadline =
                 Instant::now() + std::time::Duration::from_secs(u64::from(gr_restart_time));
             self.gr.deadlines.insert(peer_ip, deadline);
+            // A TCP termination (RFC 4724 §4.2) and a NOTIFICATION with the
+            // "N" bit (RFC 8538 §4) both lead here; `reason` says which, with
+            // the label `pathvectord_bgp_sessions_terminated_total` uses.
             tracing::info!(
                 peer = %peer_ip,
+                reason = crate::metrics::termination_reason_label(&reason),
                 restart_time = gr_restart_time,
                 gr_v4,
                 gr_v6,
-                "session terminated uncleanly — entering GR helper mode, \
+                "session terminated — entering GR helper mode, \
                  stale routes deleted unless the peer reconnects within {gr_restart_time} s"
             );
 
