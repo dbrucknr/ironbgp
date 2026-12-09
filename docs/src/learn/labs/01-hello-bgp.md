@@ -166,8 +166,9 @@ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2"
 
 ### Step 5: the same session, from pathvectord's side
 
-**Predict:** `RCV`, `ACC` and `ADV` count routes received from the peer,
-accepted by import policy, and advertised to it. What are they now?
+**Predict:** `RCV` counts routes received from the peer, `ACC` the prefixes
+whose best path came from that peer, and `ADV` the routes in its outbox (its
+Adj-RIB-Out). What are they now?
 
 ```sh
 pathvector peer list

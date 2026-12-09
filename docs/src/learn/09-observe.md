@@ -191,8 +191,12 @@ Commands:
 
 The ones you will use most:
 
-- `pathvector peer list`: one line per peer. `RCV`, `ACC` and `ADV` are
-  routes received, accepted by import policy, and advertised
+- `pathvector peer list`: one line per peer. `RCV` is routes received
+  from the peer; `ACC` is Loc-RIB prefixes whose best path is from this peer
+  (not "accepted by import policy": `prefixes_accepted` in
+  [`crates/pathvectord/src/grpc.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/grpc.rs)
+  is the best-path win count); `ADV` is the peer's Adj-RIB-Out, routes
+  selected to send, which can include some not yet handed to the session
   (`fn print_peer_table` in
   [`crates/pathvector/src/output.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector/src/output.rs)).
 - `pathvector peer get <address>`: one peer in detail.
