@@ -210,7 +210,8 @@ async fn gr_phase2_clean_disconnect_flushes_routes_immediately() {
 ///    Hard Reset.
 ///
 /// The positive path (non-HardReset CEASE + N-bit → GR window opens) is
-/// covered only by the unit tests in `pathvectord`: no e2e peer sends such a
+/// covered by the unit tests and by `pathvectord`'s `tests/gr_notification.rs`
+/// (the real binary against a scripted peer): no container peer sends such a
 /// NOTIFICATION on stop. See `gr_phase2_frr_stop_without_notification_opens_gr_window`.
 #[tokio::test]
 async fn gr_phase2_rfc8538_hard_reset_bypasses_gr_window() {
@@ -248,7 +249,8 @@ async fn gr_phase2_rfc8538_hard_reset_bypasses_gr_window() {
 /// bit negotiated on both sides. It does **not** exercise RFC 8538 §4's
 /// non-Hard-Reset NOTIFICATION path; that is covered by the `test_rfc8538`
 /// unit tests in `pathvectord`, which inject `NotificationMessage` values into
-/// `on_terminated`.
+/// `on_terminated`, and by `pathvectord`'s `tests/gr_notification.rs`, which
+/// sends one to the real binary.
 ///
 /// Sequence:
 /// 1. FRR and pathvectord both have N-bit + restart_time=10 in their OPEN.

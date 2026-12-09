@@ -392,7 +392,7 @@ GR window.
 | §3 Peer N-bit extracted from peer OPEN `restart_flags` on Established, with any Restart Time | `src/daemon/peer.rs` — `on_established` | ✅ | `n_bit_peer_tracked_on_established`, `non_n_bit_peer_not_tracked_on_established` |
 | §3 Peer N-bit tracking cleared when peer re-establishes without N-bit | `src/daemon/peer.rs` | ✅ | `n_bit_cleared_when_peer_re_establishes_without_it` |
 | §3 Peer N-bit tracking cleared on `remove_peer` | `src/daemon/gr.rs` — `GracefulRestartState::remove_peer` | ✅ | `n_bit_cleared_on_remove_peer` |
-| §4 Non-HardReset NOTIFICATION from N-capable peer → GR window (both sides must have N-bit) | `src/daemon/peer.rs` — `on_terminated` | ✅ | `notification_non_hard_reset_with_n_bit_enters_gr_window` (unit). No e2e peer sends a non-Hard-Reset NOTIFICATION on stop: FRR 10.7.1 closes TCP without one (see the note below), so `gr_phase2_frr_stop_without_notification_opens_gr_window` exercises the RFC 4724 TCP-loss path with the N bit exchanged, not this clause |
+| §4 Non-HardReset NOTIFICATION from N-capable peer → GR window (both sides must have N-bit) | `src/daemon/peer.rs` — `on_terminated` | ✅ | `notification_non_hard_reset_with_n_bit_enters_gr_window` (unit); the real binary against a scripted peer (issue #360): `tests/gr_notification.rs` `a_graceful_cease_retains_the_route_until_the_restart_time` (Cease / Other Configuration Change with N both ways: counted `reason="notification"`, retained, removed no earlier than the peer's Restart Time after the NOTIFICATION and within a bound after it), with controls `the_same_cease_without_the_peers_n_bit_flushes_at_once` (RFC 4724 §4), `a_hard_reset_flushes_at_once_with_the_n_bit` (§3.2) and `a_tcp_termination_is_counted_unclean_and_also_retains` (RFC 4724 §4.2; the counter tells it from the NOTIFICATION case). No container peer sends a non-Hard-Reset NOTIFICATION on stop: FRR 10.7.1 closes TCP without one (see the note below), so `gr_phase2_frr_stop_without_notification_opens_gr_window` exercises the RFC 4724 TCP-loss path with the N bit exchanged, not this clause |
 | §4 CEASE/HardReset (subcode 9) MUST trigger immediate flush even with N-bit | `src/daemon/peer.rs` — `on_terminated` | ✅ | `notification_hard_reset_always_flushes`, e2e: `gr_phase2_rfc8538_hard_reset_bypasses_gr_window` |
 | §4 NOTIFICATION from peer without N-bit → flush immediately (RFC 4724 §4.2 preserved) | `src/daemon/peer.rs` — `on_terminated` | ✅ | `notification_without_peer_n_bit_flushes` |
 | §4 WE must have N-bit for notification mode to engage; otherwise flush immediately | `src/daemon/peer.rs` — `on_terminated` | ✅ | `notification_flushes_when_local_daemon_has_no_gr` |
@@ -415,7 +415,7 @@ FRR 10.7.1 sends **no NOTIFICATION** on `docker stop`: a packet capture of its B
 (2026-12-02, N bit exchanged on both sides, restart time 10 s) shows only a TCP FIN after the last
 KEEPALIVE, and pathvectord logs the session as terminated uncleanly. The FRR stop test therefore
 checks the RFC 4724 §4.2 TCP-loss path with the N bit exchanged, not RFC 8538 §4's non-Hard-Reset
-NOTIFICATION path, which only the unit tests above cover. (Until 2026-12-02 this note said FRR sends
+NOTIFICATION path, which the unit tests and `tests/gr_notification.rs` above cover. (Until 2026-12-02 this note said FRR sends
 `CEASE/Administrative-Shutdown` on stop; that was never observed on the wire, for 8.4 or 10.7.1.
 FRR 10.7.1 also rejects the `neighbor X graceful-restart-notification` line the harness used to
 configure, as an unknown command; it advertises the N bit without it.)
