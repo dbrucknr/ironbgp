@@ -141,9 +141,22 @@ impl Session {
 
     /// The peer answers the next dial's OPEN with `refusal` and closes.
     /// Returns when the dial was accepted.
+    ///
+    /// A refusal here is a Cease, so RFC 4271 §8.2.2 `OpenSent`, Event 25:
+    /// the session "sends the NOTIFICATION with the Error Code Finite State
+    /// Machine Error" (RFC 6608 §4 subcode 1, Data 3) and drops the
+    /// connection (issue #391).
     async fn refuse_next(&self, refusal: BgpMessage) -> Instant {
         let (mut peer, at) = self.accept().await;
         peer.send(refusal).await;
+        assert_eq!(
+            peer.recv().await,
+            Some(BgpMessage::Notification(NotificationMessage {
+                error: NotificationError::FsmErrorOpenSent,
+                data: vec![3],
+            })),
+            "RFC 4271 §8.2.2 OpenSent, Event 25"
+        );
         assert_eq!(peer.recv().await, None, "the session left it open");
         at
     }
