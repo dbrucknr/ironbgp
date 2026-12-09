@@ -1,6 +1,6 @@
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    num::{NonZeroU16, NonZeroU32},
+    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
     path::PathBuf,
     time::Duration,
 };
@@ -739,6 +739,19 @@ pub struct RpkiConfig {
     /// is filtered).
     #[serde(default = "default_true")]
     pub reject_invalid: bool,
+    /// The most records one answer from the cache may carry before its End of
+    /// Data. An answer past it is refused: the session is dropped, nothing of
+    /// that answer is used, and the data from the last completed sync stays
+    /// until it expires. It bounds the memory a cache that never finishes an
+    /// answer can make the daemon spend (ADR-077). Defaults to 4 000 000,
+    /// about 3.8 times the global RPKI's 1.05 million VRPs in December 2026;
+    /// raise it if the cache's table outgrows it. Must be at least 1.
+    #[serde(default = "default_max_answer_records")]
+    pub max_answer_records: NonZeroUsize,
+}
+
+fn default_max_answer_records() -> NonZeroUsize {
+    pathvector_rpki::DEFAULT_MAX_ANSWER_RECORDS
 }
 
 fn default_rtr_port() -> u16 {
@@ -1569,6 +1582,23 @@ mod tests {
     fn daemon(settings: &str) -> Result<DaemonConfig, toml::de::Error> {
         let toml = format!("[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n{settings}");
         toml::from_str::<Config>(&toml).map(|cfg| cfg.daemon)
+    }
+
+    /// Issue #413: the RTR answer bound defaults to the library's, can be
+    /// raised, and 0 (which would refuse every answer) is refused when the file
+    /// is read.
+    #[test]
+    fn rpki_answer_bound_defaults_and_refuses_zero() {
+        let rpki = |extra: &str| {
+            daemon(&format!("[daemon.rpki]\nhost = \"192.0.2.1\"\n{extra}"))
+                .map(|d| d.rpki.unwrap().max_answer_records.get())
+        };
+        assert_eq!(
+            rpki("").unwrap(),
+            pathvector_rpki::DEFAULT_MAX_ANSWER_RECORDS.get()
+        );
+        assert_eq!(rpki("max_answer_records = 9000000").unwrap(), 9_000_000);
+        assert!(rpki("max_answer_records = 0").is_err());
     }
 
     /// Issue #233: what a stop does is decided by the operator, and a value

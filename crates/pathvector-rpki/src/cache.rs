@@ -139,6 +139,16 @@ pub(crate) struct Epoch(u64);
 pub(crate) struct Stale;
 
 impl Staged {
+    /// How many records are staged: the distinct records of a full load, or
+    /// the distinct records an update has mentioned. What [`RtrConfig::max_answer_records`](crate::RtrConfig::max_answer_records)
+    /// bounds (ADR-077).
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Full(snapshot) => snapshot.len(),
+            Self::Delta { changes, .. } => changes.len(),
+        }
+    }
+
     /// The staging area appropriate for the answer to `query`.
     pub(crate) fn for_query(query: Query, base: Epoch) -> Self {
         match query {

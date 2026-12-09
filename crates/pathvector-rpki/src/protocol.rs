@@ -37,6 +37,10 @@ use crate::{
 pub(crate) const ERROR_CODE_CORRUPT_DATA: u16 = 0;
 /// RFC 8210 §12 error code 2 ("No Data Available") — the *only* error code
 /// not marked "(fatal)".
+/// RFC 8210 §12: "1: Internal Error (fatal): The party reporting the error
+/// experienced some kind of internal error unrelated to protocol operation
+/// (ran out of memory, a coding assertion failed, et cetera)."
+pub(crate) const ERROR_CODE_INTERNAL_ERROR: u16 = 1;
 pub(crate) const ERROR_CODE_NO_DATA_AVAILABLE: u16 = 2;
 /// RFC 8210 §12 error code 4 ("Unsupported Protocol Version").
 pub(crate) const ERROR_CODE_UNSUPPORTED_PROTOCOL_VERSION: u16 = 4;
@@ -161,6 +165,10 @@ pub(crate) enum Consequence {
 pub(crate) struct ErrorReportSpec {
     pub(crate) code: u16,
     pub(crate) text: &'static str,
+    /// RFC 8210 §5.11: "If the error is generic (e.g., "Internal Error") and
+    /// not associated with the PDU to which it is responding, the Erroneous
+    /// PDU field MUST be empty". Otherwise the offending PDU is copied.
+    pub(crate) generic: bool,
 }
 
 /// A cache broke the protocol. Carries the complete RFC-mandated reaction.
@@ -178,6 +186,7 @@ impl Violation {
     const UNEXPECTED_VERSION_REPORT: ErrorReportSpec = ErrorReportSpec {
         code: ERROR_CODE_UNEXPECTED_PROTOCOL_VERSION,
         text: "unexpected protocol version",
+        generic: false,
     };
 
     /// RFC 8210 §5.1: Session ID mismatch ⇒ "MUST immediately terminate the
@@ -192,6 +201,7 @@ impl Violation {
             report: Some(ErrorReportSpec {
                 code: ERROR_CODE_CORRUPT_DATA,
                 text: "session ID mismatch",
+                generic: false,
             }),
             consequence: Consequence::Flush,
         }
@@ -226,6 +236,23 @@ impl Violation {
     /// disagree, so the incremental sequence cannot be trusted, and the same
     /// Serial Query would draw the same change set again (§8.1: a Reset Query
     /// when the router "fears that it has otherwise lost its way").
+    /// ADR-077: an answer that would stage more than `limit` records. The
+    /// client's own resource limit, so RFC 8210 §12 code 1 ("Internal Error":
+    /// "ran out of memory"), fatal, with no PDU copied (§5.11). The completed
+    /// data and its serial are not implicated and are left alone; they expire
+    /// at the deadline their own End of Data set (§6).
+    pub(crate) fn answer_too_large(limit: std::num::NonZeroUsize) -> Self {
+        Self {
+            error: RtrError::AnswerTooLarge { limit: limit.get() },
+            report: Some(ErrorReportSpec {
+                code: ERROR_CODE_INTERNAL_ERROR,
+                text: "answer exceeds this router's record limit",
+                generic: true,
+            }),
+            consequence: Consequence::Drop,
+        }
+    }
+
     pub(crate) fn record_conflict(conflict: RecordConflict, record: String) -> Self {
         let (code, text) = match conflict {
             RecordConflict::DuplicateAnnouncement => (
@@ -243,7 +270,11 @@ impl Violation {
         };
         Self {
             error: RtrError::RecordConflict { conflict, record },
-            report: Some(ErrorReportSpec { code, text }),
+            report: Some(ErrorReportSpec {
+                code,
+                text,
+                generic: false,
+            }),
             consequence: Consequence::ForgetResume,
         }
     }
@@ -344,7 +375,11 @@ impl Violation {
         };
         Self {
             error: RtrError::Pdu(error),
-            report: Some(ErrorReportSpec { code, text }),
+            report: Some(ErrorReportSpec {
+                code,
+                text,
+                generic: false,
+            }),
             consequence,
         }
     }
@@ -1009,7 +1044,8 @@ mod tests {
             v.report,
             Some(ErrorReportSpec {
                 code: ERROR_CODE_UNEXPECTED_PROTOCOL_VERSION,
-                text: "unexpected protocol version"
+                text: "unexpected protocol version",
+                generic: false,
             })
         );
         assert_eq!(v.consequence, Consequence::Drop);
@@ -1138,7 +1174,8 @@ mod tests {
             v.report,
             Some(ErrorReportSpec {
                 code: ERROR_CODE_CORRUPT_DATA,
-                text: "session ID mismatch"
+                text: "session ID mismatch",
+                generic: false,
             })
         );
         assert_eq!(v.consequence, Consequence::Flush);

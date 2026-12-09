@@ -36,7 +36,7 @@ use crate::{
 
 /// What happens to one connection attempt.
 #[derive(Debug, Clone, Copy)]
-enum Dial {
+pub(super) enum Dial {
     /// The cache accepts.
     Accept,
     /// The attempt never completes, like a SYN into a black hole.
@@ -52,8 +52,8 @@ struct Attempt {
     stream: Option<DuplexStream>,
 }
 
-struct Harness {
-    handle: RtrHandle,
+pub(super) struct Harness {
+    pub(super) handle: RtrHandle,
     attempts: mpsc::UnboundedReceiver<Attempt>,
     start: Instant,
     client: tokio::task::JoinHandle<()>,
@@ -78,7 +78,7 @@ fn since(start: Instant) -> u64 {
 impl Harness {
     /// Starts a client whose n-th connection attempt behaves as `dials[n]`,
     /// and as [`Dial::Accept`] once they run out.
-    fn start(config: RtrConfig, dials: &[Dial]) -> Self {
+    pub(super) fn start(config: RtrConfig, dials: &[Dial]) -> Self {
         let shared = Arc::new(Shared::new());
         let handle = RtrHandle::from_shared(Arc::clone(&shared));
         let start = Instant::now();
@@ -114,6 +114,7 @@ impl Harness {
             config.connect_timeout,
             config.response_timeout,
         );
+        let limits = limits.with_max_answer_records(config.max_answer_records);
         let client = tokio::spawn(run(config, limits, shared, connect));
         Self {
             handle,
@@ -133,7 +134,7 @@ impl Harness {
     }
 
     /// The next attempt, which must be accepted; returns the cache's end.
-    async fn accept(&mut self) -> (u64, DuplexStream) {
+    pub(super) async fn accept(&mut self) -> (u64, DuplexStream) {
         let attempt = self.attempt().await;
         (attempt.at, attempt.stream.expect("an accepted attempt"))
     }
@@ -144,7 +145,7 @@ impl Harness {
 }
 
 /// Reads the client's next PDU, with the instant it arrived.
-async fn query(h: &Harness, s: &mut DuplexStream) -> (u64, Pdu) {
+pub(super) async fn query(h: &Harness, s: &mut DuplexStream) -> (u64, Pdu) {
     let (_, pdu) = tokio::time::timeout(Duration::from_secs(86_400), read_pdu(s))
         .await
         .expect("no PDU within a day")
@@ -184,11 +185,11 @@ async fn answer(s: &mut DuplexStream, serial: u32, end_of_data: Option<(u32, u32
     .unwrap();
 }
 
-fn sleep_secs(secs: u64) -> tokio::time::Sleep {
+pub(super) fn sleep_secs(secs: u64) -> tokio::time::Sleep {
     tokio::time::sleep(Duration::from_secs(secs))
 }
 
-const SERIAL_1: Pdu = Pdu::SerialQuery {
+pub(super) const SERIAL_1: Pdu = Pdu::SerialQuery {
     session_id: 1,
     serial: 1,
 };

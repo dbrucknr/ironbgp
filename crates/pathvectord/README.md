@@ -848,6 +848,11 @@ port = 3323
 reject_invalid = false  # monitoring only — default is true
 ```
 
+`max_answer_records` (default `4000000`) bounds how many records one answer from the
+cache may carry before its End of Data. An answer past it is refused: the session is
+dropped, nothing of it is used, and the data from the last completed sync stays until it
+expires (ADR-077). Raise it if the cache's table outgrows it.
+
 Connection failures are logged and retried in the background; they never prevent the
 daemon from starting or block BGP session processing. Routes accepted before the RTR
 client's first successful sync are evaluated against an empty cache (every prefix reads

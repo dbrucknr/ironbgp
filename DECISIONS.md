@@ -1822,7 +1822,8 @@ RFC 8210 and RFC 6810 set no time limit on a response. The deadlines below are t
   inside one, needs a larger `response_timeout`. `pathvectord` does not expose either timeout; it
   uses the defaults. No live validator was run against this change.
 - There is no limit on the total length of an answer. A cache that keeps sending distinct records
-  and never sends End of Data is not stopped by these deadlines.
+  and never sends End of Data is not stopped by these deadlines. (ADR-077 bounds the records an
+  answer may stage instead.)
 - A cache may advertise a Retry Interval of up to 2 h, and it is now honoured after a lost
   connection too. If its Expire Interval is not longer, which §6 requires of it, the data expires
   before the retry. The one downgrade left waiting is a cache that rejects version 1 outright and
