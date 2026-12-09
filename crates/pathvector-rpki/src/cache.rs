@@ -44,6 +44,7 @@
 //!   network read.
 
 use std::{
+    num::NonZeroUsize,
     sync::RwLock,
     time::{Duration, Instant, SystemTime},
 };
@@ -62,7 +63,8 @@ use crate::{
 ///
 /// `serial`, `version`, `roa_count`, `last_update` and `wall_clock_update` always
 /// describe the *installed* generation — they change together, at a completed
-/// sync or an invalidation, never mid-transfer.
+/// sync or an invalidation, never mid-transfer. `largest_answer_records` is the
+/// one exception: it can rise during a transfer (see its own documentation).
 #[derive(Debug, Clone)]
 pub struct RtrStatus {
     pub connected: bool,
@@ -87,10 +89,22 @@ pub struct RtrStatus {
     /// `true` from the moment the installed generation expired (and was
     /// flushed) until the next completed sync.
     pub expired: bool,
+    /// The most records one answer from the cache has been seen to stage
+    /// since the client started (ADR-077): the size of each completed answer,
+    /// and for an answer that did not complete, the count it had reached
+    /// when it crossed the early warning (three quarters of
+    /// `max_answer_records`) or was refused (`max_answer_records` + 1). It
+    /// never falls, so set against `max_answer_records` it says how close the
+    /// cache has come to the bound. 0 until an answer completes or crosses
+    /// the warning.
+    pub largest_answer_records: usize,
+    /// [`RtrConfig::max_answer_records`](crate::RtrConfig::max_answer_records):
+    /// the bound in force.
+    pub max_answer_records: NonZeroUsize,
 }
 
 impl RtrStatus {
-    pub(crate) fn disconnected() -> Self {
+    pub(crate) fn disconnected(max_answer_records: NonZeroUsize) -> Self {
         Self {
             connected: false,
             version: None,
@@ -101,6 +115,8 @@ impl RtrStatus {
             last_error: None,
             expires_at: None,
             expired: false,
+            largest_answer_records: 0,
+            max_answer_records,
         }
     }
 
@@ -194,11 +210,13 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn new() -> Self {
+    /// A cache with nothing installed, whose answers are bounded by
+    /// `max_answer_records`.
+    pub(crate) fn new(max_answer_records: NonZeroUsize) -> Self {
         Self {
             table: RoaTable::new(),
             core: RwLock::new(Core {
-                status: RtrStatus::disconnected(),
+                status: RtrStatus::disconnected(max_answer_records),
                 resume: None,
                 epoch: Epoch(0),
                 expiry: None,
@@ -208,12 +226,14 @@ impl Shared {
         }
     }
 
-    /// A cache already holding `table`, reporting `connected` — for tests.
+    /// A cache already holding `table`, reporting `connected` — for tests. The
+    /// table counts as one completed answer, under the default bound.
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn with_table(table: RoaTable) -> Self {
-        let mut status = RtrStatus::disconnected();
+        let mut status = RtrStatus::disconnected(crate::client::DEFAULT_MAX_ANSWER_RECORDS);
         status.connected = true;
         status.roa_count = table.len();
+        status.largest_answer_records = table.len();
         Self {
             table,
             core: RwLock::new(Core {
@@ -248,6 +268,16 @@ impl Shared {
     pub(crate) fn basis(&self) -> (Option<Resume>, Epoch) {
         let core = self.core.read().unwrap();
         (core.resume, core.epoch)
+    }
+
+    /// Records that the answer in flight has staged `records` records, for
+    /// [`RtrStatus::largest_answer_records`]. Called at the early warning and
+    /// at a refusal, not for every record: [`commit`](Self::commit) accounts
+    /// for a completed answer itself.
+    pub(crate) fn note_answer_records(&self, records: usize) {
+        let mut core = self.core.write().unwrap();
+        let largest = &mut core.status.largest_answer_records;
+        *largest = (*largest).max(records);
     }
 
     fn notify(&self) {
@@ -300,6 +330,7 @@ impl Shared {
         expire: Duration,
     ) -> Result<(), Stale> {
         let retired;
+        let records = staged.len();
         {
             let mut core = self.core.write().unwrap();
             retired = match staged {
@@ -327,6 +358,8 @@ impl Shared {
                 last_error: None,
                 expires_at: Some(deadline.into_std()),
                 expired: false,
+                largest_answer_records: core.status.largest_answer_records.max(records),
+                max_answer_records: core.status.max_answer_records,
             };
         }
         // Free the replaced generation only now: no lock is held and

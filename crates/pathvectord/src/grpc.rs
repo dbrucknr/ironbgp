@@ -2460,6 +2460,10 @@ impl RpkiService for RpkiServiceImpl {
             roa_count: status.roa_count as u64,
             last_update_unix,
             last_error: status.last_error.unwrap_or_default(),
+            #[allow(clippy::cast_possible_truncation)]
+            largest_answer_records: status.largest_answer_records as u64,
+            #[allow(clippy::cast_possible_truncation)]
+            max_answer_records: status.max_answer_records.get() as u64,
         }))
     }
 
@@ -6304,6 +6308,29 @@ mod tests {
         assert!(resp.enabled);
         assert!(!resp.connected);
         assert_eq!(resp.roa_count, 0);
+    }
+
+    /// The answer size and its bound reach the management API (ADR-077): a
+    /// cache built from two ROAs is one answer of 2, under the default bound
+    /// of 2 000 000.
+    #[tokio::test]
+    async fn get_rpki_status_reports_the_answer_size_and_its_bound() {
+        let state = arc_state(65001, &[]);
+        state.write().await.rpki = Some(pathvector_rpki::for_testing(
+            [
+                (Ipv4Addr::new(192, 0, 2, 0), 24, 24, 64496),
+                (Ipv4Addr::new(198, 51, 100, 0), 24, 24, 64496),
+            ],
+            std::iter::empty(),
+        ));
+        let svc = RpkiServiceImpl { state };
+        let resp = svc
+            .get_rpki_status(Request::new(GetRpkiStatusRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.largest_answer_records, 2);
+        assert_eq!(resp.max_answer_records, 2_000_000);
     }
 
     #[tokio::test]

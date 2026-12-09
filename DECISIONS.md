@@ -4644,7 +4644,7 @@ announced.
    1.9 times today's global table, so about 450 MB for a full load in flight at the bound) limits the records one answer stages: the distinct records of
    a full (Reset Query) load, or the distinct records an incremental (Serial Query) update
    mentions. It counts what occupies memory, not PDUs: a record repeated in an update is staged
-   once. `[rpki] max_answer_records` sets it in `pathvectord`.
+   once. `[daemon.rpki] max_answer_records` sets it in `pathvectord`.
 2. **Invariant.** Once a PDU has been judged, a transfer in flight holds at most
    `max_answer_records` staged records. The record that would make it one more is staged,
    found to be over, and dropped with the transfer at once, so the memory of an answer is
@@ -4668,6 +4668,23 @@ announced.
    resume state on overflow: the serial is not implicated, and a Reset Query would ask for at
    least as much. A fixed, unconfigurable bound: the global table has grown and will grow, and
    the operator must be able to raise the bound without a release.
+6. **Early warning.** A refusal should not be the first the operator hears of the bound. When
+   an answer's staged count reaches three quarters of the bound (rounded up: 1 500 000 at the
+   default), the client logs one WARN for that answer, giving the count, the bound, the room
+   left and the setting to raise. The count of one answer never falls, so it reaches that
+   point once; the next answer to reach it warns again. `status().largest_answer_records`
+   holds the most records one answer has staged since the client started: each completed
+   answer, and an unfinished one at the warning and at its refusal (bound + 1), so a cache
+   whose table jumps past the bound in one answer is still seen. It never falls; with
+   `status().max_answer_records` it says how close the cache has come. `pathvectord`
+   publishes both as gauges, `pathvectord_rpki_answer_records` and
+   `pathvectord_rpki_answer_records_limit`, each heartbeat, so alerting needs no logs (an
+   answer that crosses the warning and never completes sends no change notification, which
+   is why the heartbeat publishes them). `GetRpkiStatus` carries them as
+   `largest_answer_records` and `max_answer_records`, new fields 8 and 9, which older clients
+   ignore. The gauges carry no `cache` label: the daemon has one cache. Three quarters was
+   the owner's choice (2026-12-09): at today's growth it leaves time to raise the setting,
+   and the default was kept at 2 000 000.
 
 ### Consequences
 
@@ -4677,4 +4694,8 @@ announced.
 - Tests: `regression_tests/answer_bound.rs` (a full load and an incremental update that never
   end are refused at the bound, with Error Report code 1 and an empty PDU field; the completed
   data stays and still expires at its own deadline; an answer of exactly the bound commits;
-  a record repeated in an update counts once).
+  a record repeated in an update counts once; an answer that reaches three quarters of the
+  bound warns once, the next such answer warns again, and one just below it does not;
+  `largest_answer_records` follows completed and refused answers). `pathvectord`:
+  `daemon::tests::rpki_rov` (the gauges carry the status, and are absent without RPKI) and
+  `grpc::tests::get_rpki_status_reports_the_answer_size_and_its_bound`.

@@ -286,7 +286,7 @@ impl RtrClient {
     }
 
     fn spawn_with(config: RtrConfig, limits: Limits) -> (RtrHandle, tokio::task::JoinHandle<()>) {
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new(limits.max_answer_records()));
         let handle = RtrHandle(Arc::clone(&shared));
         let (host, port) = (config.host.clone(), config.port);
         let connect = move || TcpStream::connect((host.clone(), port));
@@ -719,17 +719,40 @@ fn judge(
     if step == Step::Prefix
         && let Some(op) = VrpOp::from_pdu(&frame.pdu)
     {
+        let before = staged.len();
         shared
             .stage(staged, op)
             .map_err(|conflict| Violation::record_conflict(conflict, op.record().to_string()))?;
+        let records = staged.len();
         // ADR-077: the record past the bound refuses the transfer, which is
         // dropped with everything it staged.
         let max = limits.max_answer_records();
-        if staged.len() > max.get() {
+        if records > max.get() {
+            shared.note_answer_records(records);
             return Err(Violation::answer_too_large(max));
+        }
+        // The count of one answer never falls, so it reaches the warning
+        // once per answer.
+        let warn_at = answer_warning_at(max);
+        if before < warn_at && records >= warn_at {
+            shared.note_answer_records(records);
+            warn!(
+                records,
+                limit = max.get(),
+                room = max.get() - records,
+                "RTR answer has reached three quarters of max_answer_records; if the cache's \
+                 table keeps growing, raise max_answer_records ([daemon.rpki] in pathvectord) \
+                 before an answer exceeds it and is refused"
+            );
         }
     }
     Ok(step)
+}
+
+/// The staged count at which an answer is warned about: three quarters of
+/// `max`, rounded up (ADR-077).
+pub(crate) fn answer_warning_at(max: NonZeroUsize) -> usize {
+    max.get() - max.get() / 4
 }
 
 /// Commits a completed transfer, applying the End of Data's timing

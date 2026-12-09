@@ -79,7 +79,7 @@ impl Harness {
     /// Starts a client whose n-th connection attempt behaves as `dials[n]`,
     /// and as [`Dial::Accept`] once they run out.
     pub(super) fn start(config: RtrConfig, dials: &[Dial]) -> Self {
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new(config.max_answer_records));
         let handle = RtrHandle::from_shared(Arc::clone(&shared));
         let start = Instant::now();
         let (tx, attempts) = mpsc::unbounded_channel();
@@ -317,7 +317,7 @@ impl AsyncWrite for NotifyFlood {
 /// fire now and then, so only its own accounting can stop the flood.
 #[tokio::test]
 async fn a_flood_of_serial_notifies_does_not_outrun_the_deadline() {
-    let shared = Arc::new(Shared::new());
+    let shared = Arc::new(Shared::new(crate::DEFAULT_MAX_ANSWER_RECORDS));
     let handle = RtrHandle::from_shared(Arc::clone(&shared));
     let allowance = Duration::from_millis(200);
     let timers = Timers::new(allowance, Duration::from_secs(600), allowance);

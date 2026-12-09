@@ -324,7 +324,10 @@ about 450 MB (resident-memory growth over 1 000 000 distinct /24 records, releas
 x86_64 Linux, glibc; `staged_memory_report` in `src/table.rs`). A full load also keeps the
 previous table until it commits. The record past the bound refuses the answer, as
 in the table above, and `status().last_error` names the bound. A cache whose honest answer is
-larger cannot update this router until the bound is raised. See `DECISIONS.md` ADR-077.
+larger cannot update this router until the bound is raised. Before that, an answer that
+reaches three quarters of the bound (1 500 000 at the default) logs one WARN giving the room
+left, and `status().largest_answer_records`, set against `status().max_answer_records`, says
+how close any answer has come. See `DECISIONS.md` ADR-077.
 
 **Not (yet) handled** — tracked separately: an Error Report for a well-formed PDU that
 arrives where it is not allowed and a few wrong Lengths the decoder still accepts (#229,

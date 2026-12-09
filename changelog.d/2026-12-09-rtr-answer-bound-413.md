@@ -16,7 +16,20 @@ Data set (§6). `status().last_error` names the bound. A staged record
 measured about 223 bytes in a full load and 69 in an update (release build,
 x86_64 Linux), so the default bounds an answer in flight at about 450 MB.
 
+An answer that reaches three quarters of the bound (1 500 000 at the
+default) logs one WARN, giving the room left and the setting to raise; the
+next answer to reach it warns again. `status().largest_answer_records` holds
+the most records one answer has staged since the client started (completed
+answers, and an unfinished one at the warning and at its refusal), beside
+`status().max_answer_records`. `pathvectord` publishes them as the gauges
+`pathvectord_rpki_answer_records` and `pathvectord_rpki_answer_records_limit`,
+refreshed each heartbeat, and `GetRpkiStatus` returns them in the new fields
+`largest_answer_records` (8) and `max_answer_records` (9).
+
 Tests: `regression_tests/answer_bound.rs` (a full load and an update past the
 bound are refused, and the update's refusal does not extend the data's expiry;
 an answer of exactly the bound commits; a record repeated in an update counts
-once) and `config::tests::rpki_answer_bound_defaults_and_refuses_zero`.
+once; reaching three quarters of the bound warns once per answer, and an
+answer just below it does not), `config::tests::rpki_answer_bound_defaults_and_refuses_zero`,
+the gauge tests in `daemon::tests::rpki_rov` and
+`grpc::tests::get_rpki_status_reports_the_answer_size_and_its_bound`.

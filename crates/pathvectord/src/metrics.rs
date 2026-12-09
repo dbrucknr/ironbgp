@@ -26,6 +26,13 @@
 //     pathvectord_bgp_ipv6_next_hop_missing{peer}                    — 1 while the session is established with IPv6 unicast and
 //                                                                      this daemon has no IPv6 next hop to give the peer
 //                                                                      (ADR-076): IPv6 routes that need one are not sent to it
+//     pathvectord_rpki_answer_records                               — the most records one answer from the RTR cache has
+//                                                                      staged since the daemon started (ADR-077): completed
+//                                                                      answers, and an unfinished one when it crossed three
+//                                                                      quarters of the limit or was refused. Refreshed each
+//                                                                      heartbeat; no series without `[daemon.rpki]`
+//     pathvectord_rpki_answer_records_limit                         — `[daemon.rpki] max_answer_records`, the most one answer
+//                                                                      may carry. Alert on answer_records / limit >= 0.75
 //     pathvectord_bgp_outbound_pending_prefixes{peer, afi}           — prefixes owed to the Established session, not yet
 //                                                                      handed to its UPDATE queue (#281)
 //     pathvectord_bgp_outbound_oldest_pending_seconds{peer, afi}     — how long the oldest of them has waited (0 if none);
@@ -263,6 +270,14 @@ pub fn set_replay_incomplete(waited: Option<std::time::Duration>) {
     });
     metrics::gauge!("pathvectord_replay_incomplete_seconds")
         .set(waited.map_or(0.0, |d| d.as_secs_f64()));
+}
+
+/// The most records one answer from the RTR cache has staged, and the bound
+/// on one (ADR-077). Published by the heartbeat from the client's status.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_rpki_answer_records(largest: usize, limit: usize) {
+    metrics::gauge!("pathvectord_rpki_answer_records").set(largest as f64);
+    metrics::gauge!("pathvectord_rpki_answer_records_limit").set(limit as f64);
 }
 
 /// Publishes the replay-timeout counter before it has anything to count.
