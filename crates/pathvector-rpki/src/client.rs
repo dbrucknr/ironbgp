@@ -115,9 +115,9 @@ pub struct RtrConfig {
     pub max_answer_records: NonZeroUsize,
 }
 
-/// The default [`RtrConfig::max_answer_records`]: about 3.8 times the
+/// The default [`RtrConfig::max_answer_records`]: about 1.9 times the
 /// 1 045 005 unique VRPs the global RPKI held on 2026-12-09 (ADR-077).
-pub const DEFAULT_MAX_ANSWER_RECORDS: NonZeroUsize = NonZeroUsize::new(4_000_000).unwrap();
+pub const DEFAULT_MAX_ANSWER_RECORDS: NonZeroUsize = NonZeroUsize::new(2_000_000).unwrap();
 
 impl RtrConfig {
     /// Checks the intervals against the ranges RFC 8210 §6 allows a cache to

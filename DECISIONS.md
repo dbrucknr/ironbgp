@@ -4520,3 +4520,77 @@ on the router and its load, not on anything the daemon knows, so no fixed value 
   wait beside the kernel); `bootstrap::exit_code_tests`; `tests/shutdown.rs`
   (`withdraw_stop_exits_3_*`, `withdraw_stop_exits_0_when_the_peer_speaks_*`,
   `retain_stop_exits_0_*`).
+
+## ADR-077 — RTR: a cache's answer may stage at most `max_answer_records` records; one more refuses the transfer
+
+**Date:** 2026-12-09
+**Status:** Accepted (issue #413). Amends ADR-029's consequence that there is no limit on an
+answer's length.
+
+### Context
+
+Records of a transfer in flight are staged (`cache::Staged`) until a validated End of Data
+commits them (ADR-028). ADR-029's deadlines bound silence, not size: every Prefix PDU is
+progress. A cache that keeps sending distinct records and never sends End of Data therefore
+grew the staged set, and the client's memory, without limit (#413). ADR-029 rejected a limit on
+the *duration* of an exchange, because no duration suits both a small cache and a full table
+over a slow link. A limit on the number of *staged records* does not have that problem: it does
+not depend on the link.
+
+RFC 8210 sets no limit. It says what to do with an error of this kind: §12, "1: Internal Error
+(fatal): The party reporting the error experienced some kind of internal error unrelated to
+protocol operation (ran out of memory, a coding assertion failed, et cetera)", and "Errors which
+are considered fatal MUST cause the session to be dropped." §5.11: "If the error is generic
+(e.g., "Internal Error") and not associated with the PDU to which it is responding, the
+Erroneous PDU field MUST be empty". The RFC Editor lists no update to RFC 8210.
+
+What a staged record costs, measured as resident-memory growth while staging 1 000 000
+distinct /24 records (release build, x86_64 Linux, glibc; `table::tests::staged_memory_report`):
+about 223 bytes in a full load (`Snapshot`) and 69 bytes in an update (`ChangeSet`). Real tables
+share more structure than distinct /24s, so these figures are an upper estimate.
+
+How many records a real answer has: the global RPKI held 1 045 005 unique VRPs on 2026-12-09
+(console.rpki-client.org). A full load is one record per VRP; an incremental one is one per
+distinct record it mentions, which is never more than the records withdrawn plus those
+announced.
+
+### Decision
+
+1. **The bound.** `RtrConfig::max_answer_records` (a `NonZeroUsize`, default 2 000 000, about
+   1.9 times today's global table, so about 450 MB for a full load in flight at the bound) limits the records one answer stages: the distinct records of
+   a full (Reset Query) load, or the distinct records an incremental (Serial Query) update
+   mentions. It counts what occupies memory, not PDUs: a record repeated in an update is staged
+   once. `[rpki] max_answer_records` sets it in `pathvectord`.
+2. **Invariant.** Once a PDU has been judged, a transfer in flight holds at most
+   `max_answer_records` staged records. The record that would make it one more is staged,
+   found to be over, and dropped with the transfer at once, so the memory of an answer is
+   bounded by one record more than the bound, whatever the cache sends.
+3. **Overflow.** The Prefix PDU that would stage one more record refuses the transfer: the
+   client sends an Error Report with code 1 ("Internal Error") and an empty Erroneous PDU field
+   (§5.11, §12), drops the session, and discards everything staged. Nothing of that transfer is
+   published; the completed generation, its serial and its expiry deadline are left exactly as
+   they were, so refusing a transfer never extends how long the old data is trusted (it expires
+   at the deadline its own End of Data set, RFC 8210 §6). The next connection, after the Retry
+   Interval, asks again from the same serial. `status().last_error` names the bound, and
+   `pathvectord`'s `RpkiCacheDisconnected` health condition reports it.
+4. **Why that is safe.** The client behaves as it does for a cache it cannot reach: it keeps
+   validating with the last completed data until that data expires, then every route is
+   `NotFound` (ROV fails open, as already documented for expiry). It never publishes a partial
+   answer. Whether the bound is 1 or a billion, no partial or stale-beyond-expiry data is used;
+   the value decides only how large an honest answer can be before this client treats the cache
+   as unusable, and how much memory a dishonest one can make it spend.
+5. **Not chosen.** A default of 4 000 000 (3.8 times today's table): about 0.9 GB that a
+   misbehaving cache could take, for headroom the setting provides anyway. Forgetting the
+   resume state on overflow: the serial is not implicated, and a Reset Query would ask for at
+   least as much. A fixed, unconfigurable bound: the global table has grown and will grow, and
+   the operator must be able to raise the bound without a release.
+
+### Consequences
+
+- A cache whose honest answer exceeds the bound cannot update this router; the last completed
+  data is used until it expires. The log, `last_error` and the health condition say why, and
+  the setting can be raised.
+- Tests: `regression_tests/answer_bound.rs` (a full load and an incremental update that never
+  end are refused at the bound, with Error Report code 1 and an empty PDU field; the completed
+  data stays and still expires at its own deadline; an answer of exactly the bound commits;
+  a record repeated in an update counts once).

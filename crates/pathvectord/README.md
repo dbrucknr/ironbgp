@@ -848,7 +848,7 @@ port = 3323
 reject_invalid = false  # monitoring only — default is true
 ```
 
-`max_answer_records` (default `4000000`) bounds how many records one answer from the
+`max_answer_records` (default `2000000`) bounds how many records one answer from the
 cache may carry before its End of Data. An answer past it is refused: the session is
 dropped, nothing of it is used, and the data from the last completed sync stays until it
 expires (ADR-077). Raise it if the cache's table outgrows it.

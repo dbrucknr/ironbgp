@@ -743,8 +743,8 @@ pub struct RpkiConfig {
     /// Data. An answer past it is refused: the session is dropped, nothing of
     /// that answer is used, and the data from the last completed sync stays
     /// until it expires. It bounds the memory a cache that never finishes an
-    /// answer can make the daemon spend (ADR-077). Defaults to 4 000 000,
-    /// about 3.8 times the global RPKI's 1.05 million VRPs in December 2026;
+    /// answer can make the daemon spend (ADR-077). Defaults to 2 000 000,
+    /// about 1.9 times the global RPKI's 1.05 million VRPs in December 2026;
     /// raise it if the cache's table outgrows it. Must be at least 1.
     #[serde(default = "default_max_answer_records")]
     pub max_answer_records: NonZeroUsize,
