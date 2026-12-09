@@ -58,6 +58,14 @@ const STALE_ROUTE_TIME: u16 = 60;
 const SLACK: Duration = Duration::from_secs(3);
 /// How often the Loc-RIB is read.
 const POLL: Duration = Duration::from_millis(20);
+/// How close to the Restart Time a read must find the route still present.
+/// A removal earlier than the Restart Time by less than this is not caught.
+/// The daemon starts the time when it takes the session's end, after the peer
+/// sent its NOTIFICATION, so a retained route is still there throughout the
+/// last `RESOLUTION` before `notified + RESTART_TIME`. A read has to start in
+/// that window, and at one read every [`POLL`] many do; a reader held off for
+/// all of it fails the check rather than passing it.
+const RESOLUTION: Duration = Duration::from_millis(250);
 const PREFIX: &str = "198.51.100.0/24";
 
 fn restart_time() -> Duration {
@@ -279,6 +287,21 @@ fn removal_is_judged_from_the_recorded_bracket() {
     assert_eq!(judge(Some(at(7)), None, until), ByDeadline::Unknown);
 }
 
+/// The lower bound on synthetic observations: only a read that found the
+/// route shows it was kept. A reader delayed across the bound sees it gone
+/// late, which shows nothing about when it went.
+#[test]
+fn retention_is_shown_by_the_presence_side_of_the_bracket() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let lower = at(4750);
+    // Last seen at 3.9 s, removed at 4 s, the next read ending at 5.1 s.
+    assert!(!shown_present_at(Some(at(3900)), lower));
+    assert!(!shown_present_at(None, lower));
+    assert!(shown_present_at(Some(at(4750)), lower));
+    assert!(shown_present_at(Some(at(5000)), lower));
+}
+
 /// RFC 8538 §4 with RFC 4724 §4.2: a Graceful Cease from a peer that
 /// exchanged "N" keeps its route, stale, until the Restart Time it advertised,
 /// and then removes it. The peer does not reconnect.
@@ -312,22 +335,33 @@ async fn a_graceful_cease_retains_the_route_until_the_restart_time() {
         removed.last_present.map(|t| t - notified),
         removed.first_absent - notified,
     );
-    // Retained: still there when the session's end had been counted.
+    // Retained until the Restart Time, counted from the NOTIFICATION (the
+    // daemon took the session's end after it).
+    assert_kept_until(&removed, notified, &daemon);
+    // And removed by it (`removal` fails a removal not shown by `counted +
+    // RESTART_TIME + SLACK`).
+}
+
+/// Whether a read that found the route present started at or after `lower`:
+/// the presence side of the bracket. A read that found it gone, however late
+/// it ended, does not show it was there until then.
+fn shown_present_at(last_present: Option<Instant>, lower: Instant) -> bool {
+    last_present.is_some_and(|t| t >= lower)
+}
+
+/// The route was still in the Loc-RIB at the Restart Time after `from`, less
+/// [`RESOLUTION`]: shown by a read that found it, never by the end of a read
+/// that did not.
+fn assert_kept_until(removed: &Removal, from: Instant, daemon: &Daemon) {
+    let lower = from + restart_time().saturating_sub(RESOLUTION);
     assert!(
-        removed.last_present.is_some_and(|t| t >= counted),
-        "the route was gone when the session's end was counted: {removed:?}\n{}",
+        shown_present_at(removed.last_present, lower),
+        "the route was not shown present {RESOLUTION:?} before the {RESTART_TIME} s Restart \
+         Time: last seen {:?} after the session's end, first missed {:?} after it\n{}",
+        removed.last_present.map(|t| t - from),
+        removed.first_absent - from,
         daemon.log_text()
     );
-    // Not removed before the Restart Time had run from the NOTIFICATION.
-    assert!(
-        removed.first_absent >= notified + restart_time(),
-        "the route was removed {:?} after the NOTIFICATION, before the {RESTART_TIME} s \
-         Restart Time:\n{}",
-        removed.first_absent - notified,
-        daemon.log_text()
-    );
-    // And removed by it (the read above panics past `counted + RESTART_TIME
-    // + SLACK`).
 }
 
 /// RFC 4724 §4: without "N" from the peer the daemon is not "such a BGP
@@ -391,13 +425,5 @@ async fn a_tcp_termination_is_counted_unclean_and_also_retains() {
     assert_eq!(reason, "unclean", "{}", daemon.log_text());
 
     let removed = removal(&mut daemon, counted + restart_time() + SLACK).await;
-    assert!(
-        removed.last_present.is_some_and(|t| t >= counted),
-        "the route was gone when the session's end was counted: {removed:?}"
-    );
-    assert!(
-        removed.first_absent >= closed + restart_time(),
-        "the route was removed {:?} after the close, before the Restart Time",
-        removed.first_absent - closed
-    );
+    assert_kept_until(&removed, closed, &daemon);
 }
