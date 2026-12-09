@@ -140,29 +140,48 @@ impl RibService for Quiet {
     }
 }
 
-/// Binds a loopback port and serves a route service that always has more to
-/// say: `ListRoutes` answers with `routes` copies of one originated route, and
-/// `WatchRoutes` with an endless stream of withdrawals. For testing a program
-/// whose reader stops reading. Every other call is answered `UNIMPLEMENTED`.
+/// Binds a loopback port and serves a route service that answers only once
+/// `open` reads `true`: `ListRoutes` with `routes` copies of one originated
+/// route, and `WatchRoutes` with an endless stream of withdrawals. A test can
+/// so make sure a program has nothing to write until the test has done
+/// something first, such as closing the program's output. Every other call
+/// is answered `UNIMPLEMENTED`.
 ///
 /// # Panics
 ///
 /// Panics if no loopback port can be bound.
-pub async fn spawn_busy_route_server(routes: usize) -> SocketAddr {
+pub async fn spawn_gated_route_server(
+    routes: usize,
+    open: tokio::sync::watch::Receiver<bool>,
+) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind a loopback port");
     let addr = listener.local_addr().expect("the bound address");
     tokio::spawn(
         tonic::transport::Server::builder()
-            .add_service(RibServiceServer::new(Busy { routes }))
+            .add_service(RibServiceServer::new(Gated { routes, open }))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     addr
 }
 
-struct Busy {
+struct Gated {
     routes: usize,
+    open: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Gated {
+    /// Waits until the gate is open. If the sender is dropped first, the
+    /// call fails `UNAVAILABLE`.
+    async fn opened(&self) -> Result<(), Status> {
+        self.open
+            .clone()
+            .wait_for(|open| *open)
+            .await
+            .map(|_| ())
+            .map_err(|_| Status::unavailable("the gate was dropped closed"))
+    }
 }
 
 /// An originated route in a documentation prefix (RFC 5737).
@@ -177,13 +196,14 @@ fn originated_route() -> proto::Route {
 }
 
 #[tonic::async_trait]
-impl RibService for Busy {
+impl RibService for Gated {
     type WatchRoutesStream = Events<RouteEvent>;
 
     async fn watch_routes(
         &self,
         _: Request<proto::WatchRoutesRequest>,
     ) -> Result<Response<Self::WatchRoutesStream>, Status> {
+        self.opened().await?;
         Ok(Response::new(Box::pin(futures::stream::repeat_with(
             || {
                 Ok(RouteEvent {
@@ -206,6 +226,7 @@ impl RibService for Busy {
         &self,
         _: Request<proto::ListRoutesRequest>,
     ) -> Result<Response<proto::ListRoutesResponse>, Status> {
+        self.opened().await?;
         Ok(Response::new(proto::ListRoutesResponse {
             routes: vec![originated_route(); self.routes],
             next_page_token: String::new(),

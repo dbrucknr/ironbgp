@@ -12,7 +12,8 @@ the workspace forbids. Any other write error is reported on standard
 error, and the CLI exits 1.
 
 `tests/closed_pipe.rs` runs the binary against an in-process server
-(`pathvector_client::test_server::spawn_busy_route_server`, `test-util`)
-and closes the pipe after one line, for `route list` (more output than a
-pipe holds) and `watch routes` (an endless stream). Both exited 101 before
-the fix.
+(`pathvector_client::test_server::spawn_gated_route_server`, `test-util`)
+that answers only after the test has closed the pipe's read end, so the
+first line is already a write into a closed pipe, whatever a pipe holds. It
+covers `route list` and `watch routes` (an endless stream). Both exited 101
+before the fix.
