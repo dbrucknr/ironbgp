@@ -140,7 +140,8 @@ pub(crate) struct Stale;
 
 impl Staged {
     /// How many records are staged: the distinct records of a full load, or
-    /// the distinct records an update has mentioned. What [`RtrConfig::max_answer_records`](crate::RtrConfig::max_answer_records)
+    /// the distinct records an update has mentioned. This is what
+    /// [`RtrConfig::max_answer_records`](crate::RtrConfig::max_answer_records)
     /// bounds (ADR-077).
     pub(crate) fn len(&self) -> usize {
         match self {
