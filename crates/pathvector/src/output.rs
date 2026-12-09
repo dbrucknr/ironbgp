@@ -1,8 +1,10 @@
 //! Human-readable table and detail formatting for peers and routes.
 //!
-//! All output goes to stdout via `println!`.  Functions are kept pure (no I/O
-//! side-effects beyond printing) so they are easy to unit-test.
+//! All output goes to stdout via [`outln!`](crate::stdout::outln), which ends the
+//! process quietly if the reader closes the pipe (issue #432). Functions are
+//! kept pure (no I/O side-effects beyond printing) so they are easy to unit-test.
 
+use crate::stdout::outln;
 use pathvector_client::types::{
     AdvertisedNextHop, AsSegment, AsSegmentType, PeerEvent, PeerState, PolicyDirection, Route,
     RouteEvent, SessionState, StoredPolicy,
@@ -82,15 +84,22 @@ fn fmt_session_state(state: &PeerState) -> &'static str {
 /// ```
 pub fn print_peer_table(peers: &[PeerState]) {
     if peers.is_empty() {
-        println!("No peers configured.");
+        outln!("No peers configured.");
         return;
     }
-    println!(
+    outln!(
         "{:<16} {:>10}  {:<4}  {:<11}  {:>8}  {:>4} {:>4} {:>4}",
-        "ADDRESS", "REMOTE-AS", "TYPE", "STATE", "UPTIME", "RCV", "ACC", "ADV"
+        "ADDRESS",
+        "REMOTE-AS",
+        "TYPE",
+        "STATE",
+        "UPTIME",
+        "RCV",
+        "ACC",
+        "ADV"
     );
     for p in peers {
-        println!(
+        outln!(
             "{:<16} {:>10}  {:<4}  {:<11}  {:>8}  {:>4} {:>4} {:>4}",
             p.address.to_string(),
             p.remote_as,
@@ -106,10 +115,10 @@ pub fn print_peer_table(peers: &[PeerState]) {
 
 /// Print a detailed key-value view of a single peer.
 pub fn print_peer_detail(peer: &PeerState) {
-    println!("Address:    {}", peer.address);
-    println!("Local AS:   {}", peer.local_as);
-    println!("Remote AS:  {}", peer.remote_as);
-    println!(
+    outln!("Address:    {}", peer.address);
+    outln!("Local AS:   {}", peer.local_as);
+    outln!("Remote AS:  {}", peer.remote_as);
+    outln!(
         "Type:       {}",
         match peer.peer_type {
             Some(pathvector_client::types::PeerType::External) => "eBGP (External)",
@@ -117,21 +126,22 @@ pub fn print_peer_detail(peer: &PeerState) {
             Some(_) | None => "—",
         }
     );
-    println!("State:      {}", fmt_session_state(peer));
-    println!("Uptime:     {}", format_uptime(peer.uptime_seconds));
-    println!("Hold time:  {}s", peer.hold_time);
-    println!("Received:   {} prefix(es)", peer.prefixes_received);
-    println!("Accepted:   {} prefix(es)", peer.prefixes_accepted);
-    println!("Advertised: {} prefix(es)", peer.prefixes_advertised);
+    outln!("State:      {}", fmt_session_state(peer));
+    outln!("Uptime:     {}", format_uptime(peer.uptime_seconds));
+    outln!("Hold time:  {}s", peer.hold_time);
+    outln!("Received:   {} prefix(es)", peer.prefixes_received);
+    outln!("Accepted:   {} prefix(es)", peer.prefixes_accepted);
+    outln!("Advertised: {} prefix(es)", peer.prefixes_advertised);
     if let Some(role) = &peer.configured_role {
-        println!("Role:       {role} (configured)");
+        outln!("Role:       {role} (configured)");
     }
     if let Some(role) = &peer.negotiated_role {
-        println!("            {role} (negotiated)");
+        outln!("            {role} (negotiated)");
     }
-    println!(
+    outln!(
         "Originated next hop: IPv4 {}, IPv6 {}",
-        peer.originated_next_hop_v4, peer.originated_next_hop_v6
+        peer.originated_next_hop_v4,
+        peer.originated_next_hop_v6
     );
 }
 
@@ -147,12 +157,16 @@ pub fn print_peer_detail(peer: &PeerState) {
 /// Prints the saved policy changes, with what is in force where it is known.
 pub fn print_stored_policies(policies: &[StoredPolicy]) {
     if policies.is_empty() {
-        println!("No saved policy changes.");
+        outln!("No saved policy changes.");
         return;
     }
-    println!(
+    outln!(
         "{:<24} {:<9} {:<7} {:<7} {:<7}  NOTE",
-        "PEER", "DIRECTION", "SAVED", "IPV4", "IPV6"
+        "PEER",
+        "DIRECTION",
+        "SAVED",
+        "IPV4",
+        "IPV6"
     );
     let action = |accept: bool| if accept { "accept" } else { "reject" };
     let in_force = |value: Option<bool>| value.map_or("\u{2014}", action);
@@ -161,7 +175,7 @@ pub fn print_stored_policies(policies: &[StoredPolicy]) {
             PolicyDirection::Import => "import",
             PolicyDirection::Export => "export",
         };
-        println!(
+        outln!(
             "{:<24} {direction:<9} {:<7} {:<7} {:<7}  {}",
             p.peer.to_string(),
             action(p.accept),
@@ -178,18 +192,22 @@ pub fn print_stored_policies(policies: &[StoredPolicy]) {
 
 pub fn print_route_table(routes: &[Route]) {
     if routes.is_empty() {
-        println!("No routes.");
+        outln!("No routes.");
         return;
     }
-    println!(
+    outln!(
         "{:<20} {:<16} {:<16} {:<20} {:<6}  MED",
-        "PREFIX", "PEER", "NEXT-HOP", "AS-PATH", "ORIGIN"
+        "PREFIX",
+        "PEER",
+        "NEXT-HOP",
+        "AS-PATH",
+        "ORIGIN"
     );
     for r in routes {
         let next_hop = r
             .next_hop
             .map_or_else(|| "\u{2014}".to_owned(), |ip| ip.to_string());
-        println!(
+        outln!(
             "{:<20} {:<16} {:<16} {:<20} {:<6}  {}",
             r.prefix,
             r.peer_address
@@ -236,9 +254,9 @@ fn originated_lines(requested: &str, advertised: &[AdvertisedNextHop]) -> Vec<St
 
 /// Print the outcome of `route originate`.
 pub fn print_originated(requested: &str, advertised: &[AdvertisedNextHop]) {
-    println!("Originated with next hop {requested}.");
+    outln!("Originated with next hop {requested}.");
     for line in originated_lines(requested, advertised) {
-        println!("{line}");
+        outln!("{line}");
     }
 }
 
@@ -247,9 +265,9 @@ pub fn print_originated(requested: &str, advertised: &[AdvertisedNextHop]) {
 pub fn print_originated_routes(routes: &[Route]) {
     print_route_table(routes);
     for r in routes.iter().filter(|r| !r.advertised_next_hops.is_empty()) {
-        println!("{} advertised as:", r.prefix);
+        outln!("{} advertised as:", r.prefix);
         for a in &r.advertised_next_hops {
-            println!("  peer {} has next hop {}", a.peer_address, a.next_hop);
+            outln!("  peer {} has next hop {}", a.peer_address, a.next_hop);
         }
     }
 }
@@ -260,22 +278,22 @@ pub fn print_route_detail(route: &Route) {
         .next_hop
         .map_or_else(|| "\u{2014}".to_owned(), |ip| ip.to_string());
 
-    println!("Prefix:     {}", route.prefix);
+    outln!("Prefix:     {}", route.prefix);
     let peer_addr_str = route
         .peer_address
         .map_or_else(|| "local".to_owned(), |a| a.to_string());
-    println!("Peer:       {} ({})", peer_addr_str, {
+    outln!("Peer:       {} ({})", peer_addr_str, {
         match route.peer_type {
             pathvector_client::types::PeerType::External => "eBGP",
             pathvector_client::types::PeerType::Internal => "iBGP",
             _ => "—",
         }
     });
-    println!("Next-hop:   {next_hop}");
-    println!("AS-path:    {}", format_as_path(&route.as_path));
-    println!("Origin:     {}", format_origin(route.origin));
-    println!("Local-pref: {}", format_opt_u32(route.local_pref));
-    println!("MED:        {}", format_opt_u32(route.med));
+    outln!("Next-hop:   {next_hop}");
+    outln!("AS-path:    {}", format_as_path(&route.as_path));
+    outln!("Origin:     {}", format_origin(route.origin));
+    outln!("Local-pref: {}", format_opt_u32(route.local_pref));
+    outln!("MED:        {}", format_opt_u32(route.med));
 
     if !route.communities.is_empty() {
         let communities: Vec<String> = route
@@ -287,7 +305,7 @@ pub fn print_route_detail(route: &Route) {
                 format!("{high}:{low}")
             })
             .collect();
-        println!("Communities: {}", communities.join(" "));
+        outln!("Communities: {}", communities.join(" "));
     }
 
     if !route.large_communities.is_empty() {
@@ -296,24 +314,25 @@ pub fn print_route_detail(route: &Route) {
             .iter()
             .map(|lc| format!("{}:{}:{}", lc.global_admin, lc.local_data1, lc.local_data2))
             .collect();
-        println!("Large communities: {}", lc.join(" "));
+        outln!("Large communities: {}", lc.join(" "));
     }
 
     if route.atomic_aggregate {
-        println!("Atomic-aggregate: yes");
+        outln!("Atomic-aggregate: yes");
     }
 
     if let Some(agg) = &route.aggregator {
-        println!("Aggregator: AS{} {}", agg.asn, agg.address);
+        outln!("Aggregator: AS{} {}", agg.asn, agg.address);
     }
 
     if route.next_hop_required {
-        println!("Next-hop required: exact");
+        outln!("Next-hop required: exact");
     }
     for a in &route.advertised_next_hops {
-        println!(
+        outln!(
             "Advertised: peer {} has next hop {}",
-            a.peer_address, a.next_hop
+            a.peer_address,
+            a.next_hop
         );
     }
 }
@@ -329,7 +348,7 @@ pub fn print_route_detail(route: &Route) {
 /// WITHDRAWN   10.2.0.0/24
 /// ```
 pub fn print_route_event(event: &RouteEvent) {
-    println!("{}", route_event_line(event));
+    outln!("{}", route_event_line(event));
 }
 
 fn route_event_line(event: &RouteEvent) -> String {
@@ -355,7 +374,7 @@ fn route_event_line(event: &RouteEvent) -> String {
 /// REMOVED     192.0.2.1          AS65001  Idle
 /// ```
 pub fn print_peer_event(event: &PeerEvent) {
-    println!("{}", peer_event_line(event));
+    outln!("{}", peer_event_line(event));
 }
 
 fn peer_event_line(event: &PeerEvent) -> String {
@@ -391,15 +410,15 @@ pub(crate) fn format_origin(origin: pathvector_client::types::Origin) -> &'stati
 /// Print RTR session status and ROA cache statistics.
 pub fn print_rpki_status(status: &pathvector_client::types::RpkiStatus) {
     if !status.enabled {
-        println!("RPKI:       disabled ([daemon.rpki] not configured)");
+        outln!("RPKI:       disabled ([daemon.rpki] not configured)");
         return;
     }
-    println!("RPKI:       enabled");
-    println!(
+    outln!("RPKI:       enabled");
+    outln!(
         "Connected:  {}",
         if status.connected { "yes" } else { "no" }
     );
-    println!(
+    outln!(
         "RTR version: {}",
         if status.rtr_version.is_empty() {
             "\u{2014}"
@@ -407,21 +426,21 @@ pub fn print_rpki_status(status: &pathvector_client::types::RpkiStatus) {
             &status.rtr_version
         }
     );
-    println!(
+    outln!(
         "Serial:     {}",
         status
             .serial
             .map_or_else(|| "\u{2014}".to_owned(), |s| s.to_string())
     );
-    println!("ROA count:  {}", status.roa_count);
-    println!(
+    outln!("ROA count:  {}", status.roa_count);
+    outln!(
         "Last sync:  {}",
         status
             .last_update_unix
             .map_or_else(|| "\u{2014}".to_owned(), |t| t.to_string())
     );
     if let Some(err) = &status.last_error {
-        println!("Last error: {err}");
+        outln!("Last error: {err}");
     }
 }
 
@@ -437,7 +456,7 @@ pub fn print_roa_validity(
         pathvector_client::types::RoaValidity::NotFound => "NOTFOUND",
         _ => "UNKNOWN",
     };
-    println!("{prefix} origin AS{origin_as}: {label}");
+    outln!("{prefix} origin AS{origin_as}: {label}");
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
