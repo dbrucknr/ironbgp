@@ -307,7 +307,8 @@ SIGINT and SIGTERM stop the daemon in an orderly sequence (`crates/pathvectord/R
 Cease / Administrative Shutdown (RFC 4486 §4, with the RFC 9003 reason), outbound and
 inbound work not yet done is discarded, kernel routes are withdrawn or retained by
 `shutdown_mode`, and the process exits 0 inside `shutdown_deadline` (default 5 s), or 1 if
-it could not. No session is started until every required listener is bound.
+it could not, or 3 if a `withdraw` stop could not confirm that a peer read its NOTIFICATION
+(ADR-075). No session is started until every required listener is bound.
 
 **Exit criteria:**
 
@@ -335,7 +336,13 @@ routes stale (e2e `retain_shutdown_*`; the target router is not); removal of ker
 is not yet proved on a real kernel (#342). Unread data at close no longer turns the
 NOTIFICATION into a RST (#344, ADR-058): a retired session's connection is drained until the
 peer ends it, all at once and within the sessions' budget, and a drain that runs out of time
-is reported (`unconfirmed`, `pathvector_session_close_drain_expired_total`). Against XRd
+is reported (`unconfirmed`, `pathvector_session_close_drain_expired_total`). An IOS-XR lab run
+at about 2.9M routes showed a drain expiring at the old bound (half the deadline, 2.5 s): the
+router kept our routes as stale after a `withdraw` stop. Since ADR-075 the drains run until
+250 ms before `shutdown_deadline`, and a `withdraw` stop with an expired drain exits 3.
+**Open gate:** measure how long the target router takes to end its side after a Cease at full
+table, and set `shutdown_deadline` (and the unit's `TimeoutStopSec`) above it; until then a
+`withdraw` stop may exit 3 and leave the routes stale for the restart time. Against XRd
 vRouter 25.2 as the Graceful Restart helper (`lab/xrd-restart`, #283), each mode did what it
 intends: `withdraw` had XR remove our routes at the stop, `retain` had it keep them while the
 daemon was down. What XR then did on the new session depended on the Forwarding State bit

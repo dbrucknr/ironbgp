@@ -199,8 +199,8 @@ pub(crate) struct DaemonState {
     pub(crate) replay_timed_out: watch::Sender<Option<tokio::time::Instant>>,
     /// The connections retired sessions are still closing, shared by every
     /// session the daemon spawns (`SpawnConfig::close_drains`): a removed
-    /// peer's drain outlives its entry here. Shutdown waits on it within the
-    /// sessions' budget (ADR-058).
+    /// peer's drain outlives its entry here. Shutdown holds every drain, and
+    /// waits for them, until a grace before its deadline (ADR-058, ADR-075).
     pub(crate) close_drains: CloseDrains,
     /// RFC 9003 shutdown reason strings, keyed by peer address.
     ///

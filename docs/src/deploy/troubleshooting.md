@@ -72,6 +72,16 @@ Only with `fib_install = true` on Linux.
 | Startup log: `FIB integration unavailable: <error> — running without kernel route install`; `/readyz` degraded with `kernel_fib_unavailable` | The route writer could not be opened and `fib_required = false` | Fix the error; set `fib_required = true` where forwarding depends on these routes, so the daemon is not ready instead |
 | Startup log: `the table holds BGP routes this daemon has no record of adding; they are left alone, …` | Routes from a version without the journal, or from another speaker | See "Upgrading from a version without the journal" in [The route journal](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#the-route-journal) |
 
+## A stop exits 3, or the router keeps our routes after a stop
+
+The process exits with status 3 after SIGTERM in `withdraw` mode, or the router still holds
+our routes as stale after the stop.
+
+| Confirm | Cause | Fix |
+|---|---|---|
+| Exit status 3; log `close drain expired, NOTIFICATION delivery not confirmed: the peer did not end the connection` for the peer, and `pathvectord stopped, but NOTIFICATION delivery not confirmed` | The peer had not ended its side of the connection by 250 ms before `shutdown_deadline`, so it may not have read the Cease. If it sends anything after the daemon closes, the connection is reset and its TCP discards the unread Cease; a Graceful Restart peer then keeps our routes as stale until its restart timer ends (RFC 4724 §4.2). A router busy reading a large table can take seconds to reach the Cease | Check the router for our routes; they go when its restart or stale timer ends, or clear the neighbour there. Raise `shutdown_deadline` above the time the router takes, and the service manager's stop timeout above that ([Stopping pathvectord](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#stopping-pathvectord), ADR-075) |
+| Exit status 1 | Something was not done: the log line at `ERROR` says which | See the line |
+
 ## Degraded start after a planned restart
 
 Only with `forwarding_state_after_restart = true`

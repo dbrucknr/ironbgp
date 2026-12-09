@@ -367,3 +367,22 @@ batch in one hold.
 - Would the control still fail if that other cost went to zero?
 - When a change removes a cost, search the tolerances that were set to allow
   for it.
+
+## 17. When a wait has two deadlines, test that the configured one decides
+
+**The rule.** When an effective bound is the smaller of two (a configured deadline and a
+constant, a caller's budget and a callee's timeout), write a test in which the configured
+value is the larger one, and check that raising it lengthens the wait. Otherwise the knob
+the operator turns may change nothing.
+
+**What happened.** A stop waited for each peer to end its side until half of
+`shutdown_deadline`, and each close drain also expired 5 s after its close
+(`CLOSE_FLUSH_TIMEOUT`). Every test used a deadline whose half was under 5 s, so no test
+noticed that a `shutdown_deadline` above 10 s did not lengthen the drain at all. An IOS-XR
+lab run lost a Cease to a reset at the 2.5 s default. ADR-075 holds every drain to the
+stop's own deadline, and `the_held_deadline_outlasts_the_close_deadline` has a peer end its
+side after the 5 s close deadline but inside a 10 s stop.
+
+**Check.** For a wait bounded by a configured value: is something else (a constant, a
+second timer, a caller's timeout) also bounding it? Is there a test where the configured
+value is the larger?

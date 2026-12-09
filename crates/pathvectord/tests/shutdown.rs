@@ -32,6 +32,7 @@ mod common;
 use std::time::Duration;
 
 use common::*;
+use futures::{SinkExt as _, StreamExt as _};
 use pathvector_client::{DaemonClient as _, types::SessionState};
 use pathvector_session::message::{
     BgpMessage, CeaseError, NotificationError, NotificationMessage, decode_shutdown_message,
@@ -84,6 +85,8 @@ async fn sigterm_closes_an_idle_session_with_administrative_shutdown() {
     let log = daemon.log_text();
     assert!(log.contains("pathvectord stopped"), "{log}");
     assert!(log.contains("SIGTERM"), "{log}");
+    // The peer ended its side once it had read ours (`closed_by_daemon`).
+    assert!(!log.contains("close drain expired"), "{log}");
 }
 
 #[tokio::test]
@@ -309,6 +312,130 @@ async fn retain_mode_sends_the_cease_when_the_daemon_lists_no_family() {
     assert!(session.closed_by_daemon().await);
     let status = daemon.exit_status(within_the_deadline()).await;
     assert_eq!(status.code(), Some(0), "{}", daemon.log_text());
+}
+
+// ── Whether the peer read the Cease (ADR-075, amending ADR-058) ──────────────
+//
+// After writing its NOTIFICATION and ending its side, the daemon reads each
+// connection until the peer ends its own, until a grace (250 ms) before
+// `shutdown_deadline`. A Graceful Restart peer without "N" (an IOS-XR peer,
+// for one) that sees a reset in place of the Cease keeps our routes as stale
+// (RFC 4724 §4.2), so a withdraw stop whose peer had not ended its side by
+// then exits with its own status, 3.
+
+/// The deadline for these tests: short, so that waiting it out is cheap, and
+/// with the sessions' half (1 s) well below the drains' share (1.75 s).
+const DRAIN_DEADLINE: u16 = 2;
+
+fn drain_site(peer: &FakePeer, daemon: &str) -> Site {
+    let mut site = Site::new(peer.table("import_default = \"accept\""));
+    site.daemon_lines = format!("shutdown_deadline = {DRAIN_DEADLINE}\n{daemon}\n");
+    site
+}
+
+fn drain_wait() -> Duration {
+    Duration::from_secs(u64::from(DRAIN_DEADLINE) + 3)
+}
+
+/// A Graceful Restart peer without "N" reads the Cease and then neither reads
+/// nor ends its side, as a router busy reading a large table might. The
+/// daemon holds the connection open past the sessions' half of the deadline
+/// (control for the bound: the exit is not before the drains' share), says
+/// so in the log, and exits 3.
+#[tokio::test]
+async fn withdraw_stop_exits_3_when_a_peer_has_not_ended_its_side_by_the_deadline() {
+    let peer = FakePeer::bind().await;
+    let site = drain_site(&peer, "");
+    let mut daemon = site.start().await;
+    let mut session = peer.accept().await;
+
+    let signalled = std::time::Instant::now();
+    daemon.signal("TERM");
+    let cease = session.notification().await;
+    assert_eq!(
+        cease.error,
+        NotificationError::Cease(CeaseError::AdministrativeShutdown),
+        "{cease:?}"
+    );
+
+    let status = daemon.exit_status(drain_wait()).await;
+    let stopped_after = signalled.elapsed();
+    let log = daemon.log_text();
+    assert_eq!(status.code(), Some(3), "{log}");
+    // The drains' share: the deadline less the 250 ms grace. The process
+    // cannot exit before it, whatever the harness's polling adds after.
+    assert!(
+        stopped_after >= Duration::from_millis(u64::from(DRAIN_DEADLINE) * 1000 - 250),
+        "exited after {stopped_after:?}, before the drains' share of the deadline:\n{log}"
+    );
+    assert!(
+        log.contains(
+            "close drain expired, NOTIFICATION delivery not confirmed: the peer did not end \
+             the connection"
+        ),
+        "{log}"
+    );
+    assert!(
+        log.contains("pathvectord stopped, but NOTIFICATION delivery not confirmed"),
+        "{log}"
+    );
+    drop(session);
+}
+
+/// The control: the same peer reads the Cease and the end of our side, says
+/// one more thing (a KEEPALIVE, as its timer may have it do), then ends its
+/// side. The daemon reads the KEEPALIVE, closes once the peer has ended, and
+/// exits 0 without waiting out the deadline.
+#[tokio::test]
+async fn withdraw_stop_exits_0_when_the_peer_speaks_during_the_drain_then_ends_its_side() {
+    let peer = FakePeer::bind().await;
+    let site = drain_site(&peer, "");
+    let mut daemon = site.start().await;
+    let mut session = peer.accept().await;
+
+    daemon.signal("TERM");
+    let cease = session.notification().await;
+    assert_eq!(
+        cease.error,
+        NotificationError::Cease(CeaseError::AdministrativeShutdown),
+        "{cease:?}"
+    );
+    let end = tokio::time::timeout(drain_wait(), session.reader.next())
+        .await
+        .expect("the daemon did not end its side");
+    assert!(end.is_none(), "{end:?}");
+    session.writer.send(BgpMessage::Keepalive).await.unwrap();
+    session.writer.close().await.unwrap();
+
+    let status = daemon.exit_status(drain_wait()).await;
+    let log = daemon.log_text();
+    assert_eq!(status.code(), Some(0), "{log}");
+    assert!(!log.contains("close drain expired"), "{log}");
+    let stream: &tokio::net::TcpStream = session.writer.get_ref().as_ref();
+    assert!(
+        stream.take_error().unwrap().is_none(),
+        "the peer saw a reset"
+    );
+}
+
+/// `retain` is not affected: a peer without Graceful Restart that does not
+/// end its side is still logged, but the stop exits 0, since the peer drops
+/// our routes whether it reads the Cease or sees a reset.
+#[tokio::test]
+async fn retain_stop_exits_0_when_a_peer_has_not_ended_its_side() {
+    let peer = FakePeer::bind().await;
+    let site = drain_site(&peer, "shutdown_mode = \"retain\"");
+    let mut daemon = site.start().await;
+    let mut session = peer.accept_without_graceful_restart().await;
+
+    daemon.signal("TERM");
+    session.notification().await;
+
+    let status = daemon.exit_status(drain_wait()).await;
+    let log = daemon.log_text();
+    assert_eq!(status.code(), Some(0), "{log}");
+    assert!(log.contains("close drain expired"), "{log}");
+    drop(session);
 }
 
 async fn received(daemon: &mut Daemon) -> u32 {
