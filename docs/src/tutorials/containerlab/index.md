@@ -728,8 +728,9 @@ Problems met while building this lab, and what they looked like:
   address makes the route resolve through itself, which FRR refuses; point
   it at the discard address. FRR also needs `disable-connected-check` when
   the next hop is not on the link to the peer.
-- **IPv6 routes do not reach the router.** pathvectord needs `local_ipv6` to
-  have a next hop to send with IPv6 routes to an eBGP peer.
+- **IPv6 routes do not reach the router.** Over an IPv4 session, pathvectord
+  needs `local_ipv6` to have a next hop to send with IPv6 routes to an eBGP
+  peer; it logs a WARN when such a session comes up without one.
 - **A `clab-pv-frr-block/` directory appears in the repository.**
   containerlab writes its working files beside the topology unless
   `CLAB_LABDIR_BASE` is set. The repository ignores it; delete it after

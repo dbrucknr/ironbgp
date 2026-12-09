@@ -78,10 +78,7 @@ impl DaemonState {
             .into_iter()
             .filter_map(|(peer, peer_type)| {
                 let policy = self.export_policies.get(&peer)?;
-                let local_next_hop = match self.rib.local_addrs.get(&peer) {
-                    Some(IpAddr::V4(v4)) => *v4,
-                    _ => self.rib.local_bgp_id,
-                };
+                let local_next_hop = self.rib.own_next_hop_v4(&peer);
                 let export = export_route_v4(
                     route,
                     policy,
@@ -122,12 +119,45 @@ impl DaemonState {
                     peer_type,
                     local_as,
                     public_as,
-                    self.rib.local_ipv6,
+                    self.rib.own_next_hop_v6(&peer),
                     self.rib.next_hop_treatment_v6(&peer),
                 );
                 unmet(peer, peer_type, &export)
             })
             .collect()
+    }
+
+    /// Says, when `peer`'s session is established, which of its families has
+    /// no next hop of ours (ADR-076). A peer that negotiated IPv6 unicast and
+    /// has no IPv6 address of ours (an IPv4 session and no `[daemon]
+    /// local_ipv6`, or a link-local session address) is sent no IPv6 route
+    /// that needs our address as its next hop: that is logged at WARN and
+    /// shown by `pathvectord_bgp_ipv6_next_hop_missing{peer}`, so it is never
+    /// silent. The gauge falls back to 0 when the session ends.
+    pub(crate) fn report_own_next_hops(&self, peer: IpAddr, ipv6_unicast: bool) {
+        let missing_v6 = ipv6_unicast && self.rib.own_next_hop_v6(&peer).is_none();
+        if missing_v6 {
+            tracing::warn!(
+                peer = %peer,
+                session_local_address = ?self.rib.local_addrs.get(&peer),
+                "peer negotiated IPv6 unicast, but this daemon has no IPv6 address to give it as \
+                 next hop; IPv6 routes that need one are not sent to it. Set [daemon] local_ipv6 \
+                 (ADR-076)"
+            );
+        }
+        crate::metrics::set_ipv6_next_hop_missing(peer, missing_v6);
+        if matches!(
+            self.rib.local_addrs.get(&peer).map(IpAddr::to_canonical),
+            Some(IpAddr::V6(_))
+        ) && self.ipv4_capable_peers.contains(&peer)
+        {
+            tracing::info!(
+                peer = %peer,
+                next_hop = %self.rib.local_bgp_id,
+                "IPv4 unicast over an IPv6 session: IPv4 routes that need this daemon's own \
+                 address as next hop carry the BGP Identifier (ADR-076)"
+            );
+        }
     }
 
     /// The next hop each peer has in its Adj-RIB-Out for `nlri`, sorted by peer

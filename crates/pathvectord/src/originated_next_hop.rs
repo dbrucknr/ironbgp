@@ -14,8 +14,9 @@ use std::net::Ipv6Addr;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestedNextHopV6 {
     /// An empty string or `::`: this speaker. The route is stored without a
-    /// next hop, and each session is sent `local_ipv6` (RFC 4271 §5.1.3: "the
-    /// BGP speaker SHOULD use its own IP address").
+    /// next hop, and each session is sent our own address: its local address
+    /// on an IPv6 session, else `local_ipv6` (RFC 4271 §5.1.3: "the BGP
+    /// speaker SHOULD use its own IP address"; ADR-076).
     Speaker,
     /// Another next hop, to be resolved and advertised as given.
     Address(GlobalNextHopV6),

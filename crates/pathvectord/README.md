@@ -110,7 +110,7 @@ remote_as = 65001
 |---|---|---|---|
 | `local_as` | `u32` | **required** | This router's AS number |
 | `bgp_id` | `IPv4` | **required** | Router-ID in dotted-decimal. Only `0.0.0.0` is refused: RFC 6286 §2.1 makes the BGP Identifier a non-zero 32-bit value, no longer necessarily a host address. Some implementations nonetheless refuse a loopback identifier from a peer (GoBGP did in interoperability testing), so use a non-loopback value when peering with them |
-| `local_ipv6` | IPv6 address | — | This router's IPv6 address. It is the `NEXT_HOP` of every IPv6 route sent to an eBGP peer (RFC 4760), and of an IPv6 route sent with `next_hop_self` or originated with next hop `""` / `::`. **Without it no IPv6 route is sent to eBGP peers** (one already sent is withdrawn); IPv6 routes are still received, and iBGP peers are sent them with the next hop unchanged |
+| `local_ipv6` | IPv6 address | — | This router's IPv6 address for sessions that have none of their own: a session over IPv4, or one whose local address is link-local. Where the daemon sends its own address as an IPv6 next hop (every IPv6 route to an eBGP peer, `next_hop_self`, a route originated with next hop `""` / `::`), a session over IPv6 is sent its own local address and every other session `local_ipv6` (RFC 4271 §5.1.3, RFC 4760 §3, ADR-076). **Without it a session over IPv4 that negotiates IPv6 unicast is sent no IPv6 route that needs our address** (one already sent is withdrawn): the daemon logs a WARN when the session comes up and sets `pathvectord_bgp_ipv6_next_hop_missing{peer}` to 1. IPv6 routes are still received, and iBGP peers are sent them with the next hop unchanged |
 | `cluster_id` | `u32` | `bgp_id` as a 32-bit number | Route Reflector CLUSTER_ID (RFC 4456), used only when some peer has `is_rr_client = true`. Prepended to `CLUSTER_LIST` on reflected routes; a route from an iBGP peer whose `CLUSTER_LIST` already contains it is treated as withdrawn (RFC 4456 §8). **Reflectors of different clusters in one AS need distinct values**: a reflector drops routes that passed through another cluster with the same ID. Redundant reflectors of one cluster share it |
 | `hold_time` | `u16` | `90` | Proposed hold timer in seconds. Negotiated down to the peer's value if lower. `0` or at least `3` (RFC 4271 §4.2); `1` and `2` are refused |
 | `grpc_port` | `u16` | `50051` | TCP port for the gRPC management API |
@@ -153,7 +153,7 @@ remote_as = 65001
 | `max_idle_hold_time` | `u16` | `60` | The longest the damped wait grows to, in seconds. At least `idle_hold_time` |
 | `automatic_retry_limit` | `u16` | `10` | RFC 4486 §4's bound on consecutive automatic restarts: after the peer refuses the session that many times in a row with a Cease (Administrative Shutdown, Peer De-configured, Connection Rejected or Out of Resources), or exceeds its prefix limit after that many `max_prefixes_restart` restarts, the session stays down until `StartPeer`. `0`: no bound. See [Automatic restarts](#automatic-restarts) |
 | `originated_next_hop_v4` | `"rewrite"` \| `"preserve"` | `"rewrite"` | The NEXT_HOP of an IPv4 route this daemon originates (`OriginateRoute`) toward this peer. `rewrite`: an eBGP peer is sent the session's local address (RFC 4271 §5.1.3), an iBGP peer the next hop given. `preserve`: the next hop given, to this peer whatever its type. See [What a peer is sent](#services) |
-| `originated_next_hop_v6` | `"rewrite"` \| `"preserve"` | `"rewrite"` | The same for an IPv6 route; `rewrite` toward an eBGP peer sends `[daemon] local_ipv6` |
+| `originated_next_hop_v6` | `"rewrite"` \| `"preserve"` | `"rewrite"` | The same for an IPv6 route; `rewrite` toward an eBGP peer sends the session's own IPv6 address, or `[daemon] local_ipv6` on a session over IPv4 (ADR-076) |
 | `md5_password` | `string` | — | TCP MD5SIG authentication password (RFC 2385), 1–80 bytes; an empty or longer value is a config error. Both sides must use the same password. Linux only; see note below |
 | `ebgp_multihop` | `1`–`255` | eBGP: `1`; iBGP: the OS default | eBGP multihop: the IP TTL (IPv6 hop limit) the session sends with, for a peer that many router hops away. **An eBGP peer more than one hop away needs it.** Refused on an iBGP peer and together with `ttl_security_hops`. Nothing is checked on receipt. See [Session TTL](#session-ttl-ebgp-multihop-and-gtsm) |
 | `ttl_security_hops` | `1`–`254` | off | RFC 5082 GTSM: send at TTL 255 and drop, in the kernel, what arrives from the peer below `256 − ttl_security_hops` (`1`: only 255, a directly connected peer). The peer must be configured for it too. Linux only; elsewhere the configuration is refused. See [Session TTL](#session-ttl-ebgp-multihop-and-gtsm) |
@@ -1128,7 +1128,7 @@ see [Per-peer export readback](#per-peer-export-readback)).
 
 | Peer | `originated_next_hop_v4/_v6 = "rewrite"` (default) | `"preserve"` |
 |---|---|---|
-| eBGP | The session's local address (IPv4) or `[daemon] local_ipv6` (IPv6), whatever was asked for. RFC 4271 §5.1.3's conventional behaviour. | The `next_hop` it was given |
+| eBGP | The session's local address in the route's family; where the session has none in that family, the router ID (IPv4) or `[daemon] local_ipv6` (IPv6), whatever was asked for (ADR-076). RFC 4271 §5.1.3's conventional behaviour. | The `next_hop` it was given |
 | iBGP, confederation | The `next_hop` it was given, unless `next_hop_self` applies | The same, and `next_hop_self` does not apply to an originated route |
 
 - The rewrite is the default and is not changed by anything else. `preserve` is
@@ -1210,22 +1210,24 @@ see [Per-peer export readback](#per-peer-export-readback)).
   that is a discard route on the receiver. Signalling by next hop stays
   supported, which is what `preserve` and an exact request are for.
 
-**Next hop of an originated IPv6 route.** `""` or `::` means this speaker: every
-peer is sent `[daemon] local_ipv6` (RFC 4271 §5.1.3, RFC 2545 §3), and while that
-is unset the route is sent to no peer, because `::` is not a valid next hop. Any
+**Next hop of an originated IPv6 route.** `""` or `::` means this speaker: a
+session over IPv6 is sent its own local address, and any other session
+`[daemon] local_ipv6` (RFC 4271 §5.1.3, RFC 2545 §3, ADR-076). A session with
+neither is not sent the route, because `::` is not a valid next hop. Any
 other value must be an IPv6 address that is not link-local on its own (RFC 2545
 §3), loopback, multicast or IPv4-mapped, and must resolve for the route to be
 advertised. iBGP and confederation peers are sent it unless `next_hop_self`
-applies; an eBGP peer is sent it under `preserve` and `local_ipv6` otherwise. An
-eBGP peer set to `preserve` needs no `local_ipv6`. Originated IPv6 routes are not
+applies; an eBGP peer is sent it under `preserve`, and our own address (as
+above) otherwise. An eBGP peer set to `preserve` needs no `local_ipv6`. Originated IPv6 routes are not
 installed in the kernel, and one that becomes best removes the route the daemon
 had installed for that prefix.
 
 **A peer's own address as next hop.** An originated route of either family is
 never sent to a peer with that peer's address as next hop (RFC 4271 §5.1.3).
 That peer is sent the daemon's own address instead: the session's local address
-for IPv4 (the router ID on an IPv6 session), `[daemon] local_ipv6` for IPv6. With
-no `local_ipv6` the route is not sent to it. Nor is it sent when the daemon's own
+for IPv4 (the router ID on an IPv6 session), and for IPv6 the session's local
+address on an IPv6 session, else `[daemon] local_ipv6`. With neither the route is
+not sent to it. Nor is it sent when the daemon's own
 address is the peer's too, as when both ends of a session are `127.0.0.1`: toward
 an external peer on the default setting that means no originated IPv4 route
 reaches it. This holds under `preserve` too: a route whose next hop is the

@@ -4521,6 +4521,90 @@ on the router and its load, not on anything the daemon knows, so no fixed value 
   (`withdraw_stop_exits_3_*`, `withdraw_stop_exits_0_when_the_peer_speaks_*`,
   `retain_stop_exits_0_*`).
 
+## ADR-076 — Our own next hop is the session's local address in the route's family; `local_ipv6` and the router ID are fallbacks, and a missing IPv6 next hop is reported
+
+**Date:** 2026-12-09
+**Status:** Accepted (issue #309). Related: #384 (the link-local address beside the global
+one), #280, ADR-018.
+
+### Context
+
+Where the daemon puts its own address in a next hop (toward an eBGP peer, under
+`next_hop_self`, and for a route originated "from this speaker"), an IPv4 route took the
+session's local address when the session ran over IPv4, and the router ID otherwise. An IPv6
+route always took the single `[daemon] local_ipv6`, never the session's own address. So with
+several IPv6 sessions on different subnets, at most one of them could be sent an address on its
+own link. And without `local_ipv6`, a peer that negotiated IPv6 unicast was sent no IPv6 route
+that needed our address, with nothing in the log or the metrics to say so. The first deployment
+sends IPv4 and IPv6 blocks to one eBGP router, so an unset `local_ipv6` would lose every IPv6
+block without a word.
+
+The clauses, read from the RFC text:
+
+- RFC 4271 §5.1.3, toward an external peer X one hop away: "By default (if none of the above
+  conditions apply), the BGP speaker SHOULD use the IP address of the interface that the
+  speaker uses to establish the BGP connection to peer X in the NEXT_HOP attribute." For a
+  locally originated route toward an internal peer: "the BGP speaker SHOULD use its own IP
+  address for the NEXT_HOP attribute (the address of the interface that is used to reach the
+  peer)."
+- RFC 4760 §3 applies those rules to `MP_REACH_NLRI`'s next hop: "The rules for the next hop
+  information are the same as the rules for the information carried in the NEXT_HOP BGP
+  attribute (see Section 5.1.3 of [BGP-4])." It does not amend them.
+- RFC 2545 §3: "A BGP speaker shall advertise to its peer in the Network Address of Next Hop
+  field the global IPv6 address of the next hop, potentially followed by the link-local IPv6
+  address of the next hop." A link-local address may follow a global one, never stand alone.
+- RFC 8950 §4: "A BGP speaker MUST only advertise the IPv4 or VPN-IPv4 NLRI with an IPv6 next
+  hop to a BGP peer if the BGP speaker has first ascertained via the BGP Capability
+  Advertisement that the BGP peer supports the Extended Next Hop Encoding capability for the
+  relevant AFI/SAFI pair." pathvectord does not advertise or negotiate that capability, so an
+  IPv4 route always carries an IPv4 next hop.
+
+### Decision
+
+1. **One rule, in one place.** `RibSnapshot::own_next_hop_v4` and `own_next_hop_v6` give the
+   address of ours that a peer is sent. Every send path (a change, the table walk, Graceful
+   Restart re-propagation and sweep), the `EXACT` next-hop check and the export readback call
+   them, so they cannot disagree.
+2. **IPv4 route:** the session's local address when the session runs over IPv4; otherwise the
+   router ID (RFC 8950 is not negotiated, so the IPv6 session address cannot be used). The
+   daemon logs at INFO when a session over IPv6 negotiates IPv4 unicast. Unchanged in effect.
+   RFC 6286 §2.1 made the BGP Identifier "a 4-octet, unsigned, non-zero integer", not
+   necessarily an address, so this fallback is right only where `bgp_id` is an IPv4 address
+   of this speaker that the peer can reach. An IPv4 session needs no such care.
+3. **IPv6 route:** the session's local address when the session runs over IPv6 and that
+   address may stand alone in the next hop (not `::`, multicast or link-local); otherwise
+   `[daemon] local_ipv6`. The session's address wins over `local_ipv6`: RFC 4271 §5.1.3's
+   default is the interface address of the session, and only it is right on every link when
+   there are several. `local_ipv6` is now the address for sessions that have no IPv6 address of
+   their own: those over IPv4, and those whose local address is link-local.
+4. **No IPv6 next hop is never silent.** When a session comes up having negotiated IPv6
+   unicast and neither address exists, the daemon logs a WARN that names the peer and
+   `local_ipv6`, and sets `pathvectord_bgp_ipv6_next_hop_missing{peer}` to 1 until the session
+   ends. The routes concerned are withheld as before (an `MP_REACH_NLRI` with `::` is not a
+   valid next hop, RFC 4271 §6.3), and `GetExportStatus` reports each one as withheld for want
+   of a local IPv6 address. Not chosen: refusing to start. The daemon offers IPv6 unicast to
+   every peer, and whether a peer takes it is known only once its session is up, so a startup
+   check would refuse IPv4-only deployments that are correct.
+5. **Link-local next hops (#384) are not changed here.** A link-local session address is never
+   sent alone (RFC 2545 §3); the session then falls back to `local_ipv6`. Sending the
+   interface's link-local address after the global one, when the peer shares the subnet,
+   remains #384.
+6. **The ingress check is not changed.** RFC 4271 §6.3's "MUST NOT be the IP address of the
+   receiving speaker" still compares a received IPv6 next hop with `local_ipv6` only, not with
+   the session's own IPv6 address.
+
+### Consequences
+
+- A deployment with `local_ipv6` set and IPv6 sessions now sends each such session its own
+  local address instead of `local_ipv6`. Where `local_ipv6` was the session's address, as in
+  the #280 acceptance runs, nothing changes on the wire.
+- A deployment that sends IPv6 routes over an IPv4 session (the first deployment's single
+  dual-family session, if it runs over IPv4) still needs `local_ipv6`; the WARN and the gauge
+  say so on the first session that lacks it.
+- Tests: `daemon/session_next_hop_tests.rs` (two IPv6 sessions on different subnets, one over
+  IPv4 and one link-local; a change, the initial table and an origination; with and without
+  `local_ipv6`; the gauge; the rule for every kind of session address).
+
 ## ADR-077 — RTR: a cache's answer may stage at most `max_answer_records` records; one more refuses the transfer
 
 **Date:** 2026-12-09

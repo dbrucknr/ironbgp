@@ -234,14 +234,8 @@ impl DaemonState {
             .copied()
             .unwrap_or(PeerType::External);
         // As `propagate_to_all_peers` and the walk take it.
-        let local_next_hop = rib
-            .local_addrs
-            .get(&peer)
-            .and_then(|a| match a {
-                IpAddr::V4(v4) => Some(*v4),
-                IpAddr::V6(_) => None,
-            })
-            .unwrap_or(rib.local_bgp_id);
+        let local_next_hop = rib.own_next_hop_v4(&peer);
+        let local_ipv6 = rib.own_next_hop_v6(&peer);
         let treatment_v4 = rib.next_hop_treatment_v4(&peer);
         let treatment_v6 = rib.next_hop_treatment_v6(&peer);
 
@@ -279,7 +273,7 @@ impl DaemonState {
                     peer_type,
                     local_as,
                     public_as,
-                    rib.local_ipv6,
+                    local_ipv6,
                     treatment_v6,
                     deferred,
                 ),

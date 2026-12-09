@@ -144,6 +144,8 @@ mod originated_next_hop_setting_tests;
 #[cfg(test)]
 mod originated_peer_next_hop_tests;
 #[cfg(test)]
+mod session_next_hop_tests;
+#[cfg(test)]
 mod unnegotiated_family_tests;
 // ADR-025: originated routes share equal attribute sets; the wire is unchanged.
 #[cfg(test)]

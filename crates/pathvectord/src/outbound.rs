@@ -446,8 +446,9 @@ pub(crate) enum WithheldBy {
     SourcePeer,
     /// RFC 4456 §6: a reflector does not pass a route between non-clients.
     Reflection,
-    /// An IPv6 route toward an eBGP peer with no `local_ipv6` to put in
-    /// its next hop, and none it may keep.
+    /// An IPv6 route toward an eBGP peer with no IPv6 address of ours to put
+    /// in its next hop (`RibSnapshot::own_next_hop_v6`, ADR-076), and none it
+    /// may keep.
     NoLocalIpv6,
     /// Export policy, a well-known community, or a next-hop rule
     /// ([`NotSent`]).
@@ -1358,9 +1359,12 @@ impl OutboundDecision for PrefixDecisionV6 {
 /// IPv6 equivalent of [`propagate_prefix`]: determines the outbound decision
 /// for one IPv6 NLRI for a single peer.
 ///
-/// For eBGP peers, `local_ipv6` must be `Some` for an announcement to be
-/// generated; if `None`, eBGP routes are silently suppressed (no next-hop to
-/// rewrite) but any previously advertised route is withdrawn.
+/// `local_ipv6` is this peer's IPv6 address of ours
+/// (`RibSnapshot::own_next_hop_v6`, ADR-076). For eBGP peers it must be
+/// `Some` for an announcement to be generated; if `None`, eBGP routes are
+/// suppressed (no next-hop to rewrite) but any previously advertised route is
+/// withdrawn. The session reports that it has none when it comes up
+/// (`report_own_next_hops`).
 ///
 /// A route originated with this speaker as its next hop needs `local_ipv6` for
 /// every peer type: with none there is no next hop to send, so it is not

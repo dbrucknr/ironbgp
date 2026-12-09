@@ -67,14 +67,7 @@ impl DaemonState {
         let rib = &*self.rib;
         let local_as = rib.local_as;
         let public_as = rib.confederation_id.unwrap_or(local_as);
-        let local_next_hop = rib
-            .local_addrs
-            .get(&peer_ip)
-            .and_then(|a| match a {
-                IpAddr::V4(v4) => Some(*v4),
-                IpAddr::V6(_) => None,
-            })
-            .unwrap_or(rib.local_bgp_id);
+        let local_next_hop = rib.own_next_hop_v4(&peer_ip);
         let treatment = rib.next_hop_treatment_v4(&peer_ip);
         let loc_rib: &LocRib<Ipv4Addr> = &rib.loc_rib;
         step(
@@ -124,7 +117,7 @@ impl DaemonState {
         let rib = &*self.rib;
         let local_as = rib.local_as;
         let public_as = rib.confederation_id.unwrap_or(local_as);
-        let local_ipv6 = rib.local_ipv6;
+        let local_ipv6 = rib.own_next_hop_v6(&peer_ip);
         let treatment = rib.next_hop_treatment_v6(&peer_ip);
         let loc_rib: &LocRib<Ipv6Addr> = &rib.loc_rib_v6;
         step(

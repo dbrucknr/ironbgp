@@ -109,6 +109,30 @@ fn daemon(
     (Arc::new(RwLock::new(state)), receivers)
 }
 
+/// [`all_up`] with no `local_ipv6`, and the IPv6 peer's session from a
+/// link-local address: no IPv6 address of ours can replace the peer's own
+/// (ADR-076).
+fn all_up_with_link_local_session() -> (Arc<RwLock<DaemonState>>, Receivers) {
+    let (state, mut receivers) = daemon(None, &[EBGP, IBGP, CONFED]);
+    let mut guard = state.try_write().unwrap();
+    let caps = [
+        Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+        Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+    ];
+    guard.on_established(
+        IBGP6,
+        Ipv4Addr::new(10, 0, 0, 6),
+        PeerType::Internal,
+        LOCAL_AS,
+        90,
+        &caps,
+        Some(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 9))),
+    );
+    drain(&mut guard, &mut receivers);
+    drop(guard);
+    (state, receivers)
+}
+
 fn all_up(local_ipv6: Option<Ipv6Addr>) -> (Arc<RwLock<DaemonState>>, Receivers) {
     daemon(local_ipv6, &PEERS.map(|(ip, ..)| ip))
 }
@@ -236,11 +260,26 @@ async fn ipv6_peer_with_an_ipv6_session_is_not_sent_its_own_address() {
     }
 }
 
-/// With no `local_ipv6` there is no address of our own to use, so the route is
-/// not advertised to that peer at all. Others are unaffected.
+/// The address of ours that replaces the peer's own is the session's own
+/// local address (RFC 4271 §5.1.3, ADR-076), so an IPv6 session needs no
+/// `local_ipv6` for it.
+#[tokio::test]
+async fn without_local_ipv6_an_ipv6_session_is_sent_its_own_local_address() {
+    let (state, mut receivers) = all_up(None);
+
+    originate(&state, PREFIX_V6, &IBGP6.to_string()).await;
+
+    let messages = sent(&state, &mut receivers, IBGP6).await;
+    assert_eq!(announced(&messages, PREFIX_V6), vec![IpAddr::V6(LOCAL_V6)]);
+}
+
+/// With no `local_ipv6`, and a session whose local address is link-local
+/// (which RFC 2545 §3 does not let stand alone), there is no address of our
+/// own to use, so the route is not advertised to that peer at all. Others are
+/// unaffected.
 #[tokio::test]
 async fn without_local_ipv6_the_route_is_withheld_from_that_peer() {
-    let (state, mut receivers) = all_up(None);
+    let (state, mut receivers) = all_up_with_link_local_session();
 
     originate(&state, PREFIX_V6, &IBGP6.to_string()).await;
 
@@ -254,7 +293,7 @@ async fn without_local_ipv6_the_route_is_withheld_from_that_peer() {
 /// withdrawn.
 #[tokio::test]
 async fn moving_the_next_hop_onto_a_peer_withdraws_when_it_cannot_be_replaced() {
-    let (state, mut receivers) = all_up(None);
+    let (state, mut receivers) = all_up_with_link_local_session();
     originate(&state, PREFIX_V6, ELSEWHERE_V6).await;
     let messages = sent(&state, &mut receivers, IBGP6).await;
     assert_eq!(announced(&messages, PREFIX_V6), vec![ip(ELSEWHERE_V6)]);

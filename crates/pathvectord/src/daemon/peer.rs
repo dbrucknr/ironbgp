@@ -394,6 +394,7 @@ impl DaemonState {
         } else {
             self.ipv4_capable_peers.remove(&peer_ip);
         }
+        self.report_own_next_hops(peer_ip, peer_supports_ipv6);
         // Both sets also decide which received routes are applied (ADR-057);
         // a new session logs its own first discard.
         self.unnegotiated_log.forget(peer_ip);

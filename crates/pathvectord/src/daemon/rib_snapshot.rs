@@ -35,7 +35,9 @@ pub(crate) struct RibSnapshot {
     pub(crate) local_as: u32,
     /// Immutable after startup.
     pub(crate) local_bgp_id: Ipv4Addr,
-    /// Local IPv6 address for eBGP next-hop rewrite; `None` if not configured.
+    /// `[daemon] local_ipv6`: the IPv6 next hop of ours for a peer whose
+    /// session has no IPv6 address of its own to use, such as one over IPv4
+    /// ([`own_next_hop_v6`](Self::own_next_hop_v6)). `None` if not configured.
     /// Immutable after startup.
     pub(crate) local_ipv6: Option<Ipv6Addr>,
     /// Remote AS number for each configured peer; immutable after startup.
@@ -52,12 +54,11 @@ pub(crate) struct RibSnapshot {
     pub(crate) prefixes_advertised: HashMap<IpAddr, usize>,
     /// Local TCP address per established peer, captured at connect time.
     ///
-    /// Used as the eBGP NEXT_HOP (RFC 4271 §5.1.3) instead of `local_bgp_id`
-    /// so the NEXT_HOP is the interface address reachable by the peer.
-    /// Stores the full `IpAddr` (v4 or v6, matching that peer's transport
-    /// session) — consumers extract the v4 variant specifically for IPv4
-    /// NEXT_HOP rewrite, falling back to `local_bgp_id` when the session's
-    /// local address is v6-only.
+    /// The address of ours each peer is sent as its next hop (RFC 4271
+    /// §5.1.3), in the family that matches the session's transport: read it
+    /// through [`own_next_hop_v4`](Self::own_next_hop_v4) and
+    /// [`own_next_hop_v6`](Self::own_next_hop_v6), which supply the fallback
+    /// for the other family (ADR-076).
     pub(crate) local_addrs: HashMap<IpAddr, IpAddr>,
     /// Peers configured with `next_hop_self = true`.
     ///
@@ -179,4 +180,43 @@ impl RibSnapshot {
     pub(super) fn reflector_cluster_id(&self) -> Option<u32> {
         (!self.rr_clients.is_empty()).then_some(self.cluster_id)
     }
+
+    /// The address of ours that `peer` is sent as the `NEXT_HOP` of an IPv4
+    /// route where this speaker puts its own (ADR-076): the session's local
+    /// address when the session runs over IPv4 (RFC 4271 §5.1.3, "the IP
+    /// address of the interface that the speaker uses to establish the BGP
+    /// connection"), else the BGP Identifier. An IPv4 route cannot carry the
+    /// IPv6 session address: that needs RFC 8950's Extended Next Hop Encoding,
+    /// which this speaker does not negotiate.
+    pub(crate) fn own_next_hop_v4(&self, peer: &IpAddr) -> Ipv4Addr {
+        match self.local_addrs.get(peer).map(IpAddr::to_canonical) {
+            Some(IpAddr::V4(address)) => address,
+            _ => self.local_bgp_id,
+        }
+    }
+
+    /// The address of ours that `peer` is sent as the next hop of an IPv6
+    /// route where this speaker puts its own (ADR-076): the session's local
+    /// address when the session runs over IPv6 and that address may stand
+    /// alone in the next hop (RFC 4271 §5.1.3), else `local_ipv6`. `None`:
+    /// this peer has no IPv6 next hop of ours, and routes that need one are
+    /// not sent to it.
+    ///
+    /// A link-local session address is never used: RFC 2545 §3 requires "the
+    /// global IPv6 address of the next hop, potentially followed by the
+    /// link-local IPv6 address", so a link-local address may only follow a
+    /// global one (issue #384).
+    pub(crate) fn own_next_hop_v6(&self, peer: &IpAddr) -> Option<Ipv6Addr> {
+        match self.local_addrs.get(peer).map(IpAddr::to_canonical) {
+            Some(IpAddr::V6(address)) if may_stand_alone_as_next_hop(address) => Some(address),
+            _ => self.local_ipv6,
+        }
+    }
+}
+
+/// Whether `address` may be the only address in an IPv6 next hop: not `::`
+/// (RFC 4271 §6.3, "a valid IP host address"), not multicast, and not
+/// link-local (RFC 2545 §3).
+fn may_stand_alone_as_next_hop(address: Ipv6Addr) -> bool {
+    !address.is_unspecified() && !address.is_multicast() && !address.is_unicast_link_local()
 }

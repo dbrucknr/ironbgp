@@ -1244,10 +1244,10 @@ async fn exact_does_not_bind_a_better_learned_route_ipv6() {
 
 /// §5.1.3's SHALL NOT when there is nothing to send instead: the required
 /// IPv6 next hop is the eBGP peer's own address, and the daemon has no IPv6
-/// address of its own configured (`local_ipv6` unset) to substitute. The
-/// route cannot be sent to that peer as required, so EXACT is refused before
-/// anything is committed (ADR-018), and the refusal says why. The session
-/// has its own local address, as a real IPv6 session always does.
+/// address of its own to substitute: `local_ipv6` is unset, and the session's
+/// local address is link-local, which RFC 2545 §3 does not let stand alone
+/// (ADR-076). The route cannot be sent to that peer as required, so EXACT is
+/// refused before anything is committed (ADR-018), and the refusal says why.
 #[tokio::test]
 async fn exact_ipv6_with_a_peers_own_address_and_no_local_ipv6_is_refused() {
     let v6_peer: IpAddr = "2001:db8::3".parse().unwrap();
@@ -1263,7 +1263,7 @@ async fn exact_ipv6_with_a_peers_own_address_and_no_local_ipv6_is_refused() {
         65003,
         90,
         &[Capability::MultiProtocol(AfiSafi::IPV6_UNICAST)],
-        Some("2001:db8::9".parse().unwrap()),
+        Some("fe80::9".parse().unwrap()),
     );
     let state = Arc::new(RwLock::new(state));
 

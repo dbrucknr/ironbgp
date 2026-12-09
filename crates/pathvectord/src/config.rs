@@ -194,15 +194,18 @@ pub struct DaemonConfig {
     /// development or testing without `CAP_NET_BIND_SERVICE`.
     #[serde(default = "default_bgp_listen_port")]
     pub bgp_port: u16,
-    /// Local IPv6 address used as `NEXT_HOP` when advertising IPv6 routes to
-    /// eBGP peers (RFC 4760 §4.3).
+    /// This daemon's IPv6 next hop for a session that has no IPv6 address of
+    /// its own to use: one over IPv4, or one whose local address is
+    /// link-local (ADR-076).
     ///
-    /// When absent, IPv6 routes are still received and stored in the local RIB
-    /// but are only propagated to iBGP peers (where NEXT_HOP is passed through
-    /// unchanged). Set this to enable full dual-stack eBGP.
-    ///
-    /// It is also the next hop of an IPv6 route originated with `next_hop`
-    /// `""` or `::`; while it is absent, such a route is sent to no peer.
+    /// Where the daemon sends its own address as an IPv6 next hop (toward an
+    /// eBGP peer, under `next_hop_self`, and for a route originated with
+    /// `next_hop` `""` or `::`), a session over IPv6 is sent its own local
+    /// address (RFC 4271 §5.1.3, RFC 4760 §3) and any other session this one.
+    /// While it is absent, a session over IPv4 that negotiates IPv6 unicast is
+    /// sent none of those routes; the daemon logs a WARN when such a session
+    /// comes up and sets `pathvectord_bgp_ipv6_next_hop_missing{peer}`. Set
+    /// it to send IPv6 routes over IPv4 sessions.
     ///
     /// ```toml
     /// [daemon]
@@ -1148,8 +1151,9 @@ pub struct PeerConfig {
     ///
     /// For IPv6 the preserved next hop is the global address the route was
     /// originated with (RFC 2545 §3); a route originated "from this speaker"
-    /// (`next_hop` empty or `::`) has none to preserve and is sent
-    /// `daemon.local_ipv6`, whatever this setting is.
+    /// (`next_hop` empty or `::`) has none to preserve and is sent our own
+    /// address (the session's, else `daemon.local_ipv6`, ADR-076), whatever
+    /// this setting is.
     #[serde(default, with = "originated_next_hop_text")]
     pub originated_next_hop_v6: OriginatedNextHop,
     /// Per-peer BGP hold time in seconds, overriding `daemon.hold_time`.
