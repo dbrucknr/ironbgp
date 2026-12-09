@@ -832,8 +832,18 @@ impl Fsm {
                     }
                 }
             }
-            // NOTIFICATION in OpenSent: clean up and go Idle (RFC 4271 §8.2.2 event 25).
-            FsmInput::MessageReceived(BgpMessage::Notification(_)) => {
+            // RFC 4271 §8.2.2 OpenSent, Event 24 (NotifMsgVerErr): "sets the
+            // ConnectRetryTimer to zero, releases all BGP resources, drops
+            // the TCP connection, and changes its state to Idle" — no
+            // NOTIFICATION. Any other NOTIFICATION is Event 25 (NotifMsg),
+            // which OpenSent lists among "any other event (Events 9, 11-13,
+            // 20, 25-28)": it "sends the NOTIFICATION with the Error Code
+            // Finite State Machine Error", RFC 6608 §4 subcode 1, Data the
+            // type of the unexpected message (3). Unlike OpenConfirm and
+            // Established, which close silently on Event 25. §6.4 only bars
+            // reporting an error *in* the received NOTIFICATION; a malformed
+            // one is `DecodeFailed` and gets nothing (`reply_in_open_sent`).
+            FsmInput::MessageReceived(BgpMessage::Notification(n)) if is_version_error(&n) => {
                 self.state = State::Idle;
                 vec![
                     FsmOutput::StopHoldTimer,
@@ -1659,6 +1669,13 @@ fn fsm_error(error: NotificationError, unexpected: &FsmInput) -> FsmOutput {
     }))
 }
 
+/// RFC 4271 §8.1.5: Event 24 (`NotifMsgVerErr`) is a NOTIFICATION "with
+/// \"version error\"" — OPEN Message Error, Unsupported Version Number
+/// (§6.2); every other received NOTIFICATION is Event 25 (`NotifMsg`).
+pub(crate) fn is_version_error(notification: &NotificationMessage) -> bool {
+    notification.error == NotificationError::OpenMessage(OpenMsgError::UnsupportedVersionNumber)
+}
+
 fn send_notification(notification: NotificationMessage) -> FsmOutput {
     FsmOutput::SendMessage(BgpMessage::Notification(notification))
 }
@@ -1704,6 +1721,9 @@ mod prop_tests;
 
 #[cfg(test)]
 mod update_error_tests;
+
+#[cfg(test)]
+mod notification_received_tests;
 
 #[cfg(test)]
 mod send_hold_tests;
