@@ -407,7 +407,6 @@ impl DaemonState {
             .collect();
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
-        let local_bgp_id = self.rib.local_bgp_id;
         let v4_deferred = self.selection_deferral.v4_deferred();
         for other_ip in other_peers {
             // RFC 4760 §8, ADR-055.
@@ -429,15 +428,7 @@ impl DaemonState {
             if !self.update_senders.contains_key(&other_ip) {
                 continue;
             }
-            let local_next_hop = self
-                .rib
-                .local_addrs
-                .get(&other_ip)
-                .and_then(|a| match a {
-                    IpAddr::V4(v4) => Some(*v4),
-                    IpAddr::V6(_) => None,
-                })
-                .unwrap_or(local_bgp_id);
+            let local_next_hop = self.rib.own_next_hop_v4(&other_ip);
             let other_next_hop_treatment = self.rib.next_hop_treatment_v4(&other_ip);
             let decisions: Vec<PrefixDecision> = affected
                 .iter()
@@ -477,7 +468,6 @@ impl DaemonState {
             .collect();
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
-        let local_ipv6 = self.rib.local_ipv6;
         let v6_deferred = self.selection_deferral.v6_deferred();
         for other_ip in other_peers {
             if !self.ipv6_capable_peers.contains(&other_ip) {
@@ -499,6 +489,7 @@ impl DaemonState {
                 continue;
             }
             let other_next_hop_treatment = self.rib.next_hop_treatment_v6(&other_ip);
+            let local_ipv6 = self.rib.own_next_hop_v6(&other_ip);
             let decisions_v6: Vec<PrefixDecisionV6> = affected
                 .iter()
                 .map(|&nlri| {
@@ -576,7 +567,6 @@ impl DaemonState {
 
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
-        let local_bgp_id = self.rib.local_bgp_id;
         let v4_deferred = self.selection_deferral.v4_deferred();
         for other_ip in established {
             let other_type = self
@@ -598,15 +588,7 @@ impl DaemonState {
             if !self.update_senders.contains_key(&other_ip) {
                 continue;
             }
-            let local_next_hop = self
-                .rib
-                .local_addrs
-                .get(&other_ip)
-                .and_then(|a| match a {
-                    IpAddr::V4(v4) => Some(*v4),
-                    IpAddr::V6(_) => None,
-                })
-                .unwrap_or(local_bgp_id);
+            let local_next_hop = self.rib.own_next_hop_v4(&other_ip);
             let other_next_hop_treatment = self.rib.next_hop_treatment_v4(&other_ip);
             let decisions: Vec<PrefixDecision> = stale
                 .iter()
@@ -653,7 +635,6 @@ impl DaemonState {
 
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
-        let local_ipv6 = self.rib.local_ipv6;
         let v6_deferred = self.selection_deferral.v6_deferred();
         for other_ip in established {
             let other_type = self
@@ -675,6 +656,7 @@ impl DaemonState {
                 continue;
             }
             let other_next_hop_treatment = self.rib.next_hop_treatment_v6(&other_ip);
+            let local_ipv6 = self.rib.own_next_hop_v6(&other_ip);
             let decisions_v6: Vec<PrefixDecisionV6> = stale
                 .iter()
                 .map(|&nlri| {

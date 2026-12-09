@@ -464,7 +464,6 @@ impl DaemonState {
             .collect();
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
-        let local_bgp_id = self.rib.local_bgp_id;
         // RFC 4724 §4.1: while the IPv4 selection-deferral gate is closed,
         // incremental propagation is suppressed the same way the initial
         // dump is — nothing is written to AdjRibOut until the gate opens.
@@ -476,15 +475,7 @@ impl DaemonState {
                 .get(&peer_ip)
                 .copied()
                 .unwrap_or(PeerType::External);
-            let local_next_hop = self
-                .rib
-                .local_addrs
-                .get(&peer_ip)
-                .and_then(|a| match a {
-                    IpAddr::V4(v4) => Some(*v4),
-                    IpAddr::V6(_) => None,
-                })
-                .unwrap_or(local_bgp_id);
+            let local_next_hop = self.rib.own_next_hop_v4(&peer_ip);
             let Some(export_policy) = self.export_policies.get(&peer_ip) else {
                 tracing::error!(peer = %peer_ip, "export_policies missing peer — skipping propagation");
                 continue;
@@ -654,7 +645,6 @@ impl DaemonState {
             .collect();
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
-        let local_ipv6 = self.rib.local_ipv6;
         let v6_deferred = self.selection_deferral.v6_deferred();
         for peer_ip in established_peers {
             let peer_type = self
@@ -674,6 +664,7 @@ impl DaemonState {
             let rr_clients = &self.rib.rr_clients;
             let loc_rib_v6 = &self.rib.loc_rib_v6;
             let next_hop_treatment = self.rib.next_hop_treatment_v6(&peer_ip);
+            let local_ipv6 = self.rib.own_next_hop_v6(&peer_ip);
             // RFC 4271 §9.2.1.1 is per destination, not per address family,
             // and RFC 4760 does not exempt MP_REACH_NLRI: same eBGP gate as
             // `propagate_to_all_peers`.
