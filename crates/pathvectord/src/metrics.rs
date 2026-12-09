@@ -23,6 +23,9 @@
 //                                                                      `replay_timeout` is off)
 //     pathvectord_replay_incomplete_seconds                         — how long it has waited for `CompleteReplay`, from the start
 //                                                                      of the hold; 0 once it came. Refreshed each heartbeat
+//     pathvectord_bgp_ipv6_next_hop_missing{peer}                    — 1 while the session is established with IPv6 unicast and
+//                                                                      this daemon has no IPv6 next hop to give the peer
+//                                                                      (ADR-076): IPv6 routes that need one are not sent to it
 //     pathvectord_bgp_outbound_pending_prefixes{peer, afi}           — prefixes owed to the Established session, not yet
 //                                                                      handed to its UPDATE queue (#281)
 //     pathvectord_bgp_outbound_oldest_pending_seconds{peer, afi}     — how long the oldest of them has waited (0 if none);
@@ -354,6 +357,13 @@ pub fn on_session_established(peer: IpAddr) {
     .set(ts);
 }
 
+/// Whether `peer`'s established session negotiated IPv6 unicast without an
+/// IPv6 next hop of ours to send it (ADR-076).
+pub fn set_ipv6_next_hop_missing(peer: IpAddr, missing: bool) {
+    metrics::gauge!("pathvectord_bgp_ipv6_next_hop_missing", "peer" => peer.to_string())
+        .set(if missing { 1.0_f64 } else { 0.0 });
+}
+
 /// The `reason` label of `pathvectord_bgp_sessions_terminated_total`, which
 /// logs that report a session's end also use.
 #[must_use]
@@ -381,6 +391,7 @@ pub fn on_session_terminated(peer: IpAddr, reason: &TerminationReason) {
     // Zero out per-peer RIB gauges so they don't show stale values.
     metrics::gauge!("pathvectord_bgp_adj_rib_in_prefixes", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("pathvectord_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
+    set_ipv6_next_hop_missing(peer, false);
 }
 
 pub fn on_route_update(peer: IpAddr) {
