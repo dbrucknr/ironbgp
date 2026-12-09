@@ -394,8 +394,10 @@ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.1
 
 <details><summary>Answer</summary>
 
-`ADV` is `1`: pathvectord advertised it, and `GetExportStatus` would say
-`ELIGIBLE` and `SENT`. FRR answers `% Network not in table`: its import policy
+`ADV` is `1`: the route is in pathvectord's outbox for the peer (`ADV`
+counts the Adj-RIB-Out, `fn sync_advertised` in `daemon/peer.rs`, so on its
+own it does not prove the UPDATE left), and once the session has taken the
+UPDATE, `GetExportStatus` would say `ELIGIBLE` and `SENT`. FRR answers `% Network not in table`: its import policy
 denied the route (`show bgp neighbors 198.51.100.2` counts it as `Inbound
 filtered`). Nothing is blocked. This is the tutorial's
 [Deny the route with policy](../tutorials/containerlab/index.md#deny-the-route-with-policy)

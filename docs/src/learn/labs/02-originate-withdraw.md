@@ -206,8 +206,13 @@ pathvector route withdraw 203.0.113.10/32
 ```
 
 **What you should see:** `ADV 1` in `pathvector peer list`, but `% Network
-not in table` at the router, and `Inbound filtered: 1`. pathvectord sent the
-route; the router received it and its import policy threw it away. The
+not in table` at the router, and `Inbound filtered: 1`. The router received
+the route, so pathvectord did send it, and the router's import policy threw
+it away. (`ADV` on its own only says the route is in pathvectord's outbox for
+that peer, the Adj-RIB-Out (`fn sync_advertised` in
+[`crates/pathvectord/src/daemon/peer.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/peer.rs));
+it can rise before the UPDATE is handed to the session. `Inbound filtered`
+is what proves it arrived.) The
 sender's view alone would have told you the block worked.
 [Chapter 6](../06-api-origination.md) makes the same point about what
 `GetExportStatus` can and cannot prove.

@@ -114,8 +114,8 @@ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" 
 
 **Predict:** does pathvectord send it? Does FRR keep it?
 
-**What you should see:** pathvectord advertised it (`ADV 1` in
-`pathvector peer list`): nothing in pathvectord's export path treats
+**What you should see:** pathvectord selected it for the router (`ADV 1` in
+`pathvector peer list`, which counts the peer's Adj-RIB-Out): nothing in pathvectord's export path treats
 BLACKHOLE specially. FRR answers `% Network not in table` and its
 `Inbound filtered` count rises: route-map `PV-IN-V4` permits only
 `64496:666`, and its `deny 100` drops everything else. The label is there;
@@ -175,8 +175,9 @@ forbids it (RFC 1997), or it may not be sent to this peer at all"
 (`enum ExportSuppression` in
 [`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/pathvector/blob/main/proto/pathvector/v1/management.proto)).
 
-Compare with step 2: there the sender's view (`ADV 1`) said "sent" and only
-the router knew it was dropped. Here the sender itself withheld it. Always
+Compare with step 2: there the sender's view (`ADV 1`) said "in the outbox",
+the router's `Inbound filtered` count showed it arrived, and only the router
+knew it was dropped. Here the sender itself withheld it. Always
 check both ends.
 
 ```sh

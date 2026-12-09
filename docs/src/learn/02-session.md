@@ -192,9 +192,11 @@ the session does **not** retry by itself. RFC 5492 §3 says such a peering
 "SHOULD NOT be re-established automatically", and `fn
 restarts_after_rejecting_open` encodes exactly that one exception.
 
-Not every capability problem rejects the session. If the peer does not list
-IPv4 unicast, the session still comes up, and pathvectord does not
-exchange IPv4 routes on it (`fn negotiates_ipv4_unicast` in `capabilities.rs`,
+Not every capability problem rejects the session. If the peer advertises at
+least one Multiprotocol capability but not IPv4 unicast, the session still
+comes up, and pathvectord does not exchange IPv4 routes on it. A peer that
+advertises no Multiprotocol capability at all is a plain BGP-4 speaker, and
+IPv4 unicast is negotiated with it (`fn negotiates_ipv4_unicast` in `capabilities.rs`,
 [ADR-055](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-055--ipv4-unicast-is-negotiated-per-session-an-open-with-no-multiprotocol-capability-negotiates-it)).
 
 ## "Still there?": the timers

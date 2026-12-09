@@ -106,7 +106,9 @@ docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.11
    discard route ([tutorial, section 6](../tutorials/containerlab/index.md#6-block-traffic-for-real)).
 
 Only the router's kernel table and the ping prove the block. `pathvector
-peer list` showing `ADV 1` proves only that the sign was sent.
+peer list` showing `ADV 1` proves even less than "sent": `ADV` is the count of routes in pathvectord's outbox for that peer (`fn sync_advertised` in `crates/pathvectord/src/daemon/peer.rs` reads the Adj-RIB-Out lengths), so it can rise before the UPDATE is handed to the session.
+`GetExportStatus` reports the handoff (`SENT`); only the router reports
+receipt.
 
 </details>
 
