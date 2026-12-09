@@ -191,7 +191,16 @@ So, from
    `CompleteReplay`, however long that takes.
 2. **The timeout only starts the sessions.** It exists because the router's own
    restart timer is running; sessions that start without End-of-RIB carry what
-   has been replayed so far and keep the rest of the router's stale copy.
+   has been replayed so far and keep the rest of the router's stale copy,
+   **but only if the new process sets the F bit** in its OPEN. By default it
+   does not: `fn first_open_forwarding` in
+   [`crates/pathvectord/src/daemon/gr_local.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/gr_local.rs)
+   returns `NotPreserved` unless `forwarding_state_after_restart` is on and
+   the previous stop was planned, or `forwarding_state_after_crash` is on and
+   the originated-route store was read intact. With the F bit clear, RFC 4724
+   §4.2 has the router delete every stale route as soon as the session is
+   back, End-of-RIB or not, so unreplayed blocks are lifted. See
+   [chapter 7](07-restart.md).
 3. **A late `CompleteReplay` sends End-of-RIB after everything accepted before
    it.** The `ReplayBarrier` in `outbound_queue.rs` makes the pump wait for
    every prefix whose change was accepted before the call. This is an
@@ -229,6 +238,10 @@ is holding: only `CompleteReplay` or the timeout start sessions then.
  ──────────                              ────────────────────────────────         ───────────
                                          start: sessions HELD, EoR withheld       keeps our old
                                          log: "holding BGP sessions"              routes, stale
+                                         (F bit set only with forwarding_state_after_restart
+                                          after a planned stop, or _after_crash with an
+                                          intact store; otherwise the router drops its
+                                          stale copy when the session returns)
  ListOriginatedRoutes ─────────────────▶ empty table, new daemon_instance_id
  OriginateRoutes (batch 1..n) ─────────▶ Loc-RIB filled; each answered "OK"
  CompleteReplay(instance id) ──────────▶ gate released; sessions start

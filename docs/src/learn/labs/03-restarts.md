@@ -8,8 +8,9 @@
 > the lab. The deploy, originate and `vtysh` commands come from the
 > [containerlab tutorial](../../tutorials/containerlab/index.md), whose
 > output was recorded from real runs; the stop, kill and restart commands
-> (`docker stop`, `docker kill`, `docker inspect`, and `containerlab start`
-> after them) and the `N bit` line of FRR's output are new here. Every "What
+> (`docker stop`, `docker kill`, `docker inspect`, and the
+> `containerlab stop`/`start --node speaker` pair the tutorial uses, here used
+> for a `retain` stop) and the `N bit` line of FRR's output are new here. Every "What
 > you should see" below is a prediction derived from the code and the RFCs,
 > not a recorded output. One known risk is described under
 > [A caveat about this topology](#a-caveat-about-this-topology): read it
@@ -202,8 +203,19 @@ docker exec clab-pv-frr-block-router ip route show exact 203.0.113.10/32
 **Predict:** same questions. If FRR showed `N bit: True` in step 1, what does
 pathvectord send this time? If it did not, what then? Does the route stay?
 
+This time stop the node with containerlab, not with `docker stop`.
+`containerlab stop --node speaker` parks the node's links so that
+`containerlab start --node speaker` in step 3 can restore them; a plain
+`docker stop` destroys the speaker's end of the link, and the speaker's
+entrypoint (`lab/common/speaker/entrypoint.sh`) waits for `eth1` before it
+runs pathvectord, so a node stopped that way cannot come back with a session.
+The tutorial uses this same stop/start pair. Like `docker stop`, it stops the
+container, which delivers SIGTERM to pathvectord (an assumption about
+containerlab's runtime this lab has not yet confirmed; the `pathvectord
+stopped` log line below shows whether a SIGTERM arrived).
+
 ```sh
-docker stop clab-pv-frr-block-speaker
+PV_LAB_SPEAKER_CONF=/tmp/pv-labs/retain.toml containerlab stop -t topology.clab.yml --node speaker
 docker inspect --format '{{.State.ExitCode}}' clab-pv-frr-block-speaker
 docker logs clab-pv-frr-block-speaker 2>&1 | grep -E "closing without a NOTIFICATION|pathvectord stopped"
 docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
@@ -236,8 +248,9 @@ the stale routes. Run the last two commands again after two minutes.)
 
 ### Step 3: bring it back, and see why that is not enough
 
-Start the speaker again. `containerlab start` re-creates the node's links,
-which a plain `docker start` would not:
+Start the speaker again. `containerlab start` restores the links that
+`containerlab stop` parked in step 2; it would not restore links after a
+plain `docker stop`:
 
 ```sh
 PV_LAB_SPEAKER_CONF=/tmp/pv-labs/retain.toml containerlab start -t topology.clab.yml --node speaker
