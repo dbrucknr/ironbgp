@@ -4567,6 +4567,9 @@ The clauses, read from the RFC text:
 2. **IPv4 route:** the session's local address when the session runs over IPv4; otherwise the
    router ID (RFC 8950 is not negotiated, so the IPv6 session address cannot be used). The
    daemon logs at INFO when a session over IPv6 negotiates IPv4 unicast. Unchanged in effect.
+   RFC 6286 §2.1 made the BGP Identifier "a 4-octet, unsigned, non-zero integer", not
+   necessarily an address, so this fallback is right only where `bgp_id` is an IPv4 address
+   of this speaker that the peer can reach. An IPv4 session needs no such care.
 3. **IPv6 route:** the session's local address when the session runs over IPv6 and that
    address may stand alone in the next hop (not `::`, multicast or link-local); otherwise
    `[daemon] local_ipv6`. The session's address wins over `local_ipv6`: RFC 4271 §5.1.3's
