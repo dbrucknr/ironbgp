@@ -135,12 +135,12 @@ async fn holds(daemon: &mut Daemon) -> bool {
         .await
         .unwrap()
         .iter()
-        .any(|route| route.prefix.to_string() == PREFIX)
+        .any(|route| route.prefix == *PREFIX)
 }
 
 /// `pathvectord_bgp_sessions_terminated_total` for the peer and `reason`; 0
 /// before the first.
-async fn terminations(daemon: &Daemon, reason: &str) -> f64 {
+async fn terminations(daemon: &Daemon, reason: &str) -> u64 {
     let text = scrape(LOOPBACK, daemon.metrics_port)
         .await
         .expect("the metrics endpoint answers");
@@ -153,8 +153,8 @@ async fn terminations(daemon: &Daemon, reason: &str) -> f64 {
             line.rsplit(' ')
                 .next()
                 .unwrap()
-                .parse::<f64>()
-                .expect("a sample's value is a number")
+                .parse::<u64>()
+                .expect("a counter's value is a whole number")
         })
         .sum()
 }
@@ -168,7 +168,7 @@ async fn classified(daemon: &Daemon) -> (&'static str, Instant) {
         let notification = terminations(daemon, "notification").await;
         let unclean = terminations(daemon, "unclean").await;
         let seen = Instant::now();
-        let counts = (notification.round() as u64, unclean.round() as u64);
+        let counts = (notification, unclean);
         match counts {
             (1, 0) => return ("notification", seen),
             (0, 1) => return ("unclean", seen),

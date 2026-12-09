@@ -1145,10 +1145,12 @@ impl Session {
     async fn read_until_closed(&mut self) {
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         loop {
-            match tokio::time::timeout_at(deadline, self.reader.next()).await {
-                Err(_) => panic!("the daemon did not close the connection"),
-                Ok(None | Some(Err(_))) => return,
-                Ok(Some(Ok(_))) => {}
+            match tokio::time::timeout_at(deadline, self.reader.next())
+                .await
+                .expect("the daemon did not close the connection")
+            {
+                None | Some(Err(_)) => return,
+                Some(Ok(_)) => {}
             }
         }
     }
