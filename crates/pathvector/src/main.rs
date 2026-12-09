@@ -34,6 +34,7 @@ mod connection;
 mod dashboard;
 mod error;
 mod output;
+mod stdout;
 
 use std::net::IpAddr;
 
@@ -51,6 +52,7 @@ use cli::{
 use client_trait::DaemonClient;
 use connection::Transport;
 use error::CliError;
+use stdout::outln;
 
 /// Printed after a change the daemon does not save.
 const EPHEMERAL: &str = "note: ephemeral, lost when pathvectord restarts";
@@ -201,7 +203,7 @@ where
                             originated_next_hop_v6: originated_next_hop_v6.unwrap_or_default(),
                         })
                         .await?;
-                    println!("Peer {ip} added.");
+                    outln!("Peer {ip} added.");
                     eprintln!("{SAVED_UNLESS_STATIC}");
                 }
                 PeerCommands::Remove { peer } => {
@@ -211,7 +213,7 @@ where
                         ))
                     })?;
                     client.remove_peer(ip).await?;
-                    println!("Peer {ip} removed.");
+                    outln!("Peer {ip} removed.");
                     eprintln!("{SAVED_UNLESS_STATIC}");
                 }
             }
@@ -238,7 +240,7 @@ where
                 }
                 RouteCommands::Best { prefix } => match client.get_best_route(&prefix).await? {
                     Some(route) => output::print_route_detail(&route),
-                    None => println!("No route for {prefix}."),
+                    None => outln!("No route for {prefix}."),
                 },
                 RouteCommands::Candidates { prefix } => {
                     let routes = client.list_candidates(&prefix).await?;
