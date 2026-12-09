@@ -2523,7 +2523,9 @@ Rejected:
 ## ADR-058 — A retired session ends at once; its connection is drained, bounded and owned, until the peer ends it
 
 **Date:** 2026-12
-**Status:** Accepted (issue #344)
+**Status:** Accepted (issue #344). Decision 4 is amended by ADR-075: shutdown holds the drains until a
+grace before the whole `shutdown_deadline`, not its sessions' half, and a `withdraw` stop with
+`unconfirmed` above 0 exits 3
 
 ### Context
 
@@ -4416,3 +4418,104 @@ it is not in the pump's holds (ADR-022/071). The target disk is not this one.
   shortfall, nothing installed again) and removed the withdrawn block at End-of-RIB. The
   same session's `sigkill` with F = 0 lost most of the largest table. One software release
   of the target router's OS, not the target router.
+
+---
+
+## ADR-075 — A stop gives its peers until just before the deadline to end their side, and a `withdraw` stop that cannot confirm one exits 3
+
+**Date:** 2026-12-09
+**Status:** Accepted for the bound. The exit status (decision 4) is proposed, pending the
+owner's veto. Amends ADR-058 decision 4 and its consequence that `unconfirmed` leaves the
+exit status alone. Follows #344.
+
+### Context
+
+An IOS-XR lab run (a Graceful Restart helper without "N", about 2.9M IPv4 routes, one eBGP
+session) stopped the daemon in `withdraw` mode three times. Once, the router kept our routes
+as stale until its restart timer ran out instead of removing them at the stop. The daemon had
+written its Cease, logged "close drain expired, NOTIFICATION delivery not confirmed", counted
+`pathvector_session_close_drain_expired_total`, and exited 0.
+
+What the connection does, read from the code and checked over loopback TCP
+(`pathvector-session/tests/close_drain_no_reset.rs`):
+
+- A retired session writes the NOTIFICATION, ends its sending direction (a FIN) and hands
+  the connection to `CloseDrains`. The drain reads and discards whatever arrives
+  (`discard_until_closed`, raw 4 KiB reads) until the peer's FIN, a read error or its
+  deadline. Ended by the peer's FIN, it closes with nothing unread, after which the peer
+  can send nothing more: no reset is possible. A KEEPALIVE the peer sends meanwhile is read
+  and acknowledged, not reset.
+- When the deadline passes first, the connection is closed with the peer still able to send.
+  RFC 9293 §3.6.1: "if new data is received after CLOSE is called, its TCP implementation
+  SHOULD send a RST to show that data was lost (SHLD-3)". Linux does
+  (`data_after_a_drain_gave_up_is_answered_with_a_reset`). The peer's TCP then flushes its
+  queues (§3.10.7.4: "All segment queues should be flushed"), so a Cease it had not yet read
+  is lost, and RFC 4724 §4.2 has it "retain the routes received from the peer ... as stale".
+  The process exiting closes every connection the same way.
+- The drain's deadline was the session's close deadline (`CLOSE_FLUSH_TIMEOUT`, 5 s from the
+  close, writing included), and shutdown stopped waiting at the sessions' half of
+  `shutdown_deadline` (2.5 s by default). So the drain was bounded by the smaller of the
+  two, and raising `shutdown_deadline` above 10 s did not lengthen it at all.
+
+A busy router reads a Cease after everything queued ahead of it. How long that takes depends
+on the router and its load, not on anything the daemon knows, so no fixed value is right.
+
+### Decision
+
+1. **The bound is derived from `shutdown_deadline`.** Before anything is closed, shutdown holds
+   every drain, running or still to start, to one deadline: a grace (250 ms,
+   `coordinator::GRACE`) before the end of `shutdown_deadline`, and never before the
+   sessions' half (`CloseDrains::hold_until`, `Sessions::hold_drains`). The held deadline
+   replaces each drain's own, later or earlier. Shutdown waits for the drains (`confirm`)
+   beside the kernel step, not after it, so the stop is no longer than before for a peer that
+   ends its side, and never longer than `shutdown_deadline`. With the default 5 s a peer now
+   has 4.75 s from the signal, not 2.5 s; with 30 s, 29.75 s, not 5 s.
+
+   Considered and not chosen: a separate `close_drain` setting (a second number that has to
+   fit inside the first, whose only sensible value is "whatever the stop has left"), and a
+   larger fixed value (a guess at one router's speed). `shutdown_deadline` is already the
+   number the operator sets for "how long may a stop take", and the one the service
+   manager's stop timeout has to exceed.
+2. **What the bound protects, and what happens past it.** Invariant: a stop never takes longer
+   than `shutdown_deadline`, and within it every peer that ends its side is confirmed, however
+   slowly it reads. The bound decides only how long a slow peer is waited for. Past it the
+   connection is closed, the expiry is logged per peer and counted, and a `withdraw` stop
+   exits 3 (decision 4). That is safe in this sense: the NOTIFICATION was written, and a
+   connection closed with nothing unread is not reset, so the kernel goes on sending the
+   Cease; only data the peer sends after the close draws a reset. At worst a Graceful Restart
+   peer keeps our routes as stale until its restart timer ends (at most the Restart Time we
+   advertised, `graceful_restart_time`, or its own stale timer), and a peer without Graceful
+   Restart removes them on the reset anyway. That outcome is bounded and is reported, never
+   silent.
+3. **At expiry, what has arrived is read once more before the close,** so that the close
+   itself is not a reset (RFC 9293 SHLD-3, "received data is still pending").
+4. **A `withdraw` stop with an unconfirmed peer exits 3** (`EXIT_UNCONFIRMED_WITHDRAWAL`) when
+   it is otherwise complete. Status 1 (something not done: a NOTIFICATION not written, a
+   session outstanding, a kernel route not removed) takes precedence. `retain` is not
+   affected: a peer that keeps our routes keeps them with or without the Cease, and one that
+   does not keep them drops them on a reset too. The WARN lines and the counter stay. To
+   revert to exit 0, delete the match arm marked ADR-075 in `Stopped::exit_code`; the tests
+   that assert 3 say so.
+5. **Removing a peer at runtime is unchanged:** its drain keeps `CLOSE_FLUSH_TIMEOUT`. The
+   process stays up, and an expiry is logged and counted.
+
+### Consequences
+
+- A stop whose peer never ends its side takes `shutdown_deadline` less 250 ms (it took half).
+  A stop whose peers all end their side is no slower.
+- `shutdown_deadline` is now the knob for a slow peer. For the deployment profile it should
+  be set from a measurement of how long the router takes to end its side after a Cease at
+  full table, which has not been made (PRODUCTION_READINESS.md, PR-3). The pilot runbook's
+  20 s gives a peer 19.75 s.
+- The service manager must allow more than `shutdown_deadline` for a stop: systemd's
+  `TimeoutStopSec` (90 s by default) and a container runtime's stop timeout (10 s by default
+  for Docker) must exceed it, or the daemon is killed mid-stop. Exit 3 is a failure to
+  systemd; an operator who wants it otherwise can list it in `SuccessExitStatus=`. systemd
+  does not restart a unit it stopped itself, so `Restart=on-failure` does not restart a
+  `systemctl stop` that ends in 3.
+- Tests: `close_drain_no_reset` (no reset while the drain reads; control: a reset after a
+  drain gave up); `shutdown_drain_tests` (the held deadline, its outlasting the close deadline,
+  a drain expired before the stop not counted, the counter); `coordinator` (the bound and the
+  wait beside the kernel); `bootstrap::exit_code_tests`; `tests/shutdown.rs`
+  (`withdraw_stop_exits_3_*`, `withdraw_stop_exits_0_when_the_peer_speaks_*`,
+  `retain_stop_exits_0_*`).

@@ -158,7 +158,23 @@ NOTIFICATION), then handles its kernel routes per `shutdown_mode`:
 | `withdraw` (default) | every route the daemon installed is removed | is told to flush our routes |
 | `retain` | pending changes applied, routes left in place until the next start removes them | keeps our routes as stale until we return or its timers expire |
 
-Exit status 0 means every step finished in time. The full sequence, the
+Each closed connection is then read until the peer ends its side, which it does
+once it has read the NOTIFICATION, until 250 ms before `shutdown_deadline`. A
+peer that has not by then may not have read it, and a Graceful Restart peer that
+sees the connection reset instead keeps our routes as stale until its restart
+timer ends. The daemon logs `close drain expired, NOTIFICATION delivery not
+confirmed` and counts `pathvector_session_close_drain_expired_total`. A router
+busy with a large table can take seconds to read a Cease: give it a
+`shutdown_deadline` that covers it, and keep the service manager's stop timeout
+(systemd `TimeoutStopSec`, a container runtime's stop timeout) above that.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Every step finished in time, and every peer ended its side (or the mode is `retain`) |
+| 1 | Something was not done: a NOTIFICATION not written, a session still closing, a kernel route not removed or a kernel change not applied, or time ran out. Also a second SIGTERM or SIGINT |
+| 3 | A `withdraw` stop that did everything else, but a peer had not ended its side by the deadline: it may still hold our routes as stale. Proposed (ADR-075), pending the owner's veto |
+
+The full sequence, the
 NOTIFICATION each kind of peer gets, and what a stop does not cover (SIGKILL,
 a crash, a lost task):
 [Stopping pathvectord](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#stopping-pathvectord).

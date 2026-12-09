@@ -18,7 +18,8 @@
 //!   dump in progress is abandoned, not finished;
 //! - what peers send meanwhile is read and discarded, also after a session
 //!   has retired: its connection is drained until the peer ends it, for
-//!   every session at once and within the sessions' budget (ADR-058).
+//!   every session at once, until a grace before the shutdown deadline
+//!   (ADR-058, ADR-075).
 //! - changes waiting for the kernel are discarded when withdrawing and applied
 //!   when retaining (`fib::FibManager::finish`).
 
@@ -209,15 +210,31 @@ impl Sessions for DaemonSessions {
             );
         }
 
-        // The retired sessions' connections, those of peers removed earlier
-        // among them, close once their peers have ended them: all at once,
-        // within what is left of the same budget (ADR-058). A session that
-        // reported `Retired` handed its connection over first, so none is
-        // missed.
-        let unconfirmed = match timeout_at(until, self.close_drains.wait()).await {
-            Ok(()) => 0,
-            Err(_) => self.close_drains.in_progress(),
-        };
+        // Their connections are drained until the peers end them; the
+        // coordinator waits for that beside the kernel step (`confirm`).
+        Closed {
+            clean: closed,
+            undelivered,
+            outstanding,
+            unconfirmed: 0,
+        }
+    }
+
+    fn hold_drains(&self, until: Instant) {
+        self.close_drains.hold_until(until);
+    }
+
+    /// The retired sessions' connections, those of peers removed earlier among
+    /// them, close once their peers have ended them: all at once, by the held
+    /// deadline (ADR-058, ADR-075). A session that reported `Retired` handed
+    /// its connection over first, so none is missed.
+    async fn confirm(&self, until: Instant) -> usize {
+        let _ = timeout_at(until, self.close_drains.wait()).await;
+        // Read in this order, a drain that expires between the two reads is
+        // counted twice rather than not at all. Every drain ends by the held
+        // deadline, before `until`, so normally none is still in progress.
+        let in_progress = self.close_drains.in_progress();
+        let unconfirmed = in_progress + self.close_drains.expired_since_hold();
         if unconfirmed > 0 {
             tracing::warn!(
                 unconfirmed,
@@ -226,12 +243,7 @@ impl Sessions for DaemonSessions {
                  have the connections reset"
             );
         }
-        Closed {
-            clean: closed,
-            undelivered,
-            outstanding,
-            unconfirmed,
-        }
+        unconfirmed
     }
 }
 

@@ -132,7 +132,7 @@ remote_as = 65001
 | `fib_install` | `bool` | `true` | Whether routes are installed into the kernel (Linux). `false` needs no journal, and cannot be combined with `fib_required = true` |
 | `fib_journal` | path | `<config file>.fib-journal` | Record of the kernel routes this daemon added. Must be writable and used by one daemon only. See [Routes the daemon did not add](#routes-the-daemon-did-not-add) |
 | `restarting` | `bool` | `false` | Set to `true` when restarting pathvectord to set the RFC 4724 Restart State (R) bit, so peers do not wait for our End-of-RIB before advertising to us. It does not affect the Forwarding State bit. Remove after restart. Ignored when `graceful_restart_time = 0` |
-| `shutdown_deadline` | `u16` | `5` | Seconds, 1 to 300, that stopping on SIGINT or SIGTERM may take in all. Peers get half of it, the kernel routes the rest. The default is below the ten seconds a container runtime waits. See [Stopping pathvectord](#stopping-pathvectord) |
+| `shutdown_deadline` | `u16` | `5` | Seconds, 1 to 300, that stopping on SIGINT or SIGTERM may take in all. Sessions get half of it to write their NOTIFICATIONs; peers then get until 250 ms before the end to read them and end their side, while the kernel routes are handled. Raise it for a peer that is slow to read a Cease (a router busy with a large table), and keep the service manager's stop timeout above it. The default is below the ten seconds a container runtime waits. See [Stopping pathvectord](#stopping-pathvectord) |
 | `shutdown_mode` | `"withdraw"` \| `"retain"` | `"withdraw"` | What happens to the routes the daemon installed in the kernel when it stops: removed, or left. Also what a Graceful Restart peer is told, and so whether it keeps our routes. See [Stopping pathvectord](#stopping-pathvectord) |
 | `shutdown_message` | string | — | The reason sent to every peer without a `shutdown_message` of its own, at most 128 bytes, no control characters (RFC 9003 §2, §6). Omitted: none is sent |
 | `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux, IPv6 peer). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
@@ -526,9 +526,12 @@ SIGTERM and SIGINT are the same request. The daemon does this, in this order, in
    when this daemon, or another speaker, comes back.
 4. **Every session is closed at once**, with a NOTIFICATION or (one case, below) without, and
    the daemon waits until each session has written what it owed to the connection and closed
-   it, or given up: a peer that does not take it within 5 seconds has its connection reset.
-   Written means handed to the operating system before the close (RFC 4271 §3 assumes TCP then
-   delivers it), not that the peer has read it:
+   it, or given up: a peer that does not take it within 5 seconds, or the sessions' half of
+   `shutdown_deadline` if that is shorter, has its connection reset. Written means handed to
+   the operating system before the close (RFC 4271 §3 assumes TCP then delivers it), not that
+   the peer has read it. Each connection is then read, and what arrives discarded, until the
+   peer ends its side, which it does once it has read the NOTIFICATION; see
+   [Did the peer read it?](#did-the-peer-read-the-notification) below:
 
    | `shutdown_mode` | Graceful Restart peer **with** "N" | Graceful Restart peer **without** "N" | Peer without Graceful Restart |
    |---|---|---|---|
@@ -569,12 +572,30 @@ SIGTERM and SIGINT are the same request. The daemon does this, in this order, in
    costs more than a stale route for the seconds that the daemon is away.
 6. The process exits.
 
-**Exit status.** `0` when each step finished within the deadline, or when the stop came
-before any session started (no peer was dialled). `1` when a session had not finished
-closing or could not write its NOTIFICATION, a kernel route could not be removed (`withdraw`)
-or a kernel change could not be applied (`retain`), or time ran out: the log (`ERROR`) says which and
-how many, and what a peer was not told it learns from the connection closing. A **second**
-SIGTERM or SIGINT while the daemon is stopping ends it at once with status `1`.
+**Did the peer read the NOTIFICATION?** Only the peer ending its side of the connection
+says so. Until then the daemon keeps reading the connection, for every peer at once and
+beside the kernel step, until 250 ms before `shutdown_deadline` (ADR-075). A connection
+closed while the peer can still send is reset by the first thing the peer sends next (RFC
+9293 §3.6.1, SHLD-3), and a reset makes the peer's TCP discard what it had not read: a
+Graceful Restart peer that loses the Cease that way keeps our routes as stale until its
+restart timer ends (RFC 4724 §4.2), instead of removing them. A peer that has not ended its
+side by then is logged at `WARN` (`close drain expired, NOTIFICATION delivery not confirmed`)
+and counted (`pathvector_session_close_drain_expired_total{peer}`). A router busy with a
+large table can take seconds to read a Cease: give it a `shutdown_deadline` that covers it.
+
+**Exit status.**
+
+| Status | Meaning |
+|---|---|
+| `0` | Each step finished within the deadline, and every peer ended its side (or the mode is `retain`). Also a stop that came before any session started (no peer was dialled) |
+| `1` | A session had not finished closing or could not write its NOTIFICATION, a kernel route could not be removed (`withdraw`) or a kernel change could not be applied (`retain`), or time ran out. The log (`ERROR`) says which and how many; what a peer was not told it learns from the connection closing. Also a **second** SIGTERM or SIGINT while the daemon is stopping, which ends it at once |
+| `3` | A `withdraw` stop that did everything else, but where a peer had not ended its side of the connection by the deadline, so it may not have read its NOTIFICATION (ADR-075). The `ERROR` line says `NOTIFICATION delivery not confirmed`; check that peer for our routes kept as stale, and consider a longer `shutdown_deadline`. Status `1` takes precedence. Proposed, pending the owner's veto: until then, treat `3` as a warning about the peers, not about the daemon |
+
+Under systemd, set `TimeoutStopSec` above `shutdown_deadline` (the default 90 s is above the
+default 5 s; a raised deadline may need more), or the daemon is killed mid-stop. A container
+runtime's stop timeout (10 s by default for Docker) likewise. systemd treats `3` as a failure;
+list it in `SuccessExitStatus=` if that is not wanted. systemd does not restart a unit it
+stopped itself, so `Restart=on-failure` does not restart a `systemctl stop` that ends in `3`.
 
 **A stop during startup** does not start any session: the signal is acted on after every
 required listener is bound and before the first session is started. Nothing is dialled

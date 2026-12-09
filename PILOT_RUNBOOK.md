@@ -67,7 +67,7 @@ current state in the linked gate or issue, not here.
 | Comparison with the incumbent ([#284]) | Shadow comparison (section 3) is a manual version of it | [#284] |
 | Capacity and soak ([#286], PR-6) | The 24-hour soak is outstanding | [PR-6](PRODUCTION_READINESS.md#pr-6-produce-sustained-churn-and-soak-evidence), [#286] |
 | Management plane, PR-2 ([#232]) | Implemented, with accepted limits (certificates read only at startup, no CRL) | [PR-2](PRODUCTION_READINESS.md#pr-2-secure-the-management-plane) |
-| Coordinated shutdown, PR-3 ([#233]) | Section 4 and 5 rely on it. Not covered: [#342], [#343]. Since [#344] a NOTIFICATION is no longer lost to a reset when the peer is still sending; a drain that times out is logged and counted (ADR-058). A Graceful Restart router without "N" keeps our routes across a `retain` stop since [#340] (no NOTIFICATION; shown with GoBGP, not the router) | [PR-3](PRODUCTION_READINESS.md#pr-3-implement-coordinated-startup-and-graceful-shutdown) |
+| Coordinated shutdown, PR-3 ([#233]) | Section 4 and 5 rely on it. Not covered: [#342], [#343]. Since [#344] a NOTIFICATION is no longer lost to a reset when the peer is still sending; a drain that times out is logged and counted (ADR-058), and on a `withdraw` stop exits `3` (ADR-075). A Graceful Restart router without "N" keeps our routes across a `retain` stop since [#340] (no NOTIFICATION; shown with GoBGP, not the router) | [PR-3](PRODUCTION_READINESS.md#pr-3-implement-coordinated-startup-and-graceful-shutdown) |
 | Readiness, PR-5 ([#235]) | A dead session task is detected, not recovered ([#223]) | [PR-5](PRODUCTION_READINESS.md#pr-5-supervise-required-background-tasks-and-expose-meaningful-readiness) |
 | Advertise only what is forwarded, PR-12 ([#317]) | Relevant only with `fib_install = true` (section 2) | [PR-12](PRODUCTION_READINESS.md#pr-12-do-not-advertise-what-the-host-does-not-forward) |
 | Upgrade and rollback contracts, PR-8 ([#238]) | Section 5. This runbook does not satisfy PR-8's "operator runbook" criterion: it covers a pilot rollback, not version compatibility | [PR-8](PRODUCTION_READINESS.md#pr-8-define-compatibility-upgrade-and-rollback-contracts), [#238] |
@@ -240,7 +240,7 @@ first.
 | Setting | Meaning | Default |
 |---|---|---|
 | `shutdown_mode` | `"withdraw"`: kernel routes removed, and every peer flushes our routes at once (Hard Reset where "N" was exchanged, Cease otherwise). `"retain"`: kernel routes kept; a Graceful Restart peer keeps our routes as stale: with "N" it is sent the plain Cease ([RFC 8538] §4), without "N" the connection is closed with **no NOTIFICATION**, since any NOTIFICATION would make it flush ([RFC 4724] §4: "the normal BGP procedures MUST be followed when the TCP session terminates due to the sending or receiving of a BGP NOTIFICATION message"; §4.2 retains on a TCP termination; [#340]). A peer without Graceful Restart is sent the Cease and flushes. Full matrix in the [README](crates/pathvectord/README.md#stopping-pathvectord) | `"withdraw"` |
-| `shutdown_deadline` | Seconds, 1–300, for the whole stop | `5` |
+| `shutdown_deadline` | Seconds, 1–300, for the whole stop. The router gets until 250 ms before it to read the Cease and end its side of the connection (ADR-075): set it above the time the router takes for that at full table, which has not been measured, and set the unit's `TimeoutStopSec` above it | `5` |
 | `shutdown_message` | [RFC 9003] reason sent to peers when the daemon stops; `RemovePeer` sends Cease / Peer De-configured with no reason (ADR-024) | none |
 
 *Test* `crates/pathvectord/tests/shutdown.rs`
@@ -384,7 +384,7 @@ complete **first**, then remove `pathvectord`.
 | 2 | Replay the full desired set to the incumbent and read its RIB back; it must equal the desired set | NOT yet rehearsed |
 | 3 | At the router, confirm the incumbent's neighbour holds every block (prefix, next hop, communities), and that those routes are the ones enforced, or would be if `pathvectord`'s were gone | NOT yet rehearsed; router side **unverified** ([#287]) |
 | 4 | Stop the controller writing to `pathvectord` | NOT yet rehearsed |
-| 5 | `systemctl stop` (SIGTERM) with `shutdown_mode = "withdraw"`: sessions closed with Cease / Administrative Shutdown, inside a Hard Reset where "N" was exchanged, so a router following [RFC 8538] §3.1 flushes `pathvectord`'s routes at once (a router without "N" flushes on the Cease, [RFC 4724] §4); kernel routes removed; exit `0` if clean | verified by *test* `crates/pathvectord/tests/shutdown.rs` (against a test peer, not the router) |
+| 5 | `systemctl stop` (SIGTERM) with `shutdown_mode = "withdraw"`: sessions closed with Cease / Administrative Shutdown, inside a Hard Reset where "N" was exchanged, so a router following [RFC 8538] §3.1 flushes `pathvectord`'s routes at once (a router without "N" flushes on the Cease, [RFC 4724] §4); kernel routes removed; exit `0` if clean. **Exit `3`**: the router had not ended its side of the connection by `shutdown_deadline`, so it may not have read the Cease; in an IOS-XR lab run that happened once in three stops at about 2.9M routes, and the router kept our routes as stale until its restart timer ended. Check it at step 6, and expect to wait out that timer | verified by *test* `crates/pathvectord/tests/shutdown.rs` (against a test peer, not the router) |
 | 6 | At the router, `pathvectord`'s neighbour is down and holds nothing; every block is still enforced through the incumbent | NOT yet rehearsed |
 | 7 | Remove `pathvectord`'s neighbour from the router, or leave it down. Disable the unit so it does not start again | NOT yet rehearsed |
 
@@ -549,6 +549,8 @@ blocks (the incumbent during the pilot, or a second `pathvectord`; [#285]), as i
 - [#343]: an exit after losing a required task sends no NOTIFICATION; so do SIGKILL and a crash,
   after which the router retains our routes as for any lost session.
 - [#223]: a dead session task is reported, not recovered.
+- ADR-075: how long the router takes to read a Cease and end its side at full table is not
+  measured, so the `shutdown_deadline` that avoids exit `3` is not known yet.
 
 ---
 

@@ -11,7 +11,11 @@
 //!    sent after this can contradict the NOTIFICATION.
 //! 3. **Close the sessions** ([`Sessions::close`]) within the sessions' share
 //!    of the deadline, and learn which wrote their NOTIFICATION before closing.
-//! 4. **Finish the kernel routes** ([`Kernel::finish`]) within what remains.
+//! 4. **Finish the kernel routes** ([`Kernel::finish`]) within what remains,
+//!    and meanwhile **wait for the peers to end their side** of the closed
+//!    connections ([`Sessions::confirm`]), until just before the deadline
+//!    (ADR-075): a peer that has not yet read its NOTIFICATION gets all the
+//!    time the stop has, not only the sessions' share.
 //!
 //! A step that runs out of time is abandoned and the next one still runs: a
 //! stuck session does not leave routes in the kernel that could have been
@@ -46,9 +50,11 @@ pub struct Closed {
     /// direction, but whose peer had not ended its own when the time was up
     /// (ADR-058): what the peer still sends may have the connection reset,
     /// and whether the NOTIFICATION reached it is not confirmed. Counts
-    /// retirements before the shutdown too, such as a removed peer's. Reported,
-    /// and does not make the shutdown incomplete: the NOTIFICATION was written
-    /// (`clean`), and waiting longer is what the deadline rules out.
+    /// retirements before the shutdown too, such as a removed peer's. It does
+    /// not make the shutdown incomplete: the NOTIFICATION was written
+    /// (`clean`), and waiting longer is what the deadline rules out. In
+    /// `withdraw` mode it has an exit status of its own
+    /// ([`Report::unconfirmed_withdrawal`], ADR-075).
     pub unconfirmed: usize,
 }
 
@@ -67,6 +73,15 @@ pub trait Sessions {
         message: Option<&ShutdownMessage>,
         until: Instant,
     ) -> impl Future<Output = Closed> + Send;
+
+    /// From now on, every closed connection is read until its peer ends it,
+    /// or until `until` (ADR-075). Called before anything is closed.
+    fn hold_drains(&self, until: Instant);
+
+    /// Waits until the peer of every closed connection has ended its side,
+    /// or until `until`, and returns how many had not by the held deadline
+    /// ([`Closed::unconfirmed`]).
+    fn confirm(&self, until: Instant) -> impl Future<Output = usize> + Send;
 }
 
 /// What became of the kernel routes.
@@ -92,6 +107,7 @@ pub trait Kernel {
 /// What a shutdown did. `None` is a step that ran out of time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Report {
+    pub mode: ShutdownMode,
     pub sessions: Option<Closed>,
     pub kernel: Option<KernelOutcome>,
     pub elapsed: Duration,
@@ -108,11 +124,22 @@ impl Report {
                 KernelOutcome::Withdrawn { failed, .. } => failed == 0,
             })
     }
+
+    /// A `withdraw` stop that wrote every NOTIFICATION, but where a peer had
+    /// not ended its side of the connection by the deadline (ADR-075): it may
+    /// not have read the NOTIFICATION, and if what it sends next has the
+    /// connection reset, a Graceful Restart peer keeps our routes as stale
+    /// (RFC 4724 §4.2) instead of removing them. In `retain` mode the peer
+    /// ends up with the same routes either way, so it does not count.
+    #[must_use]
+    pub fn unconfirmed_withdrawal(&self) -> bool {
+        self.mode == ShutdownMode::Withdraw && self.sessions.is_some_and(|s| s.unconfirmed > 0)
+    }
 }
 
 /// How long past its own `until` a step is given before it is abandoned
 /// regardless: for the part of closing sessions that does not watch the clock.
-const GRACE: Duration = Duration::from_millis(250);
+pub(crate) const GRACE: Duration = Duration::from_millis(250);
 
 /// Runs the sequence.
 pub async fn shut_down<M, S, K>(
@@ -131,8 +158,13 @@ where
     let start = Instant::now();
     let end = start + deadline.total();
     let sessions_until = start + deadline.sessions_budget();
+    // The drains end a grace before the deadline, so that the wait for them
+    // ends by it with each one's outcome counted. Never before the sessions'
+    // share: a deadline of 1 s leaves them 0.75 s.
+    let drains_until = (end - GRACE).max(sessions_until);
 
     management.refuse_mutations();
+    sessions.hold_drains(drains_until);
 
     let closed = tokio::time::timeout_at(sessions_until + GRACE, async {
         sessions.quiesce().await;
@@ -144,12 +176,23 @@ where
         tracing::error!("the shutdown deadline passed while closing sessions");
     }
 
-    let finished = tokio::time::timeout_at(end, kernel.finish(mode)).await.ok();
+    // Waiting for the peers changes nothing the kernel step depends on: every
+    // NOTIFICATION has been written, or given up on, by now.
+    let (finished, unconfirmed) = tokio::join!(
+        tokio::time::timeout_at(end, kernel.finish(mode)),
+        sessions.confirm(end),
+    );
+    let finished = finished.ok();
     if finished.is_none() {
         tracing::error!("the shutdown deadline passed while finishing the kernel routes");
     }
+    let closed = closed.map(|closed| Closed {
+        unconfirmed,
+        ..closed
+    });
 
     Report {
+        mode,
         sessions: closed,
         kernel: finished,
         elapsed: start.elapsed(),
@@ -171,6 +214,11 @@ mod tests {
         close_takes: Option<Duration>,
         /// How long finishing the kernel takes.
         finish_takes: Duration,
+        /// How long the peers take to end their side: `confirm` takes this,
+        /// or until its `until` at the latest, as `DaemonSessions` does.
+        confirm_takes: Duration,
+        /// What `hold_drains` was given.
+        held_until: Mutex<Option<Instant>>,
         closed: Closed,
         kernel: KernelOutcome,
     }
@@ -181,6 +229,8 @@ mod tests {
                 log: Log::default(),
                 close_takes: None,
                 finish_takes: Duration::ZERO,
+                confirm_takes: Duration::ZERO,
+                held_until: Mutex::new(None),
                 closed: Closed {
                     clean: 2,
                     undelivered: 0,
@@ -227,7 +277,26 @@ mod tests {
             if let Some(takes) = self.close_takes {
                 tokio::time::sleep(takes).await;
             }
-            self.closed
+            Closed {
+                unconfirmed: 0,
+                ..self.closed
+            }
+        }
+
+        fn hold_drains(&self, until: Instant) {
+            self.note("hold drains");
+            *self.held_until.lock().unwrap() = Some(until);
+        }
+
+        async fn confirm(&self, until: Instant) -> usize {
+            let held = self.held_until.lock().unwrap().expect("drains not held");
+            let confirmed = Instant::now() + self.confirm_takes;
+            tokio::time::sleep_until(confirmed.min(until)).await;
+            if confirmed > held {
+                self.closed.unconfirmed.max(1)
+            } else {
+                self.closed.unconfirmed
+            }
         }
     }
 
@@ -255,6 +324,7 @@ mod tests {
             fake.log(),
             [
                 "refuse",
+                "hold drains",
                 "quiesce",
                 "close withdraw Some(\"upgrade\")",
                 "finish withdraw"
@@ -339,8 +409,9 @@ mod tests {
     }
 
     /// ADR-058: a close drain that expired is reported (`unconfirmed`) but
-    /// does not fail the shutdown: the NOTIFICATION was written, and waiting
-    /// past the deadline is what the deadline rules out. Control: the same
+    /// does not make the shutdown incomplete: the NOTIFICATION was written, and
+    /// waiting past the deadline is what the deadline rules out. ADR-075: in
+    /// `withdraw` mode it is an unconfirmed withdrawal. Control: the same
     /// report with the session outstanding instead is incomplete (above).
     #[tokio::test(start_paused = true)]
     async fn an_expired_close_drain_is_reported_and_does_not_make_it_incomplete() {
@@ -354,6 +425,62 @@ mod tests {
         let report = run(&fake, ShutdownMode::Withdraw, 10).await;
         assert_eq!(report.sessions.map(|s| s.unconfirmed), Some(2));
         assert!(report.complete(), "{report:?}");
+        assert!(report.unconfirmed_withdrawal(), "{report:?}");
+    }
+
+    /// ADR-075: the peers are given until a grace before the whole deadline to
+    /// end their side, not only the sessions' half, and the wait runs beside
+    /// the kernel step: a stop whose peers and kernel each take 4 s of a 10 s
+    /// deadline takes 4 s, not 8 s.
+    #[tokio::test(start_paused = true)]
+    async fn peers_get_until_a_grace_before_the_deadline_beside_the_kernel() {
+        let mut fake = Fake::new();
+        fake.confirm_takes = Duration::from_secs(4);
+        fake.finish_takes = Duration::from_secs(4);
+        let start = Instant::now();
+        let report = run(&fake, ShutdownMode::Withdraw, 10).await;
+
+        assert_eq!(
+            *fake.held_until.lock().unwrap(),
+            Some(start + Duration::from_secs(10) - GRACE)
+        );
+        assert_eq!(report.elapsed, Duration::from_secs(4));
+        assert_eq!(report.sessions.map(|s| s.unconfirmed), Some(0));
+        assert!(report.complete() && !report.unconfirmed_withdrawal());
+    }
+
+    /// The shortest deadline still gives the drains more than the sessions'
+    /// half.
+    #[tokio::test(start_paused = true)]
+    async fn the_drains_never_end_before_the_sessions_share() {
+        let fake = Fake::new();
+        let start = Instant::now();
+        run(&fake, ShutdownMode::Withdraw, 1).await;
+        assert_eq!(
+            *fake.held_until.lock().unwrap(),
+            Some(start + Duration::from_secs(1) - GRACE)
+        );
+        assert!(Duration::from_secs(1).checked_sub(GRACE).unwrap() > Duration::from_millis(500));
+    }
+
+    /// A peer that never ends its side costs the whole deadline, not more,
+    /// and is reported. In `withdraw` mode that is an unconfirmed withdrawal
+    /// (its own exit status), in `retain` mode not.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_never_ends_its_side_is_bounded_by_the_deadline() {
+        for mode in [ShutdownMode::Withdraw, ShutdownMode::Retain] {
+            let mut fake = Fake::new();
+            fake.confirm_takes = Duration::from_secs(3600);
+            let report = run(&fake, mode, 10).await;
+            assert_eq!(report.elapsed, Duration::from_secs(10), "{mode}");
+            assert_eq!(report.sessions.map(|s| s.unconfirmed), Some(1), "{mode}");
+            assert!(report.complete(), "{mode}");
+            assert_eq!(
+                report.unconfirmed_withdrawal(),
+                mode == ShutdownMode::Withdraw,
+                "{mode}"
+            );
+        }
     }
 
     /// Kernel changes that could not be applied leave forwarding that is not

@@ -4580,6 +4580,7 @@ mod tests {
                     "{outcome:?} (null: {null})"
                 );
                 let report = crate::shutdown::coordinator::Report {
+                    mode: ShutdownMode::Retain,
                     sessions: Some(crate::shutdown::coordinator::Closed::default()),
                     kernel: Some(outcome),
                     elapsed: std::time::Duration::ZERO,

@@ -295,7 +295,7 @@ One task runs each session, and it waits in exactly one place. Writing, emitting
 | `pathvector_session_keepalive_lateness_seconds{peer}` | How far past due the keepalive timer was serviced. |
 | `pathvector_session_send_hold_expired_total{peer}` | Sessions closed by the `SendHoldTimer`. |
 | `pathvector_session_event_backlog_resets_total{peer}` | Sessions reset because their events were not consumed. |
-| `pathvector_session_close_drain_expired_total{peer}` | Retired sessions whose peer had not ended the connection by the close deadline: NOTIFICATION delivery not confirmed, the connection may have been reset (ADR-058). |
+| `pathvector_session_close_drain_expired_total{peer}` | Retired sessions whose peer had not ended the connection by the close deadline (or, at a daemon stop, by the held deadline): NOTIFICATION delivery not confirmed; what the peer sends after the close has the connection reset (ADR-058, ADR-075). |
 
 ---
 

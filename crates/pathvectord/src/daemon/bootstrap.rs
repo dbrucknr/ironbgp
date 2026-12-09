@@ -101,10 +101,17 @@ pub(crate) async fn run(
     .await
 }
 
+/// The exit status of a `withdraw` stop that was otherwise complete, but in
+/// which a peer had not ended its side of the connection by the deadline, so
+/// that its NOTIFICATION may not have been read (ADR-075). Distinct from `1`,
+/// which means something was not done.
+pub(crate) const EXIT_UNCONFIRMED_WITHDRAWAL: i32 = 3;
+
 impl Stopped {
     /// 0 if everything was done within the deadline, which a service manager
     /// takes for a clean stop; 1 if not, so that an incomplete shutdown is
-    /// seen as one.
+    /// seen as one; [`EXIT_UNCONFIRMED_WITHDRAWAL`] if everything was done but a
+    /// peer may not have read the NOTIFICATION that tells it to withdraw.
     pub(crate) fn exit_code(&self) -> i32 {
         match &self.outcome {
             StopOutcome::BeforeStart => {
@@ -114,6 +121,20 @@ impl Stopped {
             StopOutcome::Abandoned => {
                 tracing::error!(signal = %self.signal, "shutdown abandoned by a second request");
                 1
+            }
+            // ADR-075. To revert to exit 0, delete this arm.
+            StopOutcome::Done(report) if report.complete() && report.unconfirmed_withdrawal() => {
+                tracing::error!(
+                    signal = %self.signal,
+                    sessions = ?report.sessions,
+                    kernel = ?report.kernel,
+                    elapsed_ms = report.elapsed.as_millis(),
+                    "pathvectord stopped, but NOTIFICATION delivery not confirmed: a peer had \
+                     not ended its connection by the shutdown deadline and may not have read its \
+                     Cease; a Graceful Restart peer that sees a reset instead keeps our routes as \
+                     stale until its restart timer ends. Exit status 3"
+                );
+                EXIT_UNCONFIRMED_WITHDRAWAL
             }
             StopOutcome::Done(report) if report.complete() => {
                 tracing::info!(
@@ -1363,4 +1384,65 @@ where
     let built = build_daemon(cfg, spawn_fn).await;
     super::replay::start_initial(&built.0, &built.3).await;
     built
+}
+
+#[cfg(test)]
+mod exit_code_tests {
+    //! The exit status of a stop that ran to its end (ADR-075, amending
+    //! ADR-058): an unconfirmed NOTIFICATION on a `withdraw` stop has a status
+    //! of its own, below anything left undone.
+
+    use std::time::Duration;
+
+    use super::{EXIT_UNCONFIRMED_WITHDRAWAL, StopOutcome, Stopped};
+    use crate::shutdown::{
+        ShutdownMode, Signal,
+        coordinator::{Closed, KernelOutcome, Report},
+    };
+
+    fn exit_code(mode: ShutdownMode, undelivered: usize, unconfirmed: usize) -> i32 {
+        let kernel = match mode {
+            ShutdownMode::Withdraw => KernelOutcome::Withdrawn {
+                removed: 1,
+                failed: 0,
+            },
+            ShutdownMode::Retain => KernelOutcome::Retained {
+                routes: 1,
+                unapplied: 0,
+            },
+        };
+        Stopped {
+            signal: Signal::Terminate,
+            outcome: StopOutcome::Done(Report {
+                mode,
+                sessions: Some(Closed {
+                    clean: 2 - undelivered,
+                    undelivered,
+                    outstanding: 0,
+                    unconfirmed,
+                }),
+                kernel: Some(kernel),
+                elapsed: Duration::ZERO,
+            }),
+        }
+        .exit_code()
+    }
+
+    #[test]
+    fn an_unconfirmed_withdrawal_exits_with_its_own_status() {
+        assert_eq!(EXIT_UNCONFIRMED_WITHDRAWAL, 3);
+        assert_eq!(exit_code(ShutdownMode::Withdraw, 0, 1), 3);
+        assert_eq!(exit_code(ShutdownMode::Withdraw, 0, 2), 3);
+    }
+
+    /// Controls: every peer confirmed is 0; in `retain` mode the peer keeps or
+    /// drops our routes the same with or without the NOTIFICATION, so it is 0;
+    /// a NOTIFICATION not written at all is 1, whatever else.
+    #[test]
+    fn the_other_outcomes_keep_their_status() {
+        assert_eq!(exit_code(ShutdownMode::Withdraw, 0, 0), 0);
+        assert_eq!(exit_code(ShutdownMode::Retain, 0, 1), 0);
+        assert_eq!(exit_code(ShutdownMode::Withdraw, 1, 1), 1);
+        assert_eq!(exit_code(ShutdownMode::Retain, 1, 0), 1);
+    }
 }

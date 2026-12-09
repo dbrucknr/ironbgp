@@ -1,5 +1,5 @@
 //! Shutdown waits for retired sessions' connections to finish closing, all at
-//! once, within the sessions' share of the deadline (ADR-058, #344).
+//! once, until a grace before the shutdown deadline (ADR-058, #344; ADR-075).
 //!
 //! A retired session has written its NOTIFICATION and ended its sending
 //! direction; its connection is then read until the peer ends its own (RFC
@@ -14,8 +14,9 @@
 //!
 //! The real-TCP tests drive real session tasks against a slow peer that keeps
 //! sending until it has read to the end of our side, through the production
-//! `DaemonSessions::close`. The paused-clock tests use a mock connection, so
-//! the deadline arithmetic is exact.
+//! shutdown sequence (`coordinator::shut_down` over `DaemonSessions`). The
+//! paused-clock tests use a mock connection, so the deadline arithmetic is
+//! exact.
 
 use std::{
     collections::HashMap,
@@ -29,6 +30,7 @@ use std::{
 };
 
 use futures::StreamExt;
+use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use pathvector_session::{
     framing::{BgpCodec, FramingError},
     message::{
@@ -50,12 +52,14 @@ use tokio::{
 use tokio_util::codec::FramedRead;
 
 use super::{
-    DaemonState, build_local_capabilities, event_loop::forward_events, gr_local::LocalRestartBits,
-    shutdown::DaemonSessions,
+    DaemonState, build_local_capabilities,
+    event_loop::forward_events,
+    gr_local::LocalRestartBits,
+    shutdown::{DaemonSessions, KernelRoutes},
 };
 use crate::shutdown::{
     ShutdownDeadline, ShutdownMessage, ShutdownMode,
-    coordinator::{Closed, Sessions},
+    coordinator::{Closed, GRACE, Management, Report, shut_down},
 };
 
 const LOCAL_AS: u32 = 65001;
@@ -69,6 +73,49 @@ const READ_PACE: Duration = Duration::from_millis(10);
 /// The session's close deadline (`CLOSE_FLUSH_TIMEOUT`).
 const CLOSE_DEADLINE: Duration = Duration::from_secs(5);
 const REASON: &str = "maintenance window 02:00";
+const EXPIRED: &str = "pathvector_session_close_drain_expired_total";
+
+/// The part of `deadline` the drains are held to: all of it less the grace.
+fn drains_share(deadline: ShutdownDeadline) -> Duration {
+    deadline.total().checked_sub(GRACE).unwrap()
+}
+
+struct NoManagement;
+
+impl Management for NoManagement {
+    fn refuse_mutations(&self) {}
+}
+
+/// The whole stop, as `bootstrap` runs it, with no kernel routes.
+async fn stop(
+    sessions: &DaemonSessions,
+    mode: ShutdownMode,
+    message: Option<&ShutdownMessage>,
+    deadline: ShutdownDeadline,
+) -> Report {
+    shut_down(
+        deadline,
+        mode,
+        message,
+        &NoManagement,
+        sessions,
+        &KernelRoutes(None),
+    )
+    .await
+}
+
+fn expired_count(snapshotter: &Snapshotter) -> u64 {
+    snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == EXPIRED)
+        .map(|(.., value)| match value {
+            DebugValue::Counter(n) => n,
+            other => panic!("{EXPIRED} is not a counter: {other:?}"),
+        })
+        .sum()
+}
 
 fn daemon_sessions(
     senders: Vec<(IpAddr, mpsc::Sender<SessionCommand>)>,
@@ -272,9 +319,8 @@ async fn shut_down_behind_unread_updates(mode: ShutdownMode) -> (Read, Closed) {
     tokio::spawn(forward_events(handle, peer, events_tx));
     let sessions = daemon_sessions(vec![(peer, commands)], events_rx, drains.clone());
     let message = ShutdownMessage::try_from(REASON.to_owned()).unwrap();
-    // The default deadline's share for sessions: 2.5 s.
-    let until = Instant::now() + ShutdownDeadline::default().sessions_budget();
-    let closed = sessions.close(mode, Some(&message), until).await;
+    let report = stop(&sessions, mode, Some(&message), ShutdownDeadline::default()).await;
+    let closed = report.sessions.expect("the sessions step ran out of time");
 
     let read = reading.await.unwrap();
     speaking.await.unwrap();
@@ -457,58 +503,81 @@ async fn held_sessions(
 }
 
 /// Four peers that never end their side: shutdown waits for their drains
-/// together, until the one sessions deadline, and not a moment longer. Each
-/// drain alone would run for the close deadline (5 s), so waiting for them
-/// one after another would take 20 s. Their expiry is reported, as
-/// `unconfirmed`, and the shutdown still counts as clean: every NOTIFICATION
-/// was written.
-#[tokio::test(start_paused = true)]
-async fn shutdown_waits_for_held_drains_together_until_the_sessions_deadline() {
+/// together, until a grace before the shutdown deadline, and not a moment
+/// longer (ADR-075). That is past both the sessions' share (2.5 s) and each
+/// drain's own close deadline (5 s from its close), which the held deadline
+/// replaces; one after another they would take 4 x 4.75 s. Each expiry is
+/// logged and counted (`pathvector_session_close_drain_expired_total`), the
+/// stop reports them as `unconfirmed`, and the stop is still complete (every
+/// NOTIFICATION was written) but an unconfirmed withdrawal: exit status 3.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn shutdown_waits_for_held_drains_together_until_a_grace_before_the_deadline() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
     let drains = CloseDrains::new();
     let (senders, peers, events) = held_sessions(4, &drains).await;
     let sessions = daemon_sessions(senders, events, drains.clone());
-    let budget = ShutdownDeadline::default().sessions_budget();
+    let deadline = ShutdownDeadline::try_from(10).unwrap();
     let start = Instant::now();
 
-    let closed = sessions
-        .close(ShutdownMode::Withdraw, None, start + budget)
-        .await;
+    // Control: a moment before the held deadline every drain still holds its
+    // connection, although the sessions' share and each drain's own close
+    // deadline have passed.
+    let watch = {
+        let drains = drains.clone();
+        let alive: Vec<_> = peers.iter().map(|p| Arc::clone(&p.alive)).collect();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(start + drains_share(deadline) - Duration::from_millis(1))
+                .await;
+            (
+                drains.in_progress(),
+                alive.iter().all(|a| a.load(Ordering::SeqCst)),
+            )
+        })
+    };
+    let report = stop(&sessions, ShutdownMode::Withdraw, None, deadline).await;
 
     assert_eq!(
-        Instant::now() - start,
-        budget,
-        "not bounded by the one deadline"
+        report.elapsed,
+        drains_share(deadline),
+        "not bounded by the held deadline"
     );
     assert!(
-        budget < CLOSE_DEADLINE,
-        "precondition: a drain outlasts the budget"
+        deadline.sessions_budget() < drains_share(deadline)
+            && CLOSE_DEADLINE < drains_share(deadline),
+        "precondition: the held deadline outlasts the sessions' share and the close deadline"
     );
+    assert_eq!(watch.await.unwrap(), (4, true));
     assert_eq!(
-        closed,
-        Closed {
+        report.sessions,
+        Some(Closed {
             clean: 4,
             undelivered: 0,
             outstanding: 0,
             unconfirmed: 4,
-        }
+        })
     );
-    // Control: the drains were still holding their connections when the
-    // shutdown stopped waiting, and are bounded by their own deadline after.
-    assert_eq!(drains.in_progress(), 4);
-    assert!(peers.iter().all(|p| p.alive.load(Ordering::SeqCst)));
-    drains.wait().await;
-    assert_eq!(Instant::now() - start, CLOSE_DEADLINE);
+    assert!(report.complete(), "{report:?}");
+    assert!(report.unconfirmed_withdrawal(), "{report:?}");
+    assert_eq!(expired_count(&snapshotter), 4);
+    assert_eq!(drains.in_progress(), 0);
     assert!(peers.iter().all(|p| !p.alive.load(Ordering::SeqCst)));
 }
 
 /// The control: four peers that end their side after 1 s. Shutdown waits for
-/// them, together, and returns then, with every close confirmed.
-#[tokio::test(start_paused = true)]
+/// them, together, and returns then, with every close confirmed and nothing
+/// counted.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn shutdown_returns_once_every_peer_has_ended_its_side() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
     let drains = CloseDrains::new();
     let (senders, mut peers, events) = held_sessions(4, &drains).await;
     let sessions = daemon_sessions(senders, events, drains.clone());
-    let start = Instant::now();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(1)).await;
         for peer in &mut peers {
@@ -516,30 +585,74 @@ async fn shutdown_returns_once_every_peer_has_ended_its_side() {
         }
     });
 
-    let closed = sessions
-        .close(
-            ShutdownMode::Withdraw,
-            None,
-            start + ShutdownDeadline::default().sessions_budget(),
-        )
-        .await;
+    let report = stop(
+        &sessions,
+        ShutdownMode::Withdraw,
+        None,
+        ShutdownDeadline::default(),
+    )
+    .await;
 
-    assert_eq!(Instant::now() - start, Duration::from_secs(1));
+    assert_eq!(report.elapsed, Duration::from_secs(1));
     assert_eq!(
-        closed,
-        Closed {
+        report.sessions,
+        Some(Closed {
             clean: 4,
             undelivered: 0,
             outstanding: 0,
             unconfirmed: 0,
-        }
+        })
     );
+    assert!(report.complete() && !report.unconfirmed_withdrawal());
     assert_eq!(drains.in_progress(), 0);
+    assert_eq!(expired_count(&snapshotter), 0);
+}
+
+/// A peer that ends its side after the session's own close deadline (5 s
+/// from its close) but before the held one: the hold, not the close
+/// deadline, decides, so its close is confirmed. Control for the hold: the
+/// same peer with no hold (a removal, not a stop) expires at 5 s.
+#[tokio::test(start_paused = true)]
+async fn the_held_deadline_outlasts_the_close_deadline() {
+    let drains = CloseDrains::new();
+    let (senders, mut peers, events) = held_sessions(1, &drains).await;
+    let sessions = daemon_sessions(senders, events, drains.clone());
+    let late = CLOSE_DEADLINE + Duration::from_secs(2);
+    tokio::spawn(async move {
+        tokio::time::sleep(late).await;
+        peers[0].end();
+    });
+    let report = stop(
+        &sessions,
+        ShutdownMode::Withdraw,
+        None,
+        ShutdownDeadline::try_from(10).unwrap(),
+    )
+    .await;
+    assert_eq!(report.elapsed, late);
+    assert_eq!(report.sessions.map(|s| s.unconfirmed), Some(0));
+    assert_eq!(drains.expired(), 0);
+
+    // Control: no hold.
+    let unheld = CloseDrains::new();
+    let (mut removed, _peers, mut removed_events) = held_sessions(1, &unheld).await;
+    let (_, commands) = removed.pop().unwrap();
+    let closed_at = Instant::now();
+    commands.send(SessionCommand::Stop).await.unwrap();
+    commands.send(SessionCommand::Retire).await.unwrap();
+    while let Some((_, event)) = removed_events.recv().await {
+        if matches!(event, SessionEvent::Retired(_)) {
+            break;
+        }
+    }
+    unheld.wait().await;
+    assert_eq!(Instant::now() - closed_at, CLOSE_DEADLINE);
+    assert_eq!(unheld.expired(), 1);
 }
 
 /// A peer removed before the shutdown: its session has retired and left the
-/// registry, but its connection is still draining. Shutdown waits for it too,
-/// and reports it when it does not end in time.
+/// registry, but its connection is still draining. Shutdown holds and waits
+/// for it too, and reports it when it does not end in time.
 #[tokio::test(start_paused = true)]
 async fn shutdown_waits_for_the_drain_of_a_peer_removed_before_it() {
     let drains = CloseDrains::new();
@@ -563,22 +676,49 @@ async fn shutdown_waits_for_the_drain_of_a_peer_removed_before_it() {
 
     let (_, events) = mpsc::channel(1);
     let sessions = daemon_sessions(vec![], events, drains.clone());
-    let start = Instant::now();
-    let budget = ShutdownDeadline::default().sessions_budget();
-    let closed = sessions
-        .close(ShutdownMode::Withdraw, None, start + budget)
-        .await;
+    let deadline = ShutdownDeadline::try_from(10).unwrap();
+    let report = stop(&sessions, ShutdownMode::Withdraw, None, deadline).await;
 
-    assert_eq!(Instant::now() - start, budget);
+    assert_eq!(report.elapsed, drains_share(deadline));
     assert_eq!(
-        closed,
-        Closed {
+        report.sessions,
+        Some(Closed {
             clean: 0,
             undelivered: 0,
             outstanding: 0,
             unconfirmed: 1,
-        }
+        })
     );
+}
+
+/// A drain that expired before the stop (a peer removed long ago) is not
+/// counted against this one.
+#[tokio::test(start_paused = true)]
+async fn a_drain_that_expired_before_the_stop_is_not_counted() {
+    let drains = CloseDrains::new();
+    let (mut removed, _removed_peers, mut removed_events) = held_sessions(1, &drains).await;
+    let (_, commands) = removed.pop().unwrap();
+    commands.send(SessionCommand::Stop).await.unwrap();
+    commands.send(SessionCommand::Retire).await.unwrap();
+    while let Some((_, event)) = removed_events.recv().await {
+        if matches!(event, SessionEvent::Retired(_)) {
+            break;
+        }
+    }
+    drains.wait().await;
+    assert_eq!(drains.expired(), 1, "control: it expired");
+
+    let (_, events) = mpsc::channel(1);
+    let sessions = daemon_sessions(vec![], events, drains.clone());
+    let report = stop(
+        &sessions,
+        ShutdownMode::Withdraw,
+        None,
+        ShutdownDeadline::default(),
+    )
+    .await;
+    assert_eq!(report.sessions.map(|s| s.unconfirmed), Some(0));
+    assert!(!report.unconfirmed_withdrawal());
 }
 
 /// `SpawnConfig::close_drains` reaches every session the daemon spawns
