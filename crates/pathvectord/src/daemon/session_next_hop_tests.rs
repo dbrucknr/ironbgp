@@ -372,6 +372,14 @@ fn a_session_with_no_ipv6_next_hop_is_shown() {
     assert_eq!(gauge(&metrics, peers[LINK_LOCAL].address), Some(0.0));
 }
 
+/// (session's local address, `local_ipv6`, IPv4 next hop, IPv6 next hop)
+type Case = (
+    Option<&'static str>,
+    Option<Ipv6Addr>,
+    Ipv4Addr,
+    Option<Ipv6Addr>,
+);
+
 /// The rule itself, for every kind of session address, including ones the
 /// tests above do not set up: an IPv4-mapped address is an IPv4 session, and
 /// `::` or multicast cannot stand alone (RFC 4271 §6.3).
@@ -380,8 +388,7 @@ fn our_address_for_each_kind_of_session() {
     let peer = ip("2001:db8:5::2");
     let session_v6: Ipv6Addr = "2001:db8:5::1".parse().unwrap();
     let session_v4 = Ipv4Addr::new(192, 0, 2, 1);
-    // (session's local address, local_ipv6, IPv4 next hop, IPv6 next hop)
-    let cases: [(Option<&str>, Option<Ipv6Addr>, Ipv4Addr, Option<Ipv6Addr>); 9] = [
+    let cases: [Case; 9] = [
         (None, None, BGP_ID, None),
         (None, Some(LOCAL_V6), BGP_ID, Some(LOCAL_V6)),
         (Some("192.0.2.1"), None, session_v4, None),
