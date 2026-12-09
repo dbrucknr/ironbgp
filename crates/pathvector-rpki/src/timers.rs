@@ -18,7 +18,7 @@
 //! able to make the router poll in a zero-delay loop (Refresh/Retry 0) or
 //! empty the cache in seconds (Expire 5).
 
-use std::{ops::RangeInclusive, time::Duration};
+use std::{num::NonZeroUsize, ops::RangeInclusive, time::Duration};
 
 use crate::pdu::EndOfDataIntervals;
 
@@ -38,6 +38,8 @@ pub(crate) struct Limits {
     timers: Timers,
     connect: Duration,
     response: Duration,
+    /// See [`RtrConfig::max_answer_records`](crate::RtrConfig::max_answer_records).
+    max_answer_records: NonZeroUsize,
 }
 
 /// One configured duration that was outside its supported range.
@@ -78,8 +80,23 @@ impl Limits {
             ),
             connect: hold("connect_timeout", connect, &TIMEOUT_SECS),
             response: hold("response_timeout", response, &TIMEOUT_SECS),
+            max_answer_records: crate::DEFAULT_MAX_ANSWER_RECORDS,
         };
         (limits, held)
+    }
+
+    /// These limits with `max` records allowed in one answer.
+    #[must_use]
+    pub(crate) fn with_max_answer_records(self, max: NonZeroUsize) -> Self {
+        Self {
+            max_answer_records: max,
+            ..self
+        }
+    }
+
+    /// The most records one answer may stage (ADR-077).
+    pub(crate) fn max_answer_records(&self) -> NonZeroUsize {
+        self.max_answer_records
     }
 
     /// The durations as given, for tests that need sub-second intervals to
@@ -90,6 +107,7 @@ impl Limits {
             timers: configured,
             connect,
             response,
+            max_answer_records: crate::DEFAULT_MAX_ANSWER_RECORDS,
         }
     }
 

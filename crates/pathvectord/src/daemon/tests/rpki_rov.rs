@@ -572,3 +572,50 @@ async fn runtime_and_startup_peers_get_the_same_import_terms() {
         );
     }
 }
+
+// ── RTR answer size (ADR-077) ────────────────────────────────────────────
+
+fn gauge_value(snap: &MetricsSnapshot, name: &str) -> Option<f64> {
+    match snap.get(&(name.to_string(), vec![])) {
+        Some(DebugValue::Gauge(v)) => Some(v.into_inner()),
+        _ => None,
+    }
+}
+
+/// The answer-size gauges carry the RTR client's status: a cache built from
+/// three ROAs counts as one answer of 3, under the default bound of
+/// 2 000 000 (ADR-077).
+#[test]
+fn rpki_answer_size_gauges_follow_the_client_status() {
+    let (mut state, _) = make_state(65001, &[]);
+    state.rpki = Some(pathvector_rpki::for_testing(
+        [
+            (Ipv4Addr::new(192, 0, 2, 0), 24, 24, 64496),
+            (Ipv4Addr::new(198, 51, 100, 0), 24, 24, 64496),
+            (Ipv4Addr::new(203, 0, 113, 0), 24, 24, 64496),
+        ],
+        std::iter::empty(),
+    ));
+    let snap = capture(|| state.publish_rpki_answer_records());
+    assert_eq!(
+        gauge_value(&snap, "pathvectord_rpki_answer_records"),
+        Some(3.0)
+    );
+    assert_eq!(
+        gauge_value(&snap, "pathvectord_rpki_answer_records_limit"),
+        Some(2_000_000.0)
+    );
+}
+
+/// Without `[daemon.rpki]` there is no series: a 0 would read as a cache
+/// with room to spare.
+#[test]
+fn rpki_answer_size_gauges_are_absent_without_rpki() {
+    let (state, _) = make_state(65001, &[]);
+    let snap = capture(|| state.publish_rpki_answer_records());
+    assert_eq!(gauge_value(&snap, "pathvectord_rpki_answer_records"), None);
+    assert_eq!(
+        gauge_value(&snap, "pathvectord_rpki_answer_records_limit"),
+        None
+    );
+}

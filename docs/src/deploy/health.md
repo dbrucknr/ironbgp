@@ -98,6 +98,7 @@ The ones to graph first:
 | `pathvectord_sessions_held`, `pathvectord_replay_timeouts_total` | — | the replay hold is on; the hold ended by timeout instead of `CompleteReplay` |
 | `pathvectord_replay_incomplete`, `pathvectord_replay_incomplete_seconds` | — | 1 until the controller calls `CompleteReplay`, and for how long: [End-of-RIB](../glossary.md#end-of-rib) is withheld meanwhile, also after the timeout has started the sessions |
 | `pathvectord_sidecar_write_failures_total` | — | API changes in effect but not saved |
+| `pathvectord_rpki_answer_records`, `pathvectord_rpki_answer_records_limit` | — | the most records one RTR answer has carried since start, and the most it may (`max_answer_records`); past it an answer is refused |
 | `pathvectord_task_failures_total` | `task` | long-lived tasks lost |
 | `pathvectord_state_lock_hold_seconds`, `pathvectord_state_lock_wait_seconds` | `kind` | histograms of how long the routing state was held and waited for |
 
@@ -138,6 +139,10 @@ pathvectord_replay_incomplete == 1 and pathvectord_sessions_held == 0
 
 # API changes not saved: a restart would undo them
 increase(pathvectord_sidecar_write_failures_total[1h]) > 0
+
+# The RTR cache's answers have come within a quarter of max_answer_records:
+# raise it before one is refused (ADR-077)
+pathvectord_rpki_answer_records / pathvectord_rpki_answer_records_limit >= 0.75
 ```
 
 The thresholds are starting points, not tested recommendations. Also alert on

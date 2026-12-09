@@ -124,11 +124,13 @@ pub(super) async fn on_room(state: &Arc<RwLock<DaemonState>>, peer: IpAddr, gene
 
 /// The heartbeat: shows that the state lock can still be had, pumps any
 /// session with work owed, in case a wake-up was lost, and refreshes how long
-/// the daemon has waited for `CompleteReplay`.
+/// the daemon has waited for `CompleteReplay` and how large the RTR cache's
+/// answers have come.
 pub(super) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
     {
         let s = state.read().await;
         crate::daemon::replay::publish_replay_wait(&s);
+        s.publish_rpki_answer_records();
         if !s.has_outbound_work() {
             return;
         }

@@ -473,6 +473,8 @@ impl RpkiService for MockRpki {
             roa_count: 969_408,
             last_update_unix: Some(1_700_000_000),
             last_error: String::new(),
+            largest_answer_records: 969_408,
+            max_answer_records: 2_000_000,
         }))
     }
 

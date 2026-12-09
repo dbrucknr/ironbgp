@@ -71,3 +71,19 @@ pub(super) async fn install_rpki(
     }
     reeval
 }
+
+impl DaemonState {
+    /// Publishes how large the RTR cache's answers have come and the bound on
+    /// them (ADR-077), so that alerting needs no logs. The heartbeat's: the
+    /// size can rise during an answer that never completes, which no change
+    /// notification reports.
+    pub(super) fn publish_rpki_answer_records(&self) {
+        if let Some(handle) = &self.rpki {
+            let status = handle.status();
+            crate::metrics::set_rpki_answer_records(
+                status.largest_answer_records,
+                status.max_answer_records.get(),
+            );
+        }
+    }
+}

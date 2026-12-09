@@ -234,6 +234,10 @@ pub enum RtrError {
         waiting_for: RtrWait,
         after: Duration,
     },
+    /// An answer would have staged more than
+    /// [`max_answer_records`](crate::RtrConfig::max_answer_records) records;
+    /// it was refused (ADR-077).
+    AnswerTooLarge { limit: usize },
 }
 
 impl std::fmt::Display for RtrError {
@@ -270,6 +274,11 @@ impl std::fmt::Display for RtrError {
                 };
                 write!(f, "RTR cache {what}: no progress for {after:?}")
             }
+            Self::AnswerTooLarge { limit } => write!(
+                f,
+                "RTR cache answer refused: more than {limit} records before End of Data \
+                 (max_answer_records)"
+            ),
         }
     }
 }

@@ -1293,6 +1293,12 @@ message GetRpkiStatusResponse {
   optional int64 last_update_unix = 6;
   /// Human-readable description of the most recent connection error, if any.
   string last_error = 7;
+  /// The most records one answer from the cache has staged since the daemon
+  /// started (ADR-077): completed answers, and an unfinished one when it
+  /// crossed three quarters of max_answer_records or was refused. 0 until then.
+  uint64 largest_answer_records = 8;
+  /// [daemon.rpki] max_answer_records: the most records one answer may carry.
+  uint64 max_answer_records = 9;
 }
 
 message ValidateRoaRequest {

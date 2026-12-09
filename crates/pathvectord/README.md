@@ -664,6 +664,8 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `pathvectord_replay_timeouts_total` | Counter | — | Held sessions were started because no `CompleteReplay` came in time. Their End-of-RIB still waits for it |
 | `pathvectord_replay_incomplete` | Gauge | — | `1` from the start until the controller calls `CompleteReplay`: End-of-RIB is withheld while it is `1`, also after the timeout has started the sessions (ADR-062). No series when `replay_timeout` is off |
 | `pathvectord_replay_incomplete_seconds` | Gauge | — | How long the daemon has waited for `CompleteReplay`, from the start of the hold; `0` once it came. Refreshed each heartbeat |
+| `pathvectord_rpki_answer_records` | Gauge | — | The most records one answer from the RTR cache has staged since the daemon started: each completed answer, and an unfinished one when it reached three quarters of `max_answer_records` or was refused (the bound + 1). Never falls; refreshed each heartbeat. No series without `[daemon.rpki]` (ADR-077) |
+| `pathvectord_rpki_answer_records_limit` | Gauge | — | `[daemon.rpki] max_answer_records`: past it an answer is refused |
 | `pathvectord_sidecar_write_failures_total` | Counter | — | `AddPeer` / `RemovePeer` changes that are in effect but could not be saved, so a restart undoes them. See [PERSISTENCE.md](PERSISTENCE.md) |
 | `pathvectord_health_ready` | Gauge | — | `1` while `/readyz` would answer 200 |
 | `pathvectord_health_degraded` | Gauge | `reason` | `1` while that optional impairment holds |
@@ -847,6 +849,13 @@ host = "127.0.0.1"
 port = 3323
 reject_invalid = false  # monitoring only — default is true
 ```
+
+`max_answer_records` (default `2000000`) bounds how many records one answer from the
+cache may carry before its End of Data. An answer past it is refused: the session is
+dropped, nothing of it is used, and the data from the last completed sync stays until it
+expires (ADR-077). Raise it if the cache's table outgrows it. An answer that reaches three
+quarters of it logs a WARN once, and `pathvectord_rpki_answer_records` against
+`pathvectord_rpki_answer_records_limit` shows how close the cache has come; alert at 0.75.
 
 Connection failures are logged and retried in the background; they never prevent the
 daemon from starting or block BGP session processing. Routes accepted before the RTR

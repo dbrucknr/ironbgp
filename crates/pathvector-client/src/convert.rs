@@ -1970,6 +1970,8 @@ mod tests {
             roa_count: 1000,
             last_update_unix: Some(1_700_000_000),
             last_error: String::new(),
+            largest_answer_records: 1000,
+            max_answer_records: 2_000_000,
         };
         let status = RpkiStatus::from(p);
         assert_eq!(status.serial, Some(42));
