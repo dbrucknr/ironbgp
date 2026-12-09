@@ -178,6 +178,109 @@ async fn candidate_that_gives_up_before_its_open_leaves_the_existing_connection(
     }
 }
 
+/// The two NOTIFICATIONs that RFC 4271 §8.1.5 tells apart, with the reply
+/// §8.2.2 `OpenSent` requires to each: a version error is Event 24 ("sets the
+/// `ConnectRetryTimer` to zero, releases all BGP resources, drops the TCP
+/// connection, and changes its state to Idle"), which sends nothing; any
+/// other is Event 25, one of "any other event (Events 9, 11-13, 20, 25-28)",
+/// which "sends the NOTIFICATION with the Error Code Finite State Machine
+/// Error", RFC 6608 §4 subcode 1 with Data 3 (NOTIFICATION).
+fn notifications_and_open_sent_replies() -> [(NotificationMessage, Option<NotificationMessage>); 2]
+{
+    let fsm_error = NotificationMessage {
+        error: NotificationError::FsmErrorOpenSent,
+        data: vec![3],
+    };
+    [
+        (
+            NotificationMessage {
+                error: NotificationError::Cease(CeaseError::ConnectionRejected),
+                data: vec![],
+            },
+            Some(fsm_error),
+        ),
+        (
+            NotificationMessage {
+                error: NotificationError::OpenMessage(OpenMsgError::UnsupportedVersionNumber),
+                data: vec![0, 3],
+            },
+            None,
+        ),
+    ]
+}
+
+/// Reads what follows a NOTIFICATION sent in `OpenSent` and checks it is
+/// `expected` and then the close, or the close alone.
+async fn expect_open_sent_reply(
+    peer: &mut FramedBgpTransport,
+    sent: &NotificationMessage,
+    expected: Option<NotificationMessage>,
+) {
+    let reply = tokio::time::timeout(STEP, peer.recv())
+        .await
+        .expect("timed out waiting for an answer or the close");
+    match expected {
+        Some(expected) => {
+            assert_eq!(
+                reply.map(Result::unwrap),
+                Some(BgpMessage::Notification(expected)),
+                "{sent:?}: RFC 4271 §8.2.2 OpenSent, Event 25"
+            );
+            expect_closed(peer).await;
+        }
+        None => assert!(
+            reply.is_none(),
+            "{sent:?}: RFC 4271 §8.2.2 OpenSent, Event 24 sends nothing, got {reply:?}"
+        ),
+    }
+}
+
+/// Issue #391: a candidate that has our OPEN is in `OpenSent`, and a
+/// NOTIFICATION in place of its OPEN gets the reply listed above. The
+/// existing connection is not disturbed (RFC 4271 §6.8).
+#[tokio::test]
+async fn candidate_that_sends_a_notification_in_place_of_its_open() {
+    for (sent, expected) in notifications_and_open_sent_replies() {
+        let (mut handle, mut existing_peer, mut candidate_peer) = staged_candidate().await;
+
+        candidate_peer
+            .send(BgpMessage::Notification(sent.clone()))
+            .await
+            .unwrap();
+
+        expect_open_sent_reply(&mut candidate_peer, &sent, expected).await;
+        expect_existing_survives(&mut handle, &mut existing_peer).await;
+    }
+}
+
+/// Issue #391, on the session's own connection: the peer answers our OPEN
+/// with a NOTIFICATION, and gets the reply listed above.
+#[tokio::test]
+async fn open_sent_answers_a_notification_by_its_rfc_4271_event() {
+    for (sent, expected) in notifications_and_open_sent_replies() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = test_config();
+        config.peer_addr = listener.local_addr().unwrap();
+        let handle = spawn_with_collision_timeout(config, COLLISION_CANDIDATE_OPEN_TIMEOUT);
+        handle.start().await;
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut peer = FramedBgpTransport::from_stream(stream);
+        let open = tokio::time::timeout(STEP, peer.recv())
+            .await
+            .expect("timed out waiting for our OPEN")
+            .expect("closed before our OPEN")
+            .expect("decode error");
+        assert!(matches!(open, BgpMessage::Open(_)), "{open:?}");
+
+        peer.send(BgpMessage::Notification(sent.clone()))
+            .await
+            .unwrap();
+
+        expect_open_sent_reply(&mut peer, &sent, expected).await;
+        drop(handle);
+    }
+}
+
 /// One candidate is staged at a time. A further incoming connection while
 /// one is is closed with no BGP message at all (no OPEN was sent on it, so
 /// no NOTIFICATION either, RFC 4271 §8.1.1), and neither the staged

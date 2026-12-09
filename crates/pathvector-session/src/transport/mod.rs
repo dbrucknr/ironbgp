@@ -1918,10 +1918,25 @@ impl<T: BgpTransport> Session<T> {
 
         let open = match msg {
             Some(Ok(BgpMessage::Open(open))) => open,
-            // The peer is closing this connection itself.
+            // The peer is closing this connection itself. A candidate that
+            // has our OPEN is in OpenSent, where RFC 4271 §8.2.2 answers a
+            // version error (Event 24) with nothing and any other
+            // NOTIFICATION (Event 25) with an FSM Error, as the session's
+            // own connection does (`Fsm::on_open_sent`). `close_candidate`
+            // sends nothing to one that has not had our OPEN.
             Some(Ok(BgpMessage::Notification(n))) => {
                 self.log_candidate_notification(&n);
-                drop(candidate);
+                if crate::fsm::is_version_error(&n) {
+                    drop(candidate);
+                } else {
+                    self.close_candidate(
+                        candidate,
+                        NotificationMessage {
+                            error: NotificationError::FsmErrorOpenSent,
+                            data: vec![BgpMessage::Notification(n).type_code()],
+                        },
+                    );
+                }
                 return;
             }
             Some(Ok(other)) => {
