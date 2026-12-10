@@ -152,9 +152,9 @@ lint:
 #
 # Two named volumes are kept across runs:
 #   ironbgp-linux-cargo         — crate registry (downloaded once, shared;
-#                                    Cargo locks it, so concurrent runs are safe)
+#                                 Cargo locks it, so concurrent runs are safe)
 #   ironbgp-linux-target-<hash> — compiled artifacts (incremental builds,
-#                                    Linux FS), one per checkout
+#                                 Linux FS), one per checkout
 #
 # The target volume is keyed by a SHA-256 of this checkout's absolute path.
 # Every checkout is mounted at the same /workspace, so a shared target volume
