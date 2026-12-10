@@ -1,5 +1,7 @@
 //! Issue #489: with `RUST_LOG` unset the daemon logs WARN and above, and
-//! `RUST_LOG` still chooses when it is set (ADR-078).
+//! `RUST_LOG` still chooses when it is set (ADR-078). Issue #258: when its
+//! standard output is the journal, each line starts with its syslog severity
+//! (ADR-080).
 //!
 //! Each run is a real process that logs one line at each of three levels and
 //! then exits by itself, so what it printed is complete when it is read:
@@ -42,6 +44,22 @@ enum RustLog {
 /// management port is held by the test for the whole run, so the start fails
 /// after the configuration has been accepted and logged about.
 fn run(rust_log: RustLog) -> String {
+    run_with(rust_log, Journal::No)
+}
+
+/// Whether the daemon is told its standard output is the journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Journal {
+    No,
+    /// `JOURNAL_STREAM` names the daemon's standard output, as systemd sets
+    /// it (systemd.exec(5)).
+    Yes,
+    /// `JOURNAL_STREAM` names another stream: inherited from a parent whose
+    /// output was the journal.
+    Elsewhere,
+}
+
+fn run_with(rust_log: RustLog, journal: Journal) -> String {
     let dir = tempfile::tempdir().unwrap();
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let grpc = taken.local_addr().unwrap().port();
@@ -58,15 +76,33 @@ fn run(rust_log: RustLog) -> String {
     )
     .unwrap();
 
-    let said = start_and_wait(dir.path(), rust_log);
+    let said = start_and_wait(dir.path(), rust_log, journal);
     drop(taken);
     said
 }
 
-fn start_and_wait(dir: &Path, rust_log: RustLog) -> String {
+fn start_and_wait(dir: &Path, rust_log: RustLog, journal: Journal) -> String {
+    use std::os::unix::fs::MetadataExt as _;
     let stdout = fs::File::create(dir.join("stdout")).unwrap();
     let stderr = fs::File::create(dir.join("stderr")).unwrap();
+    let metadata = stdout.metadata().unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_pathvectord"));
+    command.env_remove("JOURNAL_STREAM");
+    match journal {
+        Journal::No => {}
+        Journal::Yes => {
+            command.env(
+                "JOURNAL_STREAM",
+                format!("{}:{}", metadata.dev(), metadata.ino()),
+            );
+        }
+        Journal::Elsewhere => {
+            command.env(
+                "JOURNAL_STREAM",
+                format!("{}:{}", metadata.dev(), metadata.ino() + 1),
+            );
+        }
+    }
     command
         .arg(dir.join("pathvectord.toml"))
         .env("NO_COLOR", "1")
@@ -161,4 +197,27 @@ fn rust_log_overrides_the_default() {
     assert_logged(&said, ERROR, "ERROR", rust_log);
     assert_logged(&said, WARNING, "WARN", rust_log);
     assert_logged(&said, INFO, "INFO", rust_log);
+}
+
+/// Issue #258, ADR-080: when standard output is the journal, each line starts
+/// with its syslog severity (RFC 5424 §6.2.1), which journald reads as the
+/// line's priority (systemd.exec(5), `SyslogLevelPrefix=`): ERROR `<3>`,
+/// WARN `<4>`. When `JOURNAL_STREAM` names another stream, no line has one.
+#[test]
+fn to_the_journal_each_line_starts_with_its_syslog_severity() {
+    let rust_log = RustLog::Set("info");
+    let said = run_with(rust_log, Journal::Yes);
+    for (text, prefix) in [(ERROR, "<3>"), (WARNING, "<4>"), (INFO, "<6>")] {
+        let line = line(&said, text).unwrap_or_else(|| panic!("no {text:?}:\n{said}"));
+        assert!(
+            line.starts_with(prefix),
+            "{text:?} without {prefix}: {line}"
+        );
+    }
+
+    let said = run_with(rust_log, Journal::Elsewhere);
+    for text in [ERROR, WARNING, INFO] {
+        let line = line(&said, text).unwrap_or_else(|| panic!("no {text:?}:\n{said}"));
+        assert!(!line.starts_with('<'), "{text:?} has a prefix: {line}");
+    }
 }

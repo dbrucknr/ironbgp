@@ -130,6 +130,11 @@ pub(super) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
     {
         let s = state.read().await;
         crate::daemon::replay::publish_replay_wait(&s);
+        s.route_activity.summarize(
+            Instant::now(),
+            s.rib.originated_routes.len(),
+            s.rib.originated_routes_v6.len(),
+        );
         s.publish_rpki_answer_records();
         if !s.has_outbound_work() {
             return;
@@ -138,4 +143,42 @@ pub(super) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
     let mut s = crate::lock_timing::write_timed(state, "outbound_heartbeat").await;
     s.pump_all();
     s.publish_outbound_metrics();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use tokio::sync::RwLock;
+
+    use crate::daemon::tests::make_state;
+    use crate::log_capture::capture;
+    use crate::route_log::{RouteActivity, SUMMARY_INTERVAL};
+
+    /// ADR-080: the heartbeat writes the originated-route summary once one is
+    /// due, and not again until something changes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_heartbeat_writes_the_route_summary_when_one_is_due() {
+        let (mut state, _receivers) =
+            make_state(64497, &[(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 64496)]);
+        // The last summary was an interval ago, so the next one is due now.
+        state.route_activity = RouteActivity::new(
+            Instant::now()
+                .checked_sub(SUMMARY_INTERVAL)
+                .expect("the clock is past one interval"),
+        );
+        state.route_activity.originated(false, 7);
+        let state = Arc::new(RwLock::new(state));
+        let (captured, _guard) = capture(tracing_subscriber::EnvFilter::new(
+            "pathvectord::route=info",
+        ));
+
+        super::on_heartbeat(&state).await;
+        super::on_heartbeat(&state).await;
+
+        let line = captured.one("originated routes changed");
+        assert_eq!(line.field("originated_ipv4"), Some("7"));
+    }
 }

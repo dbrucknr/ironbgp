@@ -20,6 +20,7 @@ impl DaemonState {
     /// `originated_attrs` (ADR-025); every origination, of either family and
     /// from any caller, passes through here or `originate_routes_v6`.
     pub(crate) fn originate_routes(&mut self, routes: Vec<Route<Ipv4Addr>>) {
+        self.route_activity.originated(false, routes.len());
         let mut nlris = Vec::with_capacity(routes.len());
         for mut route in routes {
             // Bits beyond the prefix length are irrelevant (RFC 4271 §4.3):
@@ -53,6 +54,7 @@ impl DaemonState {
     /// Injects a batch of IPv6 routes into `loc_rib_v6` and propagates all of
     /// them in a single pass (one `propagate_to_all_peers_v6` call).
     pub(crate) fn originate_routes_v6(&mut self, routes: Vec<Route<Ipv6Addr>>) {
+        self.route_activity.originated(true, routes.len());
         let mut nlris = Vec::with_capacity(routes.len());
         for mut route in routes {
             route.nlri = route.nlri.masked();
@@ -96,6 +98,7 @@ impl DaemonState {
             let fib_change = self.rib_withdraw_v4(&PeerId::from(LOCAL_ORIGIN_PEER), nlri);
             self.program_fib_v4(RibEffects::from_best(vec![fib_change]));
         }
+        self.route_activity.withdrawn(false, withdrawn.len());
         // As in `originate_routes`: the prefix as the table now has it,
         // so a learned route that was best stays (issue #120). A prefix that
         // was not originated is a no-op and reports nothing.
@@ -132,6 +135,7 @@ impl DaemonState {
         // As in `originate_routes_v6`: the prefix as the table now has it,
         // so a learned route that was best stays (issue #120). A prefix that
         // was not originated is a no-op and reports nothing.
+        self.route_activity.withdrawn(true, withdrawn.len());
         self.emit_route_events_v6(&withdrawn);
         self.propagate_to_all_peers_v6(&nlris);
         self.flush_pending();

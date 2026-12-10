@@ -1882,7 +1882,8 @@ impl OriginationServiceImpl {
         // that a refusal writes nothing, and again under the lock that
         // applies it (ADR-073).
         let mut journal = self.journal().await;
-        let advertised_next_hops = if is_ipv6_prefix(&req.prefix) {
+        let log_route = crate::route_log::lines_enabled();
+        let (advertised_next_hops, logged) = if is_ipv6_prefix(&req.prefix) {
             let route = parse_originate_request_v6(req)?;
             tracing::debug!(prefix = %route.nlri, "OriginateRoute (IPv6)");
             if let Some(journal) = journal.as_mut() {
@@ -1898,8 +1899,9 @@ impl OriginationServiceImpl {
             let mut state = crate::lock_timing::write_timed(&self.state, "grpc_originate").await;
             refuse_unmet(&state, &[], std::slice::from_ref(&route))?;
             let nlri = route.nlri.masked();
+            let logged = log_route.then(|| (true, nlri.to_string(), route.next_hop));
             state.originate_route_v6(route);
-            state.advertised_next_hops_v6(&nlri)
+            (state.advertised_next_hops_v6(&nlri), logged)
         } else {
             let route = parse_originate_request(req)?;
             tracing::debug!(prefix = %route.nlri, "OriginateRoute");
@@ -1916,10 +1918,15 @@ impl OriginationServiceImpl {
             let mut state = crate::lock_timing::write_timed(&self.state, "grpc_originate").await;
             refuse_unmet(&state, std::slice::from_ref(&route), &[])?;
             let nlri = route.nlri.masked();
+            let logged = log_route.then(|| (false, nlri.to_string(), route.next_hop));
             state.originate_route(route);
-            state.advertised_next_hops_v4(&nlri)
+            (state.advertised_next_hops_v4(&nlri), logged)
         };
         drop(journal);
+        // After the lock is released: a line is I/O (ADR-080).
+        if let Some((v6, prefix, next_hop)) = logged {
+            crate::route_log::originated(v6, [(prefix, next_hop)]);
+        }
         Ok(Response::new(OriginateRouteResponse {
             persistence: proto_persistence(Persistence::Ephemeral),
             advertised_next_hops,
@@ -1938,7 +1945,8 @@ impl OriginationServiceImpl {
         // hundreds of milliseconds of CPU in a debug build, during which a
         // worker would run nothing else (ADR-064).
         let keep = self.store.is_some();
-        let (v4, v6, order, changes) = batch::off_the_runtime(move || {
+        let log_routes = crate::route_log::lines_enabled();
+        let (v4, v6, order, changes, logged) = batch::off_the_runtime(move || {
             let mut v4 = Vec::new();
             let mut v6 = Vec::new();
             let mut order = Vec::with_capacity(routes_req.len());
@@ -1962,7 +1970,13 @@ impl OriginationServiceImpl {
             } else {
                 Changes::default()
             };
-            Ok((v4, v6, order, changes))
+            // Copied only when the per-route lines are on (ADR-080).
+            let logged = log_routes.then(|| {
+                let v4: Vec<_> = v4.iter().map(|r| (r.nlri.masked(), r.next_hop)).collect();
+                let v6: Vec<_> = v6.iter().map(|r| (r.nlri.masked(), r.next_hop)).collect();
+                (v4, v6)
+            });
+            Ok((v4, v6, order, changes, logged))
         })
         .await?;
         tracing::debug!(count, "OriginateRoutes (batch)");
@@ -2004,6 +2018,15 @@ impl OriginationServiceImpl {
         .await
         .map_err(|stopped| stopped.status(total))?;
         drop(journal);
+        // Written once all of it is applied, off the async workers: at the
+        // largest batch, many seconds of formatting and writing (ADR-080).
+        if let Some((v4, v6)) = logged {
+            batch::off_the_runtime_logging(move || {
+                crate::route_log::originated(false, v4);
+                crate::route_log::originated(true, v6);
+            })
+            .await;
+        }
         // The count and nothing per route or per peer (ADR-061): a response
         // that grew with the batch could pass the client's limit after the
         // batch was applied (#461). What each peer has is read with
@@ -2045,6 +2068,10 @@ impl OriginationServiceImpl {
                 .await;
         }
         drop(journal);
+        if crate::route_log::lines_enabled() {
+            crate::route_log::withdrawn(false, v4.map(|n| n.masked()));
+            crate::route_log::withdrawn(true, v6.map(|n| n.masked()));
+        }
         Ok(Response::new(WithdrawOriginatedRouteResponse {
             persistence: proto_persistence(Persistence::Ephemeral),
         }))
@@ -2109,6 +2136,13 @@ impl OriginationServiceImpl {
             journal.persist(withdrawals(&v4, &v6)).await;
         }
         drop(journal);
+        if crate::route_log::lines_enabled() {
+            batch::off_the_runtime_logging(move || {
+                crate::route_log::withdrawn(false, v4.iter().map(|n| n.masked()));
+                crate::route_log::withdrawn(true, v6.iter().map(|n| n.masked()));
+            })
+            .await;
+        }
         Ok(Response::new(WithdrawOriginatedRoutesResponse {
             count,
             persistence: proto_persistence(Persistence::Ephemeral),
@@ -2647,6 +2681,10 @@ mod persistence_tests;
 #[cfg(test)]
 #[path = "grpc_origination_tests.rs"]
 mod origination_tests;
+
+#[cfg(test)]
+#[path = "grpc_route_log_tests.rs"]
+mod route_log_tests;
 
 #[cfg(test)]
 #[path = "grpc_error_path_tests.rs"]

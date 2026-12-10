@@ -110,7 +110,8 @@ if you expect many peers or management clients.
 ### Logs
 
 The daemon logs to standard output. With `RUST_LOG` unset it logs WARN and
-above and the session lines (each session up or down, each NOTIFICATION);
+above, the session lines (each session up or down, each NOTIFICATION) and a
+summary of origination changes at most every 10 s;
 `RUST_LOG=info` adds startup, stop and other lifecycle lines. Neither writes a
 line per route. Capture standard output (the journal, or the container
 runtime's log driver) and rotate it. Details: [Logging](logging.md).

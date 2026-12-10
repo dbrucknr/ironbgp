@@ -4833,3 +4833,77 @@ to the owner.
   `session established` and `session down` for each kind of end. `log_filter_tests` in
   `main.rs` checks what the default and several `RUST_LOG` values let through, and
   `tests/default_log_level.rs` still holds unchanged.
+
+## ADR-080 — Per-route lines at DEBUG, a timed summary at INFO; syslog through the journal
+
+**Date:** 2026-12-10
+**Status:** Accepted (issue #258).
+
+### Context
+
+The speaker this daemon replaces logs a line for each route its controller adds or
+withdraws, and operators send its log to syslog. ADR-079 keeps INFO free of anything written
+per route, per message or per call, because the first deployment originates about
+2.9 million routes and a default must hold at any table size. Two questions were left: how
+an operator gets the per-route lines when they want them, and how the log reaches syslog
+with its levels intact. Under systemd the daemon's standard output goes to the journal,
+which gives every line of a stream the same priority (`SyslogLevel=`, `info`) unless the
+line starts with a `<N>` prefix (systemd.exec(5), `SyslogLevelPrefix=`, on by default). So
+before this change a WARN line reached syslog as `info`. The `fmt` layer also wrote ANSI
+colour escapes into the journal.
+
+### Decision
+
+**Per-route lines.** On the target `pathvectord::route`, at DEBUG: `route originated`
+(`prefix`, `next_hop`, `afi`) and `route withdrawn` (`prefix`, `afi`), one per route an
+origination call applies. They are written after the call has applied its routes, with the
+state lock released, and for a batch on the blocking pool, where the batch was parsed
+(ADR-064). A call checks once whether the target is enabled at DEBUG; when it is not, it
+copies nothing and writes nothing per route. The lines are DEBUG, not INFO on their own
+target, so that `RUST_LOG=info` stays bounded. They can be turned on alone with
+`RUST_LOG=warn,pathvectord::session=info,pathvectord::route=debug`.
+
+**Summary.** `originated routes changed`, INFO, on the same target. It gives the routes
+originated and the originated routes withdrawn in each family since the last summary, the
+totals, and the seconds since the last summary. It is written from the event loop's
+heartbeat, at most once per `SUMMARY_INTERVAL` (10 s) and only after a change. So its number
+is bounded by time: at most 8,640 lines a day, whatever the table size and however the
+controller batches. The interval sets only how fresh the summary is; the counts are kept
+whole between summaries, so every change is in exactly one. The default filter becomes
+`warn,pathvectord::session=info,pathvectord::route=info`.
+
+**Syslog: through the journal, with priorities.** When standard output is the stream
+`JOURNAL_STREAM` names (its device and inode, compared as systemd.exec(5) asks), each line
+starts with the RFC 5424 §6.2.1 severity of its level: ERROR `<3>`, WARN `<4>`, INFO `<6>`,
+DEBUG and TRACE `<7>`. journald takes that as the line's priority and removes it; rsyslog
+(`imjournal`) or journald's `ForwardToSyslog=` passes it on. Colour is written only to a
+terminal without `NO_COLOR`.
+
+No syslog output of the daemon's own (RFC 5424 to `/dev/log` or over the network). The
+journal already gives priority, identifier, rotation and forwarding. A second path would
+add its own failure modes (a blocked or lost socket, message size, its own rate limit) and
+a dependency. In a container the runtime's log driver does the same job, without per-line
+priority.
+
+### Consequences
+
+- An operator who wants the replaced speaker's per-route lines sets one directive. With it
+  on, a full table writes one line per route. Measured at 2.9M IPv4 routes in
+  batches of 100,000 (release build, written to a file, one run): the load went from 3.18 s
+  to 5.35 s, and the log was 719 MB. With the lines off, the check whether they are on cost
+  nothing measurable.
+- journald drops a service's lines beyond 10,000 in 30 s by default (journald.conf(5),
+  `RateLimitIntervalSec=`, `RateLimitBurst=`), so per-route lines sent to the journal need
+  `LogRateLimitIntervalSec=0` in the unit, or standard output sent to a file. The book's
+  Logging page says so.
+- A `route withdrawn` line is written for every prefix a withdrawal names; the summary counts
+  only routes that were originated.
+- Tests: `grpc_route_log_tests.rs` checks one DEBUG line per route for each of the four
+  calls, with the canonical prefix; none under the default filter or `info`; and the
+  summary's counts, its interval, and that each change is counted once.
+  `event_loop/timers.rs` checks that the heartbeat writes the summary when it is due.
+  `log_output.rs` checks the prefixes, and `JOURNAL_STREAM` matching.
+  `tests/default_log_level.rs` runs the binary with `JOURNAL_STREAM` naming its standard
+  output (ERROR `<3>`, WARN `<4>`, INFO `<6>` at the start of the line) and naming another
+  stream (no prefix). The cost was measured by `per_route_lines_cost_at_a_full_table`
+  (ignored, run by hand).
