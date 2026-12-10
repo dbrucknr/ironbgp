@@ -17,7 +17,7 @@ in that README; read it first.
  host: restart.py ── grpcurl (the controller) ──► speaker 198.51.100.2  AS 64496  ironbgpd
                   ├─ docker kill / start ─────────► speaker
                   └─ docker exec xr_cli ──────────► router  198.51.100.10 AS 64497  XRd vRouter
- management network pv-xrd-restart-mgmt, 198.51.100.0/24 (RFC 5737)
+ management network ironbgp-xrd-restart-mgmt, 198.51.100.0/24 (RFC 5737)
 ```
 
 Lab values only: RFC 5398 AS numbers, RFC 5737 addresses, RFC 6598
@@ -34,7 +34,7 @@ it, the router must hold T and W, and no route of O.
 `restart.py run --scenario S --count N --out DIR`:
 
 1. **Prepare.** Writes the speaker's configuration for the scenario (into
-   `PV_XRD_RESTART_STATE/speaker`, which the speaker mounts), restarting it
+   `IRONBGP_XRD_RESTART_STATE/speaker`, which the speaker mounts), restarting it
    if that changes; brings the speaker to T + O; waits until the router
    holds exactly T + O in BGP, the RIB and CEF.
 2. **Before.** Reads the RIB `Installed` and CEF `Updated` times of 200 routes
@@ -149,15 +149,15 @@ synthetic router answers: `cargo test -p ironbgp-lab --test xrd_restart`.
 ## Running it
 
 As in [`../xrd`](../xrd/README.md#running-it): a release image of
-ironbgpd, and grpcurl on the host (1.9.3 was used; `PV_GRPCURL` names it
+ironbgpd, and grpcurl on the host (1.9.3 was used; `IRONBGP_GRPCURL` names it
 if it is not on `PATH`). Only one XRd vRouter fits in the hugepages
 `../xrd` sets up, so take down the xrd lab first.
 
 ```sh
-export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:xrd
-export PV_LAB_ROUTER_IMAGE=<the XRd vRouter tag you loaded>
-export PV_XRD_RESTART_STATE=/tmp/pv-xrd-restart     # the speaker's config dir
-mkdir -p $PV_XRD_RESTART_STATE/speaker
+export IRONBGP_LAB_SPEAKER_IMAGE=ironbgp-lab:xrd
+export IRONBGP_LAB_ROUTER_IMAGE=<the XRd vRouter tag you loaded>
+export IRONBGP_XRD_RESTART_STATE=/tmp/ironbgp-xrd-restart     # the speaker's config dir
+mkdir -p $IRONBGP_XRD_RESTART_STATE/speaker
 export CLAB_LABDIR_BASE=/tmp
 cd lab/xrd-restart
 containerlab deploy -t topology.clab.yml

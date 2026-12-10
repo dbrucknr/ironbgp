@@ -14,7 +14,7 @@ rather than copied, and `scripts/check-docs.py` now fails if an included file
 or anchor is missing.
 
 `lab/common/speaker/ironbgpd-gr.toml` is the speaker with
-`graceful_restart_time = 120`, selected with `PV_LAB_SPEAKER_CONF`; the
+`graceful_restart_time = 120`, selected with `IRONBGP_LAB_SPEAKER_CONF`; the
 harness still uses `ironbgpd.toml`. `.gitignore` ignores the directory
 containerlab creates when a lab is deployed by hand without
 `CLAB_LABDIR_BASE`.

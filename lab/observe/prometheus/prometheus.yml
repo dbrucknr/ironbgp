@@ -7,7 +7,7 @@ global:
   scrape_timeout: 900ms
   evaluation_interval: 1s
   external_labels:
-    lab: pv-observe
+    lab: ironbgp-observe
 
 # An on-change update keeps the router's timestamp, which for a state that has
 # not changed in a while (the initial sync of a session up for hours) is
@@ -19,14 +19,14 @@ storage:
 scrape_configs:
   - job_name: ironbgpd
     static_configs:
-      - targets: ["clab-pv-observe-speaker:9179"]
+      - targets: ["clab-ironbgp-observe-speaker:9179"]
         labels: {node: speaker}
 
   - job_name: procmon
     static_configs:
-      - targets: ["clab-pv-observe-speaker:9101"]
+      - targets: ["clab-ironbgp-observe-speaker:9101"]
         labels: {node: speaker}
-      - targets: ["clab-pv-observe-router:50001"]
+      - targets: ["clab-ironbgp-observe-router:50001"]
         labels: {node: router}
 
   # ironbgp-lab probe-exporter, on the host: the management network's

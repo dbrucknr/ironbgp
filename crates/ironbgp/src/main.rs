@@ -490,7 +490,7 @@ mod tests {
 
     #[tokio::test]
     async fn peer_list_empty() {
-        run_cmd(&["pv", "peer", "list"], MockDaemonClient::new())
+        run_cmd(&["ironbgp", "peer", "list"], MockDaemonClient::new())
             .await
             .unwrap();
     }
@@ -499,7 +499,7 @@ mod tests {
     async fn peer_list_with_peers() {
         let mut mock = MockDaemonClient::new();
         mock.peers = vec![make_peer()];
-        run_cmd(&["pv", "peer", "list"], mock).await.unwrap();
+        run_cmd(&["ironbgp", "peer", "list"], mock).await.unwrap();
     }
 
     #[tokio::test]
@@ -508,7 +508,7 @@ mod tests {
         mock.force_error = Some(ironbgp_client::error::ClientError::Rpc(
             tonic::Status::unavailable("no daemon"),
         ));
-        assert!(run_cmd(&["pv", "peer", "list"], mock).await.is_err());
+        assert!(run_cmd(&["ironbgp", "peer", "list"], mock).await.is_err());
     }
 
     // ── peer get ──────────────────────────────────────────────────────────────
@@ -517,7 +517,7 @@ mod tests {
     async fn peer_get_found() {
         let mut mock = MockDaemonClient::new();
         mock.peers = vec![make_peer()];
-        run_cmd(&["pv", "peer", "get", "10.0.0.1"], mock)
+        run_cmd(&["ironbgp", "peer", "get", "10.0.0.1"], mock)
             .await
             .unwrap();
     }
@@ -525,18 +525,24 @@ mod tests {
     #[tokio::test]
     async fn peer_get_not_found() {
         // Empty mock: get_peer returns NOT_FOUND.
-        let err = run_cmd(&["pv", "peer", "get", "10.0.0.1"], MockDaemonClient::new())
-            .await
-            .unwrap_err();
+        let err = run_cmd(
+            &["ironbgp", "peer", "get", "10.0.0.1"],
+            MockDaemonClient::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("peer not found"));
     }
 
     #[tokio::test]
     async fn peer_get_invalid_address() {
         // IP parsing error is caught before the gRPC call.
-        let err = run_cmd(&["pv", "peer", "get", "not-an-ip"], MockDaemonClient::new())
-            .await
-            .unwrap_err();
+        let err = run_cmd(
+            &["ironbgp", "peer", "get", "not-an-ip"],
+            MockDaemonClient::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("not a valid IP address"));
     }
 
@@ -545,7 +551,7 @@ mod tests {
     #[tokio::test]
     async fn peer_add_minimal() {
         run_cmd(
-            &["pv", "peer", "add", "10.0.0.3", "--remote-as", "65003"],
+            &["ironbgp", "peer", "add", "10.0.0.3", "--remote-as", "65003"],
             MockDaemonClient::new(),
         )
         .await
@@ -556,7 +562,7 @@ mod tests {
     async fn peer_add_with_explicit_policy() {
         run_cmd(
             &[
-                "pv",
+                "ironbgp",
                 "peer",
                 "add",
                 "10.0.0.3",
@@ -577,7 +583,7 @@ mod tests {
     async fn peer_add_with_all_flags() {
         run_cmd(
             &[
-                "pv",
+                "ironbgp",
                 "peer",
                 "add",
                 "10.0.0.3",
@@ -603,10 +609,10 @@ mod tests {
     #[tokio::test]
     async fn peer_add_and_remove_connect_to_the_daemon_not_the_peer() {
         for args in [
-            vec!["pv", "peer", "add", "10.0.0.3", "--remote-as", "65003"],
-            vec!["pv", "peer", "remove", "10.0.0.3"],
+            vec!["ironbgp", "peer", "add", "10.0.0.3", "--remote-as", "65003"],
+            vec!["ironbgp", "peer", "remove", "10.0.0.3"],
             vec![
-                "pv",
+                "ironbgp",
                 "--address",
                 "http://192.0.2.200:50051",
                 "peer",
@@ -616,7 +622,7 @@ mod tests {
                 "65003",
             ],
             vec![
-                "pv",
+                "ironbgp",
                 "peer",
                 "remove",
                 "10.0.0.3",
@@ -647,7 +653,14 @@ mod tests {
     #[tokio::test]
     async fn peer_add_invalid_address() {
         let err = run_cmd(
-            &["pv", "peer", "add", "not-an-ip", "--remote-as", "65003"],
+            &[
+                "ironbgp",
+                "peer",
+                "add",
+                "not-an-ip",
+                "--remote-as",
+                "65003",
+            ],
             MockDaemonClient::new(),
         )
         .await
@@ -662,7 +675,7 @@ mod tests {
             tonic::Status::unavailable("no daemon"),
         ));
         let err = run_cmd(
-            &["pv", "peer", "add", "10.0.0.3", "--remote-as", "65003"],
+            &["ironbgp", "peer", "add", "10.0.0.3", "--remote-as", "65003"],
             mock,
         )
         .await
@@ -673,7 +686,7 @@ mod tests {
     #[tokio::test]
     async fn peer_remove_ok() {
         run_cmd(
-            &["pv", "peer", "remove", "10.0.0.3"],
+            &["ironbgp", "peer", "remove", "10.0.0.3"],
             MockDaemonClient::new(),
         )
         .await
@@ -683,7 +696,7 @@ mod tests {
     #[tokio::test]
     async fn peer_remove_invalid_address() {
         let err = run_cmd(
-            &["pv", "peer", "remove", "not-an-ip"],
+            &["ironbgp", "peer", "remove", "not-an-ip"],
             MockDaemonClient::new(),
         )
         .await
@@ -697,7 +710,7 @@ mod tests {
         mock.force_error = Some(ironbgp_client::error::ClientError::Rpc(
             tonic::Status::not_found("peer not found"),
         ));
-        let err = run_cmd(&["pv", "peer", "remove", "10.0.0.3"], mock)
+        let err = run_cmd(&["ironbgp", "peer", "remove", "10.0.0.3"], mock)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("peer not found"));
@@ -707,7 +720,7 @@ mod tests {
 
     #[tokio::test]
     async fn route_list_empty() {
-        run_cmd(&["pv", "route", "list"], MockDaemonClient::new())
+        run_cmd(&["ironbgp", "route", "list"], MockDaemonClient::new())
             .await
             .unwrap();
     }
@@ -716,7 +729,7 @@ mod tests {
     async fn route_list_with_routes() {
         let mut mock = MockDaemonClient::new();
         mock.routes = vec![make_route()];
-        run_cmd(&["pv", "route", "list"], mock).await.unwrap();
+        run_cmd(&["ironbgp", "route", "list"], mock).await.unwrap();
     }
 
     #[tokio::test]
@@ -725,14 +738,14 @@ mod tests {
         mock.force_error = Some(ironbgp_client::error::ClientError::Rpc(
             tonic::Status::unavailable("no daemon"),
         ));
-        assert!(run_cmd(&["pv", "route", "list"], mock).await.is_err());
+        assert!(run_cmd(&["ironbgp", "route", "list"], mock).await.is_err());
     }
 
     #[tokio::test]
     async fn route_list_peer_filter() {
         let mut mock = MockDaemonClient::new();
         mock.routes = vec![make_route()];
-        run_cmd(&["pv", "route", "list", "--peer", "10.0.0.1"], mock)
+        run_cmd(&["ironbgp", "route", "list", "--peer", "10.0.0.1"], mock)
             .await
             .unwrap();
     }
@@ -740,7 +753,7 @@ mod tests {
     #[tokio::test]
     async fn route_list_invalid_peer_filter() {
         let err = run_cmd(
-            &["pv", "route", "list", "--peer", "bad"],
+            &["ironbgp", "route", "list", "--peer", "bad"],
             MockDaemonClient::new(),
         )
         .await
@@ -754,7 +767,7 @@ mod tests {
     async fn route_best_found() {
         let mut mock = MockDaemonClient::new();
         mock.best_route = Some(make_route());
-        run_cmd(&["pv", "route", "best", "192.0.2.0/24"], mock)
+        run_cmd(&["ironbgp", "route", "best", "192.0.2.0/24"], mock)
             .await
             .unwrap();
     }
@@ -763,7 +776,7 @@ mod tests {
     async fn route_best_not_found() {
         // `best_route` is None — should print "No route for …" and exit Ok.
         run_cmd(
-            &["pv", "route", "best", "192.0.2.0/24"],
+            &["ironbgp", "route", "best", "192.0.2.0/24"],
             MockDaemonClient::new(),
         )
         .await
@@ -775,7 +788,7 @@ mod tests {
     #[tokio::test]
     async fn route_candidates_empty() {
         run_cmd(
-            &["pv", "route", "candidates", "192.0.2.0/24"],
+            &["ironbgp", "route", "candidates", "192.0.2.0/24"],
             MockDaemonClient::new(),
         )
         .await
@@ -786,7 +799,7 @@ mod tests {
     async fn route_candidates_with_results() {
         let mut mock = MockDaemonClient::new();
         mock.candidates = vec![make_route()];
-        run_cmd(&["pv", "route", "candidates", "192.0.2.0/24"], mock)
+        run_cmd(&["ironbgp", "route", "candidates", "192.0.2.0/24"], mock)
             .await
             .unwrap();
     }
@@ -797,7 +810,7 @@ mod tests {
     async fn route_originate_basic() {
         run_cmd(
             &[
-                "pv",
+                "ironbgp",
                 "route",
                 "originate",
                 "192.0.2.0/24",
@@ -824,7 +837,7 @@ mod tests {
             let mock = MockDaemonClient::new();
             let calls = std::sync::Arc::clone(&mock.originate_calls);
             let mut args = vec![
-                "pv",
+                "ironbgp",
                 "route",
                 "originate",
                 "192.0.2.0/24",
@@ -843,7 +856,7 @@ mod tests {
     async fn route_originate_egp_origin() {
         run_cmd(
             &[
-                "pv",
+                "ironbgp",
                 "route",
                 "originate",
                 "192.0.2.0/24",
@@ -862,7 +875,7 @@ mod tests {
     async fn route_originate_incomplete_origin() {
         run_cmd(
             &[
-                "pv",
+                "ironbgp",
                 "route",
                 "originate",
                 "192.0.2.0/24",
@@ -881,7 +894,7 @@ mod tests {
     async fn watch_command_no_ops_in_run_with() {
         // Commands::Watch is handled before run_with in run(); passing it directly
         // to run_with hits the no-op arm and returns Ok.
-        let cli = Cli::parse_from(["pv", "watch", "peers"]);
+        let cli = Cli::parse_from(["ironbgp", "watch", "peers"]);
         run_with(
             cli,
             |_addr| Ok(MockDaemonClient::new()),
@@ -895,7 +908,7 @@ mod tests {
     async fn route_originate_with_community() {
         run_cmd(
             &[
-                "pv",
+                "ironbgp",
                 "route",
                 "originate",
                 "192.0.2.0/24",
@@ -914,7 +927,7 @@ mod tests {
     async fn route_originate_invalid_community() {
         let err = run_cmd(
             &[
-                "pv",
+                "ironbgp",
                 "route",
                 "originate",
                 "192.0.2.0/24",
@@ -939,7 +952,7 @@ mod tests {
         assert!(
             run_cmd(
                 &[
-                    "pv",
+                    "ironbgp",
                     "route",
                     "originate",
                     "bad/prefix",
@@ -970,7 +983,7 @@ mod tests {
     #[tokio::test]
     async fn route_withdraw_basic() {
         run_cmd(
-            &["pv", "route", "withdraw", "192.0.2.0/24"],
+            &["ironbgp", "route", "withdraw", "192.0.2.0/24"],
             MockDaemonClient::new(),
         )
         .await
@@ -984,7 +997,7 @@ mod tests {
             tonic::Status::unavailable("no daemon"),
         ));
         assert!(
-            run_cmd(&["pv", "route", "withdraw", "192.0.2.0/24"], mock)
+            run_cmd(&["ironbgp", "route", "withdraw", "192.0.2.0/24"], mock)
                 .await
                 .is_err()
         );
@@ -994,9 +1007,12 @@ mod tests {
 
     #[tokio::test]
     async fn route_list_originated_empty() {
-        run_cmd(&["pv", "route", "list-originated"], MockDaemonClient::new())
-            .await
-            .unwrap();
+        run_cmd(
+            &["ironbgp", "route", "list-originated"],
+            MockDaemonClient::new(),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1034,7 +1050,7 @@ mod tests {
             tonic::Status::unavailable("no daemon"),
         ));
         assert!(
-            run_cmd(&["pv", "route", "list-originated"], mock)
+            run_cmd(&["ironbgp", "route", "list-originated"], mock)
                 .await
                 .is_err()
         );
@@ -1045,13 +1061,13 @@ mod tests {
     #[tokio::test]
     async fn policy_list_and_clear() {
         for args in [
-            &["pv", "policy", "list"][..],
-            &["pv", "policy", "clear", "10.0.0.1", "export"],
-            &["pv", "policy", "clear", "10.0.0.1", "import"],
+            &["ironbgp", "policy", "list"][..],
+            &["ironbgp", "policy", "clear", "10.0.0.1", "export"],
+            &["ironbgp", "policy", "clear", "10.0.0.1", "import"],
         ] {
             run_cmd(args, MockDaemonClient::new()).await.unwrap();
         }
-        let bad = ["pv", "policy", "clear", "not-an-address", "import"];
+        let bad = ["ironbgp", "policy", "clear", "not-an-address", "import"];
         assert!(run_cmd(&bad, MockDaemonClient::new()).await.is_err());
     }
 
@@ -1060,15 +1076,18 @@ mod tests {
     #[tokio::test]
     async fn policy_set_import_accept() {
         let mock = MockDaemonClient::new();
-        run_cmd(&["pv", "policy", "set-import", "10.0.0.1", "accept"], mock)
-            .await
-            .unwrap();
+        run_cmd(
+            &["ironbgp", "policy", "set-import", "10.0.0.1", "accept"],
+            mock,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn policy_set_import_reject() {
         run_cmd(
-            &["pv", "policy", "set-import", "10.0.0.1", "reject"],
+            &["ironbgp", "policy", "set-import", "10.0.0.1", "reject"],
             MockDaemonClient::new(),
         )
         .await
@@ -1080,7 +1099,7 @@ mod tests {
     #[tokio::test]
     async fn policy_set_export_accept() {
         run_cmd(
-            &["pv", "policy", "set-export", "10.0.0.1", "accept"],
+            &["ironbgp", "policy", "set-export", "10.0.0.1", "accept"],
             MockDaemonClient::new(),
         )
         .await
@@ -1090,7 +1109,7 @@ mod tests {
     #[tokio::test]
     async fn policy_set_export_reject() {
         run_cmd(
-            &["pv", "policy", "set-export", "10.0.0.1", "reject"],
+            &["ironbgp", "policy", "set-export", "10.0.0.1", "reject"],
             MockDaemonClient::new(),
         )
         .await
@@ -1104,7 +1123,7 @@ mod tests {
     /// The stub `run_dashboard_fn` returns `Ok(())` — no real terminal is opened.
     #[tokio::test]
     async fn dashboard_command_dispatches() {
-        run_cmd(&["pv", "dashboard"], MockDaemonClient::new())
+        run_cmd(&["ironbgp", "dashboard"], MockDaemonClient::new())
             .await
             .unwrap();
     }
@@ -1123,7 +1142,7 @@ mod tests {
             tonic::Status::unavailable("no daemon"),
         ));
         assert!(
-            run_cmd(&["pv", "peer", "get", "10.0.0.1"], mock)
+            run_cmd(&["ironbgp", "peer", "get", "10.0.0.1"], mock)
                 .await
                 .is_err()
         );
@@ -1136,7 +1155,7 @@ mod tests {
             tonic::Status::unavailable("no daemon"),
         ));
         assert!(
-            run_cmd(&["pv", "route", "best", "192.0.2.0/24"], mock)
+            run_cmd(&["ironbgp", "route", "best", "192.0.2.0/24"], mock)
                 .await
                 .is_err()
         );
@@ -1149,7 +1168,7 @@ mod tests {
             tonic::Status::unavailable("no daemon"),
         ));
         assert!(
-            run_cmd(&["pv", "route", "candidates", "192.0.2.0/24"], mock)
+            run_cmd(&["ironbgp", "route", "candidates", "192.0.2.0/24"], mock)
                 .await
                 .is_err()
         );
@@ -1162,9 +1181,12 @@ mod tests {
             tonic::Status::unavailable("no daemon"),
         ));
         assert!(
-            run_cmd(&["pv", "policy", "set-import", "10.0.0.1", "accept"], mock)
-                .await
-                .is_err()
+            run_cmd(
+                &["ironbgp", "policy", "set-import", "10.0.0.1", "accept"],
+                mock
+            )
+            .await
+            .is_err()
         );
     }
 
@@ -1175,9 +1197,12 @@ mod tests {
             tonic::Status::unavailable("no daemon"),
         ));
         assert!(
-            run_cmd(&["pv", "policy", "set-export", "10.0.0.1", "reject"], mock)
-                .await
-                .is_err()
+            run_cmd(
+                &["ironbgp", "policy", "set-export", "10.0.0.1", "reject"],
+                mock
+            )
+            .await
+            .is_err()
         );
     }
 
@@ -1185,7 +1210,7 @@ mod tests {
 
     #[tokio::test]
     async fn rpki_status_ok() {
-        run_cmd(&["pv", "rpki", "status"], MockDaemonClient::new())
+        run_cmd(&["ironbgp", "rpki", "status"], MockDaemonClient::new())
             .await
             .unwrap();
     }
@@ -1196,13 +1221,13 @@ mod tests {
         mock.force_error = Some(ironbgp_client::error::ClientError::Rpc(
             tonic::Status::unavailable("no daemon"),
         ));
-        assert!(run_cmd(&["pv", "rpki", "status"], mock).await.is_err());
+        assert!(run_cmd(&["ironbgp", "rpki", "status"], mock).await.is_err());
     }
 
     #[tokio::test]
     async fn rpki_validate_ok() {
         run_cmd(
-            &["pv", "rpki", "validate", "192.0.2.0/24", "65001"],
+            &["ironbgp", "rpki", "validate", "192.0.2.0/24", "65001"],
             MockDaemonClient::new(),
         )
         .await
@@ -1216,9 +1241,12 @@ mod tests {
             tonic::Status::unavailable("no daemon"),
         ));
         assert!(
-            run_cmd(&["pv", "rpki", "validate", "192.0.2.0/24", "65001"], mock)
-                .await
-                .is_err()
+            run_cmd(
+                &["ironbgp", "rpki", "validate", "192.0.2.0/24", "65001"],
+                mock
+            )
+            .await
+            .is_err()
         );
     }
 
@@ -1232,7 +1260,9 @@ mod tests {
         mock.force_error = Some(ironbgp_client::error::ClientError::Convert(
             ConvertError::InvalidAddress("not-an-ip".to_owned()),
         ));
-        let err = run_cmd(&["pv", "peer", "list"], mock).await.unwrap_err();
+        let err = run_cmd(&["ironbgp", "peer", "list"], mock)
+            .await
+            .unwrap_err();
         // Convert is re-wrapped as an Rpc(internal) by check_error, so the
         // original message should appear in the Display output.
         assert!(

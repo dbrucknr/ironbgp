@@ -50,12 +50,12 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SPEAKER = "clab-pv-xrd-restart-speaker"
-ROUTER = "clab-pv-xrd-restart-router"
+SPEAKER = "clab-ironbgp-xrd-restart-speaker"
+ROUTER = "clab-ironbgp-xrd-restart-router"
 NEIGHBOR = "198.51.100.2"
 API = f"{NEIGHBOR}:51200"
-STATE = os.environ.get("PV_XRD_RESTART_STATE", "/tmp/pv-xrd-restart")
-GRPCURL = os.environ.get("PV_GRPCURL", "grpcurl")
+STATE = os.environ.get("IRONBGP_XRD_RESTART_STATE", "/tmp/ironbgp-xrd-restart")
+GRPCURL = os.environ.get("IRONBGP_GRPCURL", "grpcurl")
 COMMUNITY_U32 = 64496 << 16 | 666
 TABLE = ipaddress.ip_network("100.64.0.0/10")
 OBSOLETE = [f"100.120.0.{i}/32" for i in range(1, 255)]
@@ -69,7 +69,7 @@ WORKERS = 8
 # containers; they are set to this lab's below.
 sys.dont_write_bytecode = True
 os.environ.setdefault("IRONBGP_ADDRESS", f"http://{API}")
-os.environ.setdefault("PV_OBS_MGMT_NET", "pv-xrd-restart-mgmt")
+os.environ.setdefault("IRONBGP_OBS_MGMT_NET", "ironbgp-xrd-restart-mgmt")
 _spec = importlib.util.spec_from_file_location("measure", os.path.join(HERE, "../xrd/measure.py"))
 measure = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(measure)
@@ -945,7 +945,7 @@ def main():
     r.set_defaults(fn=report)
     args = ap.parse_args()
     if not shutil.which(GRPCURL) and not os.path.exists(GRPCURL):
-        raise SystemExit(f"grpcurl not found ({GRPCURL}); set PV_GRPCURL")
+        raise SystemExit(f"grpcurl not found ({GRPCURL}); set IRONBGP_GRPCURL")
     sys.exit(args.fn(args))
 
 

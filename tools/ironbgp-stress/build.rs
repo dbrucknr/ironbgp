@@ -19,14 +19,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ironbgpd's management API, for the `capacity` binary's paged
     // `ListOriginatedRoutes` and `CompleteReplay` (ironbgp-client keeps its
     // generated types private).
-    let pv_proto = std::path::Path::new(&manifest)
+    let ironbgp_proto = std::path::Path::new(&manifest)
         .ancestors()
         .nth(2)
         .expect("crate lives at tools/ironbgp-stress in the workspace")
         .join("proto");
     tonic_prost_build::configure()
         .build_server(false)
-        .compile_protos(&[pv_proto.join("ironbgp/v1/management.proto")], &[pv_proto])?;
+        .compile_protos(
+            &[ironbgp_proto.join("ironbgp/v1/management.proto")],
+            &[ironbgp_proto],
+        )?;
 
     Ok(())
 }

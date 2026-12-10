@@ -57,9 +57,9 @@ configuration so that metrics are reachable:
 Deploy (from `lab/frr-block`):
 
 ```sh
-export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
-PV_LAB_SPEAKER_CONF=../observe/speaker/ironbgpd.toml containerlab deploy -t topology.clab.yml
-export IRONBGP_ADDRESS=http://clab-pv-frr-block-speaker:51200
+export IRONBGP_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
+IRONBGP_LAB_SPEAKER_CONF=../observe/speaker/ironbgpd.toml containerlab deploy -t topology.clab.yml
+export IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200
 ironbgp peer list
 ```
 
@@ -81,7 +81,7 @@ The reasons are the variants of `enum TerminationReason` in
 Keep a second terminal on it:
 
 ```sh
-watch -n 2 "curl -s http://clab-pv-frr-block-speaker:9179/metrics | grep -E '^ironbgpd_bgp_(sessions_terminated_total|session_up)'"
+watch -n 2 "curl -s http://clab-ironbgp-frr-block-speaker:9179/metrics | grep -E '^ironbgpd_bgp_(sessions_terminated_total|session_up)'"
 ```
 
 ## Drill 1: the router hangs up politely
@@ -89,7 +89,7 @@ watch -n 2 "curl -s http://clab-pv-frr-block-speaker:9179/metrics | grep -E '^ir
 ### 1a. `clear bgp`
 
 ```sh
-docker exec clab-pv-frr-block-router vtysh -c "clear bgp 198.51.100.2"
+docker exec clab-ironbgp-frr-block-router vtysh -c "clear bgp 198.51.100.2"
 ironbgp peer list
 ```
 
@@ -102,7 +102,7 @@ peer list` shows `Idle` briefly, as in the
 [tutorial](../../tutorials/containerlab/index.md#reset-the-session), then
 `Established` again within seconds: the lab sets `connect_retry_time = 5`
 and FRR's `timers connect 5`. The speaker's log (`docker logs
-clab-pv-frr-block-speaker`) has a `NOTIFICATION received` line with
+clab-ironbgp-frr-block-speaker`) has a `NOTIFICATION received` line with
 `notification=Cease/Administrative Reset` and a `session down` line from
 [`crates/ironbgpd/src/daemon/session_log.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/session_log.rs),
 then `session established`.
@@ -115,9 +115,9 @@ Administrative Reset (§2). Tell FRR to shut the session down with a
 message:
 
 ```sh
-docker exec clab-pv-frr-block-router vtysh -c 'conf t' -c 'router bgp 64497' \
+docker exec clab-ironbgp-frr-block-router vtysh -c 'conf t' -c 'router bgp 64497' \
   -c 'neighbor 198.51.100.2 shutdown message lab maintenance drill'
-docker logs clab-pv-frr-block-speaker 2>&1 | grep "shutdown communication"
+docker logs clab-ironbgp-frr-block-speaker 2>&1 | grep "shutdown communication"
 ironbgp peer list
 ```
 
@@ -135,7 +135,7 @@ connections, so ironbgpd keeps retrying and the state cycles through
 `Connect`, `Active` and `Idle`. Bring it back:
 
 ```sh
-docker exec clab-pv-frr-block-router vtysh -c 'conf t' -c 'router bgp 64497' \
+docker exec clab-ironbgp-frr-block-router vtysh -c 'conf t' -c 'router bgp 64497' \
   -c 'no neighbor 198.51.100.2 shutdown'
 ```
 
@@ -156,13 +156,13 @@ NOTIFICATION, no TCP reset.
 
 ```sh
 date
-docker exec clab-pv-frr-block-router ip link set eth1 down
+docker exec clab-ironbgp-frr-block-router ip link set eth1 down
 ```
 
 Now watch both sides, every few seconds:
 
 ```sh
-docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep -E "BGP state|Last reset"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep -E "BGP state|Last reset"
 ironbgp peer list
 ```
 
@@ -195,7 +195,7 @@ and what `reason` does it record?
 Bring the link back:
 
 ```sh
-docker exec clab-pv-frr-block-router ip link set eth1 up
+docker exec clab-ironbgp-frr-block-router ip link set eth1 up
 ```
 
 The session should be Established again within a few seconds.
@@ -281,9 +281,9 @@ Start the lab's speaker with the bad file (destroy the running lab first):
 
 ```sh
 containerlab destroy -t topology.clab.yml --cleanup
-PV_LAB_SPEAKER_CONF=/tmp/two.toml containerlab deploy -t topology.clab.yml
-docker ps -a --filter name=clab-pv-frr-block-speaker --format '{{.Status}}'
-docker logs clab-pv-frr-block-speaker
+IRONBGP_LAB_SPEAKER_CONF=/tmp/two.toml containerlab deploy -t topology.clab.yml
+docker ps -a --filter name=clab-ironbgp-frr-block-speaker --format '{{.Status}}'
+docker logs clab-ironbgp-frr-block-speaker
 ```
 
 **Predict:** does ironbgpd open a BGP session with a configuration it

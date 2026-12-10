@@ -1,7 +1,7 @@
 apiVersion: 1
 
 providers:
-  - name: pv-observe
+  - name: ironbgp-observe
     folder: ironbgp lab
     type: file
     disableDeletion: true

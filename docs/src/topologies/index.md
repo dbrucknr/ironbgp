@@ -35,7 +35,7 @@ own address as next hop, RFC 4271 §5.1.3). On macOS add the address first:
 ```bash
 just gobgp-up            # terminal 1: gobgpd -f gobgp.toml
 just dev                 # terminal 2: ironbgpd with debug logging
-just pv peer list        # terminal 3: the CLI against port 50052
+just ironbgp peer list        # terminal 3: the CLI against port 50052
 just exchange            # scripted announce/withdraw exchange
 ```
 

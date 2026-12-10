@@ -1,7 +1,7 @@
 # The flow diagram: where the work is waiting, live
 
 `grafana/dashboards/ironbgp-flow.json` ("ironbgp lab: flow",
-<http://127.0.0.1:3000/d/pv-observe-flow>) draws the chain of
+<http://127.0.0.1:3000/d/ironbgp-observe-flow>) draws the chain of
 [the flow model](../../docs/src/how/flow-model.md) as boxes joined by arrows,
 from this lab's metrics, refreshed every second. Each box is a stage, coloured
 by how much of the last 5 s it spent at its bound; each arrow shows how fast
@@ -96,9 +96,9 @@ as "none") stands for a quantile of no samples.
 
 | Key | Element | Query | Colour, and what red means |
 |---|---|---|---|
-| `in_wire` | arrow peer router → TCP receive buffer | `sum(rate(pv_lab_tcp_bytes_received_total{node="speaker"}[5s]))` | bytes/s the speaker's kernel received from the router |
-| `rcvbuf_bound` | TCP receive buffer (speaker kernel) | `max(rate(pv_lab_tcp_limited_seconds_total{node="router",by="rwnd_limited"}[5s])) or max(0 * pv_lab_tcp_recv_queue_bytes{node="router"})` | saturation: fraction of the time the router's sending was limited by the speaker's receive window (`ss` `rwnd_limited` on the router's socket). Red: the daemon read the peer too slowly half the time |
-| `rcvbuf_recvq` | TCP receive buffer | `sum(pv_lab_tcp_recv_queue_bytes{node="speaker"})` | text: bytes received, not yet read by the daemon |
+| `in_wire` | arrow peer router → TCP receive buffer | `sum(rate(ironbgp_lab_tcp_bytes_received_total{node="speaker"}[5s]))` | bytes/s the speaker's kernel received from the router |
+| `rcvbuf_bound` | TCP receive buffer (speaker kernel) | `max(rate(ironbgp_lab_tcp_limited_seconds_total{node="router",by="rwnd_limited"}[5s])) or max(0 * ironbgp_lab_tcp_recv_queue_bytes{node="router"})` | saturation: fraction of the time the router's sending was limited by the speaker's receive window (`ss` `rwnd_limited` on the router's socket). Red: the daemon read the peer too slowly half the time |
+| `rcvbuf_recvq` | TCP receive buffer | `sum(ironbgp_lab_tcp_recv_queue_bytes{node="speaker"})` | text: bytes received, not yet read by the daemon |
 | `session_bound` | session task (read): events [64] + held [64] | `max(rate(ironbgp_session_event_send_blocked_seconds_sum[5s])) or sum(0 * (up{job="ironbgpd"} == 1))` | saturation: seconds per second a session's events waited for room in its full channel (it stops reading the peer meanwhile). Recorded when a spell ends, so a spell in progress shows only at its end, and a spell longer than 5 s then reads above 100 %. Red: blocked half the time |
 | `session_resets` | session task | `sum(ironbgp_session_event_backlog_resets_total) or sum(0 * (up{job="ironbgpd"} == 1))` | text: sessions reset because their events were not consumed, since start |
 | `loop_in` | arrow shared event channel → event loop | `sum(rate(ironbgpd_event_loop_batch_events_sum[5s]))` | events/s the event loop took from the shared channel (batches cut short by a NOTIFICATION are not recorded) |
@@ -116,21 +116,21 @@ as "none") stands for a quantile of no samples.
 | `pump_hold_p99` | pump | `histogram_quantile(0.99, sum by (le) (rate(ironbgpd_state_lock_hold_seconds_bucket{kind="outbound_pump"}[5s]))) or sum(0 * (up{job="ironbgpd"} == 1)) / 0` | text: p99 of a pump pass's lock hold, against its 2 ms bound |
 | `pump_out` | arrow pump → UPDATE channel | `sum(rate(ironbgpd_bgp_updates_sent_total[5s])) or sum(0 * (up{job="ironbgpd"} == 1))` | UPDATEs/s handed to the session's UPDATE channel (End-of-RIB excluded) |
 | `chan_full` | per-peer UPDATE channel [16] | `sum(rate(ironbgpd_bgp_outbound_queue_full_total[5s])) or sum(0 * (up{job="ironbgpd"} == 1))` | times per second the pump found the channel full and left work owed. Grey at 0 (depth unknown), amber above; never red (see above) |
-| `sndbuf_bound` | session writer + kernel send buffer | `max(avg_over_time((pv_lab_tcp_notsent_bytes{node="speaker"} >= bool 65536)[5s:1s]))` | saturation: fraction of the 1 s samples with at least 64 KiB unsent in the kernel (`TCP_NOTSENT_LOWAT`, `link.rs`): the writer waits for the socket. Red: half the samples |
-| `sndbuf_notsent` | writer + kernel send buffer | `sum(pv_lab_tcp_notsent_bytes{node="speaker"})` | text: bytes written, not yet sent |
-| `sndbuf_sendq` | writer + kernel send buffer | `sum(pv_lab_tcp_send_queue_bytes{node="speaker"})` | text: bytes not yet acknowledged (sent or not) |
-| `out_wire` | arrow kernel send buffer → peer router | `sum(rate(pv_lab_tcp_bytes_acked_total{node="speaker"}[5s]))` | bytes/s the router acknowledged |
-| `peer_bound` | peer router (reads) | `max(rate(pv_lab_tcp_limited_seconds_total{node="speaker",by="rwnd_limited"}[5s])) or max(0 * pv_lab_tcp_recv_queue_bytes{node="speaker"})` | saturation: fraction of the time the speaker's sending was limited by the router's receive window. Red: the router read slower than the daemon sent half the time; the narrow stage is the peer, as designed |
-| `peer_recvq` | peer router | `sum(pv_lab_tcp_recv_queue_bytes{node="router"})` | text: bytes the router received and has not read |
-| `peer_bgp_cpu` | peer router | `sum(rate(pv_lab_process_cpu_seconds_total{node="router",comm="Bgp-main"}[5s]))` | text: the router's BGP agent's CPU, in cores (100 % = one core) |
+| `sndbuf_bound` | session writer + kernel send buffer | `max(avg_over_time((ironbgp_lab_tcp_notsent_bytes{node="speaker"} >= bool 65536)[5s:1s]))` | saturation: fraction of the 1 s samples with at least 64 KiB unsent in the kernel (`TCP_NOTSENT_LOWAT`, `link.rs`): the writer waits for the socket. Red: half the samples |
+| `sndbuf_notsent` | writer + kernel send buffer | `sum(ironbgp_lab_tcp_notsent_bytes{node="speaker"})` | text: bytes written, not yet sent |
+| `sndbuf_sendq` | writer + kernel send buffer | `sum(ironbgp_lab_tcp_send_queue_bytes{node="speaker"})` | text: bytes not yet acknowledged (sent or not) |
+| `out_wire` | arrow kernel send buffer → peer router | `sum(rate(ironbgp_lab_tcp_bytes_acked_total{node="speaker"}[5s]))` | bytes/s the router acknowledged |
+| `peer_bound` | peer router (reads) | `max(rate(ironbgp_lab_tcp_limited_seconds_total{node="speaker",by="rwnd_limited"}[5s])) or max(0 * ironbgp_lab_tcp_recv_queue_bytes{node="speaker"})` | saturation: fraction of the time the speaker's sending was limited by the router's receive window. Red: the router read slower than the daemon sent half the time; the narrow stage is the peer, as designed |
+| `peer_recvq` | peer router | `sum(ironbgp_lab_tcp_recv_queue_bytes{node="router"})` | text: bytes the router received and has not read |
+| `peer_bgp_cpu` | peer router | `sum(rate(ironbgp_lab_process_cpu_seconds_total{node="router",comm="Bgp-main"}[5s]))` | text: the router's BGP agent's CPU, in cores (100 % = one core) |
 | `rtr_received` | router RIB → FIB (gNMI) | `sum(last_over_time(gnmic_bgp_prefixes_received[12h]))` | text: prefixes the router accepted from the speaker |
 | `rtr_installed` | router RIB → FIB | `sum(last_over_time(gnmic_bgp_prefixes_installed[12h]))` | text: of those, installed |
 | `rtr_not_installed` | router RIB → FIB | `sum(last_over_time(gnmic_bgp_prefixes_received[12h])) - sum(last_over_time(gnmic_bgp_prefixes_installed[12h]))` | backlog: accepted, not installed. Both counters refresh about every 2 s, separately, so it can read non-zero, either sign, for a refresh. A level, not a rate. Never red: no bound |
 | `rtr_install_net` | label of the arrow peer router → router RIB → FIB ("net Δ installed") | `sum(deriv(last_over_time(gnmic_bgp_prefixes_installed[12h])[10s:1s]))` | text: net change of installed prefixes per second over 10 s, signed (negative while withdrawing). Not a throughput: adds and removes in the same window cancel |
 | `rtr_install_activity` | colour of that arrow | `abs(sum(deriv(last_over_time(gnmic_bgp_prefixes_installed[12h])[10s:1s])))` | blue while the installed count is changing either way, grey while it is not |
-| `probe_block` | probe | `max(pv_lab_probe_last_seconds{op="block"})` | text: the latest cycle's block latency (README.md, "The probe latencies") |
-| `probe_unblock` | probe | `max(pv_lab_probe_last_seconds{op="unblock"})` | text: the latest unblock latency |
-| `probe_ready` | probe | `min(pv_lab_probe_ready)` | text: 1 while the exporter judges the run. The probe box is a measurement, not a stage: it has no bound, so no colour |
+| `probe_block` | probe | `max(ironbgp_lab_probe_last_seconds{op="block"})` | text: the latest cycle's block latency (README.md, "The probe latencies") |
+| `probe_unblock` | probe | `max(ironbgp_lab_probe_last_seconds{op="unblock"})` | text: the latest unblock latency |
+| `probe_ready` | probe | `min(ironbgp_lab_probe_ready)` | text: 1 while the exporter judges the run. The probe box is a measurement, not a stage: it has no bound, so no colour |
 
 ## Stages and arrows with no metric
 

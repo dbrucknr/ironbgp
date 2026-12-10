@@ -77,14 +77,14 @@ will the lab have? (Count the nodes in `lab/frr-block/topology.clab.yml`.)
 
 ```sh
 cd lab/frr-block
-export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
+export IRONBGP_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
 containerlab deploy -t topology.clab.yml
-export IRONBGP_ADDRESS=http://clab-pv-frr-block-speaker:51200
+export IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200
 ```
 
 **What you should see:** a table of six containers, all `running`:
 `capture`, `fibmon`, `router`, `sink`, `source` and `speaker`, each named
-`clab-pv-frr-block-<node>`. `IRONBGP_ADDRESS` points the `ironbgp`
+`clab-ironbgp-frr-block-<node>`. `IRONBGP_ADDRESS` points the `ironbgp`
 client at the speaker's management API (port 51200 is `grpc_port` in
 [`lab/common/speaker/ironbgpd.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/ironbgpd.toml)).
 
@@ -102,7 +102,7 @@ number counts the [prefixes](../../glossary.md#prefix) received). ironbgpd
 has been told to announce nothing yet. What will the column say?
 
 ```sh
-docker exec clab-pv-frr-block-router vtysh -c "show bgp summary"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp summary"
 ```
 
 `vtysh` is FRR's command-line shell; `-c` runs one command.
@@ -123,7 +123,7 @@ FRR's configured hold time is 180. RFC 4271 §4.2 says the session uses the
 smaller of the two. What hold time and keepalive interval will FRR report?
 
 ```sh
-docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2"
 ```
 
 **What you should see** (trimmed):
@@ -172,7 +172,7 @@ Adj-RIB-Out). What are they now?
 
 ```sh
 ironbgp peer list
-docker logs clab-pv-frr-block-speaker
+docker logs clab-ironbgp-frr-block-speaker
 ```
 
 **What you should see:**
@@ -205,7 +205,7 @@ the route, what will its [AS_PATH](../../glossary.md#as_path) be: empty,
 
 ```sh
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ```
 
 **What you should see:**

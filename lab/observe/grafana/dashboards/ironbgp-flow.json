@@ -1,5 +1,5 @@
 {
-  "uid": "pv-observe-flow",
+  "uid": "ironbgp-observe-flow",
   "title": "ironbgp lab: flow",
   "description": "lab/observe: the flow model's stages, live (FLOW-DIAGRAM.md).",
   "tags": [
@@ -34,7 +34,7 @@
     {
       "title": "daemon, host and router",
       "type": "link",
-      "url": "/d/pv-observe"
+      "url": "/d/ironbgp-observe"
     }
   ],
   "panels": [
@@ -44,7 +44,7 @@
       "description": "The flow model's chain (docs: How ironbgp works > The flow model), drawn live. Each box is a stage, coloured by the fraction of the last 5 s it spent at its bound (saturation boxes) or by whether it holds work (backlog boxes); grey boxes and dashed arrows have no metric today. Each arrow is coloured blue when work moved through it in the last 5 s and labelled with its rate. The blockage is the last red box going downstream. lab/observe/FLOW-DIAGRAM.md gives each value's metric, query and threshold.",
       "datasource": {
         "type": "prometheus",
-        "uid": "pv-observe-prometheus"
+        "uid": "ironbgp-observe-prometheus"
       },
       "gridPos": {
         "h": 24,
@@ -57,10 +57,10 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "in_wire",
-          "expr": "sum(rate(pv_lab_tcp_bytes_received_total{node=\"speaker\"}[5s]))",
+          "expr": "sum(rate(ironbgp_lab_tcp_bytes_received_total{node=\"speaker\"}[5s]))",
           "legendFormat": "in_wire",
           "instant": true,
           "range": false,
@@ -69,10 +69,10 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "rcvbuf_bound",
-          "expr": "max(rate(pv_lab_tcp_limited_seconds_total{node=\"router\",by=\"rwnd_limited\"}[5s])) or max(0 * pv_lab_tcp_recv_queue_bytes{node=\"router\"})",
+          "expr": "max(rate(ironbgp_lab_tcp_limited_seconds_total{node=\"router\",by=\"rwnd_limited\"}[5s])) or max(0 * ironbgp_lab_tcp_recv_queue_bytes{node=\"router\"})",
           "legendFormat": "rcvbuf_bound",
           "instant": true,
           "range": false,
@@ -81,10 +81,10 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "rcvbuf_recvq",
-          "expr": "sum(pv_lab_tcp_recv_queue_bytes{node=\"speaker\"})",
+          "expr": "sum(ironbgp_lab_tcp_recv_queue_bytes{node=\"speaker\"})",
           "legendFormat": "rcvbuf_recvq",
           "instant": true,
           "range": false,
@@ -93,7 +93,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "session_bound",
           "expr": "max(rate(ironbgp_session_event_send_blocked_seconds_sum[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
@@ -105,7 +105,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "session_resets",
           "expr": "sum(ironbgp_session_event_backlog_resets_total) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
@@ -117,7 +117,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "loop_in",
           "expr": "sum(rate(ironbgpd_event_loop_batch_events_sum[5s]))",
@@ -129,7 +129,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "lock_waiting",
           "expr": "(sum(rate(ironbgpd_state_lock_wait_seconds_sum[5s])) * (sum(rate(ironbgpd_state_lock_wait_seconds_count[5s])) - sum(rate(ironbgpd_state_lock_wait_seconds_bucket{le=\"5e-05\"}[5s])) > bool 0)) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
@@ -141,7 +141,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "lock_busy",
           "expr": "sum(rate(ironbgpd_state_lock_hold_seconds_sum{kind!~\"grpc_read.*\"}[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
@@ -153,7 +153,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "loop_hold_p99",
           "expr": "histogram_quantile(0.99, sum by (le) (rate(ironbgpd_state_lock_hold_seconds_bucket{kind=\"event_batch\"}[5s]))) or sum(0 * (up{job=\"ironbgpd\"} == 1)) / 0",
@@ -165,7 +165,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "grpc_waiting",
           "expr": "(sum(rate(ironbgpd_state_lock_wait_seconds_sum{kind=~\"grpc_.*\"}[5s])) * (sum(rate(ironbgpd_state_lock_wait_seconds_count{kind=~\"grpc_.*\"}[5s])) - sum(rate(ironbgpd_state_lock_wait_seconds_bucket{kind=~\"grpc_.*\",le=\"5e-05\"}[5s])) > bool 0)) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
@@ -177,7 +177,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "grpc_holding",
           "expr": "sum(rate(ironbgpd_state_lock_hold_seconds_sum{kind=~\"grpc_.*\"}[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
@@ -189,7 +189,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "grpc_in",
           "expr": "sum(rate(ironbgpd_state_lock_hold_seconds_count{kind=~\"grpc_.*\"}[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
@@ -201,7 +201,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "queue_owed",
           "expr": "sum(ironbgpd_bgp_outbound_pending_prefixes) + sum(ironbgpd_bgp_outbound_walk_prefixes_remaining)",
@@ -213,7 +213,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "queue_pending",
           "expr": "sum(ironbgpd_bgp_outbound_pending_prefixes)",
@@ -225,7 +225,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "queue_walk_left",
           "expr": "sum(ironbgpd_bgp_outbound_walk_prefixes_remaining)",
@@ -237,7 +237,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "queue_oldest",
           "expr": "max(ironbgpd_bgp_outbound_oldest_pending_seconds)",
@@ -249,7 +249,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "pump_bound",
           "expr": "sum(rate(ironbgpd_state_lock_hold_seconds_sum{kind=\"outbound_pump\"}[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
@@ -261,7 +261,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "pump_hold_p99",
           "expr": "histogram_quantile(0.99, sum by (le) (rate(ironbgpd_state_lock_hold_seconds_bucket{kind=\"outbound_pump\"}[5s]))) or sum(0 * (up{job=\"ironbgpd\"} == 1)) / 0",
@@ -273,7 +273,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "pump_out",
           "expr": "sum(rate(ironbgpd_bgp_updates_sent_total[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
@@ -285,7 +285,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "chan_full",
           "expr": "sum(rate(ironbgpd_bgp_outbound_queue_full_total[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
@@ -297,10 +297,10 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "sndbuf_bound",
-          "expr": "max(avg_over_time((pv_lab_tcp_notsent_bytes{node=\"speaker\"} >= bool 65536)[5s:1s]))",
+          "expr": "max(avg_over_time((ironbgp_lab_tcp_notsent_bytes{node=\"speaker\"} >= bool 65536)[5s:1s]))",
           "legendFormat": "sndbuf_bound",
           "instant": true,
           "range": false,
@@ -309,10 +309,10 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "sndbuf_notsent",
-          "expr": "sum(pv_lab_tcp_notsent_bytes{node=\"speaker\"})",
+          "expr": "sum(ironbgp_lab_tcp_notsent_bytes{node=\"speaker\"})",
           "legendFormat": "sndbuf_notsent",
           "instant": true,
           "range": false,
@@ -321,10 +321,10 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "sndbuf_sendq",
-          "expr": "sum(pv_lab_tcp_send_queue_bytes{node=\"speaker\"})",
+          "expr": "sum(ironbgp_lab_tcp_send_queue_bytes{node=\"speaker\"})",
           "legendFormat": "sndbuf_sendq",
           "instant": true,
           "range": false,
@@ -333,10 +333,10 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "out_wire",
-          "expr": "sum(rate(pv_lab_tcp_bytes_acked_total{node=\"speaker\"}[5s]))",
+          "expr": "sum(rate(ironbgp_lab_tcp_bytes_acked_total{node=\"speaker\"}[5s]))",
           "legendFormat": "out_wire",
           "instant": true,
           "range": false,
@@ -345,10 +345,10 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "peer_bound",
-          "expr": "max(rate(pv_lab_tcp_limited_seconds_total{node=\"speaker\",by=\"rwnd_limited\"}[5s])) or max(0 * pv_lab_tcp_recv_queue_bytes{node=\"speaker\"})",
+          "expr": "max(rate(ironbgp_lab_tcp_limited_seconds_total{node=\"speaker\",by=\"rwnd_limited\"}[5s])) or max(0 * ironbgp_lab_tcp_recv_queue_bytes{node=\"speaker\"})",
           "legendFormat": "peer_bound",
           "instant": true,
           "range": false,
@@ -357,10 +357,10 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "peer_recvq",
-          "expr": "sum(pv_lab_tcp_recv_queue_bytes{node=\"router\"})",
+          "expr": "sum(ironbgp_lab_tcp_recv_queue_bytes{node=\"router\"})",
           "legendFormat": "peer_recvq",
           "instant": true,
           "range": false,
@@ -369,10 +369,10 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "peer_bgp_cpu",
-          "expr": "sum(rate(pv_lab_process_cpu_seconds_total{node=\"router\",comm=\"Bgp-main\"}[5s]))",
+          "expr": "sum(rate(ironbgp_lab_process_cpu_seconds_total{node=\"router\",comm=\"Bgp-main\"}[5s]))",
           "legendFormat": "peer_bgp_cpu",
           "instant": true,
           "range": false,
@@ -381,7 +381,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "rtr_received",
           "expr": "sum(last_over_time(gnmic_bgp_prefixes_received[12h]))",
@@ -393,7 +393,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "rtr_installed",
           "expr": "sum(last_over_time(gnmic_bgp_prefixes_installed[12h]))",
@@ -405,7 +405,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "rtr_not_installed",
           "expr": "sum(last_over_time(gnmic_bgp_prefixes_received[12h])) - sum(last_over_time(gnmic_bgp_prefixes_installed[12h]))",
@@ -417,7 +417,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "rtr_install_net",
           "expr": "sum(deriv(last_over_time(gnmic_bgp_prefixes_installed[12h])[10s:1s]))",
@@ -429,7 +429,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "rtr_install_activity",
           "expr": "abs(sum(deriv(last_over_time(gnmic_bgp_prefixes_installed[12h])[10s:1s])))",
@@ -441,10 +441,10 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "probe_block",
-          "expr": "max(pv_lab_probe_last_seconds{op=\"block\"})",
+          "expr": "max(ironbgp_lab_probe_last_seconds{op=\"block\"})",
           "legendFormat": "probe_block",
           "instant": true,
           "range": false,
@@ -453,10 +453,10 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "probe_unblock",
-          "expr": "max(pv_lab_probe_last_seconds{op=\"unblock\"})",
+          "expr": "max(ironbgp_lab_probe_last_seconds{op=\"unblock\"})",
           "legendFormat": "probe_unblock",
           "instant": true,
           "range": false,
@@ -465,10 +465,10 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "probe_ready",
-          "expr": "min(pv_lab_probe_ready)",
+          "expr": "min(ironbgp_lab_probe_ready)",
           "legendFormat": "probe_ready",
           "instant": true,
           "range": false,
@@ -5278,7 +5278,7 @@
       "description": "The saturation boxes' values over time (same queries). 0.5 is where a box turns red.",
       "datasource": {
         "type": "prometheus",
-        "uid": "pv-observe-prometheus"
+        "uid": "ironbgp-observe-prometheus"
       },
       "gridPos": {
         "h": 9,
@@ -5290,10 +5290,10 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "rcvbuf_bound",
-          "expr": "max(rate(pv_lab_tcp_limited_seconds_total{node=\"router\",by=\"rwnd_limited\"}[5s])) or max(0 * pv_lab_tcp_recv_queue_bytes{node=\"router\"})",
+          "expr": "max(rate(ironbgp_lab_tcp_limited_seconds_total{node=\"router\",by=\"rwnd_limited\"}[5s])) or max(0 * ironbgp_lab_tcp_recv_queue_bytes{node=\"router\"})",
           "legendFormat": "rcvbuf_bound",
           "range": true,
           "instant": false
@@ -5301,7 +5301,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "session_bound",
           "expr": "max(rate(ironbgp_session_event_send_blocked_seconds_sum[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
@@ -5312,7 +5312,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "lock_waiting",
           "expr": "(sum(rate(ironbgpd_state_lock_wait_seconds_sum[5s])) * (sum(rate(ironbgpd_state_lock_wait_seconds_count[5s])) - sum(rate(ironbgpd_state_lock_wait_seconds_bucket{le=\"5e-05\"}[5s])) > bool 0)) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
@@ -5323,7 +5323,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "pump_bound",
           "expr": "sum(rate(ironbgpd_state_lock_hold_seconds_sum{kind=\"outbound_pump\"}[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
@@ -5334,10 +5334,10 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "sndbuf_bound",
-          "expr": "max(avg_over_time((pv_lab_tcp_notsent_bytes{node=\"speaker\"} >= bool 65536)[5s:1s]))",
+          "expr": "max(avg_over_time((ironbgp_lab_tcp_notsent_bytes{node=\"speaker\"} >= bool 65536)[5s:1s]))",
           "legendFormat": "sndbuf_bound",
           "range": true,
           "instant": false
@@ -5345,10 +5345,10 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "peer_bound",
-          "expr": "max(rate(pv_lab_tcp_limited_seconds_total{node=\"speaker\",by=\"rwnd_limited\"}[5s])) or max(0 * pv_lab_tcp_recv_queue_bytes{node=\"speaker\"})",
+          "expr": "max(rate(ironbgp_lab_tcp_limited_seconds_total{node=\"speaker\",by=\"rwnd_limited\"}[5s])) or max(0 * ironbgp_lab_tcp_recv_queue_bytes{node=\"speaker\"})",
           "legendFormat": "peer_bound",
           "range": true,
           "instant": false
@@ -5405,7 +5405,7 @@
       "description": "The arrows' values over time (same queries).",
       "datasource": {
         "type": "prometheus",
-        "uid": "pv-observe-prometheus"
+        "uid": "ironbgp-observe-prometheus"
       },
       "gridPos": {
         "h": 9,
@@ -5417,7 +5417,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "loop_in",
           "expr": "sum(rate(ironbgpd_event_loop_batch_events_sum[5s]))",
@@ -5428,7 +5428,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "grpc_in",
           "expr": "sum(rate(ironbgpd_state_lock_hold_seconds_count{kind=~\"grpc_.*\"}[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
@@ -5439,7 +5439,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "pump_out",
           "expr": "sum(rate(ironbgpd_bgp_updates_sent_total[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
@@ -5450,7 +5450,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "pv-observe-prometheus"
+            "uid": "ironbgp-observe-prometheus"
           },
           "refId": "queue_owed",
           "expr": "sum(ironbgpd_bgp_outbound_pending_prefixes) + sum(ironbgpd_bgp_outbound_walk_prefixes_remaining)",

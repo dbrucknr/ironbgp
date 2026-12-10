@@ -4,7 +4,7 @@ lab.
 
     python3 lab/xrd-restart/test_restart.py
 
-Run by `cargo test -p ironbgp-lab --test xrd_restart`. PV_XRD_RESTART names
+Run by `cargo test -p ironbgp-lab --test xrd_restart`. IRONBGP_XRD_RESTART names
 another restart.py to test (a mutant, for the negative control).
 
 The expected results come from the definitions in restart.py's docstring
@@ -18,7 +18,7 @@ import unittest
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
-_path = os.environ.get("PV_XRD_RESTART", os.path.join(HERE, "restart.py"))
+_path = os.environ.get("IRONBGP_XRD_RESTART", os.path.join(HERE, "restart.py"))
 _spec = importlib.util.spec_from_file_location("restart", _path)
 restart = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(restart)

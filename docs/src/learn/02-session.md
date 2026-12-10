@@ -386,7 +386,7 @@ This needs the [containerlab tutorial](../tutorials/containerlab/index.md)
 lab deployed (section 3 of the tutorial).
 
 ```console
-$ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2"
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2"
 ```
 
 **Predict** before running it: ironbgpd proposes the default hold time and

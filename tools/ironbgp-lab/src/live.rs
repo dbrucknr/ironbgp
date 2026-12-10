@@ -19,7 +19,7 @@
 //!   already in the join; one that is not was never sent (unexpected).
 //! - A probe's fate is final once the sink's log has reached its send time
 //!   plus `settle`. A receipt later than that is not applied: it is counted
-//!   (`pv_lab_probe_late_receipts_total`), by [`offline`] too.
+//!   (`ironbgp_lab_probe_late_receipts_total`), by [`offline`] too.
 //! - A block window `[block t, unblock t)` is final once its unblock is
 //!   marked, the sender's log has reached the unblock's t, and every probe of
 //!   the window is final. Its block latency is `effective_within`, and its
@@ -29,11 +29,11 @@
 //!   are final and, if the next block is not marked yet, that probe's send
 //!   time plus `settle` is behind the sink's log: a mark must be posted within
 //!   `settle` of its t, and a later one is refused
-//!   (`pv_lab_probe_late_marks_total`). With nothing delivered, it is
+//!   (`ironbgp_lab_probe_late_marks_total`). With nothing delivered, it is
 //!   unresolved once the next block is marked and every probe before it is
 //!   final; until then it is pending.
 //! - Nothing is guessed: if either log stops growing, results wait
-//!   (`pv_lab_probe_pending`), and `pv_lab_probe_log_lag_seconds` shows how
+//!   (`ironbgp_lab_probe_pending`), and `ironbgp_lab_probe_log_lag_seconds` shows how
 //!   far behind each log is.
 //!
 //! Each rule is one function ([`applies`], [`drain_held`], [`late`],
@@ -793,7 +793,7 @@ impl Live {
                 "First delivered target probe's receive time minus the unblock RPC time (probe.rs unblock_window restored_within).",
             ),
         ] {
-            let name = format!("pv_lab_probe_{}_seconds", op.name());
+            let name = format!("ironbgp_lab_probe_{}_seconds", op.name());
             let _ = writeln!(o, "# HELP {name} {help}");
             let _ = writeln!(o, "# TYPE {name} histogram");
             for (dst, tg) in &self.targets {
@@ -825,27 +825,27 @@ impl Live {
                 .collect()
         };
         family(
-            "pv_lab_probe_last_seconds",
+            "ironbgp_lab_probe_last_seconds",
             "gauge",
             "The latest judged latency of each kind.",
             per_op(&|tg, op| tg.last.get(&op).map_or("NaN".into(), f64::to_string)),
         );
         family(
-            "pv_lab_probe_marks_total",
+            "ironbgp_lab_probe_marks_total",
             "counter",
             "Blocks and unblocks marked by the driver.",
             per_op(&|tg, op| tg.marks.get(&op).copied().unwrap_or(0).to_string()),
         );
         family(
-            "pv_lab_probe_unresolved_total",
+            "ironbgp_lab_probe_unresolved_total",
             "counter",
             "Marks judged with no latency: a block with nothing lost in its window (or no unblock), an unblock with nothing delivered before the next block.",
             per_op(&|tg, op| tg.unresolved.get(&op).copied().unwrap_or(0).to_string()),
         );
         family(
-            "pv_lab_probe_pending",
+            "ironbgp_lab_probe_pending",
             "gauge",
-            "Marks not judged yet: their windows are not final (see pv_lab_probe_log_lag_seconds).",
+            "Marks not judged yet: their windows are not final (see ironbgp_lab_probe_log_lag_seconds).",
             per_op(&|tg, op| {
                 match op {
                     Op::Block => tg.blocks.len(),
@@ -866,13 +866,13 @@ impl Live {
             ));
         }
         family(
-            "pv_lab_probe_received_total",
+            "ironbgp_lab_probe_received_total",
             "counter",
             "Probes the sink received (each probe once; receipts later than --settle excluded).",
             received,
         );
         family(
-            "pv_lab_probe_control_lost_total",
+            "ironbgp_lab_probe_control_lost_total",
             "counter",
             "Control probes in the sender's log never received within --settle, after the first that was (must stay 0).",
             self.targets
@@ -886,7 +886,7 @@ impl Live {
                 .collect(),
         );
         family(
-            "pv_lab_probe_delivered_after_block",
+            "ironbgp_lab_probe_delivered_after_block",
             "gauge",
             "Target probes of a block window delivered after its first lost one (probe.rs block_window), over every judged window. Must stay 0.",
             self.targets
@@ -900,26 +900,26 @@ impl Live {
                 .collect(),
         );
         family(
-            "pv_lab_probe_late_receipts_total",
+            "ironbgp_lab_probe_late_receipts_total",
             "counter",
             "Receipts more than --settle after their send: not applied, so live results may differ from a report of the same logs. Must stay 0.",
             vec![(String::new(), self.late_receipts.to_string())],
         );
         family(
-            "pv_lab_probe_late_marks_total",
+            "ironbgp_lab_probe_late_marks_total",
             "counter",
             "Marks refused because they were posted more than --settle after their t. Must stay 0.",
             vec![(String::new(), self.late_marks.to_string())],
         );
         family(
-            "pv_lab_probe_unexpected_total",
+            "ironbgp_lab_probe_unexpected_total",
             "counter",
             "Datagrams the sink could not decode, or for a (dst, seq) the sender never logged.",
             vec![(String::new(), self.join.streams.unexpected.to_string())],
         );
         let s = &self.join.streams;
         family(
-            "pv_lab_probe_sink_up",
+            "ironbgp_lab_probe_sink_up",
             "gauge",
             "1 while the sink's log says it runs.",
             vec![(
@@ -935,7 +935,7 @@ impl Live {
             }
         };
         family(
-            "pv_lab_probe_log_lag_seconds",
+            "ironbgp_lab_probe_log_lag_seconds",
             "gauge",
             "Wall-clock time minus the latest time in each log (sent: send times; recv: receive times applied). Results wait while it grows.",
             vec![
@@ -944,7 +944,7 @@ impl Live {
             ],
         );
         family(
-            "pv_lab_probe_held_receipts",
+            "ironbgp_lab_probe_held_receipts",
             "gauge",
             "Sink lines waiting for the sender's log to reach their time.",
             vec![(String::new(), self.held.len().to_string())],

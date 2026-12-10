@@ -142,7 +142,7 @@ Route injection via each daemon's native gRPC API: `AddPathStream` (GoBGP) vs
 
 ### Convergence time
 
-| Phase | ironbgpd | GoBGP 4.5.0 | Ratio (pv/go) |
+| Phase | ironbgpd | GoBGP 4.5.0 | Ratio (ironbgpd/gobgp) |
 |---|---|---|---|
 | 10k  | 0.03 s | 0.05 s | 0.48× |
 | 100k | 0.21 s | 0.38 s | 0.54× |

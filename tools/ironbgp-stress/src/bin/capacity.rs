@@ -116,9 +116,9 @@ fn dut_addr() -> Ipv4Addr {
     *DUT_ADDR.get_or_init(|| Ipv4Addr::LOCALHOST)
 }
 const DUT_BGP_PORT: u16 = 1179;
-const PV_GRPC_PORT: u16 = 59_372;
+const IRONBGP_GRPC_PORT: u16 = 59_372;
 const GO_GRPC_PORT: u16 = 59_373;
-const PV_METRICS_PORT: u16 = 59_374;
+const IRONBGP_METRICS_PORT: u16 = 59_374;
 /// Receivers the harness can run; `--receivers` picks how many are used.
 const MAX_RECEIVERS: usize = 2;
 static RECEIVER_COUNT: std::sync::atomic::AtomicUsize =
@@ -137,13 +137,13 @@ fn all_receivers() -> Vec<usize> {
 const COMMUNITY: u32 = (DUT_AS << 16) | 0x029a;
 const NEXT_HOP: &str = "192.0.2.1";
 /// The next hop IPv6 routes are originated with: this speaker, sent as
-/// `PV_LOCAL_IPV6`. An address would have to resolve in the host's IPv6
+/// `IRONBGP_LOCAL_IPV6`. An address would have to resolve in the host's IPv6
 /// routing table to make the route eligible (RFC 4271 §9.1.2.1), and a host
 /// may have no IPv6 default route; `NEXT_HOP` resolves via the IPv4 one.
 const NEXT_HOP_V6: &str = "";
 /// ironbgpd's `daemon.local_ipv6`: the next hop of its IPv6 routes
 /// toward eBGP.
-const PV_LOCAL_IPV6: &str = "2001:db8:ffff::1";
+const IRONBGP_LOCAL_IPV6: &str = "2001:db8:ffff::1";
 
 fn next_hop() -> &'static str {
     match afi() {
@@ -575,7 +575,7 @@ fn bird_config(i: usize, extended: bool, cli: bool) -> String {
         igp = match afi() {
             Afi::Ipv4 => "protocol kernel { ipv4 { import all; export none; }; learn; }\n",
             // The receiver's namespace may have no IPv6 default route; a
-            // static one resolves the recursive next hop (PV_LOCAL_IPV6).
+            // static one resolves the recursive next hop (IRONBGP_LOCAL_IPV6).
             Afi::Ipv6 => "protocol static { ipv6; route ::/0 blackhole; }\n",
         },
         rid = 11 + i,
@@ -950,13 +950,13 @@ impl DutHandle {
 fn ironbgpd_config(extra: &[String]) -> String {
     let mut s = format!(
         "[daemon]\nlocal_as = {DUT_AS}\nbgp_id = \"10.255.255.1\"\nbgp_port = {DUT_BGP_PORT}\n\
-         grpc_port = {PV_GRPC_PORT}\nmetrics_port = {PV_METRICS_PORT}\nfib_install = false\n\
+         grpc_port = {IRONBGP_GRPC_PORT}\nmetrics_port = {IRONBGP_METRICS_PORT}\nfib_install = false\n\
          # Deployment-like: peers keep our routes across a lost session, and a restart\n\
          # holds the sessions until the controller has replayed (CompleteReplay).\n\
          graceful_restart_time = 300\nreplay_timeout = 120\n"
     );
     if afi() == Afi::Ipv6 {
-        let _ = writeln!(s, "local_ipv6 = \"{PV_LOCAL_IPV6}\"");
+        let _ = writeln!(s, "local_ipv6 = \"{IRONBGP_LOCAL_IPV6}\"");
     }
     for line in extra {
         let _ = writeln!(s, "{line}");
@@ -1015,7 +1015,7 @@ async fn start_dut(args: &Args, dut: Dut, dir: &Path, log_name: &str) -> Res<Dut
                     .map_err(|e| format!("ironbgpd: {e}"))?,
             );
             let pid = child.0.id();
-            let endpoint = format!("http://127.0.0.1:{PV_GRPC_PORT}");
+            let endpoint = format!("http://127.0.0.1:{IRONBGP_GRPC_PORT}");
             for _ in 0..150 {
                 if !Path::new(&format!("/proc/{pid}")).exists() {
                     break;
@@ -1142,7 +1142,7 @@ fn go_path((addr, len): (IpAddr, u8), withdraw: bool) -> GoPath {
     }
 }
 
-fn pv_route(p: (IpAddr, u8)) -> OriginateRouteParams {
+fn ironbgp_route(p: (IpAddr, u8)) -> OriginateRouteParams {
     OriginateRouteParams {
         prefix: cidr(p),
         next_hop: next_hop().to_owned(),
@@ -1178,7 +1178,7 @@ async fn push(
                     }
                 } else {
                     let n = client
-                        .originate_routes(chunk.iter().map(|p| pv_route(*p)).collect())
+                        .originate_routes(chunk.iter().map(|p| ironbgp_route(*p)).collect())
                         .await
                         .map(|o| o.count)
                         .map_err(|e| format!("OriginateRoutes: {e}"))?;
@@ -1323,7 +1323,7 @@ async fn updates_sent(dut: &mut DutHandle, i: usize) -> Option<u64> {
 
 async fn scrape_metrics() -> Res<String> {
     let fut = async {
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", PV_METRICS_PORT))
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", IRONBGP_METRICS_PORT))
             .await
             .map_err(|e| e.to_string())?;
         s.write_all(b"GET /metrics HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
@@ -2313,25 +2313,26 @@ async fn complete_replay() -> Res<()> {
 }
 
 async fn complete_replay_unbounded() -> Res<()> {
-    let endpoint = format!("http://127.0.0.1:{PV_GRPC_PORT}");
+    let endpoint = format!("http://127.0.0.1:{IRONBGP_GRPC_PORT}");
     let ch = Channel::from_shared(endpoint)
         .map_err(|e| e.to_string())?
         .connect()
         .await
         .map_err(|e| e.to_string())?;
-    let mut orig = pv_proto::origination_service_client::OriginationServiceClient::new(ch.clone())
-        .max_decoding_message_size(16 << 20);
+    let mut orig =
+        ironbgp_proto::origination_service_client::OriginationServiceClient::new(ch.clone())
+            .max_decoding_message_size(16 << 20);
     let page = orig
-        .list_originated_routes(pv_proto::ListOriginatedRoutesRequest {
+        .list_originated_routes(ironbgp_proto::ListOriginatedRoutesRequest {
             page_size: 1,
             page_token: String::new(),
         })
         .await
         .map_err(|e| format!("ListOriginatedRoutes: {e}"))?
         .into_inner();
-    let mut peers = pv_proto::peer_service_client::PeerServiceClient::new(ch);
+    let mut peers = ironbgp_proto::peer_service_client::PeerServiceClient::new(ch);
     let outcome = peers
-        .complete_replay(pv_proto::CompleteReplayRequest {
+        .complete_replay(ironbgp_proto::CompleteReplayRequest {
             daemon_instance_id: page.daemon_instance_id,
         })
         .await
@@ -2348,7 +2349,7 @@ async fn complete_replay_unbounded() -> Res<()> {
     unused_imports,
     non_camel_case_types
 )]
-mod pv_proto {
+mod ironbgp_proto {
     include!(concat!(env!("OUT_DIR"), "/ironbgp.v1.rs"));
 }
 
@@ -2463,7 +2464,7 @@ async fn replay(
 // classify changes, never for a verdict.
 
 /// BIRD's second CLI socket inside each receiver container.
-const CLI_IN_CONTAINER: &str = "/pvsock/bird.ctl";
+const CLI_IN_CONTAINER: &str = "/ironbgp-sock/bird.ctl";
 /// Pause between two rounds of a receiver's route observer.
 const PROBE_GAP: Duration = Duration::from_millis(1);
 /// Pause between two scrapes of the daemon's dump state.
@@ -2483,7 +2484,7 @@ fn wants_cli(args: &Args) -> bool {
 /// Host directory holding the receivers' CLI sockets. Short, because a socket
 /// path is limited to 108 bytes.
 fn cli_root() -> PathBuf {
-    std::env::temp_dir().join(format!("pvcap-{}", std::process::id()))
+    std::env::temp_dir().join(format!("ironbgp-capacity-{}", std::process::id()))
 }
 
 fn cli_dir(i: usize) -> PathBuf {
@@ -3039,7 +3040,7 @@ impl ChangeApi {
         let p = cidr((a, host_len()));
         match self {
             Self::Ironbgpd(c) => c
-                .originate_route(pv_route((a, host_len())))
+                .originate_route(ironbgp_route((a, host_len())))
                 .await
                 .map(|_| ())
                 .map_err(|e| format!("OriginateRoute {p}: {e}")),

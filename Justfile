@@ -33,8 +33,8 @@ dashboard:
     cargo run -p ironbgp -- --address http://127.0.0.1:50052 dashboard
 
 # Run any ironbgp CLI command against the local dev daemon.
-# Usage: just pv route list   |   just pv peer list   |   just pv watch routes
-pv *args:
+# Usage: just ironbgp route list   |   just ironbgp peer list   |   just ironbgp watch routes
+ironbgp *args:
     cargo run -q -p ironbgp -- --address http://127.0.0.1:50052 {{args}}
 
 # Run the simulated BGP exchange (gobgp-up + dev must already be running).
@@ -391,7 +391,7 @@ e2e-logs:
 # Build a uniquely tagged ironbgpd image for the lab, then deploy, run the
 # block-and-unblock scenario, collect evidence and destroy the lab. Needs
 # Linux, Docker and containerlab (root or the clab_admins group). Evidence
-# goes to $PV_LAB_OUT (default $TMPDIR/ironbgp-lab). See lab/README.md.
+# goes to $IRONBGP_LAB_OUT (default $TMPDIR/ironbgp-lab). See lab/README.md.
 # Usage: just lab   |   just lab --cycles 10   |   just lab --control no-discard
 #        just lab --router ceos --router-image ceos:4.32.0F
 lab *args:
@@ -457,18 +457,18 @@ mrt mrt_file='' runs='1':
     # Kill any leftover ironbgpd holding port 1179 or 51200 from a previous run.
     pkill -x ironbgpd 2>/dev/null || true
     sleep 0.3
-    PVDPID=
-    trap '[ -n "$PVDPID" ] && kill $PVDPID 2>/dev/null || true' EXIT
+    IRONBGPD_PID=
+    trap '[ -n "$IRONBGPD_PID" ] && kill $IRONBGPD_PID 2>/dev/null || true' EXIT
     times=(); rss=()
     for i in $(seq {{runs}}); do
         [ {{runs}} -gt 1 ] && echo "━━ run $i of {{runs}} ━━"
         echo "Starting ironbgpd on port 1179..."
         ./target/release/ironbgpd tools/ironbgp-e2e/fixtures/mrt-ironbgpd.toml &
-        PVDPID=$!
+        IRONBGPD_PID=$!
         # The replayer waits for the daemon's gRPC and BGP listeners itself.
         out=$(./target/release/ironbgp-mrt --mrt "{{mrt_file}}" --peer 127.0.0.1:1179 \
-            --daemon-pid "$PVDPID" | tee /dev/stderr)
-        kill $PVDPID; wait $PVDPID 2>/dev/null || true; PVDPID=
+            --daemon-pid "$IRONBGPD_PID" | tee /dev/stderr)
+        kill $IRONBGPD_PID; wait $IRONBGPD_PID 2>/dev/null || true; IRONBGPD_PID=
         times+=("$(awk '/Processed:/ { sub("s", "", $2); print $2 }' <<<"$out")")
         rss+=("$(awk '/Daemon RSS:/ { print $6 }' <<<"$out")")
     done

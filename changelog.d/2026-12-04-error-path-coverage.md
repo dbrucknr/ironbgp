@@ -38,5 +38,5 @@ reason is still a Peer Down. A gauge of the wrong width is not read.
 Undefined mirroring codes are kept as sent.
 
 **ironbgp-client and the CLI.** `DaemonClient::originated_routes` reads
-every page of one daemon process. `pv route originate --exact-next-hop` asks
+every page of one daemon process. `ironbgp route originate --exact-next-hop` asks
 for `NEXT_HOP_REQUIREMENT_EXACT`.

@@ -4648,7 +4648,7 @@ Workspace unit test count increased from ~320 to 376. Key additions:
 `KernelFib` on macOS is a no-op stub with an always-empty `FibSnapshot`. Without this fix
 `DaemonOracle` marked every peer-learned next-hop unreachable, so `select_best_with_oracle`
 excluded all routes from `LocRib.best` — routes were accepted and counted but never selected,
-making them invisible in `pv route list` and the dashboard.
+making them invisible in `ironbgp route list` and the dashboard.
 
 Fix: gate oracle construction and `set_oracles()` on `#[cfg(target_os = "linux")]`. On
 non-Linux the default `AlwaysReachable` oracle remains in place. No behavioural change on Linux.

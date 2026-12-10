@@ -125,7 +125,7 @@ peak is always ≥ baseline.
 
 ### Ratio column
 
-`Ratio (pv/go) < 1.0` means ironbgpd is faster.  `> 1.0` means GoBGP is
+`Ratio (ironbgpd/gobgp) < 1.0` means ironbgpd is faster.  `> 1.0` means GoBGP is
 faster.
 
 ---
@@ -258,7 +258,7 @@ including much lower ironbgpd memory use.
 
 ### Time to add routes
 
-| Phase | ironbgpd | GoBGP 4.5.0 | Ratio (pv/go) |
+| Phase | ironbgpd | GoBGP 4.5.0 | Ratio (ironbgpd/gobgp) |
 |---|---|---|---|
 | 10k  | 0.03 s | 0.05 s | 0.48× |
 | 100k | 0.21 s | 0.38 s | 0.54× |

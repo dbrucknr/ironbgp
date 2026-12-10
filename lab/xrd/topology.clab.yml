@@ -18,44 +18,44 @@
 #   prometheus 198.51.100.20       scrapes both daemons and both procmons
 #
 # XRd is licensed by Cisco and is not redistributable. There is no default
-# image: set PV_LAB_ROUTER_IMAGE to the tag you loaded (README.md, "Getting
+# image: set IRONBGP_LAB_ROUTER_IMAGE to the tag you loaded (README.md, "Getting
 # XRd"). containerlab's cisco_xrd kind generates the XR_INTERFACES variable
 # of XRd Control Plane (`linux:` entries); the router here has no links, and
 # XR_INTERFACES is set empty, so vRouter starts with no data ports.
 #
 # The lab name is fixed: prometheus.yml and measure.py address nodes by their
-# container names (clab-pv-xrd-<node>), and the management network by name.
-name: pv-xrd
+# container names (clab-ironbgp-xrd-<node>), and the management network by name.
+name: ironbgp-xrd
 
 mgmt:
-  network: pv-xrd-mgmt
+  network: ironbgp-xrd-mgmt
   ipv4-subnet: 198.51.100.0/24
 
 topology:
   nodes:
     bulk:
       kind: linux
-      image: ${PV_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
+      image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
       mgmt-ipv4: 198.51.100.2
       entrypoint: ironbgpd /lab/ironbgpd.toml
       binds:
         - speaker/bulk.toml:/lab/ironbgpd.toml:ro
       env:
-        RUST_LOG: ${PV_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
+        RUST_LOG: ${IRONBGP_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 
     urgent:
       kind: linux
-      image: ${PV_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
+      image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
       mgmt-ipv4: 198.51.100.3
       entrypoint: ironbgpd /lab/ironbgpd.toml
       binds:
         - speaker/urgent.toml:/lab/ironbgpd.toml:ro
       env:
-        RUST_LOG: ${PV_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
+        RUST_LOG: ${IRONBGP_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 
     router:
       kind: cisco_xrd
-      image: ${PV_LAB_ROUTER_IMAGE}
+      image: ${IRONBGP_LAB_ROUTER_IMAGE}
       mgmt-ipv4: 198.51.100.10
       startup-config: router/xrd.cfg
       # The CPUs the container, and so XR, may use: control and data plane.
@@ -63,7 +63,7 @@ topology:
       # if any has fewer than two, so on a hybrid CPU (cores without
       # hyperthreads) this must name hyperthreaded cores only, as sibling
       # pairs. Its packet thread busy-polls one of them. README.md, "CPU".
-      cpu-set: ${PV_XRD_CPUSET:=0-7}
+      cpu-set: ${IRONBGP_XRD_CPUSET:=0-7}
       env:
         # No data ports (see above). containerlab's kind would set `linux:`
         # entries, which vRouter rejects.
@@ -73,11 +73,11 @@ topology:
         # entry"). snoop_v4 copies eth0's address to MgmtEth0/RP0/CPU0/0.
         XR_MGMT_INTERFACES: linux:eth0,chksum,snoop_v4
         # Hugepages for the data plane, in MiB: at least 1024, XR's default 3072.
-        XR_VROUTER_DP_HUGEPAGE_MB: ${PV_XRD_HUGEPAGE_MB:=3072}
+        XR_VROUTER_DP_HUGEPAGE_MB: ${IRONBGP_XRD_HUGEPAGE_MB:=3072}
 
     bulkmon:
       kind: linux
-      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
       network-mode: container:bulk
       cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm ironbgpd
       binds:
@@ -86,7 +86,7 @@ topology:
 
     urgentmon:
       kind: linux
-      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
       network-mode: container:urgent
       cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm ironbgpd
       binds:
@@ -95,7 +95,7 @@ topology:
 
     prometheus:
       kind: linux
-      image: ${PV_OBS_PROMETHEUS_IMAGE:=prom/prometheus@sha256:d936808bdea528155c0154a922cd42fd75716b8bb7ba302641350f9f3eaeba09}
+      image: ${IRONBGP_OBS_PROMETHEUS_IMAGE:=prom/prometheus@sha256:d936808bdea528155c0154a922cd42fd75716b8bb7ba302641350f9f3eaeba09}
       mgmt-ipv4: 198.51.100.20
       cmd: >-
         --config.file=/lab/prometheus.yml
@@ -105,4 +105,4 @@ topology:
       binds:
         - prometheus/prometheus.yml:/lab/prometheus.yml:ro
       ports:
-        - 127.0.0.1:${PV_OBS_PROMETHEUS_PORT:=9090}:9090
+        - 127.0.0.1:${IRONBGP_OBS_PROMETHEUS_PORT:=9090}:9090

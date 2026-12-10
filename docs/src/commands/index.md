@@ -38,7 +38,7 @@ taken from the `Justfile`, `.github/workflows/ci.yml` or a binary's own
 | `ironbgpd check config.toml` | Validate a configuration without starting anything (exit 0 = may start) |
 | `RUST_LOG=info ./target/release/ironbgpd config.toml` | Run the daemon |
 | `cargo run -p ironbgp -- peer list` | CLI against the default `http://127.0.0.1:50051` |
-| `just dev` / `just pv route list` / `just dashboard` | Local interop daemon (`config.toml`, gRPC on 50052) and the CLI pointed at it |
+| `just dev` / `just ironbgp route list` / `just dashboard` | Local interop daemon (`config.toml`, gRPC on 50052) and the CLI pointed at it |
 | `curl -s http://127.0.0.1:9180/readyz` | Readiness, when `health_port = 9180` |
 | `curl -s http://127.0.0.1:9179/metrics` | Prometheus metrics, when `metrics_port = 9179` |
 

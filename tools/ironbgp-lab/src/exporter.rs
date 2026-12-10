@@ -18,7 +18,7 @@
 //!   sender's first line, after a redeploy the exporter has not read yet, or
 //!   while the run cannot be judged. A mark is accepted only once it is
 //!   written and synced to `marks.log`; if that fails it is answered 500,
-//!   counted (`pv_lab_probe_mark_persist_failures_total`) and not applied. So
+//!   counted (`ironbgp_lab_probe_mark_persist_failures_total`) and not applied. So
 //!   `probe-judge` judges the same marks offline, and a restarted exporter
 //!   replays them.
 //!
@@ -34,11 +34,11 @@
 //! Errors are not defaulted away. A run is judged only once its marks are
 //! replayed: if `marks.log` exists but cannot be read, or holds a line that is
 //! not a mark, or a mark that cannot be replayed, the run is not judged
-//! (`pv_lab_probe_ready` 0, `pv_lab_probe_marks_read_failures_total`, the
+//! (`ironbgp_lab_probe_ready` 0, `ironbgp_lab_probe_marks_read_failures_total`, the
 //! reason on stderr and in the 503s), and the read is retried every poll, so
 //! restoring the file recovers without a restart. A log that cannot be read
 //! is retried every poll with nothing of it consumed
-//! (`pv_lab_probe_log_read_failures_total`); results wait meanwhile. Lab
+//! (`ironbgp_lab_probe_log_read_failures_total`); results wait meanwhile. Lab
 //! only: no authentication.
 
 use std::fmt::Write as _;
@@ -376,25 +376,25 @@ impl State {
         // Writing to a String cannot fail.
         let _ = write!(
             body,
-            "# HELP pv_lab_probe_ready 1 while a run is judged: its marks replayed, its logs read.\n\
-             # TYPE pv_lab_probe_ready gauge\n\
-             pv_lab_probe_ready {}\n\
-             # HELP pv_lab_probe_log_errors_total Log lines that did not parse (or were not UTF-8); skipped.\n\
-             # TYPE pv_lab_probe_log_errors_total counter\n\
-             pv_lab_probe_log_errors_total {}\n\
-             # HELP pv_lab_probe_mark_persist_failures_total Marks refused because marks.log could not be written.\n\
-             # TYPE pv_lab_probe_mark_persist_failures_total counter\n\
-             pv_lab_probe_mark_persist_failures_total {}\n\
-             # HELP pv_lab_probe_marks_read_failures_total Attempts to replay marks.log into a run that failed (the run is not judged; retried every poll).\n\
-             # TYPE pv_lab_probe_marks_read_failures_total counter\n\
-             pv_lab_probe_marks_read_failures_total {}\n\
-             # HELP pv_lab_probe_log_read_failures_total Reads of a log that failed (nothing consumed; retried every poll).\n\
-             # TYPE pv_lab_probe_log_read_failures_total counter\n\
-             pv_lab_probe_log_read_failures_total{{log=\"sent\"}} {sent}\n\
-             pv_lab_probe_log_read_failures_total{{log=\"recv\"}} {recv}\n\
-             # HELP pv_lab_probe_http_errors_total Connections that failed to be accepted, read or answered.\n\
-             # TYPE pv_lab_probe_http_errors_total counter\n\
-             pv_lab_probe_http_errors_total {}\n",
+            "# HELP ironbgp_lab_probe_ready 1 while a run is judged: its marks replayed, its logs read.\n\
+             # TYPE ironbgp_lab_probe_ready gauge\n\
+             ironbgp_lab_probe_ready {}\n\
+             # HELP ironbgp_lab_probe_log_errors_total Log lines that did not parse (or were not UTF-8); skipped.\n\
+             # TYPE ironbgp_lab_probe_log_errors_total counter\n\
+             ironbgp_lab_probe_log_errors_total {}\n\
+             # HELP ironbgp_lab_probe_mark_persist_failures_total Marks refused because marks.log could not be written.\n\
+             # TYPE ironbgp_lab_probe_mark_persist_failures_total counter\n\
+             ironbgp_lab_probe_mark_persist_failures_total {}\n\
+             # HELP ironbgp_lab_probe_marks_read_failures_total Attempts to replay marks.log into a run that failed (the run is not judged; retried every poll).\n\
+             # TYPE ironbgp_lab_probe_marks_read_failures_total counter\n\
+             ironbgp_lab_probe_marks_read_failures_total {}\n\
+             # HELP ironbgp_lab_probe_log_read_failures_total Reads of a log that failed (nothing consumed; retried every poll).\n\
+             # TYPE ironbgp_lab_probe_log_read_failures_total counter\n\
+             ironbgp_lab_probe_log_read_failures_total{{log=\"sent\"}} {sent}\n\
+             ironbgp_lab_probe_log_read_failures_total{{log=\"recv\"}} {recv}\n\
+             # HELP ironbgp_lab_probe_http_errors_total Connections that failed to be accepted, read or answered.\n\
+             # TYPE ironbgp_lab_probe_http_errors_total counter\n\
+             ironbgp_lab_probe_http_errors_total {}\n",
             u8::from(self.run.is_some()),
             self.errors + self.live.bad_lines() as u64,
             self.persist_failures,

@@ -32,5 +32,5 @@ A mark is accepted only once `marks.log` holds it, and it belongs to the run
 whose sender start line it was made under. A redeploy into the same
 directory therefore never judges an earlier run's marks. An I/O error, an
 unreadable `marks.log` or a malformed line is reported, not defaulted to
-empty. Such a run is not judged (`pv_lab_probe_ready` 0, HTTP 503 with the
+empty. Such a run is not judged (`ironbgp_lab_probe_ready` 0, HTTP 503 with the
 reason) until the file reads cleanly, which needs no restart.

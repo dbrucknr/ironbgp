@@ -6,7 +6,7 @@
 // `#[ignore]`d. Run it in a release build, on a quiet host:
 //
 // ```text
-// PV_ENVELOPE_N=3000000 PV_ENVELOPE_PEERS=8 \
+// IRONBGP_ENVELOPE_N=3000000 IRONBGP_ENVELOPE_PEERS=8 \
 //   cargo test --release -p ironbgpd hold_envelope -- --ignored --nocapture
 // ```
 //
@@ -223,11 +223,11 @@ fn monotonic_ns() -> u128 {
     u128::try_from(ts.tv_sec()).unwrap() * 1_000_000_000 + u128::try_from(ts.tv_nsec()).unwrap()
 }
 
-/// One line per hold longer than `PV_ENVELOPE_LONG_MS` (default 10 ms), with
+/// One line per hold longer than `IRONBGP_ENVELOPE_LONG_MS` (default 10 ms), with
 /// its start and end on `CLOCK_MONOTONIC`, so a profile taken with `perf
 /// record -k CLOCK_MONOTONIC` can be cut to the hold.
 fn long_holds(phase: &str, holds: &[Hold], base: (Instant, u128)) -> String {
-    let limit = Duration::from_millis(env("PV_ENVELOPE_LONG_MS", 10).into());
+    let limit = Duration::from_millis(env("IRONBGP_ENVELOPE_LONG_MS", 10).into());
     let mut out = String::new();
     for h in holds.iter().filter(|h| h.wall > limit) {
         let start = base.1 + h.acquired.saturating_duration_since(base.0).as_nanos();
@@ -272,8 +272,8 @@ async fn originate_batches(state: &RwLock<DaemonState>, from: u32, to: u32) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a measurement, not a check; see the file comment"]
 async fn hold_envelope() {
-    let n = env("PV_ENVELOPE_N", 3_000_000);
-    let peers = env("PV_ENVELOPE_PEERS", 1) as usize;
+    let n = env("IRONBGP_ENVELOPE_N", 3_000_000);
+    let peers = env("IRONBGP_ENVELOPE_PEERS", 1) as usize;
 
     let mut text =
         format!("[daemon]\nlocal_as = {LOCAL_AS}\nbgp_id = \"{LOCAL_ID}\"\nbgp_port = 0\n");

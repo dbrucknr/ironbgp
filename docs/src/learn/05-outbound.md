@@ -360,14 +360,14 @@ blocking route from section 5 of the tutorial:
 
 ```sh
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ```
 
 Then **predict** what FRR shows after you run:
 
 ```sh
 ironbgp policy set-export 198.51.100.1 reject
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ```
 
 Clean up afterwards with `ironbgp policy clear 198.51.100.1 export` (the

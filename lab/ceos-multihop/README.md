@@ -23,7 +23,7 @@ lab/ceos-multihop/run.sh <ironbgpd image> <cEOS image> [<evidence dir>]
 ```
 
 builds nothing: give it an image built as in [`../README.md`](../README.md). It
-deploys each case in turn, waits up to `PV_LAB_WAIT` seconds (180) for the
+deploys each case in turn, waits up to `IRONBGP_LAB_WAIT` seconds (180) for the
 router to report both sessions Established, records the router's neighbor
 detail, the speaker's log and `TCPMinTTLDrop` counter, and `mid`'s ICMP Time
 Exceeded count, and destroys the lab. Each family is judged on its own: a

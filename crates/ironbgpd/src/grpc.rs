@@ -4714,7 +4714,7 @@ mod tests {
             assert_eq!(s.rib.loc_rib.len(), 3, "3 GoBGP routes must be in loc_rib");
         }
 
-        // Phase 3: flip to reject-import — mirrors `pv policy set-import 127.0.0.1 reject`.
+        // Phase 3: flip to reject-import — mirrors `ironbgp policy set-import 127.0.0.1 reject`.
         let svc = PolicyServiceImpl {
             state: Arc::clone(&state),
         };

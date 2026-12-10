@@ -299,7 +299,7 @@ unicast routes of one metric, and negative routes over link-local space; the exp
 errors are `EINVAL`, `EHOSTUNREACH`, `EACCES` and `ENETUNREACH`. For #59 a burst of
 notifications lost to `ENOBUFS` must be recovered by a resync. The tests run in
 parallel in one namespace, so each uses its own prefixes and interfaces (prefixed
-`pvtest`) and none adds a real default route.
+`ironbgptest`) and none adds a real default route.
 
 #### Kernel FIB recovery after netlink loss (issue #59)
 

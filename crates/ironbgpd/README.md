@@ -1272,9 +1272,9 @@ Reflection is off by default, so give `grpcurl` the schema. From the repository
 root:
 
 ```bash
-pvgrpc() { grpcurl -plaintext -import-path proto -proto ironbgp/v1/management.proto "$@"; }
-pvgrpc 127.0.0.1:50051 list
-pvgrpc 127.0.0.1:50051 describe ironbgp.v1.PeerService
+ironbgp_grpc() { grpcurl -plaintext -import-path proto -proto ironbgp/v1/management.proto "$@"; }
+ironbgp_grpc 127.0.0.1:50051 list
+ironbgp_grpc 127.0.0.1:50051 describe ironbgp.v1.PeerService
 ```
 
 For a daemon with mutual TLS, replace `-plaintext` with
@@ -1285,37 +1285,37 @@ For a daemon with mutual TLS, replace `-plaintext` with
 
 ```bash
 # List all configured peers
-pvgrpc 127.0.0.1:50051 ironbgp.v1.PeerService/ListPeers
+ironbgp_grpc 127.0.0.1:50051 ironbgp.v1.PeerService/ListPeers
 
 # Get a single peer
-pvgrpc -d '{"address": "10.0.0.1"}' \
+ironbgp_grpc -d '{"address": "10.0.0.1"}' \
   127.0.0.1:50051 ironbgp.v1.PeerService/GetPeer
 
 # Get the best route for a prefix
-pvgrpc -d '{"prefix": "192.168.100.0/24"}' \
+ironbgp_grpc -d '{"prefix": "192.168.100.0/24"}' \
   127.0.0.1:50051 ironbgp.v1.RibService/GetBestRoute
 
 # List all best routes in Loc-RIB
-pvgrpc 127.0.0.1:50051 ironbgp.v1.RibService/ListRoutes
+ironbgp_grpc 127.0.0.1:50051 ironbgp.v1.RibService/ListRoutes
 
 # List best routes from a specific peer
-pvgrpc -d '{"peer_address": "10.0.0.1"}' \
+ironbgp_grpc -d '{"peer_address": "10.0.0.1"}' \
   127.0.0.1:50051 ironbgp.v1.RibService/ListRoutes
 
 # All candidates for a prefix (every peer, not just the best)
-pvgrpc -d '{"prefix": "192.168.100.0/24"}' \
+ironbgp_grpc -d '{"prefix": "192.168.100.0/24"}' \
   127.0.0.1:50051 ironbgp.v1.RibService/ListCandidates
 
 # Change import policy at runtime (no session teardown)
-pvgrpc -d '{"peer_address": "10.0.0.1", "action": "POLICY_ACTION_ACCEPT"}' \
+ironbgp_grpc -d '{"peer_address": "10.0.0.1", "action": "POLICY_ACTION_ACCEPT"}' \
   127.0.0.1:50051 ironbgp.v1.PolicyService/SetImportDefault
 
 # Originate a route from ironbgpd
-pvgrpc -d '{"prefix": "203.0.113.0/24", "next_hop": "10.0.0.2"}' \
+ironbgp_grpc -d '{"prefix": "203.0.113.0/24", "next_hop": "10.0.0.2"}' \
   127.0.0.1:50051 ironbgp.v1.OriginationService/OriginateRoute
 
 # Add a peer at runtime (no daemon restart)
-pvgrpc -d '{
+ironbgp_grpc -d '{
   "address": "10.0.0.3",
   "remote_as": 65003,
   "port": 179,
@@ -1324,7 +1324,7 @@ pvgrpc -d '{
 }' 127.0.0.1:50051 ironbgp.v1.PeerService/AddPeer
 
 # Remove a peer at runtime — withdraws all its routes from the Loc-RIB
-pvgrpc -d '{"address": "10.0.0.3"}' \
+ironbgp_grpc -d '{"address": "10.0.0.3"}' \
   127.0.0.1:50051 ironbgp.v1.PeerService/RemovePeer
 ```
 
@@ -1485,20 +1485,20 @@ cargo run -p ironbgpd -- config.toml
 cargo run -p ironbgp -- --address http://127.0.0.1:50052 dashboard
 
 # Terminal 4 — CLI commands
-PV="cargo run -p ironbgp -- --address http://127.0.0.1:50052"
-$PV peer list
-$PV route list
+IRONBGP="cargo run -p ironbgp -- --address http://127.0.0.1:50052"
+$IRONBGP peer list
+$IRONBGP route list
 
 # Inject a route from GoBGP into ironbgpd
 gobgp global rib add 10.0.0.0/8 nexthop 10.0.0.1 origin igp
-$PV route best 10.0.0.0/8
+$IRONBGP route best 10.0.0.0/8
 
 # Originate a route from ironbgpd to GoBGP
-$PV route originate 192.0.2.0/24 --next-hop 10.0.0.2
+$IRONBGP route originate 192.0.2.0/24 --next-hop 10.0.0.2
 gobgp global rib
 
 # Withdraw it
-$PV route withdraw 192.0.2.0/24
+$IRONBGP route withdraw 192.0.2.0/24
 ```
 
 Justfile shortcuts (add to your `Justfile`):
@@ -1513,7 +1513,7 @@ dev:
 dashboard:
     cargo run -p ironbgp -- --address http://127.0.0.1:50052 dashboard
 
-pv *args:
+ironbgp *args:
     cargo run -p ironbgp -- --address http://127.0.0.1:50052 {{args}}
 ```
 
@@ -1661,18 +1661,18 @@ daemon runs.
 public DNS resolver), has a real, stable ROA you can check against at any time:
 
 ```bash
-PV="cargo run -p ironbgp -- --address http://127.0.0.1:51199"
+IRONBGP="cargo run -p ironbgp -- --address http://127.0.0.1:51199"
 
 # The real origin AS — should print VALID.
-$PV rpki validate 1.0.0.0/24 13335
+$IRONBGP rpki validate 1.0.0.0/24 13335
 
 # The same prefix, a made-up wrong AS — should print INVALID. A ROA does
 # cover this prefix, but it doesn't authorize AS 99999 to originate it.
-$PV rpki validate 1.0.0.0/24 99999
+$IRONBGP rpki validate 1.0.0.0/24 99999
 
 # RFC 5737 TEST-NET-1 — reserved for documentation, deliberately never
 # allocated or covered by any ROA — should print NOTFOUND.
-$PV rpki validate 192.0.2.0/24 65001
+$IRONBGP rpki validate 192.0.2.0/24 65001
 ```
 
 ```text

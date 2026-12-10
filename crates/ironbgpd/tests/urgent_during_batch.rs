@@ -24,13 +24,13 @@
 //! cargo test --release -p ironbgpd --test urgent_during_batch -- --ignored --nocapture
 //! ```
 //!
-//! Environment (all optional): `PV281_ROUTES` (2,900,000), `PV281_BATCH`
-//! (100,000), `PV281_INTERVAL_MS` (20, one change pair started this often),
-//! `PV281_CONCURRENCY` (256 pairs in flight at most), `PV281_STEADY` (100
-//! pairs before and after each load), `PV281_READ_BPS` (0: the peer reads as
+//! Environment (all optional): `IRONBGP_281_ROUTES` (2,900,000), `IRONBGP_281_BATCH`
+//! (100,000), `IRONBGP_281_INTERVAL_MS` (20, one change pair started this often),
+//! `IRONBGP_281_CONCURRENCY` (256 pairs in flight at most), `IRONBGP_281_STEADY` (100
+//! pairs before and after each load), `IRONBGP_281_READ_BPS` (0: the peer reads as
 //! fast as it can; otherwise at most this many bytes a second, a slower
-//! router), `PV281_RCVBUF` (0: autotuned; otherwise the peer's socket
-//! receive buffer in bytes), `PV281_OUT` (a TSV of every change).
+//! router), `IRONBGP_281_RCVBUF` (0: autotuned; otherwise the peer's socket
+//! receive buffer in bytes), `IRONBGP_281_OUT` (a TSV of every change).
 
 mod common;
 
@@ -327,10 +327,10 @@ impl Wire {
 /// KEEPALIVEs sent every 10 s (the peer's hold time is 90 s).
 async fn daemon_and_peer() -> (Site, Daemon, Arc<Wire>) {
     let address = Ipv4Addr::new(127, 0, 0, 31);
-    // `PV281_RCVBUF`: the peer's socket receive buffer, inherited by the
+    // `IRONBGP_281_RCVBUF`: the peer's socket receive buffer, inherited by the
     // accepted connection (0: the kernel's autotuning).
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    let rcvbuf = u32::try_from(env_or("PV281_RCVBUF", 0)).unwrap();
+    let rcvbuf = u32::try_from(env_or("IRONBGP_281_RCVBUF", 0)).unwrap();
     if rcvbuf > 0 {
         socket.set_recv_buffer_size(rcvbuf).unwrap();
     }
@@ -369,7 +369,7 @@ async fn daemon_and_peer() -> (Site, Daemon, Arc<Wire>) {
     });
     std::thread::spawn({
         let wire = Arc::clone(&wire);
-        move || wire.read(stream, pending, env_or("PV281_READ_BPS", 0))
+        move || wire.read(stream, pending, env_or("IRONBGP_281_READ_BPS", 0))
     });
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -550,9 +550,9 @@ async fn scrape(port: u16) -> std::io::Result<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "a measurement: run by hand in a release build (see the module docs)"]
 async fn urgent_changes_during_a_large_origination_load() {
-    let routes = u32::try_from(env_or("PV281_ROUTES", 2_900_000)).unwrap();
-    let batch = u32::try_from(env_or("PV281_BATCH", 100_000)).unwrap();
-    let steady = env_or("PV281_STEADY", 100);
+    let routes = u32::try_from(env_or("IRONBGP_281_ROUTES", 2_900_000)).unwrap();
+    let batch = u32::try_from(env_or("IRONBGP_281_BATCH", 100_000)).unwrap();
+    let steady = env_or("IRONBGP_281_STEADY", 100);
 
     let originate: Vec<Vec<u8>> = (0..routes)
         .step_by(batch as usize)
@@ -584,17 +584,17 @@ async fn urgent_changes_during_a_large_origination_load() {
         grpc_port: daemon.grpc_port,
         wire: Arc::clone(&wire),
         next: 0,
-        interval: Duration::from_millis(env_or("PV281_INTERVAL_MS", 20)),
+        interval: Duration::from_millis(env_or("IRONBGP_281_INTERVAL_MS", 20)),
         sem: Arc::new(tokio::sync::Semaphore::new(
-            usize::try_from(env_or("PV281_CONCURRENCY", 256)).unwrap(),
+            usize::try_from(env_or("IRONBGP_281_CONCURRENCY", 256)).unwrap(),
         )),
         set: tokio::task::JoinSet::new(),
         changes: Vec::new(),
     };
 
-    // `PV281_TRACE=1`: the daemon's own view of its outbound backlog, once a
+    // `IRONBGP_281_TRACE=1`: the daemon's own view of its outbound backlog, once a
     // second, for diagnosis only (no verdict uses it).
-    if env_or("PV281_TRACE", 0) == 1 {
+    if env_or("IRONBGP_281_TRACE", 0) == 1 {
         let port = daemon.metrics_port;
         tokio::spawn(async move {
             let t0 = Instant::now();
@@ -726,7 +726,7 @@ async fn urgent_changes_during_a_large_origination_load() {
             );
         }
     }
-    if let Ok(path) = std::env::var("PV281_OUT") {
+    if let Ok(path) = std::env::var("IRONBGP_281_OUT") {
         use std::fmt::Write as _;
         let t0 = d.changes.iter().map(|(_, c)| c.start).min().unwrap();
         let mut out = String::from("class\top\tprefix\tstart_s\tapi_ms\twire_ms\n");

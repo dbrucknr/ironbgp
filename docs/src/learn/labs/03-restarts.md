@@ -118,7 +118,7 @@ that (`DEFAULT_DEADLINE_SECS` in `policy.rs`).
 
 ## Steps
 
-Run from `lab/frr-block`, with `PV_LAB_SPEAKER_IMAGE`, `CLAB_LABDIR_BASE` and
+Run from `lab/frr-block`, with `IRONBGP_LAB_SPEAKER_IMAGE`, `CLAB_LABDIR_BASE` and
 `IRONBGP_ADDRESS` exported as in Lab 1. Destroy any lab still deployed
 from Lab 2 first.
 
@@ -131,13 +131,13 @@ Make one copy of the Graceful Restart configuration per mode, with the
 setting inserted under `[daemon]`, and check each one:
 
 ```sh
-mkdir -p /tmp/pv-labs
+mkdir -p /tmp/ironbgp-labs
 for mode in withdraw retain; do
   sed "/^\[daemon\]/a shutdown_mode = \"$mode\"" \
-    ../common/speaker/ironbgpd-gr.toml > /tmp/pv-labs/$mode.toml
+    ../common/speaker/ironbgpd-gr.toml > /tmp/ironbgp-labs/$mode.toml
 done
-../../target/debug/ironbgpd check /tmp/pv-labs/withdraw.toml
-../../target/debug/ironbgpd check /tmp/pv-labs/retain.toml
+../../target/debug/ironbgpd check /tmp/ironbgp-labs/withdraw.toml
+../../target/debug/ironbgpd check /tmp/ironbgp-labs/retain.toml
 ```
 
 This step needs `cargo build -p ironbgpd` for the `check` command. Each
@@ -151,10 +151,10 @@ Deploy with the `withdraw` file, wait for the session, and announce the
 target:
 
 ```sh
-PV_LAB_SPEAKER_CONF=/tmp/pv-labs/withdraw.toml containerlab deploy -t topology.clab.yml
-docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep -E "BGP state|Remote GR Mode|Received Restart|N bit"
+IRONBGP_LAB_SPEAKER_CONF=/tmp/ironbgp-labs/withdraw.toml containerlab deploy -t topology.clab.yml
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep -E "BGP state|Remote GR Mode|Received Restart|N bit"
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
-docker exec clab-pv-frr-block-router ip route show exact 203.0.113.10/32
+docker exec clab-ironbgp-frr-block-router ip route show exact 203.0.113.10/32
 ```
 
 **What you should see:** `BGP state = Established`, `Remote GR Mode:
@@ -167,12 +167,12 @@ ironbgpd send to FRR? Will FRR keep the route as stale or remove it? What
 exit code will the container have?
 
 ```sh
-docker stop clab-pv-frr-block-speaker
-docker inspect --format '{{.State.ExitCode}}' clab-pv-frr-block-speaker
-docker logs clab-pv-frr-block-speaker 2>&1 | tail -n 5
-docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
-docker logs clab-pv-frr-block-fibmon | grep 203.0.113
+docker stop clab-ironbgp-frr-block-speaker
+docker inspect --format '{{.State.ExitCode}}' clab-ironbgp-frr-block-speaker
+docker logs clab-ironbgp-frr-block-speaker 2>&1 | tail -n 5
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker logs clab-ironbgp-frr-block-fibmon | grep 203.0.113
 ```
 
 **What you should see (predicted):**
@@ -195,9 +195,9 @@ containerlab destroy -t topology.clab.yml --cleanup
 ### Step 2: stop with `retain`
 
 ```sh
-PV_LAB_SPEAKER_CONF=/tmp/pv-labs/retain.toml containerlab deploy -t topology.clab.yml
+IRONBGP_LAB_SPEAKER_CONF=/tmp/ironbgp-labs/retain.toml containerlab deploy -t topology.clab.yml
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
-docker exec clab-pv-frr-block-router ip route show exact 203.0.113.10/32
+docker exec clab-ironbgp-frr-block-router ip route show exact 203.0.113.10/32
 ```
 
 **Predict:** same questions. If FRR showed `N bit: True` in step 1, what does
@@ -215,12 +215,12 @@ containerlab's runtime this lab has not yet confirmed; the `ironbgpd
 stopped` log line below shows whether a SIGTERM arrived).
 
 ```sh
-PV_LAB_SPEAKER_CONF=/tmp/pv-labs/retain.toml containerlab stop -t topology.clab.yml --node speaker
-docker inspect --format '{{.State.ExitCode}}' clab-pv-frr-block-speaker
-docker logs clab-pv-frr-block-speaker 2>&1 | grep -E "closing without a NOTIFICATION|ironbgpd stopped"
-docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
-docker exec clab-pv-frr-block-router ip route show exact 203.0.113.10/32
+IRONBGP_LAB_SPEAKER_CONF=/tmp/ironbgp-labs/retain.toml containerlab stop -t topology.clab.yml --node speaker
+docker inspect --format '{{.State.ExitCode}}' clab-ironbgp-frr-block-speaker
+docker logs clab-ironbgp-frr-block-speaker 2>&1 | grep -E "closing without a NOTIFICATION|ironbgpd stopped"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router ip route show exact 203.0.113.10/32
 ```
 
 **What you should see (predicted):**
@@ -253,7 +253,7 @@ Start the speaker again. `containerlab start` restores the links that
 plain `docker stop`:
 
 ```sh
-PV_LAB_SPEAKER_CONF=/tmp/pv-labs/retain.toml containerlab start -t topology.clab.yml --node speaker
+IRONBGP_LAB_SPEAKER_CONF=/tmp/ironbgp-labs/retain.toml containerlab start -t topology.clab.yml --node speaker
 ```
 
 If FRR kept the route as stale in step 2, do this within the 120 seconds to
@@ -265,8 +265,8 @@ F bit below is still worth reading.
 bit be set? What must FRR then do with the stale route?
 
 ```sh
-docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep -E "BGP state|F bit"
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep -E "BGP state|F bit"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ironbgp route list-originated
 ```
 
@@ -301,7 +301,7 @@ containerlab destroy -t topology.clab.yml --cleanup
 ### Step 4: SIGKILL
 
 ```sh
-PV_LAB_SPEAKER_CONF=/tmp/pv-labs/retain.toml containerlab deploy -t topology.clab.yml
+IRONBGP_LAB_SPEAKER_CONF=/tmp/ironbgp-labs/retain.toml containerlab deploy -t topology.clab.yml
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
 ```
 
@@ -310,11 +310,11 @@ runs. What does FRR receive? What exit code will Docker report? Does
 `shutdown_mode` matter?
 
 ```sh
-docker kill clab-pv-frr-block-speaker
-docker inspect --format '{{.State.ExitCode}}' clab-pv-frr-block-speaker
-docker logs clab-pv-frr-block-speaker 2>&1 | tail -n 3
-docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker kill clab-ironbgp-frr-block-speaker
+docker inspect --format '{{.State.ExitCode}}' clab-ironbgp-frr-block-speaker
+docker logs clab-ironbgp-frr-block-speaker 2>&1 | tail -n 3
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ```
 
 `docker kill` sends SIGKILL by default.
@@ -356,7 +356,7 @@ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.1
 
 ```sh
 containerlab destroy -t topology.clab.yml --cleanup
-rm -r /tmp/pv-labs
+rm -r /tmp/ironbgp-labs
 ```
 
 ## Optional extra: the same with Cisco XRd

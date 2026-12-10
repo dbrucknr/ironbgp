@@ -71,4 +71,4 @@ repository's `gobgp.toml` and `config.toml`. On macOS first run
 | `just gobgp-up` | Terminal 1: `gobgpd -f gobgp.toml` |
 | `just dev` | Terminal 2: ironbgpd on `config.toml` with debug logging (BGP 1180, gRPC 50052) |
 | `just exchange` | Terminal 3: a scripted announce/withdraw exchange between the two |
-| `just pv <args>` | Any CLI command against that daemon, e.g. `just pv peer list` |
+| `just ironbgp <args>` | Any CLI command against that daemon, e.g. `just ironbgp peer list` |

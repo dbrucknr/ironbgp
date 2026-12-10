@@ -174,10 +174,10 @@
                     },
                     "routeMapInfo": {
                         "filterType": "RouteMap",
-                        "inboundIpv4Uni": "PV-IN-V4",
-                        "inboundIpv6Uni": "PV-IN-V6",
-                        "outboundIpv4Uni": "PV-OUT",
-                        "outboundIpv6Uni": "PV-OUT"
+                        "inboundIpv4Uni": "IRONBGP-IN-V4",
+                        "inboundIpv6Uni": "IRONBGP-IN-V6",
+                        "outboundIpv4Uni": "IRONBGP-OUT",
+                        "outboundIpv6Uni": "IRONBGP-OUT"
                     },
                     "bgpSoftReconfigInbound": "Default",
                     "rpkiOriginValidationMethod": "disabled",

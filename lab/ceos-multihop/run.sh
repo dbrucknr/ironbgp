@@ -25,7 +25,7 @@ router_image=${2:?cEOS image}
 out=${3:-${TMPDIR:-/tmp}/ironbgp-lab/ceos-multihop-$(date +%s)}
 here=$(cd "$(dirname "$0")" && pwd)
 # How long a session may take to come up; a control waits as long.
-wait_up=${PV_LAB_WAIT:-180}
+wait_up=${IRONBGP_LAB_WAIT:-180}
 
 # case  speaker config  router config  expected
 cases=(
@@ -52,16 +52,16 @@ router_state() {
 
 for line in "${cases[@]}"; do
     read -r case speaker router expect <<<"$line"
-    # PV_LAB_CASES="gtsm gtsm-one-hop" runs only those.
-    if [ -n "${PV_LAB_CASES:-}" ] && ! [[ " $PV_LAB_CASES " == *" $case "* ]]; then
+    # IRONBGP_LAB_CASES="gtsm gtsm-one-hop" runs only those.
+    if [ -n "${IRONBGP_LAB_CASES:-}" ] && ! [[ " $IRONBGP_LAB_CASES " == *" $case "* ]]; then
         continue
     fi
-    name="pvmh-$case-$$"
+    name="ironbgp-multihop-$case-$$"
     dir="$out/$case"
     mkdir -p "$dir"
     echo "== $case (speaker $speaker, router $router): expect $expect"
-    (cd "$here" && PV_LAB_NAME=$name PV_LAB_CASE=$speaker PV_LAB_ROUTER_CASE=$router \
-        PV_LAB_SPEAKER_IMAGE=$speaker_image PV_LAB_ROUTER_IMAGE=$router_image \
+    (cd "$here" && IRONBGP_LAB_NAME=$name IRONBGP_LAB_CASE=$speaker IRONBGP_LAB_ROUTER_CASE=$router \
+        IRONBGP_LAB_SPEAKER_IMAGE=$speaker_image IRONBGP_LAB_ROUTER_IMAGE=$router_image \
         CLAB_LABDIR_BASE="$dir" containerlab deploy -t topology.clab.yml --reconfigure \
         >"$dir/deploy.log" 2>&1) || { echo "   deploy FAILED, see $dir/deploy.log"; status=1; continue; }
 
@@ -112,7 +112,7 @@ for line in "${cases[@]}"; do
         echo "   FAIL: $verdict"
         status=1
     fi
-    (cd "$here" && PV_LAB_NAME=$name PV_LAB_CASE=$speaker PV_LAB_ROUTER_CASE=$router \
+    (cd "$here" && IRONBGP_LAB_NAME=$name IRONBGP_LAB_CASE=$speaker IRONBGP_LAB_ROUTER_CASE=$router \
         CLAB_LABDIR_BASE="$dir" containerlab destroy -t topology.clab.yml --cleanup \
         >"$dir/destroy.log" 2>&1) || echo "   destroy failed, see $dir/destroy.log"
 done

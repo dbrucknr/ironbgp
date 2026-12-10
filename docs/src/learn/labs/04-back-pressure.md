@@ -61,9 +61,9 @@ From `lab/frr-block`, with the image and client built as in the
 [tutorial](../../tutorials/containerlab/index.md#2-install-and-prerequisites):
 
 ```sh
-export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
-PV_LAB_SPEAKER_CONF=../observe/speaker/ironbgpd.toml containerlab deploy -t topology.clab.yml
-export IRONBGP_ADDRESS=http://clab-pv-frr-block-speaker:51200
+export IRONBGP_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
+IRONBGP_LAB_SPEAKER_CONF=../observe/speaker/ironbgpd.toml containerlab deploy -t topology.clab.yml
+export IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200
 ironbgp peer list
 ```
 
@@ -71,7 +71,7 @@ ironbgp peer list
 does it show before you send anything?
 
 ```sh
-curl -s http://clab-pv-frr-block-speaker:9179/metrics | grep -E '^ironbgpd_bgp_outbound_(pending_prefixes|oldest_pending_seconds|queue_full_total)'
+curl -s http://clab-ironbgp-frr-block-speaker:9179/metrics | grep -E '^ironbgpd_bgp_outbound_(pending_prefixes|oldest_pending_seconds|queue_full_total)'
 ```
 
 **What you should see:** the peer `198.51.100.1` Established, and the
@@ -91,8 +91,8 @@ the `ironbgpd` stage). Add 100 ms of delay and a 256 kbit/s limit to what
 the speaker sends to the router:
 
 ```sh
-docker exec clab-pv-frr-block-speaker tc qdisc add dev eth1 root netem delay 100ms rate 256kbit
-docker exec clab-pv-frr-block-speaker tc qdisc show dev eth1
+docker exec clab-ironbgp-frr-block-speaker tc qdisc add dev eth1 root netem delay 100ms rate 256kbit
+docker exec clab-ironbgp-frr-block-speaker tc qdisc show dev eth1
 ```
 
 **Predict:** does the session drop?
@@ -114,7 +114,7 @@ with the community `64496:666`, so the lab router accepts it. Point it at
 this lab's speaker and load 50,000 routes:
 
 ```sh
-IRONBGP_ADDRESS=http://clab-pv-frr-block-speaker:51200 \
+IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200 \
   python3 ../observe/burst.py load --count 50000
 ```
 
@@ -131,13 +131,13 @@ applied the batch, not that any peer has it
 Now watch the queue, every two seconds, while the router catches up:
 
 ```sh
-watch -n 2 "curl -s http://clab-pv-frr-block-speaker:9179/metrics | grep -E '^ironbgpd_bgp_(outbound_pending_prefixes|outbound_oldest_pending_seconds|outbound_queue_full_total|updates_sent_total)'"
+watch -n 2 "curl -s http://clab-ironbgp-frr-block-speaker:9179/metrics | grep -E '^ironbgpd_bgp_(outbound_pending_prefixes|outbound_oldest_pending_seconds|outbound_queue_full_total|updates_sent_total)'"
 ```
 
 and, in another terminal, the router's count:
 
 ```sh
-docker exec clab-pv-frr-block-router vtysh -c "show bgp summary"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp summary"
 ```
 
 **Predict:** which of these grows, which falls, and in what order?
@@ -170,7 +170,7 @@ from:
 docker run --rm -i --network clab \
   fullstorydev/grpcurl@sha256:085e183ca334eb4e81ca81ee12cbb2b2737505d1d77f5e33dabc5d066593d998 \
   -plaintext -d '{"peer_address":"198.51.100.1","prefixes":["198.18.195.80/32"]}' \
-  clab-pv-frr-block-speaker:51200 ironbgp.v1.OriginationService/GetExportStatus
+  clab-ironbgp-frr-block-speaker:51200 ironbgp.v1.OriginationService/GetExportStatus
 ```
 
 **Predict:** `QUEUED` or `SENT`? If queued, in which queue?
@@ -191,7 +191,7 @@ whole table again as a paced *table walk* (a cursor moving through the
 table in prefix order, [ADR-022](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-022--whole-table-outbound-work-is-a-paced-walk-in-prefix-order-with-bounded-lock-holds)):
 
 ```sh
-docker exec clab-pv-frr-block-router vtysh -c "clear bgp 198.51.100.2"
+docker exec clab-ironbgp-frr-block-router vtysh -c "clear bgp 198.51.100.2"
 ```
 
 While it re-sends, block one more address and time how long it takes to
@@ -199,7 +199,7 @@ reach the router:
 
 ```sh
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ```
 
 **Predict:** does the single new route wait behind all 50,000 walked
@@ -217,7 +217,7 @@ seconds.
 ### 6. Remove the slowdown
 
 ```sh
-docker exec clab-pv-frr-block-speaker tc qdisc del dev eth1 root
+docker exec clab-ironbgp-frr-block-speaker tc qdisc del dev eth1 root
 ```
 
 **What you should see:** `pending_prefixes` falls to 0 within seconds,
@@ -280,7 +280,7 @@ cargo build --release -p ironbgpd -p ironbgp-loadtest
 Remove the routes, then the lab:
 
 ```sh
-IRONBGP_ADDRESS=http://clab-pv-frr-block-speaker:51200 \
+IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200 \
   python3 ../observe/burst.py unload --count 50000
 ironbgp route withdraw 203.0.113.10/32
 containerlab destroy -t topology.clab.yml --cleanup

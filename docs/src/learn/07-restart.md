@@ -326,21 +326,21 @@ from the `StopOutcome::Abandoned` arm of `exit_code`.
 
 *Needs the [containerlab tutorial](../tutorials/containerlab/index.md) lab
 running with the Graceful Restart speaker configuration
-(`PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml`), as in its
+(`IRONBGP_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml`), as in its
 "Keep routes across a reset" step.*
 
 Originate the block, then kill the TCP connection without a NOTIFICATION:
 
 ```console
 $ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
-$ docker exec clab-pv-frr-block-speaker ss -K -tn state established '( sport = :179 or dport = :179 )'
-$ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+$ docker exec clab-ironbgp-frr-block-speaker ss -K -tn state established '( sport = :179 or dport = :179 )'
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ```
 
 Before running the last command, predict: is the route still there, and how
 is it marked? When the session returns, will the router show the F bit set,
 and does the route ever leave the router's kernel table
-(`docker logs clab-pv-frr-block-fibmon | grep 203.0.113`)?
+(`docker logs clab-ironbgp-frr-block-fibmon | grep 203.0.113`)?
 
 <details><summary>Answer</summary>
 

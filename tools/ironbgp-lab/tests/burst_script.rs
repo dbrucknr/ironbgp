@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 const REASON: &str = "marks.log: line 3 is not a mark";
 
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("pv-burst-{name}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("ironbgp-burst-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -88,8 +88,8 @@ fn burst(dir: &Path, cli: &Path, url: &str) -> (bool, String, String, Duration) 
         .arg(script)
         .args(["cycles", "--n", "1", "--hold", "0", "--gap", "0"])
         .args(["--mark-deadline", "1", "--dst", "203.0.113.10"])
-        .env("PV_OBS_CLI", cli)
-        .env("PV_OBS_PROBE_URL", url)
+        .env("IRONBGP_OBS_CLI", cli)
+        .env("IRONBGP_OBS_PROBE_URL", url)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()

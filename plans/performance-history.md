@@ -28,7 +28,7 @@ into best.
 
 `git: rib-memory-opt` (first perf commit)
 
-| Phase | ironbgpd | GoBGP | pv/go |
+| Phase | ironbgpd | GoBGP | ironbgpd/gobgp |
 |---|---|---|---|
 | 10k memory | — | — | — |
 | 100k memory | — | — | — |
@@ -48,7 +48,7 @@ Changes:
 
 `git: 165ca49`
 
-| Phase | ironbgpd | GoBGP | pv/go |
+| Phase | ironbgpd | GoBGP | ironbgpd/gobgp |
 |---|---|---|---|
 | 10k memory | 13.7 MB | 52.3 MB | 0.26× |
 | 100k memory | 74.8 MB | 122.8 MB | 0.61× |
@@ -69,7 +69,7 @@ Changes:
 
 `git: (latest on rib-memory-opt)`
 
-| Phase | ironbgpd | GoBGP | pv/go |
+| Phase | ironbgpd | GoBGP | ironbgpd/gobgp |
 |---|---|---|---|
 | 10k memory | 12.4 MB | 51.8 MB | 0.24× |
 | 100k memory | 71.3 MB | 131.5 MB | 0.54× |
@@ -108,7 +108,7 @@ unchanged in stress test (originated routes bypass AdjRibIn).
 
 `git: (latest)`
 
-| Phase | ironbgpd | GoBGP | pv/go |
+| Phase | ironbgpd | GoBGP | ironbgpd/gobgp |
 |---|---|---|---|
 | 10k memory | 12.7 MB | 50.7 MB | 0.25× |
 | 100k memory | 67.8 MB | 130.8 MB | 0.52× |
@@ -162,7 +162,7 @@ ironbgp-types, saves ~8 bytes/route at the cost of API complexity.
 
 `git: (latest)`
 
-| Phase | ironbgpd | GoBGP | pv/go memory |
+| Phase | ironbgpd | GoBGP | ironbgpd/gobgp memory |
 |---|---|---|---|
 | 10k | 12.7 MB | 51.4 MB | **0.25×** |
 | 100k | 67.8 MB | 127.8 MB | **0.53×** |

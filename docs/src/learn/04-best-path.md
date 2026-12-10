@@ -326,7 +326,7 @@ and which peer is the best? Then predict what FRR's `show bgp ipv4 unicast
 ```console
 $ ironbgp route candidates 203.0.113.10/32
 $ ironbgp route best 203.0.113.10/32
-$ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 $ ironbgp route withdraw 203.0.113.10/32
 ```
 

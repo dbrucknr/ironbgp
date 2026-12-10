@@ -72,9 +72,9 @@ block community:
 
 ```sh
 cd lab/frr-block
-export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
-PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab deploy -t topology.clab.yml
-export IRONBGP_ADDRESS=http://clab-pv-frr-block-speaker:51200
+export IRONBGP_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
+IRONBGP_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab deploy -t topology.clab.yml
+export IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200
 ironbgp peer list
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
 ```
@@ -87,10 +87,10 @@ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 6449
    and does a ping from the source to `.10` succeed? To `.11`?
 
 ```sh
-docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep -E "BGP state|Received Restart"
-docker exec clab-pv-frr-block-router ip route show exact 203.0.113.10/32
-docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.10
-docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.11
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep -E "BGP state|Received Restart"
+docker exec clab-ironbgp-frr-block-router ip route show exact 203.0.113.10/32
+docker exec clab-ironbgp-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.10
+docker exec clab-ironbgp-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.11
 ```
 
 <details><summary>Answer</summary>
@@ -118,15 +118,15 @@ Two ways the call can end while ironbgpd keeps running. First, kill the
 TCP connection with no NOTIFICATION. Then make FRR hang up politely.
 
 ```sh
-docker exec clab-pv-frr-block-speaker ss -K -tn state established '( sport = :179 or dport = :179 )'
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-speaker ss -K -tn state established '( sport = :179 or dport = :179 )'
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ```
 
 Wait until `ironbgp peer list` shows `Established` again, then:
 
 ```sh
-docker exec clab-pv-frr-block-router vtysh -c "clear bgp 198.51.100.2"
-docker logs clab-pv-frr-block-fibmon | grep 203.0.113
+docker exec clab-ironbgp-frr-block-router vtysh -c "clear bgp 198.51.100.2"
+docker logs clab-ironbgp-frr-block-fibmon | grep 203.0.113
 ```
 
 **Predict:** after `ss -K`, is the route still in FRR's table, and marked
@@ -163,10 +163,10 @@ SIGTERM. It is the container's main process (the entrypoint ends with
 directly:
 
 ```sh
-docker kill -s TERM clab-pv-frr-block-speaker
-docker logs clab-pv-frr-block-speaker 2>&1 | tail -4
-docker inspect -f '{{.State.ExitCode}}' clab-pv-frr-block-speaker
-docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
+docker kill -s TERM clab-ironbgp-frr-block-speaker
+docker logs clab-ironbgp-frr-block-speaker 2>&1 | tail -4
+docker inspect -f '{{.State.ExitCode}}' clab-ironbgp-frr-block-speaker
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
 ```
 
 **Predict** three things: the daemon's last log line, its exit status, and
@@ -217,21 +217,21 @@ check it with the `ironbgpd` you built, and redeploy with it:
 
 ```sh
 containerlab destroy -t topology.clab.yml --cleanup
-cp ../common/speaker/ironbgpd-gr.toml /tmp/pv-retain.toml
-sed -i 's/^graceful_restart_time = 120$/&\nshutdown_mode = "retain"/' /tmp/pv-retain.toml
-../../target/debug/ironbgpd check /tmp/pv-retain.toml
-PV_LAB_SPEAKER_CONF=/tmp/pv-retain.toml containerlab deploy -t topology.clab.yml
+cp ../common/speaker/ironbgpd-gr.toml /tmp/ironbgp-retain.toml
+sed -i 's/^graceful_restart_time = 120$/&\nshutdown_mode = "retain"/' /tmp/ironbgp-retain.toml
+../../target/debug/ironbgpd check /tmp/ironbgp-retain.toml
+IRONBGP_LAB_SPEAKER_CONF=/tmp/ironbgp-retain.toml containerlab deploy -t topology.clab.yml
 ```
 
-`check` prints `/tmp/pv-retain.toml: ok (1 peer, 0 warnings)`. Wait for
+`check` prints `/tmp/ironbgp-retain.toml: ok (1 peer, 0 warnings)`. Wait for
 `Established`, originate the target as in Lab 1, then:
 
 ```sh
-docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "N bit"
-docker kill -s TERM clab-pv-frr-block-speaker
-docker logs clab-pv-frr-block-speaker 2>&1 | tail -6
-docker inspect -f '{{.State.ExitCode}}' clab-pv-frr-block-speaker
-docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "N bit"
+docker kill -s TERM clab-ironbgp-frr-block-speaker
+docker logs clab-ironbgp-frr-block-speaker 2>&1 | tail -6
+docker inspect -f '{{.State.ExitCode}}' clab-ironbgp-frr-block-speaker
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
 ```
 
 The first command looks for FRR's report of the RFC 8538 "N" bit. FRR's
@@ -283,12 +283,12 @@ target, then kill ironbgpd with SIGKILL, which no process can catch:
 
 ```sh
 containerlab destroy -t topology.clab.yml --cleanup
-PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab deploy -t topology.clab.yml
+IRONBGP_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab deploy -t topology.clab.yml
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
-docker kill -s KILL clab-pv-frr-block-speaker
-docker logs clab-pv-frr-block-speaker 2>&1 | tail -3
-docker inspect -f '{{.State.ExitCode}}' clab-pv-frr-block-speaker
-docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
+docker kill -s KILL clab-ironbgp-frr-block-speaker
+docker logs clab-ironbgp-frr-block-speaker 2>&1 | tail -3
+docker inspect -f '{{.State.ExitCode}}' clab-ironbgp-frr-block-speaker
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
 ```
 
 (Wait for `Established` before the `originate`.) **Predict:** the last log
@@ -323,13 +323,13 @@ pair of commands and ask it again:
 
 ```sh
 containerlab destroy -t topology.clab.yml --cleanup
-PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab deploy -t topology.clab.yml
+IRONBGP_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab deploy -t topology.clab.yml
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
 ironbgp route list-originated
-PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab stop -t topology.clab.yml --node speaker
-PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab start -t topology.clab.yml --node speaker
+IRONBGP_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab stop -t topology.clab.yml --node speaker
+IRONBGP_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab start -t topology.clab.yml --node speaker
 ironbgp route list-originated
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ```
 
 **Predict** the last two outputs once the session is `Established` again.
@@ -354,7 +354,7 @@ From `lab/frr-block`:
 
 ```sh
 containerlab destroy -t topology.clab.yml --cleanup
-rm -f /tmp/pv-retain.toml
+rm -f /tmp/ironbgp-retain.toml
 ```
 
 ## Where the project tests what this lab cannot

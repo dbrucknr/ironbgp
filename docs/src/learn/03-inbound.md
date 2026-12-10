@@ -376,7 +376,7 @@ currently the best path in the Loc-RIB (`prefixes_received` and
 [`proto/ironbgp/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/ironbgp/v1/management.proto)). With the lab
 as shipped, what are they for the router `198.51.100.1`? Name *two*
 independent reasons. Hints: `lab/frr-block/router/frr.conf` (look for
-`PV-OUT`) and `lab/common/speaker/ironbgpd.toml`.
+`IRONBGP-OUT`) and `lab/common/speaker/ironbgpd.toml`.
 
 **Check.**
 
@@ -387,12 +387,12 @@ $ ironbgp peer list
 <details><summary>Answer</summary>
 
 Both are `0` (the tutorial shows `RCV 0  ACC 0`). Reason one: FRR's outbound
-route-map `PV-OUT` has a single `deny 100` entry, so the router never sends a
+route-map `IRONBGP-OUT` has a single `deny 100` entry, so the router never sends a
 route, and the inbox stays empty. Reason two: even if it did, the speaker's
 peer sets `import_default = "reject"`, and it has no terms, so every route
 would land in the inbox (`RCV` would rise) but none would become a candidate,
 let alone a best path (`ACC` would stay 0). Without that line the result would be the same for this eBGP
-peer: the RFC 8212 default is `Reject`. FRR's `PV-IN-V4` route-map is the
+peer: the RFC 8212 default is `Reject`. FRR's `IRONBGP-IN-V4` route-map is the
 router's own import policy, with the same shape as ironbgp's: an ordered
 list where the first matching entry decides (`permit 10`, then `deny 100` as
 the catch-all).

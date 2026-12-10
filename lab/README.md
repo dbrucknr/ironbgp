@@ -59,7 +59,7 @@ Files:
 | `frr-block/topology.clab.yml`, `ceos-block/topology.clab.yml` | the topologies; every value can be overridden from the environment |
 | `frr-block/router/frr.conf`, `ceos-block/router/ceos.cfg` | the receiving router |
 | `*/router/controls/` | the router configurations of the negative controls |
-| `common/speaker/` | `ironbgpd.toml`, `ironbgpd-gr.toml` (the same with Graceful Restart; `PV_LAB_SPEAKER_CONF` selects it), and the entrypoint that addresses `eth1` first |
+| `common/speaker/` | `ironbgpd.toml`, `ironbgpd-gr.toml` (the same with Graceful Restart; `IRONBGP_LAB_SPEAKER_CONF` selects it), and the entrypoint that addresses `eth1` first |
 | `common/hosts/probe.py` | sequence-numbered UDP probe sender and sink (also a TCP listener) |
 | `common/hosts/capture.sh` | the capture sidecar |
 
@@ -113,7 +113,7 @@ VM; not tried.
 
 From a fresh clone nothing else is needed: `just lab` builds the ironbgpd
 image, containerlab pulls the pinned images, and evidence goes to the
-system's temporary directory unless `--out` or `PV_LAB_OUT` says otherwise.
+system's temporary directory unless `--out` or `IRONBGP_LAB_OUT` says otherwise.
 The runner finds the topology from the repository root, so it can be started
 from any directory in the checkout.
 
@@ -133,8 +133,8 @@ cargo run -p ironbgp-lab -- run --speaker-image <that tag> --control no-discard
 cargo run -p ironbgp-lab -- controls --speaker-image <that tag>
 ```
 
-Every run gets a unique lab name (`pvl-<time>-<pid>`), so runs do not
-collide, and writes its evidence to `$PV_LAB_OUT/<name>` (default
+Every run gets a unique lab name (`ironbgp-lab-<time>-<pid>`), so runs do not
+collide, and writes its evidence to `$IRONBGP_LAB_OUT/<name>` (default
 `$TMPDIR/ironbgp-lab/<name>`); a directory inside the repository is
 refused. The exit status is 0 only for a pass.
 
@@ -146,9 +146,9 @@ the operator remembering it. To deploy by hand for debugging:
 
 ```sh
 cd lab/frr-block
-PV_LAB_NAME=dbg PV_LAB_SPEAKER_IMAGE=<tag> CLAB_LABDIR_BASE=/tmp containerlab deploy -t topology.clab.yml
+IRONBGP_LAB_NAME=dbg IRONBGP_LAB_SPEAKER_IMAGE=<tag> CLAB_LABDIR_BASE=/tmp containerlab deploy -t topology.clab.yml
 # ...
-PV_LAB_NAME=dbg CLAB_LABDIR_BASE=/tmp containerlab destroy -t topology.clab.yml --cleanup
+IRONBGP_LAB_NAME=dbg CLAB_LABDIR_BASE=/tmp containerlab destroy -t topology.clab.yml --cleanup
 ```
 
 ### CI

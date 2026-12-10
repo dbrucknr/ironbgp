@@ -83,7 +83,7 @@ async fn frr_list_peers_includes_frr_peer() {
 #[tokio::test]
 async fn frr_gr_r_bit_set_in_open_when_restarting() {
     let h = FrrHarness::new_gr_restarting(120).await;
-    let pv_ip = h.ironbgpd_ip.to_string();
+    let ironbgp_ip = h.ironbgpd_ip.to_string();
 
     // FRR: `show bgp neighbors <addr> json`
     // gracefulRestartInfo.rBit = true iff peer sent R=1 in its OPEN.
@@ -91,7 +91,7 @@ async fn frr_gr_r_bit_set_in_open_when_restarting() {
     // ironbgpd reporting the session Established doesn't guarantee FRR has
     // finished updating its own internal gracefulRestartInfo yet, so poll
     // rather than checking once.
-    wait_for_frr_gr_rbit(&h.frr_id, &pv_ip, true, Duration::from_secs(10))
+    wait_for_frr_gr_rbit(&h.frr_id, &ironbgp_ip, true, Duration::from_secs(10))
         .await
         .expect(
             "FRR must see rBit=true in gracefulRestartInfo when ironbgpd sends R=1 in OPEN \
@@ -124,7 +124,7 @@ async fn frr_gr_r_bit_set_in_open_when_restarting() {
 #[tokio::test]
 async fn frr_gr_r_bit_cleared_after_restart_window_expires() {
     let h = FrrHarness::new_gr_restarting(5).await;
-    let pv_ip = h.ironbgpd_ip.to_string();
+    let ironbgp_ip = h.ironbgpd_ip.to_string();
 
     // Phase 1: confirm rBit=true on the initial OPEN.
     let out = Command::new("docker")
@@ -133,7 +133,7 @@ async fn frr_gr_r_bit_cleared_after_restart_window_expires() {
             &h.frr_id,
             "vtysh",
             "-c",
-            &format!("show bgp neighbors {pv_ip} json"),
+            &format!("show bgp neighbors {ironbgp_ip} json"),
         ])
         .output()
         .expect("vtysh show bgp neighbors json (initial)");
@@ -155,7 +155,7 @@ async fn frr_gr_r_bit_cleared_after_restart_window_expires() {
             &h.frr_id,
             "vtysh",
             "-c",
-            &format!("clear bgp {pv_ip}"),
+            &format!("clear bgp {ironbgp_ip}"),
         ])
         .status()
         .expect("clear bgp session");
@@ -177,7 +177,7 @@ async fn frr_gr_r_bit_cleared_after_restart_window_expires() {
             &h.frr_id,
             "vtysh",
             "-c",
-            &format!("show bgp neighbors {pv_ip} json"),
+            &format!("show bgp neighbors {ironbgp_ip} json"),
         ])
         .output()
         .expect("vtysh show bgp neighbors json (after reconnect)");

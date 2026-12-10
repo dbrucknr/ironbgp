@@ -2,10 +2,10 @@ apiVersion: 1
 
 datasources:
   - name: Prometheus
-    uid: pv-observe-prometheus
+    uid: ironbgp-observe-prometheus
     type: prometheus
     access: proxy
-    url: http://clab-pv-observe-prometheus:9090
+    url: http://clab-ironbgp-observe-prometheus:9090
     isDefault: true
     editable: false
     jsonData:

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 /// Variables that name an image the user provides: the ironbgpd image
 /// under test (built by `just lab`), and a router image that cannot be
 /// redistributed (cEOS; `--router-image`, required by the runner).
-const USER_SUPPLIED: &[&str] = &["PV_LAB_SPEAKER_IMAGE", "PV_LAB_ROUTER_IMAGE"];
+const USER_SUPPLIED: &[&str] = &["IRONBGP_LAB_SPEAKER_IMAGE", "IRONBGP_LAB_ROUTER_IMAGE"];
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -116,8 +116,8 @@ fn images_pinned_or_user_supplied() {
 #[test]
 fn the_image_rule_rejects_tags() {
     assert!(image_problem("nicolaka/netshoot:latest").is_some());
-    assert!(image_problem("${PV_LAB_HOST_IMAGE:=nicolaka/netshoot:latest}").is_some());
-    assert!(image_problem("${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:00}").is_none());
-    assert!(image_problem("${PV_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}").is_none());
+    assert!(image_problem("${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot:latest}").is_some());
+    assert!(image_problem("${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:00}").is_none());
+    assert!(image_problem("${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}").is_none());
     assert!(image_problem("quay.io/frrouting/frr@sha256:00").is_none());
 }

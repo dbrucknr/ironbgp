@@ -7,7 +7,7 @@
 // machine, so every test is `#[ignore]`d. Run them with
 //
 // ```text
-// PV_SURVEY_N=3000000 cargo test --release -p ironbgpd lock_hold_survey \
+// IRONBGP_SURVEY_N=3000000 cargo test --release -p ironbgpd lock_hold_survey \
 //     -- --ignored --nocapture --test-threads 1
 // ```
 //
@@ -33,7 +33,7 @@ use super::last_feasible_tests::{AS_A, AS_B, LOCAL_AS, PEER_A, PEER_B, RESOLVABL
 use super::tests::make_state;
 
 fn n() -> u32 {
-    std::env::var("PV_SURVEY_N")
+    std::env::var("IRONBGP_SURVEY_N")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(3_000_000)

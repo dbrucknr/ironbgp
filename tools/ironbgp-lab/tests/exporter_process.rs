@@ -1,7 +1,7 @@
 //! The probe exporter as a process (`ironbgp-lab probe-exporter`): what
 //! its files and HTTP endpoints do across runs and on a failing disk.
 //!
-//! `PV_LAB_EXPORTER_BIN` runs another build instead of this one (to show a
+//! `IRONBGP_LAB_EXPORTER_BIN` runs another build instead of this one (to show a
 //! test fails on an earlier version). It must report the address it bound,
 //! which builds up to 12c123e do not: those need the test helper of their
 //! time.
@@ -31,7 +31,7 @@ impl Drop for Exporter {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("pv-exporter-{name}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("ironbgp-exporter-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -48,7 +48,7 @@ fn start(dir: &Path) -> Exporter {
 /// that process (`/healthz` gives its PID). No port is chosen by the test,
 /// and nothing else that happens to accept a connection passes for it.
 fn start_polling(dir: &Path, poll_ms: u64) -> Exporter {
-    let bin = std::env::var("PV_LAB_EXPORTER_BIN")
+    let bin = std::env::var("IRONBGP_LAB_EXPORTER_BIN")
         .unwrap_or_else(|_| env!("CARGO_BIN_EXE_ironbgp-lab").into());
     let mut child = Command::new(bin)
         .args(["probe-exporter", "--settle", "0.5", "--dir"])
@@ -220,28 +220,28 @@ fn marks_of_an_earlier_run_are_not_judged_against_a_new_one() {
     write_run(&dir, 1000.0, 100);
     {
         let e = start(&dir);
-        wait_for(&e, "pv_lab_probe_received_total", 200.0);
+        wait_for(&e, "ironbgp_lab_probe_received_total", 200.0);
         assert_eq!(mark(&e, "block", 1000.6), 200);
         assert_eq!(mark(&e, "unblock", 1000.8), 200);
-        wait_for(&e, "pv_lab_probe_marks_total", 2.0);
+        wait_for(&e, "ironbgp_lab_probe_marks_total", 2.0);
     }
     // Redeploy: the source and sink start new logs (here already longer than
     // the old ones, so no shrink is ever seen); the exporter starts again.
     write_run(&dir, 5000.0, 300);
     let e = start(&dir);
-    wait_for(&e, "pv_lab_probe_received_total", 600.0);
+    wait_for(&e, "ironbgp_lab_probe_received_total", 600.0);
     assert_eq!(
-        metric(&e, "pv_lab_probe_marks_total"),
+        metric(&e, "ironbgp_lab_probe_marks_total"),
         0.0,
         "run 1's marks replayed"
     );
-    assert_eq!(metric(&e, "pv_lab_probe_pending"), 0.0);
-    assert_eq!(metric(&e, "pv_lab_probe_unresolved_total"), 0.0);
+    assert_eq!(metric(&e, "ironbgp_lab_probe_pending"), 0.0);
+    assert_eq!(metric(&e, "ironbgp_lab_probe_unresolved_total"), 0.0);
     // And run 2's own marks are judged, live and offline (the report judges
     // run 2's marks alone).
     assert_eq!(mark(&e, "block", 5002.6), 200);
     assert_eq!(mark(&e, "unblock", 5002.8), 200);
-    wait_for(&e, "pv_lab_probe_marks_total", 2.0);
+    wait_for(&e, "ironbgp_lab_probe_marks_total", 2.0);
     assert_judged(&e, &dir, 5000.0, &[5002.6, 5002.8]);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -251,8 +251,8 @@ fn marks_of_an_earlier_run_are_not_judged_against_a_new_one() {
 /// (`probe-judge`) to be `want`'s.
 fn assert_judged(e: &Exporter, dir: &Path, t0: f64, want: &[f64]) {
     write_run(dir, t0, 600);
-    wait_for(e, "pv_lab_probe_received_total", 1200.0);
-    wait_for(e, "pv_lab_probe_pending", 0.0);
+    wait_for(e, "ironbgp_lab_probe_received_total", 1200.0);
+    wait_for(e, "ironbgp_lab_probe_pending", 0.0);
     let (_, cycles) = http(e, "GET /cycles HTTP/1.1\r\n\r\n");
     let live: serde_json::Value = serde_json::from_str(&cycles).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_ironbgp-lab"))
@@ -279,7 +279,7 @@ fn a_mark_racing_a_new_run_waits_for_the_new_run() {
     write_run(&dir, 1000.0, 100);
     // Reads every 3 s: what follows happens between two reads.
     let e = start_polling(&dir, 3000);
-    wait_for(&e, "pv_lab_probe_received_total", 200.0);
+    wait_for(&e, "ironbgp_lab_probe_received_total", 200.0);
     // A redeploy replaces the logs, and a mark for the new run is posted
     // before the exporter has read them: it is not accepted yet (retryable).
     write_run(&dir, 5000.0, 300);
@@ -305,7 +305,7 @@ fn a_mark_before_the_sender_has_started_is_refused() {
     let dir = scratch("no-run");
     let e = start(&dir);
     assert_eq!(mark(&e, "block", 1000.6), 503);
-    assert_eq!(metric(&e, "pv_lab_probe_marks_total"), 0.0);
+    assert_eq!(metric(&e, "ironbgp_lab_probe_marks_total"), 0.0);
     assert!(!dir.join("marks.log").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -315,14 +315,14 @@ fn a_new_run_under_a_running_exporter_starts_the_judgement_over() {
     let dir = scratch("live-runs");
     write_run(&dir, 1000.0, 100);
     let e = start(&dir);
-    wait_for(&e, "pv_lab_probe_received_total", 200.0);
+    wait_for(&e, "ironbgp_lab_probe_received_total", 200.0);
     assert_eq!(mark(&e, "block", 1000.6), 200);
-    wait_for(&e, "pv_lab_probe_marks_total", 1.0);
+    wait_for(&e, "ironbgp_lab_probe_marks_total", 1.0);
     // A new run whose logs are longer than the old ones by the next read.
     write_run(&dir, 5000.0, 300);
-    wait_for(&e, "pv_lab_probe_received_total", 600.0);
-    assert_eq!(metric(&e, "pv_lab_probe_marks_total"), 0.0);
-    assert_eq!(metric(&e, "pv_lab_probe_pending"), 0.0);
+    wait_for(&e, "ironbgp_lab_probe_received_total", 600.0);
+    assert_eq!(metric(&e, "ironbgp_lab_probe_marks_total"), 0.0);
+    assert_eq!(metric(&e, "ironbgp_lab_probe_pending"), 0.0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -331,13 +331,16 @@ fn a_mark_that_cannot_be_kept_is_refused_and_not_applied() {
     let dir = scratch("persist");
     write_run(&dir, 1000.0, 100);
     let e = start(&dir);
-    wait_for(&e, "pv_lab_probe_received_total", 200.0);
+    wait_for(&e, "ironbgp_lab_probe_received_total", 200.0);
     // Then marks.log cannot be written: a directory stands in its place.
     std::fs::create_dir(dir.join("marks.log")).unwrap();
     let code = mark(&e, "block", 1000.6);
     assert!((500..600).contains(&code), "status {code}");
-    assert_eq!(metric(&e, "pv_lab_probe_marks_total"), 0.0);
-    assert_eq!(metric(&e, "pv_lab_probe_mark_persist_failures_total"), 1.0);
+    assert_eq!(metric(&e, "ironbgp_lab_probe_marks_total"), 0.0);
+    assert_eq!(
+        metric(&e, "ironbgp_lab_probe_mark_persist_failures_total"),
+        1.0
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -380,11 +383,13 @@ fn cycles_until(e: &Exporter, what: &str) -> (u16, String) {
 /// A run that is not judged: nothing read, `/cycles` and `/mark` 503 with
 /// `reason`, and the failure counted.
 fn assert_not_judged(e: &Exporter, reason: &str) {
-    wait_until(e, "pv_lab_probe_marks_read_failures_total", |v| v >= 1.0);
+    wait_until(e, "ironbgp_lab_probe_marks_read_failures_total", |v| {
+        v >= 1.0
+    });
     let (code, body) = cycles_until(e, reason);
     assert_eq!(code, 503, "{body}");
-    assert_eq!(metric(e, "pv_lab_probe_ready"), 0.0);
-    assert_eq!(metric(e, "pv_lab_probe_received_total"), 0.0);
+    assert_eq!(metric(e, "ironbgp_lab_probe_ready"), 0.0);
+    assert_eq!(metric(e, "ironbgp_lab_probe_received_total"), 0.0);
     assert_eq!(mark(e, "block", 1000.95), 503);
 }
 
@@ -413,8 +418,8 @@ fn an_unreadable_marks_log_stops_the_run_until_it_reads() {
     } else {
         std::fs::set_permissions(&marks, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
-    wait_for(&e, "pv_lab_probe_ready", 1.0);
-    wait_for(&e, "pv_lab_probe_marks_total", 2.0);
+    wait_for(&e, "ironbgp_lab_probe_ready", 1.0);
+    wait_for(&e, "ironbgp_lab_probe_marks_total", 2.0);
     assert_judged(&e, &dir, 1000.0, &[1000.6, 1000.8]);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -433,7 +438,7 @@ fn a_marks_log_that_cannot_be_replayed_stops_the_run_until_it_can() {
     std::fs::write(&marks, good.replace(TARGET, "198.51.100.1")).unwrap();
     assert_eq!(cycles_until(&e, "cannot be replayed").0, 503);
     std::fs::write(&marks, good).unwrap();
-    wait_for(&e, "pv_lab_probe_ready", 1.0);
+    wait_for(&e, "ironbgp_lab_probe_ready", 1.0);
     assert_judged(&e, &dir, 1000.0, &[1000.6, 1000.8]);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -444,12 +449,14 @@ fn an_unreadable_sender_log_is_counted_and_read_once_it_can_be() {
     // A directory where sent.log should be: it opens, but cannot be read.
     std::fs::create_dir(dir.join("sent.log")).unwrap();
     let e = start(&dir);
-    wait_until(&e, "pv_lab_probe_log_read_failures_total", |v| v >= 1.0);
-    assert_eq!(metric(&e, "pv_lab_probe_ready"), 0.0);
+    wait_until(&e, "ironbgp_lab_probe_log_read_failures_total", |v| {
+        v >= 1.0
+    });
+    assert_eq!(metric(&e, "ironbgp_lab_probe_ready"), 0.0);
     std::fs::remove_dir(dir.join("sent.log")).unwrap();
     write_run(&dir, 1000.0, 100);
-    wait_for(&e, "pv_lab_probe_ready", 1.0);
-    wait_for(&e, "pv_lab_probe_received_total", 200.0);
+    wait_for(&e, "ironbgp_lab_probe_ready", 1.0);
+    wait_for(&e, "ironbgp_lab_probe_received_total", 200.0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -458,7 +465,7 @@ fn malformed_requests_are_refused_not_defaulted() {
     let dir = scratch("http");
     write_run(&dir, 1000.0, 100);
     let e = start(&dir);
-    wait_for(&e, "pv_lab_probe_received_total", 200.0);
+    wait_for(&e, "ironbgp_lab_probe_received_total", 200.0);
     // A `since` that is not a number is not "since 0".
     assert_eq!(
         http(&e, "GET /cycles?since=yesterday HTTP/1.1\r\n\r\n").0,
@@ -476,7 +483,7 @@ fn malformed_requests_are_refused_not_defaulted() {
         big.len()
     );
     assert_eq!(http(&e, &req).0, 413);
-    assert_eq!(metric(&e, "pv_lab_probe_marks_total"), 0.0);
+    assert_eq!(metric(&e, "ironbgp_lab_probe_marks_total"), 0.0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -493,8 +500,8 @@ fn a_run_with_no_marks_is_judged_offline_as_live() {
         true,
     );
     let e = start(&dir);
-    wait_for(&e, "pv_lab_probe_ready", 1.0);
-    wait_for(&e, "pv_lab_probe_control_lost_total", 10.0);
+    wait_for(&e, "ironbgp_lab_probe_ready", 1.0);
+    wait_for(&e, "ironbgp_lab_probe_control_lost_total", 10.0);
     let (code, cycles) = http(&e, "GET /cycles HTTP/1.1\r\n\r\n");
     assert_eq!((code, cycles.trim()), (200, "[]"));
     assert!(!dir.join("marks.log").exists());
@@ -514,7 +521,7 @@ fn a_run_with_no_marks_is_judged_offline_as_live() {
     assert_eq!(offline["lost"][TARGET], 0, "{offline}");
     // The same as live.
     assert_eq!(
-        metric(&e, "pv_lab_probe_control_lost_total"),
+        metric(&e, "ironbgp_lab_probe_control_lost_total"),
         offline["lost"][CONTROL].as_f64().unwrap()
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -550,8 +557,8 @@ fn an_export_taken_while_the_logs_grow_reports_no_false_losses() {
     );
     // Live, on the same logs, says the same.
     let e = start(&dir);
-    wait_for(&e, "pv_lab_probe_ready", 1.0);
-    wait_for(&e, "pv_lab_probe_received_total", f64::from(600 - 40));
-    assert_eq!(metric(&e, "pv_lab_probe_control_lost_total"), 0.0);
+    wait_for(&e, "ironbgp_lab_probe_ready", 1.0);
+    wait_for(&e, "ironbgp_lab_probe_received_total", f64::from(600 - 40));
+    assert_eq!(metric(&e, "ironbgp_lab_probe_control_lost_total"), 0.0);
     let _ = std::fs::remove_dir_all(&dir);
 }

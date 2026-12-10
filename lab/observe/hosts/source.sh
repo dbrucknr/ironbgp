@@ -16,5 +16,5 @@ ip link set eth1 up
 ip route replace 203.0.113.0/24 via 192.0.2.129
 ip -6 route replace 2001:db8:200::/64 via 2001:db8:300::1
 # Each target is sent just before its control in every tick.
-exec python3 /lab/probe.py send --rate "${PV_OBS_PROBE_RATE:-500}" \
+exec python3 /lab/probe.py send --rate "${IRONBGP_OBS_PROBE_RATE:-500}" \
     203.0.113.10 203.0.113.11 2001:db8:200::10 2001:db8:200::11 >/log/sent.log

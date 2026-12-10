@@ -29,7 +29,7 @@ OUT=${OUT:-$(mktemp -d)}
 ALL_SCENARIOS="default split empty covering all defaultroute refused"
 SCENARIOS=${SCENARIOS:-$ALL_SCENARIOS}
 
-TAG="pv186-$$"
+TAG="ironbgp-186-$$"
 DUT="$TAG-dut"
 SRC_E="$TAG-se" # eBGP source,   AS 65002, link 1
 SRC_I="$TAG-si" # iBGP source,   AS 65001, link 2

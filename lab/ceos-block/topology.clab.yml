@@ -5,32 +5,32 @@
 #
 # cEOS is not redistributable: import your own image (`docker import
 # cEOS-lab-<version>.tar.xz ceos:<version>`) and pass its tag in
-# PV_LAB_ROUTER_IMAGE. The runner records the image ID it ran. The default
+# IRONBGP_LAB_ROUTER_IMAGE. The runner records the image ID it ran. The default
 # below is only the tag that import command gives 4.32.0F; nothing provides
 # it, and the runner refuses to start without --router-image for cEOS.
 
-name: ${PV_LAB_NAME:=pv-ceos-block}
+name: ${IRONBGP_LAB_NAME:=ironbgp-ceos-block}
 
 topology:
   nodes:
     speaker:
       kind: linux
-      image: ${PV_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
+      image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
       entrypoint: sh /lab/entrypoint.sh
       binds:
         - ../common/speaker/entrypoint.sh:/lab/entrypoint.sh:ro
-        - ${PV_LAB_SPEAKER_CONF:=../common/speaker/ironbgpd.toml}:/lab/ironbgpd.toml:ro
+        - ${IRONBGP_LAB_SPEAKER_CONF:=../common/speaker/ironbgpd.toml}:/lab/ironbgpd.toml:ro
       env:
-        RUST_LOG: ${PV_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
+        RUST_LOG: ${IRONBGP_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 
     router:
       kind: arista_ceos
-      image: ${PV_LAB_ROUTER_IMAGE:=ceos:4.32.0F}
-      startup-config: ${PV_LAB_ROUTER_CONF:=router/ceos.cfg}
+      image: ${IRONBGP_LAB_ROUTER_IMAGE:=ceos:4.32.0F}
+      startup-config: ${IRONBGP_LAB_ROUTER_CONF:=router/ceos.cfg}
 
     fibmon:
       kind: linux
-      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
       network-mode: container:router
       cmd: ip -ts monitor route
       env:
@@ -39,7 +39,7 @@ topology:
 
     capture:
       kind: linux
-      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
       network-mode: container:router
       entrypoint: sh /lab/capture.sh
       binds:
@@ -47,7 +47,7 @@ topology:
 
     source:
       kind: linux
-      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
       cmd: sleep infinity
       binds:
         - ../common/hosts/probe.py:/lab/probe.py:ro
@@ -59,7 +59,7 @@ topology:
 
     sink:
       kind: linux
-      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
       cmd: sleep infinity
       binds:
         - ../common/hosts/probe.py:/lab/probe.py:ro

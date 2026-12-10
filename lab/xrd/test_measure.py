@@ -3,7 +3,7 @@
 
     python3 lab/xrd/test_measure.py
 
-Run by `cargo test -p ironbgp-lab --test xrd_measure`. PV_XRD_MEASURE
+Run by `cargo test -p ironbgp-lab --test xrd_measure`. IRONBGP_XRD_MEASURE
 names another measure.py to test (a mutant, for the negative control).
 
 The router's counts include the urgent routes as well as the table: `bulk`'s
@@ -20,7 +20,7 @@ import unittest
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
-_path = os.environ.get("PV_XRD_MEASURE", os.path.join(HERE, "measure.py"))
+_path = os.environ.get("IRONBGP_XRD_MEASURE", os.path.join(HERE, "measure.py"))
 _spec = importlib.util.spec_from_file_location("measure", _path)
 measure = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(measure)
