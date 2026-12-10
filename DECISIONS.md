@@ -2752,7 +2752,7 @@ route with what every peer had for it in its Adj-RIB-Out (`OriginatedRouteResult
 the prefix and one `AdvertisedNextHop` per peer). The response grew with routes times
 peers and was built after the commit; the request was taken up to tonic's default
 4 MiB. A client then saw an error for a batch that had been applied
-([#461](https://github.com/dbrucknr/pathvector/issues/461)): a controller that retries
+([#461](https://github.com/dbrucknr/ironbgp/issues/461)): a controller that retries
 loops on a batch that keeps succeeding, and one that gives up believes routes are
 missing that are advertised.
 
@@ -2826,7 +2826,7 @@ documented error, and shows when it is hit.
   `ListStoredPolicies`) and the RPKI reads change nothing, so a response over a
   client's limit fails a read, not a write. `ListOriginatedRoutes` pages by bytes;
   `ListRoutes` pages by count, and a page size of 0 is the whole table
-  ([#115](https://github.com/dbrucknr/pathvector/issues/115)).
+  ([#115](https://github.com/dbrucknr/ironbgp/issues/115)).
 - **Watch streams** send one event per message.
 
 ### Consequences

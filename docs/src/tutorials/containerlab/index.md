@@ -25,7 +25,7 @@ ordinary container, you can open a shell in it, run its own command-line
 interface, or capture its packets.
 
 The lab is `lab/frr-block` in the repository. It is the same lab the
-automated harness uses ([lab/README.md](https://github.com/dbrucknr/pathvector/blob/main/lab/README.md)),
+automated harness uses ([lab/README.md](https://github.com/dbrucknr/ironbgp/blob/main/lab/README.md)),
 so what you do by hand here is what the harness checks on every run.
 
 ```text
@@ -73,7 +73,7 @@ You need:
 - **Rust** and **`protoc`** 3 or later, to build the `pathvector`
   command-line client. Its build compiles the API's `.proto` files, so it
   needs the Protocol Buffers compiler on the host (`apt install
-  protobuf-compiler`; see the [README](https://github.com/dbrucknr/pathvector#readme)).
+  protobuf-compiler`; see the [README](https://github.com/dbrucknr/ironbgp#readme)).
 
 Check the tools:
 
@@ -692,7 +692,7 @@ pathvectord's metrics scraped every second, its process and BGP socket from
 as the automated run judges them, and the router's
 BGP state and prefix counts pushed over gNMI as they change, all on one
 dashboard at `http://127.0.0.1:3000`. Its
-[README](https://github.com/dbrucknr/pathvector/blob/main/lab/observe/README.md)
+[README](https://github.com/dbrucknr/ironbgp/blob/main/lab/observe/README.md)
 explains each panel and how to keep a run's data.
 
 ## 9. Clean up
@@ -746,7 +746,7 @@ Problems met while building this lab, and what they looked like:
 
 ## Where to go next
 
-- [lab/README.md](https://github.com/dbrucknr/pathvector/blob/main/lab/README.md):
+- [lab/README.md](https://github.com/dbrucknr/ironbgp/blob/main/lab/README.md):
   the automated harness, what each run asserts, its negative controls and
   its evidence.
 - [Topologies](../../topologies/index.md): the other ways to run pathvectord

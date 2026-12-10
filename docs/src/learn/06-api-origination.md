@@ -53,9 +53,9 @@ yesterday's signs that was not re-sent comes down at once.
 ## The four calls a blocking controller uses
 
 All four are defined in
-[`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/pathvector/blob/main/proto/pathvector/v1/management.proto)
+[`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/pathvector/v1/management.proto)
 and handled in
-[`crates/pathvectord/src/grpc.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/grpc.rs).
+[`crates/pathvectord/src/grpc.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/grpc.rs).
 **[gRPC](../glossary.md#grpc)** is the remote-procedure-call protocol the
 management API speaks; the [API reference](../gen/api.md) is generated from the
 proto file.
@@ -73,7 +73,7 @@ A controller also uses `WithdrawOriginatedRoutes` to take blocks down and
 (`pathvector route --help`); for `GetExportStatus`, `CompleteReplay` and
 `StartPeer` use `grpcurl` as in [the management API](../dev/api.md) or the Rust
 `DaemonClient` trait in
-[`crates/pathvector-client/src/client_trait.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-client/src/client_trait.rs).
+[`crates/pathvector-client/src/client_trait.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-client/src/client_trait.rs).
 
 ## What a successful `OriginateRoutes` means
 
@@ -86,19 +86,19 @@ Read `originate_routes_unbounded` top to bottom. It does, in order:
 2. **Check exact next hops** (`refuse_unmet_in_holds`). An entry with
    `NEXT_HOP_REQUIREMENT_EXACT` that some Established peer would be sent with a
    different next hop refuses the whole batch with `FAILED_PRECONDITION`
-   ([ADR-018](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit)).
+   ([ADR-018](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit)).
 3. **Write the originated-route store, if it is on** (`journal.persist`). Only
    with `forwarding_state_after_crash`; see "Persistence" below.
 4. **Apply in bounded holds of the state lock** (`batch::apply_in_holds`,
-   [ADR-064](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-064--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic)).
+   [ADR-064](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-064--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic)).
    Each hold calls `DaemonState::originate_routes`, which inserts into the
    Loc-RIB and runs the whole of chapter 5 for those prefixes. A hold ends
    after `HOLD_PREFIXES` (4,096) entries or `HOLD_TIME` (2 ms), both in
-   [`crates/pathvectord/src/daemon/outbound_queue.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/outbound_queue.rs),
+   [`crates/pathvectord/src/daemon/outbound_queue.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/outbound_queue.rs),
    so a single urgent block sent meanwhile waits for one hold, not the batch.
 5. **Answer with the count and `persistence: EPHEMERAL`**, a few bytes whatever
    the batch size
-   ([ADR-061](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-061--a-request-that-changes-state-is-answered-within-the-limit-it-was-sent-under)).
+   ([ADR-061](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-061--a-request-that-changes-state-is-answered-within-the-limit-it-was-sent-under)).
 
 So **a successful answer means every entry was accepted and applied in this
 daemon's memory**: the Loc-RIB holds it, and each Established peer's
@@ -122,7 +122,7 @@ Three sharp edges, all documented in the proto:
 
 `GetExportStatus` answers, for one peer and up to 1,024 prefixes
 (`MAX_PREFIXES` in
-[`crates/pathvectord/src/daemon/export_status.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/export_status.rs)),
+[`crates/pathvectord/src/daemon/export_status.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/export_status.rs)),
 two separate questions:
 
 - **Eligibility:** should this peer hold the selected route now? It is the
@@ -141,7 +141,7 @@ ends. And nothing in BGP tells a speaker that a peer received or installed a
 route: RFC 4271 §2 leaves delivery to TCP, which "eliminates the need to
 implement explicit ... acknowledgement". The module comment of
 `export_status.rs` quotes the clauses;
-[ADR-066](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-066--per-peer-export-readback-is-derived-from-the-send-path-and-never-claims-more-than-a-local-handoff)
+[ADR-066](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-066--per-peer-export-readback-is-derived-from-the-send-path-and-never-claims-more-than-a-local-handoff)
 records the decision never to claim more.
 
 Even a route that *arrived* may do nothing: the receiving router applies its
@@ -170,10 +170,10 @@ With `replay_timeout` set in `[daemon]`, a starting daemon **holds every
 session** (neither dials nor accepts, RFC 4271 §8.2.2 Idle) until the
 controller calls `CompleteReplay` or the timeout passes. The state machine is
 the `StartupGate` in
-[`crates/pathvectord/src/daemon/startup_gate.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/startup_gate.rs);
+[`crates/pathvectord/src/daemon/startup_gate.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/startup_gate.rs);
 it only moves forward: holding, then (if the timeout comes first) timed out,
 then released. `complete_replay` and `expire_replay_timeout` in
-[`crates/pathvectord/src/daemon/replay.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/replay.rs)
+[`crates/pathvectord/src/daemon/replay.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/replay.rs)
 apply it.
 
 **Why End-of-RIB must wait.** End-of-RIB is the marker that says "my initial
@@ -184,7 +184,7 @@ controller has not re-sent *yet* is a block it still wants. Send End-of-RIB
 early, and the router lifts it.
 
 So, from
-[ADR-062](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-062--end-of-rib-waits-for-completereplay-the-replay-timeout-only-starts-the-sessions):
+[ADR-062](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-062--end-of-rib-waits-for-completereplay-the-replay-timeout-only-starts-the-sessions):
 
 1. **End-of-RIB is never sent for an originated table the controller has not
    declared complete.** It is withheld on every session, both families, until
@@ -194,7 +194,7 @@ So, from
    has been replayed so far and keep the rest of the router's stale copy,
    **but only if the new process sets the F bit** in its OPEN. By default it
    does not: `fn first_open_forwarding` in
-   [`crates/pathvectord/src/daemon/gr_local.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/gr_local.rs)
+   [`crates/pathvectord/src/daemon/gr_local.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/gr_local.rs)
    returns `NotPreserved` unless `forwarding_state_after_restart` is on and
    the previous stop was planned, or `forwarding_state_after_crash` is on and
    the originated-route store was read intact. With the F bit clear, RFC 4724
@@ -227,7 +227,7 @@ for one session the daemon is holding *down*: after a maximum-prefix limit, or
 after `automatic_retry_limit` consecutive automatic restarts (RFC 4486 §4
 stops retrying "until some administrative intervention"). `DaemonState::start_peer`
 in
-[`crates/pathvectord/src/daemon/start_peer.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/start_peer.rs)
+[`crates/pathvectord/src/daemon/start_peer.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/start_peer.rs)
 refuses with `StartupHeld` (gRPC `FAILED_PRECONDITION`) while the startup gate
 is holding: only `CompleteReplay` or the timeout start sessions then.
 
@@ -262,8 +262,8 @@ Graceful Restart, the Forwarding State bit and shutdown modes.
 
 With `forwarding_state_after_crash` on, every accepted origination is written
 and flushed to the originated-route store *before* it is applied
-([`crates/pathvectord/src/originated_store.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/originated_store.rs),
-[ADR-073](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store)).
+([`crates/pathvectord/src/originated_store.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/originated_store.rs),
+[ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store)).
 That file is **evidence**, not a backup: a start that reads it intact may set
 the Forwarding State bit so the router keeps our old routes. The routes in it
 are never originated again or sent to anyone. The controller still replays,
@@ -364,7 +364,7 @@ cargo test -p pathvectord --bin pathvectord end_of_rib_follows_complete_replay_n
 ```
 
 Read the test first, in
-[`crates/pathvectord/src/daemon/replay_end_of_rib_tests.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/replay_end_of_rib_tests.rs).
+[`crates/pathvectord/src/daemon/replay_end_of_rib_tests.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/replay_end_of_rib_tests.rs).
 **Predict:** after the timeout starts the session and two blocks are sent, how
 many End-of-RIB markers has the peer had? How many after `CompleteReplay`?
 After a second release?
@@ -420,4 +420,4 @@ step, and the reason the proof of a block lives at the router.
 - [Management API reference](../gen/api.md): every field and status code.
 - [A route's lifecycle](../how/route-lifecycle.md) and [the flow model](../how/flow-model.md).
 - [Graceful Restart and End-of-RIB](../bgp/graceful-restart.md).
-- `crates/pathvectord/PERSISTENCE.md`: [Reconciling originated routes](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes) (the controller loop) and [Holding sessions until the controller has replayed](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed).
+- `crates/pathvectord/PERSISTENCE.md`: [Reconciling originated routes](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes) (the controller loop) and [Holding sessions until the controller has replayed](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed).

@@ -3,7 +3,7 @@
 Measure on a release build, with nothing else running on the machine, and
 record the context (commit, CPU, governor, kernel, image tags, exact command)
 with every number; see
-[Context every run must record](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-stress/results/README.md#context-every-run-must-record).
+[Context every run must record](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-stress/results/README.md#context-every-run-must-record).
 Where results are kept is on the [Performance and comparisons](../performance/index.md) page.
 
 Several harnesses take an MRT RIB dump. Fetch one with:
@@ -37,7 +37,7 @@ For refactors and performance work that should change nothing observable.
 | `just equivalence ./latest-bview.gz` | Builds `main` in a temporary worktree and this tree, replays the same multi-peer workload into both, and requires identical Loc-RIB and peer counters after every phase |
 | `just equivalence ./latest-bview.gz HEAD~1 --limit 300 --observer` | Against another ref, also comparing what a peer is sent |
 
-Details: [tools/pathvector-loadtest/README.md](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/README.md#equivalence-does-a-change-alter-behaviour).
+Details: [tools/pathvector-loadtest/README.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/README.md#equivalence-does-a-change-alter-behaviour).
 
 ## Origination capacity (`capacity`)
 
@@ -57,7 +57,7 @@ receivers' own tables. Linux and Docker only; it needs the images that
 | `./target/release/capacity --help` | Every option (after one `just capacity` or `cargo build --release -p pathvector-stress`) |
 
 Phases, verdict rules and negative controls:
-[tools/pathvector-stress/README.md, capacity](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-stress/README.md#capacity-origination-capacity-with-receiving-peers).
+[tools/pathvector-stress/README.md, capacity](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-stress/README.md#capacity-origination-capacity-with-receiving-peers).
 
 ## Against BIRD, FRR and GoBGP (`headtohead`)
 
@@ -67,7 +67,7 @@ Phases, verdict rules and negative controls:
 | `just headtohead ./latest-bview.gz --peers 1 --runs 1` | A quick single run |
 | `just headtohead ./latest-bview.gz --daemons frr --frr-input-queue-limit 1000000` | FRR alone with a larger input queue |
 
-Method and results: [tools/pathvector-loadtest/HEADTOHEAD.md](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/HEADTOHEAD.md).
+Method and results: [tools/pathvector-loadtest/HEADTOHEAD.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/HEADTOHEAD.md).
 
 ## Inbound full table (`mrt`, `loadtest`)
 
@@ -79,7 +79,7 @@ Method and results: [tools/pathvector-loadtest/HEADTOHEAD.md](https://github.com
 | `just loadtest ./latest-bview.gz --loaders 8 --scenarios converge --probe-interval-ms 0` | Eight loaders, no gRPC probe |
 
 `loadtest` needs source addresses `127.0.0.2` and up. Linux has them; on macOS
-see [tools/pathvector-loadtest/README.md, Running](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/README.md#running).
+see [tools/pathvector-loadtest/README.md, Running](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/README.md#running).
 
 ## Churn and soak (`soak`)
 
@@ -95,7 +95,7 @@ Run it unprivileged.
 | `./target/release/soak --reproduce tools/pathvector-loadtest/fixtures/<fixture>.toml` | Rerun exactly a recorded failing workload |
 
 A GitHub Actions workflow for it exists but is not active:
-[tools/pathvector-loadtest/ci/README.md](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/ci/README.md).
+[tools/pathvector-loadtest/ci/README.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/ci/README.md).
 
 ## Older synthetic harness (`stress`)
 

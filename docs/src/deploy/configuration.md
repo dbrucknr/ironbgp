@@ -11,10 +11,10 @@ daemon: the check makes the same decisions a start would, without touching
 anything.
 
 Every field, its default and its rules are in
-[crates/pathvectord/README.md, Configuration](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#configuration).
+[crates/pathvectord/README.md, Configuration](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#configuration).
 This page is the short list of what to decide for a deployment. The pilot's
 own walk through each setting, with the question to ask for each, is
-[PILOT_RUNBOOK.md, Configuration review](https://github.com/dbrucknr/pathvector/blob/main/PILOT_RUNBOOK.md#2-configuration-review).
+[PILOT_RUNBOOK.md, Configuration review](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#2-configuration-review).
 
 ## Minimal
 
@@ -61,7 +61,7 @@ max_prefixes_v6 = 100
 Every value is illustrative. Both examples on this page pass
 `pathvectord check`. A fuller example, with mutual TLS and Graceful Restart,
 is in
-[PILOT_RUNBOOK.md](https://github.com/dbrucknr/pathvector/blob/main/PILOT_RUNBOOK.md#2-configuration-review).
+[PILOT_RUNBOOK.md](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#2-configuration-review).
 
 ## What to decide
 
@@ -71,13 +71,13 @@ is in
 | IPv6 next hop | `local_ipv6` | none | Needed for IPv6 routes over an IPv4 session: a session over IPv6 is sent its own local address. Without it, **an IPv4 session is sent no IPv6 route to an eBGP peer**, and `pathvectord_bgp_ipv6_next_hop_missing{peer}` is 1 |
 | What we accept | `import_default` per peer | eBGP `reject`, iBGP `accept` | RFC 8212: an eBGP peer's routes are dropped unless policy accepts them |
 | What we send | `export_default` per peer | eBGP `reject`, iBGP `accept` | RFC 8212: an eBGP peer is sent **nothing** unless policy allows it. The most common reason a new deployment advertises nothing |
-| Next hop of originated routes | `originated_next_hop_v4` / `_v6` per peer | `rewrite` | `rewrite` sends an eBGP peer the session's own address (RFC 4271 §5.1.3); `preserve` sends the next hop the controller asked for ([ADR-018](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit)) |
-| Kernel routes | `fib_install`, `fib_required`, `fib_table`, `next_hop_table`, `fib_journal` | install into table 254; not required | Whether this host forwards on the routes; the journal must be writable ([Kernel routing tables](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#kernel-routing-tables)) |
+| Next hop of originated routes | `originated_next_hop_v4` / `_v6` per peer | `rewrite` | `rewrite` sends an eBGP peer the session's own address (RFC 4271 §5.1.3); `preserve` sends the next hop the controller asked for ([ADR-018](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit)) |
+| Kernel routes | `fib_install`, `fib_required`, `fib_table`, `next_hop_table`, `fib_journal` | install into table 254; not required | Whether this host forwards on the routes; the journal must be writable ([Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#kernel-routing-tables)) |
 | Stopping | `shutdown_mode`, `shutdown_deadline`, `shutdown_message` | `withdraw`, 5 s, none | Whether kernel routes, and a Graceful Restart peer's copy of ours, survive a stop ([Health and monitoring](health.md#stopping)) |
-| Restarts | `graceful_restart_time`, `replay_timeout`, `forwarding_state_after_restart`, `forwarding_state_after_crash` | `0`, `0`, `false`, `false` | Whether peers keep our routes while we restart, and whether sessions wait for the controller to replay ([PERSISTENCE.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)) |
-| Reconnection | `idle_hold_time`, `connect_retry_time`, `automatic_retry_limit` per peer | 1 s, 120 s, 10 | How fast a lost session comes back, and when automatic restarts stop ([Automatic restarts](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#automatic-restarts)) |
+| Restarts | `graceful_restart_time`, `replay_timeout`, `forwarding_state_after_restart`, `forwarding_state_after_crash` | `0`, `0`, `false`, `false` | Whether peers keep our routes while we restart, and whether sessions wait for the controller to replay ([PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)) |
+| Reconnection | `idle_hold_time`, `connect_retry_time`, `automatic_retry_limit` per peer | 1 s, 120 s, 10 | How fast a lost session comes back, and when automatic restarts stop ([Automatic restarts](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#automatic-restarts)) |
 | Authentication | `md5_password` per peer, `tcp_md5_enforcement` | none, `required` | See [Requirements](index.md#operating-system-and-kernel) |
-| Distance to the peer | `ebgp_multihop` or `ttl_security_hops` per peer | eBGP: TTL 1; iBGP: the OS default; GTSM off | **An eBGP peer more than one router hop away never connects without `ebgp_multihop`.** `ttl_security_hops` is RFC 5082 GTSM (TTL 255, low-TTL segments dropped; Linux only). The two cannot be combined ([Session TTL](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#session-ttl-ebgp-multihop-and-gtsm)) |
+| Distance to the peer | `ebgp_multihop` or `ttl_security_hops` per peer | eBGP: TTL 1; iBGP: the OS default; GTSM off | **An eBGP peer more than one router hop away never connects without `ebgp_multihop`.** `ttl_security_hops` is RFC 5082 GTSM (TTL 255, low-TTL segments dropped; Linux only). The two cannot be combined ([Session TTL](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#session-ttl-ebgp-multihop-and-gtsm)) |
 | Observability | `health_port`, `metrics_port` and their addresses | off, loopback | See [Health and monitoring](health.md) |
 
 ## A prefix limit on peers you don't expect routes from
@@ -132,7 +132,7 @@ read_clients  = ["dns:monitor.example"]
 The files must exist and agree, or `check` and startup fail; relative paths
 are from the configuration file's directory. Creating certificates, rotating
 them and firewalling the port:
-[Securing the management API](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#securing-the-management-api).
+[Securing the management API](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#securing-the-management-api).
 The CLI connects with `--tls-ca`, `--tls-cert`, `--tls-key` and an `https://`
 address ([Running the daemon and CLI](../commands/daemon-cli.md)).
 
@@ -147,7 +147,7 @@ on stderr. Exit status 1 lists every error found. The check reads the saved
 peers in the sidecar too, since the daemon runs both together. It cannot know
 whether the kernel supports TCP MD5 or route writes, or whether the daemon's
 user may bind port 179; those show up at startup
-([Checking a configuration](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#checking-a-configuration)).
+([Checking a configuration](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#checking-a-configuration)).
 
 ## Saved state
 
@@ -156,7 +156,7 @@ beside the configuration and survive a restart; **originated routes do not**,
 so the controller must replay them after every start. Back up and restore the
 sidecar with `pathvectord sidecar export` / `restore`. What survives, and how a
 controller reconciles its routes:
-[crates/pathvectord/PERSISTENCE.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md).
+[crates/pathvectord/PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md).
 The sidecar (`dynamic_peers.toml`) and, by default, the route journal
 (`<config>.fib-journal`) live beside the configuration file, and are replaced
 by writing a new file and renaming it, so it is the **directory** that must be

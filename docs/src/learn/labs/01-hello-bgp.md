@@ -86,10 +86,10 @@ export PATHVECTOR_ADDRESS=http://clab-pv-frr-block-speaker:51200
 `capture`, `fibmon`, `router`, `sink`, `source` and `speaker`, each named
 `clab-pv-frr-block-<node>`. `PATHVECTOR_ADDRESS` points the `pathvector`
 client at the speaker's management API (port 51200 is `grpc_port` in
-[`lab/common/speaker/pathvectord.toml`](https://github.com/dbrucknr/pathvector/blob/main/lab/common/speaker/pathvectord.toml)).
+[`lab/common/speaker/pathvectord.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/pathvectord.toml)).
 
 The speaker container's entrypoint,
-[`lab/common/speaker/entrypoint.sh`](https://github.com/dbrucknr/pathvector/blob/main/lab/common/speaker/entrypoint.sh),
+[`lab/common/speaker/entrypoint.sh`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/entrypoint.sh),
 waits for `eth1`, gives it its addresses, and then `exec`s pathvectord. So
 pathvectord is the container's main process: when it exits, the container
 stops. Lab 3 depends on that.
@@ -118,7 +118,7 @@ configuration retries a failed connection every 5 seconds
 
 **Predict:** pathvectord offers a hold time of 90 seconds (its default,
 `fn default_hold_time` in
-[`crates/pathvectord/src/config.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/config.rs));
+[`crates/pathvectord/src/config.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/config.rs));
 FRR's configured hold time is 180. RFC 4271 §4.2 says the session uses the
 smaller of the two. What hold time and keepalive interval will FRR report?
 
@@ -147,13 +147,13 @@ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2"
 
 - **Hold time 90, keepalive 30.** pathvectord takes the smaller offer
   (`self.config.hold_time.min(peer.hold_time)`, in the hold-time negotiation
-  of [`crates/pathvector-session/src/fsm/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/fsm/mod.rs)),
+  of [`crates/pathvector-session/src/fsm/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/fsm/mod.rs)),
   and sends a KEEPALIVE every third of it (`fn keepalive_interval`, the
   interval RFC 4271 §10 suggests).
 - **Capabilities** are the optional features listed in OPEN
   ([capability](../../glossary.md#capability), RFC 5492). pathvectord's list
   is built by `fn build_local_capabilities` in
-  [`crates/pathvectord/src/daemon/capabilities.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/capabilities.rs):
+  [`crates/pathvectord/src/daemon/capabilities.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/capabilities.rs):
   IPv4 and IPv6 unicast, route refresh, four-byte AS numbers, extended
   messages and Graceful Restart, in that order.
 - **Restart timer 0.** This configuration sets no `graceful_restart_time`, so
@@ -191,9 +191,9 @@ INFO pathvectord::daemon::route: received IPv6 unicast End-of-RIB marker (RFC 47
 ```
 
 The first line is logged by `fn on_established` in
-[`crates/pathvectord/src/daemon/peer.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/peer.rs);
+[`crates/pathvectord/src/daemon/peer.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/peer.rs);
 the End-of-RIB lines by the UPDATE handling in
-[`crates/pathvectord/src/daemon/route.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/route.rs),
+[`crates/pathvectord/src/daemon/route.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/route.rs),
 which recognises an End-of-RIB marker before any other processing.
 
 ### Step 6: one road sign
@@ -231,7 +231,7 @@ Paths: (1 available, best #1, table default)
 The AS_PATH is `64496`: a route pathvectord originates has an empty AS_PATH
 in its own table, and pathvectord adds its own AS when it sends the route to
 an eBGP peer (RFC 4271 §5.1.2; `fn prepare_outbound` in
-[`crates/pathvector-rib/src/outbound.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-rib/src/outbound.rs)).
+[`crates/pathvector-rib/src/outbound.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-rib/src/outbound.rs)).
 The router does not add its own AS to routes it receives; it would add 64497
 only when passing the route on. The next hop `192.0.2.1` is not the one
 pathvectord sent: FRR's import policy rewrote it. Lab 2 explains why.

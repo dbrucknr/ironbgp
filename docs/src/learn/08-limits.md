@@ -49,7 +49,7 @@ rules every belt follows.
 
 A [bound](../glossary.md#bound) is any fixed limit in the code: a queue's
 capacity, a batch size, a timeout, a retry count, a message size.
-[ENGINEERING_PRINCIPLES.md](https://github.com/dbrucknr/pathvector/blob/main/ENGINEERING_PRINCIPLES.md#let-work-flow-through-bounded-stages)
+[ENGINEERING_PRINCIPLES.md](https://github.com/dbrucknr/ironbgp/blob/main/ENGINEERING_PRINCIPLES.md#let-work-flow-through-bounded-stages)
 states the rule:
 
 > **A size may affect performance, never correctness.** Every bound \[…\]
@@ -86,14 +86,14 @@ drives past it.
 
 | Bound | Invariant | At the bound | Proof |
 |---|---|---|---|
-| Session events held for a slow consumer: 64 (`EventBacklogLimit::DEFAULT`, [`transport/schedule.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/transport/schedule.rs)) | A session never holds more than 64 undelivered events, and its timers keep running | **Wait**: stop reading the peer. If the hold timer fires while 64 events are held and the peer is still sending, **reset** with Cease / Out of Resources (`fn on_hold_timer`, [`transport/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/transport/mod.rs)) | [`tests/deadline_supervision.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/tests/deadline_supervision.rs): `keepalives_continue_while_the_event_channel_is_full`, `permanent_consumer_stall_ends_in_a_bounded_overload_reset`; metric `pathvector_session_event_backlog_resets_total` |
-| One hold of the state lock by the pump: 4,096 prefixes or 2 ms (`HOLD_PREFIXES`, `HOLD_TIME`, [`daemon/outbound_queue.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/outbound_queue.rs)) | No other writer waits more than one hold for the lock | **Wait**: the prefix stays owed and the pump resumes in its next turn | ADR-068; metric `pathvectord_state_lock_hold_seconds{kind="outbound_pump"}` |
-| Management request size: 4 MiB (`MAX_REQUEST_BYTES`, [`grpc.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/grpc.rs)) | A request over the size limit changes nothing, and every accepted request can be answered within a client's default limit. (An accepted request is not all-or-nothing: see the batch row below.) | **Refuse** with `OUT_OF_RANGE` before the method runs | [`tests/originate_response_bound.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/tests/originate_response_bound.rs); metric `pathvectord_grpc_requests_too_large_total`; [ADR-061](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-061--a-request-that-changes-state-is-answered-within-the-limit-it-was-sent-under) |
-| A management batch's hold: 4,096 entries or 2 ms (`HoldLimits::DAEMON`, [`grpc_batch.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/grpc_batch.rs)) | A single block waits for at most one hold of a batch, whatever the batch's size | **Wait** (taking turns). A batch stopped part way by a shutdown fails with `UNAVAILABLE`, naming how many of its first entries were applied | `a_single_change_does_not_wait_for_a_batch_of_the_largest_size` in `tests/originate_response_bound.rs`; [ADR-064](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-064--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic) |
-| BGP message size received: 4,096 octets, or 65,535 with Extended Message (RFC 8654) (`MAX_LEN`, `MAX_LEN_EXTENDED`, [`message/header.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/message/header.rs)) | No message larger than negotiated is buffered | **Refuse**: the length is checked from the header before the body is read (`fn decode` in [`framing/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/framing/mod.rs)), and the session sends Message Header Error / Bad Message Length (RFC 4271 §6.1; `DecodeFailure::classify` in [`message/decode_failure.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/message/decode_failure.rs)) | `test_decode_length_too_large_is_error` in `framing/mod.rs` |
-| BGP message size sent: the same limits, per peer | A route that does not fit one UPDATE is never sent cut short | **Refuse** for that peer: not advertised, and withdrawn if it was (RFC 4271 §9.2, RFC 8654 §4) | [`daemon/oversized_route_tests.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/oversized_route_tests.rs) |
-| Routes accepted from a peer: `max_prefixes_v4`, `max_prefixes_v6` (per peer, off by default) | A peer cannot make the daemon hold more of its routes than configured | **Refuse**: Cease / Maximum Number of Prefixes Reached (RFC 4486 §4), inside a Hard Reset when the N bit was exchanged; the peer's routes are deleted; the session stays down, or restarts after `max_prefixes_restart` seconds (`fn apply_update` in [`daemon/route.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/route.rs), `fn max_prefix_cease`) | `daemon/tests/max_prefix.rs`, `daemon/max_prefix_teardown_tests.rs`, `a_max_prefix_latch_is_cleared_by_a_restart` |
-| Route-event stream to a watcher: 1,024 events per stream type (`WatchRoutes`, `WatchPeers`; `broadcast::channel(1024)` in [`daemon/state.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/state.rs)) | A slow watcher never slows the daemon | **Drop and recover**: the lagging subscriber gets `DATA_LOSS` (`Status::data_loss` in `grpc.rs`) and must reconnect for a fresh snapshot | Known gap: under sustained churn a watcher may never catch up ([#462](https://github.com/dbrucknr/pathvector/issues/462)) |
+| Session events held for a slow consumer: 64 (`EventBacklogLimit::DEFAULT`, [`transport/schedule.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/transport/schedule.rs)) | A session never holds more than 64 undelivered events, and its timers keep running | **Wait**: stop reading the peer. If the hold timer fires while 64 events are held and the peer is still sending, **reset** with Cease / Out of Resources (`fn on_hold_timer`, [`transport/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/transport/mod.rs)) | [`tests/deadline_supervision.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/tests/deadline_supervision.rs): `keepalives_continue_while_the_event_channel_is_full`, `permanent_consumer_stall_ends_in_a_bounded_overload_reset`; metric `pathvector_session_event_backlog_resets_total` |
+| One hold of the state lock by the pump: 4,096 prefixes or 2 ms (`HOLD_PREFIXES`, `HOLD_TIME`, [`daemon/outbound_queue.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/outbound_queue.rs)) | No other writer waits more than one hold for the lock | **Wait**: the prefix stays owed and the pump resumes in its next turn | ADR-068; metric `pathvectord_state_lock_hold_seconds{kind="outbound_pump"}` |
+| Management request size: 4 MiB (`MAX_REQUEST_BYTES`, [`grpc.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/grpc.rs)) | A request over the size limit changes nothing, and every accepted request can be answered within a client's default limit. (An accepted request is not all-or-nothing: see the batch row below.) | **Refuse** with `OUT_OF_RANGE` before the method runs | [`tests/originate_response_bound.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/tests/originate_response_bound.rs); metric `pathvectord_grpc_requests_too_large_total`; [ADR-061](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-061--a-request-that-changes-state-is-answered-within-the-limit-it-was-sent-under) |
+| A management batch's hold: 4,096 entries or 2 ms (`HoldLimits::DAEMON`, [`grpc_batch.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/grpc_batch.rs)) | A single block waits for at most one hold of a batch, whatever the batch's size | **Wait** (taking turns). A batch stopped part way by a shutdown fails with `UNAVAILABLE`, naming how many of its first entries were applied | `a_single_change_does_not_wait_for_a_batch_of_the_largest_size` in `tests/originate_response_bound.rs`; [ADR-064](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-064--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic) |
+| BGP message size received: 4,096 octets, or 65,535 with Extended Message (RFC 8654) (`MAX_LEN`, `MAX_LEN_EXTENDED`, [`message/header.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/message/header.rs)) | No message larger than negotiated is buffered | **Refuse**: the length is checked from the header before the body is read (`fn decode` in [`framing/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/framing/mod.rs)), and the session sends Message Header Error / Bad Message Length (RFC 4271 §6.1; `DecodeFailure::classify` in [`message/decode_failure.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/message/decode_failure.rs)) | `test_decode_length_too_large_is_error` in `framing/mod.rs` |
+| BGP message size sent: the same limits, per peer | A route that does not fit one UPDATE is never sent cut short | **Refuse** for that peer: not advertised, and withdrawn if it was (RFC 4271 §9.2, RFC 8654 §4) | [`daemon/oversized_route_tests.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/oversized_route_tests.rs) |
+| Routes accepted from a peer: `max_prefixes_v4`, `max_prefixes_v6` (per peer, off by default) | A peer cannot make the daemon hold more of its routes than configured | **Refuse**: Cease / Maximum Number of Prefixes Reached (RFC 4486 §4), inside a Hard Reset when the N bit was exchanged; the peer's routes are deleted; the session stays down, or restarts after `max_prefixes_restart` seconds (`fn apply_update` in [`daemon/route.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/route.rs), `fn max_prefix_cease`) | `daemon/tests/max_prefix.rs`, `daemon/max_prefix_teardown_tests.rs`, `a_max_prefix_latch_is_cleared_by_a_restart` |
+| Route-event stream to a watcher: 1,024 events per stream type (`WatchRoutes`, `WatchPeers`; `broadcast::channel(1024)` in [`daemon/state.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/state.rs)) | A slow watcher never slows the daemon | **Drop and recover**: the lagging subscriber gets `DATA_LOSS` (`Status::data_loss` in `grpc.rs`) and must reconnect for a fresh snapshot | Known gap: under sustained churn a watcher may never catch up ([#462](https://github.com/dbrucknr/ironbgp/issues/462)) |
 | A stop: `shutdown_deadline` (default 5 s) | A stop never takes longer than the deadline | **Give up and report**: see [chapter 7](07-restart.md), exit status 1 or 3 | ADR-075 |
 
 ### Why a full belt does not hang up the phone
@@ -113,7 +113,7 @@ resumes, the session does not grow a backlog forever: when the hold timer
 fires with 64 events held and the peer still talking, it ends the session
 with Cease / Out of Resources (RFC 4486), a reset with a known bound, counted
 in a metric. The session README has the whole table of
-[timer supervision and backpressure](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/README.md#timer-supervision-and-backpressure).
+[timer supervision and backpressure](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/README.md#timer-supervision-and-backpressure).
 
 ## A worked example: the RTR answer bound (ADR-077)
 
@@ -124,7 +124,7 @@ End of Data message. pathvectord stages the records and publishes them only
 when End of Data arrives, so it never validates routes against half an
 answer.
 
-(This bound landed in [#487](https://github.com/dbrucknr/pathvector/pull/487);
+(This bound landed in [#487](https://github.com/dbrucknr/ironbgp/pull/487);
 a build from before it has no `max_answer_records` setting and rejects the
 key.)
 
@@ -139,7 +139,7 @@ global RPKI table on the day it was chosen. It counts distinct records
 staged, not messages, so a record repeated in an update counts once.
 
 **At the bound** (`fn judge` in
-[`crates/pathvector-rpki/src/client.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-rpki/src/client.rs)):
+[`crates/pathvector-rpki/src/client.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-rpki/src/client.rs)):
 the record that would make it one more refuses the whole transfer. The
 client sends an Error Report with code 1, "Internal Error" (RFC 8210 §12:
 "Errors which are considered fatal MUST cause the session to be dropped"),
@@ -162,13 +162,13 @@ and `GetRpkiStatus` carries the same two numbers.
 
 The full reasoning, the memory measurements and the tests
 (`regression_tests/answer_bound.rs` in `pathvector-rpki`) are in
-[ADR-077](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-077--rtr-a-caches-answer-may-stage-at-most-max_answer_records-records-one-more-refuses-the-transfer).
+[ADR-077](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-077--rtr-a-caches-answer-may-stage-at-most-max_answer_records-records-one-more-refuses-the-transfer).
 
 ## A counter-example that was fixed: the replay timeout
 
 Sizes that decide correctness do get written; the rule exists because they
 are found. Until
-[ADR-062](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-062--end-of-rib-waits-for-completereplay-the-replay-timeout-only-starts-the-sessions),
+[ADR-062](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-062--end-of-rib-waits-for-completereplay-the-replay-timeout-only-starts-the-sessions),
 `replay_timeout` both started the sessions and let End-of-RIB go out. End-of-RIB
 makes a Graceful Restart router remove every route still stale, so a timeout
 shorter than the controller's replay removed every block not yet replayed.
@@ -185,7 +185,7 @@ Stated plainly, from [the flow model](../how/flow-model.md#lanes-what-is-separat
   events and UPDATEs, so a flood from one peer can delay another's events.
   Its depth is not exported as a metric yet.
 - Tearing down a peer that sent N routes withdraws them in one lock hold,
-  proportional to N ([#107](https://github.com/dbrucknr/pathvector/issues/107)).
+  proportional to N ([#107](https://github.com/dbrucknr/ironbgp/issues/107)).
 - Batches are applied in bounded holds but are not atomic: a watcher or a
   peer can see the first part of a batch before the rest (ADR-064).
 
@@ -295,4 +295,4 @@ why; the remedy is to raise `[daemon.rpki] max_answer_records`.
 - [Supervision, health and shutdown](../how/supervision.md).
 - [Restart and persistence](../how/restart.md), for the replay hold.
 - [RPKI and origin validation](../bgp/rpki.md).
-- [ENGINEERING_PRINCIPLES.md, "Let work flow through bounded stages"](https://github.com/dbrucknr/pathvector/blob/main/ENGINEERING_PRINCIPLES.md#let-work-flow-through-bounded-stages).
+- [ENGINEERING_PRINCIPLES.md, "Let work flow through bounded stages"](https://github.com/dbrucknr/ironbgp/blob/main/ENGINEERING_PRINCIPLES.md#let-work-flow-through-bounded-stages).

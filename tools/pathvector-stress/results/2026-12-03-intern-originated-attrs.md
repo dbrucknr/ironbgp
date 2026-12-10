@@ -1,7 +1,7 @@
 # 2026-12-03: originated attribute sets interned (ADR-025), main against branch
 
 This run measures the memory saved by interning originated `RareAttrs` (ADR-025,
-PR [#388](https://github.com/dbrucknr/pathvector/pull/388)). It is the deployment's
+PR [#388](https://github.com/dbrucknr/ironbgp/pull/388)). It is the deployment's
 shape: one eBGP receiver, 4,096-octet messages, one attribute set. The per-scenario
 medians are also in [`capacity.csv`](capacity.csv), with `date` 2026-12-03 and
 scenarios `P1-*`.

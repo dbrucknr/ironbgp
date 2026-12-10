@@ -27,7 +27,7 @@ peers. It keeps everything it hears, then picks one
   [pathvector-rib compliance table](../gen/rfc/pathvector-rib.md).
 - Outline: how pathvectord resolves next hops through the kernel routing table
   (`next_hop_table`), linking
-  [crates/pathvectord/README.md, Kernel routing tables](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#kernel-routing-tables).
+  [crates/pathvectord/README.md, Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#kernel-routing-tables).
 
 ## The precise rules
 

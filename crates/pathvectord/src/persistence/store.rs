@@ -299,7 +299,7 @@ impl DynamicPeerStore {
 ///
 /// The management API has answered by now, so the log and the counter are the
 /// only way an operator learns of it
-/// (<https://github.com/dbrucknr/pathvector/issues/182>).
+/// (<https://github.com/dbrucknr/ironbgp/issues/182>).
 pub(crate) fn report_unsaved_change(peer: IpAddr, saved: Result<(), StoreError>) {
     if let Err(e) = saved {
         crate::metrics::on_sidecar_write_failure();

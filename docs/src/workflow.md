@@ -1,8 +1,8 @@
 # Maintainer workflow
 
 How a change gets from an idea to `main`. The rules themselves live in
-[AGENTS.md](https://github.com/dbrucknr/pathvector/blob/main/AGENTS.md) and
-[CONTRIBUTING.md](https://github.com/dbrucknr/pathvector/blob/main/CONTRIBUTING.md);
+[AGENTS.md](https://github.com/dbrucknr/ironbgp/blob/main/AGENTS.md) and
+[CONTRIBUTING.md](https://github.com/dbrucknr/ironbgp/blob/main/CONTRIBUTING.md);
 this page is the sequence of commands.
 
 ## 1. Branch from current `main`
@@ -27,9 +27,9 @@ Each worktree has its own `target/` (a cold first build) and its own
 
 - Protocol behaviour: fetch and quote the RFC clause, check for amending RFCs,
   and derive test expectations from the text
-  ([AGENTS.md](https://github.com/dbrucknr/pathvector/blob/main/AGENTS.md#rfc-governed-behavior-implementation-and-testing-discipline)).
+  ([AGENTS.md](https://github.com/dbrucknr/ironbgp/blob/main/AGENTS.md#rfc-governed-behavior-implementation-and-testing-discipline)).
 - Show that important checks fail when the behaviour is broken on purpose
-  ([ENGINEERING_PRINCIPLES.md](https://github.com/dbrucknr/pathvector/blob/main/ENGINEERING_PRINCIPLES.md)).
+  ([ENGINEERING_PRINCIPLES.md](https://github.com/dbrucknr/ironbgp/blob/main/ENGINEERING_PRINCIPLES.md)).
 - A durable design decision gets an ADR in `DECISIONS.md`; a change to what is
   claimed about deployment goes in `PRODUCTION_READINESS.md`.
 - Commit subjects are imperative with a prefix: `fix:`, `feat:`, `chore:`,
@@ -41,7 +41,7 @@ Each worktree has its own `target/` (a cold first build) and its own
 Never edit `CHANGELOG.md` in a pull request. Add one file,
 `changelog.d/YYYY-MM-DD-<slug>.md`, whose first line is the `## ` heading of
 the entry, with the issue number or topic in the slug so two branches cannot
-collide. Format: [changelog.d/README.md](https://github.com/dbrucknr/pathvector/blob/main/changelog.d/README.md).
+collide. Format: [changelog.d/README.md](https://github.com/dbrucknr/ironbgp/blob/main/changelog.d/README.md).
 
 ## 4. Push and open the pull request
 
@@ -51,7 +51,7 @@ other configured helper, so it works the same on every machine where
 
 ```sh
 git -c credential.helper= -c credential.helper='!gh auth git-credential' \
-  push https://github.com/dbrucknr/pathvector.git HEAD:<topic>
+  push https://github.com/dbrucknr/ironbgp.git HEAD:<topic>
 gh pr create --base main --head <topic> --title '<prefix>: <summary>' --body-file <body.md>
 ```
 
@@ -76,10 +76,10 @@ line:
 ```sh
 head=$(gh pr view <pr> --json headRefOid -q .headRefOid)
 # Inline findings on the current head:
-gh api repos/dbrucknr/pathvector/pulls/<pr>/comments \
+gh api repos/dbrucknr/ironbgp/pulls/<pr>/comments \
   -q "[.[] | select(.user.login | test(\"codex\")) | select(.original_commit_id == \"$head\")] | length"
 # Verdict comments:
-gh api repos/dbrucknr/pathvector/issues/<pr>/comments \
+gh api repos/dbrucknr/ironbgp/issues/<pr>/comments \
   -q '.[] | select(.user.login | test("codex")) | .body'
 ```
 
@@ -107,7 +107,7 @@ into a `changelog.d/` fragment.
 git switch <topic>
 git merge --no-edit -m "Merge main ($(git rev-parse --short origin/main)) into <topic>" origin/main
 git -c credential.helper= -c credential.helper='!gh auth git-credential' \
-  push https://github.com/dbrucknr/pathvector.git HEAD:<topic>
+  push https://github.com/dbrucknr/ironbgp.git HEAD:<topic>
 ```
 
 ## 7. Wait for CI on that exact commit
@@ -147,7 +147,7 @@ any uniquely tagged images (`docker rmi <tag>`).
 
 ## Issues: when to open one
 
-Follow [AGENTS.md, When to open an issue](https://github.com/dbrucknr/pathvector/blob/main/AGENTS.md#when-to-open-an-issue):
+Follow [AGENTS.md, When to open an issue](https://github.com/dbrucknr/ironbgp/blob/main/AGENTS.md#when-to-open-an-issue):
 fix small in-scope findings in the current pull request, comment on an
 existing issue if one covers it (search first with
 `gh issue list --search '<words>' --state all`), and open a new issue only for
