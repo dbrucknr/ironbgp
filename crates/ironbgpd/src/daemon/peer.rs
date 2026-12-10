@@ -1,4 +1,5 @@
 // daemon/peer.rs — Peer lifecycle: add, remove, establish, terminate; session listener and command processor.
+use super::gr_local::SessionHistory;
 use super::gr_rules::{PeerGracefulRestart, StaleRoutes, stale_routes_on_reestablishment};
 use super::peering::{import_policy_pair, retire_off_lock};
 use super::replay;
@@ -243,6 +244,43 @@ impl DaemonState {
         }
     }
 
+    /// Confirms an originated-route store this start did not believe, once
+    /// every configured peer has had a session with this process (#501,
+    /// ADR-073).
+    ///
+    /// Such a store holds none of the routes an earlier process originated,
+    /// and a peer that has not had a session since may still retain them as
+    /// stale. A session with this process began with an OPEN whose F bit was
+    /// clear (`store_awaits_confirmation` is set only then), and RFC 4724
+    /// §4.2 has the peer, on such an OPEN, "immediately remove all the stale
+    /// routes from the peer that it is retaining". Established means the peer
+    /// answered that OPEN. Once every peer has, no peer holds a route from
+    /// before this process, and the store holds every route this process
+    /// originated: a later start may believe it.
+    ///
+    /// A peer being removed is not waited for; nor can a peer this process
+    /// was never configured with be. Either keeps what it retained for no
+    /// longer than the Restart Time it was given (RFC 4724 §4.2).
+    pub(super) fn confirm_store_if_every_peer_was_told(&mut self) {
+        if !self.store_awaits_confirmation {
+            return;
+        }
+        let every_peer_told = self
+            .session_peers
+            .keys()
+            .filter(|peer| !self.pending_removal.contains(peer))
+            .all(|&peer| {
+                self.established_peers.history(peer) == SessionHistory::EstablishedSinceStart
+            });
+        if !every_peer_told {
+            return;
+        }
+        self.store_awaits_confirmation = false;
+        if let Some(store) = self.originated_store.clone() {
+            tokio::spawn(async move { store.confirm().await });
+        }
+    }
+
     /// Called when a BGP session reaches Established.
     ///
     /// Records the negotiated peer type, resets the peer's `AdjRibOut` to a
@@ -264,6 +302,7 @@ impl DaemonState {
         self.closing.forget(peer_ip);
         // From here on our OPENs to this peer may claim preserved forwarding.
         self.established_peers.record(peer_ip);
+        self.confirm_store_if_every_peer_was_told();
         // A replacement for a dead session task has recovered (ADR-032).
         self.clear_dead_session(peer_ip);
 
