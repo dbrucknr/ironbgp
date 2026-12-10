@@ -110,10 +110,10 @@ if you expect many peers or management clients.
 ### Logs
 
 The daemon logs to standard output. With `RUST_LOG` unset it logs WARN and
-above; `RUST_LOG=info` adds session and lifecycle lines, at a volume that can
-grow with the routing table. Capture standard output (the journal, or the
-container runtime's log driver) and rotate it. Details:
-[Health and monitoring, Logs](health.md#logs).
+above and the session lines (each session up or down, each NOTIFICATION);
+`RUST_LOG=info` adds startup, stop and other lifecycle lines. Neither writes a
+line per route. Capture standard output (the journal, or the container
+runtime's log driver) and rotate it. Details: [Logging](logging.md).
 
 ### Memory and CPU
 

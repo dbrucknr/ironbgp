@@ -7,7 +7,8 @@ use crate::message::{NotificationMessage, ShutdownCommunication};
 
 /// Logs the Shutdown Communication of a received NOTIFICATION, if it has one.
 ///
-/// RFC 9003 §2: reporting "SHOULD include methods such as syslog". The text is
+/// RFC 9003 §2: reporting "SHOULD include methods such as syslog", so these
+/// are session lines, logged by default (ADR-079). The text is
 /// the peer's, so it is written escaped: §6 warns of one "formatted by
 /// receiving systems in a way to make them appear as additional syslog
 /// messages". §4: a malformed one is reported, "MAY be logged in a hexdump
@@ -21,6 +22,7 @@ pub(super) fn log_shutdown_communication(peer: SocketAddr, notification: &Notifi
         ShutdownCommunication::Absent => {}
         ShutdownCommunication::Text(text) => {
             tracing::info!(
+                target: super::SESSION_LOG_TARGET,
                 %peer,
                 error = ?error,
                 communication = ?text,
@@ -32,6 +34,7 @@ pub(super) fn log_shutdown_communication(peer: SocketAddr, notification: &Notifi
             available,
         } => {
             tracing::warn!(
+                target: super::SESSION_LOG_TARGET,
                 %peer,
                 error = ?error,
                 declared,
@@ -41,6 +44,7 @@ pub(super) fn log_shutdown_communication(peer: SocketAddr, notification: &Notifi
         }
         ShutdownCommunication::InvalidUtf8(octets) => {
             tracing::warn!(
+                target: super::SESSION_LOG_TARGET,
                 %peer,
                 error = ?error,
                 data = %hex(octets),

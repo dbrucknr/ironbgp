@@ -8,7 +8,8 @@ Each entry below starts from what you see, says how to confirm it with a log
 line, a metric or a command, then gives the cause and the fix. The log
 messages are quoted from the code, so you can search for them. Start with
 `pathvector peer list`, `curl -s http://127.0.0.1:9180/readyz` and the
-daemon's log at `RUST_LOG=info`.
+daemon's log: by default it has every warning and each session's ups,
+downs and NOTIFICATIONs ([Logging](logging.md)).
 
 For more detail on sessions and connections, run with
 `RUST_LOG=info,pathvectord=debug,pathvector_session=debug`. The log levels are described in
@@ -20,8 +21,8 @@ For more detail on sessions and connections, run with
 
 | Confirm | Cause | Fix |
 |---|---|---|
-| `pathvectord_bgp_sessions_terminated_total{reason="notification"}` rises: the peer is refusing our OPEN | Usually a mismatch: the AS we send is not the one the router expects (OPEN error Bad Peer AS), or a capability one side requires and the other lacks (Unsupported Capability) or an incompatible BGP Role | Compare both ends: our `local_as`/`remote_as` against the router's, the capabilities it requires, and `role` |
-| `reason="notification_sent"`: we refuse the peer's OPEN | We check the peer's OPEN: AS must equal `remote_as`, AS 0 is Bad Peer AS (RFC 7607), a zero BGP Identifier, or an iBGP peer with our own `bgp_id`, is Bad BGP Identifier (RFC 6286 §2.2), and a hold time of 1 or 2 is unacceptable (RFC 4271 §6.2) | Fix the value on whichever side is wrong |
+| Log: `NOTIFICATION received` with `notification=OPEN Message Error/...` (logged by default, once per attempt): the peer is refusing our OPEN | Usually a mismatch: the AS we send is not the one the router expects (OPEN error Bad Peer AS), or a capability one side requires and the other lacks (Unsupported Capability) or an incompatible BGP Role | Compare both ends: our `local_as`/`remote_as` against the router's, the capabilities it requires, and `role` |
+| Log: `NOTIFICATION sent` with `notification=OPEN Message Error/...`: we refuse the peer's OPEN | We check the peer's OPEN: AS must equal `remote_as`, AS 0 is Bad Peer AS (RFC 7607), a zero BGP Identifier, or an iBGP peer with our own `bgp_id`, is Bad BGP Identifier (RFC 6286 §2.2), and a hold time of 1 or 2 is unacceptable (RFC 4271 §6.2) | Fix the value on whichever side is wrong |
 | Log: `refusing to connect to <peer>: TCP MD5 is required but cannot be enforced: <reason>` | `md5_password` is set and this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, not Linux, or an IPv6 peer), with `tcp_md5_enforcement = "required"` | Run on a kernel with TCP MD5, or remove the password on both ends. `"best-effort"` connects unauthenticated, which defeats the purpose |
 | Log: `TCP MD5 key setup failed` | The kernel refused the key | The error is in the line |
 | Nothing at all on the router, no inbound attempt in our debug log | The connection never arrives: firewall, wrong `port`, or our listener is not on 179 (`bgp_port`, which needs `CAP_NET_BIND_SERVICE`) | Check reachability both ways. `BGP listener failed; dial-only for this address family` at startup means we can only dial |

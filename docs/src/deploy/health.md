@@ -153,26 +153,28 @@ it. More queries:
 ## Logs
 
 The daemon writes its log to standard output, one line per event. With
-`RUST_LOG` unset or empty it logs **WARN and above**: the lines that ask
-you to act or check something (an unconfirmed NOTIFICATION delivery at a
-`withdraw` stop, a peer with no IPv6 next hop, an RTR answer near
-`max_answer_records`, a configuration warning) and every error. Until
-issue #489 the default was ERROR only, and those warnings were lost unless
-`RUST_LOG` was set.
+`RUST_LOG` unset or empty it logs **WARN and above, and the session lines**
+(each session established or ended, each NOTIFICATION sent or received, at
+INFO or WARN): the lines that ask you to act or check something (an
+unconfirmed NOTIFICATION delivery at a `withdraw` stop, a peer with no IPv6
+next hop, an RTR answer near `max_answer_records`, a configuration warning),
+every error, and what your sessions are doing. Until issue #489 the default
+was ERROR only, and those warnings were lost unless `RUST_LOG` was set.
 
 `RUST_LOG` replaces the default when it names at least one directive:
-`RUST_LOG=info` adds session, startup and stop lines, and
+`RUST_LOG=info` adds startup, stop and Graceful Restart lines, and
 `RUST_LOG=info,pathvectord=debug` more. A per-crate filter such as
 `pathvectord=info` logs only that crate, at that level and above.
 
-The default is not INFO because some INFO lines are written once per
-received UPDATE message and once per single-route management call, so their
-number grows with the routing table and with what the peer and the controller
-send: a full table received as one route per UPDATE is a line per route. Turn
-INFO on where that volume is affordable, and send the log somewhere that
-rotates it. A run of failed kernel installs (for example without
-`CAP_NET_ADMIN`) is logged at WARN once per route. The decision is
-[ADR-078](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-078--with-rust_log-unset-the-daemon-logs-warn-and-above).
+No INFO line is written per route, per received UPDATE or per management
+call (issue #258), so `RUST_LOG=info` is safe at any table size. DEBUG is not:
+it writes a line per UPDATE and per origination call. A run of failed kernel
+installs (for example without `CAP_NET_ADMIN`) is logged at WARN once per
+route. Levels, field names and filter recipes: [Logging](logging.md). The
+decisions are
+[ADR-078](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-078--with-rust_log-unset-the-daemon-logs-warn-and-above)
+and
+[ADR-079](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-079--logging-conventions-session-lines-on-by-default-nothing-per-route-or-per-message-above-debug).
 
 ## Stopping
 

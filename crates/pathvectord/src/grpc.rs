@@ -1884,7 +1884,7 @@ impl OriginationServiceImpl {
         let mut journal = self.journal().await;
         let advertised_next_hops = if is_ipv6_prefix(&req.prefix) {
             let route = parse_originate_request_v6(req)?;
-            tracing::info!(prefix = %route.nlri, "OriginateRoute (IPv6)");
+            tracing::debug!(prefix = %route.nlri, "OriginateRoute (IPv6)");
             if let Some(journal) = journal.as_mut() {
                 refuse_unmet(
                     &*crate::lock_timing::read_timed(&self.state, "grpc_read").await,
@@ -1902,7 +1902,7 @@ impl OriginationServiceImpl {
             state.advertised_next_hops_v6(&nlri)
         } else {
             let route = parse_originate_request(req)?;
-            tracing::info!(prefix = %route.nlri, "OriginateRoute");
+            tracing::debug!(prefix = %route.nlri, "OriginateRoute");
             if let Some(journal) = journal.as_mut() {
                 refuse_unmet(
                     &*crate::lock_timing::read_timed(&self.state, "grpc_read").await,
@@ -1965,7 +1965,7 @@ impl OriginationServiceImpl {
             Ok((v4, v6, order, changes))
         })
         .await?;
-        tracing::info!(count, "OriginateRoutes (batch)");
+        tracing::debug!(count, "OriginateRoutes (batch)");
         // All or nothing: one entry that cannot be honoured originates none,
         // and every entry is judged before any is applied.
         refuse_unmet_in_holds(&self.state, self.holds.limits, &v4, &v6).await?;
@@ -2020,7 +2020,7 @@ impl OriginationServiceImpl {
         request: Request<WithdrawOriginatedRouteRequest>,
     ) -> Result<Response<WithdrawOriginatedRouteResponse>, Status> {
         let prefix = request.into_inner().prefix;
-        tracing::info!(%prefix, "WithdrawOriginatedRoute");
+        tracing::debug!(%prefix, "WithdrawOriginatedRoute");
         let (v4, v6) = if is_ipv6_prefix(&prefix) {
             (None, Some(parse_nlri_v6(&prefix)?))
         } else {
@@ -2056,7 +2056,7 @@ impl OriginationServiceImpl {
     ) -> Result<Response<WithdrawOriginatedRoutesResponse>, Status> {
         let prefixes = request.into_inner().prefixes;
         let count = u32::try_from(prefixes.len()).unwrap_or(u32::MAX);
-        tracing::info!(count, "WithdrawOriginatedRoutes (batch)");
+        tracing::debug!(count, "WithdrawOriginatedRoutes (batch)");
         // Every prefix is parsed before any is withdrawn, off the async
         // workers as `originate_routes`.
         let (v4, v6, order) = batch::off_the_runtime(move || {

@@ -8090,10 +8090,11 @@ pub const GR_KEPT_PREFIX: &str = "10.150.0.0/24";
 /// See [`GR_KEPT_PREFIX`].
 pub const GR_DROPPED_PREFIX: &str = "10.150.1.0/24";
 
-/// Logged by pathvectord when a lost session leaves stale routes behind. The
-/// line's `reason` field says whether a TCP termination or a NOTIFICATION
-/// ended the session; this matches either, and is not evidence of which.
-const GR_HELPER_LOG: &str = "session terminated — entering GR helper mode";
+/// In pathvectord's `session down` line when a lost session leaves stale
+/// routes behind (ADR-079). The line's `reason` field says whether a TCP
+/// termination or a NOTIFICATION ended the session; this matches either, and
+/// is not evidence of which.
+const GR_HELPER_LOG: &str = "routes=\"stale_";
 /// Logged by pathvectord when it settles those routes at re-establishment.
 const GR_VERDICT_LOG: &str = "peer re-established within GR window (RFC 4724 §4.2)";
 

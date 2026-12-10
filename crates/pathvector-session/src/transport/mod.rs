@@ -45,6 +45,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep};
+use tracing::Instrument as _;
 
 use crate::framing::FramingError;
 use crate::fsm::{
@@ -638,10 +639,92 @@ impl SessionHandle for SpawnedSessionHandle {
 /// handle and every sender cloned from it have been dropped.
 #[must_use]
 pub fn spawn(config: SessionConfig) -> SpawnedSessionHandle {
+    let span = session_span(&config);
     let (mut session, handle) = Session::<FramedBgpTransport>::new(config);
     session.connect_factory = Some(Box::new(FramedBgpTransport::from_stream));
-    tokio::spawn(session.run());
+    tokio::spawn(session.run().instrument(span));
     handle
+}
+
+/// The log target of session lifecycle lines: a NOTIFICATION sent or
+/// received, here, and in the daemon a session reaching Established or
+/// ending. Named under `pathvectord`, so that a filter for the daemon's crate
+/// (`RUST_LOG=pathvectord=info`) includes it; `pathvectord`'s default filter
+/// enables it at INFO (ADR-079).
+pub const SESSION_LOG_TARGET: &str = "pathvectord::session";
+
+/// The span every line from a session's task is logged in: `session`, with the
+/// peer's address and, when the configuration names one, its AS.
+///
+/// At ERROR level so that it is enabled whenever any line is: a span a filter
+/// disables adds nothing to the lines inside it, and a WARN line that does not
+/// say which peer it is about is no use (ADR-079).
+#[must_use]
+pub fn session_span(config: &SessionConfig) -> tracing::Span {
+    tracing::error_span!(
+        "session",
+        peer = %config.peer_addr.ip(),
+        peer_as = config.peer_as,
+    )
+}
+
+/// Whether sending `n` is the end of a session this side was asked to stop,
+/// or that stops in the ordinary course of things (a collision, a Hard Reset
+/// that wraps one of these), rather than an error or a limit.
+fn administrative(n: &NotificationMessage) -> bool {
+    matches!(
+        n.error,
+        NotificationError::Cease(
+            CeaseError::AdministrativeShutdown
+                | CeaseError::PeerDeconfigured
+                | CeaseError::AdministrativeReset
+                | CeaseError::OtherConfigurationChange
+                | CeaseError::ConnectionCollisionResolution
+                | CeaseError::HardReset
+        )
+    )
+}
+
+/// Logs a NOTIFICATION this side sends: INFO for an administrative Cease,
+/// WARN for everything else, which reports an error or a limit (ADR-079).
+fn log_notification_sent(peer: IpAddr, n: &NotificationMessage, state: crate::fsm::State) {
+    let (error_code, error_subcode) = n.error.codes();
+    if administrative(n) {
+        tracing::info!(
+            target: SESSION_LOG_TARGET,
+            %peer,
+            fsm_state = ?state,
+            error_code,
+            error_subcode,
+            notification = format_args!("{}/{}", n.error.code_name(), n.error.subcode_name()),
+            "NOTIFICATION sent"
+        );
+    } else {
+        tracing::warn!(
+            target: SESSION_LOG_TARGET,
+            %peer,
+            fsm_state = ?state,
+            error_code,
+            error_subcode,
+            notification = format_args!("{}/{}", n.error.code_name(), n.error.subcode_name()),
+            "NOTIFICATION sent"
+        );
+    }
+}
+
+/// Logs a NOTIFICATION the peer sent, at WARN: the peer has closed the
+/// connection, whatever its reason (ADR-079).
+fn log_notification_received(peer: IpAddr, n: &NotificationMessage, state: crate::fsm::State) {
+    let (error_code, error_subcode) = n.error.codes();
+    tracing::warn!(
+        target: SESSION_LOG_TARGET,
+        %peer,
+        fsm_state = ?state,
+        error_code,
+        error_subcode,
+        notification = format_args!("{}/{}", n.error.code_name(), n.error.subcode_name()),
+        "NOTIFICATION received"
+    );
 }
 
 /// Test-only variant of [`spawn`] that overrides
@@ -709,9 +792,10 @@ fn spawn_with_collision_timeout(
 /// Use this in tests that need a controllable transport without binding real
 /// TCP sockets, or in production integrations that supply their own I/O layer.
 pub fn spawn_with<T: BgpTransport>(config: SessionConfig, transport: T) -> SpawnedSessionHandle {
+    let span = session_span(&config);
     let (mut session, handle) = Session::<T>::new(config);
     session.pending_transport = Some(transport);
-    tokio::spawn(session.run());
+    tokio::spawn(session.run().instrument(span));
     handle
 }
 
@@ -1301,6 +1385,9 @@ impl<T: BgpTransport> Session<T> {
         let Some(link) = &mut self.link else {
             return true;
         };
+        if let BgpMessage::Notification(n) = &msg {
+            log_notification_sent(self.config.peer_addr.ip(), n, self.fsm.state());
+        }
         let queued = link.out.queue(msg);
         if let Err(e) = &queued {
             tracing::error!(peer = %self.config.peer_addr, error = %e, "could not queue a message");
@@ -2558,6 +2645,7 @@ impl<T: BgpTransport> Session<T> {
     ) -> FsmInput {
         match msg {
             Some(Ok(BgpMessage::Notification(n))) => {
+                log_notification_received(self.config.peer_addr.ip(), &n, self.fsm.state());
                 log_shutdown_communication(self.config.peer_addr, &n);
                 FsmInput::MessageReceived(BgpMessage::Notification(n))
             }
@@ -2888,6 +2976,7 @@ async fn close_step<T: BgpTransport>(link: Option<&mut Link<T>>) -> CloseStep {
 #[cfg(test)]
 mod tests {
     mod error_paths;
+    mod session_log;
 
     use std::io;
     use std::net::{IpAddr, Ipv4Addr};

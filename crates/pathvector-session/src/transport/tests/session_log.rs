@@ -1,0 +1,233 @@
+//! Issue #258, ADR-079: what a session logs about its NOTIFICATIONs, and the
+//! span its lines are written in.
+//!
+//! The expected names are RFC text, not the code's: RFC 4486 §3 lists Cease
+//! subcode 2 as "Administrative Shutdown"; RFC 4271 §4.5 lists OPEN Message
+//! Error subcode 2 as "Bad Peer AS" and code 4 as "Hold Timer Expired", with
+//! "zero (Unspecific)" where no subcode applies. RFC 4271 §6.2: "If the Autonomous
+//! System field of the OPEN message is unacceptable, then the Error Subcode
+//! MUST be set to Bad Peer AS."
+//!
+//! Each test waits on what the peer observes (the connection closing, or the
+//! NOTIFICATION arriving), never on a sleep. Both lines are written before
+//! the NOTIFICATION is acted on or queued, so they are in the buffer by then.
+
+use std::io::Write;
+use std::sync::Mutex;
+
+use super::*;
+use crate::transport::{SESSION_LOG_TARGET, session_span};
+
+/// Everything logged while the guard is held, as the daemon's `fmt` layer
+/// writes it (without colour).
+#[derive(Clone, Default)]
+struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Buffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buffer {
+    type Writer = Buffer;
+    fn make_writer(&'a self) -> Buffer {
+        self.clone()
+    }
+}
+
+impl Buffer {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// The one line holding `message`.
+    fn line(&self, message: &str) -> String {
+        let text = self.text();
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains(message)).collect();
+        assert_eq!(lines.len(), 1, "expected one {message:?} line:\n{text}");
+        lines[0].to_owned()
+    }
+}
+
+fn capture() -> (Buffer, tracing::subscriber::DefaultGuard) {
+    let buffer = Buffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buffer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    (buffer.clone(), tracing::subscriber::set_default(subscriber))
+}
+
+/// A documentation address (RFC 5737) and AS (RFC 5398).
+fn config() -> SessionConfig {
+    let mut config = test_config();
+    config.peer_addr = "192.0.2.1:179".parse().unwrap();
+    config.peer_as = Some(64496);
+    config
+}
+
+fn peer_open_from(my_as: u16) -> BgpMessage {
+    BgpMessage::Open(OpenMessage {
+        version: 4,
+        my_as,
+        hold_time: 90,
+        bgp_id: Ipv4Addr::new(192, 0, 2, 1),
+        capabilities: vec![Capability::FourByteAsn(u32::from(my_as))],
+    })
+}
+
+/// Asserts `line` is in the session's span, on the session target.
+fn assert_attributed(line: &str) {
+    assert!(
+        line.contains("session{peer=192.0.2.1 peer_as=64496}"),
+        "not in the session's span: {line}"
+    );
+    assert!(
+        line.contains(SESSION_LOG_TARGET),
+        "not on the session target: {line}"
+    );
+}
+
+/// A peer's Cease: WARN, with the code, subcode and their names.
+#[tokio::test(flavor = "current_thread")]
+async fn a_received_notification_is_logged_at_warn_with_its_names() {
+    let (buffer, _guard) = capture();
+    let (mock, mut peer) = MockTransport::pair();
+    let mut handle = spawn_with(config(), mock);
+    handle.start().await;
+    complete_handshake(&mut handle, &mut peer, peer_open_from(64496)).await;
+
+    peer.recv_tx
+        .send(Ok(BgpMessage::Notification(NotificationMessage {
+            error: NotificationError::Cease(CeaseError::AdministrativeShutdown),
+            data: vec![],
+        })))
+        .unwrap();
+    let _ = expect_terminated(&mut handle, Duration::from_secs(1)).await;
+
+    let line = buffer.line("NOTIFICATION received");
+    assert!(line.contains(" WARN "), "{line}");
+    assert_attributed(&line);
+    assert!(line.contains("error_code=6"), "{line}");
+    assert!(line.contains("error_subcode=2"), "{line}");
+    assert!(
+        line.contains("notification=Cease/Administrative Shutdown"),
+        "{line}"
+    );
+}
+
+/// An OPEN from the wrong AS: this side sends OPEN Message Error / Bad Peer
+/// AS, an error, so WARN. Before Established, so no session-down line could
+/// report it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sent_error_notification_is_logged_at_warn_with_its_names() {
+    let (buffer, _guard) = capture();
+    let (mock, mut peer) = MockTransport::pair();
+    let handle = spawn_with(config(), mock);
+    handle.start().await;
+    let open = tokio::time::timeout(Duration::from_secs(1), peer.send_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(open, BgpMessage::Open(_)), "{open:?}");
+
+    peer.recv_tx.send(Ok(peer_open_from(64511))).unwrap();
+    let sent = tokio::time::timeout(Duration::from_secs(1), peer.send_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            &sent,
+            BgpMessage::Notification(n)
+                if n.error == NotificationError::OpenMessage(OpenMsgError::BadPeerAs)
+        ),
+        "{sent:?}"
+    );
+
+    let line = buffer.line("NOTIFICATION sent");
+    assert!(line.contains(" WARN "), "{line}");
+    assert_attributed(&line);
+    assert!(line.contains("error_code=2"), "{line}");
+    assert!(line.contains("error_subcode=2"), "{line}");
+    assert!(
+        line.contains("notification=OPEN Message Error/Bad Peer AS"),
+        "{line}"
+    );
+}
+
+/// A stop this side was asked for sends Cease / Administrative Shutdown:
+/// planned, so INFO.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sent_administrative_cease_is_logged_at_info() {
+    let (buffer, _guard) = capture();
+    let (mock, mut peer) = MockTransport::pair();
+    let mut handle = spawn_with(config(), mock);
+    handle.start().await;
+    complete_handshake(&mut handle, &mut peer, peer_open_from(64496)).await;
+
+    handle
+        .stop_sender()
+        .send(SessionCommand::Stop)
+        .await
+        .unwrap();
+    let sent = tokio::time::timeout(Duration::from_secs(1), peer.send_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(sent, BgpMessage::Notification(_)), "{sent:?}");
+
+    let line = buffer.line("NOTIFICATION sent");
+    assert!(line.contains(" INFO "), "{line}");
+    assert_attributed(&line);
+    assert!(
+        line.contains("notification=Cease/Administrative Shutdown"),
+        "{line}"
+    );
+}
+
+/// Every line from the session's task is in its span, whatever its level: a
+/// line this test did not choose (the session's own DEBUG lines) carries the
+/// peer too.
+#[tokio::test(flavor = "current_thread")]
+async fn every_line_from_the_session_task_is_in_its_span() {
+    let (buffer, _guard) = capture();
+    let (mock, mut peer) = MockTransport::pair();
+    let mut handle = spawn_with(config(), mock);
+    handle.start().await;
+    complete_handshake(&mut handle, &mut peer, peer_open_from(64496)).await;
+    handle
+        .stop_sender()
+        .send(SessionCommand::Stop)
+        .await
+        .unwrap();
+    let _ = expect_terminated(&mut handle, Duration::from_secs(1)).await;
+
+    let text = buffer.text();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(!lines.is_empty(), "nothing was logged");
+    for line in lines {
+        assert!(
+            line.contains("session{peer=192.0.2.1 peer_as=64496}"),
+            "a line outside the session's span: {line}\n{text}"
+        );
+    }
+}
+
+/// The span is at ERROR, so that a filter that lets any line through enables
+/// it: the daemon's default filter is WARN, and a span at INFO would be off
+/// there, leaving its WARN lines without the peer (ADR-079).
+#[test]
+fn the_session_span_is_at_error_level() {
+    let (_buffer, _guard) = capture();
+    let span = session_span(&config());
+    let metadata = span.metadata().expect("the span is enabled");
+    assert_eq!(*metadata.level(), tracing::Level::ERROR);
+    assert_eq!(metadata.name(), "session");
+}
