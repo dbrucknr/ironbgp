@@ -402,7 +402,7 @@ intact and set the Forwarding State bit that the test expected clear. Every
 test in `forwarding_state_after_crash.rs` that begins with a first start
 could fail this way. It failed 2 of 60 runs beside another test process, and
 never when run alone. `StoreBeforeStart` now puts the store back, and two
-tests force the collision by offering a held port (PR #PR).
+tests force the collision by offering a held port (#500).
 
 **Check.** What does the step the harness retries read or change on disk
 before it fails? Does a test force the retry (`Site::offer_first` with a held
