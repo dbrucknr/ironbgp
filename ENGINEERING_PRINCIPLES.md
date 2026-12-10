@@ -65,7 +65,8 @@ tuned values. The stages, their bounds and their metrics are described in
   change and bulk work should not queue behind one another. This is a
   direction, not yet fully true. Session timers are serviced apart from input,
   later changes take turns with a table walk (ADR-022), and a single change
-  takes turns with a large management batch (ADR-064). But one channel
+  takes turns with a large management batch (ADR-064) and then goes ahead
+  of the batch's backlog to each peer (ADR-082). But one channel
   carries every session's events.
 - **Design the overflow.** At a bound, a stage waits; or refuses, before
   applying anything, with a documented error; or drops and counts, with a

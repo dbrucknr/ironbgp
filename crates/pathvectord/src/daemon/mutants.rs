@@ -117,6 +117,10 @@ pub(crate) enum Mutant {
     /// The walk marks up to its usual share of the room, past what the hold
     /// can send in whole UPDATEs: the rest waits for a later hold.
     WalkPastWholeUpdates,
+    /// A single change through the management API is not put ahead of the
+    /// later changes already pending: it waits behind a batch's backlog, as
+    /// before ADR-082.
+    SingleChangesNotAhead,
 }
 
 thread_local! {

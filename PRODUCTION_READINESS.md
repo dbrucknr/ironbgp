@@ -184,6 +184,21 @@ What is shown, with peer-observed checks:
   waits for the whole FIB load. Not covered: hardware FIB programming, other
   releases, and Graceful Restart, which may avoid the resend.
 
+A single change during a large origination load, judged at the peer (#281,
+ADR-064, ADR-082; `crates/pathvectord/tests/urgent_during_batch.rs`, release
+build, loopback, one eBGP peer in the test process, 2.9M /32s in
+`OriginateRoutes` batches of 100,000 and then withdrawn in batches, 3
+interleaved runs):
+
+- a peer that keeps up: a block made during the load reached it in 7–13 ms at
+  p99; with the batch applied in one hold (ADR-064 reverted) it was 1.1–3.7 s;
+- a peer reading 1 MB/s with a 128 KiB receive buffer: 376–389 ms at p99
+  during the load and 445–451 ms during the withdrawal, against 6.6–6.9 s and
+  8.4–8.5 s before ADR-082, under the provisional 500 ms target. What remains
+  is the session's queue and the sockets, and it grows as the peer slows: the
+  target holds for peers that take in about 1 MB/s or more. Not covered: a
+  real router (#287), more than one peer.
+
 Re-evaluation after a kernel routing-table change (#421, ADR-034) re-runs
 selection only for the prefixes whose next hop resolves differently, 4,096
 prefixes or 2 ms per hold. With pathvectord in an unprivileged network

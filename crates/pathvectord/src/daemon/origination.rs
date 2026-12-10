@@ -3,8 +3,12 @@
 use super::*;
 
 impl DaemonState {
+    /// A single route: what is owed for it goes ahead of the later changes
+    /// already pending, such as a large batch's (ADR-082).
     pub(crate) fn originate_route(&mut self, route: Route<Ipv4Addr>) {
+        let nlri = route.nlri.masked();
         self.originate_routes(vec![route]);
+        self.put_single_change_ahead(&[nlri], &[]);
     }
 
     /// Injects a batch of routes into the Loc-RIB and advertises all of them
@@ -46,8 +50,11 @@ impl DaemonState {
     }
 
     /// Injects a single IPv6 route into `loc_rib_v6` and propagates it.
+    /// Ahead of the later changes already pending, as `originate_route`.
     pub(crate) fn originate_route_v6(&mut self, route: Route<Ipv6Addr>) {
+        let nlri = route.nlri.masked();
         self.originate_routes_v6(vec![route]);
+        self.put_single_change_ahead(&[], &[nlri]);
     }
 
     /// Injects a batch of IPv6 routes into `loc_rib_v6` and propagates all of
@@ -79,8 +86,10 @@ impl DaemonState {
     /// Withdraws a single locally originated route.
     ///
     /// No-op if the prefix was not previously originated.
+    /// Ahead of the later changes already pending, as `originate_route`.
     pub(crate) fn withdraw_originated_route(&mut self, nlri: Nlri<Ipv4Addr>) {
         self.withdraw_originated_routes(&[nlri]);
+        self.put_single_change_ahead(&[nlri.masked()], &[]);
     }
 
     /// Withdraws a batch of locally originated routes in a single propagation
@@ -112,8 +121,10 @@ impl DaemonState {
     /// Withdraws a single locally originated IPv6 route.
     ///
     /// No-op if the prefix was not previously originated.
+    /// Ahead of the later changes already pending, as `originate_route`.
     pub(crate) fn withdraw_originated_route_v6(&mut self, nlri: Nlri<Ipv6Addr>) {
         self.withdraw_originated_routes_v6(&[nlri]);
+        self.put_single_change_ahead(&[], &[nlri.masked()]);
     }
 
     /// Withdraws a batch of locally originated IPv6 routes in a single
